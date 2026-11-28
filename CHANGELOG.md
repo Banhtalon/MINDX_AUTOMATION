@@ -1,5 +1,27 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.2+] - 2026-11-28
+> **Bản vá Nóng Sửa Triệt Để Lỗi Nộp SPCK Buổi 14 Lớp Robotics (`VT-ROB-SEMIA05`) Ở Cả `[1/4]` Cột 3 LMS (`Read-after-Write có 0`) Lẫn `[2/4]` Cột 2 Đánh giá (`homework cannot be empty` & Playwright timeout trên ô `input[type="number"] disabled`) — Đạt `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (`6/6` phát hiện `F01`–`F06` CLOSED, `14/14` probe đối kháng PASS, `0` lỗi P0–P3 mở).**
+
+### 🐛 Đã sửa (`v3.9.2+`)
+- **Cột 3 Sản phẩm SPCK (`src/lib/lms/lms-write-client.ts`):**
+  - Bổ sung `isLmsStudentWorkDeleted(work)` xử lý chuẩn trường `StudentWork.isDeleted` (schema MindX LMS thật trả về `String` `"false"`/`"true"` thay vì `Boolean`, khiến `!w?.isDeleted` trước đó luôn ra `false` làm Read-after-Write đếm `0` dù `CreateStudentWork` đã tạo xong trên LMS) tại cả 4 vị trí trong `upsertClassSpckViaApi` và `clearSessionSpckViaApi`.
+- **Cột 2 Đánh giá Buổi 14, Summary & Thư từ MindX qua LMS API (`src/lib/lms/lms-graphql-queries.ts`, `src/lib/lms/lms-write-client.ts`):**
+  - Cập nhật `LMS_GET_CLASS_WRITE_CONTEXT_QUERY` theo đúng schema MindX LMS thực tế (`courseProcess` số ít, `courseProcessId`, `demo { id title maxScore }`, `rates { value commentSamples }`, `checkpointSessions`) và giữ tương thích ngược với mock `courseProcesses`/`demoDetails`.
+  - Bỏ trường `homework` khi rỗng trong `UpdateSlotComment` (khắc phục lỗi `"homework cannot be empty"` khi `slot14.homework` là `null` ở cả Buổi 14 lẫn Buổi 1–13, vẫn bảo toàn `homework` nếu buổi học có nội dung BTVN).
+  - Sửa `DemoQuestionsInput.result` sang kiểu `Boolean` (`false` theo schema LMS thật), dựng `DEMO.content` HTML tóm tắt điểm Demo, điền `RATE.content` từ `rates[].commentSamples`, và khóa kiểm tra Read-after-Write chống `undefined`/`null`/`NaN` với sai số Float32 `1e-4` cho đủ điểm Demo, `[ĐNL]` và Xếp hạng Robotics (`F03`).
+  - Xử lý phản hồi `"Not found"` của `FindOneByCriteria` thành `null` ở bước kiểm tra tồn tại trước khi tạo mới `StudentLetter` (vẫn giữ fail-closed ở bước Read-after-Write sau khi lưu).
+  - Sửa `GetEmailTemplates` dùng `systemCode_eq: "StudentLetter"` (bỏ `type_in` không tồn tại) kèm khóa `filteredBySystemCode` cấm chọn nhầm mẫu email khác (`ResetPassword`) và rethrow ngay khi `isQueueStoppedError` (`F01`).
+  - Nâng cấp `renderStudentLetterHtml` thay thế 1 lượt đầy đủ `@studentFullName`, `@studentName` (tên gọi cuối), `@courseName`, `@className`, điền lại các macro rỗng từ bản nháp cũ và không biến đổi/nhân đôi văn bản nhận xét chứa `{student_name}`/`{class_name}` (`F05`); ưu tiên đúng `sessionNumber` trong `collectCourseProcessAreaMetaMap` (`F06`).
+- **Nhánh Dự phòng Playwright Modal Buổi 14 Robotics (`src/lib/playwright/session14-eval-uploader.ts`):**
+  - Bổ sung `resolveSession14NumberInputLayout` tự xác định đúng 5 ô Điểm Demo liền kề sau ô Tổng `disabled` (`F06`) và ô số Xếp hạng Robotics đứng trước hoặc sau khối Demo (sửa dứt điểm lỗi timeout khi điền nhầm vào ô Tổng `disabled` tại `nth(1)` trên lớp `VT-ROB-SEMIA05`).
+  - Bổ sung `resolveSession14QuillLayout` + nâng cấp `extractQuillLabels` (dừng leo tại `dialog`/container chứa `> 1` `.ql-editor`, nhận diện 3 ô Thư từ MindX trước để không bị tiêu đề chung đánh tráo ô Quill, `0` `__name(` theo `esbuild keepNames: true` — `F02`) và khóa fail-closed Read-after-Write nếu ô số Xếp hạng Robotics biến mất khi mở lại modal (`F04`).
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.2+`)
+- **Bổ sung hồi quy thực chiến (`scripts/test-spck-robotics-and-lms-write-v389.ts`):** Thêm nhóm `[API393-08]` kiểm tra chặt hợp đồng MindX LMS thực tế (`isDeleted: "false"`/`"true"`, `homework: null`, `DemoQuestionsInput.result: Boolean`, Float32 `Math.fround`, `FindOneByCriteria` `"Not found"`, `systemCode_eq`, DOM modal Robotics rank trước total disabled) cùng đầy đủ ca đối kháng `F01`–`F06`.
+- **Toàn bộ cổng kiểm thử & đối chiếu chỉ đọc LMS thực tế PASS (`exit 0`, cô lập `os.tmpdir()`):** `node .\node_modules\typescript\bin\tsc --noEmit --incremental false`, `test-spck-robotics-and-lms-write-v389.ts`, `test-admin-center-lego-and-summary-v3811.ts` (`6/6`), `test-session14-v290.ts` (`S14-01..07`), `test-workflow-streamline-stage1.ts`, `test-workflow-streamline-stage2.ts`, `test-spck-v360.ts` (`V360-01..05`), `graphify update .` offline (`3.034` nodes / `11.211` edges / `117` communities).
+- **Kiểm định Độc lập `Gemini 4 Neon (XHigh)` Round 2:** **`VERDICT: GO`** (`6/6` phát hiện `F01`–`F06` CLOSED, `14/14` probe đối kháng PASS, `0` lỗi P0–P3 mở, bảo toàn `100%` SHA-256 cả 5 tệp `data/`).
+
 ## [v3.9.2] - 2026-11-28
 > **Tinh gọn Toàn diện Luồng Giáo viên (Chặng 1: Gói A + B & Chặng 2: Gói C) — Đạt `Gemini 4 Neon (XHigh)` độc lập `STAGE 1 VERDICT: GO` (Round 3, `13/13` phát hiện CLOSED) & `STAGE 2 VERDICT: GO` (Round 2, `2/2` phát hiện CLOSED, `0` lỗi P0–P3 mở).**
 

@@ -77,6 +77,178 @@ export interface UploadSession14EvalSummary {
   results: Session14EvalStudentUploadResult[];
 }
 
+export interface Session14NumberInputLayout {
+  demoIndices: number[];
+  rankInputIdx: number | null;
+}
+
+/**
+ * Resolves the 5 Demo Score `<input type="number">` indices and optional Robotics
+ * "Xếp hạng học viên trên lớp" (`0..5`) index from live or synthetic modal states.
+ *
+ * Handles:
+ * - Live Robotics modal (`[New] ROB (Version 2024)`): `[rank(enabled), total(disabled), demo0..demo4]`
+ * - Live Coding modal: `[total(disabled), demo0..demo4]`
+ * - Synthetic test modals: `[total(disabled), demo0..demo4, rank?]` or `[demo0..demo4, rank?]`
+ */
+export function resolveSession14NumberInputLayout(
+  states: Array<{ disabled: boolean }>,
+  isRobotics: boolean
+): Session14NumberInputLayout {
+  const total = states.length;
+  if (total < 5) {
+    return { demoIndices: [], rankInputIdx: null };
+  }
+
+  // Prefer the first disabled total-score box immediately followed by 5 contiguous enabled Demo criteria inputs
+  for (let i = 0; i < total; i++) {
+    if (!states[i].disabled) continue;
+    const afterEnabled: number[] = [];
+    for (let j = i + 1; j < total && afterEnabled.length < 5; j++) {
+      if (states[j].disabled) break;
+      afterEnabled.push(j);
+    }
+    if (afterEnabled.length === 5) {
+      let rankInputIdx: number | null = null;
+      if (isRobotics) {
+        const demoSet = new Set(afterEnabled);
+        // Live Robotics renders "Xếp hạng học viên trên lớp" (enabled) BEFORE Demo2024 total (disabled)
+        for (let k = 0; k < i; k++) {
+          if (!states[k].disabled && !demoSet.has(k)) {
+            rankInputIdx = k;
+            break;
+          }
+        }
+        // Fallback: enabled rank input placed AFTER the 5 Demo criteria inputs
+        if (rankInputIdx === null) {
+          for (let k = afterEnabled[4] + 1; k < total; k++) {
+            if (!states[k].disabled && !demoSet.has(k)) {
+              rankInputIdx = k;
+              break;
+            }
+          }
+        }
+      }
+      return { demoIndices: afterEnabled, rankInputIdx };
+    }
+  }
+
+  // Fallback when there is no disabled Total Demo input (e.g. legacy synthetic DOMs)
+  const allEnabled: number[] = [];
+  for (let i = 0; i < total; i++) {
+    if (!states[i].disabled) allEnabled.push(i);
+  }
+  if (allEnabled.length >= 5) {
+    return {
+      demoIndices: allEnabled.slice(0, 5),
+      rankInputIdx: isRobotics && allEnabled.length >= 6 ? allEnabled[5] : null,
+    };
+  }
+
+  const firstDisabled = Boolean(states[0]?.disabled);
+  const offset = firstDisabled && total >= 6 ? 1 : 0;
+  return {
+    demoIndices: [offset, offset + 1, offset + 2, offset + 3, offset + 4],
+    rankInputIdx: isRobotics && total >= offset + 6 ? offset + 5 : null,
+  };
+}
+
+export interface Session14QuillLayout {
+  letterIndices: [number, number, number];
+  rankQuillIdx: number | null;
+}
+
+/**
+ * Resolves the 3 StudentLetter `.ql-editor` indices (`Learned`, `Suggestions`, `Future`)
+ * and optional 4th Robotics `"Xếp hạng học viên trên lớp"` `.ql-editor` index using
+ * surrounding section labels when available, falling back cleanly to `[0, 1, 2]` + `3`.
+ */
+export function resolveSession14QuillLayout(
+  labelTexts: string[],
+  requiresFourthQuill: boolean
+): Session14QuillLayout {
+  const count = labelTexts.length;
+  const fallbackRank = count >= 4 ? 3 : null;
+  if (count < 3) {
+    return { letterIndices: [0, 1, 2], rankQuillIdx: fallbackRank };
+  }
+
+  const norms = labelTexts.map((t) =>
+    String(t || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/đ/gi, "d")
+      .toLowerCase()
+  );
+
+  // 1) Identify the 3 StudentLetter boxes FIRST so shared parent text ("Đánh giá chung") can never hijack a Letter editor
+  const allIndices = Array.from({ length: count }, (_, i) => i);
+  const findLetterIdx = (re: RegExp, used: Set<number>): number | null => {
+    const hit = allIndices.find((idx) => !used.has(idx) && re.test(norms[idx]));
+    if (hit !== undefined) {
+      used.add(hit);
+      return hit;
+    }
+    return null;
+  };
+  const usedLetters = new Set<number>();
+  const idxLearned = findLetterIdx(/learned|da hoc|kien thuc/, usedLetters);
+  const idxSuggestions = findLetterIdx(/suggestion|gop y|loi khuyen|can cai thien/, usedLetters);
+  const idxFuture = findLetterIdx(/future|dinh huong|lo trinh/, usedLetters);
+
+  if (idxLearned !== null && idxSuggestions !== null && idxFuture !== null) {
+    let resolvedRank: number | null = null;
+    if (count >= 4) {
+      const leftover = allIndices.filter((i) => !usedLetters.has(i));
+      const explicitRank = leftover.find(
+        (i) =>
+          norms[i].includes("xep hang") ||
+          norms[i].includes("danh gia chung") ||
+          norms[i].includes("award")
+      );
+      resolvedRank = explicitRank !== undefined ? explicitRank : leftover[0] ?? null;
+    }
+    return {
+      letterIndices: [idxLearned, idxSuggestions, idxFuture],
+      rankQuillIdx: resolvedRank,
+    };
+  }
+
+  // 2) Fallback when Letter labels are missing/partial: only match a rank box that is NOT already a Letter box
+  let rankIdx: number | null = null;
+  if (count >= 4) {
+    const isLetterNorm = (txt: string) =>
+      /learned|da hoc|kien thuc|suggestion|gop y|loi khuyen|can cai thien|future|dinh huong|lo trinh/.test(
+        txt
+      );
+    const rankCandidates = allIndices.filter(
+      (i) =>
+        !isLetterNorm(norms[i]) &&
+        (norms[i].includes("xep hang") ||
+          norms[i].includes("danh gia chung") ||
+          norms[i].includes("award"))
+    );
+    if (rankCandidates.length === 1) {
+      rankIdx = rankCandidates[0];
+    }
+  }
+
+  if (rankIdx !== null) {
+    const remaining = allIndices.filter((i) => i !== rankIdx);
+    if (remaining.length >= 3) {
+      return {
+        letterIndices: [remaining[0], remaining[1], remaining[2]],
+        rankQuillIdx: rankIdx,
+      };
+    }
+  }
+
+  return {
+    letterIndices: [0, 1, 2],
+    rankQuillIdx: requiresFourthQuill || count >= 4 ? fallbackRank : null,
+  };
+}
+
 function stripHtmlTagsToPlainText(rawHtml: string): string {
   return String(rawHtml || "")
     .replace(/<\/(p|div|li|h[1-6]|br)\s*>/gi, "\n")
@@ -1034,7 +1206,7 @@ export class Session14EvalUploader {
       await targetRadio.click({ force: true });
     }
 
-    // 2. Fill 5 Demo Score Number Inputs
+    // 2. Fill 5 Demo Score Number Inputs (auto-detecting Robotics Rank input before or after disabled Total Demo input)
     const numberInputs = dialog.locator('input[type="number"]');
     const totalNumInputs = await numberInputs.count().catch(() => 0);
     if (totalNumInputs < 5) {
@@ -1043,12 +1215,26 @@ export class Session14EvalUploader {
       );
     }
 
-    // On MindX LMS, numberInputs[0] is disabled (Total Demo Score), and 1..5 are the 5 criteria.
-    const firstDisabled = await numberInputs
-      .first()
-      .evaluate((el: HTMLInputElement) => Boolean(el.disabled))
-      .catch(() => totalNumInputs >= 6);
-    const offset = firstDisabled && totalNumInputs >= 6 ? 1 : 0;
+    const numberInputStates: Array<{ disabled: boolean }> = await numberInputs
+      .evaluateAll((els) =>
+        els.map((el) => ({
+          disabled: Boolean((el as HTMLInputElement).disabled),
+        }))
+      )
+      .catch(() =>
+        Array.from({ length: totalNumInputs }, (_, i) => ({
+          disabled: i === 0 && totalNumInputs >= 6,
+        }))
+      );
+    const { demoIndices, rankInputIdx } = resolveSession14NumberInputLayout(
+      numberInputStates,
+      isRobotics
+    );
+    if (demoIndices.length < 5) {
+      throw new Error(
+        `Modal "Nhận xét học sinh" Buổi 14 của "${fullName}" không xác định được 5 ô nhập Điểm Demo hợp lệ (tìm thấy ${totalNumInputs} ô number).`
+      );
+    }
 
     const demoValuesInDomOrder: number[] =
       isRobotics && !isLego
@@ -1118,7 +1304,7 @@ export class Session14EvalUploader {
     };
 
     for (let idx = 0; idx < 5; idx++) {
-      const inputLoc = numberInputs.nth(offset + idx);
+      const inputLoc = numberInputs.nth(demoIndices[idx]);
       const expectedVal = Number(demoValuesInDomOrder[idx]);
       const valStr = String(expectedVal);
       const criterionLabel = demoLabelsInDomOrder[idx];
@@ -1162,7 +1348,7 @@ export class Session14EvalUploader {
 
       await page.waitForTimeout(isLiveLms ? 80 : 15);
       const actualBeforeSave = Number(await inputLoc.inputValue().catch(() => "NaN"));
-      if (!Number.isFinite(actualBeforeSave) || Math.abs(actualBeforeSave - expectedVal) > 1e-6) {
+      if (!Number.isFinite(actualBeforeSave) || Math.abs(actualBeforeSave - expectedVal) > 1e-4) {
         await closeDialogSafely();
         throw new Error(
           `Điểm Demo ô #${idx + 1} (${criterionLabel}) bị MindX LMS tự điều chỉnh thành ${actualBeforeSave} (khác điểm đã duyệt ${expectedVal}${
@@ -1204,17 +1390,79 @@ export class Session14EvalUploader {
       );
     }
 
-    await this.fillQuillEditor(quills.nth(0), record.learnedFromMindx, page, isLiveLms);
-    await this.fillQuillEditor(quills.nth(1), record.suggestionsFromMindx, page, isLiveLms);
-    await this.fillQuillEditor(quills.nth(2), record.futureDirection, page, isLiveLms);
-    if (quillCount >= 4) {
-      await this.fillQuillEditor(quills.nth(3), resolvedQuill4Text, page, isLiveLms);
+    const extractQuillLabels = async (): Promise<string[]> =>
+      await quills
+        .evaluateAll((els) =>
+          els.map((el) => {
+            const parts: string[] = [];
+            let cur: HTMLElement | null = el.parentElement;
+            for (let depth = 0; depth < 6 && cur; depth++) {
+              if (
+                cur === document.body ||
+                cur.getAttribute("role") === "dialog" ||
+                cur.querySelectorAll(".ql-editor").length > 1
+              ) {
+                break;
+              }
+              let sib: HTMLElement | null = cur.previousElementSibling as HTMLElement | null;
+              for (let si = 0; si < 3 && sib; si++) {
+                if (!sib.querySelector(".ql-editor")) {
+                  const txt = (sib.innerText || sib.textContent || "").trim();
+                  if (txt) parts.push(txt.slice(0, 140));
+                }
+                sib = sib.previousElementSibling as HTMLElement | null;
+              }
+              const headings = cur.querySelectorAll("label, p, span, h3, h4, h5, h6");
+              for (let hi = 0; hi < headings.length && hi < 6; hi++) {
+                const h = headings[hi] as HTMLElement;
+                if (h !== el && !h.contains(el) && !el.contains(h) && !h.querySelector(".ql-editor")) {
+                  const txt = (h.innerText || h.textContent || "").trim();
+                  if (txt) parts.push(txt.slice(0, 140));
+                }
+              }
+              cur = cur.parentElement;
+            }
+            return parts.join(" | ");
+          })
+        )
+        .catch(() => Array.from({ length: quillCount }, () => ""));
+
+    const initialQuillLayout = resolveSession14QuillLayout(
+      await extractQuillLabels(),
+      requiresFourthQuill
+    );
+
+    await this.fillQuillEditor(
+      quills.nth(initialQuillLayout.letterIndices[0]),
+      record.learnedFromMindx,
+      page,
+      isLiveLms
+    );
+    await this.fillQuillEditor(
+      quills.nth(initialQuillLayout.letterIndices[1]),
+      record.suggestionsFromMindx,
+      page,
+      isLiveLms
+    );
+    await this.fillQuillEditor(
+      quills.nth(initialQuillLayout.letterIndices[2]),
+      record.futureDirection,
+      page,
+      isLiveLms
+    );
+    if (initialQuillLayout.rankQuillIdx !== null && quillCount > initialQuillLayout.rankQuillIdx) {
+      await this.fillQuillEditor(
+        quills.nth(initialQuillLayout.rankQuillIdx),
+        resolvedQuill4Text,
+        page,
+        isLiveLms
+      );
     }
 
-    // 3b. Fill 6th numeric <input type="number"> ("Xếp hạng học viên trên lớp", 0..5) for Robotics if present
+    // 3b. Fill Robotics numeric rank <input type="number"> ("Xếp hạng học viên trên lớp", 0..5) if present
     let expectedRoboticsRankGrade: number | null = null;
-    if (isRobotics && totalNumInputs >= offset + 6) {
-      const rankInput = numberInputs.nth(offset + 5);
+    if (isRobotics && rankInputIdx !== null && rankInputIdx < totalNumInputs) {
+      const rankInput = numberInputs.nth(rankInputIdx);
       const isRankDisabled = await rankInput.isDisabled().catch(() => false);
       if (!isRankDisabled) {
         const resolvedRank =
@@ -1281,11 +1529,11 @@ export class Session14EvalUploader {
       const expectedVal = Number(demoValuesInDomOrder[idx]);
       const actualPreSave = Number(
         await numberInputs
-          .nth(offset + idx)
+          .nth(demoIndices[idx])
           .inputValue()
           .catch(() => "NaN")
       );
-      if (!Number.isFinite(actualPreSave) || Math.abs(actualPreSave - expectedVal) > 1e-6) {
+      if (!Number.isFinite(actualPreSave) || Math.abs(actualPreSave - expectedVal) > 1e-4) {
         await closeDialogSafely();
         throw new Error(
           `Điểm Demo ô #${idx + 1} (${demoLabelsInDomOrder[idx]}) bị MindX LMS tự điều chỉnh thành ${actualPreSave} trước khi bấm Lưu (khác điểm đã duyệt ${expectedVal}). Đã dừng trước khi bấm Lưu để tránh lưu sai điểm của "${fullName}".`
@@ -1745,6 +1993,11 @@ export class Session14EvalUploader {
       );
     }
 
+    const reopenQuillLayout = resolveSession14QuillLayout(
+      await extractQuillLabels(),
+      requiresFourthQuill
+    );
+
     const readQuillText = async (index: number): Promise<string> => {
       const loc = quills.nth(index);
       const raw = await loc.evaluate(
@@ -1753,9 +2006,9 @@ export class Session14EvalUploader {
       return normalizePlainText(raw);
     };
 
-    const readQuill0 = await readQuillText(0);
-    const readQuill1 = await readQuillText(1);
-    const readQuill2 = await readQuillText(2);
+    const readQuill0 = await readQuillText(reopenQuillLayout.letterIndices[0]);
+    const readQuill1 = await readQuillText(reopenQuillLayout.letterIndices[1]);
+    const readQuill2 = await readQuillText(reopenQuillLayout.letterIndices[2]);
 
     const expQuill0 = normalizePlainText(record.learnedFromMindx);
     const expQuill1 = normalizePlainText(record.suggestionsFromMindx);
@@ -1767,12 +2020,12 @@ export class Session14EvalUploader {
       );
     }
     if (requiresFourthQuill || reopenQuillCount >= 4 || quillCount >= 4) {
-      if (reopenQuillCount < 4) {
+      if (reopenQuillCount < 4 || reopenQuillLayout.rankQuillIdx === null) {
         throw new Error(
           `Đối chiếu Read-after-Write thất bại: Không tìm thấy ô thứ 4 "Xếp hạng giải của học viên" trên DOM khi đọc lại của "${fullName}".`
         );
       }
-      const readQuill3 = await readQuillText(3);
+      const readQuill3 = await readQuillText(reopenQuillLayout.rankQuillIdx);
       const expQuill3 = normalizePlainText(resolvedQuill4Text);
       if (readQuill3 !== expQuill3) {
         throw new Error(
@@ -1797,25 +2050,43 @@ export class Session14EvalUploader {
       }
     }
 
-    // Verify 5 Demo Score inputs
+    // Verify 5 Demo Score inputs (re-resolve layout after reopen in case DOM structure changed)
+    const reopenNumCount = await numberInputs.count().catch(() => 0);
+    const reopenNumStates: Array<{ disabled: boolean }> = await numberInputs
+      .evaluateAll((els) =>
+        els.map((el) => ({
+          disabled: Boolean((el as HTMLInputElement).disabled),
+        }))
+      )
+      .catch(() => numberInputStates);
+    const reopenNumLayout = resolveSession14NumberInputLayout(reopenNumStates, isRobotics);
+    const verifyDemoIndices =
+      reopenNumLayout.demoIndices.length >= 5 ? reopenNumLayout.demoIndices : demoIndices;
+
     for (let idx = 0; idx < 5; idx++) {
       const actualVal = Number(
         await numberInputs
-          .nth(offset + idx)
+          .nth(verifyDemoIndices[idx])
           .inputValue()
           .catch(() => "NaN")
       );
       const expectedVal = Number(demoValuesInDomOrder[idx]);
-      if (!Number.isFinite(actualVal) || Math.abs(actualVal - expectedVal) > 1e-6) {
+      if (!Number.isFinite(actualVal) || Math.abs(actualVal - expectedVal) > 1e-4) {
         throw new Error(
           `Đối chiếu Read-after-Write thất bại: Điểm Demo ô #${idx + 1} (${demoLabelsInDomOrder[idx]}) trên DOM (${actualVal}) không khớp với điểm đã duyệt (${expectedVal}).`
         );
       }
     }
     if (expectedRoboticsRankGrade !== null) {
+      const verifyRankIdx = reopenNumLayout.rankInputIdx;
+      if (verifyRankIdx === null || verifyRankIdx >= reopenNumCount) {
+        throw new Error(
+          `Đối chiếu Read-after-Write thất bại: Không tìm thấy ô số Xếp hạng Robotics trên DOM khi mở lại để xác minh giá trị đã duyệt (${expectedRoboticsRankGrade}).`
+        );
+      }
       const actualRankVal = Number(
         await numberInputs
-          .nth(offset + 5)
+          .nth(verifyRankIdx)
           .inputValue()
           .catch(() => "NaN")
       );

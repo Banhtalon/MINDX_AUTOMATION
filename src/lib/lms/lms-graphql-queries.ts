@@ -770,19 +770,22 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
       centre {
         id
       }
-      courseProcesses {
+      courseProcessId
+      courseProcess {
         id
         name
         finalSession {
+          id
           demoScore {
             id
             commentAreas {
               id
               name
-              demoDetails {
+              type
+              demo {
                 id
                 title
-                score
+                maxScore
               }
             }
           }
@@ -793,7 +796,29 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
               id
               name
               type
+              rates {
+                value
+                commentSamples
+              }
             }
+          }
+        }
+        checkpointSessions {
+          id
+          session
+          evaluations {
+            id
+            title
+            commentAreas {
+              id
+              name
+              type
+            }
+          }
+          otherComments {
+            id
+            name
+            type
           }
         }
       }

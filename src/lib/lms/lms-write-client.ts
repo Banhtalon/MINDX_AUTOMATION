@@ -1090,6 +1090,54 @@ interface NormalizedLatestData {
   rejectReason: string;
 }
 
+/**
+ * MindX LMS GraphQL defines `StudentWork.isDeleted` as a `String` scalar (`"false"` / `"true"`),
+ * while offline mocks may use boolean `false` / `true`. Never check `!w?.isDeleted` directly
+ * because `!"false"` evaluates to `false` in JavaScript.
+ */
+export function isLmsStudentWorkDeleted(work: any): boolean {
+  if (!work || typeof work !== "object") return true;
+  if (work.isDeleted === true) return true;
+  const rawDel = String(work.isDeleted ?? "")
+    .trim()
+    .toLowerCase();
+  if (rawDel === "true" || rawDel === "1") return true;
+  if (String(work.status || "").trim().toUpperCase() === "DELETED") return true;
+  return false;
+}
+
+function resolveClassCourseProcess(classDoc: any): any {
+  return (
+    classDoc?.courseProcess ||
+    (Array.isArray(classDoc?.courseProcesses)
+      ? classDoc.courseProcesses[0]
+      : classDoc?.courseProcesses) ||
+    classDoc?.course?.courseProcess ||
+    null
+  );
+}
+
+function buildDemoAreaSummaryHtml(
+  areaName: string,
+  demoTotal: number,
+  demoQuestions: Array<{ title: string; score: number }>
+): string {
+  const safeTitle = escapeHtmlText(String(areaName || "Demo2024").trim());
+  const itemsHtml = demoQuestions
+    .map((q) => `<li>${escapeHtmlText(String(q.title || "").trim())}: ${Number(q.score || 0)} điểm</li>`)
+    .join("");
+  return `<div><p><strong>${safeTitle}:</strong><strong style='color: rgb(226, 80, 65)'> ${demoTotal} điểm</strong></p><ul>${itemsHtml}</ul></div>`;
+}
+
+function resolveGivenNameForStudentLetter(fullName: string): string {
+  const tokens = String(fullName || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return "";
+  return tokens[tokens.length - 1];
+}
+
 function normalizeLatestDataForCompare(raw: any): NormalizedLatestData {
   const rels = Array.isArray(raw?.relatedUrls)
     ? raw.relatedUrls
@@ -1648,8 +1696,7 @@ export async function upsertClassSpckViaApi(options: {
           (w: any) =>
             String(w?.studentId || "").trim() === lmsStudentId &&
             String(w?.classSessionId || "").trim() === slotId &&
-            !w?.isDeleted &&
-            String(w?.status || "").toUpperCase() !== "DELETED"
+            !isLmsStudentWorkDeleted(w)
         )
         .sort((a: any, b: any) => Number(a?.displayOrder ?? 0) - Number(b?.displayOrder ?? 0));
 
@@ -1733,8 +1780,7 @@ export async function upsertClassSpckViaApi(options: {
         (w: any) =>
           String(w?.studentId || "").trim() === lmsStudentId &&
           String(w?.classSessionId || "").trim() === slotId &&
-          !w?.isDeleted &&
-          String(w?.status || "").toUpperCase() !== "DELETED"
+          !isLmsStudentWorkDeleted(w)
       );
 
       if (verifiedWorks.length !== 1) {
@@ -1891,7 +1937,7 @@ export async function clearSessionSpckViaApi(options: {
 
   const toDelete = allWorks.filter((w: any) => {
     if (String(w?.classSessionId || "").trim() !== slotId) return false;
-    if (w?.isDeleted || String(w?.status || "").toUpperCase() === "DELETED") return false;
+    if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
       return false;
     }
@@ -1918,7 +1964,7 @@ export async function clearSessionSpckViaApi(options: {
   });
   const remaining = (verifyData?.findAllStudentWorks?.data || []).filter((w: any) => {
     if (String(w?.classSessionId || "").trim() !== slotId) return false;
-    if (w?.isDeleted || String(w?.status || "").toUpperCase() === "DELETED") return false;
+    if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
       return false;
     }
@@ -2077,6 +2123,7 @@ function renderStudentLetterHtml(params: {
   futureDirection: string;
   fullName: string;
   className: string;
+  courseName?: string;
 }): {
   html: string;
   sourceContent: string;
@@ -2087,20 +2134,32 @@ function renderStudentLetterHtml(params: {
   const futureHtml = markdownToSimpleLetterHtml(params.futureDirection);
 
   const rawSource = String(params.sourceContent || "").trim();
+  const givenName = resolveGivenNameForStudentLetter(params.fullName) || params.fullName;
+  const resolvedCourseName = String(params.courseName || params.className || "").trim();
   const macroMap = new Map<string, string>();
   for (const m of params.existingMacros || []) {
     const k = String(m?.key || "").trim();
     if (k) macroMap.set(k, String(m?.value || ""));
   }
+  if (!String(macroMap.get("@studentFullName") || "").trim() && params.fullName) {
+    macroMap.set("@studentFullName", escapeHtmlText(params.fullName));
+  }
+  if (!String(macroMap.get("@studentName") || "").trim() && givenName) {
+    macroMap.set("@studentName", escapeHtmlText(givenName));
+  }
+  if (!String(macroMap.get("@courseName") || "").trim() && resolvedCourseName) {
+    macroMap.set("@courseName", escapeHtmlText(resolvedCourseName));
+  }
+  if (
+    !String(macroMap.get("@className") || "").trim() &&
+    params.className &&
+    /@className|\{\{?\s*class_name\s*\}?\}/i.test(rawSource)
+  ) {
+    macroMap.set("@className", escapeHtmlText(params.className));
+  }
   macroMap.set("@learnedFromMindx", learnedHtml);
   macroMap.set("@suggestionsFromMindx", suggestionsHtml);
   macroMap.set("@futureDirection", futureHtml);
-  if (!macroMap.has("@studentName") && params.fullName) {
-    macroMap.set("@studentName", escapeHtmlText(params.fullName));
-  }
-  if (!macroMap.has("@className") && params.className) {
-    macroMap.set("@className", escapeHtmlText(params.className));
-  }
   const macros = Array.from(macroMap.entries()).map(([key, value]) => ({ key, value }));
 
   if (!rawSource) {
@@ -2111,42 +2170,44 @@ function renderStudentLetterHtml(params: {
     };
   }
 
-  const safeStudentName = escapeHtmlText(params.fullName);
+  const safeStudentFullName = escapeHtmlText(params.fullName);
+  const safeStudentName = escapeHtmlText(givenName);
   const safeClassName = escapeHtmlText(params.className);
-  let rendered = rawSource
-    .replace(
-      /@learnedFromMindx\b|\{\{\s*learned_from_mindx\s*\}\}|\{\s*learned_from_mindx\s*\}/gi,
-      () => learnedHtml
-    )
-    .replace(
-      /@suggestionsFromMindx\b|\{\{\s*suggestions_from_mindx\s*\}\}|\{\s*suggestions_from_mindx\s*\}/gi,
-      () => suggestionsHtml
-    )
-    .replace(
-      /@futureDirection\b|\{\{\s*future_direction\s*\}\}|\{\s*future_direction\s*\}/gi,
-      () => futureHtml
-    )
-    .replace(
-      /@studentName\b|\{\{\s*student_name\s*\}\}|\{\s*student_name\s*\}/gi,
-      () => safeStudentName
-    )
-    .replace(
-      /@className\b|\{\{\s*class_name\s*\}\}|\{\s*class_name\s*\}/gi,
-      () => safeClassName
-    );
+  const safeCourseName = escapeHtmlText(resolvedCourseName);
 
+  // Replace extra custom existing macros on the template FIRST (before injecting 3 letter bodies)
+  let templateWithExtraMacros = rawSource;
   for (const [k, v] of macroMap.entries()) {
     if (
       k !== "@learnedFromMindx" &&
       k !== "@suggestionsFromMindx" &&
       k !== "@futureDirection" &&
+      k !== "@studentFullName" &&
       k !== "@studentName" &&
+      k !== "@courseName" &&
       k !== "@className" &&
       v
     ) {
-      rendered = rendered.split(k).join(v);
+      templateWithExtraMacros = templateWithExtraMacros.split(k).join(v);
     }
   }
+
+  // Single-pass token replacement so literal `{student_name}` / `{class_name}` inside teacher
+  // letter bodies is never re-substituted or duplicated by `missingParts`.
+  let rendered = templateWithExtraMacros.replace(
+    /@learnedFromMindx\b|\{\{\s*learned_from_mindx\s*\}\}|\{\s*learned_from_mindx\s*\}|@suggestionsFromMindx\b|\{\{\s*suggestions_from_mindx\s*\}\}|\{\s*suggestions_from_mindx\s*\}|@futureDirection\b|\{\{\s*future_direction\s*\}\}|\{\s*future_direction\s*\}|@studentFullName\b|\{\{\s*student_full_name\s*\}\}|\{\s*student_full_name\s*\}|@studentName\b|\{\{\s*student_name\s*\}\}|\{\s*student_name\s*\}|@courseName\b|\{\{\s*course_name\s*\}\}|\{\s*course_name\s*\}|@className\b|\{\{\s*class_name\s*\}\}|\{\s*class_name\s*\}/gi,
+    (match) => {
+      const mLower = match.toLowerCase();
+      if (mLower.includes("learned")) return learnedHtml;
+      if (mLower.includes("suggestion")) return suggestionsHtml;
+      if (mLower.includes("future")) return futureHtml;
+      if (mLower.includes("full_name") || mLower.includes("fullname")) return safeStudentFullName;
+      if (mLower.includes("student")) return safeStudentName;
+      if (mLower.includes("course")) return safeCourseName;
+      if (mLower.includes("class")) return safeClassName;
+      return match;
+    }
+  );
 
   // Ensure all 3 sections appear in rendered HTML if template used unknown placeholder names
   const plainCheck = normalizePlainTextForEval(rendered);
@@ -2242,14 +2303,10 @@ export async function uploadSession14EvalViaApi(options: {
   const slot14 = findSlotBySessionNumber(classDoc, 14);
   const slot14Id = String(slot14._id);
   const classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
-  const courseProcess =
-    (Array.isArray(classDoc?.courseProcesses)
-      ? classDoc.courseProcesses[0]
-      : classDoc?.courseProcesses) ||
-    classDoc?.courseProcess ||
-    classDoc?.course?.courseProcess ||
-    null;
-  const courseProcessId = String(courseProcess?.id || courseProcess?._id || "").trim() || undefined;
+  const courseProcess = resolveClassCourseProcess(classDoc);
+  const courseProcessId =
+    String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+    undefined;
 
   // Step A: Upload & Verify Slot 14 Summary
   if (shouldUploadClassSummary) {
@@ -2270,6 +2327,9 @@ export async function uploadSession14EvalViaApi(options: {
     } else {
       let summaryMutated = false;
       try {
+        // MindX LMS rejects `UpdateSlotComment` with "homework cannot be empty" when `homework: ""` is sent.
+        // Only include `homework` when the slot already has non-empty homework text.
+        const existingHomework = String(slot14.homework || "").trim();
         await runLmsWriteGql<any>({
           query: LMS_UPDATE_SLOT_COMMENT_MUTATION,
           variables: {
@@ -2279,7 +2339,7 @@ export async function uploadSession14EvalViaApi(options: {
               ...(classSiteId ? { classSiteId } : {}),
               sessionNumber: 14,
               summary: resolvedSummaryHtml,
-              homework: String(slot14.homework || ""),
+              ...(existingHomework ? { homework: existingHomework } : {}),
               ...(courseProcessId ? { courseProcessId } : {}),
             },
           },
@@ -2325,28 +2385,75 @@ export async function uploadSession14EvalViaApi(options: {
     return summary;
   }
 
-  // Lazy-load default StudentLetter email template once per batch if any student needs creation
+  // Lazy-load default StudentLetter email template once per batch if any student needs creation.
+  // Live MindX LMS `EmailTemplateQuery` supports `systemCode_eq` (NOT `type_in`).
+  // Fail-closed: on unfiltered fallback queries, NEVER accept an unrelated template (e.g. ResetPassword).
   let cachedDefaultTemplate: { id: string; content: string } | null = null;
   const getDefaultStudentLetterTemplate = async () => {
     if (cachedDefaultTemplate) return cachedDefaultTemplate;
-    try {
-      const tplRes = await runLmsWriteGql<any>({
-        query: LMS_EMAIL_TEMPLATES_QUERY,
-        variables: { payload: { type_in: ["StudentLetter"] } },
-        operationName: "GetEmailTemplates",
-        graphqlEndpoint: options.graphqlEndpoint,
-        authTokenOverride: options.authTokenOverride,
-      });
-      const list = Array.isArray(tplRes?.emailTemplates?.data) ? tplRes.emailTemplates.data : [];
-      const activeTpl = list.find((t: any) => t?.isActive !== false) || list[0];
-      if (activeTpl?.id) {
-        cachedDefaultTemplate = {
-          id: String(activeTpl.id),
-          content: String(activeTpl.content || ""),
-        };
+    const candidatePayloads: Array<{
+      payload: Record<string, unknown>;
+      filteredBySystemCode: boolean;
+    }> = [
+      {
+        payload: { systemCode_eq: "StudentLetter", isActive_eq: true, pageIndex: 0, itemsPerPage: 20 },
+        filteredBySystemCode: true,
+      },
+      {
+        payload: { systemCode_eq: "StudentLetter", pageIndex: 0, itemsPerPage: 20 },
+        filteredBySystemCode: true,
+      },
+      {
+        payload: { pageIndex: 0, itemsPerPage: 50 },
+        filteredBySystemCode: false,
+      },
+    ];
+    for (const candidate of candidatePayloads) {
+      try {
+        const tplRes = await runLmsWriteGql<any>({
+          query: LMS_EMAIL_TEMPLATES_QUERY,
+          variables: { payload: candidate.payload },
+          operationName: "GetEmailTemplates",
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        const list = Array.isArray(tplRes?.emailTemplates?.data)
+          ? tplRes.emailTemplates.data
+          : [];
+        const explicitMatch =
+          list.find(
+            (t: any) =>
+              t?.isActive !== false &&
+              /^student.?letter$/i.test(String(t?.systemCode || "").trim())
+          ) ||
+          list.find(
+            (t: any) =>
+              t?.isActive !== false &&
+              /student.?letter|thư từ mindx/i.test(
+                `${String(t?.systemCode || "")} ${String(t?.name || "")}`
+              )
+          );
+        const filteredFallbackMatch = candidate.filteredBySystemCode
+          ? list.find((t: any) => {
+              if (t?.isActive === false) return false;
+              const sc = String(t?.systemCode || "").trim();
+              return !sc || /^student.?letter$/i.test(sc);
+            }) || null
+          : null;
+        const matchedTpl = explicitMatch || filteredFallbackMatch;
+        if (matchedTpl?.id) {
+          cachedDefaultTemplate = {
+            id: String(matchedTpl.id),
+            content: String(matchedTpl.content || ""),
+          };
+          break;
+        }
+      } catch (tplErr) {
+        if (isQueueStoppedError(tplErr)) {
+          throw tplErr;
+        }
+        // Try next candidate query payload
       }
-    } catch {
-      cachedDefaultTemplate = null;
     }
     return cachedDefaultTemplate;
   };
@@ -2475,7 +2582,7 @@ export async function uploadSession14EvalViaApi(options: {
       let demoQuestionsPayload: Array<{
         courseProcessDemoDetailId?: string;
         title: string;
-        result: string;
+        result: boolean;
         score: number;
         maxScore: number;
       }> = [];
@@ -2496,12 +2603,18 @@ export async function uploadSession14EvalViaApi(options: {
             ""
         ).trim();
 
+        const liveCpDemoItems = Array.isArray(cpDemoArea?.demo)
+          ? cpDemoArea.demo
+          : Array.isArray(cpDemoArea?.demoDetails)
+          ? cpDemoArea.demoDetails
+          : [];
+
         const rawDemoDetails: Array<{ id: string; title: string; maxScore: number }> =
-          Array.isArray(cpDemoArea?.demoDetails) && cpDemoArea.demoDetails.length >= 5
-            ? cpDemoArea.demoDetails.map((d: any) => ({
+          liveCpDemoItems.length >= 5
+            ? liveCpDemoItems.map((d: any) => ({
                 id: String(d.id || ""),
                 title: String(d.title || ""),
-                maxScore: Number(d.score || 0),
+                maxScore: Number(d.maxScore ?? d.score ?? 0),
               }))
             : Array.isArray(existingDemoArea?.demoQuestions) &&
                 existingDemoArea.demoQuestions.length >= 5
@@ -2530,17 +2643,21 @@ export async function uploadSession14EvalViaApi(options: {
           return {
             ...(det.id ? { courseProcessDemoDetailId: det.id } : {}),
             title: det.title,
-            result: String(scoreVal),
+            // MindX LMS GraphQL schema defines `DemoQuestionsInput.result` as `Boolean` (live LMS stores `false`).
+            result: false,
             score: scoreVal,
             maxScore: cap,
           };
         });
 
+        const demoAreaName = String(
+          cpDemoArea?.name || (isRobotics ? "Demo2024 | ROB" : "Demo2024")
+        ).trim();
         byAreas.push({
           commentAreaId: demoCommentAreaId,
           type: "DEMO",
           grade: demoTotal,
-          content: "",
+          content: buildDemoAreaSummaryHtml(demoAreaName, demoTotal, demoQuestionsPayload),
           ...(courseProcessDemoId ? { courseProcessDemoId } : {}),
           demoQuestions: demoQuestionsPayload,
         });
@@ -2556,6 +2673,7 @@ export async function uploadSession14EvalViaApi(options: {
         type: string;
         finalEvalId?: string;
         finalEvalTitle?: string;
+        rates?: Array<{ value?: number; commentSamples?: string[] }>;
       }> = [];
       for (const fe of finalEvalEntries) {
         const areas = Array.isArray(fe?.commentAreas) ? fe.commentAreas : [];
@@ -2566,12 +2684,20 @@ export async function uploadSession14EvalViaApi(options: {
             type: String(ca?.type || "").toUpperCase(),
             finalEvalId: fe?.id ? String(fe.id) : undefined,
             finalEvalTitle: fe?.title ? String(fe.title) : undefined,
+            rates: Array.isArray(ca?.rates) ? ca.rates : undefined,
           });
         }
       }
 
       const minRateAreas = isLego ? 7 : 9;
-      const rateAreasSource =
+      const rateAreasSource: Array<{
+        id: string;
+        name: string;
+        type: string;
+        finalEvalId?: string;
+        finalEvalTitle?: string;
+        rates?: Array<{ value?: number; commentSamples?: string[] }>;
+      }> =
         flattenedCpAreas.filter((a) => a.type === "RATE").length >= minRateAreas
           ? flattenedCpAreas.filter((a) => a.type === "RATE")
           : Array.isArray(stuAtt?.commentByAreas) &&
@@ -2615,12 +2741,22 @@ export async function uploadSession14EvalViaApi(options: {
         }
         usedCompKeys.add(matchedKey);
         const rating = Math.min(5, Math.max(1, Math.round(Number(compScores[matchedKey]) || 4)));
+        const matchedRateSample = Array.isArray(area.rates)
+          ? area.rates.find((r) => Number(r?.value) === rating)?.commentSamples
+          : undefined;
+        const rateContent =
+          Array.isArray(matchedRateSample) && matchedRateSample.length > 0
+            ? matchedRateSample
+                .map((s) => String(s || "").trim())
+                .filter(Boolean)
+                .join("\n")
+            : "";
         expectedRateChecks.push({ areaId: area.id, grade: rating, key: matchedKey });
         byAreas.push({
           commentAreaId: area.id,
           type: "RATE",
           grade: rating,
-          content: "",
+          content: rateContent,
           ...(area.finalEvalId ? { courseProcessFinalEvaluationId: area.finalEvalId } : {}),
           ...(area.finalEvalTitle
             ? { courseProcessFinalEvaluationTitle: area.finalEvalTitle }
@@ -2751,20 +2887,32 @@ export async function uploadSession14EvalViaApi(options: {
       });
       anyStudentEvalMutated = true;
 
-      // Step B2: `studentLetters` (with APPROVED lock guard)
-      const existingLetterRes = await runLmsWriteGql<any>({
-        query: LMS_FIND_ONE_STUDENT_LETTER_QUERY,
-        variables: {
-          payload: {
-            classId_equals: lmsClassId,
-            studentId_equals: lmsStudentId,
+      // Step B2: `studentLetters` (with APPROVED lock guard).
+      // Live MindX LMS `FindOneByCriteria` returns GraphQL error `{ message: "Not found" }`
+      // when a student does not have a StudentLetter yet -> treat cleanly as `null` so CreateStudentLetters runs.
+      let existingLetter: any = null;
+      try {
+        const existingLetterRes = await runLmsWriteGql<any>({
+          query: LMS_FIND_ONE_STUDENT_LETTER_QUERY,
+          variables: {
+            payload: {
+              classId_equals: lmsClassId,
+              studentId_equals: lmsStudentId,
+            },
           },
-        },
-        operationName: "FindOneByCriteria",
-        graphqlEndpoint: options.graphqlEndpoint,
-        authTokenOverride: options.authTokenOverride,
-      });
-      const existingLetter = existingLetterRes?.findOneByCriteria || null;
+          operationName: "FindOneByCriteria",
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        existingLetter = existingLetterRes?.findOneByCriteria || null;
+      } catch (lookupErr) {
+        const lookupMsg = lookupErr instanceof Error ? lookupErr.message : String(lookupErr);
+        if (/\bnot\s*found\b/i.test(lookupMsg)) {
+          existingLetter = null;
+        } else {
+          throw lookupErr;
+        }
+      }
       const existingLetterStatus = String(existingLetter?.status || "").toUpperCase();
       let letterLockedApproved = false;
 
@@ -2805,6 +2953,7 @@ export async function uploadSession14EvalViaApi(options: {
           futureDirection: freshRow.futureDirection,
           fullName,
           className: String(classDoc?.name || normalizedClassId),
+          courseName: String(classDoc?.course?.name || classDoc?.name || normalizedClassId),
         });
 
         if (existingLetter?.id) {
@@ -2881,7 +3030,18 @@ export async function uploadSession14EvalViaApi(options: {
                 normalizeVietnameseName(String(q.title || "")) ===
                   normalizeVietnameseName(expQ.title)
             ) || verifiedDemoQs[i];
-          if (!actQ || Math.abs(Number(actQ.score) - Number(expQ.score)) > 1e-6) {
+          const rawScore = actQ?.score;
+          const hasValidNumericScore =
+            rawScore !== null &&
+            rawScore !== undefined &&
+            typeof rawScore !== "boolean" &&
+            String(rawScore).trim() !== "" &&
+            Number.isFinite(Number(rawScore));
+          if (
+            !actQ ||
+            !hasValidNumericScore ||
+            Math.abs(Number(rawScore) - Number(expQ.score)) > 1e-4
+          ) {
             throw new LmsWriteStrictError(
               `[Read-after-Write] Điểm Demo '${expQ.title}' đọc lại (${actQ?.score}) không khớp bản đã duyệt (${expQ.score}) cho '${fullName}'.`
             );
@@ -2894,7 +3054,14 @@ export async function uploadSession14EvalViaApi(options: {
         const actArea = verifiedAreas.find(
           (a) => String(a?.commentAreaId || "") === chk.areaId
         );
-        if (!actArea || Number(actArea.grade) !== chk.grade) {
+        const rawRateGrade = actArea?.grade;
+        const hasValidRate =
+          rawRateGrade !== null &&
+          rawRateGrade !== undefined &&
+          typeof rawRateGrade !== "boolean" &&
+          String(rawRateGrade).trim() !== "" &&
+          Number.isFinite(Number(rawRateGrade));
+        if (!actArea || !hasValidRate || Number(rawRateGrade) !== chk.grade) {
           throw new LmsWriteStrictError(
             `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) chưa khớp trên LMS cho '${fullName}'.`
           );
@@ -2908,7 +3075,14 @@ export async function uploadSession14EvalViaApi(options: {
             String(a?.commentAreaId || "") === expectedAwardAreaId ||
             String(a?.type || "").toUpperCase() === "CONTENT"
         );
-        if (!actAward || Number(actAward.grade) !== expectedAwardGrade) {
+        const rawAwardGrade = actAward?.grade;
+        const hasValidAwardGrade =
+          rawAwardGrade !== null &&
+          rawAwardGrade !== undefined &&
+          typeof rawAwardGrade !== "boolean" &&
+          String(rawAwardGrade).trim() !== "" &&
+          Number.isFinite(Number(rawAwardGrade));
+        if (!actAward || !hasValidAwardGrade || Number(rawAwardGrade) !== expectedAwardGrade) {
           throw new LmsWriteStrictError(
             `[Read-after-Write] Số thứ hạng Robotics (${expectedAwardGrade}) đọc lại từ LMS không khớp cho '${fullName}'.`
           );
@@ -3134,7 +3308,10 @@ function cloneAreaForUpdateSlotComment(area: any): Record<string, unknown> {
   return out;
 }
 
-function collectCourseProcessAreaMetaMap(classDoc: any): Map<
+function collectCourseProcessAreaMetaMap(
+  classDoc: any,
+  sessionNumber?: number
+): Map<
   string,
   { id: string; name: string; type: string; evalId?: string; evalTitle?: string }
 > {
@@ -3142,15 +3319,15 @@ function collectCourseProcessAreaMetaMap(classDoc: any): Map<
     string,
     { id: string; name: string; type: string; evalId?: string; evalTitle?: string }
   >();
-  const processes = Array.isArray(classDoc?.courseProcesses)
-    ? classDoc.courseProcesses
-    : classDoc?.courseProcesses
-      ? [classDoc.courseProcesses]
-      : classDoc?.courseProcess
-        ? [classDoc.courseProcess]
+  const processes = classDoc?.courseProcess
+    ? [classDoc.courseProcess]
+    : Array.isArray(classDoc?.courseProcesses)
+      ? classDoc.courseProcesses
+      : classDoc?.courseProcesses
+        ? [classDoc.courseProcesses]
         : [];
 
-  const registerEvalList = (evalList: any[]) => {
+  const registerEvalList = (evalList: any[], overwrite = true) => {
     for (const ev of evalList) {
       const evalId = ev?.id ? String(ev.id) : undefined;
       const evalTitle = ev?.title ? String(ev.title) : undefined;
@@ -3158,7 +3335,9 @@ function collectCourseProcessAreaMetaMap(classDoc: any): Map<
       for (const ca of areas) {
         const id = String(ca?.id || ca?._id || "").trim();
         if (!id) continue;
-        map.set(id.toLowerCase(), {
+        const key = id.toLowerCase();
+        if (!overwrite && map.has(key)) continue;
+        map.set(key, {
           id,
           name: String(ca?.name || ca?.title || ""),
           type: String(ca?.type || "").toUpperCase(),
@@ -3172,18 +3351,48 @@ function collectCourseProcessAreaMetaMap(classDoc: any): Map<
   for (const cp of processes) {
     if (!cp || typeof cp !== "object") continue;
     if (Array.isArray(cp?.finalSession?.finalEvaluations)) {
-      registerEvalList(cp.finalSession.finalEvaluations);
+      registerEvalList(cp.finalSession.finalEvaluations, true);
     }
     if (Array.isArray(cp?.checkpointEvaluations)) {
-      registerEvalList(cp.checkpointEvaluations);
+      registerEvalList(cp.checkpointEvaluations, true);
+    }
+    if (Array.isArray(cp?.checkpointSessions)) {
+      // Prioritize checkpointSessions matching the target sessionNumber so CP2 never overwrites CP1 evalIds
+      const orderedSessions =
+        sessionNumber !== undefined
+          ? [
+              ...cp.checkpointSessions.filter((cs: any) => Number(cs?.session) === sessionNumber),
+              ...cp.checkpointSessions.filter((cs: any) => Number(cs?.session) !== sessionNumber),
+            ]
+          : cp.checkpointSessions;
+      for (const cs of orderedSessions) {
+        const isExactSession =
+          sessionNumber === undefined || Number(cs?.session) === sessionNumber;
+        if (Array.isArray(cs?.evaluations)) {
+          registerEvalList(cs.evaluations, isExactSession);
+        }
+        if (Array.isArray(cs?.otherComments)) {
+          for (const oc of cs.otherComments) {
+            const id = String(oc?.id || oc?._id || "").trim();
+            if (!id) continue;
+            const key = id.toLowerCase();
+            if (!isExactSession && map.has(key)) continue;
+            map.set(key, {
+              id,
+              name: String(oc?.name || oc?.title || ""),
+              type: String(oc?.type || "").toUpperCase(),
+            });
+          }
+        }
+      }
     }
     if (Array.isArray(cp?.checkpoints)) {
       for (const ck of cp.checkpoints) {
         if (Array.isArray(ck?.checkpointEvaluations)) {
-          registerEvalList(ck.checkpointEvaluations);
+          registerEvalList(ck.checkpointEvaluations, false);
         }
         if (Array.isArray(ck?.evaluations)) {
-          registerEvalList(ck.evaluations);
+          registerEvalList(ck.evaluations, false);
         }
       }
     }
@@ -3593,16 +3802,11 @@ export async function uploadSessionCommentsViaApi(
   }
 
   const classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
-  const courseProcess =
-    (Array.isArray(classDoc?.courseProcesses)
-      ? classDoc.courseProcesses[0]
-      : classDoc?.courseProcesses) ||
-    classDoc?.courseProcess ||
-    classDoc?.course?.courseProcess ||
-    null;
+  const courseProcess = resolveClassCourseProcess(classDoc);
   const courseProcessId =
-    String(courseProcess?.id || courseProcess?._id || "").trim() || undefined;
-  const courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc);
+    String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+    undefined;
+  const courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
 
   let summaryMutated = false;
   let anyStudentMutated = false;
@@ -3685,6 +3889,8 @@ export async function uploadSessionCommentsViaApi(
           normalizePlainTextForEval(resolvedHomeworkBrief);
 
       if (summaryChanged || homeworkChanged) {
+        const trimmedSummary = nextSummaryHtml.trim();
+        const trimmedHomework = nextHomeworkHtml.trim();
         await runLmsWriteGql<any>({
           query: LMS_UPDATE_SLOT_COMMENT_MUTATION,
           variables: {
@@ -3693,8 +3899,8 @@ export async function uploadSessionCommentsViaApi(
               slotId: String(targetSlot._id),
               ...(classSiteId ? { classSiteId } : {}),
               sessionNumber,
-              summary: nextSummaryHtml,
-              homework: nextHomeworkHtml,
+              ...(trimmedSummary ? { summary: trimmedSummary } : {}),
+              ...(trimmedHomework ? { homework: trimmedHomework } : {}),
               ...(courseProcessId ? { courseProcessId } : {}),
             },
           },

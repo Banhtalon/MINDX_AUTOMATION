@@ -1063,7 +1063,885 @@ async function main() {
     assert.strictEqual(ptbOut.verifiedCount, 1, "F02: Lớp miễn SPCK (PTB/CSB) không có vùng DEMO phải VERIFIED thành công qua API Write!");
 
     console.log("  -> PASS API389-06 & API389-07!");
-    console.log("\nALL PART 2 v3.8.9 ROBOTICS SPCK & LMS WRITE API TESTS PASSED!");
+
+    // -----------------------------------------------------------------------
+    // [API393-08] Live MindX LMS Contract Regression (`VT-ROB-SEMIA05` Buổi 14):
+    //   1) `StudentWork.isDeleted: "false"` / `"true"` (String scalar!) on Create / Fast-skip / Update / Clear
+    //   2) Strict live GraphQL schema: `courseProcess` singular + `demo { maxScore }` + `rates`,
+    //      `UpdateSlotComment` rejects `homework: ""`, `DemoQuestionsInput.result` MUST be Boolean,
+    //      Float32 precision (`Math.fround`), `FindOneByCriteria` throws `"Not found"` when missing,
+    //      `GetEmailTemplates` rejects `type_in` & uses `systemCode_eq: "StudentLetter"`,
+    //      `@studentFullName`/`@studentName`/`@courseName` macro substitution.
+    //   3) Playwright fallback `Session14EvalUploader` with live Robotics modal layout:
+    //      `[rank(enabled), total(disabled), demo0..4]` + `Xếp hạng` `.ql-editor` before 3 Letter `.ql-editor`s.
+    // -----------------------------------------------------------------------
+    console.log(
+      "\n[API393-08] Kiểm tra hồi quy hợp đồng MindX LMS thực tế (VT-ROB-SEMIA05: isDeleted string, homework null, Boolean result, FindOneByCriteria Not found, systemCode_eq, Playwright Robotics DOM)..."
+    );
+    const { isLmsStudentWorkDeleted } = writeMod;
+    const {
+      resolveSession14NumberInputLayout,
+      resolveSession14QuillLayout,
+    } = s14UpMod;
+    const gqlMod = await import("../src/lib/lms/lms-graphql-queries");
+
+    // 1) Pure unit checks for `isLmsStudentWorkDeleted` & layout resolvers
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: "false", status: "pending" }), false);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: "FALSE", status: "SUBMITTED" }), false);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: false, status: "pending" }), false);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: null, status: "pending" }), false);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: "true", status: "pending" }), true);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: true, status: "pending" }), true);
+    assert.strictEqual(isLmsStudentWorkDeleted({ isDeleted: "false", status: "DELETED" }), true);
+
+    assert.ok(
+      gqlMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY.includes("courseProcess {") &&
+        !gqlMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY.includes("courseProcesses") &&
+        gqlMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY.includes("demo {") &&
+        !gqlMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY.includes("demoDetails"),
+      "LMS_GET_CLASS_WRITE_CONTEXT_QUERY phải khớp schema thật của MindX LMS (`courseProcess` số ít + `demo { id title maxScore }`)"
+    );
+
+    const robBeforeLayout = resolveSession14NumberInputLayout(
+      [
+        { disabled: false }, // 0: Xếp hạng học viên trên lớp
+        { disabled: true }, // 1: Demo2024 | ROB Tổng điểm (disabled)
+        { disabled: false }, // 2..6: 5 tiêu chí Demo
+        { disabled: false },
+        { disabled: false },
+        { disabled: false },
+        { disabled: false },
+      ],
+      true
+    );
+    assert.deepStrictEqual(robBeforeLayout.demoIndices, [2, 3, 4, 5, 6]);
+    assert.strictEqual(robBeforeLayout.rankInputIdx, 0);
+
+    const codingLayout = resolveSession14NumberInputLayout(
+      [
+        { disabled: true },
+        { disabled: false },
+        { disabled: false },
+        { disabled: false },
+        { disabled: false },
+        { disabled: false },
+      ],
+      false
+    );
+    assert.deepStrictEqual(codingLayout.demoIndices, [1, 2, 3, 4, 5]);
+    assert.strictEqual(codingLayout.rankInputIdx, null);
+
+    const robQuillLayout = resolveSession14QuillLayout(
+      [
+        "Xếp hạng học viên trên lớp",
+        "Learned From Mindx",
+        "Suggestions From Mindx",
+        "Future Direction",
+      ],
+      true
+    );
+    assert.deepStrictEqual(robQuillLayout.letterIndices, [1, 2, 3]);
+    assert.strictEqual(robQuillLayout.rankQuillIdx, 0);
+
+    // 2) Strict live-contract GraphQL mock server for `VT-ROB-SEMIA05`
+    const semiaCls = "VT-ROB-SEMIA05";
+    const semiaLmsId = "c676dde505cf14f4ba0135d5";
+    const semiaStuId = "67f76a0a2d900c66f1cda833";
+    const semiaSlot14Id = "6a794549f38f87cfbb76bb05";
+    const strictWorksDb: any[] = [];
+    const strictLettersDb = new Map<string, any>();
+    let strictCreateWorkCalls = 0;
+    let strictUpdateWorkCalls = 0;
+    let strictDeleteWorkCalls = 0;
+
+    const semiaLiveClassDoc: any = {
+      id: semiaLmsId,
+      name: semiaCls,
+      status: "RUNNING",
+      course: { id: "64ad37c01d2b1773733c6bbf", name: "Semi Robotics Advanced", shortName: "ROB-SEMIA" },
+      centre: { id: "644346f794300678908f79bc" },
+      courseProcessId: "69b579ba63c93e1e6f992b94",
+      courseProcess: {
+        id: "69b579ba63c93e1e6f992b94",
+        name: "[New] ROB (Version 2024)",
+        finalSession: {
+          id: "69b579ba63c93e1e6f992b81",
+          demoScore: {
+            id: "69b579ba63c93e1e6f992b82",
+            commentAreas: [
+              {
+                id: "66c810fc6ae1a9fab63875fd",
+                name: "Demo2024 | ROB",
+                type: "DEMO",
+                demo: [
+                  { id: "66c810fc6ae1a9fab63875f8", title: "Tư duy máy tính, tư duy thuật toán", maxScore: 1.25 },
+                  { id: "66c810fc6ae1a9fab63875f9", title: "Tư duy sáng tạo mô hình", maxScore: 0.75 },
+                  { id: "66c810fc6ae1a9fab63875fa", title: "Kỹ năng giao tiếp, hợp tác", maxScore: 1 },
+                  { id: "66c810fc6ae1a9fab63875fb", title: "Kỹ năng sử dụng máy tính", maxScore: 0.5 },
+                  { id: "66c810fc6ae1a9fab63875fc", title: "Kỹ năng giải quyết vấn đề", maxScore: 1.5 },
+                ],
+              },
+            ],
+          },
+          finalEvaluations: [
+            {
+              id: "69b579ba63c93e1e6f992b83",
+              title: "KIẾN THỨC",
+              commentAreas: [
+                { id: "665e7d33181e0e47f6c63768", name: "[ĐNL] Kiến thức học viên tự học", type: "RATE", rates: [{ value: 4, commentSamples: ["- Tự học tốt"] }] },
+                { id: "668d69d8e71f90e7630ce16c", name: "[ĐNL] Kiến thức học viên đã được học tại lớp", type: "RATE", rates: [{ value: 4, commentSamples: ["- Nắm vững kiến thức"] }] },
+              ],
+            },
+            {
+              id: "69b579ba63c93e1e6f992b84",
+              title: "KỸ NĂNG",
+              commentAreas: [
+                { id: "668e5146e71f90e7630da552", name: "[ROB-ĐNL] Kỹ năng sử dụng máy tính", type: "RATE", rates: [{ value: 5, commentSamples: ["- Thành thạo máy tính"] }] },
+                { id: "668e50ade71f90e7630da4b2", name: "[ROB-ĐNL] Tư duy sáng tạo mô hình", type: "RATE" },
+                { id: "668e5005e71f90e7630da316", name: "[ROB-ĐNL] Kỹ năng giải quyết vấn đề", type: "RATE" },
+                { id: "668e49ebe71f90e7630d9433", name: "Tư duy máy tính, tư duy thuật toán.ROB.ĐNL2024", type: "RATE" },
+                { id: "668e2e7de71f90e7630d4316", name: "[ĐNL] Kỹ năng giao tiếp, hợp tác", type: "RATE" },
+              ],
+            },
+            {
+              id: "69b579ba63c93e1e6f992b85",
+              title: "THÁI ĐỘ",
+              commentAreas: [
+                { id: "668e2f5be71f90e7630d44c1", name: "[ĐNL] Thái độ luyện tập về nhà", type: "RATE" },
+                { id: "668e2ce1e71f90e7630d406f", name: "[ĐNL] Kỹ năng sử dụng máy tính", type: "RATE" },
+              ],
+            },
+            {
+              id: "69b579ba63c93e1e6f992b86",
+              title: "XẾP HẠNG GIẢI CỦA HỌC VIÊN",
+              commentAreas: [
+                { id: "665e8440181e0e47f6c654c1", name: "Xếp hạng học viên trên lớp", type: "CONTENT" },
+              ],
+            },
+          ],
+        },
+      },
+      students: [{ activeInClass: true, student: { id: semiaStuId, fullName: "Tôn Thất Duy An" } }],
+      slots: Array.from({ length: 14 }, (_, idx) => ({
+        _id: idx === 13 ? semiaSlot14Id : `semia_slot_${idx + 1}`,
+        index: idx,
+        summary: null,
+        homework: null,
+        studentAttendance: [
+          {
+            _id: `semia_sa_${idx + 1}_${semiaStuId}`,
+            status: "ATTENDED",
+            comment: null,
+            student: { id: semiaStuId, fullName: "Tôn Thất Duy An" },
+            commentByAreas: [],
+          },
+        ],
+      })),
+    };
+
+    const strictServer = http.createServer(async (req, res) => {
+      const bodyBuf = await readRequestBody(req);
+      if (req.url === "/graphql" && req.method === "POST") {
+        const parsed = JSON.parse(bodyBuf.toString("utf8") || "{}");
+        const op = String(parsed.operationName || "");
+        const vars = parsed.variables || {};
+        res.writeHead(200, { "content-type": "application/json" });
+
+        if (op === "GetClassWriteContext") {
+          const qStr = String(parsed.query || "");
+          if (qStr.includes("courseProcesses") || qStr.includes("demoDetails")) {
+            res.end(JSON.stringify({ errors: [{ message: "GRAPHQL_VALIDATION_FAILED: old field" }] }));
+            return;
+          }
+          res.end(JSON.stringify({ data: { classesById: semiaLiveClassDoc } }));
+          return;
+        }
+        if (op === "FindAllStudentWorks") {
+          res.end(JSON.stringify({ data: { findAllStudentWorks: { data: strictWorksDb } } }));
+          return;
+        }
+        if (op === "CreateStudentWork") {
+          strictCreateWorkCalls++;
+          const p = vars.payload;
+          const created = {
+            id: `sw_live_${strictCreateWorkCalls}`,
+            status: "pending",
+            studentId: p.studentId,
+            classSessionId: p.classSessionId,
+            classSessionNumber: null,
+            classId: p.classId,
+            version: 1,
+            displayOrder: p.displayOrder ?? 0,
+            isDeleted: "false", // Exact live MindX LMS String scalar!
+            latestData: p.latestData,
+          };
+          strictWorksDb.push(created);
+          res.end(JSON.stringify({ data: { studentWorks: { create: created } } }));
+          return;
+        }
+        if (op === "UpdateStudentWork") {
+          strictUpdateWorkCalls++;
+          const target = strictWorksDb.find((w) => w.id === vars.payload?.id);
+          assert.ok(target, "Strict UpdateStudentWork target must exist");
+          target.latestData = vars.payload.payload.latestData;
+          res.end(JSON.stringify({ data: { studentWorks: { update: target } } }));
+          return;
+        }
+        if (op === "DeleteStudentWork") {
+          strictDeleteWorkCalls++;
+          const target = strictWorksDb.find((w) => w.id === vars.payload?.id);
+          if (target) {
+            target.isDeleted = "true"; // Exact live MindX LMS String scalar!
+            target.status = "DELETED";
+          }
+          res.end(JSON.stringify({ data: { studentWorks: { del: { id: vars.payload?.id } } } }));
+          return;
+        }
+        if (op === "UpdateSlotComment") {
+          const p = vars.payload || {};
+          if (p.homework !== undefined && String(p.homework).trim() === "") {
+            res.end(JSON.stringify({ errors: [{ message: "homework cannot be empty" }] }));
+            return;
+          }
+          const slot = semiaLiveClassDoc.slots.find((s: any) => s._id === p.slotId);
+          if (slot) {
+            if (p.summary !== undefined) slot.summary = p.summary;
+            if (p.homework !== undefined) slot.homework = p.homework;
+            if (p.studentComment) {
+              const areas = p.studentComment.byAreas || [];
+              const demoArea = areas.find((a: any) => a.type === "DEMO");
+              if (demoArea && Array.isArray(demoArea.demoQuestions)) {
+                for (const dq of demoArea.demoQuestions) {
+                  if (typeof dq.result !== "boolean") {
+                    res.end(
+                      JSON.stringify({
+                        errors: [{ message: `Boolean cannot represent a non boolean value: ${JSON.stringify(dq.result)}` }],
+                      })
+                    );
+                    return;
+                  }
+                  // Simulate MindX LMS backend Float32 precision storage
+                  dq.score = Math.fround(Number(dq.score));
+                }
+              }
+              const stuAtt = slot.studentAttendance.find(
+                (a: any) => a._id === p.studentComment.studentAttendanceId
+              );
+              if (stuAtt) {
+                stuAtt.comment = p.studentComment.content;
+                stuAtt.commentByAreas = areas;
+              }
+            }
+          }
+          res.end(JSON.stringify({ data: { classes: { updateSlotComment: semiaLiveClassDoc } } }));
+          return;
+        }
+        if (op === "FindOneByCriteria") {
+          const key = `${vars.payload?.classId_equals}:${vars.payload?.studentId_equals}`;
+          const hit = strictLettersDb.get(key) || null;
+          if (!hit) {
+            // Exact live MindX LMS response when letter does not exist yet!
+            res.end(
+              JSON.stringify({
+                errors: [{ message: "Not found", path: ["findOneByCriteria"] }],
+                data: { findOneByCriteria: null },
+              })
+            );
+            return;
+          }
+          res.end(JSON.stringify({ data: { findOneByCriteria: hit } }));
+          return;
+        }
+        if (op === "GetEmailTemplates") {
+          if (vars.payload && Object.prototype.hasOwnProperty.call(vars.payload, "type_in")) {
+            res.end(
+              JSON.stringify({
+                errors: [{ message: 'Field "type_in" is not defined by type "EmailTemplateQuery".' }],
+              })
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              data: {
+                emailTemplates: {
+                  data: [
+                    {
+                      id: "668d61652c6e5831186bffa7",
+                      systemCode: "StudentLetter",
+                      name: "Thư từ MindX",
+                      content:
+                        "<p>Kính gửi phụ huynh học viên @studentFullName (@studentName) khóa @courseName</p><div>@learnedFromMindx</div><div>@suggestionsFromMindx</div><div>@futureDirection</div>",
+                      isActive: true,
+                    },
+                  ],
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (op === "CreateStudentLetters") {
+          const p = vars.payload;
+          const rec = { id: "ltr_semia_1", status: "DRAFT", ...p };
+          strictLettersDb.set(`${p.classId}:${p.studentId}`, rec);
+          res.end(JSON.stringify({ data: { studentLetters: { create: rec } } }));
+          return;
+        }
+        res.end(JSON.stringify({ errors: [{ message: `Unexpected strict op ${op}` }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) => strictServer.listen(0, "127.0.0.1", resolve));
+    const strictAddr = strictServer.address() as { port: number };
+    const strictGqlUrl = `http://127.0.0.1:${strictAddr.port}/graphql`;
+
+    try {
+      classSessionRepo.upsert({
+        classId: semiaCls,
+        className: semiaCls,
+        sessionId: `${semiaCls}_SESS_14`,
+        sessionNumber: 14,
+        date: "2026-11-28",
+      });
+      studentRepo.upsert({
+        classId: semiaCls,
+        studentId: semiaStuId,
+        fullName: "Tôn Thất Duy An",
+        isActive: 1,
+      });
+
+      const semiaStuDir = path.join(spckRoot, semiaCls, "Tôn Thất Duy An");
+      fs.mkdirSync(semiaStuDir, { recursive: true });
+      const semiaCode = path.join(semiaStuDir, "RobotSemia.iqblocks");
+      fs.writeFileSync(semiaCode, '{"semia":true}', "utf8");
+
+      const approveSemiaS14 = (title: string) => {
+        const base = {
+          classId: semiaCls,
+          studentId: semiaStuId,
+          localFolderPath: semiaStuDir,
+          matchScore: 1,
+          isConfirmedByTeacher: 1,
+          projectTitle: title,
+          baseProjectTitle: title,
+          thumbnailPath: portraitPath,
+          screenshotsJson: "[]",
+          attachmentsJson: JSON.stringify([semiaCode]),
+          youtubeUrlsJson: "[]",
+          relatedLinksJson: "[]",
+          teacherComment: "Tôn Thất Duy An — Dự án: Robot SEMIA.\nHoàn thiện tốt.\n\n[ĐIỂM NỔI BẬT CỦA SẢN PHẨM]\n+ Cơ cấu chắc chắn.",
+          contentHash: "",
+          status: "APPROVED" as const,
+          approvedSessionNumber: 14 as const,
+        };
+        const h = computeSpckContentHash(base);
+        spckUploadRepo.upsert({ ...base, contentHash: h });
+        spckSessionRepo.saveSessionDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          sessionNumber: 14,
+          localFolderPath: semiaStuDir,
+          isConfirmedByTeacher: 1,
+          projectTitle: title,
+          thumbnailPath: portraitPath,
+          screenshotsJson: "[]",
+          attachmentsJson: JSON.stringify([semiaCode]),
+          youtubeUrlsJson: "[]",
+          relatedLinksJson: "[]",
+          teacherComment: base.teacherComment,
+          draftStatus: "WAITING_APPROVAL",
+        });
+        assert.strictEqual(spckSessionRepo.approveSessionDraft(semiaCls, semiaStuId, 14).success, true);
+      };
+
+      // A) Column 3 SPCK with String `isDeleted: "false"` -> Create, Fast-skip, Update in place, Clear!
+      approveSemiaS14("SPCK Tôn Thất Duy An");
+      const semiaCreate = await writeMod.upsertClassSpckViaApi({
+        classId: semiaCls,
+        sessionNumber: 14,
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+        uploadEndpoint: `${baseUrl}/api/v1/resources`,
+      });
+      assert.strictEqual(
+        semiaCreate.verifiedCount,
+        1,
+        `isDeleted: "false" (String) phải Read-after-Write VERIFIED (không được đếm 0)! err=${semiaCreate.results[0]?.errorMessage}`
+      );
+      assert.strictEqual(strictCreateWorkCalls, 1);
+
+      // Re-run identical -> fast-skip, 0 extra create/update!
+      approveSemiaS14("SPCK Tôn Thất Duy An");
+      const semiaFast = await writeMod.upsertClassSpckViaApi({
+        classId: semiaCls,
+        sessionNumber: 14,
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+        uploadEndpoint: `${baseUrl}/api/v1/resources`,
+      });
+      assert.strictEqual(semiaFast.verifiedCount, 1);
+      assert.strictEqual(strictCreateWorkCalls, 1, "Bản ghi có isDeleted:'false' phải được nhận diện để fast-skip, không tạo trùng!");
+      assert.strictEqual(strictUpdateWorkCalls, 0);
+
+      // Edit title -> UpdateStudentWork in place (NOT CreateStudentWork!)
+      approveSemiaS14("SPCK Tôn Thất Duy An v2");
+      const semiaUpd = await writeMod.upsertClassSpckViaApi({
+        classId: semiaCls,
+        sessionNumber: 14,
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+        uploadEndpoint: `${baseUrl}/api/v1/resources`,
+      });
+      assert.strictEqual(semiaUpd.verifiedCount, 1);
+      assert.strictEqual(strictCreateWorkCalls, 1);
+      assert.strictEqual(strictUpdateWorkCalls, 1, "Ghi đè bản ghi isDeleted:'false' phải gọi UpdateStudentWork!");
+
+      // Clear session 14 -> deletes `"false"` work & sees 0 active remaining when marked `"true"`!
+      const semiaClr = await writeMod.clearSessionSpckViaApi({
+        classId: semiaCls,
+        sessionNumber: 14,
+        studentIds: [semiaStuId],
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+      });
+      assert.strictEqual(semiaClr.deletedCount, 1);
+      assert.strictEqual(strictDeleteWorkCalls, 1);
+
+      // B) Column 2 Eval + Summary on strict live SEMIA05 schema (homework=null, Boolean result, Float32, Not found letter, systemCode_eq)
+      session14EvalRepo.saveDraft({
+        classId: semiaCls,
+        studentId: semiaStuId,
+        competencyScores: {
+          knowledgeInClass: 4,
+          knowledgeSelfStudy: 4,
+          skillCommunication: 4,
+          skillComputerUse: 5,
+          skillProblemSolving: 3,
+          skillCreativity: 4,
+          skillComputational: 4,
+          attitudeHomework: 4,
+          attitudeInClass: 3,
+        },
+        demoScores: {
+          algorithm: 0.88,
+          creativity: 0.63,
+          communication: 1,
+          problemSolving: 1.13,
+          computerSkills: 0.38,
+        },
+        learnedFromMindx: "- **Điểm Demo:** 4.02 điểm\n- **Điểm Năng lực:** 3.89 điểm\nAn hoàn thiện robot SEMIA tốt.",
+        suggestionsFromMindx: "An cần luyện thêm trình bày trước lớp.",
+        futureDirection: "Tiếp tục Robotics nâng cao.",
+        awardRanking: "Giải Nhất (4.02/5.0 điểm)",
+        awardRankGrade: 1,
+      });
+      assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+
+      const semiaEvalRes = await writeMod.uploadSession14EvalViaApi({
+        classId: semiaCls,
+        studentIds: [semiaStuId],
+        classSummaryHtml: "<p><strong>BUỔI 14: TỔNG KẾT VT-ROB-SEMIA05</strong></p>",
+        uploadClassSummary: true,
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+      });
+      assert.strictEqual(semiaEvalRes.classSummaryVerified, true, `Summary khi homework=null phải VERIFIED! err=${semiaEvalRes.classSummaryError}`);
+      assert.strictEqual(
+        semiaEvalRes.verifiedCount,
+        1,
+        `Eval Buổi 14 SEMIA05 phải VERIFIED qua API thuần! err=${semiaEvalRes.results[0]?.errorMessage}`
+      );
+      const savedSemiaAtt = semiaLiveClassDoc.slots[13].studentAttendance[0];
+      const savedDemo = savedSemiaAtt.commentByAreas.find((a: any) => a.type === "DEMO");
+      assert.ok(savedDemo && savedDemo.content.includes("Demo2024 | ROB"), "DEMO area phải có HTML tóm tắt điểm Demo");
+      assert.strictEqual(savedDemo.demoQuestions.every((q: any) => typeof q.result === "boolean"), true);
+      const savedCompRate = savedSemiaAtt.commentByAreas.find((a: any) => a.commentAreaId === "668e5146e71f90e7630da552");
+      const savedAttitude9 = savedSemiaAtt.commentByAreas.find((a: any) => a.commentAreaId === "668e2ce1e71f90e7630d406f");
+      assert.strictEqual(savedCompRate?.grade, 5, "skillComputerUse=5 phải điền vào 668e5146e71f90e7630da552");
+      assert.strictEqual(savedCompRate?.content, "- Thành thạo máy tính", "RATE area phải kèm commentSamples khi courseProcess trả về rates");
+      assert.strictEqual(savedAttitude9?.grade, 3, "attitudeInClass=3 phải điền vào ô thứ 9 668e2ce1e71f90e7630d406f dưới THÁI ĐỘ");
+      const savedSemiaLetter = strictLettersDb.get(`${semiaLmsId}:${semiaStuId}`);
+      assert.ok(savedSemiaLetter, "Phải tạo mới StudentLetter sau khi FindOneByCriteria trả 'Not found'");
+      assert.ok(
+        savedSemiaLetter.content.includes("Tôn Thất Duy An") &&
+          savedSemiaLetter.content.includes("(An)") &&
+          savedSemiaLetter.content.includes("Semi Robotics Advanced") &&
+          !/@studentFullName|@studentName|@courseName/.test(savedSemiaLetter.content),
+        `StudentLetter phải thay thế đủ @studentFullName, @studentName và @courseName! content=${savedSemiaLetter.content}`
+      );
+
+      // C) Playwright fallback Robotics modal DOM test (rank BEFORE disabled total Demo + Xếp hạng Quill BEFORE 3 Letter Quills)
+      session14EvalRepo.saveDraft({
+        classId: semiaCls,
+        studentId: semiaStuId,
+        futureDirection: "Tiếp tục Robotics nâng cao (Playwright check).",
+      });
+      assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+
+      const { chromium } = await import("playwright");
+      const pwBrowser = await chromium.launch({ headless: true });
+      try {
+        const pwPage = await pwBrowser.newPage();
+        const radiosHtml = Array.from({ length: 9 }, (_, g) =>
+          Array.from({ length: 5 }, (__, r) => `<input type="radio" name="rg${g}" value="${r + 1}">`).join("")
+        ).join("");
+        await pwPage.setContent(`
+          <body>
+            <div class="MuiDrawer-root">
+              <table>
+                <tr data-student-id="${semiaStuId}">
+                  <td>Tôn Thất Duy An</td>
+                  <td><button id="openBtn">Nhận xét học sinh</button></td>
+                </tr>
+              </table>
+            </div>
+            <div role="dialog" style="display:none">
+              <div class="section-rates">${radiosHtml}</div>
+              <div class="section-rank">
+                <h4>Xếp hạng học viên trên lớp</h4>
+                <input id="rankNum" type="number" value="0" />
+                <div class="quill-wrap"><div id="qRank" class="ql-editor" contenteditable="true"></div></div>
+              </div>
+              <div class="section-demo">
+                <h4>Demo2024 | ROB</h4>
+                <input id="demoTotal" type="number" disabled value="0" />
+                <input id="d0" type="number" max="1.25" />
+                <input id="d1" type="number" max="0.75" />
+                <input id="d2" type="number" max="1" />
+                <input id="d3" type="number" max="0.5" />
+                <input id="d4" type="number" max="1.5" />
+              </div>
+              <div class="section-letter">
+                <div><label>Learned From Mindx</label><div id="q0" class="ql-editor" contenteditable="true"></div></div>
+                <div><label>Suggestions From Mindx</label><div id="q1" class="ql-editor" contenteditable="true"></div></div>
+                <div><label>Future Direction</label><div id="q2" class="ql-editor" contenteditable="true"></div></div>
+              </div>
+              <button id="saveBtn">Save</button>
+            </div>
+            <script>
+              document.getElementById("openBtn").onclick = () => {
+                document.querySelector('[role="dialog"]').style.display = "block";
+              };
+            </script>
+          </body>
+        `);
+        const pwRes = await Session14EvalUploader.uploadApprovedEvaluations({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          customPage: pwPage,
+          skipNavigation: true,
+          forcePlaywright: true,
+        });
+        assert.strictEqual(
+          pwRes.verifiedCount,
+          1,
+          `Playwright fallback với DOM Robotics (rank trước total disabled) phải VERIFIED! err=${pwRes.results[0]?.errorMessage}`
+        );
+        const domSnapshot = await pwPage.evaluate(() => ({
+          rankNum: (document.getElementById("rankNum") as HTMLInputElement).value,
+          demoTotal: (document.getElementById("demoTotal") as HTMLInputElement).value,
+          demos: ["d0", "d1", "d2", "d3", "d4"].map((id) => (document.getElementById(id) as HTMLInputElement).value),
+          qRank: document.getElementById("qRank")!.textContent || "",
+          q0: document.getElementById("q0")!.textContent || "",
+          q1: document.getElementById("q1")!.textContent || "",
+          q2: document.getElementById("q2")!.textContent || "",
+        }));
+        assert.strictEqual(domSnapshot.rankNum, "1", "Ô Xếp hạng #0 phải nhận đúng hạng 1!");
+        assert.strictEqual(domSnapshot.demoTotal, "0", "Ô Tổng điểm disabled #1 không được đụng tới!");
+        assert.deepStrictEqual(
+          domSnapshot.demos,
+          ["0.88", "0.63", "1", "0.38", "1.13"],
+          "5 ô Demo Robotics (#2..#6) phải điền đúng thứ tự VEX ROB!"
+        );
+        assert.ok(domSnapshot.qRank.includes("Giải Nhất"), "Quill Xếp hạng phải nhận nội dung xếp hạng!");
+        assert.ok(domSnapshot.q0.includes("An hoàn thiện robot SEMIA tốt"), "Quill Learned phải nhận đúng nội dung!");
+        assert.ok(domSnapshot.q2.includes("Playwright check"), "Quill Future phải nhận đúng nội dung!");
+
+        // F02 regression: Shared container heading "Đánh giá chung cuối khóa" must NOT hijack Letter Quill #0!
+        const sharedHeadingLayout = resolveSession14QuillLayout(
+          [
+            "Đánh giá chung cuối khóa | Learned From Mindx",
+            "Đánh giá chung cuối khóa | Suggestions From Mindx",
+            "Đánh giá chung cuối khóa | Future Direction",
+            "Đánh giá chung cuối khóa | Xếp hạng học viên trên lớp",
+          ],
+          true
+        );
+        assert.deepStrictEqual(sharedHeadingLayout.letterIndices, [0, 1, 2]);
+        assert.strictEqual(sharedHeadingLayout.rankQuillIdx, 3);
+
+        // F06 regression: Non-contiguous disabled box before rank must not pair non-contiguous enabled demo boxes
+        const nonContigLayout = resolveSession14NumberInputLayout(
+          [
+            { disabled: true }, // stray disabled
+            { disabled: false }, // 0: rank
+            { disabled: true }, // 2: Demo total (disabled)
+            { disabled: false },
+            { disabled: false },
+            { disabled: false },
+            { disabled: false },
+            { disabled: false },
+          ],
+          true
+        );
+        assert.deepStrictEqual(nonContigLayout.demoIndices, [3, 4, 5, 6, 7]);
+        assert.strictEqual(nonContigLayout.rankInputIdx, 1);
+
+        // F04 regression: When Robotics rank input disappears on reopen, Playwright Read-after-Write MUST FAIL!
+        const pwPageF04 = await pwBrowser.newPage();
+        try {
+          session14EvalRepo.saveDraft({
+            classId: semiaCls,
+            studentId: semiaStuId,
+            futureDirection: "Kiểm tra fail-closed F04.",
+          });
+          assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+          await pwPageF04.setContent(`
+            <body>
+              <div class="MuiDrawer-root">
+                <table>
+                  <tr data-student-id="${semiaStuId}">
+                    <td>Tôn Thất Duy An</td>
+                    <td><button id="openBtn">Nhận xét học sinh</button></td>
+                  </tr>
+                </table>
+              </div>
+              <div role="dialog" style="display:none">
+                <div class="section-rates">${radiosHtml}</div>
+                <div class="section-rank">
+                  <h4>Xếp hạng học viên trên lớp</h4>
+                  <input id="rankNum" type="number" value="0" />
+                  <div id="qRank" class="ql-editor" contenteditable="true"></div>
+                </div>
+                <div class="section-demo">
+                  <h4>Demo2024 | ROB</h4>
+                  <input id="demoTotal" type="number" disabled value="0" />
+                  <input id="d0" type="number" max="1.25" />
+                  <input id="d1" type="number" max="0.75" />
+                  <input id="d2" type="number" max="1" />
+                  <input id="d3" type="number" max="0.5" />
+                  <input id="d4" type="number" max="1.5" />
+                </div>
+                <div class="section-letter">
+                  <h3>Đánh giá chung cuối khóa</h3>
+                  <div><label>Learned From Mindx</label><div id="q0" class="ql-editor" contenteditable="true"></div></div>
+                  <div><label>Suggestions From Mindx</label><div id="q1" class="ql-editor" contenteditable="true"></div></div>
+                  <div><label>Future Direction</label><div id="q2" class="ql-editor" contenteditable="true"></div></div>
+                </div>
+                <button id="saveBtn">Save</button>
+              </div>
+              <script>
+                document.getElementById("openBtn").onclick = () => {
+                  document.querySelector('[role="dialog"]').style.display = "block";
+                };
+                document.getElementById("saveBtn").onclick = () => {
+                  const r = document.getElementById("rankNum");
+                  if (r) r.remove();
+                };
+              </script>
+            </body>
+          `);
+          const f04Res = await Session14EvalUploader.uploadApprovedEvaluations({
+            classId: semiaCls,
+            studentIds: [semiaStuId],
+            customPage: pwPageF04,
+            skipNavigation: true,
+            forcePlaywright: true,
+          });
+          assert.strictEqual(f04Res.verifiedCount, 0, "F04: Mất ô số Xếp hạng Robotics lúc kiểm tra lại phải fail-closed!");
+          assert.strictEqual(f04Res.failedCount, 1);
+          assert.ok(
+            String(f04Res.results[0]?.errorMessage || "").includes("Xếp hạng Robotics"),
+            `F04: Thông báo lỗi phải chỉ rõ thiếu ô số Xếp hạng Robotics! err=${f04Res.results[0]?.errorMessage}`
+          );
+        } finally {
+          await pwPageF04.close();
+        }
+      } finally {
+        await pwBrowser.close();
+      }
+
+      // D) F01, F03, F05 adversarial regressions on strict live API contract
+      let f01ForceOnlyResetTemplate = false;
+      let f03ForceMissingDemoScore = false;
+      const advServer = http.createServer(async (req, res) => {
+        const b = await readRequestBody(req);
+        const parsed = JSON.parse(b.toString("utf8") || "{}");
+        const op = String(parsed.operationName || "");
+        const vars = parsed.variables || {};
+        res.writeHead(200, { "content-type": "application/json" });
+        if (op === "GetClassWriteContext") {
+          res.end(JSON.stringify({ data: { classesById: semiaLiveClassDoc } }));
+          return;
+        }
+        if (op === "UpdateSlotComment") {
+          const slot = semiaLiveClassDoc.slots[13];
+          const stuAtt = slot.studentAttendance[0];
+          if (vars.payload?.studentComment) {
+            const clonedAreas = JSON.parse(JSON.stringify(vars.payload.studentComment.byAreas || []));
+            if (f03ForceMissingDemoScore) {
+              const d = clonedAreas.find((a: any) => a.type === "DEMO");
+              if (d && Array.isArray(d.demoQuestions) && d.demoQuestions[0]) {
+                delete d.demoQuestions[0].score;
+              }
+            }
+            stuAtt.commentByAreas = clonedAreas;
+          }
+          res.end(JSON.stringify({ data: { classes: { updateSlotComment: semiaLiveClassDoc } } }));
+          return;
+        }
+        if (op === "FindOneByCriteria") {
+          const hit = strictLettersDb.get("ADV_LETTER") || null;
+          res.end(JSON.stringify({ data: { findOneByCriteria: hit } }));
+          return;
+        }
+        if (op === "GetEmailTemplates") {
+          if (f01ForceOnlyResetTemplate) {
+            if (vars.payload?.systemCode_eq) {
+              res.end(JSON.stringify({ data: { emailTemplates: { data: [] } } }));
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                data: {
+                  emailTemplates: {
+                    data: [
+                      {
+                        id: "tpl_reset_pw_wrong",
+                        systemCode: "ResetPassword",
+                        name: "Đặt lại mật khẩu",
+                        content: "<p>Bấm để đặt lại mật khẩu</p>",
+                        isActive: true,
+                      },
+                    ],
+                  },
+                },
+              })
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              data: {
+                emailTemplates: {
+                  data: [
+                    {
+                      id: "668d61652c6e5831186bffa7",
+                      systemCode: "StudentLetter",
+                      name: "Thư từ MindX",
+                      content:
+                        "<p>Gửi @studentFullName (@studentName) - @courseName</p><div>@learnedFromMindx</div><div>@suggestionsFromMindx</div><div>@futureDirection</div>",
+                      isActive: true,
+                    },
+                  ],
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (op === "CreateStudentLetters" || op === "UpdateStudentLetters") {
+          const rec = { id: "ltr_adv_1", status: "DRAFT", ...vars.payload };
+          strictLettersDb.set("ADV_LETTER", rec);
+          res.end(
+            JSON.stringify({
+              data: {
+                studentLetters: op === "CreateStudentLetters" ? { create: rec } : { update: rec },
+              },
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ errors: [{ message: `Unexpected adv op ${op}` }] }));
+      });
+      await new Promise<void>((resolve) => advServer.listen(0, "127.0.0.1", resolve));
+      const advUrl = `http://127.0.0.1:${(advServer.address() as { port: number }).port}/graphql`;
+
+      try {
+        // F01: Unfiltered fallback MUST NOT select ResetPassword template!
+        strictLettersDb.delete("ADV_LETTER");
+        f01ForceOnlyResetTemplate = true;
+        session14EvalRepo.saveDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          futureDirection: "Kiểm tra F01 fail-closed template.",
+        });
+        assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+        const f01Res = await writeMod.uploadSession14EvalViaApi({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          uploadClassSummary: false,
+          lmsClassIdOverride: semiaLmsId,
+          graphqlEndpoint: advUrl,
+        });
+        assert.strictEqual(f01Res.verifiedCount, 0, "F01: Không được phép chọn mẫu ResetPassword!");
+        assert.strictEqual(strictLettersDb.get("ADV_LETTER"), undefined, "F01: Không được tạo thư với mẫu ResetPassword!");
+        f01ForceOnlyResetTemplate = false;
+
+        // F03: Missing/undefined Demo score on Read-after-Write MUST FAIL (never NaN > 1e-4 === false)!
+        f03ForceMissingDemoScore = true;
+        session14EvalRepo.saveDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          futureDirection: "Kiểm tra F03 fail-closed undefined demo score.",
+        });
+        assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+        const f03Res = await writeMod.uploadSession14EvalViaApi({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          uploadClassSummary: false,
+          lmsClassIdOverride: semiaLmsId,
+          graphqlEndpoint: advUrl,
+        });
+        assert.strictEqual(f03Res.verifiedCount, 0, "F03: Điểm Demo undefined trên LMS bắt buộc phải fail Read-after-Write!");
+        assert.strictEqual(f03Res.failedCount, 1);
+        f03ForceMissingDemoScore = false;
+
+        // F05: Teacher comment with literal `{student_name}` & `{class_name}` + blank existing macro MUST NOT mutate/duplicate!
+        strictLettersDb.set("ADV_LETTER", {
+          id: "ltr_adv_existing",
+          studentId: semiaStuId,
+          classId: semiaLmsId,
+          status: "DRAFT",
+          emailTemplateId: "668d61652c6e5831186bffa7",
+          sourceContent:
+            "<p>Gửi @studentFullName (@studentName) - @courseName</p><div>@learnedFromMindx</div><div>@suggestionsFromMindx</div><div>@futureDirection</div>",
+          macros: [{ key: "@studentName", value: "" }],
+        });
+        session14EvalRepo.saveDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          learnedFromMindx:
+            "- **Điểm Demo:** 4.02 điểm\n- **Điểm Năng lực:** 3.89 điểm\nAn biết in chuỗi mẫu {student_name} và {class_name} trong bài lập trình.",
+          futureDirection: "Kiểm tra F05 single-pass macro.",
+        });
+        assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+        const f05Res = await writeMod.uploadSession14EvalViaApi({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          uploadClassSummary: false,
+          lmsClassIdOverride: semiaLmsId,
+          graphqlEndpoint: advUrl,
+        });
+        assert.strictEqual(f05Res.verifiedCount, 1, `F05 phải VERIFIED! err=${f05Res.results[0]?.errorMessage}`);
+        const f05Letter = strictLettersDb.get("ADV_LETTER");
+        const occurrences = (String(f05Letter?.content || "").match(/biết in chuỗi mẫu \{student_name\} và \{class_name\}/g) || []).length;
+        assert.strictEqual(occurrences, 1, `F05: Nội dung chứa {student_name}/{class_name} phải giữ nguyên đúng 1 lần, không bị thay hay nhân đôi! content=${f05Letter?.content}`);
+        const macroStuName = (f05Letter?.macros || []).find((m: any) => m.key === "@studentName")?.value;
+        assert.strictEqual(macroStuName, "An", "F05: Macro @studentName rỗng trước đó phải được điền lại thành 'An'!");
+      } finally {
+        await new Promise<void>((resolve) => advServer.close(() => resolve()));
+      }
+    } finally {
+      await new Promise<void>((resolve) => strictServer.close(() => resolve()));
+    }
+
+    console.log("  -> PASS API393-08 (LIVE SEMIA05 CONTRACT + ROBOTICS PLAYWRIGHT FALLBACK)!");
+    console.log("\nALL PART 2 v3.8.9 + v3.9.3 ROBOTICS SPCK & LMS WRITE API TESTS PASSED!");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
