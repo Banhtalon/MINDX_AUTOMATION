@@ -1,5 +1,22 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.2+ (Đợt 2)] - 2026-11-28
+> **Bản vá Nóng Sửa Triệt Để Lỗi Cổng Thu Bài Học Sinh SPCK (`GET /s/<token>`) Treo Vĩnh Viễn Ở `"-- Đang tải danh sách học viên lớp ... --"` — Đạt `Gemini 4 Neon (XHigh)` độc lập `VERDICT: GO` (`0` lỗi P0/P1/P2 mở, `5/5` nhóm probe đối kháng PASS, bảo toàn `100%` SHA-256 `data/`).**
+
+### 🐛 Đã sửa & Cải tiến (`v3.9.2+ Đợt 2`)
+- **Sửa 2 lỗi cú pháp JavaScript trong trang HTML Cổng Thu Bài (`src/lib/student-portal/student-portal-server.ts`):**
+  - **Nguyên nhân gốc:** Trong `renderStudentPortalHtml()` (nằm bên trong chuỗi template literal TypeScript), biểu thức `/^https:\/\/drive\.google\.com\//i` bị sụp ký tự thoát thành `/^https://drive.google.com//i` và ký tự `\n` trong chuỗi đơn của `window.confirm(...)` bị biến thành xuống dòng thật. Cả 2 lỗi gây `SyntaxError` ngay khi trình duyệt phân tích thẻ `<script>`, khiến `loadPortalStatus()` không bao giờ chạy và ô chọn tên học sinh kẹt mãi ở dòng `"-- Đang tải danh sách học viên..."`.
+  - **Bản sửa:** Thay kiểm tra link Google Drive bằng `new URL(...)` kiểm đúng `protocol === 'https:' && hostname.toLowerCase() === 'drive.google.com'` + `escapeHtml(...)`; đổi `\n` trong `window.confirm(...)` thành `\\n` để phát ra chuỗi hợp lệ và xuống dòng đúng trong hộp thoại xác nhận nộp lại.
+- **Hiển thị danh sách học viên tức thì từ máy chủ (SSR) & chống treo khi lỗi mạng (`src/lib/student-portal/student-portal-server.ts`):**
+  - Tách hàm `getPortalStudentItems()` dùng chung cho cả `GET /s/<token>` và `GET /s/<token>/status` (chỉ lấy học viên đang hoạt động `isActive !== 0`).
+  - Bổ sung `escapePortalHtmlText` và `serializePortalInlineJson` (thoát `<`, `>`, `&`, `\u2028`, `\u2029`) để kết xuất sẵn toàn bộ `<option>` học viên và nạp `studentsData` ngay khi mở trang, tuyệt đối chống XSS/bẻ thẻ `</script>`.
+  - Cải tiến `loadPortalStatus()` (`cache: 'no-store'`): cập nhật trạng thái nộp bài theo thời gian thực mà không xóa danh sách SSR khi lỗi mạng tạm thời, hiển thị rõ cảnh báo khi cổng đã đóng (`HTTP 403`), hiện nút `🔄 Tải lại` nếu không tải được danh sách lúc rỗng, chuyển `studentStatusHint` sang `textContent`, và báo lỗi rõ ràng nếu `POST /upload` trả phản hồi non-JSON/`null`.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.2+ Đợt 2`)
+- **Bộ kiểm thử mới (`[NEW] scripts/test-student-portal-html-and-upload.ts`):** Kiểm chứng cô lập trong `os.tmpdir()` gồm `SP-HTML-01` (SSR roster, XSS escape, `vm.Script` 0 `SyntaxError`), `SP-HTML-02` (Chromium thật tải danh sách 0 lỗi & nộp bài lưu đĩa + gắn `✅ (Đã nộp)`), `SP-HTML-03` (nộp lại bật `window.confirm` có xuống dòng chuẩn), `SP-HTML-04` (nút `🔄 Tải lại`, cảnh báo `403`, khóa allowlist URL Google Drive).
+- **Toàn bộ cổng kiểm thử PASS (`exit 0`, cô lập `os.tmpdir()`):** `node .\node_modules\typescript\bin\tsc --noEmit --incremental false`, `test-student-portal-html-and-upload.ts`, `test-portal-directory.ts`, `test-spck-streamlined-v355.ts` (`R355-01..05`), `test-spck-v360.ts` (`V360-01..05`), `graphify update .` offline (`3.039` nodes / `11.229` edges / `104` communities).
+- **Kiểm định Độc lập `Gemini 4 Neon (XHigh)`:** **`VERDICT: GO`** (`0` lỗi P0/P1/P2 mở, `5/5` nhóm probe đối kháng XSS/URL/error/Drive-matrix/0-active PASS, ghi nhận 4 điểm cứng hóa P3 tùy chọn không chặn, bảo toàn `100%` SHA-256 cả 5 tệp `data/`).
+
 ## [v3.9.2+] - 2026-11-28
 > **Bản vá Nóng Sửa Triệt Để Lỗi Nộp SPCK Buổi 14 Lớp Robotics (`VT-ROB-SEMIA05`) Ở Cả `[1/4]` Cột 3 LMS (`Read-after-Write có 0`) Lẫn `[2/4]` Cột 2 Đánh giá (`homework cannot be empty` & Playwright timeout trên ô `input[type="number"] disabled`) — Đạt `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (`6/6` phát hiện `F01`–`F06` CLOSED, `14/14` probe đối kháng PASS, `0` lỗi P0–P3 mở).**
 

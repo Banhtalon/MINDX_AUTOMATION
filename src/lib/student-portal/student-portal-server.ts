@@ -1167,6 +1167,24 @@ function removeDiskPortalUnconfirmedMarker(folderPath: string | null | undefined
   } catch {}
 }
 
+function escapePortalHtmlText(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function serializePortalInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 class StudentPortalManager {
   private server: http.Server | null = null;
   private activeSockets = new Set<net.Socket>();
@@ -1780,25 +1798,7 @@ class StudentPortalManager {
 
     // 2. GET /s/<token>/status -> Return class & student list + submission statuses
     if (req.method === "GET" && subRoute === "/status") {
-      this.syncSubmissionsWithExistingRecords();
-      const students = studentRepo
-        .findByClass(this.classId, false)
-        .filter((s) => s.isActive !== 0);
-
-      const studentItems = students.map((stu) => {
-        const sub = this.submissions.get(stu.studentId);
-        return {
-          studentId: stu.studentId,
-          fullName: stu.fullName,
-          hasSubmitted: Boolean(sub),
-          projectTitle: sub?.projectTitle || `SPCK ${stu.fullName}`,
-          filesCount: sub?.filesCount || 0,
-          submittedAt: sub?.submittedAt || null,
-          driveStatus: sub?.driveStatus || "IDLE",
-          driveFolderUrl: sub?.driveFolderUrl || null,
-          driveError: sub?.driveError || null,
-        };
-      });
+      const studentItems = this.getPortalStudentItems();
 
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(
@@ -3102,13 +3102,63 @@ class StudentPortalManager {
     }
   }
 
+  private getPortalStudentItems(): Array<{
+    studentId: string;
+    fullName: string;
+    hasSubmitted: boolean;
+    projectTitle: string;
+    filesCount: number;
+    submittedAt: string | null;
+    driveStatus: StudentPortalSubmissionItem["driveStatus"];
+    driveFolderUrl: string | null;
+    driveError: string | null;
+  }> {
+    if (!this.classId) return [];
+    this.syncSubmissionsWithExistingRecords();
+    const students = studentRepo
+      .findByClass(this.classId, false)
+      .filter((s) => s.isActive !== 0);
+
+    return students.map((stu) => {
+      const sub = this.submissions.get(stu.studentId);
+      return {
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        hasSubmitted: Boolean(sub),
+        projectTitle: sub?.projectTitle || `SPCK ${stu.fullName}`,
+        filesCount: sub?.filesCount || 0,
+        submittedAt: sub?.submittedAt || null,
+        driveStatus: sub?.driveStatus || "IDLE",
+        driveFolderUrl: sub?.driveFolderUrl || null,
+        driveError: sub?.driveError || null,
+      };
+    });
+  }
+
   private renderStudentPortalHtml(): string {
+    const safeClassId = escapePortalHtmlText(this.classId);
+    const initialStudents = this.getPortalStudentItems();
+    const initialOptionsHtml =
+      initialStudents.length > 0
+        ? [
+            `<option value="">-- Chọn Họ và Tên của con --</option>`,
+            ...initialStudents.map((stu) => {
+              const badge = stu.hasSubmitted
+                ? stu.driveStatus === "UPLOADED"
+                  ? " ✅ (Đã nộp & Đã lên Drive)"
+                  : " ✅ (Đã nộp)"
+                : "";
+              return `<option value="${escapePortalHtmlText(stu.studentId)}">${escapePortalHtmlText(stu.fullName + badge)}</option>`;
+            }),
+          ].join("\n          ")
+        : `<option value="">-- Đang tải danh sách học viên lớp ${safeClassId}... --</option>`;
+
     return `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Nộp Sản Phẩm Cuối Khóa (SPCK) — Lớp ${this.classId}</title>
+  <title>Nộp Sản Phẩm Cuối Khóa (SPCK) — Lớp ${safeClassId}</title>
   <style>
     :root {
       --bg: #090d16;
@@ -3340,7 +3390,7 @@ class StudentPortalManager {
   <div class="container">
     <div class="header-card">
       <span class="badge">MINDX TECH &amp; AI SCHOOL</span>
-      <h1>🚀 Cổng Nộp Sản Phẩm Cuối Khóa — Lớp ${this.classId}</h1>
+      <h1>🚀 Cổng Nộp Sản Phẩm Cuối Khóa — Lớp ${safeClassId}</h1>
       <p class="sub">Con chọn đúng Họ Tên, tải thư mục hoặc file dự án lên. Hệ thống sẽ tự động lưu bài và đẩy lên Google Drive của lớp!</p>
     </div>
 
@@ -3348,7 +3398,7 @@ class StudentPortalManager {
       <div class="field-group">
         <label for="studentSelect">1. Chọn Họ và Tên Học Viên *</label>
         <select id="studentSelect">
-          <option value="">-- Đang tải danh sách học viên lớp ${this.classId}... --</option>
+          ${initialOptionsHtml}
         </select>
         <div class="hint" id="studentStatusHint">Hãy chọn đúng tên của con trong danh sách lớp.</div>
       </div>
@@ -3430,7 +3480,7 @@ class StudentPortalManager {
     const progressBar = document.getElementById('progressBar');
     const statusBox = document.getElementById('statusBox');
 
-    let studentsData = [];
+    let studentsData = ${serializePortalInlineJson(initialStudents)};
     let selectedFiles = [];
     let pollTimer = null;
 
@@ -3460,28 +3510,72 @@ class StudentPortalManager {
       submitBtn.disabled = !studentSelect.value || selectedFiles.length === 0 || totalBytes === 0;
     }
 
+    function renderStudentOptions(list) {
+      const currentVal = studentSelect.value;
+      studentSelect.innerHTML = '';
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = list.length > 0
+        ? '-- Chọn Họ và Tên của con --'
+        : '-- Chưa có danh sách học viên trong lớp --';
+      studentSelect.appendChild(placeholder);
+      for (const s of list) {
+        const opt = document.createElement('option');
+        opt.value = s.studentId;
+        const badge = s.hasSubmitted
+          ? (s.driveStatus === 'UPLOADED' ? ' ✅ (Đã nộp & Đã lên Drive)' : ' ✅ (Đã nộp)')
+          : '';
+        opt.textContent = s.fullName + badge;
+        studentSelect.appendChild(opt);
+      }
+      if (currentVal && list.some(s => s.studentId === currentVal)) {
+        studentSelect.value = currentVal;
+      }
+      updateSubmitButtonState();
+    }
+
     async function loadPortalStatus() {
       try {
-        const res = await fetch(window.location.pathname.replace(/\\/+$/, '') + '/status');
+        const res = await fetch(window.location.pathname.replace(/\\/+$/, '') + '/status', {
+          cache: 'no-store'
+        });
+        if (res.status === 403) {
+          showStatus(
+            'error',
+            '🔒 <strong>Cổng nộp bài đã đóng hoặc đường dẫn đã hết hạn.</strong><br/>Vui lòng xin lại đường dẫn mới nhất từ Thầy giảng viên.'
+          );
+          return;
+        }
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
         const data = await res.json();
-        if (!data.success) return;
-        studentsData = data.students || [];
-        const currentVal = studentSelect.value;
-
-        studentSelect.innerHTML = '<option value="">-- Chọn Họ và Tên của con --</option>';
-        for (const s of studentsData) {
-          const opt = document.createElement('option');
-          opt.value = s.studentId;
-          const badge = s.hasSubmitted
-            ? (s.driveStatus === 'UPLOADED' ? ' ✅ (Đã nộp & Đã lên Drive)' : ' ✅ (Đã nộp)')
-            : '';
-          opt.textContent = s.fullName + badge;
-          studentSelect.appendChild(opt);
+        if (!data || !data.success) {
+          throw new Error((data && data.error) || 'Không thể tải danh sách lớp.');
         }
-        if (currentVal) {
-          studentSelect.value = currentVal;
+        studentsData = Array.isArray(data.students) ? data.students : [];
+        renderStudentOptions(studentsData);
+        if (studentsData.length === 0) {
+          studentStatusHint.textContent = '⚠️ Lớp chưa có danh sách học viên. Con báo Thầy bấm Đồng bộ danh sách lớp rồi tải lại trang nhé.';
+          studentStatusHint.style.color = '#fbbf24';
+        } else if (!studentSelect.value) {
+          studentStatusHint.textContent = 'Hãy chọn đúng tên của con trong danh sách lớp.';
+          studentStatusHint.style.color = '#94a3b8';
         }
-      } catch (e) {}
+      } catch (e) {
+        if (studentsData.length === 0) {
+          studentSelect.innerHTML = '<option value="">-- Không tải được danh sách lớp (bấm Tải lại bên dưới) --</option>';
+          studentStatusHint.innerHTML = '⚠️ Không tải được danh sách học viên. <button type="button" id="retryLoadStudentsBtn" style="margin-left:6px;padding:3px 10px;border-radius:6px;border:1px solid #f59e0b;background:rgba(245,158,11,0.15);color:#fef3c7;cursor:pointer;font-weight:700;">🔄 Tải lại</button>';
+          studentStatusHint.style.color = '#fbbf24';
+          const retryBtn = document.getElementById('retryLoadStudentsBtn');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', () => {
+              studentStatusHint.textContent = '⏳ Đang tải lại danh sách học viên...';
+              loadPortalStatus();
+            });
+          }
+        }
+      }
     }
 
     studentSelect.addEventListener('change', () => {
@@ -3491,12 +3585,15 @@ class StudentPortalManager {
           projectTitleInput.value = stu.projectTitle || ('SPCK ' + stu.fullName);
         }
         if (stu.hasSubmitted) {
-          studentStatusHint.innerHTML = '💡 Con đã nộp trước đó (' + stu.filesCount + ' file). Nếu nộp lại, hệ thống sẽ cập nhật bản mới nhất cho con.';
+          studentStatusHint.textContent = '💡 Con đã nộp trước đó (' + Number(stu.filesCount || 0) + ' file). Nếu nộp lại, hệ thống sẽ cập nhật bản mới nhất cho con.';
           studentStatusHint.style.color = '#34d399';
         } else {
           studentStatusHint.textContent = 'Đã chọn học viên: ' + stu.fullName;
           studentStatusHint.style.color = '#94a3b8';
         }
+      } else {
+        studentStatusHint.textContent = 'Hãy chọn đúng tên của con trong danh sách lớp.';
+        studentStatusHint.style.color = '#94a3b8';
       }
       updateSubmitButtonState();
     });
@@ -3603,7 +3700,9 @@ class StudentPortalManager {
           return;
         }
         try {
-          const res = await fetch(window.location.pathname.replace(/\\/+$/, '') + '/status');
+          const res = await fetch(window.location.pathname.replace(/\\/+$/, '') + '/status', {
+            cache: 'no-store'
+          });
           if (!res.ok) {
             clearInterval(pollTimer);
             pollTimer = null;
@@ -3617,7 +3716,13 @@ class StudentPortalManager {
           if (stu.driveStatus === 'UPLOADED' && stu.driveFolderUrl) {
             clearInterval(pollTimer);
             pollTimer = null;
-            const safeDriveUrl = /^https:\/\/drive\.google\.com\//i.test(stu.driveFolderUrl) ? escapeHtml(stu.driveFolderUrl) : '#';
+            let safeDriveUrl = '#';
+            try {
+              const parsedDriveUrl = new URL(String(stu.driveFolderUrl || '').trim());
+              if (parsedDriveUrl.protocol === 'https:' && parsedDriveUrl.hostname.toLowerCase() === 'drive.google.com') {
+                safeDriveUrl = escapeHtml(parsedDriveUrl.href);
+              }
+            } catch (urlErr) {}
             showStatus(
               'success',
               '<strong>🎉 Nộp bài &amp; Đồng bộ Google Drive hoàn tất!</strong><br/>' +
@@ -3646,7 +3751,7 @@ class StudentPortalManager {
       const selectedStudent = studentsData.find(s => s.studentId === studentId);
       if (selectedStudent && selectedStudent.hasSubmitted) {
         const ok = window.confirm(
-          'Bạn "' + selectedStudent.fullName + '" đã nộp bài trước đó.\nCon có chắc chắn đây là bài mới của ' + selectedStudent.fullName + ' để cập nhật không?'
+          'Bạn "' + selectedStudent.fullName + '" đã nộp bài trước đó.\\nCon có chắc chắn đây là bài mới của ' + selectedStudent.fullName + ' để cập nhật không?'
         );
         if (!ok) return;
       }
@@ -3683,11 +3788,16 @@ class StudentPortalManager {
           })
         });
 
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (parseErr) {
+          throw new Error('Máy chủ trả về phản hồi không hợp lệ (HTTP ' + res.status + '). Nếu bài nặng quá 130MB, con hãy bỏ bớt file thừa hoặc nén .zip nhé.');
+        }
         progressBar.style.width = '100%';
 
-        if (!data.success) {
-          showStatus('error', '❌ <strong>Lỗi khi nộp bài:</strong> ' + escapeHtml(data.error || 'Không thể tải bài lên.'));
+        if (!data || !data.success) {
+          showStatus('error', '❌ <strong>Lỗi khi nộp bài:</strong> ' + escapeHtml((data && data.error) || 'Không thể tải bài lên.'));
           submitBtn.disabled = false;
           return;
         }
