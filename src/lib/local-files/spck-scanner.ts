@@ -1930,6 +1930,9 @@ async function ensureWebpOwnerPhotosTranscodedAsync(safeFolderPath: string): Pro
   }
 }
 
+export const LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024; // 20 MB safe ceiling for resources.mindx.edu.vn (prevents HTTP 413)
+export const LMS_TRIMMED_ARCHIVE_TARGET_BYTES = 18 * 1024 * 1024; // 18 MB target budget for trimmed LMS upload ZIP
+
 const OVERSIZED_TRIM_MEDIA_EXTS = new Set([
   ".mp3",
   ".wav",
@@ -1942,6 +1945,17 @@ const OVERSIZED_TRIM_MEDIA_EXTS = new Set([
   ".mov",
   ".avi",
   ".mkv",
+]);
+
+const OVERSIZED_TRIM_IMAGE_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".bmp",
+  ".gif",
+  ".tga",
+  ".tiff",
 ]);
 
 const FORBIDDEN_ARCHIVE_EXECUTABLE_EXTS = new Set([
@@ -1973,11 +1987,16 @@ function resolveTempSubmissionsTrimRoot(): string {
 }
 
 /**
- * When a genuine GameMaker `.yyz` or `.zip` project fails `validateSpckAttachmentFile` ONLY because
- * one or more audio/video assets exceed `ZIP_MAX_SINGLE_FILE_BYTES (15 MB)` or push total uncompressed
- * size past `50 MB`, builds a trimmed LMS `.zip` at `temp_submissions/spck_lms_trim_<slug>_<hash8>.zip`
- * keeping 100% of `.yyp`, `rooms/`, `objects/`, `scripts/*.gml`, `sprites/`, and files `< 15 MB` (total `< 50 MB`).
- * The original `.yyz`/`.zip` in the student's folder stays 100% intact for Google Drive `zip_bundle`!
+ * When a genuine GameMaker `.yyz` or `.zip` project either fails `validateSpckAttachmentFile`
+ * (e.g. audio/video > 15 MB, > 600 files, > 50 MB uncompressed) OR exceeds MindX LMS CDN's
+ * safe upload ceiling (`LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES = 20 MB`, which causes HTTP 413),
+ * builds a trimmed LMS `.zip` at `temp_submissions/spck_lms_trim_<slug>_<hash8>.zip`:
+ * - Always keeps 100% of code/project structure (`.yyp`, `.yy`, `.gml`, `.py`, `.ui`, `.html`, `.css`, `.js`, etc.).
+ * - Tier 1: Drops GameMaker duplicate editor `sprites/<name>/layers/*` copies (zero visual loss).
+ * - Tier 2: Drops oversized/excess audio & video assets (`.mp3`, `.wav`, `.mp4`, ...).
+ * - Tier 3: If still > 18 MB, keeps the 1st representative frame of every `sprites/<name>/` folder
+ *   and trims excess secondary animation frames (then largest images if still > 18 MB).
+ * The original `.yyz`/`.zip` in the student's folder stays 100% intact for Google Drive & Demo Day!
  */
 export function buildTrimmedLmsZipForOversizedArchive(
   archiveFullPath: string,
@@ -2010,12 +2029,16 @@ export function buildTrimmedLmsZipForOversizedArchive(
       return null;
     }
 
+    const needsDiskSizeTrim = st.size > LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES;
     const droppedMediaEntries: string[] = [];
+    const skippedHiddenOrSecretEntries: string[] = [];
     const candidateFiles: Array<{
       normPath: string;
       ext: string;
       isMedia: boolean;
+      isImage: boolean;
       isSpriteLayerDuplicate: boolean;
+      spriteFolderKey: string | null;
       declaredSize: number;
       entry: AdmZip.IZipEntry;
     }> = [];
@@ -2051,6 +2074,7 @@ export function buildTrimmedLmsZipForOversizedArchive(
         isSensitiveSecretFile(baseLower) ||
         parts.some((seg) => seg.startsWith("."))
       ) {
+        skippedHiddenOrSecretEntries.push(parts.join("/"));
         continue;
       }
       const ext = path.extname(baseLower).toLowerCase();
@@ -2061,8 +2085,9 @@ export function buildTrimmedLmsZipForOversizedArchive(
       if (declaredSize < 0) return null;
 
       const isMedia = OVERSIZED_TRIM_MEDIA_EXTS.has(ext);
+      const isImage = OVERSIZED_TRIM_IMAGE_EXTS.has(ext);
       if (declaredSize > ZIP_MAX_SINGLE_FILE_BYTES) {
-        if (isMedia) {
+        if (isMedia || isImage) {
           droppedMediaEntries.push(parts.join("/"));
           continue;
         }
@@ -2071,15 +2096,25 @@ export function buildTrimmedLmsZipForOversizedArchive(
       if (ext === ".yyp") hasYyp = true;
 
       const normPath = parts.join("/");
-      const lowerNorm = normPath.toLowerCase();
+      const lowerParts = parts.map((p) => p.toLowerCase());
+      const spritesSegIdx = lowerParts.indexOf("sprites");
       const isSpriteLayerDuplicate =
-        lowerNorm.startsWith("sprites/") && lowerNorm.includes("/layers/");
+        spritesSegIdx >= 0 && lowerParts.indexOf("layers", spritesSegIdx + 1) > spritesSegIdx;
+      const spriteFolderKey =
+        isImage &&
+        !isSpriteLayerDuplicate &&
+        spritesSegIdx >= 0 &&
+        parts.length >= spritesSegIdx + 3
+          ? lowerParts.slice(0, spritesSegIdx + 2).join("/")
+          : null;
 
       candidateFiles.push({
         normPath,
         ext,
         isMedia,
+        isImage,
         isSpriteLayerDuplicate,
+        spriteFolderKey,
         declaredSize,
         entry,
       });
@@ -2089,18 +2124,33 @@ export function buildTrimmedLmsZipForOversizedArchive(
       return null;
     }
 
-    // Drop duplicate sprite layer PNGs if file count exceeds ZIP_MAX_FILE_COUNT (600)
+    const SAFE_TOTAL_CAP = Math.min(
+      LMS_TRIMMED_ARCHIVE_TARGET_BYTES,
+      ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES - 1024 * 1024
+    );
+
     let filteredCandidates = candidateFiles;
-    if (filteredCandidates.length > ZIP_MAX_FILE_COUNT - 5) {
-      filteredCandidates = filteredCandidates.filter((c) => !c.isSpriteLayerDuplicate);
-    }
-    if (filteredCandidates.length > ZIP_MAX_FILE_COUNT) {
-      return null;
+    let projectedBytes = filteredCandidates.reduce((acc, c) => acc + c.declaredSize, 0);
+
+    // Tier 1: Drop duplicate GameMaker sprite editor layers (`sprites/*/layers/*`) whenever file count or size exceeds LMS budget
+    if (
+      filteredCandidates.length > ZIP_MAX_FILE_COUNT - 5 ||
+      projectedBytes > SAFE_TOTAL_CAP ||
+      needsDiskSizeTrim
+    ) {
+      const kept: typeof filteredCandidates = [];
+      for (const c of filteredCandidates) {
+        if (c.isSpriteLayerDuplicate) {
+          droppedMediaEntries.push(c.normPath);
+          projectedBytes -= c.declaredSize;
+        } else {
+          kept.push(c);
+        }
+      }
+      filteredCandidates = kept;
     }
 
-    // Ensure total uncompressed bytes stay safely under 48 MB (< 50 MB limit) by dropping largest remaining media if needed
-    const SAFE_TOTAL_CAP = Math.min(48 * 1024 * 1024, ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES - 1024 * 1024);
-    let projectedBytes = filteredCandidates.reduce((acc, c) => acc + c.declaredSize, 0);
+    // Tier 2: Drop remaining audio/video media descending by size if still above SAFE_TOTAL_CAP
     if (projectedBytes > SAFE_TOTAL_CAP) {
       const mediaDescending = filteredCandidates
         .filter((c) => c.isMedia)
@@ -2117,7 +2167,74 @@ export function buildTrimmedLmsZipForOversizedArchive(
       }
     }
 
-    if (droppedMediaEntries.length === 0) {
+    // Tier 3: If still above SAFE_TOTAL_CAP or ZIP_MAX_FILE_COUNT, thin redundant sprite animation frames
+    // while preserving the 1st representative frame of every sprite folder, then largest remaining images.
+    if (projectedBytes > SAFE_TOTAL_CAP || filteredCandidates.length > ZIP_MAX_FILE_COUNT) {
+      const primaryFramePaths = new Set<string>();
+      const spriteGroups = new Map<string, string[]>();
+      for (const c of filteredCandidates) {
+        if (c.spriteFolderKey) {
+          const list = spriteGroups.get(c.spriteFolderKey) || [];
+          list.push(c.normPath);
+          spriteGroups.set(c.spriteFolderKey, list);
+        }
+      }
+      for (const paths of spriteGroups.values()) {
+        paths.sort((a, b) => a.localeCompare(b, "en"));
+        if (paths.length > 0) primaryFramePaths.add(paths[0]);
+      }
+
+      const dropSet = new Set<string>();
+      // 3a. Secondary animation frames (frames 2..N of each sprite) first
+      const secondarySpriteFrames = filteredCandidates
+        .filter((c) => c.spriteFolderKey !== null && !primaryFramePaths.has(c.normPath))
+        .sort((a, b) => b.declaredSize - a.declaredSize || a.normPath.localeCompare(b.normPath, "en"));
+      for (const frame of secondarySpriteFrames) {
+        if (
+          projectedBytes <= SAFE_TOTAL_CAP &&
+          filteredCandidates.length - dropSet.size <= ZIP_MAX_FILE_COUNT
+        ) {
+          break;
+        }
+        dropSet.add(frame.normPath);
+        droppedMediaEntries.push(frame.normPath);
+        projectedBytes -= frame.declaredSize;
+      }
+
+      // 3b. Remaining heavy images (outside sprites/ or primary sprite frames if still over cap)
+      if (
+        projectedBytes > SAFE_TOTAL_CAP ||
+        filteredCandidates.length - dropSet.size > ZIP_MAX_FILE_COUNT
+      ) {
+        const remainingImages = filteredCandidates
+          .filter((c) => c.isImage && !dropSet.has(c.normPath))
+          .sort((a, b) => b.declaredSize - a.declaredSize || a.normPath.localeCompare(b.normPath, "en"));
+        for (const img of remainingImages) {
+          if (
+            projectedBytes <= SAFE_TOTAL_CAP &&
+            filteredCandidates.length - dropSet.size <= ZIP_MAX_FILE_COUNT
+          ) {
+            break;
+          }
+          dropSet.add(img.normPath);
+          droppedMediaEntries.push(img.normPath);
+          projectedBytes -= img.declaredSize;
+        }
+      }
+
+      if (dropSet.size > 0) {
+        filteredCandidates = filteredCandidates.filter((c) => !dropSet.has(c.normPath));
+      }
+    }
+
+    if (filteredCandidates.length > ZIP_MAX_FILE_COUNT) {
+      return null;
+    }
+
+    if (
+      droppedMediaEntries.length === 0 &&
+      !(needsDiskSizeTrim && skippedHiddenOrSecretEntries.length > 0)
+    ) {
       return null;
     }
 
@@ -2127,7 +2244,7 @@ export function buildTrimmedLmsZipForOversizedArchive(
     for (const item of filteredCandidates) {
       let data = item.entry.getData();
       if (data.length > ZIP_MAX_SINGLE_FILE_BYTES) {
-        if (item.isMedia) {
+        if (item.isMedia || item.isImage) {
           droppedMediaEntries.push(item.normPath);
           continue;
         }
@@ -2150,7 +2267,7 @@ export function buildTrimmedLmsZipForOversizedArchive(
         }
       }
       if (actualTotalBytes + data.length > SAFE_TOTAL_CAP) {
-        if (item.isMedia) {
+        if (item.isMedia || item.isImage) {
           droppedMediaEntries.push(item.normPath);
           continue;
         }
@@ -2166,7 +2283,7 @@ export function buildTrimmedLmsZipForOversizedArchive(
 
     const hash8 = crypto
       .createHash("sha256")
-      .update(`${path.basename(safeArchivePath)}|${st.size}|${Math.trunc(st.mtimeMs)}`)
+      .update(`v2|${path.basename(safeArchivePath)}|${st.size}|${Math.trunc(st.mtimeMs)}`)
       .digest("hex")
       .slice(0, 8);
     const safeSlug =
@@ -2181,18 +2298,21 @@ export function buildTrimmedLmsZipForOversizedArchive(
     );
     writeDeterministicZipFile(outZipPath, outEntries);
 
+    const outStat = fs.statSync(outZipPath);
     const check = validateSpckAttachmentFile(outZipPath);
-    if (!check.valid) {
+    if (!check.valid || outStat.size > LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES) {
       try {
         if (fs.existsSync(outZipPath)) fs.unlinkSync(outZipPath);
       } catch {}
       return null;
     }
 
+    const combinedDropped =
+      droppedMediaEntries.length > 0 ? droppedMediaEntries : skippedHiddenOrSecretEntries;
     return {
       zipPath: outZipPath,
       trimmedZipPath: outZipPath,
-      droppedMediaEntries: Array.from(new Set(droppedMediaEntries)),
+      droppedMediaEntries: Array.from(new Set(combinedDropped)),
     };
   } catch {
     return null;
@@ -2209,7 +2329,13 @@ const GENERIC_TOPIC_TITLES_NORM = new Set([
   "web",
   "my website",
   "my app",
+  "my game",
+  "my project",
+  "new project",
+  "new game",
   "untitled",
+  "noname",
+  "no name",
   "vite app",
   "vite react",
   "react app",
@@ -2224,19 +2350,37 @@ const GENERIC_TOPIC_TITLES_NORM = new Set([
   "game",
   "game1",
   "blank project",
+  "blank game",
+  "empty project",
+  "empty game",
   "scratch",
   "scratch project",
   "gamemaker",
+  "game maker",
+  "gml",
   "main",
   "app",
   "run",
   "test",
   "demo",
+  "sample",
+  "template",
+  "fix",
+  "final",
+  "backup",
+  "copy",
+  "ban sao",
   "bai lam",
   "bai tap",
+  "bai thi",
+  "bai nop",
+  "nop bai",
   "bt1",
   "bt2",
   "spck",
+  "cuoi khoa",
+  "san pham",
+  "du an",
   "san pham cuoi khoa",
   "du an cuoi khoa",
   "final project",
@@ -2246,7 +2390,215 @@ const GENERIC_TOPIC_TITLES_NORM = new Set([
   "signin",
 ]);
 
-function cleanCandidateTopicTitle(rawTopic: string, studentDisplayName?: string): string {
+const MINDX_CLASS_CODE_TOPIC_REGEX =
+  /^(?:vt\s*)?(?:c4k\s*|rob\s*|kind\s*)?(?:sb|sa|si|gb|ga|gi|ptb|pta|pti|jsb|jsa|jsi|csb|csa|csi|preb|prea|prei|armb|arma|armi|semib|semia|semii|rob4|rob6|kiro|rbt)[-\s]?\d{1,3}(?:[-\s]?[a-z0-9]{1,4})?$/i;
+
+const GENERIC_FILLER_TOPIC_TOKENS = new Set([
+  "spck",
+  "cuoi",
+  "khoa",
+  "san",
+  "pham",
+  "du",
+  "an",
+  "lam",
+  "nop",
+  "thi",
+  "tap",
+  "gml",
+  "gamemaker",
+  "scratch",
+  "python",
+  "web",
+  "game",
+  "project",
+  "blank",
+  "empty",
+  "new",
+  "my",
+  "final",
+  "demo",
+  "test",
+  "fix",
+  "copy",
+  "backup",
+  "sample",
+  "template",
+  "untitled",
+  "b12",
+  "b13",
+  "b14",
+  "gd1",
+  "gd2",
+  "buoi",
+  "giai",
+  "doan",
+  "c4k",
+  "vt",
+  "rob",
+]);
+
+const LOWERCASE_TITLE_MINOR_WORDS = new Set([
+  "vs",
+  "of",
+  "the",
+  "and",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "by",
+  "và",
+  "của",
+  "trong",
+  "trên",
+  "cho",
+  "với",
+]);
+
+function smartTitleCaseIfAllLower(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed !== trimmed.toLowerCase()) return trimmed;
+  if (!/\s/.test(trimmed)) return trimmed;
+  return trimmed
+    .split(/\s+/)
+    .map((word, idx) => {
+      if (idx > 0 && LOWERCASE_TITLE_MINOR_WORDS.has(word)) {
+        return word;
+      }
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(" ");
+}
+
+function isStudentNameOrFillerOnlyTopic(
+  cleaned: string,
+  norm: string,
+  studentDisplayName?: string,
+  classId?: string
+): boolean {
+  const compactNorm = norm.replace(/[^a-z0-9]/g, "");
+  if (!compactNorm) return true;
+
+  if (MINDX_CLASS_CODE_TOPIC_REGEX.test(norm)) {
+    return true;
+  }
+
+  if (classId && classId.trim()) {
+    const normClass = normalizeVietnameseName(classId);
+    const compactClass = normClass.replace(/[^a-z0-9]/g, "");
+    const shortClass = compactClass.replace(/^vt(?:c4k|rob|kind)?/, "");
+    if (
+      compactNorm === compactClass ||
+      (shortClass.length >= 3 && compactNorm === shortClass)
+    ) {
+      return true;
+    }
+  }
+
+  const stuTokens = studentDisplayName?.trim()
+    ? normalizeVietnameseName(studentDisplayName).split(/\s+/).filter(Boolean)
+    : [];
+
+  if (stuTokens.length > 0) {
+    const fullCompact = stuTokens.join("");
+    const lastTwo = stuTokens.length >= 2 ? stuTokens.slice(-2).join("") : "";
+    const lastTwoRev =
+      stuTokens.length >= 2 ? [stuTokens[stuTokens.length - 1], stuTokens[stuTokens.length - 2]].join("") : "";
+    const firstTwo = stuTokens.length >= 2 ? stuTokens.slice(0, 2).join("") : "";
+    const lastOne = stuTokens[stuTokens.length - 1];
+    const studentCompactForms = [fullCompact, lastTwo, lastTwoRev, firstTwo, lastOne].filter(
+      (f) => f.length >= 3
+    );
+
+    const compactNoTrailingDigits = compactNorm.replace(/\d+$/, "");
+    for (const form of studentCompactForms) {
+      if (
+        compactNorm === form ||
+        compactNoTrailingDigits === form ||
+        compactNorm === `spck${form}` ||
+        compactNoTrailingDigits === `spck${form}`
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Reject single all-lowercase unspaced personal slang/greeting handles (e.g. `hiitsme`, `imkhoa`, `asdfgh`)
+  // while keeping real single-word games/apps (`hi-tech`, `hitman`, `highway`, `hillclimb`, `hiepsi`, `imposter`, `hellokitty`, `HiepSiNganHa`, `Snake`, `Tetris`)
+  if (
+    !/\s/.test(cleaned) &&
+    cleaned === cleaned.toLowerCase() &&
+    /^[a-z0-9_-]+$/.test(cleaned)
+  ) {
+    const isExplicitSlangHandle =
+      /^(?:hi+itsme\d*|hiits[a-z0-9_-]*|itsme\d*|iam[a-z0-9_-]{2,}|mynameis[a-z0-9_-]*|asdf[a-z0-9_-]*|qwer[a-z0-9_-]*|zxcv[a-z0-9_-]*|abc\d*|xyz\d*|noname\d*|noone\d*)$/i.test(
+        cleaned
+      );
+    const isGreetingPlusStudentName =
+      stuTokens.length > 0 &&
+      stuTokens.some(
+        (tok) =>
+          tok.length >= 3 &&
+          new RegExp(`^(?:hi+|hey|hello|im|iam|its|by|from|me|my)${tok}\\d*$`, "i").test(cleaned)
+      );
+    if (isExplicitSlangHandle || isGreetingPlusStudentName) {
+      return true;
+    }
+  }
+
+  // Check if removing filler/class-code/student-name/small-index tokens leaves 0 meaningful topic words
+  const tokens = norm.split(/\s+/).filter(Boolean);
+  const stuTokenSet = new Set(stuTokens);
+  const stuLastTwo = stuTokens.length >= 2 ? stuTokens.slice(-2).join("") : "";
+  const stuFull = stuTokens.join("");
+  const meaningfulTokens = tokens.filter((tok, idx) => {
+    if (!tok) return false;
+    // Allow 3-4 digit iconic game numbers (e.g. `Game 2048`, `Game 1945`, `1942`) when paired with another token
+    if (/^\d+$/.test(tok)) {
+      if (tok.length >= 3 && tok.length <= 4 && tokens.length >= 2) {
+        return true;
+      }
+      return false;
+    }
+    // Treat `bai` as filler only when paired with `tap`/`lam`/`thi`/`nop` or small digits (`bai 1`) — NOT `Game Bài`!
+    if (tok === "bai") {
+      const nextTok = tokens[idx + 1] || "";
+      const prevTok = idx > 0 ? tokens[idx - 1] : "";
+      if (
+        /^(?:tap|lam|thi|nop|\d{1,2})$/.test(nextTok) ||
+        prevTok === "nop" ||
+        tokens.length === 1
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (GENERIC_FILLER_TOPIC_TOKENS.has(tok)) return false;
+    if (MINDX_CLASS_CODE_TOPIC_REGEX.test(tok)) return false;
+    if (stuTokenSet.has(tok)) return false;
+    const tokCompact = tok.replace(/[^a-z0-9]/g, "");
+    if (tokCompact && (tokCompact === stuFull || (stuLastTwo && tokCompact === stuLastTwo))) {
+      return false;
+    }
+    if (/^(?:v|ver|b|gd)\d+$/i.test(tok)) return false;
+    return true;
+  });
+
+  if (meaningfulTokens.length === 0) {
+    return true;
+  }
+
+  return false;
+}
+
+function cleanCandidateTopicTitle(
+  rawTopic: string,
+  studentDisplayName?: string,
+  classId?: string,
+  options?: { maxLength?: number }
+): string {
   let cleaned = String(rawTopic || "")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
@@ -2256,7 +2608,10 @@ function cleanCandidateTopicTitle(rawTopic: string, studentDisplayName?: string)
     .replace(/[_]+/g, " ")
     .replace(/\b(?:giai\s*đoạn\s*[12]|gđ\s*[12]|buổi\s*(?:12|13|14))\b/giu, " ")
     .replace(/^(?:spck|sản\s*phẩm\s*cuối\s*khóa|dự\s*án\s*cuối\s*khóa|final\s*project)\s*[-:–—|]?\s*/iu, "")
-    .replace(/\s*[-_–—|]?\s*(?:spck|final|v\d+|copy|\(\d+\))\s*$/iu, "")
+    .replace(/\s*\(\d+\)\s*$/iu, "")
+    .replace(/(?:\s+|[-–—|]\s*)(?:spck|final|demo|fix|backup|v\d+|copy)\s*$/iu, "")
+    .replace(/\s*\(\d+\)\s*$/iu, "")
+    .replace(/(?:\s+|[-–—|]\s*)(?:spck|final|demo|fix|backup|v\d+|copy)\s*$/iu, "")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -2268,12 +2623,22 @@ function cleanCandidateTopicTitle(rawTopic: string, studentDisplayName?: string)
       .trim();
   }
 
-  if (cleaned.length < 3 || cleaned.length > 90) return "";
+  const maxLen = options?.maxLength ?? 90;
+  if (cleaned.length < 3 || cleaned.length > maxLen) return "";
   if (/^\d+$/.test(cleaned)) return "";
 
   const norm = normalizeVietnameseName(cleaned);
   if (!norm || GENERIC_TOPIC_TITLES_NORM.has(norm)) return "";
-  if (/^(?:room|rm|r|obj|o|spr|s|scr|bt|bai)\s*\d*$/i.test(norm)) return "";
+  if (
+    /^(?:blank|empty|new|my|temp|test|demo|sample|untitled|copy)\s*(?:game|project|app|web|site|file|level|map|room|world)?\s*\d{0,2}$/i.test(
+      norm
+    )
+  ) {
+    return "";
+  }
+  if (/^(?:room|rm|r|obj|o|spr|s|scr|bt|bai|project|game|app|web|spck|gml|fix|final)\s*\d{0,2}$/i.test(norm)) {
+    return "";
+  }
 
   if (studentDisplayName && studentDisplayName.trim()) {
     const normStu = normalizeVietnameseName(studentDisplayName);
@@ -2281,7 +2646,82 @@ function cleanCandidateTopicTitle(rawTopic: string, studentDisplayName?: string)
       return "";
     }
   }
-  return cleaned;
+
+  if (isStudentNameOrFillerOnlyTopic(cleaned, norm, studentDisplayName, classId)) {
+    return "";
+  }
+
+  return smartTitleCaseIfAllLower(cleaned);
+}
+
+/**
+ * Detects whether a stored SPCK title is empty, default (`SPCK <Name>`), or contains a junk/weak
+ * filename-derived topic (`BLANK GAME5`, `GI-34`, `tanphat`, `cuối khóa thuận GML 67`, `hiitsme`)
+ * that should be replaced by a proper project title (e.g. via AI Vision + code summary).
+ */
+export function isWeakOrJunkSpckTopic(
+  rawTitle: string,
+  studentDisplayName?: string,
+  classId?: string
+): boolean {
+  let base = String(rawTitle || "")
+    .replace(/\s*(?:—|–|-|\|)\s*Buổi\s*(?:12|13|14)(?:\s*\((?:GĐ\s*[12]|Giai\s+đoạn\s*[12])\))?\s*$/gi, "")
+    .replace(/\s*\(Buổi\s*(?:12|13|14)(?:\s*-\s*(?:GĐ\s*[12]|Giai\s+đoạn\s*[12]))?\)\s*$/gi, "")
+    .replace(/\s*(?:—|–|-|\|)?\s*\(?(?:GĐ\s*[12]|Giai\s+đoạn\s*[12])\)?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!base) return true;
+
+  if (studentDisplayName && studentDisplayName.trim()) {
+    const escapedStu = studentDisplayName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    base = base
+      .replace(new RegExp(`\\s*[-–—|:]\\s*${escapedStu}\\s*$`, "iu"), "")
+      .replace(new RegExp(`^${escapedStu}\\s*[-–—|:]\\s*`, "iu"), "")
+      .trim();
+  }
+
+  return cleanCandidateTopicTitle(base, studentDisplayName, classId, { maxLength: 200 }) === "";
+}
+
+/**
+ * Formats a clean Model C SPCK title: `<Tên sản phẩm> - <Họ Tên>` (no `— Buổi 12/13 (GĐ1)` or `(GĐ2)` suffix),
+ * guaranteed `<= 100` characters.
+ */
+export function formatModelCSpckTitle(
+  topicTitle: string,
+  studentDisplayName: string
+): string {
+  const cleanName = String(studentDisplayName || "").replace(/\s+/g, " ").trim() || "Học viên";
+  const escapedStu = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let cleanTopic = String(topicTitle || "")
+    .replace(/\s*(?:—|–|-|\|)\s*Buổi\s*(?:12|13|14)(?:\s*\((?:GĐ\s*[12]|Giai\s+đoạn\s*[12])\))?\s*$/gi, "")
+    .replace(/\s*\(Buổi\s*(?:12|13|14)(?:\s*-\s*(?:GĐ\s*[12]|Giai\s+đoạn\s*[12]))?\)\s*$/gi, "")
+    .replace(/\s*(?:—|–|-|\|)?\s*\(?(?:GĐ\s*[12]|Giai\s+đoạn\s*[12])\)?/gi, "")
+    .replace(/^(?:Dự\s+án|Đề\s+tài|Sản\s+phẩm\s+cuối\s+khóa|SPCK)\s*[:\-–—]\s*/giu, "")
+    .replace(new RegExp(`\\s*[-–—|:]\\s*${escapedStu}\\s*$`, "iu"), "")
+    .replace(new RegExp(`^${escapedStu}\\s*[-–—|:]\\s*`, "iu"), "")
+    .replace(/[.!?]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleanTopic) {
+    return sanitizeSpckTitle(`SPCK ${cleanName}`, cleanName);
+  }
+
+  const suffix = ` - ${cleanName}`;
+  const maxTopicLen = Math.max(1, MAX_SPCK_TITLE_LENGTH - suffix.length);
+  if (cleanTopic.length > maxTopicLen) {
+    const sliced = cleanTopic.slice(0, maxTopicLen);
+    const lastSpace = sliced.lastIndexOf(" ");
+    cleanTopic = (lastSpace >= 10 ? sliced.slice(0, lastSpace) : sliced).trim();
+  }
+
+  const combined = `${cleanTopic}${suffix}`;
+  const finalFitted =
+    combined.length <= MAX_SPCK_TITLE_LENGTH
+      ? combined
+      : combined.slice(0, MAX_SPCK_TITLE_LENGTH).trim();
+  return sanitizeSpckTitle(finalFitted, cleanName);
 }
 
 /**
@@ -2290,11 +2730,12 @@ function cleanCandidateTopicTitle(rawTopic: string, studentDisplayName?: string)
  * 2. GameMaker `.yyp` project name (loose or inside `.yyz`), `.yyz` filename, or custom Room name
  * 3. Python App / CS `.ui` `windowTitle`, Streamlit `page_title`/`st.title`, Pygame `set_caption`, Tkinter `title`, `.ipynb` `# Heading`, or descriptive `.py`/`.ipynb` filename
  * 4. Scratch `.sb3` filename
- * Returns `""` if only generic names (`index.html` `"Document"`, `main.py`, `app.py`, etc.) exist.
+ * Returns `""` if only generic/junk names (`index.html` `"Document"`, `BLANK GAME5`, `GI-34`, `tanphat`, `main.py`, etc.) exist.
  */
 export function extractRealProjectTopicTitle(
   studentFolderPath: string,
-  studentDisplayName?: string
+  studentDisplayName?: string,
+  classId?: string
 ): string {
   const trimmed = String(studentFolderPath || "").trim();
   if (!trimmed) return "";
@@ -2376,12 +2817,12 @@ export function extractRealProjectTopicTitle(
         const html = fs.readFileSync(hf, "utf8").slice(0, 64000);
         const titleMatch = html.match(/<title\b[^>]*>([\s\S]{1,150}?)<\/title>/i);
         if (titleMatch) {
-          const cand = cleanCandidateTopicTitle(titleMatch[1], studentDisplayName);
+          const cand = cleanCandidateTopicTitle(titleMatch[1], studentDisplayName, classId);
           if (cand) return cand;
         }
         const h1Match = html.match(/<h1\b[^>]*>([\s\S]{1,150}?)<\/h1>/i);
         if (h1Match) {
-          const cand = cleanCandidateTopicTitle(h1Match[1], studentDisplayName);
+          const cand = cleanCandidateTopicTitle(h1Match[1], studentDisplayName, classId);
           if (cand) return cand;
         }
       } catch {}
@@ -2390,7 +2831,7 @@ export function extractRealProjectTopicTitle(
 
   // 2. GameMaker (.yyp / .yyz / room)
   for (const yp of yypFiles) {
-    const cand = cleanCandidateTopicTitle(path.basename(yp, path.extname(yp)), studentDisplayName);
+    const cand = cleanCandidateTopicTitle(path.basename(yp, path.extname(yp)), studentDisplayName, classId);
     if (cand) return cand;
   }
   if (yyzFiles.length > 0) {
@@ -2410,14 +2851,14 @@ export function extractRealProjectTopicTitle(
           const yypEntry = entries.find((e) => e.entryName.toLowerCase().endsWith(".yyp"));
           if (yypEntry) {
             const stem = path.basename(yypEntry.entryName, path.extname(yypEntry.entryName));
-            const cand = cleanCandidateTopicTitle(stem, studentDisplayName);
+            const cand = cleanCandidateTopicTitle(stem, studentDisplayName, classId);
             if (cand) return cand;
           }
           for (const e of entries) {
             const normE = e.entryName.replace(/\\/g, "/");
             const rmMatch = normE.match(/^rooms\/([^/]+)\/\1\.yy$/i);
             if (rmMatch) {
-              const roomCand = cleanCandidateTopicTitle(rmMatch[1], studentDisplayName);
+              const roomCand = cleanCandidateTopicTitle(rmMatch[1], studentDisplayName, classId);
               if (roomCand) return roomCand;
             }
           }
@@ -2425,7 +2866,8 @@ export function extractRealProjectTopicTitle(
       } catch {}
       const stemCand = cleanCandidateTopicTitle(
         path.basename(yz, path.extname(yz)),
-        studentDisplayName
+        studentDisplayName,
+        classId
       );
       if (stemCand) return stemCand;
     }
@@ -2439,7 +2881,7 @@ export function extractRealProjectTopicTitle(
         /<property\s+name="windowTitle"[^>]*>\s*<string>([^<]{1,120})<\/string>/i
       );
       if (wtMatch) {
-        const cand = cleanCandidateTopicTitle(wtMatch[1], studentDisplayName);
+        const cand = cleanCandidateTopicTitle(wtMatch[1], studentDisplayName, classId);
         if (cand) return cand;
       }
     } catch {}
@@ -2457,7 +2899,7 @@ export function extractRealProjectTopicTitle(
       for (const pat of patterns) {
         const m = pyCode.match(pat);
         if (m) {
-          const cand = cleanCandidateTopicTitle(m[1], studentDisplayName);
+          const cand = cleanCandidateTopicTitle(m[1], studentDisplayName, classId);
           if (cand) return cand;
         }
       }
@@ -2472,7 +2914,7 @@ export function extractRealProjectTopicTitle(
             const src = Array.isArray(cell.source) ? cell.source.join("") : String(cell.source || "");
             const hMatch = src.match(/^\s*#\s+([^\r\n]{3,100})/m);
             if (hMatch) {
-              const cand = cleanCandidateTopicTitle(hMatch[1], studentDisplayName);
+              const cand = cleanCandidateTopicTitle(hMatch[1], studentDisplayName, classId);
               if (cand) return cand;
             }
           }
@@ -2481,14 +2923,16 @@ export function extractRealProjectTopicTitle(
     } catch {}
     const nbStem = cleanCandidateTopicTitle(
       path.basename(nb, path.extname(nb)),
-      studentDisplayName
+      studentDisplayName,
+      classId
     );
     if (nbStem) return nbStem;
   }
   for (const pf of pyFiles.slice(0, 4)) {
     const pyStem = cleanCandidateTopicTitle(
       path.basename(pf, path.extname(pf)),
-      studentDisplayName
+      studentDisplayName,
+      classId
     );
     if (pyStem) return pyStem;
   }
@@ -2497,7 +2941,8 @@ export function extractRealProjectTopicTitle(
   for (const sb of sb3Files.slice(0, 2)) {
     const sbStem = cleanCandidateTopicTitle(
       path.basename(sb, path.extname(sb)),
-      studentDisplayName
+      studentDisplayName,
+      classId
     );
     if (sbStem) return sbStem;
   }
@@ -2506,29 +2951,21 @@ export function extractRealProjectTopicTitle(
 }
 
 /**
- * Formats `<Tên Đề Tài> - <Họ Tên>` safely within `<= 82` characters so that even when
- * `formatSpckSessionTitle` appends `" — Buổi 12 (GĐ1)"` (`16` chars), the full title is `<= 98 <= 100` chars.
+ * Formats Model C title `<Tên Đề Tài> - <Họ Tên>` safely within `<= 100` characters
+ * (no `— Buổi 12/13 (GĐ1)` suffix).
  * Falls back to `SPCK <Họ Tên>` when no distinct project topic title is detected.
  */
 export function buildAutoSuggestedSpckBaseTitle(
   studentFolderPath: string,
-  studentDisplayName: string
+  studentDisplayName: string,
+  classId?: string
 ): string {
   const cleanName = String(studentDisplayName || "").replace(/\s+/g, " ").trim() || "Học viên";
-  const topic = extractRealProjectTopicTitle(studentFolderPath, cleanName);
+  const topic = extractRealProjectTopicTitle(studentFolderPath, cleanName, classId);
   if (!topic) {
     return sanitizeSpckTitle(`SPCK ${cleanName}`, cleanName);
   }
-  const MAX_SAFE_BASE_LEN = 82;
-  const suffix = ` - ${cleanName}`;
-  const maxTopicLen = Math.max(12, MAX_SAFE_BASE_LEN - suffix.length);
-  let fittedTopic = topic;
-  if (fittedTopic.length > maxTopicLen) {
-    const sliced = fittedTopic.slice(0, maxTopicLen);
-    const lastSpace = sliced.lastIndexOf(" ");
-    fittedTopic = (lastSpace >= 10 ? sliced.slice(0, lastSpace) : sliced).trim();
-  }
-  return sanitizeSpckTitle(`${fittedTopic}${suffix}`, cleanName);
+  return formatModelCSpckTitle(topic, cleanName);
 }
 
 export interface InspectedProjectCodeSignals {
@@ -3564,7 +4001,9 @@ export function scanStudentSpckFolder(
         continue;
       }
       const attValidation = validateSpckAttachmentFile(fullEntryPath);
-      if (!attValidation.valid) {
+      const needsSizeTrimForLms =
+        (ext === ".yyz" || ext === ".zip") && lstat.size > LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES;
+      if (!attValidation.valid || needsSizeTrimForLms) {
         if (ext === ".yyz" || ext === ".zip") {
           const trimmedRes = buildTrimmedLmsZipForOversizedArchive(
             fullEntryPath,
@@ -3573,17 +4012,21 @@ export function scanStudentSpckFolder(
           if (trimmedRes) {
             validAttachments.push(trimmedRes.zipPath);
             trimmedSourceArchiveKeys.add(path.resolve(fullEntryPath).toLowerCase());
+            const origMb = (lstat.size / (1024 * 1024)).toFixed(1);
+            const trimMb = (fs.statSync(trimmedRes.zipPath).size / (1024 * 1024)).toFixed(1);
             warnings.push(
-              `Đã tự động tạo gói rút gọn cho LMS '${path.basename(trimmedRes.zipPath)}' (lược bỏ ${trimmedRes.droppedMediaEntries.length} tệp âm thanh/media > 15MB; bản gốc '${entry.name}' vẫn giữ 100% cho Google Drive).`
+              `Đã tự động tạo gói rút gọn cho LMS '${path.basename(trimmedRes.zipPath)}' (${trimMb} MB thay vì ${origMb} MB, lược bỏ ${trimmedRes.droppedMediaEntries.length} tệp media/ảnh phụ; bản gốc '${entry.name}' vẫn giữ 100% cho Google Drive).`
             );
             continue;
           }
         }
-        warnings.push(
-          attValidation.reason ||
-            `Tài liệu đính kèm '${entry.name}' bị hỏng cấu trúc nên bị loại bỏ.`
-        );
-        continue;
+        if (!attValidation.valid) {
+          warnings.push(
+            attValidation.reason ||
+              `Tài liệu đính kèm '${entry.name}' bị hỏng cấu trúc nên bị loại bỏ.`
+          );
+          continue;
+        }
       }
       validAttachments.push(fullEntryPath);
       continue;
@@ -3618,7 +4061,12 @@ export function scanStudentSpckFolder(
   // Handle `.yyz` located inside a subfolder when no root `.yyz` was processed yet
   if (!processedPrimaryYyz && primaryNewestYyzPath) {
     const subYyzCheck = validateSpckAttachmentFile(primaryNewestYyzPath);
-    if (subYyzCheck.valid) {
+    let subYyzSize = 0;
+    try {
+      subYyzSize = fs.lstatSync(primaryNewestYyzPath).size;
+    } catch {}
+    const needsSubTrim = subYyzSize > LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES;
+    if (subYyzCheck.valid && !needsSubTrim) {
       validAttachments.unshift(primaryNewestYyzPath);
     } else {
       const trimmedSub = buildTrimmedLmsZipForOversizedArchive(
@@ -3628,9 +4076,13 @@ export function scanStudentSpckFolder(
       if (trimmedSub) {
         validAttachments.unshift(trimmedSub.zipPath);
         trimmedSourceArchiveKeys.add(path.resolve(primaryNewestYyzPath).toLowerCase());
+        const origMb = (subYyzSize / (1024 * 1024)).toFixed(1);
+        const trimMb = (fs.statSync(trimmedSub.zipPath).size / (1024 * 1024)).toFixed(1);
         warnings.push(
-          `Đã tự động tạo gói rút gọn cho LMS '${path.basename(trimmedSub.zipPath)}' từ '${path.basename(primaryNewestYyzPath)}' (lược bỏ ${trimmedSub.droppedMediaEntries.length} tệp âm thanh/media > 15MB).`
+          `Đã tự động tạo gói rút gọn cho LMS '${path.basename(trimmedSub.zipPath)}' (${trimMb} MB thay vì ${origMb} MB) từ '${path.basename(primaryNewestYyzPath)}' (lược bỏ ${trimmedSub.droppedMediaEntries.length} tệp media/ảnh phụ; bản gốc vẫn giữ 100% cho Google Drive).`
         );
+      } else if (subYyzCheck.valid) {
+        validAttachments.unshift(primaryNewestYyzPath);
       } else if (subYyzCheck.reason) {
         warnings.push(subYyzCheck.reason);
       }
@@ -4323,9 +4775,12 @@ export function scanStudentSpckFolder(
   const attachments = validAttachments.slice(0, MAX_SPCK_ATTACHMENTS);
 
   const displayName = (preferredStudentName || folderName).trim();
-  const rawProjectTitle = customTitleFromLinks
-    ? sanitizeSpckTitle(customTitleFromLinks, displayName)
-    : buildAutoSuggestedSpckBaseTitle(safeFolderPath, displayName);
+  const hasRealLinksTitle =
+    Boolean(customTitleFromLinks) &&
+    !isWeakOrJunkSpckTopic(customTitleFromLinks || "", displayName, options?.classId);
+  const rawProjectTitle = hasRealLinksTitle
+    ? sanitizeSpckTitle(customTitleFromLinks!, displayName)
+    : buildAutoSuggestedSpckBaseTitle(safeFolderPath, displayName, options?.classId);
   const projectTitle = rawProjectTitle;
   const thumbnailInspection = inspectSpckThumbnail(thumbnailPath);
 

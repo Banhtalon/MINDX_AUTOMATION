@@ -28,6 +28,7 @@ import {
   MAX_SPCK_SCREENSHOTS,
   computeStudentFolderContentDigest,
   inspectStudentProjectCodeSignals,
+  isWeakOrJunkSpckTopic,
   resolveTargetSpckClassFolder,
   scanClassSpckDirectoryAsync,
   validateSpckResourceLimits,
@@ -440,12 +441,14 @@ export async function POST(req: Request) {
         item.packageData.allAttachments || item.packageData.attachments || [];
 
       const studentDisplayName = item.match.suggestedStudentName || item.folderName;
+      const existingCleanTitle = stripSpckSessionSuffix(existing?.projectTitle || "");
       const keepExistingCustomTitle =
         preserveStudentMetadata &&
-        Boolean(existing?.projectTitle?.trim()) &&
-        !isDefaultSpckProductTitle(existing?.projectTitle || "", studentDisplayName);
+        Boolean(existingCleanTitle) &&
+        !isDefaultSpckProductTitle(existingCleanTitle, studentDisplayName) &&
+        !isWeakOrJunkSpckTopic(existingCleanTitle, studentDisplayName, classId);
       const resolvedProjectTitle = keepExistingCustomTitle
-        ? existing!.projectTitle
+        ? existingCleanTitle
         : item.packageData.rawProjectTitle || item.packageData.projectTitle;
 
       const limitCheck = validateSpckResourceLimits({

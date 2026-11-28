@@ -169,10 +169,10 @@ async function run() {
       assert.ok(options.includes("Bùi Đăng Khoa"), "[SP-HTML-02] Dropdown must include Bùi Đăng Khoa");
       assert.ok(options.includes(adversarialName), "[SP-HTML-02] Dropdown must safely display adversarial name as plain text");
 
-      // Select Lê Thế Khải -> auto-fills title -> pick file -> submit
+      // Select Lê Thế Khải -> first-time student keeps projectTitle blank (no forced "SPCK <Name>") -> pick file -> submit
       await page.selectOption("#studentSelect", "STU_GI34_01");
       const autoTitle = await page.inputValue("#projectTitle");
-      assert.equal(autoTitle, "SPCK Lê Thế Khải");
+      assert.equal(autoTitle, "", "[SP-HTML-02] First-time student title input must stay empty so students type their own game name");
       await page.fill("#projectTitle", "Plants vs Zombie Demo");
 
       await page.setInputFiles("#filesInput", sampleFile1);

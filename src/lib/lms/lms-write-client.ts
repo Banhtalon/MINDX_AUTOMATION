@@ -78,11 +78,13 @@ import { getEffectiveClassSession14Summary } from "../local-files/spck-demo-scor
 import { normalizeImagesToLms16x9 } from "../local-files/spck-image-normalizer";
 import {
   ALLOWED_IMAGE_EXTENSIONS,
+  LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES,
   MAX_SPCK_ATTACHMENTS,
   MAX_SPCK_RELATED_LINKS,
   MAX_SPCK_SCREENSHOTS,
   MAX_SPCK_TITLE_LENGTH,
   MAX_SPCK_YOUTUBE_URLS,
+  buildTrimmedLmsZipForOversizedArchive,
   validateSpckAttachmentFile,
   validateSpckRelatedUrl,
   validateSpckYoutubeUrl,
@@ -401,6 +403,16 @@ export async function uploadFileToMindxResources(
     });
     token = refreshed.idToken;
     resp = await executeUpload(token);
+  }
+
+  if (resp.status === 413) {
+    const sizeMb = (fileSize / (1024 * 1024)).toFixed(1);
+    throw new LmsWriteStrictError(
+      redactSecrets(
+        `[LMS Payload Too Large] Tệp '${path.basename(safePath)}' (${sizeMb} MB) vượt giới hạn tải lên của MindX LMS (HTTP 413). Hãy nén nhẹ hơn dưới 20 MB hoặc bấm Đồng bộ lại để Bot tự tạo gói rút gọn cho LMS.`,
+        [token]
+      )
+    );
   }
 
   if (resp.status < 200 || resp.status >= 300) {
@@ -779,9 +791,34 @@ function prepareAttachmentsForApiUpload(params: {
   const directFiles: string[] = [];
   const bundleFiles: string[] = [];
   for (const rawPath of params.attachments) {
-    const safePath = assertPathAllowed(rawPath);
+    let safePath = assertPathAllowed(rawPath);
     const ext = path.extname(safePath).toLowerCase();
-    if (forceZipExts.has(ext)) {
+    // Auto-trim oversized or media-heavy `.yyz`/`.zip` (> 20 MB or failing size/count validation) for LMS CDN upload
+    if (ext === ".yyz" || ext === ".zip") {
+      try {
+        const fStat = fs.lstatSync(safePath);
+        const needsTrim =
+          fStat.isFile() &&
+          !fStat.isSymbolicLink() &&
+          (fStat.size > LMS_SAFE_ARCHIVE_UPLOAD_MAX_BYTES ||
+            !validateSpckAttachmentFile(safePath).valid);
+        if (needsTrim) {
+          const trimmed = buildTrimmedLmsZipForOversizedArchive(safePath, params.studentId);
+          if (trimmed?.zipPath) {
+            safePath = assertPathAllowed(trimmed.zipPath);
+          } else {
+            const sizeMb = (fStat.size / (1024 * 1024)).toFixed(1);
+            throw new LmsWriteStrictError(
+              `[LMS Payload Too Large] Tệp '${path.basename(safePath)}' (${sizeMb} MB) vượt giới hạn 20 MB của MindX LMS và không thể tự rút gọn thêm. Bản gốc vẫn giữ nguyên trên Google Drive.`
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof LmsWriteStrictError) throw err;
+      }
+    }
+    const effectiveExt = path.extname(safePath).toLowerCase();
+    if (forceZipExts.has(effectiveExt)) {
       bundleFiles.push(safePath);
     } else {
       directFiles.push(safePath);
@@ -1048,15 +1085,22 @@ function validateSpckRecordForApiUpload(
     for (const attPath of attachments) {
       const check = validateSpckAttachmentFile(attPath);
       if (!check.valid) {
-        return {
-          valid: false,
-          demoteToWaitingApproval: true,
-          reason: check.reason || `Tệp đính kèm '${attPath}' không hợp lệ.`,
-          screenshots,
-          attachments,
-          youtubeUrls,
-          relatedLinks,
-        };
+        // F03: Allow upload-time auto-rescue for legacy `.zip`/`.yyz` failing only because of size/media/file-count limits
+        const ext = path.extname(attPath).toLowerCase();
+        const rescued =
+          (ext === ".zip" || ext === ".yyz") &&
+          buildTrimmedLmsZipForOversizedArchive(attPath, record.studentId);
+        if (!rescued) {
+          return {
+            valid: false,
+            demoteToWaitingApproval: true,
+            reason: check.reason || `Tệp đính kèm '${attPath}' không hợp lệ.`,
+            screenshots,
+            attachments,
+            youtubeUrls,
+            relatedLinks,
+          };
+        }
       }
     }
   } catch (secErr) {

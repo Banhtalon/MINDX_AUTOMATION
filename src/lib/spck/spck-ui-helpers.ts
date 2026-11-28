@@ -161,7 +161,7 @@ export function getStageMeta(sessionNum: 12 | 13 | 14): {
       stageNumber: 1,
       stageTitle: "Giai đoạn 1",
       stageShort: "GĐ1",
-      suffix: " — Buổi 12 (GĐ1)",
+      suffix: "",
       noteHint: hint,
       commentHint: hint,
     };
@@ -173,7 +173,7 @@ export function getStageMeta(sessionNum: 12 | 13 | 14): {
       stageNumber: 1,
       stageTitle: "Giai đoạn 1",
       stageShort: "GĐ1",
-      suffix: " — Buổi 13 (GĐ1)",
+      suffix: "",
       noteHint: hint,
       commentHint: hint,
     };

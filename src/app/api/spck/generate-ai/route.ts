@@ -8,6 +8,7 @@ import {
   session14EvalRepo,
   spckSessionRepo,
   spckUploadRepo,
+  stripSpckSessionSuffix,
   studentRepo,
 } from "@/lib/db/sqlite";
 import {
@@ -17,6 +18,7 @@ import {
 import {
   buildAutoSuggestedSpckBaseTitle,
   inspectStudentProjectCodeSignals,
+  isWeakOrJunkSpckTopic,
 } from "@/lib/local-files/spck-scanner";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import {
@@ -122,16 +124,29 @@ export async function POST(req: Request) {
           ? JSON.parse(dbSpck.relatedLinksJson)
           : []);
 
-      // 1. Auto-upgrade default "SPCK <Tên>" title using real topic extracted from HTML/GameMaker/Python/Scratch
+      // 1. Auto-upgrade default/weak title ("SPCK <Tên>", "BLANK GAME5", "GI-34", "tanphat", ...)
+      //    using real topic extracted from HTML/GameMaker/Python/Scratch (and strip any legacy Buổi 12/13 suffix).
       let resolvedProjectTitle = String(
         s?.projectTitle || sessDraft.projectTitle || dbSpck?.projectTitle || `SPCK ${dbStu.fullName}`
       ).trim();
       let didMutateUnapprovedDraft = false;
 
-      if (effectiveFolderPath && isDefaultSpckProductTitle(resolvedProjectTitle, dbStu.fullName)) {
+      const isTitleDefaultOrWeak =
+        isDefaultSpckProductTitle(resolvedProjectTitle, dbStu.fullName) ||
+        isWeakOrJunkSpckTopic(stripSpckSessionSuffix(resolvedProjectTitle), dbStu.fullName, classId);
+
+      if (effectiveFolderPath && isTitleDefaultOrWeak) {
         try {
-          const suggestedBase = buildAutoSuggestedSpckBaseTitle(effectiveFolderPath, dbStu.fullName);
-          if (suggestedBase && !isDefaultSpckProductTitle(suggestedBase, dbStu.fullName)) {
+          const suggestedBase = buildAutoSuggestedSpckBaseTitle(
+            effectiveFolderPath,
+            dbStu.fullName,
+            classId
+          );
+          const suggestedIsClean =
+            Boolean(suggestedBase) &&
+            !isDefaultSpckProductTitle(suggestedBase, dbStu.fullName) &&
+            !isWeakOrJunkSpckTopic(suggestedBase, dbStu.fullName, classId);
+          if (suggestedIsClean) {
             const upgradedSessionTitle = formatSpckSessionTitle(
               suggestedBase,
               stageInfo.sessionNumber,
@@ -151,7 +166,12 @@ export async function POST(req: Request) {
                 projectTitle: upgradedSessionTitle,
                 updateSharedPool:
                   !dbSpck?.projectTitle ||
-                  isDefaultSpckProductTitle(dbSpck.projectTitle, dbStu.fullName),
+                  isDefaultSpckProductTitle(dbSpck.projectTitle, dbStu.fullName) ||
+                  isWeakOrJunkSpckTopic(
+                    stripSpckSessionSuffix(dbSpck.projectTitle),
+                    dbStu.fullName,
+                    classId
+                  ),
               });
               sessDraft = savedTitleRes.record;
               didMutateUnapprovedDraft = true;

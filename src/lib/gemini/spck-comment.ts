@@ -46,6 +46,10 @@ import {
   type SpckUploadRecord,
 } from "../db/sqlite";
 import { parseSubmissionFile } from "../file-parsers";
+import {
+  formatModelCSpckTitle,
+  isWeakOrJunkSpckTopic,
+} from "../local-files/spck-scanner";
 import { assertPathAllowed } from "../security/path-allowlist";
 import {
   anonymizeSpckText,
@@ -112,6 +116,7 @@ export interface GeneratedSpckCommentResult {
   outboundPromptSample?: string;
   staleIgnored?: boolean;
   preservedExistingComment?: boolean;
+  upgradedProjectTitle?: string;
   draftVersion?: number;
   errorMessage?: string;
 }
@@ -340,12 +345,13 @@ export function resolveCleanSpckHeaderTopic(params: {
   inferredTopicTitle?: string;
   fullName: string;
   productNoun: string;
+  classId?: string;
 }): string {
   const escapedStudent = params.fullName
     .trim()
     .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  const cleanTopicCandidate = (raw?: string): string => {
+  const cleanTopicCandidate = (raw?: string, rejectWeak = false): string => {
     let t = stripSpckSessionSuffix(raw || "")
       .replace(/^(?:Dự\s+án|Đề\s+tài|Sản\s+phẩm\s+cuối\s+khóa|SPCK)\s*[:\-–—]\s*/giu, "")
       .trim();
@@ -358,6 +364,7 @@ export function resolveCleanSpckHeaderTopic(params: {
           ),
           ""
         )
+        .replace(new RegExp(`\\s*[-–—:|]\\s*${escapedStudent}\\s*$`, "iu"), "")
         .trim();
     }
     t = t
@@ -371,13 +378,14 @@ export function resolveCleanSpckHeaderTopic(params: {
       .trim();
     if (!t || /^spck$/i.test(t)) return "";
     if (isDefaultSpckProductTitle(t, params.fullName)) return "";
+    if (rejectWeak && isWeakOrJunkSpckTopic(t, params.fullName, params.classId)) return "";
     return t;
   };
 
-  const fromRaw = cleanTopicCandidate(params.rawProjectTitle);
-  if (fromRaw) return fromRaw;
+  const fromRawStrong = cleanTopicCandidate(params.rawProjectTitle, true);
+  if (fromRawStrong) return fromRawStrong;
 
-  const fromAi = cleanTopicCandidate(params.inferredTopicTitle);
+  const fromAi = cleanTopicCandidate(params.inferredTopicTitle, true);
   if (fromAi && fromAi.length <= 120) return fromAi;
 
   const noun = String(params.productNoun || "Sản phẩm cuối khóa").trim();
@@ -1888,19 +1896,44 @@ export class SpckCommentGenerator {
         normalizedClassId,
         item.studentId
       );
-      const initialSessionVersion =
-        initialSessionRow.draftStatus === "APPROVED" ||
-        initialSessionRow.draftStatus === "VERIFIED"
-          ? item.expectedVersion !== undefined && Number.isFinite(item.expectedVersion)
-            ? Number(item.expectedVersion)
-            : initialSessionRow.draftVersion
-          : initialSessionRow.draftVersion;
       const initialSessionComment = initialSessionRow.teacherComment ?? "";
       const initialSessionStatus = initialSessionRow.draftStatus ?? "";
       const initialComment = initialDbRow?.teacherComment ?? "";
       const initialHash = initialDbRow?.contentHash ?? "";
       const initialDbStatus = initialDbRow?.status ?? "";
       const initialRowDigest = initialDbRow ? computeSpckContentHash(initialDbRow) : "";
+
+      // F01: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / SAVING session row
+      if (
+        Boolean(initialSessionRow.lastVerifiedAt) ||
+        initialSessionStatus === "APPROVED" ||
+        initialSessionStatus === "VERIFIED" ||
+        initialSessionStatus === "SAVING"
+      ) {
+        const preservedComment =
+          initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
+        results.push({
+          studentId: item.studentId,
+          fullName: item.fullName,
+          sessionNumber: stageInfo.sessionNumber,
+          stageNumber: stageInfo.stageNumber,
+          stageCode: stageInfo.stageCode,
+          status: "WAITING_APPROVAL",
+          attitudeSummary: "",
+          productAndDesignEvaluation: "",
+          technicalApplicationEvaluation: "",
+          presentationEvaluation: "",
+          formattedTeacherComment: preservedComment,
+          hasPresentationEvidence: false,
+          anonymizedToken: anonymousToken,
+          staleIgnored: true,
+          preservedExistingComment: Boolean(preservedComment),
+          draftVersion: initialSessionRow.draftVersion,
+        });
+        continue;
+      }
+
+      const initialSessionVersion = initialSessionRow.draftVersion;
 
       // RULE 5 ANTI-HALLUCINATION GUARDRAIL:
       // If both quickTags and teacherNote are empty -> return INSUFFICIENT_INFO immediately without calling AI
@@ -2126,7 +2159,7 @@ ${codeSummary}
 
 Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\`json):
 {
-  "inferredTopicTitle": "Tên đề tài ngắn gọn, rõ nghĩa của sản phẩm nếu tiêu đề gốc chung chung (vd: 'Ứng dụng quản lý thông tin bóng đá (PyQt6)'); để chuỗi rỗng nếu tiêu đề dự án đã rõ ràng",
+  "inferredTopicTitle": "Tên sản phẩm thật gọn đẹp, rõ nghĩa (2–6 từ, viết hoa chữ cái đầu, dựa theo ảnh chụp, nhân vật/sprite và mã nguồn thực tế, vd: 'Game Plants vs Zombies', 'Game Phiêu Lưu Hiệp Sĩ 2D', 'Website Quản Lý Thư Viện'; KHÔNG chứa tên học viên, KHÔNG chứa mã lớp, KHÔNG chứa 'SPCK'/'Buổi 12/13/14'). BẮT BUỘC điền khi tiêu đề gốc là mặc định ('SPCK ...'), mã lớp, tên học sinh hay tên file đặt tùy hứng ('BLANK GAME', 'project', 'hiitsme', 'cuối khóa...'); chỉ để chuỗi rỗng nếu tiêu đề gốc đã là tên sản phẩm rõ nghĩa và đẹp",
   "attitudeSummary": "${
     stageInfo.stageNumber === 1
       ? allowExplicitAttitude
@@ -2465,11 +2498,34 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
               true
             )
           : "";
+        const rawCurrentProjectTitle = item.projectTitle || initialSessionRow.projectTitle || "";
+        const currentTitleNeedsAiUpgrade =
+          isDefaultSpckProductTitle(rawCurrentProjectTitle, item.fullName) ||
+          isWeakOrJunkSpckTopic(
+            stripSpckSessionSuffix(rawCurrentProjectTitle),
+            item.fullName,
+            normalizedClassId
+          );
+        const aiCleanTopic =
+          inferredTopicDeAnon &&
+          !isDefaultSpckProductTitle(inferredTopicDeAnon, item.fullName) &&
+          !isWeakOrJunkSpckTopic(inferredTopicDeAnon, item.fullName, normalizedClassId)
+            ? inferredTopicDeAnon
+                .replace(/^(?:Dự\s+án|Đề\s+tài|Sản\s+phẩm\s+cuối\s+khóa|SPCK)\s*[:\-–—]?\s*/giu, "")
+                .replace(/[.!?]+$/g, "")
+                .trim()
+            : "";
+        const aiUpgradedModelCTitle =
+          currentTitleNeedsAiUpgrade && aiCleanTopic && aiCleanTopic.length >= 3
+            ? formatModelCSpckTitle(aiCleanTopic, item.fullName)
+            : undefined;
+
         const cleanHeaderTopic = resolveCleanSpckHeaderTopic({
-          rawProjectTitle: item.projectTitle || initialSessionRow.projectTitle || "",
+          rawProjectTitle: aiUpgradedModelCTitle || rawCurrentProjectTitle,
           inferredTopicTitle: inferredTopicDeAnon,
           fullName: item.fullName,
           productNoun: courseProfile.productNoun,
+          classId: normalizedClassId,
         }).replace(/[.!?]+$/, "");
 
         const line1Header = `${item.fullName} — Dự án: ${cleanHeaderTopic}.`;
@@ -2529,11 +2585,12 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
 
         const sessionConcurrentlyEdited =
           currentSessionRow &&
-          (currentSessionRow.draftVersion !== initialSessionVersion ||
-            (currentSessionRow.teacherComment ?? "") !== initialSessionComment ||
-            (currentSessionRow.draftStatus !== initialSessionStatus &&
-              (currentSessionRow.draftStatus === "APPROVED" ||
-                currentSessionRow.draftStatus === "VERIFIED")));
+          (Boolean(currentSessionRow.lastVerifiedAt) ||
+            currentSessionRow.draftStatus === "APPROVED" ||
+            currentSessionRow.draftStatus === "VERIFIED" ||
+            currentSessionRow.draftStatus === "SAVING" ||
+            currentSessionRow.draftVersion !== initialSessionVersion ||
+            (currentSessionRow.teacherComment ?? "") !== initialSessionComment);
 
         const sharedConcurrentlyEdited =
           currentDbRow &&
@@ -2571,11 +2628,25 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           continue;
         }
 
+        const sharedTitleNeedsAiUpgrade =
+          Boolean(aiUpgradedModelCTitle) &&
+          (!currentDbRow?.projectTitle ||
+            isDefaultSpckProductTitle(currentDbRow.projectTitle, item.fullName) ||
+            isWeakOrJunkSpckTopic(
+              stripSpckSessionSuffix(currentDbRow.projectTitle),
+              item.fullName,
+              normalizedClassId
+            ));
+
         const savedDraft = spckSessionRepo.saveSessionDraft({
           classId: normalizedClassId,
           studentId: item.studentId,
           sessionNumber: stageInfo.sessionNumber,
           expectedVersion: initialSessionVersion,
+          ...(aiUpgradedModelCTitle ? { projectTitle: aiUpgradedModelCTitle } : {}),
+          ...(aiUpgradedModelCTitle
+            ? { updateSharedPool: sharedTitleNeedsAiUpgrade }
+            : {}),
           teacherComment: formattedTeacherComment,
           teacherNote,
           quickTagsJson: JSON.stringify(quickTags),
@@ -2600,6 +2671,8 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           anonymizedToken: anonymousToken,
           outboundPromptSample: prompt,
           staleIgnored: savedDraft.conflict === true,
+          upgradedProjectTitle:
+            !savedDraft.conflict && aiUpgradedModelCTitle ? aiUpgradedModelCTitle : undefined,
           draftVersion: savedDraft.record.draftVersion,
         });
       } catch (err) {

@@ -320,25 +320,25 @@ async function runV270Tests() {
     const s12Row = spckSessionRepo.findOne(testClassCoding, "STU_V270_01", 12)!;
     const s13Row = spckSessionRepo.findOne(testClassCoding, "STU_V270_01", 13)!;
     const s14Row = spckSessionRepo.findOne(testClassCoding, "STU_V270_01", 14)!;
-    assert.strictEqual(s12Row.projectTitle, "Web Khám Phá Vũ Trụ — Buổi 12 (GĐ1)");
-    assert.strictEqual(s13Row.projectTitle, "Web Khám Phá Vũ Trụ — Buổi 13 (GĐ1)");
+    assert.strictEqual(s12Row.projectTitle, "Web Khám Phá Vũ Trụ");
+    assert.strictEqual(s13Row.projectTitle, "Web Khám Phá Vũ Trụ");
     assert.strictEqual(s14Row.projectTitle, "Web Khám Phá Vũ Trụ");
     assert.notStrictEqual(s12Row.teacherComment, s13Row.teacherComment);
     assert.notStrictEqual(s13Row.teacherComment, s14Row.teacherComment);
     console.log("  -> PASS T01.");
 
     // =========================================================================
-    // T03: Chuyển buổi & giới hạn tiêu đề 100 ký tự (không cộng dồn, không cắt âm thầm)
+    // T03: Chuyển buổi & giới hạn tiêu đề 100 ký tự (không gắn đuôi Buổi 12/13, không cắt âm thầm)
     // =========================================================================
     console.log("\n[T03] Kiểm tra chuyển buổi 12 -> 13 -> 14 và chặn tiêu đề > 100 ký tự...");
-    const t12 = formatSpckSessionTitle("Ứng Dụng Học Tập Thông Minh", 12);
+    const t12 = formatSpckSessionTitle("Ứng Dụng Học Tập Thông Minh — Buổi 12 (GĐ1)", 12);
     const t13 = formatSpckSessionTitle(t12, 13);
     const t14 = formatSpckSessionTitle(t13, 14);
     const t12Again = formatSpckSessionTitle(t14, 12);
-    assert.strictEqual(t12, "Ứng Dụng Học Tập Thông Minh — Buổi 12 (GĐ1)");
-    assert.strictEqual(t13, "Ứng Dụng Học Tập Thông Minh — Buổi 13 (GĐ1)");
+    assert.strictEqual(t12, "Ứng Dụng Học Tập Thông Minh");
+    assert.strictEqual(t13, "Ứng Dụng Học Tập Thông Minh");
     assert.strictEqual(t14, "Ứng Dụng Học Tập Thông Minh");
-    assert.strictEqual(t12Again, "Ứng Dụng Học Tập Thông Minh — Buổi 12 (GĐ1)");
+    assert.strictEqual(t12Again, "Ứng Dụng Học Tập Thông Minh");
     assert.strictEqual(
       stripSpckSessionSuffix(t14),
       "Ứng Dụng Học Tập Thông Minh",

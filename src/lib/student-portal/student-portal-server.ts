@@ -22,11 +22,13 @@ import {
   canonicalizeSpckFolderPath,
   classSessionRepo,
   getDb,
+  isDefaultSpckProductTitle,
   isRoboticsClassCode,
   jobLogRepo,
   normalizeSpckFolderKey,
   spckSessionRepo,
   spckUploadRepo,
+  stripSpckSessionSuffix,
   studentRepo,
   type SpckSessionNumber,
 } from "../db/sqlite";
@@ -34,6 +36,8 @@ import { SpckWebDeployer } from "../github/spck-web-deployer";
 import { captureClassAppScreenshotsAndSelectThumbnails } from "../local-files/spck-app-screenshotter";
 import {
   computeStudentFolderContentDigest,
+  formatModelCSpckTitle,
+  isWeakOrJunkSpckTopic,
   isWebOrCsGithubTrack,
   MAX_SPCK_TITLE_LENGTH,
   resolveStudentFolderInsideClassRoot,
@@ -2128,16 +2132,29 @@ class StudentPortalManager {
     const rawTitle = String(body?.projectTitle || "")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, MAX_SPCK_TITLE_LENGTH);
-    const finalTitle = sanitizeSpckTitle(
-      rawTitle || existingRecord?.projectTitle || `SPCK ${student.fullName}`,
-      student.fullName
-    );
+      .slice(0, 200);
+    const hasCustomStudentTitle =
+      Boolean(rawTitle) &&
+      !isDefaultSpckProductTitle(rawTitle, student.fullName) &&
+      !isWeakOrJunkSpckTopic(rawTitle, student.fullName, activeClassId);
+    const existingCleanTitle = stripSpckSessionSuffix(existingRecord?.projectTitle || "");
+    const hasExistingCustomTitle =
+      Boolean(existingCleanTitle) &&
+      !isDefaultSpckProductTitle(existingCleanTitle, student.fullName) &&
+      !isWeakOrJunkSpckTopic(existingCleanTitle, student.fullName, activeClassId);
+    const finalTitle = hasCustomStudentTitle
+      ? formatModelCSpckTitle(rawTitle, student.fullName)
+      : hasExistingCustomTitle
+      ? existingCleanTitle
+      : sanitizeSpckTitle(`SPCK ${student.fullName}`, student.fullName);
 
     const youtubeInput = String(body?.youtubeUrl || "").trim();
     const presentationInput = String(body?.presentationUrl || "").trim();
 
-    const linksLines: string[] = [`Tiêu đề: ${finalTitle}`];
+    const linksLines: string[] = [];
+    if (hasCustomStudentTitle || hasExistingCustomTitle) {
+      linksLines.push(`Tiêu đề: ${finalTitle}`);
+    }
     if (youtubeInput) {
       const ytCheck = validateSpckYoutubeUrl(youtubeInput);
       if (ytCheck.valid && ytCheck.normalizedUrl) {
@@ -2187,7 +2204,7 @@ class StudentPortalManager {
         fs.writeFileSync(destFilePath, entry.buf);
       }
 
-      if (rawTitle || youtubeInput || presentationInput) {
+      if (linksLines.length > 0) {
         const linksFilePath = assertInsideDirectory(
           stagingDir,
           path.join(stagingDir, "links.txt")
@@ -2351,6 +2368,11 @@ class StudentPortalManager {
           )
         ).slice(0, 5);
 
+        const effectiveSubmittedTitle =
+          hasCustomStudentTitle || hasExistingCustomTitle
+            ? finalTitle
+            : packageData.projectTitle || finalTitle;
+
         const commitDb = getDb().transaction(() => {
           spckUploadRepo.upsert({
             classId: activeClassId,
@@ -2359,7 +2381,7 @@ class StudentPortalManager {
             matchScore: 1.0,
             isConfirmedByTeacher: needTeacherConfirm ? 0 : 1,
             pendingPortalConfirmation: needTeacherConfirm ? 1 : 0,
-            projectTitle: finalTitle || packageData.projectTitle,
+            projectTitle: effectiveSubmittedTitle,
             thumbnailPath: packageData.thumbnailPath,
             screenshotsJson: JSON.stringify(packageData.screenshots),
             attachmentsJson: JSON.stringify(packageData.attachments),
@@ -2378,7 +2400,7 @@ class StudentPortalManager {
           this.syncStudentUnverifiedSessionDrafts(
             activeClassId,
             student.studentId,
-            rawTitle ? finalTitle : undefined,
+            hasCustomStudentTitle ? effectiveSubmittedTitle : undefined,
             needTeacherConfirm ? 0 : 1
           );
         });
@@ -2434,7 +2456,10 @@ class StudentPortalManager {
         fullName: student.fullName,
         folderName: path.basename(canonicalStudentFolder),
         folderPath: canonicalStudentFolder,
-        projectTitle: finalTitle || packageData.projectTitle,
+        projectTitle:
+          hasCustomStudentTitle || hasExistingCustomTitle
+            ? finalTitle
+            : packageData.projectTitle || finalTitle,
         filesCount: writtenFilesCount,
         totalBytes: totalRawBytes,
         submittedAt: new Date().toISOString(),
@@ -3121,11 +3146,16 @@ class StudentPortalManager {
 
     return students.map((stu) => {
       const sub = this.submissions.get(stu.studentId);
+      const cleanedPriorTitle = stripSpckSessionSuffix(sub?.projectTitle || "");
+      const hasRealPriorTitle =
+        Boolean(cleanedPriorTitle) &&
+        !isDefaultSpckProductTitle(cleanedPriorTitle, stu.fullName) &&
+        !isWeakOrJunkSpckTopic(cleanedPriorTitle, stu.fullName, this.classId);
       return {
         studentId: stu.studentId,
         fullName: stu.fullName,
         hasSubmitted: Boolean(sub),
-        projectTitle: sub?.projectTitle || `SPCK ${stu.fullName}`,
+        projectTitle: hasRealPriorTitle ? cleanedPriorTitle : "",
         filesCount: sub?.filesCount || 0,
         submittedAt: sub?.submittedAt || null,
         driveStatus: sub?.driveStatus || "IDLE",
@@ -3581,8 +3611,12 @@ class StudentPortalManager {
     studentSelect.addEventListener('change', () => {
       const stu = studentsData.find(s => s.studentId === studentSelect.value);
       if (stu) {
-        if (!projectTitleInput.value.trim() || projectTitleInput.value.startsWith('SPCK ')) {
-          projectTitleInput.value = stu.projectTitle || ('SPCK ' + stu.fullName);
+        if (stu.projectTitle) {
+          if (!projectTitleInput.value.trim() || projectTitleInput.value.startsWith('SPCK ')) {
+            projectTitleInput.value = stu.projectTitle;
+          }
+        } else if (projectTitleInput.value.startsWith('SPCK ')) {
+          projectTitleInput.value = '';
         }
         if (stu.hasSubmitted) {
           studentStatusHint.textContent = '💡 Con đã nộp trước đó (' + Number(stu.filesCount || 0) + ' file). Nếu nộp lại, hệ thống sẽ cập nhật bản mới nhất cho con.';

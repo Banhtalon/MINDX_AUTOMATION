@@ -1560,7 +1560,7 @@ export function getSpckStageInfo(rawSessionNumber: unknown, contextLabel = "SPCK
       stageCode: "GĐ1",
       stageLabel: "Giai đoạn 1",
       fullBadgeLabel: `Buổi ${sessionNumber} — Giai đoạn 1`,
-      titleSuffix: ` — Buổi ${sessionNumber} (GĐ1)`,
+      titleSuffix: "",
     };
   }
   return {
@@ -1723,7 +1723,7 @@ export function validateSpckTitleLength(
           reason: `Tiêu đề phải kết thúc bằng hậu tố giai đoạn "${expectedSuffix}".`,
         };
       }
-    } else {
+    } else if (expectedSessionNumber === 14) {
       hasValidSuffix = !SPCK_SESSION_SUFFIX_REGEX.test(trimmed);
       if (!hasValidSuffix) {
         return {
@@ -2113,9 +2113,11 @@ export function computeSpckSessionContentHash(
 ): string {
   const stageInfo = getSpckStageInfo(sessionNumber, "computeSpckSessionContentHash");
   const rawTitle = String(record.projectTitle ?? "").trim();
-  const effectiveTitle = rawTitle.endsWith(stageInfo.titleSuffix.trim())
-    ? rawTitle
-    : formatSpckSessionTitle(rawTitle, stageInfo.sessionNumber);
+  const expectedSuffix = stageInfo.titleSuffix.trim();
+  const effectiveTitle =
+    rawTitle && (!expectedSuffix || rawTitle.endsWith(expectedSuffix))
+      ? rawTitle
+      : formatSpckSessionTitle(rawTitle, stageInfo.sessionNumber);
 
   return computeSpckContentHash({
     ...record,
@@ -3784,14 +3786,21 @@ export const spckSessionRepo = {
           ? nextLinks
           : shared?.relatedLinksJson || nextLinks;
 
+      const sharedTitle =
+        params.projectTitle !== undefined ? nextTitle : shared?.projectTitle || nextTitle;
+      const sharedBaseTitle =
+        params.projectTitle !== undefined
+          ? nextBaseTitle
+          : shared?.baseProjectTitle || nextBaseTitle;
+
       spckUploadRepo.upsert({
         classId: params.classId,
         studentId: params.studentId,
         localFolderPath: nextFolder,
         matchScore: shared?.matchScore ?? 1.0,
         isConfirmedByTeacher: nextConfirmed,
-        projectTitle: nextTitle,
-        baseProjectTitle: nextBaseTitle,
+        projectTitle: sharedTitle,
+        baseProjectTitle: sharedBaseTitle,
         thumbnailPath: sharedThumb,
         screenshotsJson: sharedScreens,
         attachmentsJson: sharedAttach,
