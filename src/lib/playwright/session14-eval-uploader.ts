@@ -32,6 +32,11 @@ import {
 } from "../db/sqlite";
 import { getEffectiveClassSession14Summary } from "../local-files/spck-demo-score-reader";
 import {
+  normalizeRawPlainTextForEval,
+  stripHtmlTagsToPlainText,
+} from "../lms/html-text-normalizer";
+export { stripHtmlTagsToPlainText };
+import {
   isLmsApiWriteEnabled,
   isRecoverableLmsApiWriteError,
   uploadSession14EvalViaApi,
@@ -249,24 +254,8 @@ export function resolveSession14QuillLayout(
   };
 }
 
-function stripHtmlTagsToPlainText(rawHtml: string): string {
-  return String(rawHtml || "")
-    .replace(/<\/(p|div|li|h[1-6]|br)\s*>/gi, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
-}
-
 function normalizePlainText(raw: string): string {
-  return String(raw || "")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
+  return normalizeRawPlainTextForEval(raw);
 }
 
 function verifyServerEvaluationPayload(

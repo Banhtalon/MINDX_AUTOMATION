@@ -20,6 +20,20 @@ import AdmZip from "adm-zip";
 import { getDynamicLmsApiWriteEnvValue } from "../config";
 import { getCoursesSyllabus } from "../db/json-config";
 import {
+  decodeHtmlEntitiesSinglePass,
+  normalizeLmsCommentHtmlForCompare,
+  normalizePlainTextForEval,
+  normalizeRawPlainTextForEval,
+  stripHtmlTagsToPlainText,
+} from "./html-text-normalizer";
+export {
+  decodeHtmlEntitiesSinglePass,
+  normalizeLmsCommentHtmlForCompare,
+  normalizePlainTextForEval,
+  normalizeRawPlainTextForEval,
+  stripHtmlTagsToPlainText,
+};
+import {
   COMPETENCY_AREA_SPECS,
   LEGO_COMPETENCY_AREA_SPECS,
   clampCompetencyRating,
@@ -2058,22 +2072,6 @@ export async function clearSessionSpckViaApi(options: {
   };
 }
 
-function normalizePlainTextForEval(raw: string): string {
-  return String(raw || "")
-    .replace(/<\/(p|div|li|h[1-6]|br)\s*>/gi, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 function escapeHtmlText(raw: string): string {
   return String(raw || "")
     .replace(/&/g, "&amp;")
@@ -2256,13 +2254,13 @@ function renderStudentLetterHtml(params: {
   // Ensure all 3 sections appear in rendered HTML if template used unknown placeholder names
   const plainCheck = normalizePlainTextForEval(rendered);
   const missingParts: string[] = [];
-  if (!plainCheck.includes(normalizePlainTextForEval(params.learnedFromMindx))) {
+  if (!plainCheck.includes(normalizeRawPlainTextForEval(params.learnedFromMindx))) {
     missingParts.push(learnedHtml);
   }
-  if (!plainCheck.includes(normalizePlainTextForEval(params.suggestionsFromMindx))) {
+  if (!plainCheck.includes(normalizeRawPlainTextForEval(params.suggestionsFromMindx))) {
     missingParts.push(suggestionsHtml);
   }
-  if (!plainCheck.includes(normalizePlainTextForEval(params.futureDirection))) {
+  if (!plainCheck.includes(normalizeRawPlainTextForEval(params.futureDirection))) {
     missingParts.push(futureHtml);
   }
   if (missingParts.length > 0) {
@@ -3163,7 +3161,7 @@ export async function uploadSession14EvalViaApi(options: {
           ])
         );
         const checkPart = (keys: string[], expectedText: string) => {
-          const expPlain = normalizePlainTextForEval(expectedText);
+          const expPlain = normalizeRawPlainTextForEval(expectedText);
           if (!expPlain) return true;
           if (vPlain.includes(expPlain)) return true;
           return keys.some((k) => macroVals.get(k) === expPlain);
@@ -3259,10 +3257,7 @@ function stripLeadingStudentHeaderForLmsComment(rawText: string): string {
 }
 
 function normalizeLmsCommentForCompare(raw: string): string {
-  return normalizePlainTextForEval(raw)
-    .normalize("NFC")
-    .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
-    .trim();
+  return normalizeLmsCommentHtmlForCompare(raw);
 }
 
 function normalizeExpectedCommentVariants(commentText: string): {
@@ -3270,16 +3265,13 @@ function normalizeExpectedCommentVariants(commentText: string): {
   plainNorm: string;
 } {
   const rawNorm = commentText
+    .replace(/[\u200B\uFEFF]/g, "")
     .normalize("NFC")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
     .trim();
-  const plainNorm = commentText
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .normalize("NFC")
-    .replace(/\s+/g, " ")
-    .trim()
+  const plainNorm = normalizeRawPlainTextForEval(commentText)
     .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
     .trim();
   return { rawNorm, plainNorm };
@@ -3926,11 +3918,11 @@ export async function uploadSessionCommentsViaApi(
       const summaryChanged =
         summaryLines.length > 0 &&
         normalizePlainTextForEval(String(targetSlot.summary || "")) !==
-          normalizePlainTextForEval(summaryLines.join(" "));
+          normalizeRawPlainTextForEval(summaryLines.join(" "));
       const homeworkChanged =
         Boolean(resolvedHomeworkBrief) &&
         normalizePlainTextForEval(String(targetSlot.homework || "")) !==
-          normalizePlainTextForEval(resolvedHomeworkBrief);
+          normalizeRawPlainTextForEval(resolvedHomeworkBrief);
 
       if (summaryChanged || homeworkChanged) {
         const trimmedSummary = nextSummaryHtml.trim();

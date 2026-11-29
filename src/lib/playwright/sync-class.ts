@@ -33,6 +33,7 @@ import {
 import {
   resolveKnownLmsClassId as _resolveKnownLmsClassId,
 } from "../lms/lms-class-id-store";
+import { stripLmsHtmlToDisplayLines } from "../lms/html-text-normalizer";
 import {
   lmsHttpClient as _lmsHttpClient,
   isLmsApiReadEnabled as _isLmsApiReadEnabled,
@@ -930,19 +931,7 @@ export interface SyncClassResult {
 }
 
 function stripLmsHtmlToPlainText(rawHtml?: string | null): string {
-  return String(rawHtml || "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return stripLmsHtmlToDisplayLines(rawHtml);
 }
 
 export class ClassSyncer {
@@ -1735,6 +1724,7 @@ export class ClassSyncer {
 
     const normalizeSyncCompare = (val?: string | null): string =>
       String(val || "")
+        .replace(/[\u200B\uFEFF]/g, "")
         .replace(/^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i, "")
         .replace(/\*\*([^*\n]+)\*\*/g, "$1")
         .normalize("NFC")

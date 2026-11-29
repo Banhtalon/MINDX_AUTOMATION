@@ -32,6 +32,10 @@ import {
   isRecoverableLmsApiWriteError,
   uploadSessionCommentsViaApi,
 } from "../lms/lms-write-client";
+import {
+  normalizeLmsCommentHtmlForCompare,
+  normalizeRawPlainTextForEval,
+} from "../lms/html-text-normalizer";
 
 const safeCompetencyAreaSpecs =
   typeof COMPETENCY_AREA_SPECS !== "undefined" ? COMPETENCY_AREA_SPECS : [];
@@ -1096,6 +1100,7 @@ export class CommentSaver {
 
       const normalizeDomCandidateText = (rawStr: string): string =>
         String(rawStr || "")
+          .replace(/[\u200B\uFEFF]/g, "")
           .normalize("NFC")
           .replace(/\s+/g, " ")
           .trim()
@@ -1107,12 +1112,12 @@ export class CommentSaver {
           /^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i,
           ""
         );
-        const expectedRawNorm = commentText.normalize("NFC").replace(/\s+/g, " ").trim();
-        const expectedPlainNorm = commentText
-          .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        const expectedRawNorm = commentText
+          .replace(/[\u200B\uFEFF]/g, "")
           .normalize("NFC")
           .replace(/\s+/g, " ")
           .trim();
+        const expectedPlainNorm = normalizeRawPlainTextForEval(commentText);
         return { commentText, expectedRawNorm, expectedPlainNorm };
       };
 
@@ -1290,29 +1295,7 @@ export class CommentSaver {
       };
 
       const decodeHtmlEntitiesAndNormalizeComment = (rawStr: string): string =>
-        String(rawStr || "")
-          .replace(/<\/?(?:p|div|br|li|ul|ol|tr|h[1-6])\s*\/?>/gi, " ")
-          .replace(/<\/?(?:strong|b|em|i|u|span|a)\b[^>]*>/gi, "")
-          .replace(/<[^>]+>/g, " ")
-          .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
-          .replace(/&amp;|&#38;|&#x26;/gi, "&")
-          .replace(/&lt;|&#60;|&#x3c;/gi, "<")
-          .replace(/&gt;|&#62;|&#x3e;/gi, ">")
-          .replace(/&quot;|&#34;|&#x22;/gi, '"')
-          .replace(/&#39;|&apos;|&#x27;/gi, "'")
-          .replace(/&#(\d+);/g, (_m, dec) => {
-            const code = parseInt(dec, 10);
-            return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _m;
-          })
-          .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
-            const code = parseInt(hex, 16);
-            return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _m;
-          })
-          .normalize("NFC")
-          .replace(/\s+/g, " ")
-          .trim()
-          .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
-          .trim();
+        normalizeLmsCommentHtmlForCompare(rawStr);
 
       const toStudentLookupSlug = (rawName: string): string =>
         String(rawName || "")
@@ -1977,27 +1960,14 @@ export class CommentSaver {
               let hasClassIdentifier = false;
               let hasSessionIdentifier = false;
               let hasStudentIdentifier = false;
-              const expectedCommentRawNorm = commentText.normalize("NFC").replace(/\s+/g, " ").trim();
-              const expectedCommentPlainNorm = commentText
-                .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+              const expectedCommentRawNorm = commentText
+                .replace(/[\u200B\uFEFF]/g, "")
                 .normalize("NFC")
                 .replace(/\s+/g, " ")
                 .trim();
+              const expectedCommentPlainNorm = normalizeRawPlainTextForEval(commentText);
               const normalizeCommentPayloadText = (rawStr: string) =>
-                rawStr
-                  .replace(/<\/?(?:p|div|br|li|ul|ol)\s*\/?>/gi, " ")
-                  .replace(/<\/?(?:strong|b|em|i|u|span)\b[^>]*>/gi, "")
-                  .replace(/&nbsp;|&#160;|&#xa0;/gi, " ")
-                  .replace(/&amp;|&#38;|&#x26;/gi, "&")
-                  .replace(/&lt;|&#60;|&#x3c;/gi, "<")
-                  .replace(/&gt;|&#62;|&#x3e;/gi, ">")
-                  .replace(/&quot;|&#34;|&#x22;/gi, '"')
-                  .replace(/&#39;|&apos;|&#x27;/gi, "'")
-                  .normalize("NFC")
-                  .replace(/\s+/g, " ")
-                  .trim()
-                  .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
-                  .trim();
+                normalizeLmsCommentHtmlForCompare(rawStr);
               const isMongoObjectId = (v: string) => /^[a-f0-9]{24}$/i.test(v);
 
               const studentCommentObj =

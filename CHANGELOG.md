@@ -1,5 +1,27 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.2+ (Đợt 4)] - 2026-11-29
+> **Bản vá Nóng Sửa Triệt Để Lỗi Giả `[Read-after-Write]` Khi Lưu Nhận Xét Lớp `VT-JSA16` (Phát Sinh Từ `v3.9.2` Ngày `28/11/2026`) & Hợp Nhất Bộ Chuẩn Hóa HTML/Entity Dùng Chung Toàn Dự Án — Đạt `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (`4/4` phát hiện `F01`–`F04` CLOSED, `28/28` probe đối kháng PASS, `0` lỗi P0–P3 mở, bảo toàn `100%` SHA-256 `data/`).**
+
+### 🐛 Đã sửa & Hợp nhất (`v3.9.2+ Đợt 4`)
+- **Nguyên nhân gốc & thời điểm phát sinh (`VT-JSA16` Buổi 1 — `4/9` học viên báo lỗi giả):**
+  - Bắt đầu từ **`v3.9.2` (commit `11b782a`, ngày `28/11/2026`)** khi chuyển lưu nhận xét Buổi 1–13 sang API GraphQL thuần Node `uploadSessionCommentsViaApi`.
+  - Trước bản vá này, `normalizePlainTextForEval` (`src/lib/lms/lms-write-client.ts`) và `stripHtmlTagsToPlainText` (`src/lib/playwright/session14-eval-uploader.ts`) đổi mọi thẻ HTML kể cả thẻ định dạng nội tuyến `<strong>...</strong>` thành dấu cách `" "`, sinh khoảng trắng thừa ngay trước dấu câu `:`, `,`, `.` (như `+ <strong>Mất tập trung</strong>:` → `+ Mất tập trung :`, `<strong>Grid Placement.</strong>,` → `Grid Placement. ,`, `<strong>display Grid.</strong>.` → `display Grid. .`), khiến bước đối chiếu Read-after-Write báo lỗi giả dù MindX LMS thực tế đã lưu xong `100%`.
+- **Tạo nguồn chân lý duy nhất `[NEW] src/lib/lms/html-text-normalizer.ts` (`F04`):**
+  - `decodeHtmlEntitiesSinglePass`: giải mã HTML entity đúng 1 lượt duy nhất (ngăn double-decode `&amp;lt;` → `<`), chuẩn hóa `0x09/0x0a/0x0d/0xa0` thành dấu cách và khóa biên code point hợp lệ (`0x20..0x10ffff`, chặn surrogate `0xd800..0xdfff`) để không bao giờ văng `RangeError`.
+  - `stripHtmlTagsToPlainText` & `stripLmsHtmlToDisplayLines`: tách dòng cho thẻ khối và `<br ...>`, xóa rỗng `""` toàn bộ thẻ định dạng nội tuyến (`strong|b|em|i|u|s|strike|del|ins|mark|sub|sup|code|small|span|a|font|kbd|abbr|var|samp|cite|q|time|label|bdi|bdo|wbr`), dùng pattern thuộc tính chứa `>` trong nháy tuyến tính (chống ReDoS `0ms`), chỉ strip thẻ HTML thật (không nuốt `a < b && c > d`), và lọc ký tự rỗng vô hình `[\u200B\uFEFF]`.
+  - Tách bạch `normalizePlainTextForEval` (chuyên dùng cho **HTML**) với `normalizeRawPlainTextForEval` (chuyên dùng cho **plain text thô** chưa escape, có chuẩn hóa `NFC`) và `normalizeLmsCommentHtmlForCompare`.
+- **Đồng bộ 4 động cơ ghi/đồng bộ LMS (`F01`, `F02`, `F03`):**
+  - `src/lib/lms/lms-write-client.ts` (`F01`): chuyển các vế plain text thô sang `normalizeRawPlainTextForEval` tại `renderStudentLetterHtml` (chặn nhân đôi nội dung Thư Buổi 14 khi nhắc mã nguồn Web như `<div>`, `<section>`, `a < b && c > d`, `&lt;br&gt;`), `uploadSession14EvalViaApi`, `uploadSessionCommentsViaApi` (chống ghi thừa `UpdateSlotComment` Summary/Homework khi đã khớp `0` calls), và `normalizeExpectedCommentVariants`.
+  - `src/lib/playwright/save-comments.ts` (`F02`): thay toàn bộ `decodeHtmlEntitiesAndNormalizeComment` và `normalizeCommentPayloadText` bằng `normalizeLmsCommentHtmlForCompare`, đồng bộ lọc `[\u200B\uFEFF]` và `normalizeRawPlainTextForEval` (xóa lỗi double-decode, sót `<p class="...">`/`<code>` và `RangeError` với numeric entity vượt biên).
+  - `src/lib/playwright/sync-class.ts` (`F03`): chuyển `stripLmsHtmlToPlainText` sang `stripLmsHtmlToDisplayLines` (giữ ngắt dòng đơn `<p>A</p><p>B</p>` → `A\nB`, giải mã đủ `&#x27;`/`&#34;`/`&amp;lt;`/`&#273;` để tự phục hồi `FAILED` → `VERIFIED`) và lọc `[\u200B\uFEFF]` ở `normalizeSyncCompare`.
+  - `src/lib/playwright/session14-eval-uploader.ts`: tái xuất `stripHtmlTagsToPlainText` và dùng `normalizeRawPlainTextForEval` trong `normalizePlainText`.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.2+ Đợt 4`)
+- **Bộ kiểm thử mới (`[NEW] scripts/test-session-comments-raw-html-compare.ts`):** Bao phủ `9/9` mẫu unit (4 ca thực tế `VT-JSA16` + `F01`–`F04`), E2E Buổi 1 (`4/4 VERIFIED`, `0` ghi thừa `syncSlotMeta`, chặn `100%` ca cắt/sửa chữ thật), Checkpoint Buổi 5 (bảo toàn `LT/TH`), Buổi 14 StudentLetter Web code (`1/1 VERIFIED`, `0` nhân đôi), và `ClassSyncer` (`F03` phục hồi `FAILED` → `VERIFIED`).
+- **Toàn bộ `5/5` bộ kiểm thử + `tsc --noEmit` PASS (`exit 0`, cô lập `os.tmpdir()`):** `test-session-comments-raw-html-compare.ts`, `test-workflow-streamline-stage1.ts`, `test-workflow-streamline-stage2.ts`, `test-spck-robotics-and-lms-write-v389.ts`, `test-session14-v290.ts`, cùng `graphify update .` offline (`3.070` nodes / `11.358` edges / `109` communities).
+- **Kiểm định Độc lập `Gemini 4 Neon (XHigh)` Round 2:** **`VERDICT: GO`** (`4/4` phát hiện `F01`–`F04` CLOSED, `28/28` adversarial probes PASS gồm `5/5` negative security mutations + kiểm thử chống ReDoS `0ms`, `0` lỗi P0–P3 mở, bảo toàn `100%` SHA-256 cả 5 tệp `data/`).
+
 ## [v3.9.2+ (Đợt 3)] - 2026-11-28
 > **Nâng cấp Tự Rút Gọn 3 Tầng Cho File `.yyz`/`.zip` Quá Lớn (`> 20 MB`) Gửi MindX LMS (Chống `HTTP 413`) & Chuẩn Hóa Tiêu Đề SPCK Mẫu C Không Gắn Đuôi Buổi 12/13 + AI Tự Đặt Tên Đẹp — Đạt `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (`5/5` phát hiện `F01`–`F05` CLOSED, `0` lỗi P0–P3 mở, bảo toàn `100%` SHA-256 `data/`).**
 
