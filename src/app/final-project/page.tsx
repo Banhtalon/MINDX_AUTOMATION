@@ -338,12 +338,11 @@ export default function FinalProjectPage() {
               .toUpperCase();
           }
         } catch {}
-        const effectiveTargetSession = targetSessionNumber || urlSessionNum;
         if (!requestedClassId && urlClass && urlClass !== data.selectedClassId) {
           activeUiClassId = urlClass;
           setSelectedClassId(urlClass);
           setClasses(classList);
-          await loadClassData(urlClass, effectiveTargetSession);
+          await loadClassData(urlClass, targetSessionNumber || urlSessionNum);
           return;
         }
         if (
@@ -356,14 +355,33 @@ export default function FinalProjectPage() {
           activeUiClassId = localSavedClassId;
           setSelectedClassId(localSavedClassId);
           setClasses(classList);
-          await loadClassData(localSavedClassId, effectiveTargetSession);
+          await loadClassData(localSavedClassId, targetSessionNumber || urlSessionNum);
           return;
         }
         const resolvedClassId = requestedClassId || data.selectedClassId || "";
+        const effectiveClassId = String(resolvedClassId || "").trim().toUpperCase();
+        const urlSessionApplies = Boolean(
+          urlSessionNum && (!urlClass || urlClass === effectiveClassId)
+        );
+        const effectiveTargetSession =
+          targetSessionNumber || (urlSessionApplies ? urlSessionNum : undefined);
         if (
           reqSeq !== loadClassRequestSeq ||
           (requestedClassId && activeUiClassId && activeUiClassId !== resolvedClassId)
         ) {
+          return;
+        }
+        const apiSelectedSession = Number(
+          data.selectedSessionNumber ?? data.activeSessionNumber
+        );
+        if (
+          !targetSessionNumber &&
+          urlSessionApplies &&
+          urlSessionNum &&
+          resolvedClassId &&
+          apiSelectedSession !== urlSessionNum
+        ) {
+          await loadClassData(resolvedClassId, urlSessionNum);
           return;
         }
         activeUiClassId = resolvedClassId;
@@ -373,9 +391,6 @@ export default function FinalProjectPage() {
         }
         setSelectedClassMetaApi(data.selectedClassMeta || null);
         const matchedClass = classList.find((c) => c.classId === resolvedClassId);
-        const apiSelectedSession = Number(
-          data.selectedSessionNumber ?? data.activeSessionNumber
-        );
         const resolvedSession: 12 | 13 | 14 =
           effectiveTargetSession ||
           ([12, 13, 14].includes(apiSelectedSession)
@@ -527,15 +542,38 @@ export default function FinalProjectPage() {
   }, [loadClassData]);
 
   const handleClassChange = async (newClassId: string) => {
-    activeUiClassId = newClassId;
+    const normalizedClassId = String(newClassId || "").trim().toUpperCase();
+    activeUiClassId = normalizedClassId;
     clientDraftSequence++;
-    setSelectedClassId(newClassId);
+    setSelectedClassId(normalizedClassId);
     try {
-      if (newClassId && typeof window !== "undefined" && window.localStorage) {
-        window.localStorage.setItem(
-          "mindx_last_class_code",
-          newClassId.trim().toUpperCase()
-        );
+      if (typeof window !== "undefined") {
+        if (normalizedClassId && window.localStorage) {
+          window.localStorage.setItem(
+            "mindx_last_class_code",
+            normalizedClassId
+          );
+        }
+        if (
+          typeof window.history?.replaceState === "function" &&
+          window.location?.href
+        ) {
+          const nextUrl = new URL(window.location.href);
+          const hadStaleQuery =
+            nextUrl.searchParams.has("classId") ||
+            nextUrl.searchParams.has("classCode") ||
+            nextUrl.searchParams.has("sessionNumber");
+          if (hadStaleQuery) {
+            nextUrl.searchParams.delete("classId");
+            nextUrl.searchParams.delete("classCode");
+            nextUrl.searchParams.delete("sessionNumber");
+            window.history.replaceState(
+              window.history.state,
+              "",
+              `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`
+            );
+          }
+        }
       }
     } catch {}
     setSelectedClassMetaApi(null);
@@ -546,7 +584,7 @@ export default function FinalProjectPage() {
     setDemoScoreSourceInput("");
     setGeneratedDemoSheetUrl("");
     setExpandedRowKeys({});
-    await loadClassData(newClassId);
+    await loadClassData(normalizedClassId);
   };
 
   const handleScanTeacherClasses = async () => {
@@ -2755,7 +2793,10 @@ export default function FinalProjectPage() {
         <StudentTable workflow={workflow} />
       </div>
 
-      <SubmitBar workflow={workflow} />
+      <SubmitBar
+        workflow={workflow}
+        isSelectedClassSubstitute={isSelectedClassSubstitute}
+      />
       <FolderBrowserModal workflow={workflow} />
       <SnapshotModal workflow={workflow} />
     </div>

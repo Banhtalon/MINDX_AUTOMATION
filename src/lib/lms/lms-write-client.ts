@@ -623,8 +623,8 @@ async function fetchClassWriteContext(params: {
   let classDoc: any = null;
   const queries: Array<{ query: string; operationName: string }> = [
     { query: LMS_GET_CLASS_WRITE_CONTEXT_QUERY, operationName: "GetClassWriteContext" },
-    { query: LMS_GET_CLASS_BY_ID_SAFE_QUERY, operationName: "GetClassByIdSafe" },
     { query: LMS_GET_CLASS_BY_ID_QUERY, operationName: "GetClassById" },
+    { query: LMS_GET_CLASS_BY_ID_SAFE_QUERY, operationName: "GetClassByIdSafe" },
   ];
   let lastErr: unknown = null;
   for (const q of queries) {
@@ -1185,6 +1185,78 @@ function buildDemoAreaSummaryHtml(
     .map((q) => `<li>${escapeHtmlText(String(q.title || "").trim())}: ${Number(q.score || 0)} điểm</li>`)
     .join("");
   return `<div><p><strong>${safeTitle}:</strong><strong style='color: rgb(226, 80, 65)'> ${demoTotal} điểm</strong></p><ul>${itemsHtml}</ul></div>`;
+}
+
+function resolveRateSampleContent(
+  rates: Array<{ value?: number; commentSamples?: string[] }> | undefined,
+  rating: number
+): string {
+  if (!Array.isArray(rates)) return "";
+  const matched = rates.find((r) => Number(r?.value) === rating)?.commentSamples;
+  if (!Array.isArray(matched) || matched.length === 0) return "";
+  return matched
+    .map((s) => String(s || "").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Builds a clean, always non-empty composite HTML summary for Session 14 `studentComment.content`
+ * matching MindX LMS UI's rendered Session 14 structure (Điểm Demo + Điểm năng lực + Robotics Award).
+ */
+function buildSession14CompositeCommentHtml(params: {
+  demoHtml?: string;
+  rateEntries: Array<{
+    sectionTitle: string;
+    areaName: string;
+    grade: number;
+    content?: string;
+  }>;
+  awardSectionTitle?: string;
+  awardHtml?: string;
+  fallbackComment?: string;
+}): string {
+  const parts: string[] = [];
+  const cleanDemo = String(params.demoHtml || "").trim();
+  if (cleanDemo) {
+    parts.push(`<p><strong>Điểm Demo</strong></p>${cleanDemo}`);
+  }
+  if (params.rateEntries.length > 0) {
+    parts.push(`<p><strong>Điểm năng lực</strong></p>`);
+    const grouped = new Map<
+      string,
+      Array<{ areaName: string; grade: number; content?: string }>
+    >();
+    for (const entry of params.rateEntries) {
+      const sec = String(entry.sectionTitle || "ĐÁNH GIÁ NĂNG LỰC").trim() || "ĐÁNH GIÁ NĂNG LỰC";
+      const list = grouped.get(sec) || [];
+      list.push({ areaName: entry.areaName, grade: entry.grade, content: entry.content });
+      grouped.set(sec, list);
+    }
+    for (const [secTitle, items] of grouped.entries()) {
+      const liHtml = items
+        .map((it) => {
+          const safeName = escapeHtmlText(it.areaName || "Tiêu chí năng lực");
+          const sampleText = String(it.content || "").trim();
+          const sampleHtml = sampleText
+            ? `<p>${escapeHtmlText(sampleText).replace(/\r?\n/g, "<br/>")}</p>`
+            : "";
+          return `<li><p><strong>${safeName}:</strong> ${it.grade}/5</p>${sampleHtml}</li>`;
+        })
+        .join("");
+      parts.push(`<p><strong>${escapeHtmlText(secTitle)}</strong></p><ul>${liHtml}</ul>`);
+    }
+  }
+  const cleanAward = String(params.awardHtml || "").trim();
+  if (cleanAward) {
+    const secTitle = String(params.awardSectionTitle || "XẾP HẠNG GIẢI CỦA HỌC VIÊN").trim();
+    parts.push(`<p><strong>${escapeHtmlText(secTitle)}</strong></p><div>${cleanAward}</div>`);
+  }
+  if (parts.length > 0) {
+    return `<div style="list-style-type:circle">${parts.join("")}</div>`;
+  }
+  const existing = String(params.fallbackComment || "").trim();
+  return existing || "<p>Đánh giá cuối khóa Buổi 14</p>";
 }
 
 function resolveGivenNameForStudentLetter(fullName: string): string {
@@ -2621,6 +2693,7 @@ export async function uploadSession14EvalViaApi(options: {
         ? stuAtt.commentByAreas.find((a: any) => String(a?.type || "").toUpperCase() === "DEMO")
         : null;
       const includeDemoArea = !isSpckExempt || Boolean(cpDemoArea || existingDemoArea);
+      let demoAreaHtml = "";
       let demoQuestionsPayload: Array<{
         courseProcessDemoDetailId?: string;
         title: string;
@@ -2695,11 +2768,12 @@ export async function uploadSession14EvalViaApi(options: {
         const demoAreaName = String(
           cpDemoArea?.name || (isRobotics ? "Demo2024 | ROB" : "Demo2024")
         ).trim();
+        demoAreaHtml = buildDemoAreaSummaryHtml(demoAreaName, demoTotal, demoQuestionsPayload);
         byAreas.push({
           commentAreaId: demoCommentAreaId,
           type: "DEMO",
           grade: demoTotal,
-          content: buildDemoAreaSummaryHtml(demoAreaName, demoTotal, demoQuestionsPayload),
+          content: demoAreaHtml,
           ...(courseProcessDemoId ? { courseProcessDemoId } : {}),
           demoQuestions: demoQuestionsPayload,
         });
@@ -2762,7 +2836,13 @@ export async function uploadSession14EvalViaApi(options: {
               finalEvalTitle: s.finalEvalTitle,
             }))
           : COMPETENCY_AREA_SPECS.map((s) => ({
-              id: s.commentAreaId,
+              id:
+                isRobotics &&
+                !isLego &&
+                Array.isArray(s.aliasCommentAreaIds) &&
+                s.aliasCommentAreaIds.length > 0
+                  ? s.aliasCommentAreaIds[0]
+                  : s.commentAreaId,
               name: isRobotics && s.roboticsLabelVi ? s.roboticsLabelVi : s.labelVi,
               type: "RATE",
             }));
@@ -2772,6 +2852,12 @@ export async function uploadSession14EvalViaApi(options: {
         ? LEGO_COMPETENCY_AREA_SPECS.map((s) => s.key)
         : [...SESSION14_COMPETENCY_KEYS];
       const expectedRateChecks: Array<{ areaId: string; grade: number; key: keyof CompetencyScores }> = [];
+      const s14RateEntriesForComposite: Array<{
+        sectionTitle: string;
+        areaName: string;
+        grade: number;
+        content?: string;
+      }> = [];
       for (let idx = 0; idx < rateAreasSource.length; idx++) {
         const area = rateAreasSource[idx];
         let matchedKey = matchCompetencyKeyForArea(area.id, area.name);
@@ -2783,22 +2869,29 @@ export async function uploadSession14EvalViaApi(options: {
         }
         usedCompKeys.add(matchedKey);
         const rating = Math.min(5, Math.max(1, Math.round(Number(compScores[matchedKey]) || 4)));
-        const matchedRateSample = Array.isArray(area.rates)
-          ? area.rates.find((r) => Number(r?.value) === rating)?.commentSamples
-          : undefined;
-        const rateContent =
-          Array.isArray(matchedRateSample) && matchedRateSample.length > 0
-            ? matchedRateSample
-                .map((s) => String(s || "").trim())
-                .filter(Boolean)
-                .join("\n")
-            : "";
+        const rateContent = resolveRateSampleContent(area.rates, rating);
+        const fallbackSpec = isLego
+          ? LEGO_COMPETENCY_AREA_SPECS.find((s) => s.key === matchedKey)
+          : COMPETENCY_AREA_SPECS.find((s) => s.key === matchedKey);
+        const displayAreaName =
+          String(area.name || "").trim() ||
+          (fallbackSpec
+            ? "roboticsLabelVi" in fallbackSpec && isRobotics && fallbackSpec.roboticsLabelVi
+              ? fallbackSpec.roboticsLabelVi
+              : fallbackSpec.labelVi
+            : String(matchedKey));
+        s14RateEntriesForComposite.push({
+          sectionTitle: String(area.finalEvalTitle || "ĐÁNH GIÁ NĂNG LỰC").trim(),
+          areaName: displayAreaName,
+          grade: rating,
+          ...(rateContent ? { content: rateContent } : {}),
+        });
         expectedRateChecks.push({ areaId: area.id, grade: rating, key: matchedKey });
         byAreas.push({
           commentAreaId: area.id,
           type: "RATE",
           grade: rating,
-          content: rateContent,
+          ...(rateContent ? { content: rateContent } : {}),
           ...(area.finalEvalId ? { courseProcessFinalEvaluationId: area.finalEvalId } : {}),
           ...(area.finalEvalTitle
             ? { courseProcessFinalEvaluationTitle: area.finalEvalTitle }
@@ -2858,18 +2951,23 @@ export async function uploadSession14EvalViaApi(options: {
           demoJudgeNote: freshRow.demoJudgeNote || "",
           awardLabel: enrichedStu?.awardLabel || "",
         });
-        byAreas.push({
-          commentAreaId: expectedAwardAreaId,
-          type: "CONTENT",
-          grade: expectedAwardGrade,
-          content: expectedAwardHtml,
-          ...(contentAreaFromCp?.finalEvalId
-            ? { courseProcessFinalEvaluationId: contentAreaFromCp.finalEvalId }
-            : {}),
-          ...(contentAreaFromCp?.finalEvalTitle
-            ? { courseProcessFinalEvaluationTitle: contentAreaFromCp.finalEvalTitle }
-            : {}),
-        });
+        if (expectedAwardHtml.trim().length > 0) {
+          byAreas.push({
+            commentAreaId: expectedAwardAreaId,
+            type: "CONTENT",
+            grade: expectedAwardGrade,
+            content: expectedAwardHtml,
+            ...(contentAreaFromCp?.finalEvalId
+              ? { courseProcessFinalEvaluationId: contentAreaFromCp.finalEvalId }
+              : {}),
+            ...(contentAreaFromCp?.finalEvalTitle
+              ? { courseProcessFinalEvaluationTitle: contentAreaFromCp.finalEvalTitle }
+              : {}),
+          });
+        } else {
+          // Absent Robotics student (empty award/demo/note): never emit CONTENT area with content: ""
+          expectedAwardAreaId = "";
+        }
       } else if (shouldEmitExplicitCodingAwardArea) {
         expectedAwardAreaId = String(
           contentAreaFromCp?.id || existingContentArea?.commentAreaId
@@ -2905,6 +3003,17 @@ export async function uploadSession14EvalViaApi(options: {
         );
       }
 
+      const session14CompositeCommentHtml = buildSession14CompositeCommentHtml({
+        demoHtml: demoAreaHtml,
+        rateEntries: s14RateEntriesForComposite,
+        awardSectionTitle:
+          contentAreaFromCp?.finalEvalTitle ||
+          contentAreaFromCp?.name ||
+          "XẾP HẠNG GIẢI CỦA HỌC VIÊN",
+        awardHtml: expectedAwardHtml,
+        fallbackComment: String(stuAtt.comment || ""),
+      });
+
       // Mutate Slot Comment (`UpdateSlotComment`)
       await runLmsWriteGql<any>({
         query: LMS_UPDATE_SLOT_COMMENT_MUTATION,
@@ -2918,7 +3027,7 @@ export async function uploadSession14EvalViaApi(options: {
             studentComment: {
               studentAttendanceId: String(stuAtt._id),
               studentId: lmsStudentId,
-              content: String(stuAtt.comment || ""),
+              content: session14CompositeCommentHtml,
               byAreas,
             },
           },
@@ -3289,7 +3398,10 @@ function cloneAreaForUpdateSlotComment(area: any): Record<string, unknown> {
     out.grade = Number(area.grade);
   }
   if (area.content !== undefined && area.content !== null) {
-    out.content = String(area.content);
+    const contentStr = String(area.content);
+    if (contentStr.trim().length > 0) {
+      out.content = contentStr;
+    }
   }
   if (area.courseProcessDemoId) {
     out.courseProcessDemoId = String(area.courseProcessDemoId);
@@ -3344,17 +3456,27 @@ function cloneAreaForUpdateSlotComment(area: any): Record<string, unknown> {
   return out;
 }
 
+interface CourseAreaMeta {
+  id: string;
+  name: string;
+  type: string;
+  evalId?: string;
+  evalTitle?: string;
+  rates?: Array<{ value?: number; commentSamples?: string[] }>;
+  source: "checkpoint-exact" | "checkpoint" | "final";
+}
+
+const COURSE_AREA_META_PRIORITY: Record<CourseAreaMeta["source"], number> = {
+  final: 1,
+  checkpoint: 2,
+  "checkpoint-exact": 3,
+};
+
 function collectCourseProcessAreaMetaMap(
   classDoc: any,
   sessionNumber?: number
-): Map<
-  string,
-  { id: string; name: string; type: string; evalId?: string; evalTitle?: string }
-> {
-  const map = new Map<
-    string,
-    { id: string; name: string; type: string; evalId?: string; evalTitle?: string }
-  >();
+): Map<string, CourseAreaMeta> {
+  const map = new Map<string, CourseAreaMeta>();
   const processes = classDoc?.courseProcess
     ? [classDoc.courseProcess]
     : Array.isArray(classDoc?.courseProcesses)
@@ -3363,7 +3485,24 @@ function collectCourseProcessAreaMetaMap(
         ? [classDoc.courseProcesses]
         : [];
 
-  const registerEvalList = (evalList: any[], overwrite = true) => {
+  const registerArea = (entry: CourseAreaMeta) => {
+    const key = entry.id.toLowerCase();
+    const prev = map.get(key);
+    if (prev) {
+      const prevPri = COURSE_AREA_META_PRIORITY[prev.source];
+      const nextPri = COURSE_AREA_META_PRIORITY[entry.source];
+      if (nextPri < prevPri) return;
+      if (nextPri === prevPri && entry.source !== "checkpoint-exact") return;
+    }
+    const resolvedRates =
+      Array.isArray(entry.rates) && entry.rates.length > 0 ? entry.rates : prev?.rates;
+    map.set(key, {
+      ...entry,
+      ...(resolvedRates ? { rates: resolvedRates } : {}),
+    });
+  };
+
+  const registerEvalList = (evalList: any[], source: CourseAreaMeta["source"]) => {
     for (const ev of evalList) {
       const evalId = ev?.id ? String(ev.id) : undefined;
       const evalTitle = ev?.title ? String(ev.title) : undefined;
@@ -3371,14 +3510,14 @@ function collectCourseProcessAreaMetaMap(
       for (const ca of areas) {
         const id = String(ca?.id || ca?._id || "").trim();
         if (!id) continue;
-        const key = id.toLowerCase();
-        if (!overwrite && map.has(key)) continue;
-        map.set(key, {
+        registerArea({
           id,
           name: String(ca?.name || ca?.title || ""),
           type: String(ca?.type || "").toUpperCase(),
           evalId,
           evalTitle,
+          rates: Array.isArray(ca?.rates) ? ca.rates : undefined,
+          source,
         });
       }
     }
@@ -3387,10 +3526,10 @@ function collectCourseProcessAreaMetaMap(
   for (const cp of processes) {
     if (!cp || typeof cp !== "object") continue;
     if (Array.isArray(cp?.finalSession?.finalEvaluations)) {
-      registerEvalList(cp.finalSession.finalEvaluations, true);
+      registerEvalList(cp.finalSession.finalEvaluations, "final");
     }
     if (Array.isArray(cp?.checkpointEvaluations)) {
-      registerEvalList(cp.checkpointEvaluations, true);
+      registerEvalList(cp.checkpointEvaluations, "checkpoint-exact");
     }
     if (Array.isArray(cp?.checkpointSessions)) {
       // Prioritize checkpointSessions matching the target sessionNumber so CP2 never overwrites CP1 evalIds
@@ -3404,19 +3543,22 @@ function collectCourseProcessAreaMetaMap(
       for (const cs of orderedSessions) {
         const isExactSession =
           sessionNumber === undefined || Number(cs?.session) === sessionNumber;
+        const cpSource: CourseAreaMeta["source"] = isExactSession
+          ? "checkpoint-exact"
+          : "checkpoint";
         if (Array.isArray(cs?.evaluations)) {
-          registerEvalList(cs.evaluations, isExactSession);
+          registerEvalList(cs.evaluations, cpSource);
         }
         if (Array.isArray(cs?.otherComments)) {
           for (const oc of cs.otherComments) {
             const id = String(oc?.id || oc?._id || "").trim();
             if (!id) continue;
-            const key = id.toLowerCase();
-            if (!isExactSession && map.has(key)) continue;
-            map.set(key, {
+            registerArea({
               id,
               name: String(oc?.name || oc?.title || ""),
               type: String(oc?.type || "").toUpperCase(),
+              rates: Array.isArray(oc?.rates) ? oc.rates : undefined,
+              source: cpSource,
             });
           }
         }
@@ -3425,15 +3567,57 @@ function collectCourseProcessAreaMetaMap(
     if (Array.isArray(cp?.checkpoints)) {
       for (const ck of cp.checkpoints) {
         if (Array.isArray(ck?.checkpointEvaluations)) {
-          registerEvalList(ck.checkpointEvaluations, false);
+          registerEvalList(ck.checkpointEvaluations, "checkpoint");
         }
         if (Array.isArray(ck?.evaluations)) {
-          registerEvalList(ck.evaluations, false);
+          registerEvalList(ck.evaluations, "checkpoint");
         }
       }
     }
   }
   return map;
+}
+
+function resolveCheckpointRateAreaMeta(params: {
+  spec: (typeof COMPETENCY_AREA_SPECS)[number] | (typeof LEGO_COMPETENCY_AREA_SPECS)[number];
+  courseAreaMetaMap: Map<string, CourseAreaMeta>;
+  isRoboticsClass: boolean;
+  isLegoClass: boolean;
+  usedAreaIds: Set<string>;
+}): CourseAreaMeta | undefined {
+  const { spec, courseAreaMetaMap, isRoboticsClass, isLegoClass, usedAreaIds } = params;
+  const aliases: string[] =
+    "aliasCommentAreaIds" in spec && Array.isArray(spec.aliasCommentAreaIds)
+      ? [...spec.aliasCommentAreaIds]
+      : [];
+  // For VEX Robotics (non-LEGO), prefer alias [ROB-ĐNL] IDs before Coding IDs in the same priority tier.
+  const candidateIds =
+    isRoboticsClass && !isLegoClass && aliases.length > 0
+      ? [...aliases, spec.commentAreaId]
+      : [spec.commentAreaId, ...aliases];
+
+  const isEligible = (
+    m: CourseAreaMeta | undefined,
+    tier: CourseAreaMeta["source"]
+  ): m is CourseAreaMeta =>
+    Boolean(
+      m && m.source === tier && m.type === "RATE" && !usedAreaIds.has(m.id.toLowerCase())
+    );
+
+  const tiers: Array<CourseAreaMeta["source"]> = ["checkpoint-exact", "checkpoint", "final"];
+  for (const tier of tiers) {
+    for (const cid of candidateIds) {
+      const hit = courseAreaMetaMap.get(cid.toLowerCase());
+      if (isEligible(hit, tier)) return hit;
+    }
+    for (const meta of courseAreaMetaMap.values()) {
+      if (!isEligible(meta, tier)) continue;
+      if (matchCompetencyKeyForArea(meta.id, meta.name) === spec.key) {
+        return meta;
+      }
+    }
+  }
+  return undefined;
 }
 
 function slotHasCheckpointOrCompetencyAreas(slot: any): boolean {
@@ -3825,6 +4009,9 @@ export async function uploadSessionCommentsViaApi(
     stageInfo.isLego ||
       isLegoRoboticsClassCodePure(classCode, String(classDoc?.course?.name || ""))
   );
+  const isRoboticsClass = Boolean(
+    stageInfo.isRobotics || isLegoClass || isRoboticsClassCode(classCode)
+  );
 
   if (isCheckpointSession || slotHasCheckpointOrCompetencyAreas(targetSlot)) {
     targetSlot = await enrichCheckpointSlotDetailsIfNeeded({
@@ -4206,6 +4393,7 @@ export async function uploadSessionCommentsViaApi(
         }
 
         const seenCompKeys = new Set<keyof CompetencyScores>();
+        const usedRateAreaIds = new Set<string>();
         for (const area of existingAreas) {
           if (!area || typeof area !== "object") continue;
           const areaType = String(area?.type || "").toUpperCase();
@@ -4251,6 +4439,7 @@ export async function uploadSessionCommentsViaApi(
           }
 
           if (areaType === "RATE") {
+            if (areaId) usedRateAreaIds.add(areaId.toLowerCase());
             const matchedKey = matchCompetencyKeyForArea(areaId, areaTitle);
             if (matchedKey && activeKeySet.has(matchedKey) && !seenCompKeys.has(matchedKey)) {
               seenCompKeys.add(matchedKey);
@@ -4259,7 +4448,15 @@ export async function uploadSessionCommentsViaApi(
                 : clampCompetencyRating(area?.grade, 4);
               const updatedRate = cloneAreaForUpdateSlotComment(area);
               updatedRate.grade = nextGrade;
-              if (updatedRate.content === undefined) updatedRate.content = "";
+              const rateContent = resolveRateSampleContent(meta?.rates, nextGrade);
+              if (rateContent) {
+                updatedRate.content = rateContent;
+              } else if (
+                Number(area?.grade) !== nextGrade ||
+                !String(updatedRate.content || "").trim()
+              ) {
+                delete updatedRate.content;
+              }
               nextByAreas.push(updatedRate);
               expectedRateChecks.push({
                 areaId,
@@ -4292,18 +4489,37 @@ export async function uploadSessionCommentsViaApi(
           for (const spec of activeSpecs) {
             if (seenCompKeys.has(spec.key)) continue;
             seenCompKeys.add(spec.key);
-            const metaFromCourse = courseAreaMetaMap.get(spec.commentAreaId.toLowerCase());
+            const metaFromCourse = resolveCheckpointRateAreaMeta({
+              spec,
+              courseAreaMetaMap,
+              isRoboticsClass,
+              isLegoClass,
+              usedAreaIds: usedRateAreaIds,
+            });
             const rating = clampCompetencyRating(desiredCompScores[spec.key], 4);
-            const rateAreaId = metaFromCourse?.id || spec.commentAreaId;
+            const fallbackAreaId =
+              isRoboticsClass &&
+              !isLegoClass &&
+              "aliasCommentAreaIds" in spec &&
+              Array.isArray(spec.aliasCommentAreaIds) &&
+              spec.aliasCommentAreaIds.length > 0
+                ? spec.aliasCommentAreaIds[0]
+                : spec.commentAreaId;
+            const rateAreaId = metaFromCourse?.id || fallbackAreaId;
+            usedRateAreaIds.add(rateAreaId.toLowerCase());
+            const rateContent = resolveRateSampleContent(metaFromCourse?.rates, rating);
+            const hasCheckpointEvalMeta =
+              metaFromCourse?.source === "checkpoint-exact" ||
+              metaFromCourse?.source === "checkpoint";
             nextByAreas.push({
               commentAreaId: rateAreaId,
               type: "RATE",
               grade: rating,
-              content: "",
-              ...(metaFromCourse?.evalId
+              ...(rateContent ? { content: rateContent } : {}),
+              ...(hasCheckpointEvalMeta && metaFromCourse?.evalId
                 ? { courseProcessCheckpointEvaluationId: metaFromCourse.evalId }
                 : {}),
-              ...(metaFromCourse?.evalTitle
+              ...(hasCheckpointEvalMeta && metaFromCourse?.evalTitle
                 ? { courseProcessCheckpointEvaluationTitle: metaFromCourse.evalTitle }
                 : {}),
             });
@@ -4316,22 +4532,36 @@ export async function uploadSessionCommentsViaApi(
         }
 
         if (!updatedGeneralAreaId) {
-          for (const meta of courseAreaMetaMap.values()) {
-            if (
-              meta.type === "CONTENT" &&
-              /đánh giá chung|nhận xét chung|general\s*assessment/i.test(meta.name)
-            ) {
-              updatedGeneralAreaId = meta.id;
-              nextByAreas.push({
-                commentAreaId: meta.id,
-                type: "CONTENT",
-                grade: 0,
-                content: commentHtml,
-                ...(meta.evalId ? { courseProcessCheckpointEvaluationId: meta.evalId } : {}),
-                ...(meta.evalTitle ? { courseProcessCheckpointEvaluationTitle: meta.evalTitle } : {}),
-              });
-              break;
+          const tiers: Array<CourseAreaMeta["source"]> = [
+            "checkpoint-exact",
+            "checkpoint",
+            "final",
+          ];
+          for (const tier of tiers) {
+            for (const meta of courseAreaMetaMap.values()) {
+              if (
+                meta.source === tier &&
+                meta.type === "CONTENT" &&
+                /đánh giá chung|nhận xét chung|general\s*assessment/i.test(meta.name)
+              ) {
+                updatedGeneralAreaId = meta.id;
+                const hasCpEvalMeta = meta.source !== "final";
+                nextByAreas.push({
+                  commentAreaId: meta.id,
+                  type: "CONTENT",
+                  grade: 0,
+                  content: commentHtml,
+                  ...(hasCpEvalMeta && meta.evalId
+                    ? { courseProcessCheckpointEvaluationId: meta.evalId }
+                    : {}),
+                  ...(hasCpEvalMeta && meta.evalTitle
+                    ? { courseProcessCheckpointEvaluationTitle: meta.evalTitle }
+                    : {}),
+                });
+                break;
+              }
             }
+            if (updatedGeneralAreaId) break;
           }
         }
 
@@ -4477,7 +4707,14 @@ export async function uploadSessionCommentsViaApi(
             );
             return matchCompetencyKeyForArea(aid, aName) === chk.key;
           });
-          if (!actArea || Number(actArea.grade) !== chk.grade) {
+          const rawGrade = actArea?.grade;
+          const hasValidGrade =
+            rawGrade !== null &&
+            rawGrade !== undefined &&
+            typeof rawGrade !== "boolean" &&
+            String(rawGrade).trim() !== "" &&
+            Number.isFinite(Number(rawGrade));
+          if (!actArea || !hasValidGrade || Number(rawGrade) !== chk.grade) {
             throw new LmsWriteStrictError(
               `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) đọc lại từ LMS không khớp cho '${fullName}'.`
             );

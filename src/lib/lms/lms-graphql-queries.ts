@@ -240,6 +240,9 @@ export const LMS_GET_CLASS_BY_ID_SAFE_QUERY = `
         id
         name
       }
+      centre {
+        id
+      }
       teachers {
         role {
           name
@@ -332,6 +335,9 @@ export const LMS_GET_CLASS_BY_ID_MINIMAL_QUERY = `
         id
         name
       }
+      centre {
+        id
+      }
       teachers {
         role {
           name
@@ -380,6 +386,9 @@ export const LMS_CLASS_FIELD_BY_ID_QUERY = `
       course {
         id
         name
+      }
+      centre {
+        id
       }
       teachers {
         role {
@@ -472,6 +481,9 @@ export const LMS_CLASS_FIELD_BY_ID_MINIMAL_QUERY = `
       course {
         id
         name
+      }
+      centre {
+        id
       }
       teachers {
         role {
@@ -813,6 +825,10 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
               id
               name
               type
+              rates {
+                value
+                commentSamples
+              }
             }
           }
           otherComments {

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 import {
   normalizeTeachingProjectTasks,
   teachingProjectRepo,
@@ -24,11 +25,25 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const substituteMeta = getSubstituteClassMeta(classCode);
+    if (substituteMeta?.isSubstitute) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Tiến độ Dự án Teaching của giáo viên chính.",
+        },
+        { status: 403 }
+      );
+    }
+
     let updates: Array<{
       taskId: number;
       studentId: number;
       progressPercent: number;
     }> = [];
+    let responseEffectiveMilestoneCount: number | undefined;
+    let responseTotalTaskCount: number | undefined;
 
     if (body?.updates !== undefined) {
       if (!Array.isArray(body.updates) || body.updates.length === 0) {
@@ -164,21 +179,33 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      const validExistingTasks = tasks.filter(
-        (t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0
-      );
+      const validExistingTasks = tasks
+        .filter((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0)
+        .sort((a, b) => Number(a.slotIndex || 0) - Number(b.slotIndex || 0));
       const validExistingWeightSum = validExistingTasks.reduce(
         (sum, t) => sum + (Number(t.weightPercent) || 0),
         0
       );
       const useCompactFullWeightTasks =
-        validExistingTasks.length > 0 && validExistingWeightSum >= 99;
+        validExistingTasks.length > 0 &&
+        validExistingTasks.length < 5 &&
+        validExistingWeightSum >= 99;
       const targetTasks = useCompactFullWeightTasks ? validExistingTasks : tasks;
       const effectiveMilestoneCount = useCompactFullWeightTasks
-        ? milestoneCount >= 5
+        ? milestoneCount <= 0
+          ? 0
+          : milestoneCount >= 5
           ? validExistingTasks.length
-          : Math.min(validExistingTasks.length, milestoneCount)
+          : Math.min(
+              validExistingTasks.length,
+              Math.max(
+                1,
+                Math.round((milestoneCount / 5) * validExistingTasks.length)
+              )
+            )
         : milestoneCount;
+      responseEffectiveMilestoneCount = effectiveMilestoneCount;
+      responseTotalTaskCount = targetTasks.length;
 
       for (let i = 0; i < targetTasks.length; i++) {
         const t = targetTasks[i];
@@ -261,6 +288,12 @@ export async function POST(request: NextRequest) {
       success: true,
       updatedCount: res.updatedCount,
       progress: res.progress,
+      ...(responseEffectiveMilestoneCount !== undefined
+        ? {
+            effectiveMilestoneCount: responseEffectiveMilestoneCount,
+            totalTaskCount: responseTotalTaskCount,
+          }
+        : {}),
     });
   } catch (err: any) {
     return NextResponse.json(

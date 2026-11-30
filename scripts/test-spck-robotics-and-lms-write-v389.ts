@@ -1308,7 +1308,20 @@ async function main() {
             if (p.summary !== undefined) slot.summary = p.summary;
             if (p.homework !== undefined) slot.homework = p.homework;
             if (p.studentComment) {
+              if (
+                typeof p.studentComment.content !== "string" ||
+                p.studentComment.content.trim() === ""
+              ) {
+                res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+                return;
+              }
               const areas = p.studentComment.byAreas || [];
+              for (const area of areas) {
+                if (area?.content !== undefined && String(area.content).trim() === "") {
+                  res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+                  return;
+                }
+              }
               const demoArea = areas.find((a: any) => a.type === "DEMO");
               if (demoArea && Array.isArray(demoArea.demoQuestions)) {
                 for (const dq of demoArea.demoQuestions) {
@@ -1556,6 +1569,19 @@ async function main() {
         `Eval Buổi 14 SEMIA05 phải VERIFIED qua API thuần! err=${semiaEvalRes.results[0]?.errorMessage}`
       );
       const savedSemiaAtt = semiaLiveClassDoc.slots[13].studentAttendance[0];
+      assert.ok(
+        typeof savedSemiaAtt.comment === "string" &&
+          savedSemiaAtt.comment.includes("Điểm Demo") &&
+          savedSemiaAtt.comment.includes("Demo2024 | ROB") &&
+          savedSemiaAtt.comment.includes("Điểm năng lực") &&
+          savedSemiaAtt.comment.includes("XẾP HẠNG GIẢI CỦA HỌC VIÊN"),
+        `studentComment.content Buổi 14 phải là HTML tổng hợp non-empty! actual=${savedSemiaAtt.comment}`
+      );
+      assert.strictEqual(
+        savedSemiaAtt.commentByAreas.some((a: any) => a.content !== undefined && String(a.content).trim() === ""),
+        false,
+        "Không được phép gửi bất kỳ byAreas[].content rỗng nào lên MindX LMS!"
+      );
       const savedDemo = savedSemiaAtt.commentByAreas.find((a: any) => a.type === "DEMO");
       assert.ok(savedDemo && savedDemo.content.includes("Demo2024 | ROB"), "DEMO area phải có HTML tóm tắt điểm Demo");
       assert.strictEqual(savedDemo.demoQuestions.every((q: any) => typeof q.result === "boolean"), true);
@@ -1935,6 +1961,251 @@ async function main() {
         assert.strictEqual(macroStuName, "An", "F05: Macro @studentName rỗng trước đó phải được điền lại thành 'An'!");
       } finally {
         await new Promise<void>((resolve) => advServer.close(() => resolve()));
+      }
+
+      // E1) Bug A1 regression: Absent Robotics student (no awardRanking, demoTotal=0, no judgeNote)
+      //     MUST pass strict `content must not be empty` check and NEVER emit a CONTENT area with content: ""
+      const semiaAbsentStuId = "69b579ba63c93e1e6f992b78";
+      semiaLiveClassDoc.students.push({
+        activeInClass: true,
+        student: { id: semiaAbsentStuId, fullName: "Lê Gia Minh" },
+      });
+      semiaLiveClassDoc.slots[13].studentAttendance.push({
+        _id: `semia_sa_14_${semiaAbsentStuId}`,
+        status: "ABSENT",
+        comment: null,
+        student: { id: semiaAbsentStuId, fullName: "Lê Gia Minh" },
+        commentByAreas: [],
+      });
+      studentRepo.upsert({
+        classId: semiaCls,
+        studentId: semiaAbsentStuId,
+        fullName: "Lê Gia Minh",
+        isActive: 1,
+      });
+      session14EvalRepo.saveDraft({
+        classId: semiaCls,
+        studentId: semiaAbsentStuId,
+        competencyScores: {
+          knowledgeInClass: 3,
+          knowledgeSelfStudy: 3,
+          skillCommunication: 3,
+          skillComputerUse: 3,
+          skillProblemSolving: 3,
+          skillCreativity: 3,
+          skillComputational: 3,
+          attitudeHomework: 3,
+          attitudeInClass: 3,
+        },
+        demoScores: {
+          algorithm: 0,
+          creativity: 0,
+          communication: 0,
+          problemSolving: 0,
+          computerSkills: 0,
+        },
+        learnedFromMindx: "- **Điểm Demo:** 0 điểm\n- **Điểm Năng lực:** 3 điểm\nHọc viên nghỉ buổi báo cáo Demo.",
+        suggestionsFromMindx: "Cần sắp xếp thi bù Demo.",
+        futureDirection: "Tiếp tục Robotics sau khi hoàn thành đánh giá.",
+        awardRanking: "",
+        awardRankGrade: null,
+        demoJudgeNote: "",
+      });
+      assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaAbsentStuId).success, true);
+      const absentEvalRes = await writeMod.uploadSession14EvalViaApi({
+        classId: semiaCls,
+        studentIds: [semiaAbsentStuId],
+        uploadClassSummary: false,
+        lmsClassIdOverride: semiaLmsId,
+        graphqlEndpoint: strictGqlUrl,
+      });
+      assert.strictEqual(
+        absentEvalRes.verifiedCount,
+        1,
+        `A1: Học viên Robotics vắng mặt phải VERIFIED không lỗi empty content! err=${absentEvalRes.results[0]?.errorMessage}`
+      );
+      const savedAbsentAtt = semiaLiveClassDoc.slots[13].studentAttendance.find(
+        (a: any) => a.student.id === semiaAbsentStuId
+      );
+      assert.ok(
+        typeof savedAbsentAtt?.comment === "string" && savedAbsentAtt.comment.includes("Điểm năng lực"),
+        "A1: Học viên Robotics vắng vẫn phải có studentComment.content non-empty HTML"
+      );
+      assert.strictEqual(
+        savedAbsentAtt.commentByAreas.some((a: any) => String(a.type || "").toUpperCase() === "CONTENT"),
+        false,
+        "A1: Học viên Robotics vắng không được emit vùng CONTENT rỗng!"
+      );
+
+      // E2) Bug A8 regression: `GetClassByIdSafe` & `AdminGetClassFieldById` include `centre { id }`,
+      //     AND `fetchClassWriteContext` tries `GetClassById` BEFORE `GetClassByIdSafe` preserving `classSiteId`
+      const gqlQueriesMod = await import("../src/lib/lms/lms-graphql-queries");
+      assert.ok(
+        /\bcentre\s*\{\s*id\b/.test(gqlQueriesMod.LMS_GET_CLASS_BY_ID_SAFE_QUERY),
+        "A8: LMS_GET_CLASS_BY_ID_SAFE_QUERY bắt buộc phải select `centre { id }`"
+      );
+      assert.ok(
+        /\bcentre\s*\{\s*id\b/.test(gqlQueriesMod.LMS_CLASS_FIELD_BY_ID_QUERY),
+        "A8: LMS_CLASS_FIELD_BY_ID_QUERY bắt buộc phải select `centre { id }`"
+      );
+
+      let fbFailGetClassById = false;
+      const fbOps: string[] = [];
+      let fbCapturedClassSiteId: string | undefined;
+      const fbSafeDoc = JSON.parse(JSON.stringify(semiaLiveClassDoc));
+      delete fbSafeDoc.courseProcess;
+      delete fbSafeDoc.courseProcessId;
+      const fbLetters = new Map<string, any>();
+      const fallbackServer = http.createServer(async (req, res) => {
+        const b = await readRequestBody(req);
+        const parsed = JSON.parse(b.toString("utf8") || "{}");
+        const op = String(parsed.operationName || "");
+        const qStr = String(parsed.query || "");
+        const vars = parsed.variables || {};
+        res.writeHead(200, { "content-type": "application/json" });
+        if (op === "GetClassWriteContext") {
+          fbOps.push(op);
+          res.end(JSON.stringify({ errors: [{ message: "Simulated write-context schema error" }] }));
+          return;
+        }
+        if (op === "GetClassById") {
+          fbOps.push(op);
+          if (fbFailGetClassById) {
+            res.end(JSON.stringify({ errors: [{ message: "Simulated GetClassById error" }] }));
+            return;
+          }
+          res.end(JSON.stringify({ data: { classesById: fbSafeDoc } }));
+          return;
+        }
+        if (op === "GetClassByIdSafe") {
+          fbOps.push(op);
+          const hasCentreId = /\bcentre\s*\{\s*id\b/.test(qStr);
+          const outDoc = hasCentreId ? fbSafeDoc : { ...fbSafeDoc, centre: undefined };
+          res.end(JSON.stringify({ data: { classesById: outDoc } }));
+          return;
+        }
+        if (op === "UpdateSlotComment") {
+          const p = vars.payload || {};
+          fbCapturedClassSiteId = p.classSiteId;
+          if (p.studentComment) {
+            if (typeof p.studentComment.content !== "string" || p.studentComment.content.trim() === "") {
+              res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+              return;
+            }
+            for (const area of p.studentComment.byAreas || []) {
+              if (area?.content !== undefined && String(area.content).trim() === "") {
+                res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+                return;
+              }
+            }
+            const att = fbSafeDoc.slots[13].studentAttendance.find(
+              (a: any) => a._id === p.studentComment.studentAttendanceId
+            );
+            if (att) {
+              att.comment = p.studentComment.content;
+              att.commentByAreas = p.studentComment.byAreas || [];
+            }
+          }
+          res.end(JSON.stringify({ data: { classes: { updateSlotComment: fbSafeDoc } } }));
+          return;
+        }
+        if (op === "FindOneByCriteria") {
+          const hit = fbLetters.get("FB_LTR") || null;
+          res.end(JSON.stringify({ data: { findOneByCriteria: hit } }));
+          return;
+        }
+        if (op === "GetEmailTemplates") {
+          res.end(
+            JSON.stringify({
+              data: {
+                emailTemplates: {
+                  data: [
+                    {
+                      id: "668d61652c6e5831186bffa7",
+                      systemCode: "StudentLetter",
+                      name: "Thư từ MindX",
+                      content: "<div>@learnedFromMindx @suggestionsFromMindx @futureDirection</div>",
+                      isActive: true,
+                    },
+                  ],
+                },
+              },
+            })
+          );
+          return;
+        }
+        if (op === "CreateStudentLetters" || op === "UpdateStudentLetters") {
+          const rec = { id: "ltr_fb_1", status: "DRAFT", ...vars.payload };
+          fbLetters.set("FB_LTR", rec);
+          res.end(
+            JSON.stringify({
+              data: {
+                studentLetters: op === "CreateStudentLetters" ? { create: rec } : { update: rec },
+              },
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ errors: [{ message: `Unexpected fb op ${op}` }] }));
+      });
+      await new Promise<void>((resolve) => fallbackServer.listen(0, "127.0.0.1", resolve));
+      const fbUrl = `http://127.0.0.1:${(fallbackServer.address() as { port: number }).port}/graphql`;
+      try {
+        // Case 1: GetClassWriteContext fails -> MUST try GetClassById BEFORE GetClassByIdSafe
+        fbOps.length = 0;
+        fbFailGetClassById = false;
+        fbCapturedClassSiteId = undefined;
+        session14EvalRepo.saveDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          futureDirection: "Kiểm tra A8 fallback GetClassById ưu tiên trước Safe.",
+        });
+        assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+        const fbRes1 = await writeMod.uploadSession14EvalViaApi({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          uploadClassSummary: false,
+          lmsClassIdOverride: semiaLmsId,
+          graphqlEndpoint: fbUrl,
+        });
+        assert.strictEqual(fbRes1.verifiedCount, 1, `A8 Case 1 phải VERIFIED! err=${fbRes1.results[0]?.errorMessage}`);
+        assert.deepStrictEqual(
+          fbOps.slice(0, 2),
+          ["GetClassWriteContext", "GetClassById"],
+          `A8: fetchClassWriteContext phải thử GetClassById trước GetClassByIdSafe! ops=${JSON.stringify(fbOps)}`
+        );
+        assert.strictEqual(fbCapturedClassSiteId, "644346f794300678908f79bc", "A8 Case 1: phải giữ nguyên classSiteId!");
+
+        // Case 2: Both GetClassWriteContext & GetClassById fail -> GetClassByIdSafe MUST preserve centre.id (classSiteId)
+        fbOps.length = 0;
+        fbFailGetClassById = true;
+        fbCapturedClassSiteId = undefined;
+        session14EvalRepo.saveDraft({
+          classId: semiaCls,
+          studentId: semiaStuId,
+          futureDirection: "Kiểm tra A8 fallback GetClassByIdSafe giữ centre.id.",
+        });
+        assert.strictEqual(session14EvalRepo.approveDraft(semiaCls, semiaStuId).success, true);
+        const fbRes2 = await writeMod.uploadSession14EvalViaApi({
+          classId: semiaCls,
+          studentIds: [semiaStuId],
+          uploadClassSummary: false,
+          lmsClassIdOverride: semiaLmsId,
+          graphqlEndpoint: fbUrl,
+        });
+        assert.strictEqual(fbRes2.verifiedCount, 1, `A8 Case 2 phải VERIFIED! err=${fbRes2.results[0]?.errorMessage}`);
+        assert.deepStrictEqual(
+          fbOps.slice(0, 3),
+          ["GetClassWriteContext", "GetClassById", "GetClassByIdSafe"],
+          `A8: Thứ tự fallback phải là WriteContext -> GetClassById -> GetClassByIdSafe! ops=${JSON.stringify(fbOps)}`
+        );
+        assert.strictEqual(
+          fbCapturedClassSiteId,
+          "644346f794300678908f79bc",
+          "A8 Case 2: GetClassByIdSafe bắt buộc phải trả centre.id để gửi classSiteId!"
+        );
+      } finally {
+        await new Promise<void>((resolve) => fallbackServer.close(() => resolve()));
       }
     } finally {
       await new Promise<void>((resolve) => strictServer.close(() => resolve()));

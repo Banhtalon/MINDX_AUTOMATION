@@ -1875,6 +1875,7 @@ export class ClassSyncer {
 
       let slotHasVerifiedStudent = false;
       const verifiedStudentIdsInSlot = new Set<string>();
+      const explicitPresentOrLateStudentIdsInSlot = new Set<string>();
 
       for (const att of attendances) {
         if (!att || typeof att !== "object") continue;
@@ -1899,6 +1900,11 @@ export class ClassSyncer {
             : rawStatus === "ATTENDED" || rawStatus === "PRESENT"
             ? "PRESENT"
             : "UNKNOWN";
+        if (lmsAttendance === "PRESENT" || lmsAttendance === "LATE") {
+          explicitPresentOrLateStudentIdsInSlot.add(studentId);
+        } else if (lmsAttendance === "ABSENT") {
+          explicitPresentOrLateStudentIdsInSlot.delete(studentId);
+        }
 
         const areas: any[] = Array.isArray(att.commentByAreas) ? att.commentByAreas : [];
         const contentAreas = areas
@@ -2392,7 +2398,13 @@ export class ClassSyncer {
       if (slotHasVerifiedStudent) {
         if (preferLmsVerified) {
           for (const st of students) {
-            if (!st.isActive || verifiedStudentIdsInSlot.has(st.studentId)) continue;
+            if (
+              !st.isActive ||
+              verifiedStudentIdsInSlot.has(st.studentId) ||
+              explicitPresentOrLateStudentIdsInSlot.has(st.studentId)
+            ) {
+              continue;
+            }
             const existingFb = selectFbStmt.get(classId, sessionId, st.studentId) as
               | {
                   status?: string;

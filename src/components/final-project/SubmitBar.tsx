@@ -14,9 +14,13 @@ import { getSessionSlotDisplay, SpckWorkflowController } from "./useSpckWorkflow
 
 export interface SubmitBarProps {
   workflow: SpckWorkflowController;
+  isSelectedClassSubstitute?: boolean;
 }
 
-export function SubmitBar({ workflow }: SubmitBarProps) {
+export function SubmitBar({
+  workflow,
+  isSelectedClassSubstitute: isSelectedClassSubstituteProp,
+}: SubmitBarProps) {
   const {
     rows,
     students,
@@ -29,6 +33,7 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
     teachingProgressPushState,
     skippedUnreadyByStudent,
     isSpckExemptClass,
+    isSelectedClassSubstitute: workflowIsSubstitute = false,
     session14ComboStatus,
     uploadingS14EvalLms,
     isAnyOperationBusy,
@@ -38,6 +43,10 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
     selectedClassId,
     setLastSubmissionSummary,
   } = workflow;
+
+  const isSubstituteClass = Boolean(
+    isSelectedClassSubstituteProp ?? workflowIsSubstitute
+  );
 
   const pushReqSeqRef = useRef(0);
   const [teachingPushState, setTeachingPushState] = useState<{
@@ -244,8 +253,15 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
     allAssignedStudentsHaveVerifiedEval &&
     !comboHasPendingEvalFailures;
 
+  const isLmsReadyForHandoff =
+    selectedSessionNumber === 14
+      ? session14EvalReadyForHandoff &&
+        (isSpckExemptClass || rawTeachingSuggestion.shouldShow)
+      : rawTeachingSuggestion.shouldShow;
+
   const teachingSuggestion =
-    selectedSessionNumber === 14 && !session14EvalReadyForHandoff
+    isSubstituteClass ||
+    (selectedSessionNumber === 14 && !session14EvalReadyForHandoff)
       ? {
           ...rawTeachingSuggestion,
           shouldShow: false,
@@ -254,12 +270,14 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
       : rawTeachingSuggestion;
 
   const showSession14ReportCardHandoff =
+    !isSubstituteClass &&
     selectedSessionNumber === 14 &&
     session14EvalReadyForHandoff &&
     rawTeachingSuggestion.shouldShow;
 
   const handleQuickUpdateTeachingProgress = async () => {
     if (
+      isSubstituteClass ||
       !selectedClassId ||
       !teachingSuggestion.shouldShow ||
       (selectedSessionNumber === 14 && !session14EvalReadyForHandoff) ||
@@ -457,7 +475,13 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
             type="button"
             data-testid="spck-submitbar-step3-submit"
             title={
-              selectedSessionNumber === 12
+              isSubstituteClass
+                ? selectedSessionNumber === 12
+                  ? `${effectiveSelectedStudentIds.length} HV → Chỉ đẩy MindX LMS B12 (Chế độ Dạy thay)`
+                  : selectedSessionNumber === 13
+                  ? `${effectiveSelectedStudentIds.length} HV → Chỉ đẩy MindX LMS B13 (Chế độ Dạy thay)`
+                  : "Buổi 14 → Chỉ đẩy MindX LMS (SPCK + Đánh giá • Chế độ Dạy thay)"
+                : selectedSessionNumber === 12
                 ? `${effectiveSelectedStudentIds.length} HV → LMS + Teaching 60%`
                 : selectedSessionNumber === 13
                 ? `${effectiveSelectedStudentIds.length} HV → LMS + Teaching 80%`
@@ -491,7 +515,8 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
       </div>
 
       {/* Kết quả cập nhật Tiến độ Teaching tự động cho Buổi 12 & 13 */}
-      {selectedSessionNumber !== 14 &&
+      {!isSubstituteClass &&
+        selectedSessionNumber !== 14 &&
         teachingProgressPushState.status !== "IDLE" && (
           <div
             className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
@@ -512,12 +537,17 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
           </div>
         )}
 
-      {/* Bảng 4 bước tiến trình liên hoàn Buổi 14 (SPCK -> Đánh giá + Summary -> Teaching 100% -> Phiếu điểm) */}
+      {/* Bảng tiến trình liên hoàn Buổi 14 (Lớp thường: 4 bước; Lớp Dạy thay: chỉ 2 bước LMS) */}
       {isComboForCurrentClass && (
-        <div className="spck-clean-subbar p-3 rounded-xl grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5 text-xs">
+        <div
+          data-testid="s14-combo-steps-grid"
+          className={`spck-clean-subbar p-3 rounded-xl grid grid-cols-1 md:grid-cols-2 ${
+            isSubstituteClass ? "" : "xl:grid-cols-4"
+          } gap-2.5 text-xs`}
+        >
           <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
             <div className="font-bold text-emerald-300">
-              [1/4] Sản phẩm SPCK (Cột 3 LMS)
+              [1/{isSubstituteClass ? 2 : 4}] Sản phẩm SPCK (Cột 3 LMS)
             </div>
             <div className="text-slate-300 mt-0.5">
               {isSpckExemptClass
@@ -536,7 +566,7 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
 
           <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
             <div className="font-bold text-blue-300">
-              [2/4] Đánh giá + Summary (Cột 2 LMS)
+              [2/{isSubstituteClass ? 2 : 4}] Đánh giá + Summary (Cột 2 LMS)
             </div>
             <div className="text-slate-300 mt-0.5">
               {session14ComboStatus.currentPhase === "eval"
@@ -560,46 +590,50 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
             </div>
           </div>
 
-          <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
-            <div className="font-bold text-indigo-300">
-              [3/4] Tiến độ dự án Teaching (100%)
-            </div>
-            <div className="text-slate-300 mt-0.5">
-              {session14ComboStatus.currentPhase === "teaching_progress"
-                ? "⏳ Đang đẩy tiến độ dự án 100%..."
-                : session14ComboStatus.teachingProgressResult
-                ? session14ComboStatus.teachingProgressResult.status ===
-                  "SUCCESS"
-                  ? "✓ Đã cập nhật 100% trên Teaching"
-                  : `⚠️ ${session14ComboStatus.teachingProgressResult.message}`
-                : session14ComboStatus.running
-                ? "Chờ sau bước LMS..."
-                : "Chưa chạy"}
-            </div>
-          </div>
+          {!isSubstituteClass && (
+            <>
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                <div className="font-bold text-indigo-300">
+                  [3/4] Tiến độ dự án Teaching (100%)
+                </div>
+                <div className="text-slate-300 mt-0.5">
+                  {session14ComboStatus.currentPhase === "teaching_progress"
+                    ? "⏳ Đang đẩy tiến độ dự án 100%..."
+                    : session14ComboStatus.teachingProgressResult
+                    ? session14ComboStatus.teachingProgressResult.status ===
+                      "SUCCESS"
+                      ? "✓ Đã cập nhật 100% trên Teaching"
+                      : `⚠️ ${session14ComboStatus.teachingProgressResult.message}`
+                    : session14ComboStatus.running
+                    ? "Chờ sau bước LMS..."
+                    : "Chưa chạy"}
+                </div>
+              </div>
 
-          <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
-            <div className="font-bold text-amber-300">
-              [4/4] Phiếu điểm cuối khóa Teaching
-            </div>
-            <div className="text-slate-300 mt-0.5">
-              {session14ComboStatus.currentPhase === "report_card"
-                ? "⏳ Đang quét điểm LMS & đồng bộ sang Teaching..."
-                : session14ComboStatus.reportCardResult
-                ? session14ComboStatus.reportCardResult.status === "SUCCESS"
-                  ? `✓ Đã đồng bộ ${
-                      session14ComboStatus.reportCardResult
-                        .matchedStudentCount ?? ""
-                    } HV sang Teaching`
-                  : `⚠️ ${
-                      session14ComboStatus.reportCardResult.warningMessage ||
-                      "Cần kiểm tra trên Teaching"
-                    }`
-                : session14ComboStatus.running
-                ? "Chờ sau bước 3..."
-                : "Chưa chạy"}
-            </div>
-          </div>
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                <div className="font-bold text-amber-300">
+                  [4/4] Phiếu điểm cuối khóa Teaching
+                </div>
+                <div className="text-slate-300 mt-0.5">
+                  {session14ComboStatus.currentPhase === "report_card"
+                    ? "⏳ Đang quét điểm LMS & đồng bộ sang Teaching..."
+                    : session14ComboStatus.reportCardResult
+                    ? session14ComboStatus.reportCardResult.status === "SUCCESS"
+                      ? `✓ Đã đồng bộ ${
+                          session14ComboStatus.reportCardResult
+                            .matchedStudentCount ?? ""
+                        } HV sang Teaching`
+                      : `⚠️ ${
+                          session14ComboStatus.reportCardResult.warningMessage ||
+                          "Cần kiểm tra trên Teaching"
+                        }`
+                    : session14ComboStatus.running
+                    ? "Chờ sau bước 3..."
+                    : "Chưa chạy"}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -705,6 +739,22 @@ export function SubmitBar({ workflow }: SubmitBarProps) {
       {/* S6.2 & S6.3: Compact Next-Action Strip after VERIFIED SPCK / Session 14 Submission */}
       {!uploading &&
         !session14ComboStatus.running &&
+        isSubstituteClass &&
+        isLmsReadyForHandoff && (
+          <div
+            data-testid="s6-substitute-lms-only-complete-banner"
+            className="spck-pill-success px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-2"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              🔁 Lớp Dạy Thay — Đã xong phần MindX LMS (không đụng Teaching)
+            </span>
+          </div>
+        )}
+
+      {!uploading &&
+        !session14ComboStatus.running &&
+        !isSubstituteClass &&
         (teachingSuggestion.shouldShow || showSession14ReportCardHandoff) && (
           <div
             data-testid="s6-post-spck-suggestion-banner"

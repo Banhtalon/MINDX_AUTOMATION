@@ -49,7 +49,7 @@ function makeFakeJwt(email: string): string {
 }
 
 async function main() {
-  const baselineHashes = REAL_DATA_FILES.map((fp) => ({
+  const baselineHashes = REAL_DATA_FILES.filter((fp) => fs.existsSync(fp)).map((fp) => ({
     path: fp,
     sha256: sha256File(fp),
   }));
@@ -1631,6 +1631,20 @@ async function main() {
           res.end(JSON.stringify({ errors: [{ message: "Student mutation 503" }] }));
           return;
         }
+        if (sc) {
+          if (typeof sc.content !== "string" || sc.content.trim() === "") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+            return;
+          }
+          for (const area of Array.isArray(sc.byAreas) ? sc.byAreas : []) {
+            if (area?.content !== undefined && String(area.content).trim() === "") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ errors: [{ message: "content must not be empty" }] }));
+              return;
+            }
+          }
+        }
         const targetSlot = cls
           ? (cls.slots || []).find((s: any) => String(s._id) === String(payload.slotId))
           : null;
@@ -2060,6 +2074,287 @@ async function main() {
       }
       assert.equal(
         sessionFeedbackRepo.findOne(legoClass, `${legoClass}_SESS_05`, "LG_ST1")?.status,
+        "VERIFIED"
+      );
+
+      // S1-05c2 (Bug A1 + A6): Fresh VEX Robotics Checkpoint B4 (`VT-ROB-ARMI13`, 0 existing RATE areas)
+      // MUST resolve all 4 `[ROB-ĐNL]` IDs + exact B4 `courseProcessCheckpointEvaluationId/Title` + non-empty RATE `content` from `rates.commentSamples` (and omit empty content)
+      const gqlQueriesMod = await import("../src/lib/lms/lms-graphql-queries");
+      assert.ok(
+        /checkpointSessions[\s\S]*evaluations[\s\S]*commentAreas[\s\S]*rates\s*\{\s*value\s+commentSamples\s*\}/.test(
+          gqlQueriesMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY
+        ),
+        "A1: LMS_GET_CLASS_WRITE_CONTEXT_QUERY phải select `rates { value commentSamples }` dưới `checkpointSessions.evaluations.commentAreas`"
+      );
+
+      const vexCpClass = "VT-ROB-ARMI13";
+      const vexCpLmsId = "lms_armi13_stage1";
+      studentRepo.upsert({
+        studentId: "VEX_CP_ST1",
+        classId: vexCpClass,
+        fullName: "Nguyễn Minh Đức",
+        isActive: 1,
+      });
+      const vexRatings: CompetencyScores = {
+        knowledgeSelfStudy: 4,
+        knowledgeInClass: 5,
+        skillCommunication: 4,
+        skillComputerUse: 5,
+        skillProblemSolving: 3,
+        skillCreativity: 4,
+        skillComputational: 5,
+        attitudeHomework: 4,
+        attitudeInClass: 5,
+      };
+      const vexCpBase = {
+        cpStage: 1 as const,
+        isRobotics: true,
+        isLego: false,
+        theoryScore: 4.5,
+        practiceScore: 5.0,
+        competencyScores: vexRatings,
+        competencyAverage: calculateCompetencyAverageForClassPure(vexRatings, vexCpClass),
+      };
+      const vexSnapHash = extractCheckpointCoreSnapshotHash(JSON.stringify(vexCpBase));
+      const vexCpText =
+        "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.5/5.0** | Thực hành **5.0/5.0** | Điểm năng lực **4.33/5.0**\n- **Điểm mạnh của học viên:** Con lắp ráp và lập trình robot VEX rất tốt.\n- **Điểm cần cải thiện:** Rèn thêm tốc độ xử lý lỗi.\n- **Lời khuyên:** Tiếp tục giữ phong độ ở chặng 2.";
+      sessionFeedbackRepo.upsert({
+        classId: vexCpClass,
+        sessionId: `${vexCpClass}_SESS_04`,
+        studentId: "VEX_CP_ST1",
+        attendanceStatus: "PRESENT",
+        finalText: vexCpText,
+        contentHash: calculateSha256(vexCpText),
+        status: "APPROVED",
+        checkpointDataJson: JSON.stringify({ ...vexCpBase, approvedSnapshotHash: vexSnapHash }),
+      });
+
+      mockState.classes[vexCpLmsId] = {
+        id: vexCpLmsId,
+        name: vexCpClass,
+        centre: { id: "ctr_vex" },
+        course: { id: "c_vex_arm", name: "Robotics ARM Intensive" },
+        courseProcessId: "cp_proc_vex_arm",
+        courseProcess: {
+          id: "cp_proc_vex_arm",
+          name: "[New] ROB (Version 2024)",
+          finalSession: {
+            id: "fin_sess_vex",
+            finalEvaluations: [
+              {
+                id: "fin_eval_wrong_kt",
+                title: "FINAL_KIEN_THUC",
+                commentAreas: [
+                  { id: "665e7d33181e0e47f6c63768", name: "[ĐNL] Kiến thức học viên tự học", type: "RATE" },
+                  { id: "668d69d8e71f90e7630ce16c", name: "[ĐNL] Kiến thức học viên đã được học tại lớp", type: "RATE" },
+                ],
+              },
+              {
+                id: "fin_eval_wrong_kn",
+                title: "FINAL_KY_NANG",
+                commentAreas: [
+                  { id: "668e5146e71f90e7630da552", name: "[ROB-ĐNL] Kỹ năng sử dụng máy tính", type: "RATE" },
+                ],
+              },
+            ],
+          },
+          checkpointSessions: [
+            {
+              id: "cp_sess_4_vex",
+              session: 4,
+              evaluations: [
+                {
+                  id: "cp4_eval_kt",
+                  title: "KIẾN THỨC",
+                  commentAreas: [
+                    {
+                      id: "665e7d33181e0e47f6c63768",
+                      name: "[ĐNL] Kiến thức học viên tự học",
+                      type: "RATE",
+                      rates: [{ value: 4, commentSamples: ["- Tự học kiến thức Robotics tốt"] }],
+                    },
+                    {
+                      id: "668d69d8e71f90e7630ce16c",
+                      name: "[ĐNL] Kiến thức học viên đã được học tại lớp",
+                      type: "RATE",
+                      rates: [{ value: 5, commentSamples: ["- Nắm chắc kiến thức trên lớp"] }],
+                    },
+                  ],
+                },
+                {
+                  id: "cp4_eval_kn",
+                  title: "KỸ NĂNG",
+                  commentAreas: [
+                    {
+                      id: "668e2e7de71f90e7630d4316",
+                      name: "[ĐNL] Kỹ năng giao tiếp, hợp tác",
+                      type: "RATE",
+                      rates: [{ value: 4, commentSamples: ["- Hợp tác nhóm tốt"] }],
+                    },
+                    {
+                      id: "668e5146e71f90e7630da552",
+                      name: "[ROB-ĐNL] Kỹ năng sử dụng máy tính",
+                      type: "RATE",
+                      rates: [{ value: 5, commentSamples: ["- Thành thạo phần mềm lập trình VEX"] }],
+                    },
+                    {
+                      id: "668e5005e71f90e7630da316",
+                      name: "[ROB-ĐNL] Kỹ năng giải quyết vấn đề",
+                      type: "RATE",
+                      rates: [{ value: 3, commentSamples: ["- Giải quyết lỗi cơ bản với gợi ý"] }],
+                    },
+                    {
+                      id: "668e50ade71f90e7630da4b2",
+                      name: "[ROB-ĐNL] Tư duy sáng tạo mô hình",
+                      type: "RATE",
+                      rates: [{ value: 4, commentSamples: ["- Sáng tạo mô hình robot tốt"] }],
+                    },
+                    {
+                      id: "668e49ebe71f90e7630d9433",
+                      name: "Tư duy máy tính, tư duy thuật toán.ROB.ĐNL2024",
+                      type: "RATE",
+                      rates: [{ value: 5, commentSamples: ["- Tư duy thuật toán điều khiển xuất sắc"] }],
+                    },
+                  ],
+                },
+                {
+                  id: "cp4_eval_td",
+                  title: "THÁI ĐỘ",
+                  commentAreas: [
+                    {
+                      id: "668e2f5be71f90e7630d44c1",
+                      name: "[ĐNL] Thái độ luyện tập về nhà",
+                      type: "RATE",
+                      // Intentionally omit `rates` to verify `content` is omitted (never "")
+                    },
+                    {
+                      id: "668e2eaee71f90e7630d434f",
+                      name: "[ĐNL] Thái độ học tập trên lớp",
+                      type: "RATE",
+                      rates: [{ value: 5, commentSamples: ["- Tập trung và tích cực trên lớp"] }],
+                    },
+                  ],
+                },
+              ],
+              otherComments: [{ id: "rob_cp4_general", name: "Đánh giá chung", type: "CONTENT" }],
+            },
+            {
+              id: "cp_sess_8_vex",
+              session: 8,
+              evaluations: [
+                {
+                  id: "cp8_eval_wrong_kn",
+                  title: "KỸ NĂNG CP2",
+                  commentAreas: [
+                    {
+                      id: "668e5146e71f90e7630da552",
+                      name: "[ROB-ĐNL] Kỹ năng sử dụng máy tính",
+                      type: "RATE",
+                      rates: [{ value: 5, commentSamples: ["- Sai chặng CP2"] }],
+                    },
+                  ],
+                },
+              ],
+              otherComments: [],
+            },
+          ],
+        },
+        students: [{ activeInClass: true, student: { id: "VEX_CP_ST1", fullName: "Nguyễn Minh Đức" } }],
+        slots: Array.from({ length: 14 }, (_, idx) => ({
+          _id: `vex_slot_${idx + 1}`,
+          index: idx,
+          studentAttendance:
+            idx + 1 === 4
+              ? [
+                  {
+                    _id: "att_vex_cp4_1",
+                    status: "ATTENDED",
+                    comment: "",
+                    student: { id: "VEX_CP_ST1", fullName: "Nguyễn Minh Đức" },
+                    commentByAreas: [
+                      {
+                        commentAreaId: "rob_cp4_obj",
+                        type: "CHECKPOINT",
+                        checkpoint: {
+                          checkpointScore: 4.5,
+                          practiceScore: 5.0,
+                          checkpointQuestions: [{ id: "rq1", title: "Bài VEX 1", result: true, score: 1 }],
+                        },
+                      },
+                    ],
+                  },
+                ]
+              : [],
+        })),
+      };
+
+      mockState.updateCalls = [];
+      const vexCpRes = await uploadSessionCommentsViaApi({
+        classId: vexCpClass,
+        classCode: vexCpClass,
+        sessionId: `${vexCpClass}_SESS_04`,
+        lmsClassIdOverride: vexCpLmsId,
+        graphqlEndpoint: gqlEndpoint,
+        preferApiWrite: true,
+      });
+      assert.equal(vexCpRes.verifiedCount, 1, `A6 VEX CP B4 phải VERIFIED! res=${JSON.stringify(vexCpRes.results)}`);
+      assert.equal(mockState.updateCalls.length, 1);
+      const vexSentAreas = mockState.updateCalls[0].byAreas;
+      assert.equal(
+        vexSentAreas.find((a) => a.commentAreaId === "rob_cp4_obj")?.checkpoint?.practiceScore,
+        5.0,
+        "A6: Phải bảo toàn điểm TH trong CHECKPOINT object"
+      );
+      const vexSentRates = vexSentAreas.filter((a) => a.type === "RATE");
+      assert.equal(vexSentRates.length, 9, "A6: VEX Robotics CP B4 phải ghi đủ 9 RATE");
+
+      const expectedRobDnlChecks = [
+        { id: "668e5146e71f90e7630da552", grade: 5, sample: "- Thành thạo phần mềm lập trình VEX" },
+        { id: "668e5005e71f90e7630da316", grade: 3, sample: "- Giải quyết lỗi cơ bản với gợi ý" },
+        { id: "668e50ade71f90e7630da4b2", grade: 4, sample: "- Sáng tạo mô hình robot tốt" },
+        { id: "668e49ebe71f90e7630d9433", grade: 5, sample: "- Tư duy thuật toán điều khiển xuất sắc" },
+      ];
+      for (const chk of expectedRobDnlChecks) {
+        const hit = vexSentRates.find((a) => a.commentAreaId === chk.id);
+        assert.ok(hit, `A6: Thiếu [ROB-ĐNL] ID ${chk.id} trên fresh VEX CP B4! sent=${JSON.stringify(vexSentRates)}`);
+        assert.equal(hit.grade, chk.grade, `A6: Sai điểm cho [ROB-ĐNL] ${chk.id}`);
+        assert.equal(
+          hit.courseProcessCheckpointEvaluationId,
+          "cp4_eval_kn",
+          `A6: Phải dùng evalId B4 'cp4_eval_kn' (không dùng finalSession/CP2) cho ${chk.id}`
+        );
+        assert.equal(hit.courseProcessCheckpointEvaluationTitle, "KỸ NĂNG");
+        assert.equal(hit.content, chk.sample, `A1+A6: RATE.content phải nạp commentSamples cho ${chk.id}`);
+      }
+      const forbiddenCodingIds = [
+        "668e2ce1e71f90e7630d406f",
+        "668e0f48e71f90e7630d2db6",
+        "668d6a69e71f90e7630ce198",
+        "668d6a25e71f90e7630ce187",
+      ];
+      for (const badId of forbiddenCodingIds) {
+        assert.equal(
+          vexSentRates.some((a) => a.commentAreaId === badId),
+          false,
+          `A6: Fresh VEX Robotics CP B4 KHÔNG được gửi Coding ID ${badId}!`
+        );
+      }
+      const hwRateWithoutSamples = vexSentRates.find(
+        (a) => a.commentAreaId === "668e2f5be71f90e7630d44c1"
+      );
+      assert.ok(hwRateWithoutSamples, "Phải có RATE attitudeHomework");
+      assert.equal(
+        hwRateWithoutSamples.content,
+        undefined,
+        "A1: RATE thiếu commentSamples phải bỏ trường content (tuyệt đối không gửi content: '')"
+      );
+      assert.equal(
+        vexSentAreas.find((a) => a.commentAreaId === "rob_cp4_general")?.type,
+        "CONTENT",
+        "Phải ghi nhận xét chung vào vùng Đánh giá chung rob_cp4_general"
+      );
+      assert.equal(
+        sessionFeedbackRepo.findOne(vexCpClass, `${vexCpClass}_SESS_04`, "VEX_CP_ST1")?.status,
         "VERIFIED"
       );
 

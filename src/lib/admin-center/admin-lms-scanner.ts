@@ -1108,6 +1108,25 @@ export function computeAdminClassAudits(
     ? computeClassReportCard(reportCardSnapshot, {})
     : null;
 
+  // Shared Checkpoint / LEGO / SPCK / StudentLetter metadata for Tab 1, Checkpoint Alert, and Tab 3
+  const spckExemptCourse = isAdminSpckExemptClass(classCode, courseName);
+  const isLegoClass = isLegoRoboticsClassCode(classCode, courseName);
+  const cp1Session = isLegoClass ? 5 : blockType === "ROBOTICS" ? 4 : 5;
+  const cp2Session = isLegoClass ? 9 : blockType === "ROBOTICS" ? 8 : 9;
+
+  const letterByStudentId = new Map<string, any>();
+  for (const lt of input.studentLetters || []) {
+    const lSid = String(lt?.studentId || lt?.student?.id || "").trim();
+    if (!lSid) continue;
+    const prevLt = letterByStudentId.get(lSid);
+    if (
+      !prevLt ||
+      (!hasValidStudentLetterRecord(prevLt) && hasValidStudentLetterRecord(lt))
+    ) {
+      letterByStudentId.set(lSid, lt);
+    }
+  }
+
   // ========================================================
   // TAB 1: Weekly Operations Summary
   // ========================================================
@@ -1135,14 +1154,94 @@ export function computeAdminClassAudits(
             fullName: String(a?.student?.fullName || `HV ${idx + 1}`).trim(),
           }));
 
+    const rosterNameCounts = new Map<string, number>();
     for (const stu of rosterToInspect) {
+      const n = normalizeVietnameseName(stu.fullName);
+      if (n) rosterNameCounts.set(n, (rosterNameCounts.get(n) || 0) + 1);
+    }
+
+    const isEvalSession14 = evaluatedSessionNumber === 14;
+    const isEvalCheckpoint =
+      evaluatedSessionNumber === cp1Session || evaluatedSessionNumber === cp2Session;
+    const requiredS14CompetencyCount = isLegoClass ? 7 : 9;
+    const evalMaxSlotRateCount =
+      isLegoClass && isEvalCheckpoint
+        ? (evalSlot?.studentAttendance || []).reduce((maxCnt: number, item: any) => {
+            const cnt = Array.isArray(item?.commentByAreas)
+              ? item.commentByAreas.filter(
+                  (a: any) => String(a?.type || "").toUpperCase() === "RATE"
+                ).length
+              : 0;
+            return Math.max(maxCnt, cnt);
+          }, 0)
+        : 0;
+    const evalMinLegoCpRates =
+      evalMaxSlotRateCount >= 6 ? Math.min(7, evalMaxSlotRateCount) : 7;
+
+    for (const stu of rosterToInspect) {
+      const normStuName = normalizeVietnameseName(stu.fullName);
+      const isUniqueStuName =
+        Boolean(normStuName) && (rosterNameCounts.get(normStuName) || 0) === 1;
       const att =
-        attById.get(stu.id) || attByNorm.get(normalizeVietnameseName(stu.fullName));
+        attById.get(stu.id) || (isUniqueStuName ? attByNorm.get(normStuName) : undefined);
       const tag = normalizeAttendanceTag(att?.status);
       if (tag === "PRESENT") {
         presentCount++;
         const commentPlain = stripHtmlPlain(att?.comment);
-        if (commentPlain.length > 0) {
+        let hasComment = commentPlain.length > 0;
+        if (!hasComment && (isEvalSession14 || isEvalCheckpoint)) {
+          const areas: any[] = Array.isArray(att?.commentByAreas)
+            ? att.commentByAreas
+            : [];
+          const hasContentAreaText = areas.some(
+            (a: any) =>
+              String(a?.type || "").toUpperCase() === "CONTENT" &&
+              stripHtmlPlain(a?.content).length > 0
+          );
+          if (isEvalSession14) {
+            const hasDirectDemoScore = areas.some(
+              (a: any) =>
+                (String(a?.type || "").toUpperCase() === "DEMO" ||
+                  Boolean(a?.courseProcessDemoId)) &&
+                ((Number.isFinite(Number(a?.grade)) && Number(a?.grade) > 0) ||
+                  (Array.isArray(a?.demoQuestions) &&
+                    a.demoQuestions.some((q: any) => Number(q?.score) > 0)))
+            );
+            const rateCount = areas.filter(
+              (a: any) =>
+                String(a?.type || "").toUpperCase() === "RATE" &&
+                Number.isFinite(Number(a?.grade)) &&
+                Number(a?.grade) > 0
+            ).length;
+            const evalCriteriaCount = Array.isArray(att?.evaluation?.criteria)
+              ? att.evaluation.criteria.filter((c: any) => {
+                  const v = Number(c?.level ?? c?.score ?? c?.grade);
+                  return Number.isFinite(v) && v > 0;
+                }).length
+              : 0;
+            const hasValidLetter = hasValidStudentLetterRecord(
+              letterByStudentId.get(stu.id)
+            );
+            hasComment =
+              hasValidLetter ||
+              hasContentAreaText ||
+              hasDirectDemoScore ||
+              Math.max(rateCount, evalCriteriaCount) >= requiredS14CompetencyCount;
+          } else {
+            const rateCount = isLegoClass
+              ? areas.filter(
+                  (a: any) =>
+                    String(a?.type || "").toUpperCase() === "RATE" &&
+                    Number.isFinite(Number(a?.grade)) &&
+                    Number(a?.grade) > 0
+                ).length
+              : 0;
+            hasComment =
+              hasContentAreaText ||
+              (isLegoClass && rateCount >= evalMinLegoCpRates);
+          }
+        }
+        if (hasComment) {
           commentedPresentCount++;
         } else {
           missingCommentStudentNames.push(stu.fullName);
@@ -1191,10 +1290,6 @@ export function computeAdminClassAudits(
   const checkIssueNote = matchedCheckRow?.issueDescription || "";
 
   // Checkpoint Alert (Coding: Buổi 5, 9, 14; VEX Robotics: Buổi 4, 8, 14; LEGO ROB4/6: Buổi 5 & 9 check 7 sao năng lực, Buổi 14 Demo)
-  const spckExemptCourse = isAdminSpckExemptClass(classCode, courseName);
-  const isLegoClass = isLegoRoboticsClassCode(classCode, courseName);
-  const cp1Session = isLegoClass ? 5 : blockType === "ROBOTICS" ? 4 : 5;
-  const cp2Session = isLegoClass ? 9 : blockType === "ROBOTICS" ? 8 : 9;
   let checkpointAlert: AdminWeeklyOpsSummary["checkpointAlert"] = null;
 
   const findSlotForSessionNumber = (targetSession: number): any | null => {
@@ -1950,19 +2045,6 @@ export function computeAdminClassAudits(
         const rcById = new Map(
           (computedReportCard?.students || []).map((s) => [s.studentId, s])
         );
-
-        const letterByStudentId = new Map<string, any>();
-        for (const lt of input.studentLetters || []) {
-          const lSid = String(lt?.studentId || "").trim();
-          if (!lSid) continue;
-          const prevLt = letterByStudentId.get(lSid);
-          if (
-            !prevLt ||
-            (!hasValidStudentLetterRecord(prevLt) && hasValidStudentLetterRecord(lt))
-          ) {
-            letterByStudentId.set(lSid, lt);
-          }
-        }
 
         for (const stu of activeLmsStudents) {
           const rcStu = rcById.get(stu.id);

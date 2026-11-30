@@ -183,6 +183,7 @@ async function main() {
     session14EvalRepo,
     sessionFeedbackRepo,
     spckSessionRepo,
+    spckUploadRepo,
     studentRepo,
     teachingProjectRepo,
   } = await import("../src/lib/db/sqlite");
@@ -747,7 +748,9 @@ async function main() {
     const batchSkip = await runBatchReportCardSync({ classCodes: ["VT-C4K-PTI11"] });
     assert.equal(batchSkip.totalClasses, 0, "runBatchReportCardSync must skip substitute class even when passed explicitly");
 
-    // 2) /api/teaching-projects/progress handles 3-task 100%-weight project without HTTP 400
+    // 2) /api/teaching-projects/progress:
+    //    (a) Bug A3: rejects substitute class with HTTP 403 BEFORE mutating Teaching
+    //    (b) Bug A5: 3-task 100%-weight project scales proportionally (S11=1/3, S12=2/3, S13=2/3, S14=3/3 — NOT 3/3 at S12!)
     const origUpdateTaskProgress = TeachingProjectService.updateTaskProgressOnTeaching;
     const capturedUpdates: any[] = [];
     try {
@@ -759,23 +762,186 @@ async function main() {
         return { success: true, updatedCount: updates.length, progress: {} };
       };
 
-      const res3 = await teachingProgressPOST(
+      // (a) Substitute class guard (milestoneTaskCount & direct updates MUST both fail closed with 403)
+      for (const payload of [
+        { classCode: "VT-C4K-PTI11", milestoneTaskCount: 5 },
+        {
+          classCode: "VT-C4K-PTI11",
+          updates: [{ taskId: 101, studentId: 501, progressPercent: 100 }],
+        },
+      ]) {
+        const resSubBlock = await teachingProgressPOST(
+          makeNextLocalReq("/api/teaching-projects/progress", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          })
+        );
+        const jsonSubBlock = await resSubBlock.json();
+        assert.equal(
+          resSubBlock.status,
+          403,
+          `[A3] Substitute class must be blocked with HTTP 403, got ${resSubBlock.status}: ${JSON.stringify(jsonSubBlock)}`
+        );
+        assert.equal(jsonSubBlock.success, false);
+        assert.match(String(jsonSubBlock.error || ""), /Lớp dạy thay.*MindX LMS/i);
+        assert.equal(
+          capturedUpdates.length,
+          0,
+          "[A3] TeachingProjectService.updateTaskProgressOnTeaching must NOT be called for substitute class"
+        );
+      }
+
+      // (b) Proportional scaling on 3-task 100%-weight project (40 + 30 + 30)
+      // Reset stored progress to {} so allowDecrease=false reflects each milestone cleanly
+      const rec3ForScale = teachingProjectRepo.findOne("VT-C4K-TP3TASK")!;
+      teachingProjectRepo.saveDraft({
+        classId: "VT-C4K-TP3TASK",
+        projectName: rec3ForScale.projectName,
+        startDate: rec3ForScale.startDate,
+        endDate: rec3ForScale.endDate,
+        tasks: JSON.parse(rec3ForScale.tasksJson),
+        students: JSON.parse(rec3ForScale.studentsJson),
+        progress: {},
+      });
+
+      const scaleCases: Array<{
+        label: string;
+        sessionNumber: number;
+        milestoneTaskCount: number;
+        expectedTaskIds: number[];
+        expectedEffectiveCount: number;
+        passesSessions: number[];
+        failsSessions: number[];
+      }> = [
+        {
+          label: "S11 (1/3)",
+          sessionNumber: 11,
+          milestoneTaskCount: 1,
+          expectedTaskIds: [101],
+          expectedEffectiveCount: 1,
+          passesSessions: [11],
+          failsSessions: [12, 13, 14],
+        },
+        {
+          label: "S12 (2/3 — NOT 3/3!)",
+          sessionNumber: 12,
+          milestoneTaskCount: 3,
+          expectedTaskIds: [101, 102],
+          expectedEffectiveCount: 2,
+          passesSessions: [11, 12, 13],
+          failsSessions: [14],
+        },
+        {
+          label: "S13 (2/3 — NOT 3/3!)",
+          sessionNumber: 13,
+          milestoneTaskCount: 4,
+          expectedTaskIds: [101, 102],
+          expectedEffectiveCount: 2,
+          passesSessions: [11, 12, 13],
+          failsSessions: [14],
+        },
+        {
+          label: "S14 (3/3 — 100%)",
+          sessionNumber: 14,
+          milestoneTaskCount: 5,
+          expectedTaskIds: [101, 102, 103],
+          expectedEffectiveCount: 3,
+          passesSessions: [11, 12, 13, 14],
+          failsSessions: [],
+        },
+      ];
+
+      for (const sc of scaleCases) {
+        capturedUpdates.length = 0;
+        const resScale = await teachingProgressPOST(
+          makeNextLocalReq("/api/teaching-projects/progress", {
+            method: "POST",
+            body: JSON.stringify({
+              classCode: "VT-C4K-TP3TASK",
+              milestoneTaskCount: sc.milestoneTaskCount,
+            }),
+          })
+        );
+        const jsonScale = await resScale.json();
+        assert.equal(
+          resScale.status,
+          200,
+          `[A5] ${sc.label}: Expected HTTP 200, got ${resScale.status}: ${JSON.stringify(jsonScale)}`
+        );
+        assert.equal(jsonScale.success, true);
+        assert.equal(
+          jsonScale.effectiveMilestoneCount,
+          sc.expectedEffectiveCount,
+          `[A5] ${sc.label}: effectiveMilestoneCount mismatch`
+        );
+        assert.equal(jsonScale.totalTaskCount, 3, `[A5] ${sc.label}: totalTaskCount must be 3`);
+        assert.equal(capturedUpdates.length, 1);
+        const updatedTaskIds = Array.from(
+          new Set(capturedUpdates[0].updates.map((u: any) => u.taskId))
+        ).sort();
+        assert.deepEqual(
+          updatedTaskIds,
+          sc.expectedTaskIds,
+          `[A5] ${sc.label}: updated taskIds must be ${JSON.stringify(sc.expectedTaskIds)}, got ${JSON.stringify(updatedTaskIds)}`
+        );
+        assert.equal(
+          capturedUpdates[0].updates.length,
+          sc.expectedTaskIds.length * 2,
+          `[A5] ${sc.label}: expected ${sc.expectedTaskIds.length} tasks × 2 students updates`
+        );
+
+        // Cross-check exact alignment with today-tasks.ts hasClassUpdatedTeachingProgressForSession
+        const simProgress: Record<string, number> = {};
+        for (const u of capturedUpdates[0].updates) {
+          simProgress[`${u.taskId}_${u.studentId}`] = u.progressPercent;
+        }
+        for (const passSess of sc.passesSessions) {
+          assert.equal(
+            hasClassUpdatedTeachingProgressForSession({
+              sessionNumber: passSess,
+              tasksJson: rec3ForScale.tasksJson,
+              progressJson: JSON.stringify(simProgress),
+              studentsJson: rec3ForScale.studentsJson,
+            }),
+            true,
+            `[A5] ${sc.label}: today-tasks check must PASS for session ${passSess}`
+          );
+        }
+        for (const failSess of sc.failsSessions) {
+          assert.equal(
+            hasClassUpdatedTeachingProgressForSession({
+              sessionNumber: failSess,
+              tasksJson: rec3ForScale.tasksJson,
+              progressJson: JSON.stringify(simProgress),
+              studentsJson: rec3ForScale.studentsJson,
+            }),
+            false,
+            `[A5] ${sc.label}: today-tasks check must remain FALSE for session ${failSess}`
+          );
+        }
+      }
+
+      // Reset to 0% on 3-task project (milestoneTaskCount: 0, resetOthers: true, allowDecrease: true)
+      capturedUpdates.length = 0;
+      const resReset0 = await teachingProgressPOST(
         makeNextLocalReq("/api/teaching-projects/progress", {
           method: "POST",
           body: JSON.stringify({
             classCode: "VT-C4K-TP3TASK",
-            milestoneTaskCount: 5,
+            milestoneTaskCount: 0,
+            resetOthers: true,
+            allowDecrease: true,
           }),
         })
       );
-      const json3 = await res3.json();
-      assert.equal(res3.status, 200, `Expected HTTP 200 for 3-task 100% weight project, got ${res3.status}: ${JSON.stringify(json3)}`);
-      assert.equal(json3.success, true);
-      assert.equal(capturedUpdates.length, 1);
-      assert.equal(capturedUpdates[0].updates.length, 6, "3 valid tasks × 2 students = 6 updates");
-      assert.deepEqual(
-        Array.from(new Set(capturedUpdates[0].updates.map((u: any) => u.taskId))).sort(),
-        [101, 102, 103]
+      const jsonReset0 = await resReset0.json();
+      assert.equal(resReset0.status, 200);
+      assert.equal(jsonReset0.effectiveMilestoneCount, 0);
+      assert.equal(jsonReset0.totalTaskCount, 3);
+      assert.equal(
+        capturedUpdates[0].updates.every((u: any) => u.progressPercent === 0),
+        true,
+        "[A5] milestoneTaskCount=0 reset must set all 3 tasks to 0%"
       );
 
       // Broken partial-weight project (weight 40% < 99, slot #3 missing taskId) must STILL return 400
@@ -969,6 +1135,13 @@ async function main() {
       substituteSessions: [14],
       dismissed: true, // keep out of Dashboard screenshots, test directly via URL
     });
+    setManualSubstituteClass({
+      classCode: "VT-C4K-SUBDONE",
+      isSubstitute: true,
+      mainTeacherName: "Trần Thị F",
+      substituteSessions: [14],
+      dismissed: true, // keep out of Dashboard screenshots, test SubmitBar handoff directly via URL
+    });
 
     saveRunningClasses([
       {
@@ -977,6 +1150,13 @@ async function main() {
         status: "Running",
         startDate: formatDateIsoOffset(-84),
         endDate: formatDateIsoOffset(7),
+      },
+      {
+        classCode: "VT-C4K-GI12",
+        courseName: "GI12 — Game Intensive",
+        status: "Running",
+        startDate: formatDateIsoOffset(-77),
+        endDate: formatDateIsoOffset(14),
       },
       {
         classCode: "VT-C4K-PTI11",
@@ -988,6 +1168,13 @@ async function main() {
       {
         classCode: "VT-C4K-PTI99",
         courseName: "PTI99 — Python Intensive",
+        status: "Finished",
+        startDate: formatDateIsoOffset(-98),
+        endDate: formatDateIsoOffset(-1),
+      },
+      {
+        classCode: "VT-C4K-SUBDONE",
+        courseName: "PTI12 — Python Intensive",
         status: "Finished",
         startDate: formatDateIsoOffset(-98),
         endDate: formatDateIsoOffset(-1),
@@ -1032,8 +1219,110 @@ async function main() {
       });
     }
 
-    // Keep session14 eval draft empty so PTI11 shows clearly in "Cần xử lý" with 2 LMS pills
-    void session14EvalRepo;
+    // Bug A4 fixture: VT-C4K-GI12 currently at Session 12 (today = S12, S13/S14 in future)
+    const gi12StuFolder = path.join(tmpRoot, "VT-C4K-GI12", "Nguyen Gia Minh");
+    fs.mkdirSync(gi12StuFolder, { recursive: true });
+    fs.writeFileSync(path.join(gi12StuFolder, "main.py"), "print('gi12')\n", "utf8");
+    studentRepo.upsert({
+      studentId: "STU_GI12_01",
+      classId: "VT-C4K-GI12",
+      fullName: "Nguyễn Gia Minh",
+      isActive: 1,
+    });
+    for (let s = 1; s <= 14; s++) {
+      classSessionRepo.upsert({
+        classId: "VT-C4K-GI12",
+        className: "VT-C4K-GI12",
+        sessionId: `VT-C4K-GI12_SESS_${String(s).padStart(2, "0")}`,
+        sessionNumber: s,
+        topic: `Buổi ${s}: Lập trình Game S12`,
+        date: formatDateDmyOffset(-(12 - s) * 7),
+      });
+    }
+    spckUploadRepo.upsert({
+      classId: "VT-C4K-GI12",
+      studentId: "STU_GI12_01",
+      localFolderPath: gi12StuFolder,
+      matchScore: 1,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Game Đua Xe - Nguyễn Gia Minh",
+      teacherComment: "Nhận xét đúng Buổi 12 của GI12.",
+      status: "WAITING_APPROVAL",
+    });
+    spckSessionRepo.getOrInitSessionDraft("VT-C4K-GI12", "STU_GI12_01", 12, "Nguyễn Gia Minh");
+
+    // Bug A3 fixture: VT-C4K-SUBDONE substitute class with all students VERIFIED on LMS for Session 14 (SPCK + Eval)
+    const subDoneStuFolder = path.join(tmpRoot, "VT-C4K-SUBDONE", "Hoang Minh Chau");
+    fs.mkdirSync(subDoneStuFolder, { recursive: true });
+    fs.writeFileSync(path.join(subDoneStuFolder, "app.py"), "print('subdone')\n", "utf8");
+    studentRepo.upsert({
+      studentId: "STU_SUBDONE_01",
+      classId: "VT-C4K-SUBDONE",
+      fullName: "Hoàng Minh Châu",
+      isActive: 1,
+    });
+    for (let s = 1; s <= 14; s++) {
+      classSessionRepo.upsert({
+        classId: "VT-C4K-SUBDONE",
+        className: "VT-C4K-SUBDONE",
+        sessionId: `VT-C4K-SUBDONE_SESS_${String(s).padStart(2, "0")}`,
+        sessionNumber: s,
+        topic: s === 14 ? "Buổi 14: Demo Day" : `Buổi ${s}: Python`,
+        date: formatDateDmyOffset(-(14 - s) * 7 - 1),
+      });
+    }
+    spckUploadRepo.upsert({
+      classId: "VT-C4K-SUBDONE",
+      studentId: "STU_SUBDONE_01",
+      localFolderPath: subDoneStuFolder,
+      matchScore: 1,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Ứng Dụng Quản Lý Chi Tiêu - Hoàng Minh Châu",
+      teacherComment: "Sản phẩm hoàn thiện tốt, giao diện rõ ràng.",
+      status: "VERIFIED",
+    });
+    const subDoneUpload = spckUploadRepo.findOne("VT-C4K-SUBDONE", "STU_SUBDONE_01")!;
+    spckSessionRepo.markSessionVerifiedFromUpload(
+      "VT-C4K-SUBDONE",
+      "STU_SUBDONE_01",
+      14,
+      subDoneUpload,
+      new Date().toISOString(),
+      "lms_work_subdone_01"
+    );
+    session14EvalRepo.saveDraft({
+      classId: "VT-C4K-SUBDONE",
+      studentId: "STU_SUBDONE_01",
+      demoScores: {
+        algorithm: 1.4,
+        creativity: 0.9,
+        communication: 0.45,
+        problemSolving: 0.9,
+        computerSkills: 0.95,
+      },
+      competencyScores: {
+        knowledgeInClass: 4,
+        knowledgeSelfStudy: 4,
+        skillCommunication: 4,
+        skillComputerUse: 4,
+        skillProblemSolving: 4,
+        skillCreativity: 4,
+        skillComputational: 4,
+        attitudeHomework: 4,
+        attitudeInClass: 4,
+      },
+      learnedFromMindx: "Con đã hoàn thành tốt khóa học Python.",
+      suggestionsFromMindx: "Tiếp tục rèn luyện thêm kỹ năng trình bày.",
+      futureDirection: "Định hướng lên khóa tiếp theo.",
+      awardRanking: "Giải Nhất",
+    });
+    db.prepare(
+      `UPDATE spck_session14_evaluations
+       SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime')
+       WHERE classId = ? AND studentId = ?`
+    ).run("VT-C4K-SUBDONE", "STU_SUBDONE_01");
+
+    // Keep session14 eval draft empty for PTI11 so PTI11 shows clearly in "Cần xử lý" with 2 LMS pills
     closeDb();
 
     const testPort = 3095;
@@ -1155,7 +1444,9 @@ async function main() {
           try {
             localStorage.setItem("mindx_ui_theme", t);
             // Adversarial pre-seed: last class was GI34; opening PTI11 URL must NEVER jump back to GI34!
-            localStorage.setItem("mindx_last_class_code", "VT-C4K-GI34");
+            if (!localStorage.getItem("mindx_last_class_code")) {
+              localStorage.setItem("mindx_last_class_code", "VT-C4K-GI34");
+            }
           } catch {}
         }, theme);
         const page = await context.newPage();
@@ -1275,6 +1566,16 @@ async function main() {
           "Đẩy LMS B14 (Chế độ Dạy thay)",
           `[${theme}] Step 3 tooltip must show LMS-only substitute mode, got '${step3Title}'`
         );
+        const submitBarStep3Title = await page
+          .locator('[data-testid="spck-submitbar-step3-submit"]')
+          .getAttribute("title");
+        assert.ok(
+          submitBarStep3Title?.includes("Chế độ Dạy thay") &&
+            submitBarStep3Title?.includes("MindX LMS") &&
+            !submitBarStep3Title?.includes("Teaching") &&
+            !submitBarStep3Title?.includes("Phiếu điểm"),
+          `[${theme}] [A3] SubmitBar Step 3 tooltip must be LMS-only for substitute class, got '${submitBarStep3Title}'`
+        );
         const lmsOnlyBadgeText = await page
           .locator('[data-testid="spck-step3-lms-only-badge"]')
           .textContent();
@@ -1311,6 +1612,144 @@ async function main() {
           await page.waitForSelector('[data-testid="spck-substitute-banner"]', { timeout: 15000 });
         }
         console.log(`  ✓ [${theme.toUpperCase()}] /final-project locked on VT-C4K-PTI11 (CR=${fpBannerContrast.ratio}) & LMS-only Step 3 PASS`);
+
+        // 2b) Bug A4 regression: from /final-project?classId=VT-C4K-PTI11&sessionNumber=14,
+        // switching to VT-C4K-GI12 (currently at S12) via ClassPicker MUST resolve S12 cleanly and clear stale URL query!
+        if (theme === "light") {
+          const selectLoc = page.locator("select").first();
+          await selectLoc.selectOption("VT-C4K-GI12");
+          await page.waitForFunction(
+            () => {
+              const h2 = document.querySelector(".spck-clean-sticky-submit h2");
+              return Boolean(h2 && h2.textContent?.includes("Buổi 12"));
+            },
+            { timeout: 20000 }
+          );
+          const switchedSearch = await page.evaluate(() => window.location.search);
+          assert.equal(
+            switchedSearch.includes("VT-C4K-PTI11") || switchedSearch.includes("sessionNumber=14"),
+            false,
+            `[A4] window.location.search must clear stale PTI11/S14 query after class switch, got '${switchedSearch}'`
+          );
+          const gi12PageText = await page.evaluate(() => document.body.innerText);
+          assert.ok(
+            gi12PageText.includes("Game Đua Xe - Nguyễn Gia Minh"),
+            "[A4] Switched class VT-C4K-GI12 must render its S12 student project record cleanly"
+          );
+          // Reload must stay on VT-C4K-GI12 at Session 12 (never jump back to stale PTI11/S14)
+          await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 });
+          await page.waitForFunction(
+            () => {
+              const sel = document.querySelector("select") as HTMLSelectElement | null;
+              const h2 = document.querySelector(".spck-clean-sticky-submit h2");
+              return sel?.value === "VT-C4K-GI12" && Boolean(h2 && h2.textContent?.includes("Buổi 12"));
+            },
+            { timeout: 20000 }
+          );
+          console.log("  ✓ [LIGHT] [A4] Cross-class switch (PTI11 S14 → GI12 S12) & reload isolation PASS");
+        }
+
+        // 2c) Bug A3 regression: VERIFIED substitute class VT-C4K-SUBDONE hides SubmitBar Teaching handoff strip
+        //     and shows LMS-only completion badge + 2-step LMS grid ([1/2], [2/2]) without [3/4]/[4/4]
+        await page.goto(`${baseUrl}/final-project?classId=VT-C4K-SUBDONE&sessionNumber=14`, {
+          waitUntil: "domcontentloaded",
+          timeout: 45000,
+        });
+        await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
+        await page.waitForSelector('[data-testid="s6-substitute-lms-only-complete-banner"]', {
+          timeout: 25000,
+        });
+        assert.equal(
+          await page.locator('[data-testid="s6-post-spck-suggestion-banner"]').count(),
+          0,
+          `[${theme}] [A3] Substitute class must NEVER render Teaching handoff banner`
+        );
+        assert.equal(
+          await page.locator('[data-testid="s6-push-teaching-progress-btn"]').count(),
+          0,
+          `[${theme}] [A3] Substitute class must NEVER render Teaching progress push button`
+        );
+        assert.equal(
+          await page.locator('[data-testid="s6-open-report-card-link"]').count(),
+          0,
+          `[${theme}] [A3] Substitute class must NEVER render Teaching Report Card link`
+        );
+        const subCompleteText = await page
+          .locator('[data-testid="s6-substitute-lms-only-complete-banner"]')
+          .textContent();
+        assert.ok(
+          subCompleteText?.includes("Lớp Dạy Thay") && subCompleteText?.includes("MindX LMS"),
+          `[${theme}] [A3] Substitute completion badge text mismatch: '${subCompleteText}'`
+        );
+        const subCompleteContrast = await measureContrastOnSelector(
+          page,
+          '[data-testid="s6-substitute-lms-only-complete-banner"]'
+        );
+        assert.ok(
+          subCompleteContrast.found && subCompleteContrast.ratio >= 4.5,
+          `[${theme}] [A3] s6-substitute-lms-only-complete-banner contrast must be >= 4.5, got ${subCompleteContrast.ratio}`
+        );
+
+        if (theme === "light") {
+          // Verify Step 3 click on verified substitute S14 shows ONLY [1/2] & [2/2] (NO [3/4] / [4/4], 0 Teaching API calls)
+          const forbiddenTeachingCalls: string[] = [];
+          await page.route("**/api/teaching-projects/**", async (route) => {
+            forbiddenTeachingCalls.push(route.request().url());
+            await route.fulfill({
+              status: 403,
+              contentType: "application/json",
+              body: JSON.stringify({ success: false, error: "Blocked in test" }),
+            });
+          });
+          await page.route("**/api/report-card/**", async (route) => {
+            forbiddenTeachingCalls.push(route.request().url());
+            await route.fulfill({
+              status: 403,
+              contentType: "application/json",
+              body: JSON.stringify({ success: false, error: "Blocked in test" }),
+            });
+          });
+          await page.locator('[data-testid="spck-submitbar-step3-submit"]').click();
+          await page.waitForSelector('[data-testid="s14-combo-steps-grid"]', { timeout: 15000 });
+          const gridText = await page.locator('[data-testid="s14-combo-steps-grid"]').textContent();
+          assert.ok(
+            gridText?.includes("[1/2]") && gridText?.includes("[2/2]"),
+            `[A3] Substitute S14 step grid must display [1/2] and [2/2], got: ${gridText}`
+          );
+          assert.equal(
+            Boolean(
+              gridText?.includes("[3/4]") ||
+                gridText?.includes("[4/4]") ||
+                gridText?.includes("Tiến độ dự án Teaching") ||
+                gridText?.includes("Phiếu điểm cuối khóa Teaching")
+            ),
+            false,
+            `[A3] Substitute S14 step grid must NOT show Teaching steps [3/4] or [4/4], got: ${gridText}`
+          );
+          assert.deepEqual(
+            forbiddenTeachingCalls,
+            [],
+            `[A3] Substitute S14 Step 3 must make 0 Teaching API calls, got: ${JSON.stringify(forbiddenTeachingCalls)}`
+          );
+          await page.unroute("**/api/teaching-projects/**");
+          await page.unroute("**/api/report-card/**");
+
+          // Verify toggling substitute mode OFF re-enables normal Teaching handoff strip, then toggle back ON hides it
+          await page.locator('[data-testid="spck-toggle-substitute-btn"]').click();
+          await page.waitForSelector('[data-testid="s6-post-spck-suggestion-banner"]', {
+            timeout: 15000,
+          });
+          await page.locator('[data-testid="spck-toggle-substitute-btn"]').click();
+          await page.waitForSelector('[data-testid="s6-substitute-lms-only-complete-banner"]', {
+            timeout: 15000,
+          });
+          assert.equal(
+            await page.locator('[data-testid="s6-post-spck-suggestion-banner"]').count(),
+            0,
+            "[A3] Re-enabling substitute mode must immediately hide Teaching handoff strip"
+          );
+        }
+        console.log(`  ✓ [${theme.toUpperCase()}] [A3] SubmitBar LMS-only badge (CR=${subCompleteContrast.ratio}) & 2-step S14 grid PASS`);
 
         // 3) Smoke checks on /demo-day, /session-comments, /classroom-manager for substitute badge & 0 errors
         await page.goto(`${baseUrl}/demo-day?classId=VT-C4K-PTI11`, {
@@ -1374,6 +1813,249 @@ async function main() {
           );
           await page.unroute("**/api/classes/substitute");
           console.log("  ✓ [LIGHT] Anti-loop auto-sync error guard (calls=1) PASS");
+
+          // 5) [A5 / F01-F02] Live /teaching-projects UI check:
+          //    - 3-task 100% project (40+30+30, padded to 5 slots with taskId: null) enables milestone buttons,
+          //      hides warning badge, renders dynamic "cả 3 việc" label, renders 3 slider cards, and executes POST.
+          //    - Incomplete <99% project (20+20, missing slots) remains gated (disabled buttons, warning badge, 0 sliders).
+          const capturedProgressPayloads: Array<Record<string, unknown>> = [];
+          await page.route("**/api/teaching-projects**", async (route) => {
+            const urlObj = new URL(route.request().url());
+            if (urlObj.pathname === "/api/teaching-projects/progress" && route.request().method() === "POST") {
+              const body = JSON.parse(route.request().postData() || "{}");
+              capturedProgressPayloads.push(body);
+              await route.fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  success: true,
+                  updatedCount: 4,
+                  effectiveMilestoneCount: 2,
+                  totalTaskCount: 3,
+                  progress: {
+                    "101_501": 100,
+                    "101_502": 100,
+                    "102_501": 100,
+                    "102_502": 100,
+                  },
+                }),
+              });
+              return;
+            }
+            if (urlObj.pathname === "/api/teaching-projects" && route.request().method() === "GET") {
+              const reqClassCode = (urlObj.searchParams.get("classCode") || "").trim().toUpperCase();
+              const mockClasses = [
+                {
+                  classCode: "VT-C4K-TP3UI",
+                  courseName: "Game Intensive",
+                  status: "Running",
+                  startDate: "2026-09-01",
+                  endDate: "2026-12-01",
+                  currentSessionNumber: 12,
+                },
+                {
+                  classCode: "VT-C4K-TPPARTUI",
+                  courseName: "Game Intensive",
+                  status: "Running",
+                  startDate: "2026-09-01",
+                  endDate: "2026-12-01",
+                  currentSessionNumber: 12,
+                },
+              ];
+              if (!reqClassCode) {
+                await route.fulfill({
+                  status: 200,
+                  contentType: "application/json",
+                  body: JSON.stringify({ success: true, classes: mockClasses }),
+                });
+                return;
+              }
+              if (reqClassCode === "VT-C4K-TP3UI") {
+                const tasks3 = [
+                  { slotIndex: 1, taskId: 101, taskName: "Việc 1 (40%)", description: "", weightPercent: 40, deadline: "2026-11-10", assignedStudentIds: [501, 502] },
+                  { slotIndex: 2, taskId: 102, taskName: "Việc 2 (30%)", description: "", weightPercent: 30, deadline: "2026-11-17", assignedStudentIds: [501, 502] },
+                  { slotIndex: 3, taskId: 103, taskName: "Việc 3 (30%)", description: "", weightPercent: 30, deadline: "2026-11-24", assignedStudentIds: [501, 502] },
+                  { slotIndex: 4, taskId: null, taskName: "Padded 4", description: "", weightPercent: 0, deadline: "2026-11-24", assignedStudentIds: [501, 502] },
+                  { slotIndex: 5, taskId: null, taskName: "Padded 5", description: "", weightPercent: 0, deadline: "2026-11-24", assignedStudentIds: [501, 502] },
+                ];
+                await route.fulfill({
+                  status: 200,
+                  contentType: "application/json",
+                  body: JSON.stringify({
+                    success: true,
+                    hasRemoteProject: true,
+                    remoteTaskCount: 3,
+                    currentSessionNumber: 12,
+                    courseName: "Game Intensive",
+                    classes: mockClasses,
+                    record: {
+                      classId: "VT-C4K-TP3UI",
+                      teachingProjectId: 901,
+                      projectName: "SPCK - TP3UI",
+                      startDate: "2026-09-01",
+                      endDate: "2026-12-01",
+                      description: "Dự án 3 công việc 100%",
+                      tasksJson: JSON.stringify(tasks3),
+                      studentsJson: JSON.stringify([
+                        { id: 501, studentName: "HV A", classCode: "VT-C4K-TP3UI", status: "Active" },
+                        { id: 502, studentName: "HV B", classCode: "VT-C4K-TP3UI", status: "Active" },
+                      ]),
+                      progressJson: "{}",
+                      draftVersion: 1,
+                      status: "VERIFIED",
+                      contentHash: "a".repeat(64),
+                      verifiedAt: "2026-11-25T10:00:00.000Z",
+                      verifiedSnapshotJson: null,
+                      errorMessage: null,
+                      updatedAt: "2026-11-25T10:00:00.000Z",
+                    },
+                    tasks: tasks3,
+                    students: [
+                      { id: 501, studentName: "HV A", classCode: "VT-C4K-TP3UI", status: "Active" },
+                      { id: 502, studentName: "HV B", classCode: "VT-C4K-TP3UI", status: "Active" },
+                    ],
+                    progress: {},
+                  }),
+                });
+                return;
+              }
+              if (reqClassCode === "VT-C4K-TPPARTUI") {
+                const tasksPart = [
+                  { slotIndex: 1, taskId: 201, taskName: "Việc 1 (20%)", description: "", weightPercent: 20, deadline: "2026-11-10", assignedStudentIds: [601] },
+                  { slotIndex: 2, taskId: 202, taskName: "Việc 2 (20%)", description: "", weightPercent: 20, deadline: "2026-11-17", assignedStudentIds: [601] },
+                  { slotIndex: 3, taskId: null, taskName: "Thiếu 3", description: "", weightPercent: 20, deadline: "2026-11-24", assignedStudentIds: [601] },
+                  { slotIndex: 4, taskId: null, taskName: "Thiếu 4", description: "", weightPercent: 20, deadline: "2026-11-24", assignedStudentIds: [601] },
+                  { slotIndex: 5, taskId: null, taskName: "Thiếu 5", description: "", weightPercent: 20, deadline: "2026-11-24", assignedStudentIds: [601] },
+                ];
+                await route.fulfill({
+                  status: 200,
+                  contentType: "application/json",
+                  body: JSON.stringify({
+                    success: true,
+                    hasRemoteProject: true,
+                    remoteTaskCount: 2,
+                    currentSessionNumber: 12,
+                    courseName: "Game Intensive",
+                    classes: mockClasses,
+                    record: {
+                      classId: "VT-C4K-TPPARTUI",
+                      teachingProjectId: 902,
+                      projectName: "SPCK - TPPARTUI",
+                      startDate: "2026-09-01",
+                      endDate: "2026-12-01",
+                      description: "Dự án thiếu task 40%",
+                      tasksJson: JSON.stringify(tasksPart),
+                      studentsJson: JSON.stringify([
+                        { id: 601, studentName: "HV C", classCode: "VT-C4K-TPPARTUI", status: "Active" },
+                      ]),
+                      progressJson: "{}",
+                      draftVersion: 1,
+                      status: "DRAFT",
+                      contentHash: "",
+                      verifiedAt: null,
+                      verifiedSnapshotJson: null,
+                      errorMessage: null,
+                      updatedAt: "2026-11-25T10:00:00.000Z",
+                    },
+                    tasks: tasksPart,
+                    students: [
+                      { id: 601, studentName: "HV C", classCode: "VT-C4K-TPPARTUI", status: "Active" },
+                    ],
+                    progress: {},
+                  }),
+                });
+                return;
+              }
+            }
+            await route.continue();
+          });
+
+          // (a) 3-task 100% project must enable progress controls + dynamic "cả 3 việc" + 3 sliders
+          await page.goto(`${baseUrl}/teaching-projects?classId=VT-C4K-TP3UI`, {
+            waitUntil: "domcontentloaded",
+            timeout: 45000,
+          });
+          await page.waitForFunction(
+            () => {
+              const el = document.querySelector<HTMLInputElement>('input[placeholder="VD: SPCK - GA38"]');
+              return el?.value === "SPCK - TP3UI";
+            },
+            { timeout: 20000 }
+          );
+          assert.equal(
+            await page.locator("text=⚠ Cần Duyệt & Đẩy ở mục 2 trước").count(),
+            0,
+            "[A5/F01] 3-task 100% project must NOT show missing-remote-task warning badge"
+          );
+          const quickBtn3 = page.locator('button:has-text("Buổi 12 → 60%")');
+          assert.equal(
+            await quickBtn3.isDisabled(),
+            false,
+            "[A5/F01] 3-task 100% project 1-click milestone button must be ENABLED"
+          );
+          await page.locator('button:has-text("Nâng cao")').click();
+          const btn100Three = page.locator('button:has-text("🏆 Hoàn thành 100% cả 3 việc (Buổi 14)")');
+          assert.equal(
+            await btn100Three.count(),
+            1,
+            "[A5/F02] Buổi 14 button must dynamically render 'cả 3 việc'"
+          );
+          assert.equal(
+            await btn100Three.isDisabled(),
+            false,
+            "[A5/F01] Buổi 14 manual milestone button must be ENABLED for 3-task 100% project"
+          );
+          assert.equal(
+            await page.locator('button:has-text("🏆 Hoàn thành 100% cả 5 việc (Buổi 14)")').count(),
+            0,
+            "[A5/F02] Hardcoded 'cả 5 việc' label must NOT appear on 3-task project"
+          );
+          assert.equal(
+            await page.locator('button:has-text("✓ Cả lớp Xong 100%")').count(),
+            3,
+            "[A5/F01] Slider grid must render ONLY the 3 valid remote tasks (not 5 with null IDs)"
+          );
+          await quickBtn3.click();
+          await page.waitForSelector("text=Hoàn thành 2/3 phần công việc (70%)", { timeout: 15000 });
+          assert.equal(capturedProgressPayloads.length, 1);
+          assert.equal(capturedProgressPayloads[0].classCode, "VT-C4K-TP3UI");
+          assert.equal(capturedProgressPayloads[0].milestoneTaskCount, 3);
+
+          // (b) Incomplete <99% project must remain gated (warning visible, buttons disabled, 0 sliders)
+          await page.goto(`${baseUrl}/teaching-projects?classId=VT-C4K-TPPARTUI`, {
+            waitUntil: "domcontentloaded",
+            timeout: 45000,
+          });
+          await page.waitForFunction(
+            () => {
+              const el = document.querySelector<HTMLInputElement>('input[placeholder="VD: SPCK - GA38"]');
+              return el?.value === "SPCK - TPPARTUI";
+            },
+            { timeout: 20000 }
+          );
+          assert.equal(
+            await page.locator("text=⚠ Cần Duyệt & Đẩy ở mục 2 trước").count(),
+            1,
+            "[A5/F01] Incomplete <99% project must STILL show warning badge"
+          );
+          assert.equal(
+            await page.locator('button:has-text("Buổi 12 → 60%")').isDisabled(),
+            true,
+            "[A5/F01] Incomplete <99% project 1-click button must stay DISABLED"
+          );
+          await page.locator('button:has-text("Nâng cao")').click();
+          assert.equal(
+            await page.locator('button:has-text("🏆 Hoàn thành 100% cả 2 việc (Buổi 14)")').isDisabled(),
+            true,
+            "[A5/F01] Incomplete <99% project manual buttons must stay DISABLED"
+          );
+          assert.equal(
+            await page.locator('button:has-text("✓ Cả lớp Xong 100%")').count(),
+            0,
+            "[A5/F01] Incomplete <99% project must hide slider grid"
+          );
+          await page.unroute("**/api/teaching-projects**");
+          console.log("  ✓ [LIGHT] [A5/F01-F02] /teaching-projects 3-task 100% UI + incomplete <99% gate PASS");
         }
 
         await context.close();

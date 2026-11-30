@@ -931,7 +931,335 @@ async function main() {
       "F07: Quét đơn lẻ lớp PENDING VT-C4K-GI38 cũng phải tự xóa bản ghi PENDING cũ khỏi SQLite!"
     );
 
-    console.log("  -> PASS ALL ADMIN CENTER v3.8.9 CHECKS [AC389-01..06]!");
+    // -----------------------------------------------------------------------
+    // [AC389-07] Regression A7: Tab 1 missingCommentStudentNames on Session 14,
+    //            Checkpoint sessions (Coding/VEX/LEGO), and Regular sessions
+    // -----------------------------------------------------------------------
+    console.log("\n[AC389-07] Kiểm tra hồi quy A7 Tab 1: Buổi 14, Checkpoint & Buổi thường...");
+    {
+      const { buildTeacherZaloReminder } = await import(
+        "../src/lib/admin-center/admin-zalo-reminder"
+      );
+      const { LEGO_COMPETENCY_AREA_SPECS } = await import(
+        "../src/lib/checkpoint/competency-specs"
+      );
+
+      // (a) Session 14 where att.comment === "" but studentLetters + DEMO/RATE are filled -> NO missing comments & NO false Zalo reminder
+      const s14Students = [
+        { id: "s14_a", fullName: "Nguyễn Minh Khôi" },
+        { id: "s14_b", fullName: "Trần Bảo Ngọc" },
+      ];
+      const s14Slots = Array.from({ length: 14 }, (_, idx) => {
+        const sn = idx + 1;
+        const tsIso = new Date(Date.now() - (15 - sn) * 7 * 86_400_000).toISOString();
+        return {
+          _id: `s14_slot_${sn}`,
+          index: idx,
+          date: tsIso,
+          startTime: tsIso,
+          summary: `<p>Tổng kết buổi ${sn}</p>`,
+          homework: "",
+          studentAttendance: s14Students.map((stu) => ({
+            _id: `s14_sa_${sn}_${stu.id}`,
+            student: stu,
+            status: "ATTENDED",
+            comment: sn === 14 ? "" : "Nhận xét buổi học đầy đủ.",
+            commentByAreas:
+              sn === 14
+                ? [
+                    {
+                      type: "DEMO",
+                      grade: 4.5,
+                      courseProcessDemoId: "demo_s14_a7",
+                      demoQuestions: [{ title: "Algorithm", score: 1.0, maxScore: 1.25 }],
+                    },
+                    ...Array.from({ length: 9 }, (_, rIdx) => ({
+                      type: "RATE",
+                      grade: 4,
+                      commentAreaId: `rate_${rIdx + 1}`,
+                    })),
+                  ]
+                : [],
+          })),
+        };
+      });
+      const s14Rec = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: {
+          classCode: "VT-C4K-GI41",
+          lmsClassId: "lms_gi41_a7",
+          courseName: "Game Intensive",
+          status: "RUNNING",
+          mainTeacher: "Thầy Quang",
+        },
+        classByIdData: {
+          id: "lms_gi41_a7",
+          name: "VT-C4K-GI41",
+          status: "RUNNING",
+          course: { name: "Game Intensive" },
+          students: s14Students.map((s) => ({ activeInClass: true, student: s })),
+          slots: s14Slots,
+        },
+        submissionGqlData: null,
+        studentWorks: s14Students.map((s) => ({
+          id: `w_gi41_${s.id}`,
+          studentId: s.id,
+          classSessionId: "s14_slot_14",
+          classSessionNumber: 14,
+          latestData: {
+            title: "Space Defense",
+            comment: "Sản phẩm hoàn thiện tốt",
+            thumbnail: "https://resources.mindx.edu.vn/thumb.png",
+          },
+        })),
+        studentLetters: s14Students.map((s) => ({
+          studentId: s.id,
+          status: "APPROVED",
+          macros: [
+            { key: "@learnedFromMindx", value: "Con nắm vững kiến thức lập trình game và hoàn thành sản phẩm." },
+            { key: "@suggestionsFromMindx", value: "Con cần rèn thêm sự tự tin khi trình bày sản phẩm." },
+            { key: "@futureDirection", value: "Tiếp tục học lên cấp độ tiếp theo tại MindX." },
+          ],
+        })),
+      });
+      const s14Weekly = JSON.parse(s14Rec.weeklyOpsJson);
+      assert.strictEqual(
+        s14Weekly.missingCommentStudentNames.length,
+        0,
+        `A7(a): Buổi 14 đã có studentLetters + DEMO/RATE (att.comment rỗng) KHÔNG được báo thiếu nhận xét, thực tế=${JSON.stringify(s14Weekly.missingCommentStudentNames)}`
+      );
+      assert.strictEqual(s14Weekly.commentedPresentCount, 2);
+
+      adminCenterRepo.upsertClass(s14Rec);
+      const s14Overview = buildAdminOverviewResponse({ includeMakeup: true });
+      const s14Row = s14Overview.classes.find((c) => c.classCode === "VT-C4K-GI41")!;
+      const s14Zalo = buildTeacherZaloReminder("Thầy Quang", [s14Row], "205ALHP");
+      assert.strictEqual(
+        s14Zalo.includes("Thiếu nhận xét"),
+        false,
+        `A7(a): Zalo Buổi 14 đã hoàn thành KHÔNG được nhắc 'Thiếu nhận xét': ${s14Zalo}`
+      );
+      sqliteMod.getDb().prepare("DELETE FROM admin_center_classes WHERE classCode = ?").run("VT-C4K-GI41");
+
+      // (a2) Negative Session 14 check: student with empty att.comment, no letter, and empty/zero commentByAreas MUST still be flagged
+      const s14EmptySlots = s14Slots.map((sl, i) =>
+        i === 13
+          ? {
+              ...sl,
+              studentAttendance: [
+                {
+                  _id: "s14_empty_a",
+                  student: s14Students[0],
+                  status: "ATTENDED",
+                  comment: "",
+                  commentByAreas: [{ type: "RATE", grade: 0 }, { type: "DEMO", grade: 0, demoQuestions: [{ score: 0 }] }],
+                },
+                {
+                  _id: "s14_empty_b",
+                  student: s14Students[1],
+                  status: "ATTENDED",
+                  comment: "",
+                  commentByAreas: [{ type: "CONTENT", content: "<p>Giải Nhất: Con thuyết trình tự tin!</p>" }],
+                },
+              ],
+            }
+          : sl
+      );
+      const s14PartialRec = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: {
+          classCode: "VT-C4K-GI42",
+          lmsClassId: "lms_gi42_a7",
+          courseName: "Game Intensive",
+          status: "RUNNING",
+        },
+        classByIdData: {
+          id: "lms_gi42_a7",
+          name: "VT-C4K-GI42",
+          status: "RUNNING",
+          course: { name: "Game Intensive" },
+          students: s14Students.map((s) => ({ activeInClass: true, student: s })),
+          slots: s14EmptySlots,
+        },
+        submissionGqlData: null,
+        studentWorks: [],
+        studentLetters: [],
+      });
+      const s14PartialWeekly = JSON.parse(s14PartialRec.weeklyOpsJson);
+      assert.deepEqual(
+        s14PartialWeekly.missingCommentStudentNames,
+        ["Nguyễn Minh Khôi"],
+        "A7(a2): Học sinh Buổi 14 chưa có nhận xét, chưa có thư, chưa có DEMO/RATE/CONTENT vẫn phải bị gắn cờ!"
+      );
+
+      // (b) Checkpoint session (Coding Buổi 5) where att.comment === "" but commentByAreas CONTENT has text -> missingCommentStudentNames === []
+      const cpStudents = [
+        { id: "cp_1", fullName: "Lê Hoàng Nam" },
+        { id: "cp_2", fullName: "Phạm Gia Hưng" },
+      ];
+      const makeCpSlots = (occurredSn: number, attAtCp: any[]) =>
+        Array.from({ length: 14 }, (_, idx) => {
+          const sn = idx + 1;
+          const occ = sn <= occurredSn;
+          const tsIso = new Date(
+            occ ? Date.now() - (occurredSn - sn + 1) * 7 * 86_400_000 : Date.now() + (sn - occurredSn) * 7 * 86_400_000
+          ).toISOString();
+          return {
+            _id: `cp_slot_${sn}`,
+            index: idx,
+            date: tsIso,
+            startTime: tsIso,
+            summary: occ ? `<p>Tổng kết buổi ${sn}</p>` : "",
+            homework: "",
+            studentAttendance: !occ
+              ? cpStudents.map((s) => ({ student: s, status: "", comment: "", commentByAreas: [] }))
+              : sn === occurredSn
+              ? attAtCp
+              : cpStudents.map((s) => ({ student: s, status: "ATTENDED", comment: "Tốt", commentByAreas: [] })),
+          };
+        });
+
+      const cpCodingRec = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: {
+          classCode: "VT-C4K-GB55",
+          lmsClassId: "lms_gb55_a7",
+          courseName: "Game Basic",
+          status: "RUNNING",
+        },
+        classByIdData: {
+          id: "lms_gb55_a7",
+          name: "VT-C4K-GB55",
+          status: "RUNNING",
+          course: { name: "Game Basic" },
+          students: cpStudents.map((s) => ({ activeInClass: true, student: s })),
+          slots: makeCpSlots(5, [
+            {
+              _id: "cp_sa_1",
+              student: cpStudents[0],
+              status: "ATTENDED",
+              comment: "",
+              commentByAreas: [
+                { type: "CHECKPOINT", checkpoint: { checkpointScore: 4.5, practiceScore: 4.5 } },
+                { type: "CONTENT", content: "<p><strong>Điểm mạnh:</strong> Con làm bài Checkpoint 1 rất tốt.</p>" },
+              ],
+            },
+            {
+              _id: "cp_sa_2",
+              student: cpStudents[1],
+              status: "ATTENDED",
+              comment: "",
+              commentByAreas: [
+                { type: "CHECKPOINT", checkpoint: { checkpointScore: 4.0, practiceScore: 4.0 } },
+                { type: "RATE", grade: 4 },
+              ],
+            },
+          ]),
+        },
+        submissionGqlData: null,
+        studentWorks: [],
+      });
+      const cpCodingWeekly = JSON.parse(cpCodingRec.weeklyOpsJson);
+      assert.deepEqual(
+        cpCodingWeekly.missingCommentStudentNames,
+        ["Phạm Gia Hưng"],
+        `A7(b): Coding CP1 có CONTENT text (cp_1) không bị báo thiếu; cp_2 trống cả att.comment lẫn CONTENT vẫn phải báo thiếu, thực tế=${JSON.stringify(cpCodingWeekly.missingCommentStudentNames)}`
+      );
+      assert.strictEqual(cpCodingWeekly.commentedPresentCount, 1);
+
+      // (b2) LEGO Checkpoint (Buổi 5) with 7 RATE stars and empty att.comment -> NOT falsely flagged; 0 stars -> still flagged
+      const lego7Rates = LEGO_COMPETENCY_AREA_SPECS.map((sp) => ({
+        type: "RATE",
+        grade: 4,
+        commentAreaId: sp.commentAreaId,
+      }));
+      const cpLegoRec = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: {
+          classCode: "VT-KIND-ROB4I09",
+          lmsClassId: "lms_rob4i09_a7",
+          courseName: "Robotics 4+ Intensive",
+          status: "RUNNING",
+        },
+        classByIdData: {
+          id: "lms_rob4i09_a7",
+          name: "VT-KIND-ROB4I09",
+          status: "RUNNING",
+          course: { name: "Robotics 4+ Intensive" },
+          students: cpStudents.map((s) => ({ activeInClass: true, student: s })),
+          slots: makeCpSlots(5, [
+            {
+              _id: "lego_cp_1",
+              student: cpStudents[0],
+              status: "ATTENDED",
+              comment: "",
+              commentByAreas: lego7Rates,
+            },
+            {
+              _id: "lego_cp_2",
+              student: cpStudents[1],
+              status: "ATTENDED",
+              comment: "",
+              commentByAreas: [],
+            },
+          ]),
+        },
+        submissionGqlData: null,
+        studentWorks: [],
+      });
+      const cpLegoWeekly = JSON.parse(cpLegoRec.weeklyOpsJson);
+      assert.deepEqual(
+        cpLegoWeekly.missingCommentStudentNames,
+        ["Phạm Gia Hưng"],
+        `A7(b2): LEGO CP1 đủ 7 sao RATE không bị báo thiếu nhận xét; bạn 0 sao & trống comment vẫn bị báo thiếu, thực tế=${JSON.stringify(cpLegoWeekly.missingCommentStudentNames)}`
+      );
+
+      // (c) Regular session (Buổi 6 non-CP) where att.comment === "" -> MUST still be flagged!
+      const regRec = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: {
+          classCode: "VT-C4K-GB56",
+          lmsClassId: "lms_gb56_a7",
+          courseName: "Game Basic",
+          status: "RUNNING",
+        },
+        classByIdData: {
+          id: "lms_gb56_a7",
+          name: "VT-C4K-GB56",
+          status: "RUNNING",
+          course: { name: "Game Basic" },
+          students: cpStudents.map((s) => ({ activeInClass: true, student: s })),
+          slots: makeCpSlots(6, [
+            {
+              _id: "reg_sa_1",
+              student: cpStudents[0],
+              status: "ATTENDED",
+              comment: "",
+              commentByAreas: [],
+            },
+            {
+              _id: "reg_sa_2",
+              student: cpStudents[1],
+              status: "ATTENDED",
+              comment: "Con thực hành tốt buổi 6.",
+              commentByAreas: [],
+            },
+          ]),
+        },
+        submissionGqlData: null,
+        studentWorks: [],
+      });
+      const regWeekly = JSON.parse(regRec.weeklyOpsJson);
+      assert.deepEqual(
+        regWeekly.missingCommentStudentNames,
+        ["Lê Hoàng Nam"],
+        `A7(c): Buổi thường (Buổi 6) trống att.comment vẫn bắt buộc bị báo thiếu nhận xét, thực tế=${JSON.stringify(regWeekly.missingCommentStudentNames)}`
+      );
+      assert.strictEqual(regWeekly.commentedPresentCount, 1);
+    }
+    console.log("  -> PASS AC389-07.");
+
+    console.log("  -> PASS ALL ADMIN CENTER v3.8.9 CHECKS [AC389-01..07]!");
   } finally {
     setLmsHttpTransportForTest(null);
     try {

@@ -911,9 +911,31 @@ export default function TeachingProjectsPage() {
     let resetOthers = !isQuickButton;
     let allowDecrease = !isQuickButton;
 
+    const validTasks = tasks
+      .filter((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0)
+      .sort((a, b) => Number(a.slotIndex || 0) - Number(b.slotIndex || 0));
+    const validTaskCount = validTasks.length > 0 ? validTasks.length : 5;
+    const validWeightSum = validTasks.reduce(
+      (sum, t) => sum + (Number(t.weightPercent) || 0),
+      0
+    );
+    const isCompactFullWeight =
+      validTasks.length > 0 && validTasks.length < 5 && validWeightSum >= 99;
+    const effectiveCompletedCount = isCompactFullWeight
+      ? completedTaskCount <= 0
+        ? 0
+        : completedTaskCount >= 5
+        ? validTasks.length
+        : Math.min(
+            validTasks.length,
+            Math.max(1, Math.round((completedTaskCount / 5) * validTasks.length))
+          )
+      : completedTaskCount;
+    const checkTasksList = isCompactFullWeight ? validTasks : tasks;
+
     if (!isQuickButton) {
-      const hasHigherExistingProgress = tasks.some((t, idx) => {
-        if (idx < completedTaskCount) return false;
+      const hasHigherExistingProgress = checkTasksList.some((t, idx) => {
+        if (idx < effectiveCompletedCount) return false;
         const tid = Number(t.taskId);
         if (!Number.isInteger(tid) || tid <= 0) return false;
         return assignedStudentIds.some(
@@ -921,9 +943,18 @@ export default function TeachingProjectsPage() {
         );
       });
       if (hasHigherExistingProgress) {
-        const targetPct = completedTaskCount * 20;
+        const targetPct = isCompactFullWeight
+          ? Math.min(
+              100,
+              Math.round(
+                validTasks
+                  .slice(0, effectiveCompletedCount)
+                  .reduce((sum, t) => sum + (Number(t.weightPercent) || 0), 0)
+              )
+            )
+          : completedTaskCount * 20;
         const confirmed = window.confirm(
-          `Thao tác này sẽ GIẢM tiến độ đã đạt trên Teaching xuống ${targetPct}% (đặt lại các công việc sau mốc ${completedTaskCount}/5 về 0%). Bạn có chắc chắn muốn giảm tiến độ không?`
+          `Thao tác này sẽ GIẢM tiến độ đã đạt trên Teaching xuống ${targetPct}% (đặt lại các công việc sau mốc ${effectiveCompletedCount}/${validTaskCount} về 0%). Bạn có chắc chắn muốn giảm tiến độ không?`
         );
         if (!confirmed) {
           return;
@@ -957,11 +988,27 @@ export default function TeachingProjectsPage() {
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Không thể cập nhật tiến độ hàng loạt trên Teaching.");
       }
+      const displayedCompletedCount =
+        typeof data.effectiveMilestoneCount === "number"
+          ? data.effectiveMilestoneCount
+          : effectiveCompletedCount;
+      const displayedTotalTaskCount =
+        typeof data.totalTaskCount === "number" && data.totalTaskCount > 0
+          ? data.totalTaskCount
+          : validTaskCount;
+      const displayedPercent = isCompactFullWeight
+        ? Math.min(
+            100,
+            Math.round(
+              validTasks
+                .slice(0, displayedCompletedCount)
+                .reduce((sum, t) => sum + (Number(t.weightPercent) || 0), 0)
+            )
+          )
+        : completedTaskCount * 20;
       setBanner({
         type: "success",
-        text: `⚡ Đã cập nhật tiến độ cả lớp trên Teaching: Hoàn thành ${completedTaskCount}/5 phần công việc (${
-          completedTaskCount * 20
-        }%) — đã kiểm tra Read-after-Write (${data.updatedCount || 0} ô).`,
+        text: `⚡ Đã cập nhật tiến độ cả lớp trên Teaching: Hoàn thành ${displayedCompletedCount}/${displayedTotalTaskCount} phần công việc (${displayedPercent}%) — đã kiểm tra Read-after-Write (${data.updatedCount || 0} ô).`,
       });
     } catch (err: unknown) {
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
@@ -1079,11 +1126,39 @@ export default function TeachingProjectsPage() {
     [tasks]
   );
 
+  const validRemoteTasks = useMemo(
+    () =>
+      tasks
+        .filter((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0)
+        .sort((a, b) => Number(a.slotIndex || 0) - Number(b.slotIndex || 0)),
+    [tasks]
+  );
+
+  const validRemoteWeightSum = useMemo(
+    () =>
+      validRemoteTasks.reduce((sum, t) => sum + (Number(t.weightPercent) || 0), 0),
+    [validRemoteTasks]
+  );
+
   const allTasksHaveRemoteIds = useMemo(
     () =>
       tasks.length === 5 &&
-      tasks.every((t) => Number.isInteger(t.taskId) && Number(t.taskId) > 0),
+      tasks.every((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0),
     [tasks]
+  );
+
+  const canUpdateRemoteProgress = useMemo(
+    () =>
+      allTasksHaveRemoteIds ||
+      (validRemoteTasks.length > 0 &&
+        validRemoteTasks.length < 5 &&
+        validRemoteWeightSum >= 99),
+    [allTasksHaveRemoteIds, validRemoteTasks, validRemoteWeightSum]
+  );
+
+  const validRemoteTaskCount = useMemo(
+    () => (validRemoteTasks.length > 0 ? validRemoteTasks.length : 5),
+    [validRemoteTasks]
   );
 
   const countdown = useMemo(() => computeCountdownBadge(endDate), [endDate]);
@@ -1733,7 +1808,7 @@ export default function TeachingProjectsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!allTasksHaveRemoteIds && (
+            {!canUpdateRemoteProgress && (
               <span className="mindx-dark-keep px-3 py-1 rounded-full text-xs font-bold bg-amber-800 text-white">
                 ⚠ Cần Duyệt &amp; Đẩy ở mục 2 trước
               </span>
@@ -1764,7 +1839,7 @@ export default function TeachingProjectsPage() {
                 type="button"
                 disabled={
                   !isClassReady ||
-                  !allTasksHaveRemoteIds ||
+                  !canUpdateRemoteProgress ||
                   isAnyMutationBusy ||
                   !currentMilestone.isKnownSession
                 }
@@ -1827,7 +1902,7 @@ export default function TeachingProjectsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(1)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -1835,7 +1910,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(2)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -1843,7 +1918,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(3)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -1851,7 +1926,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(4)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -1859,15 +1934,15 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(5)}
                   className="mindx-dark-keep px-3.5 py-1.5 rounded-lg text-xs font-extrabold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
-                  🏆 Hoàn thành 100% cả 5 việc (Buổi 14)
+                  🏆 Hoàn thành 100% cả {validRemoteTaskCount} việc (Buổi 14)
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !allTasksHaveRemoteIds || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
                   onClick={() => handleBulkMilestoneUpdate(0)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-700 hover:bg-slate-800 mindx-dark-btn disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -1897,7 +1972,7 @@ export default function TeachingProjectsPage() {
                     <td className="px-3 py-2 font-bold">{stu.studentName}</td>
                     <td className="px-3 py-2">
                       <span className="mindx-dark-keep bg-blue-700 text-white px-2 py-0.5 rounded-full text-[11px] font-bold">
-                        {stu.completedTasks}/5 công việc
+                        {stu.completedTasks}/{validRemoteTaskCount} công việc
                       </span>
                     </td>
                     <td className="px-3 py-2 w-64">
@@ -1927,13 +2002,13 @@ export default function TeachingProjectsPage() {
         </div>
 
         {/* Detailed Per-Task & Per-Student Sliders (inside Advanced section — S6.1) */}
-        {isAdvancedOpen && allTasksHaveRemoteIds && students.length > 0 && (
+        {isAdvancedOpen && canUpdateRemoteProgress && students.length > 0 && (
           <div className="space-y-3 pt-2">
             <h3 className="text-sm font-bold">
               Bảng chi tiết từng phần công việc &amp; thanh kéo % từng học sinh:
             </h3>
             <div className="grid grid-cols-1 gap-3">
-              {tasks.map((task) => {
+              {validRemoteTasks.map((task) => {
                 const remoteId = Number(task.taskId);
                 return (
                   <div
