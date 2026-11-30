@@ -374,6 +374,11 @@ export interface SpckWorkflowHookParams {
   ) => Promise<SpckToolStepResult | void>;
   getActiveUiClassId: () => string;
   bumpRowDraftSeq: (rowKey: string) => void;
+  isSelectedClassSubstitute?: boolean;
+  selectedSubstituteMainTeacher?: string;
+  autoSyncingSubstitute?: boolean;
+  togglingSubstituteMode?: boolean;
+  handleToggleSubstituteMode?: (nextIsSubstitute: boolean) => Promise<void>;
 }
 
 export interface SpckToolStepResult {
@@ -483,6 +488,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleApproveAndUpload: baseHandleApproveAndUpload,
     handleImportYoutubeProducts: baseHandleImportYoutubeProducts,
     getActiveUiClassId,
+    isSelectedClassSubstitute = false,
+    selectedSubstituteMainTeacher = "",
+    autoSyncingSubstitute = false,
+    togglingSubstituteMode = false,
+    handleToggleSubstituteMode,
   } = params;
 
   const [autoRunToolsAfterScan, setAutoRunToolsAfterScan] = useState<boolean>(true);
@@ -4495,6 +4505,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       return "Đang chụp mới giao diện 16:9 và chọn ảnh bìa (Thumbnail)...";
     if (importingYoutube)
       return "Đang đọc Playlist YouTube, khớp tên học viên và lấy 2 ảnh thuyết trình cho từng bạn...";
+    if (autoSyncingSubstitute)
+      return `Đang tự động tải danh sách học viên & buổi học lớp ${selectedClassId} từ MindX LMS...`;
     if (scanningTeacherClasses)
       return "Đang quét danh sách lớp từ tài khoản giáo viên...";
     return "";
@@ -4520,6 +4532,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     creatingDemoSheet,
     capturingScreenshots,
     importingYoutube,
+    autoSyncingSubstitute,
+    selectedClassId,
     scanningTeacherClasses,
   ]);
 
@@ -5404,7 +5418,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
         if (readySpckIds.length > 0) {
           setMainStep3PhaseLabel(
-            `[1/2] Đang duyệt & nộp SPCK Buổi ${reqSessionNum} lên MindX LMS (${readySpckIds.length} HV sẵn sàng)...`
+            isSelectedClassSubstitute
+              ? `[1/1] Đang duyệt & nộp SPCK Buổi ${reqSessionNum} lên MindX LMS (${readySpckIds.length} HV sẵn sàng • Chế độ Dạy thay)...`
+              : `[1/2] Đang duyệt & nộp SPCK Buổi ${reqSessionNum} lên MindX LMS (${readySpckIds.length} HV sẵn sàng)...`
           );
           const spckRes = await baseHandleApproveAndUpload(
             readySpckIds,
@@ -5421,42 +5437,62 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         const targetPct = reqSessionNum === 12 ? 60 : 80;
 
         if (totalVerifiedForSession > 0) {
-          setMainStep3PhaseLabel(
-            `[2/2] Đang tự động cập nhật Tiến độ dự án Teaching lên ${targetPct}%...`
-          );
-          const tpRes = await pushTeachingProgressInternal(
-            reqClassId,
-            targetMilestone
-          );
-          if (isStaleClass()) return;
-
           const skippedUnreadyCount = Object.keys(unreadyReasons).length;
-          const hasAnyWarning =
-            failedNowCount > 0 ||
-            tpRes.status === "WARNING" ||
-            skippedUnreadyCount > 0;
-
-          const summaryParts: string[] = [
-            `LMS Buổi ${reqSessionNum}: Đã xác minh ${totalVerifiedForSession} HV`,
-          ];
-          if (tpRes.status === "SUCCESS") {
-            summaryParts.push(`Teaching: Đã cập nhật tiến độ ${targetPct}%`);
+          if (isSelectedClassSubstitute) {
+            const hasAnyWarning = failedNowCount > 0 || skippedUnreadyCount > 0;
+            const summaryParts: string[] = [
+              `LMS Buổi ${reqSessionNum}: Đã xác minh ${totalVerifiedForSession} HV`,
+              "🔁 Chế độ Dạy thay: Đã bỏ qua cập nhật Tiến độ Teaching (chỉ làm trên LMS)",
+            ];
+            if (skippedUnreadyCount > 0) {
+              summaryParts.push(
+                `Tạm bỏ qua ${skippedUnreadyCount} HV thiếu bài/nhận xét (đã gắn nhãn cảnh báo trên bảng để nộp bù sau)`
+              );
+            }
+            if (failedNowCount > 0) {
+              summaryParts.push(`${failedNowCount} HV lỗi LMS cần thử lại`);
+            }
+            setBannerMessage({
+              type: hasAnyWarning ? "warning" : "success",
+              text: summaryParts.join(" • "),
+            });
           } else {
-            summaryParts.push(`Teaching (${targetPct}%): ${tpRes.message}`);
-          }
-          if (skippedUnreadyCount > 0) {
-            summaryParts.push(
-              `Tạm bỏ qua ${skippedUnreadyCount} HV thiếu bài/nhận xét (đã gắn nhãn cảnh báo trên bảng để nộp bù sau)`
+            setMainStep3PhaseLabel(
+              `[2/2] Đang tự động cập nhật Tiến độ dự án Teaching lên ${targetPct}%...`
             );
-          }
-          if (failedNowCount > 0) {
-            summaryParts.push(`${failedNowCount} HV lỗi LMS cần thử lại`);
-          }
+            const tpRes = await pushTeachingProgressInternal(
+              reqClassId,
+              targetMilestone
+            );
+            if (isStaleClass()) return;
 
-          setBannerMessage({
-            type: hasAnyWarning ? "warning" : "success",
-            text: summaryParts.join(" • "),
-          });
+            const hasAnyWarning =
+              failedNowCount > 0 ||
+              tpRes.status === "WARNING" ||
+              skippedUnreadyCount > 0;
+
+            const summaryParts: string[] = [
+              `LMS Buổi ${reqSessionNum}: Đã xác minh ${totalVerifiedForSession} HV`,
+            ];
+            if (tpRes.status === "SUCCESS") {
+              summaryParts.push(`Teaching: Đã cập nhật tiến độ ${targetPct}%`);
+            } else {
+              summaryParts.push(`Teaching (${targetPct}%): ${tpRes.message}`);
+            }
+            if (skippedUnreadyCount > 0) {
+              summaryParts.push(
+                `Tạm bỏ qua ${skippedUnreadyCount} HV thiếu bài/nhận xét (đã gắn nhãn cảnh báo trên bảng để nộp bù sau)`
+              );
+            }
+            if (failedNowCount > 0) {
+              summaryParts.push(`${failedNowCount} HV lỗi LMS cần thử lại`);
+            }
+
+            setBannerMessage({
+              type: hasAnyWarning ? "warning" : "success",
+              text: summaryParts.join(" • "),
+            });
+          }
         }
       } finally {
         setMainStep3PhaseLabel(null);
@@ -5592,11 +5628,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let tpResult: SpckTeachingProgressPushResultUI | null = null;
     let rcResult: SpckReportCardChainResultUI | null = null;
 
+    const s14StepTotal = isSelectedClassSubstitute ? 2 : 4;
     try {
       // (1) Duyệt & Đẩy Sản phẩm SPCK Cột 3 (nếu lớp không miễn SPCK và có HV sẵn sàng)
       if (!isSpckExemptClass && readySpckIds.length > 0) {
         setMainStep3PhaseLabel(
-          `[1/4] Đang duyệt & đẩy Sản phẩm SPCK (Cột 3) cho ${readySpckIds.length} HV...`
+          `[1/${s14StepTotal}] Đang duyệt & đẩy Sản phẩm SPCK (Cột 3) cho ${readySpckIds.length} HV...`
         );
         setSession14ComboStatus((prev) => ({
           ...prev,
@@ -5615,7 +5652,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       // (2) Duyệt & Đẩy Đánh giá Cột 2 + Summary vinh danh Nhất/Nhì/Ba đầu trang
       if (readyEvalIds.length > 0) {
         setMainStep3PhaseLabel(
-          `[2/4] Đang đẩy Đánh giá Cột 2 (9 ô [ĐNL] TB B5+9 + Điểm Demo + Thư 3 phần) & Summary vinh danh cho ${readyEvalIds.length} HV...`
+          `[2/${s14StepTotal}] Đang đẩy Đánh giá Cột 2 (9 ô [ĐNL] TB B5+9 + Điểm Demo + Thư 3 phần) & Summary vinh danh cho ${readyEvalIds.length} HV...`
         );
         setSession14ComboStatus((prev) => ({
           ...prev,
@@ -5643,8 +5680,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         (nextSpckSummary?.verifiedItems?.length || 0) + alreadyVerifiedSpckCount;
       const evalVerifiedTotal = nextEvalVerified + alreadyVerifiedEvalCount;
 
-      // (3) & (4) Nếu có ít nhất >= 1 HV đạt VERIFIED trên LMS -> Chạy nối tiếp Teaching 100% + Phiếu điểm cuối khóa!
-      if (spckVerifiedTotal > 0 || evalVerifiedTotal > 0) {
+      // (3) & (4) Nếu KHÔNG phải lớp Dạy thay và có ít nhất >= 1 HV đạt VERIFIED trên LMS -> Chạy nối tiếp Teaching 100% + Phiếu điểm cuối khóa!
+      if (
+        !isSelectedClassSubstitute &&
+        (spckVerifiedTotal > 0 || evalVerifiedTotal > 0)
+      ) {
         setMainStep3PhaseLabel(
           "[3/4] Đang tự động đẩy Tiến độ dự án Teaching lên 100%..."
         );
@@ -5715,23 +5755,29 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
         }`
       );
-      if (tpResult) {
+      if (isSelectedClassSubstitute) {
         msgParts.push(
-          tpResult.status === "SUCCESS"
-            ? "Teaching Tiến độ: 100% ✓"
-            : `Teaching Tiến độ: ${tpResult.message}`
+          "🔁 Chế độ Dạy thay: Đã bỏ qua Tiến độ & Phiếu điểm Teaching (chỉ làm trên LMS)"
         );
-      }
-      if (rcResult) {
-        msgParts.push(
-          rcResult.status === "SUCCESS"
-            ? `Phiếu điểm Teaching: Đã đồng bộ ${
-                rcResult.matchedStudentCount ?? ""
-              } HV ✓`.trim()
-            : `Phiếu điểm Teaching: ${
-                rcResult.warningMessage || "Cần kiểm tra"
-              }`
-        );
+      } else {
+        if (tpResult) {
+          msgParts.push(
+            tpResult.status === "SUCCESS"
+              ? "Teaching Tiến độ: 100% ✓"
+              : `Teaching Tiến độ: ${tpResult.message}`
+          );
+        }
+        if (rcResult) {
+          msgParts.push(
+            rcResult.status === "SUCCESS"
+              ? `Phiếu điểm Teaching: Đã đồng bộ ${
+                  rcResult.matchedStudentCount ?? ""
+                } HV ✓`.trim()
+              : `Phiếu điểm Teaching: ${
+                  rcResult.warningMessage || "Cần kiểm tra"
+                }`
+          );
+        }
       }
       if (skippedUnreadyCount > 0) {
         msgParts.push(
@@ -6258,6 +6304,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleInitStudentFolders,
     activeBusyDescription,
     selectedClassMeta,
+    isSelectedClassSubstitute,
+    selectedSubstituteMainTeacher,
+    autoSyncingSubstitute,
+    togglingSubstituteMode,
+    handleToggleSubstituteMode,
     isSpckExemptClass,
     isRoboticsClass,
     activeDemoScoreItems,

@@ -43,6 +43,7 @@ export default function ClassroomManagerPage() {
   const [courseAccumulation, setCourseAccumulation] = useState<ClassroomCourseAccumulationRow[]>([]);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [isAutoSyncingClass, setIsAutoSyncingClass] = useState(false);
   const [isRefreshingClasses, setIsRefreshingClasses] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [isSyncingBtvn, setIsSyncingBtvn] = useState(false);
@@ -61,6 +62,7 @@ export default function ClassroomManagerPage() {
     sessionNumber: 1,
   });
   const loadSeqRef = useRef(0);
+  const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const localEditSeqRef = useRef(0);
   const dirtySeqByStudentRef = useRef<Map<string, number>>(new Map());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -124,6 +126,56 @@ export default function ClassroomManagerPage() {
           return;
         }
         applyServerState(json.data);
+
+        const loadedClassId = String(json.data?.classId || "")
+          .trim()
+          .toUpperCase();
+        const loadedStudents = Array.isArray(json.data?.students)
+          ? json.data.students
+          : [];
+        if (
+          loadedClassId &&
+          loadedStudents.length === 0 &&
+          !autoSyncedClassesRef.current.has(loadedClassId)
+        ) {
+          autoSyncedClassesRef.current.add(loadedClassId);
+          setIsAutoSyncingClass(true);
+          try {
+            const syncRes = await fetch("/api/classes/substitute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "ensure_synced",
+                classCode: loadedClassId,
+              }),
+            });
+            const syncJson = await syncRes.json().catch(() => null);
+            if (reqId !== loadSeqRef.current) return;
+            if (syncRes.ok && syncJson?.success) {
+              if (!syncJson.alreadySynced || (syncJson.studentsCount ?? 0) > 0) {
+                setIsAutoSyncingClass(false);
+                await fetchState(loadedClassId, targetSessionNumber);
+                return;
+              }
+            } else if (syncJson?.error) {
+              setErrorBanner(
+                `Không thể tự động đồng bộ lớp ${loadedClassId}: ${syncJson.error}`
+              );
+            }
+          } catch (syncErr: unknown) {
+            if (reqId === loadSeqRef.current) {
+              setErrorBanner(
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : `Lỗi kết nối khi tự động đồng bộ lớp ${loadedClassId}.`
+              );
+            }
+          } finally {
+            if (reqId === loadSeqRef.current) {
+              setIsAutoSyncingClass(false);
+            }
+          }
+        }
       } catch (err: unknown) {
         if (reqId !== loadSeqRef.current) return;
         setErrorBanner(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
@@ -626,9 +678,11 @@ export default function ClassroomManagerPage() {
         </div>
       )}
 
-      {isLoading && students.length === 0 ? (
+      {(isLoading || isAutoSyncingClass) && students.length === 0 ? (
         <div className="cm-shell-card px-6 py-12 text-center text-sm font-semibold opacity-75">
-          Đang tải danh sách học viên &amp; nhật ký giờ học...
+          {isAutoSyncingClass
+            ? `🔄 Đang tự động tải danh sách học viên & buổi học lớp ${classId} từ LMS...`
+            : "Đang tải danh sách học viên & nhật ký giờ học..."}
         </div>
       ) : isProjectorMode ? (
         <ClassroomProjectorBoard

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { getSafePublicConfig } from "@/lib/config";
 import {
   getDashboardTodayTodoCards,
+  getDismissedSubstituteClasses,
   type ClassTodayTodoCard,
 } from "@/lib/dashboard/today-tasks";
 import { DashboardTodayTasksPanel } from "@/components/dashboard-today-tasks-panel";
@@ -13,9 +14,11 @@ export default function DashboardPage() {
   getSafePublicConfig();
 
   let todayTodoCards: ClassTodayTodoCard[] = [];
+  let dismissedSubstitutes: ReturnType<typeof getDismissedSubstituteClasses> = [];
 
   try {
     todayTodoCards = getDashboardTodayTodoCards({ limit: 24 });
+    dismissedSubstitutes = getDismissedSubstituteClasses();
   } catch {
     // ignore DB errors on cold start
   }
@@ -33,7 +36,10 @@ export default function DashboardPage() {
   return (
     <div className="flex-1 flex flex-col justify-between gap-4 py-1">
       {/* 1. Neo-Brutalism "Việc cần làm hôm nay" + Weekly Scan + Collapsible Groups */}
-      <DashboardTodayTasksPanel initialCards={todayTodoCards} />
+      <DashboardTodayTasksPanel
+        initialCards={todayTodoCards}
+        initialDismissedSubstitutes={dismissedSubstitutes}
+      />
 
       {/* 1b. Quick Shortcut to Live Classroom Manager (v3.6.7) */}
       <Link

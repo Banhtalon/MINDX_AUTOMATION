@@ -2,6 +2,7 @@ import {
   isSyntheticClassCode,
   listClasses,
 } from "@/lib/classes/class-directory";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 import {
   computeReportCardContentHash,
   parseManualOverridesMap,
@@ -339,6 +340,9 @@ function buildFilteredBatchTargetClasses(
       allowSyntheticForTest,
     });
     if (!code || seen.has(code)) continue;
+    if (getSubstituteClassMeta(code)?.isSubstitute === true) {
+      continue;
+    }
 
     if (item?.status === "Finished") {
       if (
@@ -505,6 +509,20 @@ export async function syncSingleClassReportCardFlow(
       syncedScoreCount: 0,
       declaredExerciseCount: 0,
       error: "Mã lớp không hợp lệ.",
+    };
+  }
+
+  if (getSubstituteClassMeta(classId)?.isSubstitute === true) {
+    return {
+      success: true,
+      statusCode: 200,
+      classCode: classId,
+      outcome: "SKIPPED_UNCHANGED",
+      stage: "INIT",
+      syncedScoreCount: 0,
+      declaredExerciseCount: 0,
+      message:
+        "Lớp dạy thay — bỏ qua đồng bộ Phiếu điểm Teaching (chỉ thực hiện nhiệm vụ LMS).",
     };
   }
 
@@ -906,6 +924,9 @@ export async function runBatchReportCardSync(
             results: [],
             error: `Mã lớp '${String(rawCode)}' không hợp lệ.`,
           };
+        }
+        if (getSubstituteClassMeta(safe)?.isSubstitute === true) {
+          continue;
         }
         if (!seen.has(safe)) {
           seen.add(safe);

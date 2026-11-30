@@ -22,6 +22,7 @@ export default function DemoDayPage() {
   const [data, setData] = useState<DemoDayClassStateResponse | null>(null);
   const [mode, setMode] = useState<DemoMode>("stage");
   const [isLoading, setIsLoading] = useState(true);
+  const [isAutoSyncing, setIsAutoSyncing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [preppingGm, setPreppingGm] = useState(false);
   const [launchingAction, setLaunchingAction] = useState<string | null>(null);
@@ -29,6 +30,7 @@ export default function DemoDayPage() {
   const [statusPill, setStatusPill] = useState<DemoStatusPill | null>(null);
 
   const loadSeqRef = useRef(0);
+  const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showPill = useCallback(
@@ -53,7 +55,11 @@ export default function DemoDayPage() {
   }, []);
 
   const loadState = useCallback(
-    async (requestedClassId?: string, allowFallbackToDefault = false) => {
+    async (
+      requestedClassId?: string,
+      allowFallbackToDefault = false,
+      allowSyncOnNotFound = false
+    ) => {
       const reqId = ++loadSeqRef.current;
       setIsLoading(true);
       setErrorBanner(null);
@@ -66,21 +72,110 @@ export default function DemoDayPage() {
         );
         const json = await res.json();
         if (reqId !== loadSeqRef.current) return;
+        const normalizedReq = String(requestedClassId || "")
+          .trim()
+          .toUpperCase();
+        if (
+          res.status === 404 &&
+          allowSyncOnNotFound &&
+          normalizedReq &&
+          !autoSyncedClassesRef.current.has(normalizedReq)
+        ) {
+          autoSyncedClassesRef.current.add(normalizedReq);
+          setIsAutoSyncing(true);
+          showPill("🔄 Đang tải lớp từ LMS...", "primary");
+          try {
+            const syncRes = await fetch("/api/classes/substitute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "ensure_synced",
+                classCode: normalizedReq,
+              }),
+            });
+            const syncJson = await syncRes.json().catch(() => null);
+            if (reqId !== loadSeqRef.current) return;
+            if (syncRes.ok && syncJson?.success) {
+              setIsAutoSyncing(false);
+              await loadState(normalizedReq, false, false);
+              return;
+            }
+            setErrorBanner(
+              syncJson?.error ||
+                json?.error ||
+                `Không tìm thấy hoặc không thể đồng bộ lớp ${normalizedReq} từ LMS.`
+            );
+            return;
+          } finally {
+            if (reqId === loadSeqRef.current) {
+              setIsAutoSyncing(false);
+            }
+          }
+        }
         if (
           (res.status === 404 || res.status === 400) &&
           allowFallbackToDefault &&
           requestedClassId !== undefined
         ) {
-          void loadState(undefined, false);
+          void loadState(undefined, false, false);
           return;
         }
         if (!res.ok || !json?.success || !json?.data) {
           setErrorBanner(json?.error || "Không thể tải dữ liệu lớp Thi Demo.");
           return;
         }
-        setData(json.data as DemoDayClassStateResponse);
-        if (json.data.classId) {
-          writeSavedClassCode(json.data.classId);
+        const loadedData = json.data as DemoDayClassStateResponse;
+        setData(loadedData);
+        const resolvedCode = String(loadedData.classId || "")
+          .trim()
+          .toUpperCase();
+        if (resolvedCode) {
+          writeSavedClassCode(resolvedCode);
+        }
+        if (
+          resolvedCode &&
+          loadedData.needsSync &&
+          !autoSyncedClassesRef.current.has(resolvedCode)
+        ) {
+          autoSyncedClassesRef.current.add(resolvedCode);
+          setIsAutoSyncing(true);
+          showPill("🔄 Đang tải lớp từ LMS...", "primary");
+          try {
+            const syncRes = await fetch("/api/classes/substitute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "ensure_synced",
+                classCode: resolvedCode,
+              }),
+            });
+            const syncJson = await syncRes.json().catch(() => null);
+            if (reqId !== loadSeqRef.current) return;
+            if (syncRes.ok && syncJson?.success) {
+              if (!syncJson.alreadySynced || (syncJson.studentsCount ?? 0) > 0) {
+                setIsAutoSyncing(false);
+                await loadState(resolvedCode, false, false);
+                showPill("✓ Đã đồng bộ lớp", "success");
+                return;
+              }
+            } else if (syncJson?.error) {
+              setErrorBanner(
+                `Không thể tự động đồng bộ lớp ${resolvedCode}: ${syncJson.error}`
+              );
+            }
+          } catch (syncErr: unknown) {
+            if (reqId === loadSeqRef.current) {
+              setErrorBanner(
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : `Lỗi kết nối khi tự động đồng bộ lớp ${resolvedCode}.`
+              );
+            }
+          } finally {
+            if (reqId === loadSeqRef.current) {
+              setIsAutoSyncing(false);
+            }
+          }
         }
       } catch (err: unknown) {
         if (reqId !== loadSeqRef.current) return;
@@ -93,7 +188,7 @@ export default function DemoDayPage() {
         }
       }
     },
-    []
+    [showPill]
   );
 
   useEffect(() => {
@@ -202,7 +297,7 @@ export default function DemoDayPage() {
       if ((data?.activeProcessCount || 0) > 0) {
         await callStopProcesses();
       }
-      await loadState(nextClassId);
+      await loadState(nextClassId, false, true);
     },
     [callStopProcesses, data?.activeProcessCount, loadState]
   );
@@ -221,6 +316,12 @@ export default function DemoDayPage() {
                 status: c.status,
                 currentSessionNumber: c.currentSessionNumber,
                 maxSessionNumber: c.maxSessionNumber,
+                isSubstitute: Boolean(c.isSubstitute),
+                substituteMainTeacher: c.substituteMainTeacher || "",
+                substituteSessions: Array.isArray(c.substituteSessions)
+                  ? c.substituteSessions
+                  : [],
+                needsSync: Boolean(c.needsSync),
               })),
             }
           : prev
@@ -518,15 +619,27 @@ export default function DemoDayPage() {
       <DemoTopBar
         classId={data?.classId || ""}
         classes={data?.runningClasses || []}
+        isSubstitute={Boolean(data?.isSubstitute)}
+        substituteMainTeacher={data?.substituteMainTeacher || ""}
         mode={mode}
         statusPill={statusPill}
-        busy={isLoading || isSaving || Boolean(launchingAction)}
+        busy={isLoading || isAutoSyncing || isSaving || Boolean(launchingAction)}
         hasStudents={Boolean(data && data.students.length > 0)}
         onClassChange={(code) => void handleClassChange(code)}
         onClassesRefreshed={handleClassesRefreshed}
         onModeChange={setMode}
         onShuffle={() => void handleShuffle()}
       />
+
+      {isAutoSyncing && (
+        <div
+          data-testid="dd-autosync-banner"
+          className="neo-details-bar rounded-xl px-4 py-2.5 text-xs sm:text-sm font-black"
+        >
+          🔄 Đang tự động tải danh sách học viên &amp; buổi học lớp{" "}
+          {data?.classId || ""} từ LMS...
+        </div>
+      )}
 
       {errorBanner && (
         <div

@@ -356,6 +356,10 @@ interface RunningClassOption {
   courseName?: string;
   center?: string;
   status?: string;
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  needsSync?: boolean;
 }
 
 function isValidLmsClassObjectIdInline(raw: unknown): boolean {
@@ -662,6 +666,7 @@ export default function SessionCommentsPage() {
   // Status & loading states
   const [isSyncing, setIsSyncing] = useState(false);
   const [isFetchingClasses, setIsFetchingClasses] = useState(false);
+  const [togglingSubstitute, setTogglingSubstitute] = useState(false);
   const [isManualClassInput, setIsManualClassInput] = useState(false);
   const [runningClasses, setRunningClasses] = useState<RunningClassOption[]>([]);
   const [lmsBaseUrl, setLmsBaseUrl] = useState("https://lms.mindx.edu.vn");
@@ -723,6 +728,7 @@ export default function SessionCommentsPage() {
   const hasRestoredClassCodeRef = useRef(false);
   const restoredTargetClassRef = useRef<string | null>(null);
   const fromClassroomPendingRef = useRef(false);
+  const autoSyncedClassesRef = useRef<Set<string>>(new Set());
 
   const syncPendingSavePromiseRef = (studentId: string, fallbackPromise?: Promise<boolean>) => {
     const activeSet = activeSavePromisesByStudentRef.current[studentId];
@@ -992,6 +998,13 @@ export default function SessionCommentsPage() {
 
         if (!effectiveClassId) return;
 
+        const rawSessionsCount = Array.isArray(json.data.sessions)
+          ? json.data.sessions.length
+          : 0;
+        const rawStudentsCount = Array.isArray(json.data.students)
+          ? json.data.students.length
+          : 0;
+
         let effectiveSessionId = normalizedSessionId;
         if (json.data.sessions && json.data.sessions.length > 0) {
           const rawSessionList: SessionItem[] = json.data.sessions;
@@ -1031,6 +1044,26 @@ export default function SessionCommentsPage() {
               return; // useEffect will re-trigger loadClassData with the valid effectiveSessionId
             }
           }
+        } else {
+          setSessions([]);
+          if (normalizedSessionId) {
+            setSelectedSessionId("");
+          }
+          setStudents([]);
+        }
+
+        if (
+          effectiveClassId &&
+          (rawSessionsCount === 0 || rawStudentsCount === 0) &&
+          !autoSyncedClassesRef.current.has(effectiveClassId)
+        ) {
+          autoSyncedClassesRef.current.add(effectiveClassId);
+          setStatusMessage({
+            type: "info",
+            text: `🔄 Đang tự động tải danh sách học viên & buổi học lớp ${effectiveClassId} từ LMS...`,
+          });
+          void handleSyncFromLms(effectiveClassId);
+          return;
         }
 
         if (fromClassroomPendingRef.current) {
@@ -1355,7 +1388,8 @@ export default function SessionCommentsPage() {
         json.data.sessions.length > 0 &&
         Array.isArray(json?.data?.students) &&
         json.data.students.length > 0;
-      if (!hasLocalData) {
+      if (!hasLocalData && !autoSyncedClassesRef.current.has(selected)) {
+        autoSyncedClassesRef.current.add(selected);
         await handleSyncFromLms(selected);
       }
     } catch {}
@@ -1372,6 +1406,7 @@ export default function SessionCommentsPage() {
       }
     }
     if (!normalizedCode) return;
+    autoSyncedClassesRef.current.add(normalizedCode);
     setClassCode(normalizedCode);
     setIsSyncing(true);
     setStatusMessage({ type: "info", text: `Đang kết nối tới LMS để đồng bộ lớp ${normalizedCode}...` });
@@ -1435,6 +1470,91 @@ export default function SessionCommentsPage() {
       setStatusMessage({ type: "error", text: `Lỗi kết nối API: ${err.message}` });
     } finally {
       setIsSyncing(false);
+    }
+  };
+
+  const normalizedActiveCode = String(classCode || classId || "").trim().toUpperCase();
+  const activeRunningClassMeta = runningClasses.find(
+    (c) => String(c?.classCode || "").trim().toUpperCase() === normalizedActiveCode
+  );
+  const isCurrentClassSubstitute = Boolean(activeRunningClassMeta?.isSubstitute);
+  const currentSubstituteMainTeacher =
+    activeRunningClassMeta?.substituteMainTeacher || "";
+
+  const handleToggleSubstitute = async () => {
+    if (!normalizedActiveCode || togglingSubstitute) return;
+    const nextIsSubstitute = !isCurrentClassSubstitute;
+    const currentSessObj = sessions.find((s) => s.sessionId === selectedSessionId);
+    const activeSessNum = Number(currentSessObj?.sessionNumber || 0);
+    setTogglingSubstitute(true);
+    try {
+      const res = await fetch("/api/classes/substitute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_substitute",
+          classCode: normalizedActiveCode,
+          isSubstitute: nextIsSubstitute,
+          ...(nextIsSubstitute && activeSessNum > 0
+            ? { substituteSessions: [activeSessNum] }
+            : {}),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        setStatusMessage({
+          type: "error",
+          text: data?.error || "Không thể cập nhật trạng thái Dạy thay.",
+        });
+        return;
+      }
+      const entry = data.entry;
+      const resolvedFlag = Boolean(entry?.isSubstitute ?? nextIsSubstitute);
+      const resolvedMainTeacher =
+        entry?.mainTeacherName ?? currentSubstituteMainTeacher ?? "";
+      const resolvedSessions = Array.isArray(entry?.substituteSessions)
+        ? entry.substituteSessions
+        : [];
+      setRunningClasses((prev) => {
+        const exists = prev.some(
+          (c) => String(c.classCode || "").trim().toUpperCase() === normalizedActiveCode
+        );
+        if (!exists) {
+          return [
+            ...prev,
+            {
+              classCode: normalizedActiveCode,
+              status: "Running",
+              isSubstitute: resolvedFlag,
+              substituteMainTeacher: resolvedMainTeacher,
+              substituteSessions: resolvedSessions,
+            },
+          ];
+        }
+        return prev.map((c) =>
+          String(c.classCode || "").trim().toUpperCase() === normalizedActiveCode
+            ? {
+                ...c,
+                isSubstitute: resolvedFlag,
+                substituteMainTeacher: resolvedMainTeacher,
+                substituteSessions: resolvedSessions,
+              }
+            : c
+        );
+      });
+      setStatusMessage({
+        type: "success",
+        text: resolvedFlag
+          ? `Đã đánh dấu lớp ${normalizedActiveCode} là 🔁 Dạy thay (chỉ thực hiện trên MindX LMS).`
+          : `Đã bỏ đánh dấu Dạy thay cho lớp ${normalizedActiveCode}.`,
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: "error",
+        text: `Lỗi kết nối khi cập nhật trạng thái Dạy thay: ${err?.message || String(err)}`,
+      });
+    } finally {
+      setTogglingSubstitute(false);
     }
   };
 
@@ -5150,6 +5270,41 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                 ? "Đang đồng bộ..."
                 : "Đồng bộ"}
             </button>
+
+            {isCurrentClassSubstitute && (
+              <span
+                data-testid="sc-substitute-badge"
+                title={`${
+                  currentSubstituteMainTeacher
+                    ? `GV chính: ${currentSubstituteMainTeacher} • `
+                    : ""
+                }Lớp dạy thay (Chỉ làm trên LMS)`}
+                className="px-2.5 py-1.5 rounded-xl text-xs font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[2px_2px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0_#020617] whitespace-nowrap"
+              >
+                🔁 Dạy thay
+              </span>
+            )}
+
+            {normalizedActiveCode && (
+              <button
+                type="button"
+                data-testid="sc-toggle-substitute-btn"
+                onClick={() => void handleToggleSubstitute()}
+                disabled={isSyncing || isFetchingClasses || togglingSubstitute}
+                title={
+                  isCurrentClassSubstitute
+                    ? "Bỏ đánh dấu Dạy thay cho lớp này"
+                    : "Đánh dấu lớp dạy thay (Chỉ làm trên MindX LMS)"
+                }
+                className="neo-btn-neutral px-3 py-2 rounded-xl disabled:opacity-60 text-xs font-black cursor-pointer whitespace-nowrap"
+              >
+                {togglingSubstitute
+                  ? "..."
+                  : isCurrentClassSubstitute
+                  ? "Bỏ dạy thay"
+                  : "Đánh dấu dạy thay"}
+              </button>
+            )}
           </div>
         </div>
       </div>

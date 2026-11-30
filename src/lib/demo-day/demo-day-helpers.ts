@@ -73,6 +73,9 @@ export interface DemoDayClassStateResponse {
   classId: string;
   className: string;
   coursePrefix: string | null;
+  needsSync?: boolean;
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
   runningClasses: Array<{
     classId: string;
     classCode: string;
@@ -81,6 +84,10 @@ export interface DemoDayClassStateResponse {
     status?: string;
     currentSessionNumber?: number;
     maxSessionNumber?: number;
+    isSubstitute?: boolean;
+    substituteMainTeacher?: string;
+    substituteSessions?: number[];
+    needsSync?: boolean;
   }>;
   demoSheetUrl: string;
   order: string[];

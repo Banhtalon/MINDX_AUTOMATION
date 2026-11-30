@@ -54,6 +54,10 @@ import {
   resolveCheckpointStageForSession,
   upsertCheckpointHeaderIntoFinalText,
 } from "../checkpoint/checkpoint-competency";
+import {
+  detectSubstituteFromLmsSlots as _detectSubstituteFromLmsSlots,
+  upsertAutoDetectedSubstituteClass as _upsertAutoDetectedSubstituteClass,
+} from "../classes/substitute-classes";
 
 const safeCompetencyKeysSync =
   typeof COMPETENCY_KEYS !== "undefined" && Array.isArray(COMPETENCY_KEYS) && COMPETENCY_KEYS.length === 9
@@ -1187,6 +1191,29 @@ export class ClassSyncer {
       (db as any).transaction(saveTransaction)();
     } else {
       saveTransaction();
+    }
+
+    // Auto-detect substitute class (`Lớp Dạy Thay`) from LMS slot teacher rosters
+    try {
+      if (
+        classByIdGqlData &&
+        typeof _detectSubstituteFromLmsSlots === "function" &&
+        typeof _upsertAutoDetectedSubstituteClass === "function"
+      ) {
+        const currentTeacherUsername =
+          process.env.LMS_USERNAME ||
+          process.env.MINDX_USERNAME ||
+          config.lmsUsername ||
+          "";
+        const detection = _detectSubstituteFromLmsSlots({
+          slots: classByIdGqlData?.slots,
+          classTeachers: classByIdGqlData?.teachers,
+          currentTeacherUsername,
+        });
+        _upsertAutoDetectedSubstituteClass(classCode, detection);
+      }
+    } catch {
+      // Never fail class sync due to substitute detection persistence
     }
 
     const activeStudentsCount = students.filter((s) => s.isActive).length;

@@ -57,6 +57,14 @@ export function ClassroomToolbar({
   isSyncingBtvn = false,
   saveIndicator,
 }: ClassroomToolbarProps) {
+  const selectedClassOption = classes.find(
+    (c) =>
+      String(c.classCode || c.classId || "")
+        .trim()
+        .toUpperCase() === String(classId || "").trim().toUpperCase()
+  );
+  const isCurrentSubstitute = Boolean(selectedClassOption?.isSubstitute);
+  const substituteMainTeacher = selectedClassOption?.substituteMainTeacher || "";
   const showSyncBtvnBtn =
     Boolean(onSyncBtvn) &&
     Boolean(classId) &&
@@ -76,6 +84,20 @@ export function ClassroomToolbar({
           isRefreshing={isRefreshingClasses}
           showRefreshButton={true}
         />
+
+        {isCurrentSubstitute && (
+          <span
+            data-testid="cm-substitute-badge"
+            title={`${
+              substituteMainTeacher
+                ? `GV chính: ${substituteMainTeacher} • `
+                : ""
+            }Lớp dạy thay (Chỉ làm trên LMS)`}
+            className="px-2.5 py-1 rounded-lg text-xs font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[2px_2px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0_#020617] whitespace-nowrap"
+          >
+            🔁 Dạy thay
+          </span>
+        )}
 
         <select
           aria-label="Chọn buổi học"

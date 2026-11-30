@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import {
   FolderBrowserModal,
@@ -15,9 +15,11 @@ import type {
   ClassOption,
   RelatedLinkItem,
   ScannedFolderUIItem,
+  SelectedClassMetaUI,
   Session14CompetencyScoresUI,
   Session14DemoScoresUI,
   Session14EvalItemUI,
+  SpckBannerMessageUI,
   SpckBatchSubmissionSummaryUI,
   SpckRecordRow,
   SpckSessionResultsMapUI,
@@ -92,10 +94,7 @@ export default function FinalProjectPage() {
   const [generatingAi, setGeneratingAi] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
 
-  const [bannerMessage, setBannerMessage] = useState<{
-    type: "success" | "warning" | "error";
-    text: string;
-  } | null>(null);
+  const [bannerMessage, setBannerMessage] = useState<SpckBannerMessageUI | null>(null);
   const [scanningTeacherClasses, setScanningTeacherClasses] = useState<boolean>(false);
   const [driveFolderUrl, setDriveFolderUrl] = useState<string>(
     "https://drive.google.com/drive/folders/1Xl8OZ7i1bOKf7000xbUBYLPcxVb2qvRD"
@@ -189,6 +188,16 @@ export default function FinalProjectPage() {
   const [uploadingS14EvalLms, setUploadingS14EvalLms] = useState<boolean>(false);
   const [expandedS14EvalIds, setExpandedS14EvalIds] = useState<Record<string, boolean>>({});
   const [session14TagLabels, setSession14TagLabels] = useState<string[]>(SESSION14_SPCK_TAGS);
+
+  // Substitute Class & Auto-Sync State (appended at end of state hooks to preserve uiHarness indices)
+  const [selectedClassMetaApi, setSelectedClassMetaApi] =
+    useState<SelectedClassMetaUI | null>(null);
+  const [autoSyncingSubstitute, setAutoSyncingSubstitute] = useState<boolean>(false);
+  const [togglingSubstituteMode, setTogglingSubstituteMode] = useState<boolean>(false);
+  const autoSyncedClassesRef =
+    typeof useRef === "function"
+      ? useRef<Set<string>>(new Set())
+      : { current: new Set<string>() };
 
   const hydrateRowsFromDb = useCallback(
     (
@@ -307,12 +316,13 @@ export default function FinalProjectPage() {
           return;
         }
         const classList: ClassOption[] = data.classes || [];
-        let savedClassId = "";
+        let urlClass = "";
+        let localSavedClassId = "";
         let urlSessionNum: 12 | 13 | 14 | undefined = undefined;
         try {
           if (typeof window !== "undefined") {
             const urlParams = new URLSearchParams(window.location?.search || "");
-            const urlClass = String(
+            urlClass = String(
               urlParams.get("classId") || urlParams.get("classCode") || ""
             )
               .trim()
@@ -321,26 +331,32 @@ export default function FinalProjectPage() {
             if ([12, 13, 14].includes(rawUrlSess)) {
               urlSessionNum = rawUrlSess as 12 | 13 | 14;
             }
-            savedClassId =
-              urlClass ||
-              String(
-                window.localStorage?.getItem("mindx_last_class_code") || ""
-              )
-                .trim()
-                .toUpperCase();
+            localSavedClassId = String(
+              window.localStorage?.getItem("mindx_last_class_code") || ""
+            )
+              .trim()
+              .toUpperCase();
           }
         } catch {}
         const effectiveTargetSession = targetSessionNumber || urlSessionNum;
+        if (!requestedClassId && urlClass && urlClass !== data.selectedClassId) {
+          activeUiClassId = urlClass;
+          setSelectedClassId(urlClass);
+          setClasses(classList);
+          await loadClassData(urlClass, effectiveTargetSession);
+          return;
+        }
         if (
           !requestedClassId &&
-          savedClassId &&
-          savedClassId !== data.selectedClassId &&
-          classList.some((c) => c.classId === savedClassId)
+          !urlClass &&
+          localSavedClassId &&
+          localSavedClassId !== data.selectedClassId &&
+          classList.some((c) => c.classId === localSavedClassId)
         ) {
-          activeUiClassId = savedClassId;
-          setSelectedClassId(savedClassId);
+          activeUiClassId = localSavedClassId;
+          setSelectedClassId(localSavedClassId);
           setClasses(classList);
-          await loadClassData(savedClassId, effectiveTargetSession);
+          await loadClassData(localSavedClassId, effectiveTargetSession);
           return;
         }
         const resolvedClassId = requestedClassId || data.selectedClassId || "";
@@ -352,9 +368,10 @@ export default function FinalProjectPage() {
         }
         activeUiClassId = resolvedClassId;
         setClasses(classList);
-        if (!requestedClassId && resolvedClassId) {
+        if (resolvedClassId) {
           setSelectedClassId(resolvedClassId);
         }
+        setSelectedClassMetaApi(data.selectedClassMeta || null);
         const matchedClass = classList.find((c) => c.classId === resolvedClassId);
         const apiSelectedSession = Number(
           data.selectedSessionNumber ?? data.activeSessionNumber
@@ -394,6 +411,76 @@ export default function FinalProjectPage() {
         }
         setSelectedStudentIds(["__AUTO_SELECT__"]);
         hydrateRowsFromDb(data.records || [], data.students || [], resolvedSession);
+
+        // Auto-sync once per class per page session when an unsynced class (e.g. substitute class) is opened
+        const needsAutoSync = Boolean(
+          resolvedClassId &&
+            (data.selectedClassMeta?.needsSync ||
+              (Array.isArray(data.students) && data.students.length === 0))
+        );
+        if (needsAutoSync && !autoSyncedClassesRef.current.has(resolvedClassId)) {
+          autoSyncedClassesRef.current.add(resolvedClassId);
+          setAutoSyncingSubstitute(true);
+          setBannerMessage({
+            type: "info",
+            text: `🔄 Đang tự động tải danh sách học viên & buổi học lớp ${resolvedClassId} từ LMS...`,
+          });
+          try {
+            const syncRes = await fetch("/api/classes/substitute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "ensure_synced",
+                classCode: resolvedClassId,
+              }),
+            });
+            const syncJson = await syncRes.json().catch(() => null);
+            if (
+              reqSeq !== loadClassRequestSeq ||
+              (activeUiClassId && activeUiClassId !== resolvedClassId)
+            ) {
+              return;
+            }
+            if (syncRes.ok && syncJson?.success) {
+              if (!syncJson.alreadySynced || (syncJson.studentsCount ?? 0) > 0) {
+                setAutoSyncingSubstitute(false);
+                await loadClassData(resolvedClassId, resolvedSession);
+                if (activeUiClassId === resolvedClassId) {
+                  setBannerMessage({
+                    type: "success",
+                    text: `Đã tự động đồng bộ lớp ${resolvedClassId} từ LMS (${syncJson.studentsCount ?? 0} học viên, ${syncJson.sessionsCount ?? 0} buổi học).`,
+                  });
+                }
+                return;
+              }
+              setBannerMessage(null);
+            } else {
+              setBannerMessage({
+                type: "warning",
+                text:
+                  syncJson?.error ||
+                  `Không thể tự động đồng bộ lớp ${resolvedClassId} từ LMS. Bạn có thể bấm "Quét lại danh sách lớp từ LMS" để thử lại.`,
+              });
+            }
+          } catch (syncErr) {
+            if (
+              reqSeq === loadClassRequestSeq &&
+              activeUiClassId === resolvedClassId
+            ) {
+              setBannerMessage({
+                type: "warning",
+                text:
+                  syncErr instanceof Error
+                    ? `Không thể tự động đồng bộ lớp ${resolvedClassId}: ${syncErr.message}`
+                    : `Không thể tự động đồng bộ lớp ${resolvedClassId} từ LMS.`,
+              });
+            }
+          } finally {
+            if (reqSeq === loadClassRequestSeq) {
+              setAutoSyncingSubstitute(false);
+            }
+          }
+        }
       } catch (err) {
         if (reqSeq === loadClassRequestSeq) {
           setBannerMessage({
@@ -411,7 +498,32 @@ export default function FinalProjectPage() {
   );
 
   useEffect(() => {
-    loadClassData();
+    let urlClass = "";
+    let urlSessionNum: 12 | 13 | 14 | undefined = undefined;
+    try {
+      if (typeof window !== "undefined") {
+        const urlParams = new URLSearchParams(window.location?.search || "");
+        urlClass = String(
+          urlParams.get("classId") || urlParams.get("classCode") || ""
+        )
+          .trim()
+          .toUpperCase();
+        const rawUrlSess = Number(urlParams.get("sessionNumber"));
+        if ([12, 13, 14].includes(rawUrlSess)) {
+          urlSessionNum = rawUrlSess as 12 | 13 | 14;
+        }
+      }
+    } catch {}
+    if (urlClass) {
+      activeUiClassId = urlClass;
+      setSelectedClassId(urlClass);
+      if (urlSessionNum) {
+        setSelectedSessionNumber(urlSessionNum);
+      }
+      void loadClassData(urlClass, urlSessionNum);
+    } else {
+      void loadClassData(undefined, urlSessionNum);
+    }
   }, [loadClassData]);
 
   const handleClassChange = async (newClassId: string) => {
@@ -426,6 +538,7 @@ export default function FinalProjectPage() {
         );
       }
     } catch {}
+    setSelectedClassMetaApi(null);
     setBannerMessage(null);
     setLastSubmissionSummary(null);
     setRows([]);
@@ -461,6 +574,7 @@ export default function FinalProjectPage() {
       setClasses(classList);
       const resolvedClassId = data.selectedClassId || "";
       setSelectedClassId(resolvedClassId);
+      setSelectedClassMetaApi(data.selectedClassMeta || null);
       const matchedClass = classList.find((c) => c.classId === resolvedClassId);
       const apiSelectedSession = Number(
         data.selectedSessionNumber ?? data.activeSessionNumber
@@ -2372,7 +2486,97 @@ export default function FinalProjectPage() {
     importingYoutube ||
     importingDemoScores ||
     generatingS14EvalAi ||
-    uploadingS14EvalLms;
+    uploadingS14EvalLms ||
+    autoSyncingSubstitute ||
+    togglingSubstituteMode;
+
+  const selectedClassOption = classes.find((c) => c.classId === selectedClassId);
+  const isSelectedClassSubstitute = Boolean(
+    selectedClassMetaApi?.isSubstitute ?? selectedClassOption?.isSubstitute
+  );
+  const selectedSubstituteMainTeacher =
+    selectedClassMetaApi?.substituteMainTeacher ||
+    selectedClassOption?.substituteMainTeacher ||
+    "";
+
+  const handleToggleSubstituteMode = useCallback(
+    async (nextIsSubstitute: boolean) => {
+      const code = String(selectedClassId || "").trim().toUpperCase();
+      if (!code || togglingSubstituteMode) return;
+      setTogglingSubstituteMode(true);
+      try {
+        const res = await fetch("/api/classes/substitute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "set_substitute",
+            classCode: code,
+            isSubstitute: nextIsSubstitute,
+            ...(nextIsSubstitute
+              ? { substituteSessions: [selectedSessionNumber] }
+              : {}),
+          }),
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success) {
+          setBannerMessage({
+            type: "error",
+            text:
+              json?.error ||
+              "Không thể cập nhật chế độ Dạy thay cho lớp này.",
+          });
+          return;
+        }
+        const entry = json.entry;
+        const resolvedFlag = Boolean(entry?.isSubstitute ?? nextIsSubstitute);
+        const resolvedMainTeacher =
+          entry?.mainTeacherName ?? selectedSubstituteMainTeacher ?? "";
+        const resolvedSessions = Array.isArray(entry?.substituteSessions)
+          ? entry.substituteSessions
+          : [];
+        setSelectedClassMetaApi((prev) => ({
+          ...(prev || {}),
+          isSubstitute: resolvedFlag,
+          substituteMainTeacher: resolvedMainTeacher,
+          substituteSessions: resolvedSessions,
+        }));
+        setClasses((prev) =>
+          prev.map((c) =>
+            c.classId === code
+              ? {
+                  ...c,
+                  isSubstitute: resolvedFlag,
+                  substituteMainTeacher: resolvedMainTeacher,
+                  substituteSessions: resolvedSessions,
+                }
+              : c
+          )
+        );
+        setBannerMessage({
+          type: "success",
+          text: resolvedFlag
+            ? `Đã bật chế độ 🔁 Dạy thay cho lớp ${code} (Bước 3 sẽ chỉ đẩy lên MindX LMS, bỏ qua Teaching).`
+            : `Đã tắt chế độ Dạy thay cho lớp ${code} (khôi phục luồng LMS + Teaching đầy đủ).`,
+        });
+      } catch (err) {
+        setBannerMessage({
+          type: "error",
+          text:
+            err instanceof Error
+              ? err.message
+              : "Lỗi kết nối khi cập nhật chế độ Dạy thay.",
+        });
+      } finally {
+        setTogglingSubstituteMode(false);
+      }
+    },
+    [
+      selectedClassId,
+      selectedSessionNumber,
+      selectedSubstituteMainTeacher,
+      togglingSubstituteMode,
+    ]
+  );
 
   const workflow =
     typeof useSpckWorkflow === "function"
@@ -2500,6 +2704,11 @@ export default function FinalProjectPage() {
           handleImportYoutubeProducts,
           getActiveUiClassId: getActiveUiClassIdStable,
           bumpRowDraftSeq: bumpRowDraftSeqStable,
+          isSelectedClassSubstitute,
+          selectedSubstituteMainTeacher,
+          autoSyncingSubstitute,
+          togglingSubstituteMode,
+          handleToggleSubstituteMode,
         })
       : (null as any);
 
@@ -2520,7 +2729,9 @@ export default function FinalProjectPage() {
       {bannerMessage && (
         <div
           className={`p-4 rounded-xl border text-sm flex items-center justify-between ${
-            bannerMessage.type === "success"
+            bannerMessage.type === "info"
+              ? "bg-sky-50 border-2 border-[#0f172a] text-sky-950 shadow-[2px_2px_0_#0f172a] dark:bg-sky-950/80 dark:border-sky-500 dark:text-sky-100 dark:shadow-[2px_2px_0_#020617] font-bold"
+              : bannerMessage.type === "success"
               ? "bg-emerald-950/50 border-emerald-800 text-emerald-200"
               : bannerMessage.type === "warning"
               ? "bg-amber-950/50 border-amber-800 text-amber-200"

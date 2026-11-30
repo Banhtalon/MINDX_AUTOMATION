@@ -13,6 +13,8 @@ export interface DemoStatusPill {
 interface DemoTopBarProps {
   classId: string;
   classes: ClassPickerOption[];
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
   mode: DemoMode;
   statusPill: DemoStatusPill | null;
   busy: boolean;
@@ -26,6 +28,8 @@ interface DemoTopBarProps {
 export function DemoTopBar({
   classId,
   classes,
+  isSubstitute = false,
+  substituteMainTeacher = "",
   mode,
   statusPill,
   busy,
@@ -51,6 +55,7 @@ export function DemoTopBar({
           scope="spck"
           variant="hero"
           autoRestore={false}
+          allowManualInput={true}
           showRefreshButton={false}
           disabled={busy}
           value={classId}
@@ -58,6 +63,20 @@ export function DemoTopBar({
           onChange={onClassChange}
           onClassesRefreshed={(nextList) => onClassesRefreshed(nextList)}
         />
+
+        {isSubstitute && (
+          <span
+            data-testid="dd-substitute-badge"
+            title={`${
+              substituteMainTeacher
+                ? `GV chính: ${substituteMainTeacher} • `
+                : ""
+            }Lớp dạy thay (Chỉ làm trên LMS)`}
+            className="px-2.5 py-1 rounded-xl text-xs font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[2px_2px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0_#020617] whitespace-nowrap"
+          >
+            🔁 Dạy thay
+          </span>
+        )}
 
         <div className="dd-subtle-box inline-flex rounded-xl p-1 gap-1">
           <button

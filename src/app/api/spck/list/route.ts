@@ -45,6 +45,7 @@ import {
   listStudents,
   queryClassDirectory,
 } from "@/lib/classes/class-directory";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 
 export function getClassDemoSheetMeta(classId: string) {
   if (!classId) return null;
@@ -338,6 +339,13 @@ export interface SpckClassOption {
   spckSessions: number[];
   status?: string;
   session14Date?: string;
+  endDate?: string;
+  isSubstitute?: boolean;
+  substituteSource?: "AUTO" | "MANUAL";
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  substituteDismissed?: boolean;
+  needsSync?: boolean;
 }
 
 function queryEligibleSpckClasses(
@@ -355,6 +363,48 @@ function queryEligibleSpckClasses(
     includeSynthetic,
   });
   return { eligibleClasses: classes, allClassesMap };
+}
+
+function mapSpckClassOption(c: SpckClassOption): SpckClassOption {
+  return {
+    ...c,
+    isSubstitute: Boolean(c.isSubstitute),
+    substituteMainTeacher: c.substituteMainTeacher || "",
+    substituteSessions: Array.isArray(c.substituteSessions)
+      ? c.substituteSessions
+      : [],
+    needsSync: Boolean(c.needsSync),
+  };
+}
+
+function buildSelectedClassMeta(
+  targetClassId: string,
+  matchedClass: SpckClassOption | undefined,
+  studentsCount: number
+) {
+  if (!targetClassId) return null;
+  const subMetaFallback = getSubstituteClassMeta(targetClassId);
+  return {
+    isSubstitute: Boolean(
+      matchedClass?.isSubstitute ?? subMetaFallback?.isSubstitute ?? false
+    ),
+    substituteMainTeacher:
+      matchedClass?.substituteMainTeacher ||
+      subMetaFallback?.mainTeacherName ||
+      "",
+    substituteSessions:
+      Array.isArray(matchedClass?.substituteSessions) &&
+      matchedClass.substituteSessions.length > 0
+        ? matchedClass.substituteSessions
+        : Array.isArray(subMetaFallback?.substituteSessions)
+        ? subMetaFallback.substituteSessions
+        : [],
+    needsSync:
+      matchedClass?.needsSync !== undefined
+        ? Boolean(matchedClass.needsSync)
+        : studentsCount === 0,
+    status: matchedClass?.status || "Running",
+  };
 }
 
 export async function GET(req: Request) {
@@ -381,17 +431,65 @@ export async function GET(req: Request) {
       );
     }
 
-    const { eligibleClasses } = queryEligibleSpckClasses(
-      12,
-      undefined,
-      Boolean(classId && isSyntheticClassCode(classId))
-    );
+    const includeSynthetic = Boolean(classId && isSyntheticClassCode(classId));
+    const { eligibleClasses: baseEligible, allClassesMap } =
+      queryEligibleSpckClasses(12, undefined, includeSynthetic);
+    const eligibleClasses: SpckClassOption[] = baseEligible.map(mapSpckClassOption);
+
+    let matchedFromAll: SpckClassOption | undefined = classId
+      ? allClassesMap.get(classId)
+      : undefined;
+    if (classId && !eligibleClasses.some((c) => c.classId === classId)) {
+      if (!matchedFromAll) {
+        const allDir = queryClassDirectory({
+          scope: "all",
+          includeSynthetic,
+        });
+        matchedFromAll = allDir.allClassesMap.get(classId);
+      }
+      if (matchedFromAll) {
+        eligibleClasses.unshift(mapSpckClassOption(matchedFromAll));
+      } else {
+        const subMeta = getSubstituteClassMeta(classId);
+        if (subMeta?.isSubstitute) {
+          const fallbackEntry: SpckClassOption = {
+            classId,
+            className: classId,
+            currentSessionNumber:
+              subMeta.substituteSessions.length > 0
+                ? Math.max(...subMeta.substituteSessions)
+                : 14,
+            maxSessionNumber: 14,
+            spckSessions: [12, 13, 14],
+            status: "Running",
+            isSubstitute: true,
+            substituteSource: subMeta.source,
+            substituteMainTeacher: subMeta.mainTeacherName || "",
+            substituteSessions: subMeta.substituteSessions,
+            substituteDismissed: Boolean(subMeta.dismissed),
+            needsSync: listStudents(classId, { activeOnly: false }).length === 0,
+          };
+          eligibleClasses.unshift(fallbackEntry);
+          matchedFromAll = fallbackEntry;
+        }
+      }
+    }
+
     const targetClassId = classId || eligibleClasses[0]?.classId || "";
-    const matchedClass = eligibleClasses.find((c) => c.classId === targetClassId);
+    const matchedClass =
+      eligibleClasses.find((c) => c.classId === targetClassId) || matchedFromAll;
+
+    const latestSubSpckSession = matchedClass?.isSubstitute
+      ? [...(matchedClass.substituteSessions || [])]
+          .filter((s) => isValidSpckSessionSlot(s))
+          .sort((a, b) => b - a)[0]
+      : undefined;
 
     const activeSessionNumber: SpckSessionSlotNumber =
       rawSessionParam && isValidSpckSessionSlot(rawSessionParam)
         ? (Number(rawSessionParam) as SpckSessionSlotNumber)
+        : latestSubSpckSession && isValidSpckSessionSlot(latestSubSpckSession)
+        ? (latestSubSpckSession as SpckSessionSlotNumber)
         : matchedClass && isValidSpckSessionSlot(matchedClass.currentSessionNumber)
         ? (matchedClass.currentSessionNumber as SpckSessionSlotNumber)
         : 13;
@@ -407,11 +505,17 @@ export async function GET(req: Request) {
       ? resolveDefaultSpckClassFolder(targetClassId, { createIfMissing: true })
       : "";
     const quickTags = getQuickTags();
+    const selectedClassMeta = buildSelectedClassMeta(
+      targetClassId,
+      matchedClass,
+      students.length
+    );
 
     return NextResponse.json({
       success: true,
       classes: eligibleClasses,
       selectedClassId: targetClassId,
+      selectedClassMeta,
       selectedSessionNumber: activeSessionNumber,
       defaultFolderPath,
       savedFolderPath: defaultFolderPath,
@@ -510,6 +614,7 @@ export async function POST(req: Request) {
             const hasStudents = studentRepo.findByClass(code, false).length > 0;
             const needsFinishedSync =
               !existingMeta ||
+              Boolean(existingMeta.needsSync) ||
               !s14InfoBefore.isExactSession14 ||
               !hasStudents;
             if (needsFinishedSync) {
@@ -535,6 +640,8 @@ export async function POST(req: Request) {
           allowedSet.add(code);
           const needsSync =
             !existingMeta ||
+            Boolean(existingMeta.needsSync) ||
+            Boolean(existingMeta.isSubstitute) ||
             existingMeta.currentSessionNumber === 0 ||
             existingMeta.currentSessionNumber >= 10 ||
             (forceResyncAll &&
@@ -576,20 +683,59 @@ export async function POST(req: Request) {
     const allowSynthetic =
       Boolean(requestedClassId && isSyntheticClassCode(requestedClassId)) ||
       Array.from(allowedRunningSet).some((code) => isSyntheticClassCode(code));
-    const { eligibleClasses } = queryEligibleSpckClasses(
-      12,
-      allowedRunningSet,
-      allowSynthetic
-    );
+    const { eligibleClasses: basePostEligible, allClassesMap: postAllMap } =
+      queryEligibleSpckClasses(12, allowedRunningSet, allowSynthetic);
+    const eligibleClasses: SpckClassOption[] =
+      basePostEligible.map(mapSpckClassOption);
+
+    if (
+      requestedClassId &&
+      !eligibleClasses.some((c) => c.classId === requestedClassId)
+    ) {
+      let fallbackRequested = postAllMap.get(requestedClassId);
+      if (!fallbackRequested) {
+        const fullDir = queryClassDirectory({
+          scope: "all",
+          includeSynthetic: allowSynthetic,
+        });
+        fallbackRequested = fullDir.allClassesMap.get(requestedClassId);
+      }
+      if (fallbackRequested) {
+        const graceOk =
+          fallbackRequested.status !== "Finished" ||
+          isFinishedClassWithinGraceWindow(
+            requestedClassId,
+            fallbackRequested.session14Date || fallbackRequested.endDate,
+            FINISHED_CLASS_GRACE_DAYS
+          ).withinWindow;
+        if (
+          fallbackRequested.isSubstitute ||
+          allowedRunningSet.has(requestedClassId) ||
+          graceOk
+        ) {
+          eligibleClasses.unshift(mapSpckClassOption(fallbackRequested));
+        }
+      }
+    }
+
     const targetClassId =
-      requestedClassId && eligibleClasses.some((c) => c.classId === requestedClassId)
+      requestedClassId &&
+      eligibleClasses.some((c) => c.classId === requestedClassId)
         ? requestedClassId
         : eligibleClasses[0]?.classId || "";
 
     const matchedClass = eligibleClasses.find((c) => c.classId === targetClassId);
+    const latestSubSpckSession = matchedClass?.isSubstitute
+      ? [...(matchedClass.substituteSessions || [])]
+          .filter((s) => isValidSpckSessionSlot(s))
+          .sort((a, b) => b - a)[0]
+      : undefined;
+
     const activeSessionNumber: SpckSessionSlotNumber =
       body?.sessionNumber && isValidSpckSessionSlot(body.sessionNumber)
         ? (Number(body.sessionNumber) as SpckSessionSlotNumber)
+        : latestSubSpckSession && isValidSpckSessionSlot(latestSubSpckSession)
+        ? (latestSubSpckSession as SpckSessionSlotNumber)
         : matchedClass && isValidSpckSessionSlot(matchedClass.currentSessionNumber)
         ? (matchedClass.currentSessionNumber as SpckSessionSlotNumber)
         : 13;
@@ -604,6 +750,11 @@ export async function POST(req: Request) {
     const defaultFolderPath = targetClassId
       ? resolveDefaultSpckClassFolder(targetClassId, { createIfMissing: true })
       : "";
+    const selectedClassMeta = buildSelectedClassMeta(
+      targetClassId,
+      matchedClass,
+      students.length
+    );
 
     return NextResponse.json({
       success: true,
@@ -611,6 +762,7 @@ export async function POST(req: Request) {
       syncedClassCodes,
       classes: eligibleClasses,
       selectedClassId: targetClassId,
+      selectedClassMeta,
       selectedSessionNumber: activeSessionNumber,
       defaultFolderPath,
       savedFolderPath: defaultFolderPath,

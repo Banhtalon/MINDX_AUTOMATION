@@ -6,10 +6,14 @@ export type { GradingCriterion, GradingRubric };
 
 const DEFAULT_CONFIG_DIR = path.resolve(process.cwd(), "data", "config");
 
-function resolveConfigDir(): string {
+export function resolveConfigDir(): string {
   const customDir = process.env.MINDX_CONFIG_DIR?.trim();
   if (customDir) {
     return path.resolve(process.cwd(), customDir);
+  }
+  const customDataDir = process.env.MINDX_DATA_DIR?.trim();
+  if (customDataDir) {
+    return path.resolve(process.cwd(), customDataDir, "config");
   }
   return DEFAULT_CONFIG_DIR;
 }

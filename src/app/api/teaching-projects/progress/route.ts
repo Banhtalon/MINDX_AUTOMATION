@@ -164,8 +164,24 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      for (let i = 0; i < tasks.length; i++) {
-        const t = tasks[i];
+      const validExistingTasks = tasks.filter(
+        (t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0
+      );
+      const validExistingWeightSum = validExistingTasks.reduce(
+        (sum, t) => sum + (Number(t.weightPercent) || 0),
+        0
+      );
+      const useCompactFullWeightTasks =
+        validExistingTasks.length > 0 && validExistingWeightSum >= 99;
+      const targetTasks = useCompactFullWeightTasks ? validExistingTasks : tasks;
+      const effectiveMilestoneCount = useCompactFullWeightTasks
+        ? milestoneCount >= 5
+          ? validExistingTasks.length
+          : Math.min(validExistingTasks.length, milestoneCount)
+        : milestoneCount;
+
+      for (let i = 0; i < targetTasks.length; i++) {
+        const t = targetTasks[i];
         const tid = Number(t.taskId);
         if (!Number.isInteger(tid) || tid <= 0) {
           return NextResponse.json(
@@ -176,7 +192,7 @@ export async function POST(request: NextRequest) {
             { status: 400 }
           );
         }
-        const isCompletedSlot = i < milestoneCount;
+        const isCompletedSlot = i < effectiveMilestoneCount;
         // Quick milestone updates never reset higher slots unless both resetOthers and allowDecrease are explicitly enabled
         if (!isCompletedSlot && !(resetOthers && allowDecrease)) continue;
 

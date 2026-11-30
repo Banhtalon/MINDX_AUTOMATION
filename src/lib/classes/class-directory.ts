@@ -16,6 +16,7 @@ import {
   resolveClassDateRangeInfo,
 } from "@/lib/playwright/sync-class";
 import { resolveKnownLmsClassIdsMap } from "@/lib/lms/lms-class-id-store";
+import { getSubstituteClassesMap } from "@/lib/classes/substitute-classes";
 
 /**
  * Single canonical regex for filtering synthetic / test / audit class codes
@@ -51,6 +52,12 @@ export interface ClassDirectoryItem extends RunningClassItem {
   currentSessionDate?: string;
   maxSessionNumber: number;
   spckSessions: number[];
+  isSubstitute?: boolean;
+  substituteSource?: "AUTO" | "MANUAL";
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  substituteDismissed?: boolean;
+  needsSync?: boolean;
 }
 
 export function isSyntheticClassCode(classCode: unknown): boolean {
@@ -106,6 +113,7 @@ export function queryClassDirectory(options?: ListClassesOptions): {
   }
 
   let dbRows: DbAggregatedClassRow[] = [];
+  const studentCountByClass = new Map<string, number>();
   const datedSessionRowsByClass = new Map<
     string,
     Array<{ sessionNumber: number; dateDmy: string; endMs: number }>
@@ -126,6 +134,20 @@ export function queryClassDirectory(options?: ListClassesOptions): {
            ORDER BY classId ASC`
         )
         .all() as DbAggregatedClassRow[];
+
+      const rawStuCounts = (db as any)
+        .prepare(
+          `SELECT classId, COUNT(*) AS cnt
+           FROM students
+           GROUP BY classId`
+        )
+        .all() as Array<{ classId: string; cnt: number }>;
+
+      for (const sr of rawStuCounts) {
+        const code = String(sr?.classId || "").trim().toUpperCase();
+        if (!code) continue;
+        studentCountByClass.set(code, Number(sr?.cnt) || 0);
+      }
 
       const rawDatedRows = (db as any)
         .prepare(
@@ -195,6 +217,10 @@ export function queryClassDirectory(options?: ListClassesOptions): {
   const knownLmsClassIds =
     typeof resolveKnownLmsClassIdsMap === "function"
       ? resolveKnownLmsClassIdsMap()
+      : {};
+  const substituteMap =
+    typeof getSubstituteClassesMap === "function"
+      ? getSubstituteClassesMap()
       : {};
   const activeRunningCodeSet = new Set<string>();
   for (const [cCode, cItem] of cachedRunningMap.entries()) {
@@ -323,12 +349,50 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       }
     }
 
-    const effectiveCurrentSession =
+    const subMeta = substituteMap[code];
+    const isSubstitute = Boolean(subMeta?.isSubstitute);
+    const substituteSessions =
+      isSubstitute && Array.isArray(subMeta?.substituteSessions)
+        ? subMeta.substituteSessions
+        : [];
+    const substituteDismissed = isSubstitute ? Boolean(subMeta?.dismissed) : false;
+    const needsSync = !dbRow || (studentCountByClass.get(code) ?? 0) === 0;
+
+    let effectiveCurrentSession =
       resolvedStatus === "Finished"
         ? Math.max(currentSessionNumber, 14)
         : currentSessionNumber;
+
+    if (!dbRow && resolvedStatus === "Running") {
+      const endDateMs = endDate ? parseClassDateToEndOfDayMs(endDate) : null;
+      if (endDateMs !== null && endDateMs - todayEndMs <= 21 * ONE_DAY_MS) {
+        const estimatedSession = Math.min(
+          14,
+          Math.max(
+            11,
+            14 - Math.ceil(Math.max(0, endDateMs - todayEndMs) / (7 * ONE_DAY_MS))
+          )
+        );
+        effectiveCurrentSession = Math.max(
+          effectiveCurrentSession,
+          estimatedSession
+        );
+      }
+      if (isSubstitute && substituteSessions.length > 0) {
+        const maxSubSession = Math.max(...substituteSessions);
+        if (maxSubSession >= 12) {
+          effectiveCurrentSession = Math.max(
+            effectiveCurrentSession,
+            Math.min(14, maxSubSession)
+          );
+        }
+      }
+    }
+
     const effectiveMaxSession =
-      dbRow || resolvedStatus === "Finished" ? Math.max(maxSess, 14) : maxSess;
+      dbRow || resolvedStatus === "Finished" || effectiveCurrentSession > 0
+        ? Math.max(maxSess, 14)
+        : maxSess;
     const session14Date =
       graceCheck.session14Date || endDate || undefined;
 
@@ -374,6 +438,15 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       ...(currentSessionDate ? { currentSessionDate } : {}),
       maxSessionNumber: effectiveMaxSession,
       spckSessions: [12, 13, 14],
+      isSubstitute,
+      ...(isSubstitute && subMeta?.source
+        ? { substituteSource: subMeta.source }
+        : {}),
+      ...(isSubstitute && subMeta?.mainTeacherName
+        ? { substituteMainTeacher: subMeta.mainTeacherName }
+        : {}),
+      ...(isSubstitute ? { substituteSessions, substituteDismissed } : {}),
+      needsSync,
     };
 
     allClassesMap.set(code, entry);
@@ -385,8 +458,13 @@ export function queryClassDirectory(options?: ListClassesOptions): {
     }
 
     if (scope === "spck") {
-      // SPCK scope requires class sessions in SQLite and currentSessionNumber >= minSessionNumber (default 12)
-      if (!dbRow || entry.currentSessionNumber < minSessionNumber) {
+      if (
+        entry.currentSessionNumber < minSessionNumber &&
+        !(
+          entry.isSubstitute &&
+          (entry.substituteSessions || []).some((s) => s >= minSessionNumber)
+        )
+      ) {
         continue;
       }
     }

@@ -18,6 +18,10 @@ export interface ClassPickerOption {
   session14Date?: string;
   currentSessionNumber?: number;
   maxSessionNumber?: number;
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  needsSync?: boolean;
 }
 
 export function normalizeClassOption(
@@ -196,12 +200,19 @@ export function ClassPicker({
 
   const normalizedOptions = React.useMemo(() => {
     const seen = new Set<string>();
+    const activeValUpper = String(value || "").trim().toUpperCase();
     const list: Array<ClassPickerOption & { code: string }> = [];
     for (const item of classes || []) {
       const norm = normalizeClassOption(item);
       if (!norm.code || seen.has(norm.code)) continue;
+      const hasSubstituteSpckSession =
+        Boolean(norm.isSubstitute) &&
+        Array.isArray(norm.substituteSessions) &&
+        norm.substituteSessions.some((s) => Number(s) >= 12);
       if (
         scope === "spck" &&
+        !hasSubstituteSpckSession &&
+        norm.code !== activeValUpper &&
         typeof norm.currentSessionNumber === "number" &&
         norm.currentSessionNumber > 0 &&
         norm.currentSessionNumber < 12
@@ -212,7 +223,7 @@ export function ClassPicker({
       list.push(norm);
     }
     return list;
-  }, [classes, scope]);
+  }, [classes, scope, value]);
 
   const currentCode = String(value || "").trim().toUpperCase();
   const canManual = allowManualInput ?? scope !== "spck";
@@ -313,27 +324,38 @@ export function ClassPicker({
   };
 
   const formatOptionLabel = (opt: ClassPickerOption & { code: string }) => {
+    const substitutePrefix = opt.isSubstitute ? "🔁 [Dạy thay] " : "";
     if (scope === "spck") {
       if (opt.status === "Finished") {
-        return `${opt.code} — Đã xong Buổi 14${
+        return `${substitutePrefix}${opt.code} — Đã xong Buổi 14${
           opt.session14Date ? ` (${opt.session14Date})` : " (≤ 15 ngày)"
         }`;
       }
       if (opt.currentSessionNumber) {
-        return `${opt.code} — Đang ở Buổi ${opt.currentSessionNumber}`;
+        return `${substitutePrefix}${opt.code} — Đang ở Buổi ${opt.currentSessionNumber}`;
       }
       return opt.className && opt.className !== opt.code
-        ? `${opt.code} (${opt.className})`
-        : opt.code;
+        ? `${substitutePrefix}${opt.code} (${opt.className})`
+        : `${substitutePrefix}${opt.code}`;
     }
 
+    const runningPrefix = opt.isSubstitute
+      ? "🔁 [Dạy thay] "
+      : opt.status === "Finished"
+      ? "🏁 "
+      : "🟢 ";
     if (opt.courseName && opt.courseName !== opt.code) {
-      return `🟢 ${opt.code} — ${opt.courseName}`;
+      return `${runningPrefix}${opt.code} — ${opt.courseName}`;
     }
     if (opt.startDate && opt.endDate) {
-      return `${opt.code} (${opt.startDate} → ${opt.endDate})`;
+      const datePrefix = opt.isSubstitute
+        ? "🔁 [Dạy thay] "
+        : opt.status === "Finished"
+        ? "🏁 "
+        : "";
+      return `${datePrefix}${opt.code} (${opt.startDate} → ${opt.endDate})`;
     }
-    return `🟢 ${opt.code}`;
+    return `${runningPrefix}${opt.code}`;
   };
 
   return (

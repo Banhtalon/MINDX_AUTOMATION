@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getClassDemoSheetMeta } from "@/app/api/spck/list/route";
 import { isSyntheticClassCode, listStudents, queryClassDirectory } from "../classes/class-directory";
+import { getSubstituteClassMeta } from "../classes/substitute-classes";
 import {
   demoDayRepo,
   spckSessionRepo,
@@ -867,14 +868,17 @@ function resolveClassDirectoryContext(requestedRaw?: string) {
 
   const mergedClasses =
     spckClasses.length > 0
-      ? spckClasses
-      : allDirectory?.classes || [];
+      ? [...spckClasses]
+      : [...(allDirectory?.classes || [])];
+
+  const requestedSubMeta = requested ? getSubstituteClassMeta(requested) : null;
 
   let targetClassId = "";
   if (requested) {
     const existsInDir =
       allClassesMap.has(requested) ||
       Boolean(allDirectory?.allClassesMap.has(requested)) ||
+      Boolean(requestedSubMeta?.isSubstitute) ||
       listStudents(requested, { activeOnly: true }).length > 0;
     if (!existsInDir) {
       throw new DemoDayClassNotFoundError(requested);
@@ -887,6 +891,35 @@ function resolveClassDirectoryContext(requestedRaw?: string) {
   const classMeta =
     allClassesMap.get(targetClassId) ||
     allDirectory?.allClassesMap.get(targetClassId);
+
+  if (
+    targetClassId &&
+    !mergedClasses.some((c) => c.classId === targetClassId)
+  ) {
+    if (classMeta) {
+      mergedClasses.unshift(classMeta);
+    } else if (requestedSubMeta?.isSubstitute) {
+      mergedClasses.unshift({
+        classId: targetClassId,
+        classCode: targetClassId,
+        className: targetClassId,
+        courseName: targetClassId,
+        status: "Running",
+        currentSessionNumber:
+          requestedSubMeta.substituteSessions.length > 0
+            ? Math.max(...requestedSubMeta.substituteSessions)
+            : 14,
+        maxSessionNumber: 14,
+        spckSessions: [12, 13, 14],
+        isSubstitute: true,
+        substituteSource: requestedSubMeta.source,
+        substituteMainTeacher: requestedSubMeta.mainTeacherName || "",
+        substituteSessions: requestedSubMeta.substituteSessions,
+        substituteDismissed: Boolean(requestedSubMeta.dismissed),
+        needsSync: listStudents(targetClassId, { activeOnly: true }).length === 0,
+      });
+    }
+  }
 
   return { targetClassId, classMeta, mergedClasses };
 }
@@ -905,6 +938,12 @@ export async function inspectClassDemoDayState(
     status: c.status,
     currentSessionNumber: c.currentSessionNumber,
     maxSessionNumber: c.maxSessionNumber,
+    isSubstitute: Boolean(c.isSubstitute),
+    substituteMainTeacher: c.substituteMainTeacher || "",
+    substituteSessions: Array.isArray(c.substituteSessions)
+      ? c.substituteSessions
+      : [],
+    needsSync: Boolean(c.needsSync),
   }));
 
   if (!targetClassId) {
@@ -912,6 +951,9 @@ export async function inspectClassDemoDayState(
       classId: "",
       className: "",
       coursePrefix: null,
+      needsSync: false,
+      isSubstitute: false,
+      substituteMainTeacher: "",
       runningClasses,
       demoSheetUrl: "",
       order: [],
@@ -929,11 +971,20 @@ export async function inspectClassDemoDayState(
     classMeta?.courseName
   );
   const sheetMeta = getClassDemoSheetMeta(targetClassId);
+  const subMeta = getSubstituteClassMeta(targetClassId);
 
   return {
     classId: targetClassId,
     className: classMeta?.className || targetClassId,
     coursePrefix: detectCoursePrefixFromClassId(targetClassId),
+    needsSync: Boolean(
+      classMeta?.needsSync !== undefined
+        ? classMeta.needsSync
+        : inspected.targets.length === 0
+    ),
+    isSubstitute: Boolean(classMeta?.isSubstitute ?? subMeta?.isSubstitute),
+    substituteMainTeacher:
+      classMeta?.substituteMainTeacher || subMeta?.mainTeacherName || "",
     runningClasses,
     demoSheetUrl: sheetMeta?.latestDemoSheetUrl || "",
     order: inspected.order,

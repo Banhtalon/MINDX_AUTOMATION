@@ -14,7 +14,11 @@ import {
   isSyntheticClassCode,
   listClasses,
 } from "@/lib/classes/class-directory";
-import { getDashboardTodayTodoCards } from "@/lib/dashboard/today-tasks";
+import {
+  getDashboardTodayTodoCards,
+  getDismissedSubstituteClasses,
+} from "@/lib/dashboard/today-tasks";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -22,9 +26,11 @@ export async function GET(req: Request) {
 
   try {
     const cards = getDashboardTodayTodoCards({ limit: 24 });
+    const dismissedSubstitutes = getDismissedSubstituteClasses();
     return NextResponse.json({
       success: true,
       cards,
+      dismissedSubstitutes,
     });
   } catch (err: any) {
     return NextResponse.json(
@@ -82,6 +88,10 @@ export async function POST(req: Request) {
         for (const item of rawList) {
           const code = String(item?.classCode || "").trim().toUpperCase();
           if (!code || seen.has(code) || isSyntheticClassCode(code)) continue;
+          const subMetaBefore = getSubstituteClassMeta(code);
+          if (subMetaBefore?.isSubstitute && subMetaBefore?.dismissed) {
+            continue;
+          }
           if (item.status === "Finished") {
             if (isFinishedClassSupersededByRunningSuccessor(code, activeRunningCodes)) {
               continue;
@@ -117,11 +127,14 @@ export async function POST(req: Request) {
 
           if (syncRes.success) {
             syncedClassCodes.push(code);
+            const isSubstituteClass = Boolean(
+              getSubstituteClassMeta(code)?.isSubstitute
+            );
             const matchSess = String(syncRes.latestActiveSessionId || "").match(
               /(\d+)$/
             );
             const activeSessNum = matchSess ? parseInt(matchSess[1], 10) : 0;
-            if (activeSessNum >= 11) {
+            if (!isSubstituteClass && activeSessNum >= 11) {
               await TeachingProjectService.loadClassProject(code, {
                 forceRefreshFromTeaching: true,
               }).catch(() => null);
@@ -144,6 +157,7 @@ export async function POST(req: Request) {
     });
 
     const cards = getDashboardTodayTodoCards({ limit: 24 });
+    const dismissedSubstitutes = getDismissedSubstituteClasses();
 
     if (!outcome.ok) {
       return NextResponse.json(
@@ -151,6 +165,7 @@ export async function POST(req: Request) {
           success: false,
           error: outcome.error,
           cards,
+          dismissedSubstitutes,
         },
         { status: 502 }
       );
@@ -162,6 +177,7 @@ export async function POST(req: Request) {
       syncedClassCodes: outcome.syncedClassCodes,
       failedClasses: outcome.failedClasses,
       cards,
+      dismissedSubstitutes,
       scannedAt: new Date().toISOString(),
     });
   } catch (err: any) {
@@ -170,6 +186,7 @@ export async function POST(req: Request) {
         success: false,
         error: err instanceof Error ? err.message : String(err),
         cards: getDashboardTodayTodoCards({ limit: 24 }),
+        dismissedSubstitutes: getDismissedSubstituteClasses(),
       },
       { status: 500 }
     );

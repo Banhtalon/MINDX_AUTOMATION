@@ -4,7 +4,8 @@ import {
   type CourseSyllabus,
 } from "@/lib/db/json-config";
 import { getDb, normalizeTeachingProjectTasks } from "@/lib/db/sqlite";
-import { listClasses } from "@/lib/classes/class-directory";
+import { listClasses, queryClassDirectory } from "@/lib/classes/class-directory";
+import { getSubstituteClassesMap } from "@/lib/classes/substitute-classes";
 import {
   DASHBOARD_FINISHED_CLASS_GRACE_DAYS,
   formatMsToDdMmYyyy,
@@ -41,6 +42,11 @@ export interface ClassTodayTodoInput {
   session14EvalVerified?: boolean;
   teachingProgressPercent?: number;
   teachingSessionProgressUpdated?: boolean;
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  substituteDismissed?: boolean;
+  needsSync?: boolean;
 }
 
 export interface ClassTodayTodoCard {
@@ -55,6 +61,19 @@ export interface ClassTodayTodoCard {
   primaryHref: string;
   steps: TodayActionStep[];
   allDone: boolean;
+  isSubstitute?: boolean;
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  substituteDismissed?: boolean;
+  needsSync?: boolean;
+}
+
+export interface DismissedSubstituteClassItem {
+  classCode: string;
+  className: string;
+  mainTeacherName?: string;
+  substituteSessions: number[];
+  dismissedAt?: string | null;
 }
 
 const STEP_SYMBOLS = ["①", "②", "③", "④", "⑤"];
@@ -106,6 +125,24 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     ? Math.max(0, Math.min(100, Math.floor(rawProgress)))
     : 0;
 
+  const isSubstitute = Boolean(input.isSubstitute);
+  const substituteMetaProps = {
+    ...(isSubstitute ? { isSubstitute: true } : {}),
+    ...(input.substituteMainTeacher
+      ? { substituteMainTeacher: String(input.substituteMainTeacher).trim() }
+      : {}),
+    ...(Array.isArray(input.substituteSessions) &&
+    input.substituteSessions.length > 0
+      ? { substituteSessions: input.substituteSessions }
+      : {}),
+    ...(typeof input.substituteDismissed === "boolean"
+      ? { substituteDismissed: input.substituteDismissed }
+      : {}),
+    ...(typeof input.needsSync === "boolean"
+      ? { needsSync: input.needsSync }
+      : {}),
+  };
+
   const encodedClass = encodeURIComponent(classId);
   const steps: TodayActionStep[] = [];
 
@@ -128,30 +165,34 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
         statusText: eval14Done ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
         href: `/final-project?classId=${encodedClass}&sessionNumber=14`,
         isDone: eval14Done,
-      },
-      {
-        stepNumber: 3,
-        label: "③ Phiếu điểm",
-        statusText: reportCardStale
-          ? "Cần quét và đồng bộ lại"
-          : reportCardDone
-          ? "đã đồng bộ Teaching ✓"
-          : "quét & đồng bộ",
-        href: `/homework-grader?classId=${encodedClass}`,
-        isDone: reportCardDone,
-      },
-      {
-        stepNumber: 4,
-        label: "④ Tiến độ 100%",
-        statusText: progress14Done
-          ? progressPct >= 100
-            ? "đã đạt 100% ✓"
-            : `đã cập nhật (${progressPct}%) ✓`
-          : `đang ${progressPct}%`,
-        href: `/teaching-projects?classId=${encodedClass}`,
-        isDone: progress14Done,
       }
     );
+    if (!isSubstitute) {
+      steps.push(
+        {
+          stepNumber: 3,
+          label: "③ Phiếu điểm",
+          statusText: reportCardStale
+            ? "Cần quét và đồng bộ lại"
+            : reportCardDone
+            ? "đã đồng bộ Teaching ✓"
+            : "quét & đồng bộ",
+          href: `/homework-grader?classId=${encodedClass}`,
+          isDone: reportCardDone,
+        },
+        {
+          stepNumber: 4,
+          label: "④ Tiến độ 100%",
+          statusText: progress14Done
+            ? progressPct >= 100
+              ? "đã đạt 100% ✓"
+              : `đã cập nhật (${progressPct}%) ✓`
+            : `đang ${progressPct}%`,
+          href: `/teaching-projects?classId=${encodedClass}`,
+          isDone: progress14Done,
+        }
+      );
+    }
 
     const firstPending = steps.find((s) => !s.isDone) || steps[0];
     return {
@@ -159,9 +200,12 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       className,
       currentSessionNumber: 14,
       ...dateProps,
+      ...substituteMetaProps,
       sessionBadgeText: "Buổi 14 • Tổng kết CK",
       isCheckpoint: false,
-      summaryText: "① Nộp SPCK ② Đánh giá ③ Phiếu điểm ④ Tiến độ 100%",
+      summaryText: isSubstitute
+        ? "① Nộp SPCK ② Đánh giá"
+        : "① Nộp SPCK ② Đánh giá ③ Phiếu điểm ④ Tiến độ 100%",
       primaryHref: firstPending.href,
       steps,
       allDone: steps.every((s) => s.isDone),
@@ -190,8 +234,10 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
         statusText: spckDone ? "đã nộp LMS ✓" : "chưa nộp LMS",
         href: `/final-project?classId=${encodedClass}&sessionNumber=${sessionNum}`,
         isDone: spckDone,
-      },
-      {
+      }
+    );
+    if (!isSubstitute) {
+      steps.push({
         stepNumber: 3,
         label: `③ Tiến độ ${milestone.targetPercent}%`,
         statusText: progressDone
@@ -201,8 +247,8 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
           : `cập nhật lên ${milestone.targetPercent}%`,
         href: `/teaching-projects?classId=${encodedClass}`,
         isDone: progressDone,
-      }
-    );
+      });
+    }
 
     const firstPending = steps.find((s) => !s.isDone) || steps[0];
     return {
@@ -210,6 +256,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       className,
       currentSessionNumber: sessionNum,
       ...dateProps,
+      ...substituteMetaProps,
       sessionBadgeText: `Buổi ${sessionNum} • SPCK GĐ${sessionNum === 12 ? 1 : 2}`,
       isCheckpoint: false,
       summaryText: steps.map((s) => `${s.label} (${s.statusText})`).join(" • "),
@@ -224,15 +271,15 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       typeof input.teachingSessionProgressUpdated === "boolean"
         ? input.teachingSessionProgressUpdated
         : progressPct >= 20;
-    steps.push(
-      {
-        stepNumber: 1,
-        label: "① Nhận xét buổi 11",
-        statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
-        href: `/session-comments?classId=${encodedClass}&sessionNumber=11`,
-        isDone: commentDone,
-      },
-      {
+    steps.push({
+      stepNumber: 1,
+      label: "① Nhận xét buổi 11",
+      statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
+      href: `/session-comments?classId=${encodedClass}&sessionNumber=11`,
+      isDone: commentDone,
+    });
+    if (!isSubstitute) {
+      steps.push({
         stepNumber: 2,
         label: "② Tiến độ 20%",
         statusText: progressDone
@@ -242,8 +289,8 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
           : "khởi tạo dự án & 20%",
         href: `/teaching-projects?classId=${encodedClass}`,
         isDone: progressDone,
-      }
-    );
+      });
+    }
 
     const firstPending = steps.find((s) => !s.isDone) || steps[0];
     return {
@@ -251,6 +298,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       className,
       currentSessionNumber: 11,
       ...dateProps,
+      ...substituteMetaProps,
       sessionBadgeText: "Buổi 11 • Mở dự án SPCK",
       isCheckpoint: false,
       summaryText: steps.map((s) => `${s.label} (${s.statusText})`).join(" • "),
@@ -261,15 +309,15 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
   }
 
   if (isCheckpoint) {
-    steps.push(
-      {
-        stepNumber: 1,
-        label: `① Nhận xét buổi ${sessionNum}`,
-        statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
-        href: `/session-comments?classId=${encodedClass}&sessionNumber=${sessionNum}`,
-        isDone: commentDone,
-      },
-      {
+    steps.push({
+      stepNumber: 1,
+      label: `① Nhận xét buổi ${sessionNum}`,
+      statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
+      href: `/session-comments?classId=${encodedClass}&sessionNumber=${sessionNum}`,
+      isDone: commentDone,
+    });
+    if (!isSubstitute) {
+      steps.push({
         stepNumber: 2,
         label: `② Phiếu điểm Checkpoint`,
         statusText: reportCardStale
@@ -279,8 +327,8 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
           : "quét & đồng bộ Teaching",
         href: `/homework-grader?classId=${encodedClass}`,
         isDone: reportCardDone,
-      }
-    );
+      });
+    }
 
     const firstPending = steps.find((s) => !s.isDone) || steps[0];
     return {
@@ -288,17 +336,22 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       className,
       currentSessionNumber: sessionNum,
       ...dateProps,
+      ...substituteMetaProps,
       sessionBadgeText: `Buổi ${sessionNum} • Checkpoint`,
       isCheckpoint: true,
-      summaryText: `Nhận xét buổi ${sessionNum} (${
-        commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS"
-      }) • Phiếu điểm Checkpoint (${
-        reportCardStale
-          ? "Cần quét và đồng bộ lại"
-          : reportCardDone
-          ? "đã đồng bộ ✓"
-          : "chưa đồng bộ"
-      })`,
+      summaryText: isSubstitute
+        ? `Nhận xét buổi ${sessionNum} (${
+            commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS"
+          })`
+        : `Nhận xét buổi ${sessionNum} (${
+            commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS"
+          }) • Phiếu điểm Checkpoint (${
+            reportCardStale
+              ? "Cần quét và đồng bộ lại"
+              : reportCardDone
+              ? "đã đồng bộ ✓"
+              : "chưa đồng bộ"
+          })`,
       primaryHref: firstPending.href,
       steps,
       allDone: steps.every((s) => s.isDone),
@@ -320,6 +373,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     className,
     currentSessionNumber: sessionNum,
     ...dateProps,
+    ...substituteMetaProps,
     sessionBadgeText: `Buổi ${sessionNum}`,
     isCheckpoint: false,
     summaryText: `Nhận xét buổi ${sessionNum} (${singleStatusText})`,
@@ -401,7 +455,24 @@ export function hasClassUpdatedTeachingProgressForSession(params: {
       .filter((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0)
       .sort((a, b) => Number(a.slotIndex || 0) - Number(b.slotIndex || 0));
 
-    if (validTasks.length < requiredTaskCount) {
+    const totalValidWeight = validTasks.reduce(
+      (sum, t) => sum + (Number(t.weightPercent) || 0),
+      0
+    );
+    const effectiveRequiredTaskCount =
+      validTasks.length > 0 && totalValidWeight >= 99
+        ? params.sessionNumber >= 14
+          ? validTasks.length
+          : Math.min(
+              validTasks.length,
+              Math.max(
+                1,
+                Math.round((milestone.targetPercent / 100) * validTasks.length)
+              )
+            )
+        : requiredTaskCount;
+
+    if (validTasks.length < effectiveRequiredTaskCount) {
       return false;
     }
 
@@ -463,7 +534,7 @@ export function hasClassUpdatedTeachingProgressForSession(params: {
         .filter(hasTaskPositiveProgress)
         .map((t) => Number(t.taskId))
     );
-    return updatedTaskIds.size >= requiredTaskCount;
+    return updatedTaskIds.size >= effectiveRequiredTaskCount;
   } catch {
     return false;
   }
@@ -502,19 +573,27 @@ export function getDashboardTodayTodoCards(options?: {
       includeSynthetic: options?.includeSynthetic ?? false,
     }).filter(
       (cls) =>
-        cls.status !== "Finished" ||
-        !isFinishedClassSupersededByRunningSuccessor(
-          cls.classCode,
-          activeRunningCodes
-        )
+        !(cls.isSubstitute && cls.substituteDismissed) &&
+        (cls.status !== "Finished" ||
+          !isFinishedClassSupersededByRunningSuccessor(
+            cls.classCode,
+            activeRunningCodes
+          ))
     );
 
     return classes
       .map((cls) => {
       const classId = cls.classCode;
       const fallbackSess = rawRunningMap.get(classId) || 1;
-      const sessionNum =
-        cls.currentSessionNumber > 0 ? cls.currentSessionNumber : fallbackSess;
+      const hasSubstituteSessions =
+        Boolean(cls.isSubstitute) &&
+        Array.isArray(cls.substituteSessions) &&
+        cls.substituteSessions.length > 0;
+      const sessionNum = hasSubstituteSessions
+        ? Math.min(14, Math.max(1, Math.max(...cls.substituteSessions!)))
+        : cls.currentSessionNumber > 0
+        ? cls.currentSessionNumber
+        : fallbackSess;
 
       const allStuRows = db
         .prepare(
@@ -540,7 +619,9 @@ export function getDashboardTodayTodoCards(options?: {
       const resolvedSessionId = sessionRow?.sessionId || paddedSessionId;
       const rawSessionDate =
         String(sessionRow?.date || "").trim() ||
-        String(cls.currentSessionDate || "").trim();
+        (!hasSubstituteSessions || sessionNum === cls.currentSessionNumber
+          ? String(cls.currentSessionDate || "").trim()
+          : "");
       const parsedSessionDateMs = rawSessionDate
         ? parseClassDateToEndOfDayMs(rawSessionDate)
         : null;
@@ -876,6 +957,11 @@ export function getDashboardTodayTodoCards(options?: {
         session14EvalVerified,
         teachingProgressPercent,
         teachingSessionProgressUpdated,
+        isSubstitute: cls.isSubstitute,
+        substituteMainTeacher: cls.substituteMainTeacher,
+        substituteSessions: cls.substituteSessions,
+        substituteDismissed: cls.substituteDismissed,
+        needsSync: cls.needsSync,
       });
       }).sort((a, b) => {
         const aToday = a.isTodaySession ? 1 : 0;
@@ -883,6 +969,46 @@ export function getDashboardTodayTodoCards(options?: {
         return bToday - aToday;
       })
       .slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+export function getDismissedSubstituteClasses(): DismissedSubstituteClassItem[] {
+  try {
+    const subMap =
+      typeof getSubstituteClassesMap === "function"
+        ? getSubstituteClassesMap()
+        : {};
+    const dismissedEntries = Object.values(subMap).filter(
+      (entry) => entry && entry.isSubstitute === true && entry.dismissed === true
+    );
+    if (dismissedEntries.length === 0) {
+      return [];
+    }
+
+    const dirMap =
+      typeof queryClassDirectory === "function"
+        ? queryClassDirectory({ scope: "all", includeSynthetic: true }).allClassesMap
+        : new Map();
+
+    return dismissedEntries
+      .map((entry) => {
+        const dirItem = dirMap.get(entry.classCode);
+        return {
+          classCode: entry.classCode,
+          className:
+            dirItem?.className || dirItem?.courseName || entry.classCode,
+          ...(entry.mainTeacherName
+            ? { mainTeacherName: entry.mainTeacherName }
+            : {}),
+          substituteSessions: Array.isArray(entry.substituteSessions)
+            ? entry.substituteSessions
+            : [],
+          dismissedAt: entry.dismissedAt ?? null,
+        };
+      })
+      .sort((a, b) => a.classCode.localeCompare(b.classCode));
   } catch {
     return [];
   }

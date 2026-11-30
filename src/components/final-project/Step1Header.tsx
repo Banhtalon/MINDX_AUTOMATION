@@ -54,6 +54,10 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
     handleMainStep1Sync,
     handleMainStep2Ai,
     handleMainStep3SubmitAll,
+    isSelectedClassSubstitute,
+    selectedSubstituteMainTeacher,
+    togglingSubstituteMode,
+    handleToggleSubstituteMode,
   } = workflow;
 
   const displayFolder =
@@ -101,12 +105,17 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
       ? "Nhận xét + Thư 3 phần + Summary"
       : "Đề tài & nhận xét cả lớp";
 
-  const step3SubLabel =
-    selectedSessionNumber === 12
-      ? "Đẩy LMS B12 & Teaching 60%"
+  const step3SubLabel = isSelectedClassSubstitute
+    ? selectedSessionNumber === 12
+      ? "Đẩy LMS B12 (Chế độ Dạy thay)"
       : selectedSessionNumber === 13
-      ? "Đẩy LMS B13 & Teaching 80%"
-      : "Đẩy LMS B14, Teaching 100% & Điểm";
+      ? "Đẩy LMS B13 (Chế độ Dạy thay)"
+      : "Đẩy LMS B14 (Chế độ Dạy thay)"
+    : selectedSessionNumber === 12
+    ? "Đẩy LMS B12 & Teaching 60%"
+    : selectedSessionNumber === 13
+    ? "Đẩy LMS B13 & Teaching 80%"
+    : "Đẩy LMS B14, Teaching 100% & Điểm";
 
   return (
     <div className="spck-clean-card rounded-2xl overflow-hidden">
@@ -140,7 +149,7 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               onRefresh={handleScanTeacherClasses}
               isRefreshing={scanningTeacherClasses}
               disabled={isAnyOperationBusy}
-              allowManualInput={false}
+              allowManualInput={true}
               showRefreshButton={false}
               placeholderOption="-- Chọn lớp --"
             />
@@ -223,6 +232,34 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
           )}
         </div>
 
+        {/* Thanh trạng thái Lớp Dạy Thay (chỉ hiện khi lớp đang chọn là lớp Dạy thay) */}
+        {selectedClassId && isSelectedClassSubstitute && (
+          <div
+            data-testid="spck-substitute-banner"
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[2px_2px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0_#020617]"
+          >
+            <span className="text-xs font-black">
+              🔁 Dạy thay
+              {selectedSubstituteMainTeacher
+                ? ` • GV chính: ${selectedSubstituteMainTeacher}`
+                : ""}{" "}
+              • Chỉ làm trên LMS
+            </span>
+            {handleToggleSubstituteMode && (
+              <button
+                type="button"
+                data-testid="spck-toggle-substitute-btn"
+                disabled={isAnyOperationBusy || togglingSubstituteMode}
+                onClick={() => void handleToggleSubstituteMode(false)}
+                title="Tắt chế độ Dạy thay để khôi phục đồng bộ Teaching cho lớp này"
+                className="neo-btn-neutral px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {togglingSubstituteMode ? "..." : "Tắt dạy thay"}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Nhãn gọn hiển thị thư mục hiện tại + nút nhỏ "📁 Đổi thư mục" */}
         <div className="spck-clean-subbar flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-xs">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -240,6 +277,22 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
             )}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            {selectedClassId &&
+              !isSelectedClassSubstitute &&
+              handleToggleSubstituteMode && (
+                <button
+                  type="button"
+                  data-testid="spck-toggle-substitute-btn"
+                  disabled={isAnyOperationBusy || togglingSubstituteMode}
+                  onClick={() => void handleToggleSubstituteMode(true)}
+                  title="Đánh dấu lớp dạy thay (Bước 3 sẽ chỉ đẩy lên MindX LMS, bỏ qua Tiến độ & Phiếu điểm Teaching)"
+                  className="spck-pill-neutral shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50 hover:opacity-90"
+                >
+                  <span>
+                    {togglingSubstituteMode ? "..." : "🔁 Đánh dấu dạy thay"}
+                  </span>
+                </button>
+              )}
             <Link
               href={
                 selectedClassId
@@ -366,12 +419,22 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
                   )}
                   <span>3. Duyệt &amp; Nộp tất cả</span>
                 </span>
-                {effectiveSelectedStudentIds.length > 0 && (
-                  <span className="spck-pill-success inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0">
-                    <CheckCircle2 className="w-3 h-3" />
-                    <span>{effectiveSelectedStudentIds.length} HV</span>
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isSelectedClassSubstitute && (
+                    <span
+                      data-testid="spck-step3-lms-only-badge"
+                      className="px-2 py-0.5 rounded-full text-[10px] font-black border border-[#0f172a] bg-[#fef08a] text-[#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 shrink-0"
+                    >
+                      Chỉ LMS
+                    </span>
+                  )}
+                  {effectiveSelectedStudentIds.length > 0 && (
+                    <span className="spck-pill-success inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0">
+                      <CheckCircle2 className="w-3 h-3" />
+                      <span>{effectiveSelectedStudentIds.length} HV</span>
+                    </span>
+                  )}
+                </div>
               </div>
             </button>
           </div>

@@ -5,8 +5,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { ClassTodayTodoCard, TodayActionStep } from "@/lib/dashboard/today-tasks";
 
+export interface DismissedSubstituteClassViewItem {
+  classCode: string;
+  className: string;
+  mainTeacherName?: string;
+  substituteSessions: number[];
+  dismissedAt?: string | null;
+}
+
 interface DashboardTodayTasksPanelProps {
   initialCards: ClassTodayTodoCard[];
+  initialDismissedSubstitutes?: DismissedSubstituteClassViewItem[];
 }
 
 type FilterMode = "all" | "pending" | "done";
@@ -18,6 +27,9 @@ function stripCircledNumber(label: string): string {
 }
 
 function getPendingSubLabel(card: ClassTodayTodoCard): string {
+  if (card.isSubstitute) {
+    return "Dạy thay • Chỉ LMS";
+  }
   if (card.currentSessionNumber >= 14) {
     return "Chưa hoàn thành CK";
   }
@@ -47,9 +59,16 @@ function getCompactSessionLabel(card: ClassTodayTodoCard): string {
 
 export function DashboardTodayTasksPanel({
   initialCards,
+  initialDismissedSubstitutes = [],
 }: DashboardTodayTasksPanelProps) {
   const router = useRouter();
   const [cards, setCards] = useState<ClassTodayTodoCard[]>(initialCards);
+  const [dismissedSubstitutes, setDismissedSubstitutes] = useState<
+    DismissedSubstituteClassViewItem[]
+  >(initialDismissedSubstitutes);
+  const [togglingDismissCode, setTogglingDismissCode] = useState<string | null>(
+    null
+  );
   const [isScanning, setIsScanning] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -66,6 +85,10 @@ export function DashboardTodayTasksPanel({
     setCards(initialCards);
   }, [initialCards]);
 
+  useEffect(() => {
+    setDismissedSubstitutes(initialDismissedSubstitutes);
+  }, [initialDismissedSubstitutes]);
+
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const filteredCards = useMemo(() => {
@@ -76,7 +99,13 @@ export function DashboardTodayTasksPanel({
         (c.className && c.className.toLowerCase().includes(normalizedQuery)) ||
         `buổi ${c.currentSessionNumber}`.includes(normalizedQuery) ||
         (c.sessionDate && c.sessionDate.toLowerCase().includes(normalizedQuery)) ||
-        (c.isTodaySession && "hôm nay".includes(normalizedQuery))
+        (c.isTodaySession && "hôm nay".includes(normalizedQuery)) ||
+        (c.isSubstitute &&
+          ("dạy thay".includes(normalizedQuery) ||
+            "day thay".includes(normalizedQuery) ||
+            (c.substituteMainTeacher || "")
+              .toLowerCase()
+              .includes(normalizedQuery)))
     );
   }, [cards, normalizedQuery]);
 
@@ -116,6 +145,9 @@ export function DashboardTodayTasksPanel({
       const data = await res.json();
       if (Array.isArray(data?.cards)) {
         setCards(data.cards);
+      }
+      if (Array.isArray(data?.dismissedSubstitutes)) {
+        setDismissedSubstitutes(data.dismissedSubstitutes);
       }
       const nowStr = new Date().toLocaleTimeString("vi-VN", {
         hour: "2-digit",
@@ -159,6 +191,70 @@ export function DashboardTodayTasksPanel({
       });
     } finally {
       setIsScanning(false);
+    }
+  };
+
+  const handleToggleSubstituteDismiss = async (
+    classCode: string,
+    dismissed: boolean
+  ) => {
+    const cleanCode = String(classCode || "").trim().toUpperCase();
+    if (!cleanCode || togglingDismissCode) return;
+    setTogglingDismissCode(cleanCode);
+    try {
+      const res = await fetch("/api/classes/substitute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "dismiss",
+          classCode: cleanCode,
+          dismissed,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      if (!res.ok || !data?.success) {
+        setScanBanner({
+          type: "error",
+          text:
+            data?.error ||
+            `Không thể ${dismissed ? "bàn giao" : "khôi phục"} lớp dạy thay ${cleanCode}.`,
+          timeText: `Lúc ${nowStr} hôm nay`,
+        });
+        return;
+      }
+      if (Array.isArray(data.cards)) {
+        setCards(data.cards);
+      }
+      if (Array.isArray(data.dismissed)) {
+        setDismissedSubstitutes(data.dismissed);
+      }
+      setScanBanner({
+        type: "success",
+        text: dismissed
+          ? `Đã bàn giao lớp dạy thay ${cleanCode} (có thể khôi phục bên dưới).`
+          : `Đã khôi phục lớp dạy thay ${cleanCode} về danh sách hôm nay.`,
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+      router.refresh();
+    } catch (err: unknown) {
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      setScanBanner({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi cập nhật trạng thái bàn giao.",
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+    } finally {
+      setTogglingDismissCode(null);
     }
   };
 
@@ -417,12 +513,27 @@ export function DashboardTodayTasksPanel({
 
                           {/* Class code & sub-status */}
                           <div className="min-w-[138px]">
-                            <Link
-                              href={card.primaryHref}
-                              className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#2563eb] transition-colors block leading-tight"
-                            >
-                              {card.classId}
-                            </Link>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Link
+                                href={card.primaryHref}
+                                className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#2563eb] transition-colors leading-tight"
+                              >
+                                {card.classId}
+                              </Link>
+                              {card.isSubstitute && (
+                                <span
+                                  data-testid={`substitute-badge-${card.classId}`}
+                                  title={`${
+                                    card.substituteMainTeacher
+                                      ? `GV chính: ${card.substituteMainTeacher} • `
+                                      : ""
+                                  }Chỉ làm trên LMS`}
+                                  className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+                                >
+                                  🔁 Dạy thay
+                                </span>
+                              )}
+                            </div>
                             <span className="text-[11px] font-semibold text-slate-600 block leading-tight">
                               {getPendingSubLabel(card)}
                             </span>
@@ -504,8 +615,27 @@ export function DashboardTodayTasksPanel({
                           </div>
                         </div>
 
-                        {/* Right Action Button: Xử lý -> */}
-                        <div className="flex items-center justify-end shrink-0">
+                        {/* Right Action Button: ✓ Bàn giao (if substitute) + Xử lý -> */}
+                        <div className="flex items-center justify-end gap-2 shrink-0">
+                          {card.isSubstitute && (
+                            <button
+                              type="button"
+                              data-testid={`dismiss-sub-${card.classId}`}
+                              disabled={togglingDismissCode === card.classId}
+                              onClick={() =>
+                                void handleToggleSubstituteDismiss(
+                                  card.classId,
+                                  true
+                                )
+                              }
+                              title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
+                              className="neo-btn-neutral px-2.5 py-1.5 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {togglingDismissCode === card.classId
+                                ? "..."
+                                : "✓ Bàn giao"}
+                            </button>
+                          )}
                           <Link
                             href={card.primaryHref}
                             className="neo-btn-blue px-3.5 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 mindx-dark-keep"
@@ -570,12 +700,27 @@ export function DashboardTodayTasksPanel({
                           </span>
 
                           <div className="min-w-[138px]">
-                            <Link
-                              href={card.primaryHref}
-                              className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#15803d] transition-colors block"
-                            >
-                              {card.classId}
-                            </Link>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Link
+                                href={card.primaryHref}
+                                className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#15803d] transition-colors"
+                              >
+                                {card.classId}
+                              </Link>
+                              {card.isSubstitute && (
+                                <span
+                                  data-testid={`substitute-badge-${card.classId}`}
+                                  title={`${
+                                    card.substituteMainTeacher
+                                      ? `GV chính: ${card.substituteMainTeacher} • `
+                                      : ""
+                                  }Chỉ làm trên LMS`}
+                                  className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+                                >
+                                  🔁 Dạy thay
+                                </span>
+                              )}
+                            </div>
                           </div>
 
                           <span className="hidden sm:inline-block text-slate-300 font-bold">
@@ -634,6 +779,25 @@ export function DashboardTodayTasksPanel({
                         </div>
 
                         <div className="flex items-center justify-end gap-2 shrink-0">
+                          {card.isSubstitute && (
+                            <button
+                              type="button"
+                              data-testid={`dismiss-sub-${card.classId}`}
+                              disabled={togglingDismissCode === card.classId}
+                              onClick={() =>
+                                void handleToggleSubstituteDismiss(
+                                  card.classId,
+                                  true
+                                )
+                              }
+                              title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
+                              className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {togglingDismissCode === card.classId
+                                ? "..."
+                                : "✓ Bàn giao"}
+                            </button>
+                          )}
                           <span className="neo-pill-done px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1">
                             <span className="w-4 h-4 rounded-full bg-[#15803d] text-white text-[10px] font-black flex items-center justify-center">
                               ✓
@@ -659,6 +823,56 @@ export function DashboardTodayTasksPanel({
             </div>
           )}
         </div>
+      )}
+
+      {/* 6. Collapsible 1-line strip: Lớp dạy thay đã bàn giao (only when non-empty) */}
+      {dismissedSubstitutes.length > 0 && (
+        <details
+          data-testid="dismissed-substitutes-details"
+          className="neo-details-bar rounded-xl px-3.5 py-2"
+        >
+          <summary className="cursor-pointer text-xs sm:text-sm font-black select-none flex items-center justify-between gap-2">
+            <span>
+              🔁 Lớp dạy thay đã bàn giao ({dismissedSubstitutes.length})
+            </span>
+          </summary>
+          <div className="mt-2.5 pt-2 border-t border-amber-700/30 dark:border-amber-500/30 space-y-1.5">
+            {dismissedSubstitutes.map((item) => (
+              <div
+                key={item.classCode}
+                className="flex flex-wrap items-center justify-between gap-2 py-1.5 px-2.5 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-[#0f172a]/40 dark:border-slate-600"
+              >
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-black text-[#0f172a] dark:text-slate-100">
+                    {item.classCode}
+                  </span>
+                  {Array.isArray(item.substituteSessions) &&
+                    item.substituteSessions.length > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-700/40 dark:bg-amber-950 dark:text-amber-100 dark:border-amber-500/50 text-[11px] font-extrabold">
+                        Buổi {item.substituteSessions.join(", ")}
+                      </span>
+                    )}
+                  {item.mainTeacherName && (
+                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      GV chính: {item.mainTeacherName}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid={`restore-sub-${item.classCode}`}
+                  disabled={togglingDismissCode === item.classCode}
+                  onClick={() =>
+                    void handleToggleSubstituteDismiss(item.classCode, false)
+                  }
+                  className="neo-btn-yellow px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {togglingDismissCode === item.classCode ? "..." : "Khôi phục"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>
       )}
     </section>
   );

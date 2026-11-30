@@ -8,6 +8,19 @@ export interface ClassOption {
   spckSessions?: number[];
   status?: string;
   session14Date?: string;
+  isSubstitute?: boolean;
+  substituteSource?: "AUTO" | "MANUAL";
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  needsSync?: boolean;
+}
+
+export interface SelectedClassMetaUI {
+  isSubstitute: boolean;
+  substituteMainTeacher?: string;
+  substituteSessions?: number[];
+  needsSync?: boolean;
+  status?: string;
 }
 
 export interface StudentOption {
@@ -275,7 +288,7 @@ export interface Session14EvalItemUI {
 }
 
 export interface SpckBannerMessageUI {
-  type: "success" | "warning" | "error";
+  type: "info" | "success" | "warning" | "error";
   text: string;
 }
 
