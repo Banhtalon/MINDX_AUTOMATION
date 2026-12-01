@@ -1762,7 +1762,7 @@ export class ClassSyncer {
         .trim();
 
     const selectFbStmt = db.prepare(
-      `SELECT status, finalText, attendanceStatus, verifiedAt, versionMetaJson, checkpointDataJson
+      `SELECT status, finalText, contentHash, attendanceStatus, verifiedAt, versionMetaJson, checkpointDataJson
        FROM session_feedbacks
        WHERE classId = ? AND sessionId = ? AND studentId = ?`
     );
@@ -1829,6 +1829,30 @@ export class ClassSyncer {
        ON CONFLICT(classId, sessionId, studentId) DO UPDATE SET
          attendanceStatus = @attendanceStatus,
          updatedAt = datetime('now', 'localtime')`
+    );
+    const demoteMissingContentAreaStmt = db.prepare(
+      `UPDATE session_feedbacks
+       SET attendanceStatus = CASE WHEN @attendanceStatus <> 'UNKNOWN' THEN @attendanceStatus ELSE attendanceStatus END,
+           status = CASE
+             WHEN TRIM(COALESCE(finalText, '')) <> '' AND TRIM(COALESCE(contentHash, '')) <> '' AND contentHash = @expectedHash
+               THEN 'APPROVED'
+             ELSE 'DRAFT'
+           END,
+           verifiedAt = NULL,
+           errorMessage = @errorMessage,
+           updatedAt = datetime('now', 'localtime')
+       WHERE classId = @classId AND sessionId = @sessionId AND studentId = @studentId AND status = 'VERIFIED'`
+    );
+    const insertMissingContentAreaDraftStmt = db.prepare(
+      `INSERT INTO session_feedbacks (
+         classId, sessionId, studentId, attendanceStatus,
+         quickTagsJson, teacherNote, strengths, improvements, actionPlan,
+         finalText, contentHash, status, verifiedAt, errorMessage, checkpointDataJson, updatedAt
+       ) VALUES (
+         @classId, @sessionId, @studentId, @attendanceStatus,
+         '[]', '', '', '', '',
+         @finalText, '', 'DRAFT', NULL, @errorMessage, '{}', datetime('now', 'localtime')
+       )`
     );
 
     const isAttendanceManuallyLocked = (versionMetaJson?: string | null): boolean => {
@@ -1906,18 +1930,24 @@ export class ClassSyncer {
           explicitPresentOrLateStudentIdsInSlot.delete(studentId);
         }
 
-        const areas: any[] = Array.isArray(att.commentByAreas) ? att.commentByAreas : [];
+        const hasExplicitCommentByAreas = Array.isArray(att.commentByAreas);
+        const areas: any[] = hasExplicitCommentByAreas ? att.commentByAreas : [];
         const contentAreas = areas
-          .filter((a) => String(a?.type || "").toUpperCase() === "CONTENT" && a?.content)
+          .filter(
+            (a) =>
+              String(a?.type || "").toUpperCase() === "CONTENT" &&
+              stripLmsHtmlToPlainText(a?.content).length > 0
+          )
           .map((a) => stripLmsHtmlToPlainText(a.content))
           .filter(Boolean);
-        const lmsComment =
-          contentAreas.join("\n\n").trim() || stripLmsHtmlToPlainText(att.comment);
+        const outerCommentPlain = stripLmsHtmlToPlainText(att.comment);
+        const lmsComment = contentAreas.join("\n\n").trim() || outerCommentPlain;
 
         const existingFb = selectFbStmt.get(classId, sessionId, studentId) as
           | {
               status?: string;
               finalText?: string;
+              contentHash?: string;
               attendanceStatus?: string;
               verifiedAt?: string | null;
               versionMetaJson?: string;
@@ -1926,6 +1956,14 @@ export class ClassSyncer {
           | undefined;
 
         const cpStageInfo = safeResolveCheckpointStage(classId, sessionNumber);
+        const lmsMissingInnerContentArea =
+          sessionNumber >= 1 &&
+          sessionNumber <= 13 &&
+          !cpStageInfo.isCheckpoint &&
+          hasExplicitCommentByAreas &&
+          outerCommentPlain.length > 0 &&
+          contentAreas.length === 0 &&
+          !safeIsPlaceholderLmsComment(outerCommentPlain);
         let mergedCheckpointDataJson = existingFb?.checkpointDataJson || "{}";
         let cpScoresChangedFromApproved = false;
         let cpUpdatedFinalText = existingFb?.finalText || "";
@@ -2240,7 +2278,32 @@ export class ClassSyncer {
             (typeof isSaveCommentsSessionRunning !== "function" ||
               !isSaveCommentsSessionRunning(classId, sessionId));
 
-          if (lmsComment.length > 0) {
+          if (lmsMissingInnerContentArea) {
+            if (existingFb?.status === "VERIFIED") {
+              const effectiveAttendance = isAttendanceManuallyLocked(existingFb.versionMetaJson)
+                ? "UNKNOWN"
+                : lmsAttendance;
+              demoteMissingContentAreaStmt.run({
+                classId,
+                sessionId,
+                studentId,
+                attendanceStatus: effectiveAttendance,
+                expectedHash: computeHashSafe(String(existingFb.finalText || "")),
+                errorMessage:
+                  "LMS mới có nhận xét ở chế độ xem ngoài nhưng ô 'Đánh giá chung' bên trong đang trống. Vui lòng bấm Lưu lại lên LMS để đồng bộ đủ.",
+              });
+            } else if (!existingFb) {
+              insertMissingContentAreaDraftStmt.run({
+                classId,
+                sessionId,
+                studentId,
+                attendanceStatus: lmsAttendance !== "UNKNOWN" ? lmsAttendance : "PRESENT",
+                finalText: outerCommentPlain,
+                errorMessage:
+                  "LMS mới có nhận xét ở chế độ xem ngoài nhưng ô 'Đánh giá chung' bên trong đang trống. Vui lòng kiểm tra, duyệt và bấm Lưu lại lên LMS.",
+              });
+            }
+          } else if (lmsComment.length > 0) {
             const normExistingPlain = normalizeSyncCompare(existingFb?.finalText);
             const normExistingRaw = String(existingFb?.finalText || "")
               .replace(/^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i, "")

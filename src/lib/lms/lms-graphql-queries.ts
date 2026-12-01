@@ -786,6 +786,19 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
       courseProcess {
         id
         name
+        defaultCommentAreas {
+          id
+          name
+          type
+        }
+        specificSessions {
+          session
+          commentAreas {
+            id
+            name
+            type
+          }
+        }
         finalSession {
           id
           demoScore {

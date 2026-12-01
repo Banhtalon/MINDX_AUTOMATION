@@ -1,5 +1,25 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.3+ (Đợt 2)] - 2026-12-01
+> **Bản vá Nóng Sửa Triệt Để Lỗi Nhận Xét Buổi Thường "Bên Ngoài Có Nhưng Mở Ô Đánh Giá Chung Bên Trong Trống" (`VT-C4K-GI38` Buổi 1 & `VT-CSA04-HB` Buổi 6) — Đạt Kiểm Định Độc Lập `VERDICT: GO` (`0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `9/9` bộ kiểm thử liên quan PASS, bằng chứng đọc trực tiếp LMS thật PASS với `0` mutation LMS thật).**
+
+### 🐛 Đã sửa & Cải tiến (`v3.9.3+ Đợt 2`)
+- **Truy vấn đủ vùng nhận xét mặc định của khóa học (`src/lib/lms/lms-graphql-queries.ts`):**
+  - Bổ sung `defaultCommentAreas { id name type }` và `specificSessions { session commentAreas { id name type } }` trong `courseProcess` của `LMS_GET_CLASS_WRITE_CONTEXT_QUERY` (đã xác minh đọc trực tiếp `HTTP 200`, `0` lỗi GraphQL trên `VT-C4K-GI38` và `VT-CSA04-HB`).
+- **Luôn ghi đủ vùng `CONTENT` ("Đánh giá chung") vào `byAreas` & siết Read-after-Write (`src/lib/lms/lms-write-client.ts`):**
+  - Xuất `DEFAULT_MINDX_GENERAL_CONTENT_AREA_ID = "67b54307f79c7bc326e017ff"`.
+  - Mở rộng `collectCourseProcessAreaMetaMap` đăng ký `defaultCommentAreas` (`source: "default"`, ưu tiên `0`) và `specificSessions` khớp buổi (`source: "specific-exact"`, ưu tiên `2`), giữ nguyên tuyệt đối thứ tự `checkpoint-exact > checkpoint > final` cho VEX `[ROB-ĐNL]` & LEGO 7 sao.
+  - Bổ sung `resolveRegularGeneralContentAreaId` chọn ID vùng `CONTENT` theo thứ tự: `(1) specificSessions` -> `(2) defaultCommentAreas` -> `(3) courseAreaMetaMap` -> `(4) học viên cùng buổi / buổi thường khác` (`allowUnlabeledSibling: false` cho Checkpoint) -> `(5) fallback 67b54307f79c7bc326e017ff`.
+  - Cập nhật `uploadSessionCommentsViaApi`: buổi thường mới (`existingAreas = []`) luôn tạo đầy đủ `{ commentAreaId, type: "CONTENT", grade: 0, content: commentHtml }` trong `byAreas` (không còn gửi `byAreas: []`); buổi Checkpoint chưa có vùng `CONTENT` cũng hỗ trợ bổ sung qua `specific-exact`/`default`/fallback trong khi giữ nguyên chốt fail-closed `AMBIGUOUS_CHECKPOINT_CONTENT_AREA`.
+  - Siết chặt **Read-after-Write Verification**: bắt buộc tồn tại vùng `CONTENT` khớp `commentAreaId` và nội dung trong `verifiedStuAtt.commentByAreas` (kèm khớp `comment` bên ngoài ở buổi thường), ném `LmsWriteStrictError` fail-closed nếu LMS chỉ lưu lớp ngoài mà để trống `commentByAreas`.
+- **Tự phát hiện & hạ trạng thái khi đồng bộ LMS (`src/lib/playwright/sync-class.ts`):**
+  - Trong `ClassSyncer.syncLmsSlotCompletionToSqlite`, khi buổi thường (`1..13`, `!isCheckpoint`) có `Array.isArray(att.commentByAreas)`, lớp ngoài `att.comment` có nội dung nhưng `commentByAreas` không có vùng `CONTENT` có chữ (`lmsMissingInnerContentArea`): chặn gắn `VERIFIED`, tự hạ bản ghi `VERIFIED` có hash nguyên vẹn về `APPROVED` (xóa `verifiedAt`, giữ nguyên điểm danh `PRESENT`/`LATE`, gắn cảnh báo rõ ràng để giáo viên bấm Lưu lại 1 chạm) hoặc `DRAFT` (nếu lệch hash / chưa có bản ghi cục bộ).
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.3+ Đợt 2`)
+- **Bổ sung kiểm thử hồi quy (`scripts/test-session-comments-raw-html-compare.ts` `[2E-1..6]`, `scripts/test-sync-present-guard-v394.ts` `[A2-04]`):** Bao phủ buổi thường mới `commentByAreas: []`, ưu tiên `specificSessions`, fallback không có `courseProcess` (bạn cùng lớp & ID mặc định), negative Read-after-Write khi server xóa `commentByAreas`, và hạ trạng thái `ClassSyncer` (`VERIFIED -> APPROVED/DRAFT`, tạo `DRAFT` mới, bảo toàn `PRESENT`/`LATE`, Dashboard `allDone: false`).
+- **Kết quả cổng kiểm thử (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-session-comments-raw-html-compare.ts`, `test-sync-present-guard-v394.ts`, `test-workflow-streamline-stage1.ts`, `test-spck-robotics-and-lms-write-v389.ts`, `test-save-comments-timeout-v348.ts`, `test-stuck-saving-recovery-v369.ts`, `test-streamline-v340-s4.ts`, `test-admin-center-v389.ts`, `test-checkpoint-csa04-v386.ts`, bằng chứng đọc trực tiếp LMS thật (`VT-C4K-GI38`, `VT-CSA04-HB`, `0` mutation) và `graphify update .` offline (`3.141` nodes / `11.583` edges / `124` communities). *(Ghi chú: `test-checkpoint-auto-v370.ts` có lỗi sandbox VM có sẵn từ commit `db1a3b6` ở `save-comments.ts`, không thuộc phạm vi thay đổi bản vá này).*
+- **Kiểm định Độc lập (`Independent Code Reviewer`):** **`VERDICT: GO`** (`0` lỗi P0/P1/P2 mở; 3 ghi nhận P3 không chặn).
+
 ## [v3.9.3+] - 2026-11-30
 > **Bản vá Nóng Sửa Triệt Để 8 Lỗi Nhóm A (`A1`–`A8`: Ghi API LMS Buổi 14/Checkpoint, Bảo Vệ Điểm Danh `PRESENT`/`LATE`, Lá Chắn Dạy Thay LMS-Only, Đổi Lớp URL `/final-project`, Dự Án Teaching 3 Việc 100%, VEX `[ROB-ĐNL]`, `/admin-center` Tab 1 & Fallback `centre.id`) — Đạt `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (`2/2` phát hiện Round 1 `F01`–`F02` CLOSED, `0` lỗi P0/P1/P2/P3 mở, `14/14` bộ kiểm thử PASS, `4/4` bằng chứng đọc trực tiếp lớp thực tế PASS, bảo toàn `100%` SHA-256 `data/` & `next-env.d.ts`).**
 

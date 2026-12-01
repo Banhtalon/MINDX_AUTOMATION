@@ -131,7 +131,14 @@ async function main() {
               student: { id: "A2_VERIFIED", fullName: "Nguyễn Minh Anh" },
               status: "ATTENDED",
               comment: validComment,
-              commentByAreas: [],
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
             },
             {
               student: { id: "A2_PRESENT", fullName: "Trần Gia Bảo" },
@@ -226,19 +233,40 @@ async function main() {
               student: { id: "A2_VERIFIED", fullName: "Nguyễn Minh Anh" },
               status: "ATTENDED",
               comment: validComment,
-              commentByAreas: [],
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
             },
             {
               student: { id: "A2_PRESENT", fullName: "Trần Gia Bảo" },
               status: "ATTENDED",
               comment: validComment,
-              commentByAreas: [],
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
             },
             {
               student: { id: "A2_LATE", fullName: "Lê Hoàng Nam" },
               status: "LATE_ARRIVED",
               comment: validComment,
-              commentByAreas: [],
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
             },
             {
               student: { id: "A2_ABSENT", fullName: "Phạm Khánh Linh" },
@@ -250,7 +278,14 @@ async function main() {
               student: { id: "A2_LOCKED", fullName: "Đặng Minh Khôi" },
               status: "PRESENT",
               comment: validComment,
-              commentByAreas: [],
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
             },
           ],
         },
@@ -344,7 +379,97 @@ async function main() {
     assert.strictEqual(sessionFeedbackRepo.findOne(cpClassId, cpSessionId, "CP_ABSENT")?.attendanceStatus, "ABSENT");
     console.log("  -> PASS A2-03.");
 
-    console.log("\n=== ALL BUG A2 SYNC PRESENT/LATE GUARD TESTS PASSED [A2-01..03]! ===");
+    // =========================================================================
+    // [A2-04] Regular session outer-only comment (commentByAreas: []) demotes VERIFIED -> APPROVED
+    // =========================================================================
+    console.log("\n[A2-04] Kiểm tra nhận xét buổi thường thiếu commentByAreas bị hạ VERIFIED -> APPROVED...");
+    ClassSyncer.syncLmsSlotCompletionToSqlite({
+      db: getDb(),
+      classId,
+      students: studentRepo.findByClass(classId, true),
+      preferLmsVerified: true,
+      slots: [
+        { index: 0, studentAttendance: [] },
+        { index: 1, studentAttendance: [] },
+        {
+          index: 2,
+          studentAttendance: [
+            {
+              student: { id: "A2_VERIFIED", fullName: "Nguyễn Minh Anh" },
+              status: "ATTENDED",
+              comment: validComment,
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
+            },
+            {
+              student: { id: "A2_PRESENT", fullName: "Trần Gia Bảo" },
+              status: "ATTENDED",
+              comment: validComment,
+              commentByAreas: [],
+            },
+            {
+              student: { id: "A2_LATE", fullName: "Lê Hoàng Nam" },
+              status: "LATE_ARRIVED",
+              comment: validComment,
+              commentByAreas: [],
+            },
+            {
+              student: { id: "A2_ABSENT", fullName: "Phạm Khánh Linh" },
+              status: "ABSENT",
+              comment: "",
+              commentByAreas: [],
+            },
+            {
+              student: { id: "A2_LOCKED", fullName: "Đặng Minh Khôi" },
+              status: "PRESENT",
+              comment: validComment,
+              commentByAreas: [
+                {
+                  type: "CONTENT",
+                  commentAreaId: "67b54307f79c7bc326e017ff",
+                  grade: 0,
+                  content: `<p>${validComment}</p>`,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const a24Present = sessionFeedbackRepo.findOne(classId, sessionId, "A2_PRESENT");
+    const a24Late = sessionFeedbackRepo.findOne(classId, sessionId, "A2_LATE");
+    assert.strictEqual(
+      a24Present?.status,
+      "APPROVED",
+      "A2-04: VERIFIED thiếu ô CONTENT bên trong phải bị hạ về APPROVED để bấm Lưu lại"
+    );
+    assert.strictEqual(a24Present?.verifiedAt ?? null, null, "A2-04: verifiedAt phải bị xóa khi hạ trạng thái");
+    assert.strictEqual(a24Present?.attendanceStatus, "PRESENT", "A2-04: Phải giữ nguyên PRESENT (không lật ABSENT)");
+    assert.ok(
+      String(a24Present?.errorMessage || "").includes("Đánh giá chung"),
+      "A2-04: Phải gắn thông báo giải thích thiếu ô 'Đánh giá chung'"
+    );
+    assert.strictEqual(a24Late?.status, "APPROVED");
+    assert.strictEqual(a24Late?.attendanceStatus, "LATE", "A2-04: Phải giữ nguyên LATE (không lật ABSENT)");
+
+    const cardsA24 = getDashboardTodayTodoCards({ limit: 24 });
+    const cardA24 = cardsA24.find((c) => c.classId === classId);
+    assert.ok(cardA24);
+    assert.strictEqual(
+      cardA24!.allDone,
+      false,
+      "A2-04: Khi còn HV bị hạ APPROVED do thiếu commentByAreas -> Dashboard phải báo allDone=false!"
+    );
+    console.log("  -> PASS A2-04.");
+
+    console.log("\n=== ALL BUG A2 SYNC PRESENT/LATE GUARD TESTS PASSED [A2-01..04]! ===");
   } finally {
     try {
       closeDb();

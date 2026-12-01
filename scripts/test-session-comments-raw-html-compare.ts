@@ -809,6 +809,8 @@ async function main() {
       status: "FAILED",
       errorMessage: "Giả lập lỗi trước khi đồng bộ",
     });
+    const f03LmsHtml =
+      '<p class="ql-align-left">- <strong>Điểm mạnh của học viên:</strong> Con dùng &#x27;CSS&#x27; với thẻ &amp;lt;div&amp;gt; và &#34;Grid&#34; rất &#273;&#x1ebf;.</p><p>- <strong>Lời khuyên:</strong> Duy trì tốt.</p>';
     const syncSlots = [
       {
         _id: "slot_id_1",
@@ -817,10 +819,16 @@ async function main() {
           {
             _id: "att_sync_f03",
             status: "ATTENDED",
-            comment:
-              '<p class="ql-align-left">- <strong>Điểm mạnh của học viên:</strong> Con dùng &#x27;CSS&#x27; với thẻ &amp;lt;div&amp;gt; và &#34;Grid&#34; rất &#273;&#x1ebf;.</p><p>- <strong>Lời khuyên:</strong> Duy trì tốt.</p>',
+            comment: f03LmsHtml,
             student: { id: syncStuId, fullName: "Phạm Đồng Bộ" },
-            commentByAreas: [],
+            commentByAreas: [
+              {
+                commentAreaId: "67b54307f79c7bc326e017ff",
+                type: "CONTENT",
+                grade: 0,
+                content: f03LmsHtml,
+              },
+            ],
           },
         ],
       },
@@ -841,6 +849,450 @@ async function main() {
     console.log(
       "[PASS] Part 2D: ClassSyncer E2E [F03] — FAILED row auto-recovered to VERIFIED with &#x27;/&#34;/&amp;lt;/&#273;"
     );
+
+    // =========================================================================
+    // Part 2E: Fresh regular session empty commentByAreas [] regression (GI38 / CSA04-HB fix)
+    // =========================================================================
+    const gqlQueriesMod = await import("../src/lib/lms/lms-graphql-queries");
+    assert.ok(
+      /courseProcess\s*\{[\s\S]*defaultCommentAreas\s*\{\s*id\s+name\s+type\s*\}/.test(
+        gqlQueriesMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY
+      ),
+      "[2E-6] LMS_GET_CLASS_WRITE_CONTEXT_QUERY must select courseProcess.defaultCommentAreas { id name type }"
+    );
+    assert.ok(
+      /courseProcess\s*\{[\s\S]*specificSessions\s*\{\s*session\s+commentAreas\s*\{\s*id\s+name\s+type\s*\}\s*\}/.test(
+        gqlQueriesMod.LMS_GET_CLASS_WRITE_CONTEXT_QUERY
+      ),
+      "[2E-6] LMS_GET_CLASS_WRITE_CONTEXT_QUERY must select courseProcess.specificSessions"
+    );
+
+    const gi38ClassId = "VT-C4K-GI38";
+    const gi38LmsClassId = "lms_gi38_fresh_test";
+    const gi38Sess1 = `${gi38ClassId}_SESS_01`;
+    const gi38Sess2 = `${gi38ClassId}_SESS_02`;
+    const gi38Comment =
+      "- **Điểm mạnh của học viên:** Con bắt nhịp rất tốt với nội dung buổi 1.\n- **Điểm cần cải thiện:** Chú ý đến lớp đúng giờ hơn.\n- **Lời khuyên:** Ba mẹ nhắc con xuất phát sớm hơn.";
+    const gi38Hash = calculateSha256(gi38Comment);
+
+    const freshStudents = [
+      { id: "STU_GI38_DEFAULT", lmsId: "lms_gi38_s1", name: "Hoàng Long" },
+      { id: "STU_GI38_SPECIFIC", lmsId: "lms_gi38_s2", name: "Nguyễn Tuấn Kiệt" },
+      { id: "STU_GI38_SIBLING", lmsId: "lms_gi38_s3", name: "Ngô Trung Tín" },
+      { id: "STU_GI38_FALLBACK", lmsId: "lms_gi38_s4", name: "Nguyễn Mạnh Đức" },
+      { id: "STU_GI38_NEG_DROP", lmsId: "lms_gi38_s5", name: "Trần Nguyễn An Nhiên" },
+    ];
+    for (const s of freshStudents) {
+      studentRepo.upsert({
+        studentId: s.id,
+        classId: gi38ClassId,
+        fullName: s.name,
+        isActive: 1,
+      });
+    }
+
+    let gi38Mode: "default" | "specific" | "fallback_sibling" | "fallback_canonical" | "drop_areas" =
+      "default";
+    const gi38CapturedMutations: Array<{ studentId: string; content: string; byAreas: any[] }> = [];
+    let gi38ClassState: any = null;
+
+    const resetGi38State = (mode: typeof gi38Mode) => {
+      gi38Mode = mode;
+      gi38CapturedMutations.length = 0;
+      gi38ClassState = {
+        id: gi38LmsClassId,
+        name: gi38ClassId,
+        status: "RUNNING",
+        centre: { id: "ctr_gi38" },
+        course: { id: "crs_gi", name: "Game Creator Intensive", shortName: "GI" },
+        courseProcessId: "cp_gi38",
+        courseProcess: {
+          id: "cp_gi38",
+          name: "GI Process",
+          defaultCommentAreas: [
+            { id: "67b54307f79c7bc326e017ff", name: "Đánh giá chung", type: "CONTENT" },
+          ],
+          specificSessions:
+            mode === "specific"
+              ? [
+                  {
+                    session: 2,
+                    commentAreas: [
+                      {
+                        id: "spec_sess2_general_id",
+                        name: "Đánh giá chung buổi 2",
+                        type: "CONTENT",
+                      },
+                    ],
+                  },
+                ]
+              : [],
+          finalSession: null,
+          checkpointSessions: [],
+        },
+        students: freshStudents.map((s) => ({
+          activeInClass: true,
+          student: { id: s.lmsId, fullName: s.name },
+        })),
+        slots: [
+          {
+            _id: "gi38_slot_1",
+            index: 0,
+            summary: "",
+            homework: "",
+            studentAttendance: [
+              ...freshStudents.map((s) => ({
+                _id: `att_${s.lmsId}_b1`,
+                status: "ATTENDED",
+                comment: "",
+                student: { id: s.lmsId, fullName: s.name },
+                commentByAreas: [],
+              })),
+              ...(mode === "fallback_sibling"
+                ? [
+                    {
+                      _id: "att_sibling_ok",
+                      status: "LATE_ARRIVED",
+                      comment: "- Đánh giá chung: <p>Bạn nghỉ</p>",
+                      student: { id: "lms_sibling_ok", fullName: "Bùi Doãn Cường" },
+                      commentByAreas: [
+                        {
+                          commentAreaId: "sibling_custom_area_id",
+                          type: "CONTENT",
+                          grade: 0,
+                          content: "<p>Bạn nghỉ</p>",
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+            ],
+          },
+          {
+            _id: "gi38_slot_2",
+            index: 1,
+            summary: "",
+            homework: "",
+            studentAttendance: freshStudents.map((s) => ({
+              _id: `att_${s.lmsId}_b2`,
+              status: "ATTENDED",
+              comment: "",
+              student: { id: s.lmsId, fullName: s.name },
+              commentByAreas: [],
+            })),
+          },
+        ],
+      };
+    };
+
+    const gi38Server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        try {
+          const parsed = JSON.parse(body || "{}");
+          const op = String(parsed.operationName || "");
+          const vars = parsed.variables || {};
+
+          if (op === "GetClassWriteContext") {
+            if (gi38Mode === "fallback_sibling" || gi38Mode === "fallback_canonical") {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ errors: [{ message: "Simulated GetClassWriteContext error" }] }));
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ data: { classesById: gi38ClassState } }));
+            return;
+          }
+
+          if (op === "GetClassById" || op === "GetClassByIdSafe") {
+            const { courseProcess: _omitCp, ...noCpDoc } = gi38ClassState;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ data: { classesById: noCpDoc } }));
+            return;
+          }
+
+          if (op === "UpdateSlotComment") {
+            const payload = vars.payload || {};
+            const sc = payload.studentComment;
+            const slot = gi38ClassState.slots.find((sl: any) => sl._id === payload.slotId);
+            if (sc && slot) {
+              gi38CapturedMutations.push({
+                studentId: sc.studentId,
+                content: String(sc.content || ""),
+                byAreas: Array.isArray(sc.byAreas) ? sc.byAreas : [],
+              });
+              const att = slot.studentAttendance.find(
+                (a: any) => a._id === sc.studentAttendanceId
+              );
+              if (att) {
+                att.comment = String(sc.content || "");
+                att.commentByAreas =
+                  gi38Mode === "drop_areas"
+                    ? []
+                    : Array.isArray(sc.byAreas)
+                      ? sc.byAreas
+                      : [];
+              }
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ data: { classes: { updateSlotComment: { id: gi38LmsClassId } } } }));
+            return;
+          }
+
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ data: {} }));
+        } catch (err: any) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ errors: [{ message: String(err?.message || err) }] }));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => gi38Server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const gi38Addr = gi38Server.address();
+      const gi38Port = typeof gi38Addr === "object" && gi38Addr ? gi38Addr.port : 0;
+      const gi38Endpoint = `http://127.0.0.1:${gi38Port}/graphql`;
+
+      // (2E-1) Fresh regular session (commentByAreas: []) resolves from courseProcess.defaultCommentAreas
+      resetGi38State("default");
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_DEFAULT",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "APPROVED",
+      });
+      const r2e1 = await uploadSessionCommentsViaApi({
+        classId: gi38ClassId,
+        classCode: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_DEFAULT",
+        lmsClassIdOverride: gi38LmsClassId,
+        graphqlEndpoint: gi38Endpoint,
+        authTokenOverride: "mock-token",
+        preferApiWrite: true,
+      });
+      assert.equal(r2e1.verifiedCount, 1, "[2E-1] Fresh regular session must VERIFIED");
+      assert.equal(gi38CapturedMutations.length, 1);
+      assert.equal(
+        gi38CapturedMutations[0].byAreas.length,
+        1,
+        "[2E-1] Must send 1 CONTENT area in byAreas (never empty [])"
+      );
+      assert.equal(gi38CapturedMutations[0].byAreas[0].commentAreaId, "67b54307f79c7bc326e017ff");
+      assert.equal(gi38CapturedMutations[0].byAreas[0].type, "CONTENT");
+      assert.equal(gi38CapturedMutations[0].byAreas[0].grade, 0);
+      assert.ok(String(gi38CapturedMutations[0].byAreas[0].content || "").includes("Điểm mạnh"));
+
+      // (2E-2) specificSessions matching sessionNumber overrides defaultCommentAreas
+      resetGi38State("specific");
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess2,
+        studentId: "STU_GI38_SPECIFIC",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "APPROVED",
+      });
+      const r2e2 = await uploadSessionCommentsViaApi({
+        classId: gi38ClassId,
+        classCode: gi38ClassId,
+        sessionId: gi38Sess2,
+        studentId: "STU_GI38_SPECIFIC",
+        lmsClassIdOverride: gi38LmsClassId,
+        graphqlEndpoint: gi38Endpoint,
+        authTokenOverride: "mock-token",
+        preferApiWrite: true,
+      });
+      assert.equal(r2e2.verifiedCount, 1, "[2E-2] specificSessions regular session must VERIFIED");
+      assert.equal(
+        gi38CapturedMutations[0].byAreas[0].commentAreaId,
+        "spec_sess2_general_id",
+        "[2E-2] Must prefer specificSessions CONTENT ID over defaultCommentAreas"
+      );
+
+      // (2E-3a) Fallback without courseProcess -> picks sibling CONTENT area ID
+      resetGi38State("fallback_sibling");
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_SIBLING",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "APPROVED",
+      });
+      const r2e3a = await uploadSessionCommentsViaApi({
+        classId: gi38ClassId,
+        classCode: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_SIBLING",
+        lmsClassIdOverride: gi38LmsClassId,
+        graphqlEndpoint: gi38Endpoint,
+        authTokenOverride: "mock-token",
+        preferApiWrite: true,
+      });
+      assert.equal(r2e3a.verifiedCount, 1, "[2E-3a] Fallback with sibling must VERIFIED");
+      assert.equal(
+        gi38CapturedMutations[0].byAreas[0].commentAreaId,
+        "sibling_custom_area_id",
+        "[2E-3a] Must pick sibling student's CONTENT area ID when courseProcess is unavailable"
+      );
+
+      // (2E-3b) Fallback without courseProcess and no siblings -> canonical 67b54307f79c7bc326e017ff
+      resetGi38State("fallback_canonical");
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_FALLBACK",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "APPROVED",
+      });
+      const r2e3b = await uploadSessionCommentsViaApi({
+        classId: gi38ClassId,
+        classCode: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_FALLBACK",
+        lmsClassIdOverride: gi38LmsClassId,
+        graphqlEndpoint: gi38Endpoint,
+        authTokenOverride: "mock-token",
+        preferApiWrite: true,
+      });
+      assert.equal(r2e3b.verifiedCount, 1, "[2E-3b] Canonical fallback must VERIFIED");
+      assert.equal(
+        gi38CapturedMutations[0].byAreas[0].commentAreaId,
+        "67b54307f79c7bc326e017ff",
+        "[2E-3b] Must fall back to canonical MindX general CONTENT area ID"
+      );
+
+      // (2E-4) Negative Read-after-Write: server saves outer comment but drops commentByAreas to [] -> MUST FAIL CLOSED
+      resetGi38State("drop_areas");
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_NEG_DROP",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "APPROVED",
+      });
+      const r2e4 = await uploadSessionCommentsViaApi({
+        classId: gi38ClassId,
+        classCode: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_NEG_DROP",
+        lmsClassIdOverride: gi38LmsClassId,
+        graphqlEndpoint: gi38Endpoint,
+        authTokenOverride: "mock-token",
+        preferApiWrite: true,
+      });
+      assert.equal(r2e4.verifiedCount, 0, "[2E-4] Dropped commentByAreas MUST NOT verify");
+      assert.equal(r2e4.failedCount, 1, "[2E-4] Dropped commentByAreas MUST fail closed");
+      assert.ok(
+        String(r2e4.results[0]?.error || "").includes("commentByAreas"),
+        `[2E-4] Error message must mention commentByAreas, got: ${r2e4.results[0]?.error}`
+      );
+      assert.equal(
+        sessionFeedbackRepo.findOne(gi38ClassId, gi38Sess1, "STU_GI38_NEG_DROP")?.status,
+        "FAILED",
+        "[2E-4] DB status must be FAILED when inner commentByAreas is missing"
+      );
+
+      // (2E-5) ClassSyncer demotion for outer-only LMS comment (commentByAreas: [])
+      // 5a: VERIFIED with intact hash -> demotes to APPROVED
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_DEFAULT",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: gi38Hash,
+        status: "VERIFIED",
+        verifiedAt: "2026-11-30 07:55:47",
+      });
+      // 5b: VERIFIED with drifted hash -> demotes to DRAFT
+      sessionFeedbackRepo.upsert({
+        classId: gi38ClassId,
+        sessionId: gi38Sess1,
+        studentId: "STU_GI38_SPECIFIC",
+        attendanceStatus: "PRESENT",
+        finalText: gi38Comment,
+        contentHash: "drifted_hash_mismatch",
+        status: "VERIFIED",
+        verifiedAt: "2026-11-30 07:55:47",
+      });
+      // 5c: No local DB record for STU_GI38_NEW_REMOTE -> creates DRAFT with outer text
+      studentRepo.upsert({
+        studentId: "STU_GI38_NEW_REMOTE",
+        classId: gi38ClassId,
+        fullName: "Võ Nguyễn Bảo Anh",
+        isActive: 1,
+      });
+
+      ClassSyncer.syncLmsSlotCompletionToSqlite({
+        db: getDb(),
+        classId: gi38ClassId,
+        students: studentRepo.findByClass(gi38ClassId, true),
+        preferLmsVerified: true,
+        slots: [
+          {
+            _id: "gi38_slot_1",
+            index: 0,
+            studentAttendance: [
+              {
+                status: "ATTENDED",
+                comment: `<p>${gi38Comment}</p>`,
+                student: { id: "STU_GI38_DEFAULT", fullName: "Hoàng Long" },
+                commentByAreas: [],
+              },
+              {
+                status: "ATTENDED",
+                comment: `<p>${gi38Comment}</p>`,
+                student: { id: "STU_GI38_SPECIFIC", fullName: "Nguyễn Tuấn Kiệt" },
+                commentByAreas: [],
+              },
+              {
+                status: "LATE_ARRIVED",
+                comment: "<p>- <strong>Điểm mạnh:</strong> Con học tốt buổi 1.</p>",
+                student: { id: "STU_GI38_NEW_REMOTE", fullName: "Võ Nguyễn Bảo Anh" },
+                commentByAreas: [],
+              },
+            ],
+          },
+        ],
+      });
+
+      const demotedApproved = sessionFeedbackRepo.findOne(gi38ClassId, gi38Sess1, "STU_GI38_DEFAULT");
+      assert.equal(demotedApproved?.status, "APPROVED", "[2E-5a] Intact VERIFIED must demote to APPROVED");
+      assert.equal(demotedApproved?.finalText, gi38Comment, "[2E-5a] finalText must remain intact");
+      assert.equal(demotedApproved?.contentHash, gi38Hash, "[2E-5a] contentHash must remain intact");
+      assert.equal(demotedApproved?.verifiedAt ?? null, null, "[2E-5a] verifiedAt must be cleared");
+
+      const demotedDraft = sessionFeedbackRepo.findOne(gi38ClassId, gi38Sess1, "STU_GI38_SPECIFIC");
+      assert.equal(demotedDraft?.status, "DRAFT", "[2E-5b] Hash-drifted VERIFIED must demote to DRAFT");
+      assert.equal(demotedDraft?.verifiedAt ?? null, null);
+
+      const createdDraft = sessionFeedbackRepo.findOne(gi38ClassId, gi38Sess1, "STU_GI38_NEW_REMOTE");
+      assert.equal(createdDraft?.status, "DRAFT", "[2E-5c] Missing local row with outer-only LMS comment must insert DRAFT");
+      assert.equal(createdDraft?.attendanceStatus, "LATE", "[2E-5c] Must preserve LATE attendance");
+      assert.ok(
+        String(createdDraft?.finalText || "").includes("Con học tốt buổi 1"),
+        "[2E-5c] Must preserve outer comment text in DRAFT"
+      );
+
+      console.log(
+        "[PASS] Part 2E: Fresh regular session empty commentByAreas [] fix [2E-1..6] PASSED 100%!"
+      );
+    } finally {
+      await new Promise<void>((resolve) => gi38Server.close(() => resolve()));
+    }
 
     // Part 3: Verify 100% SHA-256 preservation of real data/
     for (const b of baselineHashes) {

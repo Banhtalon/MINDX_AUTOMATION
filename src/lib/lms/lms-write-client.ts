@@ -150,6 +150,8 @@ import type {
 export const DEFAULT_MINDX_RESOURCE_UPLOAD_URL =
   "https://resources.mindx.edu.vn/api/v1/resources";
 
+export const DEFAULT_MINDX_GENERAL_CONTENT_AREA_ID = "67b54307f79c7bc326e017ff";
+
 const CODING_FORCE_ZIP_ATTACHMENT_EXTS = new Set([
   ".html",
   ".htm",
@@ -3463,13 +3465,15 @@ interface CourseAreaMeta {
   evalId?: string;
   evalTitle?: string;
   rates?: Array<{ value?: number; commentSamples?: string[] }>;
-  source: "checkpoint-exact" | "checkpoint" | "final";
+  source: "checkpoint-exact" | "checkpoint" | "specific-exact" | "default" | "final";
 }
 
 const COURSE_AREA_META_PRIORITY: Record<CourseAreaMeta["source"], number> = {
+  default: 0,
   final: 1,
-  checkpoint: 2,
-  "checkpoint-exact": 3,
+  "specific-exact": 2,
+  checkpoint: 3,
+  "checkpoint-exact": 4,
 };
 
 function collectCourseProcessAreaMetaMap(
@@ -3525,6 +3529,36 @@ function collectCourseProcessAreaMetaMap(
 
   for (const cp of processes) {
     if (!cp || typeof cp !== "object") continue;
+    if (Array.isArray(cp?.defaultCommentAreas)) {
+      for (const da of cp.defaultCommentAreas) {
+        const id = String(da?.id || da?._id || "").trim();
+        if (!id) continue;
+        registerArea({
+          id,
+          name: String(da?.name || da?.title || ""),
+          type: String(da?.type || "").toUpperCase(),
+          rates: Array.isArray(da?.rates) ? da.rates : undefined,
+          source: "default",
+        });
+      }
+    }
+    if (Array.isArray(cp?.specificSessions) && sessionNumber !== undefined) {
+      for (const ss of cp.specificSessions) {
+        if (Number(ss?.session) !== sessionNumber) continue;
+        const ssAreas = Array.isArray(ss?.commentAreas) ? ss.commentAreas : [];
+        for (const sa of ssAreas) {
+          const id = String(sa?.id || sa?._id || "").trim();
+          if (!id) continue;
+          registerArea({
+            id,
+            name: String(sa?.name || sa?.title || ""),
+            type: String(sa?.type || "").toUpperCase(),
+            rates: Array.isArray(sa?.rates) ? sa.rates : undefined,
+            source: "specific-exact",
+          });
+        }
+      }
+    }
     if (Array.isArray(cp?.finalSession?.finalEvaluations)) {
       registerEvalList(cp.finalSession.finalEvaluations, "final");
     }
@@ -3618,6 +3652,130 @@ function resolveCheckpointRateAreaMeta(params: {
     }
   }
   return undefined;
+}
+
+const GENERAL_ASSESSMENT_NAME_REGEX =
+  /đánh giá chung|nhận xét chung|general\s*(?:assessment|comment)/i;
+
+function resolveRegularGeneralContentAreaId(params: {
+  classDoc: any;
+  sessionNumber: number;
+  targetSlot: any;
+  courseAreaMetaMap: Map<string, CourseAreaMeta>;
+  isLegoClass?: boolean;
+  allowUnlabeledSibling?: boolean;
+}): string {
+  const {
+    classDoc,
+    sessionNumber,
+    targetSlot,
+    courseAreaMetaMap,
+    isLegoClass = false,
+    allowUnlabeledSibling = true,
+  } = params;
+  const courseProcess = resolveClassCourseProcess(classDoc);
+
+  const pickFromAreaList = (areas: any[] | undefined): string => {
+    if (!Array.isArray(areas) || areas.length === 0) return "";
+    const contentList = areas.filter(
+      (a) =>
+        a &&
+        typeof a === "object" &&
+        String(a?.type || "").toUpperCase() === "CONTENT" &&
+        String(a?.id || a?._id || a?.commentAreaId || "").trim().length > 0
+    );
+    if (contentList.length === 0) return "";
+    const byName = contentList.find((a) =>
+      GENERAL_ASSESSMENT_NAME_REGEX.test(String(a?.name || a?.title || ""))
+    );
+    if (byName) return String(byName.id || byName._id || byName.commentAreaId).trim();
+    const nonCompNote = contentList.find(
+      (a) => !isExplicitCompetencyNoteContentArea(a, courseAreaMetaMap)
+    );
+    if (nonCompNote) {
+      return String(nonCompNote.id || nonCompNote._id || nonCompNote.commentAreaId).trim();
+    }
+    return "";
+  };
+
+  // (1) specificSessions matching exact sessionNumber
+  if (Array.isArray(courseProcess?.specificSessions)) {
+    for (const ss of courseProcess.specificSessions) {
+      if (Number(ss?.session) !== sessionNumber) continue;
+      const hit = pickFromAreaList(ss?.commentAreas);
+      if (hit) return hit;
+    }
+  }
+
+  // (2) defaultCommentAreas on courseProcess
+  const defaultHit = pickFromAreaList(courseProcess?.defaultCommentAreas);
+  if (defaultHit) return defaultHit;
+
+  // (3) courseAreaMetaMap tiers
+  const tiers: Array<CourseAreaMeta["source"]> = [
+    "specific-exact",
+    "default",
+    "checkpoint-exact",
+    "checkpoint",
+    "final",
+  ];
+  for (const tier of tiers) {
+    for (const meta of courseAreaMetaMap.values()) {
+      if (
+        meta.source === tier &&
+        meta.type === "CONTENT" &&
+        GENERAL_ASSESSMENT_NAME_REGEX.test(meta.name) &&
+        meta.id.trim().length > 0
+      ) {
+        return meta.id.trim();
+      }
+    }
+  }
+
+  // (4) Sibling student attendance in targetSlot, then other regular slots (0..12, non-checkpoint)
+  const pickFromSlotAttendances = (slotObj: any): string => {
+    const attendances = Array.isArray(slotObj?.studentAttendance)
+      ? slotObj.studentAttendance
+      : [];
+    for (const att of attendances) {
+      const attAreas = Array.isArray(att?.commentByAreas) ? att.commentByAreas : [];
+      const generalHit = attAreas.find(
+        (a: any) =>
+          String(a?.type || "").toUpperCase() === "CONTENT" &&
+          String(a?.commentAreaId || "").trim().length > 0 &&
+          isGeneralAssessmentArea(a, courseAreaMetaMap, isLegoClass)
+      );
+      if (generalHit) return String(generalHit.commentAreaId).trim();
+      if (allowUnlabeledSibling) {
+        const nonCompHit = attAreas.find(
+          (a: any) =>
+            String(a?.type || "").toUpperCase() === "CONTENT" &&
+            String(a?.commentAreaId || "").trim().length > 0 &&
+            !isExplicitCompetencyNoteContentArea(a, courseAreaMetaMap)
+        );
+        if (nonCompHit) return String(nonCompHit.commentAreaId).trim();
+      }
+    }
+    return "";
+  };
+
+  const sameSlotSibling = pickFromSlotAttendances(targetSlot);
+  if (sameSlotSibling) return sameSlotSibling;
+
+  if (allowUnlabeledSibling) {
+    const allSlots = Array.isArray(classDoc?.slots) ? classDoc.slots : [];
+    for (const sl of allSlots) {
+      if (!sl || sl === targetSlot) continue;
+      const slIdx = Number(sl?.index);
+      if (Number.isFinite(slIdx) && (slIdx < 0 || slIdx > 12)) continue;
+      if (slotHasCheckpointOrCompetencyAreas(sl)) continue;
+      const otherSlotHit = pickFromSlotAttendances(sl);
+      if (otherSlotHit) return otherSlotHit;
+    }
+  }
+
+  // (5) Canonical MindX LMS default "Đánh giá chung" CONTENT area ID
+  return DEFAULT_MINDX_GENERAL_CONTENT_AREA_ID;
 }
 
 function slotHasCheckpointOrCompetencyAreas(slot: any): boolean {
@@ -4304,15 +4462,55 @@ export async function uploadSessionCommentsViaApi(
       }> = [];
 
       if (!isCheckpointStudent) {
+        const existingContentAreas = existingAreas.filter(
+          (a) => a && typeof a === "object" && String(a?.type || "").toUpperCase() === "CONTENT"
+        );
+        const preferredExistingGeneral =
+          existingContentAreas.find((a) =>
+            isGeneralAssessmentArea(a, courseAreaMetaMap, isLegoClass)
+          ) ||
+          existingContentAreas.find(
+            (a) => !isExplicitCompetencyNoteContentArea(a, courseAreaMetaMap)
+          ) ||
+          existingContentAreas[0] ||
+          null;
+
         for (const area of existingAreas) {
           if (!area || typeof area !== "object") continue;
-          const t = String(area?.type || "").toUpperCase();
           const cloned = cloneAreaForUpdateSlotComment(area);
-          if (t === "CONTENT") {
+          if (area === preferredExistingGeneral) {
+            const existingAreaId = String(area.commentAreaId || "").trim();
+            const resolvedAreaId =
+              existingAreaId ||
+              resolveRegularGeneralContentAreaId({
+                classDoc,
+                sessionNumber,
+                targetSlot,
+                courseAreaMetaMap,
+                isLegoClass,
+              });
+            cloned.commentAreaId = resolvedAreaId;
             cloned.content = commentHtml;
-            updatedGeneralAreaId = String(area.commentAreaId || "");
+            updatedGeneralAreaId = resolvedAreaId;
           }
           nextByAreas.push(cloned);
+        }
+
+        if (!updatedGeneralAreaId) {
+          const resolvedGeneralAreaId = resolveRegularGeneralContentAreaId({
+            classDoc,
+            sessionNumber,
+            targetSlot,
+            courseAreaMetaMap,
+            isLegoClass,
+          });
+          nextByAreas.push({
+            commentAreaId: resolvedGeneralAreaId,
+            type: "CONTENT",
+            grade: 0,
+            content: commentHtml,
+          });
+          updatedGeneralAreaId = resolvedGeneralAreaId;
         }
       } else {
         const activeSpecs = isLegoClass
@@ -4535,6 +4733,8 @@ export async function uploadSessionCommentsViaApi(
           const tiers: Array<CourseAreaMeta["source"]> = [
             "checkpoint-exact",
             "checkpoint",
+            "specific-exact",
+            "default",
             "final",
           ];
           for (const tier of tiers) {
@@ -4542,10 +4742,11 @@ export async function uploadSessionCommentsViaApi(
               if (
                 meta.source === tier &&
                 meta.type === "CONTENT" &&
-                /đánh giá chung|nhận xét chung|general\s*assessment/i.test(meta.name)
+                GENERAL_ASSESSMENT_NAME_REGEX.test(meta.name)
               ) {
                 updatedGeneralAreaId = meta.id;
-                const hasCpEvalMeta = meta.source !== "final";
+                const hasCpEvalMeta =
+                  meta.source === "checkpoint-exact" || meta.source === "checkpoint";
                 nextByAreas.push({
                   commentAreaId: meta.id,
                   type: "CONTENT",
@@ -4563,6 +4764,24 @@ export async function uploadSessionCommentsViaApi(
             }
             if (updatedGeneralAreaId) break;
           }
+        }
+
+        if (!updatedGeneralAreaId && contentAreas.length === 0) {
+          const fallbackGeneralAreaId = resolveRegularGeneralContentAreaId({
+            classDoc,
+            sessionNumber,
+            targetSlot,
+            courseAreaMetaMap,
+            isLegoClass,
+            allowUnlabeledSibling: false,
+          });
+          nextByAreas.push({
+            commentAreaId: fallbackGeneralAreaId,
+            type: "CONTENT",
+            grade: 0,
+            content: commentHtml,
+          });
+          updatedGeneralAreaId = fallbackGeneralAreaId;
         }
 
         if (contentAreas.length > 0 && !updatedGeneralAreaId) {
@@ -4672,27 +4891,34 @@ export async function uploadSessionCommentsViaApi(
                 !isExplicitCompetencyNoteContentArea(a, courseAreaMetaMap)
             )
           : verifiedAreas.find(
-              (a) => String(a?.commentAreaId || "") === updatedGeneralAreaId
+              (a) =>
+                String(a?.type || "").toUpperCase() === "CONTENT" &&
+                String(a?.commentAreaId || "").trim() === updatedGeneralAreaId
             )
         : null;
       const verifiedGeneralNorm = verifiedGeneralArea
         ? normalizeLmsCommentForCompare(String(verifiedGeneralArea.content || ""))
         : "";
+      const generalAreaMatches =
+        Boolean(verifiedGeneralArea) &&
+        Boolean(verifiedGeneralNorm) &&
+        (verifiedGeneralNorm === expectedPlainNorm ||
+          verifiedGeneralNorm === expectedRawNorm);
+      const outerCommentMatches =
+        verifiedCommentNorm === expectedPlainNorm ||
+        verifiedCommentNorm === expectedRawNorm;
 
       const commentMatches =
-        (verifiedCommentNorm === expectedPlainNorm ||
-          verifiedCommentNorm === expectedRawNorm ||
-          (Boolean(verifiedGeneralNorm) &&
-            (verifiedGeneralNorm === expectedPlainNorm ||
-              verifiedGeneralNorm === expectedRawNorm))) &&
-        (!updatedGeneralAreaId ||
-          (Boolean(verifiedGeneralArea) &&
-            (verifiedGeneralNorm === expectedPlainNorm ||
-              verifiedGeneralNorm === expectedRawNorm)));
+        Boolean(updatedGeneralAreaId) &&
+        generalAreaMatches &&
+        (isCheckpointStudent || !verifiedCommentNorm || outerCommentMatches);
 
       if (!commentMatches) {
+        const detailHint = !generalAreaMatches
+          ? " (ô 'Đánh giá chung' bên trong commentByAreas bị trống hoặc không khớp)"
+          : "";
         throw new LmsWriteStrictError(
-          `[Read-after-Write] Nội dung nhận xét Buổi #${sessionNumber} đọc lại từ LMS không khớp bản đã duyệt cho '${fullName}'.`
+          `[Read-after-Write] Nội dung nhận xét Buổi #${sessionNumber} đọc lại từ LMS không khớp bản đã duyệt cho '${fullName}'${detailHint}.`
         );
       }
 
