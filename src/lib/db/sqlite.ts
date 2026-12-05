@@ -9122,12 +9122,16 @@ function resolveMatrixCheckpointColumnStageSqlite(col: {
   title?: string | null;
   lessonType?: string | null;
 }): 1 | 2 | null {
-  const titleStr = String(col?.title || "").trim();
+  const titleStr = String(col?.title || "").trim().normalize("NFC");
   const idStr = String(col?.id || "").trim();
   const typeUpper = String(col?.lessonType || "").trim().toUpperCase();
   const isCp =
     typeUpper === "CHECKPOINT" ||
-    /bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|checkpoint|\bcp\s*0?[12]\b/i.test(titleStr);
+    (Boolean(titleStr) &&
+      !/^(?:homework|bài\s*tập|btvn|hw\s*\d+)(?:\b|\d)/i.test(titleStr) &&
+      /(?:bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|check\s*[-_]?\s*point|checkpoint|\bcp\s*[-_#]?\s*0?[12]\b)/i.test(
+        titleStr
+      ));
   if (!isCp) return null;
   const combined = `${titleStr} ${idStr}`.trim();
   if (
@@ -9175,14 +9179,18 @@ export function resolveRestoredLmsCheckpointScores2dp(params: {
       const cached = scoreMatrixRepo.findByClass(normClassId);
       const matrix = cached?.matrix;
       if (matrix && Array.isArray(matrix.columns) && Array.isArray(matrix.rows)) {
-        const cpCol = matrix.columns.find(
-          (col: any) =>
-            resolveMatrixCheckpointColumnStageSqlite({
-              id: col?.lessonId || col?.columnId,
-              title: col?.title,
-              lessonType: col?.lessonType,
-            }) === params.cpStage
-        );
+        const matchesCpStage = (col: any): boolean =>
+          resolveMatrixCheckpointColumnStageSqlite({
+            id: col?.lessonId || col?.columnId,
+            title: col?.title,
+            lessonType: col?.lessonType,
+          }) === params.cpStage;
+        const cpCol =
+          matrix.columns.find(
+            (col: any) =>
+              String(col?.lessonType || "").trim().toUpperCase() === "CHECKPOINT" &&
+              matchesCpStage(col)
+          ) || matrix.columns.find((col: any) => matchesCpStage(col));
         if (cpCol?.columnId) {
           const colKey = String(cpCol.columnId);
           const matchedRow = matrix.rows.find((row: any) => {

@@ -94,9 +94,18 @@ async function main() {
     computeHomeworkContentHash,
     homeworkSubmissionRepo,
     jobLogRepo,
+    resolveRestoredLmsCheckpointScores2dp,
     scoreMatrixRepo,
     studentRepo,
   } = await import("../src/lib/db/sqlite");
+  const { ScoreScraper } = await import("../src/lib/playwright/scrape-scores");
+  const {
+    isDedicatedCheckpointLessonPure,
+    resolveCheckpointColumnStagePure,
+  } = await import("../src/lib/checkpoint/checkpoint-competency");
+  const { extractCheckpointSubmissionScoresForClass } = await import(
+    "../src/lib/checkpoint/checkpoint-history-loader"
+  );
   const { getGradingRubrics, saveRunningClasses } = await import("../src/lib/db/json-config");
   const {
     buildCanonicalRubricId,
@@ -134,6 +143,7 @@ async function main() {
     "TEST_HW394_AI",
     "TEST_HW394_UI",
     "TEST_HW394_STEP6",
+    "TEST_HW394_CP1",
   ];
   const nextEnvPath = path.join(process.cwd(), "next-env.d.ts");
   const origNextEnvBytes = fs.existsSync(nextEnvPath) ? fs.readFileSync(nextEnvPath) : null;
@@ -2523,7 +2533,444 @@ async function main() {
     }
     console.log("  -> [HW394-08] PASS");
 
-    console.log("\n✅ TOÀN BỘ 8/8 NHÓM KIỂM THỬ v3.9.4+ PASS!");
+    // =========================================================================
+    // [HW394-09] VT-JSA15 Regression: Homework 5/9 containing "Checkpoint 1/2"
+    // NEVER steals CP1/CP2 from dedicated CHECKPOINT lessons across:
+    //   1. ScoreScraper.extractReportCardSnapshotFromGql (Phiếu điểm tổng kết)
+    //   2. ScoreScraper.processAndPersistScrapedGqlData (score_matrix_cache)
+    //   3. resolveCheckpointColumnStagePure & extractCheckpointSubmissionScoresForClass
+    //   4. resolveRestoredLmsCheckpointScores2dp (↺ LMS 2dp restore)
+    //   5. Explicit CHECKPOINT priority & legacy titles without lessonType
+    // =========================================================================
+    console.log(
+      "\n[HW394-09] Kiểm tra hồi quy VT-JSA15 (Homework 5/9 chứa 'Checkpoint 1/2' không cướp CP1/CP2)..."
+    );
+
+    // 1. Unit checks on isDedicatedCheckpointLessonPure & resolveCheckpointColumnStagePure
+    assert.equal(
+      isDedicatedCheckpointLessonPure({
+        title: "Homework 5 - Hàm & Checkpoint 1",
+        lessonType: "REVIEW_AND_PRACTICE",
+      }),
+      false,
+      "Homework 5 - Hàm & Checkpoint 1 (REVIEW_AND_PRACTICE) tuyệt đối không được nhận là Checkpoint"
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "66c83e8dc1f13261f7e09999",
+        title: "Homework 5 - Hàm & Checkpoint 1",
+        lessonType: "REVIEW_AND_PRACTICE",
+      }),
+      null
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "66c83e8dc1f13261f7e0999a",
+        title: "Homework 9 - Ôn tập & Checkpoint 2",
+        lessonType: "REVIEW_AND_PRACTICE",
+      }),
+      null
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "hw_nfd_5",
+        title: "Bài tập 5 - Checkpoint 1".normalize("NFD"),
+        lessonType: "REVIEW_AND_PRACTICE",
+      }),
+      null,
+      "Tiêu đề NFD bắt đầu bằng Bài tập tuyệt đối không được nhận là Checkpoint"
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "hw_btvn_5",
+        title: "BTVN 5 - Ôn tập Checkpoint 1",
+        lessonType: "",
+      }),
+      null
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "hw_short_5",
+        title: "HW5 - Checkpoint 1",
+        lessonType: "",
+      }),
+      null
+    );
+    // Dedicated explicit & legacy titles without lessonType MUST still resolve cleanly
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "6abb518aa481fe8e33a9434a",
+        title: "Bài kiểm tra định kỳ lần 1 - CP1",
+        lessonType: "CHECKPOINT",
+      }),
+      1
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({
+        id: "6abb8127a481fe8e33aa6c19",
+        title: "Bài kiểm tra định kỳ lần 2 - CP2",
+        lessonType: "CHECKPOINT",
+      }),
+      2
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({ id: "leg1", title: "Bài kiểm tra định kỳ lần 1" }),
+      1
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({ id: "leg2", title: "Checkpoint 1" }),
+      1
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({ id: "leg3", title: "Check-point 1" }),
+      1
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({ id: "leg4", title: "CP2" }),
+      2
+    );
+    assert.equal(
+      resolveCheckpointColumnStagePure({ id: "leg5", title: "Buổi 5 - Checkpoint 1" }),
+      1
+    );
+
+    // 2. Full VT-JSA15 lesson ordering (Homework 5 & Homework 9 BEFORE dedicated CP1 & CP2)
+    const cp1Class = "TEST_HW394_CP1";
+    const cp1Students = [
+      { id: "CRM_VVA", uid: "UID_VVA", name: "Vũ Việt Anh", cp1Quiz: 0, cp1Prac: 60, cp2Quiz: 70, cp2Prac: 65 },
+      { id: "CRM_BAK", uid: "UID_BAK", name: "Bùi Anh Kiệt", cp1Quiz: 70, cp1Prac: 60, cp2Quiz: 80, cp2Prac: 75 },
+      { id: "CRM_LHK", uid: "UID_LHK", name: "Lê Hoàng Khánh", cp1Quiz: 80, cp1Prac: 80, cp2Quiz: 90, cp2Prac: 75 },
+    ];
+    for (const st of cp1Students) {
+      studentRepo.upsert({
+        classId: cp1Class,
+        studentId: st.id,
+        fullName: st.name,
+        isActive: 1,
+      });
+    }
+
+    const jsaLessons = [
+      { id: "L_HW1", displayOrder: 1, type: "REVIEW_AND_PRACTICE", name: "Homework 1 - Hệ thống lưới" },
+      { id: "L_HW2", displayOrder: 2, type: "REVIEW_AND_PRACTICE", name: "Homework 2 - JavaScript" },
+      { id: "L_HW3", displayOrder: 3, type: "REVIEW_AND_PRACTICE", name: "Homework 3 - Toán tử & vòng lặp" },
+      { id: "L_HW4", displayOrder: 4, type: "REVIEW_AND_PRACTICE", name: "Homework 4 - Array, Object & DOM" },
+      { id: "L_HW5", displayOrder: 5, type: "REVIEW_AND_PRACTICE", name: "Homework 5 - Hàm & Checkpoint 1" },
+      { id: "L_HW6", displayOrder: 6, type: "REVIEW_AND_PRACTICE", name: "Homework 6 - MindX Cinema (phần 1)" },
+      { id: "L_HW7", displayOrder: 7, type: "REVIEW_AND_PRACTICE", name: "Homework 7 - MindX Cinema (phần 2)" },
+      { id: "L_HW8", displayOrder: 8, type: "REVIEW_AND_PRACTICE", name: "Homework 8 - MindX Cinema (phần 3)" },
+      { id: "L_HW9", displayOrder: 9, type: "REVIEW_AND_PRACTICE", name: "Homework 9 - Ôn tập & Checkpoint 2" },
+      { id: "L_CP1", displayOrder: 10, type: "CHECKPOINT", name: "Bài kiểm tra định kỳ lần 1 - CP1" },
+      { id: "L_CP2", displayOrder: 11, type: "CHECKPOINT", name: "Bài kiểm tra định kỳ lần 2 - CP2" },
+    ];
+
+    const jsaSubmissions: any[] = [];
+    for (const st of cp1Students) {
+      // Unsubmitted / IN_PROGRESS entries on Homework 5 & Homework 9 (exact real VT-JSA15 shape)
+      jsaSubmissions.push(
+        {
+          id: `SUB_HW5_Q_${st.uid}`,
+          lessonId: "L_HW5",
+          studentUid: st.uid,
+          category: "QUIZ",
+          status: "IN_PROGRESS",
+          score: null,
+          submittedCount: 0,
+        },
+        {
+          id: `SUB_HW5_P_${st.uid}`,
+          lessonId: "L_HW5",
+          studentUid: st.uid,
+          category: "PRACTICE_TASK1",
+          status: "IN_PROGRESS",
+          score: null,
+          submittedCount: 0,
+          content: { attachments: [] },
+        },
+        {
+          id: `SUB_HW9_Q_${st.uid}`,
+          lessonId: "L_HW9",
+          studentUid: st.uid,
+          category: "QUIZ",
+          status: "IN_PROGRESS",
+          score: null,
+          submittedCount: 0,
+        }
+      );
+      // Real graded CP1 & CP2 submissions
+      jsaSubmissions.push(
+        {
+          id: `SUB_CP1_Q_${st.uid}`,
+          lessonId: "L_CP1",
+          studentUid: st.uid,
+          category: "QUIZ",
+          status: "MARKED",
+          score: st.cp1Quiz,
+          submittedCount: 1,
+        },
+        {
+          id: `SUB_CP1_P_${st.uid}`,
+          lessonId: "L_CP1",
+          studentUid: st.uid,
+          category: "PRACTICE_TASK1",
+          status: "MARKED",
+          score: st.cp1Prac,
+          submittedCount: 1,
+          content: { attachments: [`uploads/cp1_${st.uid}.zip`] },
+        },
+        {
+          id: `SUB_CP2_Q_${st.uid}`,
+          lessonId: "L_CP2",
+          studentUid: st.uid,
+          category: "QUIZ",
+          status: "MARKED",
+          score: st.cp2Quiz,
+          submittedCount: 1,
+        },
+        {
+          id: `SUB_CP2_P_${st.uid}`,
+          lessonId: "L_CP2",
+          studentUid: st.uid,
+          category: "PRACTICE_TASK1",
+          status: "MARKED",
+          score: st.cp2Prac,
+          submittedCount: 1,
+          content: { attachments: [`uploads/cp2_${st.uid}.zip`] },
+        }
+      );
+    }
+
+    const jsaSubmissionGql = {
+      lessons: jsaLessons,
+      students: cp1Students.map((st) => ({
+        id: st.id,
+        studentUid: st.uid,
+        displayName: st.name,
+      })),
+      submissions: jsaSubmissions,
+    };
+    const jsaClassByIdGql = {
+      id: "666666666666666666666666",
+      name: cp1Class,
+      course: { name: "Javascript Advanced (JSA)" },
+      students: cp1Students.map((st) => ({
+        id: st.id,
+        fullName: st.name,
+        status: "ACTIVE",
+      })),
+      slots: [],
+    };
+
+    // 2a. ScoreScraper.extractReportCardSnapshotFromGql (default S2-09: excludes S5 & S9 BTVN)
+    const snapDefault = ScoreScraper.extractReportCardSnapshotFromGql({
+      classId: cp1Class,
+      classCode: cp1Class,
+      lmsClassId: jsaClassByIdGql.id,
+      classByIdGqlData: jsaClassByIdGql,
+      submissionGqlData: jsaSubmissionGql,
+      existingStudents: studentRepo.findByClass(cp1Class),
+      includeCheckpointSessionBtvn: false,
+    });
+    assert.deepEqual(
+      snapDefault.btvnSessions.map((s) => s.sessionNumber),
+      [1, 2, 3, 4, 6, 7, 8],
+      "btvnSessions mặc định phải loại Buổi 5 & Buổi 9 (S2-09) và giữ sạch [1,2,3,4,6,7,8]"
+    );
+    const snapVva = snapDefault.students.find((s) => s.studentId === "CRM_VVA")!;
+    const snapBak = snapDefault.students.find((s) => s.studentId === "CRM_BAK")!;
+    const snapLhk = snapDefault.students.find((s) => s.studentId === "CRM_LHK")!;
+    assert.equal(snapVva.stageScores.cp1Theory, 0, "Vũ Việt Anh CP1 LT phải là 0.0 (không bị null)");
+    assert.equal(snapVva.stageScores.cp1Practice, 3, "Vũ Việt Anh CP1 TH phải là 3.0");
+    assert.equal(snapBak.stageScores.cp1Theory, 3.5, "Bùi Anh Kiệt CP1 LT phải là 3.5");
+    assert.equal(snapBak.stageScores.cp1Practice, 3, "Bùi Anh Kiệt CP1 TH phải là 3.0");
+    assert.equal(snapLhk.stageScores.cp1Theory, 4, "Lê Hoàng Khánh CP1 LT phải là 4.0");
+    assert.equal(snapLhk.stageScores.cp1Practice, 4, "Lê Hoàng Khánh CP1 TH phải là 4.0");
+    assert.equal(snapLhk.stageScores.cp2Theory, 4.5, "Lê Hoàng Khánh CP2 LT phải là 4.5 (không bị Homework 9 cướp)");
+    assert.equal(snapLhk.stageScores.cp2Practice, 3.75, "Lê Hoàng Khánh CP2 TH phải là 3.75");
+
+    // 2b. With includeCheckpointSessionBtvn: true, Homework 5 & 9 appear in btvnSessions while CP1/CP2 still extract cleanly!
+    const snapWithCpBtvn = ScoreScraper.extractReportCardSnapshotFromGql({
+      classId: cp1Class,
+      classCode: cp1Class,
+      lmsClassId: jsaClassByIdGql.id,
+      classByIdGqlData: jsaClassByIdGql,
+      submissionGqlData: jsaSubmissionGql,
+      existingStudents: studentRepo.findByClass(cp1Class),
+      includeCheckpointSessionBtvn: true,
+    });
+    assert.deepEqual(
+      snapWithCpBtvn.btvnSessions.map((s) => s.sessionNumber),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9],
+      "Khi includeCheckpointSessionBtvn=true, Homework 5 & 9 phải hiện trong btvnSessions mà không lẫn cột CHECKPOINT"
+    );
+    assert.equal(
+      snapWithCpBtvn.students.find((s) => s.studentId === "CRM_LHK")?.stageScores.cp1Theory,
+      4
+    );
+    assert.equal(
+      snapWithCpBtvn.students.find((s) => s.studentId === "CRM_LHK")?.stageScores.cp2Practice,
+      3.75
+    );
+
+    // 2c. Explicit CHECKPOINT overrides a prior non-explicit title match ("Buổi 5 - Ôn tập Checkpoint 1")
+    const snapExplicitOverride = ScoreScraper.extractReportCardSnapshotFromGql({
+      classId: cp1Class,
+      classCode: cp1Class,
+      lmsClassId: jsaClassByIdGql.id,
+      classByIdGqlData: jsaClassByIdGql,
+      submissionGqlData: {
+        ...jsaSubmissionGql,
+        lessons: [
+          { id: "L_NON_EXPLICIT_CP1", displayOrder: 0, type: "REVIEW_AND_PRACTICE", name: "Buổi 5 - Ôn tập Checkpoint 1" },
+          ...jsaLessons,
+        ],
+      },
+      existingStudents: studentRepo.findByClass(cp1Class),
+      includeCheckpointSessionBtvn: false,
+    });
+    assert.equal(
+      snapExplicitOverride.students.find((s) => s.studentId === "CRM_LHK")?.stageScores.cp1Theory,
+      4,
+      "Cột lessonType === CHECKPOINT phải ghi đè được cột khớp tiêu đề không tường minh đứng trước"
+    );
+
+    // 3. ScoreScraper.processAndPersistScrapedGqlData -> score_matrix_cache -> extractCheckpointSubmissionScoresForClass & resolveRestoredLmsCheckpointScores2dp
+    const persistedCp1 = await (ScoreScraper as any).processAndPersistScrapedGqlData({
+      jobId: "JOB_HW394_09",
+      classId: cp1Class,
+      classCode: cp1Class,
+      lmsClassId: jsaClassByIdGql.id,
+      isRobotics: false,
+      classByIdGqlData: jsaClassByIdGql,
+      submissionGqlData: jsaSubmissionGql,
+      page: null,
+      skipPersistence: false,
+    });
+    assert.equal(persistedCp1.success, true, `processAndPersistScrapedGqlData lỗi: ${persistedCp1.error}`);
+    const persistedHw5 = persistedCp1.columns.find((c: any) => c.columnId === "L_HW5");
+    const persistedHw9 = persistedCp1.columns.find((c: any) => c.columnId === "L_HW9");
+    const persistedCp1Col = persistedCp1.columns.find((c: any) => c.columnId === "L_CP1");
+    const persistedCp2Col = persistedCp1.columns.find((c: any) => c.columnId === "L_CP2");
+    assert.equal(persistedHw5?.lessonType, "REVIEW_AND_PRACTICE");
+    assert.equal(persistedHw5?.sessionNumber, 5);
+    assert.equal(persistedHw9?.lessonType, "REVIEW_AND_PRACTICE");
+    assert.equal(persistedHw9?.sessionNumber, 9);
+    assert.equal(persistedCp1Col?.lessonType, "CHECKPOINT");
+    assert.equal(persistedCp1Col?.sessionNumber, 5);
+    assert.equal(persistedCp2Col?.lessonType, "CHECKPOINT");
+    assert.equal(persistedCp2Col?.sessionNumber, 9);
+
+    // 3a. extractCheckpointSubmissionScoresForClass (CP1 & CP2)
+    const cp1SubScores = extractCheckpointSubmissionScoresForClass(cp1Class, 1, false);
+    assert.equal(cp1SubScores.get("CRM_VVA")?.subTheory, 0);
+    assert.equal(cp1SubScores.get("CRM_VVA")?.subPractice, 3);
+    assert.equal(cp1SubScores.get("CRM_BAK")?.subTheory, 3.5);
+    assert.equal(cp1SubScores.get("CRM_BAK")?.subPractice, 3);
+    assert.equal(cp1SubScores.get("CRM_LHK")?.subTheory, 4);
+    assert.equal(cp1SubScores.get("CRM_LHK")?.subPractice, 4);
+
+    const cp2SubScores = extractCheckpointSubmissionScoresForClass(cp1Class, 2, false);
+    assert.equal(cp2SubScores.get("CRM_LHK")?.subTheory, 4.5);
+    assert.equal(cp2SubScores.get("CRM_LHK")?.subPractice, 3.8); // 75/100 -> 3.75 rounded 1dp by scaleSubmissionScoreTo5
+
+    // 3b. resolveRestoredLmsCheckpointScores2dp (↺ LMS 2dp restore — P1 #28)
+    const restoredCp1Vva = resolveRestoredLmsCheckpointScores2dp({
+      classId: cp1Class,
+      cpStage: 1,
+      isRobotics: false,
+      studentId: "CRM_VVA",
+      slotTheoryScore: null,
+      slotPracticeScore: null,
+    });
+    assert.deepEqual(restoredCp1Vva, { theoryScore: 0, practiceScore: 3 });
+
+    const restoredCp1Lhk = resolveRestoredLmsCheckpointScores2dp({
+      classId: cp1Class,
+      cpStage: 1,
+      isRobotics: false,
+      studentId: "CRM_LHK",
+      slotTheoryScore: null,
+      slotPracticeScore: null,
+    });
+    assert.deepEqual(restoredCp1Lhk, { theoryScore: 4, practiceScore: 4 });
+
+    const restoredCp2Lhk = resolveRestoredLmsCheckpointScores2dp({
+      classId: cp1Class,
+      cpStage: 2,
+      isRobotics: false,
+      studentId: "CRM_LHK",
+      slotTheoryScore: null,
+      slotPracticeScore: null,
+    });
+    assert.deepEqual(restoredCp2Lhk, { theoryScore: 4.5, practiceScore: 3.75 });
+
+    // 3c. fallbackMatrix branch of extractReportCardSnapshotFromGql keeps btvnSessions clean
+    const snapFallback = ScoreScraper.extractReportCardSnapshotFromGql({
+      classId: cp1Class,
+      classCode: cp1Class,
+      lmsClassId: jsaClassByIdGql.id,
+      classByIdGqlData: jsaClassByIdGql,
+      submissionGqlData: null,
+      fallbackMatrix: {
+        columns: persistedCp1.columns,
+        rows: persistedCp1.rows,
+      },
+      existingStudents: studentRepo.findByClass(cp1Class),
+      includeCheckpointSessionBtvn: false,
+    });
+    assert.deepEqual(
+      snapFallback.btvnSessions.map((s) => s.sessionNumber),
+      [1, 2, 3, 4, 6, 7, 8],
+      "fallbackMatrix branch phải giữ btvnSessions sạch [1,2,3,4,6,7,8]"
+    );
+
+    // 3d. Explicit CHECKPOINT priority in score_matrix_cache when a non-explicit title precedes it
+    const savedMatrix = scoreMatrixRepo.findByClass(cp1Class)!.matrix;
+    scoreMatrixRepo.save(cp1Class, {
+      ...savedMatrix,
+      columns: [
+        {
+          colIndex: 0,
+          columnId: "COL_FAKE_REV_CP1",
+          lessonId: "COL_FAKE_REV_CP1",
+          title: "Buổi 5 - Ôn tập Checkpoint 1",
+          sessionNumber: 5,
+          lessonType: "REVIEW_AND_PRACTICE",
+        },
+        ...savedMatrix.columns,
+      ],
+      rows: savedMatrix.rows.map((r: any) => ({
+        ...r,
+        cells: {
+          ...r.cells,
+          COL_FAKE_REV_CP1: {
+            columnId: "COL_FAKE_REV_CP1",
+            lessonId: "COL_FAKE_REV_CP1",
+            sessionNumber: 5,
+            status: "NOT_SUBMITTED",
+            score: null,
+            maxScore: 100,
+            rawText: "Chưa nộp",
+          },
+        },
+      })),
+    });
+    const cp1AfterPrepend = extractCheckpointSubmissionScoresForClass(cp1Class, 1, false);
+    assert.equal(cp1AfterPrepend.get("CRM_LHK")?.subTheory, 4);
+    assert.equal(cp1AfterPrepend.get("CRM_LHK")?.subPractice, 4);
+    const restoredAfterPrepend = resolveRestoredLmsCheckpointScores2dp({
+      classId: cp1Class,
+      cpStage: 1,
+      isRobotics: false,
+      studentId: "CRM_LHK",
+      slotTheoryScore: null,
+      slotPracticeScore: null,
+    });
+    assert.deepEqual(restoredAfterPrepend, { theoryScore: 4, practiceScore: 4 });
+
+    console.log("  -> [HW394-09] PASS");
+
+    console.log("\n✅ TOÀN BỘ 9/9 NHÓM KIỂM THỬ v3.9.4+ PASS!");
   } catch (err) {
     console.error("❌ KIỂM THỬ THẤT BẠI:", err);
     if (serverLogs.length > 0) {

@@ -258,6 +258,27 @@ export function scaleSubmissionScoreTo5(raw: unknown, maxScore = 100): number | 
   return Math.round(clamped * 10) / 10;
 }
 
+const HOMEWORK_TITLE_PREFIX_RE = /^(?:homework|bài\s*tập|btvn|hw\s*\d+)(?:\b|\d)/i;
+const DEDICATED_CHECKPOINT_TITLE_RE =
+  /(?:bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|check\s*[-_]?\s*point|checkpoint|\bcp\s*[-_#]?\s*0?[12]\b)/i;
+
+/**
+ * Kiểm tra cột/bài học trong `#tab-3 Chấm bài` có phải cột Checkpoint chuyên biệt hay không.
+ * - `lessonType === "CHECKPOINT"` luôn là cột Checkpoint chuyên biệt.
+ * - Khi không có `lessonType === "CHECKPOINT"`, loại trừ tuyệt đối các tiêu đề bắt đầu bằng
+ *   Homework / Bài tập / BTVN (ví dụ `"Homework 5 - Hàm & Checkpoint 1"`) để không cướp cột CP1/CP2.
+ */
+export function isDedicatedCheckpointLessonPure(lesson: {
+  title?: string | null;
+  lessonType?: string | null;
+}): boolean {
+  const typeUpper = String(lesson?.lessonType || "").trim().toUpperCase();
+  if (typeUpper === "CHECKPOINT") return true;
+  const titleStr = String(lesson?.title || "").trim().normalize("NFC");
+  if (!titleStr || HOMEWORK_TITLE_PREFIX_RE.test(titleStr)) return false;
+  return DEDICATED_CHECKPOINT_TITLE_RE.test(titleStr);
+}
+
 /**
  * Xác định chặng Checkpoint (1 hoặc 2) từ metadata cột/bài học trong `#tab-3 Chấm bài`.
  */
@@ -266,13 +287,9 @@ export function resolveCheckpointColumnStagePure(lesson: {
   title?: string | null;
   lessonType?: string | null;
 }): 1 | 2 | null {
-  const titleStr = String(lesson?.title || "").trim();
+  if (!isDedicatedCheckpointLessonPure(lesson)) return null;
+  const titleStr = String(lesson?.title || "").trim().normalize("NFC");
   const idStr = String(lesson?.id || "").trim();
-  const typeUpper = String(lesson?.lessonType || "").trim().toUpperCase();
-  const isCheckpointTypeOrTitle =
-    typeUpper === "CHECKPOINT" ||
-    /bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|checkpoint|\bcp\s*0?[12]\b/i.test(titleStr);
-  if (!isCheckpointTypeOrTitle) return null;
 
   const combined = `${titleStr} ${idStr}`.trim();
   if (

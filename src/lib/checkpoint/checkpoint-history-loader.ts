@@ -23,6 +23,7 @@ import {
   computeStudentProcessCompetency,
   formatCheckpointScoreHeaderLine,
   hasMatchingCheckpointLmsCompetency,
+  isDedicatedCheckpointLessonPure,
   parseCheckpointDataJson,
   reconcileCheckpointTestScores,
   resolveCheckpointColumnStagePure,
@@ -88,8 +89,10 @@ function extractHomeworkHistoryForClass(
       const eligibleColIds = new Set<string>();
       for (const col of matrix.columns) {
         const isCpCol =
-          String(col?.lessonType || "").toUpperCase() === "CHECKPOINT" ||
-          /bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|checkpoint/i.test(String(col?.title || "")) ||
+          isDedicatedCheckpointLessonPure({
+            title: col?.title,
+            lessonType: col?.lessonType,
+          }) ||
           resolveCheckpointColumnStagePure({
             id: col?.lessonId || col?.columnId,
             title: col?.title,
@@ -210,14 +213,19 @@ export function extractCheckpointSubmissionScoresForClass(
         : null;
     const matrix = cached?.matrix;
     if (matrix && Array.isArray(matrix.columns) && Array.isArray(matrix.rows)) {
-      const cpCol = matrix.columns.find(
-        (col: any) =>
-          resolveCheckpointColumnStagePure({
-            id: col?.lessonId || col?.columnId,
-            title: col?.title,
-            lessonType: col?.lessonType,
-          }) === cpStage
-      );
+      const matchesCpStage = (col: any): boolean =>
+        resolveCheckpointColumnStagePure({
+          id: col?.lessonId || col?.columnId,
+          title: col?.title,
+          lessonType: col?.lessonType,
+        }) === cpStage;
+      // Ưu tiên cột có lessonType === "CHECKPOINT" tường minh trước khi rơi về khớp tiêu đề dự phòng
+      const cpCol =
+        matrix.columns.find(
+          (col: any) =>
+            String(col?.lessonType || "").trim().toUpperCase() === "CHECKPOINT" &&
+            matchesCpStage(col)
+        ) || matrix.columns.find((col: any) => matchesCpStage(col));
 
       if (cpCol?.columnId) {
         const colKey = String(cpCol.columnId);

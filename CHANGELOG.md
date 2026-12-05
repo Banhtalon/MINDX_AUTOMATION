@@ -1,5 +1,28 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.6] - 2026-12-05
+> **Khắc Phục Triệt Để Lỗi Cột `Homework 5 - Hàm & Checkpoint 1` / `Homework 9 - ... Checkpoint 2` Cướp Điểm CP1/CP2 Trên `VT-JSA15` — Đạt Kiểm Định Độc Lập `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (đóng trọn `1/1` P1 Round 1 tại `sqlite.ts`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `4/4` bộ kiểm thử liên quan PASS, bằng chứng đọc trực tiếp `VT-JSA15` `6/6` học viên PASS với `0` mutation LMS/dữ liệu thật).**
+
+### 🐛 Đã sửa (`v3.9.6`)
+- **Nguyên nhân gốc thực tế trên `VT-JSA15`:** `FindStudentSubmissionByClass` trả `lessons` theo `displayOrder` với `[4] "Homework 5 - Hàm & Checkpoint 1"` (`REVIEW_AND_PRACTICE`) đứng trước `[8] "Bài kiểm tra định kỳ lần 1 - CP1"` (`CHECKPOINT`) và `[9] "Bài kiểm tra định kỳ lần 2 - CP2"` (`CHECKPOINT`). Các regex khớp `/checkpoint/i` lỏng lẻo không loại tiền tố Homework khiến cột `[4]` cướp mất CP1, làm mất trắng điểm `cp1Theory`/`cp1Practice` trên Phiếu điểm tổng kết, đồng bộ `/session-comments` và khôi phục `↺ LMS`.
+- **Chuẩn hóa bộ nhận diện cột Checkpoint chuyên biệt (`src/lib/checkpoint/checkpoint-competency.ts`):**
+  - Bổ sung và xuất `isDedicatedCheckpointLessonPure`: luôn chấp nhận `lessonType === "CHECKPOINT"`; với loại khác, chuẩn hóa `NFC` và loại bỏ hoàn toàn các tiêu đề bắt đầu bằng `Homework` / `Bài tập` / `BTVN` / `HW\d+` trước khi khớp các mẫu tiêu đề Checkpoint chuyên biệt (`Bài kiểm tra`, `Kiểm tra định kỳ`, `Check-point`, `Checkpoint`, `CP1`/`CP2`).
+  - Định tuyến `resolveCheckpointColumnStagePure` qua `isDedicatedCheckpointLessonPure` (giữ nguyên tương thích ngược các tiêu đề không có `lessonType` như `"Bài kiểm tra định kỳ lần 1"`, `"Checkpoint 1"`, `"Check-point 2"`, `"Buổi 5 - Checkpoint 1"`, `"CP2"`).
+- **Ưu tiên cột `CHECKPOINT` tường minh & bảo vệ lịch sử BTVN (`src/lib/checkpoint/checkpoint-history-loader.ts`):**
+  - Cập nhật `extractCheckpointSubmissionScoresForClass` ưu tiên chọn cột có `lessonType === "CHECKPOINT"` khớp `cpStage` trước khi rơi về cột khớp theo tiêu đề dự phòng.
+  - Cập nhật `extractHomeworkHistoryForClass` dùng `isDedicatedCheckpointLessonPure` thay regex lỏng `/checkpoint/i` (giữ các cột BTVN hợp lệ như `"Homework 4 - Ôn tập Checkpoint 1"` trong lịch sử BTVN chặng 1, vẫn loại B5/B9 qua điều kiện `sNum < stageEnd`).
+- **Đồng bộ chống cướp cột CP1/CP2 trong `ScoreScraper` (`src/lib/playwright/scrape-scores.ts`):**
+  - Bổ sung helper `isDedicatedCheckpointLesson` và áp dụng nhất quán ở cả 3 điểm: `processAndPersistScrapedGqlData` (`strictStartCheckpoint: true` + dùng `sourceTitle` để bài kiểm tra không tên không kế thừa `Buổi ${idx + 1}`), `extractReportCardSnapshotFromGql` nhánh GQL (theo dõi `cp1FallbackIsExplicitType`/`cp2FallbackIsExplicitType` cho phép bài `lessonType === "CHECKPOINT"` tường minh ghi đè khớp tiêu đề trước đó, trong khi `Homework 5`/`Homework 9` rơi gọn xuống S2-09 giữ đúng `btvnSessions = [1,2,3,4,6,7,8]`), và nhánh `fallbackMatrix`.
+- **Sửa lỗi khôi phục `↺ LMS` (`src/lib/db/sqlite.ts` — đóng phát hiện P1 Round 1):**
+  - Căn chỉnh `resolveMatrixCheckpointColumnStageSqlite` theo cùng quy tắc `isDedicatedCheckpointLessonPure` (loại `Homework`/`Bài tập`/`BTVN`/`HW\d+` + chuẩn hóa `NFC`).
+  - Cập nhật `resolveRestoredLmsCheckpointScores2dp` ưu tiên cột `lessonType === "CHECKPOINT"` khớp `params.cpStage` trước khi rơi về cột khớp theo tiêu đề (tránh bấm `↺ LMS` trên `/session-comments` làm trắng điểm `cp1Theory`/`cp1Practice` về `null`).
+
+### 🧪 Kiểm thử, Bằng chứng Sống & Kiểm định Độc lập (`v3.9.6`)
+- **Bổ sung bài kiểm thử hồi quy `[HW394-09]` trong `scripts/test-homework-checkpoint-v394.ts`:** Tái hiện nguyên cấu trúc cột `VT-JSA15` (`Homework 5 - Hàm & Checkpoint 1` & `Homework 9 - Ôn tập & Checkpoint 2` trước CP1/CP2 tường minh), kiểm chứng cả `ScoreScraper.extractReportCardSnapshotFromGql` (`includeCheckpointSessionBtvn` `false`/`true`, ghi đè `CHECKPOINT` tường minh, `fallbackMatrix`), `processAndPersistScrapedGqlData`, `extractCheckpointSubmissionScoresForClass`, `resolveRestoredLmsCheckpointScores2dp`, và các ca tiêu đề NFD/legacy.
+- **Bằng chứng đọc trực tiếp lớp thực tế `VT-JSA15` (`018ee50ad6d4ac8a72d15661`, cô lập `os.tmpdir()`, `0` ghi vào `data/` hay LMS):** Cả 3 luồng (`extractReportCardSnapshotFromGql`, `extractCheckpointSubmissionScoresForClass`, `resolveRestoredLmsCheckpointScores2dp`) đều trích xuất khớp `100%` điểm CP1 thực tế cho đủ `6/6` học viên đang học (`Vũ Việt Anh` `0.0/3.0`, `Bùi Anh Kiệt` `3.5/3.0`, `Nguyễn Hoàng Quân` `4.0/3.0`, `Lê Hoàng Khánh` `4.0/4.0`, `Nguyễn Hữu Trí` `4.0/3.0`, `Phạm Hoàng Minh` `3.5/3.0`) và giữ nguyên `btvnSessions = [1,2,3,4,6,7,8]`.
+- **Toàn bộ `4/4` bộ kiểm thử + `tsc --noEmit` PASS (`exit 0`, cô lập `os.tmpdir()`):** `scripts/test-homework-checkpoint-v394.ts` (`9/9`), `scripts/test-checkpoint-csa04-v386.ts` (`V386-01..07`), `scripts/test-report-card-v330.ts` (`RC-01..06`, `S2-01..09`, `S4-01..06`), `scripts/test-checkpoint-grader-v386.ts` (`CPG-01..06`), cùng `graphify update .` offline (`3.174` nodes / `11.747` edges / `109` communities).
+- **Kiểm định Độc lập (`Gemini 4 Neon (XHigh)` Round 2):** **`VERDICT: GO`** (đóng trọn P1 Round 1 tại `sqlite.ts`, `0` lỗi P0/P1/P2 mở, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`, `0` tệp `.next/e2e-*` sót lại).
+
 ## [v3.9.5+] - 2026-12-05
 > **Bản vá Nóng `HomeworkGradeWorker` — Gia Cố Mở Modal `#tabpanel-3` 3 Tầng, Fallback Read-after-Write GraphQL Fail-Closed & Lọc Mã Màu ANSI Trong Thông Báo Lỗi — Đạt Kiểm Định Độc Lập `Gemini 4 Neon (XHigh)` Round 1 `VERDICT: GO` (`0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `3/3` bộ kiểm thử liên quan PASS, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
 

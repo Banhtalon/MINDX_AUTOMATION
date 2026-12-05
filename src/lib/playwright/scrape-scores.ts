@@ -319,6 +319,23 @@ function normalizeStageScoreToScale5(val: unknown): number | null {
   return safeRound2Val(Math.max(0, Math.min(5, num)));
 }
 
+function isDedicatedCheckpointLesson(
+  lessonType: string | null | undefined,
+  title: string | null | undefined,
+  opts?: { strictStartCheckpoint?: boolean }
+): boolean {
+  const typeUpper = String(lessonType || "").trim().toUpperCase();
+  if (typeUpper === "CHECKPOINT") return true;
+  const titleStr = String(title || "").trim().normalize("NFC");
+  if (!titleStr || /^(?:homework|bài\s*tập|btvn|hw\s*\d+)(?:\b|\d)/i.test(titleStr)) {
+    return false;
+  }
+  const titleRe = opts?.strictStartCheckpoint
+    ? /(?:bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|^check\s*[-_]?\s*point\b|^checkpoint\b|\bcp\s*[-_#]?\s*0?[12]\b)/i
+    : /(?:bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|check\s*[-_]?\s*point|checkpoint|\bcp\s*[-_#]?\s*0?[12]\b)/i;
+  return titleRe.test(titleStr);
+}
+
 function resolveCheckpointLessonStage(lesson: {
   id: string;
   title: string;
@@ -1192,27 +1209,25 @@ export class ScoreScraper {
         );
 
         columns = sortedLessons.map((lesson: any, idx: number) => {
-          const rawTitle = String(lesson.name || `Buổi ${idx + 1}`).trim();
+          const sourceTitle = String(lesson.name || lesson.title || "").trim();
+          const rawTitle = sourceTitle || `Buổi ${idx + 1}`;
           const lessonType = String(lesson.type || "REVIEW_AND_PRACTICE").trim();
-          const isCpLesson =
-            lessonType.toUpperCase() === "CHECKPOINT" ||
-            (!/^homework\b/i.test(rawTitle) &&
-              /(?:bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|^checkpoint\b|\bcp\s*[-_#]?\s*0?[12]\b)/i.test(
-                rawTitle
-              ));
+          const isCpLesson = isDedicatedCheckpointLesson(lessonType, sourceTitle, {
+            strictStartCheckpoint: true,
+          });
           let sessionNumber: number;
           if (isCpLesson) {
             const stage = resolveCheckpointLessonStage({
               id: String(lesson.id || ""),
-              title: rawTitle,
+              title: sourceTitle,
               displayOrder:
                 typeof lesson.displayOrder === "number" ? lesson.displayOrder : undefined,
             });
             sessionNumber = stage === 2 ? (isRobotics ? 8 : 9) : stage === 1 ? (isRobotics ? 4 : 5) : idx + 1;
           } else {
             const numMatch =
-              rawTitle.match(/(?:homework|bài|buổi|session|slot|lần)\s*(\d+)/i) ||
-              rawTitle.match(/(\d+)/);
+              sourceTitle.match(/(?:homework|bài|buổi|session|slot|lần)\s*(\d+)/i) ||
+              sourceTitle.match(/(\d+)/);
             sessionNumber = numMatch ? parseInt(numMatch[1], 10) : idx + 1;
           }
           return {
@@ -1924,7 +1939,9 @@ export class ScoreScraper {
     // 3. Separate BTVN lessons vs CHECKPOINT lessons from FindStudentSubmissionByClass
     const btvnSessions: ReportCardBtvnSessionMeta[] = [];
     let cp1FallbackLessonId: string | undefined;
+    let cp1FallbackIsExplicitType = false;
     let cp2FallbackLessonId: string | undefined;
+    let cp2FallbackIsExplicitType = false;
     const allSubmissions: any[] = Array.isArray(submissionGql?.submissions)
       ? submissionGql.submissions
       : [];
@@ -1941,12 +1958,11 @@ export class ScoreScraper {
           const lessonId = String(lesson.id || "").trim();
           const sourceTitle = String(lesson.name || lesson.title || "").trim();
           const rawTitle = sourceTitle || `Buổi ${idx + 1}`;
-          const lessonType = String(lesson.type || "").toUpperCase();
-          const isCheckpoint =
-            lessonType === "CHECKPOINT" ||
-            /bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|checkpoint|\bcp\s*0?[12]\b/i.test(sourceTitle);
+          const lessonType = String(lesson.type || "").trim().toUpperCase();
+          const isExplicitCheckpointType = lessonType === "CHECKPOINT";
+          const isDedicatedCheckpoint = isDedicatedCheckpointLesson(lessonType, sourceTitle);
 
-          if (isCheckpoint) {
+          if (isDedicatedCheckpoint) {
             // S2-07: Resolve CP1 vs CP2 explicitly by original source lesson/session identity ONLY (never generated Buổi ${idx + 1})!
             const stage = resolveCheckpointLessonStage({
               id: lessonId,
@@ -1956,10 +1972,20 @@ export class ScoreScraper {
                   ? lesson.displayOrder
                   : undefined,
             });
-            if (stage === 1 && !cp1FallbackLessonId) {
+            if (
+              stage === 1 &&
+              lessonId &&
+              (!cp1FallbackLessonId || (isExplicitCheckpointType && !cp1FallbackIsExplicitType))
+            ) {
               cp1FallbackLessonId = lessonId;
-            } else if (stage === 2 && !cp2FallbackLessonId) {
+              cp1FallbackIsExplicitType = isExplicitCheckpointType;
+            } else if (
+              stage === 2 &&
+              lessonId &&
+              (!cp2FallbackLessonId || (isExplicitCheckpointType && !cp2FallbackIsExplicitType))
+            ) {
               cp2FallbackLessonId = lessonId;
+              cp2FallbackIsExplicitType = isExplicitCheckpointType;
             }
             continue;
           }
@@ -2011,10 +2037,8 @@ export class ScoreScraper {
       ) {
         const seenSessionNums = new Set<number>();
         for (const col of params.fallbackMatrix.columns) {
-          const isCheckpoint =
-            String(col.lessonType || "").toUpperCase() === "CHECKPOINT" ||
-            /bài\s*kiểm\s*tra|kiểm\s*tra\s*định\s*kỳ|checkpoint|\bcp\s*0?[12]\b/i.test(col.title);
-          if (isCheckpoint) continue;
+          const isDedicatedCheckpoint = isDedicatedCheckpointLesson(col.lessonType, col.title);
+          if (isDedicatedCheckpoint) continue;
           // S2-09: Always exclude Checkpoint-session homeworks (Buổi 5 & Buổi 9) regardless of column count
           if (
             !params.includeCheckpointSessionBtvn &&
