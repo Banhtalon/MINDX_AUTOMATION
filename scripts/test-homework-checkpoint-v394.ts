@@ -87,11 +87,13 @@ async function main() {
   process.env.MINDX_RUNNING_CLASSES_PATH = tmpRunningClassesPath;
   process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "TEST_HW394_DUMMY_KEY";
   process.env.MINDX_LMS_API_READ = "false";
+  process.env.MINDX_LMS_TOKEN_DIR = path.join(tmpRoot, "lms-tokens");
 
   const {
     closeDb,
     computeHomeworkContentHash,
     homeworkSubmissionRepo,
+    jobLogRepo,
     scoreMatrixRepo,
     studentRepo,
   } = await import("../src/lib/db/sqlite");
@@ -108,10 +110,13 @@ async function main() {
     "../src/lib/file-parsers/python-notebook-verifier"
   );
   const { SubmissionDownloader } = await import("../src/lib/playwright/download-submissions");
-  const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
-  const { setLmsHttpTransportForTest } = await import("../src/lib/lms/lms-http-client");
+  const { HomeworkGradeWorker, stripAnsiCodes } = await import("../src/lib/playwright/grade-worker");
+  const {
+    setLmsBootstrapHandlerForTest,
+    setLmsHttpTransportForTest,
+  } = await import("../src/lib/lms/lms-http-client");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
-  const { authService } = await import("../src/lib/playwright/auth");
+  const { authService, resolveLmsCredentialsForRole } = await import("../src/lib/playwright/auth");
   const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
   const submissionsRoute = await import("../src/app/api/homework-grader/submissions/route");
   const approveRoute = await import("../src/app/api/homework-grader/approve/route");
@@ -128,6 +133,7 @@ async function main() {
     "TEST_HW394_MAN",
     "TEST_HW394_AI",
     "TEST_HW394_UI",
+    "TEST_HW394_STEP6",
   ];
   const nextEnvPath = path.join(process.cwd(), "next-env.d.ts");
   const origNextEnvBytes = fs.existsSync(nextEnvPath) ? fs.readFileSync(nextEnvPath) : null;
@@ -1970,7 +1976,554 @@ async function main() {
     }
     console.log("  -> [HW394-07] PASS");
 
-    console.log("\n✅ TOÀN BỘ 7/7 NHÓM KIỂM THỬ v3.9.4+ PASS!");
+    // =========================================================================
+    // [HW394-08] HomeworkGradeWorker Step 6 Modal-Reopen Resilience,
+    // Strict Fail-Closed GraphQL Read-after-Write Fallback & ANSI Code Stripping
+    // =========================================================================
+    console.log("\n[HW394-08] Kiểm tra Step 6 modal-reopen retry (bottom row + toast + collapse), GraphQL Read-after-Write fallback fail-closed & lọc mã màu ANSI...");
+
+    // Unit check for stripAnsiCodes
+    const rawAnsiSample =
+      "locator.waitFor: Timeout 6000ms exceeded.\nCall log:\n\x1b[2m  - waiting for locator('.MuiDialog-paper').last() to be visible\x1b[22m\n\x1b[31mError\x1b[0m";
+    const strippedSample = stripAnsiCodes(rawAnsiSample);
+    assert.equal(/\x1b/.test(strippedSample), false, "stripAnsiCodes phải loại sạch mọi ký tự ESC (\\x1b)");
+    assert.equal(strippedSample.includes("[2m") || strippedSample.includes("[22m"), false, "Không còn mã [2m/[22m");
+    assert.ok(strippedSample.includes("waiting for locator('.MuiDialog-paper').last() to be visible"));
+
+    const s6Class = "TEST_HW394_STEP6";
+    const s6Sess5 = `${s6Class}_SESS_05`;
+    const s6LmsClassId = "lms-cls-s6-vtd";
+    const s6LessonId = "COL_S6_CP1";
+    const s6StudentUid = "uid-vtd-s6";
+    const s6FeedbackHtml =
+      "<p><strong>Điểm mạnh:</strong> Con xây dựng tốt lớp Homework và xử lý đầu vào rõ ràng.</p><p><strong>Cần cải thiện:</strong> Hoàn thiện hàm all_finished và kiểm tra biến lặp.</p>";
+
+    studentRepo.upsert({ classId: s6Class, studentId: "STU_S6_VTD", fullName: "Võ Trí Dũng", isActive: 1 });
+    scoreMatrixRepo.save(s6Class, {
+      success: true,
+      classId: s6Class,
+      classCode: s6Class,
+      lmsClassId: s6LmsClassId,
+      scrapedAt: new Date().toISOString(),
+      summary: { totalStudents: 1, totalColumns: 1, gradedCells: 0, submittedUngradedCells: 1, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+      columns: [
+        { colIndex: 0, columnId: s6LessonId, lessonId: s6LessonId, title: "Bài kiểm tra định kỳ lần 1 - CP1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+      ],
+      rows: [
+        {
+          studentId: "STU_S6_VTD",
+          studentUid: s6StudentUid,
+          fullName: "Võ Trí Dũng",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 0,
+          redoCount: 0,
+          cells: {
+            [s6LessonId]: {
+              columnId: s6LessonId,
+              lessonId: s6LessonId,
+              sessionNumber: 5,
+              status: "SUBMITTED_UNGRADED",
+              score: null,
+              quizScore: 80,
+              maxScore: 100,
+              submissionId: "SUB_S6_1",
+              attachments: ["uploads/1796389903752-CP1.py"],
+              rawText: "Chưa chấm (0/1)",
+            },
+          },
+        },
+      ],
+    });
+
+    const seedS6Submission = (subId: string, score = 63, noteHtml = s6FeedbackHtml) => {
+      const rec: any = {
+        classId: s6Class,
+        sessionId: s6Sess5,
+        studentId: "STU_S6_VTD",
+        submissionId: subId,
+        originalFileName: "CP1.py",
+        localFilePath: "",
+        fileHash: `hash-${subId}`,
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: JSON.stringify([
+          { criterionId: "MANUAL_TEACHER_GRADE", criterionName: "Chấm tay", earnedPoints: score, maxPoints: 100 },
+        ]),
+        calculatedScore: score,
+        teacherOverrideScore: score,
+        decision: "GRADE",
+        feedbackHtml: noteHtml,
+        contentHash: "",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      rec.contentHash = computeHomeworkContentHash(rec);
+      homeworkSubmissionRepo.upsert(rec);
+      return rec;
+    };
+
+    const s6Ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const s6Page = await s6Ctx.newPage();
+    await s6Page.route("https://lms.mindx.edu.vn/**", async (route: any) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><html><body></body></html>" });
+    });
+    await s6Page.route("https://lms-api.mindx.edu.vn/**", async (route: any) => {
+      const body = route.request().postDataJSON?.() || {};
+      const p = body.variables?.payload || {};
+      if (body.operationName === "MarkStudentSubmission") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            data: {
+              studentHomework: {
+                markStudentSubmission: {
+                  id: p.id,
+                  score: Number(p.score),
+                  note: p.note,
+                  status: "MARKED",
+                  classId: s6LmsClassId,
+                  lessonId: s6LessonId,
+                  studentUid: s6StudentUid,
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+
+    const renderS6Board = async (cfg: {
+      subId: string;
+      failReopenAttempts: number; // 1 = fail attempt 1 then open on attempt 2; 99 = always fail reopen
+      collapseAfterSave?: boolean;
+      skipCellScoreUpdate?: boolean;
+      showSnackbar?: boolean;
+    }) => {
+      await s6Page.goto("https://lms.mindx.edu.vn/admin/classes");
+      const fillerRows = Array.from({ length: 7 }, (_, i) => {
+        const idx = i + 1;
+        return `<div class="lms-student-row" style="height:140px;display:flex;border-bottom:1px solid #ddd;">
+          <div class="startCell"><div><div>Học Viên Khác ${idx}</div><svg data-testid="ExpandMoreIcon"></svg></div></div>
+          <div class="submissionCell">Not submitted</div>
+        </div>`;
+      }).join("");
+      await s6Page.setContent(`
+        <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight" style="height:600px;overflow-y:auto;">
+          <div id="tabpanel-3" style="height:560px;overflow-y:auto;">
+            <div class="lms-grid-root">
+              ${fillerRows}
+              <div class="lms-student-row" style="height:140px;display:flex;">
+                <div class="startCell">
+                  <div><div>Võ Trí Dũng</div><svg data-testid="ExpandMoreIcon"></svg></div>
+                </div>
+                <div class="submissionCell" id="cell-s6-cp1">Submitted(0/1)</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        ${
+          cfg.showSnackbar
+            ? `<div class="MuiSnackbar-root" style="position:fixed;bottom:16px;right:16px;z-index:9999;background:#222;color:#fff;padding:12px;">
+                 <span>Lưu thành công</span>
+                 <button type="button" aria-label="Close"><svg data-testid="CloseIcon"></svg></button>
+               </div>`
+            : ""
+        }
+        <div id="mui-dialog-host"></div>
+        <script>
+          (() => {
+            window.__scrollCenterCalls = 0;
+            const origScrollIntoView = Element.prototype.scrollIntoView;
+            Element.prototype.scrollIntoView = function(arg) {
+              if (arg && typeof arg === 'object' && arg.block === 'center') {
+                window.__scrollCenterCalls += 1;
+              }
+              return origScrollIntoView.apply(this, arguments);
+            };
+            document.querySelectorAll('.MuiSnackbar-root button[aria-label="Close"]').forEach((b) => {
+              b.onclick = () => b.closest('.MuiSnackbar-root')?.remove();
+            });
+            window.__reopenClicks = 0;
+            window.__savedOnce = false;
+            window.__expanded = false;
+            window.__task = { id: '${cfg.subId}', file: '1796389903752-CP1.py', status: 'SUBMITTED', score: 0, noteHtml: '' };
+            function renderCell() {
+              const c = document.getElementById('cell-s6-cp1');
+              if (!window.__expanded) {
+                c.textContent = window.__task.status === 'MARKED' && !${Boolean(cfg.skipCellScoreUpdate)}
+                  ? (window.__task.score + '/100')
+                  : 'Submitted(0/1)';
+                return;
+              }
+              const stText = window.__task.status === 'MARKED' && !${Boolean(cfg.skipCellScoreUpdate)}
+                ? (window.__task.score + '/100')
+                : '--/100';
+              const btnLabel = window.__task.status === 'SUBMITTED' ? 'Mark' : 'Update';
+              c.innerHTML = '<div class="taskCard"><h6>Checkpoint 1</h6><h5>' + stText + '</h5><button type="button" id="act-btn-s6">' + btnLabel + '</button></div>';
+              const btn = document.getElementById('act-btn-s6');
+              btn.onclick = (ev) => {
+                ev.stopPropagation();
+                if (window.__savedOnce) {
+                  window.__reopenClicks += 1;
+                  if (window.__reopenClicks <= ${cfg.failReopenAttempts}) {
+                    return; // Simulate modal-reopen click flake / unresponsive LMS React UI
+                  }
+                }
+                openModal();
+              };
+            }
+            function closeModal() { document.getElementById('mui-dialog-host').innerHTML = ''; }
+            function openModal() {
+              const t = window.__task;
+              const host = document.getElementById('mui-dialog-host');
+              host.innerHTML =
+                '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                '  <div id="alert-dialog-title">${s6Class}-Lesson 5-Võ Trí Dũng-CP1</div>' +
+                '  <div>Submission</div>' +
+                '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/' + t.file + '">' + t.file + '</a></div>' +
+                '  <label><input type="radio" name="act" value="MARK" checked /> Mark</label>' +
+                '  <input type="text" placeholder="Input score" class="MuiOutlinedInput-input" id="sc-in" />' +
+                '  <div class="ql-editor" contenteditable="true" id="q-in"></div>' +
+                '  <button type="button" id="ex-btn">Exit</button>' +
+                '  <button type="button" id="sv-btn">Save</button>' +
+                '</div>';
+              document.getElementById('sc-in').value = String(t.score || 0);
+              document.getElementById('q-in').innerHTML = t.noteHtml || '';
+              document.getElementById('ex-btn').onclick = closeModal;
+              document.getElementById('sv-btn').onclick = async () => {
+                const scVal = document.getElementById('sc-in').value;
+                const noteHtml = document.getElementById('q-in').innerHTML;
+                const res = await fetch('https://lms-api.mindx.edu.vn/', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    operationName: 'MarkStudentSubmission',
+                    query: 'mutation MarkStudentSubmission($payload: MarkStudentSubmissionCommand!) { studentHomework { markStudentSubmission(payload: $payload) { id score status note classId lessonId studentUid } } }',
+                    variables: { payload: { id: t.id, score: String(scVal), note: noteHtml } },
+                  }),
+                });
+                if (res.ok) {
+                  t.status = 'MARKED';
+                  t.score = Number(scVal);
+                  t.noteHtml = noteHtml;
+                  window.__savedOnce = true;
+                  closeModal();
+                  if (${Boolean(cfg.collapseAfterSave)}) {
+                    window.__expanded = false;
+                  }
+                  renderCell();
+                }
+              };
+            }
+            document.getElementById('cell-s6-cp1').onclick = () => { window.__expanded = true; renderCell(); };
+            document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+          })();
+        </script>
+      `);
+    };
+
+    const origBmGetPageS6 = bm.getPage;
+    const origAuthS6 = authService.ensureAuthenticated;
+    const origOpenDrawerS6 = LmsHelpers.openClassDrawer;
+    const origSwitchTabS6 = LmsHelpers.switchDrawerTab;
+    const prevApiReadEnv = process.env.MINDX_LMS_API_READ;
+    bm.getPage = async () => s6Page;
+    authService.ensureAuthenticated = async () => true as any;
+    LmsHelpers.openClassDrawer = async () => ({} as any);
+    LmsHelpers.switchDrawerTab = async () => {};
+
+    try {
+      // --- Regression Test 1: Step 6 modal-reopen flake on attempt 1 + bottom-row scroll + toast + post-Save collapse -> retry attempt 2 VERIFIED ---
+      seedS6Submission("SUB_S6_1", 63, s6FeedbackHtml);
+      await renderS6Board({
+        subId: "SUB_S6_1",
+        failReopenAttempts: 1,
+        collapseAfterSave: true,
+        showSnackbar: true,
+      });
+      const resFlake = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_1",
+      });
+      assert.equal(resFlake.failedCount, 0, `Test 1 (flake attempt 1 -> retry 2) phải 0 lỗi: ${JSON.stringify(resFlake.results)}`);
+      assert.equal(resFlake.verifiedCount, 1, "Test 1 phải VERIFIED sau khi retry mở lại modal");
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_1")?.status, "VERIFIED");
+      const t1Metrics = await s6Page.evaluate(() => ({
+        reopenClicks: (window as any).__reopenClicks,
+        scrollCenterCalls: (window as any).__scrollCenterCalls,
+        snackbarsLeft: document.querySelectorAll(".MuiSnackbar-root").length,
+      }));
+      assert.equal(t1Metrics.reopenClicks, 2, "Phải thực hiện click lần 1 (flake) và mở thành công ở lần 2");
+      assert.ok(t1Metrics.scrollCenterCalls > 0, "Phải gọi scrollIntoView({ block: 'center' }) cho hàng cuối bảng");
+      assert.equal(t1Metrics.snackbarsLeft, 0, "Phải đóng sạch MUI Snackbar toast trước khi click nút");
+
+      // Configure isolated GraphQL test transport for Regression Test 2
+      const teacherCreds = resolveLmsCredentialsForRole("TEACHER");
+      setLmsBootstrapHandlerForTest(async () => ({
+        role: "TEACHER",
+        username: teacherCreds.username || "teacher@mindx.edu.vn",
+        email: teacherCreds.username || "teacher@mindx.edu.vn",
+        userId: "teacher-uid-test",
+        firebaseApiKey: "test-api-key",
+        idToken: "mock-teacher-id-token",
+        refreshToken: "mock-teacher-refresh-token",
+        expiresAtMs: Date.now() + 3600 * 1000,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      let gqlCallCount = 0;
+      let gqlSubPayload: Record<string, any> = {};
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = body ? JSON.parse(String(body)) : {};
+        if (parsed.operationName === "FindStudentSubmissionByClass") {
+          gqlCallCount += 1;
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [{ id: s6LessonId, name: "CP1", type: "CHECKPOINT", isActive: true, displayOrder: 5 }],
+                    students: [{ id: "STU_S6_VTD", studentUid: s6StudentUid, displayName: "Võ Trí Dũng", lessonIds: [s6LessonId] }],
+                    submissions: [gqlSubPayload],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return { status: 404, headers: {}, body: Buffer.alloc(0) };
+      });
+      process.env.MINDX_LMS_API_READ = "true";
+
+      // --- Regression Test 2a: All 3 modal-reopen attempts fail, live GraphQL matches (score 63, MARKED, note) -> VERIFIED ---
+      seedS6Submission("SUB_S6_2A", 63, s6FeedbackHtml);
+      gqlCallCount = 0;
+      gqlSubPayload = {
+        id: "SUB_S6_2A",
+        classId: s6LmsClassId,
+        lessonId: s6LessonId,
+        studentUid: s6StudentUid,
+        status: "MARKED",
+        score: 63,
+        note: s6FeedbackHtml,
+      };
+      await renderS6Board({ subId: "SUB_S6_2A", failReopenAttempts: 99 });
+      const resGqlOk = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_2A",
+      });
+      assert.equal(resGqlOk.failedCount, 0, `Test 2a (GraphQL fallback matching) phải 0 lỗi: ${JSON.stringify(resGqlOk.results)}`);
+      assert.equal(resGqlOk.verifiedCount, 1, "Test 2a phải VERIFIED khi GraphQL khớp đủ score/status/note/id");
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2A")?.status, "VERIFIED");
+      assert.equal(gqlCallCount, 1, "GraphQL FindStudentSubmissionByClass phải được gọi đúng 1 lần");
+      assert.equal(
+        await s6Page.evaluate(() => (window as any).__reopenClicks),
+        3,
+        "Phải thử đủ cả 3 lần mở lại modal trước khi lùi về GraphQL fallback"
+      );
+      const recentInfoLogs = jobLogRepo.getRecentLogs(20);
+      assert.ok(
+        recentInfoLogs.some(
+          (l) =>
+            l.submissionId === "SUB_S6_2A" &&
+            l.level === "INFO" &&
+            l.message.includes("FindStudentSubmissionByClass")
+        ),
+        "Phải ghi nhật ký INFO xác nhận đã dùng GraphQL fallback"
+      );
+
+      // --- Regression Test 2b: All 3 modal-reopen attempts fail, GraphQL returns mismatched score (50 !== 63) -> FAIL CLOSED ---
+      seedS6Submission("SUB_S6_2B", 63, s6FeedbackHtml);
+      gqlCallCount = 0;
+      gqlSubPayload = {
+        id: "SUB_S6_2B",
+        classId: s6LmsClassId,
+        lessonId: s6LessonId,
+        studentUid: s6StudentUid,
+        status: "MARKED",
+        score: 50,
+        note: s6FeedbackHtml,
+      };
+      await renderS6Board({ subId: "SUB_S6_2B", failReopenAttempts: 99 });
+      const resGqlBadScore = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_2B",
+      });
+      assert.equal(resGqlBadScore.verifiedCount, 0, "Test 2b: score 50 !== 63 tuyệt đối KHÔNG được VERIFIED");
+      assert.equal(resGqlBadScore.failedCount, 1, "Test 2b phải fail-closed (failedCount=1)");
+      assert.equal(resGqlBadScore.results[0]?.verified, false);
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2B")?.status, "FAILED");
+      assert.ok(
+        String(resGqlBadScore.results[0]?.error || "").includes("50") &&
+          String(resGqlBadScore.results[0]?.error || "").includes("63"),
+        `Lỗi Test 2b phải báo rõ lệch điểm 50 vs 63, nhận được: ${resGqlBadScore.results[0]?.error}`
+      );
+
+      // --- Regression Test 2c: All 3 modal-reopen attempts fail, GraphQL returns mismatched note -> FAIL CLOSED ---
+      seedS6Submission("SUB_S6_2C", 63, s6FeedbackHtml);
+      gqlCallCount = 0;
+      gqlSubPayload = {
+        id: "SUB_S6_2C",
+        classId: s6LmsClassId,
+        lessonId: s6LessonId,
+        studentUid: s6StudentUid,
+        status: "MARKED",
+        score: 63,
+        note: "<p>Nhận xét bị sai lệch hoàn toàn trên máy chủ LMS.</p>",
+      };
+      await renderS6Board({ subId: "SUB_S6_2C", failReopenAttempts: 99 });
+      const resGqlBadNote = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_2C",
+      });
+      assert.equal(resGqlBadNote.verifiedCount, 0, "Test 2c: lệch nhận xét tuyệt đối KHÔNG được VERIFIED");
+      assert.equal(resGqlBadNote.failedCount, 1);
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2C")?.status, "FAILED");
+
+      // --- Regression Test 2d: All 3 modal-reopen attempts fail, GraphQL returns wrong lessonId -> FAIL CLOSED ---
+      seedS6Submission("SUB_S6_2D", 63, s6FeedbackHtml);
+      gqlCallCount = 0;
+      gqlSubPayload = {
+        id: "SUB_S6_2D",
+        classId: s6LmsClassId,
+        lessonId: "COL_WRONG_LESSON",
+        studentUid: s6StudentUid,
+        status: "MARKED",
+        score: 63,
+        note: s6FeedbackHtml,
+      };
+      await renderS6Board({ subId: "SUB_S6_2D", failReopenAttempts: 99 });
+      const resGqlBadLesson = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_2D",
+      });
+      assert.equal(resGqlBadLesson.verifiedCount, 0, "Test 2d: lệch lessonId tuyệt đối KHÔNG được VERIFIED");
+      assert.equal(resGqlBadLesson.failedCount, 1);
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2D")?.status, "FAILED");
+
+      // --- Regression Test 2e: #tabpanel-3 cell text did NOT update (--/100) -> MUST FAIL BEFORE GraphQL fallback ---
+      seedS6Submission("SUB_S6_2E", 63, s6FeedbackHtml);
+      gqlCallCount = 0;
+      gqlSubPayload = {
+        id: "SUB_S6_2E",
+        classId: s6LmsClassId,
+        lessonId: s6LessonId,
+        studentUid: s6StudentUid,
+        status: "MARKED",
+        score: 63,
+        note: s6FeedbackHtml,
+      };
+      await renderS6Board({ subId: "SUB_S6_2E", failReopenAttempts: 99, skipCellScoreUpdate: true });
+      const resCellMismatch = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_2E",
+      });
+      assert.equal(resCellMismatch.verifiedCount, 0, "Test 2e: ô #tabpanel-3 chưa khớp 63/100 tuyệt đối không được VERIFIED");
+      assert.equal(resCellMismatch.failedCount, 1);
+      assert.equal(gqlCallCount, 0, "Test 2e: không được gọi GraphQL fallback khi ô #tabpanel-3 chưa khớp điểm");
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2E")?.status, "FAILED");
+
+      // --- Regression Test 3: ANSI escape codes (\x1b[2m...\x1b[22m) stripped cleanly from result.error, SQLite errorMessage & job_logs ---
+      process.env.MINDX_LMS_API_READ = "false";
+      seedS6Submission("SUB_S6_3A", 63, s6FeedbackHtml);
+      await renderS6Board({ subId: "SUB_S6_3A", failReopenAttempts: 99 });
+      const resRealTimeoutAnsi = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_3A",
+      });
+      assert.equal(resRealTimeoutAnsi.failedCount, 1);
+      const realTimeoutErr = String(resRealTimeoutAnsi.results[0]?.error || "");
+      const realTimeoutDbErr = String(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_3A")?.errorMessage || "");
+      assert.ok(realTimeoutErr.length > 0 && realTimeoutDbErr.length > 0);
+      assert.equal(/\x1b/.test(realTimeoutErr), false, `Test 3a: result.error không được chứa ANSI ESC: ${JSON.stringify(realTimeoutErr)}`);
+      assert.equal(/\x1b/.test(realTimeoutDbErr), false, `Test 3a: SQLite errorMessage không được chứa ANSI ESC: ${JSON.stringify(realTimeoutDbErr)}`);
+      assert.equal(realTimeoutErr.includes("[2m") || realTimeoutErr.includes("[22m"), false);
+
+      // Also inject an explicit Playwright error containing \x1b[2m...\x1b[22m to guarantee stripping even when TTY color is off
+      seedS6Submission("SUB_S6_3B", 63, s6FeedbackHtml);
+      const origEnsureClean = LmsHelpers.ensureCleanDialogAndToast;
+      LmsHelpers.ensureCleanDialogAndToast = async () => {
+        throw new Error(
+          "locator.waitFor: Timeout 6000ms exceeded.\nCall log:\n\x1b[2m  - waiting for locator('.MuiDialog-paper[role=\"dialog\"]').last() to be visible\x1b[22m\n"
+        );
+      };
+      try {
+        const resInjectedAnsi = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: s6Class,
+          classCode: s6Class,
+          sessionId: s6Sess5,
+          lessonId: s6LessonId,
+          lessonKind: "CHECKPOINT",
+          submissionId: "SUB_S6_3B",
+        });
+        assert.equal(resInjectedAnsi.failedCount, 1);
+        const injErr = String(resInjectedAnsi.results[0]?.error || "");
+        const injDbErr = String(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_3B")?.errorMessage || "");
+        assert.equal(/\x1b/.test(injErr), false, `Test 3b: result.error còn sót ANSI: ${JSON.stringify(injErr)}`);
+        assert.equal(/\x1b/.test(injDbErr), false, `Test 3b: SQLite errorMessage còn sót ANSI: ${JSON.stringify(injDbErr)}`);
+        assert.equal(injErr.includes("[2m") || injErr.includes("[22m"), false);
+        assert.equal(injDbErr.includes("[2m") || injDbErr.includes("[22m"), false);
+        assert.ok(injErr.includes("Timeout 6000ms exceeded") && injDbErr.includes("waiting for locator"));
+        const errLogs = jobLogRepo.getRecentLogs(10).filter((l) => l.submissionId === "SUB_S6_3B" && l.level === "ERROR");
+        assert.ok(errLogs.length > 0 && !/\x1b/.test(errLogs[0].message), "Test 3b: job_logs ERROR cũng phải sạch ANSI");
+      } finally {
+        LmsHelpers.ensureCleanDialogAndToast = origEnsureClean;
+      }
+    } finally {
+      if (prevApiReadEnv === undefined) {
+        delete process.env.MINDX_LMS_API_READ;
+      } else {
+        process.env.MINDX_LMS_API_READ = prevApiReadEnv;
+      }
+      setLmsBootstrapHandlerForTest(null);
+      setLmsHttpTransportForTest(null);
+      bm.getPage = origBmGetPageS6;
+      authService.ensureAuthenticated = origAuthS6;
+      LmsHelpers.openClassDrawer = origOpenDrawerS6;
+      LmsHelpers.switchDrawerTab = origSwitchTabS6;
+      await s6Ctx.close();
+    }
+    console.log("  -> [HW394-08] PASS");
+
+    console.log("\n✅ TOÀN BỘ 8/8 NHÓM KIỂM THỬ v3.9.4+ PASS!");
   } catch (err) {
     console.error("❌ KIỂM THỬ THẤT BẠI:", err);
     if (serverLogs.length > 0) {
@@ -1978,6 +2531,7 @@ async function main() {
     }
     process.exitCode = 1;
   } finally {
+    setLmsBootstrapHandlerForTest(null);
     setLmsHttpTransportForTest(null);
     if (browser) await browser.close().catch(() => {});
     killProcessTree(nextServer);

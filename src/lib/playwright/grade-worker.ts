@@ -26,6 +26,7 @@ import {
   resolveTargetMatrixColumn,
   stripMindxUploadTimestampPrefix,
 } from "../checkpoint/checkpoint-column-resolver";
+import { isQueueStoppedError, lmsHttpClient } from "../lms/lms-http-client";
 
 export interface GradeWorkerOptions {
   classId: string;
@@ -56,6 +57,10 @@ export interface GradeWorkerBatchResult {
   verifiedCount: number;
   failedCount: number;
   results: GradeWorkerItemResult[];
+}
+
+export function stripAnsiCodes(text: string): string {
+  return String(text || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 }
 
 function stripHtmlToComparableText(raw?: string | null): string {
@@ -593,45 +598,179 @@ export class HomeworkGradeWorker {
               });
             };
 
-            let scannedRows = await tagAndScanLmsRows().catch(() => []);
-            let matchingRows = scannedRows.filter(
-              (r) => normalizeVietnameseName(r.startText) === targetNormName
-            );
-            if (matchingRows.length === 0) {
-              await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
-              await LmsHelpers.switchDrawerTab(page, SELECTORS.tabs.grading).catch(() => {});
-              await page.waitForTimeout?.(500);
-              scannedRows = await tagAndScanLmsRows().catch(() => []);
-              matchingRows = scannedRows.filter(
+            const dismissLmsToasts = async () => {
+              await interceptor.dismissForbiddenToast().catch(() => {});
+              try {
+                const toastCloseSelector = [
+                  '.MuiSnackbar-root button[aria-label*="close" i]',
+                  '.MuiSnackbar-root button[title*="close" i]',
+                  '.MuiSnackbar-root button:has(svg[data-testid="CloseIcon"])',
+                  '.notistack-SnackbarContainer button[aria-label*="close" i]',
+                  '.notistack-SnackbarContainer button[title*="close" i]',
+                  '.notistack-SnackbarContainer button:has(svg[data-testid="CloseIcon"])',
+                  '.SnackbarContainer-root button[aria-label*="close" i]',
+                  '.SnackbarContainer-root button[title*="close" i]',
+                  '.SnackbarContainer-root button:has(svg[data-testid="CloseIcon"])',
+                  '.ant-notification-notice .ant-notification-notice-close',
+                ].join(", ");
+                for (let attempt = 0; attempt < 5; attempt++) {
+                  const closeBtns = page.locator(toastCloseSelector);
+                  const cnt = await closeBtns.count().catch(() => 0);
+                  if (cnt === 0) break;
+                  let clickedOne = false;
+                  const maxScan = Math.min(cnt, 5);
+                  for (let i = 0; i < maxScan; i++) {
+                    const candidate = closeBtns.nth(i);
+                    if (await candidate.isVisible().catch(() => false)) {
+                      await candidate.click({ force: true, timeout: 1000 }).catch(() => {});
+                      clickedOne = true;
+                      break;
+                    }
+                  }
+                  if (!clickedOne) break;
+                  await page.waitForTimeout?.(100);
+                  const nextCnt = await closeBtns.count().catch(() => 0);
+                  if (nextCnt >= cnt) break;
+                }
+              } catch {}
+            };
+
+            const centerScrollElement = async (loc: any) => {
+              if (typeof loc?.evaluate === "function") {
+                await loc
+                  .evaluate(
+                    (el: Element) => {
+                      el.scrollIntoView?.({ block: "center", inline: "center" });
+                    },
+                    undefined,
+                    { timeout: 2000 }
+                  )
+                  .catch(() => {});
+              }
+              await loc.scrollIntoViewIfNeeded?.({ timeout: 2000 }).catch(() => {});
+            };
+
+            const actionBtnSelector = SELECTORS.grading.lmsTabPanel3.cellActionBtn;
+
+            const locateTargetRowAndCell = async (locateOpts?: {
+              allowTabSwitchOnMiss?: boolean;
+              errorPrefix?: string;
+            }): Promise<{
+              row: { idx: number; startText: string; cellCount: number };
+              rowLocator: any;
+              cellLocator: any;
+            }> => {
+              const errPrefix = locateOpts?.errorPrefix ? `${locateOpts.errorPrefix}: ` : "";
+              let scannedRows = await tagAndScanLmsRows().catch(() => []);
+              let matchingRows = scannedRows.filter(
                 (r) => normalizeVietnameseName(r.startText) === targetNormName
               );
-            }
+              if (matchingRows.length === 0 && locateOpts?.allowTabSwitchOnMiss) {
+                await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+                await LmsHelpers.switchDrawerTab(page, SELECTORS.tabs.grading).catch(() => {});
+                await page.waitForTimeout?.(500);
+                scannedRows = await tagAndScanLmsRows().catch(() => []);
+                matchingRows = scannedRows.filter(
+                  (r) => normalizeVietnameseName(r.startText) === targetNormName
+                );
+              }
 
-            if (matchingRows.length === 0) {
-              throw new Error(
-                `Không tìm thấy dòng của học viên '${fullName}' (${stuId}) trên bảng Chấm bài (#tabpanel-3) lớp ${classCode}.`
-              );
-            }
-            if (matchingRows.length > 1) {
-              throw new Error(
-                `Phát hiện ${matchingRows.length} dòng trùng tên '${fullName}' trên bảng Chấm bài (#tabpanel-3). Đã chặn thao tác để tránh chấm nhầm!`
-              );
-            }
+              if (matchingRows.length === 0) {
+                throw new Error(
+                  `${errPrefix}Không tìm thấy dòng của học viên '${fullName}' (${stuId}) trên bảng Chấm bài (#tabpanel-3) lớp ${classCode}.`
+                );
+              }
+              if (matchingRows.length > 1) {
+                throw new Error(
+                  `${errPrefix}Phát hiện ${matchingRows.length} dòng trùng tên '${fullName}' trên bảng Chấm bài (#tabpanel-3). Đã chặn thao tác để tránh chấm nhầm!`
+                );
+              }
 
-            const matchedRow = matchingRows[0];
-            if (
-              colIndex + 1 >= matchedRow.cellCount ||
-              (expectedTotalColumns > 0 && matchedRow.cellCount !== expectedTotalColumns + 1)
-            ) {
-              throw new Error(
-                `Số cột trên DOM #tabpanel-3 (${matchedRow.cellCount - 1} cột bài tập) không khớp với bảng điểm lớp ${classCode} (cần truy cập cột index=${colIndex}, tổng=${expectedTotalColumns}). Vui lòng bấm Quét lại điểm LMS.`
-              );
-            }
+              const matchedRow = matchingRows[0];
+              if (
+                colIndex + 1 >= matchedRow.cellCount ||
+                (expectedTotalColumns > 0 && matchedRow.cellCount !== expectedTotalColumns + 1)
+              ) {
+                throw new Error(
+                  `${errPrefix}Số cột trên DOM #tabpanel-3 (${matchedRow.cellCount - 1} cột bài tập) không khớp với bảng điểm lớp ${classCode} (cần truy cập cột index=${colIndex}, tổng=${expectedTotalColumns}). Vui lòng bấm Quét lại điểm LMS.`
+                );
+              }
 
-            const lmsCell = context
-              .locator(`[data-mindx-sub-row-idx="${matchedRow.idx}"] > div`)
-              .nth(colIndex + 1);
-            await lmsCell.scrollIntoViewIfNeeded().catch(() => {});
+              const rowLocator = context
+                .locator(`[data-mindx-sub-row-idx="${matchedRow.idx}"]`)
+                .first();
+              const cellLocator = context
+                .locator(`[data-mindx-sub-row-idx="${matchedRow.idx}"] > div`)
+                .nth(colIndex + 1);
+              return { row: matchedRow, rowLocator, cellLocator };
+            };
+
+            const ensureCellExpanded = async (
+              rowLocator: any,
+              cellLocator: any,
+              expandOpts?: { waitBeforeFirstClickMs?: number }
+            ): Promise<number> => {
+              let count = await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+              if (count > 0) return count;
+
+              if (expandOpts?.waitBeforeFirstClickMs && expandOpts.waitBeforeFirstClickMs > 0) {
+                await page.waitForTimeout?.(expandOpts.waitBeforeFirstClickMs);
+                count = await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+                if (count > 0) return count;
+              }
+
+              await dismissLmsToasts();
+              await centerScrollElement(cellLocator);
+              await cellLocator.click({ force: true, timeout: 4500 }).catch(() => {});
+              await page.waitForTimeout?.(350);
+              count = await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+              if (count > 0) return count;
+
+              // Retry after clearing overlays via row expand chevron (ExpandMoreIcon ONLY) or cell click
+              await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+              await dismissLmsToasts();
+
+              const expandMoreChevron = rowLocator
+                .locator("> div")
+                .first()
+                .locator('svg[data-testid="ExpandMoreIcon"]')
+                .first();
+              if ((await expandMoreChevron.count().catch(() => 0)) > 0) {
+                const isChevronVis = await expandMoreChevron.isVisible().catch(() => false);
+                if (isChevronVis) {
+                  await centerScrollElement(expandMoreChevron);
+                  await expandMoreChevron.click({ force: true, timeout: 3000 }).catch(() => {});
+                  await page.waitForTimeout?.(400);
+                  count = await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+                  if (count > 0) return count;
+                }
+              }
+
+              await centerScrollElement(cellLocator);
+              await cellLocator.click({ force: true, timeout: 4500 }).catch(() => {});
+              await page.waitForTimeout?.(400);
+              count = await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+              if (count > 0) return count;
+
+              if (typeof cellLocator?.evaluate === "function") {
+                await cellLocator
+                  .evaluate(
+                    (el: HTMLElement) => {
+                      el.click?.();
+                    },
+                    undefined,
+                    { timeout: 3000 }
+                  )
+                  .catch(() => {});
+                await page.waitForTimeout?.(350);
+              }
+              return await cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+            };
+
+            const initialLocated = await locateTargetRowAndCell({ allowTabSwitchOnMiss: true });
+            const lmsRowLocator = initialLocated.rowLocator;
+            const lmsCell = initialLocated.cellLocator;
+            await centerScrollElement(lmsCell);
 
             const preExpandText = (await lmsCell.innerText().catch(() => ""))
               .replace(/\s+/g, " ")
@@ -646,20 +785,7 @@ export class HomeworkGradeWorker {
               );
             }
 
-            const actionBtnSelector = SELECTORS.grading.lmsTabPanel3.cellActionBtn;
-            if ((await lmsCell.locator(actionBtnSelector).count().catch(() => 0)) === 0) {
-              await lmsCell.click({ force: true });
-              await page.waitForTimeout?.(350);
-              if ((await lmsCell.locator(actionBtnSelector).count().catch(() => 0)) === 0) {
-                await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
-                await lmsCell.scrollIntoViewIfNeeded().catch(() => {});
-                await lmsCell.click({ force: true });
-                await page.waitForTimeout?.(400);
-              }
-            }
-
-            const actionBtns = lmsCell.locator(actionBtnSelector);
-            const actionBtnCount = await actionBtns.count().catch(() => 0);
+            const actionBtnCount = await ensureCellExpanded(lmsRowLocator, lmsCell);
             if (actionBtnCount === 0) {
               const curCellTxt = (await lmsCell.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
               throw new Error(
@@ -738,22 +864,116 @@ export class HomeworkGradeWorker {
             const lmsDialogSelector = SELECTORS.grading.lmsTabPanel3.dialog;
             let lmsDialog = page.locator(lmsDialogSelector).last();
 
-            const openTaskModalAt = async (btnIndex: number) => {
-              const btn = actionBtns.nth(btnIndex);
-              await btn.scrollIntoViewIfNeeded().catch(() => {});
-              await btn.click({ force: true });
-              await page.waitForTimeout?.(350);
-              lmsDialog = page.locator(lmsDialogSelector).last();
+            const openTaskModalResilient = async (
+              btnIndex: number,
+              initialCell?: any
+            ): Promise<any> => {
+              const resolveRefreshedButton = async (): Promise<any> => {
+                const located = await locateTargetRowAndCell();
+                let count = await located.cellLocator.locator(actionBtnSelector).count().catch(() => 0);
+                if (count === 0) {
+                  count = await ensureCellExpanded(located.rowLocator, located.cellLocator);
+                }
+                if (count === 0) {
+                  throw new Error(
+                    `Không tìm thấy nút Chấm bài/Chỉnh sửa (Mark/Update) cho '${fullName}' sau khi mở rộng ô #tabpanel-3.`
+                  );
+                }
+                if (btnIndex < 0 || btnIndex >= count) {
+                  throw new Error(
+                    `Chỉ số nút bài thực hành (${btnIndex + 1}) vượt quá số nút hiện có (${count}) của '${fullName}' trên #tabpanel-3.`
+                  );
+                }
+                return located.cellLocator.locator(actionBtnSelector).nth(btnIndex);
+              };
+
+              let lastErr: unknown = null;
+
+              // Attempt 1: Dismiss toasts + center-scroll + Playwright force click + wait visible (4500ms)
               try {
-                await lmsDialog.waitFor({ state: "visible", timeout: 6000 });
-              } catch {
-                await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
-                await btn.scrollIntoViewIfNeeded().catch(() => {});
-                await btn.click({ force: true });
+                if ((process as any).__mindxQueueStopped === true) {
+                  throw new Error("QUEUE_STOPPED: Tác vụ đã bị dừng khẩn cấp (Stop Bot).");
+                }
+                await dismissLmsToasts();
+                let btn1: any;
+                if (initialCell) {
+                  const cnt1 = await initialCell.locator(actionBtnSelector).count().catch(() => 0);
+                  if (btnIndex >= 0 && btnIndex < cnt1) {
+                    btn1 = initialCell.locator(actionBtnSelector).nth(btnIndex);
+                  } else {
+                    btn1 = await resolveRefreshedButton();
+                  }
+                } else {
+                  btn1 = await resolveRefreshedButton();
+                }
+                await centerScrollElement(btn1);
+                await btn1.click({ force: true, timeout: 4500 });
                 await page.waitForTimeout?.(350);
-                lmsDialog = page.locator(lmsDialogSelector).last();
-                await lmsDialog.waitFor({ state: "visible", timeout: 6000 });
+                const dlg1 = page.locator(lmsDialogSelector).last();
+                await dlg1.waitFor({ state: "visible", timeout: 4500 });
+                return dlg1;
+              } catch (err1: unknown) {
+                if (isQueueStoppedError(err1) || (process as any).__mindxQueueStopped === true) {
+                  throw err1;
+                }
+                lastErr = err1;
               }
+
+              // Attempt 2: Clean stale dialog/toasts + re-scan rows & re-expand cell if needed + center-scroll + force click (4500ms)
+              try {
+                await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+                await dismissLmsToasts();
+                const btn2 = await resolveRefreshedButton();
+                await centerScrollElement(btn2);
+                await btn2.click({ force: true, timeout: 4500 });
+                await page.waitForTimeout?.(350);
+                const dlg2 = page.locator(lmsDialogSelector).last();
+                await dlg2.waitFor({ state: "visible", timeout: 4500 });
+                return dlg2;
+              } catch (err2: unknown) {
+                if (isQueueStoppedError(err2) || (process as any).__mindxQueueStopped === true) {
+                  throw err2;
+                }
+                lastErr = err2;
+              }
+
+              // Attempt 3: Clean stale dialog/toasts + re-locate refreshed button + center-scroll + direct DOM .click() (6000ms)
+              try {
+                await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+                await dismissLmsToasts();
+                const btn3 = await resolveRefreshedButton();
+                await centerScrollElement(btn3);
+                if (typeof (btn3 as any).evaluate === "function") {
+                  await btn3.evaluate(
+                    (el: HTMLElement) => {
+                      el.click();
+                    },
+                    undefined,
+                    { timeout: 4500 }
+                  );
+                } else {
+                  await btn3.click({ force: true, timeout: 4500 });
+                }
+                await page.waitForTimeout?.(350);
+                const dlg3 = page.locator(lmsDialogSelector).last();
+                await dlg3.waitFor({ state: "visible", timeout: 6000 });
+                return dlg3;
+              } catch (err3: unknown) {
+                if (isQueueStoppedError(err3) || (process as any).__mindxQueueStopped === true) {
+                  throw err3;
+                }
+                lastErr = err3;
+              }
+
+              const rawMsg =
+                lastErr instanceof Error
+                  ? lastErr.message
+                  : String(lastErr ?? "Timeout mở modal chấm bài trên LMS");
+              throw new Error(stripAnsiCodes(rawMsg).trim());
+            };
+
+            const openTaskModalAt = async (btnIndex: number) => {
+              lmsDialog = await openTaskModalResilient(btnIndex, lmsCell);
             };
 
             const preferredBtnIdx =
@@ -1132,145 +1352,332 @@ export class HomeworkGradeWorker {
               );
             }
 
-            // 6. Read-after-Write DOM Verification (Expanded Cell + Re-opened Modal)
+            // 6. Read-after-Write DOM Verification (Expanded Cell + Re-opened Modal, with strict GraphQL fallback)
             await lmsDialog.waitFor({ state: "hidden", timeout: 4000 }).catch(() => {});
             await page.waitForTimeout?.(350);
-            await interceptor.dismissForbiddenToast();
+            await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+            await dismissLmsToasts();
 
-            const verifyRows = await tagAndScanLmsRows().catch(() => []);
-            const verifyRow = verifyRows.find(
-              (r) => normalizeVietnameseName(r.startText) === targetNormName
-            );
-            if (!verifyRow) {
-              throw new Error(
-                `Read-after-Write thất bại: Không tìm thấy lại dòng của '${fullName}' trên #tabpanel-3.`
-              );
-            }
-            const verifyCell = context
-              .locator(`[data-mindx-sub-row-idx="${verifyRow.idx}"] > div`)
-              .nth(colIndex + 1);
-            await verifyCell.scrollIntoViewIfNeeded().catch(() => {});
+            const locateAndReadVerifyCell = async () => {
+              let located = await locateTargetRowAndCell({
+                errorPrefix: "Read-after-Write thất bại",
+              });
+              await centerScrollElement(located.cellLocator);
 
-            if ((await verifyCell.locator(actionBtnSelector).count().catch(() => 0)) === 0) {
-              await verifyCell.click({ force: true });
-              await page.waitForTimeout?.(350);
-            }
+              // Tolerate momentary React re-render / collapse right after Save (~500ms)
+              let btnCount = await located.cellLocator
+                .locator(actionBtnSelector)
+                .count()
+                .catch(() => 0);
+              if (btnCount === 0) {
+                btnCount = await ensureCellExpanded(located.rowLocator, located.cellLocator, {
+                  waitBeforeFirstClickMs: 250,
+                });
+              }
+              if (btnCount === 0) {
+                await page.waitForTimeout?.(250);
+                located = await locateTargetRowAndCell({
+                  errorPrefix: "Read-after-Write thất bại",
+                });
+                btnCount = await ensureCellExpanded(located.rowLocator, located.cellLocator);
+              }
+              if (btnCount === 0) {
+                const curVerifyTxt = (await located.cellLocator.innerText().catch(() => ""))
+                  .replace(/\s+/g, " ")
+                  .trim();
+                throw new Error(
+                  `Read-after-Write thất bại cho '${fullName}': Không tìm thấy nút Update/Mark khả dụng trên #tabpanel-3 sau khi lưu (ô hiện tại: '${curVerifyTxt}').`
+                );
+              }
+              if (selectedBtnIdx < 0 || selectedBtnIdx >= btnCount) {
+                throw new Error(
+                  `Read-after-Write thất bại cho '${fullName}': Chỉ số bài thực hành (${selectedBtnIdx + 1}) vượt quá số nút hiển thị (${btnCount}) trên #tabpanel-3.`
+                );
+              }
 
-            const verifyBtns = verifyCell.locator(actionBtnSelector);
-            const verifyBtnCount = await verifyBtns.count().catch(() => 0);
-            const verifyBtnIdx = selectedBtnIdx < verifyBtnCount ? selectedBtnIdx : 0;
-
-            let verifyItemScope: any = verifyCell;
-            if (verifyBtnCount > 1) {
-              const targetBtn = verifyBtns.nth(verifyBtnIdx);
-              for (const relUp of ["..", "../..", "../../.."]) {
-                const anc = targetBtn.locator(relUp);
-                if ((await anc.count().catch(() => 0)) === 0) continue;
-                const ancBtns = await anc.locator(actionBtnSelector).count().catch(() => 0);
-                const ancText = (await anc.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
-                if (
-                  ancBtns === 1 &&
-                  /\d+\s*\/\s*100|--\s*\/\s*100|redo|làm\s*lại/i.test(ancText)
-                ) {
-                  verifyItemScope = anc;
-                  break;
+              const btns = located.cellLocator.locator(actionBtnSelector);
+              const btnIdx = selectedBtnIdx;
+              let itemScope: any = located.cellLocator;
+              if (btnCount > 1) {
+                const targetBtn = btns.nth(btnIdx);
+                for (const relUp of ["..", "../..", "../../.."]) {
+                  const anc = targetBtn.locator(relUp);
+                  if ((await anc.count().catch(() => 0)) === 0) continue;
+                  const ancBtns = await anc.locator(actionBtnSelector).count().catch(() => 0);
+                  const ancText = (await anc.innerText().catch(() => ""))
+                    .replace(/\s+/g, " ")
+                    .trim();
+                  if (
+                    ancBtns === 1 &&
+                    /\d+\s*\/\s*100|--\s*\/\s*100|redo|làm\s*lại/i.test(ancText)
+                  ) {
+                    itemScope = anc;
+                    break;
+                  }
                 }
               }
+
+              const cellText = (await itemScope.innerText().catch(() => ""))
+                .replace(/\s+/g, " ")
+                .trim();
+              return { verifyCell: located.cellLocator, verifyBtnIdx: btnIdx, verifyCellText: cellText };
+            };
+
+            const isVerifyCellTextMatched = (cellText: string): boolean => {
+              if (decision === "REDO") {
+                return /redo\s*requested|đã\s*yêu\s*cầu\s*làm\s*lại|làm\s*lại/i.test(cellText);
+              }
+              const scoreRegex = new RegExp(`(^|[^0-9-])${intScore}\\s*\\/\\s*100([^0-9]|$)`, "i");
+              return (
+                scoreRegex.test(cellText) &&
+                !/--\s*\/\s*100|not\s*submit|chưa\s*nộp/i.test(cellText)
+              );
+            };
+
+            let verifyState = await locateAndReadVerifyCell();
+            if (!isVerifyCellTextMatched(verifyState.verifyCellText)) {
+              await page.waitForTimeout?.(350);
+              verifyState = await locateAndReadVerifyCell();
             }
 
-            const verifyCellText = (await verifyItemScope.innerText().catch(() => ""))
-              .replace(/\s+/g, " ")
-              .trim();
-            if (decision === "REDO") {
-              if (!/redo\s*requested|đã\s*yêu\s*cầu\s*làm\s*lại|làm\s*lại/i.test(verifyCellText)) {
+            if (!isVerifyCellTextMatched(verifyState.verifyCellText)) {
+              if (decision === "REDO") {
                 throw new Error(
-                  `Read-after-Write thất bại cho '${fullName}': Ô bài nộp đọc lại là '${verifyCellText}' (mong đợi Redo Requested).`
+                  `Read-after-Write thất bại cho '${fullName}': Ô bài nộp đọc lại là '${verifyState.verifyCellText}' (mong đợi Redo Requested).`
                 );
               }
-            } else {
-              const scoreRegex = new RegExp(`(^|[^0-9-])${intScore}\\s*\\/\\s*100([^0-9]|$)`, "i");
+              throw new Error(
+                `Read-after-Write thất bại cho '${fullName}': Ô điểm trên #tabpanel-3 đọc lại là '${verifyState.verifyCellText}', không khớp '${intScore}/100'.`
+              );
+            }
+
+            const { verifyCell, verifyBtnIdx } = verifyState;
+
+            // Re-open Update modal (3 resilient attempts) to verify persisted radio, score, and ReactQuill note
+            let readbackModal: any = null;
+            let modalReopenError: unknown = null;
+            try {
+              readbackModal = await openTaskModalResilient(verifyBtnIdx, verifyCell);
+            } catch (reopenErr: unknown) {
+              if (isQueueStoppedError(reopenErr) || (process as any).__mindxQueueStopped === true) {
+                throw reopenErr;
+              }
+              modalReopenError = reopenErr;
+            }
+
+            if (readbackModal && !modalReopenError) {
+              const readbackModalText = (await readbackModal.innerText().catch(() => "")).trim();
               if (
-                !scoreRegex.test(verifyCellText) ||
-                /--\s*\/\s*100|not\s*submit|chưa\s*nộp/i.test(verifyCellText)
+                !readbackModalText.toUpperCase().includes(classCode) ||
+                !normalizeVietnameseName(readbackModalText).includes(targetNormName)
+              ) {
+                await page.keyboard?.press?.("Escape").catch(() => {});
+                throw new Error(
+                  `Read-after-Write thất bại: Modal đọc lại không khớp định danh '${classCode}' / '${fullName}'.`
+                );
+              }
+
+              const readbackRadio = readbackModal.locator(lmsRadioSelector).first();
+              if (typeof (readbackRadio as any).isChecked === "function") {
+                const checked = await (readbackRadio as any).isChecked().catch(() => false);
+                if (!checked) {
+                  await page.keyboard?.press?.("Escape").catch(() => {});
+                  throw new Error(
+                    `Read-after-Write thất bại: Trạng thái lựa chọn (${decision}) trên Modal LMS không được lưu.`
+                  );
+                }
+              }
+
+              if (decision === "GRADE") {
+                const readbackScoreInput = readbackModal
+                  .locator(SELECTORS.grading.lmsTabPanel3.scoreInput)
+                  .first();
+                const persistedScore = String(
+                  await readbackScoreInput.inputValue().catch(() => "")
+                ).trim();
+                if (persistedScore !== String(intScore)) {
+                  await page.keyboard?.press?.("Escape").catch(() => {});
+                  throw new Error(
+                    `Read-after-Write thất bại: Điểm lưu trên Modal LMS ('${persistedScore}') không khớp '${intScore}'.`
+                  );
+                }
+              }
+
+              const readbackQuill = readbackModal
+                .locator(SELECTORS.grading.lmsTabPanel3.quillEditor)
+                .first();
+              const persistedNoteRaw = await readbackQuill.innerText().catch(() => "");
+              if (
+                !doesNormalizedNoteMatch({
+                  actualRaw: persistedNoteRaw,
+                  expectedHtml: freshRecord.feedbackHtml || "",
+                  expectedPlainLines: plainNote,
+                  actualIsPlainEditorText: true,
+                })
+              ) {
+                const persistedNote = normalizePlainEditorText(persistedNoteRaw);
+                await page.keyboard?.press?.("Escape").catch(() => {});
+                throw new Error(
+                  `Read-after-Write thất bại: Nhận xét lưu trên Modal LMS ('${persistedNote}') không khớp bản đã duyệt.`
+                );
+              }
+
+              const exitBtn = readbackModal
+                .locator(SELECTORS.grading.lmsTabPanel3.exitButton)
+                .first();
+              if ((await exitBtn.count().catch(() => 0)) > 0) {
+                await exitBtn.click({ force: true }).catch(() => {});
+              } else {
+                await page.keyboard?.press?.("Escape").catch(() => {});
+              }
+              await page.waitForTimeout?.(200);
+              await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
+            } else {
+              // Strict fail-closed Live GraphQL Read-after-Write fallback ONLY after:
+              // 1) MarkStudentSubmission/RequestRedoSubmission already returned verified HTTP 200
+              // 2) #tabpanel-3 cell already displayed the matching score / Redo Requested
+              // 3) All 3 resilient attempts to re-open the Update modal timed out
+              await LmsHelpers.ensureCleanDialogAndToast(page, interceptor).catch(() => {});
+              const cleanReopenErr = stripAnsiCodes(
+                modalReopenError instanceof Error
+                  ? modalReopenError.message
+                  : String(modalReopenError ?? "Timeout mở lại modal Update")
+              ).trim();
+              const canUseGqlReadback =
+                Boolean(expectedLmsClassId) &&
+                String(process.env.MINDX_LMS_API_READ ?? "").trim().toLowerCase() !== "false";
+
+              if (!canUseGqlReadback) {
+                throw new Error(
+                  `Read-after-Write thất bại: Không mở lại được modal Update của '${fullName}' sau 3 lần thử (${cleanReopenErr}).`
+                );
+              }
+
+              let subRes: { submissionGqlData: any | null; error?: string };
+              try {
+                subRes = await lmsHttpClient.findStudentSubmissionByClass(
+                  "TEACHER",
+                  expectedLmsClassId,
+                  { timeoutMs: 12000 }
+                );
+              } catch (gqlErr: unknown) {
+                if (isQueueStoppedError(gqlErr)) throw gqlErr;
+                const cleanGqlErr = stripAnsiCodes(
+                  gqlErr instanceof Error ? gqlErr.message : String(gqlErr)
+                ).trim();
+                throw new Error(
+                  `Read-after-Write thất bại: Không mở lại được modal Update (${cleanReopenErr}) và kiểm tra GraphQL dự phòng lỗi (${cleanGqlErr}).`
+                );
+              }
+
+              if (subRes.error) {
+                throw new Error(
+                  `Read-after-Write thất bại: Không mở lại được modal Update (${cleanReopenErr}) và GraphQL FindStudentSubmissionByClass báo lỗi (${stripAnsiCodes(subRes.error)}).`
+                );
+              }
+
+              const gqlSubmissions = Array.isArray(subRes.submissionGqlData?.submissions)
+                ? subRes.submissionGqlData.submissions
+                : null;
+              if (!gqlSubmissions) {
+                throw new Error(
+                  `Read-after-Write thất bại: Không mở lại được modal Update (${cleanReopenErr}) và GraphQL không trả về danh sách submissions hợp lệ.`
+                );
+              }
+
+              const matchedSubs = gqlSubmissions.filter(
+                (s: any) => s && typeof s === "object" && String(s.id || "").trim() === subId
+              );
+              if (matchedSubs.length !== 1) {
+                throw new Error(
+                  `Read-after-Write thất bại: Không mở lại được modal Update (${cleanReopenErr}) và GraphQL tìm thấy ${matchedSubs.length} bản ghi khớp submissionId='${subId}'.`
+                );
+              }
+
+              const persistedSub = matchedSubs[0];
+              const effectiveExpectedStudentUid =
+                expectedStudentUid ||
+                (returnedSub.studentUid ? String(returnedSub.studentUid).trim() : "");
+
+              if (persistedSub.classId && expectedLmsClassId) {
+                const retCid = String(persistedSub.classId).trim();
+                if (retCid !== expectedLmsClassId && retCid.toUpperCase() !== classId) {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại: classId '${retCid}' không khớp lớp '${classCode}'.`
+                  );
+                }
+              }
+              if (persistedSub.studentUid && effectiveExpectedStudentUid) {
+                const retUid = String(persistedSub.studentUid).trim();
+                if (retUid !== effectiveExpectedStudentUid) {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại: studentUid '${retUid}' không khớp '${effectiveExpectedStudentUid}' của '${fullName}'.`
+                  );
+                }
+              }
+              if (persistedSub.lessonId && expectedLessonId) {
+                const retLid = String(persistedSub.lessonId).trim();
+                if (retLid !== expectedLessonId) {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại: lessonId '${retLid}' không khớp cột '${expectedLessonId}'.`
+                  );
+                }
+              }
+
+              const persistedStatus = String(persistedSub.status || "").trim().toUpperCase();
+              if (decision === "GRADE") {
+                if (persistedStatus !== "MARKED") {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại cho '${fullName}': status='${persistedStatus}' (mong đợi MARKED).`
+                  );
+                }
+                const rawPersistedScore = persistedSub.score;
+                const hasNumericScore =
+                  rawPersistedScore !== null &&
+                  rawPersistedScore !== undefined &&
+                  typeof rawPersistedScore !== "boolean" &&
+                  String(rawPersistedScore).trim() !== "" &&
+                  Number.isFinite(Number(rawPersistedScore));
+                if (!hasNumericScore || Number(rawPersistedScore) !== intScore) {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại cho '${fullName}': score='${String(rawPersistedScore)}' không khớp '${intScore}'.`
+                  );
+                }
+              } else {
+                if (persistedStatus !== "REDO") {
+                  throw new Error(
+                    `Read-after-Write GraphQL thất bại cho '${fullName}': status='${persistedStatus}' (mong đợi REDO).`
+                  );
+                }
+              }
+
+              if (
+                typeof persistedSub.note !== "string" ||
+                !doesNormalizedNoteMatch({
+                  actualRaw: persistedSub.note,
+                  expectedHtml: freshRecord.feedbackHtml || "",
+                  expectedPlainLines: plainNote,
+                  actualIsPlainEditorText: false,
+                })
               ) {
                 throw new Error(
-                  `Read-after-Write thất bại cho '${fullName}': Ô điểm trên #tabpanel-3 đọc lại là '${verifyCellText}', không khớp '${intScore}/100'.`
+                  `Read-after-Write GraphQL thất bại cho '${fullName}': Nhận xét lưu trên server LMS không khớp với bản đã duyệt.`
                 );
               }
-            }
 
-            // Re-open Update modal to verify persisted radio, score, and ReactQuill note
-            await verifyBtns.nth(verifyBtnIdx).click({ force: true });
-            await page.waitForTimeout?.(350);
-            const readbackModal = page.locator(lmsDialogSelector).last();
-            await readbackModal.waitFor({ state: "visible", timeout: 6000 });
-
-            const readbackModalText = (await readbackModal.innerText().catch(() => "")).trim();
-            if (
-              !readbackModalText.toUpperCase().includes(classCode) ||
-              !normalizeVietnameseName(readbackModalText).includes(targetNormName)
-            ) {
-              await page.keyboard?.press?.("Escape").catch(() => {});
-              throw new Error(
-                `Read-after-Write thất bại: Modal đọc lại không khớp định danh '${classCode}' / '${fullName}'.`
-              );
+              jobLogRepo.add({
+                jobId,
+                jobType: "SAVE_HOMEWORK_GRADES",
+                classId,
+                sessionId,
+                studentId: stuId,
+                submissionId: subId,
+                level: "INFO",
+                message: `Read-after-Write: Modal Update không mở lại được sau 3 lần thử (${cleanReopenErr}); đã xác minh thành công qua ô #tabpanel-3 + đọc trực tiếp GraphQL FindStudentSubmissionByClass cho ${fullName} (${
+                  decision === "REDO" ? "Làm lại" : `${intScore}/100`
+                }, submissionId=${subId}).`,
+              });
             }
-
-            const readbackRadio = readbackModal.locator(lmsRadioSelector).first();
-            if (typeof (readbackRadio as any).isChecked === "function") {
-              const checked = await (readbackRadio as any).isChecked().catch(() => false);
-              if (!checked) {
-                await page.keyboard?.press?.("Escape").catch(() => {});
-                throw new Error(
-                  `Read-after-Write thất bại: Trạng thái lựa chọn (${decision}) trên Modal LMS không được lưu.`
-                );
-              }
-            }
-
-            if (decision === "GRADE") {
-              const readbackScoreInput = readbackModal
-                .locator(SELECTORS.grading.lmsTabPanel3.scoreInput)
-                .first();
-              const persistedScore = String(
-                await readbackScoreInput.inputValue().catch(() => "")
-              ).trim();
-              if (persistedScore !== String(intScore)) {
-                await page.keyboard?.press?.("Escape").catch(() => {});
-                throw new Error(
-                  `Read-after-Write thất bại: Điểm lưu trên Modal LMS ('${persistedScore}') không khớp '${intScore}'.`
-                );
-              }
-            }
-
-            const readbackQuill = readbackModal
-              .locator(SELECTORS.grading.lmsTabPanel3.quillEditor)
-              .first();
-            const persistedNoteRaw = await readbackQuill.innerText().catch(() => "");
-            if (
-              !doesNormalizedNoteMatch({
-                actualRaw: persistedNoteRaw,
-                expectedHtml: freshRecord.feedbackHtml || "",
-                expectedPlainLines: plainNote,
-                actualIsPlainEditorText: true,
-              })
-            ) {
-              const persistedNote = normalizePlainEditorText(persistedNoteRaw);
-              await page.keyboard?.press?.("Escape").catch(() => {});
-              throw new Error(
-                `Read-after-Write thất bại: Nhận xét lưu trên Modal LMS ('${persistedNote}') không khớp bản đã duyệt.`
-              );
-            }
-
-            const exitBtn = readbackModal
-              .locator(SELECTORS.grading.lmsTabPanel3.exitButton)
-              .first();
-            if ((await exitBtn.count().catch(() => 0)) > 0) {
-              await exitBtn.click({ force: true }).catch(() => {});
-            } else {
-              await page.keyboard?.press?.("Escape").catch(() => {});
-            }
-            await page.waitForTimeout?.(200);
-            await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
 
             // Final Post-Readback Drift & Conditional Verification Check
             const finalRecordLms = homeworkSubmissionRepo.findBySubmissionId(subId);
@@ -2494,7 +2901,7 @@ export class HomeworkGradeWorker {
             await page.keyboard?.press?.("Escape").catch(() => {});
             throw new Error(
               `Read-after-Write Verification thất bại: Không thể đọc lại nội dung nhận xét trên Modal LMS (${
-                readErr instanceof Error ? readErr.message : String(readErr)
+                stripAnsiCodes(readErr instanceof Error ? readErr.message : String(readErr)).trim()
               }).`
             );
           }
@@ -2555,7 +2962,9 @@ export class HomeworkGradeWorker {
           });
         } catch (itemErr: any) {
           failedCount++;
-          const errMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
+          const errMsg = stripAnsiCodes(
+            itemErr instanceof Error ? itemErr.message : String(itemErr)
+          ).trim();
           const latestAfterErr = homeworkSubmissionRepo.findBySubmissionId(subId);
           if (
             latestAfterErr &&
@@ -2604,7 +3013,7 @@ export class HomeworkGradeWorker {
         results,
       };
     } catch (err: any) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = stripAnsiCodes(err instanceof Error ? err.message : String(err)).trim();
       jobLogRepo.add({
         jobId,
         jobType: "SAVE_HOMEWORK_GRADES",
@@ -2613,7 +3022,17 @@ export class HomeworkGradeWorker {
         level: "ERROR",
         message: `Thất bại khi chạy GradeWorker cho lớp ${classCode}: ${errMsg}`,
       });
-      throw err;
+      if (err instanceof Error) {
+        if (err.message !== errMsg) {
+          try {
+            err.message = errMsg;
+          } catch {
+            throw new Error(errMsg);
+          }
+        }
+        throw err;
+      }
+      throw new Error(errMsg);
     }
   }
 }

@@ -1,5 +1,23 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.5+] - 2026-12-05
+> **Bản vá Nóng `HomeworkGradeWorker` — Gia Cố Mở Modal `#tabpanel-3` 3 Tầng, Fallback Read-after-Write GraphQL Fail-Closed & Lọc Mã Màu ANSI Trong Thông Báo Lỗi — Đạt Kiểm Định Độc Lập `Gemini 4 Neon (XHigh)` Round 1 `VERDICT: GO` (`0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `3/3` bộ kiểm thử liên quan PASS, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
+
+### 🐛 Đã sửa & Gia cố (`v3.9.5+`)
+- **Lọc sạch chuỗi mã màu ANSI từ lỗi Playwright (`src/lib/playwright/grade-worker.ts`):**
+  - Bổ sung và xuất helper `stripAnsiCodes(text)` (`/\x1b\[[0-9;?]*[A-Za-z]/g`), áp dụng đồng bộ tại khối `catch` từng bài (`results[].error`, SQLite `errorMessage`, `jobLogRepo.add`), khối `catch` ngoài, nhánh đọc bảng cũ và các lỗi Bước 6 để loại bỏ hoàn toàn ký tự rác `▯[2m` trên giao diện.
+- **Mở và mở lại modal `#tabpanel-3` bền bỉ 3 lượt (`src/lib/playwright/grade-worker.ts`):**
+  - Xử lý triệt để hiện tượng học viên cuối bảng (như `Võ Trí Dũng` trên `VT-C4K-PTI12` CP1) bị toast/snackbar góc dưới hoặc React re-render sau khi bấm `Save` chắn click mở lại modal `Update`:
+  - Bổ sung `dismissLmsToasts` (đóng `.Forbidden` cùng nút đóng của MUI Snackbar / notistack / AntD mà không đụng Class Drawer), `centerScrollElement` (`scrollIntoView({ block: "center", inline: "center" })` + `scrollIntoViewIfNeeded`), `locateTargetRowAndCell` (bắt buộc khớp duy nhất 1 dòng học viên + khớp số cột), `ensureCellExpanded` (chịu re-render/thu gọn ngắn sau Save + dự phòng chỉ bấm `ExpandMoreIcon`), và `openTaskModalResilient` 3 lượt (Lượt 1: dọn toast + cuộn giữa + `force` click + chờ `4500ms`; Lượt 2: `ensureCleanDialogAndToast` + quét lại dòng/mở rộng lại ô + cuộn giữa + `force` click + `4500ms`; Lượt 3: dọn dialog/toast + định vị lại nút + cuộn giữa + DOM `el.click()` trực tiếp vượt lớp phủ + `6000ms`), áp dụng chung cho cả lần mở đầu (`openTaskModalAt`) lẫn Bước 6 Read-after-Write và bảo toàn chặt `selectedBtnIdx` (fail-closed khi vượt biên, `0` rủi ro `esbuild __name`).
+- **Fallback Read-after-Write GraphQL fail-closed tuyệt đối ở Bước 6 (`src/lib/playwright/grade-worker.ts`):**
+  - Chỉ kích hoạt khi `MarkStudentSubmission`/`RequestRedoSubmission` đã trả HTTP 200 hợp lệ, ô `#tabpanel-3` đã hiển thị đúng điểm/`REDO`, cả 3 lượt mở lại modal `Update` đều timeout, `expectedLmsClassId` khác rỗng và `process.env.MINDX_LMS_API_READ !== "false"`.
+  - Gọi chỉ đọc `lmsHttpClient.findStudentSubmissionByClass("TEACHER", expectedLmsClassId)`, xác minh chặt duy nhất `s.id === subId`, kiểm tra chéo `classId`/`studentUid`/`lessonId` khi có mặt, kiểm tra `status === "MARKED"` + `score` số hữu hạn khác rỗng/boolean bằng `intScore` (hoặc `status === "REDO"`), và `doesNormalizedNoteMatch` trên `s.note` kiểu chuỗi; chỉ khi đạt `100%` mới ghi log `INFO` rồi chạy kiểm tra drift SQLite cuối và `markVerified` (bất kỳ sai lệch/lỗi nào đều ném lỗi fail-closed).
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.5+`)
+- **Bổ sung `[HW394-08]` trong `scripts/test-homework-checkpoint-v394.ts`:** Kiểm thử Bước 6 cuộn giữa dòng cuối + đóng MUI Snackbar + thu gọn ô sau Save + lỗi click lượt 1 tự hồi phục ở lượt 2 -> `VERIFIED`; kiểm thử cả 3 lượt mở lại modal timeout với GraphQL readback khớp -> `VERIFIED` (+ log `INFO`), cùng 4 ca âm tính fail-closed (lệch điểm `50 !== 63`, lệch nhận xét, lệch `lessonId`, ô chưa đổi `--/100` với `0` gọi GraphQL -> `FAILED`); và kiểm thử `stripAnsiCodes` (unit + lỗi timeout chứa `\x1b[2m...\x1b[22m`).
+- **Toàn bộ `3/3` bộ kiểm thử liên quan + `tsc --noEmit` PASS (`exit 0`, cô lập `os.tmpdir()`):** `scripts/test-homework-checkpoint-v394.ts` (`8/8`), `scripts/test-checkpoint-grader-v386.ts` (`6/6`), `scripts/test-workflow-streamline-stage2.ts` (`S2-01..05` + `S2-UI`), cùng `graphify update .` offline (`3.172` nodes / `11.733` edges / `114` communities).
+- **Kiểm định Độc lập (`Gemini 4 Neon (XHigh)` Round 1):** **`VERDICT: GO`** (`0` lỗi P0/P1/P2 mở, `7/7` SHA-256 tệp cấu hình + `next-env.d.ts` nguyên vẹn, `0` tệp `.next/e2e-*` sót lại).
+
 ## [v3.9.5] - 2026-12-05
 > **Mở Khóa Chấm Tay Trực Tiếp Trên Bài `PARSED`, Ép Schema JSON Gemini + Tự Thử Lại 1 Lần & Chế Độ Chấm Khuyến Khích Từng Phần (`ENCOURAGING` / `STRICT`) — Đạt Kiểm Định Độc Lập `Gemini 4 Neon (XHigh)` Round 2 `VERDICT: GO` (đóng trọn `1/1` P1 Round 1, `0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `5/5` bộ kiểm thử liên quan PASS, bằng chứng chấm AI sống 3 tệp thật `VT-C4K-PTI12` CP1 PASS với `0` mutation LMS/dữ liệu thật).**
 
