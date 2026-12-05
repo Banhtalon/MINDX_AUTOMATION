@@ -398,7 +398,8 @@ export function getGeminiClient(): GoogleGenerativeAI {
 export function getGeminiModel(
   customModelName?: string,
   customTemperature?: number,
-  systemInstruction?: string
+  systemInstruction?: string,
+  responseSchema?: any
 ) {
   const client = getGeminiClient();
   const modelName = customModelName || config.geminiModel || "gemini-3.5-flash-lite";
@@ -413,6 +414,7 @@ export function getGeminiModel(
     generationConfig: {
       responseMimeType: "application/json",
       temperature: typeof customTemperature === "number" ? customTemperature : 0.3,
+      ...(responseSchema ? { responseSchema } : {}),
     },
   });
 

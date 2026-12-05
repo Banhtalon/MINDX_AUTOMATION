@@ -166,6 +166,15 @@ function parseCriteriaGradesSafe(
   }
 }
 
+function isManualTeacherCriteria(criteria?: CriterionGradeDto[] | null): boolean {
+  if (!Array.isArray(criteria) || criteria.length !== 1) return false;
+  const cid = criteria[0]?.criterionId;
+  return cid === "MANUAL_TEACHER_GRADE" || cid === "MANUAL_PARSE_ERROR_GRADE";
+}
+
+type HomeworkGradingMode = "ENCOURAGING" | "STRICT";
+const GRADING_MODE_STORAGE_KEY = "mindx_hw_grading_mode_v1";
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -190,6 +199,8 @@ export default function CheckpointGraderPanel({
   const [homeworkSessionNumber, setHomeworkSessionNumber] = useState<number>(1);
   const [homeworkLessonId, setHomeworkLessonId] = useState<string>("");
   const [availableColumns, setAvailableColumns] = useState<AvailableColumnDto[]>([]);
+  const [gradingMode, setGradingMode] = useState<HomeworkGradingMode>("ENCOURAGING");
+  const [hasLoadedGradingMode, setHasLoadedGradingMode] = useState(false);
 
   const isCheckpointTarget = lessonKind === "CHECKPOINT";
   const sessionNumber = isCheckpointTarget ? (stage === 1 ? 5 : 9) : homeworkSessionNumber;
@@ -384,7 +395,11 @@ export default function CheckpointGraderPanel({
           nextNotes[r.submissionId] = htmlToEditableText(r.feedbackHtml);
           nextOverrides[r.submissionId] =
             typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
-              ? String(Math.round(r.teacherOverrideScore))
+              ? String(
+                  targetKind === "CHECKPOINT"
+                    ? Math.round(r.teacherOverrideScore)
+                    : r.teacherOverrideScore
+                )
               : "";
           nextDecisions[r.submissionId] =
             targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
@@ -409,6 +424,28 @@ export default function CheckpointGraderPanel({
       }
     }
   };
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(GRADING_MODE_STORAGE_KEY);
+      if (saved === "STRICT" || saved === "ENCOURAGING") {
+        setGradingMode(saved);
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts
+    } finally {
+      setHasLoadedGradingMode(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hasLoadedGradingMode) return;
+    try {
+      window.localStorage.setItem(GRADING_MODE_STORAGE_KEY, gradingMode);
+    } catch {
+      // Ignore storage quota/access errors
+    }
+  }, [gradingMode, hasLoadedGradingMode]);
 
   useEffect(() => {
     if (!externalTarget || !externalTarget.seq) return;
@@ -638,14 +675,21 @@ export default function CheckpointGraderPanel({
       let parsedOverride: number | null = null;
       if (overrideStr !== "") {
         const n = Number(overrideStr);
-        if (!Number.isFinite(n) || n < 0 || n > 100 || !Number.isInteger(n)) {
+        if (
+          !Number.isFinite(n) ||
+          n < 0 ||
+          n > 100 ||
+          (isCheckpointTarget && !Number.isInteger(n))
+        ) {
           setBanner({
             type: "error",
-            text: `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`,
+            text: isCheckpointTarget
+              ? `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
+              : `Điểm chốt của '${sub.fullName}' phải nằm trong khoảng 0 đến 100.`,
           });
           return null;
         }
-        parsedOverride = n;
+        parsedOverride = isCheckpointTarget ? n : Math.round(n * 100) / 100;
       }
 
       const noteText =
@@ -661,25 +705,30 @@ export default function CheckpointGraderPanel({
           ? "GRADE"
           : nextDecisionOverride ?? decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
 
+      const shouldIncludeCriteria = nextCriteria !== undefined || sub.criteriaGrades.length > 0;
       const seq = ++draftSeqRef.current;
+      const draftPayload: Record<string, unknown> = {
+        classId: normalizedClass,
+        sessionId,
+        lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+        lessonKind,
+        studentId: sub.studentId,
+        submissionId: sub.submissionId,
+        originalFileName: sub.originalFileName,
+        rubric: rubric || undefined,
+        teacherOverrideScore: parsedOverride,
+        decision: effectiveDecision,
+        feedbackHtml: nextHtml,
+        draftSeq: seq,
+      };
+      if (shouldIncludeCriteria) {
+        draftPayload.criteriaGrades = nextCriteria ?? sub.criteriaGrades;
+      }
+
       const res = await fetch("/api/homework-grader/submissions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          classId: normalizedClass,
-          sessionId,
-          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
-          lessonKind,
-          studentId: sub.studentId,
-          submissionId: sub.submissionId,
-          originalFileName: sub.originalFileName,
-          criteriaGrades: nextCriteria ?? sub.criteriaGrades,
-          rubric: rubric || undefined,
-          teacherOverrideScore: parsedOverride,
-          decision: effectiveDecision,
-          feedbackHtml: nextHtml,
-          draftSeq: seq,
-        }),
+        body: JSON.stringify(draftPayload),
       });
       const json = await res.json().catch(() => null);
       if (activeScopeRef.current !== scopeAtStart) return null;
@@ -758,6 +807,7 @@ export default function CheckpointGraderPanel({
           lessonKind,
           rubricId: rubric.rubricId,
           rubric,
+          gradingMode,
         }),
       });
       const json = await res.json().catch(() => null);
@@ -785,14 +835,34 @@ export default function CheckpointGraderPanel({
         homeworkLessonId
       );
       const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
-      const okCount = gradedList.filter((g) => g.status === "WAITING_APPROVAL" || g.status === "APPROVED" || g.status === "VERIFIED").length;
+      const okCount = gradedList.filter(
+        (g) => g.status === "WAITING_APPROVAL" || g.status === "APPROVED" || g.status === "VERIFIED"
+      ).length;
       const parseErrCount = gradedList.filter((g) => g.parseStatus === "PARSE_ERROR").length;
-      setBanner({
-        type: "success",
-        text: `Đã tải & chấm nháp xong ${okCount} bài hợp lệ${
-          parseErrCount > 0 ? ` (${parseErrCount} bài cảnh báo thiếu file code cần kiểm tra tay)` : ""
-        }. Giáo viên kiểm tra và bấm Duyệt!`,
-      });
+      const failedItems = gradedList.filter(
+        (g) => g.status === "FAILED" && g.parseStatus !== "PARSE_ERROR"
+      );
+      const failedCount = failedItems.length;
+      if (failedCount > 0) {
+        const firstErrRaw = String(
+          failedItems[0]?.errorMessage || "AI trả về kết quả không hợp lệ."
+        ).trim();
+        const firstErrShort =
+          firstErrRaw.length > 140 ? `${firstErrRaw.slice(0, 140)}…` : firstErrRaw;
+        setBanner({
+          type: "error",
+          text: `Đã chấm nháp ${okCount} bài hợp lệ, nhưng có ${failedCount} bài AI chấm lỗi${
+            parseErrCount > 0 ? ` và ${parseErrCount} bài lỗi file` : ""
+          } (${firstErrShort}). Bạn có thể bấm "⚡ Chấm riêng" hoặc nhập điểm + nhận xét trực tiếp rồi bấm "Duyệt".`,
+        });
+      } else {
+        setBanner({
+          type: "success",
+          text: `Đã tải & chấm nháp xong ${okCount} bài hợp lệ${
+            parseErrCount > 0 ? ` (${parseErrCount} bài cảnh báo thiếu file code cần kiểm tra tay)` : ""
+          }. Giáo viên kiểm tra và bấm Duyệt!`,
+        });
+      }
     } catch (err: any) {
       if (activeScopeRef.current === scopeAtStart) {
         setBanner({ type: "error", text: err?.message || "Lỗi tải bài & chấm AI." });
@@ -806,10 +876,79 @@ export default function CheckpointGraderPanel({
 
   const handleApproveSingle = async (sub: SubmissionItemDto) => {
     const scopeAtStart = currentScopeKey;
+    const isManualNoAiCriteria =
+      sub.criteriaGrades.length === 0 || isManualTeacherCriteria(sub.criteriaGrades);
+    const currentOverrideStr = (overrideEdits[sub.submissionId] ?? "").trim();
+    const currentNotePlain = (
+      noteEdits[sub.submissionId] ?? htmlToEditableText(sub.feedbackHtml)
+    ).trim();
+
+    if (isManualNoAiCriteria && currentOverrideStr === "") {
+      setBanner({
+        type: "error",
+        text: `Bài của '${sub.fullName}' chưa có điểm AI. Vui lòng nhập điểm${
+          isCheckpointTarget ? " số nguyên (0–100)" : " (0–100)"
+        } trước khi duyệt hoặc bấm "⚡ Chấm riêng".`,
+      });
+      return;
+    }
+
+    if (currentOverrideStr !== "") {
+      const n = Number(currentOverrideStr);
+      if (
+        !Number.isFinite(n) ||
+        n < 0 ||
+        n > 100 ||
+        (isCheckpointTarget && !Number.isInteger(n))
+      ) {
+        setBanner({
+          type: "error",
+          text: isCheckpointTarget
+            ? `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
+            : `Điểm chốt của '${sub.fullName}' phải nằm trong khoảng 0 đến 100.`,
+        });
+        return;
+      }
+    }
+
+    if (!currentNotePlain) {
+      setBanner({
+        type: "error",
+        text: `Vui lòng nhập nhận xét cho '${sub.fullName}' trước khi duyệt.`,
+      });
+      return;
+    }
+
     setBusySubId(sub.submissionId);
     try {
       let latest = sub;
-      if (dirtySubIds[sub.submissionId]) {
+      const savedOverrideStr =
+        typeof sub.teacherOverrideScore === "number" && Number.isFinite(sub.teacherOverrideScore)
+          ? String(
+              isCheckpointTarget
+                ? Math.round(sub.teacherOverrideScore)
+                : sub.teacherOverrideScore
+            )
+          : "";
+      const savedNotePlain = htmlToEditableText(sub.feedbackHtml).trim();
+      const currentDecision: "GRADE" | "REDO" =
+        isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
+          ? "GRADE"
+          : decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
+      const savedDecision: "GRADE" | "REDO" = sub.decision === "REDO" ? "REDO" : "GRADE";
+
+      const needsDraftFlush =
+        Boolean(dirtySubIds[sub.submissionId]) ||
+        Boolean(pendingDraftPromisesRef.current[sub.submissionId]) ||
+        currentOverrideStr !== savedOverrideStr ||
+        currentNotePlain !== savedNotePlain ||
+        currentDecision !== savedDecision ||
+        (isManualNoAiCriteria &&
+          (sub.status === "PENDING" ||
+            sub.status === "FAILED" ||
+            sub.teacherOverrideScore === null));
+
+      if (needsDraftFlush) {
         const flushed = await saveDraftForSubmission(sub);
         if (!flushed) return;
         latest = flushed;
@@ -853,9 +992,32 @@ export default function CheckpointGraderPanel({
             : item
         )
       );
+      setNoteEdits((prev) => ({
+        ...prev,
+        [latest.submissionId]: htmlToEditableText(updatedData.feedbackHtml ?? latest.feedbackHtml),
+      }));
+      setOverrideEdits((prev) => ({
+        ...prev,
+        [latest.submissionId]:
+          typeof updatedData.teacherOverrideScore === "number" &&
+          Number.isFinite(updatedData.teacherOverrideScore)
+            ? String(
+                isCheckpointTarget
+                  ? Math.round(updatedData.teacherOverrideScore)
+                  : updatedData.teacherOverrideScore
+              )
+            : "",
+      }));
+      setDirtySubIds((prev) => {
+        const next = { ...prev };
+        delete next[latest.submissionId];
+        return next;
+      });
       setBanner({
         type: "success",
-        text: `Đã duyệt điểm Checkpoint cho học viên ${latest.fullName}.`,
+        text: isCheckpointTarget
+          ? `Đã duyệt điểm Checkpoint cho học viên ${latest.fullName}.`
+          : `Đã duyệt điểm BTVN cho học viên ${latest.fullName}.`,
       });
     } finally {
       if (activeScopeRef.current === scopeAtStart) {
@@ -894,6 +1056,7 @@ export default function CheckpointGraderPanel({
           submissionId: sub.submissionId,
           rubricId: rubric.rubricId,
           rubric,
+          gradingMode,
         }),
       });
       const json = await res.json().catch(() => null);
@@ -945,7 +1108,11 @@ export default function CheckpointGraderPanel({
             [refreshedRow.submissionId]:
               typeof refreshedRow.teacherOverrideScore === "number" &&
               Number.isFinite(refreshedRow.teacherOverrideScore)
-                ? String(Math.round(refreshedRow.teacherOverrideScore))
+                ? String(
+                    isCheckpointTarget
+                      ? Math.round(refreshedRow.teacherOverrideScore)
+                      : refreshedRow.teacherOverrideScore
+                  )
                 : "",
           }));
           setDecisionEdits((prev) => ({
@@ -1181,7 +1348,29 @@ export default function CheckpointGraderPanel({
       // Flush any dirty drafts first so reviewed snapshot matches SQLite 100%
       const nextMap = new Map(submissions.map((s) => [s.submissionId, s]));
       for (const s of submissions) {
-        if (dirtySubIds[s.submissionId] && s.parseStatus === "PARSED") {
+        if (s.parseStatus !== "PARSED") continue;
+        const curOverride = (overrideEdits[s.submissionId] ?? "").trim();
+        const savedOverride =
+          typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+            ? String(
+                isCheckpointTarget
+                  ? Math.round(s.teacherOverrideScore)
+                  : s.teacherOverrideScore
+              )
+            : "";
+        const curNote = (noteEdits[s.submissionId] ?? htmlToEditableText(s.feedbackHtml)).trim();
+        const savedNote = htmlToEditableText(s.feedbackHtml).trim();
+        const curDec: "GRADE" | "REDO" = isCheckpointTarget
+          ? "GRADE"
+          : decisionEdits[s.submissionId] ?? s.decision ?? "GRADE";
+        const savedDec: "GRADE" | "REDO" = s.decision === "REDO" ? "REDO" : "GRADE";
+        const hasDiff =
+          Boolean(dirtySubIds[s.submissionId]) ||
+          Boolean(pendingDraftPromisesRef.current[s.submissionId]) ||
+          curOverride !== savedOverride ||
+          curNote !== savedNote ||
+          curDec !== savedDec;
+        if (hasDiff) {
           const flushed = await saveDraftForSubmission(s);
           if (!flushed) return;
           nextMap.set(s.submissionId, flushed);
@@ -1815,6 +2004,21 @@ export default function CheckpointGraderPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Chế độ chấm AI"
+                    data-testid="hw-grading-mode-select"
+                    disabled={anyBusy}
+                    value={gradingMode}
+                    onChange={(e) =>
+                      setGradingMode(e.target.value === "STRICT" ? "STRICT" : "ENCOURAGING")
+                    }
+                    title="Chấm khuyến khích: cộng điểm phần làm đúng, lỗi chính tả/viết dở trừ nhẹ. Chấm chặt barem: chấm sát từng tiêu chí và kết quả chạy thử."
+                    className="neo-tab-idle px-2.5 py-2 rounded-xl text-xs font-bold shadow-[2px_2px_0px_#0f172a] dark:shadow-[2px_2px_0px_#020617] cursor-pointer max-w-[185px] disabled:opacity-50"
+                  >
+                    <option value="ENCOURAGING">Chấm khuyến khích</option>
+                    <option value="STRICT">Chấm chặt barem</option>
+                  </select>
+
                   <button
                     type="button"
                     disabled={anyBusy}
@@ -1924,8 +2128,23 @@ export default function CheckpointGraderPanel({
                         const effectiveScore =
                           typeof sub.teacherOverrideScore === "number" &&
                           Number.isFinite(sub.teacherOverrideScore)
-                            ? Math.round(sub.teacherOverrideScore)
+                            ? isCheckpointTarget
+                              ? Math.round(sub.teacherOverrideScore)
+                              : sub.teacherOverrideScore
                             : Math.round(sub.calculatedScore || 0);
+                        const isManualMarker = isManualTeacherCriteria(sub.criteriaGrades);
+                        const hasAiCriteria = sub.criteriaGrades.length > 0 && !isManualMarker;
+                        const hasDisplayScore =
+                          (typeof sub.teacherOverrideScore === "number" &&
+                            Number.isFinite(sub.teacherOverrideScore)) ||
+                          hasAiCriteria ||
+                          isManualMarker ||
+                          (sub.status !== "PENDING" &&
+                            sub.status !== "FAILED" &&
+                            sub.calculatedScore > 0);
+                        const showRowErrorNote =
+                          Boolean(sub.errorMessage) &&
+                          (sub.status === "FAILED" || sub.status === "PENDING");
 
                         return (
                           <React.Fragment key={sub.submissionId}>
@@ -2012,15 +2231,31 @@ export default function CheckpointGraderPanel({
                                   </span>
                                 ) : (
                                   <div className="flex flex-col items-center gap-1">
-                                    <span className="text-sm font-extrabold text-emerald-700 dark:text-emerald-300">
-                                      {effectiveScore}/100
-                                    </span>
+                                    {hasDisplayScore ? (
+                                      <span className="text-sm font-extrabold text-emerald-700 dark:text-emerald-300">
+                                        {effectiveScore}/100
+                                      </span>
+                                    ) : (
+                                      <span className="text-sm font-extrabold text-slate-600 dark:text-slate-300">
+                                        —/100
+                                      </span>
+                                    )}
+                                    {isManualMarker && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold mindx-badge-amber">
+                                        Chấm tay
+                                      </span>
+                                    )}
                                     <input
                                       type="number"
                                       min={0}
                                       max={100}
                                       step={1}
-                                      placeholder={`AI: ${Math.round(sub.calculatedScore || 0)}`}
+                                      data-testid={`cp-score-input-${sub.submissionId}`}
+                                      placeholder={
+                                        hasAiCriteria
+                                          ? `AI: ${Math.round(sub.calculatedScore || 0)}`
+                                          : "Nhập điểm..."
+                                      }
                                       value={overrideEdits[sub.submissionId] ?? ""}
                                       onChange={(e) => {
                                         const val = e.target.value;
@@ -2044,7 +2279,11 @@ export default function CheckpointGraderPanel({
                                         }
                                       }}
                                       className="w-24 px-2 py-1 rounded text-center text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                                      title="Nhập số nguyên 0..100 nếu muốn chốt điểm khác AI (để trống = lấy tổng điểm tiêu chí)"
+                                      title={
+                                        hasAiCriteria
+                                          ? "Nhập số nguyên 0..100 nếu muốn chốt điểm khác AI (để trống = lấy tổng điểm tiêu chí)"
+                                          : "Nhập điểm nguyên 0..100 để chấm tay trực tiếp rồi bấm Duyệt"
+                                      }
                                     />
                                     {!isCheckpointTarget && sub.parseStatus === "PARSED" && (
                                       <select
@@ -2090,33 +2329,52 @@ export default function CheckpointGraderPanel({
                                     </span>
                                   </div>
                                 ) : (
-                                  <textarea
-                                    rows={2}
-                                    value={noteEdits[sub.submissionId] ?? ""}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setNoteEdits((prev) => ({
-                                        ...prev,
-                                        [sub.submissionId]: val,
-                                      }));
-                                      setDirtySubIds((prev) => ({
-                                        ...prev,
-                                        [sub.submissionId]: true,
-                                      }));
-                                    }}
-                                    onBlur={() => {
-                                      if (
-                                        dirtySubIds[sub.submissionId] &&
-                                        sub.parseStatus === "PARSED" &&
-                                        !suppressBlurSaveRef.current[sub.submissionId] &&
-                                        !suppressBlurSaveRef.current.__ALL__
-                                      ) {
-                                        void saveDraftForSubmission(sub);
+                                  <div>
+                                    <textarea
+                                      rows={2}
+                                      data-testid={`cp-feedback-input-${sub.submissionId}`}
+                                      value={noteEdits[sub.submissionId] ?? ""}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setNoteEdits((prev) => ({
+                                          ...prev,
+                                          [sub.submissionId]: val,
+                                        }));
+                                        setDirtySubIds((prev) => ({
+                                          ...prev,
+                                          [sub.submissionId]: true,
+                                        }));
+                                      }}
+                                      onBlur={() => {
+                                        if (
+                                          dirtySubIds[sub.submissionId] &&
+                                          sub.parseStatus === "PARSED" &&
+                                          !suppressBlurSaveRef.current[sub.submissionId] &&
+                                          !suppressBlurSaveRef.current.__ALL__
+                                        ) {
+                                          void saveDraftForSubmission(sub);
+                                        }
+                                      }}
+                                      placeholder={
+                                        isCheckpointTarget
+                                          ? "Nhập nhận xét Checkpoint..."
+                                          : "Nhập nhận xét BTVN..."
                                       }
-                                    }}
-                                    placeholder="Nhận xét bài làm Checkpoint..."
-                                    className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                                  />
+                                      className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                                    />
+                                    {showRowErrorNote && (
+                                      <div
+                                        data-testid={`cp-row-error-note-${sub.submissionId}`}
+                                        title={`${sub.errorMessage} — Bấm "⚡ Chấm riêng" để thử lại AI hoặc nhập điểm + nhận xét rồi bấm "Duyệt".`}
+                                        className="mt-1 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 border border-rose-500/60 bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-100 dark:border-rose-400/60"
+                                      >
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        <span className="truncate max-w-[260px]">
+                                          {sub.errorMessage}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
                                 )}
                               </td>
                               <td className="px-2.5 py-2.5 text-center">
@@ -2135,10 +2393,18 @@ export default function CheckpointGraderPanel({
                                     </span>
                                   ) : sub.status === "FAILED" ? (
                                     <span
-                                      className="px-2 py-0.5 rounded-full text-[11px] bg-rose-600 text-white font-bold mindx-dark-keep"
-                                      title={sub.errorMessage || ""}
+                                      className="px-2 py-0.5 rounded-full text-[11px] bg-rose-700 text-white font-bold mindx-dark-keep"
+                                      title={
+                                        sub.errorMessage
+                                          ? `${sub.errorMessage}${
+                                              !sub.contentHash
+                                                ? ' — Bấm "⚡ Chấm riêng" hoặc nhập điểm trực tiếp rồi bấm "Duyệt".'
+                                                : ""
+                                            }`
+                                          : ""
+                                      }
                                     >
-                                      Lỗi lưu
+                                      {sub.contentHash ? "Lỗi lưu" : "Lỗi chấm AI"}
                                     </span>
                                   ) : !isParseErr ? (
                                     <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
@@ -2170,6 +2436,7 @@ export default function CheckpointGraderPanel({
                                   {!isParseErr && sub.parseStatus === "PARSED" && (
                                     <button
                                       type="button"
+                                      data-testid={`cp-approve-single-btn-${sub.submissionId}`}
                                       disabled={anyBusy}
                                       onMouseDown={() => {
                                         suppressBlurSaveRef.current[sub.submissionId] = true;

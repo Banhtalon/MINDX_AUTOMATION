@@ -24,6 +24,17 @@ import {
   stripMindxUploadTimestampPrefix,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
 
+function isManualTeacherCriteriaArray(arr: unknown): boolean {
+  return (
+    Array.isArray(arr) &&
+    arr.length === 1 &&
+    arr[0] !== null &&
+    typeof arr[0] === "object" &&
+    ((arr[0] as any).criterionId === "MANUAL_TEACHER_GRADE" ||
+      (arr[0] as any).criterionId === "MANUAL_PARSE_ERROR_GRADE")
+  );
+}
+
 function resolveIsCheckpointForRequest(params: {
   classId: string;
   sessionNumber: number;
@@ -521,79 +532,16 @@ export async function POST(req: Request) {
       }
     }
 
-    let criteriaGradesJson = existing?.criteriaGradesJson || "[]";
-    let calculatedScore = existing?.calculatedScore ?? 0;
-
-    if (Array.isArray(body.criteriaGrades)) {
-      let existingCriteria: any[] = [];
-      try {
-        existingCriteria = JSON.parse(existing?.criteriaGradesJson || "[]");
-      } catch {
-        existingCriteria = [];
-      }
-      const rubricSource =
-        Array.isArray(body.rubric?.criteria) && body.rubric.criteria.length > 0
-          ? body.rubric.criteria
-          : existingCriteria;
-      if (rubricSource.length === 0) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Không thể cập nhật điểm tiêu chí khi bài nộp chưa có Barem khóa trong cơ sở dữ liệu.",
-          },
-          { status: 400 }
-        );
-      }
-      const lockedCriteria = rubricSource.map((c: any) => ({
-        criterionId: String(c?.criterionId || "").trim(),
-        name: String(c?.criterionName || c?.name || c?.criterionId || "").trim(),
-        maxPoints: Number(c?.maxPoints),
-        description: String(c?.description || ""),
-        expectedSnippetOrConcept: String(c?.expectedSnippetOrConcept || ""),
-      }));
-      const maxSum = lockedCriteria.reduce(
-        (s: number, c: any) => s + (Number.isFinite(c.maxPoints) ? c.maxPoints : 0),
-        0
-      );
-      const auditRes = auditCriterionGrades(body.criteriaGrades, {
-        criteria: lockedCriteria,
-        maxTotalScore: maxSum > 0 ? maxSum : 100,
-      });
-      if (!auditRes.valid) {
-        return NextResponse.json(
-          { success: false, error: auditRes.errors.join(" | ") },
-          { status: 400 }
-        );
-      }
-      criteriaGradesJson = JSON.stringify(auditRes.auditedCriteria);
-      calculatedScore = auditRes.calculatedScore;
-    } else if (typeof body.calculatedScore === "number" && Number.isFinite(body.calculatedScore)) {
-      if (body.calculatedScore < 0 || body.calculatedScore > 100) {
-        return NextResponse.json(
-          { success: false, error: "Điểm số phải nằm trong khoảng 0 - 100." },
-          { status: 400 }
-        );
-      }
-      if (isCheckpointSession && !Number.isInteger(body.calculatedScore)) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: "Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
-          },
-          { status: 400 }
-        );
-      }
-      calculatedScore = body.calculatedScore;
-    }
-
     let teacherOverrideScore: number | null =
       existing?.teacherOverrideScore !== undefined ? existing.teacherOverrideScore : null;
     if ("teacherOverrideScore" in body) {
       if (body.teacherOverrideScore === null || body.teacherOverrideScore === "") {
         teacherOverrideScore = null;
       } else {
-        const num = Number(body.teacherOverrideScore);
+        const num =
+          typeof body.teacherOverrideScore === "boolean"
+            ? Number.NaN
+            : Number(body.teacherOverrideScore);
         if (!Number.isFinite(num) || num < 0 || num > 100) {
           return NextResponse.json(
             { success: false, error: "Điểm chỉnh sửa phải nằm trong khoảng 0 - 100." },
@@ -611,6 +559,115 @@ export async function POST(req: Request) {
         }
         teacherOverrideScore = Math.round(num * 100) / 100;
       }
+    }
+
+    let existingCriteria: any[] = [];
+    try {
+      const parsed = JSON.parse(existing?.criteriaGradesJson || "[]");
+      existingCriteria = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      existingCriteria = [];
+    }
+
+    let criteriaGradesJson = existing?.criteriaGradesJson || "[]";
+    let calculatedScore = existing?.calculatedScore ?? 0;
+
+    if (Array.isArray(body.criteriaGrades)) {
+      const isBodyEmpty = body.criteriaGrades.length === 0;
+      const isExistingEmpty = existingCriteria.length === 0;
+      const isExistingManual = isManualTeacherCriteriaArray(existingCriteria);
+      const isBodyManual = isManualTeacherCriteriaArray(body.criteriaGrades);
+
+      if (isBodyEmpty && (isExistingEmpty || isExistingManual)) {
+        // Case A: Allow saving direct manual draft without failing ScoreAuditor
+        criteriaGradesJson = isExistingEmpty ? "[]" : existing?.criteriaGradesJson || "[]";
+        calculatedScore = existing?.calculatedScore ?? 0;
+      } else if (isBodyManual && isExistingManual) {
+        // Case B: Keep/update manual teacher marker cleanly (sync earnedPoints to teacherOverrideScore if provided)
+        const existingMarker = existingCriteria[0];
+        const syncedEarned =
+          typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
+            ? teacherOverrideScore
+            : Number.isFinite(Number(existingMarker?.earnedPoints))
+            ? Number(existingMarker.earnedPoints)
+            : existing?.calculatedScore ?? 0;
+        const updatedMarker = {
+          ...existingMarker,
+          earnedPoints: syncedEarned,
+        };
+        criteriaGradesJson = JSON.stringify([updatedMarker]);
+        calculatedScore = syncedEarned;
+      } else {
+        // Case C: Non-empty rubric criteria, or attempt to wipe existing rubric criteria -> strict ScoreAuditor
+        const rubricSource =
+          Array.isArray(body.rubric?.criteria) && body.rubric.criteria.length > 0
+            ? body.rubric.criteria
+            : isExistingManual
+            ? []
+            : existingCriteria;
+        if (rubricSource.length === 0) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                "Không thể cập nhật điểm tiêu chí khi bài nộp chưa có Barem khóa trong cơ sở dữ liệu.",
+            },
+            { status: 400 }
+          );
+        }
+        const lockedCriteria = rubricSource.map((c: any) => ({
+          criterionId: String(c?.criterionId || "").trim(),
+          name: String(c?.criterionName || c?.name || c?.criterionId || "").trim(),
+          maxPoints: Number(c?.maxPoints),
+          description: String(c?.description || ""),
+          expectedSnippetOrConcept: String(c?.expectedSnippetOrConcept || ""),
+        }));
+        const maxSum = lockedCriteria.reduce(
+          (s: number, c: any) => s + (Number.isFinite(c.maxPoints) ? c.maxPoints : 0),
+          0
+        );
+        const auditRes = auditCriterionGrades(body.criteriaGrades, {
+          criteria: lockedCriteria,
+          maxTotalScore: maxSum > 0 ? maxSum : 100,
+        });
+        if (!auditRes.valid) {
+          return NextResponse.json(
+            { success: false, error: auditRes.errors.join(" | ") },
+            { status: 400 }
+          );
+        }
+        criteriaGradesJson = JSON.stringify(auditRes.auditedCriteria);
+        calculatedScore = auditRes.calculatedScore;
+      }
+    } else if (
+      isManualTeacherCriteriaArray(existingCriteria) &&
+      typeof teacherOverrideScore === "number" &&
+      Number.isFinite(teacherOverrideScore)
+    ) {
+      const existingMarker = existingCriteria[0];
+      const updatedMarker = {
+        ...existingMarker,
+        earnedPoints: teacherOverrideScore,
+      };
+      criteriaGradesJson = JSON.stringify([updatedMarker]);
+      calculatedScore = teacherOverrideScore;
+    } else if (typeof body.calculatedScore === "number" && Number.isFinite(body.calculatedScore)) {
+      if (body.calculatedScore < 0 || body.calculatedScore > 100) {
+        return NextResponse.json(
+          { success: false, error: "Điểm số phải nằm trong khoảng 0 - 100." },
+          { status: 400 }
+        );
+      }
+      if (isCheckpointSession && !Number.isInteger(body.calculatedScore)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+          },
+          { status: 400 }
+        );
+      }
+      calculatedScore = body.calculatedScore;
     }
 
     // Per-field sequence check persisted in SQLite metadata (survives route reload & prevents cross-field loss)
@@ -683,6 +740,33 @@ export async function POST(req: Request) {
         ? "PARSED"
         : "PENDING";
 
+    let parsedFinalCriteria: any[] = [];
+    try {
+      const p = JSON.parse(criteriaGradesJson || "[]");
+      parsedFinalCriteria = Array.isArray(p) ? p : [];
+    } catch {
+      parsedFinalCriteria = [];
+    }
+    const hasRealAiCriteria =
+      parsedFinalCriteria.length > 0 && !isManualTeacherCriteriaArray(parsedFinalCriteria);
+    const feedbackPlainText = feedbackHtml
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const hasCompleteManualDraft =
+      typeof teacherOverrideScore === "number" &&
+      Number.isFinite(teacherOverrideScore) &&
+      feedbackPlainText.length > 0;
+    const wasApprovedOrVerified =
+      existing?.status === "APPROVED" || existing?.status === "VERIFIED";
+
+    const nextStatus: HomeworkSubmissionRecord["status"] = !hasVerifiedFile
+      ? "PENDING"
+      : hasRealAiCriteria || hasCompleteManualDraft || wasApprovedOrVerified
+      ? "WAITING_APPROVAL"
+      : "PENDING";
+
     const updatedRecord: HomeworkSubmissionRecord = {
       classId,
       sessionId,
@@ -699,7 +783,7 @@ export async function POST(req: Request) {
       decision,
       feedbackHtml,
       contentHash: "",
-      status: hasVerifiedFile ? "WAITING_APPROVAL" : "PENDING",
+      status: nextStatus,
       verifiedAt: null,
       errorMessage: null,
     };

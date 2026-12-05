@@ -7,8 +7,10 @@ import {
 } from "@/lib/playwright/download-submissions";
 import {
   HomeworkAiGrader,
+  normalizeHomeworkGradingMode,
   type HomeworkGradeCandidateInput,
   type HomeworkGradeItemResult,
+  type HomeworkGradingMode,
 } from "@/lib/gemini/homework-grader";
 import {
   homeworkSubmissionRepo,
@@ -46,6 +48,7 @@ export async function POST(req: Request) {
     const submissionId = body.submissionId ? String(body.submissionId).trim() : undefined;
     const skipDownload = Boolean(body.skipDownload);
     const skipAi = Boolean(body.skipAi);
+    const gradingMode: HomeworkGradingMode = normalizeHomeworkGradingMode(body.gradingMode);
 
     if (!classId || !sessionId || classId !== classCode) {
       return NextResponse.json(
@@ -300,6 +303,7 @@ export async function POST(req: Request) {
               matchedDbSession?.topic || syllabusLesson?.topic || rubric.assignmentTitle,
             learnedConcepts: syllabusLesson?.keyKnowledge,
             isCheckpoint: isCheckpointColumn,
+            gradingMode,
             shouldStop: isQueueStopped,
           })
         : [];
@@ -327,6 +331,7 @@ export async function POST(req: Request) {
         downloadResult,
         gradeResults,
         rubricUsed: rubric,
+        gradingMode,
       },
     });
   } catch (err: any) {

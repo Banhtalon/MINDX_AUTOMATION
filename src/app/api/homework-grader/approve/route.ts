@@ -35,12 +35,43 @@ function stripHtmlToPlainText(raw: string): string {
     .trim();
 }
 
+function isManualTeacherCriteriaArray(arr: unknown): boolean {
+  return (
+    Array.isArray(arr) &&
+    arr.length === 1 &&
+    arr[0] !== null &&
+    typeof arr[0] === "object" &&
+    ((arr[0] as any).criterionId === "MANUAL_TEACHER_GRADE" ||
+      (arr[0] as any).criterionId === "MANUAL_PARSE_ERROR_GRADE")
+  );
+}
+
+function buildManualTeacherCriteria(
+  rec: Pick<HomeworkSubmissionRecord, "originalFileName" | "localFilePath" | "submissionId">,
+  effectiveScore: number
+) {
+  return [
+    {
+      criterionId: "MANUAL_TEACHER_GRADE",
+      criterionName: "Chấm tay bởi giáo viên",
+      maxPoints: 100,
+      earnedPoints: effectiveScore,
+      evidenceSnippet: rec.originalFileName || rec.localFilePath || rec.submissionId,
+      deductionReason: "Giáo viên chấm điểm và nhận xét trực tiếp.",
+      manualTeacherGrade: true,
+    },
+  ];
+}
+
 function buildLockedRubric(existingCriteria: any[], fallbackRubric?: any) {
+  const usableExisting = isManualTeacherCriteriaArray(existingCriteria)
+    ? []
+    : existingCriteria;
   const sourceCriteria =
     Array.isArray(fallbackRubric?.criteria) && fallbackRubric.criteria.length > 0
       ? fallbackRubric.criteria
-      : Array.isArray(existingCriteria) && existingCriteria.length > 0
-      ? existingCriteria
+      : Array.isArray(usableExisting) && usableExisting.length > 0
+      ? usableExisting
       : [];
   const criteria = sourceCriteria.map((c: any) => ({
     criterionId: String(c?.criterionId || "").trim(),
@@ -229,18 +260,29 @@ export async function POST(req: Request) {
 
         let recCriteria: any[] = [];
         try {
-          recCriteria = JSON.parse(rec.criteriaGradesJson || "[]");
+          const parsed = JSON.parse(rec.criteriaGradesJson || "[]");
+          recCriteria = Array.isArray(parsed) ? parsed : [];
         } catch {
           recCriteria = [];
         }
-        const lockedRubric = buildLockedRubric(recCriteria, body.rubric);
-        const auditRes = auditCriterionGrades(recCriteria, lockedRubric);
-        if (!auditRes.valid) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason: auditRes.errors.join(" | "),
-          });
-          continue;
+
+        const isManualParsedRec =
+          (recCriteria.length === 0 || isManualTeacherCriteriaArray(recCriteria)) &&
+          typeof rec.teacherOverrideScore === "number" &&
+          Number.isFinite(rec.teacherOverrideScore);
+
+        let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
+        let auditRes: ReturnType<typeof auditCriterionGrades> | null = null;
+        if (!isManualParsedRec) {
+          lockedRubric = buildLockedRubric(recCriteria, body.rubric);
+          auditRes = auditCriterionGrades(recCriteria, lockedRubric);
+          if (!auditRes.valid) {
+            skippedIds.push({
+              submissionId: rec.submissionId,
+              reason: auditRes.errors.join(" | "),
+            });
+            continue;
+          }
         }
 
         const reviewedList = Array.isArray(body.reviewedSubmissions)
@@ -309,30 +351,48 @@ export async function POST(req: Request) {
           });
           continue;
         }
-        if (!Array.isArray(rev.criteriaGrades)) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trên giao diện.",
-          });
-          continue;
-        }
-        const revAudit = auditCriterionGrades(rev.criteriaGrades, lockedRubric);
-        if (
-          !revAudit.valid ||
-          JSON.stringify(revAudit.auditedCriteria) !==
-            JSON.stringify(auditRes.auditedCriteria)
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
-          });
-          continue;
+
+        if (isManualParsedRec) {
+          const revCritMatchesManual =
+            rev.criteriaGrades === undefined ||
+            (Array.isArray(rev.criteriaGrades) &&
+              (rev.criteriaGrades.length === 0 ||
+                (isManualTeacherCriteriaArray(rev.criteriaGrades) &&
+                  isManualTeacherCriteriaArray(recCriteria))));
+          if (!revCritMatchesManual) {
+            skippedIds.push({
+              submissionId: rec.submissionId,
+              reason:
+                "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
+            });
+            continue;
+          }
+        } else {
+          if (!Array.isArray(rev.criteriaGrades)) {
+            skippedIds.push({
+              submissionId: rec.submissionId,
+              reason:
+                "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trên giao diện.",
+            });
+            continue;
+          }
+          const revAudit = auditCriterionGrades(rev.criteriaGrades, lockedRubric!);
+          if (
+            !revAudit.valid ||
+            JSON.stringify(revAudit.auditedCriteria) !==
+              JSON.stringify(auditRes!.auditedCriteria)
+          ) {
+            skippedIds.push({
+              submissionId: rec.submissionId,
+              reason:
+                "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
+            });
+            continue;
+          }
         }
 
         const cleanFeedback = sanitizeFeedbackHtml(rec.feedbackHtml || "");
-        if (!cleanFeedback) {
+        if (!cleanFeedback || !stripHtmlToPlainText(cleanFeedback)) {
           skippedIds.push({
             submissionId: rec.submissionId,
             reason: "Thiếu nội dung nhận xét (feedbackHtml trống).",
@@ -340,11 +400,12 @@ export async function POST(req: Request) {
           continue;
         }
 
-        const effectiveScore =
-          typeof rec.teacherOverrideScore === "number" &&
-          Number.isFinite(rec.teacherOverrideScore)
-            ? rec.teacherOverrideScore
-            : auditRes.calculatedScore;
+        const effectiveScore = isManualParsedRec
+          ? (rec.teacherOverrideScore as number)
+          : typeof rec.teacherOverrideScore === "number" &&
+            Number.isFinite(rec.teacherOverrideScore)
+          ? rec.teacherOverrideScore
+          : auditRes!.calculatedScore;
 
         if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
           skippedIds.push({
@@ -369,10 +430,21 @@ export async function POST(req: Request) {
           continue;
         }
 
+        const finalCriteriaJson = isManualParsedRec
+          ? JSON.stringify(buildManualTeacherCriteria(rec, effectiveScore))
+          : JSON.stringify(auditRes!.auditedCriteria);
+        const finalCalculatedScore = isManualParsedRec
+          ? effectiveScore
+          : auditRes!.calculatedScore;
+        const finalTeacherOverrideScore = isManualParsedRec
+          ? effectiveScore
+          : rec.teacherOverrideScore ?? null;
+
         const updated: HomeworkSubmissionRecord = {
           ...rec,
-          criteriaGradesJson: JSON.stringify(auditRes.auditedCriteria),
-          calculatedScore: auditRes.calculatedScore,
+          criteriaGradesJson: finalCriteriaJson,
+          calculatedScore: finalCalculatedScore,
+          teacherOverrideScore: finalTeacherOverrideScore,
           feedbackHtml: cleanFeedback,
           status: "APPROVED",
           verifiedAt: null,
@@ -647,25 +719,40 @@ export async function POST(req: Request) {
 
     let existingCriteria: any[] = [];
     try {
-      existingCriteria = JSON.parse(existing.criteriaGradesJson || "[]");
+      const parsed = JSON.parse(existing.criteriaGradesJson || "[]");
+      existingCriteria = Array.isArray(parsed) ? parsed : [];
     } catch {
       existingCriteria = [];
     }
 
-    const lockedRubric = buildLockedRubric(existingCriteria, body.rubric);
-    const candidateCriteria = Array.isArray(body.criteriaGrades)
-      ? body.criteriaGrades
-      : existingCriteria;
+    const isManualParsedGrade =
+      (existingCriteria.length === 0 || isManualTeacherCriteriaArray(existingCriteria)) &&
+      (body.criteriaGrades === undefined ||
+        (Array.isArray(body.criteriaGrades) &&
+          (body.criteriaGrades.length === 0 ||
+            isManualTeacherCriteriaArray(body.criteriaGrades)))) &&
+      typeof existing.teacherOverrideScore === "number" &&
+      Number.isFinite(existing.teacherOverrideScore);
 
-    const auditResult = auditCriterionGrades(candidateCriteria, lockedRubric);
-    if (!auditResult.valid) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: auditResult.errors.join(" | "),
-        },
-        { status: 400 }
-      );
+    let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
+    let auditResult: ReturnType<typeof auditCriterionGrades> | null = null;
+
+    if (!isManualParsedGrade) {
+      lockedRubric = buildLockedRubric(existingCriteria, body.rubric);
+      const candidateCriteria = Array.isArray(body.criteriaGrades)
+        ? body.criteriaGrades
+        : existingCriteria;
+
+      auditResult = auditCriterionGrades(candidateCriteria, lockedRubric);
+      if (!auditResult.valid) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: auditResult.errors.join(" | "),
+          },
+          { status: 400 }
+        );
+      }
     }
 
     // Stale approval & version check: reject if request payload diverges from latest saved draft in SQLite
@@ -722,30 +809,32 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!Array.isArray(body.criteriaGrades)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trong yêu cầu duyệt.",
-        },
-        { status: 409 }
-      );
-    }
-    const existingAudit = auditCriterionGrades(existingCriteria, lockedRubric);
-    if (
-      existingAudit.valid &&
-      JSON.stringify(auditResult.auditedCriteria) !==
-        JSON.stringify(existingAudit.auditedCriteria)
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Điểm tiêu chí trong yêu cầu duyệt đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
-        },
-        { status: 409 }
-      );
+    if (!isManualParsedGrade) {
+      if (!Array.isArray(body.criteriaGrades)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trong yêu cầu duyệt.",
+          },
+          { status: 409 }
+        );
+      }
+      const existingAudit = auditCriterionGrades(existingCriteria, lockedRubric!);
+      if (
+        existingAudit.valid &&
+        JSON.stringify(auditResult!.auditedCriteria) !==
+          JSON.stringify(existingAudit.auditedCriteria)
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "[Stale Conflict] Điểm tiêu chí trong yêu cầu duyệt đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
+          },
+          { status: 409 }
+        );
+      }
     }
 
     if (
@@ -780,9 +869,10 @@ export async function POST(req: Request) {
       );
     }
 
-    const criteriaGradesJson = JSON.stringify(auditResult.auditedCriteria);
-    const calculatedScore = calculateTotalScoreFromCriteria(auditResult.auditedCriteria);
     const teacherOverrideScore = existing.teacherOverrideScore ?? null;
+    const calculatedScore = isManualParsedGrade
+      ? (existing.teacherOverrideScore as number)
+      : calculateTotalScoreFromCriteria(auditResult!.auditedCriteria);
 
     const effectiveScore =
       typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
@@ -819,7 +909,7 @@ export async function POST(req: Request) {
     }
     const feedbackHtml = existingCleanFeedback;
 
-    if (!feedbackHtml) {
+    if (!feedbackHtml || !stripHtmlToPlainText(feedbackHtml)) {
       return NextResponse.json(
         {
           success: false,
@@ -829,11 +919,18 @@ export async function POST(req: Request) {
       );
     }
 
+    const criteriaGradesJson = isManualParsedGrade
+      ? JSON.stringify(buildManualTeacherCriteria(existing, effectiveScore))
+      : JSON.stringify(auditResult!.auditedCriteria);
+    const finalTeacherOverrideScore = isManualParsedGrade
+      ? effectiveScore
+      : teacherOverrideScore;
+
     const recordToApprove: HomeworkSubmissionRecord = {
       ...existing,
       criteriaGradesJson,
       calculatedScore,
-      teacherOverrideScore,
+      teacherOverrideScore: finalTeacherOverrideScore,
       decision,
       feedbackHtml,
       status: "APPROVED",

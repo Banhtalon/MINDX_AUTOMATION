@@ -116,8 +116,19 @@ async function main() {
   const submissionsRoute = await import("../src/app/api/homework-grader/submissions/route");
   const approveRoute = await import("../src/app/api/homework-grader/approve/route");
   const rubricRoute = await import("../src/app/api/homework-grader/rubric-ai/route");
+  const { HomeworkAiGrader } = await import("../src/lib/gemini/homework-grader");
+  const geminiClientMod = await import("../src/lib/gemini/client");
 
-  const testPrefixes = ["TEST_HW394_PTI", "TEST_HW394_JSA", "TEST_HW394_FB", "TEST_HW394_GW", "TEST_HW394_ISO5", "TEST_HW394_UI"];
+  const testPrefixes = [
+    "TEST_HW394_PTI",
+    "TEST_HW394_JSA",
+    "TEST_HW394_FB",
+    "TEST_HW394_GW",
+    "TEST_HW394_ISO5",
+    "TEST_HW394_MAN",
+    "TEST_HW394_AI",
+    "TEST_HW394_UI",
+  ];
   const nextEnvPath = path.join(process.cwd(), "next-env.d.ts");
   const origNextEnvBytes = fs.existsSync(nextEnvPath) ? fs.readFileSync(nextEnvPath) : null;
   const testPort = 3095;
@@ -1106,21 +1117,603 @@ async function main() {
     }
 
     // =========================================================================
-    // [HW394-05] Live Next.js + Headless Chromium E2E (:3095 Light/Dark)
+    // [HW394-05] Direct Manual Grading on PARSED Rows with Empty Criteria ([])
+    // (Võ Trí Dũng case: Draft -> Mode 2 Approve -> Edit -> Re-Approve -> Mode 1 approveAll)
     // =========================================================================
-    console.log("\n[HW394-05] Kiểm thử Live Next.js + Chromium (:3095 Light/Dark 1280×800 & 1440×900)...");
+    console.log("\n[HW394-05] Kiểm tra chấm tay trực tiếp trên bài PARSED chưa có tiêu chí AI (draft, duyệt đơn, sửa & duyệt lại, approveAll, chặn tiêu chí dở dang)...");
+    const manClass = "TEST_HW394_MAN";
+    const manSess5 = `${manClass}_SESS_05`;
+    studentRepo.upsert({ classId: manClass, studentId: "STU_MAN_1", fullName: "Võ Trí Dũng", isActive: 1 });
+    studentRepo.upsert({ classId: manClass, studentId: "STU_MAN_2", fullName: "Nguyễn Vũ Huyền My", isActive: 1 });
+    studentRepo.upsert({ classId: manClass, studentId: "STU_MAN_3", fullName: "Nguyễn Phúc Kiên", isActive: 1 });
+    scoreMatrixRepo.save(manClass, {
+      success: true,
+      classId: manClass,
+      classCode: manClass,
+      scrapedAt: new Date().toISOString(),
+      summary: { totalStudents: 3, totalColumns: 2, gradedCells: 0, submittedUngradedCells: 3, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+      columns: [
+        { colIndex: 0, columnId: "COL_MAN_HW5", lessonId: "COL_MAN_HW5", title: "Homework 5", sessionNumber: 5, lessonType: "REVIEW_AND_PRACTICE" },
+        { colIndex: 1, columnId: "COL_MAN_CP1", lessonId: "COL_MAN_CP1", title: "Bài kiểm tra định kỳ lần 1 - CP1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+      ],
+      rows: [
+        {
+          studentId: "STU_MAN_1",
+          fullName: "Võ Trí Dũng",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_MAN_HW5: { columnId: "COL_MAN_HW5", lessonId: "COL_MAN_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_MAN_CP1: { columnId: "COL_MAN_CP1", lessonId: "COL_MAN_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 80, maxScore: 100, submissionId: "SUB_MAN_1", attachments: ["uploads/1-CP1.py"], rawText: "Chưa chấm" },
+          },
+        },
+        {
+          studentId: "STU_MAN_2",
+          fullName: "Nguyễn Vũ Huyền My",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_MAN_HW5: { columnId: "COL_MAN_HW5", lessonId: "COL_MAN_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_MAN_CP1: { columnId: "COL_MAN_CP1", lessonId: "COL_MAN_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_MAN_2", attachments: ["uploads/2-BTKT"], rawText: "Chưa chấm" },
+          },
+        },
+        {
+          studentId: "STU_MAN_3",
+          fullName: "Nguyễn Phúc Kiên",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_MAN_HW5: { columnId: "COL_MAN_HW5", lessonId: "COL_MAN_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_MAN_CP1: { columnId: "COL_MAN_CP1", lessonId: "COL_MAN_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 70, maxScore: 100, submissionId: "SUB_MAN_3", attachments: ["uploads/3-cp1.py"], rawText: "Chưa chấm" },
+          },
+        },
+      ],
+    });
+
+    for (const [subId, stuId, fname, fhash] of [
+      ["SUB_MAN_1", "STU_MAN_1", "CP1.py", "hash-man-1"],
+      ["SUB_MAN_2", "STU_MAN_2", "BTKT___nh_k__1", "hash-man-2"],
+      ["SUB_MAN_3", "STU_MAN_3", "checkpoint1.py", "hash-man-3"],
+    ] as const) {
+      homeworkSubmissionRepo.upsert({
+        classId: manClass,
+        sessionId: manSess5,
+        studentId: stuId,
+        submissionId: subId,
+        originalFileName: fname,
+        localFilePath: "",
+        fileHash: fhash,
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: "",
+        contentHash: "",
+        status: "PENDING",
+        verifiedAt: null,
+        errorMessage: null,
+      });
+    }
+
+    // (a) Direct manual draft save on PARSED row with criteriaGradesJson: "[]" (both omitted and [] criteria)
+    const manDraft1 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          teacherOverrideScore: 60,
+          decision: "GRADE",
+          feedbackHtml: "<p>Con viết tốt lớp Homework và 3 đối tượng, cần hoàn thiện all_finished.</p>",
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(manDraft1.status, 200, "Lưu nháp chấm tay trực tiếp (bỏ criteriaGrades) phải HTTP 200");
+    const manDraft1Json = await manDraft1.json();
+    assert.equal(manDraft1Json.data.status, "WAITING_APPROVAL");
+    assert.equal(manDraft1Json.data.teacherOverrideScore, 60);
+
+    // Partial non-empty criteria (2 of 4) MUST STILL fail closed with HTTP 400!
+    const partialCriteriaDraft = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          criteriaGrades: [
+            { criterionId: "CRIT_01", earnedPoints: 20, maxPoints: 20, evidenceSnippet: "class Homework", deductionReason: "OK" },
+            { criterionId: "CRIT_02", earnedPoints: 20, maxPoints: 20, evidenceSnippet: "class HomeworkList", deductionReason: "OK" },
+          ],
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(partialCriteriaDraft.status, 400, "Tiêu chí dở dang (2/4) vẫn phải bị ScoreAuditor chặn HTTP 400");
+
+    const partialCriteriaApprove = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          fileHash: "hash-man-1",
+          feedbackHtml: manDraft1Json.data.feedbackHtml,
+          decision: "GRADE",
+          teacherOverrideScore: 60,
+          criteriaGrades: [
+            { criterionId: "CRIT_01", earnedPoints: 20, maxPoints: 20, evidenceSnippet: "class Homework", deductionReason: "OK" },
+            { criterionId: "CRIT_02", earnedPoints: 20, maxPoints: 20, evidenceSnippet: "class HomeworkList", deductionReason: "OK" },
+          ],
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(partialCriteriaApprove.status, 400, "Duyệt với tiêu chí dở dang (2/4) vẫn phải bị chặn HTTP 400");
+
+    // (b) Mode 2 direct manual approve on PARSED row with criteriaGrades: []
+    const manApprove1 = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          fileHash: "hash-man-1",
+          feedbackHtml: manDraft1Json.data.feedbackHtml,
+          decision: "GRADE",
+          teacherOverrideScore: 60,
+          criteriaGrades: [],
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(manApprove1.status, 200, "Duyệt đơn chấm tay trực tiếp (Mode 2) trên bài PARSED phải HTTP 200");
+    const manApprove1Json = await manApprove1.json();
+    assert.equal(manApprove1Json.data.status, "APPROVED");
+    assert.equal(manApprove1Json.data.calculatedScore, 60);
+    assert.equal(manApprove1Json.data.teacherOverrideScore, 60);
+    assert.ok(manApprove1Json.data.contentHash && manApprove1Json.data.contentHash.length >= 32);
+    const manApprove1Crit = JSON.parse(manApprove1Json.data.criteriaGradesJson || "[]");
+    assert.equal(manApprove1Crit.length, 1);
+    assert.equal(manApprove1Crit[0].criterionId, "MANUAL_TEACHER_GRADE");
+    assert.equal(manApprove1Crit[0].earnedPoints, 60);
+
+    // (c) Edit manual score (60 -> 75) & feedback -> demotes cleanly -> Re-approve Mode 2
+    const manEdit = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          teacherOverrideScore: 75,
+          decision: "GRADE",
+          feedbackHtml: "<p>Đã chấm lại: Con trình bày mạch lạc hơn, nâng lên 75 điểm.</p>",
+          criteriaGrades: manApprove1Crit,
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(manEdit.status, 200, "Sửa điểm/nhận xét sau khi đã duyệt chấm tay phải HTTP 200");
+    const manEditJson = await manEdit.json();
+    assert.equal(manEditJson.data.status, "WAITING_APPROVAL", "Sửa sau duyệt phải hạ về WAITING_APPROVAL");
+    assert.equal(manEditJson.data.contentHash, "", "Sửa sau duyệt phải xóa contentHash cũ");
+    assert.equal(manEditJson.data.calculatedScore, 75);
+
+    const manReApprove = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_1",
+          submissionId: "SUB_MAN_1",
+          fileHash: "hash-man-1",
+          feedbackHtml: manEditJson.data.feedbackHtml,
+          decision: "GRADE",
+          teacherOverrideScore: 75,
+          criteriaGrades: JSON.parse(manEditJson.data.criteriaGradesJson || "[]"),
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(manReApprove.status, 200, "Duyệt lại bài chấm tay sau khi chỉnh sửa phải HTTP 200");
+    const manReApproveJson = await manReApprove.json();
+    assert.equal(manReApproveJson.data.status, "APPROVED");
+    assert.equal(manReApproveJson.data.calculatedScore, 75);
+
+    // (d) Mode 1 approveAll: approves manually-scored SUB_MAN_2, SKIPS ungraded SUB_MAN_3!
+    const manDraft2 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_MAN_2",
+          submissionId: "SUB_MAN_2",
+          teacherOverrideScore: 65,
+          decision: "GRADE",
+          feedbackHtml: "<p>Con làm được cả 2 lớp, cần sửa lỗi gõ compeleted-Fales.</p>",
+          criteriaGrades: [],
+          rubric: cp1Rubric,
+        }),
+      })
+    );
+    assert.equal(manDraft2.status, 200);
+    const manDraft2Json = await manDraft2.json();
+
+    const manApproveAll = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: manClass,
+          sessionId: manSess5,
+          lessonId: "COL_MAN_CP1",
+          lessonKind: "CHECKPOINT",
+          approveAll: true,
+          rubric: cp1Rubric,
+          reviewedSubmissions: [
+            {
+              submissionId: "SUB_MAN_2",
+              fileHash: "hash-man-2",
+              feedbackHtml: manDraft2Json.data.feedbackHtml,
+              decision: "GRADE",
+              teacherOverrideScore: 65,
+              criteriaGrades: [],
+            },
+            {
+              submissionId: "SUB_MAN_3",
+              fileHash: "hash-man-3",
+              feedbackHtml: "",
+              decision: "GRADE",
+              teacherOverrideScore: null,
+              criteriaGrades: [],
+            },
+          ],
+        }),
+      })
+    );
+    assert.equal(manApproveAll.status, 200);
+    const manApproveAllJson = await manApproveAll.json();
+    assert.ok(
+      manApproveAllJson.data.approvedIds.includes("SUB_MAN_2"),
+      "approveAll phải duyệt bài PARSED đã nhập điểm tay + nhận xét (SUB_MAN_2)"
+    );
+    assert.equal(
+      manApproveAllJson.data.approvedIds.includes("SUB_MAN_3"),
+      false,
+      "approveAll KHÔNG được duyệt bài chưa chấm (teacherOverrideScore === null && criteriaGrades === [])"
+    );
+    assert.ok(
+      manApproveAllJson.data.skippedIds.some((x: any) => x.submissionId === "SUB_MAN_3"),
+      "SUB_MAN_3 chưa chấm phải nằm trong skippedIds"
+    );
+    assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_MAN_2")?.status, "APPROVED");
+    assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_MAN_3")?.status, "PENDING");
+    console.log("  -> [HW394-05] PASS");
+
+    // =========================================================================
+    // [HW394-06] HomeworkAiGrader: responseSchema, 1-Time Retry on Missing earnedPoints,
+    // ENCOURAGING vs STRICT Prompt Assertions & Failure Safety
+    // =========================================================================
+    console.log("\n[HW394-06] Kiểm tra HomeworkAiGrader (responseSchema, tự thử lại 1 lần khi thiếu earnedPoints, ENCOURAGING vs STRICT, không xóa bài đã duyệt)...");
+    assert.ok(cp1Rubric, "Phải có barem PTI_SESSION_05");
+    const aiClass = "TEST_HW394_AI";
+    const aiSess5 = `${aiClass}_SESS_05`;
+    studentRepo.upsert({ classId: aiClass, studentId: "STU_AI_VTD", fullName: "Võ Trí Dũng", isActive: 1 });
+    studentRepo.upsert({ classId: aiClass, studentId: "STU_AI_LOCKED", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+
+    const aiCodePath = path.join(tmpRoot, "ai_vtd_cp1.py");
+    fs.writeFileSync(
+      aiCodePath,
+      `class Homework:\n    def __init__(self, name, priority, completed=False):\n        self.name = name\n        self.priority = priority\n        self.completed = completed\n\nclass HomeworkList:\n    def __init__(self):\n        self.items = []\n    def add_item(self, item):\n        self.items.append(item)\n    def all_finished(self):\n        if `,
+      "utf8"
+    );
+    homeworkSubmissionRepo.upsert({
+      classId: aiClass,
+      sessionId: aiSess5,
+      studentId: "STU_AI_VTD",
+      submissionId: "SUB_AI_VTD",
+      originalFileName: "CP1.py",
+      localFilePath: aiCodePath,
+      fileHash: "pre-hash-vtd",
+      parseStatus: "PARSED",
+      parseErrorReason: null,
+      criteriaGradesJson: "[]",
+      calculatedScore: 0,
+      teacherOverrideScore: null,
+      decision: "GRADE",
+      feedbackHtml: "",
+      contentHash: "",
+      status: "PENDING",
+      verifiedAt: null,
+      errorMessage: null,
+    });
+
+    const geminiClient = geminiClientMod.getGeminiClient();
+    const origGetGenerativeModel = geminiClient.getGenerativeModel.bind(geminiClient);
+    let capturedSchemas: any[] = [];
+    let capturedPrompts: string[] = [];
+    let mockMode: "RETRY_ONCE" | "ALWAYS_FAIL" | "STRICT_OK" = "RETRY_ONCE";
+    let callCount = 0;
+
+    (geminiClient as any).getGenerativeModel = (params: any) => {
+      capturedSchemas.push(params?.generationConfig?.responseSchema);
+      return {
+        generateContent: async (parts: any[]) => {
+          callCount += 1;
+          const promptText = Array.isArray(parts) ? String(parts[0] || "") : String(parts || "");
+          capturedPrompts.push(promptText);
+          if (mockMode === "RETRY_ONCE" && callCount === 1) {
+            // Simulate the exact Võ Trí Dũng bug: valid JSON missing earnedPoints on every criterion!
+            return {
+              response: {
+                text: () =>
+                  JSON.stringify({
+                    anonymousId: "STUDENT_01",
+                    suggestedDecision: "GRADE",
+                    feedbackHtml: "<p>STUDENT_01 viết tốt phần lớp Homework.</p>",
+                    criteriaGrades: [
+                      { criterionId: "CRIT_01", criterionName: "Homework", maxPoints: 20, evidenceSnippet: "class Homework", deductionReason: "Tốt" },
+                      { criterionId: "CRIT_02", criterionName: "HomeworkList", maxPoints: 20, evidenceSnippet: "class HomeworkList", deductionReason: "Tốt" },
+                      { criterionId: "CRIT_03", criterionName: "Danh sách", maxPoints: 30, evidenceSnippet: "Chưa tạo đủ", deductionReason: "Thiếu 3 đối tượng" },
+                      { criterionId: "CRIT_04", criterionName: "all_finished", maxPoints: 30, evidenceSnippet: "if ", deductionReason: "Viết dở" },
+                    ],
+                  }),
+              },
+            };
+          }
+          if (mockMode === "ALWAYS_FAIL") {
+            return {
+              response: {
+                text: () =>
+                  JSON.stringify({
+                    anonymousId: "STUDENT_01",
+                    suggestedDecision: "GRADE",
+                    feedbackHtml: "<p>Thiếu điểm</p>",
+                    criteriaGrades: [
+                      { criterionId: "CRIT_01", maxPoints: 20, evidenceSnippet: "class Homework", deductionReason: "Missing earnedPoints" },
+                    ],
+                  }),
+              },
+            };
+          }
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  anonymousId: "STUDENT_01",
+                  suggestedDecision: "GRADE",
+                  feedbackHtml: "<p>STUDENT_01 đã hoàn thành tốt lớp Homework và HomeworkList.</p>",
+                  criteriaGrades: [
+                    { criterionId: "CRIT_01", criterionName: "Homework", earnedPoints: 20, maxPoints: 20, evidenceSnippet: "class Homework", deductionReason: "Đúng cấu trúc" },
+                    { criterionId: "CRIT_02", criterionName: "HomeworkList", earnedPoints: 18, maxPoints: 20, evidenceSnippet: "class HomeworkList", deductionReason: "Đúng add_item" },
+                    { criterionId: "CRIT_03", criterionName: "Danh sách", earnedPoints: 15, maxPoints: 30, evidenceSnippet: "Chưa tạo đủ 3 bài", deductionReason: "Cần thêm đối tượng" },
+                    { criterionId: "CRIT_04", criterionName: "all_finished", earnedPoints: 6, maxPoints: 30, evidenceSnippet: "if ", deductionReason: "Viết dở dòng cuối" },
+                  ],
+                }),
+            },
+          };
+        },
+      };
+    };
+
+    try {
+      // (a) Retry once on missing earnedPoints in ENCOURAGING mode
+      mockMode = "RETRY_ONCE";
+      callCount = 0;
+      capturedSchemas = [];
+      capturedPrompts = [];
+      const retryRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: aiClass,
+          classCode: aiClass,
+          sessionId: aiSess5,
+          studentId: "STU_AI_VTD",
+          fullName: "Võ Trí Dũng",
+          submissionId: "SUB_AI_VTD",
+          originalFileName: "CP1.py",
+          localFilePath: aiCodePath,
+        },
+        cp1Rubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: true, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(callCount, 2, "HomeworkAiGrader phải tự gọi thử lại đúng 1 lần khi lần 1 thiếu earnedPoints");
+      assert.equal(retryRes.status, "WAITING_APPROVAL");
+      assert.equal(retryRes.calculatedScore, 59, "Tổng điểm phải được TypeScript tự cộng = 20+18+15+6 = 59");
+      assert.equal(retryRes.criteriaGrades.length, 4);
+      const reqFields: string[] = capturedSchemas[0]?.properties?.criteriaGrades?.items?.required || [];
+      assert.ok(reqFields.includes("earnedPoints"), "responseSchema bắt buộc yêu cầu trường earnedPoints");
+      assert.ok(
+        capturedPrompts[0].includes("KHUYẾN KHÍCH TỪNG PHẦN"),
+        "Prompt chế độ ENCOURAGING phải chứa hướng dẫn chấm khuyến khích từng phần"
+      );
+      assert.ok(
+        capturedPrompts[1].includes("NHẮC LẠI BẮT BUỘC") && !capturedPrompts[1].includes("Võ Trí Dũng"),
+        "Prompt thử lại lần 2 phải kèm thông báo lỗi kiểm toán và ẩn danh sạch PII"
+      );
+
+      // (b) STRICT mode prompt assertion
+      mockMode = "STRICT_OK";
+      callCount = 0;
+      capturedPrompts = [];
+      const strictRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: aiClass,
+          classCode: aiClass,
+          sessionId: aiSess5,
+          studentId: "STU_AI_VTD",
+          fullName: "Võ Trí Dũng",
+          submissionId: "SUB_AI_VTD",
+          originalFileName: "CP1.py",
+          localFilePath: aiCodePath,
+        },
+        cp1Rubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: true, gradingMode: "STRICT" }
+      );
+      assert.equal(callCount, 1);
+      assert.equal(strictRes.status, "WAITING_APPROVAL");
+      assert.ok(
+        capturedPrompts[0].includes("CHẶT THEO BAREM (STRICT)"),
+        "Prompt chế độ STRICT phải chứa hướng dẫn chấm chặt barem"
+      );
+      assert.equal(
+        capturedPrompts[0].includes("KHUYẾN KHÍCH TỪNG PHẦN"),
+        false,
+        "Prompt chế độ STRICT không được chứa hướng dẫn ENCOURAGING"
+      );
+
+      // (c) Failing after retry persists errorMessage on untouched PENDING row, and NEVER wipes APPROVED row!
+      homeworkSubmissionRepo.upsert({
+        classId: aiClass,
+        sessionId: aiSess5,
+        studentId: "STU_AI_VTD",
+        submissionId: "SUB_AI_FAIL_ROW",
+        originalFileName: "CP1.py",
+        localFilePath: aiCodePath,
+        fileHash: "pre-hash-fail",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: "",
+        contentHash: "",
+        status: "PENDING",
+        verifiedAt: null,
+        errorMessage: null,
+      });
+      const lockedRec: any = {
+        classId: aiClass,
+        sessionId: aiSess5,
+        studentId: "STU_AI_LOCKED",
+        submissionId: "SUB_AI_LOCKED",
+        originalFileName: "CP1.py",
+        localFilePath: aiCodePath,
+        fileHash: "pre-hash-locked",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: JSON.stringify([{ criterionId: "MANUAL_TEACHER_GRADE", earnedPoints: 88, maxPoints: 100 }]),
+        calculatedScore: 88,
+        teacherOverrideScore: 88,
+        decision: "GRADE",
+        feedbackHtml: "<p>Đã duyệt chấm tay 88 điểm.</p>",
+        contentHash: "",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      lockedRec.contentHash = computeHomeworkContentHash(lockedRec);
+      homeworkSubmissionRepo.upsert(lockedRec);
+
+      mockMode = "ALWAYS_FAIL";
+      callCount = 0;
+      const failRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: aiClass,
+          classCode: aiClass,
+          sessionId: aiSess5,
+          studentId: "STU_AI_VTD",
+          fullName: "Võ Trí Dũng",
+          submissionId: "SUB_AI_FAIL_ROW",
+          originalFileName: "CP1.py",
+          localFilePath: aiCodePath,
+        },
+        cp1Rubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: true, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(failRes.status, "FAILED");
+      const dbFailRow = homeworkSubmissionRepo.findBySubmissionId("SUB_AI_FAIL_ROW");
+      assert.equal(dbFailRow?.status, "FAILED", "Dòng PENDING khi AI lỗi sau thử lại phải lưu status=FAILED");
+      assert.ok(dbFailRow?.errorMessage && dbFailRow.errorMessage.length > 0, "Phải lưu errorMessage để UI hiển thị lý do lỗi AI");
+
+      const lockedRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: aiClass,
+          classCode: aiClass,
+          sessionId: aiSess5,
+          studentId: "STU_AI_LOCKED",
+          fullName: "Nguyễn Trần Phương Anh",
+          submissionId: "SUB_AI_LOCKED",
+          originalFileName: "CP1.py",
+          localFilePath: aiCodePath,
+        },
+        cp1Rubric,
+        { anonymousId: "STUDENT_02", isCheckpoint: true, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(lockedRes.status, "APPROVED", "Bài đã APPROVED tuyệt đối không được bị AI lỗi ghi đè");
+      const dbLockedAfter = homeworkSubmissionRepo.findBySubmissionId("SUB_AI_LOCKED");
+      assert.equal(dbLockedAfter?.status, "APPROVED");
+      assert.equal(dbLockedAfter?.teacherOverrideScore, 88);
+      assert.equal(dbLockedAfter?.contentHash, lockedRec.contentHash);
+    } finally {
+      (geminiClient as any).getGenerativeModel = origGetGenerativeModel;
+    }
+    console.log("  -> [HW394-06] PASS");
+
+    // =========================================================================
+    // [HW394-07] Live Next.js + Headless Chromium E2E (:3095 Light/Dark)
+    // =========================================================================
+    console.log("\n[HW394-07] Kiểm thử Live Next.js + Chromium (:3095 Light/Dark 1280×800 & 1440×900: hw-grading-mode-select + chấm tay trực tiếp bài PENDING/PARSED)...");
     const uiClass = "TEST_HW394_UI";
     const uiSess5 = `${uiClass}_SESS_05`;
     saveRunningClasses([
       { classCode: uiClass, courseName: "PTI12 UI", status: "Running", startDate: "2026-10-01", endDate: "2027-01-15" },
     ]);
     studentRepo.upsert({ classId: uiClass, studentId: "STU_UI_PA", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+    studentRepo.upsert({ classId: uiClass, studentId: "STU_UI_VTD", fullName: "Võ Trí Dũng", isActive: 1 });
     scoreMatrixRepo.save(uiClass, {
       success: true,
       classId: uiClass,
       classCode: uiClass,
       scrapedAt: new Date().toISOString(),
-      summary: { totalStudents: 1, totalColumns: 3, gradedCells: 0, submittedUngradedCells: 2, notSubmittedCells: 1, redoCells: 0, zeroScoreCells: 0 },
+      summary: { totalStudents: 2, totalColumns: 3, gradedCells: 0, submittedUngradedCells: 3, notSubmittedCells: 1, redoCells: 0, zeroScoreCells: 0 },
       columns: [
         { colIndex: 0, columnId: "COL_UI_HW1", lessonId: "COL_UI_HW1", title: "Homework 1", sessionNumber: 1, lessonType: "REVIEW_AND_PRACTICE" },
         { colIndex: 1, columnId: "COL_UI_HW5", lessonId: "COL_UI_HW5", title: "Homework 5", sessionNumber: 5, lessonType: "REVIEW_AND_PRACTICE" },
@@ -1142,9 +1735,24 @@ async function main() {
             COL_UI_CP1: { columnId: "COL_UI_CP1", lessonId: "COL_UI_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_UI_CP1", attachments: ["uploads/1796000003-ktra"], rawText: "Chưa chấm (0/1)" },
           },
         },
+        {
+          studentId: "STU_UI_VTD",
+          fullName: "Võ Trí Dũng",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 2,
+          redoCount: 0,
+          cells: {
+            COL_UI_HW1: { columnId: "COL_UI_HW1", lessonId: "COL_UI_HW1", sessionNumber: 1, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_UI_HW5: { columnId: "COL_UI_HW5", lessonId: "COL_UI_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_UI_CP1: { columnId: "COL_UI_CP1", lessonId: "COL_UI_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 80, maxScore: 100, submissionId: "SUB_UI_CP1_VTD", attachments: ["uploads/1796000004-CP1.py"], rawText: "Chưa chấm (0/1)" },
+          },
+        },
       ],
     });
-    // Pre-populate PARSED drafts for both HW5 and CP1 so UI displays decision selector on HW5 and hides it on CP1
+    // Pre-populate PARSED drafts for HW5 & CP1 + an ungraded PENDING/PARSED row with empty criteria (Võ Trí Dũng case)
     homeworkSubmissionRepo.upsert({
       classId: uiClass,
       sessionId: uiSess5,
@@ -1185,6 +1793,29 @@ async function main() {
       verifiedAt: null,
       errorMessage: null,
     });
+    const seedPendingVtdRow = () => {
+      homeworkSubmissionRepo.upsert({
+        classId: uiClass,
+        sessionId: uiSess5,
+        studentId: "STU_UI_VTD",
+        submissionId: "SUB_UI_CP1_VTD",
+        originalFileName: "CP1.py",
+        localFilePath: "",
+        fileHash: "ui-hash-cp1-vtd",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: "",
+        contentHash: "",
+        status: "PENDING",
+        verifiedAt: null,
+        errorMessage: "[ScoreAuditor] Mô phỏng lỗi AI — giáo viên có thể chấm tay trực tiếp.",
+      });
+    };
+    seedPendingVtdRow();
 
     const baseTsconfig = JSON.parse(fs.readFileSync(path.join(process.cwd(), "tsconfig.json"), "utf8"));
     baseTsconfig.compilerOptions = {
@@ -1214,31 +1845,105 @@ async function main() {
     nextServer.stderr?.on("data", (d) => serverLogs.push(String(d)));
 
     await waitForHttpReady(`http://127.0.0.1:${testPort}/api/homework-grader/scores?classId=${uiClass}`, 90000);
+    const screenshotDir = String(process.env.MINDX_HW394_SCREENSHOT_DIR || "").trim();
 
     for (const theme of ["light", "dark"] as const) {
       for (const vp of [{ width: 1280, height: 800 }, { width: 1440, height: 900 }]) {
+        if (vp.width === 1280 && theme === "light") {
+          seedPendingVtdRow();
+        }
         const uiCtx = await browser.newContext({ viewport: vp });
         const uiPage = await uiCtx.newPage();
         const pageErrors: string[] = [];
+        const consoleErrors: string[] = [];
         uiPage.on("pageerror", (e: any) => pageErrors.push(String(e)));
+        uiPage.on("console", (msg: any) => {
+          if (msg.type() === "error") {
+            consoleErrors.push(msg.text());
+          }
+        });
         await uiPage.addInitScript((t: string) => {
-          window.localStorage.setItem("mindx_theme", t);
+          window.localStorage.setItem("mindx_ui_theme", t);
           window.localStorage.setItem("mindx_last_class_code", "TEST_HW394_UI");
+          window.localStorage.removeItem("mindx_hw_grading_mode_v1");
         }, theme);
 
         await uiPage.goto(`http://127.0.0.1:${testPort}/homework-grader?classId=${uiClass}`, {
           waitUntil: "networkidle",
         });
+        await uiPage.evaluate((t: string) => {
+          document.documentElement.setAttribute("data-theme", t);
+        }, theme);
         await uiPage.click('[data-testid="toggle-checkpoint-grader-btn"]');
         await uiPage.waitForSelector('[data-testid="hw-column-select"]', { timeout: 15000 });
+        await uiPage.waitForSelector('[data-testid="hw-grading-mode-select"]', { timeout: 10000 });
+
+        // Verify AI Grading Mode selector switches ENCOURAGING <-> STRICT cleanly & persists
+        assert.equal(
+          await uiPage.locator('[data-testid="hw-grading-mode-select"]').inputValue(),
+          "ENCOURAGING",
+          "Mặc định chế độ chấm AI phải là ENCOURAGING"
+        );
+        await uiPage.selectOption('[data-testid="hw-grading-mode-select"]', "STRICT");
+        assert.equal(
+          await uiPage.evaluate(() => window.localStorage.getItem("mindx_hw_grading_mode_v1")),
+          "STRICT",
+          "Đổi sang STRICT phải lưu vào localStorage"
+        );
+        await uiPage.selectOption('[data-testid="hw-grading-mode-select"]', "ENCOURAGING");
+        assert.equal(
+          await uiPage.evaluate(() => window.localStorage.getItem("mindx_hw_grading_mode_v1")),
+          "ENCOURAGING"
+        );
 
         // On CP1: decision select MUST NOT exist
         await uiPage.waitForSelector('text=SUB_UI_CP1', { timeout: 10000 });
+        await uiPage.waitForSelector('text=SUB_UI_CP1_VTD', { timeout: 10000 });
         assert.equal(
           await uiPage.locator('[data-testid="hw-decision-select-SUB_UI_CP1"]').count(),
           0,
           "CP1 không được hiện ô chọn REDO"
         );
+
+        // On Light 1280x800: capture screenshot showing grading mode selector + manual row, then test direct manual approve!
+        if (vp.width === 1280) {
+          if (theme === "light") {
+            await uiPage.locator('[data-testid="cp-row-error-note-SUB_UI_CP1_VTD"]').waitFor({ timeout: 5000 });
+            await uiPage.locator('[data-testid="hw-grading-mode-select"]').scrollIntoViewIfNeeded();
+            await sleep(250);
+            if (screenshotDir) {
+              fs.mkdirSync(screenshotDir, { recursive: true });
+              await uiPage.screenshot({
+                path: path.join(screenshotDir, "hw-grader-v395-light-1280x800.png"),
+                fullPage: false,
+              });
+            }
+            // Direct manual score + comment + click Duyệt on PENDING/PARSED row with empty criteria!
+            await uiPage.fill('[data-testid="cp-score-input-SUB_UI_CP1_VTD"]', "60");
+            await uiPage.fill(
+              '[data-testid="cp-feedback-input-SUB_UI_CP1_VTD"]',
+              "Con xây dựng tốt lớp Homework và 3 đối tượng, cần hoàn thiện thêm hàm all_finished."
+            );
+            await uiPage.click('[data-testid="cp-approve-single-btn-SUB_UI_CP1_VTD"]');
+            await uiPage.waitForSelector('text=Đã duyệt điểm Checkpoint cho học viên Võ Trí Dũng', {
+              timeout: 15000,
+            });
+            await uiPage.waitForSelector('text=Chấm tay', { timeout: 10000 });
+            const approvedVtd = homeworkSubmissionRepo.findBySubmissionId("SUB_UI_CP1_VTD");
+            assert.equal(approvedVtd?.status, "APPROVED", "Bài Võ Trí Dũng sau khi bấm Duyệt tay phải chuyển APPROVED");
+            assert.equal(approvedVtd?.calculatedScore, 60);
+            assert.equal(approvedVtd?.teacherOverrideScore, 60);
+            assert.ok(String(approvedVtd?.criteriaGradesJson || "").includes("MANUAL_TEACHER_GRADE"));
+          } else if (theme === "dark" && screenshotDir) {
+            await uiPage.locator('[data-testid="hw-grading-mode-select"]').scrollIntoViewIfNeeded();
+            await sleep(250);
+            fs.mkdirSync(screenshotDir, { recursive: true });
+            await uiPage.screenshot({
+              path: path.join(screenshotDir, "hw-grader-v395-dark-1280x800.png"),
+              fullPage: false,
+            });
+          }
+        }
 
         // Switch to Homework 5 via dropdown
         await uiPage.selectOption('[data-testid="hw-column-select"]', "5::COL_UI_HW5");
@@ -1255,12 +1960,17 @@ async function main() {
         );
         assert.equal(hasOverflow, false, `Không được tràn ngang ở ${theme} ${vp.width}x${vp.height}`);
         assert.equal(pageErrors.length, 0, `Không được có lỗi JS runtime: ${pageErrors.join("; ")}`);
+        assert.equal(
+          consoleErrors.length,
+          0,
+          `Không được có lỗi console/hydration ở ${theme} ${vp.width}x${vp.height}: ${consoleErrors.join("; ")}`
+        );
         await uiCtx.close();
       }
     }
-    console.log("  -> [HW394-05] PASS");
+    console.log("  -> [HW394-07] PASS");
 
-    console.log("\n✅ TOÀN BỘ 5/5 NHÓM KIỂM THỬ v3.9.4 PASS!");
+    console.log("\n✅ TOÀN BỘ 7/7 NHÓM KIỂM THỬ v3.9.4+ PASS!");
   } catch (err) {
     console.error("❌ KIỂM THỬ THẤT BẠI:", err);
     if (serverLogs.length > 0) {
