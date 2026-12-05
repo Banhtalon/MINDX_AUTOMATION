@@ -16,6 +16,7 @@ import {
 import { sanitizeFeedbackHtml } from "@/lib/gemini/homework-grader";
 import {
   getCheckpointStageFromSessionNumber,
+  isDedicatedCheckpointColumn,
   resolveTargetMatrixColumn,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
 
@@ -80,13 +81,121 @@ export async function POST(req: Request) {
 
     const sessMatch = sessionId.match(/_SESS_0*(\d+)$/i);
     const parsedSessionNumber = sessMatch ? parseInt(sessMatch[1], 10) : 0;
-    const isCheckpointSession =
-      parsedSessionNumber > 0 &&
-      getCheckpointStageFromSessionNumber(classId, parsedSessionNumber) !== null;
+    const lessonId = body.lessonId ? String(body.lessonId).trim() : undefined;
+    const rawKind = String(body.lessonKind || "").trim().toUpperCase();
+    const lessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
+      rawKind === "CHECKPOINT" || rawKind === "HOMEWORK" ? rawKind : undefined;
+
+    let isCheckpointSession =
+      lessonKind === "HOMEWORK"
+        ? false
+        : lessonKind === "CHECKPOINT"
+        ? true
+        : parsedSessionNumber > 0 &&
+          getCheckpointStageFromSessionNumber(classId, parsedSessionNumber) !== null;
+    const otherColSubIds = new Set<string>();
+    try {
+      const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
+      if (cachedMatrix && Array.isArray(cachedMatrix.columns)) {
+        // If explicit lessonId is passed, verify it doesn't contradict lessonKind
+        if (lessonId) {
+          const explicitCol = cachedMatrix.columns.find(
+            (c: any) =>
+              String(c?.lessonId || "") === lessonId || String(c?.columnId || "") === lessonId
+          );
+          if (explicitCol) {
+            const actualCp = isDedicatedCheckpointColumn(explicitCol);
+            if (
+              (lessonKind === "HOMEWORK" && actualCp) ||
+              (lessonKind === "CHECKPOINT" && !actualCp)
+            ) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  error: `[Integrity Violation] Cột bài tập '${lessonId}' (${actualCp ? "CHECKPOINT" : "HOMEWORK"}) không khớp với lessonKind='${lessonKind}'.`,
+                },
+                { status: 400 }
+              );
+            }
+          }
+        }
+
+        const colRes = resolveTargetMatrixColumn(
+          cachedMatrix.columns,
+          classId,
+          parsedSessionNumber,
+          lessonId,
+          lessonKind
+        );
+        if (colRes.mismatchError) {
+          return NextResponse.json(
+            { success: false, error: `[Integrity Violation] ${colRes.mismatchError}` },
+            { status: 400 }
+          );
+        }
+        if (colRes.column) {
+          // Derive Checkpoint status authoritatively from the resolved LMS matrix column
+          isCheckpointSession = isDedicatedCheckpointColumn(colRes.column);
+          if (lessonId || lessonKind) {
+            for (const col of cachedMatrix.columns) {
+              if (col.columnId === colRes.column.columnId) continue;
+              for (const row of cachedMatrix.rows || []) {
+                const otherCell = row.cells?.[col.columnId];
+                if (!otherCell) continue;
+                if (otherCell.submissionId) otherColSubIds.add(String(otherCell.submissionId));
+                if (Array.isArray(otherCell.practiceTasks)) {
+                  for (const pt of otherCell.practiceTasks) {
+                    if (pt?.submissionId) otherColSubIds.add(String(pt.submissionId));
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Also check owning column of explicit submissionId so a Checkpoint submission can never be approved as HOMEWORK/REDO
+        if (submissionId) {
+          for (const col of cachedMatrix.columns) {
+            let ownsSub = false;
+            for (const row of cachedMatrix.rows || []) {
+              const cell = row.cells?.[col.columnId];
+              if (!cell) continue;
+              if (String(cell.submissionId || "") === submissionId) {
+                ownsSub = true;
+                break;
+              }
+              if (
+                Array.isArray(cell.practiceTasks) &&
+                cell.practiceTasks.some((pt: any) => String(pt?.submissionId || "") === submissionId)
+              ) {
+                ownsSub = true;
+                break;
+              }
+            }
+            if (ownsSub) {
+              const ownerIsCp = isDedicatedCheckpointColumn(col);
+              if (lessonKind === "HOMEWORK" && ownerIsCp) {
+                return NextResponse.json(
+                  {
+                    success: false,
+                    error: `[Integrity Violation] Bài nộp '${submissionId}' thuộc cột Checkpoint ('${col.title}'), không thể duyệt dưới chế độ BTVN (HOMEWORK).`,
+                  },
+                  { status: 400 }
+                );
+              }
+              if (ownerIsCp) isCheckpointSession = true;
+              break;
+            }
+          }
+        }
+      }
+    } catch {}
 
     // Mode 1: Approve all eligible WAITING_APPROVAL submissions in the session
     if (approveAllInSession && !submissionId) {
-      const records = homeworkSubmissionRepo.findBySession(classId, sessionId);
+      const records = homeworkSubmissionRepo
+        .findBySession(classId, sessionId)
+        .filter((r) => !otherColSubIds.has(r.submissionId));
       const approvedIds: string[] = [];
       const skippedIds: Array<{ submissionId: string; reason: string }> = [];
 
@@ -318,6 +427,16 @@ export async function POST(req: Request) {
         {
           success: false,
           error: `[Integrity Violation] submissionId '${submissionId}' không thuộc (${classId}, ${sessionId}).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    if (otherColSubIds.has(submissionId)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `[Integrity Violation] submissionId '${submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn.`,
         },
         { status: 400 }
       );

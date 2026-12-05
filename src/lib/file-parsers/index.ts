@@ -2,7 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { calculateSha256 } from "../db/sqlite";
-import { parseCodeBuffer } from "./code-reader";
+import {
+  parseCodeBuffer,
+  detectExtensionForExtensionlessBuffer,
+} from "./code-reader";
 import { parseZipArchiveBuffer, parseDocxBufferSafely } from "./archive-reader";
 import { parseScratchSb3Buffer, parseGameMakerBuffer } from "./game-reader";
 import { parseMediaBuffer, type InlineDataPart } from "./media-reader";
@@ -278,6 +281,63 @@ export function parseSubmissionBuffer(
         inlineDataParts: [],
         metadata: res.summary,
         parseErrorReason: null,
+      };
+    }
+
+    // 6b. Extensionless UTF-8 source code files (e.g. student forgot `.py`: `ktra`, `BTKT___nh_k__1`, `btvn4`)
+    if (ext === "") {
+      const detected = detectExtensionForExtensionlessBuffer(buffer);
+      if (detected.ok && detected.inferredExt) {
+        const res = parseCodeBuffer(buffer, fileName, detected.inferredExt);
+        if (!res.success) {
+          return {
+            parseStatus: "PARSE_ERROR",
+            subjectType: res.subjectType,
+            fileName,
+            extension: detected.inferredExt,
+            fileHash,
+            byteSize,
+            extractedText: "",
+            inlineDataParts: [],
+            metadata: {
+              ...res.summary,
+              extensionlessInferredFromContent: true,
+              originalExtension: "",
+            },
+            parseErrorReason:
+              res.errorReason || `File bài nộp không có đuôi '${fileName}' bị lỗi định dạng.`,
+          };
+        }
+        return {
+          parseStatus: "PARSED",
+          subjectType: res.subjectType,
+          fileName,
+          extension: detected.inferredExt,
+          fileHash,
+          byteSize,
+          extractedText: res.extractedText,
+          inlineDataParts: [],
+          metadata: {
+            ...res.summary,
+            extensionlessInferredFromContent: true,
+            originalExtension: "",
+          },
+          parseErrorReason: null,
+        };
+      }
+      return {
+        parseStatus: "PARSE_ERROR",
+        subjectType: "UNKNOWN",
+        fileName,
+        extension: ext,
+        fileHash,
+        byteSize,
+        extractedText: "",
+        inlineDataParts: [],
+        metadata: {},
+        parseErrorReason:
+          detected.reason ||
+          `Định dạng file 'không rõ' của '${fileName}' không được hỗ trợ chấm tự động. Giáo viên vui lòng kiểm tra thủ công.`,
       };
     }
 

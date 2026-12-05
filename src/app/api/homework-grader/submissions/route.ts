@@ -19,9 +19,107 @@ import {
   classifySubmissionAttachments,
   getCheckpointStageFromSessionNumber,
   isDedicatedCheckpointColumn,
+  resolveCheckpointColumnStage,
   resolveTargetMatrixColumn,
   stripMindxUploadTimestampPrefix,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
+
+function resolveIsCheckpointForRequest(params: {
+  classId: string;
+  sessionNumber: number;
+  lessonId?: string;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK";
+  submissionId?: string;
+}): { isCheckpoint: boolean; conflictError?: string } {
+  try {
+    const cachedMatrix = scoreMatrixRepo.findByClass(params.classId)?.matrix;
+    if (cachedMatrix && Array.isArray(cachedMatrix.columns)) {
+      let resolvedColumnId: string | null = null;
+      let resolvedIsCheckpoint: boolean | null = null;
+
+      // 1. Check authoritative lessonId column first (do NOT early-return before Step 2 checks submissionId)
+      if (params.lessonId) {
+        const matched = cachedMatrix.columns.find(
+          (c: any) =>
+            String(c?.lessonId || "") === params.lessonId ||
+            String(c?.columnId || "") === params.lessonId
+        );
+        if (matched) {
+          const actualCp = isDedicatedCheckpointColumn(matched);
+          if (
+            (params.lessonKind === "HOMEWORK" && actualCp) ||
+            (params.lessonKind === "CHECKPOINT" && !actualCp)
+          ) {
+            return {
+              isCheckpoint: actualCp,
+              conflictError: `[Integrity Violation] Cột bài tập '${params.lessonId}' (${actualCp ? "CHECKPOINT" : "HOMEWORK"}) không khớp với lessonKind='${params.lessonKind}'.`,
+            };
+          }
+          resolvedColumnId = String(matched.columnId || "");
+          resolvedIsCheckpoint = actualCp;
+        }
+      }
+
+      // 2. Always check owning column of explicit submissionId to block cross-column writes/REDO
+      if (params.submissionId) {
+        for (const col of cachedMatrix.columns) {
+          let ownsSub = false;
+          for (const row of cachedMatrix.rows || []) {
+            const cell = row.cells?.[col.columnId];
+            if (!cell) continue;
+            if (String(cell.submissionId || "") === params.submissionId) {
+              ownsSub = true;
+              break;
+            }
+            if (
+              Array.isArray(cell.practiceTasks) &&
+              cell.practiceTasks.some(
+                (pt: any) => String(pt?.submissionId || "") === params.submissionId
+              )
+            ) {
+              ownsSub = true;
+              break;
+            }
+          }
+          if (ownsSub) {
+            const ownerIsCp = isDedicatedCheckpointColumn(col);
+            if (resolvedColumnId && String(col.columnId || "") !== resolvedColumnId) {
+              return {
+                isCheckpoint: ownerIsCp,
+                conflictError: `[Integrity Violation] Bài nộp '${params.submissionId}' thuộc cột '${col.title}' (${col.columnId}), không thuộc cột đang chọn ('${params.lessonId}').`,
+              };
+            }
+            if (params.lessonKind === "HOMEWORK" && ownerIsCp) {
+              return {
+                isCheckpoint: true,
+                conflictError: `[Integrity Violation] Bài nộp '${params.submissionId}' thuộc cột Checkpoint ('${col.title}'), không khớp lessonKind='HOMEWORK'.`,
+              };
+            }
+            if (params.lessonKind === "CHECKPOINT" && !ownerIsCp) {
+              return {
+                isCheckpoint: false,
+                conflictError: `[Integrity Violation] Bài nộp '${params.submissionId}' thuộc cột BTVN ('${col.title}'), không khớp lessonKind='CHECKPOINT'.`,
+              };
+            }
+            return { isCheckpoint: ownerIsCp };
+          }
+        }
+      }
+
+      if (resolvedIsCheckpoint !== null) {
+        return { isCheckpoint: resolvedIsCheckpoint };
+      }
+    }
+  } catch {}
+
+  if (params.lessonKind === "HOMEWORK") return { isCheckpoint: false };
+  if (params.lessonKind === "CHECKPOINT") return { isCheckpoint: true };
+  return {
+    isCheckpoint:
+      params.sessionNumber > 0 &&
+      getCheckpointStageFromSessionNumber(params.classId, params.sessionNumber) !== null,
+  };
+}
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -32,6 +130,9 @@ export async function GET(req: Request) {
     const classId = (url.searchParams.get("classId") || "").trim().toUpperCase();
     const sessionId = (url.searchParams.get("sessionId") || "").trim();
     const lessonIdParam = (url.searchParams.get("lessonId") || "").trim();
+    const rawKindParam = (url.searchParams.get("lessonKind") || "").trim().toUpperCase();
+    const lessonKindParam: "CHECKPOINT" | "HOMEWORK" | undefined =
+      rawKindParam === "CHECKPOINT" || rawKindParam === "HOMEWORK" ? rawKindParam : undefined;
 
     if (!classId || !sessionId) {
       return NextResponse.json(
@@ -66,11 +167,26 @@ export async function GET(req: Request) {
     const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
     const quizScoreByStudentId = new Map<string, number | null>();
     const lmsCellStatusByStudentId = new Map<string, string>();
+    const lmsCellStatusBySubId = new Map<string, string>();
+    const taskMetaBySubId = new Map<string, { taskIndex: number; taskLabel: string }>();
+    const otherColSubmissionIds = new Set<string>();
     const absentOrUnsubmittedStudents: Array<{
       studentId: string;
       fullName: string;
       isActive: boolean;
       quizScore: number | null;
+    }> = [];
+    const availableColumns: Array<{
+      columnId: string;
+      lessonId: string;
+      title: string;
+      sessionNumber: number;
+      lessonType: string;
+      isCheckpoint: boolean;
+      cpStage: 1 | 2 | null;
+      submittedCount: number;
+      ungradedCount: number;
+      gradedCount: number;
     }> = [];
     let resolvedColumnInfo: {
       columnId: string;
@@ -80,11 +196,44 @@ export async function GET(req: Request) {
     } | null = null;
 
     if (cachedMatrix && Array.isArray(cachedMatrix.columns) && Array.isArray(cachedMatrix.rows)) {
+      for (const col of cachedMatrix.columns) {
+        const isCp = isDedicatedCheckpointColumn(col);
+        let submittedCount = 0;
+        let ungradedCount = 0;
+        let gradedCount = 0;
+        for (const row of cachedMatrix.rows) {
+          const st = studentMap.get(row.studentId);
+          const isActive = st ? Boolean(st.isActive) : Boolean(row.isActive ?? true);
+          if (!isActive) continue;
+          const cell = row.cells?.[col.columnId];
+          if (!cell || cell.status === "NOT_SUBMITTED") continue;
+          submittedCount++;
+          if (cell.status === "SUBMITTED_UNGRADED" || cell.status === "REDO_REQUESTED") {
+            ungradedCount++;
+          } else if (cell.status === "GRADED") {
+            gradedCount++;
+          }
+        }
+        availableColumns.push({
+          columnId: String(col.columnId),
+          lessonId: String(col.lessonId || col.columnId),
+          title: String(col.title || `Buổi ${col.sessionNumber}`),
+          sessionNumber: Number(col.sessionNumber) || 1,
+          lessonType: String(col.lessonType || (isCp ? "CHECKPOINT" : "REVIEW_AND_PRACTICE")),
+          isCheckpoint: isCp,
+          cpStage: isCp ? resolveCheckpointColumnStage(col) : null,
+          submittedCount,
+          ungradedCount,
+          gradedCount,
+        });
+      }
+
       const colRes = resolveTargetMatrixColumn(
         cachedMatrix.columns,
         classId,
         sessionNumber,
-        lessonIdParam || undefined
+        lessonIdParam || undefined,
+        lessonKindParam
       );
       if (colRes.mismatchError) {
         return NextResponse.json(
@@ -98,6 +247,24 @@ export async function GET(req: Request) {
       const targetCol = colRes.column;
 
       if (targetCol) {
+        // Collect submissionIds that belong strictly to OTHER columns so Homework 5 & CP1 never mix
+        for (const col of cachedMatrix.columns) {
+          if (col.columnId === targetCol.columnId) continue;
+          for (const row of cachedMatrix.rows) {
+            const otherCell = row.cells?.[col.columnId];
+            if (!otherCell) continue;
+            if (otherCell.submissionId) otherColSubmissionIds.add(String(otherCell.submissionId));
+            if (Array.isArray(otherCell.practiceTasks)) {
+              for (const pt of otherCell.practiceTasks) {
+                if (pt?.submissionId) otherColSubmissionIds.add(String(pt.submissionId));
+              }
+            }
+          }
+        }
+        for (const otherSubId of otherColSubmissionIds) {
+          bySubId.delete(otherSubId);
+        }
+
         resolvedColumnInfo = {
           columnId: String(targetCol.columnId),
           lessonId: String(targetCol.lessonId || targetCol.columnId),
@@ -113,7 +280,29 @@ export async function GET(req: Request) {
           quizScoreByStudentId.set(row.studentId, qScore);
           lmsCellStatusByStudentId.set(row.studentId, cell?.status || "NOT_SUBMITTED");
 
-          if (!cell || cell.status === "NOT_SUBMITTED" || !cell.submissionId) {
+          const taskEntries =
+            cell && Array.isArray(cell.practiceTasks) && cell.practiceTasks.length > 0
+              ? cell.practiceTasks
+              : cell && cell.submissionId
+              ? [
+                  {
+                    submissionId: String(cell.submissionId),
+                    category: "PRACTICE_TASK1",
+                    taskIndex: 1,
+                    status: cell.status,
+                    score: cell.score,
+                    attachments: Array.isArray(cell.attachments) ? cell.attachments : [],
+                    teacherNote: cell.teacherNote || "",
+                    submittedAt: cell.submittedAt || "",
+                  },
+                ]
+              : [];
+
+          const submittedTasks = taskEntries.filter(
+            (t: any) => t && t.submissionId && t.status !== "NOT_SUBMITTED"
+          );
+
+          if (!cell || submittedTasks.length === 0) {
             const st = studentMap.get(row.studentId);
             const isActive = st ? Boolean(st.isActive) : Boolean(row.isActive ?? true);
             if (isActive) {
@@ -127,10 +316,18 @@ export async function GET(req: Request) {
             continue;
           }
 
-          if (cell && cell.submissionId && cell.status !== "NOT_SUBMITTED") {
-            const subId = String(cell.submissionId);
+          const isMultiTaskLesson = taskEntries.length > 1;
+          for (const task of submittedTasks) {
+            const subId = String(task.submissionId);
+            lmsCellStatusBySubId.set(subId, task.status || cell.status || "SUBMITTED_UNGRADED");
+            if (isMultiTaskLesson) {
+              taskMetaBySubId.set(subId, {
+                taskIndex: task.taskIndex || 1,
+                taskLabel: `Bài TH ${task.taskIndex || 1}`,
+              });
+            }
             if (!bySubId.has(subId)) {
-              const classified = classifySubmissionAttachments(cell.attachments);
+              const classified = classifySubmissionAttachments(task.attachments);
               const fName =
                 classified.cleanAttachments.length > 0
                   ? classified.cleanAttachments
@@ -150,12 +347,12 @@ export async function GET(req: Request) {
                   ? `[MISSING_CODE_FILE] Học viên chỉ nộp tệp dữ liệu ('${fName}'), thiếu tệp bài làm/mã nguồn (.ipynb, .py...). Vui lòng kiểm tra lại với học viên trước khi chấm điểm.`
                   : null,
                 criteriaGradesJson: "[]",
-                calculatedScore: typeof cell.score === "number" ? cell.score : 0,
+                calculatedScore: typeof task.score === "number" ? task.score : 0,
                 teacherOverrideScore: null,
-                decision: cell.status === "REDO_REQUESTED" ? "REDO" : "GRADE",
-                feedbackHtml: cell.teacherNote || "",
+                decision: task.status === "REDO_REQUESTED" ? "REDO" : "GRADE",
+                feedbackHtml: task.teacherNote || "",
                 contentHash: "",
-                status: cell.status === "GRADED" ? "VERIFIED" : "PENDING",
+                status: task.status === "GRADED" ? "VERIFIED" : "PENDING",
                 verifiedAt: null,
                 errorMessage: null,
               });
@@ -185,12 +382,18 @@ export async function GET(req: Request) {
         } catch {}
       }
 
+      const taskMeta = taskMetaBySubId.get(rec.submissionId);
       return {
         ...rec,
         fullName: st?.fullName || rec.studentId,
         isActive: st ? Boolean(st.isActive) : true,
         quizScore: quizScoreByStudentId.get(rec.studentId) ?? null,
-        lmsCellStatus: lmsCellStatusByStudentId.get(rec.studentId) ?? null,
+        lmsCellStatus:
+          lmsCellStatusBySubId.get(rec.submissionId) ??
+          lmsCellStatusByStudentId.get(rec.studentId) ??
+          null,
+        taskIndex: taskMeta?.taskIndex ?? 1,
+        taskLabel: taskMeta?.taskLabel ?? "",
         criteriaGrades,
         codePreview,
         subjectType,
@@ -204,6 +407,7 @@ export async function GET(req: Request) {
         sessionId,
         sessionNumber,
         columnInfo: resolvedColumnInfo,
+        availableColumns,
         submissions: items,
         absentOrUnsubmittedStudents,
       },
@@ -250,8 +454,24 @@ export async function POST(req: Request) {
 
     const postSessMatch = sessionId.match(/_SESS_0*(\d+)$/i);
     const postSessNum = postSessMatch ? parseInt(postSessMatch[1], 10) : 0;
-    const isCheckpointSession =
-      postSessNum > 0 && getCheckpointStageFromSessionNumber(classId, postSessNum) !== null;
+    const rawPostKind = String(body.lessonKind || "").trim().toUpperCase();
+    const postLessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
+      rawPostKind === "CHECKPOINT" || rawPostKind === "HOMEWORK" ? rawPostKind : undefined;
+    const postLessonId = body.lessonId ? String(body.lessonId).trim() : undefined;
+    const cpCheck = resolveIsCheckpointForRequest({
+      classId,
+      sessionNumber: postSessNum,
+      lessonId: postLessonId,
+      lessonKind: postLessonKind,
+      submissionId,
+    });
+    if (cpCheck.conflictError) {
+      return NextResponse.json(
+        { success: false, error: cpCheck.conflictError },
+        { status: 400 }
+      );
+    }
+    const isCheckpointSession = cpCheck.isCheckpoint;
 
     if (isCheckpointSession && body.decision === "REDO") {
       return NextResponse.json(
@@ -285,6 +505,16 @@ export async function POST(req: Request) {
           {
             success: false,
             error: `[Integrity Violation] submissionId '${submissionId}' không khớp bộ định danh (${classId}, ${sessionId}, ${studentId}).`,
+          },
+          { status: 400 }
+        );
+      }
+      if (existing.parseStatus === "PARSE_ERROR" && body.decision === "REDO") {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Bài nộp đang ở trạng thái lỗi đọc tệp (PARSE_ERROR) — cấm tự chọn Yêu cầu làm lại (REDO). Vui lòng mở tệp kiểm tra thủ công.",
           },
           { status: 400 }
         );

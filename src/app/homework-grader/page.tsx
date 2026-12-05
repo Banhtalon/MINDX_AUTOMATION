@@ -21,7 +21,9 @@ import {
   Loader2,
 } from "lucide-react";
 import TeachingReportCardView from "@/components/teaching-report-card-view";
-import CheckpointGraderPanel from "@/components/checkpoint-grader-panel";
+import CheckpointGraderPanel, {
+  type ExternalGraderTargetRequest,
+} from "@/components/checkpoint-grader-panel";
 import { ClassPicker } from "@/components/class-picker";
 import { ReportCardBatchSyncPanel } from "@/components/report-card-batch-sync-panel";
 import {
@@ -33,6 +35,10 @@ import {
   getHomeworkCompletionItems,
 } from "@/lib/report-card/homework-completion-helpers";
 import { isRoboticsClassCodePure } from "@/lib/checkpoint/checkpoint-competency";
+import {
+  isDedicatedCheckpointColumn,
+  resolveCheckpointColumnStage,
+} from "@/lib/checkpoint/checkpoint-column-resolver";
 
 const formatCellForExport: (
   cell?: StudentScoreCell | null,
@@ -157,8 +163,11 @@ export default function HomeworkGraderPage() {
     studentName: string;
     studentId: string;
     colTitle: string;
+    colInfo?: ScoreColumnInfo;
     cell: StudentScoreCell;
   } | null>(null);
+  const [graderTargetReq, setGraderTargetReq] =
+    useState<ExternalGraderTargetRequest | null>(null);
 
   const [statusMessage, setStatusMessage] = useState<{
     type: "info" | "success" | "error";
@@ -819,6 +828,7 @@ export default function HomeworkGraderPage() {
               studentName: student.fullName,
               studentId: student.studentId,
               colTitle: col.title,
+              colInfo: col,
               cell,
             })
           }
@@ -926,6 +936,7 @@ export default function HomeworkGraderPage() {
             studentName: student.fullName,
             studentId: student.studentId,
             colTitle: col.title,
+            colInfo: col,
             cell,
           })
         }
@@ -1064,10 +1075,11 @@ export default function HomeworkGraderPage() {
         }}
       />
 
-      {/* Checkpoint Assignment Auto-Grader Panel (CP1 Buổi 5 & CP2 Buổi 9 — Scale 100 LMS) */}
+      {/* Unified BTVN & Checkpoint Auto-Grader Panel (BTVN B1–B8 & CP1/CP2 — Scale 100 LMS) */}
       <CheckpointGraderPanel
         classId={classId}
         classCode={classCode}
+        externalTarget={graderTargetReq}
         onGradesSaved={() => {
           void loadCachedScores(classId);
         }}
@@ -1380,6 +1392,31 @@ export default function HomeworkGraderPage() {
                 </div>
               )}
             </div>
+
+            {isCodingClass && selectedDetail.colInfo && (
+              <div className="pt-1 flex justify-end">
+                <button
+                  type="button"
+                  data-testid="hw-detail-open-ai-grader-btn"
+                  onClick={() => {
+                    const col = selectedDetail.colInfo!;
+                    const isCp = isDedicatedCheckpointColumn(col);
+                    const cpStage = isCp ? resolveCheckpointColumnStage(col) || 1 : undefined;
+                    setGraderTargetReq({
+                      kind: isCp ? "CHECKPOINT" : "HOMEWORK",
+                      sessionNumber: isCp ? (cpStage === 2 ? 9 : 5) : col.sessionNumber,
+                      lessonId: col.lessonId || col.columnId,
+                      stage: cpStage,
+                      seq: Date.now(),
+                    });
+                    setSelectedDetail(null);
+                  }}
+                  className="neo-btn-yellow px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer"
+                >
+                  🎯 Mở chấm AI cột này
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

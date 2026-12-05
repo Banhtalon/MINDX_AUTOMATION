@@ -19,6 +19,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import AdmZip from "adm-zip";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { detectExtensionForExtensionlessBuffer } from "./code-reader";
 
 const MAX_SANDBOX_TIMEOUT_MS = 6000;
 const MAX_ZIP_ENTRIES = 60;
@@ -567,6 +568,13 @@ export async function runIsolatedPythonSubmissionVerification(
           if ((ext === ".ipynb" || ext === ".py") && !codeFileBuf) {
             codeFileBuf = fs.readFileSync(fp);
             codeFileExt = ext;
+          } else if (ext === "" && !codeFileBuf) {
+            const rawBuf = fs.readFileSync(fp);
+            const detected = detectExtensionForExtensionlessBuffer(rawBuf);
+            if (detected.ok && (detected.inferredExt === ".py" || detected.inferredExt === ".ipynb")) {
+              codeFileBuf = rawBuf;
+              codeFileExt = detected.inferredExt;
+            }
           } else if (ext === ".csv" || ext === ".tsv" || ext === ".json" || ext === ".txt") {
             dataFilesToStage.set(f, fs.readFileSync(fp));
           }
@@ -601,6 +609,7 @@ export async function runIsolatedPythonSubmissionVerification(
             const baseEntry = path.basename(rawEntryName);
             const ext = path.extname(baseEntry).toLowerCase();
             if (
+              ext !== "" &&
               ext !== ".ipynb" &&
               ext !== ".py" &&
               ext !== ".csv" &&
@@ -617,6 +626,12 @@ export async function runIsolatedPythonSubmissionVerification(
             if ((ext === ".ipynb" || ext === ".py") && !codeFileBuf) {
               codeFileBuf = dataBuf;
               codeFileExt = ext;
+            } else if (ext === "" && !codeFileBuf) {
+              const detected = detectExtensionForExtensionlessBuffer(dataBuf);
+              if (detected.ok && (detected.inferredExt === ".py" || detected.inferredExt === ".ipynb")) {
+                codeFileBuf = dataBuf;
+                codeFileExt = detected.inferredExt;
+              }
             } else if (ext === ".csv" || ext === ".tsv" || ext === ".json" || ext === ".txt") {
               if (!dataFilesToStage.has(baseEntry)) {
                 dataFilesToStage.set(baseEntry, dataBuf);
@@ -629,6 +644,13 @@ export async function runIsolatedPythonSubmissionVerification(
 
     if (!codeFileBuf && (codeFileExt === ".ipynb" || codeFileExt === ".py")) {
       codeFileBuf = fs.readFileSync(safeLocalPath);
+    } else if (!codeFileBuf && codeFileExt === "") {
+      const rawBuf = fs.readFileSync(safeLocalPath);
+      const detected = detectExtensionForExtensionlessBuffer(rawBuf);
+      if (detected.ok && (detected.inferredExt === ".py" || detected.inferredExt === ".ipynb")) {
+        codeFileBuf = rawBuf;
+        codeFileExt = detected.inferredExt;
+      }
     }
   } catch {
     return { executed: false, cells: [], summaryText: "" };

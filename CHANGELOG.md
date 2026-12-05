@@ -1,5 +1,36 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.4] - 2026-12-05
+> **Sửa Lỗi Tải Bài Nộp Bizfly Cloud (`*.bfcplatform.vn`) Trên `VT-C4K-PTI12` CP1, Hỗ Trợ Tệp Mã Nguồn Không Đuôi & Mở Rộng Chấm AI Toàn Bộ BTVN + Checkpoint — Đạt Kiểm Định Độc Lập Round 3 `VERDICT: GO` (`7/7` phát hiện P0/P1/P2 CLOSED, `0` lỗi mở, `tsc --noEmit` PASS, `8/8` bộ kiểm thử PASS, bằng chứng thực tế `7/7` tệp `VT-C4K-PTI12` CP1 PASS với `0` mutation LMS/dữ liệu thật).**
+
+### 🐛 Đã sửa (`v3.9.4`)
+- **Mở khóa tải tệp từ Bizfly Cloud S3 (`*.bfcplatform.vn`) & tăng cường chống SSRF (`src/lib/playwright/download-submissions.ts`):**
+  - Thêm `*.bfcplatform.vn` vào danh sách máy chủ hợp lệ `isAllowedDownloadUrl` (khắc phục lỗi MindX LMS trả presigned URL trên `mindx-learning-materials.hn.ss.bfcplatform.vn` bị chặn âm thầm khiến `7/7` bài CP1 `VT-C4K-PTI12` báo tải thất bại).
+  - Siết bảo mật `isAllowedDownloadUrl`: chặn URL chứa thông tin đăng nhập `@` (`u.username || u.password`) và chặn cổng không chuẩn (`u.port && u.port !== "443"`).
+  - Bổ sung tham số chẩn đoán `diagOut` vào `downloadViaPresignedUrl` (giữ nguyên chữ ký trả về `Promise<Buffer | null>`) để hiển thị nguyên nhân lỗi cụ thể (tên miền bị chặn, HTTP status, lỗi đọc) ra nhật ký và thông báo UI.
+  - Nâng cấp fallback Playwright `downloadSingleAttachmentFromLms` cho lưới `div` thật `#tabpanel-3` của MindX LMS (định vị dòng duy nhất theo họ tên tiếng Việt chuẩn hóa thay vì tìm ID nội bộ SQLite, giữ nguyên nhánh `table tbody tr` cũ), truyền `taskIndex` & tên tệp gốc có timestamp, đồng thời kiểm tra cả `a[href]` để không tải nhầm bài khi bài tập 2 phần trùng tên `index.html`.
+- **Hỗ trợ tệp mã nguồn không đuôi + Sandbox Python 3.12 (`src/lib/checkpoint/checkpoint-column-resolver.ts`, `src/lib/file-parsers/{code-reader,index,archive-reader,python-notebook-verifier}.ts`):**
+  - Cập nhật `classifySubmissionAttachments` nhận diện tệp không có đuôi hợp lệ (`ktra`, `BTKT___nh_k__1`, `btvn4`) là tệp bài làm (không báo nhầm thiếu file code khi nộp kèm `.csv`), giữ nguyên tên gốc thay vì ép đổi sang `${submissionId}.txt`.
+  - Bổ sung `detectExtensionForExtensionlessBuffer` nhận diện an toàn `.ipynb`, `.ui`, `.html`, `.py`, `.js`, `.css`, `.json`, `.txt` trong cả `parseSubmissionBuffer`, `parseZipArchiveBuffer` và `runIsolatedPythonSubmissionVerification` (Sandbox Python 3.12 cô lập).
+  - Khóa chặt an toàn nhị phân: từ chối tuyệt đối mọi tệp không đuôi chứa magic header nhị phân (ZIP/PE/ELF/6 biến thể Mach-O/PNG/JPG/PDF/RAR/7z/GIF/WEBP), byte null, byte UTF-8 hỏng (`\uFFFD`) hoặc ký tự điều khiển ASCII (`< 0x20` trừ `\t\n\r`, và `0x7f`) về `PARSE_ERROR`.
+- **Chuẩn hóa `HomeworkGradeWorker` & cô lập tuyệt đối `Homework 5` vs `CP1` (`src/lib/playwright/grade-worker.ts`, `src/lib/gemini/homework-grader.ts`):**
+  - Chuyển `HomeworkGradeWorker` sang dùng bộ chuẩn hóa dùng chung `src/lib/lms/html-text-normalizer.ts` (`decodeHtmlEntitiesSinglePass`, `stripLmsHtmlToDisplayLines`, `normalizePlainTextForEval`, `normalizeRawPlainTextForEval`), bổ sung tách khối `h[1-6]`/`tr`/`blockquote` và bảo toàn ký tự `<` đứng lẻ (`a < b`) trong `parseFeedbackHtmlToSafeBlocks`.
+  - Cô lập hoàn toàn cột bài tập trước khi lọc danh sách `APPROVED` đẩy lên LMS (`otherColSubIds`, chặn `submissionId` khác cột & kiểm tra mâu thuẫn `lessonId`/`lessonKind`), giới hạn ánh xạ bài 2 phần trong đúng cột mục tiêu và đối chiếu modal theo `a[href]`/timestamp/`taskIndex`.
+  - Giữ nguyên lý do `[MISSING_CODE_FILE]` trên bản ghi `PARSE_ERROR` thay vì ghi đè bằng thông báo thiếu `localFilePath` chung chung trong `HomeworkAiGrader`.
+
+### ✨ Đã thêm & Cải tiến (`v3.9.4`)
+- **Mở rộng chấm AI cho toàn bộ BTVN (B1–B8+) song song Checkpoint (`src/lib/types/index.ts`, `src/lib/checkpoint/checkpoint-column-resolver.ts`, `src/lib/playwright/scrape-scores.ts`, `src/lib/gemini/checkpoint-rubric-generator.ts`, `src/app/api/homework-grader/{rubric-ai,submissions,download-and-grade,approve,save-lms}/route.ts`, `src/components/checkpoint-grader-panel.tsx`, `src/app/homework-grader/page.tsx`):**
+  - Thêm kiểu `HomeworkLessonKind` (`"CHECKPOINT" | "HOMEWORK"`), phân tách barem `<COURSE>_HW_05`/`_09` độc lập với `<COURSE>_SESSION_05`/`_09` (tương thích ngược barem cũ) cho phép giáo viên tải lên/nhập đề bài và sinh barem AI riêng cho từng buổi BTVN và Checkpoint.
+  - Lưu `practiceTasks` (`PRACTICE_TASK1` + `PRACTICE_TASK2`) trong `ScoreScraper`, tách đầy đủ 2 dòng bài nộp (`Bài TH 1` / `Bài TH 2`) trên API & giao diện, và sửa `handleGradeSingle` chỉ cập nhật đúng dòng theo `submissionId`.
+  - Cho phép chọn quyết định `GRADE` hoặc `REDO` (Yêu cầu làm lại) trên BTVN thường (bao gồm `Homework 5`), đồng thời khóa tuyệt đối `REDO` và chặn ghi chéo cột trên Checkpoint & `PARSE_ERROR` ở cả UI, `POST /api/homework-grader/submissions`, `POST /api/homework-grader/approve` và `HomeworkGradeWorker`.
+  - Nâng cấp bảng trên `/homework-grader` thành **"🎯 CHẤM BTVN & CHECKPOINT AI"** với dropdown chọn mọi buổi BTVN (`hw-column-select`) và nút `"🎯 Mở chấm AI cột này"` (`hw-detail-open-ai-grader-btn`) ngay trong modal xem bài nộp.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.4`)
+- **Bộ kiểm thử mới (`[NEW] scripts/test-homework-checkpoint-v394.ts` — `[HW394-01..05]`):** Bao phủ allowlist `*.bfcplatform.vn` & chặn SSRF (`@`, cổng lạ), phân tích tệp không đuôi + ZIP + Sandbox Python 3.12 + chặn nhị phân/Mach-O/UTF-8 hỏng, tách bạch `Homework 5` vs `CP1` & bài 2 phần `PRACTICE_TASK1`/`PRACTICE_TASK2`, chống ghi chéo cột & chống lách `REDO`, `HomeworkGradeWorker` + fallback `#tabpanel-3`, và kiểm thử Live Next.js + Chromium (`:3095` Light/Dark `1280×800` & `1440×900`).
+- **Bằng chứng thực tế chỉ đọc trên `VT-C4K-PTI12` CP1 (cô lập `os.tmpdir()`, `0` mutation LMS/dữ liệu thật):** Tải đủ `7/7` tệp từ `mindx-learning-materials.hn.ss.bfcplatform.vn` (`failedCount = 0`), đọc đủ `7/7` là `PYTHON` (kể cả `ktra` và `BTKT___nh_k__1`), chạy Sandbox Python 3.12 thành công `7/7` (bắt đúng đầu ra `"all finished"` trên `ktra` & `SyntaxError` trên `BTKT___nh_k__1`), và giữ `Trịnh Gia khang` khóa an toàn `PARSE_ERROR`.
+- **Toàn bộ `8/8` bộ kiểm thử + `tsc --noEmit` PASS (`exit 0`):** `test-homework-checkpoint-v394.ts`, `test-checkpoint-grader-v386.ts`, `test-checkpoint-csa04-v386.ts`, `test-workflow-streamline-stage2.ts`, `test-lms-http-client-phase1.ts`, `test-phase5.ts`, `test-report-card-v330.ts`, `test-neo-brutalism-ui-v390.ts` (`9/9` trang Sáng/Tối).
+- **Kiểm định Độc lập (`Independent Code Reviewer` Round 3):** **`VERDICT: GO`** (đóng trọn `7/7` phát hiện P0/P1/P2, `0` lỗi mở, `10/10` probe API cô lập PASS).
+
 ## [v3.9.3+ (Đợt 2)] - 2026-12-01
 > **Bản vá Nóng Sửa Triệt Để Lỗi Nhận Xét Buổi Thường "Bên Ngoài Có Nhưng Mở Ô Đánh Giá Chung Bên Trong Trống" (`VT-C4K-GI38` Buổi 1 & `VT-CSA04-HB` Buổi 6) — Đạt Kiểm Định Độc Lập `VERDICT: GO` (`0` lỗi P0/P1/P2 mở, `tsc --noEmit` PASS, `9/9` bộ kiểm thử liên quan PASS, bằng chứng đọc trực tiếp LMS thật PASS với `0` mutation LMS thật).**
 

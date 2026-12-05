@@ -163,7 +163,8 @@ export function resolveTargetMatrixColumn<T extends MatrixColumnLike>(
   columns: T[],
   classCode: string,
   sessionNumber: number,
-  explicitLessonId?: string
+  explicitLessonId?: string,
+  preferredLessonKind?: "CHECKPOINT" | "HOMEWORK"
 ): { column: T | null; mismatchError?: string } {
   if (!Array.isArray(columns) || columns.length === 0) {
     return { column: null };
@@ -192,6 +193,13 @@ export function resolveTargetMatrixColumn<T extends MatrixColumnLike>(
     return { column: byLesson };
   }
 
+  if (preferredLessonKind === "HOMEWORK") {
+    const regularMatch = columns.find(
+      (c) => !isDedicatedCheckpointColumn(c) && Number(c.sessionNumber) === sessionNumber
+    );
+    return { column: regularMatch || null };
+  }
+
   const cpStage = getCheckpointStageFromSessionNumber(classCode, sessionNumber);
   if (cpStage !== null) {
     const dedicatedCp = columns.find(
@@ -199,6 +207,9 @@ export function resolveTargetMatrixColumn<T extends MatrixColumnLike>(
     );
     if (dedicatedCp) {
       return { column: dedicatedCp };
+    }
+    if (preferredLessonKind === "CHECKPOINT") {
+      return { column: null };
     }
     const fallbackSameSession = columns.find(
       (c) => !isDedicatedCheckpointColumn(c) && Number(c.sessionNumber) === sessionNumber
@@ -210,6 +221,111 @@ export function resolveTargetMatrixColumn<T extends MatrixColumnLike>(
     (c) => !isDedicatedCheckpointColumn(c) && Number(c.sessionNumber) === sessionNumber
   );
   return { column: regularMatch || null };
+}
+
+function matchesCourseTokenPure(classCode: string, courseCode: string): boolean {
+  const cleanClass = String(classCode || "").trim().toUpperCase();
+  const cleanCourse = String(courseCode || "").trim().toUpperCase();
+  if (!cleanClass || !cleanCourse) return false;
+  if (cleanClass === cleanCourse) return true;
+  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRegex = new RegExp(`^${escaped}(?:$|\\d+$)`);
+  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
+  return segments.some((seg) => tokenRegex.test(seg));
+}
+
+export interface RubricLike {
+  rubricId: string;
+  courseCode: string;
+  sessionNumber: number;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK";
+}
+
+export function isHomeworkRubricId(rubricId?: string | null): boolean {
+  return /_HW_\d+$/i.test(String(rubricId || "").trim());
+}
+
+/**
+ * Builds canonical rubric ID separating regular Homework (`<COURSE>_HW_XX`) from Checkpoint
+ * (`<COURSE>_SESSION_05` / `<COURSE>_SESSION_09`) so Homework 5/9 never collides with CP1/CP2.
+ */
+export function buildCanonicalRubricId(
+  courseCode: string,
+  sessionNumber: number,
+  lessonKind?: "CHECKPOINT" | "HOMEWORK"
+): string {
+  const cleanCourse = String(courseCode || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "CODING";
+  const pad = String(Math.max(1, Math.round(Number(sessionNumber) || 1))).padStart(2, "0");
+  if (lessonKind === "HOMEWORK") {
+    return `${cleanCourse}_HW_${pad}`;
+  }
+  return `${cleanCourse}_SESSION_${pad}`;
+}
+
+/**
+ * Resolves the authoritative rubric for a class/course + session + lessonKind,
+ * keeping full backward compatibility with legacy `<COURSE>_SESSION_XX` rubrics
+ * while strictly isolating Homework 5/9 from Checkpoint CP1/CP2 (`_SESSION_05` / `_SESSION_09`).
+ */
+export function resolveRubricForTarget<T extends RubricLike>(
+  allRubrics: T[],
+  params: {
+    classCode?: string;
+    courseCode?: string;
+    sessionNumber: number;
+    rubricId?: string;
+    lessonKind?: "CHECKPOINT" | "HOMEWORK";
+  }
+): T | null {
+  if (!Array.isArray(allRubrics) || allRubrics.length === 0) return null;
+
+  const cleanRubricId = String(params.rubricId || "").trim();
+  if (cleanRubricId) {
+    const exactById = allRubrics.find((r) => r.rubricId === cleanRubricId);
+    if (exactById) return exactById;
+  }
+
+  const classCode = String(params.classCode || "").trim().toUpperCase();
+  const courseCode = String(params.courseCode || "").trim().toUpperCase();
+  const sessionNumber = Number(params.sessionNumber);
+  const sorted = [...allRubrics].sort(
+    (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
+  );
+
+  const courseMatches = (r: T) =>
+    classCode
+      ? matchesCourseTokenPure(classCode, r.courseCode)
+      : Boolean(courseCode) && String(r.courseCode || "").trim().toUpperCase() === courseCode;
+
+  const sameCourseSession = sorted.filter(
+    (r) => courseMatches(r) && Number(r.sessionNumber) === sessionNumber
+  );
+  if (sameCourseSession.length === 0) return null;
+
+  const isHwRubric = (r: T) => r.lessonKind === "HOMEWORK" || isHomeworkRubricId(r.rubricId);
+  const isCpSessionNum = sessionNumber === 5 || sessionNumber === 9;
+
+  if (params.lessonKind === "HOMEWORK") {
+    const dedicatedHw = sameCourseSession.find((r) => isHwRubric(r));
+    if (dedicatedHw) return dedicatedHw;
+    if (isCpSessionNum) {
+      // Never fall back to CP1/CP2 rubric (`_SESSION_05` / `_SESSION_09`) for regular Homework 5/9
+      return null;
+    }
+    const legacyRegular = sameCourseSession.find((r) => r.lessonKind !== "CHECKPOINT");
+    return legacyRegular || null;
+  }
+
+  if (params.lessonKind === "CHECKPOINT") {
+    const cpRubric = sameCourseSession.find((r) => !isHwRubric(r));
+    return cpRubric || null;
+  }
+
+  // Legacy unspecified lessonKind: preserve prior behavior (prefer non-HW on session 5/9)
+  if (isCpSessionNum) {
+    return sameCourseSession.find((r) => !isHwRubric(r)) || sameCourseSession[0] || null;
+  }
+  return sameCourseSession.find((r) => isHwRubric(r)) || sameCourseSession[0] || null;
 }
 
 /**
@@ -245,7 +361,7 @@ export function classifySubmissionAttachments(attachments?: string[] | null): {
     const ext = path.extname(base).toLowerCase();
     if (DATA_ONLY_EXTENSIONS.has(ext)) {
       datasetFiles.push(base);
-    } else if (ANSWER_OR_CODE_EXTENSIONS.has(ext) || ext.length > 0) {
+    } else if (ANSWER_OR_CODE_EXTENSIONS.has(ext) || ext.length > 0 || (ext === "" && base.length > 0)) {
       codeOrAnswerFiles.push(base);
     }
   }

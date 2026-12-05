@@ -1,6 +1,9 @@
 import AdmZip from "adm-zip";
 import path from "node:path";
-import { parseCodeBuffer } from "./code-reader";
+import {
+  parseCodeBuffer,
+  detectExtensionForExtensionlessBuffer,
+} from "./code-reader";
 
 export const ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
 export const ZIP_MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per single file
@@ -433,6 +436,20 @@ export function parseZipArchiveBuffer(
       } else {
         parsedCodeFiles++;
         codeSections.push(docxRes.extractedText);
+      }
+    } else if (entry.extension === "" && dataBuf.length > 0) {
+      const detected = detectExtensionForExtensionlessBuffer(dataBuf);
+      if (detected.ok && detected.inferredExt) {
+        const codeRes = parseCodeBuffer(dataBuf, entry.normalizedPath, detected.inferredExt);
+        if (codeRes.success) {
+          parsedCodeFiles++;
+          codeSections.push(codeRes.extractedText);
+          if (codeRes.subjectType === "WEB") hasWebFiles = true;
+          if (codeRes.subjectType === "PYQT6") hasPyQtFiles = true;
+          if (codeRes.subjectType === "PYTHON" || codeRes.subjectType === "JUPYTER") {
+            hasPythonFiles = true;
+          }
+        }
       }
     } else if (ROBOTICS_BINARY_ARTIFACT_EXTENSIONS.has(entry.extension) && dataBuf.length > 0) {
       parsedCodeFiles++;

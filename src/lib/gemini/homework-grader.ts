@@ -172,6 +172,7 @@ export class HomeworkAiGrader {
       sessionTopic?: string;
       learnedConcepts?: string[];
       peerRoster?: Array<{ studentId: string; fullName: string }>;
+      isCheckpoint?: boolean;
       shouldStop?: () => boolean;
     }
   ): Promise<HomeworkGradeItemResult> {
@@ -244,7 +245,13 @@ export class HomeworkAiGrader {
 
     if (!parsed) {
       if (!targetFilePath) {
+        const preservedReason =
+          existingDb?.parseStatus === "PARSE_ERROR" &&
+          String(existingDb?.parseErrorReason || "").trim()
+            ? String(existingDb.parseErrorReason).trim()
+            : "";
         const noFileReason =
+          preservedReason ||
           "Không tìm thấy đường dẫn file bài nộp cục bộ (localFilePath). Vui lòng tải file bài nộp về máy trước khi chấm.";
         homeworkSubmissionRepo.upsert({
           classId,
@@ -439,7 +446,9 @@ export class HomeworkAiGrader {
     const sessionNumMatch = sessionId.match(/_SESS_0*(\d+)$/i);
     const parsedSessNum = sessionNumMatch ? parseInt(sessionNumMatch[1], 10) : 0;
     const isCheckpointSession =
-      parsedSessNum > 0 && getCheckpointStageFromSessionNumber(classCode, parsedSessNum) !== null;
+      typeof options?.isCheckpoint === "boolean"
+        ? options.isCheckpoint
+        : parsedSessNum > 0 && getCheckpointStageFromSessionNumber(classCode, parsedSessNum) !== null;
 
     const scrubbedExtractedText =
       scrubNames(parsed.extractedText || "") + livePythonVerificationBlock;
@@ -753,6 +762,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau:
     options?: {
       sessionTopic?: string;
       learnedConcepts?: string[];
+      isCheckpoint?: boolean;
       shouldStop?: () => boolean;
     }
   ): Promise<HomeworkGradeItemResult[]> {
@@ -772,6 +782,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau:
         sessionTopic: options?.sessionTopic,
         learnedConcepts: options?.learnedConcepts,
         peerRoster,
+        isCheckpoint: options?.isCheckpoint,
         shouldStop: options?.shouldStop,
       });
       results.push(res);

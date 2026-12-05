@@ -1,0 +1,1295 @@
+/**
+ * KIỂM THỬ TOÀN DIỆN v3.9.4 — SỬA LỖI TẢI BÀI BFCPLATFORM, FILE QUÊN ĐUÔI (.py),
+ * FALLBACK #tabpanel-3, CHUẨN HÓA HTML GRADE-WORKER & CHẤM AI ĐẦY ĐỦ BTVN + CHECKPOINT
+ *
+ * Bao phủ:
+ * - [HW394-01] Allowlist *.bfcplatform.vn (chặn HTTP/localhost/private IP/spoof), chẩn đoán lỗi tải & tải thật từ mock bfcplatform.vn
+ * - [HW394-02] File mã nguồn không đuôi (`ktra`, `BTKT___nh_k__1`, `btvn4`, trong `.zip`, ghép với `.csv`, chặn nhị phân/rỗng về PARSE_ERROR) + chạy thật Sandbox Python 3.12
+ * - [HW394-03] Tách bạch Buổi 5 (`Homework 5` vs `CP1`), Barem (`PTI_HW_05` vs `PTI_SESSION_05`, tương thích `PTA_SESSION_02`), bài tập 2 phần (`PRACTICE_TASK1` + `PRACTICE_TASK2`), BTVN cho phép `REDO` còn Checkpoint khóa `REDO`, và Playwright fallback `#tabpanel-3` tìm theo tên tiếng Việt
+ * - [HW394-04] `HomeworkGradeWorker` chuẩn hóa HTML dùng chung (`&#x27;`, `&#34;`, `&#273;`, `&amp;lt;`, `<h3>`, `<strong>...</strong>:`, `<code>a < b</code>`) + `MarkStudentSubmission` (CP & 2-task BTVN) + `RequestRedoSubmission` (BTVN)
+ * - [HW394-05] Live Next.js + Headless Chromium E2E trên :3095 (Sáng & Tối × 1280×800 / 1440×900): chuyển CP1/CP2/BTVN 1..8 (kể cả Homework 5), bật/sửa Barem BTVN, chọn GRADE/REDO trên BTVN vs khóa trên CP, 0 lỗi JS, 0 tràn ngang
+ *
+ * Chạy 100% cô lập trong `os.tmpdir()` — KHÔNG chạm `data/` hay tiến trình `:3000`.
+ */
+
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import AdmZip from "adm-zip";
+import { chromium } from "playwright";
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForHttpReady(url: string, timeoutMs = 60000): Promise<void> {
+  const start = Date.now();
+  let lastErr = "";
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+      const body = await res.text().catch(() => "");
+      lastErr = `HTTP ${res.status}: ${body.slice(0, 200)}`;
+    } catch (err: any) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+    await sleep(400);
+  }
+  throw new Error(`Hết thời gian chờ server kiểm thử tại ${url}: ${lastErr}`);
+}
+
+function killProcessTree(proc: ChildProcess | null) {
+  if (!proc || !proc.pid) return;
+  try {
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { stdio: "ignore" });
+    } else {
+      proc.kill("SIGKILL");
+    }
+  } catch {}
+}
+
+function cleanupTempSubmissionsForPrefix(prefixes: string[]) {
+  const baseDir = path.resolve(process.cwd(), "temp_submissions");
+  if (!fs.existsSync(baseDir)) return;
+  for (const p of prefixes) {
+    const target = path.join(baseDir, p);
+    if (fs.existsSync(target)) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+async function main() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-hw394-"));
+  const tmpConfigDir = path.join(tmpRoot, "config");
+  const tmpDbPath = path.join(tmpRoot, "test_hw394.db");
+  const tmpRunningClassesPath = path.join(tmpRoot, "running_classes.json");
+  fs.mkdirSync(tmpConfigDir, { recursive: true });
+
+  const realConfigDir = path.join(process.cwd(), "data", "config");
+  for (const f of ["courses_syllabus.json", "quick_tags.json", "grading_rubrics.json"]) {
+    const src = path.join(realConfigDir, f);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(tmpConfigDir, f));
+    }
+  }
+
+  process.env.ALLOWED_LOCAL_DIRS = tmpRoot;
+  process.env.MINDX_ALLOWED_EXTRA_PATHS = tmpRoot;
+  process.env.MINDX_DB_PATH = tmpDbPath;
+  process.env.MINDX_CONFIG_DIR = tmpConfigDir;
+  process.env.MINDX_RUNNING_CLASSES_PATH = tmpRunningClassesPath;
+  process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "TEST_HW394_DUMMY_KEY";
+  process.env.MINDX_LMS_API_READ = "false";
+
+  const {
+    closeDb,
+    computeHomeworkContentHash,
+    homeworkSubmissionRepo,
+    scoreMatrixRepo,
+    studentRepo,
+  } = await import("../src/lib/db/sqlite");
+  const { getGradingRubrics, saveRunningClasses } = await import("../src/lib/db/json-config");
+  const {
+    buildCanonicalRubricId,
+    classifySubmissionAttachments,
+    resolveRubricForTarget,
+    resolveTargetMatrixColumn,
+  } = await import("../src/lib/checkpoint/checkpoint-column-resolver");
+  const { detectExtensionForExtensionlessBuffer } = await import("../src/lib/file-parsers/code-reader");
+  const { parseSubmissionBuffer } = await import("../src/lib/file-parsers");
+  const { runIsolatedPythonSubmissionVerification } = await import(
+    "../src/lib/file-parsers/python-notebook-verifier"
+  );
+  const { SubmissionDownloader } = await import("../src/lib/playwright/download-submissions");
+  const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
+  const { setLmsHttpTransportForTest } = await import("../src/lib/lms/lms-http-client");
+  const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
+  const { authService } = await import("../src/lib/playwright/auth");
+  const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
+  const submissionsRoute = await import("../src/app/api/homework-grader/submissions/route");
+  const approveRoute = await import("../src/app/api/homework-grader/approve/route");
+  const rubricRoute = await import("../src/app/api/homework-grader/rubric-ai/route");
+
+  const testPrefixes = ["TEST_HW394_PTI", "TEST_HW394_JSA", "TEST_HW394_FB", "TEST_HW394_GW", "TEST_HW394_ISO5", "TEST_HW394_UI"];
+  const nextEnvPath = path.join(process.cwd(), "next-env.d.ts");
+  const origNextEnvBytes = fs.existsSync(nextEnvPath) ? fs.readFileSync(nextEnvPath) : null;
+  const testPort = 3095;
+  const e2eDistRel = `.next/e2e-test-${testPort}`;
+  const e2eDistAbs = path.join(process.cwd(), e2eDistRel);
+  const e2eTsconfigRel = `.next/e2e-tsconfig-${testPort}.json`;
+  const e2eTsconfigAbs = path.join(process.cwd(), e2eTsconfigRel);
+  let nextServer: ChildProcess | null = null;
+  let browser: any = null;
+  const serverLogs: string[] = [];
+
+  try {
+    console.log("=== BẮT ĐẦU KIỂM THỬ TOÀN DIỆN v3.9.4 (BTVN + CHECKPOINT AI) ===");
+
+    // =========================================================================
+    // [HW394-01] Host Allowlist *.bfcplatform.vn, Diagnostics & Download
+    // =========================================================================
+    console.log("\n[HW394-01] Kiểm tra allowlist *.bfcplatform.vn, chặn SSRF/spoof & tải file thật từ mock Bizfly Cloud...");
+    const isAllowed = (u: string) => (SubmissionDownloader as any).isAllowedDownloadUrl(u);
+    assert.equal(
+      isAllowed(
+        "https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/1796389903752-checkpoint1.py?X-Amz-Signature=abc"
+      ),
+      true,
+      "Phải cho phép mindx-learning-materials.hn.ss.bfcplatform.vn"
+    );
+    assert.equal(isAllowed("http://mindx-learning-materials.hn.ss.bfcplatform.vn/a.py"), false, "Phải chặn HTTP thường");
+    assert.equal(isAllowed("https://bfcplatform.vn.evil.com/a.py"), false, "Phải chặn domain giả mạo hậu tố");
+    assert.equal(isAllowed("https://127.0.0.1/uploads/a.py"), false, "Phải chặn localhost/IP nội bộ");
+    assert.equal(isAllowed("https://10.0.0.5/uploads/a.py"), false, "Phải chặn private IP");
+    assert.equal(
+      isAllowed("https://evil.com@mindx-learning-materials.hn.ss.bfcplatform.vn/a.py"),
+      false,
+      "Phải chặn URL chứa userinfo @"
+    );
+    assert.equal(
+      isAllowed("https://mindx-learning-materials.hn.ss.bfcplatform.vn:8443/a.py"),
+      false,
+      "Phải chặn cổng không chuẩn (:8443)"
+    );
+    assert.equal(
+      isAllowed("https://mindx-learning-materials.hn.ss.bfcplatform.vn:22/a.py"),
+      false,
+      "Phải chặn cổng :22"
+    );
+
+    // Verify diagnostic reason when presigned URL returns blocked host
+    const diagBlocked: { reason?: string } = {};
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("get-presigned-url")) {
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ success: true, url: "https://evil-storage.example.com/a.py" })),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+    const blockedRes = await (SubmissionDownloader as any).downloadViaPresignedUrl(
+      null,
+      "uploads/1796389903752-a.py",
+      diagBlocked
+    );
+    assert.equal(blockedRes, null);
+    assert.ok(
+      diagBlocked.reason && diagBlocked.reason.includes("evil-storage.example.com"),
+      `Phải báo rõ tên miền bị chặn trong diagOut.reason, nhận được: '${diagBlocked.reason}'`
+    );
+
+    // Verify real download via mocked Bizfly Cloud presigned URL + extensionless Python file
+    const ptiClass = "TEST_HW394_PTI";
+    const ptiSess5 = `${ptiClass}_SESS_05`;
+    studentRepo.upsert({ classId: ptiClass, studentId: "STU_PA", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+    studentRepo.upsert({ classId: ptiClass, studentId: "STU_HM", fullName: "Nguyễn Vũ Huyền My", isActive: 1 });
+    studentRepo.upsert({ classId: ptiClass, studentId: "STU_GK", fullName: "Trịnh Gia khang", isActive: 1 });
+
+    scoreMatrixRepo.save(ptiClass, {
+      success: true,
+      classId: ptiClass,
+      classCode: ptiClass,
+      scrapedAt: new Date().toISOString(),
+      summary: { totalStudents: 3, totalColumns: 2, gradedCells: 0, submittedUngradedCells: 3, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+      columns: [
+        { colIndex: 0, columnId: "COL_HW5", lessonId: "COL_HW5", title: "Homework 5", sessionNumber: 5, lessonType: "REVIEW_AND_PRACTICE" },
+        { colIndex: 1, columnId: "COL_CP1", lessonId: "COL_CP1", title: "Bài kiểm tra định kỳ lần 1 - CP1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+      ],
+      rows: [
+        {
+          studentId: "STU_PA",
+          fullName: "Nguyễn Trần Phương Anh",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_HW5: { columnId: "COL_HW5", lessonId: "COL_HW5", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, maxScore: 100, submissionId: "SUB_HW5_PA", attachments: ["uploads/1796000000001-hw5.py"], rawText: "Chưa chấm (0/1)" },
+            COL_CP1: { columnId: "COL_CP1", lessonId: "COL_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_CP1_PA", attachments: ["uploads/1796389476854-ktra"], rawText: "Chưa chấm (0/1)" },
+          },
+        },
+        {
+          studentId: "STU_HM",
+          fullName: "Nguyễn Vũ Huyền My",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_HW5: { columnId: "COL_HW5", lessonId: "COL_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_CP1: { columnId: "COL_CP1", lessonId: "COL_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_CP1_HM", attachments: ["uploads/1796389619779-BTKT___nh_k__1"], rawText: "Chưa chấm (0/1)" },
+          },
+        },
+        {
+          studentId: "STU_GK",
+          fullName: "Trịnh Gia khang",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_HW5: { columnId: "COL_HW5", lessonId: "COL_HW5", sessionNumber: 5, status: "NOT_SUBMITTED", score: null, maxScore: 100, attachments: [], rawText: "Chưa nộp" },
+            COL_CP1: { columnId: "COL_CP1", lessonId: "COL_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 40, maxScore: 100, submissionId: "SUB_CP1_GK", attachments: [], rawText: "Chưa chấm (0/1)" },
+          },
+        },
+      ],
+    });
+
+    const paPyCode = `class Homework:\n    def __init__(self, name, priority, completed=False):\n        self.name = name\n        self.priority = priority\n        self.completed = completed\n\nprint("all finished")\n`;
+    const hmPyCode = `class Homework:\n    def __init__(self, name, priority, compeleted-Fales):\n        self.name = name\n`;
+
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("get-presigned-url")) {
+        const key = new URL(url).searchParams.get("key") || "";
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              success: true,
+              url: `https://mindx-learning-materials.hn.ss.bfcplatform.vn/${key}?X-Amz-Signature=mock`,
+            })
+          ),
+        };
+      }
+      if (url.includes("1796389476854-ktra")) {
+        return { status: 200, headers: { "content-type": "application/octet-stream" }, body: Buffer.from(paPyCode, "utf8") };
+      }
+      if (url.includes("1796389619779-BTKT___nh_k__1")) {
+        return { status: 200, headers: { "content-type": "application/octet-stream" }, body: Buffer.from(hmPyCode, "utf8") };
+      }
+      if (url.includes("1796000000001-hw5.py")) {
+        return { status: 200, headers: { "content-type": "application/octet-stream" }, body: Buffer.from("print('hw5 ok')\n", "utf8") };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+
+    const dlCp1 = await SubmissionDownloader.downloadLessonSubmissions({
+      classId: ptiClass,
+      classCode: ptiClass,
+      sessionId: ptiSess5,
+      lessonId: "COL_CP1",
+      lessonKind: "CHECKPOINT",
+      sessionNumber: 5,
+      forceScrapeMatrix: false,
+    });
+    assert.equal(dlCp1.success, true, `Tải CP1 từ bfcplatform.vn phải thành công: ${dlCp1.error}`);
+    assert.equal(dlCp1.failedCount, 0);
+    assert.equal(dlCp1.parsedCount, 2, "Cả 2 bài không đuôi .py (ktra, BTKT___nh_k__1) phải PARSED thành công");
+    assert.equal(dlCp1.parseErrorCount, 1, "Bài Trịnh Gia khang không đính kèm tệp phải giữ PARSE_ERROR an toàn");
+
+    const paItem = dlCp1.items.find((i) => i.submissionId === "SUB_CP1_PA")!;
+    const hmItem = dlCp1.items.find((i) => i.submissionId === "SUB_CP1_HM")!;
+    assert.equal(paItem.originalFileName, "ktra");
+    assert.equal(paItem.parsedContent?.subjectType, "PYTHON");
+    assert.equal(hmItem.originalFileName, "BTKT___nh_k__1");
+    assert.equal(hmItem.parsedContent?.subjectType, "PYTHON");
+    console.log("  -> [HW394-01] PASS");
+
+    // =========================================================================
+    // [HW394-02] Extensionless Parsers + ZIP + Python 3.12 Sandbox Verification
+    // =========================================================================
+    console.log("\n[HW394-02] Kiểm tra đọc file không đuôi (Python/HTML/Notebook/ZIP/CSV+code/chặn binary) & Sandbox Python...");
+    const clsMix = classifySubmissionAttachments([
+      "uploads/1796389476854-ktra",
+      "uploads/1796389476855-car-sales-data.csv",
+    ]);
+    assert.equal(clsMix.isDatasetOnlyMistake, false, "Nộp file code không đuôi + CSV không được báo nhầm thiếu file code");
+    assert.equal(clsMix.primaryFileName, "1796389476854-ktra");
+
+    assert.equal(detectExtensionForExtensionlessBuffer(Buffer.from(paPyCode, "utf8")).inferredExt, ".py");
+    assert.equal(detectExtensionForExtensionlessBuffer(Buffer.from("<!doctype html><html><body>Hi</body></html>", "utf8")).inferredExt, ".html");
+    assert.equal(
+      detectExtensionForExtensionlessBuffer(Buffer.from(JSON.stringify({ cells: [{ cell_type: "code", source: ["print(1)"] }] }))).inferredExt,
+      ".ipynb"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]), "secret_img").parseStatus,
+      "PARSE_ERROR",
+      "File nhị phân không đuôi phải bị từ chối về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from("MZ" + "0".repeat(80), "ascii"), "malware_no_ext").parseStatus,
+      "PARSE_ERROR",
+      "File PE executable không đuôi phải bị từ chối về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x41, 0x42, 0x43, 0x44]), "macho64_no_ext").parseStatus,
+      "PARSE_ERROR",
+      "File Mach-O 64-bit LE không đuôi phải bị từ chối về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from([0xce, 0xfa, 0xed, 0xfe, 0x41, 0x42, 0x43, 0x44]), "macho32_no_ext").parseStatus,
+      "PARSE_ERROR",
+      "File Mach-O 32-bit LE không đuôi phải bị từ chối về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from("hello\x01\x02\x07world", "ascii"), "ctrl_no_ext").parseStatus,
+      "PARSE_ERROR",
+      "File không đuôi chứa ký tự điều khiển nhị phân (3 bytes) phải về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from([0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xff, 0xfe, 0xfd]), "bad_utf8_no_ext").parseStatus,
+      "PARSE_ERROR",
+      "File không đuôi chứa byte UTF-8 hỏng phải về PARSE_ERROR"
+    );
+    assert.equal(
+      parseSubmissionBuffer(Buffer.from("legacy doc", "utf8"), "old.doc").parseStatus,
+      "PARSE_ERROR",
+      "Đuôi không hỗ trợ (.doc) vẫn giữ nguyên PARSE_ERROR"
+    );
+
+    const zipWithNoExt = new AdmZip();
+    zipWithNoExt.addFile("ktra", Buffer.from(paPyCode, "utf8"));
+    const zipParsed = parseSubmissionBuffer(zipWithNoExt.toBuffer(), "bundle.zip");
+    assert.equal(zipParsed.parseStatus, "PARSED");
+    assert.equal(zipParsed.subjectType, "PYTHON");
+
+    // Live Python 3.12 Sandbox on downloaded extensionless files
+    const pyPa = await runIsolatedPythonSubmissionVerification({
+      localFilePath: paItem.localFilePath,
+      submissionId: paItem.submissionId,
+      rubricId: "PTI_SESSION_05",
+    });
+    assert.equal(pyPa.executed, true, "Sandbox phải chạy được file Python không đuôi (ktra)");
+    assert.ok(pyPa.summaryText.includes("all finished"), `Stdout sandbox phải chứa 'all finished', thực tế: ${pyPa.summaryText}`);
+
+    const pyHm = await runIsolatedPythonSubmissionVerification({
+      localFilePath: hmItem.localFilePath,
+      submissionId: hmItem.submissionId,
+      rubricId: "PTI_SESSION_05",
+    });
+    assert.equal(pyHm.executed, true, "Sandbox phải chạy được file Python không đuôi (BTKT___nh_k__1)");
+    assert.ok(/SyntaxError/i.test(pyHm.summaryText), `Sandbox phải bắt được SyntaxError trên bài Huyền My: ${pyHm.summaryText}`);
+    console.log("  -> [HW394-02] PASS");
+
+    // =========================================================================
+    // [HW394-03] Session 5 Isolation (Homework 5 vs CP1), Rubric Separation,
+    // Dual-Task BTVN & #tabpanel-3 Playwright Fallback
+    // =========================================================================
+    console.log("\n[HW394-03] Kiểm tra tách bạch Homework 5 vs CP1, Barem riêng, bài tập 2 phần (PRACTICE_TASK1/2) & fallback #tabpanel-3...");
+    const rubrics = getGradingRubrics();
+    assert.equal(buildCanonicalRubricId("PTI", 5, "CHECKPOINT"), "PTI_SESSION_05");
+    assert.equal(buildCanonicalRubricId("PTI", 5, "HOMEWORK"), "PTI_HW_05");
+    const cp1Rubric = resolveRubricForTarget(rubrics, { classCode: "VT-C4K-PTI12", sessionNumber: 5, lessonKind: "CHECKPOINT" });
+    assert.equal(cp1Rubric?.rubricId, "PTI_SESSION_05");
+    const hw5RubricBefore = resolveRubricForTarget(rubrics, { classCode: "VT-C4K-PTI12", sessionNumber: 5, lessonKind: "HOMEWORK" });
+    assert.equal(hw5RubricBefore, null, "Homework 5 KHÔNG được nhận nhầm Barem CP1 (PTI_SESSION_05)");
+    const legacyHw2 = resolveRubricForTarget(rubrics, { classCode: "VT-C4K-PTA12", sessionNumber: 2, lessonKind: "HOMEWORK" });
+    assert.equal(legacyHw2?.rubricId, "PTA_SESSION_02", "BTVN buổi thường vẫn tương thích ngược Barem cũ PTA_SESSION_02");
+
+    // Save a dedicated Homework 5 rubric via API and verify CP1 rubric is untouched!
+    const saveHw5RubricRes = await rubricRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/rubric-ai", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          mode: "save",
+          classCode: "VT-C4K-PTI12",
+          sessionNumber: 5,
+          lessonKind: "HOMEWORK",
+          assignmentTitle: "BTVN Buổi 5 PTI",
+          assignmentPrompt: "Làm bài tập về nhà buổi 5",
+          criteria: [
+            { criterionId: "CRIT_01", name: "Tiêu chí 1", maxPoints: 50, description: "OK", expectedSnippetOrConcept: "" },
+            { criterionId: "CRIT_02", name: "Tiêu chí 2", maxPoints: 50, description: "OK", expectedSnippetOrConcept: "" },
+          ],
+        }),
+      })
+    );
+    assert.equal(saveHw5RubricRes.status, 200);
+    const savedHw5Json = await saveHw5RubricRes.json();
+    assert.equal(savedHw5Json.data.rubric.rubricId, "PTI_HW_05");
+    const rubricsAfter = getGradingRubrics();
+    assert.ok(rubricsAfter.some((r) => r.rubricId === "PTI_SESSION_05"), "Lưu PTI_HW_05 tuyệt đối không được ghi đè PTI_SESSION_05");
+    assert.ok(rubricsAfter.some((r) => r.rubricId === "PTI_HW_05"), "Phải lưu được PTI_HW_05");
+
+    // Download Homework 5 separately from CP1
+    const dlHw5 = await SubmissionDownloader.downloadLessonSubmissions({
+      classId: ptiClass,
+      classCode: ptiClass,
+      sessionId: ptiSess5,
+      lessonId: "COL_HW5",
+      lessonKind: "HOMEWORK",
+      sessionNumber: 5,
+      forceScrapeMatrix: false,
+    });
+    assert.equal(dlHw5.success, true);
+    assert.equal(dlHw5.items.length, 1);
+    assert.equal(dlHw5.items[0].submissionId, "SUB_HW5_PA");
+
+    // Verify GET /api/homework-grader/submissions isolates Homework 5 from CP1!
+    const getHw5Res = await submissionsRoute.GET(
+      new Request(
+        `http://127.0.0.1:3000/api/homework-grader/submissions?classId=${ptiClass}&sessionId=${ptiSess5}&lessonId=COL_HW5&lessonKind=HOMEWORK`,
+        { headers: { host: "127.0.0.1:3000" } }
+      )
+    );
+    const getHw5Json = await getHw5Res.json();
+    assert.equal(getHw5Json.success, true);
+    assert.deepEqual(
+      getHw5Json.data.submissions.map((s: any) => s.submissionId),
+      ["SUB_HW5_PA"],
+      "GET Homework 5 không được lẫn bất kỳ bài nộp nào của CP1"
+    );
+    assert.equal(getHw5Json.data.availableColumns.length, 2);
+
+    const getCp1Res = await submissionsRoute.GET(
+      new Request(
+        `http://127.0.0.1:3000/api/homework-grader/submissions?classId=${ptiClass}&sessionId=${ptiSess5}&lessonId=COL_CP1&lessonKind=CHECKPOINT`,
+        { headers: { host: "127.0.0.1:3000" } }
+      )
+    );
+    const getCp1Json = await getCp1Res.json();
+    assert.equal(getCp1Json.success, true);
+    assert.equal(
+      getCp1Json.data.submissions.some((s: any) => s.submissionId === "SUB_HW5_PA"),
+      false,
+      "GET CP1 không được lẫn bài nộp Homework 5"
+    );
+
+    // Verify REDO is ALLOWED on Homework 5 and BLOCKED on CP1!
+    const draftRedoHw5 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_HW5",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_PA",
+          submissionId: "SUB_HW5_PA",
+          decision: "REDO",
+          feedbackHtml: "<p>Con nộp nhầm file, làm lại bài tập Buổi 5 nhé!</p>",
+          criteriaGrades: [
+            { criterionId: "CRIT_01", criterionName: "Tiêu chí 1", earnedPoints: 0, maxPoints: 50, evidenceSnippet: "Thiếu", deductionReason: "Làm lại" },
+            { criterionId: "CRIT_02", criterionName: "Tiêu chí 2", earnedPoints: 0, maxPoints: 50, evidenceSnippet: "Thiếu", deductionReason: "Làm lại" },
+          ],
+          rubric: savedHw5Json.data.rubric,
+        }),
+      })
+    );
+    assert.equal(draftRedoHw5.status, 200, "Homework 5 (BTVN) phải cho phép lưu quyết định REDO");
+
+    const draftRedoCp1 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_CP1",
+          lessonKind: "CHECKPOINT",
+          studentId: "STU_PA",
+          submissionId: "SUB_CP1_PA",
+          decision: "REDO",
+          feedbackHtml: "<p>Test REDO trên CP1</p>",
+        }),
+      })
+    );
+    assert.equal(draftRedoCp1.status, 400, "CP1 bắt buộc chặn REDO với HTTP 400");
+
+    // Review P1 #3: Spoofing lessonKind='HOMEWORK' on COL_CP1 or PARSE_ERROR MUST be rejected (HTTP 400)
+    const spoofDraftCp1 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_CP1",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_PA",
+          submissionId: "SUB_CP1_PA",
+          decision: "REDO",
+          feedbackHtml: "<p>Spoof REDO</p>",
+        }),
+      })
+    );
+    assert.equal(spoofDraftCp1.status, 400, "Không được phép lách REDO trên COL_CP1 bằng lessonKind=HOMEWORK");
+
+    const crossColDraftCp1 = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_HW5",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_PA",
+          submissionId: "SUB_CP1_PA",
+          decision: "REDO",
+          feedbackHtml: "<p>Cross-col REDO</p>",
+        }),
+      })
+    );
+    assert.equal(
+      crossColDraftCp1.status,
+      400,
+      "Không được phép lách lưu nháp/REDO cho SUB_CP1_PA bằng cách truyền lessonId=COL_HW5 + lessonKind=HOMEWORK"
+    );
+
+    const spoofApproveCp1 = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_CP1",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_PA",
+          submissionId: "SUB_CP1_PA",
+          decision: "REDO",
+          feedbackHtml: "<p>Spoof approve REDO</p>",
+        }),
+      })
+    );
+    assert.equal(spoofApproveCp1.status, 400, "Approve Mode 2 phải chặn lessonKind=HOMEWORK trên COL_CP1");
+
+    const crossColApproveMode2 = await approveRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_HW5",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_PA",
+          submissionId: "SUB_CP1_PA",
+          decision: "GRADE",
+          feedbackHtml: "<p>Cross col</p>",
+        }),
+      })
+    );
+    assert.equal(crossColApproveMode2.status, 400, "Approve Mode 2 phải chặn duyệt submissionId của CP1 trong cột COL_HW5");
+
+    const redoParseErr = await submissionsRoute.POST(
+      new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+        method: "POST",
+        headers: { "content-type": "application/json", host: "127.0.0.1:3000" },
+        body: JSON.stringify({
+          classId: ptiClass,
+          sessionId: ptiSess5,
+          lessonId: "COL_HW5",
+          lessonKind: "HOMEWORK",
+          studentId: "STU_GK",
+          submissionId: "SUB_CP1_GK",
+          decision: "REDO",
+          feedbackHtml: "<p>REDO parse err</p>",
+        }),
+      })
+    );
+    assert.equal(redoParseErr.status, 400, "Cấm đặt REDO cho bài PARSE_ERROR");
+
+    // Dual-task BTVN (PRACTICE_TASK1 + PRACTICE_TASK2 both named index.html)
+    const jsaClass = "TEST_HW394_JSA";
+    const jsaSess3 = `${jsaClass}_SESS_03`;
+    studentRepo.upsert({ classId: jsaClass, studentId: "STU_JSA_1", fullName: "Nguyễn Hữu Phước", isActive: 1 });
+    scoreMatrixRepo.save(jsaClass, {
+      success: true,
+      classId: jsaClass,
+      classCode: jsaClass,
+      scrapedAt: new Date().toISOString(),
+      summary: { totalStudents: 1, totalColumns: 1, gradedCells: 0, submittedUngradedCells: 1, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+      columns: [{ colIndex: 0, columnId: "COL_JSA_HW3", lessonId: "COL_JSA_HW3", title: "Homework 3", sessionNumber: 3, lessonType: "REVIEW_AND_PRACTICE" }],
+      rows: [
+        {
+          studentId: "STU_JSA_1",
+          fullName: "Nguyễn Hữu Phước",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 1,
+          notSubmittedCount: 0,
+          redoCount: 0,
+          cells: {
+            COL_JSA_HW3: {
+              columnId: "COL_JSA_HW3",
+              lessonId: "COL_JSA_HW3",
+              sessionNumber: 3,
+              status: "SUBMITTED_UNGRADED",
+              score: null,
+              maxScore: 100,
+              submissionId: "SUB_JSA_T1",
+              attachments: ["uploads/1795613534707-index.html", "uploads/1795613617041-index.html"],
+              practiceTasks: [
+                {
+                  submissionId: "SUB_JSA_T1",
+                  category: "PRACTICE_TASK1",
+                  taskIndex: 1,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  attachments: ["uploads/1795613534707-index.html"],
+                  teacherNote: "",
+                  submittedAt: "",
+                },
+                {
+                  submissionId: "SUB_JSA_T2",
+                  category: "PRACTICE_TASK2",
+                  taskIndex: 2,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  attachments: ["uploads/1795613617041-index.html"],
+                  teacherNote: "",
+                  submittedAt: "",
+                },
+              ],
+              rawText: "Chưa chấm (0/2)",
+            },
+          },
+        },
+      ],
+    });
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("get-presigned-url")) {
+        const key = new URL(url).searchParams.get("key") || "";
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ success: true, url: `https://mindx-learning-materials.hn.ss.bfcplatform.vn/${key}` })),
+        };
+      }
+      if (url.includes("1795613534707-index.html")) {
+        return { status: 200, headers: {}, body: Buffer.from("<!doctype html><html><body>Task 1</body></html>", "utf8") };
+      }
+      if (url.includes("1795613617041-index.html")) {
+        return { status: 200, headers: {}, body: Buffer.from("<!doctype html><html><body>Task 2</body></html>", "utf8") };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+
+    const dlDual = await SubmissionDownloader.downloadLessonSubmissions({
+      classId: jsaClass,
+      classCode: jsaClass,
+      sessionId: jsaSess3,
+      lessonId: "COL_JSA_HW3",
+      lessonKind: "HOMEWORK",
+      sessionNumber: 3,
+      forceScrapeMatrix: false,
+    });
+    assert.equal(dlDual.success, true);
+    assert.equal(dlDual.items.length, 2, "Phải tách đủ cả 2 task PRACTICE_TASK1 và PRACTICE_TASK2");
+    assert.ok(dlDual.items.find((i) => i.submissionId === "SUB_JSA_T1")?.parsedContent?.extractedText.includes("Task 1"));
+    assert.ok(dlDual.items.find((i) => i.submissionId === "SUB_JSA_T2")?.parsedContent?.extractedText.includes("Task 2"));
+
+    const getJsaRes = await submissionsRoute.GET(
+      new Request(
+        `http://127.0.0.1:3000/api/homework-grader/submissions?classId=${jsaClass}&sessionId=${jsaSess3}&lessonId=COL_JSA_HW3&lessonKind=HOMEWORK`,
+        { headers: { host: "127.0.0.1:3000" } }
+      )
+    );
+    const getJsaJson = await getJsaRes.json();
+    assert.equal(getJsaJson.data.submissions.length, 2);
+    assert.deepEqual(
+      getJsaJson.data.submissions.map((s: any) => s.taskLabel).sort(),
+      ["Bài TH 1", "Bài TH 2"]
+    );
+    console.log("  -> [HW394-03] PASS");
+
+    // =========================================================================
+    // [HW394-04] HomeworkGradeWorker HTML Normalizer (entities, <h3>, <strong>:, <code>)
+    // + MarkStudentSubmission (Dual-task) + RequestRedoSubmission (BTVN) + Fallback Download
+    // =========================================================================
+    console.log("\n[HW394-04] Kiểm tra HomeworkGradeWorker (HTML entities, <h3>, REDO trên BTVN, 2-task modal) & Fallback #tabpanel-3...");
+    setLmsHttpTransportForTest(null);
+    browser = await chromium.launch({ headless: true });
+    const ctx = await browser.newContext();
+    const page = await ctx.newPage();
+
+    const interceptedMutations: any[] = [];
+    await page.route("https://lms.mindx.edu.vn/**", async (route: any) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><html><body></body></html>" });
+    });
+    await page.route("https://lms-api.mindx.edu.vn/**", async (route: any) => {
+      const body = route.request().postDataJSON?.() || {};
+      interceptedMutations.push(body);
+      const p = body.variables?.payload || {};
+      if (body.operationName === "MarkStudentSubmission") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            data: {
+              studentHomework: {
+                markStudentSubmission: {
+                  id: p.id,
+                  score: Number(p.score),
+                  note: p.note,
+                  status: "MARKED",
+                  classId: "lms-cls-gw",
+                  lessonId: "COL_GW_HW3",
+                  studentUid: "uid-gw-1",
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+      if (body.operationName === "RequestRedoSubmission") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            data: {
+              studentHomework: {
+                requestRedoSubmission: {
+                  id: p.id,
+                  note: p.note,
+                  status: "REDO",
+                  classId: "lms-cls-gw",
+                  lessonId: "COL_GW_HW3",
+                  studentUid: "uid-gw-1",
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+
+    const bm = BrowserManager.getInstance();
+    const origGetPage = bm.getPage;
+    const origAuth = authService.ensureAuthenticated;
+    const origOpenDrawer = LmsHelpers.openClassDrawer;
+    const origSwitchTab = LmsHelpers.switchDrawerTab;
+    bm.getPage = async () => page;
+    authService.ensureAuthenticated = async () => true as any;
+    LmsHelpers.openClassDrawer = async () => ({} as any);
+    LmsHelpers.switchDrawerTab = async () => {};
+
+    try {
+      const gwClass = "TEST_HW394_GW";
+      const gwSess = `${gwClass}_SESS_03`;
+      studentRepo.upsert({ classId: gwClass, studentId: "STU_GW_1", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+      scoreMatrixRepo.save(gwClass, {
+        success: true,
+        classId: gwClass,
+        classCode: gwClass,
+        lmsClassId: "lms-cls-gw",
+        scrapedAt: new Date().toISOString(),
+        summary: { totalStudents: 1, totalColumns: 1, gradedCells: 0, submittedUngradedCells: 1, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+        columns: [{ colIndex: 0, columnId: "COL_GW_HW3", lessonId: "COL_GW_HW3", title: "Homework 3", sessionNumber: 3, lessonType: "REVIEW_AND_PRACTICE" }],
+        rows: [
+          {
+            studentId: "STU_GW_1",
+            studentUid: "uid-gw-1",
+            fullName: "Nguyễn Trần Phương Anh",
+            isActive: true,
+            averageScore: null,
+            gradedCount: 0,
+            submittedUngradedCount: 1,
+            notSubmittedCount: 0,
+            redoCount: 0,
+            cells: {
+              COL_GW_HW3: {
+                columnId: "COL_GW_HW3",
+                lessonId: "COL_GW_HW3",
+                sessionNumber: 3,
+                status: "SUBMITTED_UNGRADED",
+                score: null,
+                maxScore: 100,
+                submissionId: "SUB_GW_T1",
+                attachments: ["uploads/1795613534707-index.html", "uploads/1795613617041-index.html"],
+                practiceTasks: [
+                  { submissionId: "SUB_GW_T1", category: "PRACTICE_TASK1", taskIndex: 1, status: "SUBMITTED_UNGRADED", score: null, attachments: ["uploads/1795613534707-index.html"], teacherNote: "", submittedAt: "" },
+                  { submissionId: "SUB_GW_T2", category: "PRACTICE_TASK2", taskIndex: 2, status: "SUBMITTED_UNGRADED", score: null, attachments: ["uploads/1795613617041-index.html"], teacherNote: "", submittedAt: "" },
+                ],
+                rawText: "Chưa chấm (0/2)",
+              },
+            },
+          },
+        ],
+      });
+
+      // Task 1: GRADE with tricky HTML entities (&#x27;, &#34;, &#273;, &amp;lt;, <h3>, <strong>...</strong>:, <code>a < b</code>)
+      const trickyFeedback =
+        "<h3>Nhận xét bài làm</h3><p><strong>Điểm tốt:</strong> Con xử lý đúng điều kiện <code>a &lt; b</code> và chuỗi &#x27;All finished&#x27; (&#34;&#273;úng&#34;, giữ nguyên &amp;lt;tag&amp;gt;).</p>";
+      const recT1: any = {
+        classId: gwClass,
+        sessionId: gwSess,
+        studentId: "STU_GW_1",
+        submissionId: "SUB_GW_T1",
+        originalFileName: "index.html",
+        localFilePath: "",
+        fileHash: "hash-t1",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 85,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: trickyFeedback,
+        contentHash: "",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      recT1.contentHash = computeHomeworkContentHash(recT1);
+      homeworkSubmissionRepo.upsert(recT1);
+
+      // Task 2: REDO on regular BTVN!
+      const recT2: any = {
+        classId: gwClass,
+        sessionId: gwSess,
+        studentId: "STU_GW_1",
+        submissionId: "SUB_GW_T2",
+        originalFileName: "index.html",
+        localFilePath: "",
+        fileHash: "hash-t2",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        decision: "REDO",
+        feedbackHtml: "<p><strong>Cần làm lại:</strong> Con chưa hoàn thành yêu cầu Bài 2.</p>",
+        contentHash: "",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      recT2.contentHash = computeHomeworkContentHash(recT2);
+      homeworkSubmissionRepo.upsert(recT2);
+
+      await page.goto("https://lms.mindx.edu.vn/admin/classes");
+      await page.setContent(`
+        <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
+          <div id="tabpanel-3">
+            <div class="lms-grid-root">
+              <div class="lms-student-row">
+                <div class="startCell">
+                  <div><div>Nguyễn Trần Phương Anh</div><svg data-testid="ExpandMoreIcon"></svg></div>
+                </div>
+                <div class="submissionCell" id="cell-hw3">Submitted(0/2)</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="mui-dialog-host"></div>
+        <script>
+          (() => {
+            window.tasks = [
+              { id: 'SUB_GW_T1', idx: 1, file: '1795613534707-index.html', status: 'SUBMITTED', score: 0, noteHtml: '' },
+              { id: 'SUB_GW_T2', idx: 2, file: '1795613617041-index.html', status: 'SUBMITTED', score: 0, noteHtml: '' },
+            ];
+            window.expanded = false;
+            function renderCell() {
+              const c = document.getElementById('cell-hw3');
+              if (!window.expanded) { c.textContent = 'Submitted(0/2)'; return; }
+              c.innerHTML = window.tasks.map((t, i) => {
+                const stText = t.status === 'MARKED' ? (t.score + '/100') : (t.status === 'REDO' ? 'Redo Requested' : '--/100');
+                const btnLabel = t.status === 'SUBMITTED' ? 'Mark' : 'Update';
+                return '<div class="taskCard"><h6>Practice task (No ' + t.idx + ')</h6><h5>' + stText + '</h5><button type="button" data-task-idx="' + i + '">' + btnLabel + '</button></div>';
+              }).join('');
+              c.querySelectorAll('button[data-task-idx]').forEach((b) => {
+                b.onclick = (ev) => { ev.stopPropagation(); openModal(Number(b.getAttribute('data-task-idx'))); };
+              });
+            }
+            function closeModal() { document.getElementById('mui-dialog-host').innerHTML = ''; }
+            function openModal(idx) {
+              const t = window.tasks[idx];
+              const host = document.getElementById('mui-dialog-host');
+              host.innerHTML =
+                '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                '  <div id="alert-dialog-title">${gwClass}-Lesson 3-Nguyễn Trần Phương Anh-Practice task ' + t.idx + '</div>' +
+                '  <div>Submission</div>' +
+                '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/' + t.file + '">' + t.file + '</a></div>' +
+                '  <label><input type="radio" name="act" value="MARK" ' + (t.status !== 'REDO' ? 'checked' : '') + ' /> Mark</label>' +
+                '  <label><input type="radio" name="act" value="REDO" ' + (t.status === 'REDO' ? 'checked' : '') + ' /> Redo</label>' +
+                '  <input type="text" placeholder="Input score" class="MuiOutlinedInput-input" id="sc-in" />' +
+                '  <div class="ql-editor" contenteditable="true" id="q-in"></div>' +
+                '  <button type="button" id="ex-btn">Exit</button>' +
+                '  <button type="button" id="sv-btn">Save</button>' +
+                '</div>';
+              const sc = document.getElementById('sc-in');
+              sc.value = String(t.score || 0);
+              const q = document.getElementById('q-in');
+              q.innerHTML = t.noteHtml || '';
+              document.getElementById('ex-btn').onclick = closeModal;
+              document.getElementById('sv-btn').onclick = async () => {
+                const isRedo = document.querySelector('input[value="REDO"]').checked;
+                const noteHtml = q.innerHTML;
+                const op = isRedo ? 'RequestRedoSubmission' : 'MarkStudentSubmission';
+                const res = await fetch('https://lms-api.mindx.edu.vn/', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    operationName: op,
+                    query: isRedo
+                      ? 'mutation RequestRedoSubmission($payload: RequestRedoCommand!) { studentHomework { requestRedoSubmission(payload: $payload) { id status note } } }'
+                      : 'mutation MarkStudentSubmission($payload: MarkStudentSubmissionCommand!) { studentHomework { markStudentSubmission(payload: $payload) { id score status note } } }',
+                    variables: { payload: isRedo ? { id: t.id, note: noteHtml } : { id: t.id, score: String(sc.value), note: noteHtml } },
+                  }),
+                });
+                if (res.ok) {
+                  t.status = isRedo ? 'REDO' : 'MARKED';
+                  if (!isRedo) t.score = Number(sc.value);
+                  t.noteHtml = noteHtml;
+                  closeModal();
+                  renderCell();
+                }
+              };
+            }
+            document.getElementById('cell-hw3').onclick = () => { window.expanded = true; renderCell(); };
+            document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+          })();
+        </script>
+      `);
+
+      const gwRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: gwClass,
+        classCode: gwClass,
+        sessionId: gwSess,
+        lessonId: "COL_GW_HW3",
+        lessonKind: "HOMEWORK",
+      });
+      assert.equal(gwRes.failedCount, 0, `Đẩy điểm & REDO phải 0 lỗi: ${JSON.stringify(gwRes.results)}`);
+      assert.equal(gwRes.verifiedCount, 2, "Cả Task 1 (GRADE + tricky HTML) và Task 2 (REDO) phải VERIFIED");
+      assert.equal(interceptedMutations.some((m) => m.operationName === "MarkStudentSubmission" && m.variables?.payload?.id === "SUB_GW_T1"), true);
+      assert.equal(interceptedMutations.some((m) => m.operationName === "RequestRedoSubmission" && m.variables?.payload?.id === "SUB_GW_T2"), true);
+
+      // Verify Playwright #tabpanel-3 fallback download finds student by Vietnamese name (NOT STU_...)
+      const fbOutPath = path.join(tmpRoot, "fb_download.html");
+      await page.route("https://mindx-learning-materials.hn.ss.bfcplatform.vn/**", async (route: any) => {
+        await route.fulfill({ status: 200, contentType: "text/html", body: "<html><body>Fallback OK</body></html>" });
+      });
+      // Inject mocked request.get on page so requestCtxGetAllowedWithManualRedirects fetches via route/buffer
+      (page as any).request = {
+        get: async (url: string) => ({
+          status: () => 200,
+          ok: () => true,
+          headers: () => ({}),
+          body: async () => Buffer.from(`<html><body>Downloaded:${url}</body></html>`, "utf8"),
+        }),
+      };
+      const fbOk = await (SubmissionDownloader as any).downloadSingleAttachmentFromLms(
+        page,
+        { dismissForbiddenToast: async () => {} },
+        {
+          classCode: gwClass,
+          studentId: "STU_GW_1",
+          fullName: "Nguyễn Trần Phương Anh",
+          submissionId: "SUB_GW_T2",
+          attachmentRef: "uploads/1795613617041-index.html",
+          fileName: "1795613617041-index.html",
+          taskIndex: 2,
+        },
+        0,
+        fbOutPath
+      );
+      assert.equal(fbOk, true, "Playwright fallback #tabpanel-3 phải tìm đúng Task 2 trùng tên index.html theo timestamp/href");
+      assert.ok(
+        fs.readFileSync(fbOutPath, "utf8").includes("1795613617041-index.html"),
+        "Fallback Task 2 phải tải đúng file 1795613617041-index.html chứ không tải nhầm Task 1"
+      );
+
+      // Review P0 #1: HomeworkGradeWorker MUST isolate Homework 5 vs CP1 when both share _SESS_05
+      const isoClass = "TEST_HW394_ISO5";
+      const isoSess5 = `${isoClass}_SESS_05`;
+      studentRepo.upsert({ classId: isoClass, studentId: "STU_ISO_1", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+      scoreMatrixRepo.save(isoClass, {
+        success: true,
+        classId: isoClass,
+        classCode: isoClass,
+        scrapedAt: new Date().toISOString(),
+        summary: { totalStudents: 1, totalColumns: 2, gradedCells: 0, submittedUngradedCells: 2, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+        columns: [
+          { colIndex: 0, columnId: "COL_ISO_HW5", lessonId: "COL_ISO_HW5", title: "Homework 5", sessionNumber: 5, lessonType: "REVIEW_AND_PRACTICE" },
+          { colIndex: 1, columnId: "COL_ISO_CP1", lessonId: "COL_ISO_CP1", title: "Bài kiểm tra định kỳ lần 1 - CP1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+        ],
+        rows: [
+          {
+            studentId: "STU_ISO_1",
+            fullName: "Nguyễn Trần Phương Anh",
+            isActive: true,
+            averageScore: null,
+            gradedCount: 0,
+            submittedUngradedCount: 2,
+            notSubmittedCount: 0,
+            redoCount: 0,
+            cells: {
+              COL_ISO_HW5: { columnId: "COL_ISO_HW5", lessonId: "COL_ISO_HW5", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, maxScore: 100, submissionId: "SUB_ISO_HW5", attachments: ["uploads/1796000000100-hw5.py"], rawText: "Chưa chấm" },
+              COL_ISO_CP1: { columnId: "COL_ISO_CP1", lessonId: "COL_ISO_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, maxScore: 100, submissionId: "SUB_ISO_CP1", attachments: ["uploads/1796000000200-ktra"], rawText: "Chưa chấm" },
+            },
+          },
+        ],
+      });
+      const isoNote = "<p>Bài làm tốt (a &lt; b).</p>";
+      const isoCp1Hash = computeHomeworkContentHash({
+        classId: isoClass,
+        sessionId: isoSess5,
+        studentId: "STU_ISO_1",
+        submissionId: "SUB_ISO_CP1",
+        fileHash: "h-cp1",
+        calculatedScore: 90,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: isoNote,
+      });
+      homeworkSubmissionRepo.upsert({
+        classId: isoClass,
+        sessionId: isoSess5,
+        studentId: "STU_ISO_1",
+        submissionId: "SUB_ISO_CP1",
+        originalFileName: "ktra",
+        localFilePath: "",
+        fileHash: "h-cp1",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 90,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: isoNote,
+        contentHash: isoCp1Hash,
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      });
+      // Push COL_ISO_HW5 when ONLY SUB_ISO_CP1 is APPROVED -> must see 0 actionable and NOT touch SUB_ISO_CP1!
+      const isoRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: isoClass,
+        classCode: isoClass,
+        sessionId: isoSess5,
+        lessonId: "COL_ISO_HW5",
+        lessonKind: "HOMEWORK",
+      });
+      assert.equal(isoRes.totalCandidates, 0, "Homework 5 không được kéo bài APPROVED của CP1 cùng _SESS_05");
+      assert.equal(isoRes.failedCount, 0);
+      assert.equal(
+        homeworkSubmissionRepo.findBySubmissionId("SUB_ISO_CP1")?.status,
+        "APPROVED",
+        "Trạng thái APPROVED của SUB_ISO_CP1 phải được giữ nguyên 100%"
+      );
+      await assert.rejects(
+        () =>
+          HomeworkGradeWorker.saveApprovedGrades({
+            classId: isoClass,
+            classCode: isoClass,
+            sessionId: isoSess5,
+            lessonId: "COL_ISO_HW5",
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_ISO_CP1",
+          }),
+        /Integrity Violation/,
+        "Truyền submissionId của CP1 vào COL_ISO_HW5 phải bị chặn [Integrity Violation]"
+      );
+      console.log("  -> [HW394-04] PASS");
+    } finally {
+      bm.getPage = origGetPage;
+      authService.ensureAuthenticated = origAuth;
+      LmsHelpers.openClassDrawer = origOpenDrawer;
+      LmsHelpers.switchDrawerTab = origSwitchTab;
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // [HW394-05] Live Next.js + Headless Chromium E2E (:3095 Light/Dark)
+    // =========================================================================
+    console.log("\n[HW394-05] Kiểm thử Live Next.js + Chromium (:3095 Light/Dark 1280×800 & 1440×900)...");
+    const uiClass = "TEST_HW394_UI";
+    const uiSess5 = `${uiClass}_SESS_05`;
+    saveRunningClasses([
+      { classCode: uiClass, courseName: "PTI12 UI", status: "Running", startDate: "2026-10-01", endDate: "2027-01-15" },
+    ]);
+    studentRepo.upsert({ classId: uiClass, studentId: "STU_UI_PA", fullName: "Nguyễn Trần Phương Anh", isActive: 1 });
+    scoreMatrixRepo.save(uiClass, {
+      success: true,
+      classId: uiClass,
+      classCode: uiClass,
+      scrapedAt: new Date().toISOString(),
+      summary: { totalStudents: 1, totalColumns: 3, gradedCells: 0, submittedUngradedCells: 2, notSubmittedCells: 1, redoCells: 0, zeroScoreCells: 0 },
+      columns: [
+        { colIndex: 0, columnId: "COL_UI_HW1", lessonId: "COL_UI_HW1", title: "Homework 1", sessionNumber: 1, lessonType: "REVIEW_AND_PRACTICE" },
+        { colIndex: 1, columnId: "COL_UI_HW5", lessonId: "COL_UI_HW5", title: "Homework 5", sessionNumber: 5, lessonType: "REVIEW_AND_PRACTICE" },
+        { colIndex: 2, columnId: "COL_UI_CP1", lessonId: "COL_UI_CP1", title: "Bài kiểm tra định kỳ lần 1 - CP1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+      ],
+      rows: [
+        {
+          studentId: "STU_UI_PA",
+          fullName: "Nguyễn Trần Phương Anh",
+          isActive: true,
+          averageScore: null,
+          gradedCount: 0,
+          submittedUngradedCount: 2,
+          notSubmittedCount: 1,
+          redoCount: 0,
+          cells: {
+            COL_UI_HW1: { columnId: "COL_UI_HW1", lessonId: "COL_UI_HW1", sessionNumber: 1, status: "SUBMITTED_UNGRADED", score: null, quizScore: 80, maxScore: 100, submissionId: "SUB_UI_HW1", attachments: ["uploads/1796000001-btvn1.py"], rawText: "Chưa chấm (0/1)" },
+            COL_UI_HW5: { columnId: "COL_UI_HW5", lessonId: "COL_UI_HW5", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_UI_HW5", attachments: ["uploads/1796000002-btvn5.py"], rawText: "Chưa chấm (0/1)" },
+            COL_UI_CP1: { columnId: "COL_UI_CP1", lessonId: "COL_UI_CP1", sessionNumber: 5, status: "SUBMITTED_UNGRADED", score: null, quizScore: 90, maxScore: 100, submissionId: "SUB_UI_CP1", attachments: ["uploads/1796000003-ktra"], rawText: "Chưa chấm (0/1)" },
+          },
+        },
+      ],
+    });
+    // Pre-populate PARSED drafts for both HW5 and CP1 so UI displays decision selector on HW5 and hides it on CP1
+    homeworkSubmissionRepo.upsert({
+      classId: uiClass,
+      sessionId: uiSess5,
+      studentId: "STU_UI_PA",
+      submissionId: "SUB_UI_HW5",
+      originalFileName: "btvn5.py",
+      localFilePath: "",
+      fileHash: "ui-hash-hw5",
+      parseStatus: "PARSED",
+      parseErrorReason: null,
+      criteriaGradesJson: "[]",
+      calculatedScore: 80,
+      teacherOverrideScore: null,
+      decision: "GRADE",
+      feedbackHtml: "<p>Bài làm BTVN 5 tốt.</p>",
+      contentHash: "",
+      status: "WAITING_APPROVAL",
+      verifiedAt: null,
+      errorMessage: null,
+    });
+    homeworkSubmissionRepo.upsert({
+      classId: uiClass,
+      sessionId: uiSess5,
+      studentId: "STU_UI_PA",
+      submissionId: "SUB_UI_CP1",
+      originalFileName: "ktra",
+      localFilePath: "",
+      fileHash: "ui-hash-cp1",
+      parseStatus: "PARSED",
+      parseErrorReason: null,
+      criteriaGradesJson: "[]",
+      calculatedScore: 70,
+      teacherOverrideScore: null,
+      decision: "GRADE",
+      feedbackHtml: "<p>Bài làm CP1 tốt.</p>",
+      contentHash: "",
+      status: "WAITING_APPROVAL",
+      verifiedAt: null,
+      errorMessage: null,
+    });
+
+    const baseTsconfig = JSON.parse(fs.readFileSync(path.join(process.cwd(), "tsconfig.json"), "utf8"));
+    baseTsconfig.compilerOptions = {
+      ...(baseTsconfig.compilerOptions || {}),
+      paths: { "@/*": ["../src/*"] },
+    };
+    fs.mkdirSync(path.dirname(e2eTsconfigAbs), { recursive: true });
+    fs.writeFileSync(e2eTsconfigAbs, JSON.stringify(baseTsconfig, null, 2), "utf8");
+
+    const nextBin = path.resolve(process.cwd(), "node_modules", "next", "dist", "bin", "next");
+    nextServer = spawn(process.execPath, [nextBin, "dev", "-H", "127.0.0.1", "-p", String(testPort)], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        MINDX_DB_PATH: tmpDbPath,
+        MINDX_CONFIG_DIR: tmpConfigDir,
+        MINDX_RUNNING_CLASSES_PATH: tmpRunningClassesPath,
+        ALLOWED_LOCAL_DIRS: tmpRoot,
+        MINDX_ALLOWED_EXTRA_PATHS: tmpRoot,
+        MINDX_NEXT_DIST_DIR: e2eDistRel,
+        MINDX_NEXT_TSCONFIG_PATH: e2eTsconfigRel,
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    nextServer.stdout?.on("data", (d) => serverLogs.push(String(d)));
+    nextServer.stderr?.on("data", (d) => serverLogs.push(String(d)));
+
+    await waitForHttpReady(`http://127.0.0.1:${testPort}/api/homework-grader/scores?classId=${uiClass}`, 90000);
+
+    for (const theme of ["light", "dark"] as const) {
+      for (const vp of [{ width: 1280, height: 800 }, { width: 1440, height: 900 }]) {
+        const uiCtx = await browser.newContext({ viewport: vp });
+        const uiPage = await uiCtx.newPage();
+        const pageErrors: string[] = [];
+        uiPage.on("pageerror", (e: any) => pageErrors.push(String(e)));
+        await uiPage.addInitScript((t: string) => {
+          window.localStorage.setItem("mindx_theme", t);
+          window.localStorage.setItem("mindx_last_class_code", "TEST_HW394_UI");
+        }, theme);
+
+        await uiPage.goto(`http://127.0.0.1:${testPort}/homework-grader?classId=${uiClass}`, {
+          waitUntil: "networkidle",
+        });
+        await uiPage.click('[data-testid="toggle-checkpoint-grader-btn"]');
+        await uiPage.waitForSelector('[data-testid="hw-column-select"]', { timeout: 15000 });
+
+        // On CP1: decision select MUST NOT exist
+        await uiPage.waitForSelector('text=SUB_UI_CP1', { timeout: 10000 });
+        assert.equal(
+          await uiPage.locator('[data-testid="hw-decision-select-SUB_UI_CP1"]').count(),
+          0,
+          "CP1 không được hiện ô chọn REDO"
+        );
+
+        // Switch to Homework 5 via dropdown
+        await uiPage.selectOption('[data-testid="hw-column-select"]', "5::COL_UI_HW5");
+        await uiPage.waitForSelector('text=SUB_UI_HW5', { timeout: 10000 });
+        assert.equal(await uiPage.locator('text=SUB_UI_CP1').count(), 0, "Homework 5 không được hiện bài của CP1");
+        assert.equal(
+          await uiPage.locator('[data-testid="hw-decision-select-SUB_UI_HW5"]').count(),
+          1,
+          "BTVN (Homework 5) phải hiện ô chọn Chấm điểm / Làm lại"
+        );
+
+        const hasOverflow = await uiPage.evaluate(
+          () => document.documentElement.scrollWidth > window.innerWidth + 2
+        );
+        assert.equal(hasOverflow, false, `Không được tràn ngang ở ${theme} ${vp.width}x${vp.height}`);
+        assert.equal(pageErrors.length, 0, `Không được có lỗi JS runtime: ${pageErrors.join("; ")}`);
+        await uiCtx.close();
+      }
+    }
+    console.log("  -> [HW394-05] PASS");
+
+    console.log("\n✅ TOÀN BỘ 5/5 NHÓM KIỂM THỬ v3.9.4 PASS!");
+  } catch (err) {
+    console.error("❌ KIỂM THỬ THẤT BẠI:", err);
+    if (serverLogs.length > 0) {
+      console.error("--- Server logs (tail) ---\n", serverLogs.slice(-25).join(""));
+    }
+    process.exitCode = 1;
+  } finally {
+    setLmsHttpTransportForTest(null);
+    if (browser) await browser.close().catch(() => {});
+    killProcessTree(nextServer);
+    try {
+      closeDb();
+    } catch {}
+    cleanupTempSubmissionsForPrefix(testPrefixes);
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {}
+    try {
+      fs.rmSync(e2eDistAbs, { recursive: true, force: true });
+    } catch {}
+    try {
+      fs.rmSync(e2eTsconfigAbs, { recursive: true, force: true });
+    } catch {}
+    if (origNextEnvBytes !== null) {
+      try {
+        fs.writeFileSync(nextEnvPath, origNextEnvBytes);
+      } catch {}
+    }
+  }
+}
+
+main();

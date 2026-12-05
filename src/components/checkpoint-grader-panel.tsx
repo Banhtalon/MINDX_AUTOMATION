@@ -72,6 +72,8 @@ interface SubmissionItemDto {
   errorMessage: string | null;
   quizScore: number | null;
   lmsCellStatus: string | null;
+  taskIndex?: number;
+  taskLabel?: string;
   codePreview?: string;
   subjectType?: string;
 }
@@ -90,10 +92,32 @@ interface ColumnInfoDto {
   isCheckpoint: boolean;
 }
 
+interface AvailableColumnDto {
+  columnId: string;
+  lessonId: string;
+  title: string;
+  sessionNumber: number;
+  lessonType: string;
+  isCheckpoint: boolean;
+  cpStage: 1 | 2 | null;
+  submittedCount: number;
+  ungradedCount: number;
+  gradedCount: number;
+}
+
+export interface ExternalGraderTargetRequest {
+  kind: "CHECKPOINT" | "HOMEWORK";
+  sessionNumber: number;
+  lessonId?: string;
+  stage?: 1 | 2;
+  seq: number;
+}
+
 interface CheckpointGraderPanelProps {
   classId: string;
   classCode: string;
   onGradesSaved?: () => void;
+  externalTarget?: ExternalGraderTargetRequest | null;
 }
 
 function htmlToEditableText(html?: string | null): string {
@@ -155,14 +179,24 @@ export default function CheckpointGraderPanel({
   classId,
   classCode,
   onGradesSaved,
+  externalTarget,
 }: CheckpointGraderPanelProps) {
   const normalizedClass = String(classCode || classId || "").trim().toUpperCase();
   const isRobotics = isRoboticsClassCodePure(normalizedClass);
 
   const [isOpen, setIsOpen] = useState(false);
+  const [lessonKind, setLessonKind] = useState<"CHECKPOINT" | "HOMEWORK">("CHECKPOINT");
   const [stage, setStage] = useState<1 | 2>(1);
-  const sessionNumber = stage === 1 ? 5 : 9;
-  const sessionId = `${normalizedClass}_SESS_0${sessionNumber}`;
+  const [homeworkSessionNumber, setHomeworkSessionNumber] = useState<number>(1);
+  const [homeworkLessonId, setHomeworkLessonId] = useState<string>("");
+  const [availableColumns, setAvailableColumns] = useState<AvailableColumnDto[]>([]);
+
+  const isCheckpointTarget = lessonKind === "CHECKPOINT";
+  const sessionNumber = isCheckpointTarget ? (stage === 1 ? 5 : 9) : homeworkSessionNumber;
+  const sessionId = `${normalizedClass}_SESS_${String(sessionNumber).padStart(2, "0")}`;
+  const activeLessonId = isCheckpointTarget ? "" : homeworkLessonId;
+
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
 
   // Rubric state
   const [showRubricEditor, setShowRubricEditor] = useState(false);
@@ -185,6 +219,7 @@ export default function CheckpointGraderPanel({
   const [expandedSubIds, setExpandedSubIds] = useState<Record<string, boolean>>({});
   const [noteEdits, setNoteEdits] = useState<Record<string, string>>({});
   const [overrideEdits, setOverrideEdits] = useState<Record<string, string>>({});
+  const [decisionEdits, setDecisionEdits] = useState<Record<string, "GRADE" | "REDO">>({});
   const [dirtySubIds, setDirtySubIds] = useState<Record<string, boolean>>({});
 
   // Busy & Banner state
@@ -209,10 +244,15 @@ export default function CheckpointGraderPanel({
   const pendingDraftPromisesRef = useRef<Record<string, Promise<SubmissionItemDto | null>>>({});
   const suppressBlurSaveRef = useRef<Record<string, boolean>>({});
 
-  const currentScopeKey = `${normalizedClass}::${stage}`;
+  const currentScopeKey = `${normalizedClass}::${lessonKind}::${sessionNumber}::${activeLessonId}`;
   activeScopeRef.current = currentScopeKey;
 
-  const syncRubricToEditor = (r: GradingRubricDto | null, fallbackStage: 1 | 2) => {
+  const syncRubricToEditor = (
+    r: GradingRubricDto | null,
+    targetKind: "CHECKPOINT" | "HOMEWORK",
+    targetStage: 1 | 2,
+    targetSessNum: number
+  ) => {
     if (r) {
       setRubric(r);
       setRubricTitle(r.assignmentTitle || "");
@@ -226,7 +266,9 @@ export default function CheckpointGraderPanel({
     } else {
       setRubric(null);
       setRubricTitle(
-        `Bài kiểm tra định kỳ lần ${fallbackStage} (Checkpoint ${fallbackStage})`
+        targetKind === "HOMEWORK"
+          ? `Bài tập về nhà Buổi ${targetSessNum} (BTVN ${targetSessNum})`
+          : `Bài kiểm tra định kỳ lần ${targetStage} (Checkpoint ${targetStage})`
       );
       setRubricPrompt("");
       setRubricCriteria([
@@ -263,26 +305,44 @@ export default function CheckpointGraderPanel({
     }
   };
 
-  const loadPanelData = async (targetClass: string, targetStage: 1 | 2) => {
+  const loadPanelData = async (
+    targetClass: string,
+    targetKind: "CHECKPOINT" | "HOMEWORK" = lessonKind,
+    targetStage: 1 | 2 = stage,
+    targetSessNumOverride?: number,
+    targetLessonIdOverride?: string
+  ) => {
     if (!targetClass || isRoboticsClassCodePure(targetClass)) return;
-    const targetSessNum = targetStage === 1 ? 5 : 9;
-    const targetSessId = `${targetClass}_SESS_0${targetSessNum}`;
-    const expectedScope = `${targetClass}::${targetStage}`;
+    const targetSessNum =
+      targetKind === "CHECKPOINT"
+        ? targetStage === 1
+          ? 5
+          : 9
+        : targetSessNumOverride ?? homeworkSessionNumber;
+    const targetLessonId =
+      targetKind === "CHECKPOINT" ? "" : targetLessonIdOverride ?? homeworkLessonId;
+    const targetSessId = `${targetClass}_SESS_${String(targetSessNum).padStart(2, "0")}`;
+    const expectedScope = `${targetClass}::${targetKind}::${targetSessNum}::${targetLessonId}`;
     const mySeq = ++loadSeqRef.current;
 
     setIsLoadingData(true);
     try {
+      const subQuery = new URLSearchParams({
+        classId: targetClass,
+        sessionId: targetSessId,
+        lessonKind: targetKind,
+      });
+      if (targetLessonId) {
+        subQuery.set("lessonId", targetLessonId);
+      }
+
       const [rubricRes, subRes] = await Promise.all([
         fetch(
           `/api/homework-grader/rubric-ai?classCode=${encodeURIComponent(
             targetClass
-          )}&sessionNumber=${targetSessNum}`
+          )}&sessionNumber=${targetSessNum}&lessonKind=${encodeURIComponent(targetKind)}`
         ),
-        fetch(
-          `/api/homework-grader/submissions?classId=${encodeURIComponent(
-            targetClass
-          )}&sessionId=${encodeURIComponent(targetSessId)}`
-        ),
+        fetch(`/api/homework-grader/submissions?${subQuery.toString()}`),
       ]);
 
       const [rubricJson, subJson] = await Promise.all([
@@ -299,7 +359,7 @@ export default function CheckpointGraderPanel({
         setDatasetFiles(
           Array.isArray(rubricJson.data.datasetFiles) ? rubricJson.data.datasetFiles : []
         );
-        syncRubricToEditor(rubricJson.data.rubric || null, targetStage);
+        syncRubricToEditor(rubricJson.data.rubric || null, targetKind, targetStage, targetSessNum);
       }
 
       if (subJson?.success && subJson.data) {
@@ -313,18 +373,25 @@ export default function CheckpointGraderPanel({
             : []
         );
         setColumnInfo(subJson.data.columnInfo || null);
+        if (Array.isArray(subJson.data.availableColumns)) {
+          setAvailableColumns(subJson.data.availableColumns);
+        }
 
         const nextNotes: Record<string, string> = {};
         const nextOverrides: Record<string, string> = {};
+        const nextDecisions: Record<string, "GRADE" | "REDO"> = {};
         for (const r of rows) {
           nextNotes[r.submissionId] = htmlToEditableText(r.feedbackHtml);
           nextOverrides[r.submissionId] =
             typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
               ? String(Math.round(r.teacherOverrideScore))
               : "";
+          nextDecisions[r.submissionId] =
+            targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
         }
         setNoteEdits(nextNotes);
         setOverrideEdits(nextOverrides);
+        setDecisionEdits(nextDecisions);
         setDirtySubIds({});
       } else if (subJson?.error) {
         setBanner({ type: "error", text: subJson.error });
@@ -333,7 +400,7 @@ export default function CheckpointGraderPanel({
       if (activeScopeRef.current === expectedScope) {
         setBanner({
           type: "error",
-          text: err instanceof Error ? err.message : "Lỗi tải dữ liệu chấm Checkpoint.",
+          text: err instanceof Error ? err.message : "Lỗi tải dữ liệu chấm bài.",
         });
       }
     } finally {
@@ -344,6 +411,33 @@ export default function CheckpointGraderPanel({
   };
 
   useEffect(() => {
+    if (!externalTarget || !externalTarget.seq) return;
+    setIsOpen(true);
+    if (externalTarget.kind === "CHECKPOINT") {
+      setLessonKind("CHECKPOINT");
+      setStage(externalTarget.stage === 2 || externalTarget.sessionNumber === 9 ? 2 : 1);
+      setHomeworkLessonId("");
+    } else {
+      setLessonKind("HOMEWORK");
+      setHomeworkSessionNumber(Math.max(1, Number(externalTarget.sessionNumber) || 1));
+      setHomeworkLessonId(String(externalTarget.lessonId || ""));
+    }
+    setTimeout(() => {
+      panelRootRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+  }, [externalTarget?.seq]);
+
+  useEffect(() => {
+    setAvailableColumns([]);
+    setHomeworkLessonId("");
+    if (lessonKind === "HOMEWORK") {
+      setLessonKind("CHECKPOINT");
+      setStage(1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [normalizedClass]);
+
+  useEffect(() => {
     setBanner(null);
     setSubmissions([]);
     setAbsentStudents([]);
@@ -351,6 +445,7 @@ export default function CheckpointGraderPanel({
     setPromptImages([]);
     setPendingDatasetFile(null);
     setExpandedSubIds({});
+    setDecisionEdits({});
     setDirtySubIds({});
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
@@ -365,10 +460,16 @@ export default function CheckpointGraderPanel({
     setOpeningFileSubId(null);
     setApprovingManualSubId(null);
     if (isOpen && normalizedClass && !isRobotics) {
-      void loadPanelData(normalizedClass, stage);
+      void loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId
+      );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, normalizedClass, stage, isRobotics]);
+  }, [isOpen, normalizedClass, lessonKind, stage, homeworkSessionNumber, homeworkLessonId, isRobotics]);
 
   const criteriaPointsSum = rubricCriteria.reduce(
     (sum, c) => sum + (Number.isFinite(Number(c.maxPoints)) ? Math.round(Number(c.maxPoints)) : 0),
@@ -426,6 +527,7 @@ export default function CheckpointGraderPanel({
           mode: "ai",
           classCode: normalizedClass,
           sessionNumber,
+          lessonKind,
           assignmentTitle: rubricTitle,
           assignmentPrompt: rubricPrompt,
           images: promptImages.map((img) => img.dataUrl),
@@ -478,6 +580,7 @@ export default function CheckpointGraderPanel({
           mode: "save",
           classCode: normalizedClass,
           sessionNumber,
+          lessonKind,
           rubricId: rubric?.rubricId,
           assignmentTitle: rubricTitle,
           assignmentPrompt: rubricPrompt,
@@ -519,7 +622,8 @@ export default function CheckpointGraderPanel({
     sub: SubmissionItemDto,
     nextOverrideRaw?: string,
     nextNotePlain?: string,
-    nextCriteria?: CriterionGradeDto[]
+    nextCriteria?: CriterionGradeDto[],
+    nextDecisionOverride?: "GRADE" | "REDO"
   ): Promise<SubmissionItemDto | null> => {
     const existingPending = pendingDraftPromisesRef.current[sub.submissionId];
     const runSave = async (): Promise<SubmissionItemDto | null> => {
@@ -552,6 +656,10 @@ export default function CheckpointGraderPanel({
         noteText.trim() === htmlToEditableText(sub.feedbackHtml).trim() && sub.feedbackHtml
           ? sub.feedbackHtml
           : editableTextToSafeHtml(noteText);
+      const effectiveDecision: "GRADE" | "REDO" =
+        isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
+          ? "GRADE"
+          : nextDecisionOverride ?? decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
 
       const seq = ++draftSeqRef.current;
       const res = await fetch("/api/homework-grader/submissions", {
@@ -560,13 +668,15 @@ export default function CheckpointGraderPanel({
         body: JSON.stringify({
           classId: normalizedClass,
           sessionId,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           studentId: sub.studentId,
           submissionId: sub.submissionId,
           originalFileName: sub.originalFileName,
           criteriaGrades: nextCriteria ?? sub.criteriaGrades,
           rubric: rubric || undefined,
           teacherOverrideScore: parsedOverride,
-          decision: "GRADE",
+          decision: effectiveDecision,
           feedbackHtml: nextHtml,
           draftSeq: seq,
         }),
@@ -619,11 +729,14 @@ export default function CheckpointGraderPanel({
   };
 
   const handleDownloadAndGradeAi = async () => {
+    const targetLabel = isCheckpointTarget
+      ? `Checkpoint ${stage}`
+      : columnInfo?.title || `BTVN Buổi ${sessionNumber}`;
     if (!rubric) {
       setShowRubricEditor(true);
       setBanner({
         type: "error",
-        text: "Chưa có Barem 100 điểm cho buổi Checkpoint này. Vui lòng tạo hoặc lưu Barem trước khi chấm.",
+        text: `Chưa có Barem 100 điểm cho ${targetLabel}. Vui lòng tải câu hỏi / tạo hoặc lưu Barem trước khi chấm.`,
       });
       return;
     }
@@ -631,7 +744,7 @@ export default function CheckpointGraderPanel({
     setIsDownloadingAndGrading(true);
     setBanner({
       type: "info",
-      text: `Đang tải toàn bộ bài nộp Checkpoint ${stage} lớp ${normalizedClass}, chạy kiểm chứng Sandbox và chấm nháp AI...`,
+      text: `Đang tải toàn bộ bài nộp ${targetLabel} lớp ${normalizedClass}, chạy kiểm chứng Sandbox và chấm nháp AI...`,
     });
     try {
       const res = await fetch("/api/homework-grader/download-and-grade", {
@@ -641,7 +754,8 @@ export default function CheckpointGraderPanel({
           classId: normalizedClass,
           classCode: normalizedClass,
           sessionId,
-          lessonId: columnInfo?.lessonId || undefined,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           rubricId: rubric.rubricId,
           rubric,
         }),
@@ -653,11 +767,23 @@ export default function CheckpointGraderPanel({
           type: "error",
           text: json?.error || "Tải bài & chấm nháp AI thất bại.",
         });
-        await loadPanelData(normalizedClass, stage);
+        await loadPanelData(
+          normalizedClass,
+          lessonKind,
+          stage,
+          homeworkSessionNumber,
+          homeworkLessonId
+        );
         return;
       }
 
-      await loadPanelData(normalizedClass, stage);
+      await loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId
+      );
       const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
       const okCount = gradedList.filter((g) => g.status === "WAITING_APPROVAL" || g.status === "APPROVED" || g.status === "VERIFIED").length;
       const parseErrCount = gradedList.filter((g) => g.parseStatus === "PARSE_ERROR").length;
@@ -694,11 +820,13 @@ export default function CheckpointGraderPanel({
         body: JSON.stringify({
           classId: normalizedClass,
           sessionId,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           studentId: latest.studentId,
           submissionId: latest.submissionId,
           fileHash: latest.fileHash,
           feedbackHtml: latest.feedbackHtml,
-          decision: "GRADE",
+          decision: isCheckpointTarget ? "GRADE" : latest.decision || "GRADE",
           teacherOverrideScore: latest.teacherOverrideScore ?? null,
           criteriaGrades: latest.criteriaGrades,
           rubric: rubric || undefined,
@@ -760,8 +888,10 @@ export default function CheckpointGraderPanel({
           classId: normalizedClass,
           classCode: normalizedClass,
           sessionId,
-          lessonId: columnInfo?.lessonId || undefined,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           studentId: sub.studentId,
+          submissionId: sub.submissionId,
           rubricId: rubric.rubricId,
           rubric,
         }),
@@ -777,10 +907,16 @@ export default function CheckpointGraderPanel({
       }
 
       // Refresh ONLY this student's row from SQLite without affecting other students
+      const subQuerySingle = new URLSearchParams({
+        classId: normalizedClass,
+        sessionId,
+        lessonKind,
+      });
+      if (columnInfo?.lessonId || activeLessonId) {
+        subQuerySingle.set("lessonId", columnInfo?.lessonId || activeLessonId);
+      }
       const subRes = await fetch(
-        `/api/homework-grader/submissions?classId=${encodeURIComponent(
-          normalizedClass
-        )}&sessionId=${encodeURIComponent(sessionId)}`
+        `/api/homework-grader/submissions?${subQuerySingle.toString()}`
       );
       const subJson = await subRes.json().catch(() => null);
       if (activeScopeRef.current !== scopeAtStart) return;
@@ -791,13 +927,13 @@ export default function CheckpointGraderPanel({
           : [];
         const refreshedRow =
           rows.find((r) => r.submissionId === sub.submissionId) ||
-          rows.find((r) => r.studentId === sub.studentId);
+          (rows.filter((r) => r.studentId === sub.studentId).length === 1
+            ? rows.find((r) => r.studentId === sub.studentId)
+            : undefined);
         if (refreshedRow) {
           setSubmissions((prev) =>
             prev.map((item) =>
-              item.submissionId === sub.submissionId || item.studentId === sub.studentId
-                ? refreshedRow
-                : item
+              item.submissionId === sub.submissionId ? refreshedRow : item
             )
           );
           setNoteEdits((prev) => ({
@@ -811,6 +947,11 @@ export default function CheckpointGraderPanel({
               Number.isFinite(refreshedRow.teacherOverrideScore)
                 ? String(Math.round(refreshedRow.teacherOverrideScore))
                 : "",
+          }));
+          setDecisionEdits((prev) => ({
+            ...prev,
+            [refreshedRow.submissionId]:
+              !isCheckpointTarget && refreshedRow.decision === "REDO" ? "REDO" : "GRADE",
           }));
           setDirtySubIds((prev) => {
             const next = { ...prev };
@@ -828,7 +969,10 @@ export default function CheckpointGraderPanel({
         ? json.data.gradeResults
         : [];
       const singleResult =
-        gradedList.find((g) => g.studentId === sub.studentId) || gradedList[0] || null;
+        gradedList.find((g) => g.submissionId === sub.submissionId) ||
+        gradedList.find((g) => g.studentId === sub.studentId) ||
+        gradedList[0] ||
+        null;
       if (singleResult?.staleIgnored) {
         setBanner({
           type: "info",
@@ -962,6 +1106,8 @@ export default function CheckpointGraderPanel({
         body: JSON.stringify({
           classId: normalizedClass,
           sessionId,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           submissionId: sub.submissionId,
           studentId: sub.studentId,
           manualTeacherGradeOnParseError: true,
@@ -1054,7 +1200,7 @@ export default function CheckpointGraderPanel({
           submissionId: s.submissionId,
           fileHash: s.fileHash,
           feedbackHtml: s.feedbackHtml,
-          decision: "GRADE",
+          decision: isCheckpointTarget ? "GRADE" : s.decision || "GRADE",
           teacherOverrideScore: s.teacherOverrideScore ?? null,
           criteriaGrades: s.criteriaGrades,
         }));
@@ -1065,6 +1211,8 @@ export default function CheckpointGraderPanel({
         body: JSON.stringify({
           classId: normalizedClass,
           sessionId,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           approveAll: true,
           rubric: rubric || undefined,
           reviewedSubmissions: eligibleReviewed,
@@ -1076,7 +1224,13 @@ export default function CheckpointGraderPanel({
         setBanner({ type: "error", text: json?.error || "Duyệt hàng loạt thất bại." });
         return;
       }
-      await loadPanelData(normalizedClass, stage);
+      await loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId
+      );
       const approvedCount = Number(json.data?.approvedCount || 0);
       const skippedCount = Array.isArray(json.data?.skippedIds) ? json.data.skippedIds.length : 0;
       setBanner({
@@ -1111,13 +1265,20 @@ export default function CheckpointGraderPanel({
           classId: normalizedClass,
           classCode: normalizedClass,
           sessionId,
-          lessonId: columnInfo?.lessonId || undefined,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
           submissionId: singleSubmissionId,
         }),
       });
       const json = await res.json().catch(() => null);
       if (activeScopeRef.current !== scopeAtStart) return;
-      await loadPanelData(normalizedClass, stage);
+      await loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId
+      );
       onGradesSaved?.();
       if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
         window.dispatchEvent(
@@ -1141,9 +1302,13 @@ export default function CheckpointGraderPanel({
       }
       setBanner({
         type: "success",
-        text: `Đã đẩy và xác thực Read-after-Write thành công ${
-          data?.verifiedCount || 0
-        } bài Checkpoint lên MindX LMS! Điểm Lý thuyết & Thực hành đã tự động cập nhật sang Nhận xét Buổi ${sessionNumber}.`,
+        text: isCheckpointTarget
+          ? `Đã đẩy và xác thực Read-after-Write thành công ${
+              data?.verifiedCount || 0
+            } bài Checkpoint lên MindX LMS! Điểm Lý thuyết & Thực hành đã tự động cập nhật sang Nhận xét Buổi ${sessionNumber}.`
+          : `Đã đẩy và xác thực Read-after-Write thành công ${
+              data?.verifiedCount || 0
+            } bài BTVN (Buổi ${sessionNumber}) lên MindX LMS!`,
       });
     } catch (err: any) {
       if (activeScopeRef.current === scopeAtStart) {
@@ -1180,8 +1345,31 @@ export default function CheckpointGraderPanel({
     (s) => s.parseStatus === "PARSED" && s.status === "WAITING_APPROVAL"
   ).length;
 
+  const homeworkColumns: AvailableColumnDto[] = availableColumns.filter((c) => !c.isCheckpoint);
+  const fallbackHomeworkOptions: AvailableColumnDto[] =
+    homeworkColumns.length > 0
+      ? homeworkColumns
+      : [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
+          columnId: `FALLBACK_HW_${n}`,
+          lessonId: "",
+          title: `Homework ${n}`,
+          sessionNumber: n,
+          lessonType: "REVIEW_AND_PRACTICE",
+          isCheckpoint: false,
+          cpStage: null,
+          submittedCount: 0,
+          ungradedCount: 0,
+          gradedCount: 0,
+        }));
+  const selectedHwOptionValue = isCheckpointTarget
+    ? ""
+    : homeworkLessonId
+    ? `${homeworkSessionNumber}::${homeworkLessonId}`
+    : `${homeworkSessionNumber}::`;
+
   return (
     <div
+      ref={panelRootRef}
       data-testid="checkpoint-grader-panel"
       className="mindx-card mindx-card-purple rounded-2xl overflow-hidden shadow-xl"
     >
@@ -1194,10 +1382,10 @@ export default function CheckpointGraderPanel({
       >
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="neo-ws-badge-purple px-2.5 py-1 rounded-lg text-xs font-black mindx-dark-keep">
-            🎯 CHẤM CHECKPOINT AI
+            🎯 CHẤM BTVN &amp; CHECKPOINT AI
           </span>
           <span className="neo-title-text text-sm font-black">
-            Chấm Thực hành Checkpoint (Thang 100 • CP1 B5 &amp; CP2 B9)
+            Chấm Bài Tập &amp; Checkpoint (Thang 100 • BTVN B1–B8 &amp; CP1/CP2)
           </span>
           {!isRobotics && rubric && (
             <span className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-emerald">
@@ -1242,9 +1430,13 @@ export default function CheckpointGraderPanel({
                     type="button"
                     data-testid="cp-stage-1-btn"
                     disabled={anyBusy}
-                    onClick={() => setStage(1)}
+                    onClick={() => {
+                      setLessonKind("CHECKPOINT");
+                      setStage(1);
+                      setHomeworkLessonId("");
+                    }}
                     className={`px-3.5 py-2 rounded-xl text-xs cursor-pointer ${
-                      stage === 1
+                      isCheckpointTarget && stage === 1
                         ? "neo-tab-active"
                         : "neo-tab-idle"
                     }`}
@@ -1255,15 +1447,56 @@ export default function CheckpointGraderPanel({
                     type="button"
                     data-testid="cp-stage-2-btn"
                     disabled={anyBusy}
-                    onClick={() => setStage(2)}
+                    onClick={() => {
+                      setLessonKind("CHECKPOINT");
+                      setStage(2);
+                      setHomeworkLessonId("");
+                    }}
                     className={`px-3.5 py-2 rounded-xl text-xs cursor-pointer ${
-                      stage === 2
+                      isCheckpointTarget && stage === 2
                         ? "neo-tab-active"
                         : "neo-tab-idle"
                     }`}
                   >
                     Checkpoint 2 (Buổi 9)
                   </button>
+
+                  <select
+                    aria-label="Chọn bài tập về nhà (BTVN)"
+                    data-testid="hw-column-select"
+                    disabled={anyBusy}
+                    value={selectedHwOptionValue}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      const [sessStr, lid] = val.split("::");
+                      const parsedNum = parseInt(sessStr, 10);
+                      if (Number.isFinite(parsedNum) && parsedNum >= 1) {
+                        setLessonKind("HOMEWORK");
+                        setHomeworkSessionNumber(parsedNum);
+                        setHomeworkLessonId(lid || "");
+                      }
+                    }}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold cursor-pointer max-w-[260px] ${
+                      !isCheckpointTarget
+                        ? "neo-tab-active"
+                        : "neo-tab-idle"
+                    }`}
+                  >
+                    <option value="">— Chọn BTVN (B1–B8) —</option>
+                    {fallbackHomeworkOptions.map((col) => {
+                      const val = `${col.sessionNumber}::${col.lessonId}`;
+                      const shortTitle =
+                        col.title.length > 34 ? `${col.title.slice(0, 34)}…` : col.title;
+                      const badge =
+                        col.ungradedCount > 0 ? ` (${col.ungradedCount} chờ chấm)` : "";
+                      return (
+                        <option key={col.columnId} value={val}>
+                          {`B${col.sessionNumber}: ${shortTitle}${badge}`}
+                        </option>
+                      );
+                    })}
+                  </select>
 
                   {columnInfo && (
                     <span className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-200/80 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300">
@@ -1585,7 +1818,15 @@ export default function CheckpointGraderPanel({
                   <button
                     type="button"
                     disabled={anyBusy}
-                    onClick={() => void loadPanelData(normalizedClass, stage)}
+                    onClick={() =>
+                      void loadPanelData(
+                        normalizedClass,
+                        lessonKind,
+                        stage,
+                        homeworkSessionNumber,
+                        homeworkLessonId
+                      )
+                    }
                     className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:opacity-90 disabled:opacity-50 cursor-pointer"
                     title="Làm mới trạng thái bài nộp"
                   >
@@ -1690,7 +1931,14 @@ export default function CheckpointGraderPanel({
                           <React.Fragment key={sub.submissionId}>
                             <tr className="bg-white/90 dark:bg-slate-900/80 hover:bg-slate-100/90 dark:hover:bg-slate-800/60 transition">
                               <td className="px-3 py-2.5 font-bold text-slate-900 dark:text-white">
-                                <div>{sub.fullName}</div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>{sub.fullName}</span>
+                                  {sub.taskLabel && (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold mindx-badge-purple">
+                                      {sub.taskLabel}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="text-[10px] font-mono opacity-60 truncate max-w-[165px]">
                                   {sub.submissionId}
                                 </div>
@@ -1798,6 +2046,33 @@ export default function CheckpointGraderPanel({
                                       className="w-24 px-2 py-1 rounded text-center text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                                       title="Nhập số nguyên 0..100 nếu muốn chốt điểm khác AI (để trống = lấy tổng điểm tiêu chí)"
                                     />
+                                    {!isCheckpointTarget && sub.parseStatus === "PARSED" && (
+                                      <select
+                                        aria-label={`Quyết định chấm của ${sub.fullName}`}
+                                        data-testid={`hw-decision-select-${sub.submissionId}`}
+                                        disabled={anyBusy}
+                                        value={decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE"}
+                                        onChange={(e) => {
+                                          const nextDec =
+                                            e.target.value === "REDO" ? "REDO" : "GRADE";
+                                          setDecisionEdits((prev) => ({
+                                            ...prev,
+                                            [sub.submissionId]: nextDec,
+                                          }));
+                                          void saveDraftForSubmission(
+                                            sub,
+                                            undefined,
+                                            undefined,
+                                            undefined,
+                                            nextDec
+                                          );
+                                        }}
+                                        className="w-28 px-1.5 py-0.5 rounded text-[11px] font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 cursor-pointer"
+                                      >
+                                        <option value="GRADE">Chấm điểm</option>
+                                        <option value="REDO">Làm lại</option>
+                                      </select>
+                                    )}
                                   </div>
                                 )}
                               </td>

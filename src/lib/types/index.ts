@@ -19,10 +19,13 @@ export interface GradingCriterion {
   expectedSnippetOrConcept: string;
 }
 
+export type HomeworkLessonKind = "CHECKPOINT" | "HOMEWORK";
+
 export interface GradingRubric {
   rubricId: string;
   courseCode: string;
   sessionNumber: number;
+  lessonKind?: HomeworkLessonKind;
   assignmentTitle: string;
   assignmentPrompt: string;
   maxTotalScore: number;

@@ -15,6 +15,12 @@ import {
 import { getLmsClassIdsMap } from "../db/json-config";
 import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import {
+  decodeHtmlEntitiesSinglePass,
+  normalizePlainTextForEval,
+  normalizeRawPlainTextForEval,
+  stripLmsHtmlToDisplayLines,
+} from "../lms/html-text-normalizer";
+import {
   getCheckpointStageFromSessionNumber,
   isDedicatedCheckpointColumn,
   resolveTargetMatrixColumn,
@@ -26,6 +32,7 @@ export interface GradeWorkerOptions {
   classCode: string;
   sessionId: string;
   lessonId?: string;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK";
   submissionId?: string; // Optional: save only 1 specific submission
 }
 
@@ -63,25 +70,10 @@ function stripHtmlToComparableText(raw?: string | null): string {
     .trim();
 }
 
-function decodeHtmlEntitiesPlain(raw: string): string {
-  return raw
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&amp;/gi, "&");
-}
-
 function normalizeComparableNoteText(raw?: string | null): string {
   if (!raw) return "";
-  const decoded = decodeHtmlEntitiesPlain(
-    String(raw)
-      .replace(/<\s*br\s*\/?>/gi, "\n")
-      .replace(/<\/\s*(p|div|li|tr|h[1-6])\s*>/gi, "\n")
-      .replace(/<[^>]+>/g, "")
-  );
-  return decoded
+  return stripLmsHtmlToDisplayLines(raw)
+    .normalize("NFC")
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => line.replace(/[ \t]+/g, " ").trim())
@@ -92,12 +84,32 @@ function normalizeComparableNoteText(raw?: string | null): string {
 function normalizePlainEditorText(raw?: string | null): string {
   if (!raw) return "";
   return String(raw)
+    .replace(/[\u200B\uFEFF]/g, "")
+    .normalize("NFC")
     .replace(/\u00A0/g, " ")
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => line.replace(/[ \t]+/g, " ").trim())
     .filter((line) => line.length > 0)
     .join("\n");
+}
+
+function doesNormalizedNoteMatch(params: {
+  actualRaw: string;
+  expectedHtml: string;
+  expectedPlainLines: string;
+  actualIsPlainEditorText: boolean;
+}): boolean {
+  const expectedCompact = normalizePlainTextForEval(params.expectedHtml);
+  if (!expectedCompact || !params.expectedPlainLines) return false;
+  if (params.actualIsPlainEditorText) {
+    const actualLines = normalizePlainEditorText(params.actualRaw);
+    if (actualLines === params.expectedPlainLines) return true;
+    return normalizeRawPlainTextForEval(params.actualRaw) === expectedCompact;
+  }
+  const actualLines = normalizeComparableNoteText(params.actualRaw);
+  if (actualLines === params.expectedPlainLines) return true;
+  return normalizePlainTextForEval(params.actualRaw) === expectedCompact;
 }
 
 interface SafeNoteRun {
@@ -111,9 +123,10 @@ function parseFeedbackHtmlToSafeBlocks(rawHtml?: string | null): SafeNoteRun[][]
   const src = String(rawHtml || "").trim();
   if (!src) return [];
   const blockNormalized = src
+    .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<\s*br\s*\/?>/gi, "\n")
-    .replace(/<\s*(p|div|li)\b[^>]*>/gi, "\n")
-    .replace(/<\/\s*(p|div|li|ul|ol)\s*>/gi, "\n");
+    .replace(/<\s*(p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, "\n")
+    .replace(/<\/\s*(p|div|li|tr|h[1-6]|blockquote|ul|ol)\s*>/gi, "\n");
   const rawLines = blockNormalized
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -125,7 +138,7 @@ function parseFeedbackHtmlToSafeBlocks(rawHtml?: string | null): SafeNoteRun[][]
     let bold = false;
     let italic = false;
     let code = false;
-    const tokenRegex = /<(\/?)(strong|b|em|i|code)\b[^>]*>|([^<]+)|<[^>]+>/gi;
+    const tokenRegex = /<(\/?)(strong|b|em|i|code)\b[^>]*>|([^<]+|<(?![a-zA-Z/!]))|<[^>]+>/gi;
     let m: RegExpExecArray | null;
     while ((m = tokenRegex.exec(line)) !== null) {
       if (m[2]) {
@@ -135,7 +148,9 @@ function parseFeedbackHtmlToSafeBlocks(rawHtml?: string | null): SafeNoteRun[][]
         else if (tag === "em" || tag === "i") italic = !closing;
         else if (tag === "code") code = !closing;
       } else if (m[3]) {
-        const txt = decodeHtmlEntitiesPlain(m[3]).replace(/[ \t]+/g, " ");
+        const txt = decodeHtmlEntitiesSinglePass(m[3])
+          .replace(/[\u200B\uFEFF]/g, "")
+          .replace(/[ \t]+/g, " ");
         if (txt) {
           runs.push({ text: txt, bold, italic, code });
         }
@@ -209,9 +224,115 @@ export class HomeworkGradeWorker {
 
     const sessionNumber = parseInt(sessionMatch[1], 10);
 
-    // 1. Load candidate submissions from SQLite
+    // 1. Pre-resolve target matrix column & isolate sibling columns (e.g. Homework 5 vs CP1 sharing _SESS_05)
+    let colIndex = Math.max(0, sessionNumber - 1);
+    let hasVerifiedLessonMapping = !options.lessonId;
+    let expectedLessonId = options.lessonId ? String(options.lessonId).trim() : "";
+    let expectedTotalColumns = 0;
+    let expectedLmsClassId = "";
+    try {
+      expectedLmsClassId = String(getLmsClassIdsMap()?.[classCode] || "").trim();
+    } catch {}
+    let isCheckpointColumn =
+      options.lessonKind === "HOMEWORK"
+        ? false
+        : getCheckpointStageFromSessionNumber(classCode, sessionNumber) !== null;
+    const matrixStudentUidById = new Map<string, string>();
+    const matrixNormNameCounts = new Map<string, number>();
+    const taskIndexBySubmissionId = new Map<string, number>();
+    const rawAttachmentsBySubmissionId = new Map<string, string[]>();
+    const otherColSubIds = new Set<string>();
+    let deferredMatrixError: string | null = null;
+
+    if (typeof scoreMatrixRepo?.findByClass === "function") {
+      const cached = scoreMatrixRepo.findByClass(classId);
+      if (cached?.matrix?.lmsClassId) {
+        expectedLmsClassId = String(cached.matrix.lmsClassId).trim() || expectedLmsClassId;
+      }
+      const cols = cached?.matrix?.columns;
+      let resolvedTargetColId: string | null = null;
+      if (Array.isArray(cols) && cols.length > 0) {
+        expectedTotalColumns = cols.length;
+        const colRes = resolveTargetMatrixColumn(
+          cols,
+          classCode,
+          sessionNumber,
+          options.lessonId,
+          options.lessonKind
+        );
+        if (colRes.mismatchError) {
+          deferredMatrixError = `[Integrity Violation] ${colRes.mismatchError}`;
+        } else if (!colRes.column) {
+          deferredMatrixError = `[HomeworkGradeWorker] Không tìm thấy cột bài tập của Buổi ${sessionNumber} trên bảng điểm LMS lớp ${classCode}.`;
+        } else {
+          const actualIsCp = isDedicatedCheckpointColumn(colRes.column);
+          if (
+            options.lessonId &&
+            ((options.lessonKind === "HOMEWORK" && actualIsCp) ||
+              (options.lessonKind === "CHECKPOINT" && !actualIsCp))
+          ) {
+            deferredMatrixError = `[Integrity Violation] Cột bài tập '${options.lessonId}' (${actualIsCp ? "CHECKPOINT" : "HOMEWORK"}) không khớp với lessonKind='${options.lessonKind}'.`;
+          }
+          colIndex = colRes.column.colIndex;
+          resolvedTargetColId = String(colRes.column.columnId || "");
+          expectedLessonId = String(colRes.column.lessonId || colRes.column.columnId || "").trim();
+          isCheckpointColumn = actualIsCp;
+          hasVerifiedLessonMapping = true;
+        }
+      }
+
+      const rows = cached?.matrix?.rows;
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (r?.studentId && r?.studentUid) {
+            matrixStudentUidById.set(String(r.studentId), String(r.studentUid));
+          }
+          if (r?.isActive !== false && r?.fullName) {
+            const nn = normalizeVietnameseName(String(r.fullName));
+            if (nn) matrixNormNameCounts.set(nn, (matrixNormNameCounts.get(nn) || 0) + 1);
+          }
+          if (r?.cells && typeof r.cells === "object") {
+            for (const [cellColId, cellVal] of Object.entries<any>(r.cells)) {
+              const isOtherCol = Boolean(resolvedTargetColId && cellColId !== resolvedTargetColId);
+              if (isOtherCol) {
+                if (cellVal?.submissionId) otherColSubIds.add(String(cellVal.submissionId).trim());
+                if (Array.isArray(cellVal?.practiceTasks)) {
+                  for (const pt of cellVal.practiceTasks) {
+                    if (pt?.submissionId) otherColSubIds.add(String(pt.submissionId).trim());
+                  }
+                }
+                continue;
+              }
+              // Scope dual-task metadata strictly to the target column
+              if (Array.isArray(cellVal?.practiceTasks)) {
+                for (const pt of cellVal.practiceTasks) {
+                  if (pt?.submissionId) {
+                    const sid = String(pt.submissionId).trim();
+                    if (typeof pt.taskIndex === "number" && pt.taskIndex >= 1) {
+                      taskIndexBySubmissionId.set(sid, pt.taskIndex);
+                    }
+                    if (Array.isArray(pt.attachments) && pt.attachments.length > 0) {
+                      rawAttachmentsBySubmissionId.set(sid, pt.attachments);
+                    }
+                  }
+                }
+              } else if (cellVal?.submissionId && Array.isArray(cellVal?.attachments) && cellVal.attachments.length > 0) {
+                rawAttachmentsBySubmissionId.set(String(cellVal.submissionId).trim(), cellVal.attachments);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Load candidate submissions from SQLite (isolated strictly to target column)
     let candidates: HomeworkSubmissionRecord[] = [];
     if (options.submissionId) {
+      if (otherColSubIds.has(options.submissionId)) {
+        throw new Error(
+          `[Integrity Violation] submissionId '${options.submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
+        );
+      }
       const one = homeworkSubmissionRepo.findBySubmissionId(options.submissionId);
       if (one) {
         if (one.classId !== classId || one.sessionId !== sessionId) {
@@ -222,7 +343,9 @@ export class HomeworkGradeWorker {
         candidates = [one];
       }
     } else {
-      candidates = homeworkSubmissionRepo.findBySession(classId, sessionId);
+      candidates = homeworkSubmissionRepo
+        .findBySession(classId, sessionId)
+        .filter((r) => !otherColSubIds.has(r.submissionId));
     }
 
     const actionable = candidates.filter(
@@ -262,66 +385,14 @@ export class HomeworkGradeWorker {
     let failedCount = 0;
 
     try {
+      if (deferredMatrixError) {
+        throw new Error(deferredMatrixError);
+      }
       await authService.ensureAuthenticated("LMS");
       await LmsHelpers.openClassDrawer(page, classCode);
       await LmsHelpers.switchDrawerTab(page, SELECTORS.tabs.grading);
       await page.waitForTimeout?.(800);
       await interceptor.dismissForbiddenToast();
-
-      // Determine column index from cached score matrix if available (strictly enforcing session <-> lesson mapping, including CP1/CP2)
-      let colIndex = Math.max(0, sessionNumber - 1);
-      let hasVerifiedLessonMapping = !options.lessonId;
-      let expectedLessonId = options.lessonId ? String(options.lessonId).trim() : "";
-      let expectedTotalColumns = 0;
-      let expectedLmsClassId = "";
-      try {
-        expectedLmsClassId = String(getLmsClassIdsMap()?.[classCode] || "").trim();
-      } catch {}
-      let isCheckpointColumn =
-        getCheckpointStageFromSessionNumber(classCode, sessionNumber) !== null;
-      const matrixStudentUidById = new Map<string, string>();
-      const matrixNormNameCounts = new Map<string, number>();
-
-      if (typeof scoreMatrixRepo?.findByClass === "function") {
-        const cached = scoreMatrixRepo.findByClass(classId);
-        if (cached?.matrix?.lmsClassId) {
-          expectedLmsClassId = String(cached.matrix.lmsClassId).trim() || expectedLmsClassId;
-        }
-        const rows = cached?.matrix?.rows;
-        if (Array.isArray(rows)) {
-          for (const r of rows) {
-            if (r?.studentId && r?.studentUid) {
-              matrixStudentUidById.set(String(r.studentId), String(r.studentUid));
-            }
-            if (r?.isActive !== false && r?.fullName) {
-              const nn = normalizeVietnameseName(String(r.fullName));
-              if (nn) matrixNormNameCounts.set(nn, (matrixNormNameCounts.get(nn) || 0) + 1);
-            }
-          }
-        }
-        const cols = cached?.matrix?.columns;
-        if (Array.isArray(cols) && cols.length > 0) {
-          expectedTotalColumns = cols.length;
-          const colRes = resolveTargetMatrixColumn(
-            cols,
-            classCode,
-            sessionNumber,
-            options.lessonId
-          );
-          if (colRes.mismatchError) {
-            throw new Error(`[Integrity Violation] ${colRes.mismatchError}`);
-          }
-          if (!colRes.column) {
-            throw new Error(
-              `[HomeworkGradeWorker] Không tìm thấy cột bài tập của Buổi ${sessionNumber} trên bảng điểm LMS lớp ${classCode}.`
-            );
-          }
-          colIndex = colRes.column.colIndex;
-          expectedLessonId = String(colRes.column.lessonId || colRes.column.columnId || "").trim();
-          isCheckpointColumn = isDedicatedCheckpointColumn(colRes.column);
-          hasVerifiedLessonMapping = true;
-        }
-      }
 
       const activeDbStudents =
         typeof studentRepo?.findByClass === "function"
@@ -596,6 +667,15 @@ export class HomeworkGradeWorker {
               );
             }
 
+            const expectedTaskIndex = taskIndexBySubmissionId.get(subId);
+            const rawTaskAtts = rawAttachmentsBySubmissionId.get(subId) || [];
+            const expectedRawBasenames = Array.from(
+              new Set(
+                rawTaskAtts
+                  .map((a) => String(a || "").split("/").pop()?.trim().toLowerCase() || "")
+                  .filter(Boolean)
+              )
+            );
             const expectedFileTokens = Array.from(
               new Set(
                 String(freshRecord.originalFileName || "")
@@ -613,17 +693,47 @@ export class HomeworkGradeWorker {
               )
             );
 
-            const dialogMatchesExpectedAttachment = (txt: string): boolean => {
-              if (expectedFileTokens.length === 0) return true;
-              const lower = txt.toLowerCase();
-              let lowerDecoded = lower;
+            const readDialogHrefs = async (dlg: any): Promise<string> => {
               try {
-                lowerDecoded = decodeURIComponent(lower);
+                const hrefs = await dlg.locator("a[href]").evaluateAll((els: Element[]) =>
+                  els.map((e) => e.getAttribute("href") || "").filter(Boolean)
+                );
+                return Array.isArray(hrefs) ? hrefs.join(" ") : "";
+              } catch {
+                return "";
+              }
+            };
+
+            const dialogMatchesExpectedTask = (txt: string, hrefs = ""): boolean => {
+              const combined = `${txt} ${hrefs}`.toLowerCase();
+              let combinedDecoded = combined;
+              try {
+                combinedDecoded = decodeURIComponent(combined);
               } catch {}
+              // If dual-task homework with explicit task index (1 or 2), verify task index label if dialog states one
+              if (typeof expectedTaskIndex === "number" && expectedTaskIndex >= 1) {
+                const taskNumMatch = combined.match(/(?:practice\s*task|bài\s*thực\s*hành)\s*(?:\(\s*no\.?\s*)?(\d+)/i);
+                if (taskNumMatch && Number(taskNumMatch[1]) !== expectedTaskIndex) {
+                  return false;
+                }
+              }
+              if (expectedRawBasenames.length > 0) {
+                const hasRaw = expectedRawBasenames.some(
+                  (tok) => combined.includes(tok) || combinedDecoded.includes(tok)
+                );
+                if (hasRaw) return true;
+                // If the dialog/hrefs contain ANY timestamped upload filename (e.g. 1795613534707-index.html)
+                // that did NOT match expectedRawBasenames, this modal belongs to a different attachment/task!
+                if (/\b\d{12,14}-[a-z0-9._-]+/i.test(combinedDecoded)) {
+                  return false;
+                }
+              }
+              if (expectedFileTokens.length === 0) return true;
               return expectedFileTokens.some(
-                (tok) => lower.includes(tok) || lowerDecoded.includes(tok)
+                (tok) => combined.includes(tok) || combinedDecoded.includes(tok)
               );
             };
+            const dialogMatchesExpectedAttachment = dialogMatchesExpectedTask;
 
             const lmsDialogSelector = SELECTORS.grading.lmsTabPanel3.dialog;
             let lmsDialog = page.locator(lmsDialogSelector).last();
@@ -646,24 +756,33 @@ export class HomeworkGradeWorker {
               }
             };
 
-            let selectedBtnIdx = 0;
-            await openTaskModalAt(0);
+            const preferredBtnIdx =
+              typeof expectedTaskIndex === "number" &&
+              expectedTaskIndex >= 1 &&
+              expectedTaskIndex <= actionBtnCount
+                ? expectedTaskIndex - 1
+                : 0;
+            let selectedBtnIdx = preferredBtnIdx;
+            await openTaskModalAt(preferredBtnIdx);
             let lmsDialogText = (await lmsDialog.innerText().catch(() => "")).trim();
+            let lmsDialogHrefs = await readDialogHrefs(lmsDialog);
 
             if (
               actionBtnCount > 1 &&
-              expectedFileTokens.length > 0 &&
-              !dialogMatchesExpectedAttachment(lmsDialogText)
+              !dialogMatchesExpectedAttachment(lmsDialogText, lmsDialogHrefs)
             ) {
               let matchedAlt = false;
               await page.keyboard?.press?.("Escape").catch(() => {});
               await page.waitForTimeout?.(250);
-              for (let altIdx = 1; altIdx < actionBtnCount; altIdx++) {
+              for (let altIdx = 0; altIdx < actionBtnCount; altIdx++) {
+                if (altIdx === preferredBtnIdx) continue;
                 await openTaskModalAt(altIdx);
                 const altText = (await lmsDialog.innerText().catch(() => "")).trim();
-                if (dialogMatchesExpectedAttachment(altText)) {
+                const altHrefs = await readDialogHrefs(lmsDialog);
+                if (dialogMatchesExpectedAttachment(altText, altHrefs)) {
                   selectedBtnIdx = altIdx;
                   lmsDialogText = altText;
+                  lmsDialogHrefs = altHrefs;
                   matchedAlt = true;
                   break;
                 }
@@ -692,7 +811,7 @@ export class HomeworkGradeWorker {
               expectedFileTokens.length > 0 &&
               /\bsubmission\b|bài\s*nộp/i.test(lmsDialogText) &&
               !/link\s*submission|link\s*bài\s*tập/i.test(lmsDialogText) &&
-              !dialogMatchesExpectedAttachment(lmsDialogText)
+              !dialogMatchesExpectedAttachment(lmsDialogText, lmsDialogHrefs)
             ) {
               await page.keyboard?.press?.("Escape").catch(() => {});
               throw new Error(
@@ -806,10 +925,15 @@ export class HomeworkGradeWorker {
             }
             await page.waitForTimeout?.(200);
 
-            const preSaveEditorText = normalizePlainEditorText(
-              await lmsQuill.innerText().catch(() => "")
-            );
-            if (preSaveEditorText !== plainNote) {
+            const preSaveEditorRaw = await lmsQuill.innerText().catch(() => "");
+            if (
+              !doesNormalizedNoteMatch({
+                actualRaw: preSaveEditorRaw,
+                expectedHtml: freshRecord.feedbackHtml || "",
+                expectedPlainLines: plainNote,
+                actualIsPlainEditorText: true,
+              })
+            ) {
               await page.keyboard?.press?.("Escape").catch(() => {});
               throw new Error(
                 `Ô nhận xét (.ql-editor) trên Modal LMS của '${fullName}' không khớp nội dung chuẩn bị lưu.`
@@ -873,7 +997,14 @@ export class HomeworkGradeWorker {
                     return false;
                   }
                 }
-                if (normalizeComparableNoteText(String(payload.note || "")) !== plainNote) {
+                if (
+                  !doesNormalizedNoteMatch({
+                    actualRaw: String(payload.note || ""),
+                    expectedHtml: freshRecord.feedbackHtml || "",
+                    expectedPlainLines: plainNote,
+                    actualIsPlainEditorText: false,
+                  })
+                ) {
                   return false;
                 }
                 return true;
@@ -964,7 +1095,12 @@ export class HomeworkGradeWorker {
             }
             if (
               typeof returnedSub.note === "string" &&
-              normalizeComparableNoteText(returnedSub.note) !== plainNote
+              !doesNormalizedNoteMatch({
+                actualRaw: returnedSub.note,
+                expectedHtml: freshRecord.feedbackHtml || "",
+                expectedPlainLines: plainNote,
+                actualIsPlainEditorText: false,
+              })
             ) {
               throw new Error(
                 `GraphQL ${expectedOpName} trả về note không khớp với bản nhận xét đã duyệt.`
@@ -1109,10 +1245,16 @@ export class HomeworkGradeWorker {
             const readbackQuill = readbackModal
               .locator(SELECTORS.grading.lmsTabPanel3.quillEditor)
               .first();
-            const persistedNote = normalizePlainEditorText(
-              await readbackQuill.innerText().catch(() => "")
-            );
-            if (persistedNote !== plainNote) {
+            const persistedNoteRaw = await readbackQuill.innerText().catch(() => "");
+            if (
+              !doesNormalizedNoteMatch({
+                actualRaw: persistedNoteRaw,
+                expectedHtml: freshRecord.feedbackHtml || "",
+                expectedPlainLines: plainNote,
+                actualIsPlainEditorText: true,
+              })
+            ) {
+              const persistedNote = normalizePlainEditorText(persistedNoteRaw);
               await page.keyboard?.press?.("Escape").catch(() => {});
               throw new Error(
                 `Read-after-Write thất bại: Nhận xét lưu trên Modal LMS ('${persistedNote}') không khớp bản đã duyệt.`

@@ -15,6 +15,9 @@ export async function POST(req: Request) {
     const classCode = String(body.classCode || classId).trim().toUpperCase();
     const sessionId = String(body.sessionId || "").trim();
     const lessonId = body.lessonId ? String(body.lessonId).trim() : undefined;
+    const rawKind = String(body.lessonKind || "").trim().toUpperCase();
+    const lessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
+      rawKind === "CHECKPOINT" || rawKind === "HOMEWORK" ? rawKind : undefined;
     const submissionId = body.submissionId ? String(body.submissionId).trim() : undefined;
 
     if (!classId || !classCode || classId !== classCode || !sessionId) {
@@ -52,6 +55,7 @@ export async function POST(req: Request) {
           classCode,
           sessionId,
           lessonId,
+          lessonKind,
           submissionId,
         });
         if (gradeRes.verifiedCount > 0 && body.refreshScores !== false) {

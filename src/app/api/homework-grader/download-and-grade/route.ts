@@ -12,16 +12,22 @@ import {
 } from "@/lib/gemini/homework-grader";
 import {
   homeworkSubmissionRepo,
+  scoreMatrixRepo,
   studentRepo,
   classSessionRepo,
   isRoboticsClassCode,
 } from "@/lib/db/sqlite";
 import {
-  doesClassCodeMatchCourseCode,
   getGradingRubrics,
   findLessonInSyllabus,
   type GradingRubric,
 } from "@/lib/db/json-config";
+import {
+  getCheckpointStageFromSessionNumber,
+  isDedicatedCheckpointColumn,
+  resolveRubricForTarget,
+  resolveTargetMatrixColumn,
+} from "@/lib/checkpoint/checkpoint-column-resolver";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -33,7 +39,11 @@ export async function POST(req: Request) {
     const classCode = String(body.classCode || classId).trim().toUpperCase();
     const sessionId = String(body.sessionId || "").trim();
     const lessonId = body.lessonId ? String(body.lessonId).trim() : undefined;
+    const rawKind = String(body.lessonKind || "").trim().toUpperCase();
+    const lessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
+      rawKind === "CHECKPOINT" || rawKind === "HOMEWORK" ? rawKind : undefined;
     const studentId = body.studentId ? String(body.studentId).trim() : undefined;
+    const submissionId = body.submissionId ? String(body.submissionId).trim() : undefined;
     const skipDownload = Boolean(body.skipDownload);
     const skipAi = Boolean(body.skipAi);
 
@@ -86,19 +96,25 @@ export async function POST(req: Request) {
             classCode,
             sessionId,
             lessonId,
+            lessonKind,
             sessionNumber,
             studentId,
+            submissionId,
           });
         },
       });
 
       if (!downloadResult || !downloadResult.success) {
+        const firstItemErr = downloadResult?.items?.find((it) => !it.success && it.error)?.error;
+        const baseErr =
+          downloadResult?.error ||
+          `Tải bài nộp thất bại (${downloadResult?.failedCount || 0} bài lỗi)${
+            firstItemErr ? `. Chi tiết: ${firstItemErr}` : ""
+          }. Đã dừng chấm AI để tránh chấm nhầm dữ liệu cũ.`;
         return NextResponse.json(
           {
             success: false,
-            error:
-              downloadResult?.error ||
-              `Tải bài nộp thất bại (${downloadResult?.failedCount || 0} bài lỗi). Đã dừng chấm AI để tránh chấm nhầm dữ liệu cũ.`,
+            error: baseErr,
             data: {
               downloadResult,
               gradeResults: [],
@@ -120,24 +136,18 @@ export async function POST(req: Request) {
       });
     }
 
-    // 3. Resolve GradingRubric
+    // 3. Resolve GradingRubric (strictly separating Homework 5/9 from Checkpoint CP1/CP2)
     let rubric: GradingRubric | undefined = body.rubric;
     if (!rubric || !Array.isArray(rubric.criteria) || rubric.criteria.length === 0) {
       const allRubrics = getGradingRubrics();
-      if (body.rubricId) {
-        rubric = allRubrics.find((r) => r.rubricId === body.rubricId);
-      }
-      if (!rubric) {
-        // An toàn (v3.4.1 F07): Khớp chính xác mã khóa học tách theo token từ mã lớp
-        // (ví dụ VT-JSB15 -> JSB, tuyệt đối không để SB khớp chuỗi con với JSB) VÀ đúng số buổi học.
-        const sortedRubrics = [...allRubrics].sort(
-          (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
-        );
-        rubric = sortedRubrics.find(
-          (r) =>
-            doesClassCodeMatchCourseCode(classCode, r.courseCode) &&
-            r.sessionNumber === sessionNumber
-        );
+      const matched = resolveRubricForTarget(allRubrics, {
+        classCode,
+        sessionNumber,
+        rubricId: body.rubricId ? String(body.rubricId).trim() : undefined,
+        lessonKind,
+      });
+      if (matched) {
+        rubric = matched;
       }
     }
 
@@ -208,6 +218,43 @@ export async function POST(req: Request) {
     const dbStudents = studentRepo.findByClass(classId, false);
     const studentMap = new Map(dbStudents.map((s) => [s.studentId, s]));
 
+    let isCheckpointColumn =
+      lessonKind === "HOMEWORK"
+        ? false
+        : lessonKind === "CHECKPOINT"
+        ? true
+        : getCheckpointStageFromSessionNumber(classCode, sessionNumber) !== null;
+    const otherColSubIds = new Set<string>();
+    const effectiveLessonId = lessonId || downloadResult?.lessonId || undefined;
+    try {
+      const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
+      if (cachedMatrix && Array.isArray(cachedMatrix.columns)) {
+        const colRes = resolveTargetMatrixColumn(
+          cachedMatrix.columns,
+          classCode,
+          sessionNumber,
+          effectiveLessonId,
+          lessonKind
+        );
+        if (colRes.column) {
+          isCheckpointColumn = isDedicatedCheckpointColumn(colRes.column);
+          for (const col of cachedMatrix.columns) {
+            if (col.columnId === colRes.column.columnId) continue;
+            for (const row of cachedMatrix.rows || []) {
+              const otherCell = row.cells?.[col.columnId];
+              if (!otherCell) continue;
+              if (otherCell.submissionId) otherColSubIds.add(String(otherCell.submissionId));
+              if (Array.isArray(otherCell.practiceTasks)) {
+                for (const pt of otherCell.practiceTasks) {
+                  if (pt?.submissionId) otherColSubIds.add(String(pt.submissionId));
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+
     const downloadedSubIds =
       !skipDownload && downloadResult
         ? new Set(
@@ -218,8 +265,12 @@ export async function POST(req: Request) {
         : null;
 
     const targetRecords = dbRecords.filter((r) => {
+      if (otherColSubIds.has(r.submissionId)) return false;
+      if (submissionId && r.submissionId !== submissionId) return false;
       if (studentId && r.studentId !== studentId) return false;
-      if (!studentId && (r.status === "APPROVED" || r.status === "VERIFIED")) return false;
+      if (!studentId && !submissionId && (r.status === "APPROVED" || r.status === "VERIFIED")) {
+        return false;
+      }
       if (downloadedSubIds && !downloadedSubIds.has(r.submissionId)) return false;
       return true;
     });
@@ -248,6 +299,7 @@ export async function POST(req: Request) {
             sessionTopic:
               matchedDbSession?.topic || syllabusLesson?.topic || rubric.assignmentTitle,
             learnedConcepts: syllabusLesson?.keyKnowledge,
+            isCheckpoint: isCheckpointColumn,
             shouldStop: isQueueStopped,
           })
         : [];

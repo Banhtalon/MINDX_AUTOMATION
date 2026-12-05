@@ -39,6 +39,150 @@ export function isCorruptedBinaryBuffer(buf: Buffer): boolean {
 }
 
 /**
+ * Checks whether a buffer starts with a known non-text binary magic signature
+ * (archives, executables, images, PDFs) so misnamed extensionless binaries stay PARSE_ERROR.
+ */
+function hasKnownBinaryMagicHeader(buf: Buffer): boolean {
+  if (!buf || buf.length < 2) return false;
+  // ZIP / DOCX / SB3 / YYZ (PK\x03\x04, PK\x05\x06, PK\x07\x08)
+  if (buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)) return true;
+  // Windows PE / DOS executable (MZ)
+  if (buf[0] === 0x4d && buf[1] === 0x5a && buf.length >= 64) return true;
+  // ELF executable
+  if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true;
+  // Mach-O (Fat BE/LE, 32-bit BE/LE, 64-bit BE/LE)
+  if (buf.length >= 4) {
+    const b0 = buf[0], b1 = buf[1], b2 = buf[2], b3 = buf[3];
+    if (
+      (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe) ||
+      (b0 === 0xbe && b1 === 0xba && b2 === 0xfe && b3 === 0xca) ||
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && b3 === 0xce) ||
+      (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && b3 === 0xcf) ||
+      (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe)
+    ) {
+      return true;
+    }
+  }
+  // PNG
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  // JPEG
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PDF
+  if (buf.length >= 5 && buf.toString("ascii", 0, 5) === "%PDF-") return true;
+  // RAR / 7z / GIF / WEBP
+  if (buf.length >= 4 && buf.toString("ascii", 0, 4) === "Rar!") return true;
+  if (buf.length >= 6 && buf[0] === 0x37 && buf[1] === 0x7a && buf[2] === 0xbc && buf[3] === 0xaf) return true;
+  if (buf.length >= 4 && buf.toString("ascii", 0, 4) === "GIF8") return true;
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") return true;
+  return false;
+}
+
+/**
+ * Safely infers a source-code extension (`.py`, `.ipynb`, `.ui`, `.html`, `.js`, `.css`, `.json`, `.txt`)
+ * for student submissions uploaded WITHOUT a filename extension (e.g. `ktra`, `BTKT___nh_k__1`, `btvn4`).
+ * Rejects empty, binary, or corrupted buffers so unsafe files always stay `PARSE_ERROR`.
+ */
+export function detectExtensionForExtensionlessBuffer(buffer: Buffer): {
+  ok: boolean;
+  inferredExt: string;
+  reason?: string;
+} {
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, inferredExt: "", reason: "Tệp không có phần mở rộng bị rỗng (0 byte)." };
+  }
+  if (hasKnownBinaryMagicHeader(buffer) || isCorruptedBinaryBuffer(buffer)) {
+    return {
+      ok: false,
+      inferredExt: "",
+      reason: "Tệp không có phần mở rộng chứa dữ liệu nhị phân hoặc bị hỏng, không phải tệp mã nguồn văn bản.",
+    };
+  }
+  const rawText = buffer.toString("utf8").replace(/^\uFEFF/, "");
+  // Strict zero-tolerance for invalid UTF-8 replacement bytes (\uFFFD) in extensionless files
+  if (rawText.includes("\uFFFD")) {
+    return {
+      ok: false,
+      inferredExt: "",
+      reason: "Tệp không có phần mở rộng chứa byte UTF-8 không hợp lệ (nhị phân hoặc bị hỏng).",
+    };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, inferredExt: "", reason: "Tệp không có phần mở rộng chỉ chứa khoảng trắng." };
+  }
+  // Reject ANY non-printable ASCII control character (excluding \t, \n, \r) in extensionless files
+  const checkLen = Math.min(trimmed.length, 8192);
+  for (let i = 0; i < checkLen; i++) {
+    const code = trimmed.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+      return {
+        ok: false,
+        inferredExt: "",
+        reason: "Tệp không có phần mở rộng chứa ký tự điều khiển nhị phân không hợp lệ.",
+      };
+    }
+  }
+
+  // 1. Jupyter Notebook JSON
+  if (trimmed.startsWith("{") && trimmed.includes('"cells"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.cells)) {
+        return { ok: true, inferredExt: ".ipynb" };
+      }
+    } catch {}
+  }
+
+  // 2. PyQt6 UI XML
+  if (trimmed.includes("<ui") && trimmed.includes("</ui>") && trimmed.includes("<widget")) {
+    return { ok: true, inferredExt: ".ui" };
+  }
+
+  // 3. HTML document
+  if (/<!doctype\s+html\b|<html\b|(<head\b[\s\S]*<body\b)/i.test(trimmed)) {
+    return { ok: true, inferredExt: ".html" };
+  }
+
+  // 4. Python source code (strong Python syntax markers)
+  const hasStrongPythonSyntax =
+    /(?:^|\n)\s*(?:def\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(|class\s+[a-zA-Z_][a-zA-Z0-9_]*\s*[:(]|import\s+[a-zA-Z_][a-zA-Z0-9_.]*|from\s+[a-zA-Z_][a-zA-Z0-9_.]*\s+import\b|elif\b|if\s+__name__\s*==)/m.test(
+      trimmed
+    );
+  const hasPythonIoAndColonBlock =
+    /(?:^|\n)\s*(?:print|input)\s*\(/m.test(trimmed) &&
+    /(?:^|\n)\s*(?:if|for|while|try|except|with)\b[^\n]*:\s*(?:#.*)?$/m.test(trimmed);
+  if (hasStrongPythonSyntax || hasPythonIoAndColonBlock) {
+    return { ok: true, inferredExt: ".py" };
+  }
+
+  // 5. JavaScript / TypeScript
+  if (
+    /(?:^|\n)\s*(?:function\s+[a-zA-Z_$][\w$]*\s*\(|(?:const|let|var)\s+[a-zA-Z_$][\w$]*\s*=|document\.|window\.|console\.log\()/m.test(
+      trimmed
+    )
+  ) {
+    return { ok: true, inferredExt: ".js" };
+  }
+
+  // 6. CSS stylesheet
+  if (/[.#]?[a-zA-Z][\w-]*\s*\{[^}]*:\s*[^;]+;/.test(trimmed) && !/[<>]/.test(trimmed)) {
+    return { ok: true, inferredExt: ".css" };
+  }
+
+  // 7. Generic JSON
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      JSON.parse(trimmed);
+      return { ok: true, inferredExt: ".json" };
+    } catch {}
+  }
+
+  // 8. Clean UTF-8 plain text fallback
+  return { ok: true, inferredExt: ".txt" };
+}
+
+/**
  * Parses source code files:
  * - Python (.py)
  * - Jupyter Notebook (.ipynb)

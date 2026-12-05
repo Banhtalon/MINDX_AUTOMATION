@@ -6,11 +6,14 @@
  */
 
 import { getGeminiModel } from "./client";
-import type { GradingCriterion, GradingRubric } from "../types";
+import type { GradingCriterion, GradingRubric, HomeworkLessonKind } from "../types";
+import { buildCanonicalRubricId } from "../checkpoint/checkpoint-column-resolver";
 
 export interface GenerateCheckpointRubricInput {
   courseCode: string;
   sessionNumber: number;
+  lessonKind?: HomeworkLessonKind;
+  rubricId?: string;
   promptText?: string;
   imageParts?: Array<{ inlineData: { mimeType: string; data: string } }>;
   datasetPreviewText?: string;
@@ -83,7 +86,17 @@ export async function generateCheckpointRubricWithAi(
 ): Promise<GradingRubric> {
   const courseCode = String(input.courseCode || "").trim().toUpperCase();
   const sessionNumber = Number(input.sessionNumber || 5);
-  const rubricId = `${courseCode}_SESSION_${String(sessionNumber).padStart(2, "0")}`;
+  const lessonKind: HomeworkLessonKind =
+    input.lessonKind === "HOMEWORK" || input.lessonKind === "CHECKPOINT"
+      ? input.lessonKind
+      : sessionNumber === 5 || sessionNumber === 9
+      ? "CHECKPOINT"
+      : "HOMEWORK";
+  const rubricId =
+    String(input.rubricId || "").trim() ||
+    buildCanonicalRubricId(courseCode, sessionNumber, lessonKind);
+  const assignmentTypeLabel =
+    lessonKind === "HOMEWORK" ? "bài tập về nhà (BTVN)" : "bài kiểm tra Checkpoint";
 
   const hasText = Boolean(String(input.promptText || "").trim());
   const hasImages = Array.isArray(input.imageParts) && input.imageParts.length > 0;
@@ -97,7 +110,7 @@ export async function generateCheckpointRubricWithAi(
 
   const prompt = `
 Bạn là Tổ trưởng Chuyên môn Lập trình & Khoa học Dữ liệu tại MindX Technology School.
-Hãy đọc kỹ đề bài kiểm tra Checkpoint (khóa "${courseCode}", Buổi ${sessionNumber}) dưới đây và thiết kế Barem chấm điểm chuẩn trên **THANG 100 ĐIỂM** (số nguyên).
+Hãy đọc kỹ đề ${assignmentTypeLabel} (khóa "${courseCode}", Buổi ${sessionNumber}) dưới đây và thiết kế Barem chấm điểm chuẩn trên **THANG 100 ĐIỂM** (số nguyên).
 
 ### YÊU CẦU THIẾT KẾ BAREM:
 1. Trích xuất đầy đủ yêu cầu của đề bài vào "assignmentTitle" và "assignmentPrompt".
@@ -154,8 +167,14 @@ ${datasetBlock}
     rubricId,
     courseCode,
     sessionNumber,
+    lessonKind,
     assignmentTitle:
-      String(parsed?.assignmentTitle || `Bài kiểm tra Checkpoint (${courseCode} - Buổi ${sessionNumber})`).trim(),
+      String(
+        parsed?.assignmentTitle ||
+          (lessonKind === "HOMEWORK"
+            ? `Bài tập về nhà (${courseCode} - Buổi ${sessionNumber})`
+            : `Bài kiểm tra Checkpoint (${courseCode} - Buổi ${sessionNumber})`)
+      ).trim(),
     assignmentPrompt:
       String(parsed?.assignmentPrompt || input.promptText || "Chấm theo barem chi tiết.").trim(),
     maxTotalScore: 100,

@@ -64,6 +64,17 @@ export interface ScoreColumnInfo {
   lessonType?: string;
 }
 
+export interface PracticeTaskSubmissionSummary {
+  submissionId: string;
+  category: string;
+  taskIndex: number;
+  status: ScoreCellStatus;
+  score: number | null;
+  attachments: string[];
+  teacherNote: string;
+  submittedAt: string;
+}
+
 export interface StudentScoreCell {
   columnId: string;
   lessonId?: string;
@@ -76,6 +87,7 @@ export interface StudentScoreCell {
   maxScore: number;
   submissionId?: string | null;
   attachments?: string[];
+  practiceTasks?: PracticeTaskSubmissionSummary[];
   teacherNote?: string;
   submittedAt?: string;
   gradedCountText?: string; // e.g., "1/1", "1/2", "2/2" or "0/1"
@@ -1565,16 +1577,54 @@ export class ScoreScraper {
 
             const mergedAttachments: string[] = [];
             const mergedNotes: string[] = [];
-            for (const pSub of practiceSubs) {
+            const practiceTasks: PracticeTaskSubmissionSummary[] = [];
+            for (let pIdx = 0; pIdx < practiceSubs.length; pIdx++) {
+              const pSub = practiceSubs[pIdx];
+              const taskAttachments: string[] = [];
               if (Array.isArray(pSub?.content?.attachments)) {
                 for (const att of pSub.content.attachments) {
+                  if (att && !taskAttachments.includes(att)) {
+                    taskAttachments.push(att);
+                  }
                   if (att && !mergedAttachments.includes(att)) {
                     mergedAttachments.push(att);
                   }
                 }
               }
-              if (pSub?.note && String(pSub.note).trim()) {
-                mergedNotes.push(String(pSub.note).trim());
+              const taskNote = pSub?.note && String(pSub.note).trim() ? String(pSub.note).trim() : "";
+              if (taskNote) {
+                mergedNotes.push(taskNote);
+              }
+              if (pSub?.id) {
+                const pStatus = String(pSub.status || "").toUpperCase();
+                const isTaskSubmitted =
+                  (pSub.submittedCount ?? 0) > 0 ||
+                  Boolean(pSub.submittedAt) ||
+                  taskAttachments.length > 0;
+                let taskStatus: ScoreCellStatus = "NOT_SUBMITTED";
+                let taskScore: number | null = null;
+                if (pStatus === "MARKED") {
+                  taskStatus = "GRADED";
+                  taskScore = typeof pSub.score === "number" ? pSub.score : null;
+                } else if (pStatus === "REDO") {
+                  taskStatus = "REDO_REQUESTED";
+                  taskScore = typeof pSub.score === "number" ? pSub.score : null;
+                } else if (pStatus === "SUBMITTED" || (pStatus === "IN_PROGRESS" && isTaskSubmitted)) {
+                  taskStatus = "SUBMITTED_UNGRADED";
+                }
+                const catStr = String(pSub.category || "").trim().toUpperCase() || `PRACTICE_TASK${pIdx + 1}`;
+                const catNumMatch = catStr.match(/(\d+)$/);
+                const taskIndex = catNumMatch ? parseInt(catNumMatch[1], 10) : pIdx + 1;
+                practiceTasks.push({
+                  submissionId: String(pSub.id),
+                  category: catStr,
+                  taskIndex,
+                  status: taskStatus,
+                  score: taskScore,
+                  attachments: taskAttachments,
+                  teacherNote: taskNote,
+                  submittedAt: String(pSub.submittedAt || ""),
+                });
               }
             }
 
@@ -1590,6 +1640,7 @@ export class ScoreScraper {
               maxScore: 100,
               submissionId: practiceSub?.id ? String(practiceSub.id) : null,
               attachments: mergedAttachments,
+              ...(practiceTasks.length > 0 ? { practiceTasks } : {}),
               teacherNote: mergedNotes.join("\n"),
               submittedAt: practiceSub?.submittedAt || "",
               gradedCountText,

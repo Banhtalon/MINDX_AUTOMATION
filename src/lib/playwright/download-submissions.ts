@@ -28,6 +28,7 @@ import {
 } from "../lms/lms-http-client";
 import { resolveKnownLmsClassId } from "../lms/lms-class-id-store";
 import { isValidLmsClassObjectId } from "../lms/lms-class-url";
+import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import {
   classifySubmissionAttachments,
   resolveTargetMatrixColumn,
@@ -41,8 +42,10 @@ export interface DownloadSubmissionsOptions {
   classCode: string;
   sessionId: string;
   lessonId?: string;
+  lessonKind?: "CHECKPOINT" | "HOMEWORK";
   sessionNumber?: number;
   studentId?: string; // Optional: download for a single student
+  submissionId?: string; // Optional: download for a single specific submission/task
   forceScrapeMatrix?: boolean;
 }
 
@@ -326,7 +329,8 @@ export class SubmissionDownloader {
         matrix.columns,
         classCode,
         derivedSessionNumber,
-        options.lessonId
+        options.lessonId,
+        options.lessonKind
       );
       if (resolvedCol.mismatchError) {
         throw new Error(resolvedCol.mismatchError);
@@ -351,6 +355,7 @@ export class SubmissionDownloader {
         primaryFileName: string;
         displayOriginalFileName: string;
         isDatasetOnlyMistake: boolean;
+        taskIndex?: number;
       }> = [];
 
       const dbRoster =
@@ -372,42 +377,72 @@ export class SubmissionDownloader {
         }
 
         const cell = row.cells?.[targetColumn.columnId];
-        if (!cell || cell.status === "NOT_SUBMITTED" || !cell.submissionId) {
+        if (!cell) {
           continue;
         }
 
-        const submissionId = String(cell.submissionId).trim();
+        const taskEntries =
+          Array.isArray(cell.practiceTasks) && cell.practiceTasks.length > 0
+            ? cell.practiceTasks
+            : cell.submissionId
+            ? [
+                {
+                  submissionId: String(cell.submissionId).trim(),
+                  category: "PRACTICE_TASK1",
+                  taskIndex: 1,
+                  status: cell.status,
+                  score: cell.score,
+                  attachments: Array.isArray(cell.attachments) ? cell.attachments : [],
+                  teacherNote: cell.teacherNote || "",
+                  submittedAt: cell.submittedAt || "",
+                },
+              ]
+            : [];
 
-        // F11: In batch mode (no explicit studentId), preserve submissions already graded on LMS
-        // when no unverified local draft exists, so manual LMS grades are never overwritten.
-        if (!options.studentId && cell.status === "GRADED") {
-          const existingLocal = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-          if (!existingLocal || existingLocal.status === "VERIFIED") {
+        for (const task of taskEntries) {
+          if (!task || task.status === "NOT_SUBMITTED" || !task.submissionId) {
             continue;
           }
-        }
-        const classified = classifySubmissionAttachments(cell.attachments);
-        const primaryRawName = classified.primaryFileName
-          ? stripMindxUploadTimestampPrefix(classified.primaryFileName)
-          : `${submissionId}.txt`;
-        const cleanDisplayList = classified.cleanAttachments.map((a) =>
-          stripMindxUploadTimestampPrefix(a)
-        );
-        const displayOriginalFileName =
-          cleanDisplayList.length > 1
-            ? cleanDisplayList.join(", ")
-            : cleanDisplayList[0] || primaryRawName;
 
-        candidates.push({
-          studentId: row.studentId,
-          fullName: row.fullName,
-          cell,
-          submissionId,
-          attachments: classified.cleanAttachments,
-          primaryFileName: primaryRawName,
-          displayOriginalFileName,
-          isDatasetOnlyMistake: classified.isDatasetOnlyMistake,
-        });
+          const submissionId = String(task.submissionId).trim();
+          if (options.submissionId && submissionId !== String(options.submissionId).trim()) {
+            continue;
+          }
+
+          // F11: In batch mode (no explicit studentId/submissionId), preserve submissions already graded on LMS
+          // when no unverified local draft exists, so manual LMS grades are never overwritten.
+          if (!options.studentId && !options.submissionId && task.status === "GRADED") {
+            const existingLocal = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+            if (!existingLocal || existingLocal.status === "VERIFIED") {
+              continue;
+            }
+          }
+          const classified = classifySubmissionAttachments(task.attachments);
+          const primaryRawName = classified.primaryFileName
+            ? stripMindxUploadTimestampPrefix(classified.primaryFileName)
+            : classified.cleanAttachments[0]
+            ? stripMindxUploadTimestampPrefix(classified.cleanAttachments[0])
+            : `${submissionId}.txt`;
+          const cleanDisplayList = classified.cleanAttachments.map((a) =>
+            stripMindxUploadTimestampPrefix(a)
+          );
+          const displayOriginalFileName =
+            cleanDisplayList.length > 1
+              ? cleanDisplayList.join(", ")
+              : cleanDisplayList[0] || primaryRawName;
+
+          candidates.push({
+            studentId: row.studentId,
+            fullName: row.fullName,
+            cell,
+            submissionId,
+            attachments: classified.cleanAttachments,
+            primaryFileName: primaryRawName,
+            displayOriginalFileName,
+            isDatasetOnlyMistake: classified.isDatasetOnlyMistake,
+            taskIndex: typeof task.taskIndex === "number" ? task.taskIndex : undefined,
+          });
+        }
       }
 
       if (candidates.length === 0) {
@@ -549,10 +584,11 @@ export class SubmissionDownloader {
             }
             usedEntryNames.add(entryName.toLowerCase());
 
-            let buf = await this.downloadViaPresignedUrl(page, attRef);
+            const diag: { reason?: string } = {};
+            let buf = await this.downloadViaPresignedUrl(page, attRef, diag);
             if (!buf) {
               const ready = await ensureBrowserReady();
-              buf = await this.downloadViaPresignedUrl(ready.page, attRef);
+              buf = await this.downloadViaPresignedUrl(ready.page, attRef, diag);
             }
             if (!buf) {
               const ready = await ensureBrowserReady();
@@ -572,11 +608,13 @@ export class SubmissionDownloader {
                 ready.page,
                 ready.interceptor,
                 {
+                  classCode,
                   studentId: cand.studentId,
                   fullName: cand.fullName,
                   submissionId: cand.submissionId,
                   attachmentRef: attRef,
                   fileName: path.basename(attRef),
+                  taskIndex: cand.taskIndex,
                 },
                 targetColumn.colIndex,
                 tmpSinglePath
@@ -592,8 +630,9 @@ export class SubmissionDownloader {
             }
 
             if (!buf || buf.length === 0) {
+              const detailSuffix = diag.reason ? ` (${diag.reason})` : "";
               throw new Error(
-                `Không thể tải tệp bài nộp '${path.basename(attRef)}' của học viên '${cand.fullName}' (${cand.submissionId}) từ LMS.`
+                `Không thể tải tệp bài nộp '${path.basename(attRef)}' của học viên '${cand.fullName}' (${cand.submissionId}) từ LMS${detailSuffix}.`
               );
             }
             downloadedBuffers.push({ entryName, buffer: buf });
@@ -791,6 +830,7 @@ export class SubmissionDownloader {
         }
       }
 
+      const firstFailedErr = items.find((it) => !it.success && it.error)?.error;
       return {
         success: failedCount === 0,
         classId,
@@ -803,6 +843,11 @@ export class SubmissionDownloader {
         parseErrorCount,
         failedCount,
         items,
+        ...(failedCount > 0 && firstFailedErr
+          ? {
+              error: `Tải bài nộp thất bại (${failedCount} bài lỗi). Chi tiết: ${firstFailedErr}`,
+            }
+          : {}),
       };
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -835,6 +880,9 @@ export class SubmissionDownloader {
     try {
       const u = new URL(rawUrl);
       if (u.protocol !== "https:") return false;
+      // Reject embedded credentials (userinfo @) and non-standard ports to prevent SSRF/spoofing
+      if (u.username || u.password) return false;
+      if (u.port && u.port !== "443") return false;
       const h = u.hostname.toLowerCase();
       if (
         h === "localhost" ||
@@ -852,6 +900,7 @@ export class SubmissionDownloader {
       return (
         h === "mindx.edu.vn" ||
         h.endsWith(".mindx.edu.vn") ||
+        h.endsWith(".bfcplatform.vn") ||
         h.endsWith(".amazonaws.com") ||
         h.endsWith(".cloudflarestorage.com") ||
         h.endsWith(".googleapis.com") ||
@@ -979,16 +1028,27 @@ export class SubmissionDownloader {
     return null;
   }
 
+  private static describeBlockedUrl(rawUrl: string): string {
+    try {
+      const u = new URL(rawUrl);
+      return `Tên miền '${u.hostname}' (${u.protocol}) bị chặn bởi allowlist tải tệp an toàn`;
+    } catch {
+      return "URL tải tệp không hợp lệ";
+    }
+  }
+
   /**
    * Resolves MindX LMS attachment key via `https://resources.mindx.edu.vn/api/v1/get-presigned-url?key=...`
    * and downloads the verified file buffer directly with size cap & HTTPS host allowlist protection.
    */
   private static async downloadViaPresignedUrl(
     page: any,
-    attachmentRef: string
+    attachmentRef: string,
+    diagOut?: { reason?: string }
   ): Promise<Buffer | null> {
     const cleanRef = String(attachmentRef || "").trim();
     if (!cleanRef || cleanRef.includes("..") || cleanRef.includes("./") || cleanRef.includes(".\\")) {
+      if (diagOut) diagOut.reason = "Đường dẫn tệp đính kèm không hợp lệ";
       return null;
     }
     const label = path.basename(cleanRef);
@@ -998,7 +1058,11 @@ export class SubmissionDownloader {
       try {
         let downloadUrl = "";
         if (/^https:\/\//i.test(cleanRef)) {
-          if (this.isAllowedDownloadUrl(cleanRef)) downloadUrl = cleanRef;
+          if (this.isAllowedDownloadUrl(cleanRef)) {
+            downloadUrl = cleanRef;
+          } else if (diagOut) {
+            diagOut.reason = this.describeBlockedUrl(cleanRef);
+          }
         } else {
           const cleanKey = cleanRef.replace(/^\/+/, "");
           const presignEndpoint = `https://resources.mindx.edu.vn/api/v1/get-presigned-url?key=${encodeURIComponent(
@@ -1008,24 +1072,30 @@ export class SubmissionDownloader {
             timeoutMs: 12000,
             isAllowedUrl: (candidate) => this.isAllowedDownloadUrl(candidate),
           });
-          if (
-            presignRes.status >= 200 &&
-            presignRes.status < 300 &&
-            presignRes.data &&
-            typeof presignRes.data.url === "string" &&
-            this.isAllowedDownloadUrl(presignRes.data.url)
-          ) {
-            downloadUrl = presignRes.data.url;
+          if (presignRes.status < 200 || presignRes.status >= 300) {
+            if (diagOut) diagOut.reason = `get-presigned-url trả về HTTP ${presignRes.status}`;
+          } else if (presignRes.data && typeof presignRes.data.url === "string") {
+            if (this.isAllowedDownloadUrl(presignRes.data.url)) {
+              downloadUrl = presignRes.data.url;
+            } else if (diagOut) {
+              diagOut.reason = this.describeBlockedUrl(presignRes.data.url);
+            }
+          } else if (diagOut) {
+            diagOut.reason = "get-presigned-url không trả về trường url hợp lệ";
           }
         }
         if (downloadUrl) {
-          return await fetchMindxResourceBuffer(downloadUrl, {
+          const buf = await fetchMindxResourceBuffer(downloadUrl, {
             label,
             maxBytes: MAX_SINGLE_ATTACHMENT_DOWNLOAD_BYTES,
             maxRedirects: 3,
             timeoutMs: 20000,
             isAllowedUrl: (candidate) => this.isAllowedDownloadUrl(candidate),
           });
+          if (!buf && diagOut && !diagOut.reason) {
+            diagOut.reason = `Không tải được nội dung từ ${new URL(downloadUrl).hostname}`;
+          }
+          return buf;
         }
       } catch (err: any) {
         if (
@@ -1033,6 +1103,9 @@ export class SubmissionDownloader {
           (err instanceof Error && err.message.includes("25MB"))
         ) {
           throw err;
+        }
+        if (diagOut && !diagOut.reason) {
+          diagOut.reason = err instanceof Error ? err.message : String(err);
         }
       }
       return null;
@@ -1042,7 +1115,11 @@ export class SubmissionDownloader {
       try {
         let downloadUrl = "";
         if (/^https:\/\//i.test(cleanRef)) {
-          if (this.isAllowedDownloadUrl(cleanRef)) downloadUrl = cleanRef;
+          if (this.isAllowedDownloadUrl(cleanRef)) {
+            downloadUrl = cleanRef;
+          } else if (diagOut) {
+            diagOut.reason = this.describeBlockedUrl(cleanRef);
+          }
         } else {
           const cleanKey = cleanRef.replace(/^\/+/, "");
           const presignEndpoint = `https://resources.mindx.edu.vn/api/v1/get-presigned-url?key=${encodeURIComponent(
@@ -1056,17 +1133,32 @@ export class SubmissionDownloader {
           });
           if (presignResp.ok) {
             const json: any = await presignResp.json().catch(() => null);
-            if (json && typeof json.url === "string" && this.isAllowedDownloadUrl(json.url)) {
-              downloadUrl = json.url;
+            if (json && typeof json.url === "string") {
+              if (this.isAllowedDownloadUrl(json.url)) {
+                downloadUrl = json.url;
+              } else if (diagOut) {
+                diagOut.reason = this.describeBlockedUrl(json.url);
+              }
+            } else if (diagOut) {
+              diagOut.reason = "get-presigned-url không trả về trường url";
             }
+          } else if (diagOut) {
+            diagOut.reason = `get-presigned-url trả về HTTP ${presignResp.status}`;
           }
         }
         if (downloadUrl) {
-          return await this.fetchAllowedWithManualRedirects(downloadUrl, label);
+          const buf = await this.fetchAllowedWithManualRedirects(downloadUrl, label);
+          if (!buf && diagOut && !diagOut.reason) {
+            diagOut.reason = `Không tải được nội dung từ ${new URL(downloadUrl).hostname}`;
+          }
+          return buf;
         }
       } catch (err: any) {
         if (err instanceof Error && err.message.includes("25MB")) {
           throw err;
+        }
+        if (diagOut && !diagOut.reason) {
+          diagOut.reason = err instanceof Error ? err.message : String(err);
         }
       }
       return null;
@@ -1081,7 +1173,11 @@ export class SubmissionDownloader {
     try {
       let downloadUrl = "";
       if (/^https:\/\//i.test(cleanRef)) {
-        if (this.isAllowedDownloadUrl(cleanRef)) downloadUrl = cleanRef;
+        if (this.isAllowedDownloadUrl(cleanRef)) {
+          downloadUrl = cleanRef;
+        } else if (diagOut) {
+          diagOut.reason = this.describeBlockedUrl(cleanRef);
+        }
       } else {
         const cleanKey = cleanRef.replace(/^\/+/, "");
         const presignEndpoint = `https://resources.mindx.edu.vn/api/v1/get-presigned-url?key=${encodeURIComponent(
@@ -1094,9 +1190,18 @@ export class SubmissionDownloader {
         });
         if (presignResp && typeof presignResp.ok === "function" && presignResp.ok()) {
           const json = await presignResp.json().catch(() => null);
-          if (json && typeof json.url === "string" && this.isAllowedDownloadUrl(json.url)) {
-            downloadUrl = json.url;
+          if (json && typeof json.url === "string") {
+            if (this.isAllowedDownloadUrl(json.url)) {
+              downloadUrl = json.url;
+            } else if (diagOut) {
+              diagOut.reason = this.describeBlockedUrl(json.url);
+            }
+          } else if (diagOut) {
+            diagOut.reason = "get-presigned-url không trả về trường url";
           }
+        } else if (diagOut && !diagOut.reason) {
+          const st = typeof presignResp?.status === "function" ? presignResp.status() : 0;
+          diagOut.reason = `get-presigned-url (browser) trả về HTTP ${st}`;
         }
       }
 
@@ -1104,10 +1209,17 @@ export class SubmissionDownloader {
         return null;
       }
 
-      return await this.requestCtxGetAllowedWithManualRedirects(requestCtx, downloadUrl, label);
+      const buf = await this.requestCtxGetAllowedWithManualRedirects(requestCtx, downloadUrl, label);
+      if (!buf && diagOut && !diagOut.reason) {
+        diagOut.reason = `Không tải được nội dung từ ${new URL(downloadUrl).hostname}`;
+      }
+      return buf;
     } catch (err: any) {
       if (err instanceof Error && err.message.includes("25MB")) {
         throw err;
+      }
+      if (diagOut && !diagOut.reason) {
+        diagOut.reason = err instanceof Error ? err.message : String(err);
       }
       return null;
     }
@@ -1116,16 +1228,19 @@ export class SubmissionDownloader {
   /**
    * Fallback: Opens the student's submission modal on LMS or resolves candidate attachment URLs
    * to download the file into `localFilePath`.
+   * Supports both legacy mock tables (`table tbody tr`) and real MindX LMS `#tabpanel-3` MUI div-grid.
    */
   private static async downloadSingleAttachmentFromLms(
     page: any,
     interceptor: any,
     cand: {
+      classCode?: string;
       studentId: string;
       fullName: string;
       submissionId: string;
       attachmentRef: string;
       fileName: string;
+      taskIndex?: number;
     },
     colIndex: number,
     localFilePath: string
@@ -1138,52 +1253,146 @@ export class SubmissionDownloader {
     const panel3 = drawer.locator("#tabpanel-3").first();
     const context = (await panel3.isVisible().catch(() => false)) ? panel3 : drawer;
 
-    const escapedStuId = cand.studentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const escapedSubId = cand.submissionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exactStuIdRegex = new RegExp(`(?<![\\p{L}\\p{N}_-])${escapedStuId}(?![\\p{L}\\p{N}_-])`, "iu");
-    const exactSubIdRegex = new RegExp(`(?<![\\p{L}\\p{N}_-])${escapedSubId}(?![\\p{L}\\p{N}_-])`, "iu");
-
-    const rowItems = context.locator(
-      'div:has(> div > svg[data-testid="ExpandMoreIcon"]), div:has(> div > svg[data-testid="ExpandLessIcon"]), table tbody tr'
-    );
-    const rowCount = await rowItems.count().catch(() => 0);
+    const hasLegacyTable =
+      (await context.locator("table tbody tr").count().catch(() => 0)) > 0;
 
     let openedModal = false;
     let downloadUrlFromDom = "";
 
-    for (let r = 0; r < rowCount; r++) {
-      const item = rowItems.nth(r);
-      const rowContainer = (await item.locator("..").locator("..").count().catch(() => 0)) > 0
-        ? item.locator("..").locator("..")
-        : item;
-      const rowText = (await rowContainer.innerText().catch(() => "")).trim();
-      if (!exactStuIdRegex.test(rowText)) {
-        continue;
+    if (!hasLegacyTable && typeof context.evaluate === "function") {
+      // Real MindX LMS #tabpanel-3 div-grid: locate student row by unique normalized Vietnamese name
+      const targetNormName = normalizeVietnameseName(cand.fullName);
+      if (!targetNormName) return false;
+
+      const scannedRows: Array<{ idx: number; startText: string; cellCount: number }> =
+        await context
+          .evaluate((rootEl: Element) => {
+            rootEl
+              .querySelectorAll("[data-mindx-dl-row-idx]")
+              .forEach((el) => el.removeAttribute("data-mindx-dl-row-idx"));
+            const expandSel =
+              'svg[data-testid="ExpandMoreIcon"], svg[data-testid="ExpandLessIcon"]';
+            const divs = Array.from(rootEl.querySelectorAll("div"));
+            const out: Array<{ idx: number; startText: string; cellCount: number }> = [];
+            for (const el of divs) {
+              if (
+                el.children.length >= 2 &&
+                Boolean(el.children[0].querySelector(expandSel)) &&
+                !el.children[1].querySelector(expandSel)
+              ) {
+                const idx = out.length;
+                el.setAttribute("data-mindx-dl-row-idx", String(idx));
+                out.push({
+                  idx,
+                  startText: (el.children[0].textContent || "").trim(),
+                  cellCount: el.children.length,
+                });
+              }
+            }
+            return out;
+          })
+          .catch(() => []);
+
+      const matchingRows = scannedRows.filter(
+        (r) => normalizeVietnameseName(r.startText) === targetNormName
+      );
+      if (matchingRows.length !== 1) {
+        return false;
       }
 
-      const cells = rowContainer.locator("> div, > td");
-      const cellCount = await cells.count().catch(() => 0);
-      const targetCell =
-        colIndex + 1 < cellCount ? cells.nth(colIndex + 1) : cells.last();
+      const matchedRow = matchingRows[0];
+      if (colIndex + 1 >= matchedRow.cellCount) {
+        return false;
+      }
 
-      await targetCell.scrollIntoViewIfNeeded().catch(() => {});
-      await targetCell.click({ force: true }).catch(() => {});
-      await page.waitForTimeout?.(500);
+      const lmsCell = context
+        .locator(`[data-mindx-dl-row-idx="${matchedRow.idx}"] > div`)
+        .nth(colIndex + 1);
+      await lmsCell.scrollIntoViewIfNeeded().catch(() => {});
 
-      const modal = page.locator(SELECTORS.grading.modal.container).first();
-      if (await modal.isVisible().catch(() => false)) {
-        const modalText = (await modal.innerText().catch(() => "")).trim();
-        if (
-          modalText &&
-          exactStuIdRegex.test(modalText) &&
-          exactSubIdRegex.test(modalText)
-        ) {
+      const actionBtnSelector = SELECTORS.grading.lmsTabPanel3.cellActionBtn;
+      if ((await lmsCell.locator(actionBtnSelector).count().catch(() => 0)) === 0) {
+        await lmsCell.click({ force: true }).catch(() => {});
+        await page.waitForTimeout?.(350);
+      }
+
+      const actionBtns = lmsCell.locator(actionBtnSelector);
+      const btnCount = await actionBtns.count().catch(() => 0);
+      if (btnCount === 0) {
+        return false;
+      }
+
+      const rawBaseToken = String(cand.fileName || "").trim().toLowerCase();
+      const expectedToken = stripMindxUploadTimestampPrefix(cand.fileName).toLowerCase();
+      const expectedClassUpper = String(cand.classCode || "").trim().toUpperCase();
+      const expectedTaskIndex =
+        typeof cand.taskIndex === "number" && cand.taskIndex >= 1 ? cand.taskIndex : undefined;
+      const lmsDialogSelector = SELECTORS.grading.lmsTabPanel3.dialog;
+
+      // Order buttons to try preferred task index first when available
+      const btnOrder: number[] = [];
+      if (expectedTaskIndex && expectedTaskIndex <= btnCount) {
+        btnOrder.push(expectedTaskIndex - 1);
+      }
+      for (let i = 0; i < btnCount; i++) {
+        if (!btnOrder.includes(i)) btnOrder.push(i);
+      }
+
+      for (const bIdx of btnOrder) {
+        await actionBtns.nth(bIdx).click({ force: true }).catch(() => {});
+        await page.waitForTimeout?.(350);
+        const lmsDialog = page.locator(lmsDialogSelector).last();
+        if (!(await lmsDialog.isVisible().catch(() => false))) {
+          continue;
+        }
+        const modalText = (await lmsDialog.innerText().catch(() => "")).trim();
+        const modalHrefs: string = await lmsDialog
+          .locator("a[href]")
+          .evaluateAll((els: Element[]) =>
+            els.map((e) => e.getAttribute("href") || "").filter(Boolean).join(" ")
+          )
+          .catch(() => "");
+        const combined = `${modalText} ${modalHrefs}`.toLowerCase();
+        let combinedDecoded = combined;
+        try {
+          combinedDecoded = decodeURIComponent(combined);
+        } catch {}
+
+        const matchesIdentity =
+          Boolean(modalText) &&
+          normalizeVietnameseName(modalText).includes(targetNormName) &&
+          (!expectedClassUpper || modalText.toUpperCase().includes(expectedClassUpper));
+
+        let matchesTask = true;
+        if (expectedTaskIndex) {
+          const taskNumMatch = combined.match(
+            /(?:practice\s*task|bài\s*thực\s*hành)\s*(?:\(\s*no\.?\s*)?(\d+)/i
+          );
+          if (taskNumMatch && Number(taskNumMatch[1]) !== expectedTaskIndex) {
+            matchesTask = false;
+          }
+        }
+
+        let matchesFile = false;
+        if (btnCount === 1) {
+          matchesFile = true;
+        } else if (rawBaseToken && (combined.includes(rawBaseToken) || combinedDecoded.includes(rawBaseToken))) {
+          matchesFile = true;
+        } else if (rawBaseToken && /\b\d{12,14}-[a-z0-9._-]+/i.test(combinedDecoded)) {
+          // Modal/href exposes a different timestamped attachment -> definitely another task
+          matchesFile = false;
+        } else if (!expectedToken) {
+          matchesFile = true;
+        } else {
+          matchesFile = combined.includes(expectedToken) || combinedDecoded.includes(expectedToken);
+        }
+
+        if (matchesIdentity && matchesTask && matchesFile) {
           openedModal = true;
-
           const safeCssFileName = String(cand.fileName || "").replace(/["\\]/g, "\\$&");
-          const linkLocator = modal
+          const linkLocator = lmsDialog
             .locator(
-              `${SELECTORS.grading.modal.submissionFileLink}, a[href*="uploads"], a[href*="${safeCssFileName}"]`
+              `${SELECTORS.grading.modal.submissionFileLink}, a[href*="uploads"], a[href*="${safeCssFileName}"], a[href*="bfcplatform.vn"]`
             )
             .first();
           if ((await linkLocator.count().catch(() => 0)) > 0) {
@@ -1191,12 +1400,11 @@ export class SubmissionDownloader {
               (await linkLocator.getAttribute("href").catch(() => "")) || "";
           }
 
-          const downloadBtn = modal
+          const downloadBtn = lmsDialog
             .locator(
               `${SELECTORS.grading.modal.downloadButton}, ${SELECTORS.grading.modal.submissionFileLink}, button:has(svg[data-testid*="Download" i]), a[download]`
             )
             .first();
-
           if (
             (await downloadBtn.count().catch(() => 0)) > 0 &&
             typeof page.waitForEvent === "function"
@@ -1220,17 +1428,111 @@ export class SubmissionDownloader {
                   if (sz > 0) return true;
                 }
               }
-            } catch {
-              // Fall through to direct authenticated fetch
+            } catch (dlErr: any) {
+              if (dlErr instanceof Error && dlErr.message.includes("25MB")) {
+                throw dlErr;
+              }
             }
           }
-        } else {
           await page.keyboard?.press?.("Escape").catch(() => {});
-          return false;
+          break;
         }
         await page.keyboard?.press?.("Escape").catch(() => {});
+        await page.waitForTimeout?.(200);
       }
-      break;
+    } else {
+      // Legacy mock table fallback
+      const escapedStuId = cand.studentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedSubId = cand.submissionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const exactStuIdRegex = new RegExp(`(?<![\\p{L}\\p{N}_-])${escapedStuId}(?![\\p{L}\\p{N}_-])`, "iu");
+      const exactSubIdRegex = new RegExp(`(?<![\\p{L}\\p{N}_-])${escapedSubId}(?![\\p{L}\\p{N}_-])`, "iu");
+
+      const rowItems = context.locator(
+        'div:has(> div > svg[data-testid="ExpandMoreIcon"]), div:has(> div > svg[data-testid="ExpandLessIcon"]), table tbody tr'
+      );
+      const rowCount = await rowItems.count().catch(() => 0);
+
+      for (let r = 0; r < rowCount; r++) {
+        const item = rowItems.nth(r);
+        const rowContainer = (await item.locator("..").locator("..").count().catch(() => 0)) > 0
+          ? item.locator("..").locator("..")
+          : item;
+        const rowText = (await rowContainer.innerText().catch(() => "")).trim();
+        if (!exactStuIdRegex.test(rowText)) {
+          continue;
+        }
+
+        const cells = rowContainer.locator("> div, > td");
+        const cellCount = await cells.count().catch(() => 0);
+        const targetCell =
+          colIndex + 1 < cellCount ? cells.nth(colIndex + 1) : cells.last();
+
+        await targetCell.scrollIntoViewIfNeeded().catch(() => {});
+        await targetCell.click({ force: true }).catch(() => {});
+        await page.waitForTimeout?.(500);
+
+        const modal = page.locator(SELECTORS.grading.modal.container).first();
+        if (await modal.isVisible().catch(() => false)) {
+          const modalText = (await modal.innerText().catch(() => "")).trim();
+          if (
+            modalText &&
+            exactStuIdRegex.test(modalText) &&
+            exactSubIdRegex.test(modalText)
+          ) {
+            openedModal = true;
+
+            const safeCssFileName = String(cand.fileName || "").replace(/["\\]/g, "\\$&");
+            const linkLocator = modal
+              .locator(
+                `${SELECTORS.grading.modal.submissionFileLink}, a[href*="uploads"], a[href*="${safeCssFileName}"]`
+              )
+              .first();
+            if ((await linkLocator.count().catch(() => 0)) > 0) {
+              downloadUrlFromDom =
+                (await linkLocator.getAttribute("href").catch(() => "")) || "";
+            }
+
+            const downloadBtn = modal
+              .locator(
+                `${SELECTORS.grading.modal.downloadButton}, ${SELECTORS.grading.modal.submissionFileLink}, button:has(svg[data-testid*="Download" i]), a[download]`
+              )
+              .first();
+
+            if (
+              (await downloadBtn.count().catch(() => 0)) > 0 &&
+              typeof page.waitForEvent === "function"
+            ) {
+              try {
+                const [download] = await Promise.all([
+                  page.waitForEvent("download", { timeout: 6000 }),
+                  downloadBtn.click({ force: true }),
+                ]);
+                if (download && typeof download.saveAs === "function") {
+                  await download.saveAs(safeTarget);
+                  await page.keyboard?.press?.("Escape").catch(() => {});
+                  if (fs.existsSync(safeTarget)) {
+                    const sz = fs.statSync(safeTarget).size;
+                    if (sz > MAX_SINGLE_ATTACHMENT_DOWNLOAD_BYTES) {
+                      try {
+                        fs.unlinkSync(safeTarget);
+                      } catch {}
+                      throw new Error(`Tệp '${cand.fileName}' vượt quá dung lượng tối đa 25MB.`);
+                    }
+                    if (sz > 0) return true;
+                  }
+                }
+              } catch {
+                // Fall through to direct authenticated fetch
+              }
+            }
+          } else {
+            await page.keyboard?.press?.("Escape").catch(() => {});
+            return false;
+          }
+          await page.keyboard?.press?.("Escape").catch(() => {});
+        }
+        break;
+      }
     }
 
     if (!openedModal) {

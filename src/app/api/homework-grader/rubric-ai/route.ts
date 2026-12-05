@@ -16,6 +16,12 @@ import {
   isValidSafeRubricId,
   resolveRubricDatasetFiles,
 } from "@/lib/file-parsers/python-notebook-verifier";
+import {
+  buildCanonicalRubricId,
+  isHomeworkRubricId,
+  resolveRubricForTarget,
+} from "@/lib/checkpoint/checkpoint-column-resolver";
+import type { HomeworkLessonKind } from "@/lib/types";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 1024;
@@ -113,21 +119,22 @@ export async function GET(req: Request) {
     const url = new URL(req.url);
     const classCode = (url.searchParams.get("classCode") || "").trim().toUpperCase();
     const sessionNumber = Number(url.searchParams.get("sessionNumber") || 5);
+    const rawKind = (url.searchParams.get("lessonKind") || "").trim().toUpperCase();
+    const lessonKind: HomeworkLessonKind | undefined =
+      rawKind === "HOMEWORK" || rawKind === "CHECKPOINT"
+        ? (rawKind as HomeworkLessonKind)
+        : undefined;
     const courseCode =
       (url.searchParams.get("courseCode") || "").trim().toUpperCase() ||
       extractCourseCodeFromClassCode(classCode);
 
     const allRubrics = getGradingRubrics();
-    const sorted = [...allRubrics].sort(
-      (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
-    );
-    const matched =
-      sorted.find(
-        (r) =>
-          (classCode
-            ? doesClassCodeMatchCourseCode(classCode, r.courseCode)
-            : r.courseCode === courseCode) && Number(r.sessionNumber) === sessionNumber
-      ) || null;
+    const matched = resolveRubricForTarget(allRubrics, {
+      classCode,
+      courseCode,
+      sessionNumber,
+      lessonKind,
+    });
 
     const datasetFiles = matched
       ? resolveRubricDatasetFiles(matched.rubricId).map((d) => d.fileName)
@@ -138,6 +145,7 @@ export async function GET(req: Request) {
       data: {
         courseCode,
         sessionNumber,
+        lessonKind: lessonKind || (sessionNumber === 5 || sessionNumber === 9 ? "CHECKPOINT" : "HOMEWORK"),
         rubric: matched,
         datasetFiles,
       },
@@ -177,9 +185,17 @@ export async function POST(req: Request) {
       );
     }
 
+    const rawLessonKind = String(body.lessonKind || "").trim().toUpperCase();
+    const lessonKind: HomeworkLessonKind =
+      rawLessonKind === "HOMEWORK" || rawLessonKind === "CHECKPOINT"
+        ? (rawLessonKind as HomeworkLessonKind)
+        : sessionNumber === 5 || sessionNumber === 9
+        ? "CHECKPOINT"
+        : "HOMEWORK";
+
     const rawRubricId = String(body.rubricId || "").trim();
     const rubricId =
-      rawRubricId || `${courseCode}_SESSION_${String(sessionNumber).padStart(2, "0")}`;
+      rawRubricId || buildCanonicalRubricId(courseCode, sessionNumber, lessonKind);
     if (!isValidSafeRubricId(rubricId)) {
       return NextResponse.json(
         {
@@ -311,8 +327,12 @@ export async function POST(req: Request) {
         rubricId,
         courseCode,
         sessionNumber,
+        lessonKind,
         assignmentTitle: String(
-          rawRubric.assignmentTitle || `Checkpoint (${courseCode} - Buổi ${sessionNumber})`
+          rawRubric.assignmentTitle ||
+            (lessonKind === "HOMEWORK"
+              ? `Bài tập về nhà (${courseCode} - Buổi ${sessionNumber})`
+              : `Checkpoint (${courseCode} - Buổi ${sessionNumber})`)
         ).trim(),
         assignmentPrompt: String(rawRubric.assignmentPrompt || body.promptText || "").trim(),
         maxTotalScore: 100,
@@ -367,6 +387,8 @@ export async function POST(req: Request) {
       const generated = await generateCheckpointRubricWithAi({
         courseCode,
         sessionNumber,
+        lessonKind,
+        rubricId,
         promptText: promptTextVal,
         imageParts,
         datasetPreviewText,
@@ -377,6 +399,7 @@ export async function POST(req: Request) {
         rubricId,
         courseCode,
         sessionNumber,
+        lessonKind,
         assignmentTitle:
           String(body.assignmentTitle || "").trim() || generated.assignmentTitle,
       };
@@ -391,11 +414,18 @@ export async function POST(req: Request) {
     }
 
     const allRubrics = getGradingRubrics();
-    const existingIdx = allRubrics.findIndex(
-      (r) =>
-        r.rubricId === finalRubric.rubricId ||
-        (r.courseCode.toUpperCase() === courseCode && Number(r.sessionNumber) === sessionNumber)
-    );
+    const finalIsHw = lessonKind === "HOMEWORK" || isHomeworkRubricId(finalRubric.rubricId);
+    const existingIdx = allRubrics.findIndex((r) => {
+      if (r.rubricId === finalRubric.rubricId) return true;
+      if (r.courseCode.toUpperCase() !== courseCode || Number(r.sessionNumber) !== sessionNumber) {
+        return false;
+      }
+      const rIsHw =
+        r.lessonKind === "HOMEWORK" ||
+        isHomeworkRubricId(r.rubricId) ||
+        (r.lessonKind !== "CHECKPOINT" && sessionNumber !== 5 && sessionNumber !== 9);
+      return rIsHw === finalIsHw;
+    });
     if (existingIdx >= 0) {
       allRubrics[existingIdx] = finalRubric;
     } else {
