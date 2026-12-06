@@ -325,24 +325,31 @@ export function buildPart3MediaAndMaterialsSection(
   ].join("\n");
 }
 
+/**
+ * Chuẩn hóa ngắt dòng cho tin nhắn Zalo: loại bỏ các dòng trống thừa (quãng xuống dòng xa)
+ * để mỗi mục xuống dòng gọn gàng khi xem trước và dán trực tiếp vào Zalo.
+ */
+export function compactZaloBlankLines(text: string): string {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
+    .trim();
+}
+
 export const DEFAULT_STANDARD_ZALO_TEMPLATE = `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số {{sessionNumber}} ngày {{sessionDate}}
 Mã lớp: {{className}}
-
 - Lớp sĩ số {{attendanceCount}}
 - {{generalFeedback}}
-
 📘 NỘI DUNG BUỔI HỌC:
 BÀI {{sessionNumber}}: {{lessonTopic}}
 {{keyKnowledge}}
-
 📍 NHỮNG ĐIỂM CẦN LƯU Ý:
 {{keyNotes}}
-
 📝 NHIỆM VỤ KHI VỀ NHÀ:
 Làm bài tập về nhà trên Denise bao gồm:
 {{homeworkSummary}}
 ⏰ Hạn nộp: {{homeworkDeadline}}
-
 📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
 Thời gian: {{nextSessionTime}}
 Nội dung bài học: BUỔI {{nextSessionNumber}}: {{nextSessionTopic}}`;
@@ -597,9 +604,11 @@ ${roboticsHomeworkBlock}
 📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}
 💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!`;
 
-    return [roboticsPart1, ...section2Blocks, section3Block]
-      .filter(Boolean)
-      .join("\n\n");
+    return compactZaloBlankLines(
+      [roboticsPart1, ...section2Blocks, section3Block]
+        .filter(Boolean)
+        .join("\n")
+    );
   }
 
   // Nhánh 2: Mẫu Thông báo Zalo chuẩn mới cho lớp Lập trình (Coding)
@@ -677,28 +686,25 @@ ${roboticsHomeworkBlock}
     hasConfirmedDate ? ` ngày ${sessionDate}` : sessionDate ? ` – ${sessionDate}` : ""
   }
 Mã lớp: ${upperCode}
-
 - Lớp sĩ số ${attendanceStr}
 - ${generalFeedbackLine.replace(/^[-•*]\s*/, "")}
-
 📘 NỘI DUNG BUỔI HỌC:
 BÀI ${sessionNum}: ${cleanTopicUpper}
 ${keyKnowledgeText}
-
 📍 NHỮNG ĐIỂM CẦN LƯU Ý:
 ${keyNotesText}
-
 📝 NHIỆM VỤ KHI VỀ NHÀ:
 Làm bài tập về nhà trên Denise bao gồm:
 ${homeworkDetails}
 ⏰ Hạn nộp: ${deadlineLine}
-
 📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
 Thời gian: ${nextTimeLine}
 Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
 
-  return [part1, ...section2Blocks, section3Block]
-    .filter(Boolean)
-    .join("\n\n");
+  return compactZaloBlankLines(
+    [part1, ...section2Blocks, section3Block]
+      .filter(Boolean)
+      .join("\n")
+  );
 }
 

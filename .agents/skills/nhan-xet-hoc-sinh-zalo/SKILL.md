@@ -39,6 +39,7 @@ Khi xử lý yêu cầu, hãy xác định mã khóa học trong dữ liệu đ�
   - Khi chuyển hóa ghi chú thô của giáo viên về tình hình lớp hoặc cá nhân học sinh: dùng từ ngữ sư phạm lịch sự, mang tính xây dựng, cô đọng trong 1 câu rõ ý (tuyệt đối không tự ý chấm điểm hay xếp loại Giỏi/Khá/Trung bình nếu không được yêu cầu).
 - **Định dạng tối ưu cho Zalo:**
   - Tối ưu hóa hoàn toàn để COPY và PASTE trực tiếp vào Zalo.
+  - **Không chèn dòng trống cách quãng (`\n\n`) giữa các mục:** chỉ xuống dòng đơn (`\n`) nối liền gọn gàng giữa các khối (vì mỗi mục đã có biểu tượng emoji tách ý rõ ràng).
   - Không sử dụng bảng (table), không sử dụng heading Markdown dạng `#`, `##`, `###`.
   - Đường dẫn (link) nếu có phải để nguyên dạng URL trần (ví dụ: `https://...`) để Zalo tự nhận diện.
   - Kết quả cuối cùng chỉ xuất ra duy nhất nội dung thông báo có thể copy trực tiếp vào Zalo, tuyệt đối không giải thích hay trò chuyện thêm ở đầu hoặc cuối câu trả lời.
@@ -101,28 +102,23 @@ Bao gồm các mục ngắn gọn, đủ ý theo đúng thứ tự sau:
 
 @All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số [N+1] ngày [Ngày + 7 ngày]
 Mã lớp: [Mã lớp]
-
 - Lớp sĩ số [Sĩ số] ([thông tin vắng mặt nếu có]) ổn định đầu giờ tốt.
 - Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.
-
 📘 NỘI DUNG BUỔI HỌC:
 BÀI [N+1]: [TÊN CHỦ ĐỀ BUỔI N+1]
 - Tìm hiểu về [Nội dung kiến thức / chủ đề bài học].
 - Thực hành phân tích dự án "[Tên dự án]".
 - Thực hành lập trình [Tính năng / giao diện / điều khiển nhân vật chính].
 - Thực hành lập trình [Tính năng phụ / hoàn thiện chương trình].
-
 📍 NHỮNG ĐIỂM CẦN LƯU Ý:
 - Trình bày được ý nghĩa và công dụng của [Kiến thức / hiệu ứng trọng tâm 1].
 - Thực hiện xử lý [Cơ chế / kỹ thuật lập trình trọng tâm 2].
 - Thực hiện tạo [Tính năng / hiệu ứng trọng tâm 3].
-
 📝 NHIỆM VỤ KHI VỀ NHÀ:
 Làm bài tập về nhà trên Denise bao gồm:
 + 10 câu hỏi trắc nghiệm.
 + 2 bài thực hành (làm theo yêu cầu đề bài).
 ⏰ Hạn nộp: [Thứ], ngày [Ngày buổi học kế tiếp]
-
 📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
 Thời gian: [Giờ học] [Thứ], ngày [Ngày + 14 ngày so với mốc cũ / + 7 ngày so với buổi hiện tại]
 Nội dung bài học: BUỔI [N+2]: [TÊN CHỦ ĐỀ BUỔI N+2]

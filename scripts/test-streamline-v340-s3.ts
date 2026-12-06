@@ -28,6 +28,8 @@ async function main() {
     addDaysToDdMmYyyy,
     buildBtvnPart2,
     buildAutoZaloBroadcastText,
+    compactZaloBlankLines,
+    DEFAULT_STANDARD_ZALO_TEMPLATE,
   } = await import("../src/lib/zalo/zalo-summary");
   const quickTagHelpers = await import("../src/lib/quick-tags");
 
@@ -679,6 +681,21 @@ async function main() {
     "Thứ tự Đoạn 1 phải đặt Yêu cầu/Dặn dò BTVN trước Thời gian buổi học kế tiếp"
   );
   assert.equal(zaloPart1Only.includes("Em xin phép cập nhật tình trạng làm bài"), false);
+  assert.equal(
+    /\n[ \t]*\n/.test(zaloPart1Only),
+    false,
+    "Thông báo Zalo Đoạn 1 không được chứa dòng trống cách quãng (\\n\\n)"
+  );
+  assert.equal(
+    /\n[ \t]*\n/.test(DEFAULT_STANDARD_ZALO_TEMPLATE),
+    false,
+    "DEFAULT_STANDARD_ZALO_TEMPLATE không được chứa dòng trống cách quãng"
+  );
+  assert.equal(
+    compactZaloBlankLines("Dòng 1\r\n\r\n   \r\nDòng 2\n\u00A0\n\nDòng 3\n"),
+    "Dòng 1\nDòng 2\nDòng 3",
+    "compactZaloBlankLines phải gộp sạch mọi dòng trống lặp kể cả NBSP"
+  );
 
   // Kiểm tra Đoạn 2 (2a. Tình hình chung, 2b. BTVN, 2c. Tiến độ SPCK ở Buổi 12) & Đoạn 3 (Hình ảnh & Học liệu)
   const zaloFull3Sections = buildAutoZaloBroadcastText({
@@ -695,6 +712,7 @@ async function main() {
       },
     ],
     currentTopic: "Xây dựng Sản phẩm cuối khóa GĐ1",
+    currentHomeworkBrief: "Ôn lại vòng lặp.\n\nChuẩn bị slide demo.",
     includeGeneralUpdate: true,
     includePart3MediaReminder: true,
     part2Text: buildBtvnPart2(["Nguyễn Thành Phong"]),
@@ -704,6 +722,31 @@ async function main() {
   assert.equal(zaloFull3Sections.includes("🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):"), true);
   assert.equal(zaloFull3Sections.includes("📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:"), true);
   assert.equal(zaloFull3Sections.includes("📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:"), true);
+  assert.equal(
+    /\n[ \t]*\n/.test(zaloFull3Sections),
+    false,
+    "Thông báo Zalo đủ 3 đoạn + BTVN không được chứa dòng trống cách quãng (\\n\\n)"
+  );
+
+  // Kiểm tra nhánh Robotics + BTVN cũng không chèn dòng trống cách quãng
+  const zaloRoboticsCompact = buildAutoZaloBroadcastText({
+    classCode: "VT-ROB-ARMI13",
+    sessionNumber: 2,
+    sessionDate: "06/12/2026",
+    students: [
+      { studentId: "R_01", fullName: "Nguyễn Minh Khang", isActive: true, attendanceStatus: "PRESENT" },
+    ],
+    currentTopic: "Lập trình cảm biến",
+    currentKeyKnowledge: ["Lắp ráp cảm biến khoảng cách", "Lập trình né vật cản"],
+    includePart3MediaReminder: true,
+    part2Text: buildBtvnPart2(["Nguyễn Minh Khang"]),
+  });
+  assert.equal(zaloRoboticsCompact.includes("📢 TỔNG KẾT BUỔI HỌC SỐ 02 – VT-ROB-ARMI13"), true);
+  assert.equal(
+    /\n[ \t]*\n/.test(zaloRoboticsCompact),
+    false,
+    "Thông báo Zalo Robotics + Đoạn 2/3 không được chứa dòng trống cách quãng (\\n\\n)"
+  );
 
   const part2Text = buildBtvnPart2(["Nguyễn Thành Phong", "Lê Hoàng Bách"]);
   assert.equal(part2Text.includes("*Thành Phong, Hoàng Bách*"), true);

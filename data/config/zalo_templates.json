@@ -2,7 +2,7 @@
   {
     "id": "standard_session_broadcast",
     "name": "Mẫu Tổng Kết Buổi Học Tiêu Chuẩn (MindX - Lập trình)",
-    "template": "@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số {{sessionNumber}} ngày {{sessionDate}}\nMã lớp: {{className}}\n\n- Lớp sĩ số {{attendanceCount}}\n- {{generalFeedback}}\n\n📘 NỘI DUNG BUỔI HỌC:\nBÀI {{sessionNumber}}: {{lessonTopic}}\n{{keyKnowledge}}\n\n📍 NHỮNG ĐIỂM CẦN LƯU Ý:\n{{keyNotes}}\n\n📝 NHIỆM VỤ KHI VỀ NHÀ:\nLàm bài tập về nhà trên Denise bao gồm:\n{{homeworkSummary}}\n⏰ Hạn nộp: {{homeworkDeadline}}\n\n📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:\nThời gian: {{nextSessionTime}}\nNội dung bài học: BUỔI {{nextSessionNumber}}: {{nextSessionTopic}}"
+    "template": "@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số {{sessionNumber}} ngày {{sessionDate}}\nMã lớp: {{className}}\n- Lớp sĩ số {{attendanceCount}}\n- {{generalFeedback}}\n📘 NỘI DUNG BUỔI HỌC:\nBÀI {{sessionNumber}}: {{lessonTopic}}\n{{keyKnowledge}}\n📍 NHỮNG ĐIỂM CẦN LƯU Ý:\n{{keyNotes}}\n📝 NHIỆM VỤ KHI VỀ NHÀ:\nLàm bài tập về nhà trên Denise bao gồm:\n{{homeworkSummary}}\n⏰ Hạn nộp: {{homeworkDeadline}}\n📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:\nThời gian: {{nextSessionTime}}\nNội dung bài học: BUỔI {{nextSessionNumber}}: {{nextSessionTopic}}"
   },
   {
     "id": "robotics_session_broadcast",
@@ -12,11 +12,11 @@
   {
     "id": "checkpoint_broadcast",
     "name": "Mẫu Tổng Kết Buổi Chấm Bài / Checkpoint Giữa Khóa",
-    "template": "🎯 THÔNG BÁO TỔNG KẾT BUỔI CHECKPOINT - LỚP {{className}}\n\nKính gửi Quý Phụ huynh,\nHôm nay lớp đã hoàn thành buổi Checkpoint số {{sessionNumber}}:\n- Chủ đề: {{sessionTopic}}\n\n📊 KẾT QUẢ VÀ ĐÁNH GIÁ CHUNG:\n{{generalFeedback}}\n\nĐiểm số và nhận xét chi tiết từng bài làm đã được cập nhật trực tiếp trên hệ thống LMS. Ba mẹ có thể mở mục Chấm bài để xem sản phẩm của con.\n\nThầy/Cô cảm ơn Quý Phụ huynh đã luôn đồng hành cùng các con!"
+    "template": "🎯 THÔNG BÁO TỔNG KẾT BUỔI CHECKPOINT - LỚP {{className}}\nKính gửi Quý Phụ huynh,\nHôm nay lớp đã hoàn thành buổi Checkpoint số {{sessionNumber}}:\n- Chủ đề: {{sessionTopic}}\n📊 KẾT QUẢ VÀ ĐÁNH GIÁ CHUNG:\n{{generalFeedback}}\nĐiểm số và nhận xét chi tiết từng bài làm đã được cập nhật trực tiếp trên hệ thống LMS. Ba mẹ có thể mở mục Chấm bài để xem sản phẩm của con.\nThầy/Cô cảm ơn Quý Phụ huynh đã luôn đồng hành cùng các con!"
   },
   {
     "id": "spck_demo_day_broadcast",
     "name": "Mẫu Báo Cáo Ngày Hội Demo Day (SPCK Cuối Khóa)",
-    "template": "🎉 CHÚC MỪNG LỚP {{className}} HOÀN THÀNH XUẤT SẮC KHÓA HỌC!\n\nKính gửi Quý Phụ huynh,\nHôm nay các con đã tự tin thuyết trình và bảo vệ thành công Sản Phẩm Cuối Khóa (SPCK) trong ngày Demo Day!\n\n🌟 TỔNG KẾT NGÀY HỘI BẢO VỆ DỰ ÁN:\n{{generalFeedback}}\n\nToàn bộ hình ảnh sản phẩm, slide thuyết trình, video demo và nhận xét tổng kết cuối khóa của Thầy/Cô đã được tải lên đầy đủ trên hệ thống LMS MindX.\n\nCảm ơn Quý Phụ huynh và các con học sinh vì một hành trình học tập tuyệt vời cùng MindX! 🚀"
+    "template": "🎉 CHÚC MỪNG LỚP {{className}} HOÀN THÀNH XUẤT SẮC KHÓA HỌC!\nKính gửi Quý Phụ huynh,\nHôm nay các con đã tự tin thuyết trình và bảo vệ thành công Sản Phẩm Cuối Khóa (SPCK) trong ngày Demo Day!\n🌟 TỔNG KẾT NGÀY HỘI BẢO VỆ DỰ ÁN:\n{{generalFeedback}}\nToàn bộ hình ảnh sản phẩm, slide thuyết trình, video demo và nhận xét tổng kết cuối khóa của Thầy/Cô đã được tải lên đầy đủ trên hệ thống LMS MindX.\nCảm ơn Quý Phụ huynh và các con học sinh vì một hành trình học tập tuyệt vời cùng MindX! 🚀"
   }
 ]

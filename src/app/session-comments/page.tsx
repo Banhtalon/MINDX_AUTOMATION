@@ -1942,7 +1942,14 @@ ${roboticsHwLines}
 ⏰ ${nextTimeLine}
 📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}
 💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!`;
-      return activePart2 ? `${roboticsPart1}\n\n${activePart2}` : roboticsPart1;
+      const combinedRoboticsFallback = activePart2
+        ? `${roboticsPart1}\n${activePart2}`
+        : roboticsPart1;
+      return combinedRoboticsFallback
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
+        .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
+        .trim();
     }
     const keyKnowledgeText = rawKnowledgeItems
       .map((item) => {
@@ -1988,26 +1995,26 @@ ${roboticsHwLines}
       hasConfirmedDate ? ` ngày ${sessionDate}` : sessionDate ? ` – ${sessionDate}` : ""
     }
 Mã lớp: ${upperCode}
-
 - Lớp sĩ số ${attendanceStr}
 - Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.
-
 📘 NỘI DUNG BUỔI HỌC:
 BÀI ${sessionNum}: ${cleanTopicUpper}
 ${keyKnowledgeText}
-
 📍 NHỮNG ĐIỂM CẦN LƯU Ý:
 ${keyNotesText}
-
 📝 NHIỆM VỤ KHI VỀ NHÀ:
 Làm bài tập về nhà trên Denise bao gồm:
 ${homeworkDetails}
 ⏰ Hạn nộp: ${deadlineLine}
-
 📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
 Thời gian: ${nextTimeLine}
 Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
-    return activePart2 ? `${part1}\n\n${activePart2}` : part1;
+    const combinedFallback = activePart2 ? `${part1}\n${activePart2}` : part1;
+    return combinedFallback
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
+      .trim();
   };
 
   const handleUploadBtvnImage = async (file?: File | null) => {

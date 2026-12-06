@@ -9,6 +9,7 @@ import {
   buildCourseKeyNotes,
   buildBtvnPart2,
   buildAutoZaloBroadcastText,
+  compactZaloBlankLines,
   DEFAULT_STANDARD_ZALO_TEMPLATE,
 } from "./zalo-summary";
 import { formatCellForExport as _preloadExportFormatter } from "../report-card/export-cell-formatter";
@@ -174,7 +175,7 @@ export class ZaloBroadcastGenerator {
 
     const isDefaultStandardTemplate =
       (!options.templateId || options.templateId === "standard_session_broadcast") &&
-      (!template || template.template === DEFAULT_STANDARD_ZALO_TEMPLATE);
+      (!template || compactZaloBlankLines(template.template) === DEFAULT_STANDARD_ZALO_TEMPLATE);
 
     const renderedText = isDefaultStandardTemplate
       ? buildAutoZaloBroadcastText({
@@ -192,9 +193,11 @@ export class ZaloBroadcastGenerator {
           homeworkDeadlineOverride: variables.homeworkDeadline,
           part2Text,
         })
-      : part2Text
-      ? `${renderZaloBroadcast(template.id, variables)}\n\n${part2Text}`
-      : renderZaloBroadcast(template.id, variables);
+      : compactZaloBlankLines(
+          part2Text
+            ? `${renderZaloBroadcast(template.id, variables)}\n${part2Text}`
+            : renderZaloBroadcast(template.id, variables)
+        );
 
     return {
       templateId: template.id,

@@ -1,5 +1,22 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.7+] - 2026-12-06
+> **Bản vá Nhỏ Thông Báo Gửi Nhóm Zalo — Bỏ Các Dòng Trống Cách Quãng Quá Xa (`\n\n` -> `\n`) — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, đóng trọn `P3-01`, `tsc --noEmit` PASS, `test-streamline-v340-s3.ts` & `test-workflow-streamline-stage1.ts` PASS, `716/716` probe cô lập trên `25` khóa học PASS, bảo toàn `100%` SHA-256 dữ liệu thật & `next-env.d.ts`).**
+
+### 🐛 Đã sửa (`v3.9.7+`)
+- **Loại bỏ dòng trống cách quãng trong thông báo Zalo (`src/lib/zalo/zalo-summary.ts`, `src/lib/zalo/broadcast-generator.ts`, `src/app/session-comments/page.tsx`):**
+  - Bổ sung và xuất helper `compactZaloBlankLines` (`/\n(?:[^\S\n]*\n)+/g` -> `"\n"`, xử lý cả `\r\n`, `\r` và dòng chỉ chứa khoảng trắng Unicode như NBSP `\u00A0`).
+  - Xóa toàn bộ các dòng trống cách quãng (`\n\n`) giữa các mục trong `DEFAULT_STANDARD_ZALO_TEMPLATE`, nhánh Coding (`part1`) của `buildAutoZaloBroadcastText`, và đổi phép nối các đoạn `[part1 / roboticsPart1, ...section2Blocks, section3Block]` từ `.join("\n\n")` sang `.join("\n")` kết hợp `compactZaloBlankLines(...)` để cả Coding, Robotics, Đoạn 2 (Checkpoint / Tình hình chung / SPCK / BTVN) và Đoạn 3 đều xuống dòng gọn gàng đồng nhất.
+  - Cập nhật `ZaloBroadcastGenerator.generate` (`broadcast-generator.ts`) so khớp `compactZaloBlankLines(template.template) === DEFAULT_STANDARD_ZALO_TEMPLATE` (tương thích ngược với mẫu cũ trên đĩa) và nối `part2Text` bằng `"\n"` bọc `compactZaloBlankLines`.
+  - Đồng bộ 2 nhánh fallback inline (Coding & Robotics) trong `src/app/session-comments/page.tsx`, giữ nguyên hoàn toàn tính năng lưu nháp `mindx_zalo_draft_v1_*` và nút `↺ Đặt lại mẫu`.
+- **Đồng bộ cấu hình mẫu & quy chuẩn kỹ năng (`data/config/zalo_templates.json`, `.agents/skills/nhan-xet-hoc-sinh-zalo/SKILL.md`):**
+  - Chuẩn hóa toàn bộ `4/4` mẫu trong `data/config/zalo_templates.json` (`standard_session_broadcast`, `robotics_session_broadcast`, `checkpoint_broadcast`, `spck_demo_day_broadcast`) không còn dòng trống `\n\n`.
+  - Cập nhật quy tắc định dạng & Mẫu Đoạn 1 trong `.agents/skills/nhan-xet-hoc-sinh-zalo/SKILL.md`.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.7+`)
+- Mở rộng `scripts/test-streamline-v340-s3.ts` xác minh `0` dòng trống cách quãng trên Đoạn 1 Coding, đầy đủ 3 đoạn + BTVN + `currentHomeworkBrief` chứa `\n\n`, Robotics + Đoạn 2/3, `DEFAULT_STANDARD_ZALO_TEMPLATE` và `compactZaloBlankLines` (gồm NBSP `\u00A0`).
+- **Toàn bộ cổng kiểm thử PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `scripts/test-streamline-v340-s3.ts`, `scripts/test-workflow-streamline-stage1.ts`, cùng `716/716` probe kiểm định độc lập của `Neon XHigh Independent Auditor` (`VERDICT: GO`) trên toàn bộ `25` khóa học và `4/4` mẫu Zalo; bảo toàn `100%` SHA-256 dữ liệu thật & `next-env.d.ts`.
+
 ## [v3.9.7] - 2026-12-06
 > **Xử Lý Toàn Diện Luân Chuyển Giáo Viên (Phân Loại 3 Vai Trò `MAIN` / `SUBSTITUTE` / `TRANSFERRED_OUT` Theo Lịch Dạy Chính Thức LMS `findTeacherSchedule`, Chế Độ Phương Án 1 Tự Đánh Dấu Hoàn Thành Buổi Có GV Khác Nhưng Vẫn Cho Phép Tự Upload, Đổi Vai Trò 1-Chạm & Định Tuyến Nhắc Việc `/admin-center` Theo Từng Buổi — `tsc --noEmit` PASS, `9/9` bộ kiểm thử + UI `9/9` trang Sáng/Tối PASS, bằng chứng đọc trực tiếp `10/10` lớp thực tế PASS với `0` mutation dữ liệu thật/LMS, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
 
