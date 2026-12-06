@@ -54,7 +54,7 @@ export function buildHomeworkGradeResponseSchema(
       feedbackHtml: {
         type: SchemaType.STRING,
         description:
-          "Nhận xét tổng hợp bằng HTML an toàn (<p>, <ul>, <li>, <strong>, <em>, <code>), xưng hô thân thiện bằng mã ẩn danh.",
+          "Nhận xét ngắn gọn 2–4 câu (~35–75 từ) bằng HTML an toàn (<p>, <code>, <strong>) theo giọng thầy chấm trực tiếp cho trò (xưng 'thầy', gọi 'con'), nêu ngắn điểm làm được và chỗ cần sửa cụ thể, không viết dài dòng sáo rỗng.",
       },
       criteriaGrades: {
         type: SchemaType.ARRAY,
@@ -174,6 +174,82 @@ export interface HomeworkGradeItemResult {
 }
 
 /**
+ * Extracts a natural Vietnamese teacher-to-student call name from full name:
+ * - 1–2 words (e.g. "Hoàng Long") -> "Hoàng Long"
+ * - 3+ words (e.g. "Nguyễn Tuấn Kiệt", "Võ Nguyễn Bảo Anh") -> last 2 words ("Tuấn Kiệt", "Bảo Anh")
+ * Preserves existing mixed Vietnamese casing; normalizes NFD -> NFC and all-lowercase / ALL-CAPS input to Title Case.
+ */
+export function extractTeacherCallName(fullName: string): string {
+  const parts = String(fullName || "")
+    .normalize("NFC")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return "";
+  const chosen = parts.length >= 3 ? parts.slice(-2) : parts;
+  const rawJoined = chosen.join(" ");
+  if (
+    rawJoined === rawJoined.toLocaleLowerCase("vi-VN") ||
+    rawJoined === rawJoined.toLocaleUpperCase("vi-VN")
+  ) {
+    return chosen
+      .map((w) =>
+        w
+          .toLocaleLowerCase("vi-VN")
+          .replace(/\p{L}/u, (ch) => ch.toLocaleUpperCase("vi-VN"))
+      )
+      .join(" ");
+  }
+  return rawJoined;
+}
+
+function escapeHtmlForFeedbackText(text: string): string {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Light deterministic polish for AI homework feedback:
+ * - Normalizes NFD -> NFC and robotic "thầy/cô" -> "thầy" (Unicode-aware for Vietnamese letters)
+ * - Strips formal "bạn " immediately preceding the student's exact-cased call name
+ *   (case-sensitive on the name so common verbs like "bạn đạt 80 điểm" are never broken when name is "Đạt",
+ *    and ignores plural/group phrases like "các bạn An" / "nhóm bạn An")
+ */
+export function polishTeacherFeedbackHtml(rawHtml: string, studentCallName?: string): string {
+  let out = String(rawHtml || "")
+    .normalize("NFC")
+    .replace(
+      /(?<![\p{L}\p{N}_])(Thầy|thầy|THẦY)\s*\/\s*[Cc][ôÔ](?![\p{L}\p{N}_])/gu,
+      "$1"
+    );
+  const cleanName = String(studentCallName || "").normalize("NFC").trim();
+  if (cleanName) {
+    const esc = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wrappedVariants = [
+      `<strong>${esc}<\\/strong>`,
+      `<STRONG>${esc}<\\/STRONG>`,
+      `<b>${esc}<\\/b>`,
+      `<B>${esc}<\\/B>`,
+      `<em>${esc}<\\/em>`,
+      `<EM>${esc}<\\/EM>`,
+      esc,
+    ].join("|");
+    out = out.replace(
+      new RegExp(
+        `(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])(?:[Cc]ác|[Nn]hóm|[Nn]hững|[Mm]ấy|[Cc]ùng)\\s{1,4})[Bb]ạn\\s+(${wrappedVariants})(?![\\p{L}\\p{N}_])`,
+        "gu"
+      ),
+      "$1"
+    );
+  }
+  return out.trim();
+}
+
+/**
  * Sanitizes AI-generated HTML feedback to remove any executable scripts or event handlers
  * while preserving safe rich-text tags (<p>, <ul>, <li>, <strong>, <em>, <br>, <code>).
  */
@@ -182,7 +258,13 @@ export function sanitizeFeedbackHtml(rawHtml: string): string {
   return rawHtml
     .replace(/<\s*(script|iframe|object|embed|style|link|meta)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
     .replace(/<\s*(script|iframe|object|embed|style|link|meta)[^>]*\/?>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/<([a-z][a-z0-9]*)([^>]*)>/gi, (_full, tag: string, attrs: string) => {
+      const cleanAttrs = attrs.replace(
+        /(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>/]+)/gi,
+        ""
+      );
+      return `<${tag}${cleanAttrs}>`;
+    })
     .replace(/(?:javascript|vbscript|data)\s*:/gi, "")
     .trim();
 }
@@ -652,7 +734,30 @@ ${gradingModePolicyBlock}
         ? 'Vì đây là bài kiểm tra định kỳ CHECKPOINT (LMS khóa tính năng làm lại), BẮT BUỘC chọn "GRADE".'
         : 'Chọn "GRADE" nếu bài làm đạt yêu cầu cơ bản trở lên (thường >= 50% tổng điểm barem); chọn "REDO" nếu bài nộp làm sai hoàn toàn yêu cầu trọng tâm hoặc bỏ trống phần lớn bài tập cần làm lại.'
     }
-6. "feedbackHtml": Nhận xét tổng hợp bằng HTML an toàn (chỉ dùng <p>, <ul>, <li>, <strong>, <em>, <code>), xưng hô thân thiện với "${anonymousId}", khen ngợi điểm làm tốt, chỉ rõ chỗ cần sửa kèm gợi ý code/khối lệnh cụ thể.
+6. "feedbackHtml" — **QUY TẮC VIẾT NHẬN XÉT NGẮN GỌN, MÀU SẮC THẦY CHẤM CHO TRÒ:**
+   - **Xưng hô bắt buộc 100%:** Luôn xưng **"thầy"**, gọi học sinh là **"con"** (có thể gọi tên "${anonymousId}" tối đa 1 lần cho gần gũi, không bắt buộc). **TUYỆT ĐỐI CẤM** dùng "bạn", "em", "học viên", "thầy/cô", "hệ thống ghi nhận", "bài nộp của bạn".
+   - **Độ dài ngắn gọn súc tích:** Chỉ viết **2–4 câu** (khoảng **35–75 từ** cho BTVN, tối đa ~85 từ cho Checkpoint), đóng gói trong **1–2 thẻ \`<p>...</p>\`** gọn gàng (dùng \`<code>...</code>\` cho tên hàm/biến/object/lệnh; KHÔNG vẽ danh sách \`<ul><li><strong>Điểm tốt:</strong>...\` dài dòng kiểu báo cáo).
+   - **Giọng văn thật, gần gũi, chống chữ rác AI:**
+     + **CẤM** khen vống sáo rỗng kiểu AI (*"cực kỳ xuất sắc"*, *"vô cùng thông minh"*, *"tổ chức code cực kỳ chuyên nghiệp"*, *"thể hiện tư duy lập trình rõ ràng/xuất sắc"*, *"hoàn thành trọn vẹn toàn bộ tiêu chí"*).
+     + Đi thẳng vào bài làm của con: khen ngắn 1–2 chi tiết thật con làm được (có tên hàm/object/khối lệnh từ bài nộp), chỉ thẳng 1–2 chỗ còn thiếu/sai kèm gợi ý sửa ngắn dễ hiểu.
+     + **Bài đạt 95–100đ:** Khen gọn 2–3 câu + 1 câu động viên ngắn (ví dụ *"Giữ phong độ này nhé!"*), **KHÔNG** tự đẻ mục *"Cần cải thiện"* thừa thãi.
+     + **Bài đạt 60–94đ:** 1 câu khen ngắn phần làm được + 1–2 câu chỉ rõ chỗ thiếu/lỗi cần bổ sung để hoàn thiện.
+     + ${
+        isCheckpointSession
+          ? '**Bài dưới 60đ:** Ghi nhận trung thực phần con đã làm được (không khen vống), nêu thẳng phần chính còn trống/sai, nhắn con ôn kỹ lại phần kiến thức còn hổng cho các buổi học tiếp theo, có chỗ vướng cứ nhắn thầy hỗ trợ (**KHÔNG** nhắc nộp lại vì bài kiểm tra Checkpoint bị khóa nộp lại trên LMS).'
+          : '**Bài dưới 60đ hoặc `REDO`:** Ghi nhận trung thực phần con đã làm được (không khen vống), nêu thẳng phần chính còn trống/sai, nhắn con xem lại bài rồi bổ sung/sửa nộp lại, có chỗ vướng cứ nhắn thầy hỗ trợ.'
+      }
+     + Linh hoạt cách mở câu giữa các học sinh (ví dụ: *"Thầy khen..."*, *"Con làm tốt phần..."*, *"Bài này con đã..."*, *"Thầy xem bài thấy..."*).
+   - **Mẫu chuẩn giọng thầy chấm cho trò (chỉ tham khảo độ dài & sắc thái; TUYỆT ĐỐI chỉ nêu tên hàm/lệnh/object THỰC SỰ CÓ trong bài nộp hoặc đề bài, không bịa chi tiết từ môn khác):**
+     + Bài tốt (95–100đ): \`<p>Thầy khen ${anonymousId} làm bài rất gọn! Con viết đúng lớp <code>Homework</code>, tách hàm kiểm tra rõ ràng và chạy ra đúng kết quả yêu cầu. Giữ phong độ này cho buổi sau nhé!</p>\`
+     + Bài khá, thiếu 1 chỗ (70–90đ): \`<p>Con làm tốt phần di chuyển <code>player_move()</code> và dùng vòng lặp <code>while</code> tạo kẻ địch rồi nhé. Bài chỉ còn thiếu sự kiện va chạm để gọi <code>game_restart()</code> — con ${
+        isCheckpointSession ? "lưu ý bổ sung thêm phần này ở các buổi sau nhé!" : "bổ sung thêm chỗ này là hoàn chỉnh luôn!"
+      }</p>\`
+     + Bài còn thiếu nhiều (<60đ): \`<p>Thầy thấy con đã dựng sẵn khung chính và chuẩn bị các phần cơ bản, nhưng phần xử lý logic chính vẫn còn để trống. ${
+        isCheckpointSession
+          ? "Con ôn kỹ lại phần kiến thức này cho các buổi học tiếp theo nhé, vướng chỗ nào cứ nhắn thầy chỉ thêm!"
+          : "Con xem lại bài buổi học rồi làm nốt nhé, vướng chỗ nào cứ nhắn thầy chỉ thêm!"
+      }</p>\`
 
 ### ĐỀ BÀI & PHẠM VI KIẾN THỨC:
 - Tiêu đề bài tập: ${rubric.assignmentTitle}
@@ -671,7 +776,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
 {
   "anonymousId": "${anonymousId}",
   "suggestedDecision": "GRADE",
-  "feedbackHtml": "<p>Nhận xét tổng quan cho ${anonymousId}...</p><ul><li><strong>Điểm tốt:</strong> ...</li><li><strong>Cần cải thiện:</strong> ...</li></ul>",
+  "feedbackHtml": "<p>Con làm tốt phần ... Tuy nhiên còn thiếu ... — con bổ sung thêm chỗ này cho hoàn chỉnh nhé!</p>",
   "criteriaGrades": [
     {
       "criterionId": "CRIT_01",
@@ -793,8 +898,13 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
       const responseSchema = buildHomeworkGradeResponseSchema(rubric);
       const model = getGeminiModel(undefined, undefined, undefined, responseSchema);
 
+      const teacherCallName =
+        extractTeacherCallName(fullName) || String(fullName || "").normalize("NFC").trim();
+      const escapedTeacherCallName = escapeHtmlForFeedbackText(teacherCallName);
       const replaceAnon = (text: string) =>
-        String(text || "").replace(new RegExp(anonymousId, "g"), fullName);
+        String(text || "").replaceAll(anonymousId, () => fullName);
+      const replaceAnonForFeedback = (text: string) =>
+        String(text || "").replaceAll(anonymousId, () => escapedTeacherCallName);
 
       const criterionMaxById = new Map(
         rubric.criteria.map((c) => [c.criterionId, Number(c.maxPoints)])
@@ -834,7 +944,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
                 .map((c) => c.criterionId)
                 .join(", ")}).\n- MỖI phần tử trong "criteriaGrades" BẮT BUỘC có trường số "earnedPoints" (${
                 allIntegerMax ? "số nguyên " : ""
-              }từ 0 đến maxPoints), "evidenceSnippet" không rỗng, và "deductionReason" không rỗng khi earnedPoints < maxPoints.\n- Trường "feedbackHtml" BẮT BUỘC khác rỗng bằng HTML an toàn (<p>, <ul>, <li>, <strong>, <code>).`;
+              }từ 0 đến maxPoints), "evidenceSnippet" không rỗng, và "deductionReason" không rỗng khi earnedPoints < maxPoints.\n- Trường "feedbackHtml" BẮT BUỘC khác rỗng, ngắn gọn 2–4 câu theo giọng thầy chấm cho trò (xưng "thầy", gọi "con", HTML an toàn <p>, <code>, <strong>).`;
 
         const contentParts: any[] = [attemptPrompt];
         if (Array.isArray(parsed.inlineDataParts) && parsed.inlineDataParts.length > 0) {
@@ -919,7 +1029,10 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
           break;
         }
 
-        const rawFeedbackHtml = replaceAnon(String(candidateJson?.feedbackHtml || "").trim());
+        const rawFeedbackHtml = polishTeacherFeedbackHtml(
+          replaceAnonForFeedback(String(candidateJson?.feedbackHtml || "").trim()),
+          escapedTeacherCallName
+        );
         const candidateFeedbackHtml = sanitizeFeedbackHtml(rawFeedbackHtml);
         if (!candidateFeedbackHtml) {
           lastValidationError =

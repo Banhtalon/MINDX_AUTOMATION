@@ -36,6 +36,13 @@ async function main() {
   const { computeAdminClassAudits } = await import(
     "../src/lib/admin-center/admin-lms-scanner"
   );
+  const {
+    HomeworkAiGrader,
+    extractTeacherCallName,
+    polishTeacherFeedbackHtml,
+    sanitizeFeedbackHtml,
+  } = await import("../src/lib/gemini/homework-grader");
+  const geminiClientMod = await import("../src/lib/gemini/client");
   const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
   const { authService } = await import("../src/lib/playwright/auth");
@@ -1373,7 +1380,206 @@ async function main() {
     assert.ok(panelSrc.includes("🔁 Chờ HV nộp lại"), "UI phải hiện rõ nhãn Chờ HV nộp lại");
     console.log("  -> [RESUB-10] PASS (UI REDO-lock guard & amber badge verified)");
 
-    console.log("\n✅ TOÀN BỘ 10/10 NHÓM KIỂM THỬ RE_SUBMITTED + #tabpanel-3 + REDO-LOCK (v3.9.7+) PASS!");
+    // =========================================================================
+    // [RESUB-11] Concise teacher-to-student homework feedback tone, call name & polish
+    // =========================================================================
+    assert.equal(extractTeacherCallName("Nguyễn Tuấn Kiệt"), "Tuấn Kiệt");
+    assert.equal(extractTeacherCallName("Võ Nguyễn Bảo Anh"), "Bảo Anh");
+    assert.equal(extractTeacherCallName("Hoàng Long"), "Hoàng Long");
+    assert.equal(extractTeacherCallName("võ nguyễn bảo anh"), "Bảo Anh");
+    assert.equal(extractTeacherCallName("nguyễn đỗ ánh"), "Đỗ Ánh");
+    assert.equal(extractTeacherCallName("NGUYỄN ĐỖ ÁNH"), "Đỗ Ánh");
+    assert.equal(extractTeacherCallName("NGUYE\u0302\u0303N \u0110O\u0302\u0303 A\u0301NH"), "Đỗ Ánh");
+    assert.equal(extractTeacherCallName("An"), "An");
+    assert.equal(extractTeacherCallName("   "), "");
+
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Thầy/cô đã kiểm tra bài của con, thầy/Cô và THẦY/CÔ rất khen!</p>", "Tuấn Kiệt"),
+      "<p>Thầy đã kiểm tra bài của con, thầy và THẦY rất khen!</p>"
+    );
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Chào bạn <strong>Tuấn Kiệt</strong>, bạn <em>Tuấn Kiệt</em> chơi với bạn bè và làm bài tốt!</p>", "Tuấn Kiệt"),
+      "<p>Chào <strong>Tuấn Kiệt</strong>, <em>Tuấn Kiệt</em> chơi với bạn bè và làm bài tốt!</p>"
+    );
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Bạn Hoàng Long đã làm xong bài rồi nhé.</p>", "Hoàng Long"),
+      "<p>Hoàng Long đã làm xong bài rồi nhé.</p>"
+    );
+    // W1 regression guards: case-sensitive on name + plural/group determiners preserved + NFD normalized
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Thầy thấy bạn đạt 80 điểm ở bài này rồi!</p>", "Đạt"),
+      "<p>Thầy thấy bạn đạt 80 điểm ở bài này rồi!</p>",
+      "W1: không được xóa 'bạn' trước động từ thường 'đạt' khi tên học sinh là 'Đạt'"
+    );
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Thầy khen bạn Đạt làm bài rất gọn!</p>", "Đạt"),
+      "<p>Thầy khen Đạt làm bài rất gọn!</p>"
+    );
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Con và các bạn An làm rất tốt!</p>", "An"),
+      "<p>Con và các bạn An làm rất tốt!</p>",
+      "W1: không được xóa 'bạn' trong cụm số nhiều 'các bạn An'"
+    );
+    assert.equal(
+      polishTeacherFeedbackHtml("<p>Thầy khen ba\u0323n A\u0301nh làm bài tốt!</p>", "Ánh"),
+      "<p>Thầy khen Ánh làm bài tốt!</p>",
+      "N1: chuẩn hóa NFD -> NFC trước khi polish"
+    );
+    // W3 direct sanitizeFeedbackHtml guard including slash-separated event handler
+    assert.equal(
+      sanitizeFeedbackHtml('<p onclick="evil()">Hi</p><img/src=x/onerror=alert(1)>'),
+      "<p>Hi</p><img/src=x>",
+      "W3: sanitizeFeedbackHtml phải xóa cả onclick lẫn /onerror="
+    );
+
+    // Mock Gemini client directly (real end-to-end gradeSingleSubmission path, no silent fallback)
+    const tonePyPath = path.join(tmpRoot, "tone_sample.py");
+    fs.writeFileSync(tonePyPath, "def move():\n    return True\n", "utf8");
+    const toneRubric: any = {
+      rubricId: "TONE_TEST_HW_01",
+      assignmentTitle: "BTVN 1 - Hàm cơ bản",
+      assignmentPrompt: "Viết hàm move() trả về True.",
+      maxTotalScore: 100,
+      criteria: [
+        {
+          criterionId: "C1",
+          name: "Viết hàm move()",
+          maxPoints: 100,
+          description: "Định nghĩa đúng hàm move()",
+          expectedSnippetOrConcept: "def move()",
+        },
+      ],
+    };
+    const capturedTonePrompts: string[] = [];
+    const capturedToneSchemas: any[] = [];
+    const toneGeminiClient = geminiClientMod.getGeminiClient();
+    const origGetGenerativeModel = toneGeminiClient.getGenerativeModel.bind(toneGeminiClient);
+    (toneGeminiClient as any).getGenerativeModel = (params: any) => {
+      capturedToneSchemas.push(params?.generationConfig?.responseSchema);
+      return {
+        generateContent: async (parts: any[]) => {
+          capturedTonePrompts.push(String(Array.isArray(parts) ? parts[0] || "" : parts || ""));
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  anonymousId: "STUDENT_01",
+                  suggestedDecision: "GRADE",
+                  feedbackHtml:
+                    '<p onclick="evil()">Thầy/cô khen bạn STUDENT_01 viết <code>move()</code> gọn! Giữ phong độ nhé!</p><script>alert(1)</script>',
+                  criteriaGrades: [
+                    {
+                      criterionId: "C1",
+                      criterionName: "Viết hàm move()",
+                      earnedPoints: 100,
+                      maxPoints: 100,
+                      evidenceSnippet: "STUDENT_01 viết: def move(): return True",
+                      deductionReason: "Đạt tối đa",
+                    },
+                  ],
+                }),
+            },
+          };
+        },
+      };
+    };
+
+    try {
+      // (a) Regular homework (isCheckpoint: false)
+      const toneRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: testClassId,
+          classCode: testClassId,
+          sessionId: `${testClassId}_SESS_01`,
+          studentId: "STU_GI38_TONE_TEST",
+          fullName: "Nguyễn Tuấn Kiệt",
+          submissionId: "SUB_TONE_TEST_01",
+          originalFileName: "tone_sample.py",
+          localFilePath: tonePyPath,
+        },
+        toneRubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: false, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(toneRes.status, "WAITING_APPROVAL");
+      assert.equal(toneRes.calculatedScore, 100);
+      assert.equal(capturedTonePrompts.length, 1, "Mock Gemini phải được gọi đúng 1 lần");
+      assert.ok(capturedTonePrompts[0].includes('Luôn xưng **"thầy"**, gọi học sinh là **"con"**'));
+      assert.ok(capturedTonePrompts[0].includes("2–4 câu"));
+      assert.ok(capturedTonePrompts[0].includes("bổ sung/sửa nộp lại"), "BTVN thường được phép nhắc sửa nộp lại");
+      assert.ok(!capturedTonePrompts[0].includes("Tuấn Kiệt"), "Prompt không được rò PII tên học sinh");
+      assert.ok(!capturedTonePrompts[0].includes("Nguyễn Tuấn Kiệt"), "Prompt không được rò PII họ tên học sinh");
+      assert.ok(
+        String(capturedToneSchemas[0]?.properties?.feedbackHtml?.description || "").includes("2–4 câu"),
+        "responseSchema feedbackHtml.description phải nhắc giới hạn 2–4 câu"
+      );
+      assert.equal(
+        toneRes.feedbackHtml,
+        "<p>Thầy khen Tuấn Kiệt viết <code>move()</code> gọn! Giữ phong độ nhé!</p>",
+        `feedbackHtml phải chuẩn xưng hô thầy-trò, gọi tên ngắn và lọc XSS: ${toneRes.feedbackHtml}`
+      );
+      assert.equal(
+        toneRes.criteriaGrades[0]?.evidenceSnippet,
+        "Nguyễn Tuấn Kiệt viết: def move(): return True",
+        "evidenceSnippet chi tiết vẫn giữ nguyên họ tên đầy đủ"
+      );
+
+      // (b) W2: Checkpoint (isCheckpoint: true) must NOT instruct student to resubmit
+      await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: testClassId,
+          classCode: testClassId,
+          sessionId: `${testClassId}_SESS_05`,
+          studentId: "STU_GI38_TONE_CP",
+          fullName: "Nguyễn Tuấn Kiệt",
+          submissionId: "SUB_TONE_TEST_CP",
+          originalFileName: "tone_sample.py",
+          localFilePath: tonePyPath,
+        },
+        toneRubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: true, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(capturedTonePrompts.length, 2);
+      assert.ok(
+        capturedTonePrompts[1].includes("bị khóa nộp lại trên LMS"),
+        "W2: Prompt Checkpoint phải nhắc rõ không yêu cầu học sinh nộp lại"
+      );
+      assert.equal(
+        capturedTonePrompts[1].includes("bổ sung/sửa nộp lại"),
+        false,
+        "W2: Prompt Checkpoint tuyệt đối không được nhắc bổ sung/sửa nộp lại"
+      );
+
+      // (c) W3: Special characters in fullName ($&, <, >) must be safely escaped without $& expansion
+      const specialNameRes = await HomeworkAiGrader.gradeSingleSubmission(
+        {
+          classId: testClassId,
+          classCode: testClassId,
+          sessionId: `${testClassId}_SESS_01`,
+          studentId: "STU_GI38_TONE_SPECIAL",
+          fullName: "Nguyễn $& <B>",
+          submissionId: "SUB_TONE_TEST_SPECIAL",
+          originalFileName: "tone_sample.py",
+          localFilePath: tonePyPath,
+        },
+        toneRubric,
+        { anonymousId: "STUDENT_01", isCheckpoint: false, gradingMode: "ENCOURAGING" }
+      );
+      assert.equal(
+        specialNameRes.feedbackHtml,
+        "<p>Thầy khen $&amp; &lt;B&gt; viết <code>move()</code> gọn! Giữ phong độ nhé!</p>",
+        `W3: tên chứa $& và <B> phải được escape HTML an toàn & không bung STUDENT_01: ${specialNameRes.feedbackHtml}`
+      );
+      assert.equal(
+        specialNameRes.criteriaGrades[0]?.evidenceSnippet,
+        "Nguyễn $& <B> viết: def move(): return True",
+        "W3: evidenceSnippet không được bung $& thành STUDENT_01"
+      );
+    } finally {
+      (toneGeminiClient as any).getGenerativeModel = origGetGenerativeModel;
+    }
+    console.log("  -> [RESUB-11] PASS (Concise teacher-to-student feedback tone, call-name, W1/W2/W3 & polish)");
+
+    console.log("\n✅ TOÀN BỘ 11/11 NHÓM KIỂM THỬ RE_SUBMITTED + #tabpanel-3 + REDO-LOCK + TONE (v3.9.7+) PASS!");
   } finally {
     if (mockBrowser) {
       await mockBrowser.close().catch(() => {});
