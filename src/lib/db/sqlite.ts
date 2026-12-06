@@ -1367,7 +1367,7 @@ export const homeworkSubmissionRepo = {
 
       const compositeHash = computeHomeworkContentHash(record);
       if (anyContentChanged && (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)) {
-        targetStatus = "WAITING_APPROVAL";
+        targetStatus = record.status === "PENDING" ? "PENDING" : "WAITING_APPROVAL";
         targetHash = "";
         targetVerifiedAt = null;
       }

@@ -356,6 +356,7 @@ export class SubmissionDownloader {
         displayOriginalFileName: string;
         isDatasetOnlyMistake: boolean;
         taskIndex?: number;
+        taskStatus?: string;
       }> = [];
 
       const dbRoster =
@@ -441,6 +442,7 @@ export class SubmissionDownloader {
             displayOriginalFileName,
             isDatasetOnlyMistake: classified.isDatasetOnlyMistake,
             taskIndex: typeof task.taskIndex === "number" ? task.taskIndex : undefined,
+            taskStatus: task.status,
           });
         }
       }
@@ -708,11 +710,17 @@ export class SubmissionDownloader {
             parsedContent = parseSubmissionFile(safeFilePath);
           }
 
-          // Preserve existing grading state if already APPROVED or VERIFIED with identical fileHash
+          // Preserve existing grading state if already APPROVED or VERIFIED with identical fileHash,
+          // unless the student was previously marked REDO (VERIFIED) and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
+          const wasRedoNowResubmitted =
+            existingSub?.status === "VERIFIED" &&
+            existingSub?.decision === "REDO" &&
+            cand.taskStatus === "SUBMITTED_UNGRADED";
           const preserveApproved =
-            existingSub &&
-            (existingSub.status === "APPROVED" || existingSub.status === "VERIFIED") &&
-            existingSub.fileHash === fileHash &&
+            Boolean(existingSub) &&
+            !wasRedoNowResubmitted &&
+            (existingSub!.status === "APPROVED" || existingSub!.status === "VERIFIED") &&
+            existingSub!.fileHash === fileHash &&
             parsedContent.parseStatus === "PARSED";
 
           homeworkSubmissionRepo.upsert({
@@ -726,38 +734,42 @@ export class SubmissionDownloader {
             parseStatus: parsedContent.parseStatus,
             parseErrorReason: parsedContent.parseErrorReason,
             criteriaGradesJson: preserveApproved
-              ? existingSub.criteriaGradesJson
-              : existingSub?.fileHash === fileHash
+              ? existingSub!.criteriaGradesJson
+              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
               ? existingSub?.criteriaGradesJson || "[]"
               : "[]",
             calculatedScore: preserveApproved
-              ? existingSub.calculatedScore
-              : existingSub?.fileHash === fileHash
+              ? existingSub!.calculatedScore
+              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
               ? existingSub?.calculatedScore ?? 0
               : 0,
             teacherOverrideScore: preserveApproved
-              ? existingSub.teacherOverrideScore
-              : existingSub?.fileHash === fileHash
+              ? existingSub!.teacherOverrideScore
+              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
               ? existingSub?.teacherOverrideScore ?? null
               : null,
             decision: preserveApproved
-              ? existingSub.decision
-              : existingSub?.decision || "GRADE",
+              ? existingSub!.decision
+              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              ? existingSub?.decision || "GRADE"
+              : "GRADE",
             feedbackHtml: preserveApproved
-              ? existingSub.feedbackHtml
-              : existingSub?.fileHash === fileHash
+              ? existingSub!.feedbackHtml
+              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
               ? existingSub?.feedbackHtml || ""
               : "",
-            contentHash: preserveApproved ? existingSub.contentHash : "",
+            contentHash: preserveApproved ? existingSub!.contentHash : "",
             status:
               parsedContent.parseStatus === "PARSE_ERROR"
                 ? "PENDING"
                 : preserveApproved
-                ? existingSub.status
-                : existingSub?.status === "WAITING_APPROVAL" && existingSub.fileHash === fileHash
+                ? existingSub!.status
+                : !wasRedoNowResubmitted &&
+                  existingSub?.status === "WAITING_APPROVAL" &&
+                  existingSub.fileHash === fileHash
                 ? "WAITING_APPROVAL"
                 : "PENDING",
-            verifiedAt: preserveApproved ? existingSub.verifiedAt : null,
+            verifiedAt: preserveApproved ? existingSub!.verifiedAt : null,
             errorMessage: parsedContent.parseErrorReason,
           });
 

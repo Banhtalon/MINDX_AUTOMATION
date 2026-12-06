@@ -26,7 +26,7 @@ import {
 } from "../playwright/auth";
 import { LmsHelpers } from "../playwright/lms-helpers";
 import { createNetworkInterceptor } from "../playwright/network-interceptor";
-import { ScoreScraper } from "../playwright/scrape-scores";
+import { isLmsSubmittedStatus, ScoreScraper } from "../playwright/scrape-scores";
 import { SELECTORS } from "../playwright/selectors";
 import type { RemoteTeachingScoreRow } from "../playwright/teaching-report-card-sync";
 import { redactSecrets, sanitizeErrorMessage } from "../security/secret-redactor";
@@ -1867,10 +1867,10 @@ export function computeAdminClassAudits(
       for (const stu of activeLmsStudents) {
         const subs = subsByStudentLesson.get(`${stu.id}::${lesson.id}`) || [];
         const hasAnySubmitted = subs.some((s) => {
-          const st = String(s?.status || "").toUpperCase();
+          const st = String(s?.status || "").trim().toUpperCase();
           return (
             st === "MARKED" ||
-            st === "SUBMITTED" ||
+            isLmsSubmittedStatus(st) ||
             st === "REDO" ||
             hasSubmissionUploadEvidence(s)
           );
@@ -1887,12 +1887,15 @@ export function computeAdminClassAudits(
           }
           continue;
         }
-        const statuses = targetList.map((s) => String(s?.status || "").toUpperCase());
+        const statuses = targetList.map((s) => String(s?.status || "").trim().toUpperCase());
         const hasMarked = statuses.some((st) => st === "MARKED");
         const hasRedo = statuses.some((st) => st === "REDO");
         const ungradedSubsInCell = targetList.filter((s) => {
-          const st = String(s?.status || "").toUpperCase();
-          return st === "SUBMITTED" || (st === "IN_PROGRESS" && hasSubmissionUploadEvidence(s));
+          const st = String(s?.status || "").trim().toUpperCase();
+          return (
+            isLmsSubmittedStatus(st) ||
+            (st === "IN_PROGRESS" && hasSubmissionUploadEvidence(s))
+          );
         });
 
         if (ungradedSubsInCell.length > 0) {
@@ -2457,10 +2460,10 @@ export function computeAdminClassAudits(
             );
           });
           return !subs.some((s) => {
-            const st = String(s?.status || "").toUpperCase();
+            const st = String(s?.status || "").trim().toUpperCase();
             return (
               st === "MARKED" ||
-              st === "SUBMITTED" ||
+              isLmsSubmittedStatus(st) ||
               st === "REDO" ||
               hasSubmissionUploadEvidence(s)
             );

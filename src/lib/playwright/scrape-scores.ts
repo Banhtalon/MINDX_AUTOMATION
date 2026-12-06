@@ -147,6 +147,11 @@ export interface ExtractReportCardSnapshotParams {
   scrapedAt?: string;
 }
 
+export function isLmsSubmittedStatus(rawStatus: unknown): boolean {
+  const st = String(rawStatus || "").trim().toUpperCase();
+  return st === "SUBMITTED" || st === "RE_SUBMITTED" || st === "RESUBMITTED";
+}
+
 function safeRound2Val(val: number): number {
   if (typeof round2 === "function") {
     return round2(val);
@@ -1506,8 +1511,8 @@ export class ScoreScraper {
 
             const quizScoreVal =
               quizSub &&
-              (quizSub.status === "MARKED" ||
-                (quizSub.status === "SUBMITTED" && (quizSub.submittedCount ?? 0) > 0)) &&
+              (String(quizSub.status || "").toUpperCase() === "MARKED" ||
+                (isLmsSubmittedStatus(quizSub.status) && (quizSub.submittedCount ?? 0) > 0)) &&
               typeof quizSub.score === "number" &&
               !Number.isNaN(quizSub.score)
                 ? quizSub.score
@@ -1557,7 +1562,10 @@ export class ScoreScraper {
                   }
                 } else if (pStatus === "REDO") {
                   hasRedo = true;
-                } else if (pStatus === "SUBMITTED" || (pStatus === "IN_PROGRESS" && isSubmitted)) {
+                } else if (
+                  isLmsSubmittedStatus(pStatus) ||
+                  (pStatus === "IN_PROGRESS" && isSubmitted)
+                ) {
                   hasSubmittedUngraded = true;
                 }
               }
@@ -1624,7 +1632,10 @@ export class ScoreScraper {
                 } else if (pStatus === "REDO") {
                   taskStatus = "REDO_REQUESTED";
                   taskScore = typeof pSub.score === "number" ? pSub.score : null;
-                } else if (pStatus === "SUBMITTED" || (pStatus === "IN_PROGRESS" && isTaskSubmitted)) {
+                } else if (
+                  isLmsSubmittedStatus(pStatus) ||
+                  (pStatus === "IN_PROGRESS" && isTaskSubmitted)
+                ) {
                   taskStatus = "SUBMITTED_UNGRADED";
                 }
                 const catStr = String(pSub.category || "").trim().toUpperCase() || `PRACTICE_TASK${pIdx + 1}`;
@@ -2224,7 +2235,7 @@ export class ScoreScraper {
       if (
         quizSub &&
         (String(quizSub.status || "").toUpperCase() === "MARKED" ||
-          (String(quizSub.status || "").toUpperCase() === "SUBMITTED" &&
+          (isLmsSubmittedStatus(quizSub.status) &&
             (quizSub.submittedCount ?? 0) > 0)) &&
         typeof quizSub.score === "number" &&
         Number.isFinite(quizSub.score)
@@ -2255,7 +2266,10 @@ export class ScoreScraper {
           }
           const isSubmitted = (pSub?.submittedCount ?? 0) > 0 || hasSubmittedTime || hasAtts;
           if (pStatus === "REDO") hasRedo = true;
-          else if (pStatus === "SUBMITTED" || (pStatus === "IN_PROGRESS" && isSubmitted)) {
+          else if (
+            isLmsSubmittedStatus(pStatus) ||
+            (pStatus === "IN_PROGRESS" && isSubmitted)
+          ) {
             hasSubmittedUngraded = true;
           }
         }
@@ -2796,7 +2810,7 @@ export class ScoreScraper {
             const theoryRaw =
               quizSub &&
               (String(quizSub.status || "").toUpperCase() === "MARKED" ||
-                (String(quizSub.status || "").toUpperCase() === "SUBMITTED" &&
+                (isLmsSubmittedStatus(quizSub.status) &&
                   (quizSub.submittedCount ?? 0) > 0)) &&
               typeof quizSub.score === "number" &&
               Number.isFinite(quizSub.score)
@@ -3310,7 +3324,7 @@ export class ScoreScraper {
       clean === "-" ||
       clean === "--" ||
       clean === "—" ||
-      lower.includes("chưa nộp") ||
+      (lower.includes("chưa nộp") && !lower.includes("chưa nộp lại")) ||
       lower.includes("not submitted") ||
       lower.includes("no submission") ||
       lower.includes("unsubmitted")
@@ -3330,8 +3344,12 @@ export class ScoreScraper {
     if (
       lower.includes("làm lại") ||
       lower.includes("redo") ||
+      lower.includes("chưa nộp lại") ||
+      /(?:yêu cầu|cần|đề nghị)[^.\n]*nộp lại/.test(lower) ||
       lower.includes("not resubmitted") ||
-      lower.includes("resubmit")
+      lower.includes("not re-submitted") ||
+      lower.includes("not re_submitted") ||
+      (/\bre[-_]?submit\b/.test(lower) && !/\bre[-_]?submitted\b/.test(lower))
     ) {
       return {
         columnId,
@@ -3351,12 +3369,14 @@ export class ScoreScraper {
       : undefined;
     const textWithoutSubmissionRatio = clean.replace(/\(\d+\s*\/\s*[1-9]\)/g, " ");
 
-    // 3. SUBMITTED_UNGRADED (explicit "chưa chấm" / "ungraded" or submission ratio (0/1) takes priority over any trailing 0/100 text)
+    // 3. SUBMITTED_UNGRADED (explicit "chưa chấm" / "ungraded" / "resubmitted" / "re_submitted" / "nộp lại" or submission ratio (0/1) takes priority over any trailing 0/100 text)
     if (
       lower.includes("chưa chấm") ||
       lower.includes("ungraded") ||
       lower.includes("not marked") ||
       lower.includes("unmarked") ||
+      /\bre[-_]?submitted\b/.test(lower) ||
+      lower.includes("nộp lại") ||
       (submissionRatioMatch &&
         parseInt(submissionRatioMatch[1], 10) === 0 &&
         parseInt(submissionRatioMatch[2], 10) > 0 &&

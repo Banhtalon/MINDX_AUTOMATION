@@ -2644,8 +2644,9 @@ export default function CheckpointGraderPanel({
                             <span className="inline-flex items-center gap-1.5">
                               <UserX className="w-3.5 h-3.5 shrink-0" />
                               <span>
-                                Nghỉ / Chưa nộp bài thực hành Checkpoint — Hệ thống tự động bỏ qua
-                                (không chấm 0đ)
+                                {isCheckpointTarget
+                                  ? "Nghỉ / Chưa nộp bài thực hành Checkpoint — Hệ thống tự động bỏ qua (không chấm 0đ)"
+                                  : "Nghỉ / Chưa nộp bài thực hành BTVN — Hệ thống tự động bỏ qua (không chấm 0đ)"}
                               </span>
                             </span>
                           </td>
