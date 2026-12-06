@@ -56,6 +56,7 @@ export interface GradeWorkerBatchResult {
   savedCount: number;
   verifiedCount: number;
   failedCount: number;
+  skippedRedoLockedCount?: number;
   results: GradeWorkerItemResult[];
 }
 
@@ -246,6 +247,7 @@ export class HomeworkGradeWorker {
     const matrixNormNameCounts = new Map<string, number>();
     const taskIndexBySubmissionId = new Map<string, number>();
     const rawAttachmentsBySubmissionId = new Map<string, string[]>();
+    const redoLockedSubIds = new Set<string>();
     const otherColSubIds = new Set<string>();
     let deferredMatrixError: string | null = null;
 
@@ -309,7 +311,8 @@ export class HomeworkGradeWorker {
                 continue;
               }
               // Scope dual-task metadata strictly to the target column
-              if (Array.isArray(cellVal?.practiceTasks)) {
+              const canTrackTargetRedoLock = !deferredMatrixError && Boolean(resolvedTargetColId);
+              if (Array.isArray(cellVal?.practiceTasks) && cellVal.practiceTasks.length > 0) {
                 for (const pt of cellVal.practiceTasks) {
                   if (pt?.submissionId) {
                     const sid = String(pt.submissionId).trim();
@@ -319,10 +322,19 @@ export class HomeworkGradeWorker {
                     if (Array.isArray(pt.attachments) && pt.attachments.length > 0) {
                       rawAttachmentsBySubmissionId.set(sid, pt.attachments);
                     }
+                    if (canTrackTargetRedoLock && pt.status === "REDO_REQUESTED") {
+                      redoLockedSubIds.add(sid);
+                    }
                   }
                 }
-              } else if (cellVal?.submissionId && Array.isArray(cellVal?.attachments) && cellVal.attachments.length > 0) {
-                rawAttachmentsBySubmissionId.set(String(cellVal.submissionId).trim(), cellVal.attachments);
+              } else if (cellVal?.submissionId) {
+                const sid = String(cellVal.submissionId).trim();
+                if (Array.isArray(cellVal?.attachments) && cellVal.attachments.length > 0) {
+                  rawAttachmentsBySubmissionId.set(sid, cellVal.attachments);
+                }
+                if (canTrackTargetRedoLock && cellVal.status === "REDO_REQUESTED") {
+                  redoLockedSubIds.add(sid);
+                }
               }
             }
           }
@@ -353,11 +365,40 @@ export class HomeworkGradeWorker {
         .filter((r) => !otherColSubIds.has(r.submissionId));
     }
 
-    const actionable = candidates.filter(
+    const rawActionable = candidates.filter(
       (r) =>
         r.status === "APPROVED" ||
         (r.status === "FAILED" && Boolean(r.contentHash))
     );
+
+    // In batch mode (no explicit submissionId), skip submissions that are still locked in REDO on LMS
+    // (Not resubmitted) when decision is GRADE, because MindX LMS disables the MARK radio until the
+    // student submits a new attempt (RE_SUBMITTED). Single-item push still checks live LMS modal directly.
+    const skippedRedoLockedInBatch: HomeworkSubmissionRecord[] = [];
+    const actionable =
+      options.submissionId || deferredMatrixError
+        ? rawActionable
+        : rawActionable.filter((r) => {
+            const dec: "GRADE" | "REDO" = r.decision === "REDO" ? "REDO" : "GRADE";
+            if (dec === "GRADE" && redoLockedSubIds.has(r.submissionId)) {
+              skippedRedoLockedInBatch.push(r);
+              return false;
+            }
+            return true;
+          });
+
+    if (skippedRedoLockedInBatch.length > 0) {
+      jobLogRepo.add({
+        jobId,
+        jobType: "SAVE_HOMEWORK_GRADES",
+        classId,
+        sessionId,
+        level: "INFO",
+        message: `Bỏ qua ${skippedRedoLockedInBatch.length} bài đang bị MindX LMS khóa Chấm điểm (trạng thái Yêu cầu làm lại - chờ học viên nộp lại): ${skippedRedoLockedInBatch
+          .map((r) => r.submissionId)
+          .join(", ")}.`,
+      });
+    }
 
     if (actionable.length === 0) {
       jobLogRepo.add({
@@ -366,7 +407,10 @@ export class HomeworkGradeWorker {
         classId,
         sessionId,
         level: "WARN",
-        message: "Không có bài nộp nào ở trạng thái ĐÃ DUYỆT (APPROVED) để lưu điểm lên LMS.",
+        message:
+          skippedRedoLockedInBatch.length > 0
+            ? `Các bài chờ lưu đều đang bị MindX LMS khóa Chấm điểm vì ở trạng thái Yêu cầu làm lại (chờ học viên nộp lại).`
+            : "Không có bài nộp nào ở trạng thái ĐÃ DUYỆT (APPROVED) để lưu điểm lên LMS.",
       });
       return {
         classId,
@@ -376,6 +420,7 @@ export class HomeworkGradeWorker {
         savedCount: 0,
         verifiedCount: 0,
         failedCount: 0,
+        skippedRedoLockedCount: skippedRedoLockedInBatch.length,
         results: [],
       };
     }
@@ -396,7 +441,135 @@ export class HomeworkGradeWorker {
       await authService.ensureAuthenticated("LMS");
       await LmsHelpers.openClassDrawer(page, classCode);
       await LmsHelpers.switchDrawerTab(page, SELECTORS.tabs.grading);
-      await page.waitForTimeout?.(800);
+      await interceptor.dismissForbiddenToast();
+
+      const scanLmsTabPanel3Rows = async (
+        rootLoc: any
+      ): Promise<
+        Array<{ idx: number; startText: string; firstLineText: string; cellCount: number }>
+      > => {
+        if (typeof rootLoc?.evaluate !== "function") return [];
+        if (
+          typeof rootLoc?.count === "function" &&
+          (await rootLoc.count().catch(() => 0)) === 0
+        ) {
+          return [];
+        }
+        return rootLoc
+          .evaluate(
+            (rootEl: Element) => {
+              rootEl
+                .querySelectorAll("[data-mindx-sub-row-idx]")
+                .forEach((el) => el.removeAttribute("data-mindx-sub-row-idx"));
+              const expandSel =
+                'svg[data-testid="ExpandMoreIcon"], svg[data-testid="ExpandLessIcon"]';
+              const candidates = Array.from(rootEl.querySelectorAll("div"));
+              const out: Array<{
+                idx: number;
+                startText: string;
+                firstLineText: string;
+                cellCount: number;
+              }> = [];
+              for (const el of candidates) {
+                if (
+                  el.children.length >= 2 &&
+                  Boolean(el.children[0].querySelector(expandSel)) &&
+                  !el.children[1].querySelector(expandSel)
+                ) {
+                  const idx = out.length;
+                  el.setAttribute("data-mindx-sub-row-idx", String(idx));
+                  const rawStart = (el.children[0].textContent || "").trim();
+                  const rawInner =
+                    ((el.children[0] as HTMLElement).innerText || rawStart || "").trim();
+                  const firstLine =
+                    rawInner
+                      .split(/\r?\n/)
+                      .map((s) => s.trim())
+                      .filter(Boolean)[0] || rawStart;
+                  out.push({
+                    idx,
+                    startText: rawStart,
+                    firstLineText: firstLine,
+                    cellCount: el.children.length,
+                  });
+                }
+              }
+              return out;
+            },
+            undefined,
+            { timeout: 1500 }
+          )
+          .catch(() => []);
+      };
+
+      const waitForTabPanel3Ready = async (waitOpts?: {
+        maxWaitMs?: number;
+        allowTabReload?: boolean;
+      }): Promise<void> => {
+        const drawerLoc = page
+          .locator('div[aria-labelledby="class-detail"], .MuiDrawer-paperAnchorRight')
+          .first();
+        const panel3Loc = drawerLoc.locator("#tabpanel-3").first();
+        const tab3Loc = drawerLoc
+          .locator('#tab-3, [role="tab"]:has-text("Submission"), [role="tab"]:has-text("Chấm bài")')
+          .first();
+        const hasTab3 = (await tab3Loc.count().catch(() => 0)) > 0;
+        const maxWaitMs = waitOpts?.maxWaitMs ?? (hasTab3 ? 9000 : 1500);
+        const pollMs = 300;
+        const startMs = Date.now();
+        const deadline = startMs + maxWaitMs;
+        let reloadedTabOnce = false;
+
+        for (let tick = 0; tick === 0 || Date.now() < deadline; tick++) {
+          if ((process as any).__mindxQueueStopped === true) return;
+          const isPanel3Vis = await panel3Loc.isVisible().catch(() => false);
+          if (hasTab3) {
+            // In tabbed LMS drawer, NEVER fall back to drawerLoc while #tabpanel-3 is hidden,
+            // because hidden sibling tabs (#tabpanel-0/#1/#6) contain <table> and ExpandMoreIcon.
+            if (isPanel3Vis) {
+              const panel3TableCount = await panel3Loc
+                .locator("table tbody tr")
+                .count()
+                .catch(() => 0);
+              if (panel3TableCount > 0) return;
+              const rowsNow = await scanLmsTabPanel3Rows(panel3Loc);
+              if (rowsNow.length > 0) return;
+            }
+          } else {
+            const liveCtx = isPanel3Vis ? panel3Loc : drawerLoc;
+            const legacyCount = await liveCtx.locator("table tbody tr").count().catch(() => 0);
+            if (legacyCount > 0) return;
+            const rowsNow = await scanLmsTabPanel3Rows(liveCtx);
+            if (rowsNow.length > 0) return;
+          }
+
+          if (
+            waitOpts?.allowTabReload &&
+            !reloadedTabOnce &&
+            hasTab3 &&
+            Date.now() - startMs >= 3000
+          ) {
+            reloadedTabOnce = true;
+            await interceptor.dismissForbiddenToast().catch(() => {});
+            const tab0Loc = drawerLoc.locator("#tab-0").first();
+            if ((await tab0Loc.count().catch(() => 0)) > 0) {
+              await tab0Loc.click({ force: true, timeout: 3000 }).catch(() => {});
+              await page.waitForTimeout?.(350);
+            }
+            await tab3Loc.click({ force: true, timeout: 3000 }).catch(() => {});
+            await page.waitForTimeout?.(400);
+            await interceptor.dismissForbiddenToast().catch(() => {});
+            continue;
+          }
+
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0 || typeof page.waitForTimeout !== "function") return;
+          await page.waitForTimeout(Math.min(pollMs, remainingMs));
+        }
+      };
+
+      // Wait until #tabpanel-3 rows actually finish rendering (prevents Item #1 loading race)
+      await waitForTabPanel3Ready({ allowTabReload: true });
       await interceptor.dismissForbiddenToast();
 
       const activeDbStudents =
@@ -534,10 +707,23 @@ export class HomeworkGradeWorker {
             .locator('div[aria-labelledby="class-detail"], .MuiDrawer-paperAnchorRight')
             .first();
           const panel3 = drawer.locator("#tabpanel-3").first();
-          const context = (await panel3.isVisible().catch(() => false)) ? panel3 : drawer;
+          const hasTab3InDrawer =
+            (await drawer
+              .locator(
+                '#tab-3, [role="tab"]:has-text("Submission"), [role="tab"]:has-text("Chấm bài")'
+              )
+              .count()
+              .catch(() => 0)) > 0;
+          const isPanel3VisInitial = await panel3.isVisible().catch(() => false);
+          const context = isPanel3VisInitial ? panel3 : drawer;
 
-          const hasLegacyTable =
-            (await context.locator("table tbody tr").count().catch(() => 0)) > 0;
+          // When the real tabbed LMS drawer (#tab-3) is present, NEVER treat hidden <table>
+          // elements from sibling tabs (#tabpanel-0/#1/#6) as a legacy grading table.
+          const hasLegacyTable = hasTab3InDrawer
+            ? isPanel3VisInitial
+              ? (await panel3.locator("table tbody tr").count().catch(() => 0)) > 0
+              : false
+            : (await context.locator("table tbody tr").count().catch(() => 0)) > 0;
 
           if (!hasLegacyTable) {
             // =========================================================================
@@ -568,34 +754,29 @@ export class HomeworkGradeWorker {
               );
             }
 
-            const tagAndScanLmsRows = async (): Promise<
-              Array<{ idx: number; startText: string; cellCount: number }>
-            > => {
-              return context.evaluate((rootEl: Element) => {
-                rootEl
-                  .querySelectorAll("[data-mindx-sub-row-idx]")
-                  .forEach((el) => el.removeAttribute("data-mindx-sub-row-idx"));
-                const expandSel =
-                  'svg[data-testid="ExpandMoreIcon"], svg[data-testid="ExpandLessIcon"]';
-                const candidates = Array.from(rootEl.querySelectorAll("div"));
-                const out: Array<{ idx: number; startText: string; cellCount: number }> = [];
-                for (const el of candidates) {
-                  if (
-                    el.children.length >= 2 &&
-                    Boolean(el.children[0].querySelector(expandSel)) &&
-                    !el.children[1].querySelector(expandSel)
-                  ) {
-                    const idx = out.length;
-                    el.setAttribute("data-mindx-sub-row-idx", String(idx));
-                    out.push({
-                      idx,
-                      startText: (el.children[0].textContent || "").trim(),
-                      cellCount: el.children.length,
-                    });
-                  }
-                }
-                return out;
-              });
+            const tagAndScanLmsRows = async (): Promise<{
+              liveContext: any;
+              rows: Array<{ idx: number; startText: string; firstLineText: string; cellCount: number }>;
+            }> => {
+              const isPanel3VisNow = await panel3.isVisible().catch(() => false);
+              if (hasTab3InDrawer && !isPanel3VisNow) {
+                return { liveContext: panel3, rows: [] };
+              }
+              const liveContext = isPanel3VisNow ? panel3 : drawer;
+              const rows = await scanLmsTabPanel3Rows(liveContext);
+              return { liveContext, rows };
+            };
+
+            const matchStudentRows = (
+              rows: Array<{ idx: number; startText: string; firstLineText: string; cellCount: number }>
+            ) => {
+              const exact = rows.filter(
+                (r) => normalizeVietnameseName(r.startText) === targetNormName
+              );
+              if (exact.length > 0) return exact;
+              return rows.filter(
+                (r) => normalizeVietnameseName(r.firstLineText) === targetNormName
+              );
             };
 
             const dismissLmsToasts = async () => {
@@ -656,28 +837,33 @@ export class HomeworkGradeWorker {
               allowTabSwitchOnMiss?: boolean;
               errorPrefix?: string;
             }): Promise<{
-              row: { idx: number; startText: string; cellCount: number };
+              row: { idx: number; startText: string; firstLineText: string; cellCount: number };
               rowLocator: any;
               cellLocator: any;
             }> => {
               const errPrefix = locateOpts?.errorPrefix ? `${locateOpts.errorPrefix}: ` : "";
-              let scannedRows = await tagAndScanLmsRows().catch(() => []);
-              let matchingRows = scannedRows.filter(
-                (r) => normalizeVietnameseName(r.startText) === targetNormName
-              );
+              let scanResult = await tagAndScanLmsRows().catch(() => ({
+                liveContext: context,
+                rows: [] as Array<{ idx: number; startText: string; firstLineText: string; cellCount: number }>,
+              }));
+              let matchingRows = matchStudentRows(scanResult.rows);
               if (matchingRows.length === 0 && locateOpts?.allowTabSwitchOnMiss) {
                 await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
                 await LmsHelpers.switchDrawerTab(page, SELECTORS.tabs.grading).catch(() => {});
-                await page.waitForTimeout?.(500);
-                scannedRows = await tagAndScanLmsRows().catch(() => []);
-                matchingRows = scannedRows.filter(
-                  (r) => normalizeVietnameseName(r.startText) === targetNormName
-                );
+                await waitForTabPanel3Ready({
+                  maxWaitMs: hasTab3InDrawer ? 6000 : 1500,
+                  allowTabReload: true,
+                });
+                scanResult = await tagAndScanLmsRows().catch(() => ({
+                  liveContext: context,
+                  rows: [] as Array<{ idx: number; startText: string; firstLineText: string; cellCount: number }>,
+                }));
+                matchingRows = matchStudentRows(scanResult.rows);
               }
 
               if (matchingRows.length === 0) {
                 throw new Error(
-                  `${errPrefix}Không tìm thấy dòng của học viên '${fullName}' (${stuId}) trên bảng Chấm bài (#tabpanel-3) lớp ${classCode}.`
+                  `${errPrefix}Không tìm thấy dòng của học viên '${fullName}' (${stuId}) trên bảng Chấm bài (#tabpanel-3) lớp ${classCode} (đã quét ${scanResult.rows.length} dòng).`
                 );
               }
               if (matchingRows.length > 1) {
@@ -696,10 +882,10 @@ export class HomeworkGradeWorker {
                 );
               }
 
-              const rowLocator = context
+              const rowLocator = scanResult.liveContext
                 .locator(`[data-mindx-sub-row-idx="${matchedRow.idx}"]`)
                 .first();
-              const cellLocator = context
+              const cellLocator = scanResult.liveContext
                 .locator(`[data-mindx-sub-row-idx="${matchedRow.idx}"] > div`)
                 .nth(colIndex + 1);
               return { row: matchedRow, rowLocator, cellLocator };
@@ -776,7 +962,7 @@ export class HomeworkGradeWorker {
               .replace(/\s+/g, " ")
               .trim();
             if (
-              /not\s*submit|chưa\s*nộp|student\s*not\s*submitted|học\s*sinh\s*chưa\s*nộp|no\s*practice|không\s*có\s*bài\s*thực\s*hành/i.test(
+              /not\s*submit|chưa\s*nộp(?!\s*lại)|student\s*not\s*submitted|học\s*sinh\s*chưa\s*nộp(?!\s*lại)|no\s*practice|không\s*có\s*bài\s*thực\s*hành/i.test(
                 preExpandText
               )
             ) {
@@ -1065,7 +1251,19 @@ export class HomeworkGradeWorker {
                 ? await (lmsRadio as any).isDisabled().catch(() => false)
                 : false;
             if (isRadioDisabled) {
+              const radioRedoLoc = lmsDialog
+                .locator(SELECTORS.grading.lmsTabPanel3.radioRedo)
+                .first();
+              const isRedoChecked =
+                decision === "GRADE" && (await radioRedoLoc.count().catch(() => 0)) > 0
+                  ? await radioRedoLoc.isChecked({ timeout: 1500 }).catch(() => false)
+                  : false;
               await page.keyboard?.press?.("Escape").catch(() => {});
+              if (decision === "GRADE" && isRedoChecked) {
+                throw new Error(
+                  `Bài của '${fullName}' đang ở trạng thái 'Yêu cầu làm lại (REDO)' trên MindX LMS và học viên chưa nộp lại, nên LMS khóa chức năng Chấm điểm cho đến khi học viên nộp bài mới.`
+                );
+              }
               throw new Error(
                 `Tùy chọn '${decision}' đang bị khóa (disabled) trên Modal LMS cho '${fullName}'.`
               );
@@ -1425,7 +1623,9 @@ export class HomeworkGradeWorker {
 
             const isVerifyCellTextMatched = (cellText: string): boolean => {
               if (decision === "REDO") {
-                return /redo\s*requested|đã\s*yêu\s*cầu\s*làm\s*lại|làm\s*lại/i.test(cellText);
+                return /redo\s*requested|đã\s*yêu\s*cầu\s*làm\s*lại|làm\s*lại|chưa\s*nộp\s*lại|not\s*resubmitted/i.test(
+                  cellText
+                );
               }
               const scoreRegex = new RegExp(`(^|[^0-9-])${intScore}\\s*\\/\\s*100([^0-9]|$)`, "i");
               return (
@@ -3010,6 +3210,7 @@ export class HomeworkGradeWorker {
         savedCount,
         verifiedCount,
         failedCount,
+        skippedRedoLockedCount: skippedRedoLockedInBatch.length,
         results,
       };
     } catch (err: any) {

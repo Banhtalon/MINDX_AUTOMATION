@@ -30,9 +30,19 @@ async function main() {
   const { GET: getSubmissionsRoute } = await import(
     "../src/app/api/homework-grader/submissions/route"
   );
+  const { POST: approveSubmissionsRoute } = await import(
+    "../src/app/api/homework-grader/approve/route"
+  );
   const { computeAdminClassAudits } = await import(
     "../src/lib/admin-center/admin-lms-scanner"
   );
+  const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
+  const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
+  const { authService } = await import("../src/lib/playwright/auth");
+  const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
+  const { chromium } = await import("playwright");
+
+  let mockBrowser: any = null;
 
   const testClassId = "VT-C4K-GI38-TEST";
   const testTempSubDir = path.join(process.cwd(), "temp_submissions", testClassId);
@@ -687,8 +697,687 @@ async function main() {
     );
     console.log("  -> [RESUB-07] PASS (UI absent label distinguishes BTVN vs Checkpoint)");
 
-    console.log("\n✅ TOÀN BỘ 7/7 NHÓM KIỂM THỬ RE_SUBMITTED (v3.9.7+) PASS!");
+    // =========================================================================
+    // [RESUB-08] SubmissionDownloader batch skips REDO_REQUESTED (explicit single still downloads)
+    //            + POST /api/homework-grader/approve skips REDO_REQUESTED+GRADE in approveAll
+    // =========================================================================
+    scoreMatrixRepo.save(testClassId, matrix);
+    const origDlBatch = (SubmissionDownloader as any).downloadViaPresignedUrl;
+    (SubmissionDownloader as any).downloadViaPresignedUrl = async () =>
+      Buffer.from("print('batch ok')\n", "utf8");
+    try {
+      const pyDualMatrix = structuredClone(matrix);
+      const longPy = pyDualMatrix.rows.find((r: any) => r.fullName === "Hoàng Long")!.cells[lesson1Id];
+      longPy.attachments = ["uploads/1796556104684-long.py"];
+      longPy.practiceTasks![0].attachments = ["uploads/1796556104684-long.py"];
+      const tinPy = pyDualMatrix.rows.find((r: any) => r.fullName === "Ngô Trung Tín")!.cells[lesson1Id];
+      tinPy.attachments = ["uploads/1796554982580-tin.py"];
+      tinPy.practiceTasks![0].attachments = ["uploads/1796554982580-tin.py"];
+      scoreMatrixRepo.save(testClassId, pyDualMatrix);
+
+      // Batch mode MUST download Hoàng Long (SUBMITTED_UNGRADED) and SKIP Ngô Trung Tín (REDO_REQUESTED)
+      const batchDl = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(batchDl.success, true);
+      const batchSubIds = batchDl.items.map((it) => it.submissionId);
+      assert.ok(batchSubIds.includes("6b0b10117d9e9774ce45b896"), "Batch phải tải Hoàng Long (RE_SUBMITTED)");
+      assert.ok(
+        !batchSubIds.includes("6b0b10127d9e9774ce45b8cd"),
+        "Batch phải bỏ qua Ngô Trung Tín (REDO_REQUESTED)"
+      );
+
+      // Explicit single-student download STILL works for Ngô Trung Tín
+      const singleDlTin = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        studentId: "STU_GI38_NGO_TRUNG_TIN",
+        forceScrapeMatrix: false,
+      });
+      assert.equal(singleDlTin.success, true);
+      assert.equal(singleDlTin.items.length, 1);
+      assert.equal(singleDlTin.items[0].submissionId, "6b0b10127d9e9774ce45b8cd");
+
+      // Prepare both as WAITING_APPROVAL with GRADE decision and run approveAll
+      const longDbRec = homeworkSubmissionRepo.findBySubmissionId("6b0b10117d9e9774ce45b896")!;
+      const tinDbRec = homeworkSubmissionRepo.findBySubmissionId("6b0b10127d9e9774ce45b8cd")!;
+      const crit100 = [
+        {
+          criterionId: "C1",
+          criterionName: "Chức năng",
+          earnedPoints: 80,
+          maxPoints: 100,
+          evidenceSnippet: "print('batch ok')",
+          deductionReason: "Tốt",
+        },
+      ];
+      const feedbackLong = "<p>Bài làm của Hoàng Long tốt, đạt 80/100 điểm.</p>";
+      const feedbackTin = "<p>Bài làm của Ngô Trung Tín đạt 80/100 điểm.</p>";
+      homeworkSubmissionRepo.upsert({
+        ...longDbRec,
+        criteriaGradesJson: JSON.stringify(crit100),
+        calculatedScore: 80,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: feedbackLong,
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+        verifiedAt: null,
+        errorMessage: null,
+        _freshlyGraded: true,
+      } as any);
+      homeworkSubmissionRepo.upsert({
+        ...tinDbRec,
+        criteriaGradesJson: JSON.stringify(crit100),
+        calculatedScore: 80,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: feedbackTin,
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+        verifiedAt: null,
+        errorMessage: null,
+        _freshlyGraded: true,
+      } as any);
+
+      const approveReq = new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:3000",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          classId: testClassId,
+          sessionId: `${testClassId}_SESS_01`,
+          lessonId: lesson1Id,
+          lessonKind: "HOMEWORK",
+          approveAll: true,
+          reviewedSubmissions: [
+            {
+              submissionId: longDbRec.submissionId,
+              fileHash: longDbRec.fileHash,
+              feedbackHtml: feedbackLong,
+              decision: "GRADE",
+              teacherOverrideScore: null,
+              criteriaGrades: crit100,
+            },
+            {
+              submissionId: tinDbRec.submissionId,
+              fileHash: tinDbRec.fileHash,
+              feedbackHtml: feedbackTin,
+              decision: "GRADE",
+              teacherOverrideScore: null,
+              criteriaGrades: crit100,
+            },
+          ],
+        }),
+      });
+      const approveRes = await approveSubmissionsRoute(approveReq);
+      assert.equal(approveRes.status, 200);
+      const approveJson = await approveRes.json();
+      assert.equal(approveJson.success, true);
+      assert.deepEqual(approveJson.data.approvedIds, ["6b0b10117d9e9774ce45b896"]);
+      const tinSkipped = approveJson.data.skippedIds.find(
+        (x: any) => x.submissionId === "6b0b10127d9e9774ce45b8cd"
+      );
+      assert.ok(tinSkipped, "approveAll phải bỏ qua Ngô Trung Tín (REDO_REQUESTED + GRADE)");
+      assert.match(tinSkipped.reason, /Yêu cầu làm lại \(REDO\)/i);
+
+      // Switching Ngô Trung Tín to decision="REDO" MUST be approved cleanly by approveAll
+      const feedbackTinRedo = "<p>Con cần hoàn thiện thêm yêu cầu bài tập rồi nộp lại nhé.</p>";
+      homeworkSubmissionRepo.upsert({
+        ...homeworkSubmissionRepo.findBySubmissionId("6b0b10127d9e9774ce45b8cd")!,
+        decision: "REDO",
+        feedbackHtml: feedbackTinRedo,
+        status: "WAITING_APPROVAL",
+      });
+      const approveRedoReq = new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:3000",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          classId: testClassId,
+          sessionId: `${testClassId}_SESS_01`,
+          lessonId: lesson1Id,
+          lessonKind: "HOMEWORK",
+          approveAll: true,
+          reviewedSubmissions: [
+            {
+              submissionId: tinDbRec.submissionId,
+              fileHash: tinDbRec.fileHash,
+              feedbackHtml: feedbackTinRedo,
+              decision: "REDO",
+              teacherOverrideScore: null,
+              criteriaGrades: crit100,
+            },
+          ],
+        }),
+      });
+      const approveRedoRes = await approveSubmissionsRoute(approveRedoReq);
+      const approveRedoJson = await approveRedoRes.json();
+      assert.equal(approveRedoRes.status, 200);
+      assert.ok(
+        approveRedoJson.data.approvedIds.includes("6b0b10127d9e9774ce45b8cd"),
+        "approveAll phải duyệt được khi giáo viên chọn decision=REDO"
+      );
+    } finally {
+      (SubmissionDownloader as any).downloadViaPresignedUrl = origDlBatch;
+    }
+    console.log("  -> [RESUB-08] PASS (Batch download & approveAll handle REDO_REQUESTED cleanly)");
+
+    // =========================================================================
+    // [RESUB-09] Playwright HomeworkGradeWorker:
+    //   9A: Delayed #tabpanel-3 render (1400ms empty -> renders Hoàng Long) -> Item #1 VERIFIED!
+    //   9B: Batch mode skips REDO_REQUESTED+GRADE (Ngô Trung Tín) while verifying Hoàng Long!
+    //   9C: Single push on Ngô Trung Tín with GRADE when LMS disables MARK radio -> clear Vietnamese error!
+    //   9D: Single push on Ngô Trung Tín with REDO -> VERIFIED!
+    // =========================================================================
+    mockBrowser = await chromium.launch({ headless: true });
+    const mockCtx = await mockBrowser.newContext();
+    const mockPage = await mockCtx.newPage();
+
+    const gqlCapturedOps: Array<{ op: string; id: string; score?: string }> = [];
+    await mockPage.route("https://lms-api.mindx.edu.vn/**", async (route: any) => {
+      const postData = route.request().postData() || "{}";
+      const parsed = JSON.parse(postData);
+      const op = String(parsed.operationName || "");
+      const payload = parsed.variables?.payload || {};
+      gqlCapturedOps.push({ op, id: String(payload.id || ""), score: payload.score });
+      if (op === "MarkStudentSubmission") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            data: {
+              studentHomework: {
+                markStudentSubmission: {
+                  id: payload.id,
+                  score: Number(payload.score),
+                  status: "MARKED",
+                  note: payload.note,
+                  classId: lmsClassId,
+                  lessonId: lesson1Id,
+                  studentUid: "uid_long",
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+      if (op === "RequestRedoSubmission") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            data: {
+              studentHomework: {
+                requestRedoSubmission: {
+                  id: payload.id,
+                  score: 0,
+                  status: "REDO",
+                  note: payload.note,
+                  classId: lmsClassId,
+                  lessonId: lesson1Id,
+                  studentUid: "uid_tin",
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+
+    await mockPage.route("https://lms.mindx.edu.vn/**", async (route: any) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: "<html><body></body></html>" });
+    });
+
+    const renderDelayedLmsBoard = async (delayMs: number) => {
+      await mockPage.goto("https://lms.mindx.edu.vn/admin/classes");
+      await mockPage.setContent(`
+        <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
+          <div role="tablist">
+            <button role="tab" id="tab-0" aria-selected="false">General</button>
+            <button role="tab" id="tab-3" aria-selected="true">Submission</button>
+          </div>
+          <div id="tabpanel-3"><div id="grid-host">Loading...</div></div>
+        </div>
+        <div id="mui-dialog-host"></div>
+        <script>
+          (() => {
+            window.__state = {
+              long: { id: '6b0b10117d9e9774ce45b896', name: 'Hoàng Long', file: '1796556104684-long.py', status: 'RE_SUBMITTED', score: 0, noteHtml: '<p>Chưa đủ yêu cầu</p>', expanded: false },
+              tin: { id: '6b0b10127d9e9774ce45b8cd', name: 'Ngô Trung Tín', file: '1796554982580-tin.py', status: 'REDO', score: 0, noteHtml: '<p>Chưa đủ yêu cầu</p>', expanded: false },
+            };
+            function closeModal() { document.getElementById('mui-dialog-host').innerHTML = ''; }
+            function renderCell(key) {
+              const st = window.__state[key];
+              const c1 = document.getElementById('cell-' + key);
+              if (!c1) return;
+              if (!st.expanded) {
+                c1.textContent = st.status === 'MARKED'
+                  ? (st.score + '/100')
+                  : st.status === 'REDO'
+                  ? 'Not resubmitted'
+                  : 'Submitted(1/1)';
+                c1.onclick = () => { st.expanded = true; renderCell(key); };
+              } else {
+                const statusLbl = st.status === 'MARKED'
+                  ? (st.score + '/100')
+                  : st.status === 'REDO'
+                  ? 'Redo Requested --/100'
+                  : 'Resubmitted (#2) --/100';
+                const btnLbl = st.status === 'RE_SUBMITTED' ? 'Mark' : 'Update';
+                c1.innerHTML = '<div class="taskCard"><h6>Practice task (No 1)</h6><h5>' + statusLbl + '</h5><button type="button" id="btn-' + key + '">' + btnLbl + '</button></div>';
+                c1.onclick = null;
+                c1.querySelector('button').onclick = (ev) => { ev.stopPropagation(); openModal(key); };
+              }
+            }
+            function renderRows() {
+              const host = document.getElementById('grid-host');
+              host.innerHTML = '';
+              for (const key of ['tin', 'long']) {
+                const st = window.__state[key];
+                const row = document.createElement('div');
+                row.className = 'lms-row';
+                const c0 = document.createElement('div');
+                c0.innerHTML = '<div><div>' + st.name + '</div><svg data-testid="ExpandMoreIcon"></svg></div>';
+                row.appendChild(c0);
+
+                const c1 = document.createElement('div');
+                c1.id = 'cell-' + key;
+                row.appendChild(c1);
+
+                // Pad extra columns to match matrix.columns.length (3 columns -> 4 children per row)
+                for (let extra = 0; extra < 2; extra++) {
+                  const cx = document.createElement('div');
+                  cx.textContent = 'Not submitted';
+                  row.appendChild(cx);
+                }
+                host.appendChild(row);
+                renderCell(key);
+              }
+            }
+            function openModal(key) {
+              const st = window.__state[key];
+              const isMarkDisabled = st.status === 'REDO';
+              const isRedoChecked = st.status === 'REDO';
+              const host = document.getElementById('mui-dialog-host');
+              host.innerHTML =
+                '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                '  <div id="alert-dialog-title">${testClassId}-Lesson 1-' + st.name + '-Practice task 1</div>' +
+                '  <div>Submission</div>' +
+                '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/' + st.file + '">' + st.file + '</a></div>' +
+                '  <label><input type="radio" name="act" value="MARK" ' + (isMarkDisabled ? 'disabled' : '') + ' ' + (!isRedoChecked ? 'checked' : '') + ' /> Mark Submission</label>' +
+                '  <label><input type="radio" name="act" value="REDO" ' + (isRedoChecked ? 'checked' : '') + ' /> Request redo submission</label>' +
+                '  <input type="text" placeholder="Input score" class="MuiOutlinedInput-input" id="sc-in" />' +
+                '  <div class="ql-editor" contenteditable="true" id="q-in"></div>' +
+                '  <button type="button" id="ex-btn">Exit</button>' +
+                '  <button type="button" id="sv-btn">Save</button>' +
+                '</div>';
+              document.getElementById('sc-in').value = String(st.score || 0);
+              document.getElementById('q-in').innerHTML = st.noteHtml || '';
+              document.getElementById('ex-btn').onclick = closeModal;
+              document.getElementById('sv-btn').onclick = async () => {
+                const selectedVal = (document.querySelector('input[name="act"]:checked') || {}).value || 'MARK';
+                const scVal = document.getElementById('sc-in').value;
+                const noteHtml = document.getElementById('q-in').innerHTML;
+                const op = selectedVal === 'REDO' ? 'RequestRedoSubmission' : 'MarkStudentSubmission';
+                const payload = selectedVal === 'REDO'
+                  ? { id: st.id, note: noteHtml }
+                  : { id: st.id, score: String(scVal), note: noteHtml };
+                const res = await fetch('https://lms-api.mindx.edu.vn/', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ operationName: op, query: 'mutation ' + op, variables: { payload } }),
+                });
+                if (res.ok) {
+                  st.status = selectedVal === 'REDO' ? 'REDO' : 'MARKED';
+                  st.score = selectedVal === 'REDO' ? 0 : Number(scVal);
+                  st.noteHtml = noteHtml;
+                  closeModal();
+                  renderCell(key);
+                }
+              };
+            }
+            document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+            if (${delayMs} > 0) {
+              setTimeout(renderRows, ${delayMs});
+            } else {
+              renderRows();
+            }
+          })();
+        </script>
+      `);
+    };
+
+    const bm = BrowserManager.getInstance();
+    const origGetPage = bm.getPage;
+    const origAuth = authService.ensureAuthenticated;
+    const origOpenDrawer = LmsHelpers.openClassDrawer;
+    const origSwitchTab = LmsHelpers.switchDrawerTab;
+    bm.getPage = async () => mockPage;
+    authService.ensureAuthenticated = async () => true as any;
+    LmsHelpers.openClassDrawer = async () => ({} as any);
+    LmsHelpers.switchDrawerTab = async () => {};
+
+    try {
+      // Seed Hoàng Long = APPROVED GRADE, Ngô Trung Tín = FAILED GRADE (with valid contentHash, simulating prior error)
+      const curLong = homeworkSubmissionRepo.findBySubmissionId("6b0b10117d9e9774ce45b896")!;
+      const longApproved: any = {
+        ...curLong,
+        decision: "GRADE",
+        calculatedScore: 80,
+        teacherOverrideScore: null,
+        feedbackHtml: "<p>Chào Hoàng Long, bài làm GameMaker đạt 80/100 điểm.</p>",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      longApproved.contentHash = computeHomeworkContentHash(longApproved);
+      homeworkSubmissionRepo.upsert(longApproved);
+
+      const curTin = homeworkSubmissionRepo.findBySubmissionId("6b0b10127d9e9774ce45b8cd")!;
+      const tinFailedGrade: any = {
+        ...curTin,
+        decision: "GRADE",
+        calculatedScore: 80,
+        teacherOverrideScore: null,
+        feedbackHtml: "<p>Chào Ngô Trung Tín, bài làm đạt 80/100 điểm.</p>",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      tinFailedGrade.contentHash = computeHomeworkContentHash(tinFailedGrade);
+      homeworkSubmissionRepo.upsert(tinFailedGrade);
+      homeworkSubmissionRepo.upsert({
+        ...tinFailedGrade,
+        status: "FAILED",
+        errorMessage: "Old disabled error",
+      });
+
+      // 9A + 9B: Delayed #tabpanel-3 render (1400ms!) + batch push ->
+      // MUST wait cleanly for rows, VERIFY Hoàng Long (Item #1), and SKIP Ngô Trung Tín (REDO_REQUESTED+GRADE)!
+      await renderDelayedLmsBoard(1400);
+      gqlCapturedOps.length = 0;
+      const batchPushRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+      });
+      assert.equal(batchPushRes.failedCount, 0, `Batch push phải 0 lỗi: ${JSON.stringify(batchPushRes.results)}`);
+      assert.equal(batchPushRes.verifiedCount, 1, "Batch push phải VERIFIED đúng 1 bài (Hoàng Long)");
+    assert.equal(batchPushRes.skippedRedoLockedCount, 1, "F06-A: phải báo skippedRedoLockedCount=1");
+      assert.equal(
+        homeworkSubmissionRepo.findBySubmissionId("6b0b10117d9e9774ce45b896")?.status,
+        "VERIFIED"
+      );
+      assert.equal(gqlCapturedOps.length, 1);
+      assert.equal(gqlCapturedOps[0].op, "MarkStudentSubmission");
+      assert.equal(gqlCapturedOps[0].id, "6b0b10117d9e9774ce45b896");
+
+      // 9C: Explicit single-item push on Ngô Trung Tín with GRADE while LMS disables MARK radio ->
+      // MUST throw clear Vietnamese REDO-lock error without sending any GraphQL mutation!
+      gqlCapturedOps.length = 0;
+      const singleTinGradeRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        submissionId: "6b0b10127d9e9774ce45b8cd",
+      });
+      assert.equal(singleTinGradeRes.verifiedCount, 0);
+      assert.equal(singleTinGradeRes.failedCount, 1);
+      assert.equal(gqlCapturedOps.length, 0, "Không được gửi mutation khi MARK radio bị khóa");
+      assert.match(
+        singleTinGradeRes.results[0]?.error || "",
+        /Yêu cầu làm lại \(REDO\).*chưa nộp lại/i,
+        `Thông báo lỗi phải giải thích rõ LMS khóa chấm điểm vì REDO: ${singleTinGradeRes.results[0]?.error}`
+      );
+
+      // 9D: Explicit push on Ngô Trung Tín with decision="REDO" + Vietnamese "Chưa nộp lại" preExpandText (F03) -> MUST succeed & mark VERIFIED!
+      await mockPage.evaluate((clsCode: string) => {
+        const c = document.getElementById("cell-tin");
+        if (c) {
+          (window as any).__state.tin.expanded = false;
+          c.textContent = "Chưa nộp lại";
+          c.onclick = () => {
+            (window as any).__state.tin.expanded = true;
+            c.innerHTML =
+              '<div class="taskCard"><h6>Practice task (No 1)</h6><h5>Chưa nộp lại</h5><button type="button" id="btn-tin-vi">Update</button></div>';
+            c.onclick = null;
+            c.querySelector("button")!.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              const st = (window as any).__state.tin;
+              const host = document.getElementById("mui-dialog-host")!;
+              host.innerHTML =
+                '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                '  <div id="alert-dialog-title">' + clsCode + '-Lesson 1-' + st.name + '-Practice task 1</div>' +
+                '  <div>Submission</div>' +
+                '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/' + st.file + '">' + st.file + '</a></div>' +
+                '  <label><input type="radio" name="act" value="MARK" disabled /> Mark Submission</label>' +
+                '  <label><input type="radio" name="act" value="REDO" checked /> Request redo submission</label>' +
+                '  <div class="ql-editor" contenteditable="true" id="q-in"></div>' +
+                '  <button type="button" id="ex-btn">Exit</button>' +
+                '  <button type="button" id="sv-btn">Save</button>' +
+                '</div>';
+              document.getElementById("q-in")!.innerHTML = st.noteHtml || "";
+              document.getElementById("ex-btn")!.addEventListener("click", () => { host.innerHTML = ""; });
+              document.getElementById("sv-btn")!.addEventListener("click", async () => {
+                const noteHtml = document.getElementById("q-in")!.innerHTML;
+                const res = await fetch("https://lms-api.mindx.edu.vn/", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    operationName: "RequestRedoSubmission",
+                    query: "mutation RequestRedoSubmission",
+                    variables: { payload: { id: st.id, note: noteHtml } },
+                  }),
+                });
+                if (res.ok) {
+                  st.noteHtml = noteHtml;
+                  host.innerHTML = "";
+                }
+              });
+            });
+          };
+        }
+      }, testClassId);
+      const tinApprovedRedo: any = {
+        ...curTin,
+        decision: "REDO",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        feedbackHtml: "<p>Con bổ sung đầy đủ đối tượng rồi nộp lại cho thầy nhé.</p>",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+      };
+      tinApprovedRedo.contentHash = computeHomeworkContentHash(tinApprovedRedo);
+      homeworkSubmissionRepo.upsert(tinApprovedRedo);
+      gqlCapturedOps.length = 0;
+      const singleTinRedoRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        submissionId: "6b0b10127d9e9774ce45b8cd",
+      });
+      assert.equal(singleTinRedoRes.failedCount, 0, `Push REDO (Chưa nộp lại) phải 0 lỗi: ${JSON.stringify(singleTinRedoRes.results)}`);
+      assert.equal(singleTinRedoRes.verifiedCount, 1);
+      assert.equal(gqlCapturedOps.length, 1);
+      assert.equal(gqlCapturedOps[0].op, "RequestRedoSubmission");
+      assert.equal(
+        homeworkSubmissionRepo.findBySubmissionId("6b0b10127d9e9774ce45b8cd")?.status,
+        "VERIFIED"
+      );
+
+      // 9E (F02): Hidden sibling #tabpanel-0 containing <table><tbody><tr> while #tabpanel-3 is hidden for 1000ms
+      // MUST wait for #tabpanel-3 (NOT jump to legacy table!) and VERIFY Hoàng Long!
+      homeworkSubmissionRepo.upsert(longApproved);
+      await mockPage.goto("https://lms.mindx.edu.vn/admin/classes");
+      await mockPage.setContent(`
+        <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
+          <div role="tablist">
+            <button role="tab" id="tab-0" aria-selected="false">Students</button>
+            <button role="tab" id="tab-3" aria-selected="true">Submission</button>
+          </div>
+          <div id="tabpanel-0" style="display:none;">
+            <table><tbody><tr><td>Hidden student table row</td></tr></tbody></table>
+          </div>
+          <div id="tabpanel-3" style="display:none;"><div id="grid-host"></div></div>
+        </div>
+        <div id="mui-dialog-host"></div>
+        <script>
+          setTimeout(() => {
+            const p3 = document.getElementById('tabpanel-3');
+            p3.style.display = 'block';
+            const host = document.getElementById('grid-host');
+            const st = { id: '6b0b10117d9e9774ce45b896', name: 'Hoàng Long', file: '1796556104684-long.py', score: 0, noteHtml: '', expanded: false, status: 'RE_SUBMITTED' };
+            const row = document.createElement('div');
+            row.innerHTML = '<div><div>Hoàng Long</div><svg data-testid="ExpandMoreIcon"></svg></div><div id="c1-f02">Submitted(1/1)</div><div>Not submitted</div><div>Not submitted</div>';
+            host.appendChild(row);
+            const c1 = document.getElementById('c1-f02');
+            function renderC1() {
+              if (!st.expanded) {
+                c1.textContent = st.status === 'MARKED' ? (st.score + '/100') : 'Submitted(1/1)';
+                c1.onclick = () => { st.expanded = true; renderC1(); };
+              } else {
+                const lbl = st.status === 'MARKED' ? (st.score + '/100') : '--/100';
+                const btnLbl = st.status === 'MARKED' ? 'Update' : 'Mark';
+                c1.innerHTML = '<div><h5>' + lbl + '</h5><button type="button">' + btnLbl + '</button></div>';
+                c1.onclick = null;
+                c1.querySelector('button').onclick = (ev) => {
+                  ev.stopPropagation();
+                  const dlgHost = document.getElementById('mui-dialog-host');
+                  dlgHost.innerHTML =
+                    '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                    '  <div id="alert-dialog-title">${testClassId}-Lesson 1-Hoàng Long-Practice task 1</div>' +
+                    '  <div>Submission</div>' +
+                    '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/' + st.file + '">' + st.file + '</a></div>' +
+                    '  <label><input type="radio" name="act" value="MARK" checked /> Mark</label>' +
+                    '  <input type="text" placeholder="Input score" id="sc-f02" />' +
+                    '  <div class="ql-editor" contenteditable="true" id="q-f02"></div>' +
+                    '  <button type="button" id="sv-f02">Save</button>' +
+                    '</div>';
+                  document.getElementById('sc-f02').value = String(st.score || 0);
+                  document.getElementById('q-f02').innerHTML = st.noteHtml || '';
+                  document.getElementById('sv-f02').onclick = async () => {
+                    const scVal = document.getElementById('sc-f02').value;
+                    const noteHtml = document.getElementById('q-f02').innerHTML;
+                    const res = await fetch('https://lms-api.mindx.edu.vn/', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ operationName: 'MarkStudentSubmission', query: 'mutation MarkStudentSubmission', variables: { payload: { id: st.id, score: String(scVal), note: noteHtml } } }),
+                    });
+                    if (res.ok) {
+                      st.status = 'MARKED';
+                      st.score = Number(scVal);
+                      st.noteHtml = noteHtml;
+                      dlgHost.innerHTML = '';
+                      renderC1();
+                    }
+                  };
+                };
+              }
+            }
+            renderC1();
+            document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.getElementById('mui-dialog-host').innerHTML = ''; });
+          }, 1000);
+        </script>
+      `);
+      const f02Res = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        submissionId: "6b0b10117d9e9774ce45b896",
+      });
+      assert.equal(f02Res.failedCount, 0, `F02 (hidden sibling table) phải 0 lỗi: ${JSON.stringify(f02Res.results)}`);
+      assert.equal(f02Res.verifiedCount, 1);
+
+      // 9F (F01 + F04 + F05):
+      // - F01: Empty page without drawer must fail within bounded wall-clock (< 6s, NOT 30s+/tick)
+      homeworkSubmissionRepo.upsert(longApproved);
+      await mockPage.setContent("<div>Empty page no drawer</div>");
+      const tStartF01 = Date.now();
+      const f01Res = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+        submissionId: "6b0b10117d9e9774ce45b896",
+      });
+      const elapsedF01 = Date.now() - tStartF01;
+      assert.equal(f01Res.failedCount, 1);
+      assert.ok(elapsedF01 < 6000, `F01: không được treo quá 6s khi drawer vắng mặt (thực tế: ${elapsedF01}ms)`);
+
+      // - F05: practiceTasks: [] (empty array) with cell.status === "REDO_REQUESTED" must still skip in batch mode
+      const emptyPtMatrix = structuredClone(matrix);
+      const tinEmptyPt = emptyPtMatrix.rows.find((r: any) => r.fullName === "Ngô Trung Tín")!.cells[lesson1Id];
+      tinEmptyPt.practiceTasks = [];
+      tinEmptyPt.status = "REDO_REQUESTED";
+      tinEmptyPt.submissionId = "6b0b10127d9e9774ce45b8cd";
+      scoreMatrixRepo.save(testClassId, emptyPtMatrix);
+      homeworkSubmissionRepo.upsert({
+        ...longApproved,
+        status: "VERIFIED",
+        verifiedAt: new Date().toISOString(),
+      });
+      homeworkSubmissionRepo.upsert(tinFailedGrade);
+      const f05Res = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: testClassId,
+        classCode: testClassId,
+        sessionId: `${testClassId}_SESS_01`,
+        lessonId: lesson1Id,
+        lessonKind: "HOMEWORK",
+      });
+      assert.equal(f05Res.verifiedCount, 0);
+      assert.equal(f05Res.failedCount, 0);
+      assert.equal(f05Res.skippedRedoLockedCount, 1, "F05: practiceTasks=[] + REDO_REQUESTED phải bỏ qua ở batch mode");
+      scoreMatrixRepo.save(testClassId, matrix);
+    } finally {
+      bm.getPage = origGetPage;
+      authService.ensureAuthenticated = origAuth;
+      LmsHelpers.openClassDrawer = origOpenDrawer;
+      LmsHelpers.switchDrawerTab = origSwitchTab;
+    }
+    console.log("  -> [RESUB-09] PASS (Delayed #tabpanel-3 wait + REDO-locked modal handling + REDO update)");
+
+    // =========================================================================
+    // [RESUB-10] UI checkpoint-grader-panel.tsx REDO-lock badge & batch push guard
+    // =========================================================================
+    assert.ok(panelSrc.includes("isSubRedoLockedForGrade"), "UI phải có helper isSubRedoLockedForGrade");
+    assert.ok(panelSrc.includes("cp-row-redo-lock-badge-"), "UI phải có badge cp-row-redo-lock-badge");
+    assert.ok(panelSrc.includes("cp-row-redo-lock-note-"), "UI phải có cảnh báo cp-row-redo-lock-note");
+    assert.ok(panelSrc.includes("🔁 Chờ HV nộp lại"), "UI phải hiện rõ nhãn Chờ HV nộp lại");
+    console.log("  -> [RESUB-10] PASS (UI REDO-lock guard & amber badge verified)");
+
+    console.log("\n✅ TOÀN BỘ 10/10 NHÓM KIỂM THỬ RE_SUBMITTED + #tabpanel-3 + REDO-LOCK (v3.9.7+) PASS!");
   } finally {
+    if (mockBrowser) {
+      await mockBrowser.close().catch(() => {});
+    }
     try {
       closeDb();
     } catch {}

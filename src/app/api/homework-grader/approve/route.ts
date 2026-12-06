@@ -125,6 +125,7 @@ export async function POST(req: Request) {
         : parsedSessionNumber > 0 &&
           getCheckpointStageFromSessionNumber(classId, parsedSessionNumber) !== null;
     const otherColSubIds = new Set<string>();
+    const redoLockedSubIds = new Set<string>();
     try {
       const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
       if (cachedMatrix && Array.isArray(cachedMatrix.columns)) {
@@ -167,6 +168,19 @@ export async function POST(req: Request) {
         if (colRes.column) {
           // Derive Checkpoint status authoritatively from the resolved LMS matrix column
           isCheckpointSession = isDedicatedCheckpointColumn(colRes.column);
+          for (const row of cachedMatrix.rows || []) {
+            const targetCell = row.cells?.[colRes.column.columnId];
+            if (!targetCell) continue;
+            if (Array.isArray(targetCell.practiceTasks) && targetCell.practiceTasks.length > 0) {
+              for (const pt of targetCell.practiceTasks) {
+                if (pt?.submissionId && pt.status === "REDO_REQUESTED") {
+                  redoLockedSubIds.add(String(pt.submissionId));
+                }
+              }
+            } else if (targetCell.submissionId && targetCell.status === "REDO_REQUESTED") {
+              redoLockedSubIds.add(String(targetCell.submissionId));
+            }
+          }
           if (lessonId || lessonKind) {
             for (const col of cachedMatrix.columns) {
               if (col.columnId === colRes.column.columnId) continue;
@@ -419,6 +433,17 @@ export async function POST(req: Request) {
             submissionId: rec.submissionId,
             reason:
               "Bài kiểm tra Checkpoint trên MindX LMS không hỗ trợ chọn Yêu cầu làm lại (REDO).",
+          });
+          continue;
+        }
+        if (
+          redoLockedSubIds.has(rec.submissionId) &&
+          (rec.decision || "GRADE") === "GRADE"
+        ) {
+          skippedIds.push({
+            submissionId: rec.submissionId,
+            reason:
+              "Bài đang ở trạng thái Yêu cầu làm lại (REDO) trên LMS và học viên chưa nộp lại — LMS khóa chức năng Chấm điểm cho đến khi học viên nộp bài mới.",
           });
           continue;
         }

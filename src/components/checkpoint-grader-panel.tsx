@@ -1489,15 +1489,24 @@ export default function CheckpointGraderPanel({
         });
         return;
       }
+      const skippedRedoCount = Number(data?.skippedRedoLockedCount || 0);
+      const verifiedNum = Number(data?.verifiedCount || 0);
+      if (verifiedNum === 0 && skippedRedoCount > 0) {
+        setBanner({
+          type: "info",
+          text: `Đã bỏ qua ${skippedRedoCount} bài đang bị MindX LMS khóa Chấm điểm (trạng thái Yêu cầu làm lại — chờ học viên nộp lại).`,
+        });
+        return;
+      }
+      const skippedSuffix =
+        skippedRedoCount > 0
+          ? ` (đã bỏ qua ${skippedRedoCount} bài đang chờ HV nộp lại trên LMS)`
+          : "";
       setBanner({
         type: "success",
         text: isCheckpointTarget
-          ? `Đã đẩy và xác thực Read-after-Write thành công ${
-              data?.verifiedCount || 0
-            } bài Checkpoint lên MindX LMS! Điểm Lý thuyết & Thực hành đã tự động cập nhật sang Nhận xét Buổi ${sessionNumber}.`
-          : `Đã đẩy và xác thực Read-after-Write thành công ${
-              data?.verifiedCount || 0
-            } bài BTVN (Buổi ${sessionNumber}) lên MindX LMS!`,
+          ? `Đã đẩy và xác thực Read-after-Write thành công ${verifiedNum} bài Checkpoint lên MindX LMS! Điểm Lý thuyết & Thực hành đã tự động cập nhật sang Nhận xét Buổi ${sessionNumber}.${skippedSuffix}`
+          : `Đã đẩy và xác thực Read-after-Write thành công ${verifiedNum} bài BTVN (Buổi ${sessionNumber}) lên MindX LMS!${skippedSuffix}`,
       });
     } catch (err: any) {
       if (activeScopeRef.current === scopeAtStart) {
@@ -1523,15 +1532,24 @@ export default function CheckpointGraderPanel({
     Boolean(openingFileSubId) ||
     Boolean(approvingManualSubId);
 
+  const isSubRedoLockedForGrade = (s: SubmissionItemDto) => {
+    const curDec = isCheckpointTarget
+      ? "GRADE"
+      : decisionEdits[s.submissionId] ?? s.decision ?? "GRADE";
+    return s.lmsCellStatus === "REDO_REQUESTED" && curDec === "GRADE";
+  };
+
   const parseErrorCount = submissions.filter((s) => s.parseStatus === "PARSE_ERROR").length;
-  const approvedCount = submissions.filter((s) => s.status === "APPROVED").length;
+  const approvedCount = submissions.filter(
+    (s) => s.status === "APPROVED" && !isSubRedoLockedForGrade(s)
+  ).length;
   const retryableFailedCount = submissions.filter(
-    (s) => s.status === "FAILED" && Boolean(s.contentHash)
+    (s) => s.status === "FAILED" && Boolean(s.contentHash) && !isSubRedoLockedForGrade(s)
   ).length;
   const pushableLmsCount = approvedCount + retryableFailedCount;
   const verifiedCount = submissions.filter((s) => s.status === "VERIFIED").length;
   const waitingCount = submissions.filter(
-    (s) => s.parseStatus === "PARSED" && s.status === "WAITING_APPROVAL"
+    (s) => s.parseStatus === "PARSED" && s.status === "WAITING_APPROVAL" && !isSubRedoLockedForGrade(s)
   ).length;
 
   const homeworkColumns: AvailableColumnDto[] = availableColumns.filter((c) => !c.isCheckpoint);
@@ -2142,9 +2160,11 @@ export default function CheckpointGraderPanel({
                           (sub.status !== "PENDING" &&
                             sub.status !== "FAILED" &&
                             sub.calculatedScore > 0);
+                        const isRedoLockedGrade = isSubRedoLockedForGrade(sub);
                         const showRowErrorNote =
                           Boolean(sub.errorMessage) &&
-                          (sub.status === "FAILED" || sub.status === "PENDING");
+                          (sub.status === "FAILED" || sub.status === "PENDING") &&
+                          !isRedoLockedGrade;
 
                         return (
                           <React.Fragment key={sub.submissionId}>
@@ -2362,6 +2382,17 @@ export default function CheckpointGraderPanel({
                                       }
                                       className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                                     />
+                                    {isRedoLockedGrade && (
+                                      <div
+                                        data-testid={`cp-row-redo-lock-note-${sub.submissionId}`}
+                                        className="mt-1 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 mindx-badge-amber"
+                                      >
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        <span>
+                                          LMS đang khóa Chấm điểm (chờ HV nộp lại). Chọn &quot;Làm lại&quot; để sửa ghi chú hoặc đợi HV nộp bài mới.
+                                        </span>
+                                      </div>
+                                    )}
                                     {showRowErrorNote && (
                                       <div
                                         data-testid={`cp-row-error-note-${sub.submissionId}`}
@@ -2382,6 +2413,14 @@ export default function CheckpointGraderPanel({
                                   {sub.status === "VERIFIED" ? (
                                     <span className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-emerald">
                                       ✓ Đã lưu LMS
+                                    </span>
+                                  ) : isRedoLockedGrade ? (
+                                    <span
+                                      data-testid={`cp-row-redo-lock-badge-${sub.submissionId}`}
+                                      className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-amber"
+                                      title="Học viên đang ở trạng thái Yêu cầu làm lại (REDO) và chưa nộp lại trên LMS nên LMS khóa Chấm điểm."
+                                    >
+                                      🔁 Chờ HV nộp lại
                                     </span>
                                   ) : sub.status === "APPROVED" ? (
                                     <span className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-blue">
@@ -2407,9 +2446,19 @@ export default function CheckpointGraderPanel({
                                       {sub.contentHash ? "Lỗi lưu" : "Lỗi chấm AI"}
                                     </span>
                                   ) : !isParseErr ? (
-                                    <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
-                                      Chưa chấm
-                                    </span>
+                                    sub.lmsCellStatus === "REDO_REQUESTED" ? (
+                                      <span
+                                        data-testid={`cp-row-redo-lock-badge-${sub.submissionId}`}
+                                        className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-amber"
+                                        title="Học viên đang ở trạng thái Yêu cầu làm lại (REDO) và chưa nộp lại trên LMS."
+                                      >
+                                        🔁 Chờ HV nộp lại
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded-full text-[11px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
+                                        Chưa chấm
+                                      </span>
+                                    )
                                   ) : null}
 
                                   {isParseErr && (

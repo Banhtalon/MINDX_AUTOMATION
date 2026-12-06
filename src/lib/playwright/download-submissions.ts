@@ -412,9 +412,15 @@ export class SubmissionDownloader {
 
           // F11: In batch mode (no explicit studentId/submissionId), preserve submissions already graded on LMS
           // when no unverified local draft exists, so manual LMS grades are never overwritten.
-          if (!options.studentId && !options.submissionId && task.status === "GRADED") {
-            const existingLocal = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-            if (!existingLocal || existingLocal.status === "VERIFIED") {
+          // Also skip REDO_REQUESTED ("Not resubmitted") in batch mode: MindX LMS locks MARK until the student
+          // resubmits (RE_SUBMITTED -> SUBMITTED_UNGRADED), so batch AI grading must not overwrite REDO with GRADE.
+          if (!options.studentId && !options.submissionId) {
+            if (task.status === "GRADED") {
+              const existingLocal = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+              if (!existingLocal || existingLocal.status === "VERIFIED") {
+                continue;
+              }
+            } else if (task.status === "REDO_REQUESTED") {
               continue;
             }
           }
