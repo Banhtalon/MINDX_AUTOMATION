@@ -1,9 +1,10 @@
+import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import type {
   AdminClassRowDto,
   AdminInstructorSummaryDto,
 } from "./admin-types";
 
-function formatMissingItemsForClass(cls: AdminClassRowDto): string[] {
+function formatWeeklySessionMissingItems(cls: AdminClassRowDto): string[] {
   const items: string[] = [];
   const sn = cls.weeklyOps.evaluatedSessionNumber || cls.currentSessionNumber;
 
@@ -37,6 +38,12 @@ function formatMissingItemsForClass(cls: AdminClassRowDto): string[] {
   ) {
     items.push(cls.weeklyOps.checkpointAlert.message);
   }
+
+  return items;
+}
+
+function formatClassOwnerMissingItems(cls: AdminClassRowDto): string[] {
+  const items: string[] = [];
 
   if (cls.blockType === "CODING" && cls.btvnSummary.applicable) {
     if (cls.btvnSummary.ungradedCellsCount > 0) {
@@ -89,19 +96,51 @@ function formatMissingItemsForClass(cls: AdminClassRowDto): string[] {
   return items;
 }
 
-export function buildTeacherZaloReminder(
+function formatMissingItemsForClass(cls: AdminClassRowDto): string[] {
+  return [
+    ...formatWeeklySessionMissingItems(cls),
+    ...formatClassOwnerMissingItems(cls),
+  ];
+}
+
+interface TeacherAssignmentBucketItem {
+  cls: AdminClassRowDto;
+  includeWeekly: boolean;
+  includeOwner: boolean;
+  isSubstituteSessionOnly?: boolean;
+}
+
+function formatBucketActionItems(bucket: TeacherAssignmentBucketItem): string[] {
+  const weekly = bucket.includeWeekly
+    ? formatWeeklySessionMissingItems(bucket.cls)
+    : [];
+  const owner = bucket.includeOwner
+    ? formatClassOwnerMissingItems(bucket.cls)
+    : [];
+  return [...weekly, ...owner];
+}
+
+function buildTeacherZaloReminderFromBuckets(
   instructorName: string,
-  classes: AdminClassRowDto[],
+  buckets: TeacherAssignmentBucketItem[],
   centerCode: string = "205ALHP"
 ): string {
   const cleanName = instructorName.trim() || "Thầy/Cô";
   const actionLines: string[] = [];
 
-  for (const cls of classes) {
-    const items = formatMissingItemsForClass(cls);
+  for (const bucket of buckets) {
+    const cls = bucket.cls;
+    const items = formatBucketActionItems(bucket);
     if (items.length === 0) continue;
-    const sn = cls.currentSessionNumber > 0 ? ` (Buổi ${cls.currentSessionNumber})` : "";
-    actionLines.push(`• ${cls.classCode}${sn}: ${items.join("; ")}.`);
+    const sn =
+      cls.weeklyOps.evaluatedSessionNumber || cls.currentSessionNumber;
+    const sessionTag =
+      sn > 0
+        ? bucket.isSubstituteSessionOnly
+          ? ` [Dạy thay Buổi ${sn}]`
+          : ` (Buổi ${sn})`
+        : "";
+    actionLines.push(`• ${cls.classCode}${sessionTag}: ${items.join("; ")}.`);
   }
 
   if (actionLines.length === 0) {
@@ -118,6 +157,18 @@ export function buildTeacherZaloReminder(
   ].join("\n");
 }
 
+export function buildTeacherZaloReminder(
+  instructorName: string,
+  classes: AdminClassRowDto[],
+  centerCode: string = "205ALHP"
+): string {
+  return buildTeacherZaloReminderFromBuckets(
+    instructorName,
+    classes.map((cls) => ({ cls, includeWeekly: true, includeOwner: true })),
+    centerCode
+  );
+}
+
 export function buildInstructorSummariesAndCampusText(
   classes: AdminClassRowDto[],
   centerCode: string = "205ALHP"
@@ -125,70 +176,124 @@ export function buildInstructorSummariesAndCampusText(
   instructors: AdminInstructorSummaryDto[];
   campusZaloSummaryText: string;
 } {
-  const byTeacher = new Map<string, AdminClassRowDto[]>();
+  const byTeacher = new Map<string, TeacherAssignmentBucketItem[]>();
+  const teacherKeyByNorm = new Map<string, string>();
+  const resolveTeacherBucketKey = (rawName: string): string => {
+    const clean = rawName.trim() || "Chưa phân công GV";
+    const norm = normalizeVietnameseName(clean);
+    if (norm && teacherKeyByNorm.has(norm)) {
+      return teacherKeyByNorm.get(norm)!;
+    }
+    if (norm) teacherKeyByNorm.set(norm, clean);
+    return clean;
+  };
+  const pushBucket = (teacherKey: string, item: TeacherAssignmentBucketItem) => {
+    const list = byTeacher.get(teacherKey) || [];
+    list.push(item);
+    byTeacher.set(teacherKey, list);
+  };
+
   for (const cls of classes) {
-    const key = cls.mainTeacher.trim() || "Chưa phân công GV";
-    const list = byTeacher.get(key) || [];
-    list.push(cls);
-    byTeacher.set(key, list);
+    const ownerName = cls.mainTeacher.trim() || "Chưa phân công GV";
+    const ownerKey = resolveTeacherBucketKey(ownerName);
+    const sessionTeacherRaw = String(
+      cls.weeklyOps?.evaluatedSessionTeacher || ""
+    ).trim();
+    const isDiffSessionTeacher =
+      Boolean(cls.weeklyOps?.isSessionTeacherDifferent) &&
+      Boolean(sessionTeacherRaw) &&
+      normalizeVietnameseName(sessionTeacherRaw) !==
+        normalizeVietnameseName(ownerName);
+
+    if (isDiffSessionTeacher) {
+      pushBucket(ownerKey, {
+        cls,
+        includeWeekly: false,
+        includeOwner: true,
+      });
+      const weeklyItems = formatWeeklySessionMissingItems(cls);
+      const subTeacherKey = resolveTeacherBucketKey(sessionTeacherRaw);
+      if (weeklyItems.length > 0 || byTeacher.has(subTeacherKey)) {
+        pushBucket(subTeacherKey, {
+          cls,
+          includeWeekly: true,
+          includeOwner: false,
+          isSubstituteSessionOnly: true,
+        });
+      }
+    } else {
+      pushBucket(ownerKey, {
+        cls,
+        includeWeekly: true,
+        includeOwner: true,
+      });
+    }
   }
 
   const instructors: AdminInstructorSummaryDto[] = [];
-  for (const [instructorName, teacherClasses] of byTeacher.entries()) {
+  for (const [instructorName, teacherBuckets] of byTeacher.entries()) {
     let missingWeeklyOpsClasses = 0;
     let ungradedBtvnTotal = 0;
     let missingSpckCommentsTotal = 0;
     let missingSpckTasksClasses = 0;
     let makeupDebtCount = 0;
 
-    for (const cls of teacherClasses) {
-      const hasWeeklyIssue =
-        cls.weeklyOps.attendanceStatus === "NOT_MARKED" ||
-        cls.weeklyOps.attendanceStatus === "PARTIAL" ||
-        (cls.weeklyOps.evaluatedSessionNumber > 0 &&
-          !cls.weeklyOps.hasSummaryAndHomework) ||
-        cls.weeklyOps.missingCommentStudentNames.length > 0 ||
-        cls.weeklyOps.isZaloLateOrMissing ||
-        cls.weeklyOps.isLmsLateOrMissing ||
-        Boolean(
-          cls.weeklyOps.checkpointAlert &&
-            !cls.weeklyOps.checkpointAlert.isMakeupPendingOnly &&
-            cls.weeklyOps.checkpointAlert.missingScoreCount > 0
-        );
+    for (const bucket of teacherBuckets) {
+      const cls = bucket.cls;
+      if (bucket.includeWeekly) {
+        const hasWeeklyIssue =
+          cls.weeklyOps.attendanceStatus === "NOT_MARKED" ||
+          cls.weeklyOps.attendanceStatus === "PARTIAL" ||
+          (cls.weeklyOps.evaluatedSessionNumber > 0 &&
+            !cls.weeklyOps.hasSummaryAndHomework) ||
+          cls.weeklyOps.missingCommentStudentNames.length > 0 ||
+          cls.weeklyOps.isZaloLateOrMissing ||
+          cls.weeklyOps.isLmsLateOrMissing ||
+          Boolean(
+            cls.weeklyOps.checkpointAlert &&
+              !cls.weeklyOps.checkpointAlert.isMakeupPendingOnly &&
+              cls.weeklyOps.checkpointAlert.missingScoreCount > 0
+          );
+        if (hasWeeklyIssue) missingWeeklyOpsClasses++;
+      }
 
-      if (hasWeeklyIssue) missingWeeklyOpsClasses++;
-      if (cls.blockType === "CODING") {
-        ungradedBtvnTotal += Number(cls.btvnSummary.ungradedCellsCount || 0);
+      if (bucket.includeOwner) {
+        if (cls.blockType === "CODING") {
+          ungradedBtvnTotal += Number(cls.btvnSummary.ungradedCellsCount || 0);
+        }
+        missingSpckCommentsTotal += Number(
+          cls.spckAudit.totalMissingTeacherComments || 0
+        );
+        if (
+          cls.spckTasks.eligibleGt9 &&
+          cls.spckTasks.taskStatus !== "READY" &&
+          cls.spckTasks.taskStatus !== "NOT_ELIGIBLE"
+        ) {
+          missingSpckTasksClasses++;
+        }
+        makeupDebtCount += cls.earlyWarnings.filter(
+          (w) => w.type === "MAKEUP_DEBT"
+        ).length;
       }
-      missingSpckCommentsTotal += Number(
-        cls.spckAudit.totalMissingTeacherComments || 0
-      );
-      if (
-        cls.spckTasks.eligibleGt9 &&
-        cls.spckTasks.taskStatus !== "READY" &&
-        cls.spckTasks.taskStatus !== "NOT_ELIGIBLE"
-      ) {
-        missingSpckTasksClasses++;
-      }
-      makeupDebtCount += cls.earlyWarnings.filter(
-        (w) => w.type === "MAKEUP_DEBT"
-      ).length;
     }
 
+    const ownedCount = teacherBuckets.filter((b) => b.includeOwner).length;
     instructors.push({
       instructorName,
-      totalClasses: teacherClasses.length,
+      totalClasses: ownedCount > 0 ? ownedCount : teacherBuckets.length,
       missingWeeklyOpsClasses,
       ungradedBtvnTotal,
       missingSpckCommentsTotal,
       missingSpckTasksClasses,
       makeupDebtCount,
-      zaloReminderText: buildTeacherZaloReminder(
+      zaloReminderText: buildTeacherZaloReminderFromBuckets(
         instructorName,
-        teacherClasses,
+        teacherBuckets,
         centerCode
       ),
-      classCodes: teacherClasses.map((c) => c.classCode),
+      classCodes: Array.from(
+        new Set(teacherBuckets.map((b) => b.cls.classCode))
+      ),
     });
   }
 
@@ -209,11 +314,18 @@ export function buildInstructorSummariesAndCampusText(
 
   const actionSections = instructors
     .map((inst) => {
-      const classesForTeacher = byTeacher.get(inst.instructorName) || [];
-      const lines = classesForTeacher
-        .map((cls) => {
-          const items = formatMissingItemsForClass(cls);
-          return items.length > 0 ? `  - ${cls.classCode}: ${items.join("; ")}` : "";
+      const bucketsForTeacher = byTeacher.get(inst.instructorName) || [];
+      const lines = bucketsForTeacher
+        .map((bucket) => {
+          const items = formatBucketActionItems(bucket);
+          if (items.length === 0) return "";
+          const sn =
+            bucket.cls.weeklyOps.evaluatedSessionNumber ||
+            bucket.cls.currentSessionNumber;
+          const prefix = bucket.isSubstituteSessionOnly
+            ? `${bucket.cls.classCode} [Dạy thay Buổi ${sn}]`
+            : bucket.cls.classCode;
+          return `  - ${prefix}: ${items.join("; ")}`;
         })
         .filter(Boolean);
       if (lines.length === 0) return "";

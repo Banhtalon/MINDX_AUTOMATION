@@ -5,8 +5,21 @@
  * dataset-only upload mistakes (e.g. student only uploaded `car-sales-data.csv` without `.ipynb`/`.py`).
  */
 
-import path from "node:path";
 import { isRoboticsClassCodePure } from "./competency-specs";
+
+function getPureBasename(raw: string): string {
+  const cleaned = String(raw || "").replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+function getPureExtname(base: string): string {
+  const name = getPureBasename(base);
+  const dotIdx = name.lastIndexOf(".");
+  if (dotIdx <= 0) return "";
+  return name.slice(dotIdx);
+}
 
 export interface MatrixColumnLike {
   colIndex?: number;
@@ -332,7 +345,7 @@ export function resolveRubricForTarget<T extends RubricLike>(
  * Strips MindX LMS upload timestamp prefix (e.g. `1795323429624-CSA04_thien_Checkpoint1.ipynb` -> `CSA04_thien_Checkpoint1.ipynb`).
  */
 export function stripMindxUploadTimestampPrefix(rawFileName: string): string {
-  const base = path.basename(String(rawFileName || "").trim());
+  const base = getPureBasename(String(rawFileName || "").trim());
   const stripped = base.replace(/^\d{10,16}-/, "").trim();
   return stripped || base;
 }
@@ -357,8 +370,8 @@ export function classifySubmissionAttachments(attachments?: string[] | null): {
   const codeOrAnswerFiles: string[] = [];
 
   for (const att of cleanAttachments) {
-    const base = path.basename(att);
-    const ext = path.extname(base).toLowerCase();
+    const base = getPureBasename(att);
+    const ext = getPureExtname(base).toLowerCase();
     if (DATA_ONLY_EXTENSIONS.has(ext)) {
       datasetFiles.push(base);
     } else if (ANSWER_OR_CODE_EXTENSIONS.has(ext) || ext.length > 0 || (ext === "" && base.length > 0)) {

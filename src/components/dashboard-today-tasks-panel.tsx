@@ -8,8 +8,10 @@ import type { ClassTodayTodoCard, TodayActionStep } from "@/lib/dashboard/today-
 export interface DismissedSubstituteClassViewItem {
   classCode: string;
   className: string;
+  role?: "SUBSTITUTE" | "TRANSFERRED_OUT";
   mainTeacherName?: string;
   substituteSessions: number[];
+  transferredAfterSession?: number;
   dismissedAt?: string | null;
 }
 
@@ -27,8 +29,23 @@ function stripCircledNumber(label: string): string {
 }
 
 function getPendingSubLabel(card: ClassTodayTodoCard): string {
+  if (card.isTransferredOut) {
+    return "Đã chuyển GV • Hoàn tất LMS";
+  }
   if (card.isSubstitute) {
     return "Dạy thay • Chỉ LMS";
+  }
+  if (card.isCurrentSessionCoveredByOther) {
+    if (card.currentSessionNumber >= 14) {
+      return "Chờ hoàn thành Teaching";
+    }
+    if (card.currentSessionNumber >= 11) {
+      return "Cần cập nhật Teaching";
+    }
+    if (card.isCheckpoint) {
+      return "Cần đồng bộ Checkpoint";
+    }
+    return "GV khác đứng lớp";
   }
   if (card.currentSessionNumber >= 14) {
     return "Chưa hoàn thành CK";
@@ -69,6 +86,8 @@ export function DashboardTodayTasksPanel({
   const [togglingDismissCode, setTogglingDismissCode] = useState<string | null>(
     null
   );
+  const [openRoleMenuCode, setOpenRoleMenuCode] = useState<string | null>(null);
+  const [updatingRoleCode, setUpdatingRoleCode] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -89,6 +108,243 @@ export function DashboardTodayTasksPanel({
     setDismissedSubstitutes(initialDismissedSubstitutes);
   }, [initialDismissedSubstitutes]);
 
+  const hasTransferredOutHidden = useMemo(
+    () => dismissedSubstitutes.some((item) => item.role === "TRANSFERRED_OUT"),
+    [dismissedSubstitutes]
+  );
+
+  useEffect(() => {
+    if (!openRoleMenuCode) return;
+    const handleDocClick = () => setOpenRoleMenuCode(null);
+    document.addEventListener("click", handleDocClick);
+    return () => document.removeEventListener("click", handleDocClick);
+  }, [openRoleMenuCode]);
+
+  const handleSetManualRole = async (
+    classCode: string,
+    role: "MAIN" | "SUBSTITUTE" | "TRANSFERRED_OUT"
+  ) => {
+    const cleanCode = String(classCode || "").trim().toUpperCase();
+    if (!cleanCode || updatingRoleCode) return;
+    setOpenRoleMenuCode(null);
+    setUpdatingRoleCode(cleanCode);
+    try {
+      const res = await fetch("/api/classes/substitute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_role",
+          classCode: cleanCode,
+          role,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      if (!res.ok || !data?.success) {
+        setScanBanner({
+          type: "error",
+          text:
+            data?.error ||
+            `Không thể chuyển vai trò lớp ${cleanCode}.`,
+          timeText: `Lúc ${nowStr} hôm nay`,
+        });
+        return;
+      }
+      if (Array.isArray(data.cards)) {
+        setCards(data.cards);
+      }
+      if (Array.isArray(data.dismissed)) {
+        setDismissedSubstitutes(data.dismissed);
+      }
+      const roleLabel =
+        role === "MAIN"
+          ? "Lớp chính"
+          : role === "SUBSTITUTE"
+          ? "Dạy thay (Chỉ LMS)"
+          : "Đã chuyển GV (Đã ẩn)";
+      setScanBanner({
+        type: "success",
+        text: `Đã chuyển lớp ${cleanCode} sang chế độ "${roleLabel}".`,
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+      router.refresh();
+    } catch (err: unknown) {
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      setScanBanner({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi đổi vai trò lớp.",
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+    } finally {
+      setUpdatingRoleCode(null);
+    }
+  };
+
+  const renderOtherTeacherBadge = (card: ClassTodayTodoCard) => {
+    if (!card.isCurrentSessionCoveredByOther) return null;
+    const teacherShort = card.currentSessionOtherTeacher
+      ? `: ${card.currentSessionOtherTeacher}`
+      : ": GV khác đứng lớp";
+    return (
+      <span
+        data-testid={`other-teacher-badge-${card.classId}`}
+        title={`Buổi ${card.currentSessionNumber} do ${
+          card.currentSessionOtherTeacher || "giáo viên khác"
+        } đứng lớp — bạn không bị tính trễ nhưng vẫn có thể bấm để tự upload/lưu`}
+        className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+      >
+        👤 B{card.currentSessionNumber}
+        {teacherShort}
+      </span>
+    );
+  };
+
+  const renderTransferredOutBadge = (card: ClassTodayTodoCard) => {
+    if (!card.isTransferredOut) return null;
+    return (
+      <span
+        data-testid={`transferred-out-row-badge-${card.classId}`}
+        title="Lớp đã chuyển cho giáo viên khác — chỉ cần hoàn tất nhận xét LMS cho buổi bạn đứng lớp trước khi tự ẩn"
+        className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+      >
+        🔄 Chuyển GV
+        {typeof card.transferredAfterSession === "number" &&
+        card.transferredAfterSession > 0
+          ? ` sau B${card.transferredAfterSession}`
+          : ""}
+      </span>
+    );
+  };
+
+  const renderTaskStepLink = (
+    card: ClassTodayTodoCard,
+    step: TodayActionStep,
+    keySuffix: string
+  ) => {
+    const cleanLabel = stripCircledNumber(step.label);
+    const isCoveredUnverified =
+      Boolean(step.coveredByOtherTeacher) && !step.actualLmsVerified;
+    const pillClass = isCoveredUnverified
+      ? "bg-[#e0f2fe] border-[1.5px] border-[#0369a1] text-[#0c4a6e] hover:bg-[#bae6fd] dark:bg-sky-950 dark:border-sky-400 dark:text-sky-100 dark:hover:bg-sky-900 transition-colors"
+      : step.isDone
+      ? "neo-pill-done"
+      : "neo-pill-pending";
+    const iconBg = isCoveredUnverified
+      ? "bg-[#0284c7]"
+      : step.isDone
+      ? "bg-[#15803d]"
+      : "bg-[#ea580c]";
+    const iconSymbol = isCoveredUnverified ? "👤" : step.isDone ? "✓" : "!";
+
+    return (
+      <Link
+        key={`${card.classId}_${keySuffix}_${step.stepNumber}`}
+        href={step.href}
+        data-testid={`task-pill-${card.classId}-${step.stepNumber}`}
+        title={`${cleanLabel} (${step.statusText})`}
+        className={`${pillClass} px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1.5`}
+      >
+        <span
+          className={`w-4 h-4 rounded-full text-white text-[10px] font-black flex items-center justify-center shrink-0 ${iconBg}`}
+        >
+          {iconSymbol}
+        </span>
+        <span>{cleanLabel}</span>
+      </Link>
+    );
+  };
+
+  const renderRoleSwitchMenu = (
+    card: ClassTodayTodoCard,
+    openUpward: boolean
+  ) => {
+    const isOpen = openRoleMenuCode === card.classId;
+    const isBusy = updatingRoleCode === card.classId;
+    const activeRole =
+      card.teacherRole || (card.isSubstitute ? "SUBSTITUTE" : "MAIN");
+
+    return (
+      <div
+        className="relative"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          data-testid={`role-menu-btn-${card.classId}`}
+          disabled={isBusy}
+          onClick={() =>
+            setOpenRoleMenuCode((prev) =>
+              prev === card.classId ? null : card.classId
+            )
+          }
+          title="Đổi vai trò lớp (Lớp chính / Dạy thay / Đã chuyển GV)"
+          className="neo-btn-neutral px-2 py-1.5 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+        >
+          {isBusy ? "..." : "⇄"}
+        </button>
+        {isOpen && (
+          <div
+            data-testid={`role-menu-popover-${card.classId}`}
+            className={`absolute right-0 ${
+              openUpward ? "bottom-full mb-1.5" : "top-full mt-1.5"
+            } z-30 w-52 rounded-xl border-2 border-[#0f172a] bg-white text-[#0f172a] shadow-[3px_3px_0_#0f172a] dark:border-slate-500 dark:bg-slate-900 dark:text-slate-100 dark:shadow-[3px_3px_0_#020617] p-1.5 space-y-1`}
+          >
+            <div className="px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Vai trò lớp {card.classId}
+            </div>
+            <button
+              type="button"
+              data-testid={`role-opt-main-${card.classId}`}
+              onClick={() => void handleSetManualRole(card.classId, "MAIN")}
+              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center justify-between cursor-pointer ${
+                activeRole === "MAIN"
+                  ? "bg-blue-100 text-blue-900 dark:bg-blue-950 dark:text-blue-100"
+                  : "hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              <span>📘 Lớp chính</span>
+              {activeRole === "MAIN" && <span>✓</span>}
+            </button>
+            <button
+              type="button"
+              data-testid={`role-opt-sub-${card.classId}`}
+              onClick={() =>
+                void handleSetManualRole(card.classId, "SUBSTITUTE")
+              }
+              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center justify-between cursor-pointer ${
+                activeRole === "SUBSTITUTE"
+                  ? "bg-amber-100 text-amber-950 dark:bg-amber-950 dark:text-amber-100"
+                  : "hover:bg-slate-100 dark:hover:bg-slate-800"
+              }`}
+            >
+              <span>🔁 Dạy thay (Chỉ LMS)</span>
+              {activeRole === "SUBSTITUTE" && <span>✓</span>}
+            </button>
+            <button
+              type="button"
+              data-testid={`role-opt-out-${card.classId}`}
+              onClick={() =>
+                void handleSetManualRole(card.classId, "TRANSFERRED_OUT")
+              }
+              className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center justify-between cursor-pointer hover:bg-rose-50 text-rose-800 dark:text-rose-200 dark:hover:bg-rose-950/60"
+            >
+              <span>👋 Đã chuyển GV (Ẩn)</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const filteredCards = useMemo(() => {
@@ -100,6 +356,12 @@ export function DashboardTodayTasksPanel({
         `buổi ${c.currentSessionNumber}`.includes(normalizedQuery) ||
         (c.sessionDate && c.sessionDate.toLowerCase().includes(normalizedQuery)) ||
         (c.isTodaySession && "hôm nay".includes(normalizedQuery)) ||
+        (c.isCurrentSessionCoveredByOther &&
+          ("gv khác".includes(normalizedQuery) ||
+            "đứng lớp".includes(normalizedQuery) ||
+            (c.currentSessionOtherTeacher || "")
+              .toLowerCase()
+              .includes(normalizedQuery))) ||
         (c.isSubstitute &&
           ("dạy thay".includes(normalizedQuery) ||
             "day thay".includes(normalizedQuery) ||
@@ -478,11 +740,13 @@ export function DashboardTodayTasksPanel({
       ) : (
         <div className="space-y-2.5">
           {showPendingGroup && (
-            <div className="neo-group-box rounded-xl overflow-hidden">
+            <div className="neo-group-box rounded-xl">
               <button
                 type="button"
                 onClick={() => setPendingExpanded((prev) => !prev)}
-                className="neo-group-header-pending w-full px-3.5 py-2 flex items-center justify-between cursor-pointer text-left"
+                className={`neo-group-header-pending w-full px-3.5 py-2 flex items-center justify-between cursor-pointer text-left ${
+                  pendingExpanded ? "rounded-t-[10px]" : "rounded-[10px]"
+                }`}
               >
                 <div className="flex items-center gap-2.5">
                   <span className="w-6 h-6 rounded-full bg-[#d97706] text-white flex items-center justify-center font-black text-xs shrink-0">
@@ -503,7 +767,9 @@ export function DashboardTodayTasksPanel({
                     pendingCards.map((card, idx) => (
                       <div
                         key={card.classId}
-                        className="neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2"
+                        className={`neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2 ${
+                          idx === pendingCards.length - 1 ? "rounded-b-[10px]" : ""
+                        }`}
                       >
                         <div className="flex flex-wrap items-center gap-2.5">
                           {/* Row index badge */}
@@ -533,6 +799,8 @@ export function DashboardTodayTasksPanel({
                                   🔁 Dạy thay
                                 </span>
                               )}
+                              {renderTransferredOutBadge(card)}
+                              {renderOtherTeacherBadge(card)}
                             </div>
                             <span className="text-[11px] font-semibold text-slate-600 block leading-tight">
                               {getPendingSubLabel(card)}
@@ -578,46 +846,28 @@ export function DashboardTodayTasksPanel({
                             <span className="text-xs font-semibold text-slate-700 mr-0.5">
                               Công việc cần làm:
                             </span>
-                            {card.steps.map((step: TodayActionStep) => {
-                              const cleanLabel = stripCircledNumber(step.label);
-                              return (
-                                <React.Fragment
-                                  key={`${card.classId}_step_${step.stepNumber}`}
-                                >
-                                  <Link
-                                    href={step.href}
-                                    title={`${cleanLabel} (${step.statusText})`}
-                                    className={`${
-                                      step.isDone
-                                        ? "neo-pill-done"
-                                        : "neo-pill-pending"
-                                    } px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1.5`}
-                                  >
-                                    <span
-                                      className={`w-4 h-4 rounded-full text-white text-[10px] font-black flex items-center justify-center shrink-0 ${
-                                        step.isDone
-                                          ? "bg-[#15803d]"
-                                          : "bg-[#ea580c]"
-                                      }`}
-                                    >
-                                      {step.isDone ? "✓" : "!"}
-                                    </span>
-                                    <span>{cleanLabel}</span>
-                                  </Link>
-                                  {card.steps.length === 1 && !step.isDone && (
-                                    <span className="neo-pill-substatus px-2.5 py-1 rounded-lg text-xs font-bold">
-                                      ({step.statusText})
-                                    </span>
-                                  )}
-                                </React.Fragment>
-                              );
-                            })}
+                            {card.steps.map((step: TodayActionStep) => (
+                              <React.Fragment
+                                key={`${card.classId}_step_${step.stepNumber}`}
+                              >
+                                {renderTaskStepLink(card, step, "step")}
+                                {card.steps.length === 1 && !step.isDone && (
+                                  <span className="neo-pill-substatus px-2.5 py-1 rounded-lg text-xs font-bold">
+                                    ({step.statusText})
+                                  </span>
+                                )}
+                              </React.Fragment>
+                            ))}
                           </div>
                         </div>
 
-                        {/* Right Action Button: ✓ Bàn giao (if substitute) + Xử lý -> */}
+                        {/* Right Action Button: ⇄ Role menu + ✓ Bàn giao (if substitute) + Xử lý -> */}
                         <div className="flex items-center justify-end gap-2 shrink-0">
-                          {card.isSubstitute && (
+                          {renderRoleSwitchMenu(
+                            card,
+                            pendingCards.length > 1 && idx === pendingCards.length - 1
+                          )}
+                          {(card.isSubstitute || card.isTransferredOut) && (
                             <button
                               type="button"
                               data-testid={`dismiss-sub-${card.classId}`}
@@ -647,7 +897,7 @@ export function DashboardTodayTasksPanel({
                       </div>
                     ))
                   ) : (
-                    <div className="neo-row px-4 py-3 text-xs font-bold text-[#15803d]">
+                    <div className="neo-row rounded-b-[10px] px-4 py-3 text-xs font-bold text-[#15803d]">
                       🎉 Tuyệt vời! Không còn lớp nào tồn đọng công việc cần làm.
                     </div>
                   )}
@@ -658,7 +908,7 @@ export function DashboardTodayTasksPanel({
 
           {/* 5. Collapsible Group 2: Danh sách lớp đã xong (Collapsed by default for compactness) */}
           {showDoneGroup && (
-            <div className="neo-group-box rounded-xl overflow-hidden">
+            <div className="neo-group-box rounded-xl">
               <button
                 type="button"
                 onClick={() =>
@@ -666,7 +916,9 @@ export function DashboardTodayTasksPanel({
                     !(prev !== null ? prev : pendingCards.length === 0)
                   )
                 }
-                className="neo-group-header-done w-full px-3.5 py-2 flex items-center justify-between cursor-pointer text-left"
+                className={`neo-group-header-done w-full px-3.5 py-2 flex items-center justify-between cursor-pointer text-left ${
+                  isDoneGroupOpen ? "rounded-t-[10px]" : "rounded-[10px]"
+                }`}
               >
                 <div className="flex items-center gap-2.5">
                   <span className="w-6 h-6 rounded-full bg-[#15803d] text-white flex items-center justify-center font-black text-xs shrink-0">
@@ -692,7 +944,9 @@ export function DashboardTodayTasksPanel({
                     doneCards.map((card, idx) => (
                       <div
                         key={card.classId}
-                        className="neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2"
+                        className={`neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2 ${
+                          idx === doneCards.length - 1 ? "rounded-b-[10px]" : ""
+                        }`}
                       >
                         <div className="flex flex-wrap items-center gap-2.5">
                           <span className="neo-idx-done w-7 h-7 rounded-lg flex items-center justify-center text-xs font-black shrink-0">
@@ -720,6 +974,8 @@ export function DashboardTodayTasksPanel({
                                   🔁 Dạy thay
                                 </span>
                               )}
+                              {renderTransferredOutBadge(card)}
+                              {renderOtherTeacherBadge(card)}
                             </div>
                           </div>
 
@@ -758,28 +1014,25 @@ export function DashboardTodayTasksPanel({
 
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-xs font-semibold text-slate-700 mr-0.5">
-                              Hoàn thành:
+                              {card.isCurrentSessionCoveredByOther &&
+                              card.steps.some(
+                                (s) => s.coveredByOtherTeacher && !s.actualLmsVerified
+                              )
+                                ? "Trạng thái:"
+                                : "Hoàn thành:"}
                             </span>
-                            {card.steps.map((step: TodayActionStep) => {
-                              const cleanLabel = stripCircledNumber(step.label);
-                              return (
-                                <Link
-                                  key={`${card.classId}_done_${step.stepNumber}`}
-                                  href={step.href}
-                                  className="neo-pill-done px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1.5"
-                                >
-                                  <span className="w-4 h-4 rounded-full bg-[#15803d] text-white text-[10px] font-black flex items-center justify-center shrink-0">
-                                    ✓
-                                  </span>
-                                  <span>{cleanLabel}</span>
-                                </Link>
-                              );
-                            })}
+                            {card.steps.map((step: TodayActionStep) =>
+                              renderTaskStepLink(card, step, "done")
+                            )}
                           </div>
                         </div>
 
                         <div className="flex items-center justify-end gap-2 shrink-0">
-                          {card.isSubstitute && (
+                          {renderRoleSwitchMenu(
+                            card,
+                            doneCards.length > 1 && idx === doneCards.length - 1
+                          )}
+                          {(card.isSubstitute || card.isTransferredOut) && (
                             <button
                               type="button"
                               data-testid={`dismiss-sub-${card.classId}`}
@@ -814,7 +1067,7 @@ export function DashboardTodayTasksPanel({
                       </div>
                     ))
                   ) : (
-                    <div className="neo-row px-4 py-3 text-xs font-semibold text-slate-600">
+                    <div className="neo-row rounded-b-[10px] px-4 py-3 text-xs font-semibold text-slate-600">
                       Chưa có lớp nào hoàn thành tất cả đầu việc của buổi hiện tại.
                     </div>
                   )}
@@ -833,7 +1086,9 @@ export function DashboardTodayTasksPanel({
         >
           <summary className="cursor-pointer text-xs sm:text-sm font-black select-none flex items-center justify-between gap-2">
             <span>
-              🔁 Lớp dạy thay đã bàn giao ({dismissedSubstitutes.length})
+              {hasTransferredOutHidden
+                ? `🔁 Lớp đã chuyển GV / Dạy thay đã bàn giao (${dismissedSubstitutes.length})`
+                : `🔁 Lớp dạy thay đã bàn giao (${dismissedSubstitutes.length})`}
             </span>
           </summary>
           <div className="mt-2.5 pt-2 border-t border-amber-700/30 dark:border-amber-500/30 space-y-1.5">
@@ -846,6 +1101,18 @@ export function DashboardTodayTasksPanel({
                   <span className="font-black text-[#0f172a] dark:text-slate-100">
                     {item.classCode}
                   </span>
+                  {item.role === "TRANSFERRED_OUT" && (
+                    <span
+                      data-testid={`transferred-out-badge-${item.classCode}`}
+                      className="px-2 py-0.5 rounded bg-sky-100 text-sky-950 border border-sky-700/40 dark:bg-sky-950 dark:text-sky-100 dark:border-sky-500/50 text-[11px] font-extrabold"
+                    >
+                      🔄 Đã chuyển GV
+                      {typeof item.transferredAfterSession === "number" &&
+                      item.transferredAfterSession > 0
+                        ? ` (sau Buổi ${item.transferredAfterSession})`
+                        : ""}
+                    </span>
+                  )}
                   {Array.isArray(item.substituteSessions) &&
                     item.substituteSessions.length > 0 && (
                       <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-700/40 dark:bg-amber-950 dark:text-amber-100 dark:border-amber-500/50 text-[11px] font-extrabold">

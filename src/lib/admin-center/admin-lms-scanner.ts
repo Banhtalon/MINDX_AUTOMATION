@@ -941,71 +941,8 @@ export function computeAdminClassAudits(
       ? "ROBOTICS"
       : "CODING";
 
-  // Extract main & assistant teachers from LMS teachers list, falling back to slot-level teachers (FINISHED classes) then Teaching schedule
-  let mainTeacher = String(input.rawClassMeta.mainTeacher || "").trim();
-  let assistantTeacher = String(input.rawClassMeta.assistantTeacher || "").trim();
-  const extractTeachersFromList = (list: any[]) => {
-    const ordered = [...list].sort((a, b) => {
-      const aAct = a?.isActive !== false ? 0 : 1;
-      const bAct = b?.isActive !== false ? 0 : 1;
-      return aAct - bAct;
-    });
-    for (const t of ordered) {
-      const tName = String(
-        t?.teacher?.fullName || t?.fullName || t?.teacher?.username || ""
-      ).trim();
-      const roleName = String(
-        t?.role?.name || t?.role?.shortName || t?.role || ""
-      ).toLowerCase();
-      if (!tName) continue;
-      if (
-        roleName === "ta" ||
-        /\bta\b/.test(roleName) ||
-        roleName.includes("assistant") ||
-        roleName.includes("trợ") ||
-        roleName.includes("mentor") ||
-        roleName.includes("tutor")
-      ) {
-        if (!assistantTeacher) assistantTeacher = tName;
-      } else if (!mainTeacher) {
-        mainTeacher = tName;
-      }
-    }
-  };
-  extractTeachersFromList(Array.isArray(clsData?.teachers) ? clsData.teachers : []);
-  const slotsForTeachers: any[] = Array.isArray(clsData?.slots) ? clsData.slots : [];
-  if (!mainTeacher || !assistantTeacher) {
-    for (let si = slotsForTeachers.length - 1; si >= 0; si--) {
-      const s = slotsForTeachers[si];
-      if (Array.isArray(s?.teachers) && s.teachers.length > 0) {
-        extractTeachersFromList(s.teachers);
-      }
-      if (!mainTeacher && Array.isArray(s?.teacherAttendance) && s.teacherAttendance.length > 0) {
-        const assistantNorm = assistantTeacher
-          ? normalizeVietnameseName(assistantTeacher)
-          : "";
-        for (const ta of s.teacherAttendance) {
-          const taName = String(ta?.teacher?.fullName || ta?.teacher?.username || "").trim();
-          if (
-            taName &&
-            (!assistantNorm || normalizeVietnameseName(taName) !== assistantNorm)
-          ) {
-            mainTeacher = taName;
-            break;
-          }
-        }
-      }
-      if (mainTeacher && assistantTeacher) break;
-    }
-  }
-  if (!mainTeacher && input.teachingScheduleEntry?.instructor) {
-    mainTeacher = input.teachingScheduleEntry.instructor;
-  }
-  if (!assistantTeacher && input.teachingScheduleEntry?.assistantTeacher) {
-    assistantTeacher = input.teachingScheduleEntry.assistantTeacher;
-  }
-
-  // Active students on LMS
+  // Resolve class slots & latest occurred session first so teacher rotation and single-session cover are evaluated accurately
+  const slots: any[] = Array.isArray(clsData?.slots) ? clsData.slots : [];
   const rawCrmStudents: any[] = Array.isArray(clsData?.students)
     ? clsData.students
     : [];
@@ -1021,8 +958,6 @@ export function computeAdminClassAudits(
     }
   }
 
-  // Slots 1..14
-  const slots: any[] = Array.isArray(clsData?.slots) ? clsData.slots : [];
   let latestOccurredIdx = -1;
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
@@ -1067,6 +1002,299 @@ export function computeAdminClassAudits(
   const evaluatedSessionDate =
     normalizeDateToIsoYmd(evalSlot?.date || evalSlot?.startTime) ||
     String(evalSlot?.date || "").trim();
+
+  const checkRows = input.teachingCheckRows || [];
+  const matchedCheckRow = findMatchingCheckNhanXetRow(
+    checkRows,
+    classCode,
+    evaluatedSessionNumber,
+    evaluatedSessionDate
+  );
+
+  // Resolve mainTeacher, assistantTeacher, and evaluatedSessionTeacher with rotation awareness:
+  // (1) Active non-TA teacher in current/upcoming slots (from last slot backwards)
+  // (2) Teaching schedule / check_nhanxet when LMS class.teachers is empty or stale
+  // (3) Active non-TA teacher in clsData.teachers (preserves F07)
+  // (4) Slot teachers/attendance backwards across all slots (preserves FINISHED classes like armb19)
+  // (5) Fallback rawClassMeta.mainTeacher
+  const isTaRoleName = (rawRole: unknown): boolean => {
+    const roleName = String(rawRole || "").toLowerCase();
+    return (
+      roleName === "ta" ||
+      /\bta\b/.test(roleName) ||
+      roleName.includes("assistant") ||
+      roleName.includes("trợ") ||
+      roleName.includes("mentor") ||
+      roleName.includes("tutor")
+    );
+  };
+
+  interface ParsedTeacherInfo {
+    name: string;
+    username: string;
+    isTa: boolean;
+    isActive: boolean;
+  }
+
+  const parseTeacherList = (list: any[]): ParsedTeacherInfo[] => {
+    if (!Array.isArray(list)) return [];
+    const ordered = [...list].sort((a, b) => {
+      const aAct = a?.isActive !== false ? 0 : 1;
+      const bAct = b?.isActive !== false ? 0 : 1;
+      return aAct - bAct;
+    });
+    const out: ParsedTeacherInfo[] = [];
+    for (const t of ordered) {
+      const name = String(
+        t?.teacher?.fullName || t?.fullName || t?.teacher?.username || ""
+      ).trim();
+      const username = String(t?.teacher?.username || t?.username || "")
+        .trim()
+        .toLowerCase();
+      if (!name && !username) continue;
+      const roleName = String(
+        t?.role?.name || t?.role?.shortName || t?.role || ""
+      );
+      out.push({
+        name: name || username,
+        username,
+        isTa: isTaRoleName(roleName),
+        isActive: t?.isActive !== false,
+      });
+    }
+    return out;
+  };
+
+  let assistantTeacher = String(input.rawClassMeta.assistantTeacher || "").trim();
+  const displayNameByUsername = new Map<string, string>();
+  const registerTeacherDisplay = (username: string, name: string) => {
+    const u = username.trim().toLowerCase();
+    const n = name.trim();
+    if (u && n && n.toLowerCase() !== u) {
+      if (!displayNameByUsername.has(u)) {
+        displayNameByUsername.set(u, n);
+      }
+    }
+  };
+
+  const classTeachersParsed = parseTeacherList(clsData?.teachers || []);
+  for (const t of classTeachersParsed) {
+    registerTeacherDisplay(t.username, t.name);
+    if (t.isTa && !assistantTeacher) {
+      assistantTeacher = t.name;
+    }
+  }
+  for (let si = slots.length - 1; si >= 0; si--) {
+    const s = slots[si];
+    for (const t of parseTeacherList(s?.teachers || [])) {
+      registerTeacherDisplay(t.username, t.name);
+      if (t.isTa && !assistantTeacher) {
+        assistantTeacher = t.name;
+      }
+    }
+    if (Array.isArray(s?.teacherAttendance)) {
+      for (const ta of s.teacherAttendance) {
+        const u = String(ta?.teacher?.username || "").trim().toLowerCase();
+        const n = String(ta?.teacher?.fullName || "").trim();
+        registerTeacherDisplay(u, n);
+      }
+    }
+  }
+  if (!assistantTeacher && input.teachingScheduleEntry?.assistantTeacher) {
+    assistantTeacher = input.teachingScheduleEntry.assistantTeacher;
+  }
+
+  const assistantNormForFilter = assistantTeacher
+    ? normalizeVietnameseName(assistantTeacher)
+    : "";
+
+  const isSameTeacherRef = (
+    refA: string,
+    entry: ParsedTeacherInfo | undefined
+  ): boolean => {
+    if (!refA || !entry) return false;
+    const cleanA = refA.trim().toLowerCase();
+    if (entry.username && cleanA === entry.username) return true;
+    const normA = normalizeVietnameseName(refA);
+    const normB = normalizeVietnameseName(entry.name);
+    return Boolean(normA && normB && normA === normB);
+  };
+
+  const resolveScheduleTeacherDisplayName = (rawRef: string): string => {
+    const clean = String(rawRef || "").trim();
+    if (!clean) return "";
+    const byUser = displayNameByUsername.get(clean.toLowerCase());
+    if (byUser) return byUser;
+    if (!/\s/.test(clean) && /^[a-z0-9_.-]+$/i.test(clean)) {
+      if (teachingSessNum > 0) {
+        const checkForSched = checkRows.find(
+          (r) =>
+            Number(r.sessionNumber) === teachingSessNum &&
+            String(r.mainTeacher || "").trim() &&
+            normalizeVietnameseName(r.mainTeacher) !== assistantNormForFilter
+        );
+        if (checkForSched?.mainTeacher) {
+          return checkForSched.mainTeacher.trim();
+        }
+      }
+      if (
+        matchedCheckRow?.mainTeacher &&
+        String(matchedCheckRow.mainTeacher).trim() &&
+        normalizeVietnameseName(matchedCheckRow.mainTeacher) !==
+          assistantNormForFilter
+      ) {
+        return matchedCheckRow.mainTeacher.trim();
+      }
+    }
+    return clean;
+  };
+
+  let mainTeacher = "";
+  const futureStartIdx = evalSlotIdx >= 0 ? evalSlotIdx + 1 : 0;
+
+  // (1) Current/upcoming slots from end backwards: active non-TA teacher in slot.teachers or future slot.teacherAttendance
+  for (let si = slots.length - 1; si >= futureStartIdx && !mainTeacher; si--) {
+    const s = slots[si];
+    const sTeachers = parseTeacherList(s?.teachers || []);
+    const activeSlotMain = sTeachers.find((t) => t.isActive && !t.isTa);
+    if (activeSlotMain) {
+      mainTeacher = activeSlotMain.name;
+      break;
+    }
+    if (si > evalSlotIdx && Array.isArray(s?.teacherAttendance)) {
+      for (const ta of s.teacherAttendance) {
+        const taName = String(
+          ta?.teacher?.fullName || ta?.teacher?.username || ""
+        ).trim();
+        if (
+          taName &&
+          (!assistantNormForFilter ||
+            normalizeVietnameseName(taName) !== assistantNormForFilter)
+        ) {
+          mainTeacher = taName;
+          break;
+        }
+      }
+    }
+  }
+
+  // (2) Teaching schedule / check_nhanxet override when LMS class.teachers is empty or differs from Teaching
+  const activeClassMains = classTeachersParsed.filter(
+    (t) => t.isActive && !t.isTa
+  );
+  const firstClassTeacher = classTeachersParsed.find((t) => !t.isTa);
+  const teachingSchedRef = String(
+    input.teachingScheduleEntry?.instructor || ""
+  ).trim();
+  const checkRowTeacherRef = String(matchedCheckRow?.mainTeacher || "").trim();
+  if (!mainTeacher) {
+    if (teachingSchedRef) {
+      if (
+        !firstClassTeacher ||
+        !isSameTeacherRef(teachingSchedRef, firstClassTeacher)
+      ) {
+        const matchedActive = activeClassMains.find((t) =>
+          isSameTeacherRef(teachingSchedRef, t)
+        );
+        mainTeacher = matchedActive
+          ? matchedActive.name
+          : resolveScheduleTeacherDisplayName(teachingSchedRef);
+      }
+    } else if (checkRowTeacherRef && activeClassMains.length === 0) {
+      mainTeacher = checkRowTeacherRef;
+    }
+  }
+
+  // (3) Active non-TA teacher from clsData.teachers (preserves F07)
+  if (!mainTeacher && activeClassMains.length > 0) {
+    mainTeacher = activeClassMains[0].name;
+  }
+
+  // (4) Fallback scanning all slots backwards (preserves FINISHED classes like armb19)
+  if (!mainTeacher) {
+    for (let si = slots.length - 1; si >= 0 && !mainTeacher; si--) {
+      const s = slots[si];
+      const sTeachers = parseTeacherList(s?.teachers || []);
+      const slotMain =
+        sTeachers.find((t) => t.isActive && !t.isTa) ||
+        sTeachers.find((t) => !t.isTa);
+      if (slotMain) {
+        mainTeacher = slotMain.name;
+        break;
+      }
+      if (Array.isArray(s?.teacherAttendance) && s.teacherAttendance.length > 0) {
+        for (const ta of s.teacherAttendance) {
+          const taName = String(
+            ta?.teacher?.fullName || ta?.teacher?.username || ""
+          ).trim();
+          if (
+            taName &&
+            (!assistantNormForFilter ||
+              normalizeVietnameseName(taName) !== assistantNormForFilter)
+          ) {
+            mainTeacher = taName;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // (5) Fallback rawClassMeta.mainTeacher / teachingScheduleEntry
+  if (!mainTeacher) {
+    mainTeacher =
+      String(input.rawClassMeta.mainTeacher || "").trim() ||
+      resolveScheduleTeacherDisplayName(teachingSchedRef);
+  }
+
+  // Resolve teacher who actually stood in `evaluatedSessionNumber`
+  let evaluatedSessionTeacher = "";
+  if (evalSlot) {
+    if (
+      Array.isArray(evalSlot.teacherAttendance) &&
+      evalSlot.teacherAttendance.length > 0
+    ) {
+      for (const ta of evalSlot.teacherAttendance) {
+        const taName = String(
+          ta?.teacher?.fullName || ta?.teacher?.username || ""
+        ).trim();
+        if (
+          taName &&
+          (!assistantNormForFilter ||
+            normalizeVietnameseName(taName) !== assistantNormForFilter)
+        ) {
+          evaluatedSessionTeacher = taName;
+          break;
+        }
+      }
+    }
+    if (!evaluatedSessionTeacher) {
+      const evalSlotTeachers = parseTeacherList(evalSlot?.teachers || []);
+      const evalSlotMain = evalSlotTeachers.find((t) => t.isActive && !t.isTa);
+      if (evalSlotMain) {
+        evaluatedSessionTeacher = evalSlotMain.name;
+      }
+    }
+  }
+  if (!evaluatedSessionTeacher && checkRowTeacherRef) {
+    evaluatedSessionTeacher = checkRowTeacherRef;
+  }
+  if (!evaluatedSessionTeacher) {
+    evaluatedSessionTeacher = mainTeacher;
+  }
+  const normMainTeacher = mainTeacher ? normalizeVietnameseName(mainTeacher) : "";
+  const normEvalTeacher = evaluatedSessionTeacher
+    ? normalizeVietnameseName(evaluatedSessionTeacher)
+    : "";
+  const mainTeacherEntry = activeClassMains.find(
+    (t) => normalizeVietnameseName(t.name) === normMainTeacher
+  );
+  const isSessionTeacherDifferent = Boolean(
+    normMainTeacher &&
+      normEvalTeacher &&
+      normMainTeacher !== normEvalTeacher &&
+      !isSameTeacherRef(evaluatedSessionTeacher, mainTeacherEntry)
+  );
 
   // Build StudentRecords for ReportCard snapshot extractor
   const existingStudentRecords: StudentRecord[] = activeLmsStudents.map((s) => ({
@@ -1268,14 +1496,6 @@ export function computeAdminClassAudits(
   const hasSummaryText = stripHtmlPlain(evalSlot?.summary || evalSlot?.note).length > 0;
   // Cách 1B: Ô BTVN trên LMS là optional cho cả Coding lẫn Robotics — chỉ cần có Tổng kết buổi học là đạt
   const hasSummaryAndHomework = Boolean(evalSlot) && hasSummaryText;
-
-  const checkRows = input.teachingCheckRows || [];
-  const matchedCheckRow = findMatchingCheckNhanXetRow(
-    checkRows,
-    classCode,
-    evaluatedSessionNumber,
-    evaluatedSessionDate
-  );
 
   const zaloStatus =
     matchedCheckRow?.zaloStatus ||
@@ -1552,6 +1772,8 @@ export function computeAdminClassAudits(
     isLmsLateOrMissing,
     checkIssueNote,
     checkpointAlert,
+    ...(evaluatedSessionTeacher ? { evaluatedSessionTeacher } : {}),
+    ...(isSessionTeacherDifferent ? { isSessionTeacherDifferent: true } : {}),
   };
 
   // ========================================================
@@ -2421,6 +2643,8 @@ export function mapAdminClassRecordToDto(
     isLmsLateOrMissing: false,
     checkIssueNote: "",
     checkpointAlert: null,
+    evaluatedSessionTeacher: row.mainTeacher || "",
+    isSessionTeacherDifferent: false,
   };
   const defaultBtvn: AdminBtvnCodingSummary = {
     applicable: row.blockType === "CODING",
@@ -2716,6 +2940,7 @@ const FALLBACK_CLASSES_QUERY = `
           name
         }
         teachers {
+          isActive
           role {
             name
           }
@@ -2760,6 +2985,7 @@ const CAMPUS_CLASSES_BY_CENTRE_QUERY = `
           name
         }
         teachers {
+          isActive
           role {
             name
           }
@@ -2790,6 +3016,7 @@ const CAMPUS_CLASSES_BY_CENTRE_NO_STATUS_QUERY = `
           name
         }
         teachers {
+          isActive
           role {
             name
           }
@@ -2877,6 +3104,7 @@ const FALLBACK_GET_CLASS_BY_ID_QUERY = `
         name
       }
       teachers {
+        isActive
         role {
           name
         }
@@ -3016,6 +3244,7 @@ const FALLBACK_CLASS_FIELD_BY_ID_QUERY = `
         name
       }
       teachers {
+        isActive
         role {
           name
         }

@@ -7,8 +7,10 @@ import { ClassSyncer } from "@/lib/playwright/sync-class";
 import {
   getSubstituteClassesMap,
   getSubstituteClassMeta,
+  setManualClassRole,
   setManualSubstituteClass,
   setSubstituteDismissed,
+  type TeacherClassRole,
 } from "@/lib/classes/substitute-classes";
 import {
   getDashboardTodayTodoCards,
@@ -80,6 +82,85 @@ export async function POST(req: Request) {
   const action = typeof body.action === "string" ? body.action.trim() : "";
 
   try {
+    if (action === "set_role") {
+      const rawRole = typeof body.role === "string" ? body.role.trim().toUpperCase() : "";
+      if (
+        rawRole !== "MAIN" &&
+        rawRole !== "SUBSTITUTE" &&
+        rawRole !== "TRANSFERRED_OUT"
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Thiếu hoặc sai vai trò (role phải là 'MAIN', 'SUBSTITUTE' hoặc 'TRANSFERRED_OUT').",
+          },
+          { status: 400 }
+        );
+      }
+
+      let substituteSessions: number[] | undefined;
+      if (body.substituteSessions !== undefined) {
+        if (!Array.isArray(body.substituteSessions)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: "substituteSessions phải là mảng số nguyên buổi học.",
+            },
+            { status: 400 }
+          );
+        }
+        const parsedSessions: number[] = [];
+        for (const item of body.substituteSessions) {
+          const n = Number(item);
+          if (!Number.isInteger(n) || n < 1 || n > 30) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: "Số buổi dạy thay trong substituteSessions phải là số nguyên từ 1 đến 30.",
+              },
+              { status: 400 }
+            );
+          }
+          parsedSessions.push(n);
+        }
+        substituteSessions = parsedSessions;
+      }
+
+      if (
+        body.mainTeacherName !== undefined &&
+        body.mainTeacherName !== null &&
+        typeof body.mainTeacherName !== "string"
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "mainTeacherName phải là chuỗi văn bản.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const entry = setManualClassRole({
+        classCode,
+        role: rawRole as TeacherClassRole,
+        ...(substituteSessions !== undefined ? { substituteSessions } : {}),
+        ...(typeof body.mainTeacherName === "string"
+          ? { mainTeacherName: body.mainTeacherName }
+          : {}),
+        ...(typeof body.dismissed === "boolean"
+          ? { dismissed: body.dismissed }
+          : {}),
+      });
+
+      return NextResponse.json({
+        success: true,
+        entry,
+        cards: getDashboardTodayTodoCards({ limit: 24 }),
+        dismissed: getDismissedSubstituteClasses(),
+      });
+    }
+
     if (action === "set_substitute") {
       if (typeof body.isSubstitute !== "boolean") {
         return NextResponse.json(
@@ -250,7 +331,7 @@ export async function POST(req: Request) {
       {
         success: false,
         error:
-          "Hành động không hợp lệ. Chỉ hỗ trợ: 'set_substitute', 'dismiss', 'ensure_synced'.",
+          "Hành động không hợp lệ. Chỉ hỗ trợ: 'set_role', 'set_substitute', 'dismiss', 'ensure_synced'.",
       },
       { status: 400 }
     );

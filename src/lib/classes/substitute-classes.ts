@@ -3,21 +3,34 @@ import path from "node:path";
 import { resolveConfigDir } from "../db/json-config";
 import { assertPathAllowed } from "../security/path-allowlist";
 
+export type TeacherClassRole = "MAIN" | "SUBSTITUTE" | "TRANSFERRED_OUT";
+
 export interface SubstituteClassEntry {
   classCode: string;
+  role?: TeacherClassRole;
   isSubstitute: boolean;
+  isTransferredOut?: boolean;
   source: "AUTO" | "MANUAL";
   mainTeacherName?: string;
   substituteSessions: number[];
+  myScheduledSessions?: number[];
+  otherTeacherBySession?: Record<string, string>;
+  transferredAfterSession?: number;
   dismissed?: boolean;
   dismissedAt?: string | null;
   updatedAt: string;
 }
 
 export interface SubstituteDetectionResult {
+  role: TeacherClassRole;
   isSubstitute: boolean;
+  isTransferredOut: boolean;
   mainTeacherName: string;
   substituteSessions: number[];
+  myScheduledSessions: number[];
+  otherTeacherBySession: Record<string, string>;
+  transferredAfterSession?: number;
+  hasScheduleContext: boolean;
   mySessionCount: number;
   otherOnlySessionCount: number;
   totalTeacherAnnotatedSessions: number;
@@ -127,6 +140,41 @@ function saveSubstituteClassesMap(map: Record<string, SubstituteClassEntry>): vo
   }
 }
 
+function normalizeOtherTeacherBySession(
+  raw: unknown
+): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  const entries = Object.entries(raw as Record<string, unknown>).sort(
+    ([a], [b]) => Number(a) - Number(b)
+  );
+  for (const [k, v] of entries) {
+    const num = Number(k);
+    if (!Number.isInteger(num) || num < 1 || num > 30) continue;
+    const name = typeof v === "string" ? v.trim() : "";
+    if (!name) continue;
+    out[String(num)] = name;
+  }
+  return out;
+}
+
+function resolveStoredRole(
+  rawRole: unknown,
+  isSubstitute: boolean,
+  isTransferredOut: boolean
+): TeacherClassRole {
+  if (
+    rawRole === "MAIN" ||
+    rawRole === "SUBSTITUTE" ||
+    rawRole === "TRANSFERRED_OUT"
+  ) {
+    return rawRole;
+  }
+  if (isTransferredOut) return "TRANSFERRED_OUT";
+  if (isSubstitute) return "SUBSTITUTE";
+  return "MAIN";
+}
+
 function sanitizeStoredEntry(
   fallbackCode: string,
   raw: unknown
@@ -136,12 +184,35 @@ function sanitizeStoredEntry(
   const code = normalizeClassCode(obj.classCode || fallbackCode);
   if (!isValidSubstituteClassCode(code)) return null;
   const source: "AUTO" | "MANUAL" = obj.source === "MANUAL" ? "MANUAL" : "AUTO";
-  const isSubstitute = Boolean(obj.isSubstitute);
+  const rawRole =
+    obj.role === "MAIN" ||
+    obj.role === "SUBSTITUTE" ||
+    obj.role === "TRANSFERRED_OUT"
+      ? obj.role
+      : undefined;
+  const role: TeacherClassRole = resolveStoredRole(
+    rawRole,
+    Boolean(obj.isSubstitute),
+    Boolean(obj.isTransferredOut)
+  );
+  const isSubstitute = role === "SUBSTITUTE";
+  const isTransferredOut = role === "TRANSFERRED_OUT";
   const mainTeacherName =
     typeof obj.mainTeacherName === "string" && obj.mainTeacherName.trim()
       ? obj.mainTeacherName.trim()
       : undefined;
   const substituteSessions = normalizeSessionNumbers(obj.substituteSessions);
+  const myScheduledSessions = normalizeSessionNumbers(obj.myScheduledSessions);
+  const otherTeacherBySession = normalizeOtherTeacherBySession(
+    obj.otherTeacherBySession
+  );
+  const rawTransferredAfter = Number(obj.transferredAfterSession);
+  const transferredAfterSession =
+    Number.isInteger(rawTransferredAfter) &&
+    rawTransferredAfter >= 0 &&
+    rawTransferredAfter <= 30
+      ? rawTransferredAfter
+      : undefined;
   const dismissed = Boolean(obj.dismissed);
   const dismissedAt =
     typeof obj.dismissedAt === "string" && obj.dismissedAt.trim()
@@ -154,10 +225,19 @@ function sanitizeStoredEntry(
 
   return {
     classCode: code,
+    role,
     isSubstitute,
+    ...(isTransferredOut ? { isTransferredOut: true } : {}),
     source,
     ...(mainTeacherName ? { mainTeacherName } : {}),
     substituteSessions,
+    ...(myScheduledSessions.length > 0 ? { myScheduledSessions } : {}),
+    ...(Object.keys(otherTeacherBySession).length > 0
+      ? { otherTeacherBySession }
+      : {}),
+    ...(transferredAfterSession !== undefined
+      ? { transferredAfterSession }
+      : {}),
     dismissed,
     dismissedAt,
     updatedAt,
@@ -254,33 +334,114 @@ function extractTeacherRecord(
   };
 }
 
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+function formatVnDateYmdFromMs(ms: number): string {
+  const d = new Date(ms + VN_OFFSET_MS);
+  const y = String(d.getUTCFullYear()).padStart(4, "0");
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function parseSlotVnDateYmd(rawSlot: any): string {
+  const candidates = [rawSlot?.date, rawSlot?.startTime, rawSlot?.endTime];
+  for (const raw of candidates) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      const ms = raw > 1e12 ? raw : raw * 1000;
+      return formatVnDateYmdFromMs(ms);
+    }
+    const text = String(raw ?? "").trim();
+    if (!text) continue;
+    const dmyMatch = text.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+    if (dmyMatch) {
+      const dd = dmyMatch[1].padStart(2, "0");
+      const mm = dmyMatch[2].padStart(2, "0");
+      const yyyy = dmyMatch[3];
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    const bareYmdMatch = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (bareYmdMatch) {
+      return text;
+    }
+    const parsedMs = Date.parse(text);
+    if (Number.isFinite(parsedMs)) {
+      return formatVnDateYmdFromMs(parsedMs);
+    }
+  }
+  return "";
+}
+
+function hasMarkedSlotStudentAttendance(slot: any): boolean {
+  const arr = Array.isArray(slot?.studentAttendance) ? slot.studentAttendance : [];
+  return arr.some(
+    (a: any) =>
+      Boolean(String(a?.status || "").trim()) ||
+      Boolean(String(a?.comment || "").trim())
+  );
+}
+
 /**
- * Pure heuristic detecting whether a class is a Substitute class (`Lớp Dạy Thay`)
- * for `currentTeacherUsername` based on MindX LMS `GetClassById` `slots` and `teachers`.
+ * Pure classifier detecting a teacher's role for a class (`MAIN` | `SUBSTITUTE` | `TRANSFERRED_OUT`)
+ * plus per-session other teacher map (`otherTeacherBySession`) based on LMS `slots`, `teachers`,
+ * and (when available) the teacher's official LMS schedule (`myScheduledSlotIds` / `myScheduledSessions`).
  */
 export function detectSubstituteFromLmsSlots(params: {
   slots?: any[] | null;
   classTeachers?: any[] | null;
   currentTeacherUsername?: string | null;
+  myScheduledSlotIds?: Set<string> | string[] | null;
+  myScheduledSessions?: number[] | null;
+  classStatus?: string | null;
+  nowMs?: number;
 }): SubstituteDetectionResult {
+  const hasScheduleContext =
+    params?.myScheduledSlotIds !== undefined && params?.myScheduledSlotIds !== null
+      ? true
+      : params?.myScheduledSessions !== undefined && params?.myScheduledSessions !== null;
+
+  const emptyResult: SubstituteDetectionResult = {
+    role: "MAIN",
+    isSubstitute: false,
+    isTransferredOut: false,
+    mainTeacherName: "",
+    substituteSessions: [],
+    myScheduledSessions: [],
+    otherTeacherBySession: {},
+    hasScheduleContext,
+    mySessionCount: 0,
+    otherOnlySessionCount: 0,
+    totalTeacherAnnotatedSessions: 0,
+  };
+
   const currentUsernameNorm = normalizeTeacherUsername(
     params?.currentTeacherUsername
   );
   if (!currentUsernameNorm) {
-    return {
-      isSubstitute: false,
-      mainTeacherName: "",
-      substituteSessions: [],
-      mySessionCount: 0,
-      otherOnlySessionCount: 0,
-      totalTeacherAnnotatedSessions: 0,
-    };
+    return emptyResult;
   }
 
   const slots = Array.isArray(params?.slots) ? params.slots : [];
   const classTeachers = Array.isArray(params?.classTeachers)
     ? params.classTeachers
     : [];
+
+  const scheduledSlotIdSet = new Set<string>();
+  if (params?.myScheduledSlotIds instanceof Set) {
+    for (const id of params.myScheduledSlotIds) {
+      const clean = String(id || "").trim();
+      if (clean) scheduledSlotIdSet.add(clean);
+    }
+  } else if (Array.isArray(params?.myScheduledSlotIds)) {
+    for (const id of params.myScheduledSlotIds) {
+      const clean = String(id || "").trim();
+      if (clean) scheduledSlotIdSet.add(clean);
+    }
+  }
+
+  const scheduledSessionInputSet = new Set<number>(
+    normalizeSessionNumbers(params?.myScheduledSessions)
+  );
 
   // Index class-level teacher roles & fullNames to help disambiguate main teacher vs TA
   const knownTeacherMeta = new Map<
@@ -313,12 +474,19 @@ export function detectSubstituteFromLmsSlots(params: {
     if (rec) registerTeacherMeta(rec);
   }
 
-  const mySessionSet = new Set<number>();
+  const myAttendedSet = new Set<number>();
+  const myScheduledSet = new Set<number>(scheduledSessionInputSet);
   const otherOnlySessionSet = new Set<number>();
   const otherTeachersPerSession = new Map<
     number,
     Map<string, ExtractedSlotTeacher>
   >();
+  const slotInfoList: Array<{
+    sessionNumber: number;
+    slotVnDateYmd: string;
+    hasTeacherAttendance: boolean;
+    hasMarkedStudentAttendance: boolean;
+  }> = [];
 
   for (let idx = 0; idx < slots.length; idx++) {
     const slot = slots[idx];
@@ -330,6 +498,21 @@ export function detectSubstituteFromLmsSlots(params: {
       slot.index >= 0
         ? Math.floor(slot.index) + 1
         : idx + 1;
+
+    const slotObjectId = String(slot._id || slot.id || "").trim();
+    if (slotObjectId && scheduledSlotIdSet.has(slotObjectId)) {
+      myScheduledSet.add(sessionNumber);
+    }
+
+    const hasTeacherAtt =
+      Array.isArray(slot.teacherAttendance) && slot.teacherAttendance.length > 0;
+    const hasStuAtt = hasMarkedSlotStudentAttendance(slot);
+    slotInfoList.push({
+      sessionNumber,
+      slotVnDateYmd: parseSlotVnDateYmd(slot),
+      hasTeacherAttendance: hasTeacherAtt,
+      hasMarkedStudentAttendance: hasStuAtt,
+    });
 
     const slotTeachers: ExtractedSlotTeacher[] = [];
     if (Array.isArray(slot.teacherAttendance)) {
@@ -369,17 +552,20 @@ export function detectSubstituteFromLmsSlots(params: {
     }
 
     if (hasCurrent) {
-      mySessionSet.add(sessionNumber);
+      myAttendedSet.add(sessionNumber);
       // If an earlier duplicate slot entry put this session in otherOnly, current teacher presence wins
       otherOnlySessionSet.delete(sessionNumber);
       otherTeachersPerSession.delete(sessionNumber);
-    } else if (otherMap.size > 0 && !mySessionSet.has(sessionNumber)) {
+    } else if (otherMap.size > 0 && !myAttendedSet.has(sessionNumber)) {
       otherOnlySessionSet.add(sessionNumber);
       const mergedSessionOthers =
         otherTeachersPerSession.get(sessionNumber) ||
         new Map<string, ExtractedSlotTeacher>();
       for (const [k, v] of otherMap.entries()) {
-        if (!mergedSessionOthers.has(k) || (!mergedSessionOthers.get(k)!.fullName && v.fullName)) {
+        if (
+          !mergedSessionOthers.has(k) ||
+          (!mergedSessionOthers.get(k)!.fullName && v.fullName)
+        ) {
           mergedSessionOthers.set(k, v);
         }
       }
@@ -387,35 +573,44 @@ export function detectSubstituteFromLmsSlots(params: {
     }
   }
 
-  const mySessions = Array.from(mySessionSet).sort((a, b) => a - b);
+  const myAttendedSessions = Array.from(myAttendedSet).sort((a, b) => a - b);
+  const myScheduledSessions = Array.from(myScheduledSet).sort((a, b) => a - b);
   const otherOnlySessions = Array.from(otherOnlySessionSet).sort(
     (a, b) => a - b
   );
-  const totalTeacherAnnotatedSessions =
-    mySessions.length + otherOnlySessions.length;
-
-  if (totalTeacherAnnotatedSessions === 0) {
-    return {
-      isSubstitute: false,
-      mainTeacherName: "",
-      substituteSessions: [],
-      mySessionCount: 0,
-      otherOnlySessionCount: 0,
-      totalTeacherAnnotatedSessions: 0,
-    };
+  const effectiveMySet = new Set<number>(myAttendedSessions);
+  for (const s of myScheduledSessions) {
+    effectiveMySet.add(s);
   }
+  const effectiveMySessions = Array.from(effectiveMySet).sort((a, b) => a - b);
 
-  const isSubstitute =
-    (otherOnlySessions.length >= 2 &&
-      mySessions.length <=
-        Math.max(
-          3,
-          Math.floor((mySessions.length + otherOnlySessions.length) * 0.35)
-        )) ||
-    (otherOnlySessions.length >= 1 &&
-      mySessions.length <= 1 &&
-      otherOnlySessions.includes(1) &&
-      !mySessions.includes(1));
+  // Build per-session display name(s) of other non-TA teachers
+  const otherTeacherBySession: Record<string, string> = {};
+  for (const sessNum of otherOnlySessions) {
+    const mapForSess = otherTeachersPerSession.get(sessNum);
+    if (!mapForSess) continue;
+    const candidates: Array<{ name: string; isTa: boolean }> = [];
+    for (const [key, rec] of mapForSess.entries()) {
+      const meta = knownTeacherMeta.get(key);
+      const bestName =
+        (meta?.fullName && !isPlaceholderTeacherName(meta.fullName)
+          ? meta.fullName
+          : "") ||
+        (!isPlaceholderTeacherName(rec.fullName) ? rec.fullName : "") ||
+        rec.usernameNorm;
+      if (!bestName) continue;
+      const isTa = Boolean(
+        meta ? meta.hasAssistantRole && !meta.hasMainRole : rec.isAssistant
+      );
+      candidates.push({ name: bestName, isTa });
+    }
+    const nonTa = candidates.filter((c) => !c.isTa).map((c) => c.name);
+    const chosen = nonTa.length > 0 ? nonTa : candidates.map((c) => c.name);
+    const uniqueNames = Array.from(new Set(chosen)).slice(0, 2);
+    if (uniqueNames.length > 0) {
+      otherTeacherBySession[String(sessNum)] = uniqueNames.join(" & ");
+    }
+  }
 
   // Compute dominant other teacher across otherOnlySessions
   const otherCounts = new Map<
@@ -472,7 +667,7 @@ export function detectSubstituteFromLmsSlots(params: {
   });
   if (rankedOthers.length > 0) {
     dominantOtherTeacher = rankedOthers[0].displayName;
-  } else if (isSubstitute && classTeachers.length > 0) {
+  } else if (classTeachers.length > 0) {
     for (const ct of classTeachers) {
       const rec = extractTeacherRecord(ct, currentUsernameNorm, true);
       if (
@@ -487,23 +682,208 @@ export function detectSubstituteFromLmsSlots(params: {
     }
   }
 
+  const totalTeacherAnnotatedSessions =
+    myAttendedSessions.length + otherOnlySessions.length;
+
+  // Branch A: Official schedule context available (`findTeacherSchedule` / explicit `myScheduledSessions`)
+  if (hasScheduleContext) {
+    const nowMs =
+      typeof params?.nowMs === "number" && Number.isFinite(params.nowMs)
+        ? params.nowMs
+        : Date.now();
+    const todayVnStr = formatVnDateYmdFromMs(nowMs);
+    const isFinished = /finish|completed|done/i.test(
+      String(params?.classStatus || "")
+    );
+
+    let latestOccurredSessionNumber = 0;
+    for (const info of slotInfoList) {
+      const isPastByDate = Boolean(info.slotVnDateYmd && info.slotVnDateYmd < todayVnStr);
+      if (
+        info.hasTeacherAttendance ||
+        info.hasMarkedStudentAttendance ||
+        isPastByDate
+      ) {
+        latestOccurredSessionNumber = Math.max(
+          latestOccurredSessionNumber,
+          info.sessionNumber
+        );
+      }
+    }
+
+    const upcomingSet = new Set<number>();
+    const pastMySet = new Set<number>(myAttendedSessions);
+    for (const info of slotInfoList) {
+      const isUpcoming =
+        !isFinished &&
+        (info.slotVnDateYmd
+          ? info.slotVnDateYmd >= todayVnStr
+          : info.sessionNumber > latestOccurredSessionNumber &&
+            !info.hasTeacherAttendance &&
+            !info.hasMarkedStudentAttendance);
+      if (isUpcoming) {
+        upcomingSet.add(info.sessionNumber);
+      } else if (
+        myScheduledSet.has(info.sessionNumber) &&
+        (info.slotVnDateYmd ? info.slotVnDateYmd < todayVnStr : true)
+      ) {
+        pastMySet.add(info.sessionNumber);
+      }
+    }
+
+    const upcomingClassSessions = Array.from(upcomingSet).sort((a, b) => a - b);
+    const myUpcomingSessions = upcomingClassSessions.filter((s) =>
+      myScheduledSet.has(s)
+    );
+    const myPastSessions = Array.from(pastMySet).sort((a, b) => a - b);
+
+    let role: TeacherClassRole = "MAIN";
+    let transferredAfterSession: number | undefined = undefined;
+
+    if (
+      !isFinished &&
+      upcomingClassSessions.length >= 1 &&
+      myUpcomingSessions.length === 0 &&
+      (myPastSessions.length >= 1 || otherOnlySessions.length >= 1)
+    ) {
+      const firstMyPastSession =
+        myPastSessions.length > 0 ? myPastSessions[0] : 0;
+      const otherSessionsBeforeMyFirst =
+        firstMyPastSession > 0
+          ? otherOnlySessions.filter((s) => s < firstMyPastSession).length
+          : 0;
+      const isMidCourseSubstituteCover =
+        myPastSessions.length >= 1 &&
+        myPastSessions.length <= 3 &&
+        otherSessionsBeforeMyFirst >= 2 &&
+        myPastSessions.length <=
+          Math.max(
+            3,
+            Math.floor(
+              (myPastSessions.length + otherOnlySessions.length) * 0.35
+            )
+          );
+      if (isMidCourseSubstituteCover) {
+        role = "SUBSTITUTE";
+      } else {
+        role = "TRANSFERRED_OUT";
+        transferredAfterSession =
+          myPastSessions.length > 0 ? Math.max(...myPastSessions) : 0;
+      }
+    } else if (
+      (myUpcomingSessions.length >= 2 &&
+        myUpcomingSessions.length >=
+          Math.ceil(upcomingClassSessions.length * 0.6)) ||
+      (effectiveMySessions.length >= 4 &&
+        effectiveMySessions.length > otherOnlySessions.length) ||
+      (effectiveMySessions.length === 0 && otherOnlySessions.length === 0)
+    ) {
+      role = "MAIN";
+    } else if (
+      effectiveMySessions.length >= 1 &&
+      otherOnlySessions.length >= 1 &&
+      effectiveMySessions.length <=
+        Math.max(
+          3,
+          Math.floor(
+            (effectiveMySessions.length + otherOnlySessions.length) * 0.35
+          )
+        )
+    ) {
+      role = "SUBSTITUTE";
+    } else {
+      role = "MAIN";
+    }
+
+    const isSubstitute = role === "SUBSTITUTE";
+    const isTransferredOut = role === "TRANSFERRED_OUT";
+    const substituteSessions = isSubstitute
+      ? myAttendedSessions.length > 0
+        ? myAttendedSessions
+        : myScheduledSessions
+      : [];
+
+    return {
+      role,
+      isSubstitute,
+      isTransferredOut,
+      mainTeacherName:
+        isSubstitute || isTransferredOut ? dominantOtherTeacher : "",
+      substituteSessions,
+      myScheduledSessions: effectiveMySessions,
+      otherTeacherBySession,
+      ...(transferredAfterSession !== undefined ? { transferredAfterSession } : {}),
+      hasScheduleContext: true,
+      mySessionCount: myAttendedSessions.length,
+      otherOnlySessionCount: otherOnlySessions.length,
+      totalTeacherAnnotatedSessions,
+    };
+  }
+
+  // Branch B: Legacy fallback (no schedule context available)
+  if (totalTeacherAnnotatedSessions === 0) {
+    return emptyResult;
+  }
+
+  const isSubstitute =
+    (otherOnlySessions.length >= 2 &&
+      myAttendedSessions.length <=
+        Math.max(
+          3,
+          Math.floor(
+            (myAttendedSessions.length + otherOnlySessions.length) * 0.35
+          )
+        )) ||
+    (otherOnlySessions.length >= 1 &&
+      myAttendedSessions.length <= 1 &&
+      otherOnlySessions.includes(1) &&
+      !myAttendedSessions.includes(1));
+
   return {
+    role: isSubstitute ? "SUBSTITUTE" : "MAIN",
     isSubstitute,
+    isTransferredOut: false,
     mainTeacherName: isSubstitute ? dominantOtherTeacher : "",
-    substituteSessions: isSubstitute ? mySessions : [],
-    mySessionCount: mySessions.length,
+    substituteSessions: isSubstitute ? myAttendedSessions : [],
+    myScheduledSessions: [],
+    otherTeacherBySession,
+    hasScheduleContext: false,
+    mySessionCount: myAttendedSessions.length,
     otherOnlySessionCount: otherOnlySessions.length,
     totalTeacherAnnotatedSessions,
   };
 }
 
+function areNumberArraysEqual(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areStringMapsEqual(
+  a: Record<string, string>,
+  b: Record<string, string>
+): boolean {
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (k !== keysB[i] || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 /**
- * Persists an auto-detected substitute classification for `classCode`.
- * - If existing entry is `MANUAL`: preserves `isSubstitute` and `dismissed`,
- *   only filling `mainTeacherName` if empty and merging `substituteSessions` if empty.
- * - If existing entry is `AUTO`: updates fields; if previously `dismissed: true`
- *   and a NEW higher substitute session appeared beyond prior recorded sessions,
- *   auto un-dismisses (`dismissed: false`), otherwise preserves `dismissed`.
+ * Persists an auto-detected teacher class role (`MAIN` | `SUBSTITUTE` | `TRANSFERRED_OUT`)
+ * and per-session teacher metadata for `classCode`.
+ * - If existing entry is `MANUAL`: preserves `role`, `isSubstitute`, `isTransferredOut`, and `dismissed`,
+ *   only refreshing reference metadata (`myScheduledSessions`, `otherTeacherBySession`, and empty `mainTeacherName` / `substituteSessions`).
+ * - If existing entry is `AUTO`: self-heals misclassified entries (e.g. `SUBSTITUTE -> MAIN`),
+ *   updates `TRANSFERRED_OUT` / `MAIN` / `SUBSTITUTE`, and auto un-dismisses `AUTO` `SUBSTITUTE`
+ *   when a NEW higher substitute session appears beyond prior recorded sessions.
  */
 export function upsertAutoDetectedSubstituteClass(
   classCode: string,
@@ -517,19 +897,50 @@ export function upsertAutoDetectedSubstituteClass(
   const map = getSubstituteClassesMap();
   const existing = map[code];
   const nowIso = new Date().toISOString();
+  const detectedRole: TeacherClassRole = resolveStoredRole(
+    detection.role,
+    Boolean(detection.isSubstitute),
+    Boolean(detection.isTransferredOut)
+  );
   const detectedSessions = normalizeSessionNumbers(detection.substituteSessions);
+  const detectedMyScheduled = normalizeSessionNumbers(detection.myScheduledSessions);
+  const detectedOtherTeachers = normalizeOtherTeacherBySession(
+    detection.otherTeacherBySession
+  );
   const detectedMainTeacher = String(detection.mainTeacherName || "").trim();
+  const detectedTransferredAfter =
+    typeof detection.transferredAfterSession === "number" &&
+    Number.isInteger(detection.transferredAfterSession) &&
+    detection.transferredAfterSession >= 0
+      ? detection.transferredAfterSession
+      : undefined;
 
   if (!existing) {
-    if (!detection.isSubstitute) {
+    if (
+      detectedRole === "MAIN" &&
+      !detection.hasScheduleContext &&
+      Object.keys(detectedOtherTeachers).length === 0
+    ) {
       return null;
     }
     const created: SubstituteClassEntry = {
       classCode: code,
-      isSubstitute: true,
+      role: detectedRole,
+      isSubstitute: detectedRole === "SUBSTITUTE",
+      ...(detectedRole === "TRANSFERRED_OUT" ? { isTransferredOut: true } : {}),
       source: "AUTO",
       ...(detectedMainTeacher ? { mainTeacherName: detectedMainTeacher } : {}),
-      substituteSessions: detectedSessions,
+      substituteSessions: detectedRole === "SUBSTITUTE" ? detectedSessions : [],
+      ...(detectedMyScheduled.length > 0
+        ? { myScheduledSessions: detectedMyScheduled }
+        : {}),
+      ...(Object.keys(detectedOtherTeachers).length > 0
+        ? { otherTeacherBySession: detectedOtherTeachers }
+        : {}),
+      ...(detectedRole === "TRANSFERRED_OUT" &&
+      detectedTransferredAfter !== undefined
+        ? { transferredAfterSession: detectedTransferredAfter }
+        : {}),
       dismissed: false,
       dismissedAt: null,
       updatedAt: nowIso,
@@ -550,10 +961,27 @@ export function upsertAutoDetectedSubstituteClass(
       existing.substituteSessions.length > 0
         ? existing.substituteSessions
         : detectedSessions;
-    if (
-      nextSessions.length !== existing.substituteSessions.length ||
-      nextSessions.some((s, i) => s !== existing.substituteSessions[i])
-    ) {
+    if (!areNumberArraysEqual(nextSessions, existing.substituteSessions)) {
+      changed = true;
+    }
+
+    const prevScheduled = normalizeSessionNumbers(existing.myScheduledSessions);
+    const nextScheduled =
+      detection.hasScheduleContext && detectedMyScheduled.length > 0
+        ? detectedMyScheduled
+        : prevScheduled;
+    if (!areNumberArraysEqual(nextScheduled, prevScheduled)) {
+      changed = true;
+    }
+
+    const prevOther = normalizeOtherTeacherBySession(
+      existing.otherTeacherBySession
+    );
+    const nextOther =
+      Object.keys(detectedOtherTeachers).length > 0
+        ? detectedOtherTeachers
+        : prevOther;
+    if (!areStringMapsEqual(nextOther, prevOther)) {
       changed = true;
     }
 
@@ -561,10 +989,20 @@ export function upsertAutoDetectedSubstituteClass(
       return existing;
     }
 
+    const manualRole = resolveStoredRole(
+      existing.role,
+      existing.isSubstitute,
+      Boolean(existing.isTransferredOut)
+    );
     const updatedManual: SubstituteClassEntry = {
       ...existing,
+      role: manualRole,
       ...(nextMainTeacher ? { mainTeacherName: nextMainTeacher } : {}),
       substituteSessions: nextSessions,
+      ...(nextScheduled.length > 0 ? { myScheduledSessions: nextScheduled } : {}),
+      ...(Object.keys(nextOther).length > 0
+        ? { otherTeacherBySession: nextOther }
+      : {}),
       updatedAt: nowIso,
     };
     map[code] = updatedManual;
@@ -573,7 +1011,11 @@ export function upsertAutoDetectedSubstituteClass(
   }
 
   // Existing source === "AUTO"
-  if (detection.totalTeacherAnnotatedSessions === 0) {
+  if (
+    !detection.hasScheduleContext &&
+    detection.totalTeacherAnnotatedSessions === 0 &&
+    Object.keys(detectedOtherTeachers).length === 0
+  ) {
     return existing;
   }
 
@@ -582,30 +1024,48 @@ export function upsertAutoDetectedSubstituteClass(
       ? Math.max(...existing.substituteSessions)
       : 0;
   const hasNewHigherSession =
-    detection.isSubstitute &&
+    detectedRole === "SUBSTITUTE" &&
     detectedSessions.some((s) => s > prevMaxSession);
 
   let nextDismissed = Boolean(existing.dismissed);
   let nextDismissedAt = existing.dismissedAt ?? null;
-  if (nextDismissed && hasNewHigherSession) {
-    nextDismissed = false;
-    nextDismissedAt = null;
-  } else if (!detection.isSubstitute) {
+  if (detectedRole === "SUBSTITUTE") {
+    if (nextDismissed && hasNewHigherSession) {
+      nextDismissed = false;
+      nextDismissedAt = null;
+    }
+  } else {
     nextDismissed = false;
     nextDismissedAt = null;
   }
 
-  const nextMainTeacher = detection.isSubstitute
-    ? detectedMainTeacher || existing.mainTeacherName || undefined
-    : undefined;
-  const nextSessions = detection.isSubstitute ? detectedSessions : [];
+  const nextMainTeacher =
+    detectedRole === "SUBSTITUTE" || detectedRole === "TRANSFERRED_OUT"
+      ? detectedMainTeacher || existing.mainTeacherName || undefined
+      : undefined;
+  const nextSessions = detectedRole === "SUBSTITUTE" ? detectedSessions : [];
+  const nextAutoScheduled = detection.hasScheduleContext
+    ? detectedMyScheduled
+    : normalizeSessionNumbers(existing.myScheduledSessions);
 
   const updatedAuto: SubstituteClassEntry = {
     classCode: code,
-    isSubstitute: detection.isSubstitute,
+    role: detectedRole,
+    isSubstitute: detectedRole === "SUBSTITUTE",
+    ...(detectedRole === "TRANSFERRED_OUT" ? { isTransferredOut: true } : {}),
     source: "AUTO",
     ...(nextMainTeacher ? { mainTeacherName: nextMainTeacher } : {}),
     substituteSessions: nextSessions,
+    ...(nextAutoScheduled.length > 0
+      ? { myScheduledSessions: nextAutoScheduled }
+      : {}),
+    ...(Object.keys(detectedOtherTeachers).length > 0
+      ? { otherTeacherBySession: detectedOtherTeachers }
+      : {}),
+    ...(detectedRole === "TRANSFERRED_OUT" &&
+    detectedTransferredAfter !== undefined
+      ? { transferredAfterSession: detectedTransferredAfter }
+      : {}),
     dismissed: nextDismissed,
     dismissedAt: nextDismissedAt,
     updatedAt: nowIso,
@@ -616,9 +1076,9 @@ export function upsertAutoDetectedSubstituteClass(
   return updatedAuto;
 }
 
-export function setManualSubstituteClass(params: {
+export function setManualClassRole(params: {
   classCode: string;
-  isSubstitute: boolean;
+  role: TeacherClassRole;
   substituteSessions?: number[];
   mainTeacherName?: string;
   dismissed?: boolean;
@@ -631,14 +1091,18 @@ export function setManualSubstituteClass(params: {
   const map = getSubstituteClassesMap();
   const existing = map[code];
   const nowIso = new Date().toISOString();
-  const isSubstitute = Boolean(params.isSubstitute);
+  const role: TeacherClassRole = resolveStoredRole(
+    params.role,
+    params.role === "SUBSTITUTE",
+    params.role === "TRANSFERRED_OUT"
+  );
+  const isSubstitute = role === "SUBSTITUTE";
+  const isTransferredOut = role === "TRANSFERRED_OUT";
 
   const substituteSessions =
     params.substituteSessions !== undefined
       ? normalizeSessionNumbers(params.substituteSessions)
-      : isSubstitute
-      ? existing?.substituteSessions || []
-      : [];
+      : existing?.substituteSessions || [];
 
   const mainTeacherName =
     params.mainTeacherName !== undefined
@@ -646,23 +1110,42 @@ export function setManualSubstituteClass(params: {
       : existing?.mainTeacherName;
 
   const dismissed =
-    typeof params.dismissed === "boolean"
+    role === "MAIN"
+      ? false
+      : typeof params.dismissed === "boolean"
       ? params.dismissed
-      : isSubstitute
-      ? Boolean(existing?.dismissed)
-      : false;
+      : isTransferredOut
+      ? true
+      : Boolean(existing?.dismissed);
   const dismissedAt = dismissed
     ? existing?.dismissed && existing.dismissedAt
       ? existing.dismissedAt
       : nowIso
     : null;
 
+  const existingScheduled = normalizeSessionNumbers(existing?.myScheduledSessions);
+  const existingOther = normalizeOtherTeacherBySession(
+    existing?.otherTeacherBySession
+  );
+
   const entry: SubstituteClassEntry = {
     classCode: code,
+    role,
     isSubstitute,
+    ...(isTransferredOut ? { isTransferredOut: true } : {}),
     source: "MANUAL",
     ...(mainTeacherName ? { mainTeacherName } : {}),
     substituteSessions,
+    ...(existingScheduled.length > 0
+      ? { myScheduledSessions: existingScheduled }
+      : {}),
+    ...(Object.keys(existingOther).length > 0
+      ? { otherTeacherBySession: existingOther }
+      : {}),
+    ...(isTransferredOut &&
+    typeof existing?.transferredAfterSession === "number"
+      ? { transferredAfterSession: existing.transferredAfterSession }
+      : {}),
     dismissed,
     dismissedAt,
     updatedAt: nowIso,
@@ -671,6 +1154,22 @@ export function setManualSubstituteClass(params: {
   map[code] = entry;
   saveSubstituteClassesMap(map);
   return entry;
+}
+
+export function setManualSubstituteClass(params: {
+  classCode: string;
+  isSubstitute: boolean;
+  substituteSessions?: number[];
+  mainTeacherName?: string;
+  dismissed?: boolean;
+}): SubstituteClassEntry {
+  return setManualClassRole({
+    classCode: params.classCode,
+    role: params.isSubstitute ? "SUBSTITUTE" : "MAIN",
+    substituteSessions: params.substituteSessions,
+    mainTeacherName: params.mainTeacherName,
+    dismissed: params.dismissed,
+  });
 }
 
 export function setSubstituteDismissed(
@@ -686,6 +1185,15 @@ export function setSubstituteDismissed(
   const existing = map[code];
   const nowIso = new Date().toISOString();
   const nextDismissed = Boolean(dismissed);
+
+  if (existing?.isTransferredOut && !nextDismissed) {
+    return setManualClassRole({
+      classCode: code,
+      role: "MAIN",
+      dismissed: false,
+    });
+  }
+
   const nextDismissedAt = nextDismissed
     ? existing?.dismissed && existing.dismissedAt
       ? existing.dismissedAt
@@ -695,12 +1203,18 @@ export function setSubstituteDismissed(
   const entry: SubstituteClassEntry = existing
     ? {
         ...existing,
+        role: resolveStoredRole(
+          existing.role,
+          existing.isSubstitute,
+          Boolean(existing.isTransferredOut)
+        ),
         dismissed: nextDismissed,
         dismissedAt: nextDismissedAt,
         updatedAt: nowIso,
       }
     : {
         classCode: code,
+        role: "SUBSTITUTE",
         isSubstitute: true,
         source: "MANUAL",
         substituteSessions: [],
@@ -712,4 +1226,27 @@ export function setSubstituteDismissed(
   map[code] = entry;
   saveSubstituteClassesMap(map);
   return entry;
+}
+
+/**
+ * Determines whether a `TRANSFERRED_OUT` class should be hidden from the Dashboard
+ * and moved to the bottom restore drawer.
+ */
+export function shouldHideTransferredOutClassFromDashboard(params: {
+  entry?: SubstituteClassEntry | null;
+  currentSessionNumber: number;
+  lastTaughtSessionVerified?: boolean;
+}): boolean {
+  const entry = params?.entry;
+  if (!entry || !entry.isTransferredOut) return false;
+  if (entry.dismissed === true) return true;
+  const afterSess =
+    typeof entry.transferredAfterSession === "number" &&
+    Number.isFinite(entry.transferredAfterSession)
+      ? entry.transferredAfterSession
+      : 0;
+  if (afterSess <= 0) return true;
+  if (params.currentSessionNumber > afterSess) return true;
+  if (params.lastTaughtSessionVerified === true) return true;
+  return false;
 }

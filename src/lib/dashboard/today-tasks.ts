@@ -5,7 +5,12 @@ import {
 } from "@/lib/db/json-config";
 import { getDb, normalizeTeachingProjectTasks } from "@/lib/db/sqlite";
 import { listClasses, queryClassDirectory } from "@/lib/classes/class-directory";
-import { getSubstituteClassesMap } from "@/lib/classes/substitute-classes";
+import {
+  getSubstituteClassesMap,
+  shouldHideTransferredOutClassFromDashboard,
+  type SubstituteClassEntry,
+  type TeacherClassRole,
+} from "@/lib/classes/substitute-classes";
 import {
   DASHBOARD_FINISHED_CLASS_GRACE_DAYS,
   formatMsToDdMmYyyy,
@@ -23,6 +28,9 @@ export interface TodayActionStep {
   statusText: string;
   href: string;
   isDone: boolean;
+  coveredByOtherTeacher?: boolean;
+  coveredByTeacherName?: string;
+  actualLmsVerified?: boolean;
 }
 
 export interface ClassTodayTodoInput {
@@ -42,7 +50,12 @@ export interface ClassTodayTodoInput {
   session14EvalVerified?: boolean;
   teachingProgressPercent?: number;
   teachingSessionProgressUpdated?: boolean;
+  teacherRole?: TeacherClassRole;
   isSubstitute?: boolean;
+  isTransferredOut?: boolean;
+  transferredAfterSession?: number;
+  isCurrentSessionCoveredByOther?: boolean;
+  currentSessionOtherTeacher?: string;
   substituteMainTeacher?: string;
   substituteSessions?: number[];
   substituteDismissed?: boolean;
@@ -61,7 +74,12 @@ export interface ClassTodayTodoCard {
   primaryHref: string;
   steps: TodayActionStep[];
   allDone: boolean;
+  teacherRole?: TeacherClassRole;
   isSubstitute?: boolean;
+  isTransferredOut?: boolean;
+  transferredAfterSession?: number;
+  isCurrentSessionCoveredByOther?: boolean;
+  currentSessionOtherTeacher?: string;
   substituteMainTeacher?: string;
   substituteSessions?: number[];
   substituteDismissed?: boolean;
@@ -71,12 +89,41 @@ export interface ClassTodayTodoCard {
 export interface DismissedSubstituteClassItem {
   classCode: string;
   className: string;
+  role?: "SUBSTITUTE" | "TRANSFERRED_OUT";
   mainTeacherName?: string;
   substituteSessions: number[];
+  transferredAfterSession?: number;
   dismissedAt?: string | null;
 }
 
 const STEP_SYMBOLS = ["①", "②", "③", "④", "⑤"];
+
+function buildLmsStepStatusText(params: {
+  actualVerified: boolean;
+  verifiedText: string;
+  unverifiedText: string;
+  coveredByOther: boolean;
+  otherTeacherName: string;
+}): string {
+  const {
+    actualVerified,
+    verifiedText,
+    unverifiedText,
+    coveredByOther,
+    otherTeacherName,
+  } = params;
+  if (actualVerified) {
+    return coveredByOther && otherTeacherName
+      ? `${verifiedText} (GV ${otherTeacherName})`
+      : verifiedText;
+  }
+  if (coveredByOther) {
+    return otherTeacherName
+      ? `GV ${otherTeacherName} đứng lớp • vẫn bấm để tự làm`
+      : "GV khác đứng lớp • vẫn bấm để tự làm";
+  }
+  return unverifiedText;
+}
 
 /**
  * S6.4: Hàm thuần tạo thẻ "Việc cần làm hôm nay" cho một lớp dựa trên buổi học hiện tại
@@ -125,9 +172,36 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     ? Math.max(0, Math.min(100, Math.floor(rawProgress)))
     : 0;
 
-  const isSubstitute = Boolean(input.isSubstitute);
+  const isTransferredOut =
+    input.teacherRole === "TRANSFERRED_OUT" || Boolean(input.isTransferredOut);
+  const isSubstitute =
+    !isTransferredOut &&
+    (input.teacherRole === "SUBSTITUTE" || Boolean(input.isSubstitute));
+  const teacherRole: TeacherClassRole =
+    input.teacherRole ||
+    (isTransferredOut
+      ? "TRANSFERRED_OUT"
+      : isSubstitute
+      ? "SUBSTITUTE"
+      : "MAIN");
+  const isLmsOnlyClass = isSubstitute || isTransferredOut;
+  const coveredByOther =
+    !isLmsOnlyClass && Boolean(input.isCurrentSessionCoveredByOther);
+  const otherTeacherName = coveredByOther
+    ? String(input.currentSessionOtherTeacher || "").trim()
+    : "";
+
   const substituteMetaProps = {
+    ...(teacherRole !== "MAIN" ? { teacherRole } : {}),
     ...(isSubstitute ? { isSubstitute: true } : {}),
+    ...(isTransferredOut ? { isTransferredOut: true } : {}),
+    ...(isTransferredOut && typeof input.transferredAfterSession === "number"
+      ? { transferredAfterSession: input.transferredAfterSession }
+      : {}),
+    ...(coveredByOther ? { isCurrentSessionCoveredByOther: true } : {}),
+    ...(coveredByOther && otherTeacherName
+      ? { currentSessionOtherTeacher: otherTeacherName }
+      : {}),
     ...(input.substituteMainTeacher
       ? { substituteMainTeacher: String(input.substituteMainTeacher).trim() }
       : {}),
@@ -143,6 +217,34 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       : {}),
   };
 
+  const makeLmsStep = (opts: {
+    stepNumber: number;
+    label: string;
+    actualVerified: boolean;
+    verifiedText: string;
+    unverifiedText: string;
+    href: string;
+  }): TodayActionStep => ({
+    stepNumber: opts.stepNumber,
+    label: opts.label,
+    statusText: buildLmsStepStatusText({
+      actualVerified: opts.actualVerified,
+      verifiedText: opts.verifiedText,
+      unverifiedText: opts.unverifiedText,
+      coveredByOther,
+      otherTeacherName,
+    }),
+    href: opts.href,
+    isDone: opts.actualVerified || coveredByOther,
+    ...(coveredByOther
+      ? {
+          coveredByOtherTeacher: true,
+          ...(otherTeacherName ? { coveredByTeacherName: otherTeacherName } : {}),
+          actualLmsVerified: opts.actualVerified,
+        }
+      : {}),
+  });
+
   const encodedClass = encodeURIComponent(classId);
   const steps: TodayActionStep[] = [];
 
@@ -152,22 +254,24 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
         ? input.teachingSessionProgressUpdated
         : progressPct >= 100;
     steps.push(
-      {
+      makeLmsStep({
         stepNumber: 1,
         label: "① Nộp SPCK",
-        statusText: spck14Done ? "đã nộp LMS ✓" : "chưa nộp LMS",
+        actualVerified: spck14Done,
+        verifiedText: "đã nộp LMS ✓",
+        unverifiedText: "chưa nộp LMS",
         href: `/final-project?classId=${encodedClass}&sessionNumber=14`,
-        isDone: spck14Done,
-      },
-      {
+      }),
+      makeLmsStep({
         stepNumber: 2,
         label: "② Đánh giá",
-        statusText: eval14Done ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
+        actualVerified: eval14Done,
+        verifiedText: "đã đẩy LMS ✓",
+        unverifiedText: "chưa đẩy LMS",
         href: `/final-project?classId=${encodedClass}&sessionNumber=14`,
-        isDone: eval14Done,
-      }
+      })
     );
-    if (!isSubstitute) {
+    if (!isLmsOnlyClass) {
       steps.push(
         {
           stepNumber: 3,
@@ -203,7 +307,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       ...substituteMetaProps,
       sessionBadgeText: "Buổi 14 • Tổng kết CK",
       isCheckpoint: false,
-      summaryText: isSubstitute
+      summaryText: isLmsOnlyClass
         ? "① Nộp SPCK ② Đánh giá"
         : "① Nộp SPCK ② Đánh giá ③ Phiếu điểm ④ Tiến độ 100%",
       primaryHref: firstPending.href,
@@ -221,22 +325,24 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
         : progressPct >= milestone.targetPercent;
 
     steps.push(
-      {
+      makeLmsStep({
         stepNumber: 1,
         label: `① Nhận xét buổi ${sessionNum}`,
-        statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
+        actualVerified: commentDone,
+        verifiedText: "đã đẩy LMS ✓",
+        unverifiedText: "chưa đẩy LMS",
         href: `/session-comments?classId=${encodedClass}&sessionNumber=${sessionNum}`,
-        isDone: commentDone,
-      },
-      {
+      }),
+      makeLmsStep({
         stepNumber: 2,
         label: `② Nộp SPCK Buổi ${sessionNum}`,
-        statusText: spckDone ? "đã nộp LMS ✓" : "chưa nộp LMS",
+        actualVerified: spckDone,
+        verifiedText: "đã nộp LMS ✓",
+        unverifiedText: "chưa nộp LMS",
         href: `/final-project?classId=${encodedClass}&sessionNumber=${sessionNum}`,
-        isDone: spckDone,
-      }
+      })
     );
-    if (!isSubstitute) {
+    if (!isLmsOnlyClass) {
       steps.push({
         stepNumber: 3,
         label: `③ Tiến độ ${milestone.targetPercent}%`,
@@ -271,14 +377,17 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       typeof input.teachingSessionProgressUpdated === "boolean"
         ? input.teachingSessionProgressUpdated
         : progressPct >= 20;
-    steps.push({
-      stepNumber: 1,
-      label: "① Nhận xét buổi 11",
-      statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
-      href: `/session-comments?classId=${encodedClass}&sessionNumber=11`,
-      isDone: commentDone,
-    });
-    if (!isSubstitute) {
+    steps.push(
+      makeLmsStep({
+        stepNumber: 1,
+        label: "① Nhận xét buổi 11",
+        actualVerified: commentDone,
+        verifiedText: "đã đẩy LMS ✓",
+        unverifiedText: "chưa đẩy LMS",
+        href: `/session-comments?classId=${encodedClass}&sessionNumber=11`,
+      })
+    );
+    if (!isLmsOnlyClass) {
       steps.push({
         stepNumber: 2,
         label: "② Tiến độ 20%",
@@ -309,14 +418,16 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
   }
 
   if (isCheckpoint) {
-    steps.push({
+    const commentStep = makeLmsStep({
       stepNumber: 1,
       label: `① Nhận xét buổi ${sessionNum}`,
-      statusText: commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS",
+      actualVerified: commentDone,
+      verifiedText: "đã đẩy LMS ✓",
+      unverifiedText: "chưa đẩy LMS",
       href: `/session-comments?classId=${encodedClass}&sessionNumber=${sessionNum}`,
-      isDone: commentDone,
     });
-    if (!isSubstitute) {
+    steps.push(commentStep);
+    if (!isLmsOnlyClass) {
       steps.push({
         stepNumber: 2,
         label: `② Phiếu điểm Checkpoint`,
@@ -339,13 +450,9 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       ...substituteMetaProps,
       sessionBadgeText: `Buổi ${sessionNum} • Checkpoint`,
       isCheckpoint: true,
-      summaryText: isSubstitute
-        ? `Nhận xét buổi ${sessionNum} (${
-            commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS"
-          })`
-        : `Nhận xét buổi ${sessionNum} (${
-            commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS"
-          }) • Phiếu điểm Checkpoint (${
+      summaryText: isLmsOnlyClass
+        ? `Nhận xét buổi ${sessionNum} (${commentStep.statusText})`
+        : `Nhận xét buổi ${sessionNum} (${commentStep.statusText}) • Phiếu điểm Checkpoint (${
             reportCardStale
               ? "Cần quét và đồng bộ lại"
               : reportCardDone
@@ -358,14 +465,14 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     };
   }
 
-  const singleStatusText = commentDone ? "đã đẩy LMS ✓" : "chưa đẩy LMS";
-  const singleStep: TodayActionStep = {
+  const singleStep = makeLmsStep({
     stepNumber: 1,
     label: `${STEP_SYMBOLS[0]} Nhận xét buổi ${sessionNum}`,
-    statusText: singleStatusText,
+    actualVerified: commentDone,
+    verifiedText: "đã đẩy LMS ✓",
+    unverifiedText: "chưa đẩy LMS",
     href: `/session-comments?classId=${encodedClass}&sessionNumber=${sessionNum}`,
-    isDone: commentDone,
-  };
+  });
   steps.push(singleStep);
 
   return {
@@ -376,10 +483,10 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     ...substituteMetaProps,
     sessionBadgeText: `Buổi ${sessionNum}`,
     isCheckpoint: false,
-    summaryText: `Nhận xét buổi ${sessionNum} (${singleStatusText})`,
+    summaryText: `Nhận xét buổi ${sessionNum} (${singleStep.statusText})`,
     primaryHref: singleStep.href,
     steps,
-    allDone: commentDone,
+    allDone: singleStep.isDone,
   };
 }
 
@@ -540,6 +647,61 @@ export function hasClassUpdatedTeachingProgressForSession(params: {
   }
 }
 
+function isSessionFeedbackVerifiedInDb(
+  db: any,
+  classId: string,
+  sessionNum: number
+): boolean {
+  try {
+    const allStuRows = db
+      .prepare(`SELECT studentId, isActive FROM students WHERE classId = ?`)
+      .all(classId) as Array<{ studentId?: string; isActive?: number }>;
+    const activeStudentIds = allStuRows
+      .filter((r) => Number(r.isActive) === 1)
+      .map((r) => String(r.studentId || "").trim())
+      .filter(Boolean);
+    const hasRosterInDb = allStuRows.length > 0;
+    const sessionRow = db
+      .prepare(
+        `SELECT sessionId FROM classes_sessions WHERE classId = ? AND sessionNumber = ? LIMIT 1`
+      )
+      .get(classId, sessionNum) as { sessionId?: string } | undefined;
+    const padded = `${classId}_SESS_${String(sessionNum).padStart(2, "0")}`;
+    const unpadded = `${classId}_SESS_${sessionNum}`;
+    const resolved = sessionRow?.sessionId || padded;
+    const fbRows = db
+      .prepare(
+        `SELECT studentId, status, attendanceStatus FROM session_feedbacks
+         WHERE classId = ? AND sessionId IN (?, ?, ?)`
+      )
+      .all(classId, resolved, padded, unpadded) as Array<{
+      studentId?: string;
+      status?: string;
+      attendanceStatus?: string;
+    }>;
+    const fbByStudent = new Map(
+      fbRows
+        .map((r) => [String(r.studentId || "").trim(), r] as const)
+        .filter(([sid]) => Boolean(sid))
+    );
+    const candidateIds = hasRosterInDb
+      ? activeStudentIds
+      : Array.from(fbByStudent.keys());
+    const requiredIds = candidateIds.filter(
+      (sid) =>
+        String(fbByStudent.get(sid)?.attendanceStatus || "")
+          .trim()
+          .toUpperCase() !== "ABSENT"
+    );
+    return (
+      requiredIds.length > 0 &&
+      requiredIds.every((sid) => fbByStudent.get(sid)?.status === "VERIFIED")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function getDashboardTodayTodoCards(options?: {
   limit?: number;
   includeSynthetic?: boolean;
@@ -567,6 +729,10 @@ export function getDashboardTodayTodoCards(options?: {
         .map((r) => String(r.classCode || "").trim().toUpperCase())
         .filter(Boolean)
     );
+    const substituteMap =
+      typeof getSubstituteClassesMap === "function"
+        ? getSubstituteClassesMap()
+        : {};
     const classes = listClasses({
       scope: "running",
       includeFinishedDays,
@@ -574,6 +740,7 @@ export function getDashboardTodayTodoCards(options?: {
     }).filter(
       (cls) =>
         !(cls.isSubstitute && cls.substituteDismissed) &&
+        !(cls.isTransferredOut && cls.substituteDismissed) &&
         (cls.status !== "Finished" ||
           !isFinishedClassSupersededByRunningSuccessor(
             cls.classCode,
@@ -582,7 +749,7 @@ export function getDashboardTodayTodoCards(options?: {
     );
 
     return classes
-      .map((cls) => {
+      .map((cls): ClassTodayTodoCard | null => {
       const classId = cls.classCode;
       const fallbackSess = rawRunningMap.get(classId) || 1;
       const hasSubstituteSessions =
@@ -939,6 +1106,53 @@ export function getDashboardTodayTodoCards(options?: {
           endDate: teachingProjRow?.endDate,
         });
 
+      const spck12Done = checkSpckSessionVerified(12);
+      const spck13Done = checkSpckSessionVerified(13);
+      const spck14Done = checkSpckSessionVerified(14);
+
+      if (cls.isTransferredOut) {
+        const subEntry: SubstituteClassEntry = substituteMap[classId] || {
+          classCode: classId,
+          role: "TRANSFERRED_OUT",
+          isSubstitute: false,
+          isTransferredOut: true,
+          source: cls.substituteSource || "AUTO",
+          substituteSessions: [],
+          transferredAfterSession: cls.transferredAfterSession,
+          dismissed: cls.substituteDismissed,
+          updatedAt: "",
+        };
+        const lastTaughtVerified =
+          sessionNum >= 14
+            ? spck14Done && session14EvalVerified
+            : sessionNum === 12 || sessionNum === 13
+            ? sessionCommentVerified && (sessionNum === 12 ? spck12Done : spck13Done)
+            : sessionCommentVerified;
+        if (
+          shouldHideTransferredOutClassFromDashboard({
+            entry: subEntry,
+            currentSessionNumber: sessionNum,
+            lastTaughtSessionVerified: lastTaughtVerified,
+          })
+        ) {
+          return null;
+        }
+      }
+
+      const otherTeacherBySession = cls.otherTeacherBySession || {};
+      const myScheduledSessions = Array.isArray(cls.myScheduledSessions)
+        ? cls.myScheduledSessions
+        : [];
+      const otherTeacherForSess = String(
+        otherTeacherBySession[String(sessionNum)] || ""
+      ).trim();
+      const isCurrentSessionCoveredByOther =
+        !cls.isSubstitute &&
+        !cls.isTransferredOut &&
+        (Boolean(otherTeacherForSess) ||
+          (myScheduledSessions.length > 0 &&
+            !myScheduledSessions.includes(sessionNum)));
+
       return buildClassTodayTodoCard({
         classId,
         className: cls.className || cls.courseName || classId,
@@ -950,20 +1164,29 @@ export function getDashboardTodayTodoCards(options?: {
         reportCardVerified: wasReportCardVerified && !reportCardStale,
         reportCardStale,
         spckSessionVerified: {
-          12: checkSpckSessionVerified(12),
-          13: checkSpckSessionVerified(13),
-          14: checkSpckSessionVerified(14),
+          12: spck12Done,
+          13: spck13Done,
+          14: spck14Done,
         },
         session14EvalVerified,
         teachingProgressPercent,
         teachingSessionProgressUpdated,
+        teacherRole: cls.teacherRole,
         isSubstitute: cls.isSubstitute,
+        isTransferredOut: cls.isTransferredOut,
+        transferredAfterSession: cls.transferredAfterSession,
+        isCurrentSessionCoveredByOther,
+        ...(otherTeacherForSess
+          ? { currentSessionOtherTeacher: otherTeacherForSess }
+          : {}),
         substituteMainTeacher: cls.substituteMainTeacher,
         substituteSessions: cls.substituteSessions,
         substituteDismissed: cls.substituteDismissed,
         needsSync: cls.needsSync,
       });
-      }).sort((a, b) => {
+      })
+      .filter((c): c is ClassTodayTodoCard => Boolean(c))
+      .sort((a, b) => {
         const aToday = a.isTodaySession ? 1 : 0;
         const bToday = b.isTodaySession ? 1 : 0;
         return bToday - aToday;
@@ -980,31 +1203,61 @@ export function getDismissedSubstituteClasses(): DismissedSubstituteClassItem[] 
       typeof getSubstituteClassesMap === "function"
         ? getSubstituteClassesMap()
         : {};
-    const dismissedEntries = Object.values(subMap).filter(
-      (entry) => entry && entry.isSubstitute === true && entry.dismissed === true
-    );
-    if (dismissedEntries.length === 0) {
-      return [];
-    }
-
     const dirMap =
       typeof queryClassDirectory === "function"
         ? queryClassDirectory({ scope: "all", includeSynthetic: true }).allClassesMap
         : new Map();
+    const db = getDb();
 
-    return dismissedEntries
+    const hiddenEntries = Object.values(subMap).filter((entry) => {
+      if (!entry) return false;
+      if (entry.isSubstitute === true && entry.dismissed === true) {
+        return true;
+      }
+      if (entry.isTransferredOut === true) {
+        const dirItem = dirMap.get(entry.classCode);
+        const curSess = Number(dirItem?.currentSessionNumber || 0);
+        const afterSess =
+          typeof entry.transferredAfterSession === "number"
+            ? entry.transferredAfterSession
+            : 0;
+        const lastVerified =
+          afterSess > 0 && curSess > 0 && curSess <= afterSess
+            ? isSessionFeedbackVerifiedInDb(db, entry.classCode, curSess)
+            : false;
+        return shouldHideTransferredOutClassFromDashboard({
+          entry,
+          currentSessionNumber: curSess,
+          lastTaughtSessionVerified: lastVerified,
+        });
+      }
+      return false;
+    });
+    if (hiddenEntries.length === 0) {
+      return [];
+    }
+
+    return hiddenEntries
       .map((entry) => {
         const dirItem = dirMap.get(entry.classCode);
+        const role: "SUBSTITUTE" | "TRANSFERRED_OUT" = entry.isTransferredOut
+          ? "TRANSFERRED_OUT"
+          : "SUBSTITUTE";
         return {
           classCode: entry.classCode,
           className:
             dirItem?.className || dirItem?.courseName || entry.classCode,
+          role,
           ...(entry.mainTeacherName
             ? { mainTeacherName: entry.mainTeacherName }
             : {}),
           substituteSessions: Array.isArray(entry.substituteSessions)
             ? entry.substituteSessions
             : [],
+          ...(entry.isTransferredOut &&
+          typeof entry.transferredAfterSession === "number"
+            ? { transferredAfterSession: entry.transferredAfterSession }
+            : {}),
           dismissedAt: entry.dismissedAt ?? null,
         };
       })

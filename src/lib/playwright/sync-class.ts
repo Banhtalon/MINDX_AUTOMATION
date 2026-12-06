@@ -916,6 +916,7 @@ export interface SyncClassOptions {
   syncLmsCompletionStatus?: boolean;
   preferLmsVerified?: boolean;
   forcePlaywright?: boolean;
+  myScheduledSlotIds?: Set<string> | string[] | null;
 }
 
 export interface SyncClassResult {
@@ -1126,6 +1127,7 @@ export class ClassSyncer {
     shouldSyncCompletion: boolean;
     preferLmsVerified: boolean;
     sourceLabel?: string;
+    myScheduledSlotIds?: Set<string> | string[] | null;
   }): SyncClassResult {
     const {
       jobId,
@@ -1209,6 +1211,10 @@ export class ClassSyncer {
           slots: classByIdGqlData?.slots,
           classTeachers: classByIdGqlData?.teachers,
           currentTeacherUsername,
+          ...(params.myScheduledSlotIds !== undefined
+            ? { myScheduledSlotIds: params.myScheduledSlotIds }
+            : {}),
+          classStatus: classByIdGqlData?.status,
         });
         _upsertAutoDetectedSubstituteClass(classCode, detection);
       }
@@ -1317,6 +1323,24 @@ export class ClassSyncer {
         ? rawGqlId
         : undefined;
 
+    let myScheduledSlotIds: Set<string> | string[] | null | undefined =
+      options?.myScheduledSlotIds;
+    if (
+      myScheduledSlotIds === undefined &&
+      typeof _lmsHttpClient?.fetchMyTeacherScheduleSlotMap === "function"
+    ) {
+      const schedMap = await _lmsHttpClient
+        .fetchMyTeacherScheduleSlotMap()
+        .catch((err) => {
+          if (safeIsQueueStoppedErrorSync(err)) throw err;
+          return null;
+        });
+      if (schedMap) {
+        myScheduledSlotIds =
+          schedMap.slotIdsByClassCode.get(classCode) ?? new Set<string>();
+      }
+    }
+
     return this.persistSyncedClassData({
       jobId,
       classId,
@@ -1329,6 +1353,7 @@ export class ClassSyncer {
       shouldSyncCompletion,
       preferLmsVerified,
       sourceLabel: "API thuần",
+      myScheduledSlotIds,
     });
   }
 
@@ -1675,6 +1700,7 @@ export class ClassSyncer {
         syncedLmsClassId,
         shouldSyncCompletion,
         preferLmsVerified,
+        myScheduledSlotIds: options?.myScheduledSlotIds,
       });
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);

@@ -23,6 +23,7 @@ export const LMS_GET_CLASSES_QUERY = `
           shortName
         }
         teachers {
+          isActive
           role {
             name
           }
@@ -141,6 +142,7 @@ export const LMS_GET_CLASS_BY_ID_QUERY = `
         code
       }
       teachers {
+        isActive
         role {
           name
         }
@@ -640,10 +642,35 @@ export const LMS_TEACHER_BY_USER_ID_QUERY = `
   query teacherByUserId($user: String) {
     teacherByUserId(payload: { user: $user }) {
       id
+      username
+      fullName
       email
       mainCentre {
         id
         name
+      }
+    }
+  }
+`;
+
+export const LMS_FIND_TEACHER_SCHEDULE_QUERY = `
+  query FindTeacherSchedule($payload: TeacherScheduleQuery) {
+    findTeacherSchedule(payload: $payload) {
+      data {
+        id
+        date
+        startTime
+        endTime
+        type
+        classSite {
+          id
+          name
+          slotId
+          class {
+            id
+            name
+          }
+        }
       }
     }
   }

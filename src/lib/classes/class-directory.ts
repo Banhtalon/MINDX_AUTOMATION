@@ -16,7 +16,10 @@ import {
   resolveClassDateRangeInfo,
 } from "@/lib/playwright/sync-class";
 import { resolveKnownLmsClassIdsMap } from "@/lib/lms/lms-class-id-store";
-import { getSubstituteClassesMap } from "@/lib/classes/substitute-classes";
+import {
+  getSubstituteClassesMap,
+  type TeacherClassRole,
+} from "@/lib/classes/substitute-classes";
 
 /**
  * Single canonical regex for filtering synthetic / test / audit class codes
@@ -52,7 +55,12 @@ export interface ClassDirectoryItem extends RunningClassItem {
   currentSessionDate?: string;
   maxSessionNumber: number;
   spckSessions: number[];
+  teacherRole?: TeacherClassRole;
   isSubstitute?: boolean;
+  isTransferredOut?: boolean;
+  transferredAfterSession?: number;
+  myScheduledSessions?: number[];
+  otherTeacherBySession?: Record<string, string>;
   substituteSource?: "AUTO" | "MANUAL";
   substituteMainTeacher?: string;
   substituteSessions?: number[];
@@ -350,12 +358,32 @@ export function queryClassDirectory(options?: ListClassesOptions): {
     }
 
     const subMeta = substituteMap[code];
-    const isSubstitute = Boolean(subMeta?.isSubstitute);
+    const teacherRole: TeacherClassRole =
+      subMeta?.role === "TRANSFERRED_OUT" || subMeta?.isTransferredOut
+        ? "TRANSFERRED_OUT"
+        : subMeta?.role === "SUBSTITUTE" || subMeta?.isSubstitute
+        ? "SUBSTITUTE"
+        : "MAIN";
+    const isSubstitute = teacherRole === "SUBSTITUTE";
+    const isTransferredOut = teacherRole === "TRANSFERRED_OUT";
     const substituteSessions =
       isSubstitute && Array.isArray(subMeta?.substituteSessions)
         ? subMeta.substituteSessions
         : [];
-    const substituteDismissed = isSubstitute ? Boolean(subMeta?.dismissed) : false;
+    const substituteDismissed =
+      isSubstitute || isTransferredOut ? Boolean(subMeta?.dismissed) : false;
+    const myScheduledSessions = Array.isArray(subMeta?.myScheduledSessions)
+      ? subMeta.myScheduledSessions
+      : [];
+    const otherTeacherBySession =
+      subMeta?.otherTeacherBySession &&
+      typeof subMeta.otherTeacherBySession === "object"
+        ? subMeta.otherTeacherBySession
+        : {};
+    const transferredAfterSession =
+      isTransferredOut && typeof subMeta?.transferredAfterSession === "number"
+        ? subMeta.transferredAfterSession
+        : undefined;
     const needsSync = !dbRow || (studentCountByClass.get(code) ?? 0) === 0;
 
     let effectiveCurrentSession =
@@ -438,14 +466,25 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       ...(currentSessionDate ? { currentSessionDate } : {}),
       maxSessionNumber: effectiveMaxSession,
       spckSessions: [12, 13, 14],
+      teacherRole,
       isSubstitute,
-      ...(isSubstitute && subMeta?.source
+      ...(isTransferredOut ? { isTransferredOut: true } : {}),
+      ...(transferredAfterSession !== undefined
+        ? { transferredAfterSession }
+        : {}),
+      ...(myScheduledSessions.length > 0 ? { myScheduledSessions } : {}),
+      ...(Object.keys(otherTeacherBySession).length > 0
+        ? { otherTeacherBySession }
+        : {}),
+      ...((isSubstitute || isTransferredOut) && subMeta?.source
         ? { substituteSource: subMeta.source }
         : {}),
-      ...(isSubstitute && subMeta?.mainTeacherName
+      ...((isSubstitute || isTransferredOut) && subMeta?.mainTeacherName
         ? { substituteMainTeacher: subMeta.mainTeacherName }
         : {}),
-      ...(isSubstitute ? { substituteSessions, substituteDismissed } : {}),
+      ...(isSubstitute || isTransferredOut
+        ? { substituteSessions, substituteDismissed }
+        : {}),
       needsSync,
     };
 

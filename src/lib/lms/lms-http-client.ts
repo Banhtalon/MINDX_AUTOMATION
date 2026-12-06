@@ -26,6 +26,7 @@ import {
   LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY,
   LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_QUERY,
   LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_QUERY,
+  LMS_FIND_TEACHER_SCHEDULE_QUERY,
   LMS_GET_CLASS_BY_ID_MINIMAL_QUERY,
   LMS_GET_CLASS_BY_ID_QUERY,
   LMS_GET_CLASS_BY_ID_SAFE_QUERY,
@@ -79,6 +80,24 @@ export type LmsHttpTransportFn = (params: {
 
 export type LmsBootstrapFn = (role: LmsAuthRole) => Promise<CachedLmsFirebaseToken>;
 
+export interface TeacherProfileByTokenResult {
+  id: string;
+  username: string;
+  fullName: string;
+  email?: string;
+}
+
+export interface TeacherScheduleSlotMapResult {
+  teacherId: string;
+  username: string;
+  fullName: string;
+  slotIdsByClassCode: Map<string, Set<string>>;
+  upcomingSlotIdsByClassCode: Map<string, Set<string>>;
+}
+
+const TEACHER_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
+const TEACHER_SCHEDULE_CACHE_TTL_MS = 2 * 60 * 1000;
+
 const globalForLmsHttp = globalThis as unknown as {
   __mindxLmsDnsCache?: { lmsIp: string; resourcesIp: string; resolvedAtMs: number };
   __mindxLmsDnsInFlight?: Promise<{ lmsIp: string; resourcesIp: string }> | null;
@@ -86,6 +105,22 @@ const globalForLmsHttp = globalThis as unknown as {
   __mindxLmsBootstrapForTest?: LmsBootstrapFn | null;
   __mindxLmsRefreshInFlightByRole?: Map<LmsAuthRole, Promise<CachedLmsFirebaseToken>>;
   __mindxLmsBootstrapInFlightByRole?: Map<LmsAuthRole, Promise<CachedLmsFirebaseToken>>;
+  __mindxLmsTeacherProfileCache?: Map<
+    string,
+    {
+      profile: TeacherProfileByTokenResult;
+      cachedAtMs: number;
+      transportRef: LmsHttpTransportFn | null;
+    }
+  >;
+  __mindxLmsTeacherScheduleCache?: Map<
+    string,
+    {
+      data: TeacherScheduleSlotMapResult;
+      cachedAtMs: number;
+      transportRef: LmsHttpTransportFn | null;
+    }
+  >;
 };
 
 export function isQueueStoppedError(err: unknown): boolean {
@@ -692,6 +727,11 @@ function writeCachedLmsToken(token: CachedLmsFirebaseToken): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+export function resetTeacherScheduleCacheForTest(): void {
+  globalForLmsHttp.__mindxLmsTeacherProfileCache?.clear();
+  globalForLmsHttp.__mindxLmsTeacherScheduleCache?.clear();
+}
+
 export function invalidateCachedLmsToken(role: LmsAuthRole): void {
   try {
     const filePath = resolveLmsTokenFilePath(role);
@@ -700,6 +740,17 @@ export function invalidateCachedLmsToken(role: LmsAuthRole): void {
     }
   } catch {
     // ignore cleanup error
+  }
+  const roleMarker = `::${role}::`;
+  for (const key of Array.from(globalForLmsHttp.__mindxLmsTeacherProfileCache?.keys() || [])) {
+    if (key.includes(roleMarker)) {
+      globalForLmsHttp.__mindxLmsTeacherProfileCache?.delete(key);
+    }
+  }
+  for (const key of Array.from(globalForLmsHttp.__mindxLmsTeacherScheduleCache?.keys() || [])) {
+    if (key.includes(roleMarker)) {
+      globalForLmsHttp.__mindxLmsTeacherScheduleCache?.delete(key);
+    }
   }
 }
 
@@ -1672,7 +1723,13 @@ export class LmsHttpClient {
     role: LmsAuthRole,
     userId: string,
     options?: { timeoutMs?: number }
-  ): Promise<{ id: string; email?: string; mainCentre?: { id: string; name: string } } | null> {
+  ): Promise<{
+    id: string;
+    username?: string;
+    fullName?: string;
+    email?: string;
+    mainCentre?: { id: string; name: string };
+  } | null> {
     const cleanUser = String(userId || "").trim();
     if (!cleanUser) return null;
     const res = await this.gql<any>({
@@ -1686,6 +1743,201 @@ export class LmsHttpClient {
       return null;
     }
     return res.data?.teacherByUserId || null;
+  }
+
+  public async getTeacherProfileByCurrentToken(
+    role: LmsAuthRole = "TEACHER",
+    options?: { timeoutMs?: number; forceRefresh?: boolean }
+  ): Promise<TeacherProfileByTokenResult | null> {
+    ensureQueueNotStopped();
+    try {
+      const tokenRec = await this.getValidTokenRecord(role);
+      const userId = String(tokenRec?.userId || "").trim();
+      if (!userId) return null;
+
+      const cacheKey = `${this.lmsApiUrl}::${role}::${userId}`;
+      const currentTransport = globalForLmsHttp.__mindxLmsHttpTransportForTest || null;
+      if (!globalForLmsHttp.__mindxLmsTeacherProfileCache) {
+        globalForLmsHttp.__mindxLmsTeacherProfileCache = new Map();
+      }
+      const cached = globalForLmsHttp.__mindxLmsTeacherProfileCache.get(cacheKey);
+      if (
+        !options?.forceRefresh &&
+        cached &&
+        cached.transportRef === currentTransport &&
+        Date.now() - cached.cachedAtMs < TEACHER_PROFILE_CACHE_TTL_MS
+      ) {
+        return cached.profile;
+      }
+
+      const rawTeacher = await this.getTeacherByUserId(role, userId, {
+        timeoutMs: options?.timeoutMs,
+      });
+      const tid = String(rawTeacher?.id || "").trim();
+      if (!tid) return null;
+
+      const profile: TeacherProfileByTokenResult = {
+        id: tid,
+        username: String(rawTeacher?.username || tokenRec.username || "").trim(),
+        fullName: String(rawTeacher?.fullName || "").trim(),
+        ...(rawTeacher?.email ? { email: String(rawTeacher.email).trim().toLowerCase() } : {}),
+      };
+      globalForLmsHttp.__mindxLmsTeacherProfileCache.set(cacheKey, {
+        profile,
+        cachedAtMs: Date.now(),
+        transportRef: currentTransport,
+      });
+      return profile;
+    } catch (err) {
+      if (isQueueStoppedError(err)) throw err;
+      return null;
+    }
+  }
+
+  /**
+   * Fetches the current teacher's official LMS schedule (`findTeacherSchedule`) across past and upcoming months
+   * and indexes `slotIdsByClassCode` (`classCode -> Set<slot._id>`).
+   * Fail-safe: returns `null` on any GraphQL/network error so class sync falls back cleanly to slot attendance.
+   */
+  public async fetchMyTeacherScheduleSlotMap(options?: {
+    role?: LmsAuthRole;
+    lookbackDays?: number;
+    lookaheadDays?: number;
+    forceRefresh?: boolean;
+    timeoutMs?: number;
+  }): Promise<TeacherScheduleSlotMapResult | null> {
+    ensureQueueNotStopped();
+    const role: LmsAuthRole = options?.role || "TEACHER";
+    const lookbackDays =
+      typeof options?.lookbackDays === "number" && Number.isFinite(options.lookbackDays)
+        ? Math.max(0, options.lookbackDays)
+        : 120;
+    const lookaheadDays =
+      typeof options?.lookaheadDays === "number" && Number.isFinite(options.lookaheadDays)
+        ? Math.max(0, options.lookaheadDays)
+        : 150;
+
+    try {
+      const profile = await this.getTeacherProfileByCurrentToken(role, {
+        timeoutMs: options?.timeoutMs,
+        forceRefresh: options?.forceRefresh,
+      });
+      if (!profile?.id) return null;
+
+      const cacheKey = `${this.lmsApiUrl}::${role}::${profile.id}::${lookbackDays}:${lookaheadDays}`;
+      const currentTransport = globalForLmsHttp.__mindxLmsHttpTransportForTest || null;
+      if (!globalForLmsHttp.__mindxLmsTeacherScheduleCache) {
+        globalForLmsHttp.__mindxLmsTeacherScheduleCache = new Map();
+      }
+      const cached = globalForLmsHttp.__mindxLmsTeacherScheduleCache.get(cacheKey);
+      if (
+        !options?.forceRefresh &&
+        cached &&
+        cached.transportRef === currentTransport &&
+        Date.now() - cached.cachedAtMs < TEACHER_SCHEDULE_CACHE_TTL_MS
+      ) {
+        return cached.data;
+      }
+
+      const nowMs = Date.now();
+      const dateGte = new Date(nowMs - lookbackDays * 86_400_000).toISOString();
+      const dateLte = new Date(nowMs + lookaheadDays * 86_400_000).toISOString();
+
+      const res = await this.gql<any>({
+        role,
+        query: LMS_FIND_TEACHER_SCHEDULE_QUERY,
+        variables: {
+          payload: {
+            teacherId_eq: profile.id,
+            date_gte: dateGte,
+            date_lte: dateLte,
+          },
+        },
+        operationName: "FindTeacherSchedule",
+        timeoutMs: options?.timeoutMs,
+      });
+
+      if (Array.isArray(res.errors) && res.errors.length > 0) {
+        return null;
+      }
+      const rows = res.data?.findTeacherSchedule?.data;
+      if (!Array.isArray(rows)) {
+        return null;
+      }
+
+      const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+      const formatVnYmd = (ms: number): string => {
+        const vn = new Date(ms + VN_OFFSET_MS);
+        const y = String(vn.getUTCFullYear()).padStart(4, "0");
+        const m = String(vn.getUTCMonth() + 1).padStart(2, "0");
+        const d = String(vn.getUTCDate()).padStart(2, "0");
+        return `${y}-${m}-${d}`;
+      };
+      const parseRowVnYmd = (row: any): string => {
+        for (const raw of [row?.date, row?.startTime, row?.endTime]) {
+          if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+            return formatVnYmd(raw > 1e12 ? raw : raw * 1000);
+          }
+          const text = String(raw ?? "").trim();
+          if (!text) continue;
+          const dmyMatch = text.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+          if (dmyMatch) {
+            return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, "0")}-${dmyMatch[1].padStart(2, "0")}`;
+          }
+          if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+            return text;
+          }
+          const parsedMs = Date.parse(text);
+          if (Number.isFinite(parsedMs)) {
+            return formatVnYmd(parsedMs);
+          }
+        }
+        return "";
+      };
+
+      const todayVnYmd = formatVnYmd(nowMs);
+      const slotIdsByClassCode = new Map<string, Set<string>>();
+      const upcomingSlotIdsByClassCode = new Map<string, Set<string>>();
+      for (const row of rows) {
+        const classNameRaw = row?.classSite?.class?.name || row?.classSite?.name || "";
+        const classCode = String(classNameRaw).trim().toUpperCase();
+        const slotId = String(row?.classSite?.slotId || "").trim();
+        if (!classCode || !slotId) continue;
+        let set = slotIdsByClassCode.get(classCode);
+        if (!set) {
+          set = new Set<string>();
+          slotIdsByClassCode.set(classCode, set);
+        }
+        set.add(slotId);
+
+        const rowVnYmd = parseRowVnYmd(row);
+        if (!rowVnYmd || rowVnYmd >= todayVnYmd) {
+          let upcomingSet = upcomingSlotIdsByClassCode.get(classCode);
+          if (!upcomingSet) {
+            upcomingSet = new Set<string>();
+            upcomingSlotIdsByClassCode.set(classCode, upcomingSet);
+          }
+          upcomingSet.add(slotId);
+        }
+      }
+
+      const result: TeacherScheduleSlotMapResult = {
+        teacherId: profile.id,
+        username: profile.username,
+        fullName: profile.fullName,
+        slotIdsByClassCode,
+        upcomingSlotIdsByClassCode,
+      };
+      globalForLmsHttp.__mindxLmsTeacherScheduleCache.set(cacheKey, {
+        data: result,
+        cachedAtMs: Date.now(),
+        transportRef: currentTransport,
+      });
+      return result;
+    } catch (err) {
+      if (isQueueStoppedError(err)) throw err;
+      return null;
+    }
   }
 
   /**

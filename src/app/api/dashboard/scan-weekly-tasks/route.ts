@@ -19,6 +19,7 @@ import {
   getDismissedSubstituteClasses,
 } from "@/lib/dashboard/today-tasks";
 import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
+import { lmsHttpClient } from "@/lib/lms/lms-http-client";
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -70,6 +71,16 @@ export async function POST(req: Request) {
           };
         }
 
+        const scheduleMap = await lmsHttpClient
+          .fetchMyTeacherScheduleSlotMap({ forceRefresh: true })
+          .catch((err) => {
+            if (/QUEUE_STOPPED|TASK_CANCELLED/i.test(String(err?.message || err || ""))) {
+              throw err;
+            }
+            return null;
+          });
+        ensureQueueNotStopped();
+
         const candidateCodes: string[] = [];
         const seen = new Set<string>();
         const rawList = Array.isArray(fetchRes.classes)
@@ -89,8 +100,20 @@ export async function POST(req: Request) {
           const code = String(item?.classCode || "").trim().toUpperCase();
           if (!code || seen.has(code) || isSyntheticClassCode(code)) continue;
           const subMetaBefore = getSubstituteClassMeta(code);
+          const upcomingSchedSlotsForCode =
+            scheduleMap?.upcomingSlotIdsByClassCode?.get(code);
           if (subMetaBefore?.isSubstitute && subMetaBefore?.dismissed) {
             continue;
+          }
+          if (subMetaBefore?.isTransferredOut) {
+            const hasRestoredSchedule = Boolean(
+              subMetaBefore.source !== "MANUAL" &&
+                upcomingSchedSlotsForCode &&
+                upcomingSchedSlotsForCode.size > 0
+            );
+            if (!hasRestoredSchedule) {
+              continue;
+            }
           }
           if (item.status === "Finished") {
             if (isFinishedClassSupersededByRunningSuccessor(code, activeRunningCodes)) {
@@ -122,19 +145,26 @@ export async function POST(req: Request) {
             forceFreshDrawer: true,
             syncLmsCompletionStatus: true,
             preferLmsVerified: true,
+            ...(scheduleMap
+              ? {
+                  myScheduledSlotIds:
+                    scheduleMap.slotIdsByClassCode.get(code) ?? new Set<string>(),
+                }
+              : {}),
           });
           ensureQueueNotStopped();
 
           if (syncRes.success) {
             syncedClassCodes.push(code);
-            const isSubstituteClass = Boolean(
-              getSubstituteClassMeta(code)?.isSubstitute
+            const metaAfter = getSubstituteClassMeta(code);
+            const skipTeaching = Boolean(
+              metaAfter?.isSubstitute || metaAfter?.isTransferredOut
             );
             const matchSess = String(syncRes.latestActiveSessionId || "").match(
               /(\d+)$/
             );
             const activeSessNum = matchSess ? parseInt(matchSess[1], 10) : 0;
-            if (!isSubstituteClass && activeSessNum >= 11) {
+            if (!skipTeaching && activeSessNum >= 11) {
               await TeachingProjectService.loadClassProject(code, {
                 forceRefreshFromTeaching: true,
               }).catch(() => null);

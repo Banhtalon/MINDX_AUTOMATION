@@ -45,6 +45,8 @@ export interface AdminWeeklyOpsSummary {
   isLmsLateOrMissing: boolean;
   checkIssueNote: string;
   checkpointAlert: AdminWeeklyCheckpointAlert | null;
+  evaluatedSessionTeacher?: string;
+  isSessionTeacherDifferent?: boolean;
 }
 
 export interface AdminBtvnCodingSummary {

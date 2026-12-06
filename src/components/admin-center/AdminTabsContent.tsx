@@ -235,6 +235,16 @@ export function AdminTabsContent({
                             ? ` • TA: ${cls.assistantTeacher}`
                             : ""}
                         </div>
+                        {cls.weeklyOps.isSessionTeacherDifferent &&
+                          cls.weeklyOps.evaluatedSessionTeacher && (
+                            <div
+                              data-testid={`admin-session-teacher-${cls.classCode}`}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/40"
+                            >
+                              🔁 Đứng lớp B{sn}:{" "}
+                              {cls.weeklyOps.evaluatedSessionTeacher}
+                            </div>
+                          )}
                         <div className="text-[11px] text-[var(--text-secondary)]">
                           Sĩ số: LMS {cls.activeStudentCount} / Teaching{" "}
                           {cls.teachingStudentCount}

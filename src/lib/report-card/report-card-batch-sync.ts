@@ -340,7 +340,8 @@ function buildFilteredBatchTargetClasses(
       allowSyntheticForTest,
     });
     if (!code || seen.has(code)) continue;
-    if (getSubstituteClassMeta(code)?.isSubstitute === true) {
+    const meta = getSubstituteClassMeta(code);
+    if (meta?.isSubstitute === true || meta?.isTransferredOut === true) {
       continue;
     }
 
@@ -512,7 +513,8 @@ export async function syncSingleClassReportCardFlow(
     };
   }
 
-  if (getSubstituteClassMeta(classId)?.isSubstitute === true) {
+  const subMeta = getSubstituteClassMeta(classId);
+  if (subMeta?.isSubstitute === true || subMeta?.isTransferredOut === true) {
     return {
       success: true,
       statusCode: 200,
@@ -521,8 +523,9 @@ export async function syncSingleClassReportCardFlow(
       stage: "INIT",
       syncedScoreCount: 0,
       declaredExerciseCount: 0,
-      message:
-        "Lớp dạy thay — bỏ qua đồng bộ Phiếu điểm Teaching (chỉ thực hiện nhiệm vụ LMS).",
+      message: subMeta?.isTransferredOut
+        ? "Lớp đã chuyển cho giáo viên khác — bỏ qua đồng bộ Phiếu điểm Teaching."
+        : "Lớp dạy thay — bỏ qua đồng bộ Phiếu điểm Teaching (chỉ thực hiện nhiệm vụ LMS).",
     };
   }
 
@@ -925,7 +928,8 @@ export async function runBatchReportCardSync(
             error: `Mã lớp '${String(rawCode)}' không hợp lệ.`,
           };
         }
-        if (getSubstituteClassMeta(safe)?.isSubstitute === true) {
+        const safeMeta = getSubstituteClassMeta(safe);
+        if (safeMeta?.isSubstitute === true || safeMeta?.isTransferredOut === true) {
           continue;
         }
         if (!seen.has(safe)) {
