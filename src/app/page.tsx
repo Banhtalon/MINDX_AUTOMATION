@@ -117,7 +117,7 @@ export default function DashboardPage() {
               </span>
             </div>
             <p className="neo-subtitle-text text-xs font-medium pl-9">
-              Tổng hợp BTVN, Checkpoint, [ĐNL], xuất ảnh &amp; đẩy Teaching.
+              Chấm bài AI, tổng hợp BTVN, Checkpoint, [ĐNL] &amp; đẩy điểm Teaching.
             </p>
           </div>
           <div className="flex items-center justify-end">

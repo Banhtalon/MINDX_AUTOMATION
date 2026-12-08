@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Monitor, BarChart3, Dices } from "lucide-react";
+import { Monitor, BarChart3 } from "lucide-react";
 import { ClassPicker, type ClassPickerOption } from "@/components/class-picker";
 import { isRoboticsClassCodePure } from "@/lib/checkpoint/competency-specs";
 
@@ -28,7 +28,6 @@ interface ClassroomToolbarProps {
   totalIssues: number;
   isProjectorMode: boolean;
   onToggleProjector: () => void;
-  onOpenRandomPicker: () => void;
   onOpenSummary: () => void;
   onSyncBtvn?: (forceLiveScrape?: boolean) => void;
   isSyncingBtvn?: boolean;
@@ -51,7 +50,6 @@ export function ClassroomToolbar({
   totalIssues,
   isProjectorMode,
   onToggleProjector,
-  onOpenRandomPicker,
   onOpenSummary,
   onSyncBtvn,
   isSyncingBtvn = false,
@@ -164,17 +162,6 @@ export function ClassroomToolbar({
             ⚠ Lỗi lưu
           </span>
         )}
-
-        <button
-          type="button"
-          data-testid="cm-random-picker-btn"
-          onClick={onOpenRandomPicker}
-          disabled={presentAndLateCount === 0}
-          className="neo-btn-neutral px-3 py-1.5 rounded-lg text-xs sm:text-sm font-extrabold disabled:opacity-45 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-        >
-          <Dices className="w-4 h-4" />
-          <span>Gọi tên</span>
-        </button>
 
         {showSyncBtvnBtn && (
           <button

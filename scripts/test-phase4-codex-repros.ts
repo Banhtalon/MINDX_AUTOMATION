@@ -32,21 +32,8 @@ const { formatCellForExport, sanitizeSpreadsheetCell } = exportHelpersCtx.out as
   sanitizeSpreadsheetCell: (value: string | number) => string | number;
 };
 
-const pageRaw = fs.readFileSync("src/app/homework-grader/page.tsx", "utf8");
-const pageHelperPrefix = pageRaw.slice(0, pageRaw.indexOf("export default function"));
-const pageHelpersCtx = vm.createContext({ console });
-vm.runInContext(
-  stripTypeScriptTypes(
-    pageHelperPrefix
-      .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-      .replace(/\bexport\s+/g, "")
-  ) + "\nglobalThis.out = { sanitizeTsvCell, htmlToPlainText };",
-  pageHelpersCtx
-);
-const { sanitizeTsvCell, htmlToPlainText } = pageHelpersCtx.out as {
-  sanitizeTsvCell: (value: string | number) => string;
-  htmlToPlainText: (rawHtml?: string) => string;
-};
+import { sanitizeReportCardTsvCell as sanitizeTsvCell } from "../src/components/teaching-report-card-view";
+import { stripHtmlTagsToPlainText as htmlToPlainText } from "../src/lib/lms/html-text-normalizer";
 import os from "node:os";
 import { closeDb } from "../src/lib/db/sqlite";
 let _autoTempDir: string | null = null;
@@ -1528,7 +1515,7 @@ async function runTests() {
     const hwH = createComponentHarness(
       "src/app/homework-grader/page.tsx",
       "HomeworkGraderPage",
-      "classId,classCode,matrix,isScraping,isLoadingCache,setClassCode,handleScrapeScores,isMatrixMatchedWithSelection",
+      "classId,classCode,updatedAt,statusMessage,isScraping,isLoadingCache,setClassCode,handleScrapeScores",
       (url: string, opts?: any) =>
         opts?.method === "POST"
           ? postDef.promise
@@ -1556,8 +1543,9 @@ async function runTests() {
     await hwH.flush();
     assert.equal(hwH.context.api.classId, "CLASS_B");
     assert.equal(hwH.context.api.isScraping, false, "A10: isScraping phải được tắt sau khi cào xong");
-    assert.equal(hwH.context.api.matrix?.classId, "CLASS_B", "A10: matrix phải nhận dữ liệu vừa cào");
-    assert.equal(hwH.context.api.isMatrixMatchedWithSelection, true);
+    assert.equal(hwH.context.api.isLoadingCache, false, "A10: isLoadingCache phải được tắt sau khi cào xong");
+    assert.equal(hwH.context.api.statusMessage?.type, "success", "A10: phải cập nhật trạng thái thành công cho lớp vừa cào");
+    assert.ok(Boolean(hwH.context.api.updatedAt), "A10: updatedAt phải được cập nhật sau khi cào xong");
 
     // Execute R3-06 on SessionCommentsPage: FAILED AI result must NOT wipe existing draft
     const savedDraftPayloads: any[] = [];

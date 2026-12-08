@@ -52,14 +52,14 @@ function killProcessTree(proc: ChildProcess | null) {
   } catch {}
 }
 
-const ROUTES = [
+const ROUTES: Array<{ path: string; name: string; expectNavHref: string | null }> = [
   { path: "/", name: "page1-dashboard", expectNavHref: "/" },
   { path: "/classroom-manager?classId=VT-C4K-PTA13&sessionNumber=6", name: "page2-classroom-manager", expectNavHref: "/classroom-manager" },
   { path: "/session-comments?classId=VT-C4K-PTA13", name: "page3-session-comments", expectNavHref: "/session-comments" },
   { path: "/homework-grader?classId=VT-C4K-PTA13", name: "page4-homework-grader", expectNavHref: "/homework-grader" },
   { path: "/final-project?classId=VT-C4K-PTA13&sessionNumber=13", name: "page5-final-project", expectNavHref: "/final-project" },
   { path: "/demo-day?classId=VT-C4K-PTA13", name: "page6-demo-day", expectNavHref: "/demo-day" },
-  { path: "/teaching-projects?classId=VT-C4K-PTA13", name: "page7-teaching-projects", expectNavHref: "/teaching-projects" },
+  { path: "/teaching-projects?classId=VT-C4K-PTA13", name: "page7-teaching-projects", expectNavHref: null },
   { path: "/admin-center", name: "page8-admin-center", expectNavHref: "/admin-center" },
   { path: "/syllabus-config", name: "page9-syllabus-config", expectNavHref: "/syllabus-config" },
 ];
@@ -449,11 +449,14 @@ async function main() {
               .filter((a) => a.getBoundingClientRect().height > 60)
               .map((a) => `${(a.textContent || "").trim()} (${Math.round(a.getBoundingClientRect().height)}px)`);
 
-            const activeLink = document.querySelector(
-              expectedHref === "/syllabus-config"
-                ? `header.mindx-navbar a[href="/syllabus-config"]`
-                : `header.mindx-navbar nav a.mindx-nav-link-active`
-            ) as HTMLElement | null;
+            const activeLink =
+              expectedHref === null
+                ? null
+                : (document.querySelector(
+                    expectedHref === "/syllabus-config"
+                      ? `header.mindx-navbar a[href="/syllabus-config"]`
+                      : `header.mindx-navbar nav a.mindx-nav-link-active`
+                  ) as HTMLElement | null);
 
             const activeBg = activeLink ? getComputedStyle(activeLink).backgroundColor : "";
             const activeFg = activeLink ? getComputedStyle(activeLink).color : "";
@@ -498,15 +501,17 @@ async function main() {
             [],
             `[${theme} ${vp.width}x${vp.height}] ${route.path} nav link xuống dòng: ${audit.tallNavLinks.join(", ")}`
           );
-          assert.equal(
-            audit.activeBg,
-            "rgb(250, 204, 21)",
-            `[${theme}] ${route.path} active nav link phải có nền Vàng Neo #facc15, nhận được: ${audit.activeBg}`
-          );
-          assert.ok(
-            audit.activeRatio >= 4.5,
-            `[${theme}] ${route.path} active nav link contrast >= 4.5, nhận được ${audit.activeRatio}`
-          );
+          if (route.expectNavHref !== null) {
+            assert.equal(
+              audit.activeBg,
+              "rgb(250, 204, 21)",
+              `[${theme}] ${route.path} active nav link phải có nền Vàng Neo #facc15, nhận được: ${audit.activeBg}`
+            );
+            assert.ok(
+              audit.activeRatio >= 4.5,
+              `[${theme}] ${route.path} active nav link contrast >= 4.5, nhận được ${audit.activeRatio}`
+            );
+          }
           assert.deepEqual(
             audit.lowContrastHeadings,
             [],

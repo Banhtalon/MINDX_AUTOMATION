@@ -654,21 +654,31 @@ async function main() {
       path.resolve(process.cwd(), "src/app/homework-grader/page.tsx"),
       "utf8"
     );
-    const helperPrefix = hwPageSrc.slice(
-      0,
-      hwPageSrc.indexOf("export default function")
+    for (const badToken of [
+      "TEACHING_PASSWORD",
+      "LMS_PASSWORD",
+      "GEMINI_API_KEY",
+      "@/lib/config",
+      "@/lib/db/",
+      "@/lib/playwright/",
+      "better-sqlite3",
+    ]) {
+      assert.equal(
+        hwPageSrc.includes(badToken),
+        false,
+        `homework-grader/page.tsx must NEVER reference ${badToken}`
+      );
+    }
+    const { sanitizeReportCardTsvCell } = await import(
+      "../src/components/teaching-report-card-view"
     );
-    const bareCtx = vm.createContext({ console });
-    vm.runInContext(
-      stripTypeScriptTypes(
-        helperPrefix
-          .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-          .replace(/\bexport\s+/g, "")
-      ) + "\nglobalThis.out = { sanitizeTsvCell, htmlToPlainText };",
-      bareCtx
+    const { sanitizeSpreadsheetCell } = await import(
+      "../src/lib/report-card/export-cell-formatter"
     );
-    assert.equal(typeof bareCtx.out.sanitizeTsvCell, "function");
-    assert.equal(typeof bareCtx.out.htmlToPlainText, "function");
+    assert.equal(typeof sanitizeReportCardTsvCell, "function");
+    assert.equal(typeof sanitizeSpreadsheetCell, "function");
+    assert.equal(sanitizeReportCardTsvCell("=1+1"), "'=1+1");
+    assert.equal(sanitizeSpreadsheetCell("=1+1"), "'=1+1");
 
     console.log("=== BS-08: Headless Chromium Real Component E2E (Hero Button, Live Progress, Stop & Retry) ===");
     const { createRequire } = await import("node:module");

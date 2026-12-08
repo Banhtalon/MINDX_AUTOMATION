@@ -11,7 +11,6 @@ const NAV_ITEMS = [
   { href: "/homework-grader", label: "Phiếu điểm & BTVN" },
   { href: "/final-project", label: "Upload SPCK" },
   { href: "/demo-day", label: "🎤 Thi Demo" },
-  { href: "/teaching-projects", label: "Dự án Teaching" },
   { href: "/admin-center", label: "🛡️ Quản lý Cơ sở" },
 ];
 

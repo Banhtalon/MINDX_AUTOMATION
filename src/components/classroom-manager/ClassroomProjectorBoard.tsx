@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Dices, X } from "lucide-react";
+import { X } from "lucide-react";
 import {
   rankStudentsForProjector,
   type ClassroomStudentState,
@@ -13,7 +13,6 @@ interface ClassroomProjectorBoardProps {
   students: ClassroomStudentState[];
   onQuickStar: (studentId: string) => void;
   onToggleTop3Medal: (studentId: string) => void;
-  onOpenRandomPicker: () => void;
   onExitProjector: () => void;
 }
 
@@ -23,7 +22,6 @@ export function ClassroomProjectorBoard({
   students,
   onQuickStar,
   onToggleTop3Medal,
-  onOpenRandomPicker,
   onExitProjector,
 }: ClassroomProjectorBoardProps) {
   const rankedRows = rankStudentsForProjector(students);
@@ -52,14 +50,6 @@ export function ClassroomProjectorBoard({
         </div>
 
         <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={onOpenRandomPicker}
-            className="mindx-dark-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold bg-blue-600 hover:bg-blue-500 text-white inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Dices className="w-4 h-4" />
-            <span>Quay gọi tên</span>
-          </button>
           <button
             type="button"
             data-testid="cm-exit-projector-btn"

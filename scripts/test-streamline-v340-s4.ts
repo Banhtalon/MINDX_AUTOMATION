@@ -1024,9 +1024,10 @@ async function main() {
       hwPageSrc.includes('scrapeTrigger=""'),
       "HomeworkGraderPage must pass scrapeTrigger=\"\" so initial cache load does not double-load report card"
     );
-    assert.ok(
+    assert.equal(
       hwPageSrc.includes("showSubmissionDetails"),
-      "HomeworkGraderPage must render collapsible submission details section"
+      false,
+      "HomeworkGraderPage must remove redundant collapsible submission details section (v3.9.9)"
     );
 
     // Verify GET /api/homework-grader/scores does not return unused sessions/students/rubrics

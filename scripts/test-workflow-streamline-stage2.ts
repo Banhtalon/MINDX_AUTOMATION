@@ -1805,14 +1805,18 @@ async function main() {
       ]) {
         assert.ok(panelSrc.includes(token), `checkpoint-grader-panel.tsx thiếu token '${token}'`);
       }
-      for (const token of [
-        "mindx_hw_ui_prefs_v1",
+      for (const removedToken of [
         "hw-top-capture-btvn-btn",
         "hw-view-mode-both-btn",
         "hw-view-mode-practice-btn",
         "hw-view-mode-quiz-btn",
+        "showSubmissionDetails",
       ]) {
-        assert.ok(hwPageSrc.includes(token), `homework-grader/page.tsx thiếu token '${token}'`);
+        assert.equal(
+          hwPageSrc.includes(removedToken),
+          false,
+          `homework-grader/page.tsx phải gỡ token trùng Teaching '${removedToken}' (v3.9.9)`
+        );
       }
       for (const token of [
         "mindx_hw_ui_prefs_v1",
@@ -2011,24 +2015,20 @@ async function main() {
         timeout: 60000,
       });
 
-      // 1. Verify top capture button works even while secondary details are collapsed
-      await page.waitForSelector('[data-testid="hw-top-capture-btvn-btn"]', { timeout: 20000 });
-      await page.click('[data-testid="hw-top-capture-btvn-btn"]');
-      await page.waitForSelector('text=/Đã (chụp|tải xuống ảnh)/i', { timeout: 10000 });
+      // 1. Verify redundant BTVN capture & bottom matrix are removed (v3.9.9)
+      assert.equal(await page.locator('[data-testid="hw-top-capture-btvn-btn"]').count(), 0);
+      assert.equal(await page.locator('button:has-text("Chi tiết bài nộp BTVN trên LMS")').count(), 0);
 
-      // 2. Toggle scaleMode & stageFilter & viewMode -> verify localStorage persistence across reload
+      // 2. Toggle scaleMode & stageFilter -> verify localStorage persistence across reload
+      await page.waitForSelector('[data-testid="rc-scale-raw-btn"]', { timeout: 20000 });
       await page.click('[data-testid="rc-scale-raw-btn"]');
       await page.selectOption('[data-testid="rc-stage-filter-select"]', "cp1");
-      await page.click('button:has-text("Chi tiết bài nộp BTVN trên LMS")');
-      await page.waitForSelector('[data-testid="hw-view-mode-practice-btn"]', { timeout: 10000 });
-      await page.click('[data-testid="hw-view-mode-practice-btn"]');
       await page.waitForTimeout(300);
 
       const storedPrefsRaw = await page.evaluate(() => localStorage.getItem("mindx_hw_ui_prefs_v1"));
       const storedPrefs = JSON.parse(storedPrefsRaw || "{}");
       assert.equal(storedPrefs.scaleMode, "raw");
       assert.equal(storedPrefs.stageFilter, "cp1");
-      assert.equal(storedPrefs.viewMode, "practice");
 
       // Reload & confirm SSR hydration produces ZERO errors and prefs survive
       await page.reload({ waitUntil: "networkidle", timeout: 60000 });

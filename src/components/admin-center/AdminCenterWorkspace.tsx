@@ -979,6 +979,9 @@ export function AdminCenterWorkspace() {
           classes={filteredClasses}
           instructors={overview?.instructors || []}
           campusZaloSummaryText={overview?.campusZaloSummaryText || ""}
+          teachingBaseOrigin={
+            overview?.teachingBaseOrigin || "https://teachingmindx.top"
+          }
           syncProgressBySession={syncProgressBySession}
           onToggleSyncProgressBySession={setSyncProgressBySession}
           busyClassCode={busyClassCode}

@@ -1091,12 +1091,18 @@ async function main() {
     );
     await assertWcagContrastOnUi("1440x900 Dark");
 
-    // Toggle back to light mode and verify Random Student Modal backdrop + Accumulation Modal
+    // Toggle back to light mode and verify Random Student Picker is removed (v3.9.9) + Accumulation Modal backdrop
     await page.click(`button.mindx-theme-toggle`);
-    await page.click(`[data-testid="cm-random-picker-btn"]`);
-    await page.waitForSelector(`[data-testid="cm-random-modal"]`);
+    assert.equal(
+      await page.locator(`[data-testid="cm-random-picker-btn"]`).count(),
+      0,
+      "[CM-05] (v3.9.9) Nút Quay gọi tên trùng với Teaching phải được gỡ bỏ"
+    );
+
+    await page.click(`[data-testid="cm-open-accumulation-btn"]`);
+    await page.waitForSelector(`[data-testid="cm-accumulation-modal"]`);
     const modalBg = await page.evaluate(() => {
-      const m = document.querySelector(`[data-testid="cm-random-modal"]`);
+      const m = document.querySelector(`[data-testid="cm-accumulation-modal"]`);
       return m ? getComputedStyle(m).backgroundColor : "";
     });
     assert.notEqual(
@@ -1104,10 +1110,6 @@ async function main() {
       "rgb(255, 255, 255)",
       "[CM-05] Nền mờ modal ở Light Mode không được biến thành trắng đục"
     );
-    await page.click(`[data-testid="cm-random-modal"] button:has-text("✕")`);
-
-    await page.click(`[data-testid="cm-open-accumulation-btn"]`);
-    await page.waitForSelector(`[data-testid="cm-accumulation-modal"]`);
     await page.click(`[data-testid="cm-accumulation-modal"] button:has-text("✕ Đóng")`);
 
     // Helper: audit Projector Mode contrast across every interactive/visible text element

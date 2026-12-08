@@ -138,3 +138,92 @@ export function flattenEarlyWarnings(
   }
   return out;
 }
+
+export function splitAdminEarlyWarnings(warnings: FlattenedAdminWarning[]): {
+  studentWarnings: FlattenedAdminWarning[];
+  rosterMismatchWarnings: FlattenedAdminWarning[];
+} {
+  const studentWarnings: FlattenedAdminWarning[] = [];
+  const rosterMismatchWarnings: FlattenedAdminWarning[] = [];
+  for (const w of warnings) {
+    if (w.type === "ROSTER_MISMATCH") {
+      rosterMismatchWarnings.push(w);
+    } else {
+      studentWarnings.push(w);
+    }
+  }
+  return { studentWarnings, rosterMismatchWarnings };
+}
+
+const DEFAULT_TEACHING_ORIGIN = "https://teachingmindx.top";
+
+export function resolveSafeTeachingOrigin(baseOrigin?: string | null): string {
+  const raw = String(baseOrigin || "").trim();
+  if (!raw) return DEFAULT_TEACHING_ORIGIN;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return DEFAULT_TEACHING_ORIGIN;
+    }
+    return parsed.origin.replace(/\/+$/, "");
+  } catch {
+    return DEFAULT_TEACHING_ORIGIN;
+  }
+}
+
+function parseStrictCalendarDateUtc(
+  rawDate?: string | null
+): { year: number; month: number; day: number } | null {
+  const clean = String(rawDate || "").trim();
+  if (!clean) return null;
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+
+  const dmyMatch = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmyMatch) {
+    day = Number.parseInt(dmyMatch[1], 10);
+    month = Number.parseInt(dmyMatch[2], 10);
+    year = Number.parseInt(dmyMatch[3], 10);
+  } else {
+    const ymdMatch = clean.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!ymdMatch) return null;
+    year = Number.parseInt(ymdMatch[1], 10);
+    month = Number.parseInt(ymdMatch[2], 10);
+    day = Number.parseInt(ymdMatch[3], 10);
+  }
+
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+export function buildTeachingCheckNhanXetUrl(
+  baseOrigin?: string | null,
+  sessionDateStr?: string | null
+): string {
+  const origin = resolveSafeTeachingOrigin(baseOrigin);
+  const parsed = parseStrictCalendarDateUtc(sessionDateStr);
+  if (!parsed) {
+    return `${origin}/check_nhanxet.php`;
+  }
+  const thursday = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day));
+  const dayNum = thursday.getUTCDay() || 7; // Mon=1 .. Sun=7
+  thursday.setUTCDate(thursday.getUTCDate() + 4 - dayNum);
+  const isoYear = thursday.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const isoWeek = Math.ceil(
+    ((thursday.getTime() - yearStart.getTime()) / 86400000 + 1) / 7
+  );
+  return `${origin}/check_nhanxet.php?week=${isoWeek}&year=${isoYear}`;
+}

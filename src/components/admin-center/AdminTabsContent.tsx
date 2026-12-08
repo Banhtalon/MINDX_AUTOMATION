@@ -20,7 +20,10 @@ import type {
   AdminInstructorSummaryDto,
 } from "@/lib/admin-center/admin-types";
 import {
+  buildTeachingCheckNhanXetUrl,
   flattenEarlyWarnings,
+  resolveSafeTeachingOrigin,
+  splitAdminEarlyWarnings,
   type AdminTabKey,
 } from "./admin-ui-helpers";
 
@@ -29,6 +32,7 @@ interface AdminTabsContentProps {
   classes: AdminClassRowDto[];
   instructors: AdminInstructorSummaryDto[];
   campusZaloSummaryText: string;
+  teachingBaseOrigin?: string;
   syncProgressBySession: boolean;
   onToggleSyncProgressBySession: (next: boolean) => void;
   busyClassCode: string | null;
@@ -158,6 +162,7 @@ export function AdminTabsContent({
   classes,
   instructors,
   campusZaloSummaryText,
+  teachingBaseOrigin,
   syncProgressBySession,
   onToggleSyncProgressBySession,
   busyClassCode,
@@ -174,6 +179,8 @@ export function AdminTabsContent({
     Record<string, boolean>
   >({});
 
+  const safeTeachingOrigin = resolveSafeTeachingOrigin(teachingBaseOrigin);
+
   const toggleSpckExpand = (code: string) => {
     setExpandedSpckClasses((prev) => ({ ...prev, [code]: !prev[code] }));
   };
@@ -181,6 +188,31 @@ export function AdminTabsContent({
   if (activeTab === "weekly") {
     return (
       <div className="space-y-3">
+        <div className="mindx-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-[var(--text-primary)]">
+            Tổng hợp tuần nhẹ — điểm danh &amp; duyệt lỗi 48h thao tác trực tiếp trên Teaching
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <a
+              href={`${safeTeachingOrigin}/check_nhanxet.php`}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="admin-open-check-48h-top-link"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:opacity-85"
+            >
+              📋 Mở Check 48h Teaching <ExternalLink className="w-3 h-3" />
+            </a>
+            <a
+              href={`${safeTeachingOrigin}/hocsinh.php`}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="admin-open-hocsinh-top-link"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:opacity-85"
+            >
+              👥 Quản lý HS Teaching <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+        </div>
         {classes.length === 0 ? (
           <div className="mindx-card rounded-xl p-8 text-center text-sm text-[var(--text-secondary)]">
             Không có lớp nào khớp bộ lọc hiện tại. Bấm{" "}
@@ -369,10 +401,23 @@ export function AdminTabsContent({
                           <a
                             href={cls.lmsCommentsUrl}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] hover:opacity-85"
                           >
                             Mở LMS <ExternalLink className="w-3 h-3" />
+                          </a>
+                          <a
+                            href={buildTeachingCheckNhanXetUrl(
+                              safeTeachingOrigin,
+                              cls.weeklyOps.evaluatedSessionDate || cls.currentSessionDate
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            data-testid={`admin-row-check-48h-${cls.classCode}`}
+                            title="Mở đúng tuần buổi học trên trang Kiểm tra nhận xét 48h của Teaching"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] hover:opacity-85"
+                          >
+                            Check 48h <ExternalLink className="w-3 h-3" />
                           </a>
                           <button
                             type="button"
@@ -915,11 +960,21 @@ export function AdminTabsContent({
                           <a
                             href={cls.teachingProgressUrl}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] hover:opacity-85"
                           >
                             🌐 Mở Dự án Teaching{" "}
                             <ExternalLink className="w-3 h-3" />
+                          </a>
+                          <a
+                            href={`/teaching-projects?classId=${encodeURIComponent(
+                              cls.classCode
+                            )}`}
+                            data-testid={`admin-open-bot-project-${cls.classCode}`}
+                            title="Mở trang chỉnh chi tiết Dự án & Tiến độ của lớp này trên Bot"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-card)] hover:bg-[var(--surface-subtle)]"
+                          >
+                            ⚙️ Dự án Bot
                           </a>
                         </div>
                       </td>
@@ -936,6 +991,8 @@ export function AdminTabsContent({
 
   // Tab 5: Instructors + Zalo 1-click Copy + Early Warnings
   const warnings = flattenEarlyWarnings(classes);
+  const { studentWarnings, rosterMismatchWarnings } =
+    splitAdminEarlyWarnings(warnings);
   return (
     <div className="space-y-4">
       <div className="mindx-card mindx-card-emerald rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1067,19 +1124,22 @@ export function AdminTabsContent({
         </table>
       </div>
 
-      <div className="mindx-card mindx-card-red rounded-xl p-4 space-y-3">
+      <div
+        data-testid="admin-student-warnings-card"
+        className="mindx-card mindx-card-red rounded-xl p-4 space-y-3"
+      >
         <div className="font-bold text-sm flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-          Cảnh báo sớm Học viên &amp; Dữ liệu lệch ({warnings.length})
+          Cảnh báo sớm Học viên &amp; Nợ học bù ({studentWarnings.length})
         </div>
-        {warnings.length === 0 ? (
+        {studentWarnings.length === 0 ? (
           <div className="text-xs text-[var(--text-secondary)]">
             Không phát hiện học viên nghỉ liên tiếp, bỏ BTVN 3 buổi, điểm CP thấp
-            (&lt; 2.5), lệch sĩ số hay nợ học bù trong bộ lọc này.
+            (&lt; 2.5) hay nợ học bù trong bộ lọc này.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {warnings.map((w, idx) => (
+            {studentWarnings.map((w, idx) => (
               <div
                 key={`${w.classCode}_${w.type}_${w.studentName || idx}`}
                 className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)] text-xs space-y-1"
@@ -1107,6 +1167,48 @@ export function AdminTabsContent({
           </div>
         )}
       </div>
+
+      {rosterMismatchWarnings.length > 0 && (
+        <details
+          data-testid="admin-roster-mismatch-details"
+          className="mindx-card rounded-xl px-4 py-3 text-xs"
+        >
+          <summary className="cursor-pointer select-none list-none flex flex-wrap items-center justify-between gap-2 font-bold text-[var(--text-primary)]">
+            <span>
+              ℹ️ Tham khảo: Chênh lệch sĩ số LMS ↔ Teaching (
+              {rosterMismatchWarnings.length} lớp) — Teaching tự đồng bộ 13:00 &amp; 23:00
+            </span>
+            <a
+              href={`${safeTeachingOrigin}/hocsinh.php`}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              data-testid="admin-roster-mismatch-teaching-link"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:opacity-85"
+            >
+              Mở Teaching <ExternalLink className="w-3 h-3" />
+            </a>
+          </summary>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 mt-3 pt-3 border-t border-[var(--border-card)]">
+            {rosterMismatchWarnings.map((w, idx) => (
+              <div
+                key={`${w.classCode}_${w.type}_${idx}`}
+                className="p-2.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)] text-xs space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black">{w.classCode}</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-500/15 text-slate-700 dark:text-slate-200">
+                    ROSTER_MISMATCH
+                  </span>
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  GV: {w.mainTeacher} — {w.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
     </div>
   );
 }

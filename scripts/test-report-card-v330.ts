@@ -3163,15 +3163,22 @@ async function runTests() {
       "reset_all_overrides",
       "expectedVersion",
       "showFormulaModal",
-      "activeChartModal",
-      "Mốc Đạt (2.50)",
-      "Copy ảnh BTVN",
-      "Copy ảnh Tổng kết",
       "Đồng bộ Teaching",
     ]) {
       assert.ok(
         rcViewSource.includes(requiredMarker),
         `RC-06: teaching-report-card-view.tsx must include '${requiredMarker}'`
+      );
+    }
+    for (const removedMarker of [
+      "activeChartModal",
+      "handleCopyBlockImageToZalo",
+      "handleCopyTsvToSheets",
+    ]) {
+      assert.equal(
+        rcViewSource.includes(removedMarker),
+        false,
+        `RC-06 (v3.9.9): duplicated Teaching UI '${removedMarker}' must be removed`
       );
     }
 
@@ -3318,14 +3325,8 @@ async function runTests() {
       "setStageFilter",
       "setScaleMode",
       "setShowFormulaModal",
-      "setActiveChartModal",
-      "setChartVisibility",
-      "handleCopyTsvToSheets",
-      "handleCopyBlockImageToZalo",
-      "handleCopyChartImage",
       "handleSortColumn",
       "sortedStudents",
-      "chartCanvasRef",
       "isScrapingLms",
       "isApproving",
       "isSyncingTeaching",
@@ -3345,7 +3346,10 @@ async function runTests() {
       let names = exposedRc06;
       let compName = "TeachingReportCardView";
       if (parent) {
-        src = src.slice(0, src.indexOf("  const renderCellBadge ="));
+        const parentMarker = '\n  return (\n    <div className="space-y-6">';
+        const cutIdx = src.indexOf(parentMarker);
+        assert.ok(cutIdx > 0, "RC-06: HomeworkGraderPage return marker must exist");
+        src = src.slice(0, cutIdx);
         names = ["handleScrapeScores", "statusMessage"];
         compName = "HomeworkGraderPage";
         src += `\nglobalThis.api = {${names.join(",")}}; return null; }`;

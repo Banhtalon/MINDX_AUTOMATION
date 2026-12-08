@@ -304,6 +304,20 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
             >
               <span>🎤 Thi Demo</span>
             </Link>
+            {!isSelectedClassSubstitute && (
+              <Link
+                href={
+                  selectedClassId
+                    ? `/teaching-projects?classId=${encodeURIComponent(selectedClassId)}`
+                    : "/teaching-projects"
+                }
+                data-testid="spck-open-teaching-projects-link"
+                title="Mở trang tạo dự án & cập nhật tiến độ SPCK lên Teaching"
+                className="spck-pill-neutral shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer hover:opacity-90"
+              >
+                <span>🚀 Dự án Teaching</span>
+              </Link>
+            )}
             <button
               type="button"
               data-testid="spck-toggle-folder-editor-btn"

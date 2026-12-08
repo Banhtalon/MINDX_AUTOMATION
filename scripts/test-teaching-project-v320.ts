@@ -1158,7 +1158,16 @@ async function runTests() {
     // -------------------------------------------------------------------------
     console.log("-> Running TP-06: Extracted page classes contrast (normal + :hover) & class-switch race guard (F03, F12)...");
     const navbarSource = readAllowedUtf8(path.join(root, "src/components/top-navbar.tsx"));
-    assert(navbarSource.includes('href: "/teaching-projects"'));
+    assert(
+      !navbarSource.includes('href: "/teaching-projects"'),
+      "v3.9.9: /teaching-projects must be hidden from TopNavbar main menu"
+    );
+    const step1HeaderSrc = readAllowedUtf8(path.join(root, "src/components/final-project/Step1Header.tsx"));
+    const submitBarSrc = readAllowedUtf8(path.join(root, "src/components/final-project/SubmitBar.tsx"));
+    const todayTasksSrc = readAllowedUtf8(path.join(root, "src/lib/dashboard/today-tasks.ts"));
+    assert(step1HeaderSrc.includes("/teaching-projects"), "Step1Header must link to /teaching-projects");
+    assert(submitBarSrc.includes("/teaching-projects"), "SubmitBar must link to /teaching-projects");
+    assert(todayTasksSrc.includes("/teaching-projects"), "today-tasks must link to /teaching-projects");
 
     const pageSource = readAllowedUtf8(path.join(root, "src/app/teaching-projects/page.tsx"));
     assert(!pageSource.includes("mindx-badge-"), "F12: Must not use .mindx-badge-*");
@@ -1531,7 +1540,7 @@ async function runTests() {
       await livePage.close();
     } finally {
       await context.close();
-      fs.rmSync(scratch, { recursive: true, force: true });
+      fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
     console.log("   [PASS] TP-06 passed.");
   } finally {

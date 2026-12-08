@@ -14,7 +14,6 @@ import {
   ClassroomTeacherTable,
   ClassroomToolbar,
   CourseAccumulationModal,
-  RandomStudentModal,
   type ClassroomSessionOption,
 } from "@/components/classroom-manager";
 import {
@@ -53,8 +52,6 @@ export default function ClassroomManagerPage() {
   const [isProjectorMode, setIsProjectorMode] = useState(false);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
   const [isAccumulationOpen, setIsAccumulationOpen] = useState(false);
-  const [isRandomOpen, setIsRandomOpen] = useState(false);
-  const [pickedStudentId, setPickedStudentId] = useState<string | null>(null);
 
   const studentsRef = useRef<ClassroomStudentState[]>([]);
   const activeScopeRef = useRef<{ classId: string; sessionNumber: number }>({
@@ -67,7 +64,6 @@ export default function ClassroomManagerPage() {
   const dirtySeqByStudentRef = useRef<Map<string, number>>(new Map());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
-  const recentlyPickedIdsRef = useRef<Set<string>>(new Set());
 
   const applyServerState = useCallback(
     (data: any, options?: { preserveDirtyLocal?: boolean }) => {
@@ -463,7 +459,6 @@ export default function ClassroomManagerPage() {
     if (!cleanCode || cleanCode === classId) return;
     await flushPendingSaves();
     dirtySeqByStudentRef.current.clear();
-    recentlyPickedIdsRef.current.clear();
     await fetchState(cleanCode, undefined);
   };
 
@@ -472,7 +467,6 @@ export default function ClassroomManagerPage() {
     if (nextSessionNum === sessionNumber) return;
     await flushPendingSaves();
     dirtySeqByStudentRef.current.clear();
-    recentlyPickedIdsRef.current.clear();
     await fetchState(classId || undefined, nextSessionNum);
   };
 
@@ -614,26 +608,7 @@ export default function ClassroomManagerPage() {
     }
   };
 
-  const spinRandomStudent = () => {
-    const eligible = studentsRef.current.filter((s) => s.attendanceStatus !== "ABSENT");
-    if (eligible.length === 0) {
-      setPickedStudentId(null);
-      setIsRandomOpen(true);
-      return;
-    }
-    let pool = eligible.filter((s) => !recentlyPickedIdsRef.current.has(s.studentId));
-    if (pool.length === 0) {
-      recentlyPickedIdsRef.current.clear();
-      pool = eligible;
-    }
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    recentlyPickedIdsRef.current.add(chosen.studentId);
-    setPickedStudentId(chosen.studentId);
-    setIsRandomOpen(true);
-  };
-
   const summary = computeClassroomSessionSummary(students);
-  const pickedStudent = students.find((s) => s.studentId === pickedStudentId) || null;
 
   return (
     <div className="space-y-3 py-1">
@@ -654,7 +629,6 @@ export default function ClassroomManagerPage() {
           totalIssues={summary.totalIssues}
           isProjectorMode={isProjectorMode}
           onToggleProjector={() => setIsProjectorMode(true)}
-          onOpenRandomPicker={spinRandomStudent}
           onOpenSummary={() => setIsSummaryOpen(true)}
           onSyncBtvn={(forceLive) => void handleSyncBtvn(forceLive)}
           isSyncingBtvn={isSyncingBtvn}
@@ -691,7 +665,6 @@ export default function ClassroomManagerPage() {
           students={students}
           onQuickStar={(id) => mutateStudent(id, (s) => applyPraiseAction(s, "phat_bieu", 1))}
           onToggleTop3Medal={(id) => handleToggleTop3Medal(id, "toggle")}
-          onOpenRandomPicker={spinRandomStudent}
           onExitProjector={() => setIsProjectorMode(false)}
         />
       ) : (
@@ -739,14 +712,6 @@ export default function ClassroomManagerPage() {
         classId={classId}
         rows={courseAccumulation}
         onClose={() => setIsAccumulationOpen(false)}
-      />
-
-      <RandomStudentModal
-        open={isRandomOpen}
-        pickedStudent={pickedStudent}
-        onSpinAgain={spinRandomStudent}
-        onRewardStar={(id) => mutateStudent(id, (s) => applyPraiseAction(s, "phat_bieu", 1))}
-        onClose={() => setIsRandomOpen(false)}
       />
     </div>
   );
