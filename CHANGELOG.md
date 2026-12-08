@@ -1,5 +1,21 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.7+ (Đợt 6)] - 2026-12-08
+> **Nâng cấp Giao Diện Danh Sách Lớp Trang Tổng Quan `/` — Bảng Thẳng Hàng Tuyệt Đối (`0.0px` Lệch Cột) & Rút Gọn Tên Giáo Viên 2 Chữ Cuối — Đạt Kiểm Định Độc Lập `Gemini 4 Carbon (High)` Round 2 (`VERDICT: GO`, đóng trọn `2/2` phát hiện Round 1 `[P2-01]` & `[P2-02]`, `0` lỗi P0/P1/P2/P3 mở, tương phản WCAG AA `6.49:1`–`17.85:1` Sáng/Tối, `0px` tràn ngang `1280×800` & `1440×900`, `4/4` bộ kiểm thử hồi quy + `tsc --noEmit` PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `data/` & `next-env.d.ts`).**
+
+### ✨ Đã cải tiến (`v3.9.7+` Đợt 6)
+- **Rút gọn tên giáo viên xuống 2 chữ cuối (`src/components/dashboard-today-tasks-panel.tsx`):**
+  - Bổ sung & xuất hàm thuần `formatShortTeacherName(raw?: string | null): string`: tách danh sách nhiều giáo viên theo `&`, `,`, `/`, `;`, giữ `2` chữ cuối cho mỗi tên (giữ nguyên tên `1–2` chữ, trả `""` cho chuỗi rỗng/`null`), ghép lại bằng `" & "` (vd `"Nguyễn Khánh Phụng Anh"` → `"Phụng Anh"`, `"Đỗ Thị Thùy Trang"` → `"Thùy Trang"`, `"Nguyễn Đức Hải & Nguyễn Khánh Phụng Anh"` → `"Đức Hải & Phụng Anh"`).
+  - Áp dụng cho `renderOtherTeacherBadge` (`👤 B{N}: {Tên rút gọn}`) và thanh thu gọn `Lớp dạy thay đã bàn giao` (`GV chính: {Tên rút gọn}`), đồng thời **giữ nguyên `100%` họ tên đầy đủ trong thuộc tính `title="..."`** để rê chuột xem chi tiết.
+- **Căn bảng lưới thẳng hàng tuyệt đối cho cả `Danh sách lớp cần làm` và `Danh sách lớp đã xong` (`src/components/dashboard-today-tasks-panel.tsx`):**
+  - Thay bố cục `flex-wrap` kèm vạch `|` và nhãn lặp `"Công việc cần làm:"` / `"Hoàn thành:"` / `"Trạng thái:"` bằng CSS Grid trên màn hình desktop (`lg:grid`) kèm `1` dòng tiêu đề cột Neo-Brutalism gọn sắc nét (`pending-table-header`, `done-table-header`: `# | Lớp | Buổi | Ngày | [GV đứng lớp] | Công việc/Đã hoàn thành | Thao tác`, tương phản Light `9.45:1` / Dark `11.86:1`).
+  - Dùng bảng tra lớp Tailwind tĩnh theo từng nhóm (`PENDING_GRID_COLS`, `DONE_GRID_COLS` qua `pickGridCols`) với độ rộng cột cố định chuẩn hóa (`28px | 138px | 92px | 106px | [204px] | minmax(0,1fr) | 120px/216px` cho Cần làm và `222px/314px` cho Đã xong — đóng `[P2-01]` triệt tiêu lệch cột `Thao tác` khi trộn lớp `MAIN`/`SUBSTITUTE` và đóng `[P2-02]` giúp huy hiệu 2 GV `👤 B13: Đức Hải & Phụng Anh` nằm gọn 1 dòng `23.1px`).
+  - Xếp gọn huy hiệu vai trò (`🔁 Dạy thay`, `🔄 Chuyển GV`) ngay dưới mã lớp trong cột `138px`; chuẩn hóa kích thước viên `Buổi` (`92px`) và `Ngày` (`106px`, kèm nhãn `Hôm nay` gọn khi đúng ngày học); hiển thị dấu `—` tinh tế cho ô trống; giữ giao diện mobile `< lg` sạch gọn qua `flex flex-col` + `lg:contents`; bảo toàn `100%` toàn bộ `14` `data-testid` hiện có và bổ sung `pending-table-header`, `done-table-header`, `dashboard-row-*`, `session-badge-*`, `task-cell-*`, `action-cell-*`.
+
+### 🧪 Kiểm thử Hồi quy, Ảnh Minh Chứng & Kiểm định Độc lập (`v3.9.7+` Đợt 6)
+- Cập nhật `[ROT-06]` trong `scripts/test-teacher-rotation-v397.ts`: xác minh tên rút gọn 2 chữ trên Dashboard (`other-teacher-badge-VT-JSA15`, `other-teacher-badge-VT-C4K-PTI13`, thanh `dismissed-substitutes-details`), giữ nguyên tên đầy đủ trong tooltip `title` (và trên `/admin-center`), độ tương phản tiêu đề bảng `>= 4.5:1` Sáng/Tối, và thẳng hàng cột `<= 2px` giữa tiêu đề, dòng Cần làm, dòng Đã xong (gồm cả cột `Thao tác`).
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-teacher-rotation-v397.ts` (`[ROT-01..06]`), `test-substitute-class-v393.ts` (`[SUB-01..05]`), `test-streamline-v340-s4.ts` (`[S4-T1..T5]`), `test-neo-brutalism-ui-v390.ts` (`9/9` trang Sáng/Tối `1280×800` & `1440×900`), đối chiếu tọa độ DOM `0.0px` trên mô phỏng thực tế `8` lớp Đã xong Sáng/Tối (`Gemini 4 Carbon (High)`: `VERDICT: GO`), và làm mới đồ thị `graphify update .` offline (`3.231` nodes / `11.947` edges / `113` communities).
+
 ## [v3.9.7+ (Đợt 5)] - 2026-12-08
 > **Bản vá Hoàn thiện Hậu Kiểm Định Độc Lập `Gemini 4 Carbon (High)` — Đóng Trọn `4/4` Phát Hiện `P2-01` & `P3-01`–`P3-03` (`VERDICT: GO`, `0` lỗi P0/P1/P2/P3 mở, `7/7` bộ kiểm thử + `tsc --noEmit` + probe đối kháng `29.54ms` PASS cô lập `os.tmpdir()`).**
 

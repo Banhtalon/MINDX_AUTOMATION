@@ -1681,12 +1681,18 @@ async function runTests() {
         );
         assert.ok(dashOverflow <= 1, `[${theme}] Dashboard overflow: ${dashOverflow}px`);
 
-        const badgeText = await page
-          .locator('[data-testid="other-teacher-badge-VT-JSA15"]')
-          .textContent();
+        const badgeLoc = page.locator('[data-testid="other-teacher-badge-VT-JSA15"]');
+        const badgeText = await badgeLoc.textContent();
+        const badgeTitle = await badgeLoc.getAttribute("title");
         assert.ok(
-          badgeText?.includes("B5") && badgeText?.includes("Đỗ Thị Thùy Trang"),
-          `[${theme}] other-teacher-badge-VT-JSA15 text mismatch: ${badgeText}`
+          badgeText?.includes("B5") &&
+            badgeText?.includes("Thùy Trang") &&
+            !badgeText?.includes("Đỗ Thị Thùy Trang"),
+          `[${theme}] other-teacher-badge-VT-JSA15 must show shortened 2-word name, got: ${badgeText}`
+        );
+        assert.ok(
+          badgeTitle?.includes("Đỗ Thị Thùy Trang"),
+          `[${theme}] other-teacher-badge-VT-JSA15 title tooltip must preserve full teacher name, got: ${badgeTitle}`
         );
 
         const badgeContrast = await measureContrastOnSelector(
@@ -1696,6 +1702,15 @@ async function runTests() {
         assert.ok(
           badgeContrast.found && badgeContrast.ratio >= 4.5,
           `[${theme}] other-teacher-badge contrast >= 4.5 expected, got ${badgeContrast.ratio}`
+        );
+
+        const pendingHeaderContrast = await measureContrastOnSelector(
+          page,
+          '[data-testid="pending-table-header"]'
+        );
+        assert.ok(
+          pendingHeaderContrast.found && pendingHeaderContrast.ratio >= 4.5,
+          `[${theme}] pending-table-header contrast >= 4.5 expected, got ${pendingHeaderContrast.ratio}`
         );
 
         // Self-upload pill stays clickable (<a href=...>) and navigates cleanly!
@@ -1712,17 +1727,125 @@ async function runTests() {
           `[${theme}] covered sky-blue pill contrast >= 4.5 expected, got ${pillContrast.ratio}`
         );
 
-        // Verify VT-JSA16 is inside dismissed-substitutes-details drawer
+        // Verify VT-JSA16 is inside dismissed-substitutes-details drawer with shortened mainTeacherName + full tooltip
         await page.locator('[data-testid="dismissed-substitutes-details"] summary').click();
         await page.waitForSelector('[data-testid="transferred-out-badge-VT-JSA16"]', {
           timeout: 10000,
         });
+        const dismissedMainTeacherInfo = await page.evaluate(() => {
+          const details = document.querySelector('[data-testid="dismissed-substitutes-details"]');
+          const spans = Array.from(details?.querySelectorAll("span") || []);
+          const target = spans.find((s) => (s.textContent || "").includes("GV chính:"));
+          return {
+            text: target?.textContent?.trim() || "",
+            title: target?.getAttribute("title") || "",
+          };
+        });
+        assert.ok(
+          dismissedMainTeacherInfo.text.includes("Thị Thương") &&
+            !dismissedMainTeacherInfo.text.includes("Nguyễn Thị Thương"),
+          `[${theme}] dismissed bar must show shortened 2-word mainTeacherName, got: ${dismissedMainTeacherInfo.text}`
+        );
+        assert.ok(
+          dismissedMainTeacherInfo.title.includes("Nguyễn Thị Thương"),
+          `[${theme}] dismissed bar tooltip must preserve full mainTeacherName, got: ${dismissedMainTeacherInfo.title}`
+        );
 
-        // Verify Done section has VT-C4K-PTI13 with covered pill
+        // Verify Done section has VT-C4K-PTI13 with shortened 2-word teacher name + full tooltip & aligned columns
         await page.getByText(/Danh sách lớp đã xong/i).click();
         await page.waitForSelector('[data-testid="other-teacher-badge-VT-C4K-PTI13"]', {
           timeout: 10000,
         });
+        const doneBadgeLoc = page.locator('[data-testid="other-teacher-badge-VT-C4K-PTI13"]');
+        const doneBadgeText = await doneBadgeLoc.textContent();
+        const doneBadgeTitle = await doneBadgeLoc.getAttribute("title");
+        assert.ok(
+          doneBadgeText?.includes("B1") &&
+            doneBadgeText?.includes("Phụng Anh") &&
+            !doneBadgeText?.includes("Nguyễn Khánh Phụng Anh"),
+          `[${theme}] other-teacher-badge-VT-C4K-PTI13 must show shortened 2-word name, got: ${doneBadgeText}`
+        );
+        assert.ok(
+          doneBadgeTitle?.includes("Nguyễn Khánh Phụng Anh"),
+          `[${theme}] other-teacher-badge-VT-C4K-PTI13 title tooltip must preserve full teacher name, got: ${doneBadgeTitle}`
+        );
+
+        const doneHeaderContrast = await measureContrastOnSelector(
+          page,
+          '[data-testid="done-table-header"]'
+        );
+        assert.ok(
+          doneHeaderContrast.found && doneHeaderContrast.ratio >= 4.5,
+          `[${theme}] done-table-header contrast >= 4.5 expected, got ${doneHeaderContrast.ratio}`
+        );
+
+        // Verify crisp tabular column alignment (header <-> data row AND Pending <-> Done) at 1280×800
+        const colAlign = await page.evaluate(() => {
+          const leftOf = (sel: string) => {
+            const el = document.querySelector(sel);
+            return el ? Math.round(el.getBoundingClientRect().left) : null;
+          };
+          const pendingHeaderCells = Array.from(
+            document.querySelectorAll('[data-testid="pending-table-header"] > span')
+          ).map((el) => Math.round(el.getBoundingClientRect().left));
+          const doneHeaderCells = Array.from(
+            document.querySelectorAll('[data-testid="done-table-header"] > span')
+          ).map((el) => Math.round(el.getBoundingClientRect().left));
+          return {
+            pendingHeaderCells,
+            doneHeaderCells,
+            pendingSessionLeft: leftOf('[data-testid="session-badge-VT-JSA15"]'),
+            doneSessionLeft: leftOf('[data-testid="session-badge-VT-C4K-PTI13"]'),
+            pendingDateLeft: leftOf('[data-testid="session-date-VT-JSA15"]'),
+            doneDateLeft: leftOf('[data-testid="session-date-VT-C4K-PTI13"]'),
+            pendingTeacherLeft: leftOf('[data-testid="other-teacher-badge-VT-JSA15"]'),
+            doneTeacherLeft: leftOf('[data-testid="other-teacher-badge-VT-C4K-PTI13"]'),
+            pendingTaskLeft: leftOf('[data-testid="task-cell-VT-JSA15"]'),
+            doneTaskLeft: leftOf('[data-testid="task-cell-VT-C4K-PTI13"]'),
+            pendingActionLeft: leftOf('[data-testid="action-cell-VT-JSA15"]'),
+            doneActionLeft: leftOf('[data-testid="action-cell-VT-C4K-PTI13"]'),
+          };
+        });
+        assert.equal(colAlign.pendingHeaderCells.length, 7, `[${theme}] Pending header must have 7 columns`);
+        assert.equal(colAlign.doneHeaderCells.length, 7, `[${theme}] Done header must have 7 columns`);
+        assert.ok(
+          colAlign.pendingSessionLeft !== null &&
+            colAlign.doneSessionLeft !== null &&
+            Math.abs(colAlign.pendingSessionLeft - colAlign.doneSessionLeft) <= 2 &&
+            Math.abs(colAlign.pendingSessionLeft - colAlign.pendingHeaderCells[2]) <= 2,
+          `[${theme}] Buổi column misaligned: ${JSON.stringify(colAlign)}`
+        );
+        assert.ok(
+          colAlign.pendingDateLeft !== null &&
+            colAlign.doneDateLeft !== null &&
+            Math.abs(colAlign.pendingDateLeft - colAlign.doneDateLeft) <= 2 &&
+            Math.abs(colAlign.pendingDateLeft - colAlign.pendingHeaderCells[3]) <= 2,
+          `[${theme}] Ngày column misaligned: ${JSON.stringify(colAlign)}`
+        );
+        assert.ok(
+          colAlign.pendingTeacherLeft !== null &&
+            colAlign.doneTeacherLeft !== null &&
+            Math.abs(colAlign.pendingTeacherLeft - colAlign.doneTeacherLeft) <= 2 &&
+            Math.abs(colAlign.pendingTeacherLeft - colAlign.pendingHeaderCells[4]) <= 2,
+          `[${theme}] GV đứng lớp column misaligned: ${JSON.stringify(colAlign)}`
+        );
+        assert.ok(
+          colAlign.pendingTaskLeft !== null &&
+            colAlign.doneTaskLeft !== null &&
+            Math.abs(colAlign.pendingTaskLeft - colAlign.doneTaskLeft) <= 2 &&
+            Math.abs(colAlign.pendingTaskLeft - colAlign.pendingHeaderCells[5]) <= 2,
+          `[${theme}] Công việc column misaligned: ${JSON.stringify(colAlign)}`
+        );
+        assert.ok(
+          colAlign.pendingActionLeft !== null &&
+            Math.abs(colAlign.pendingActionLeft - colAlign.pendingHeaderCells[6]) <= 2,
+          `[${theme}] Pending Thao tác column misaligned: ${JSON.stringify(colAlign)}`
+        );
+        assert.ok(
+          colAlign.doneActionLeft !== null &&
+            Math.abs(colAlign.doneActionLeft - colAlign.doneHeaderCells[6]) <= 2,
+          `[${theme}] Done Thao tác column misaligned: ${JSON.stringify(colAlign)}`
+        );
 
         // In Light theme, exercise full 3-role popover switching + click self-upload navigation
         if (theme === "light") {

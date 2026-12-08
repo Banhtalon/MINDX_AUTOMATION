@@ -28,6 +28,56 @@ function stripCircledNumber(label: string): string {
     .trim();
 }
 
+export function formatShortTeacherName(raw?: string | null): string {
+  const cleaned = String(raw || "").trim();
+  if (!cleaned) return "";
+  const shortened = cleaned
+    .split(/[&,/;]+/)
+    .map((entry) => {
+      const parts = entry
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      if (parts.length === 0) return "";
+      return parts.length >= 2 ? parts.slice(-2).join(" ") : parts[0];
+    })
+    .filter(Boolean);
+  return shortened.join(" & ");
+}
+
+const PENDING_GRID_COLS = {
+  teacherDismiss:
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_216px]",
+  teacherNormal:
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_120px]",
+  noTeacherDismiss:
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_216px]",
+  noTeacherNormal:
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_120px]",
+} as const;
+
+const DONE_GRID_COLS = {
+  teacherDismiss:
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_314px]",
+  teacherNormal:
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_222px]",
+  noTeacherDismiss:
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_314px]",
+  noTeacherNormal:
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_222px]",
+} as const;
+
+function pickGridCols(
+  map: typeof PENDING_GRID_COLS | typeof DONE_GRID_COLS,
+  hasOtherTeacher: boolean,
+  hasDismiss: boolean
+): string {
+  if (hasOtherTeacher) {
+    return hasDismiss ? map.teacherDismiss : map.teacherNormal;
+  }
+  return hasDismiss ? map.noTeacherDismiss : map.noTeacherNormal;
+}
+
 function getPendingSubLabel(card: ClassTodayTodoCard): string {
   if (card.isTransferredOut) {
     return "Đã chuyển GV • Hoàn tất LMS";
@@ -191,19 +241,18 @@ export function DashboardTodayTasksPanel({
 
   const renderOtherTeacherBadge = (card: ClassTodayTodoCard) => {
     if (!card.isCurrentSessionCoveredByOther) return null;
-    const teacherShort = card.currentSessionOtherTeacher
-      ? `: ${card.currentSessionOtherTeacher}`
-      : ": GV khác đứng lớp";
+    const shortName = formatShortTeacherName(card.currentSessionOtherTeacher);
+    const teacherLabel = shortName ? `: ${shortName}` : ": GV khác";
     return (
       <span
         data-testid={`other-teacher-badge-${card.classId}`}
         title={`Buổi ${card.currentSessionNumber} do ${
           card.currentSessionOtherTeacher || "giáo viên khác"
         } đứng lớp — bạn không bị tính trễ nhưng vẫn có thể bấm để tự upload/lưu`}
-        className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+        className="inline-block max-w-full px-2 py-0.5 rounded-md text-[11px] font-black leading-snug break-words border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617]"
       >
         👤 B{card.currentSessionNumber}
-        {teacherShort}
+        {teacherLabel}
       </span>
     );
   };
@@ -214,7 +263,7 @@ export function DashboardTodayTasksPanel({
       <span
         data-testid={`transferred-out-row-badge-${card.classId}`}
         title="Lớp đã chuyển cho giáo viên khác — chỉ cần hoàn tất nhận xét LMS cho buổi bạn đứng lớp trước khi tự ẩn"
-        className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+        className="inline-block max-w-full px-1.5 py-0.5 rounded-md text-[11px] font-black leading-snug border-2 border-[#0369a1] bg-[#e0f2fe] text-[#0c4a6e] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400 dark:shadow-[1.5px_1.5px_0_#020617]"
       >
         🔄 Chuyển GV
         {typeof card.transferredAfterSession === "number" &&
@@ -251,7 +300,7 @@ export function DashboardTodayTasksPanel({
         href={step.href}
         data-testid={`task-pill-${card.classId}-${step.stepNumber}`}
         title={`${cleanLabel} (${step.statusText})`}
-        className={`${pillClass} px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1.5`}
+        className={`${pillClass} px-2 py-1 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap`}
       >
         <span
           className={`w-4 h-4 rounded-full text-white text-[10px] font-black flex items-center justify-center shrink-0 ${iconBg}`}
@@ -265,7 +314,8 @@ export function DashboardTodayTasksPanel({
 
   const renderRoleSwitchMenu = (
     card: ClassTodayTodoCard,
-    openUpward: boolean
+    openUpward: boolean,
+    compact = false
   ) => {
     const isOpen = openRoleMenuCode === card.classId;
     const isBusy = updatingRoleCode === card.classId;
@@ -287,7 +337,9 @@ export function DashboardTodayTasksPanel({
             )
           }
           title="Đổi vai trò lớp (Lớp chính / Dạy thay / Đã chuyển GV)"
-          className="neo-btn-neutral px-2 py-1.5 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          className={`neo-btn-neutral px-2 ${
+            compact ? "py-1" : "py-1.5"
+          } rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap`}
         >
           {isBusy ? "..." : "⇄"}
         </button>
@@ -378,6 +430,33 @@ export function DashboardTodayTasksPanel({
   const doneCards = useMemo(
     () => filteredCards.filter((c) => c.allDone),
     [filteredCards]
+  );
+
+  const hasPendingOtherTeacher = useMemo(
+    () => pendingCards.some((c) => c.isCurrentSessionCoveredByOther),
+    [pendingCards]
+  );
+  const hasDoneOtherTeacher = useMemo(
+    () => doneCards.some((c) => c.isCurrentSessionCoveredByOther),
+    [doneCards]
+  );
+  const hasPendingDismiss = useMemo(
+    () => pendingCards.some((c) => c.isSubstitute || c.isTransferredOut),
+    [pendingCards]
+  );
+  const hasDoneDismiss = useMemo(
+    () => doneCards.some((c) => c.isSubstitute || c.isTransferredOut),
+    [doneCards]
+  );
+  const pendingGridCols = pickGridCols(
+    PENDING_GRID_COLS,
+    hasPendingOtherTeacher,
+    hasPendingDismiss
+  );
+  const doneGridCols = pickGridCols(
+    DONE_GRID_COLS,
+    hasDoneOtherTeacher,
+    hasDoneDismiss
   );
 
   const totalCount = cards.length;
@@ -764,138 +843,199 @@ export function DashboardTodayTasksPanel({
               {pendingExpanded && (
                 <div>
                   {pendingCards.length > 0 ? (
-                    pendingCards.map((card, idx) => (
+                    <>
                       <div
-                        key={card.classId}
-                        className={`neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2 ${
-                          idx === pendingCards.length - 1 ? "rounded-b-[10px]" : ""
-                        }`}
+                        data-testid="pending-table-header"
+                        className={`hidden lg:grid ${pendingGridCols} lg:items-center lg:gap-x-2 px-3.5 py-1.5 border-t-2 border-[#0f172a] bg-slate-100 text-slate-700 dark:border-[#2b3f66] dark:bg-slate-800/90 dark:text-slate-200 text-[11px] font-black uppercase tracking-wider select-none`}
                       >
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          {/* Row index badge */}
-                          <span className="neo-idx-pending w-7 h-7 rounded-lg flex items-center justify-center text-xs font-black shrink-0">
-                            {idx + 1}
-                          </span>
+                        <span className="text-center">#</span>
+                        <span>Lớp</span>
+                        <span className="text-center">Buổi</span>
+                        <span className="text-center">Ngày</span>
+                        {hasPendingOtherTeacher && <span>GV đứng lớp</span>}
+                        <span>Công việc</span>
+                        <span className="text-right">Thao tác</span>
+                      </div>
+                      {pendingCards.map((card, idx) => (
+                        <div
+                          key={card.classId}
+                          data-testid={`dashboard-row-${card.classId}`}
+                          className={`neo-row px-3.5 py-2 flex flex-col gap-2 lg:grid ${pendingGridCols} lg:items-center lg:gap-x-2 lg:gap-y-1 ${
+                            idx === pendingCards.length - 1
+                              ? "rounded-b-[10px]"
+                              : ""
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center gap-2 lg:contents">
+                            {/* Col 1: Row index badge */}
+                            <span className="neo-idx-pending w-7 h-7 rounded-lg flex items-center justify-center text-xs font-black shrink-0">
+                              {idx + 1}
+                            </span>
 
-                          {/* Class code & sub-status */}
-                          <div className="min-w-[138px]">
-                            <div className="flex flex-wrap items-center gap-1.5">
+                            {/* Col 2: Class code + stacked role badge + pending sub-label */}
+                            <div className="min-w-0">
                               <Link
                                 href={card.primaryHref}
-                                className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#2563eb] transition-colors leading-tight"
+                                title={card.classId}
+                                className="font-black text-sm text-[#0f172a] hover:text-[#2563eb] transition-colors leading-tight block truncate"
                               >
                                 {card.classId}
                               </Link>
-                              {card.isSubstitute && (
+                              {(card.isSubstitute || card.isTransferredOut) && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1">
+                                  {card.isSubstitute && (
+                                    <span
+                                      data-testid={`substitute-badge-${card.classId}`}
+                                      title={`${
+                                        card.substituteMainTeacher
+                                          ? `GV chính: ${card.substituteMainTeacher} • `
+                                          : ""
+                                      }Chỉ làm trên LMS`}
+                                      className="inline-block px-1.5 py-0.5 rounded-md text-[11px] font-black leading-snug border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] whitespace-nowrap"
+                                    >
+                                      🔁 Dạy thay
+                                    </span>
+                                  )}
+                                  {renderTransferredOutBadge(card)}
+                                </div>
+                              )}
+                              <span className="text-[11px] font-semibold text-slate-600 block leading-tight mt-0.5">
+                                {getPendingSubLabel(card)}
+                              </span>
+                            </div>
+
+                            {/* Col 3: Session badge */}
+                            <div className="min-w-0">
+                              <span
+                                data-testid={`session-badge-${card.classId}`}
+                                className={`${getSessionBadgeClass(
+                                  card,
+                                  false
+                                )} w-full inline-flex items-center justify-center px-1.5 py-0.5 rounded-md text-xs font-extrabold whitespace-nowrap`}
+                              >
+                                {getCompactSessionLabel(card)}
+                              </span>
+                            </div>
+
+                            {/* Col 4: Session Date */}
+                            <div
+                              className={
+                                card.sessionDate
+                                  ? "min-w-0"
+                                  : "hidden lg:flex lg:items-center lg:justify-center min-w-0"
+                              }
+                            >
+                              {card.sessionDate ? (
                                 <span
-                                  data-testid={`substitute-badge-${card.classId}`}
-                                  title={`${
-                                    card.substituteMainTeacher
-                                      ? `GV chính: ${card.substituteMainTeacher} • `
-                                      : ""
-                                  }Chỉ làm trên LMS`}
-                                  className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+                                  data-testid={`session-date-${card.classId}`}
+                                  className={`w-full inline-flex flex-col items-center justify-center px-1.5 py-0.5 rounded-md text-[11px] font-extrabold border tabular-nums whitespace-nowrap leading-tight ${
+                                    card.isTodaySession
+                                      ? "bg-[#dcfce7] text-[#166534] border-[#16a34a] dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-500"
+                                      : "bg-slate-100 text-slate-800 border-slate-400 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+                                  }`}
+                                  title={`Ngày học Buổi ${card.currentSessionNumber}: ${card.sessionDate}${
+                                    card.isTodaySession ? " • Hôm nay" : ""
+                                  }`}
                                 >
-                                  🔁 Dạy thay
+                                  <span>📅 {card.sessionDate}</span>
+                                  {card.isTodaySession && (
+                                    <span className="text-[10px] font-black leading-none mt-0.5">
+                                      Hôm nay
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span
+                                  className="text-xs font-bold text-slate-400 dark:text-slate-500 select-none"
+                                  aria-hidden="true"
+                                >
+                                  —
                                 </span>
                               )}
-                              {renderTransferredOutBadge(card)}
-                              {renderOtherTeacherBadge(card)}
                             </div>
-                            <span className="text-[11px] font-semibold text-slate-600 block leading-tight">
-                              {getPendingSubLabel(card)}
-                            </span>
-                          </div>
 
-                          <span className="hidden sm:inline-block text-slate-300 font-bold">
-                            |
-                          </span>
-
-                          {/* Session badge & Session Date */}
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`${getSessionBadgeClass(
-                                card,
-                                false
-                              )} px-2.5 py-0.5 rounded-md text-xs font-extrabold min-w-[68px] text-center`}
-                            >
-                              {getCompactSessionLabel(card)}
-                            </span>
-                            {card.sessionDate && (
-                              <span
-                                data-testid={`session-date-${card.classId}`}
-                                className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold border ${
-                                  card.isTodaySession
-                                    ? "bg-[#dcfce7] text-[#15803d] border-[#16a34a] dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-500"
-                                    : "bg-slate-100 text-slate-800 border-slate-400 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
-                                }`}
-                                title={`Ngày học Buổi ${card.currentSessionNumber}: ${card.sessionDate}`}
+                            {/* Col 5 (conditional): GV đứng lớp */}
+                            {hasPendingOtherTeacher && (
+                              <div
+                                className={
+                                  card.isCurrentSessionCoveredByOther
+                                    ? "min-w-0"
+                                    : "hidden lg:flex lg:items-center min-w-0"
+                                }
                               >
-                                📅 {card.sessionDate}
-                                {card.isTodaySession ? " • Hôm nay" : ""}
-                              </span>
+                                {card.isCurrentSessionCoveredByOther ? (
+                                  renderOtherTeacherBadge(card)
+                                ) : (
+                                  <span
+                                    className="text-xs font-bold text-slate-400 dark:text-slate-500 select-none"
+                                    aria-hidden="true"
+                                  >
+                                    —
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
 
-                          <span className="hidden sm:inline-block text-slate-300 font-bold">
-                            |
-                          </span>
-
-                          {/* Task pills */}
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-semibold text-slate-700 mr-0.5">
-                              Công việc cần làm:
-                            </span>
+                          {/* Col 6: Task pills */}
+                          <div
+                            data-testid={`task-cell-${card.classId}`}
+                            className="flex flex-wrap items-center gap-1.5 min-w-0"
+                          >
                             {card.steps.map((step: TodayActionStep) => (
                               <React.Fragment
                                 key={`${card.classId}_step_${step.stepNumber}`}
                               >
                                 {renderTaskStepLink(card, step, "step")}
                                 {card.steps.length === 1 && !step.isDone && (
-                                  <span className="neo-pill-substatus px-2.5 py-1 rounded-lg text-xs font-bold">
+                                  <span className="neo-pill-substatus px-2 py-1 rounded-lg text-xs font-bold whitespace-nowrap">
                                     ({step.statusText})
                                   </span>
                                 )}
                               </React.Fragment>
                             ))}
                           </div>
-                        </div>
 
-                        {/* Right Action Button: ⇄ Role menu + ✓ Bàn giao (if substitute) + Xử lý -> */}
-                        <div className="flex items-center justify-end gap-2 shrink-0">
-                          {renderRoleSwitchMenu(
-                            card,
-                            pendingCards.length > 1 && idx === pendingCards.length - 1
-                          )}
-                          {(card.isSubstitute || card.isTransferredOut) && (
-                            <button
-                              type="button"
-                              data-testid={`dismiss-sub-${card.classId}`}
-                              disabled={togglingDismissCode === card.classId}
-                              onClick={() =>
-                                void handleToggleSubstituteDismiss(
-                                  card.classId,
-                                  true
-                                )
-                              }
-                              title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
-                              className="neo-btn-neutral px-2.5 py-1.5 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            >
-                              {togglingDismissCode === card.classId
-                                ? "..."
-                                : "✓ Bàn giao"}
-                            </button>
-                          )}
-                          <Link
-                            href={card.primaryHref}
-                            className="neo-btn-blue px-3.5 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 mindx-dark-keep"
+                          {/* Col 7: Right Action Controls */}
+                          <div
+                            data-testid={`action-cell-${card.classId}`}
+                            className="flex items-center justify-end gap-1.5 shrink-0"
                           >
-                            <span>Xử lý</span>
-                            <span>&rarr;</span>
-                          </Link>
+                            {renderRoleSwitchMenu(
+                              card,
+                              pendingCards.length > 1 &&
+                                idx === pendingCards.length - 1
+                            )}
+                            {(card.isSubstitute || card.isTransferredOut) && (
+                              <button
+                                type="button"
+                                data-testid={`dismiss-sub-${card.classId}`}
+                                disabled={togglingDismissCode === card.classId}
+                                onClick={() =>
+                                  void handleToggleSubstituteDismiss(
+                                    card.classId,
+                                    true
+                                  )
+                                }
+                                title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
+                                className="neo-btn-neutral px-2.5 py-1.5 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {togglingDismissCode === card.classId
+                                  ? "..."
+                                  : "✓ Bàn giao"}
+                              </button>
+                            )}
+                            <Link
+                              href={card.primaryHref}
+                              className="neo-btn-blue px-3 py-1.5 rounded-lg text-xs font-black inline-flex items-center gap-1 whitespace-nowrap mindx-dark-keep"
+                            >
+                              <span>Xử lý</span>
+                              <span>&rarr;</span>
+                            </Link>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      ))}
+                    </>
                   ) : (
                     <div className="neo-row rounded-b-[10px] px-4 py-3 text-xs font-bold text-[#15803d]">
                       🎉 Tuyệt vời! Không còn lớp nào tồn đọng công việc cần làm.
@@ -941,131 +1081,193 @@ export function DashboardTodayTasksPanel({
               {isDoneGroupOpen && (
                 <div>
                   {doneCards.length > 0 ? (
-                    doneCards.map((card, idx) => (
+                    <>
                       <div
-                        key={card.classId}
-                        className={`neo-row px-3.5 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2 ${
-                          idx === doneCards.length - 1 ? "rounded-b-[10px]" : ""
-                        }`}
+                        data-testid="done-table-header"
+                        className={`hidden lg:grid ${doneGridCols} lg:items-center lg:gap-x-2 px-3.5 py-1.5 border-t-2 border-[#0f172a] bg-slate-100 text-slate-700 dark:border-[#2b3f66] dark:bg-slate-800/90 dark:text-slate-200 text-[11px] font-black uppercase tracking-wider select-none`}
                       >
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span className="neo-idx-done w-7 h-7 rounded-lg flex items-center justify-center text-xs font-black shrink-0">
-                            {idx + 1}
-                          </span>
+                        <span className="text-center">#</span>
+                        <span>Lớp</span>
+                        <span className="text-center">Buổi</span>
+                        <span className="text-center">Ngày</span>
+                        {hasDoneOtherTeacher && <span>GV đứng lớp</span>}
+                        <span>Đã hoàn thành</span>
+                        <span className="text-right">Thao tác</span>
+                      </div>
+                      {doneCards.map((card, idx) => (
+                        <div
+                          key={card.classId}
+                          data-testid={`dashboard-row-${card.classId}`}
+                          className={`neo-row px-3.5 py-2 flex flex-col gap-2 lg:grid ${doneGridCols} lg:items-center lg:gap-x-2 lg:gap-y-1 ${
+                            idx === doneCards.length - 1
+                              ? "rounded-b-[10px]"
+                              : ""
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center gap-2 lg:contents">
+                            {/* Col 1: Row index badge */}
+                            <span className="neo-idx-done w-7 h-7 rounded-lg flex items-center justify-center text-xs font-black shrink-0">
+                              {idx + 1}
+                            </span>
 
-                          <div className="min-w-[138px]">
-                            <div className="flex flex-wrap items-center gap-1.5">
+                            {/* Col 2: Class code + optional role badge */}
+                            <div className="min-w-0">
                               <Link
                                 href={card.primaryHref}
-                                className="font-black text-sm sm:text-base text-[#0f172a] hover:text-[#15803d] transition-colors"
+                                title={card.classId}
+                                className="font-black text-sm text-[#0f172a] hover:text-[#15803d] transition-colors leading-tight block truncate"
                               >
                                 {card.classId}
                               </Link>
-                              {card.isSubstitute && (
+                              {(card.isSubstitute || card.isTransferredOut) && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1">
+                                  {card.isSubstitute && (
+                                    <span
+                                      data-testid={`substitute-badge-${card.classId}`}
+                                      title={`${
+                                        card.substituteMainTeacher
+                                          ? `GV chính: ${card.substituteMainTeacher} • `
+                                          : ""
+                                      }Chỉ làm trên LMS`}
+                                      className="inline-block px-1.5 py-0.5 rounded-md text-[11px] font-black leading-snug border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] whitespace-nowrap"
+                                    >
+                                      🔁 Dạy thay
+                                    </span>
+                                  )}
+                                  {renderTransferredOutBadge(card)}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Col 3: Session badge */}
+                            <div className="min-w-0">
+                              <span
+                                data-testid={`session-badge-${card.classId}`}
+                                className={`${getSessionBadgeClass(
+                                  card,
+                                  true
+                                )} w-full inline-flex items-center justify-center px-1.5 py-0.5 rounded-md text-xs font-extrabold whitespace-nowrap`}
+                              >
+                                {getCompactSessionLabel(card)}
+                              </span>
+                            </div>
+
+                            {/* Col 4: Session Date */}
+                            <div
+                              className={
+                                card.sessionDate
+                                  ? "min-w-0"
+                                  : "hidden lg:flex lg:items-center lg:justify-center min-w-0"
+                              }
+                            >
+                              {card.sessionDate ? (
                                 <span
-                                  data-testid={`substitute-badge-${card.classId}`}
-                                  title={`${
-                                    card.substituteMainTeacher
-                                      ? `GV chính: ${card.substituteMainTeacher} • `
-                                      : ""
-                                  }Chỉ làm trên LMS`}
-                                  className="px-2 py-0.5 rounded-md text-[11px] font-black border-2 border-[#0f172a] bg-[#fef08a] text-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[1.5px_1.5px_0_#020617] shrink-0 whitespace-nowrap"
+                                  data-testid={`session-date-${card.classId}`}
+                                  className={`w-full inline-flex flex-col items-center justify-center px-1.5 py-0.5 rounded-md text-[11px] font-extrabold border tabular-nums whitespace-nowrap leading-tight ${
+                                    card.isTodaySession
+                                      ? "bg-[#dcfce7] text-[#166534] border-[#16a34a] dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-500"
+                                      : "bg-slate-100 text-slate-800 border-slate-400 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+                                  }`}
+                                  title={`Ngày học Buổi ${card.currentSessionNumber}: ${card.sessionDate}${
+                                    card.isTodaySession ? " • Hôm nay" : ""
+                                  }`}
                                 >
-                                  🔁 Dạy thay
+                                  <span>📅 {card.sessionDate}</span>
+                                  {card.isTodaySession && (
+                                    <span className="text-[10px] font-black leading-none mt-0.5">
+                                      Hôm nay
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span
+                                  className="text-xs font-bold text-slate-400 dark:text-slate-500 select-none"
+                                  aria-hidden="true"
+                                >
+                                  —
                                 </span>
                               )}
-                              {renderTransferredOutBadge(card)}
-                              {renderOtherTeacherBadge(card)}
                             </div>
-                          </div>
 
-                          <span className="hidden sm:inline-block text-slate-300 font-bold">
-                            |
-                          </span>
-
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`${getSessionBadgeClass(
-                                card,
-                                true
-                              )} px-2.5 py-0.5 rounded-md text-xs font-extrabold min-w-[68px] text-center`}
-                            >
-                              {getCompactSessionLabel(card)}
-                            </span>
-                            {card.sessionDate && (
-                              <span
-                                data-testid={`session-date-${card.classId}`}
-                                className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold border ${
-                                  card.isTodaySession
-                                    ? "bg-[#dcfce7] text-[#15803d] border-[#16a34a] dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-500"
-                                    : "bg-slate-100 text-slate-800 border-slate-400 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
-                                }`}
-                                title={`Ngày học Buổi ${card.currentSessionNumber}: ${card.sessionDate}`}
+                            {/* Col 5 (conditional): GV đứng lớp */}
+                            {hasDoneOtherTeacher && (
+                              <div
+                                className={
+                                  card.isCurrentSessionCoveredByOther
+                                    ? "min-w-0"
+                                    : "hidden lg:flex lg:items-center min-w-0"
+                                }
                               >
-                                📅 {card.sessionDate}
-                                {card.isTodaySession ? " • Hôm nay" : ""}
-                              </span>
+                                {card.isCurrentSessionCoveredByOther ? (
+                                  renderOtherTeacherBadge(card)
+                                ) : (
+                                  <span
+                                    className="text-xs font-bold text-slate-400 dark:text-slate-500 select-none"
+                                    aria-hidden="true"
+                                  >
+                                    —
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
 
-                          <span className="hidden sm:inline-block text-slate-300 font-bold">
-                            |
-                          </span>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-semibold text-slate-700 mr-0.5">
-                              {card.isCurrentSessionCoveredByOther &&
-                              card.steps.some(
-                                (s) => s.coveredByOtherTeacher && !s.actualLmsVerified
-                              )
-                                ? "Trạng thái:"
-                                : "Hoàn thành:"}
-                            </span>
+                          {/* Col 6: Completed task pills */}
+                          <div
+                            data-testid={`task-cell-${card.classId}`}
+                            className="flex flex-wrap items-center gap-1.5 min-w-0"
+                          >
                             {card.steps.map((step: TodayActionStep) =>
                               renderTaskStepLink(card, step, "done")
                             )}
                           </div>
-                        </div>
 
-                        <div className="flex items-center justify-end gap-2 shrink-0">
-                          {renderRoleSwitchMenu(
-                            card,
-                            doneCards.length > 1 && idx === doneCards.length - 1
-                          )}
-                          {(card.isSubstitute || card.isTransferredOut) && (
-                            <button
-                              type="button"
-                              data-testid={`dismiss-sub-${card.classId}`}
-                              disabled={togglingDismissCode === card.classId}
-                              onClick={() =>
-                                void handleToggleSubstituteDismiss(
-                                  card.classId,
-                                  true
-                                )
-                              }
-                              title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
-                              className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            >
-                              {togglingDismissCode === card.classId
-                                ? "..."
-                                : "✓ Bàn giao"}
-                            </button>
-                          )}
-                          <span className="neo-pill-done px-2.5 py-1 rounded-lg text-xs font-extrabold flex items-center gap-1">
-                            <span className="w-4 h-4 rounded-full bg-[#15803d] text-white text-[10px] font-black flex items-center justify-center">
-                              ✓
-                            </span>
-                            <span>Đã xong</span>
-                          </span>
-                          <Link
-                            href={card.primaryHref}
-                            className="neo-btn-neutral px-3 py-1 rounded-lg text-xs font-bold"
+                          {/* Col 7: Right Action Controls */}
+                          <div
+                            data-testid={`action-cell-${card.classId}`}
+                            className="flex items-center justify-end gap-1.5 shrink-0"
                           >
-                            Xem chi tiết
-                          </Link>
+                            {renderRoleSwitchMenu(
+                              card,
+                              doneCards.length > 1 &&
+                                idx === doneCards.length - 1,
+                              true
+                            )}
+                            {(card.isSubstitute || card.isTransferredOut) && (
+                              <button
+                                type="button"
+                                data-testid={`dismiss-sub-${card.classId}`}
+                                disabled={togglingDismissCode === card.classId}
+                                onClick={() =>
+                                  void handleToggleSubstituteDismiss(
+                                    card.classId,
+                                    true
+                                  )
+                                }
+                                title="Đánh dấu đã bàn giao lớp dạy thay (ẩn khỏi danh sách hôm nay, có thể khôi phục)"
+                                className="neo-btn-neutral px-2 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {togglingDismissCode === card.classId
+                                  ? "..."
+                                  : "✓ Bàn giao"}
+                              </button>
+                            )}
+                            <span className="neo-pill-done px-2 py-1 rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap">
+                              <span className="w-4 h-4 rounded-full bg-[#15803d] text-white text-[10px] font-black flex items-center justify-center shrink-0">
+                                ✓
+                              </span>
+                              <span>Đã xong</span>
+                            </span>
+                            <Link
+                              href={card.primaryHref}
+                              className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-bold whitespace-nowrap"
+                            >
+                              Xem chi tiết
+                            </Link>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      ))}
+                    </>
                   ) : (
                     <div className="neo-row rounded-b-[10px] px-4 py-3 text-xs font-semibold text-slate-600">
                       Chưa có lớp nào hoàn thành tất cả đầu việc của buổi hiện tại.
@@ -1120,8 +1322,13 @@ export function DashboardTodayTasksPanel({
                       </span>
                     )}
                   {item.mainTeacherName && (
-                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                      GV chính: {item.mainTeacherName}
+                    <span
+                      title={`GV chính: ${item.mainTeacherName}`}
+                      className="text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+                    >
+                      GV chính:{" "}
+                      {formatShortTeacherName(item.mainTeacherName) ||
+                        item.mainTeacherName}
                     </span>
                   )}
                 </div>
