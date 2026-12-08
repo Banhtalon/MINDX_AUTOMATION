@@ -43,6 +43,7 @@ import { mapSessionToTeachingProgressMilestone } from "../teaching/session-progr
 import { ensureQueueNotStopped } from "../teaching/teaching-http-client";
 import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import {
+  cleanTeacherPlaceholder,
   fetchAdminTeachingOverviewPages,
   fetchTeachingClassDetailsBatch,
   isCompletedOrCancelledMakeupStatus,
@@ -1065,7 +1066,9 @@ export function computeAdminClassAudits(
     return out;
   };
 
-  let assistantTeacher = String(input.rawClassMeta.assistantTeacher || "").trim();
+  let assistantTeacher = cleanTeacherPlaceholder(
+    String(input.rawClassMeta.assistantTeacher || "")
+  );
   const displayNameByUsername = new Map<string, string>();
   const registerTeacherDisplay = (username: string, name: string) => {
     const u = username.trim().toLowerCase();
@@ -1101,7 +1104,12 @@ export function computeAdminClassAudits(
     }
   }
   if (!assistantTeacher && input.teachingScheduleEntry?.assistantTeacher) {
-    assistantTeacher = input.teachingScheduleEntry.assistantTeacher;
+    assistantTeacher = cleanTeacherPlaceholder(
+      input.teachingScheduleEntry.assistantTeacher
+    );
+  }
+  if (!assistantTeacher && matchedCheckRow?.assistantTeacher) {
+    assistantTeacher = cleanTeacherPlaceholder(matchedCheckRow.assistantTeacher);
   }
 
   const assistantNormForFilter = assistantTeacher
@@ -1508,6 +1516,7 @@ export function computeAdminClassAudits(
   const lmsDeadline = matchedCheckRow?.lmsDeadline || "";
   const isLmsLateOrMissing = isTeachingCheckLateOrMissing(lmsCheckStatus);
   const checkIssueNote = matchedCheckRow?.issueDescription || "";
+  const checkTeacherNote = matchedCheckRow?.teacherNote || "";
 
   // Checkpoint Alert (Coding: Buổi 5, 9, 14; VEX Robotics: Buổi 4, 8, 14; LEGO ROB4/6: Buổi 5 & 9 check 7 sao năng lực, Buổi 14 Demo)
   let checkpointAlert: AdminWeeklyOpsSummary["checkpointAlert"] = null;
@@ -1771,6 +1780,7 @@ export function computeAdminClassAudits(
     lmsDeadline,
     isLmsLateOrMissing,
     checkIssueNote,
+    ...(checkTeacherNote ? { checkTeacherNote } : {}),
     checkpointAlert,
     ...(evaluatedSessionTeacher ? { evaluatedSessionTeacher } : {}),
     ...(isSessionTeacherDifferent ? { isSessionTeacherDifferent: true } : {}),
@@ -5003,6 +5013,7 @@ export async function scanAdminCenterClasses(options?: {
                   matchedCheck.lmsStatus
                 );
                 weeklyOps.checkIssueNote = matchedCheck.issueDescription;
+                weeklyOps.checkTeacherNote = matchedCheck.teacherNote || "";
               } else if (!hasCheckNhanXetError && (weeklyOps.evaluatedSessionNumber || 0) > 0) {
                 weeklyOps.zaloStatus = "Chưa xác minh";
                 weeklyOps.zaloDeadline = "";
@@ -5011,6 +5022,7 @@ export async function scanAdminCenterClasses(options?: {
                 weeklyOps.lmsDeadline = "";
                 weeklyOps.isLmsLateOrMissing = false;
                 weeklyOps.checkIssueNote = "";
+                weeklyOps.checkTeacherNote = "";
               }
 
               const existingSnap = safeJsonParse<any>(existing.lmsReportCardSnapshotJson, null);
@@ -6620,18 +6632,31 @@ export async function scanAdminCenterClasses(options?: {
               auditRecord.weeklyOpsJson,
               {} as AdminWeeklyOpsSummary
             );
-            auditRecord.weeklyOpsJson = JSON.stringify({
-              ...currWeekly,
-              zaloStatus: prevWeekly.zaloStatus ?? currWeekly.zaloStatus,
-              zaloDeadline: prevWeekly.zaloDeadline ?? currWeekly.zaloDeadline,
-              isZaloLateOrMissing:
-                prevWeekly.isZaloLateOrMissing ?? currWeekly.isZaloLateOrMissing,
-              lmsCheckStatus: prevWeekly.lmsCheckStatus ?? currWeekly.lmsCheckStatus,
-              lmsDeadline: prevWeekly.lmsDeadline ?? currWeekly.lmsDeadline,
-              isLmsLateOrMissing:
-                prevWeekly.isLmsLateOrMissing ?? currWeekly.isLmsLateOrMissing,
-              checkIssueNote: prevWeekly.checkIssueNote ?? currWeekly.checkIssueNote,
-            });
+            const currMatchedCheck = findMatchingCheckNhanXetRow(
+              teachingOverview.checkRowsByClass.get(meta.classCode) || [],
+              meta.classCode,
+              currWeekly.evaluatedSessionNumber || 0,
+              currWeekly.evaluatedSessionDate
+            );
+            const sameEvalSession =
+              !prevWeekly.evaluatedSessionNumber ||
+              prevWeekly.evaluatedSessionNumber === currWeekly.evaluatedSessionNumber;
+            if (!currMatchedCheck && sameEvalSession) {
+              auditRecord.weeklyOpsJson = JSON.stringify({
+                ...currWeekly,
+                zaloStatus: prevWeekly.zaloStatus ?? currWeekly.zaloStatus,
+                zaloDeadline: prevWeekly.zaloDeadline ?? currWeekly.zaloDeadline,
+                isZaloLateOrMissing:
+                  prevWeekly.isZaloLateOrMissing ?? currWeekly.isZaloLateOrMissing,
+                lmsCheckStatus: prevWeekly.lmsCheckStatus ?? currWeekly.lmsCheckStatus,
+                lmsDeadline: prevWeekly.lmsDeadline ?? currWeekly.lmsDeadline,
+                isLmsLateOrMissing:
+                  prevWeekly.isLmsLateOrMissing ?? currWeekly.isLmsLateOrMissing,
+                checkIssueNote: prevWeekly.checkIssueNote ?? currWeekly.checkIssueNote,
+                checkTeacherNote:
+                  prevWeekly.checkTeacherNote ?? currWeekly.checkTeacherNote,
+              });
+            }
           }
 
           const lmsSideErrors: string[] = [];

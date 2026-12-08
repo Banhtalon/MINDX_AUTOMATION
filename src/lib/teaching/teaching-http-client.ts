@@ -11,6 +11,11 @@ export interface SharedRemoteTeachingStudent {
 interface SharedSessionEntry {
   cookieHeader: string;
   loginPromise: Promise<void> | null;
+  csrfToken: string | null;
+  csrfFetched: boolean;
+  csrfPromise: Promise<string | null> | null;
+  sessionVersion: number;
+  csrfVersion: number;
   fetchRef: typeof globalThis.fetch;
 }
 
@@ -33,6 +38,43 @@ function cloneJsonPayload<T>(value: T): T {
   } catch {
     return JSON.parse(JSON.stringify(value));
   }
+}
+
+export function extractTeachingCsrfTokenFromHtml(html: string): string | null {
+  if (typeof html !== "string" || !html) return null;
+  const patterns: RegExp[] = [
+    /\b(?:const|let|var)\s+csrfToken\s*=\s*["']([A-Za-z0-9._~+/=-]{16,256})["']/i,
+    /<meta\b[^>]*\bname\s*=\s*["']csrf[-_]?token["'][^>]*\bcontent\s*=\s*["']([A-Za-z0-9._~+/=-]{16,256})["'][^>]*>/i,
+    /<meta\b[^>]*\bcontent\s*=\s*["']([A-Za-z0-9._~+/=-]{16,256})["'][^>]*\bname\s*=\s*["']csrf[-_]?token["'][^>]*>/i,
+    /<input\b[^>]*\bname\s*=\s*["']csrf[-_]?token["'][^>]*\bvalue\s*=\s*["']([A-Za-z0-9._~+/=-]{16,256})["'][^>]*>/i,
+    /<input\b[^>]*\bvalue\s*=\s*["']([A-Za-z0-9._~+/=-]{16,256})["'][^>]*\bname\s*=\s*["']csrf[-_]?token["'][^>]*>/i,
+  ];
+  for (const re of patterns) {
+    const match = html.match(re);
+    const token = match?.[1]?.trim();
+    if (token) return token;
+  }
+  return null;
+}
+
+function looksLikeCsrfRejectionPayload(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const isFailure =
+    obj.success === false ||
+    obj.ok === false ||
+    obj.status === "error" ||
+    typeof obj.error === "string";
+  if (!isFailure) return false;
+  const msg = `${typeof obj.message === "string" ? obj.message : ""} ${
+    typeof obj.error === "string" ? obj.error : ""
+  }`.trim();
+  if (!msg) return false;
+  return /csrf|token(?:\s+[\p{L}\p{N}_-]+){0,3}\s*(?:kh[oô]ng\s*h[oợ]p\s*l[eệ]|h[eế]t\s*h[aạ]n)|(?:invalid|expired)\s+(?:[\w-]+\s+)?token/iu.test(
+    msg
+  );
 }
 
 export function clearSharedTeachingSession(): void {
@@ -202,17 +244,35 @@ export class TeachingHttpClient {
     const fresh: SharedSessionEntry = {
       cookieHeader: "",
       loginPromise: null,
+      csrfToken: null,
+      csrfFetched: false,
+      csrfPromise: null,
+      sessionVersion: 0,
+      csrfVersion: 0,
       fetchRef: currentFetch,
     };
     sharedSessions.set(key, fresh);
     return fresh;
   }
 
+  public invalidateCsrfToken(): void {
+    const entry = this.getOrInitSessionEntry();
+    entry.csrfVersion++;
+    entry.csrfToken = null;
+    entry.csrfFetched = false;
+    entry.csrfPromise = null;
+  }
+
   public invalidateSession(): void {
     const sessionKey = this.getSessionKey();
     const entry = this.getOrInitSessionEntry();
+    entry.sessionVersion++;
+    entry.csrfVersion++;
     entry.cookieHeader = "";
     entry.loginPromise = null;
+    entry.csrfToken = null;
+    entry.csrfFetched = false;
+    entry.csrfPromise = null;
     for (const key of Array.from(sharedStudentCache.keys())) {
       if (key.startsWith(`${sessionKey}::`)) {
         sharedStudentCache.delete(key);
@@ -510,62 +570,213 @@ export class TeachingHttpClient {
     return retry.html;
   }
 
+  public async ensureCsrfToken(forceRefresh: boolean = false): Promise<string | null> {
+    await this.ensureLoggedIn();
+    const entry = this.getOrInitSessionEntry();
+    if (!forceRefresh && entry.csrfFetched) {
+      return entry.csrfToken;
+    }
+    if (!forceRefresh && entry.csrfPromise) {
+      return await entry.csrfPromise;
+    }
+    if (forceRefresh) {
+      entry.csrfVersion++;
+      entry.csrfToken = null;
+      entry.csrfFetched = false;
+      entry.csrfPromise = null;
+    }
+
+    let expectedSessionVer = entry.sessionVersion;
+    let expectedCsrfVer = entry.csrfVersion;
+    const url = `${this.baseOrigin}/hocsinh.php`;
+
+    const fetchCsrfPage = async (): Promise<
+      { redirected: true } | { redirected: false; token: string | null }
+    > => {
+      return await this.fetchWithStopAndTimeout(
+        url,
+        {
+          method: "GET",
+          headers: {
+            Cookie: this.getCookieHeader(),
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          },
+          redirect: "manual",
+        },
+        async (res) => {
+          if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
+            return { redirected: true };
+          }
+          if (!res.ok) {
+            throw new Error(
+              `HTTP ${res.status} khi lấy mã xác thực bảo mật (CSRF) từ Teaching (/hocsinh.php).`
+            );
+          }
+          const html = await res.text();
+          if (TeachingHttpClient.looksLikeLoginHtml(html)) {
+            return { redirected: true };
+          }
+          return {
+            redirected: false,
+            token: extractTeachingCsrfTokenFromHtml(html),
+          };
+        }
+      );
+    };
+
+    const commitIfCurrent = (
+      targetEntry: SharedSessionEntry,
+      sessionVer: number,
+      csrfVer: number,
+      token: string | null
+    ): string | null => {
+      const latest = this.getOrInitSessionEntry();
+      if (
+        latest === targetEntry &&
+        latest.sessionVersion === sessionVer &&
+        latest.csrfVersion === csrfVer
+      ) {
+        latest.csrfToken = token;
+        latest.csrfFetched = true;
+        return token;
+      }
+      return latest.csrfFetched ? latest.csrfToken : token;
+    };
+
+    const doFetch = (async (): Promise<string | null> => {
+      const first = await fetchCsrfPage();
+      if (!first.redirected) {
+        return commitIfCurrent(entry, expectedSessionVer, expectedCsrfVer, first.token);
+      }
+
+      const cur = this.getOrInitSessionEntry();
+      if (cur === entry && cur.sessionVersion === expectedSessionVer) {
+        this.invalidateSession();
+      }
+      await this.ensureLoggedIn();
+      const refreshedEntry = this.getOrInitSessionEntry();
+      if (
+        refreshedEntry === entry &&
+        refreshedEntry.sessionVersion !== expectedSessionVer &&
+        refreshedEntry.csrfFetched
+      ) {
+        return refreshedEntry.csrfToken;
+      }
+      expectedSessionVer = refreshedEntry.sessionVersion;
+      expectedCsrfVer = refreshedEntry.csrfVersion;
+
+      const retry = await fetchCsrfPage();
+      if (retry.redirected) {
+        throw new Error(
+          "[Teaching Auth Error] Phiên đăng nhập Teaching không hợp lệ khi lấy mã xác thực bảo mật (/hocsinh.php)."
+        );
+      }
+      return commitIfCurrent(refreshedEntry, expectedSessionVer, expectedCsrfVer, retry.token);
+    })();
+
+    entry.csrfPromise = doFetch;
+    try {
+      return await doFetch;
+    } finally {
+      if (entry.csrfPromise === doFetch) {
+        entry.csrfPromise = null;
+      }
+    }
+  }
+
   public async postForm<T>(
     formParams: URLSearchParams,
     errorContext: string = "gửi dữ liệu lên Teaching"
   ): Promise<T> {
     await this.ensureLoggedIn();
     const url = `${this.baseOrigin}/hocsinh.php`;
-    const firstAttempt = await this.fetchWithStopAndTimeout<
-      { redirected: true } | { redirected: false; data: T }
-    >(
-      url,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-          Cookie: this.getCookieHeader(),
-          Accept: "application/json, text/plain, */*",
-        },
-        body: formParams.toString(),
-        redirect: "manual",
-      },
-      async (res) => {
-        if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
-          return { redirected: true };
-        }
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} khi ${errorContext}.`);
-        }
-        return { redirected: false, data: (await res.json()) as T };
-      }
-    );
 
-    if (firstAttempt.redirected) {
-      this.invalidateSession();
-      await this.ensureLoggedIn();
-      return await this.fetchWithStopAndTimeout<T>(
+    type PostAttemptResult =
+      | { retryReason: "auth" }
+      | { retryReason: "csrf_403" }
+      | { retryReason: "csrf_payload"; data: T }
+      | { retryReason: null; data: T };
+
+    const sendPostOnce = async (
+      csrfToken: string | null
+    ): Promise<PostAttemptResult> => {
+      const bodyParams = new URLSearchParams(formParams);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        Cookie: this.getCookieHeader(),
+        Accept: "application/json, text/plain, */*",
+      };
+      if (csrfToken) {
+        headers["X-CSRF-TOKEN"] = csrfToken;
+        bodyParams.set("csrf_token", csrfToken);
+      }
+
+      return await this.fetchWithStopAndTimeout<PostAttemptResult>(
         url,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            Cookie: this.getCookieHeader(),
-            Accept: "application/json, text/plain, */*",
-          },
-          body: formParams.toString(),
+          headers,
+          body: bodyParams.toString(),
           redirect: "manual",
         },
-        async (retryRes) => {
-          if (!retryRes.ok) {
-            throw new Error(`HTTP ${retryRes.status} khi ${errorContext}.`);
+        async (res) => {
+          if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
+            return { retryReason: "auth" };
           }
-          return (await retryRes.json()) as T;
+          if (res.status === 403) {
+            return { retryReason: "csrf_403" };
+          }
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status} khi ${errorContext}.`);
+          }
+          const rawText = await res.text();
+          if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
+            return { retryReason: "auth" };
+          }
+          let data: T;
+          try {
+            data = JSON.parse(rawText) as T;
+          } catch {
+            throw new Error(
+              `[Teaching Protocol Error] Phản hồi từ Teaching khi ${errorContext} không phải JSON hợp lệ.`
+            );
+          }
+          if (looksLikeCsrfRejectionPayload(data)) {
+            return { retryReason: "csrf_payload", data };
+          }
+          return { retryReason: null, data };
         }
       );
+    };
+
+    const initialToken = await this.ensureCsrfToken(false);
+    const sessionVerBeforePost = this.getOrInitSessionEntry().sessionVersion;
+    const firstAttempt = await sendPostOnce(initialToken);
+    if (firstAttempt.retryReason === null) {
+      return firstAttempt.data;
     }
 
-    return firstAttempt.data;
+    // Single retry after refreshing session and CSRF token (avoid wiping an already-rotated session)
+    const curEntry = this.getOrInitSessionEntry();
+    const alreadyRotated = curEntry.sessionVersion !== sessionVerBeforePost;
+    if (!alreadyRotated) {
+      this.invalidateSession();
+    }
+    await this.ensureLoggedIn();
+    const refreshedToken = await this.ensureCsrfToken(!alreadyRotated);
+    const retryAttempt = await sendPostOnce(refreshedToken);
+
+    if (retryAttempt.retryReason === "auth") {
+      throw new Error(
+        `[Teaching Auth Error] Phiên đăng nhập Teaching đã hết hạn khi ${errorContext}.`
+      );
+    }
+    if (retryAttempt.retryReason === "csrf_403") {
+      throw new Error(
+        `HTTP 403 khi ${errorContext} (mã xác thực bảo mật Teaching bị từ chối sau khi làm mới).`
+      );
+    }
+    return retryAttempt.data;
   }
 
   private formatStudentsPayload<T>(

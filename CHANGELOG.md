@@ -1,5 +1,34 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.8] - 2026-12-08
+> **Nâng cấp Tương Thích Toàn Diện Teaching Bootstrap 5.3.3 — Bảo Mật CSRF `/hocsinh.php`, Bộ Đọc 13 Cột + Đọc Gộp 2 Tuần `/check_nhanxet.php` & Nhận Diện Trợ Giảng `/index.php` — Đạt Trọn `3/3` Cổng Kiểm Định Độc Lập `Gemini 4 Carbon (High)` (`Gate #1 Round 2: GO`, `Gate #2 Round 2: GO`, `Gate #3 Final Gate: GO`, `0` lỗi P0/P1/P2 mở, `10/10` bộ kiểm thử hồi quy + `tsc --noEmit --incremental false` + kiểm chứng đọc sống Teaching PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `7/7` tệp dữ liệu thật & `next-env.d.ts`, giữ nguyên `100%` giao diện `AdminTabsContent.tsx`).**
+
+### 🛡️ Chặng 1 — Bảo mật CSRF cho mọi thao tác đẩy dữ liệu lên Teaching & chống lộ token
+- **`src/lib/teaching/teaching-http-client.ts`:**
+  - Xuất hàm thuần `extractTeachingCsrfTokenFromHtml` hỗ trợ trích xuất `csrfToken` từ `<script>` (`const|let|var csrfToken = "..."`), `<meta>` (cả 2 thứ tự thuộc tính), `<input>` (cả 2 thứ tự thuộc tính), bao gồm token Base64 có `=`, và trả `null` an toàn trên môi trường giả lập cũ.
+  - Mở rộng `SharedSessionEntry` với `csrfToken`, `csrfFetched`, `csrfPromise` cùng bộ đếm đơn điệu `sessionVersion`/`csrfVersion` (đóng Gate #1 `P2-01` triệt tiêu race condition ghi đè token cũ hoặc xóa phiên mới khi nhiều yêu cầu chạy đồng thời), bổ sung `ensureCsrfToken(forceRefresh)` & `invalidateCsrfToken()`.
+  - Nâng cấp `postForm` tự động đính kèm đồng thời header `X-CSRF-TOKEN` và trường body `csrf_token` trên bản sao `URLSearchParams` (không đột biến tham số của caller), tự làm mới phiên + CSRF tối đa `1` lần khi gặp `301/302/401/403`, trang đăng nhập HTTP `200`, hoặc phản hồi JSON báo lỗi CSRF/hết hạn token tiếng Việt & tiếng Anh (fail-closed ở `403` lần 2). Cả 6 lệnh ghi của `teaching-project-service.ts` và `teaching-report-card-sync.ts` tự động thừa hưởng mà không cần thay đổi tham số.
+- **`src/lib/security/secret-redactor.ts`:**
+  - Mở rộng `redactSecrets` che sạch mã CSRF trong tiêu đề `X-CSRF-TOKEN` (có/không ngoặc đơn/kép), mã JS nội tuyến `const|let|var csrfToken`, tham số `csrf_token=` / `csrf_token%3D`, và khóa JSON `"csrf_token"` / `"csrfToken"` / `"x-csrf-token"`.
+
+### 🔧 Chặng 2 — Nâng cấp bộ đọc `/check_nhanxet.php` 13 cột + 2 tuần & Trợ giảng `/index.php`
+- **`src/lib/admin-center/admin-teaching-scraper.ts`:**
+  - Nâng cấp `parseTeachingCheckNhanXetHtml` hỗ trợ trọn vẹn bố cục Bootstrap 5.3.3 `13` cột (`0..12`) + thuộc tính `tr[data-*]` trong khi giữ tương thích ngược `100%` bảng cũ `14–15` cột:
+    - Bộ quét bảng tuyến tính `O(n)` dùng ngăn xếp (`isolateCheckNhanXetTableHtml` + `flattenNestedTablesInsideTable`) cô lập đúng bảng kiểm tra nhận xét, loại sạch bảng modal chưa đóng và làm phẳng bảng lồng nhau trong ô `<td>` (đóng Gate #2 `P2-02`, `150` dòng `3ms`, chống ReDoS).
+    - Giải mã thực thể HTML 1 lượt (`decodeHtmlEntitiesSinglePass`, chống giải mã kép `&amp;quot;`), đọc trực tiếp ghi chú JSON đầy đủ từ `td[data-note-type="checker"|"teacher"][data-current-note]`, lọc sạch chữ giữ chỗ `"+ GV giải trình"` (`cleanCheckPlaceholder`) và `"Không có"` (`cleanTeacherPlaceholder`).
+    - Tách sạch Mã lớp & Khối, tách riêng Số buổi (triệt tiêu lỗi ghép `B14` + `07/12` → `140712`), tách chuẩn GV chính & Trợ giảng (`role-lec`/`role-ta`), làm sạch Hạn chót `.cnx-deadline-val` (loại `.cnx-approved-time`), nhận diện cột `Tình trạng` mới & cờ `data-zalo-late`/`data-lms-late`, cùng metadata tùy chọn `lmsAttendanceText` (`ĐD LMS`) & `lmsCommentHint` (`2/11 LMS`).
+    - Bổ sung `extractCheckNhanXetWeekContext` & `resolveShortCheckDateToDmy` suy luận đủ năm `DD/MM → DD/MM/YYYY` chính xác theo chuẩn tuần ISO-8601 (xử lý chuẩn giao thừa `Tuần 1/2026`, `Tuần 53/2026`, `Tuần 1/2027`), có kiểm tra lịch hợp lệ `isValidCalendarDmy` chặn ngày không có thật như `31/02` (đóng Gate #2 `P3-03`).
+  - Nâng cấp `fetchAdminTeachingOverviewPages` tự động đọc gộp **tuần hiện tại + tuần trước** khi trang có thanh chọn tuần (khử trùng ưu tiên tuần hiện tại, lỗi mạng tuần trước hạ cấp mềm không làm mất dữ liệu tuần hiện tại, không gọi thừa trên bài kiểm thử tĩnh cũ).
+  - Nâng cấp `parseTeachingWeeklyScheduleHtml` (`/index.php`) nhận diện nhãn tiếng Việt `<div>Trợ giảng: ...</div>` có giải mã thực thể 1 lượt (đóng Gate #2 `P3-01`) và lọc `"Không có"`.
+- **`src/lib/admin-center/{admin-types,admin-lms-scanner,admin-teaching-actions}.ts`:**
+  - Lưu ngầm trường tùy chọn `checkTeacherNote` trong `AdminWeeklyOpsSummary` và bảo toàn đồng bộ across full scan / `TEACHING_ONLY` / refresh đơn lớp (giữ nguyên `100%` giao diện `AdminTabsContent.tsx` theo chốt Owner `"ko bật"`).
+  - Tự làm sạch `"Không có"` cũ lưu trong `rawClassMeta.assistantTeacher` (đóng Gate #2 `P3-02`), bổ sung dự phòng lấy Trợ giảng từ `matchedCheckRow`, và khóa nhánh `hasCheckNhanXetError` ở quét toàn cơ sở chỉ fallback khi `!currMatchedCheck && sameEvalSession` để lỗi tuần trước không ghi đè dữ liệu tuần hiện tại (đóng Gate #2 `P2-01`).
+
+### 🧪 Kiểm thử, Bằng chứng Đọc Sống & Kiểm định Độc lập `3/3` Cổng (`v3.9.8`)
+- Thêm `[NEW] scripts/test-teaching-bootstrap5-v398.ts` (`16` nhóm: `[TB5-S1-01..07]` Chặng 1 + `[TB5-S2-01..09]` Chặng 2, dữ liệu giả lập ẩn danh 0 PII, cô lập `os.tmpdir()`).
+- Kiểm chứng đọc sống trên Teaching (`0` ghi, `0` lộ PII/token): trích xuất thành công token CSRF `64` ký tự cho cả tài khoản Giáo viên & Admin; `fetchAdminTeachingOverviewPages()` đọc gộp `84` dòng / `45` lớp qua 2 tuần (`0` cảnh báo, `0` mã lớp/buổi/ngày/TA/hạn chót lỗi) và `8/42` lớp có Trợ giảng trên `/index.php`.
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `10/10` bộ kiểm thử (`test-teaching-bootstrap5-v398`, `test-streamline-v340-s1`, `test-teaching-project-v320`, `test-report-card-v330`, `test-report-card-batch-sync`, `test-admin-center-v350`, `test-admin-center-v389`, `test-admin-center-robotics-cp-v3810`, `test-admin-center-lego-and-summary-v3811`, `test-teacher-rotation-v397`), `3/3` cổng kiểm định độc lập `Gemini 4 Carbon (High)` (`Gate #1 GO`, `Gate #2 GO`, `Gate #3 Final GO`), bảo toàn `100%` SHA-256 `7/7` tệp dữ liệu thật & `next-env.d.ts`, và cập nhật đồ thị cục bộ `graphify update .` offline (`3.255` nodes / `12.027` edges / `108` communities).
+
 ## [v3.9.7+ (Đợt 6)] - 2026-12-08
 > **Nâng cấp Giao Diện Danh Sách Lớp Trang Tổng Quan `/` — Bảng Thẳng Hàng Tuyệt Đối (`0.0px` Lệch Cột) & Rút Gọn Tên Giáo Viên 2 Chữ Cuối — Đạt Kiểm Định Độc Lập `Gemini 4 Carbon (High)` Round 2 (`VERDICT: GO`, đóng trọn `2/2` phát hiện Round 1 `[P2-01]` & `[P2-02]`, `0` lỗi P0/P1/P2/P3 mở, tương phản WCAG AA `6.49:1`–`17.85:1` Sáng/Tối, `0px` tràn ngang `1280×800` & `1440×900`, `4/4` bộ kiểm thử hồi quy + `tsc --noEmit` PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `data/` & `next-env.d.ts`).**
 

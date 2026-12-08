@@ -300,6 +300,9 @@ async function refreshSingleClassSnapshotInsideQueue(
       if (!nextWeekly.checkIssueNote && prevWeekly.checkIssueNote) {
         nextWeekly.checkIssueNote = prevWeekly.checkIssueNote;
       }
+      if (!nextWeekly.checkTeacherNote && prevWeekly.checkTeacherNote) {
+        nextWeekly.checkTeacherNote = prevWeekly.checkTeacherNote;
+      }
       audited.weeklyOpsJson = JSON.stringify(nextWeekly);
     }
   }

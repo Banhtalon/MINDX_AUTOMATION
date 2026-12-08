@@ -45,6 +45,10 @@ export interface TeachingCheckNhanXetEntry {
   issueDescription: string;
   teacherNote: string;
   evalStatus: string;
+  lmsAttendanceText?: string;
+  lmsCommentHint?: string;
+  zaloLateFlag?: boolean;
+  lmsLateFlag?: boolean;
 }
 
 export interface TeachingHocBuEntry {
@@ -87,33 +91,84 @@ export interface AdminTeachingCampusSnapshot {
   fetchWarnings: string[];
 }
 
+export function decodeHtmlEntitiesSinglePass(raw: string): string {
+  return String(raw || "").replace(
+    /&(?:quot|apos|#39|#039|lt|gt|amp|nbsp|#(\d+)|#x([0-9a-f]+));/gi,
+    (match, dec, hex) => {
+      if (dec) {
+        const cp = Number.parseInt(dec, 10);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : match;
+      }
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : match;
+      }
+      switch (match.toLowerCase()) {
+        case "&quot;":
+          return '"';
+        case "&apos;":
+        case "&#39;":
+        case "&#039;":
+          return "'";
+        case "&lt;":
+          return "<";
+        case "&gt;":
+          return ">";
+        case "&amp;":
+          return "&";
+        case "&nbsp;":
+          return " ";
+        default:
+          return match;
+      }
+    }
+  );
+}
+
 function decodeHtmlEntities(raw: string): string {
-  return String(raw || "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
-    .replace(/\s+/g, " ")
-    .trim();
+  return decodeHtmlEntitiesSinglePass(raw).replace(/\s+/g, " ").trim();
 }
 
 function stripHtmlTags(raw: string): string {
   return decodeHtmlEntities(String(raw || "").replace(/<[^>]+>/g, " "));
 }
 
-function parseAttributes(tagOpen: string): Record<string, string> {
+function parseAttributesRaw(tagOpen: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const attrRegex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
   let m: RegExpExecArray | null;
   while ((m = attrRegex.exec(tagOpen)) !== null) {
     const key = m[1].toLowerCase();
     const val = m[2] ?? m[3] ?? m[4] ?? "";
-    attrs[key] = decodeHtmlEntities(val);
+    attrs[key] = decodeHtmlEntitiesSinglePass(val);
   }
   return attrs;
+}
+
+function parseAttributes(tagOpen: string): Record<string, string> {
+  const raw = parseAttributesRaw(tagOpen);
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    normalized[k] = v.replace(/\s+/g, " ").trim();
+  }
+  return normalized;
+}
+
+export function cleanTeacherPlaceholder(raw: string): string {
+  const clean = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (
+    /^(?:không\s*có|không|none|n\/a|chưa\s*có|chưa\s*phân\s*công|[-—–]+)$/i.test(
+      clean
+    )
+  ) {
+    return "";
+  }
+  return clean;
 }
 
 function resolveBlockFromHint(rawBlock: string, classCode: string): AdminBlockType {
@@ -176,12 +231,18 @@ export function parseTeachingWeeklyScheduleHtml(
       ""
     ).trim();
 
-    const assistantTeacher = (
+    const divTaRaw = chunk.match(
+      /<div\b[^>]*>\s*(?:Trợ\s*giảng|TA)\s*[:\-]\s*([^<]+)<\/div>/i
+    )?.[1];
+    const rawTa =
       attrs["data-ta"] ||
       attrs["data-assistant"] ||
-      plain.match(/TA\s*[:\-]\s*([^|\n,]+)/i)?.[1] ||
-      ""
-    ).trim();
+      (divTaRaw ? decodeHtmlEntitiesSinglePass(divTaRaw) : "") ||
+      plain.match(
+        /\b(?:Trợ\s*giảng|TA)\s*[:\-]\s*([^|\n,]+?)(?=\s*(?:Sĩ\s*số|GV\s*chính|GV\s*:|🕒|$))/i
+      )?.[1] ||
+      "";
+    const assistantTeacher = cleanTeacherPlaceholder(rawTa);
 
     const timeMatch = plain.match(
       /\b(\d{1,2}[:h]\d{2})(?::\d{2})?\s*[-–]\s*(\d{1,2}[:h]\d{2})(?::\d{2})?\b/i
@@ -207,6 +268,12 @@ export function parseTeachingWeeklyScheduleHtml(
 interface TableCellSnapshot {
   text: string;
   html: string;
+  attrs: Record<string, string>;
+}
+
+interface DetailedTableRow {
+  trAttrs: Record<string, string>;
+  cells: TableCellSnapshot[];
 }
 
 function stripScriptAndStyleBlocks(html: string): string {
@@ -215,38 +282,45 @@ function stripScriptAndStyleBlocks(html: string): string {
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
 }
 
-function extractTableRowsDetailed(html: string): TableCellSnapshot[][] {
+function extractTableRowsDetailed(html: string): DetailedTableRow[] {
   const cleanHtml = stripScriptAndStyleBlocks(html);
-  const rows: TableCellSnapshot[][] = [];
-  const tableRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  const rows: DetailedTableRow[] = [];
+  const rowRegex = /<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi;
   let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = tableRegex.exec(cleanHtml)) !== null) {
-    const rowHtml = rowMatch[1];
+  while ((rowMatch = rowRegex.exec(cleanHtml)) !== null) {
+    const trTag = rowMatch[1] || "";
+    const rowHtml = rowMatch[2] || "";
     if (!/<td\b/i.test(rowHtml)) continue;
+    const trAttrs = parseAttributesRaw(trTag);
     const cells: TableCellSnapshot[] = [];
-    const cellRegex = /<td\b[^>]*>([\s\S]*?)<\/td>/gi;
+    const cellRegex = /<td\b([^>]*)>([\s\S]*?)<\/td>/gi;
     let cellMatch: RegExpExecArray | null;
     while ((cellMatch = cellRegex.exec(rowHtml)) !== null) {
-      const innerHtml = cellMatch[1] || "";
+      const tdTag = cellMatch[1] || "";
+      const innerHtml = cellMatch[2] || "";
       cells.push({
         text: stripHtmlTags(innerHtml),
         html: innerHtml,
+        attrs: parseAttributesRaw(tdTag),
       });
     }
-    if (cells.length > 0) rows.push(cells);
+    if (cells.length > 0) rows.push({ trAttrs, cells });
   }
   return rows;
 }
 
 function extractTableRowsText(html: string): string[][] {
-  return extractTableRowsDetailed(html).map((row) => row.map((cell) => cell.text));
+  return extractTableRowsDetailed(html).map((row) =>
+    row.cells.map((cell) => cell.text)
+  );
 }
 
 function resolveCheckColumnStatus(
   statusCell: TableCellSnapshot | undefined,
   deadlineCell: TableCellSnapshot | undefined,
   evalStatusText: string,
-  nowMs: number
+  nowMs: number,
+  trLateFlag: boolean = false
 ): string {
   if (!statusCell) return "";
   const inputMatch = statusCell.html.match(/<input\b[^>]*>/i);
@@ -258,7 +332,7 @@ function resolveCheckColumnStatus(
     if (hasChecked) return "Đã hoàn thành";
 
     const deadlineMatch = (deadlineCell?.html || "").match(/data-deadline\s*=\s*["'](\d{9,13})["']/i);
-    let isOverdue = /quá hạn|muộn|trễ/i.test(evalStatusText);
+    let isOverdue = trLateFlag || /quá hạn|muộn|trễ/i.test(evalStatusText);
     if (deadlineMatch) {
       const rawEpoch = Number(deadlineMatch[1]);
       const deadlineMs = rawEpoch > 1e11 ? rawEpoch : rawEpoch * 1000;
@@ -271,13 +345,335 @@ function resolveCheckColumnStatus(
   return statusCell.text.trim();
 }
 
-function cleanCheckPlaceholder(text: string): string {
-  const clean = String(text || "").trim();
+export function cleanCheckPlaceholder(text: string): string {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
-  if (/^\+?\s*(?:ghi chú qc|gv nhập giải trình|thêm ghi chú)\s*$/i.test(clean)) {
+  if (
+    /^\+?\s*(?:ghi\s*chú\s*qc|gv\s*(?:nhập\s*)?giải\s*trình|thêm\s*ghi\s*chú|[-—–]+)\s*$/i.test(
+      clean
+    )
+  ) {
     return "";
   }
   return clean;
+}
+
+export function parseTeachingJsonNoteAttr(
+  rawAttr: string | undefined
+): string | null {
+  if (rawAttr === undefined) return null;
+  const trimmed = rawAttr.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (typeof parsed === "string") {
+      return cleanCheckPlaceholder(parsed.replace(/\s+/g, " ").trim());
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getIsoWeeksInYear(year: number): number {
+  // Dec 28 is always in the last ISO week of its calendar year (52 or 53)
+  const dec28 = Date.UTC(year, 11, 28);
+  const jan4 = Date.UTC(year, 0, 4);
+  const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7;
+  const week1Mon = jan4 - jan4Dow * 86400000;
+  return Math.floor((dec28 - week1Mon) / (7 * 86400000)) + 1;
+}
+
+export interface CheckNhanXetWeekContext {
+  week: number;
+  year: number;
+  prevWeekPath: string | null;
+}
+
+export function extractCheckNhanXetWeekContext(
+  html: string
+): CheckNhanXetWeekContext | null {
+  const cleanHtml = stripScriptAndStyleBlocks(html);
+  if (!cleanHtml) return null;
+
+  let week = 0;
+  let year = 0;
+  const weekTag = cleanHtml.match(/<input\b[^>]*\bid\s*=\s*["']week-input["'][^>]*>/i)?.[0];
+  const yearTag = cleanHtml.match(/<input\b[^>]*\bid\s*=\s*["']year-input["'][^>]*>/i)?.[0];
+  if (weekTag) {
+    const wVal = Number.parseInt(parseAttributesRaw(weekTag)["value"] || "", 10);
+    if (Number.isInteger(wVal) && wVal >= 1 && wVal <= 53) week = wVal;
+  }
+  if (yearTag) {
+    const yVal = Number.parseInt(parseAttributesRaw(yearTag)["value"] || "", 10);
+    if (Number.isInteger(yVal) && yVal >= 2020 && yVal <= 2099) year = yVal;
+  }
+
+  let explicitPrevPath: string | null = null;
+  const anchorRegex = /<a\b[^>]*>/gi;
+  let am: RegExpExecArray | null;
+  while ((am = anchorRegex.exec(cleanHtml)) !== null) {
+    const aAttrs = parseAttributesRaw(am[0]);
+    const title = (aAttrs["title"] || "").toLowerCase();
+    const href = (aAttrs["href"] || "").trim();
+    if (!href || !/tuần\s*trước/i.test(title)) continue;
+    const qm = href.match(/(?:^|\/check_nhanxet\.php)\?week=(\d{1,2})&year=(\d{4})$/i);
+    if (qm) {
+      const pw = Number.parseInt(qm[1], 10);
+      const py = Number.parseInt(qm[2], 10);
+      if (pw >= 1 && pw <= 53 && py >= 2020 && py <= 2099) {
+        explicitPrevPath = `/check_nhanxet.php?week=${pw}&year=${py}`;
+        break;
+      }
+    }
+  }
+
+  if (week > 0 && year > 0) {
+    let prevWeekPath = explicitPrevPath;
+    if (!prevWeekPath) {
+      const prevYear = week > 1 ? year : year - 1;
+      const prevWeek = week > 1 ? week - 1 : getIsoWeeksInYear(prevYear);
+      prevWeekPath = `/check_nhanxet.php?week=${prevWeek}&year=${prevYear}`;
+    }
+    return { week, year, prevWeekPath };
+  }
+
+  if (explicitPrevPath) {
+    return { week: 0, year: 0, prevWeekPath: explicitPrevPath };
+  }
+  return null;
+}
+
+function isValidCalendarDmy(dd: number, mm: number, yyyy: number): boolean {
+  if (
+    !Number.isInteger(dd) ||
+    !Number.isInteger(mm) ||
+    !Number.isInteger(yyyy) ||
+    mm < 1 ||
+    mm > 12 ||
+    dd < 1 ||
+    dd > 31
+  ) {
+    return false;
+  }
+  const d = new Date(Date.UTC(yyyy, mm - 1, dd));
+  return (
+    d.getUTCFullYear() === yyyy &&
+    d.getUTCMonth() + 1 === mm &&
+    d.getUTCDate() === dd
+  );
+}
+
+export function resolveShortCheckDateToDmy(
+  rawDate: string,
+  weekCtx: { week: number; year: number } | null,
+  deadlineCellHtml?: string,
+  nowMs: number = Date.now()
+): string {
+  const clean = String(rawDate || "").trim();
+  if (!clean) return "";
+  if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(clean) || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(clean)) {
+    return clean;
+  }
+  const m = clean.match(/^(\d{1,2})\/(\d{1,2})$/);
+  if (!m) return clean;
+  const dd = Number.parseInt(m[1], 10);
+  const mm = Number.parseInt(m[2], 10);
+  if (dd < 1 || dd > 31 || mm < 1 || mm > 12) return "";
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+
+  // Priority 1: exact ISO-8601 week math (handles Dec 30/31 <-> Jan 1/2 across year rollover)
+  if (weekCtx && weekCtx.week >= 1 && weekCtx.week <= 53 && weekCtx.year >= 2020 && weekCtx.year <= 2099) {
+    const jan4 = Date.UTC(weekCtx.year, 0, 4);
+    const jan4Dow = (new Date(jan4).getUTCDay() + 6) % 7;
+    const week1Mon = jan4 - jan4Dow * 86400000;
+    const targetWeekMon = week1Mon + (weekCtx.week - 1) * 7 * 86400000;
+    for (let offset = 0; offset < 7; offset++) {
+      const d = new Date(targetWeekMon + offset * 86400000);
+      if (d.getUTCDate() === dd && d.getUTCMonth() + 1 === mm) {
+        return `${pad2(dd)}/${pad2(mm)}/${d.getUTCFullYear()}`;
+      }
+    }
+  }
+
+  // Priority 2: derive year from deadline cell (.cnx-deadline-val or data-deadline epoch in UTC+7)
+  if (deadlineCellHtml) {
+    const dlValHtml =
+      deadlineCellHtml.match(
+        /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-deadline-val\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+      )?.[1] ||
+      deadlineCellHtml.replace(
+        /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-approved-time\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi,
+        " "
+      );
+    const dmyMatch = stripHtmlTags(dlValHtml).match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+    let dlMonth = 0;
+    let dlYear = 0;
+    if (dmyMatch) {
+      dlMonth = Number.parseInt(dmyMatch[2], 10);
+      dlYear = Number.parseInt(dmyMatch[3], 10);
+    } else {
+      const epMatch = deadlineCellHtml.match(/data-deadline\s*=\s*["'](\d{9,13})["']/i);
+      if (epMatch) {
+        const rawEp = Number(epMatch[1]);
+        const ms = rawEp > 1e11 ? rawEp : rawEp * 1000;
+        if (Number.isFinite(ms)) {
+          const vn = new Date(ms + 7 * 3600_000);
+          dlMonth = vn.getUTCMonth() + 1;
+          dlYear = vn.getUTCFullYear();
+        }
+      }
+    }
+    if (dlYear >= 2020 && dlYear <= 2099) {
+      let resolvedYear = dlYear;
+      if (mm === 12 && dlMonth === 1) resolvedYear = dlYear - 1;
+      else if (mm === 1 && dlMonth === 12) resolvedYear = dlYear + 1;
+      return isValidCalendarDmy(dd, mm, resolvedYear)
+        ? `${pad2(dd)}/${pad2(mm)}/${resolvedYear}`
+        : "";
+    }
+  }
+
+  // Priority 3: Asia/Ho_Chi_Minh current year with ±1 rollover guard
+  const nowVn = new Date(nowMs + 7 * 3600_000);
+  const nowYear = nowVn.getUTCFullYear();
+  const nowMonth = nowVn.getUTCMonth() + 1;
+  let resolvedYear = nowYear;
+  if (mm - nowMonth > 6) resolvedYear = nowYear - 1;
+  else if (nowMonth - mm > 6) resolvedYear = nowYear + 1;
+  return isValidCalendarDmy(dd, mm, resolvedYear)
+    ? `${pad2(dd)}/${pad2(mm)}/${resolvedYear}`
+    : "";
+}
+
+function flattenNestedTablesInsideTable(outerTableHtml: string): string {
+  const tagRe = /<\/?table(?=\s|>|\/)/gi;
+  let depth = 0;
+  let nestedStart = -1;
+  let out = "";
+  let lastCopied = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(outerTableHtml)) !== null) {
+    const isClose = m[0].startsWith("</");
+    const tagEnd = outerTableHtml.indexOf(">", m.index);
+    if (tagEnd < 0) break;
+    if (!isClose) {
+      depth++;
+      if (depth === 2) {
+        nestedStart = m.index;
+      }
+    } else {
+      if (depth === 2 && nestedStart >= 0) {
+        out += outerTableHtml.slice(lastCopied, nestedStart);
+        const innerSlice = outerTableHtml.slice(nestedStart, tagEnd + 1);
+        out += ` ${stripHtmlTags(innerSlice)} `;
+        lastCopied = tagEnd + 1;
+        nestedStart = -1;
+      }
+      if (depth > 0) depth--;
+    }
+  }
+  if (lastCopied === 0) return outerTableHtml;
+  out += outerTableHtml.slice(lastCopied);
+  return out;
+}
+
+function isolateCheckNhanXetTableHtml(cleanHtml: string): string {
+  const tagRe = /<\/?table(?=\s|>|\/)/gi;
+  const openStack: number[] = [];
+  const balancedTables: Array<{ start: number; end: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(cleanHtml)) !== null) {
+    const isClose = m[0].startsWith("</");
+    const tagEnd = cleanHtml.indexOf(">", m.index);
+    if (tagEnd < 0) break;
+    if (!isClose) {
+      openStack.push(m.index);
+    } else if (openStack.length > 0) {
+      const start = openStack.pop()!;
+      balancedTables.push({ start, end: tagEnd + 1 });
+    }
+  }
+
+  for (const span of balancedTables) {
+    const candidate = cleanHtml.slice(span.start, span.end);
+    const flattened = flattenNestedTablesInsideTable(candidate);
+    const headers = extractTableHeadersText(flattened);
+    if (
+      headers.some(
+        (h) =>
+          h.includes("mã lớp") ||
+          h.includes("deadline zalo") ||
+          h.includes("nx zalo")
+      )
+    ) {
+      return flattened;
+    }
+  }
+  return cleanHtml;
+}
+
+function extractCleanDeadlineText(cell: TableCellSnapshot | undefined): string {
+  if (!cell) return "";
+  const valMatch = cell.html.match(
+    /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-deadline-val\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+  );
+  if (valMatch) {
+    return stripHtmlTags(valMatch[1]);
+  }
+  const stripped = cell.html
+    .replace(
+      /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-approved-time\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi,
+      " "
+    )
+    .replace(
+      /<span\b[^>]*class\s*=\s*["'][^"']*\bcountdown\b[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+      " "
+    );
+  return stripHtmlTags(stripped);
+}
+
+function extractRoleTeachersFromMergedCell(cellHtml: string): {
+  lec: string;
+  ta: string;
+} {
+  let lec = "";
+  let ta = "";
+  const divBlocks = Array.from(cellHtml.matchAll(/<div\b[^>]*>([\s\S]*?)<\/div>/gi)).map(
+    (m) => m[1]
+  );
+  const targets = divBlocks.length > 0 ? divBlocks : [cellHtml];
+  for (const blk of targets) {
+    if (!lec && /\brole-lec\b/i.test(blk)) {
+      const withoutPill = blk.replace(
+        /<span\b[^>]*class\s*=\s*["'][^"']*\brole-lec\b[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+        " "
+      );
+      lec = cleanTeacherPlaceholder(stripHtmlTags(withoutPill));
+    } else if (!ta && /\brole-ta\b/i.test(blk)) {
+      const withoutPill = blk.replace(
+        /<span\b[^>]*class\s*=\s*["'][^"']*\brole-ta\b[^"']*["'][^>]*>[\s\S]*?<\/span>/gi,
+        " "
+      );
+      ta = cleanTeacherPlaceholder(stripHtmlTags(withoutPill));
+    }
+  }
+  return { lec, ta };
+}
+
+function mapTeachingDataStatusToVietnamese(rawStatus: string): string {
+  switch (String(rawStatus || "").trim().toLowerCase()) {
+    case "completed":
+      return "Đã hoàn thành nhận xét";
+    case "zalo_completed_only":
+      return "Đã hoàn tất nhận xét Zalo, chưa nhận xét LMS";
+    case "lms_completed_only":
+      return "Đã hoàn tất nhận xét LMS, chưa nhận xét Zalo";
+    case "none":
+      return "Chưa kiểm tra";
+    default:
+      return "";
+  }
 }
 
 function extractTableHeadersText(html: string): string[] {
@@ -310,51 +706,240 @@ function findTableColumnIndex(
 
 /**
  * Parses `check_nhanxet.php` weekly comment compliance table.
+ * Supports both Bootstrap 5.3.3 13-column + `tr[data-*]` layout and legacy 14/15-column layout.
  */
 export function parseTeachingCheckNhanXetHtml(
   html: string,
   nowMs: number = Date.now()
 ): TeachingCheckNhanXetEntry[] {
-  const headers = extractTableHeadersText(html);
-  const rows = extractTableRowsDetailed(html);
+  const cleanHtml = stripScriptAndStyleBlocks(html);
+  if (!cleanHtml) return [];
+
+  const weekCtx = extractCheckNhanXetWeekContext(cleanHtml);
+  const tableHtml = isolateCheckNhanXetTableHtml(cleanHtml);
+  const headers = extractTableHeadersText(tableHtml);
+  const rows = extractTableRowsDetailed(tableHtml);
   if (rows.length === 0) return [];
 
   const cCode = findTableColumnIndex(headers, ["mã lớp", "lớp"], 1);
   const cSession = findTableColumnIndex(headers, ["buổi"], 2);
-  const cDate = findTableColumnIndex(headers, ["ngày học", "ngày"], 3);
+  const cDate = findTableColumnIndex(headers, ["ngày học", "ngày"], -1);
   const cMain = findTableColumnIndex(headers, ["giảng viên chính", "gv chính", "giảng viên"], 4);
   const cTa = findTableColumnIndex(headers, ["trợ giảng", "ta"], 5);
   const cBlock = findTableColumnIndex(headers, ["khối"], 6);
+  const cAtt = findTableColumnIndex(headers, ["đd lms", "điểm danh"], -1);
   const cZaloDl = findTableColumnIndex(headers, ["deadline zalo", "hạn zalo"], 7);
   const cZaloSt = findTableColumnIndex(headers, ["nx zalo", "tình trạng zalo", "zalo"], 8, ["deadline"]);
   const cLmsDl = findTableColumnIndex(headers, ["deadline lms", "hạn lms"], 9);
-  const cLmsSt = findTableColumnIndex(headers, ["nx lms", "tình trạng lms", "lms"], 10, ["deadline"]);
+  const cLmsSt = findTableColumnIndex(headers, ["nx lms", "tình trạng lms", "lms"], 10, ["deadline", "đd"]);
   const cIssue = findTableColumnIndex(headers, ["mô tả vấn đề", "vấn đề"], 11);
   const cNote = findTableColumnIndex(headers, ["ghi chú"], 12);
-  const cEval = findTableColumnIndex(headers, ["tình trạng đánh giá", "đánh giá"], 13);
+  const cEval = findTableColumnIndex(
+    headers,
+    ["tình trạng đánh giá", "tình trạng", "đánh giá"],
+    -1,
+    ["zalo", "lms"]
+  );
 
   const out: TeachingCheckNhanXetEntry[] = [];
-  for (const cells of rows) {
-    const rawCode = (cells[cCode]?.text || "").trim().toUpperCase();
+  for (const row of rows) {
+    const { trAttrs, cells } = row;
+    const codeCell = cells[cCode];
+
+    // 1. classCode: tr[data-class-code] -> a.cnx-class-link -> cell text (cleaned if merged with block)
+    let rawCode = (trAttrs["data-class-code"] || "").replace(/\s+/g, " ").trim().toUpperCase();
+    if (!rawCode && codeCell) {
+      const linkMatch = codeCell.html.match(
+        /<a\b[^>]*class\s*=\s*["'][^"']*\bcnx-class-link\b[^"']*["'][^>]*>([\s\S]*?)<\/a>/i
+      );
+      if (linkMatch) {
+        rawCode = stripHtmlTags(linkMatch[1]).toUpperCase();
+      } else {
+        const plainCode = codeCell.text.trim().toUpperCase();
+        rawCode =
+          cBlock === cCode
+            ? plainCode.replace(/\s+(?:CODING|ROBOTICS|ART)\b[\s\S]*$/i, "").trim()
+            : plainCode;
+      }
+    }
     if (!rawCode || rawCode === "-") continue;
-    const rawSess = cells[cSession]?.text || "";
-    const sessNum = Number.parseInt(rawSess.replace(/[^\d]/g, ""), 10) || 0;
-    const evalStatus = (cells[cEval]?.text || "").trim();
+
+    // 2. block: tr[data-block] -> span.blk-* inside col 1 -> separate block col
+    let block = (trAttrs["data-block"] || "").replace(/\s+/g, " ").trim();
+    if (!block) {
+      if (cBlock === cCode && codeCell) {
+        const blkMatch = codeCell.html.match(
+          /<span\b[^>]*class\s*=\s*["'][^"']*\bblk-[^"']*["'][^>]*>([\s\S]*?)<\/span>/i
+        );
+        if (blkMatch) block = stripHtmlTags(blkMatch[1]);
+      } else if (cBlock >= 0 && cBlock !== cCode) {
+        block = (cells[cBlock]?.text || "").trim();
+      }
+    }
+
+    // 3. sessionNumber: tr[data-session-num] -> B<N> / first session token (never glue date digits!)
+    const sessCell = cells[cSession];
+    let sessNum = 0;
+    const attrSess = Number.parseInt(trAttrs["data-session-num"] || "", 10);
+    if (Number.isInteger(attrSess) && attrSess >= 1 && attrSess <= 50) {
+      sessNum = attrSess;
+    } else if (sessCell) {
+      const withoutMeta = sessCell.html.replace(
+        /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-sub-meta\b[^"']*["'][^>]*>[\s\S]*?<\/div>/gi,
+        " "
+      );
+      const plainWithoutDates = stripHtmlTags(withoutMeta).replace(
+        /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g,
+        " "
+      );
+      const sm = plainWithoutDates.match(/(?:^|[^\d])(?:buổi|b)?\s*\.?\s*(\d{1,2})(?!\d)/i);
+      if (sm) {
+        const parsedSess = Number.parseInt(sm[1], 10);
+        if (Number.isInteger(parsedSess) && parsedSess >= 1 && parsedSess <= 50) {
+          sessNum = parsedSess;
+        }
+      }
+    }
+
+    // 4. sessionDate: separate legacy cDate col OR merged .cnx-sub-meta DD/MM resolved to DD/MM/YYYY
+    let sessionDate = "";
+    if (cDate >= 0 && cells[cDate]) {
+      sessionDate = (cells[cDate].text || "").trim();
+    } else if (sessCell) {
+      const metaMatches = Array.from(
+        sessCell.html.matchAll(
+          /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-sub-meta\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi
+        )
+      );
+      let rawShortDate = "";
+      for (const mm of metaMatches) {
+        const dm = stripHtmlTags(mm[1]).match(/\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b/);
+        if (dm) {
+          rawShortDate = dm[1];
+          break;
+        }
+      }
+      if (!rawShortDate) {
+        const dm = sessCell.text.match(/\b(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b/);
+        if (dm) rawShortDate = dm[1];
+      }
+      if (rawShortDate) {
+        sessionDate = resolveShortCheckDateToDmy(
+          rawShortDate,
+          weekCtx,
+          cells[cZaloDl]?.html || cells[cLmsDl]?.html,
+          nowMs
+        );
+      }
+    }
+
+    // 5. mainTeacher & assistantTeacher (strict separation + placeholder cleanup)
+    const isMergedTeacherCol =
+      cMain === cTa || /\brole-(?:lec|ta)\b/i.test(cells[cMain]?.html || "");
+    const mergedTeachers =
+      isMergedTeacherCol && cells[cMain]
+        ? extractRoleTeachersFromMergedCell(cells[cMain].html)
+        : { lec: "", ta: "" };
+
+    const mainTeacher =
+      cleanTeacherPlaceholder(trAttrs["data-main-instructor"] || "") ||
+      (isMergedTeacherCol
+        ? mergedTeachers.lec
+        : cleanTeacherPlaceholder(cells[cMain]?.text || ""));
+
+    const hasAstAttr = Object.prototype.hasOwnProperty.call(
+      trAttrs,
+      "data-ast-instructor"
+    );
+    const assistantTeacher = hasAstAttr
+      ? cleanTeacherPlaceholder(trAttrs["data-ast-instructor"] || "")
+      : isMergedTeacherCol
+      ? mergedTeachers.ta
+      : cleanTeacherPlaceholder(cells[cTa]?.text || "");
+
+    // 6. evalStatus: col 11 ("Tình trạng") / legacy col 13 / tr[data-status]
+    let evalStatus =
+      cEval >= 0
+        ? (cells[cEval]?.text || "").trim()
+        : cells.length > 13
+        ? (cells[13]?.text || "").trim()
+        : "";
+    if (!evalStatus && trAttrs["data-status"]) {
+      evalStatus = mapTeachingDataStatusToVietnamese(trAttrs["data-status"]);
+    }
+
+    // 7. Deadlines & Zalo/LMS status (with tr late flags & clean .cnx-deadline-val)
+    const zaloDeadline = extractCleanDeadlineText(cells[cZaloDl]);
+    const lmsDeadline = extractCleanDeadlineText(cells[cLmsDl]);
+    const hasZaloLateAttr = Object.prototype.hasOwnProperty.call(trAttrs, "data-zalo-late");
+    const hasLmsLateAttr = Object.prototype.hasOwnProperty.call(trAttrs, "data-lms-late");
+    const zaloLateFlag = trAttrs["data-zalo-late"] === "1";
+    const lmsLateFlag = trAttrs["data-lms-late"] === "1";
+
+    const zaloStatus = resolveCheckColumnStatus(
+      cells[cZaloSt],
+      cells[cZaloDl],
+      evalStatus,
+      nowMs,
+      zaloLateFlag
+    );
+    const lmsStatus = resolveCheckColumnStatus(
+      cells[cLmsSt],
+      cells[cLmsDl],
+      evalStatus,
+      nowMs,
+      lmsLateFlag
+    );
+
+    // 8. Notes: prefer data-note-type + JSON data-current-note, fallback to cleaned cell text
+    const qcCell =
+      cells.find((c) => (c.attrs["data-note-type"] || "").toLowerCase() === "checker") ||
+      cells[cIssue];
+    const teacherCell =
+      cells.find((c) => {
+        const nt = (c.attrs["data-note-type"] || "").toLowerCase();
+        return nt === "teacher" || nt === "instructor";
+      }) || cells[cNote];
+
+    const qcJsonNote = parseTeachingJsonNoteAttr(qcCell?.attrs["data-current-note"]);
+    const issueDescription =
+      qcJsonNote !== null ? qcJsonNote : cleanCheckPlaceholder(qcCell?.text || "");
+
+    const teacherJsonNote = parseTeachingJsonNoteAttr(
+      teacherCell?.attrs["data-current-note"]
+    );
+    const teacherNote =
+      teacherJsonNote !== null
+        ? teacherJsonNote
+        : cleanCheckPlaceholder(teacherCell?.text || "");
+
+    // 9. Optional Bootstrap 5.3.3 metadata (ĐD LMS & cnx-lms-hint)
+    const rawAttText = cAtt >= 0 ? (cells[cAtt]?.text || "").trim() : "";
+    const lmsAttendanceText =
+      rawAttText && !/^[-—–]+$/.test(rawAttText) ? rawAttText : "";
+    const lmsHintMatch = (cells[cLmsSt]?.html || "").match(
+      /<div\b[^>]*class\s*=\s*["'][^"']*\bcnx-lms-hint\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+    );
+    const lmsCommentHint = lmsHintMatch ? stripHtmlTags(lmsHintMatch[1]) : "";
 
     out.push({
       classCode: rawCode,
       sessionNumber: sessNum,
-      sessionDate: (cells[cDate]?.text || "").trim(),
-      mainTeacher: (cells[cMain]?.text || "").trim(),
-      assistantTeacher: (cells[cTa]?.text || "").trim(),
-      block: (cells[cBlock]?.text || "").trim(),
-      zaloDeadline: (cells[cZaloDl]?.text || "").trim(),
-      zaloStatus: resolveCheckColumnStatus(cells[cZaloSt], cells[cZaloDl], evalStatus, nowMs),
-      lmsDeadline: (cells[cLmsDl]?.text || "").trim(),
-      lmsStatus: resolveCheckColumnStatus(cells[cLmsSt], cells[cLmsDl], evalStatus, nowMs),
-      issueDescription: cleanCheckPlaceholder(cells[cIssue]?.text || ""),
-      teacherNote: cleanCheckPlaceholder(cells[cNote]?.text || ""),
+      sessionDate,
+      mainTeacher,
+      assistantTeacher,
+      block,
+      zaloDeadline,
+      zaloStatus,
+      lmsDeadline,
+      lmsStatus,
+      issueDescription,
+      teacherNote,
       evalStatus,
+      ...(lmsAttendanceText ? { lmsAttendanceText } : {}),
+      ...(lmsCommentHint ? { lmsCommentHint } : {}),
+      ...(hasZaloLateAttr ? { zaloLateFlag } : {}),
+      ...(hasLmsLateAttr ? { lmsLateFlag } : {}),
     });
   }
   return out;
@@ -578,13 +1163,40 @@ export async function fetchAdminTeachingOverviewPages(
 
   ensureQueueNotStopped();
   try {
+    const seenCheckKeys = new Set<string>();
+    const appendCheckRows = (rows: TeachingCheckNhanXetEntry[]) => {
+      for (const row of rows) {
+        const dedupKey = `${row.classCode}::${row.sessionNumber}::${row.sessionDate}`;
+        if (seenCheckKeys.has(dedupKey)) continue;
+        seenCheckKeys.add(dedupKey);
+        const list = checkRowsByClass.get(row.classCode) || [];
+        list.push(row);
+        checkRowsByClass.set(row.classCode, list);
+      }
+    };
+
     const checkHtml = await runWithStopGuard(() =>
       client.getHtmlPage("/check_nhanxet.php", "đọc bảng kiểm tra nhận xét 48h trên Teaching")
     );
-    for (const row of parseTeachingCheckNhanXetHtml(checkHtml)) {
-      const list = checkRowsByClass.get(row.classCode) || [];
-      list.push(row);
-      checkRowsByClass.set(row.classCode, list);
+    appendCheckRows(parseTeachingCheckNhanXetHtml(checkHtml));
+
+    const weekCtx = extractCheckNhanXetWeekContext(checkHtml);
+    if (weekCtx?.prevWeekPath) {
+      ensureQueueNotStopped();
+      try {
+        const prevCheckHtml = await runWithStopGuard(() =>
+          client.getHtmlPage(
+            weekCtx.prevWeekPath!,
+            "đọc bảng kiểm tra nhận xét 48h tuần trước trên Teaching"
+          )
+        );
+        appendCheckRows(parseTeachingCheckNhanXetHtml(prevCheckHtml));
+      } catch (prevErr: any) {
+        if (String(prevErr?.message || "").includes("QUEUE_STOPPED")) throw prevErr;
+        fetchWarnings.push(
+          `Không đọc được ${weekCtx.prevWeekPath} Teaching: ${sanitizeErrorMessage(prevErr)}`
+        );
+      }
     }
   } catch (err: any) {
     if (String(err?.message || "").includes("QUEUE_STOPPED")) throw err;
