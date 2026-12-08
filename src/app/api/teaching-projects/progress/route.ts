@@ -26,12 +26,13 @@ export async function POST(request: NextRequest) {
     }
 
     const substituteMeta = getSubstituteClassMeta(classCode);
-    if (substituteMeta?.isSubstitute) {
+    if (substituteMeta?.isSubstitute || substituteMeta?.isTransferredOut) {
       return NextResponse.json(
         {
           success: false,
-          error:
-            "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Tiến độ Dự án Teaching của giáo viên chính.",
+          error: substituteMeta?.isTransferredOut
+            ? `Lớp ${classCode} đã chuyển giao sang giáo viên khác — hệ thống khóa cập nhật tiến độ Teaching để tránh đè dữ liệu của giáo viên mới.`
+            : "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Tiến độ Dự án Teaching của giáo viên chính.",
         },
         { status: 403 }
       );

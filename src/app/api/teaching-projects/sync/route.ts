@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 import {
   normalizeTeachingProjectTasks,
   teachingProjectRepo,
@@ -18,6 +19,19 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { success: false, error: "Thiếu mã lớp (classCode)." },
         { status: 400 }
+      );
+    }
+
+    const substituteMeta = getSubstituteClassMeta(classCode);
+    if (substituteMeta?.isSubstitute || substituteMeta?.isTransferredOut) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: substituteMeta?.isTransferredOut
+            ? `Lớp ${classCode} đã chuyển giao sang giáo viên khác — hệ thống khóa đồng bộ Dự án Teaching để tránh đè dữ liệu của giáo viên mới.`
+            : "Lớp dạy thay chỉ thực hiện trên MindX LMS — chặn ghi đè Dự án Teaching của giáo viên chính.",
+        },
+        { status: 403 }
       );
     }
 

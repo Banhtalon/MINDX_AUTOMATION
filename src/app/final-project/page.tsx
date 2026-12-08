@@ -2532,6 +2532,12 @@ export default function FinalProjectPage() {
   const isSelectedClassSubstitute = Boolean(
     selectedClassMetaApi?.isSubstitute ?? selectedClassOption?.isSubstitute
   );
+  const isSelectedClassTransferredOut = Boolean(
+    selectedClassMetaApi?.isTransferredOut ??
+      selectedClassOption?.isTransferredOut
+  );
+  const isSelectedClassLmsOnly =
+    isSelectedClassSubstitute || isSelectedClassTransferredOut;
   const selectedSubstituteMainTeacher =
     selectedClassMetaApi?.substituteMainTeacher ||
     selectedClassOption?.substituteMainTeacher ||
@@ -2567,6 +2573,7 @@ export default function FinalProjectPage() {
         }
         const entry = json.entry;
         const resolvedFlag = Boolean(entry?.isSubstitute ?? nextIsSubstitute);
+        const resolvedTransferredOut = Boolean(entry?.isTransferredOut);
         const resolvedMainTeacher =
           entry?.mainTeacherName ?? selectedSubstituteMainTeacher ?? "";
         const resolvedSessions = Array.isArray(entry?.substituteSessions)
@@ -2575,6 +2582,7 @@ export default function FinalProjectPage() {
         setSelectedClassMetaApi((prev) => ({
           ...(prev || {}),
           isSubstitute: resolvedFlag,
+          isTransferredOut: resolvedTransferredOut,
           substituteMainTeacher: resolvedMainTeacher,
           substituteSessions: resolvedSessions,
         }));
@@ -2584,6 +2592,7 @@ export default function FinalProjectPage() {
               ? {
                   ...c,
                   isSubstitute: resolvedFlag,
+                  isTransferredOut: resolvedTransferredOut,
                   substituteMainTeacher: resolvedMainTeacher,
                   substituteSessions: resolvedSessions,
                 }
@@ -2742,7 +2751,7 @@ export default function FinalProjectPage() {
           handleImportYoutubeProducts,
           getActiveUiClassId: getActiveUiClassIdStable,
           bumpRowDraftSeq: bumpRowDraftSeqStable,
-          isSelectedClassSubstitute,
+          isSelectedClassSubstitute: isSelectedClassLmsOnly,
           selectedSubstituteMainTeacher,
           autoSyncingSubstitute,
           togglingSubstituteMode,
@@ -2795,7 +2804,7 @@ export default function FinalProjectPage() {
 
       <SubmitBar
         workflow={workflow}
-        isSelectedClassSubstitute={isSelectedClassSubstitute}
+        isSelectedClassSubstitute={isSelectedClassLmsOnly}
       />
       <FolderBrowserModal workflow={workflow} />
       <SnapshotModal workflow={workflow} />

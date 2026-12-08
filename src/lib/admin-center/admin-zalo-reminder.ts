@@ -212,8 +212,8 @@ export function buildInstructorSummariesAndCampusText(
         includeOwner: true,
       });
       const weeklyItems = formatWeeklySessionMissingItems(cls);
-      const subTeacherKey = resolveTeacherBucketKey(sessionTeacherRaw);
-      if (weeklyItems.length > 0 || byTeacher.has(subTeacherKey)) {
+      if (weeklyItems.length > 0) {
+        const subTeacherKey = resolveTeacherBucketKey(sessionTeacherRaw);
         pushBucket(subTeacherKey, {
           cls,
           includeWeekly: true,

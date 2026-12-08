@@ -249,22 +249,163 @@ export function polishTeacherFeedbackHtml(rawHtml: string, studentCallName?: str
   return out.trim();
 }
 
+const ALLOWED_FEEDBACK_HTML_TAGS = new Set([
+  "p",
+  "ul",
+  "ol",
+  "li",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "br",
+  "code",
+  "h3",
+  "h4",
+]);
+
+const DANGEROUS_BLOCK_HTML_TAGS = new Set([
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "style",
+  "link",
+  "meta",
+]);
+
 /**
- * Sanitizes AI-generated HTML feedback to remove any executable scripts or event handlers
- * while preserving safe rich-text tags (<p>, <ul>, <li>, <strong>, <em>, <br>, <code>).
+ * Sanitizes AI-generated HTML feedback in guaranteed O(N) linear time (zero ReDoS):
+ * - Strips HTML comments and dangerous executable blocks (`script`, `iframe`, `object`, `embed`, `style`, `link`, `meta`).
+ * - Properly scans quoted attributes containing `>` (e.g. `<img src="a>b" onerror="alert(1)">`) and slash-separated attributes (`<img/src=x/onerror=alert(1)>`).
+ * - Preserves ONLY allowlisted safe formatting tags (`p`, `ul`, `ol`, `li`, `strong`, `b`, `em`, `i`, `br`, `code`, `h3`, `h4`) with ALL attributes stripped.
+ * - Strips ALL non-allowlisted tags (`<img>`, `<a>`, `<svg>`, `<div>`, `<span>`, etc.) completely and escapes stray non-tag `<`.
  */
 export function sanitizeFeedbackHtml(rawHtml: string): string {
   if (!rawHtml || typeof rawHtml !== "string") return "";
-  return rawHtml
-    .replace(/<\s*(script|iframe|object|embed|style|link|meta)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "")
-    .replace(/<\s*(script|iframe|object|embed|style|link|meta)[^>]*\/?>/gi, "")
-    .replace(/<([a-z][a-z0-9]*)([^>]*)>/gi, (_full, tag: string, attrs: string) => {
-      const cleanAttrs = attrs.replace(
-        /(?:[\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>/]+)/gi,
-        ""
-      );
-      return `<${tag}${cleanAttrs}>`;
-    })
+
+  const input = rawHtml;
+  const len = input.length;
+  const lastDoubleQuote = input.lastIndexOf('"');
+  const lastSingleQuote = input.lastIndexOf("'");
+  const out: string[] = [];
+
+  const isAsciiAlpha = (code: number) =>
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  const isAsciiAlnum = (code: number) =>
+    isAsciiAlpha(code) || (code >= 48 && code <= 57);
+  const isTagBoundary = (code: number) =>
+    code === 62 /* > */ ||
+    code === 47 /* / */ ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12;
+
+  // Track dangerous tags with no remaining closing tag so unclosed `<script>` never rescans O(N^2)
+  const exhaustedDangerousTags = new Set<string>();
+
+  let i = 0;
+  while (i < len) {
+    if (input.charCodeAt(i) !== 60 /* < */) {
+      const nextLt = input.indexOf("<", i + 1);
+      if (nextLt === -1) {
+        out.push(input.slice(i));
+        break;
+      }
+      out.push(input.slice(i, nextLt));
+      i = nextLt;
+      continue;
+    }
+
+    // Strip HTML comments `<!-- ... -->`
+    if (input.startsWith("<!--", i)) {
+      const commentEnd = input.indexOf("-->", i + 4);
+      if (commentEnd !== -1) {
+        i = commentEnd + 3;
+        continue;
+      }
+      break;
+    }
+
+    let cursor = i + 1;
+    let isClosing = false;
+    if (cursor < len && input.charCodeAt(cursor) === 47 /* / */) {
+      isClosing = true;
+      cursor++;
+    }
+
+    const nameStart = cursor;
+    if (nameStart < len && isAsciiAlpha(input.charCodeAt(nameStart))) {
+      cursor++;
+      while (cursor < len && isAsciiAlnum(input.charCodeAt(cursor))) {
+        cursor++;
+      }
+      const tagName = input.slice(nameStart, cursor).toLowerCase();
+
+      if (cursor < len && isTagBoundary(input.charCodeAt(cursor))) {
+        let j = cursor;
+        let quote = 0;
+        let closeIdx = -1;
+        while (j < len) {
+          const c = input.charCodeAt(j);
+          if (quote !== 0) {
+            if (c === quote) quote = 0;
+          } else if (c === 34 /* " */ && j < lastDoubleQuote) {
+            quote = 34;
+          } else if (c === 39 /* ' */ && j < lastSingleQuote) {
+            quote = 39;
+          } else if (c === 62 /* > */) {
+            closeIdx = j;
+            break;
+          } else if (c === 60 /* < */) {
+            break;
+          }
+          j++;
+        }
+
+        if (closeIdx !== -1) {
+          const isSelfClosing =
+            !isClosing &&
+            closeIdx > cursor &&
+            input.charCodeAt(closeIdx - 1) === 47 /* / */;
+
+          if (!isClosing && !isSelfClosing && DANGEROUS_BLOCK_HTML_TAGS.has(tagName)) {
+            if (!exhaustedDangerousTags.has(tagName)) {
+              const closeBlockRe = new RegExp(`<\\s*\\/\\s*${tagName}\\s*>`, "gi");
+              closeBlockRe.lastIndex = closeIdx + 1;
+              const closeMatch = closeBlockRe.exec(input);
+              if (closeMatch) {
+                i = closeMatch.index + closeMatch[0].length;
+                continue;
+              }
+              exhaustedDangerousTags.add(tagName);
+            }
+            i = closeIdx + 1;
+            continue;
+          }
+
+          if (ALLOWED_FEEDBACK_HTML_TAGS.has(tagName)) {
+            if (tagName === "br") {
+              if (!isClosing) out.push("<br>");
+            } else {
+              out.push(isClosing ? `</${tagName}>` : `<${tagName}>`);
+            }
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    // Neutralize any stray / unclosed `<` (prevents nested tag reconstruction / tag fusion)
+    out.push("&lt;");
+    i += 1;
+  }
+
+  return out
+    .join("")
     .replace(/(?:javascript|vbscript|data)\s*:/gi, "")
     .trim();
 }

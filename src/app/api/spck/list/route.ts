@@ -341,6 +341,7 @@ export interface SpckClassOption {
   session14Date?: string;
   endDate?: string;
   isSubstitute?: boolean;
+  isTransferredOut?: boolean;
   substituteSource?: "AUTO" | "MANUAL";
   substituteMainTeacher?: string;
   substituteSessions?: number[];
@@ -369,6 +370,7 @@ function mapSpckClassOption(c: SpckClassOption): SpckClassOption {
   return {
     ...c,
     isSubstitute: Boolean(c.isSubstitute),
+    isTransferredOut: Boolean(c.isTransferredOut),
     substituteMainTeacher: c.substituteMainTeacher || "",
     substituteSessions: Array.isArray(c.substituteSessions)
       ? c.substituteSessions
@@ -387,6 +389,9 @@ function buildSelectedClassMeta(
   return {
     isSubstitute: Boolean(
       matchedClass?.isSubstitute ?? subMetaFallback?.isSubstitute ?? false
+    ),
+    isTransferredOut: Boolean(
+      matchedClass?.isTransferredOut ?? subMetaFallback?.isTransferredOut ?? false
     ),
     substituteMainTeacher:
       matchedClass?.substituteMainTeacher ||

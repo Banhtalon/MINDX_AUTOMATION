@@ -1,5 +1,25 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.7+ (Đợt 5)] - 2026-12-08
+> **Bản vá Hoàn thiện Hậu Kiểm Định Độc Lập `Gemini 4 Carbon (High)` — Đóng Trọn `4/4` Phát Hiện `P2-01` & `P3-01`–`P3-03` (`VERDICT: GO`, `0` lỗi P0/P1/P2/P3 mở, `7/7` bộ kiểm thử + `tsc --noEmit` + probe đối kháng `29.54ms` PASS cô lập `os.tmpdir()`).**
+
+### 🛡️ Đã sửa & Gia cố (`v3.9.7+` Đợt 5)
+- **`[P2-01]` Hoàn thiện lá chắn Teaching cho lớp đã chuyển giao (`TRANSFERRED_OUT`):**
+  - `src/app/api/teaching-projects/progress/route.ts` & `src/app/api/teaching-projects/sync/route.ts`: giữ nguyên `validateLocalRequest` và chặn fail-closed `HTTP 403` khi `substituteMeta?.isSubstitute || substituteMeta?.isTransferredOut` với thông báo tiếng Việt riêng cho lớp đã chuyển giao sang giáo viên khác, không ghi đè dữ liệu Teaching của giáo viên mới.
+  - `src/app/api/spck/list/route.ts` & `src/components/final-project/types.ts`: bổ sung `isTransferredOut` vào `SpckClassOption`/`ClassOption`, `mapSpckClassOption`, và `buildSelectedClassMeta` (`SelectedClassMetaUI`).
+  - `src/app/final-project/page.tsx`: tính `isSelectedClassLmsOnly = isSelectedClassSubstitute || isSelectedClassTransferredOut` truyền xuống `useSpckWorkflow` & `SubmitBar` để lớp `TRANSFERRED_OUT` mở trong `/final-project` tự động chạy chế độ LMS-only (bỏ qua cập nhật tiến độ dự án & phiếu điểm Teaching), đồng thời cập nhật đồng bộ `isTransferredOut` trong `handleToggleSubstituteMode`.
+- **`[P3-01]` Khắc phục click race trước khi React hydrate ở `[ROT-06]` (`scripts/test-teacher-rotation-v397.ts`):**
+  - Đổi `waitUntil: "domcontentloaded"` sang `waitUntil: "load"` và chờ React hoàn tất hydration (`__reactProps$`/`__reactFiber$`) trên `/` và `/admin-center` trước khi thao tác `<details>` / `<button>`.
+- **`[P3-02]` Sửa lệch thứ tự `instructor.classCodes` ở `/admin-center` (`src/lib/admin-center/admin-zalo-reminder.ts`):**
+  - Rút gọn điều kiện `if (weeklyItems.length > 0 || byTeacher.has(subTeacherKey))` thành `if (weeklyItems.length > 0)` (đưa `resolveTeacherBucketKey` vào bên trong), tránh gộp nhầm mã lớp dạy thay 1 buổi đã xong vào `inst.classCodes` (lệch `N+1` so với `totalClasses: N`) theo thứ tự mảng mà giữ nguyên `100%` KPI & tin nhắc Zalo.
+- **`[P3-03]` Gia cố `sanitizeFeedbackHtml` tuyến tính `O(N)` (`src/lib/gemini/homework-grader.ts`):**
+  - Thay thế regex thẻ/thuộc tính cũ (bị cắt sớm tại dấu `>` trong ngoặc kép như `<img src="a>b" onerror="alert(1)">`) bằng bộ quét 1 lượt đảm bảo tuyến tính `O(N)` (0 ReDoS): xóa comment HTML, xóa sạch các khối nguy hiểm (`script|iframe|object|embed|style|link|meta`, có memo `exhaustedDangerousTags`), xóa toàn bộ thẻ ngoài allowlist (`<img>`, `<a>`, `<svg>`, `<div>`, `<span>`, ...), giữ đúng các thẻ định dạng an toàn (`p|ul|ol|li|strong|b|em|i|br|code|h3|h4`) với **0 thuộc tính**, và escape `<` lẻ thành `&lt;` để triệt tiêu ghép thẻ/tái tạo thẻ lồng.
+
+### 🧪 Kiểm thử Hồi quy & Kiểm định Độc lập (`v3.9.7+` Đợt 5)
+- Bổ sung kiểm thử hồi quy `[P2-01]` (`HTTP 403` trên `/api/teaching-projects/progress` & `/sync` cho `TRANSFERRED_OUT`; `selectedClassMeta.isTransferredOut` trên `GET /api/spck/list`) và `[P3-02]` (bất biến `classCodes` theo cả 2 chiều thứ tự mảng) trong `scripts/test-teacher-rotation-v397.ts`.
+- Bổ sung kiểm thử hồi quy `[P3-03]` (thuộc tính chứa `>`, allowlist 0 thuộc tính, chống tái tạo thẻ lồng, và đo thời gian chống ReDoS `<500ms`) trong `scripts/test-resubmitted-homework-v398.ts`.
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-teacher-rotation-v397.ts` (`[ROT-01..06]`), `test-substitute-class-v393.ts` (`[SUB-01..05]`), `test-resubmitted-homework-v398.ts` (`11/11`), `test-phase5.ts` (`8/8`), `test-admin-center-v389.ts` (`AC389-01..07`), `test-homework-checkpoint-v394.ts` (`9/9`), `test-teaching-project-v320.ts` (`TP-01..06`), probe đối kháng độc lập `29.54ms` (`Carbon High Independent Verifier`: `VERDICT: GO`), và làm mới đồ thị cục bộ `graphify update .` offline (`3.227` nodes / `11.941` edges / `119` communities).
+
 ## [v3.9.7+ (Đợt 4)] - 2026-12-06
 > **Nâng cấp Giọng Văn Nhận Xét Chấm Điểm BTVN & Checkpoint AI Ngắn Gọn, Mang Màu Sắc Thầy Chấm Cho Trò — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` Round 2 (`VERDICT: GO`, đóng trọn `3/3` cảnh báo `W1`–`W3` & `2/2` ghi chú `N1`/`N3`, `0` lỗi BLOCKER/WARNING mở, `11/11` `[RESUB-01..11]` + `test-phase5` + `test-checkpoint-grader-v386` + thử nghiệm Gemini thực tế `3/3` bài `VT-C4K-GI38` PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `7/7` tệp dữ liệu thật & `next-env.d.ts`).**
 

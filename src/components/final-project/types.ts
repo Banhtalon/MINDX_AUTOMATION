@@ -9,6 +9,7 @@ export interface ClassOption {
   status?: string;
   session14Date?: string;
   isSubstitute?: boolean;
+  isTransferredOut?: boolean;
   substituteSource?: "AUTO" | "MANUAL";
   substituteMainTeacher?: string;
   substituteSessions?: number[];
@@ -17,6 +18,7 @@ export interface ClassOption {
 
 export interface SelectedClassMetaUI {
   isSubstitute: boolean;
+  isTransferredOut?: boolean;
   substituteMainTeacher?: string;
   substituteSessions?: number[];
   needsSync?: boolean;

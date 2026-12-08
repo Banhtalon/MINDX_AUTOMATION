@@ -1425,11 +1425,45 @@ async function main() {
       "<p>Thầy khen Ánh làm bài tốt!</p>",
       "N1: chuẩn hóa NFD -> NFC trước khi polish"
     );
-    // W3 direct sanitizeFeedbackHtml guard including slash-separated event handler
+    // W3 + [P3-03] Hardened sanitizeFeedbackHtml guard:
+    // - Strips non-allowlisted tags (<img>, <a>, <svg>, <div>, <span>, etc.) completely, even with slash-separated or quoted `>` attrs
+    // - Strips ALL attributes from allowlisted safe formatting tags (p, ul, ol, li, strong, b, em, i, br, code, h3, h4)
+    // - Neutralizes dangerous blocks, nested tag reconstruction, and runs strictly O(N) without ReDoS
     assert.equal(
       sanitizeFeedbackHtml('<p onclick="evil()">Hi</p><img/src=x/onerror=alert(1)>'),
-      "<p>Hi</p><img/src=x>",
-      "W3: sanitizeFeedbackHtml phải xóa cả onclick lẫn /onerror="
+      "<p>Hi</p>",
+      "W3/[P3-03]: sanitizeFeedbackHtml phải xóa toàn bộ thẻ <img> không nằm trong allowlist lẫn onclick trên <p>"
+    );
+    assert.equal(
+      sanitizeFeedbackHtml(
+        '<p onclick="alert(1)">Hi</p><img src="a>b" onerror="alert(1)"><code>x</code>'
+      ),
+      "<p>Hi</p><code>x</code>",
+      "[P3-03]: sanitizeFeedbackHtml phải xử lý thuộc tính có dấu '>' trong ngoặc kép và xóa sạch <img> + onclick"
+    );
+    assert.equal(
+      sanitizeFeedbackHtml(
+        '<H3 class="t" style="color:red">Tổng kết</H3><ol start="1"><li data-x="1"><b>A</b> <i>B</i><br/></li></ol><a href="javascript:alert(1)">Link</a><svg onload="alert(1)">S</svg><iframe src="x>y">evil</iframe><scr<script></script>ipt>alert(1)</script>'
+      ),
+      "<h3>Tổng kết</h3><ol><li><b>A</b> <i>B</i><br></li></ol>LinkS&lt;script>alert(1)",
+      "[P3-03]: giữ đúng allowlist không thuộc tính, xóa non-allowlist & dangerous blocks, chống nested tag reconstruction"
+    );
+    const redosStartMs = Date.now();
+    const redosSamples = [
+      '<p "'.repeat(20000),
+      '<a '.repeat(20000),
+      '<script>'.repeat(20000),
+      '<img src="a>b" onerror="alert(1)">'.repeat(5000),
+    ];
+    for (const sample of redosSamples) {
+      const cleaned = sanitizeFeedbackHtml(sample);
+      assert.equal(cleaned.includes("<img"), false);
+      assert.equal(cleaned.includes("<script"), false);
+    }
+    const redosElapsedMs = Date.now() - redosStartMs;
+    assert.ok(
+      redosElapsedMs < 500,
+      `[P3-03] sanitizeFeedbackHtml phải chạy tuyến tính không ReDoS (<500ms), thực tế: ${redosElapsedMs}ms`
     );
 
     // Mock Gemini client directly (real end-to-end gradeSingleSubmission path, no silent fallback)

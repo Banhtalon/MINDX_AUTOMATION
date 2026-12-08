@@ -37,6 +37,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { NextRequest } from "next/server";
 import { chromium } from "playwright";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rot-v397-"));
@@ -135,6 +136,22 @@ function makeLocalReq(urlPath: string, init?: RequestInit): Request {
   });
 }
 
+function makeLocalNextReq(
+  urlPath: string,
+  init?: { method?: string; body?: string; headers?: Record<string, string> }
+): NextRequest {
+  return new NextRequest(`http://127.0.0.1:3000${urlPath}`, {
+    method: init?.method || "GET",
+    body: init?.body,
+    headers: {
+      host: "127.0.0.1:3000",
+      origin: "http://127.0.0.1:3000",
+      "content-type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+}
+
 function makeSlot(params: {
   sessionNumber: number;
   slotId?: string;
@@ -200,6 +217,9 @@ async function runTests() {
   const todayMod = await import("../src/lib/dashboard/today-tasks");
   const batchSyncMod = await import("../src/lib/report-card/report-card-batch-sync");
   const subApiMod = await import("../src/app/api/classes/substitute/route");
+  const teachingProgressApiMod = await import("../src/app/api/teaching-projects/progress/route");
+  const teachingSyncApiMod = await import("../src/app/api/teaching-projects/sync/route");
+  const spckListApiMod = await import("../src/app/api/spck/list/route");
   const sqliteMod = await import("../src/lib/db/sqlite");
   const jsonConfigMod = await import("../src/lib/db/json-config");
   const adminScannerMod = await import("../src/lib/admin-center/admin-lms-scanner");
@@ -229,6 +249,9 @@ async function runTests() {
     runBatchReportCardSync,
   } = batchSyncMod;
   const { POST: substitutePOST } = subApiMod;
+  const { POST: teachingProgressPOST } = teachingProgressApiMod;
+  const { POST: teachingSyncPOST } = teachingSyncApiMod;
+  const { GET: spckListGET } = spckListApiMod;
   const {
     adminCenterRepo,
     classSessionRepo,
@@ -517,6 +540,56 @@ async function runTests() {
     const batchGuard = await runBatchReportCardSync({ classCodes: ["VT-JSA16"] });
     assert.equal(batchGuard.totalClasses, 0);
 
+    // [P2-01] Complete Teaching shield for TRANSFERRED_OUT classes:
+    // POST /api/teaching-projects/progress & /sync -> HTTP 403; GET /api/spck/list -> isTransferredOut: true
+    const tpProgressBlockedRes = await teachingProgressPOST(
+      makeLocalNextReq("/api/teaching-projects/progress", {
+        method: "POST",
+        body: JSON.stringify({
+          classCode: "VT-JSA16",
+          milestoneTaskCount: 3,
+        }),
+      })
+    );
+    assert.equal(
+      tpProgressBlockedRes.status,
+      403,
+      "[P2-01] POST /api/teaching-projects/progress must return 403 for TRANSFERRED_OUT class"
+    );
+    const tpProgressBlockedJson = await tpProgressBlockedRes.json();
+    assert.equal(tpProgressBlockedJson.success, false);
+    assert.match(String(tpProgressBlockedJson.error || ""), /chuyển giao sang giáo viên khác/i);
+
+    const tpSyncBlockedRes = await teachingSyncPOST(
+      makeLocalNextReq("/api/teaching-projects/sync", {
+        method: "POST",
+        body: JSON.stringify({
+          classCode: "VT-JSA16",
+          expectedVersion: 1,
+        }),
+      })
+    );
+    assert.equal(
+      tpSyncBlockedRes.status,
+      403,
+      "[P2-01] POST /api/teaching-projects/sync must return 403 for TRANSFERRED_OUT class"
+    );
+    const tpSyncBlockedJson = await tpSyncBlockedRes.json();
+    assert.equal(tpSyncBlockedJson.success, false);
+    assert.match(String(tpSyncBlockedJson.error || ""), /chuyển giao sang giáo viên khác/i);
+
+    const spckListOutRes = await spckListGET(
+      makeLocalReq("/api/spck/list?classId=VT-JSA16&sessionNumber=12")
+    );
+    assert.equal(spckListOutRes.status, 200);
+    const spckListOutJson = await spckListOutRes.json();
+    assert.equal(
+      spckListOutJson.selectedClassMeta?.isTransferredOut,
+      true,
+      "[P2-01] GET /api/spck/list must expose selectedClassMeta.isTransferredOut=true for TRANSFERRED_OUT class"
+    );
+    assert.equal(spckListOutJson.selectedClassMeta?.isSubstitute, false);
+
     // Restore VT-JSA16 -> transitions cleanly to MANUAL MAIN
     const restoreRes = await substitutePOST(
       makeLocalReq("/api/classes/substitute", {
@@ -533,6 +606,17 @@ async function runTests() {
     assert.equal(restoreJson.entry.role, "MAIN");
     assert.equal(restoreJson.entry.source, "MANUAL");
     assert.equal(restoreJson.entry.dismissed, false);
+
+    const spckListRestoredRes = await spckListGET(
+      makeLocalReq("/api/spck/list?classId=VT-JSA16&sessionNumber=12")
+    );
+    assert.equal(spckListRestoredRes.status, 200);
+    const spckListRestoredJson = await spckListRestoredRes.json();
+    assert.equal(
+      spckListRestoredJson.selectedClassMeta?.isTransferredOut,
+      false,
+      "[P2-01] Restored MAIN class must expose selectedClassMeta.isTransferredOut=false"
+    );
 
     // 2) Mid-course cover in a Running class: another teacher taught B1..4, Owner subbed B5, upcoming B6..14 empty
     const midSubSlots = Array.from({ length: 14 }, (_, i) => {
@@ -1113,6 +1197,78 @@ async function runTests() {
       "Unchanged class must use standard (Buổi N) format"
     );
     assert.match(campusZaloSummaryText, /VT-JSA16 \[Dạy thay Buổi 5\]/);
+
+    // [P3-02] Order-independent instructor.classCodes when a teacher's owned class appears
+    // before vs after a completed 1-off subbed session (weeklyItems.length === 0)
+    const audCompletedSub = computeAdminClassAudits({
+      centerCode: "205ALHP",
+      nowMs: fixedNowMs,
+      rawClassMeta: {
+        classCode: "VT-JSA19",
+        lmsClassId: "lms_jsa19",
+        status: "RUNNING",
+        courseName: "JSA19",
+      },
+      classByIdData: {
+        id: "lms_jsa19",
+        name: "VT-JSA19",
+        status: "RUNNING",
+        teachers: [
+          {
+            isActive: true,
+            role: { name: "Teacher" },
+            teacher: { username: "thuongntt", fullName: "Nguyễn Thị Thương" },
+          },
+        ],
+        students: stuList.map((s) => ({ activeInClass: true, student: s })),
+        slots: makeAuditSlots({
+          evalSess: 4,
+          evalTeacher: { username: "anhnkp", fullName: "Nguyễn Khánh Phụng Anh" },
+          futureTeacher: { username: "thuongntt", fullName: "Nguyễn Thị Thương" },
+          missingCommentOnSecondStudent: false,
+        }),
+      },
+      submissionGqlData: { lessons: lessons14, students: [], submissions: [] },
+      studentWorks: [],
+    });
+    const dtoCompletedSub = mapAdminClassRecordToDto({
+      ...audCompletedSub,
+      updatedAt: new Date().toISOString(),
+    });
+    assert.equal(dtoCompletedSub.mainTeacher, "Nguyễn Thị Thương");
+    assert.equal(dtoCompletedSub.weeklyOps.isSessionTeacherDifferent, true);
+    assert.equal(dtoCompletedSub.weeklyOps.evaluatedSessionTeacher, "Nguyễn Khánh Phụng Anh");
+    assert.deepEqual(dtoCompletedSub.weeklyOps.missingCommentStudentNames, []);
+
+    const orderOwnedFirst = buildInstructorSummariesAndCampusText(
+      [dtoUnchanged, dtoCompletedSub],
+      "205ALHP"
+    );
+    const orderSubFirst = buildInstructorSummariesAndCampusText(
+      [dtoCompletedSub, dtoUnchanged],
+      "205ALHP"
+    );
+    const instA = orderOwnedFirst.instructors.find(
+      (i) => i.instructorName === "Nguyễn Khánh Phụng Anh"
+    );
+    const instB = orderSubFirst.instructors.find(
+      (i) => i.instructorName === "Nguyễn Khánh Phụng Anh"
+    );
+    assert.ok(instA && instB);
+    assert.equal(instA.totalClasses, 1);
+    assert.equal(instB.totalClasses, 1);
+    assert.deepEqual(
+      instA.classCodes,
+      ["VT-CSI03"],
+      "[P3-02] Completed 1-off subbed session must NOT be appended to owned-first classCodes (N+1 mismatch)"
+    );
+    assert.deepEqual(
+      instB.classCodes,
+      ["VT-CSI03"],
+      "[P3-02] classCodes must be identical regardless of input iteration order"
+    );
+    assert.equal(instA.zaloReminderText, instB.zaloReminderText);
+    assert.equal(instA.missingWeeklyOpsClasses, instB.missingWeeklyOpsClasses);
   }
   console.log("✅ [ROT-05] PASSED!");
 
@@ -1500,13 +1656,25 @@ async function runTests() {
           pageErrors.push(`[${theme}] ${err.message}`);
         });
 
-        // 1) Dashboard `/`
-        await page.goto(`${baseUrl}/`, { waitUntil: "domcontentloaded", timeout: 45000 });
+        // 1) Dashboard `/` — [P3-01] waitUntil:"load" + wait for React hydration before clicking interactive controls
+        await page.goto(`${baseUrl}/`, { waitUntil: "load", timeout: 45000 });
         await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
         await page.waitForSelector('[data-testid="other-teacher-badge-VT-JSA15"]', {
           timeout: 25000,
         });
-        await page.waitForTimeout(300);
+        await page.waitForFunction(
+          () => {
+            const btn = document.querySelector('[data-testid="role-menu-btn-VT-JSA15"]');
+            return Boolean(
+              btn &&
+                Object.keys(btn).some(
+                  (k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$")
+                )
+            );
+          },
+          { timeout: 25000 }
+        );
+        await page.waitForTimeout(200);
 
         const dashOverflow = await page.evaluate(
           () => document.documentElement.scrollWidth - window.innerWidth
@@ -1590,15 +1758,27 @@ async function runTests() {
           });
         }
 
-        // 2) `/admin-center` Tab 1 badge check
+        // 2) `/admin-center` Tab 1 badge check — [P3-01] waitUntil:"load" + hydration wait
         await page.goto(`${baseUrl}/admin-center`, {
-          waitUntil: "domcontentloaded",
+          waitUntil: "load",
           timeout: 45000,
         });
         await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
         await page.waitForSelector('[data-testid="admin-session-teacher-VT-JSA15"]', {
           timeout: 25000,
         });
+        await page.waitForFunction(
+          () => {
+            const el = document.querySelector('[data-testid="admin-session-teacher-VT-JSA15"]');
+            return Boolean(
+              el &&
+                Object.keys(el).some(
+                  (k) => k.startsWith("__reactProps$") || k.startsWith("__reactFiber$")
+                )
+            );
+          },
+          { timeout: 25000 }
+        );
         const adminBadgeText = await page
           .locator('[data-testid="admin-session-teacher-VT-JSA15"]')
           .textContent();
