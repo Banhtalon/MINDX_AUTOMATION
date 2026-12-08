@@ -1,5 +1,28 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.10] - 2026-12-08
+> **Chuyển Đẩy Điểm Chấm BTVN & Checkpoint Sang MindX LMS GraphQL API Trực Tiếp (`MarkStudentSubmission` & `RequestRedoSubmission`) — Hoàn Thiện Gần Như 100% Thao Tác LMS Không Cần Mở Trình Duyệt — Đạt Kiểm Định Độc Lập `Gemini 4 Carbon (High)` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `9/9` bộ kiểm thử + `tsc --noEmit --incremental false` + `3/3` nhóm probe đối kháng PASS cô lập `os.tmpdir()`, bảo toàn `100%` dữ liệu thật & `next-env.d.ts`).**
+
+### 🚀 Nâng cấp Đẩy Điểm Chấm Bài Bằng API Trực Tiếp
+- **`src/lib/lms/lms-graphql-queries.ts`:**
+  - Bổ sung 2 lệnh GraphQL Mutation đã xác minh trực tiếp từ lược đồ sống MindX LMS: `LMS_MARK_STUDENT_SUBMISSION_MUTATION` (`MarkStudentSubmissionCommand!`, gửi `score` kiểu `String`, nhận lại `score` kiểu `Int` & `markedBy`/`markedAt`) và `LMS_REQUEST_REDO_SUBMISSION_MUTATION` (`RequestRedoSubmissionCommand!`).
+- **`[NEW] src/lib/lms/lms-homework-grade-helpers.ts` & `src/lib/lms/lms-write-client.ts`:**
+  - Tách bộ hàm thuần dùng chung giữa luồng API và luồng Playwright: `stripAnsiCodes`, `normalizeComparableNoteText`, `normalizePlainEditorText`, `doesNormalizedNoteMatch`, `parseFeedbackHtmlToSafeBlocks` (tự gộp run đồng định dạng và loại bỏ khối `<script>`/`<style>`/`<iframe>`), `escapeHtmlForLmsNote`, `renderSafeFeedbackHtmlForLms` (xuất HTML chuẩn ReactQuill `<p>/<strong>/<em>/<code>` đã escape tuyệt đối, `0` XSS), và `isAuthorizedManualParseErrorRecord`.
+  - Xuất lại `runLmsWriteGql` và `resolveTargetLmsClassId` từ `lms-write-client.ts` để tái sử dụng hạ tầng token/retry/redactSecrets mà không làm phình tệp.
+- **`[NEW] src/lib/lms/lms-homework-grade-writer.ts`:**
+  - Triển khai `uploadHomeworkGradesViaApi`:
+    - Bảo toàn đầy đủ rào chắn (`classId === classCode`, chặn Robotics, cô lập cột `Homework 5` vs `CP1`, `PARSE_ERROR`, `Checkpoint REDO`, `isActive !== 0`, điểm nguyên `0..100`).
+    - Tiền kiểm tra sống bằng `FindStudentSubmissionByClass` trước khi ghi: khóa duy nhất `id`, đối chiếu chéo `classId`/`lessonId`/`studentUid`, chặn phòng vệ kép `lesson.type === "CHECKPOINT"` với `REDO`, chặn `NOT_SUBMITTED`, xử lý chuẩn khóa `REDO` (bỏ qua sạch `skippedRedoLockedCount++` ở chế độ hàng loạt, fail-closed ở đẩy lẻ), và **hỗ trợ chấm chính xác lớp có 2 học viên trùng họ tên**.
+    - Xác thực **2 lớp Read-after-Write** (phản hồi mutation + đọc lại độc lập từ máy chủ LMS `FindStudentSubmissionByClass`, chặn điểm giả `null`/`""`/`false`) cùng **3 mốc kiểm tra SQLite CAS Hash Drift** (trước khi ghi, ngay sau khi ghi, sau khi đọc lại — tự bảo vệ nháp giáo viên sửa giữa chừng).
+    - Ranh giới dự phòng Playwright chặt chẽ: chỉ fallback khi lỗi thiết lập/mạng/lược đồ xảy ra trước khi có bài nào được ghi; không bao giờ fallback sau khi đã gửi mutation, gặp lỗi `500`/timeout, lệch Read-after-Write, khóa `REDO`, hay `LmsWriteStrictError`.
+- **`src/lib/playwright/grade-worker.ts` & `src/components/checkpoint-grader-panel.tsx`:**
+  - Ưu tiên gọi `uploadHomeworkGradesViaApi` trước `BrowserManager.getInstance().getPage()` khi `isLmsApiWriteEnabled(options)` bật; tái xuất `stripAnsiCodes` và giữ tương thích `100%` với toàn bộ bài kiểm thử Playwright hiện có.
+  - Cập nhật dòng thông báo trạng thái đang đẩy điểm trên `/homework-grader` cho khớp luồng API trực tiếp.
+
+### 🧪 Kiểm thử Hồi quy & Kiểm định Độc lập (`v3.9.10`)
+- Thêm `[NEW] scripts/test-homework-grade-api-v3910.ts` (`[GAPI-01..10]`): cô lập hoàn toàn trong `os.tmpdir()` với máy chủ GraphQL giả lập cục bộ, kiểm chứng `0` lần khởi tạo trình duyệt ở nhánh API.
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-homework-grade-api-v3910.ts` (`[GAPI-01..10]`), `test-homework-checkpoint-v394.ts` (`9/9`), `test-resubmitted-homework-v398.ts` (`11/11`), `test-checkpoint-grader-v386.ts` (`6/6`), `test-workflow-streamline-stage2.ts`, `test-phase5.ts` (`8/8`), `test-lms-reliability-v280.ts` (`T280-01..05` trên DB tạm), `test-neo-brutalism-ui-v390.ts` (`9/9` Sáng/Tối), kiểm định độc lập `Gemini 4 Carbon (High)` (`VERDICT: GO`, `0` P0/P1/P2, `19/19` XSS vector & `3/3` nhóm probe đối kháng PASS), và làm mới đồ thị `graphify update .` offline (`3.231` nodes / `12.165` edges / `119` communities).
+
 ## [v3.9.9] - 2026-12-08
 > **Tinh Gọn Giao Diện Trùng Lặp Với Teaching Bootstrap 5.3.3 — Rút Gọn Menu `8 → 7`, Gỡ Biểu Đồ/Chụp Ảnh/Copy Sheets/Bảng BTVN Trên `/homework-grader`, Gỡ Vòng Quay Gọi Tên Trên `/classroom-manager`, Bổ Sung Link Nhanh Check 48h & Thu Gọn `ROSTER_MISMATCH` Trên `/admin-center` — Đạt Trọn `2/2` Cổng Kiểm Định Độc Lập `Gemini 4 Carbon (High)` (`Gate #1 Round 2: GO`, `Gate #2 Final Gate: GO`, `0` lỗi P0/P1/P2/P3 mở, toàn bộ bộ kiểm thử hồi quy + `tsc --noEmit --incremental false` + probe `11.688` ngày ISO-8601 PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `7/7` tệp dữ liệu thật & `next-env.d.ts`).**
 

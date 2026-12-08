@@ -15,18 +15,28 @@ import {
 import { getLmsClassIdsMap } from "../db/json-config";
 import { normalizeVietnameseName } from "../utils/vietnamese-match";
 import {
-  decodeHtmlEntitiesSinglePass,
-  normalizePlainTextForEval,
-  normalizeRawPlainTextForEval,
-  stripLmsHtmlToDisplayLines,
-} from "../lms/html-text-normalizer";
-import {
   getCheckpointStageFromSessionNumber,
   isDedicatedCheckpointColumn,
   resolveTargetMatrixColumn,
   stripMindxUploadTimestampPrefix,
 } from "../checkpoint/checkpoint-column-resolver";
 import { isQueueStoppedError, lmsHttpClient } from "../lms/lms-http-client";
+import {
+  isLmsApiWriteEnabled,
+  isRecoverableLmsApiWriteError,
+} from "../lms/lms-write-client";
+import {
+  doesNormalizedNoteMatch,
+  isAuthorizedManualParseErrorRecord,
+  normalizeComparableNoteText,
+  normalizePlainEditorText,
+  parseFeedbackHtmlToSafeBlocks,
+  stripAnsiCodes,
+  type SafeNoteRun,
+} from "../lms/lms-homework-grade-helpers";
+import { uploadHomeworkGradesViaApi } from "../lms/lms-homework-grade-writer";
+
+export { stripAnsiCodes };
 
 export interface GradeWorkerOptions {
   classId: string;
@@ -35,6 +45,12 @@ export interface GradeWorkerOptions {
   lessonId?: string;
   lessonKind?: "CHECKPOINT" | "HOMEWORK";
   submissionId?: string; // Optional: save only 1 specific submission
+  preferApiWrite?: boolean;
+  forcePlaywright?: boolean;
+  graphqlEndpoint?: string;
+  authTokenOverride?: string;
+  lmsClassIdOverride?: string;
+  markedByOverride?: string;
 }
 
 export interface GradeWorkerItemResult {
@@ -60,10 +76,6 @@ export interface GradeWorkerBatchResult {
   results: GradeWorkerItemResult[];
 }
 
-export function stripAnsiCodes(text: string): string {
-  return String(text || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-}
-
 function stripHtmlToComparableText(raw?: string | null): string {
   if (!raw) return "";
   return String(raw)
@@ -74,103 +86,6 @@ function stripHtmlToComparableText(raw?: string | null): string {
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-}
-
-function normalizeComparableNoteText(raw?: string | null): string {
-  if (!raw) return "";
-  return stripLmsHtmlToDisplayLines(raw)
-    .normalize("NFC")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter((line) => line.length > 0)
-    .join("\n");
-}
-
-function normalizePlainEditorText(raw?: string | null): string {
-  if (!raw) return "";
-  return String(raw)
-    .replace(/[\u200B\uFEFF]/g, "")
-    .normalize("NFC")
-    .replace(/\u00A0/g, " ")
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter((line) => line.length > 0)
-    .join("\n");
-}
-
-function doesNormalizedNoteMatch(params: {
-  actualRaw: string;
-  expectedHtml: string;
-  expectedPlainLines: string;
-  actualIsPlainEditorText: boolean;
-}): boolean {
-  const expectedCompact = normalizePlainTextForEval(params.expectedHtml);
-  if (!expectedCompact || !params.expectedPlainLines) return false;
-  if (params.actualIsPlainEditorText) {
-    const actualLines = normalizePlainEditorText(params.actualRaw);
-    if (actualLines === params.expectedPlainLines) return true;
-    return normalizeRawPlainTextForEval(params.actualRaw) === expectedCompact;
-  }
-  const actualLines = normalizeComparableNoteText(params.actualRaw);
-  if (actualLines === params.expectedPlainLines) return true;
-  return normalizePlainTextForEval(params.actualRaw) === expectedCompact;
-}
-
-interface SafeNoteRun {
-  text: string;
-  bold?: boolean;
-  italic?: boolean;
-  code?: boolean;
-}
-
-function parseFeedbackHtmlToSafeBlocks(rawHtml?: string | null): SafeNoteRun[][] {
-  const src = String(rawHtml || "").trim();
-  if (!src) return [];
-  const blockNormalized = src
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<\s*br\s*\/?>/gi, "\n")
-    .replace(/<\s*(p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, "\n")
-    .replace(/<\/\s*(p|div|li|tr|h[1-6]|blockquote|ul|ol)\s*>/gi, "\n");
-  const rawLines = blockNormalized
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-
-  const blocks: SafeNoteRun[][] = [];
-  for (const line of rawLines) {
-    const runs: SafeNoteRun[] = [];
-    let bold = false;
-    let italic = false;
-    let code = false;
-    const tokenRegex = /<(\/?)(strong|b|em|i|code)\b[^>]*>|([^<]+|<(?![a-zA-Z/!]))|<[^>]+>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRegex.exec(line)) !== null) {
-      if (m[2]) {
-        const closing = m[1] === "/";
-        const tag = m[2].toLowerCase();
-        if (tag === "strong" || tag === "b") bold = !closing;
-        else if (tag === "em" || tag === "i") italic = !closing;
-        else if (tag === "code") code = !closing;
-      } else if (m[3]) {
-        const txt = decodeHtmlEntitiesSinglePass(m[3])
-          .replace(/[\u200B\uFEFF]/g, "")
-          .replace(/[ \t]+/g, " ");
-        if (txt) {
-          runs.push({ text: txt, bold, italic, code });
-        }
-      }
-    }
-    const lineJoined = runs
-      .map((r) => r.text)
-      .join("")
-      .trim();
-    if (lineJoined.length > 0) {
-      blocks.push(runs);
-    }
-  }
-  return blocks;
 }
 
 export class HomeworkGradeWorker {
@@ -425,6 +340,39 @@ export class HomeworkGradeWorker {
       };
     }
 
+    // Pure-Node LMS GraphQL Write API first (`MarkStudentSubmission` & `RequestRedoSubmission`)
+    // with 2-layer Read-after-Write, CAS guards, and safe Playwright fallback ONLY on pre-mutation setup errors
+    if (isLmsApiWriteEnabled(options)) {
+      try {
+        return await uploadHomeworkGradesViaApi(options);
+      } catch (apiErr) {
+        if (!isRecoverableLmsApiWriteError(apiErr)) {
+          const strictMsg = stripAnsiCodes(
+            apiErr instanceof Error ? apiErr.message : String(apiErr)
+          );
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_HOMEWORK_GRADES",
+            classId,
+            sessionId,
+            level: "ERROR",
+            message: `[LMS API Write Error] ${strictMsg}`,
+          });
+          throw apiErr;
+        }
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          level: "WARN",
+          message: `[LMS API Write -> Fallback Playwright] ${stripAnsiCodes(
+            apiErr instanceof Error ? apiErr.message : String(apiErr)
+          )}`,
+        });
+      }
+    }
+
     const browserManager = BrowserManager.getInstance();
     const page = await browserManager.getPage();
     const interceptor = createNetworkInterceptor(page);
@@ -613,42 +561,7 @@ export class HomeworkGradeWorker {
 
           // Guardrail A: Reject PARSE_ERROR submissions unless explicitly manual-graded & approved by teacher
           if (freshRecord.parseStatus === "PARSE_ERROR") {
-            let parsedCriteria: any[] = [];
-            try {
-              const rawParsed = JSON.parse(freshRecord.criteriaGradesJson || "[]");
-              if (Array.isArray(rawParsed)) parsedCriteria = rawParsed;
-            } catch {
-              parsedCriteria = [];
-            }
-            const manualAuditMarker = parsedCriteria.find(
-              (c: any) =>
-                c &&
-                typeof c === "object" &&
-                c.criterionId === "MANUAL_PARSE_ERROR_GRADE" &&
-                Number.isFinite(Number(c.earnedPoints))
-            );
-            const hasValidManualOverride =
-              typeof freshRecord.teacherOverrideScore === "number" &&
-              Number.isFinite(freshRecord.teacherOverrideScore) &&
-              Number.isInteger(freshRecord.teacherOverrideScore) &&
-              freshRecord.teacherOverrideScore !== null &&
-              freshRecord.teacherOverrideScore >= 0 &&
-              freshRecord.teacherOverrideScore <= 100 &&
-              Boolean(manualAuditMarker) &&
-              Number(manualAuditMarker.earnedPoints) === freshRecord.teacherOverrideScore;
-            const hasValidManualFeedback =
-              normalizeComparableNoteText(freshRecord.feedbackHtml).length >= 10;
-            const isValidStatusForManualPush =
-              freshRecord.status === "APPROVED" ||
-              (freshRecord.status === "FAILED" && Boolean(freshRecord.contentHash));
-            const isAuthorizedManualParseError =
-              isValidStatusForManualPush &&
-              verifyHomeworkContentIntegrity(freshRecord) &&
-              hasValidManualOverride &&
-              hasValidManualFeedback &&
-              decision === "GRADE";
-
-            if (!isAuthorizedManualParseError) {
+            if (!isAuthorizedManualParseErrorRecord(freshRecord, decision)) {
               throw new Error(
                 `Bài nộp '${subId}' đang ở trạng thái PARSE_ERROR, cấm tự động ghi điểm hoặc yêu cầu làm lại lên LMS.`
               );

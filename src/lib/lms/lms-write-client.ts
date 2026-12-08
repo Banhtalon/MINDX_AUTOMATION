@@ -477,7 +477,7 @@ function normalizeEndpointUrl(url: string): string {
   return String(url || "").trim().replace(/\/+$/, "").toLowerCase();
 }
 
-async function runLmsWriteGql<T = any>(params: {
+export async function runLmsWriteGql<T = any>(params: {
   query: string;
   variables?: Record<string, unknown>;
   operationName: string;
@@ -565,7 +565,7 @@ async function runLmsWriteGql<T = any>(params: {
   return parsed.data as T;
 }
 
-async function resolveTargetLmsClassId(params: {
+export async function resolveTargetLmsClassId(params: {
   classId: string;
   lmsClassIdOverride?: string;
   graphqlEndpoint?: string;

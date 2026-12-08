@@ -1024,3 +1024,47 @@ export const LMS_UPDATE_STUDENT_LETTERS_MUTATION = `
     }
   }
 `;
+
+export const LMS_MARK_STUDENT_SUBMISSION_MUTATION = `
+  mutation MarkStudentSubmission($payload: MarkStudentSubmissionCommand!) {
+    studentHomework {
+      markStudentSubmission(payload: $payload) {
+        id
+        studentUid
+        studentOriginalId
+        classId
+        lessonId
+        status
+        type
+        category
+        score
+        note
+        markedBy
+        markedAt
+        submittedCount
+      }
+    }
+  }
+`;
+
+export const LMS_REQUEST_REDO_SUBMISSION_MUTATION = `
+  mutation RequestRedoSubmission($payload: RequestRedoSubmissionCommand!) {
+    studentHomework {
+      requestRedoSubmission(payload: $payload) {
+        id
+        studentUid
+        studentOriginalId
+        classId
+        lessonId
+        status
+        type
+        category
+        score
+        note
+        markedBy
+        markedAt
+        submittedCount
+      }
+    }
+  }
+`;

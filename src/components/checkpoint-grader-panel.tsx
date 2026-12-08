@@ -1444,7 +1444,7 @@ export default function CheckpointGraderPanel({
     }
     setBanner({
       type: "info",
-      text: "Đang mở Tab Chấm bài (#tab-3) trên LMS, điền điểm số nguyên + nhận xét và đối chiếu Read-after-Write...",
+      text: "Đang đẩy điểm & nhận xét lên MindX LMS qua API trực tiếp và đối chiếu Read-after-Write...",
     });
     try {
       const res = await fetch("/api/homework-grader/save-lms", {
