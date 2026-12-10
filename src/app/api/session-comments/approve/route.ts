@@ -14,7 +14,7 @@ import {
   hasCompleteCompetencyScoresForClassPure,
   isLegoRoboticsClassCodePure,
   mergeCheckpointStudentData,
-  normalizeScoreToScale5,
+  normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
@@ -55,8 +55,8 @@ const safeUpsertCpHeaderAp =
 const safeComputeCheckpointAp =
   typeof computeCheckpointDataForSession === "function" ? computeCheckpointDataForSession : null;
 const safeNormalizeScoreAp =
-  typeof normalizeScoreToScale5 === "function"
-    ? normalizeScoreToScale5
+  typeof normalizeCheckpointAutoScaleTo5 === "function"
+    ? normalizeCheckpointAutoScaleTo5
     : (v: any) =>
         v === null || v === undefined || v === "" || typeof v === "boolean"
           ? null

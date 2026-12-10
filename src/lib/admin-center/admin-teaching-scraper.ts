@@ -1,5 +1,6 @@
 import { getDynamicAdminConfig } from "../config";
 import { isRoboticsClassCode } from "../db/sqlite";
+import { decodeHtmlEntitiesSinglePass } from "../lms/html-text-normalizer";
 import { sanitizeErrorMessage } from "../security/secret-redactor";
 import {
   LiveTeachingHttpTransport,
@@ -91,43 +92,7 @@ export interface AdminTeachingCampusSnapshot {
   fetchWarnings: string[];
 }
 
-export function decodeHtmlEntitiesSinglePass(raw: string): string {
-  return String(raw || "").replace(
-    /&(?:quot|apos|#39|#039|lt|gt|amp|nbsp|#(\d+)|#x([0-9a-f]+));/gi,
-    (match, dec, hex) => {
-      if (dec) {
-        const cp = Number.parseInt(dec, 10);
-        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
-          ? String.fromCodePoint(cp)
-          : match;
-      }
-      if (hex) {
-        const cp = Number.parseInt(hex, 16);
-        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
-          ? String.fromCodePoint(cp)
-          : match;
-      }
-      switch (match.toLowerCase()) {
-        case "&quot;":
-          return '"';
-        case "&apos;":
-        case "&#39;":
-        case "&#039;":
-          return "'";
-        case "&lt;":
-          return "<";
-        case "&gt;":
-          return ">";
-        case "&amp;":
-          return "&";
-        case "&nbsp;":
-          return " ";
-        default:
-          return match;
-      }
-    }
-  );
-}
+export { decodeHtmlEntitiesSinglePass };
 
 function decodeHtmlEntities(raw: string): string {
   return decodeHtmlEntitiesSinglePass(raw).replace(/\s+/g, " ").trim();

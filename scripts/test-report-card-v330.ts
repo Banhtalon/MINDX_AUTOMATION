@@ -3101,18 +3101,8 @@ async function runTests() {
     // [RC-06] Stage 4: TeachingReportCardView UI, Client Boundary Security & Streamlining
     // =========================================================================
     console.log("\n👉 [RC-06] Testing Stage 4 UI (TeachingReportCardView, /homework-grader, /syllabus-config, / & top-navbar)...");
-    const { sanitizeReportCardTsvCell } = await import(
-      "../src/components/teaching-report-card-view"
-    );
 
-    // 1. Verify TSV formula-injection guard
-    assert.equal(sanitizeReportCardTsvCell("=SUM(A1:A5)"), "'=SUM(A1:A5)");
-    assert.equal(sanitizeReportCardTsvCell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
-    assert.equal(sanitizeReportCardTsvCell("-10+20"), "'-10+20");
-    assert.equal(sanitizeReportCardTsvCell("@HYPERLINK(\"http://evil\")"), "'@HYPERLINK(\"http://evil\")");
-    assert.equal(sanitizeReportCardTsvCell("Nguyễn\tAn\nBình"), "Nguyễn An Bình");
-
-    // 2. Verify Client Component security boundaries across all modified UI files
+    // 1. Verify Client Component security boundaries across all modified UI files
     const clientUiFiles = [
       "src/components/teaching-report-card-view.tsx",
       "src/app/homework-grader/page.tsx",

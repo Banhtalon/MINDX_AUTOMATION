@@ -28,13 +28,6 @@ async function main() {
     normalizeScoreToScale5,
     round2,
   } = await import("../src/lib/report-card/report-card-calculator");
-  const {
-    formatCellForExport,
-    sanitizeSpreadsheetCell,
-  } = await import("../src/lib/report-card/export-cell-formatter");
-  const exportRouteFormatCell = formatCellForExport;
-  const exportRouteSanitizeCell = sanitizeSpreadsheetCell;
-  const { GET: exportGET } = await import("../src/app/api/homework-grader/export/route");
   const { GET: scoresGET } = await import("../src/app/api/homework-grader/scores/route");
   const {
     GET: reportCardGET,
@@ -906,30 +899,21 @@ async function main() {
   console.log("✅ [S4-T2] PASSED!");
 
   // =========================================================================
-  // [S4-T3] Unified Cell Formatter (Excel/CSV Export vs Google Sheets TSV)
+  // [S4-T3] Legacy Excel/CSV Export Retired in v3.9.11 (Scores & Report Card Intact)
   // =========================================================================
-  console.log("[S4-T3] Testing unified formatCellForExport across Excel/CSV and TSV...");
+  console.log("[S4-T3] Verifying retired export route/formatter and active score matrix persistence...");
   {
-    const sampleCells = [
-      { status: "GRADED" as const, score: 95, quizScore: 80 },
-      { status: "GRADED" as const, score: 0, quizScore: 100 },
-      { status: "SUBMITTED_UNGRADED" as const, score: null, quizScore: 70 },
-      { status: "REDO_REQUESTED" as const, score: null, quizScore: 60 },
-      { status: "NOT_SUBMITTED" as const, score: null, quizScore: null },
-      undefined,
-    ];
-    for (const mode of ["both", "practice", "quiz"] as const) {
-      for (const cell of sampleCells) {
-        assert.equal(
-          exportRouteFormatCell(cell as any, mode),
-          formatCellForExport(cell as any, mode),
-          `export/route.ts and export-cell-formatter.ts must match for mode=${mode}`
-        );
-      }
-    }
-    assert.equal(exportRouteSanitizeCell("=SUM(A1:A2)"), sanitizeSpreadsheetCell("=SUM(A1:A2)"));
+    assert.equal(
+      fs.existsSync(path.join(process.cwd(), "src/app/api/homework-grader/export/route.ts")),
+      false,
+      "Legacy /api/homework-grader/export route must be retired in v3.9.11"
+    );
+    assert.equal(
+      fs.existsSync(path.join(process.cwd(), "src/lib/report-card/export-cell-formatter.ts")),
+      false,
+      "Legacy export-cell-formatter.ts must be retired in v3.9.11"
+    );
 
-    // Verify export route produces valid CSV with unified formatter
     const classId = "VT-C4K-S4C";
     scoreMatrixRepo.save(classId, {
       success: true,
@@ -974,15 +958,13 @@ async function main() {
       scrapedAt: "2026-10-30T08:00:00.000Z",
     });
 
-    const csvRes = await exportGET(
-      makeLocalReq(`/api/homework-grader/export?classId=${classId}&format=csv&mode=both`)
+    const scoresRes = await scoresGET(
+      makeLocalReq(`/api/homework-grader/scores?classId=${classId}`)
     );
-    assert.equal(csvRes.status, 200);
-    const csvText = await csvRes.text();
-    assert.ok(
-      csvText.includes("Chưa chấm (Quiz: 85)"),
-      "CSV export must format SUBMITTED_UNGRADED + Quiz using unified formatter"
-    );
+    assert.equal(scoresRes.status, 200);
+    const scoresJson = await scoresRes.json();
+    assert.equal(scoresJson.success, true);
+    assert.equal(scoresJson.data?.matrix?.rows?.[0]?.cells?.C1?.quizScore, 85);
   }
   console.log("✅ [S4-T3] PASSED!");
 

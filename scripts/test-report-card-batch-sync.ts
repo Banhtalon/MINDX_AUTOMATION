@@ -669,16 +669,6 @@ async function main() {
         `homework-grader/page.tsx must NEVER reference ${badToken}`
       );
     }
-    const { sanitizeReportCardTsvCell } = await import(
-      "../src/components/teaching-report-card-view"
-    );
-    const { sanitizeSpreadsheetCell } = await import(
-      "../src/lib/report-card/export-cell-formatter"
-    );
-    assert.equal(typeof sanitizeReportCardTsvCell, "function");
-    assert.equal(typeof sanitizeSpreadsheetCell, "function");
-    assert.equal(sanitizeReportCardTsvCell("=1+1"), "'=1+1");
-    assert.equal(sanitizeSpreadsheetCell("=1+1"), "'=1+1");
 
     console.log("=== BS-08: Headless Chromium Real Component E2E (Hero Button, Live Progress, Stop & Retry) ===");
     const { createRequire } = await import("node:module");

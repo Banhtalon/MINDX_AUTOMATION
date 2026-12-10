@@ -198,5 +198,43 @@
         "expectedSnippetOrConcept": "df.groupby('Make')['Price'].mean(), idxmax() -> BMW ($22,000)"
       }
     ]
+  },
+  {
+    "rubricId": "PTI_SESSION_05",
+    "courseCode": "PTI",
+    "sessionNumber": 5,
+    "assignmentTitle": "Bài kiểm tra định kỳ lần 1 (Checkpoint 1)",
+    "assignmentPrompt": "Thiết kế phần mềm quản lý bài tập về nhà sử dụng Lập trình hướng đối tượng (OOP) trong Python. Đề bài gồm 5 phần chính: 1. Xây dựng lớp Homework với các thuộc tính name, priority, completed. 2. Xây dựng lớp HomeworkList với phương thức khởi tạo và add_item. 3. Sử dụng code mẫu cho sẵn hoặc tự cài đặt đúng các lớp Homework và HomeworkList. 4. Tạo danh sách đối tượng gồm 3 bài tập cụ thể: 'Lập trình App Producer' (Cao, Chưa hoàn thành), 'Làm văn' (Trung bình, Đã hoàn thành), 'Lập trình Gamemaker' (Thấp, Chưa hoàn thành). 5. Viết hàm all_finished kiểm tra xem tất cả các bài tập đã hoàn thành hay chưa; nếu chưa, in ra tên các bài tập chưa hoàn thành, nếu rồi, in ra 'All finished'.",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Xây dựng và sử dụng đúng lớp Homework",
+        "maxPoints": 20,
+        "description": "Học sinh xây dựng (hoặc sử dụng đúng) lớp Homework với phương thức __init__ nhận đủ 3 tham số name, priority, completed (có giá trị mặc định là False). Khởi tạo đúng các thuộc tính của đối tượng.",
+        "expectedSnippetOrConcept": "class Homework:\n    def __init__(self, name, priority, completed=False):\n        self.name = name\n        self.priority = priority\n        self.completed = completed"
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Xây dựng và sử dụng đúng lớp HomeworkList",
+        "maxPoints": 20,
+        "description": "Học sinh xây dựng (hoặc sử dụng đúng) lớp HomeworkList chứa danh sách các bài tập (items) và phương thức add_item(self, item) để thêm phần tử vào danh sách.",
+        "expectedSnippetOrConcept": "class HomeworkList:\n    def __init__(self):\n        self.items = []\n    def add_item(self, item):\n        self.items.append(item)"
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Khởi tạo danh sách đối tượng bài tập chính xác",
+        "maxPoints": 30,
+        "description": "Học sinh tạo một đối tượng thuộc lớp HomeworkList và thêm chính xác 3 bài tập theo yêu cầu đề bài: Bài 1 ('Lập trình App Producer', Cao, False), Bài 2 ('Làm văn', Trung bình, True), Bài 3 ('Lập trình Gamemaker', Thấp, False). Trừ điểm nếu sai tên, sai mức độ ưu tiên hoặc sai trạng thái.",
+        "expectedSnippetOrConcept": "hw_list = HomeworkList()\nhw_list.add_item(Homework('Lập trình App Producer', 3, False))\nhw_list.add_item(Homework('Làm văn', 2, True))\nhw_list.add_item(Homework('Lập trình Gamemaker', 1, False))"
+      },
+      {
+        "criterionId": "CRIT_04",
+        "name": "Viết hàm kiểm tra all_finished và xuất output chuẩn",
+        "maxPoints": 30,
+        "description": "Viết hàm all_finished(homework_list) duyệt qua danh sách bài tập. Nếu có bài tập chưa hoàn thành (completed == False), in ra tên bài tập đó. Nếu tất cả đã hoàn thành, in ra chính xác dòng chữ 'All finished'. Đảm bảo output rõ ràng, đúng format yêu cầu.",
+        "expectedSnippetOrConcept": "def all_finished(hw_list):\n    all_done = True\n    for item in hw_list.items:\n        if not item.completed:\n            print(item.name)\n            all_done = False\n    if all_done:\n        print('All finished')"
+      }
+    ]
   }
 ]

@@ -7,8 +7,7 @@ import { stripTypeScriptTypes } from "node:module";
 import Database from "better-sqlite3";
 import * as XLSX from "xlsx";
 import { ScoreScraper } from "../src/lib/playwright/scrape-scores";
-import { GET as exportGET } from "../src/app/api/homework-grader/export/route";
-import { ZaloBroadcastGenerator } from "../src/lib/zalo/broadcast-generator";
+import { buildAutoZaloBroadcastText } from "../src/lib/zalo/zalo-summary";
 import { CommentGenerator } from "../src/lib/gemini/comment-generator";
 import { getQuickTags } from "../src/lib/db/json-config";
 import { assertPathAllowed } from "../src/lib/security/path-allowlist";
@@ -21,18 +20,6 @@ function transpileForVm(filePath: string): string {
     .replace(/\bexport\s+/g, "");
 }
 
-const exportHelpersCtx = vm.createContext({ XLSX, NextResponse: Response, URL, console });
-vm.runInContext(
-  transpileForVm("src/app/api/homework-grader/export/route.ts") +
-    "\nglobalThis.out = { formatCellForExport, sanitizeSpreadsheetCell };",
-  exportHelpersCtx
-);
-const { formatCellForExport, sanitizeSpreadsheetCell } = exportHelpersCtx.out as {
-  formatCellForExport: (cell?: any, mode?: "both" | "practice" | "quiz") => string | number;
-  sanitizeSpreadsheetCell: (value: string | number) => string | number;
-};
-
-import { sanitizeReportCardTsvCell as sanitizeTsvCell } from "../src/components/teaching-report-card-view";
 import { stripHtmlTagsToPlainText as htmlToPlainText } from "../src/lib/lms/html-text-normalizer";
 import os from "node:os";
 import { closeDb } from "../src/lib/db/sqlite";
@@ -162,6 +149,8 @@ async function runTests() {
         switchDrawerTab: async () => {},
       },
       SELECTORS: { tabs: { grading: ["Chấm bài"] } },
+      isRoboticsClassCode: () => false,
+      isLegoRoboticsClassCode: () => false,
       getDb: () => ({
         exec() {},
         prepare: () => ({
@@ -566,48 +555,29 @@ async function runTests() {
   console.log("   [PASS] Findings #3, #4, #12 ClassSyncer");
 
   // ---------------------------------------------------------------------------
-  // 5. Findings #9, #11: Export & TSV sanitization + Quiz column consistency
+  // 5. Finding #6: HTML-to-plain-text sanitization (legacy export/TSV retired in v3.9.11)
   // ---------------------------------------------------------------------------
-  console.log("5. Testing Findings #9, #11: Export & TSV formula/delimiter sanitization...");
-  assert.equal(sanitizeSpreadsheetCell("=1+1"), "'=1+1");
-  assert.equal(sanitizeSpreadsheetCell("  +SUM(A1:A2)"), "'  +SUM(A1:A2)");
-  assert.equal(sanitizeTsvCell("Nguyễn \"An\",\nBình\tC"), 'Nguyễn "An", Bình C');
-  assert.equal(sanitizeTsvCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
-
-  // Format cell consistency across GRADED, SUBMITTED_UNGRADED, NOT_SUBMITTED, REDO_REQUESTED with Quiz score
-  const ungradedWithQuiz: any = {
-    columnId: "C1",
-    sessionNumber: 1,
-    status: "SUBMITTED_UNGRADED",
-    score: null,
-    quizScore: 85,
-    maxScore: 100,
-    rawText: "Chưa chấm",
-  };
-  assert.equal(formatCellForExport(ungradedWithQuiz, "both"), "Chưa chấm (Quiz: 85)");
-  assert.equal(formatCellForExport(ungradedWithQuiz, "practice"), "Chưa chấm");
-  assert.equal(formatCellForExport(ungradedWithQuiz, "quiz"), 85);
-
+  console.log("5. Testing Finding #6: HTML-to-plain-text XSS sanitization...");
   const plainNote = htmlToPlainText('<p>Giỏi lắm<br><img src=x onerror="alert(1)"></p><p>Cố gắng nhé</p>');
   assert.equal(plainNote.includes("<img"), false, "Không được giữ thẻ HTML thô gây XSS");
   assert.equal(plainNote.includes("Giỏi lắm"), true);
-  console.log("   [PASS] Findings #6, #9, #11 Export/TSV/HTML sanitization");
+  console.log("   [PASS] Finding #6 HTML sanitization");
 
   // ---------------------------------------------------------------------------
-  // 6. Findings #12, #13, #14: ZaloBroadcastGenerator, CommentGenerator, Path Allowlist
+  // 6. Findings #12, #13, #14: Zalo Summary, CommentGenerator, Path Allowlist
   // ---------------------------------------------------------------------------
   console.log("6. Testing Findings #12, #13, #14: Zalo, CommentGenerator & Path Allowlist...");
-  const pythonZalo = ZaloBroadcastGenerator.generate({
+  const pythonZaloText = buildAutoZaloBroadcastText({
     classCode: "VT-C4K-PTA13",
     sessionNumber: 2,
   });
   assert.equal(
-    /GML|GameMaker|Room/i.test(pythonZalo.renderedText),
+    /GML|GameMaker|Room/i.test(pythonZaloText),
     false,
     "Lớp Python (PTA) không được xuất hiện nội dung GML/GameMaker/Room"
   );
   assert.equal(
-    /18h00-20h00 Chủ nhật/i.test(pythonZalo.renderedText),
+    /18h00-20h00 Chủ nhật/i.test(pythonZaloText),
     false,
     "Không được mặc định cứng lịch Chủ nhật khi chưa biết lịch học"
   );

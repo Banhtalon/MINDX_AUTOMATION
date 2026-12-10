@@ -159,10 +159,10 @@ async function main() {
     ]) {
       assert.equal(rcSrc.includes(forbidden), false, `teaching-report-card-view.tsx must not contain ${forbidden}`);
     }
-    assert.ok(rcSrc.includes("export function sanitizeReportCardTsvCell"), "sanitizeReportCardTsvCell must remain exported");
+    assert.equal(rcSrc.includes("export function sanitizeReportCardTsvCell"), false, "Dead sanitizeReportCardTsvCell must be retired in v3.9.11");
     assert.ok(rcSrc.includes("teachingmindx.top/diem-tong-ket.php"), "Mở Teaching link must remain");
-    assert.ok(fs.existsSync(path.join(root, "src/app/api/homework-grader/export/route.ts")), "Backend export route must remain intact");
-    assert.ok(fs.existsSync(path.join(root, "src/lib/report-card/export-cell-formatter.ts")), "export-cell-formatter must remain intact");
+    assert.equal(fs.existsSync(path.join(root, "src/app/api/homework-grader/export/route.ts")), false, "Dead backend export route must be retired in v3.9.11");
+    assert.equal(fs.existsSync(path.join(root, "src/lib/report-card/export-cell-formatter.ts")), false, "Dead export-cell-formatter must be retired in v3.9.11");
     assert.ok(fs.existsSync(path.join(root, "src/lib/report-card/homework-completion-helpers.ts")), "homework-completion-helpers must remain intact");
 
     // Security boundary check: zero secrets in edited client files

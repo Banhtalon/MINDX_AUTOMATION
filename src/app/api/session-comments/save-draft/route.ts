@@ -12,7 +12,7 @@ import {
   hasCompleteCompetencyScores,
   hasCompleteCompetencyScoresForClassPure,
   isLegoRoboticsClassCodePure,
-  normalizeScoreToScale5,
+  normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
@@ -37,8 +37,8 @@ const safeCalcCompAvgSd =
 const safeIsLegoSd =
   typeof isLegoRoboticsClassCodePure === "function" ? isLegoRoboticsClassCodePure : () => false;
 const safeNormalizeScoreSd =
-  typeof normalizeScoreToScale5 === "function"
-    ? normalizeScoreToScale5
+  typeof normalizeCheckpointAutoScaleTo5 === "function"
+    ? normalizeCheckpointAutoScaleTo5
     : (v: any) => (v === null || v === undefined || v === "" ? null : Number(v));
 const safeResolveCpStageSd =
   typeof resolveCheckpointStageForSession === "function"

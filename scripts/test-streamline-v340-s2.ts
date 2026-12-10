@@ -235,11 +235,16 @@ async function runTests() {
     // -------------------------------------------------------------------------
     console.log("-> [S2.2] Verifying all 6 routes return identical scope-filtered class sets...");
     const scListRoute = await import("../src/app/api/session-comments/list/route");
-    const scFetchRoute = await import("../src/app/api/session-comments/fetch-classes/route");
+    const refreshGetRoute = await import("../src/app/api/classes/refresh/route");
     const rcRoute = await import("../src/app/api/report-card/route");
     const tpRoute = await import("../src/app/api/teaching-projects/route");
     const hwScoresRoute = await import("../src/app/api/homework-grader/scores/route");
     const spckListRoute = await import("../src/app/api/spck/list/route");
+    assert.equal(
+      fs.existsSync(path.resolve(process.cwd(), "src/app/api/session-comments/fetch-classes/route.ts")),
+      false,
+      "Legacy duplicate route /api/session-comments/fetch-classes must be retired in v3.9.11"
+    );
 
     const localHeaders = { host: "127.0.0.1:3000" };
 
@@ -253,8 +258,8 @@ async function runTests() {
       .map((c: any) => c.classCode)
       .sort();
 
-    const scFetchRes = await scFetchRoute.GET(
-      new Request("http://127.0.0.1:3000/api/session-comments/fetch-classes", {
+    const scFetchRes = await refreshGetRoute.GET(
+      new Request("http://127.0.0.1:3000/api/classes/refresh?scope=running", {
         headers: localHeaders,
       })
     );
@@ -305,7 +310,7 @@ async function runTests() {
     const expectedSpck = ["VT-C4K-FIN14D", "VT-C4K-SPCK13"];
 
     assert.deepEqual(scListCodes, expectedRunning, "session-comments/list must match runningScope");
-    assert.deepEqual(scFetchCodes, expectedRunning, "session-comments/fetch-classes must match runningScope");
+    assert.deepEqual(scFetchCodes, expectedRunning, "classes/refresh must match runningScope");
     assert.deepEqual(rcCodes, expectedRunning, "report-card must match runningScope");
     assert.deepEqual(tpCodes, expectedRunning, "teaching-projects must match runningScope");
     assert.deepEqual(hwCodes, expectedRunning, "homework-grader/scores must match runningScope");
@@ -645,8 +650,7 @@ async function runTests() {
 
       vm.runInContext(
         stripTypeScriptTypes(
-          `${cleaned}\nreturn { loadClassData, handleClassChange };\n}\nglobalThis.fpApi = FinalProjectPage();`,
-          { mode: "transform" } as any
+          `${cleaned}\nreturn { loadClassData, handleClassChange };\n}\nglobalThis.fpApi = FinalProjectPage();`
         ),
         ctx
       );

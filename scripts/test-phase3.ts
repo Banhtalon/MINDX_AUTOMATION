@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { CommentGenerator } from "../src/lib/gemini/comment-generator";
-import { ZaloBroadcastGenerator } from "../src/lib/zalo/broadcast-generator";
+import { buildAutoZaloBroadcastText } from "../src/lib/zalo/zalo-summary";
 import {
   sessionFeedbackRepo,
   studentRepo,
@@ -154,26 +154,25 @@ async function testPhase3() {
 
   // 5. Kiểm tra Zalo Broadcast Generator cho lớp VT-C4K-GI34
   console.log("\n[5] Kiểm tra Bộ tạo Thông báo Zalo cho lớp VT-C4K-GI34...");
-  const zaloResult = ZaloBroadcastGenerator.generate({
+  const zaloRenderedText = buildAutoZaloBroadcastText({
     classCode: testClassCode,
     sessionNumber: 1,
-    topicOverride: "Làm quen GameMaker: Sprites, Objects & Events",
-    keyKnowledgeOverride: [
+    currentTopic: "Làm quen GameMaker: Sprites, Objects & Events",
+    currentKeyKnowledge: [
       "Khái niệm Sprite, Object và Instance trong GameMaker",
       "Gán Sprite cho Object và xử lý sự kiện di chuyển",
       "Quản lý Room và bố cục trò chơi",
     ],
-    homeworkBriefOverride: "Lập trình cho nhân vật di chuyển 4 hướng và hoàn thành bài tập trên LMS.",
-    teacherName: "Thầy Giáo MindX",
+    currentHomeworkBrief: "Lập trình cho nhân vật di chuyển 4 hướng và hoàn thành bài tập trên LMS.",
   });
 
   console.log("--- BẢN XEM TRƯỚC TIN NHẮN ZALO ---");
-  console.log(zaloResult.renderedText);
+  console.log(zaloRenderedText);
   console.log("-----------------------------------");
 
-  assert.strictEqual(zaloResult.renderedText.includes(testClassCode), true);
-  assert.strictEqual(zaloResult.renderedText.includes("buổi học số 1"), true);
-  assert.strictEqual(zaloResult.renderedText.toUpperCase().includes("LÀM QUEN GAMEMAKER"), true);
+  assert.strictEqual(zaloRenderedText.includes(testClassCode), true);
+  assert.strictEqual(zaloRenderedText.includes("buổi học số 1"), true);
+  assert.strictEqual(zaloRenderedText.toUpperCase().includes("LÀM QUEN GAMEMAKER"), true);
   console.log("✅ [5] Bộ tạo Thông báo Zalo Broadcast ĐẠT chuẩn format.");
 
   console.log("\n🎉 HOÀN TẤT KIỂM THỬ TOÀN DIỆN GIAI ĐOẠN 3 CHO LỚP VT-C4K-GI34!");

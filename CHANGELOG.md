@@ -1,5 +1,34 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.11] - 2026-12-10
+> **Tinh Gọn Mã Thừa Nội Bộ, Gắn Lối Tắt Teaching AI QC / Học Bù, Chặn `substitute_classes.json` & Đồng Bộ Barem `PTI_SESSION_05` — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `14/14` bộ kiểm thử hồi quy & E2E Sáng/Tối PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
+
+### 🧭 Gắn lối tắt Teaching & thu gọn nút dự phòng
+- **`src/components/admin-center/AdminTabsContent.tsx`:**
+  - **Tab 3 (`spck`):** Thêm thanh mở nhanh 1 dòng `🤖 Check 48h & AI QC Teaching` (`data-testid="admin-spck-open-check-ai-top-link"`, trỏ `${safeTeachingOrigin}/check_nhanxet.php`) và nút từng lớp `🤖 AI QC Teaching` (`data-testid="admin-spck-check-ai-<CODE>"`) mở đúng tuần ISO-8601 (`buildTeachingCheckNhanXetUrl(safeTeachingOrigin, cls.weeklyOps.evaluatedSessionDate || cls.currentSessionDate)`), dùng thẻ `<a>` thuần kèm `target="_blank" rel="noopener noreferrer"` (giữ tương thích `100%` bundle `esbuild` độc lập).
+  - **Tab 5 (`instructors`):** Thêm nút `📚 Mở Học bù Teaching` (`data-testid="admin-open-hocbu-teaching-link"`, trỏ `${safeTeachingOrigin}/hocbu.php`) ngay tiêu đề thẻ `Cảnh báo sớm Học viên & Nợ học bù`.
+- **`src/app/session-comments/page.tsx`:**
+  - Cất gọn nút dự phòng `📷 Ảnh BTVN` (`upload-btvn-image-btn`) ra khỏi hàng nút chính vào thanh gập mặc định đóng `<details data-testid="zalo-btvn-image-fallback-details">` ngay dưới thanh tiêu đề Zalo, giữ nguyên nút chính `📥 Lấy BTVN LMS` (`fetch-btvn-lms-btn`) và giữ nguyên toàn bộ mã nguồn phía trên `return (`.
+
+### 🧹 Dọn sạch mã thừa & hợp nhất 3 hàm tiện ích bị trùng
+- **Xóa 6 tệp chết & 1 hàm xuất thừa (0 caller trong `src/`):**
+  - Gỡ 4 API route thừa: `src/app/api/auth/login/route.ts`, `src/app/api/auth/status/route.ts`, `src/app/api/session-comments/fetch-classes/route.ts`, `src/app/api/homework-grader/export/route.ts` (cùng thư mục rỗng).
+  - Gỡ 2 tệp thư viện đã ngừng dùng: `src/lib/report-card/export-cell-formatter.ts`, `src/lib/zalo/broadcast-generator.ts` (giữ nguyên `homework-completion-helpers.ts` đang được `lms-btvn-lookup.ts` sử dụng).
+  - Gỡ hàm chết `sanitizeReportCardTsvCell` trong `src/components/teaching-report-card-view.tsx`.
+- **Hợp nhất 3 tiện ích trùng nguồn / trùng tên:**
+  - `decodeHtmlEntitiesSinglePass`: xóa bản cài đặt trùng trong `src/lib/admin-center/admin-teaching-scraper.ts`, nhập & tái xuất từ nguồn duy nhất `src/lib/lms/html-text-normalizer.ts`.
+  - `isCourseExemptFromSpck`: xóa bản cài đặt trùng trong `src/lib/playwright/spck-drive-uploader.ts`, nhập & tái xuất từ nguồn duy nhất `src/lib/local-files/spck-scanner.ts`.
+  - Đổi tên `normalizeScoreToScale5` (tự đoán thang, 1 chữ số thập phân) trong `src/lib/checkpoint/checkpoint-competency.ts` thành `normalizeCheckpointAutoScaleTo5` và cập nhật đồng bộ tại `src/app/api/session-comments/{approve,save-draft}/route.ts` & `scripts/test-checkpoint-auto-v370.ts`, tách biệt hoàn toàn khỏi `normalizeScoreToScale5(rawScore, maxScore = 100)` (2 chữ số thập phân) trong `src/lib/report-card/report-card-calculator.ts`.
+
+### 🛡️ Cấu hình Git & Đồng bộ Barem
+- **`.gitignore`:** Bổ sung `/data/config/substitute_classes.json` để không theo dõi dữ liệu lớp dạy thay/chuyển giao GV cục bộ của giáo viên.
+- **`data/config/grading_rubrics.json`:** Đồng bộ barem chấm điểm `PTI_SESSION_05` (khóa `PTI` — Buổi 5 Checkpoint 1, `4` tiêu chí tổng `100/100`, `0` PII) lên kho GitHub chính.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.11`)
+- Thêm `[NEW] scripts/test-cleanup-and-links-v3911.ts` (`[CL3911-01..03]`): kiểm tra hợp đồng tệp đã gỡ, 3 hàm hợp nhất, `.gitignore`, `grading_rubrics.json` (`PTI_SESSION_05`), bảo mật client và E2E Chromium thật Light/Dark (`1280×800` & `1440×900`, WCAG AA `>= 4.5:1`, `0px` tràn ngang).
+- Cập nhật đồng bộ 8 bộ kiểm thử cũ (`test-phase3.ts`, `test-phase4-codex-repros.ts`, `test-streamline-v340-s2.ts`, `test-streamline-v340-s4.ts`, `test-report-card-v330.ts`, `test-report-card-batch-sync.ts`, `test-streamline-teaching-overlap-v399.ts`, `test-checkpoint-auto-v370.ts`).
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-cleanup-and-links-v3911`, `test-streamline-teaching-overlap-v399`, `test-teaching-bootstrap5-v398`, `test-phase3` (TEMP DB), `test-streamline-v340-s2`, `test-streamline-v340-s3`, `test-streamline-v340-s4`, `test-spck-streamlined-v355`, `test-workflow-streamline-stage1`, `test-report-card-v330`, `test-report-card-batch-sync`, `test-admin-center-v350`, `test-checkpoint-csa04-v386`, `test-session-comments-raw-html-compare`, `test-neo-brutalism-ui-v390` (`9/9` trang Sáng/Tối), và kiểm định độc lập `Neon XHigh Independent Auditor` (`VERDICT: GO`).
+
 ## [v3.9.10] - 2026-12-08
 > **Chuyển Đẩy Điểm Chấm BTVN & Checkpoint Sang MindX LMS GraphQL API Trực Tiếp (`MarkStudentSubmission` & `RequestRedoSubmission`) — Hoàn Thiện Gần Như 100% Thao Tác LMS Không Cần Mở Trình Duyệt — Đạt Kiểm Định Độc Lập `Gemini 4 Carbon (High)` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `9/9` bộ kiểm thử + `tsc --noEmit --incremental false` + `3/3` nhóm probe đối kháng PASS cô lập `os.tmpdir()`, bảo toàn `100%` dữ liệu thật & `next-env.d.ts`).**
 

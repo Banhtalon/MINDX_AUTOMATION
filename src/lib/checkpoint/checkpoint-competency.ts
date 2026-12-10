@@ -223,7 +223,7 @@ export function resolveCheckpointStageForSession(
 /**
  * Chuẩn hóa điểm từ nhiều thang (100, 10, 5) về thang 5.0 (làm tròn 1 chữ số thập phân).
  */
-export function normalizeScoreToScale5(raw: unknown): number | null {
+export function normalizeCheckpointAutoScaleTo5(raw: unknown): number | null {
   if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") return null;
   const cleaned = typeof raw === "string" ? raw.replace(",", ".").trim() : raw;
   if (cleaned === "") return null;
@@ -243,7 +243,7 @@ export function normalizeScoreToScale5(raw: unknown): number | null {
 
 /**
  * Quy đổi điểm từ mục Chấm bài (`#tab-3 Submission`, mặc định thang 100) trực tiếp về thang 5.0 (1dp).
- * Khác với `normalizeScoreToScale5` ở chỗ `10/100` phải thành `0.5/5.0` thay vì đoán nhầm thang 10 (`5.0`).
+ * Khác với `normalizeCheckpointAutoScaleTo5` ở chỗ `10/100` phải thành `0.5/5.0` thay vì đoán nhầm thang 10 (`5.0`).
  */
 export function scaleSubmissionScoreTo5(raw: unknown, maxScore = 100): number | null {
   if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") return null;
@@ -567,8 +567,8 @@ export function extractLmsCheckpointFromCommentByAreas(
   if (cpArea?.checkpoint && typeof cpArea.checkpoint === "object") {
     const rawLt = cpArea.checkpoint.checkpointScore;
     const rawTh = cpArea.checkpoint.practiceScore;
-    const normLt = normalizeScoreToScale5(rawLt);
-    const normTh = normalizeScoreToScale5(rawTh);
+    const normLt = normalizeCheckpointAutoScaleTo5(rawLt);
+    const normTh = normalizeCheckpointAutoScaleTo5(rawTh);
     const hasScoredQuestion =
       Array.isArray(cpArea.checkpoint.checkpointQuestions) &&
       cpArea.checkpoint.checkpointQuestions.some((q: any) => q?.result === true);
@@ -593,8 +593,8 @@ export function extractLmsCheckpointFromCommentByAreas(
     const ltMatch = String(cpArea.content).match(
       /Điểm\s*(?:trắc\s*nghiệm|lý\s*thuyết)\s*:\s*(\d+(?:[.,]\d+)?)/i
     );
-    if (thMatch) practiceScore = normalizeScoreToScale5(thMatch[1]);
-    if (ltMatch) theoryScore = normalizeScoreToScale5(ltMatch[1]);
+    if (thMatch) practiceScore = normalizeCheckpointAutoScaleTo5(thMatch[1]);
+    if (ltMatch) theoryScore = normalizeCheckpointAutoScaleTo5(ltMatch[1]);
   }
 
   const contentArea = areas.find(
@@ -670,8 +670,8 @@ function sanitizeProcessSummary(raw: any): CheckpointProcessSummary | null {
     if (sNum > 0) {
       previousCheckpoint = {
         sessionNumber: sNum,
-        theoryScore: normalizeScoreToScale5(raw.previousCheckpoint.theoryScore),
-        practiceScore: normalizeScoreToScale5(raw.previousCheckpoint.practiceScore),
+        theoryScore: normalizeCheckpointAutoScaleTo5(raw.previousCheckpoint.theoryScore),
+        practiceScore: normalizeCheckpointAutoScaleTo5(raw.previousCheckpoint.practiceScore),
         competencyAverage: prevCompNum,
       };
     }
@@ -720,8 +720,8 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
       ? parseCompetencyScoresPure(parsed.lmsCompetencyScores)
       : null;
 
-    const normTheory = normalizeScoreToScale5(parsed.theoryScore);
-    const normPractice = normalizeScoreToScale5(parsed.practiceScore);
+    const normTheory = normalizeCheckpointAutoScaleTo5(parsed.theoryScore);
+    const normPractice = normalizeCheckpointAutoScaleTo5(parsed.practiceScore);
     const userEditedTheory = Boolean(parsed.userEditedTheory);
     const userEditedPractice = Boolean(parsed.userEditedPractice);
 
@@ -734,13 +734,13 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
       ...(parsed.slotTheoryScore !== undefined
         ? {
             slotTheoryScore:
-              parsed.slotTheoryScore === null ? null : normalizeScoreToScale5(parsed.slotTheoryScore),
+              parsed.slotTheoryScore === null ? null : normalizeCheckpointAutoScaleTo5(parsed.slotTheoryScore),
           }
         : {}),
       ...(parsed.slotPracticeScore !== undefined
         ? {
             slotPracticeScore:
-              parsed.slotPracticeScore === null ? null : normalizeScoreToScale5(parsed.slotPracticeScore),
+              parsed.slotPracticeScore === null ? null : normalizeCheckpointAutoScaleTo5(parsed.slotPracticeScore),
           }
         : {}),
       userEditedTheory,
@@ -936,8 +936,8 @@ export function computeStudentProcessCompetency(
   const isRobotics = stage.isRobotics;
   const isLego = Boolean(stage.isLego);
 
-  const theoryScore = normalizeScoreToScale5(input.theoryScore);
-  const practiceScore = normalizeScoreToScale5(input.practiceScore);
+  const theoryScore = normalizeCheckpointAutoScaleTo5(input.theoryScore);
+  const practiceScore = normalizeCheckpointAutoScaleTo5(input.practiceScore);
 
   const stageFeedbacks = (input.priorFeedbacks || []).filter(
     (f) => f.sessionNumber >= stage.stageStartSession && f.sessionNumber <= stage.stageEndSession

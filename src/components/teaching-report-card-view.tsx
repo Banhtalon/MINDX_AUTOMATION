@@ -97,16 +97,6 @@ interface OverrideModalState {
   note: string;
 }
 
-export function sanitizeReportCardTsvCell(value: string | number | null | undefined): string {
-  const clean = String(value ?? "")
-    .replace(/[\t\r\n]+/g, " ")
-    .trim();
-  if (/^[=+\-@]/.test(clean)) {
-    return `'${clean}`;
-  }
-  return clean;
-}
-
 function getRankBadgeClass(rankCode: string): string {
   switch (rankCode) {
     case "A":

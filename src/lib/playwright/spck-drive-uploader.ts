@@ -19,6 +19,7 @@ import {
 } from "../db/sqlite";
 import {
   computeStudentFolderContentDigest,
+  isCourseExemptFromSpck,
   MAX_SPCK_RELATED_LINKS,
   type SpckRelatedLink,
 } from "../local-files/spck-scanner";
@@ -259,14 +260,7 @@ export function extractDriveFolderId(rawUrlOrId: string): string {
 
 // v3.5.5 Owner decision: PTB and CSB do not have final exams/Demo and are exempt from SPCK & Drive auto-prep.
 export const SPCK_EXEMPT_COURSES = new Set<string>(["PTB", "CSB"]);
-
-export function isCourseExemptFromSpck(classIdOrPrefix: string): boolean {
-  const raw = String(classIdOrPrefix || "").trim().toUpperCase();
-  if (!raw) return false;
-  if (SPCK_EXEMPT_COURSES.has(raw)) return true;
-  const prefix = detectCoursePrefixFromClassId(raw);
-  return Boolean(prefix && SPCK_EXEMPT_COURSES.has(prefix));
-}
+export { isCourseExemptFromSpck };
 
 export function detectCoursePrefixFromClassId(classId: string): string | null {
   const upper = String(classId || "").toUpperCase();

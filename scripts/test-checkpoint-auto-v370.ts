@@ -118,7 +118,7 @@ async function main() {
     isPlaceholderLmsComment,
     matchesCompetencyAreaIdPure,
     mergeCheckpointStudentData,
-    normalizeScoreToScale5,
+    normalizeCheckpointAutoScaleTo5,
     parseCheckpointDataJson,
     resolveCheckpointStageForSession,
     upsertCheckpointHeaderIntoFinalText,
@@ -183,10 +183,10 @@ async function main() {
     assert.equal(resolveCheckpointStageForSession("VT-ROB-SEMIA05", 8).cpStage, 2);
     assert.equal(resolveCheckpointStageForSession("VT-ROB-ARMI13", 5).isCheckpoint, false);
 
-    assert.equal(normalizeScoreToScale5(4.5), 4.5);
-    assert.equal(normalizeScoreToScale5("8,5"), 4.3);
-    assert.equal(normalizeScoreToScale5(90), 4.5);
-    assert.equal(normalizeScoreToScale5(null), null);
+    assert.equal(normalizeCheckpointAutoScaleTo5(4.5), 4.5);
+    assert.equal(normalizeCheckpointAutoScaleTo5("8,5"), 4.3);
+    assert.equal(normalizeCheckpointAutoScaleTo5(90), 4.5);
+    assert.equal(normalizeCheckpointAutoScaleTo5(null), null);
 
     assert.equal(isPlaceholderLmsComment("."), true);
     assert.equal(isPlaceholderLmsComment("<p>nháp</p>"), true);

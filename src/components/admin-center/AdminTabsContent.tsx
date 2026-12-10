@@ -626,6 +626,20 @@ export function AdminTabsContent({
     const spckClasses = classes.filter((c) => c.spckAudit.applicable);
     return (
       <div className="space-y-3">
+        <div className="mindx-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-bold text-[var(--text-primary)]">
+            Giám sát SPCK (B12–14) &amp; Phiếu B14 — soi sâu nội dung &amp; AI QC mở trực tiếp trên Teaching
+          </span>
+          <a
+            href={`${safeTeachingOrigin}/check_nhanxet.php`}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="admin-spck-open-check-ai-top-link"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:opacity-85"
+          >
+            🤖 Check 48h &amp; AI QC Teaching <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
         {spckClasses.length === 0 ? (
           <div className="mindx-card rounded-xl p-8 text-center text-sm text-[var(--text-secondary)]">
             Hiện chưa có lớp nào ở giai đoạn Buổi 12–14 hoặc vừa kết thúc trong
@@ -729,6 +743,19 @@ export function AdminTabsContent({
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] hover:opacity-85"
                       >
                         Mở SPCK LMS <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <a
+                        href={buildTeachingCheckNhanXetUrl(
+                          safeTeachingOrigin,
+                          cls.weeklyOps.evaluatedSessionDate || cls.currentSessionDate
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid={`admin-spck-check-ai-${cls.classCode}`}
+                        title="Mở bảng Check 48h & AI QC trên Teaching đúng tuần của lớp này"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]"
+                      >
+                        🤖 AI QC Teaching <ExternalLink className="w-3 h-3" />
                       </a>
                     </div>
                   </div>
@@ -1128,9 +1155,21 @@ export function AdminTabsContent({
         data-testid="admin-student-warnings-card"
         className="mindx-card mindx-card-red rounded-xl p-4 space-y-3"
       >
-        <div className="font-bold text-sm flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-          Cảnh báo sớm Học viên &amp; Nợ học bù ({studentWarnings.length})
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-bold text-sm flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+            Cảnh báo sớm Học viên &amp; Nợ học bù ({studentWarnings.length})
+          </div>
+          <a
+            href={`${safeTeachingOrigin}/hocbu.php`}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="admin-open-hocbu-teaching-link"
+            title="Mở trang Quản lý Học bù trên Teaching"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border border-[var(--border-card)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:opacity-85"
+          >
+            📚 Mở Học bù Teaching <ExternalLink className="w-3 h-3" />
+          </a>
         </div>
         {studentWarnings.length === 0 ? (
           <div className="text-xs text-[var(--text-secondary)]">

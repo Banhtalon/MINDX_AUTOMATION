@@ -6285,23 +6285,6 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                 if (f) handleUploadBtvnImage(f);
               }}
             />
-            <button
-              type="button"
-              data-testid="upload-btvn-image-btn"
-              onClick={() => btvnImageInputRef.current?.click()}
-              disabled={isAnalyzingBtvnImage || isFetchingBtvnLms}
-              className="neo-btn-yellow flex items-center gap-1.5 px-3.5 py-2 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer"
-              title="Dự phòng: tải ảnh chụp danh sách nộp BTVN (Denise/LMS) để AI lọc 'Not submitted' và nối Phần 2 vào tin nhắn Zalo"
-            >
-              {isAnalyzingBtvnImage ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Đang đọc ảnh...</span>
-                </>
-              ) : (
-                <span>📷 Ảnh BTVN</span>
-              )}
-            </button>
 
             {zaloBtvnPart2Text && (
               <button
@@ -6343,6 +6326,38 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
             </button>
           </div>
         </div>
+
+        <details
+          data-testid="zalo-btvn-image-fallback-details"
+          className="mb-3 rounded-lg border border-[var(--border-card)] bg-[var(--surface-subtle)] px-3 py-2"
+        >
+          <summary className="cursor-pointer select-none text-xs font-bold text-[var(--text-primary)] hover:opacity-85">
+            📷 Dự phòng: Đọc danh sách BTVN từ ảnh chụp màn hình (khi không dùng Lấy BTVN LMS)
+          </summary>
+          <div className="mt-2 pt-2 border-t border-[var(--border-card)] flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              data-testid="upload-btvn-image-btn"
+              onClick={() => btvnImageInputRef.current?.click()}
+              disabled={isAnalyzingBtvnImage || isFetchingBtvnLms}
+              className="neo-btn-yellow flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer"
+              title="Dự phòng: tải ảnh chụp danh sách nộp BTVN (Denise/LMS) để AI lọc 'Not submitted' và nối Phần 2 vào tin nhắn Zalo"
+            >
+              {isAnalyzingBtvnImage ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Đang đọc ảnh...</span>
+                </>
+              ) : (
+                <span>📷 Tải ảnh chụp BTVN</span>
+              )}
+            </button>
+            <span className="text-xs text-[var(--text-secondary)]">
+              Chỉ dùng khi cần đọc từ ảnh chụp bảng điểm có sẵn; bình thường bấm{" "}
+              <strong>📥 Lấy BTVN LMS</strong> phía trên.
+            </span>
+          </div>
+        </details>
 
         <div className="relative">
           <textarea
