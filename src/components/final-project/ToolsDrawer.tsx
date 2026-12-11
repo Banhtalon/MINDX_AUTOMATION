@@ -37,9 +37,19 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
     handleCaptureAppScreenshots,
     capturingScreenshots,
     isWebClassOrProduct,
+    isGameMakerGxClass,
     handleDeployWebToGithubPages,
     selectedClassId,
     deployingWeb,
+    deployingGxGames,
+    gxGamesStatus,
+    loadingGxGamesStatus,
+    gxGamesLoginUrl,
+    handleRefreshGxGamesStatus,
+    handleStartGxGamesLogin,
+    handleSelectGxGamesStudio,
+    handleLogoutGxGames,
+    handleDeployGameMakerToGxGames,
     showOptionalTools,
     setShowOptionalTools,
     showAdvancedTools,
@@ -112,6 +122,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
   } = workflow;
 
   const [enableAiDemoPreScore, setEnableAiDemoPreScore] = useState<boolean>(true);
+  const [forceGxGamesRedeploy, setForceGxGamesRedeploy] = useState<boolean>(false);
   const isDemoExemptClass = /(?:^|[-_\s])(PTB|CSB)(?:\d|$|[-_\s])/i.test(
     String(selectedClassId || "")
   );
@@ -207,6 +218,28 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
         {/* 2 Ngăn phụ gọn gàng: Ngăn 1 (Công cụ trong lớp học) & Ngăn 2 (Tùy chọn nâng cao) */}
         <div className="flex flex-wrap items-center gap-2">
+          {isGameMakerGxClass && (
+            <button
+              type="button"
+              data-testid="spck-gxgames-quick-deploy-btn"
+              disabled={
+                isAnyOperationBusy ||
+                loadingGxGamesStatus ||
+                !selectedClassId ||
+                rows.length === 0
+              }
+              onClick={() => void handleDeployGameMakerToGxGames()}
+              title="Đóng gói & đẩy game GameMaker (GB, GA, GI) của cả lớp lên GX.games, tự gắn link chơi thử vào LMS"
+              className="neo-btn-yellow inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {deployingGxGames ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <span>🎮</span>
+              )}
+              <span>{deployingGxGames ? "Đang Up GX..." : "Up GX.games"}</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="spck-classroom-tools-toggle"
@@ -881,6 +914,163 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
               </button>
             </div>
           </div>
+
+          {isGameMakerGxClass && (
+            <div
+              data-testid="spck-gxgames-panel"
+              className="pt-2.5 border-t border-slate-800 space-y-2.5"
+            >
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div className="md:col-span-8 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="spck-gxgames-studio-select"
+                      className="block text-[11px] font-semibold text-slate-400 uppercase"
+                    >
+                      GX.games Studio (GameMaker GB / GA / GI)
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        data-testid="spck-gxgames-runtime-badge"
+                        title={
+                          gxGamesStatus?.runtimeInstalled
+                            ? `GameMaker Runtime ${gxGamesStatus.runtimeVersion || ""} đã sẵn sàng`
+                            : gxGamesStatus?.runtimeError || "Chưa cài GameMaker Runtime"
+                        }
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          gxGamesStatus?.runtimeInstalled
+                            ? "spck-pill-success"
+                            : "spck-pill-warning"
+                        }`}
+                      >
+                        {gxGamesStatus?.runtimeInstalled
+                          ? `GM ${gxGamesStatus.runtimeVersion || "OK"} ✓`
+                          : "Thiếu GameMaker"}
+                      </span>
+                      {gxGamesStatus?.authenticated && (
+                        <button
+                          type="button"
+                          data-testid="spck-gxgames-refresh-studios-btn"
+                          disabled={isAnyOperationBusy || loadingGxGamesStatus}
+                          onClick={() => void handleRefreshGxGamesStatus(true)}
+                          title="Tải lại danh sách Studio từ dev.gx.games"
+                          className="spck-pill-neutral px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          ↺ Tải Studio
+                        </button>
+                      )}
+                      {gxGamesStatus?.authenticated && (
+                        <button
+                          type="button"
+                          data-testid="spck-gxgames-logout-btn"
+                          disabled={isAnyOperationBusy || loadingGxGamesStatus}
+                          onClick={() => void handleLogoutGxGames()}
+                          title="Đăng xuất tài khoản Opera / GX Dev khỏi Bot"
+                          className="spck-pill-neutral px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          Đăng xuất
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      id="spck-gxgames-studio-select"
+                      data-testid="spck-gxgames-studio-select"
+                      value={gxGamesStatus?.selectedStudioId || ""}
+                      disabled={
+                        isAnyOperationBusy ||
+                        loadingGxGamesStatus ||
+                        !gxGamesStatus?.authenticated ||
+                        (gxGamesStatus?.studios || []).length === 0
+                      }
+                      onChange={(e) => void handleSelectGxGamesStudio(e.target.value)}
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-amber-400 disabled:opacity-60"
+                    >
+                      {!gxGamesStatus?.authenticated ? (
+                        <option value="">-- Chưa đăng nhập GX.games --</option>
+                      ) : (gxGamesStatus?.studios || []).length === 0 ? (
+                        <option value="">-- Chưa có Studio trên dev.gx.games --</option>
+                      ) : (
+                        gxGamesStatus.studios.map((st) => (
+                          <option key={st.studioId} value={st.studioId}>
+                            {st.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="spck-gxgames-login-btn"
+                      disabled={isAnyOperationBusy || loadingGxGamesStatus}
+                      onClick={() => void handleStartGxGamesLogin()}
+                      title="Mở trang đăng nhập chính thức của Opera / GX Dev (chỉ cần làm 1 lần)"
+                      className="spck-pill-neutral shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {loadingGxGamesStatus
+                        ? "..."
+                        : gxGamesStatus?.authenticated
+                        ? "🔐 Đổi TK"
+                        : "🔐 Đăng nhập GX.games"}
+                    </button>
+                  </div>
+                  {gxGamesLoginUrl && (
+                    <a
+                      href={gxGamesLoginUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="spck-gxgames-login-fallback-link"
+                      className="inline-block text-[11px] font-semibold text-sky-400 hover:underline"
+                    >
+                      Mở trang đăng nhập Opera ↗
+                    </a>
+                  )}
+                </div>
+
+                <div className="md:col-span-4 space-y-1.5">
+                  <label className="inline-flex items-center space-x-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="spck-gxgames-force-checkbox"
+                      checked={forceGxGamesRedeploy}
+                      disabled={isAnyOperationBusy}
+                      onChange={(e) => setForceGxGamesRedeploy(e.target.checked)}
+                      className="rounded border-slate-600 cursor-pointer"
+                    />
+                    <span>Ép up lại bài cũ</span>
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="spck-gxgames-deploy-all-btn"
+                    onClick={() =>
+                      void handleDeployGameMakerToGxGames(undefined, {
+                        forceRedeploy: forceGxGamesRedeploy,
+                      })
+                    }
+                    disabled={
+                      isAnyOperationBusy ||
+                      loadingGxGamesStatus ||
+                      !selectedClassId ||
+                      rows.length === 0
+                    }
+                    title="Đóng gói và đẩy toàn bộ học viên có file GameMaker (.yyz / .yyp) lên GX.games"
+                    className="neo-btn-yellow w-full flex items-center justify-center space-x-1.5 px-3.5 py-2 rounded-lg disabled:opacity-50 font-black text-xs transition-colors cursor-pointer"
+                  >
+                    {deployingGxGames ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <span>🎮</span>
+                    )}
+                    <span>
+                      {deployingGxGames
+                        ? "Đang đẩy GX.games..."
+                        : "Đẩy GX.games cả lớp"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Tùy chọn nâng cao riêng cho Buổi 14: Đọc lại điểm BGK lẻ & Đẩy riêng Thư 3 phần */}
           {selectedSessionNumber === 14 && selectedClassId && (

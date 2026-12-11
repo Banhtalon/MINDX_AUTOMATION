@@ -5,6 +5,7 @@ import {
   ClassOption,
   DEMO_SCORE_ITEMS_ROBOTICS_UI,
   DEMO_SCORE_ITEMS_UI,
+  GxGamesAuthStatusUI,
   RelatedLinkItem,
   ScannedFolderUIItem,
   SESSION14_SPCK_TAGS,
@@ -42,6 +43,7 @@ import {
   getStageMeta,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
+  isGameMakerGxClassUi,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
@@ -67,6 +69,7 @@ export {
   getStageMeta,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
+  isGameMakerGxClassUi,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
@@ -256,6 +259,14 @@ export interface SpckWorkflowHookParams {
   setWebRepoUrl: React.Dispatch<React.SetStateAction<string>>;
   deployingWeb: boolean;
   setDeployingWeb: React.Dispatch<React.SetStateAction<boolean>>;
+  deployingGxGames: boolean;
+  setDeployingGxGames: React.Dispatch<React.SetStateAction<boolean>>;
+  gxGamesStatus: GxGamesAuthStatusUI | null;
+  setGxGamesStatus: React.Dispatch<React.SetStateAction<GxGamesAuthStatusUI | null>>;
+  loadingGxGamesStatus: boolean;
+  setLoadingGxGamesStatus: React.Dispatch<React.SetStateAction<boolean>>;
+  gxGamesLoginUrl: string;
+  setGxGamesLoginUrl: React.Dispatch<React.SetStateAction<string>>;
   templateSheetUrl: string;
   setTemplateSheetUrl: React.Dispatch<React.SetStateAction<string>>;
   demoDateInput: string;
@@ -434,6 +445,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     webRepoUrl,
     deployingWeb,
     setDeployingWeb,
+    deployingGxGames,
+    setDeployingGxGames,
+    gxGamesStatus,
+    setGxGamesStatus,
+    loadingGxGamesStatus,
+    setLoadingGxGamesStatus,
+    gxGamesLoginUrl,
+    setGxGamesLoginUrl,
     templateSheetUrl,
     demoDateInput,
     setDemoDateInput,
@@ -1807,6 +1826,469 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       };
     } finally {
       setDeployingWeb(false);
+    }
+  };
+
+  const gxLoginPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopGxLoginPolling = useCallback(() => {
+    if (gxLoginPollTimerRef.current) {
+      clearInterval(gxLoginPollTimerRef.current);
+      gxLoginPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopGxLoginPolling();
+    };
+  }, [stopGxLoginPolling]);
+
+  const handleRefreshGxGamesStatus = useCallback(
+    async (refreshStudios = false) => {
+      setLoadingGxGamesStatus(true);
+      try {
+        const res = await fetch(
+          `/api/spck/gxgames-auth${refreshStudios ? "?refreshStudios=1" : ""}`,
+          { cache: "no-store" }
+        );
+        const data = await res.json();
+        if (data?.success && data?.status) {
+          setGxGamesStatus(data.status as GxGamesAuthStatusUI);
+          if (data.status.authenticated) {
+            setGxGamesLoginUrl("");
+            stopGxLoginPolling();
+          }
+          if (data.warning) {
+            setBannerMessage({ type: "warning", text: String(data.warning) });
+          }
+        }
+      } catch {
+        // non-fatal status check
+      } finally {
+        setLoadingGxGamesStatus(false);
+      }
+    },
+    [setBannerMessage, setGxGamesLoginUrl, setGxGamesStatus, setLoadingGxGamesStatus, stopGxLoginPolling]
+  );
+
+  const handleStartGxGamesLogin = async () => {
+    const popup =
+      typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+    setLoadingGxGamesStatus(true);
+    try {
+      const res = await fetch("/api/spck/gxgames-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "start_login" }),
+      });
+      const data = await res.json();
+      if (!data?.success || !data?.authorizeUrl) {
+        if (popup && !popup.closed) popup.close();
+        setBannerMessage({
+          type: "error",
+          text: data?.error || "Không thể khởi tạo phiên đăng nhập GX.games.",
+        });
+        return;
+      }
+
+      const authUrl = String(data.authorizeUrl);
+      setGxGamesLoginUrl(authUrl);
+      if (data.status) {
+        setGxGamesStatus(data.status as GxGamesAuthStatusUI);
+      }
+      if (popup && !popup.closed) {
+        popup.location.href = authUrl;
+      }
+      setBannerMessage({
+        type: "info",
+        text: "Đã mở trang đăng nhập Opera / GX Dev. Sau khi đăng nhập xong, quay lại đây Bot sẽ tự nhận Studio.",
+      });
+
+      stopGxLoginPolling();
+      const startedAt = Date.now();
+      gxLoginPollTimerRef.current = setInterval(async () => {
+        if (Date.now() - startedAt > 180_000) {
+          stopGxLoginPolling();
+          setGxGamesLoginUrl("");
+          return;
+        }
+        try {
+          const pollRes = await fetch("/api/spck/gxgames-auth", { cache: "no-store" });
+          const pollData = await pollRes.json();
+          if (pollData?.success && pollData?.status) {
+            setGxGamesStatus(pollData.status as GxGamesAuthStatusUI);
+            if (pollData.status.authenticated) {
+              stopGxLoginPolling();
+              setGxGamesLoginUrl("");
+              setBannerMessage({
+                type: "success",
+                text: `Đã kết nối tài khoản GX.games${
+                  pollData.status.selectedStudioName
+                    ? ` (Studio: ${pollData.status.selectedStudioName})`
+                    : ""
+                }.`,
+              });
+            }
+          }
+        } catch {
+          // ignore transient poll error
+        }
+      }, 2000);
+    } catch (err) {
+      if (popup && !popup.closed) popup.close();
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setLoadingGxGamesStatus(false);
+    }
+  };
+
+  const handleSelectGxGamesStudio = async (studioId: string) => {
+    const cleanId = String(studioId || "").trim();
+    if (!cleanId) return;
+    const matched = (gxGamesStatus?.studios || []).find((s) => s.studioId === cleanId);
+    setLoadingGxGamesStatus(true);
+    try {
+      const res = await fetch("/api/spck/gxgames-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "select_studio",
+          studioId: cleanId,
+          studioName: matched?.name,
+        }),
+      });
+      const data = await res.json();
+      if (data?.success && data?.status) {
+        setGxGamesStatus(data.status as GxGamesAuthStatusUI);
+      } else {
+        setBannerMessage({
+          type: "error",
+          text: data?.error || "Không thể lưu Studio GX.games.",
+        });
+      }
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setLoadingGxGamesStatus(false);
+    }
+  };
+
+  const handleLogoutGxGames = async () => {
+    stopGxLoginPolling();
+    setGxGamesLoginUrl("");
+    setLoadingGxGamesStatus(true);
+    try {
+      const res = await fetch("/api/spck/gxgames-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "logout" }),
+      });
+      const data = await res.json();
+      if (data?.success && data?.status) {
+        setGxGamesStatus(data.status as GxGamesAuthStatusUI);
+        setBannerMessage({ type: "info", text: "Đã đăng xuất tài khoản GX.games." });
+      }
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setLoadingGxGamesStatus(false);
+    }
+  };
+
+  const handleDeployGameMakerToGxGames = async (
+    targetStudentIds?: string[],
+    options?: {
+      forceRedeploy?: boolean;
+      skipApprovalConfirm?: boolean;
+      sourceRows?: ScannedFolderUIItem[];
+      classIdOverride?: string;
+      sessionOverride?: 12 | 13 | 14;
+    }
+  ): Promise<{
+    success: boolean;
+    updatedRows: ScannedFolderUIItem[];
+    errorSummary?: string;
+  } | void> => {
+    const requestClassId = options?.classIdOverride || selectedClassId;
+    const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
+    const activeRows = options?.sourceRows || rows;
+
+    if (!requestClassId) {
+      setBannerMessage({
+        type: "warning",
+        text: "Vui lòng chọn Lớp GameMaker (GB, GA, GI) trước khi đẩy lên GX.games.",
+      });
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: "Chưa chọn Lớp học",
+      };
+    }
+
+    if (!gxGamesStatus?.authenticated || !gxGamesStatus?.selectedStudioId) {
+      setShowAdvancedTools(true);
+      setBannerMessage({
+        type: "warning",
+        text: !gxGamesStatus?.authenticated
+          ? "Vui lòng bấm '🔐 Đăng nhập GX.games' trong mục Tùy chọn nâng cao trước khi đẩy game."
+          : "Tài khoản GX.games chưa có Studio được chọn. Vui lòng tạo Studio tại https://dev.gx.games/ rồi bấm '↺ Tải Studio'.",
+      });
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: "Chưa kết nối Studio GX.games",
+      };
+    }
+
+    const idsToDeploy =
+      targetStudentIds && targetStudentIds.length > 0
+        ? targetStudentIds
+        : activeRows
+            .filter((r) => r.assignedStudentId && r.folderPath)
+            .map((r) => r.assignedStudentId);
+
+    if (idsToDeploy.length === 0) {
+      setBannerMessage({
+        type: "warning",
+        text: "Chưa có học viên nào có thư mục sản phẩm trên máy để đẩy lên GX.games.",
+      });
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: "Chưa có thư mục sản phẩm",
+      };
+    }
+
+    if (
+      !options?.skipApprovalConfirm &&
+      !confirmBeforeDemotingApprovedRows(idsToDeploy, activeRows)
+    ) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: "Đã hủy xác nhận trước khi đẩy GX.games",
+      };
+    }
+
+    setDeployingGxGames(true);
+    setBannerMessage({
+      type: "warning",
+      text: `Đang đóng gói & đẩy game của ${idsToDeploy.length} học viên lên GX.games (${
+        gxGamesStatus.selectedStudioName || gxGamesStatus.selectedStudioId
+      })...`,
+    });
+
+    const flushedRows = [...activeRows];
+    const effectiveIdsToDeploy: string[] = [];
+    try {
+      for (let idx = 0; idx < flushedRows.length; idx++) {
+        const row = flushedRows[idx];
+        if (idsToDeploy.includes(row.assignedStudentId)) {
+          const saved: any = await persistRowDraft(
+            row,
+            undefined,
+            requestSessionNum,
+            {
+              autoRetryOnConflict: true,
+              silentErrorBanner: idsToDeploy.length > 1,
+            }
+          );
+          const activeClass = getActiveUiClassId();
+          if (activeClass && activeClass !== requestClassId) {
+            return {
+              success: false,
+              updatedRows: flushedRows,
+              errorSummary: "Đã chuyển sang lớp học khác",
+            };
+          }
+          if (!saved) {
+            const errMsg = `Lưu bản nháp cho học viên '${
+              row.folderName || row.assignedStudentId
+            }' thất bại trước khi đẩy GX.games.`;
+            setStudentToolError(row.assignedStudentId, "gxgames", errMsg);
+            if (idsToDeploy.length === 1) {
+              setBannerMessage({ type: "error", text: errMsg });
+              return {
+                success: false,
+                updatedRows: flushedRows,
+                errorSummary: errMsg,
+              };
+            }
+            continue;
+          }
+          effectiveIdsToDeploy.push(row.assignedStudentId);
+          if (typeof saved === "object" && saved.row) {
+            flushedRows[idx] = saved.row;
+          } else if (typeof saved === "object" && typeof saved.draftVersion === "number") {
+            flushedRows[idx] = {
+              ...row,
+              draftVersion: saved.draftVersion,
+              isDirty: false,
+            };
+          }
+        }
+      }
+
+      if (effectiveIdsToDeploy.length === 0) {
+        const errMsg = "Không thể lưu bản nháp học viên trước khi đẩy GX.games.";
+        setBannerMessage({ type: "error", text: errMsg });
+        return { success: false, updatedRows: flushedRows, errorSummary: errMsg };
+      }
+
+      const res = await fetch("/api/spck/deploy-gxgames", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          classId: requestClassId,
+          studioId: gxGamesStatus.selectedStudioId,
+          sessionNumber: requestSessionNum,
+          studentIds: effectiveIdsToDeploy,
+          syncActiveSession: true,
+          forceRedeploy: options?.forceRedeploy === true,
+        }),
+      });
+      const data = await res.json();
+      const activeClass = getActiveUiClassId();
+      if (activeClass && activeClass !== requestClassId) {
+        return {
+          success: false,
+          updatedRows: flushedRows,
+          errorSummary: "Đã chuyển sang lớp học khác",
+        };
+      }
+
+      if (!data?.success) {
+        const errSummary = data?.error || "Lỗi khi đẩy GameMaker lên GX.games.";
+        for (const sid of idsToDeploy) {
+          setStudentToolError(sid, "gxgames", errSummary);
+        }
+        setBannerMessage({ type: "error", text: errSummary });
+        return {
+          success: false,
+          updatedRows: flushedRows,
+          errorSummary: errSummary,
+        };
+      }
+
+      const dbByStu = new Map<string, SpckRecordRow>(
+        (data.records || [])
+          .filter((r: SpckRecordRow) => !r.classId || r.classId === requestClassId)
+          .map((r: SpckRecordRow) => [r.studentId, r])
+      );
+
+      const mergeGxRecords = (baseList: ScannedFolderUIItem[]): ScannedFolderUIItem[] =>
+        baseList.map((row) => {
+          const rec = dbByStu.get(row.assignedStudentId);
+          if (!rec) return row;
+          const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, []);
+          return {
+            ...row,
+            relatedLinksText: serializeRelatedLinksToText(relatedLinks),
+            status: rec.status || "WAITING_APPROVAL",
+            contentHash: rec.contentHash || "",
+            verifiedAt: rec.verifiedAt,
+            errorMessage: rec.errorMessage,
+            draftVersion: rec.draftVersion ?? row.draftVersion,
+            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
+            thumbnailInspection: rec.thumbnailInspection || row.thumbnailInspection,
+            sessionResults:
+              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
+            sessionHistory: rec.sessionHistory || row.sessionHistory,
+            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
+            folderContentChanged: false,
+            isDirty: false,
+          };
+        });
+
+      const nextRows = mergeGxRecords(flushedRows);
+      setRows((prev) => mergeGxRecords(prev));
+
+      const dRes = data.deployResult;
+      if (Array.isArray(dRes?.results)) {
+        for (const item of dRes.results) {
+          if (!item?.studentId) continue;
+          if (item.status === "FAILED") {
+            setStudentToolError(
+              item.studentId,
+              "gxgames",
+              item.errorMessage || "Lỗi đẩy GameMaker lên GX.games."
+            );
+          } else {
+            setStudentToolError(item.studentId, "gxgames", null);
+          }
+        }
+      }
+
+      const deployedCount = dRes?.deployedStudentsCount || 0;
+      const unchangedCount = dRes?.skippedUnchangedCount || 0;
+      const skippedNoGmCount = dRes?.skippedNoGameMakerCount || 0;
+      const failedCount = dRes?.failedStudentsCount || 0;
+      const patchedSounds = dRes?.totalPatchedSoundsCount || 0;
+      const firstErr = dRes?.results?.find((r: any) => r.status === "FAILED")?.errorMessage;
+
+      if (deployedCount === 0 && unchangedCount === 0 && skippedNoGmCount > 0 && failedCount === 0) {
+        setBannerMessage({
+          type: "warning",
+          text: `Không tìm thấy tệp GameMaker (.yyz / .yyp) trong thư mục của ${skippedNoGmCount} học viên.`,
+        });
+      } else {
+        const parts: string[] = [];
+        if (deployedCount > 0) parts.push(`đẩy mới/cập nhật ${deployedCount}`);
+        if (unchangedCount > 0) parts.push(`bỏ qua không đổi ${unchangedCount}`);
+        if (skippedNoGmCount > 0) parts.push(`thiếu .yyz/.yyp ${skippedNoGmCount}`);
+        if (failedCount > 0) parts.push(`lỗi ${failedCount}`);
+        const soundNote =
+          patchedSounds > 0
+            ? ` (đã tự vá ${patchedSounds} mục âm thanh trống trên bản tạm)`
+            : "";
+        setBannerMessage({
+          type: failedCount > 0 ? "warning" : "success",
+          text: `GX.games hoàn tất (${parts.join(" • ")}/${dRes?.totalRequested || idsToDeploy.length} HV)${soundNote}.${
+            firstErr ? ` Lỗi đầu tiên: ${firstErr}` : ""
+          }`,
+        });
+      }
+
+      return {
+        success: failedCount === 0,
+        updatedRows: nextRows,
+        ...(failedCount > 0
+          ? {
+              errorSummary: `${failedCount}/${dRes?.totalRequested || idsToDeploy.length} học viên lỗi${
+                firstErr ? `: ${firstErr}` : ""
+              }`,
+            }
+          : {}),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const activeClass = getActiveUiClassId();
+      if (!activeClass || activeClass === requestClassId) {
+        for (const sid of idsToDeploy) {
+          setStudentToolError(sid, "gxgames", msg);
+        }
+        setBannerMessage({ type: "error", text: msg });
+      }
+      return {
+        success: false,
+        updatedRows: flushedRows,
+        errorSummary:
+          activeClass && activeClass !== requestClassId
+            ? "Đã chuyển sang lớp học khác"
+            : msg || "Lỗi không xác định khi đẩy GX.games",
+      };
+    } finally {
+      setDeployingGxGames(false);
     }
   };
 
@@ -4526,6 +5008,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       return "Đang đóng gói .zip & tải sản phẩm lên Google Drive (Xóa cũ – Thêm mới)...";
     if (deployingWeb)
       return "Đang đẩy sản phẩm lên GitHub Pages (Xóa cũ – Thêm mới) & gắn link chạy thử...";
+    if (deployingGxGames)
+      return "Đang đóng gói & đẩy game lên GX.games...";
     if (creatingDemoSheet)
       return "Đang tạo Bảng chấm điểm buổi Demo trên Google Drive...";
     if (capturingScreenshots)
@@ -4556,6 +5040,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     generatingAi,
     uploadingDrive,
     deployingWeb,
+    deployingGxGames,
     creatingDemoSheet,
     capturingScreenshots,
     importingYoutube,
@@ -4591,6 +5076,33 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   );
 
   const totalStepsCount = 3;
+
+  const isGameMakerGxClass = useMemo(
+    () => isGameMakerGxClassUi(selectedClassId, selectedClassMeta?.className),
+    [selectedClassId, selectedClassMeta]
+  );
+
+  useEffect(() => {
+    if (!isGameMakerGxClass || !selectedClassId) return;
+    let cancelled = false;
+    setLoadingGxGamesStatus(true);
+    fetch("/api/spck/gxgames-auth", { cache: "no-store" })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!cancelled && data?.success && data?.status) {
+          setGxGamesStatus(data.status as GxGamesAuthStatusUI);
+        }
+      })
+      .catch(() => {
+        // ignore initial status fetch failure
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGxGamesStatus(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isGameMakerGxClass, selectedClassId, setGxGamesStatus, setLoadingGxGamesStatus]);
 
   const isWebClassOrProduct = useMemo(() => {
     const classText = `${selectedClassId} ${selectedClassMeta?.className || ""}`.toUpperCase();
@@ -6310,6 +6822,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleSyncLatestResources,
     handleUploadToGoogleDrive,
     handleDeployWebToGithubPages,
+    deployingGxGames,
+    gxGamesStatus,
+    loadingGxGamesStatus,
+    gxGamesLoginUrl,
+    handleRefreshGxGamesStatus,
+    handleStartGxGamesLogin,
+    handleSelectGxGamesStudio,
+    handleLogoutGxGames,
+    handleDeployGameMakerToGxGames,
     handleCreateDemoScoringSheet,
     handleCaptureAppScreenshots,
     handleOwnerUploadImage,
@@ -6341,6 +6862,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     activeDemoScoreItems,
     totalStepsCount,
     isWebClassOrProduct,
+    isGameMakerGxClass,
     isAppOrGameProduct,
     refreshingStudentId,
     restoringBackupStudentId,

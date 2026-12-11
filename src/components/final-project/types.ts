@@ -391,11 +391,29 @@ export {
   SESSION14_SPCK_TAGS,
 } from "@/lib/spck/spck-ui-helpers";
 
+export interface GxGamesStudioOptionUI {
+  studioId: string;
+  name: string;
+}
+
+export interface GxGamesAuthStatusUI {
+  authenticated: boolean;
+  profileName?: string;
+  selectedStudioId?: string;
+  selectedStudioName?: string;
+  studios: GxGamesStudioOptionUI[];
+  loginInProgress?: boolean;
+  runtimeInstalled: boolean;
+  runtimeVersion?: string;
+  runtimeError?: string;
+}
+
 export type SpckToolErrorKey =
   | "ai"
   | "thumb_drive"
   | "drive"
   | "web"
+  | "gxgames"
   | "screenshot"
   | "youtube"
   | "s14_ai";

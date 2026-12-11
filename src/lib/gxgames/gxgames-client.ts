@@ -1,0 +1,345 @@
+/**
+ * MINDX AUTOMATION BOT - OFFICIAL GX.GAMES REST API CLIENT
+ * Pure fetch client matching YoYoGames `@gamemaker/gm-cli` v2.4.1 (`https://api.gx.games/gamedev/*`),
+ * with single retry on 401 refresh and clear Vietnamese error diagnostics.
+ */
+
+import { redactSecrets } from "../security/secret-redactor";
+import {
+  getActiveGxGamesSecretValues,
+  getGxGamesApiBaseUrl,
+  getValidGxGamesAccessToken,
+  type GxGamesStudioOption,
+} from "./gxgames-auth";
+
+export interface GxGamesProfileData {
+  username?: string;
+  displayName?: string;
+  name?: string;
+  email?: string;
+}
+
+export interface GxGamesGameSummary {
+  gameId: string;
+  title?: string;
+  name?: string;
+  version?: string;
+  studioId?: string;
+}
+
+export interface GxGamesGameDetails {
+  gameId: string;
+  title?: string;
+  shortDescription?: string;
+  ageRating?: string;
+  platforms?: string[];
+  version?: string;
+  studioId?: string;
+}
+
+export interface GxGamesUpdateMetadataPayload {
+  title?: string;
+  shortDescription?: string;
+  ageRating?: "NOT_SET" | "EVERYONE" | "CHILDREN" | "EARLY_TEENS" | "TEENS" | "ADULTS" | "MATURE";
+  platforms?: string[];
+}
+
+const GX_ERROR_VI_MAP: Record<string, string> = {
+  age_rating_not_set: "Thiếu phân loại độ tuổi (ageRating) để xuất bản lên GX.games.",
+  aws_upload_error: "Lỗi tải tệp lên máy chủ lưu trữ GX.games (S3). Vui lòng thử lại.",
+  breaking_published_game: "Thao tác làm hỏng yêu cầu xuất bản của game đã công khai.",
+  bundle_must_be_zip: "Gói game tải lên GX.games phải là tệp .zip.",
+  game_access_denied: "Tài khoản không có quyền truy cập game này trên GX.games.",
+  game_bundle_too_big: "Dung lượng gói game vượt quá giới hạn tối đa của GX.games (1 GB).",
+  game_bundle_unsupported_charset: "Gói game chứa ký tự không được hỗ trợ.",
+  game_creation_not_allowed: "Chỉ chủ Studio mới có quyền tạo game mới trong Studio này.",
+  game_description_empty: "Thiếu mô tả ngắn để xuất bản lên GX.games.",
+  game_engine_not_found: "Không nhận diện được engine game-maker trên GX.games.",
+  game_is_blocked: "Game hiện đang bị khóa trên GX.games.",
+  game_name_empty: "Tên game không được để trống.",
+  game_name_taken: "Tên game đã được sử dụng bởi game khác trên GX.games.",
+  game_name_too_long: "Tên game quá dài so với giới hạn GX.games.",
+  game_not_found: "Không tìm thấy mã game trên GX.games (có thể đã bị xóa).",
+  game_update_not_allowed: "Tài khoản không có quyền cập nhật game này.",
+  image_invalid_aspect_ratio: "Ảnh tải lên chưa đúng tỷ lệ 16:9 chính xác.",
+  image_too_small: "Ảnh tải lên quá nhỏ (tối thiểu 640×360 pixel).",
+  internal_server_error: "Máy chủ GX.games đang gặp lỗi nội bộ. Vui lòng thử lại sau.",
+  invalid_characters_in_name: "Tên game chứa ký tự không được GX.games chấp nhận.",
+  invalid_image: "Tệp ảnh không hợp lệ.",
+  invalid_request_payload: "Dữ liệu gửi lên GX.games không hợp lệ.",
+  max_games_limit_reached:
+    "Studio hiện tại trên GX.games đã đạt giới hạn số lượng game. Vui lòng tạo Studio mới trên https://dev.gx.games/ rồi chọn lại trong Bot.",
+  max_graphics_limit_reached: "Game đã đạt số lượng ảnh chụp tối đa trên GX.games.",
+  missing_game_covers: "Game chưa có ảnh bìa 16:9 hợp lệ.",
+  missing_index_file: "Gói game tải lên thiếu tệp index.html ở thư mục gốc.",
+  no_changes: "Không có thay đổi mới.",
+  no_graphics_uploaded: "Cần ít nhất 1 ảnh chụp gameplay 16:9 để xuất bản lên GX.games.",
+  no_platforms_added: "Cần chọn ít nhất 1 nền tảng (DESKTOP) để xuất bản.",
+  no_release_for_track: "Chưa có bản build nào được tải lên trước khi xuất bản.",
+  short_description_too_long: "Mô tả ngắn vượt quá giới hạn ký tự cho phép.",
+  sign_in_required: "Phiên đăng nhập GX.games đã hết hạn. Vui lòng đăng nhập lại.",
+  sign_up_not_completed:
+    "Tài khoản Opera chưa hoàn tất thiết lập Studio tại https://dev.gx.games/. Vui lòng mở trang này để hoàn tất 1 lần rồi thử lại.",
+  studio_access_denied: "Tài khoản không có quyền truy cập Studio này.",
+  studio_not_found: "Không tìm thấy Studio đã chọn trên GX.games.",
+  unsupported_graphic_format: "Định dạng ảnh không được GX.games hỗ trợ (chỉ dùng PNG/JPG).",
+  version_number_too_low: "Số phiên bản tải lên nhỏ hơn hoặc trùng phiên bản cũ trên GX.games.",
+};
+
+export class GxGamesApiError extends Error {
+  public readonly status: number;
+  public readonly codes: string[];
+
+  constructor(message: string, status: number, codes: string[] = []) {
+    super(message);
+    this.name = "GxGamesApiError";
+    this.status = status;
+    this.codes = codes;
+  }
+
+  public hasCode(code: string): boolean {
+    return this.codes.includes(code);
+  }
+}
+
+function formatApiErrors(codes: string[], status: number, fallbackText: string): string {
+  if (codes.length > 0) {
+    const translated = codes.map((c) => GX_ERROR_VI_MAP[c] || `Lỗi GX.games (${c})`);
+    return Array.from(new Set(translated)).join(" ");
+  }
+  return `Yêu cầu GX.games thất bại (HTTP ${status})${fallbackText ? `: ${fallbackText}` : "."}`;
+}
+
+async function gxRequest<T>(options: {
+  method: "GET" | "POST" | "PATCH" | "DELETE";
+  path: string;
+  query?: Record<string, string | string[] | number | undefined>;
+  jsonBody?: unknown;
+  buildFormData?: () => FormData;
+  retriedAfter401?: boolean;
+}): Promise<T> {
+  const token = await getValidGxGamesAccessToken({
+    forceRefresh: options.retriedAfter401 === true,
+  });
+  const baseUrl = getGxGamesApiBaseUrl();
+  const url = new URL(options.path, baseUrl);
+
+  if (options.query) {
+    for (const [key, val] of Object.entries(options.query)) {
+      if (val === undefined || val === null) continue;
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          url.searchParams.append(key, String(item));
+        }
+      } else {
+        url.searchParams.append(key, String(val));
+      }
+    }
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  let body: BodyInit | undefined;
+  if (options.buildFormData) {
+    body = options.buildFormData();
+  } else if (options.jsonBody !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(options.jsonBody);
+  }
+
+  const res = await fetch(url.toString(), {
+    method: options.method,
+    headers,
+    body,
+  });
+
+  const rawText = await res.text();
+  let parsed: {
+    data?: T;
+    errors?: Array<{ code?: string; message?: string }>;
+  } | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const codes = Array.isArray(parsed?.errors)
+    ? parsed!.errors.map((e) => String(e?.code || "").trim()).filter(Boolean)
+    : [];
+
+  if (
+    (res.status === 401 || codes.includes("sign_in_required")) &&
+    !options.retriedAfter401
+  ) {
+    return gxRequest<T>({ ...options, retriedAfter401: true });
+  }
+
+  if (!res.ok || codes.length > 0) {
+    const safeTail = redactSecrets(
+      rawText.slice(0, 220),
+      [token, ...getActiveGxGamesSecretValues()]
+    );
+    const msg = formatApiErrors(codes, res.status, safeTail);
+    throw new GxGamesApiError(msg, res.status, codes);
+  }
+
+  return (parsed?.data as T) ?? ({} as T);
+}
+
+export class GxGamesApiClient {
+  public async getProfile(): Promise<GxGamesProfileData> {
+    return gxRequest<GxGamesProfileData>({
+      method: "GET",
+      path: "/gamedev/profile",
+    });
+  }
+
+  public async getUserStudios(): Promise<GxGamesStudioOption[]> {
+    const data = await gxRequest<{ studios?: Array<{ studioId?: string; name?: string }> }>({
+      method: "GET",
+      path: "/gamedev/studios",
+      query: { pageSize: 999 },
+    });
+    const list = Array.isArray(data?.studios) ? data.studios : [];
+    return list
+      .filter((s) => s && typeof s.studioId === "string" && s.studioId.trim())
+      .map((s) => ({
+        studioId: String(s.studioId).trim(),
+        name: String(s.name || s.studioId).trim(),
+      }));
+  }
+
+  public async getUserGames(studioId: string): Promise<GxGamesGameSummary[]> {
+    const data = await gxRequest<{ games?: GxGamesGameSummary[] }>({
+      method: "GET",
+      path: "/gamedev/games",
+      query: {
+        studioId: [studioId],
+        pageSize: 999,
+        gameEngine: ["game-maker"],
+      },
+    });
+    return Array.isArray(data?.games) ? data.games : [];
+  }
+
+  public async getGameDetails(gameId: string): Promise<GxGamesGameDetails> {
+    return gxRequest<GxGamesGameDetails>({
+      method: "GET",
+      path: `/gamedev/games/${encodeURIComponent(gameId)}`,
+    });
+  }
+
+  public async createGame(params: {
+    name: string;
+    studioId: string;
+  }): Promise<{ gameId: string }> {
+    const data = await gxRequest<{ gameId?: string }>({
+      method: "POST",
+      path: "/gamedev/games",
+      jsonBody: {
+        name: params.name,
+        studioId: params.studioId,
+        gameEngine: "game-maker",
+      },
+    });
+    if (!data?.gameId) {
+      throw new GxGamesApiError("GX.games không trả về mã gameId sau khi tạo game mới.", 500);
+    }
+    return { gameId: String(data.gameId) };
+  }
+
+  public async updateGame(
+    gameId: string,
+    payload: GxGamesUpdateMetadataPayload
+  ): Promise<{ unchanged: boolean }> {
+    try {
+      await gxRequest<unknown>({
+        method: "PATCH",
+        path: `/gamedev/games/${encodeURIComponent(gameId)}`,
+        jsonBody: payload,
+      });
+      return { unchanged: false };
+    } catch (err) {
+      if (err instanceof GxGamesApiError && err.codes.length > 0 && err.codes.every((c) => c === "no_changes")) {
+        return { unchanged: true };
+      }
+      throw err;
+    }
+  }
+
+  public async uploadGameBundle(
+    gameId: string,
+    version: string,
+    zipBuffer: Buffer,
+    fileName: string
+  ): Promise<void> {
+    await gxRequest<unknown>({
+      method: "POST",
+      path: `/gamedev/games/${encodeURIComponent(gameId)}/bundles`,
+      query: { version },
+      buildFormData: () => {
+        const fd = new FormData();
+        const blob = new Blob([new Uint8Array(zipBuffer)], { type: "application/zip" });
+        fd.append("file", blob, fileName || "game.zip");
+        return fd;
+      },
+    });
+  }
+
+  public async uploadCover(
+    gameId: string,
+    pngBuffer: Buffer,
+    fileName = "cover_16x9.png"
+  ): Promise<void> {
+    await gxRequest<unknown>({
+      method: "POST",
+      path: `/gamedev/games/${encodeURIComponent(gameId)}/covers`,
+      query: { aspectRatio: "16:9", coverType: "IMAGE" },
+      buildFormData: () => {
+        const fd = new FormData();
+        const blob = new Blob([new Uint8Array(pngBuffer)], { type: "image/png" });
+        fd.append("file", blob, fileName);
+        return fd;
+      },
+    });
+  }
+
+  public async uploadGraphic(
+    gameId: string,
+    pngBuffer: Buffer,
+    fileName = "screenshot_16x9.png"
+  ): Promise<{ skippedMaxLimit: boolean }> {
+    try {
+      await gxRequest<unknown>({
+        method: "POST",
+        path: `/gamedev/games/${encodeURIComponent(gameId)}/graphics`,
+        buildFormData: () => {
+          const fd = new FormData();
+          const blob = new Blob([new Uint8Array(pngBuffer)], { type: "image/png" });
+          fd.append("file", blob, fileName);
+          return fd;
+        },
+      });
+      return { skippedMaxLimit: false };
+    } catch (err) {
+      if (err instanceof GxGamesApiError && err.hasCode("max_graphics_limit_reached")) {
+        return { skippedMaxLimit: true };
+      }
+      throw err;
+    }
+  }
+
+  public async publishGame(gameId: string): Promise<{ liveUrl: string }> {
+    await gxRequest<unknown>({
+      method: "POST",
+      path: `/gamedev/games/${encodeURIComponent(gameId)}/publish`,
+    });
+    return { liveUrl: `https://gx.games/games/${encodeURIComponent(gameId)}` };
+  }
+}
+
+export const gxGamesApiClient = new GxGamesApiClient();

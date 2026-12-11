@@ -175,6 +175,38 @@ export function isWebOrCsGithubTrack(
   );
 }
 
+/**
+ * Tracks eligible for standalone GameMaker GX.games publishing (`GB`, `GA`, `GI` ONLY).
+ * Explicitly excludes `GMB`/`GMA`/`GMI`, Web (`JSB`/`JSA`/`JSI`), CS (`CSB`/`CSA`/`CSI`),
+ * App (`PTB`/`PTA`/`PTI`), Scratch (`SB`/`SA`/`SI`), and all Robotics tracks.
+ */
+export function isGameMakerGxTrack(
+  classId?: string | null,
+  courseName?: string | null
+): boolean {
+  const upperId = String(classId || "").trim().toUpperCase();
+  if (isCourseExemptFromSpck(upperId)) return false;
+  if (/(?:^|[-_\s])(GB|GA|GI)(?:\d|$|[-_\s])/i.test(upperId)) {
+    return true;
+  }
+  if (
+    /(?:^|[-_\s])(PTB|PTA|PTI|CSB|CSA|CSI|JSB|JSA|JSI|GMB|GMA|GMI|SB|SA|SI|ROB|VEX|PREB|PREA|PREI|ARMB|ARMA|ARMI|SEMIB|SEMIA|SEMII)(?:\d|$|[-_\s])/i.test(
+      upperId
+    )
+  ) {
+    return false;
+  }
+  const cname = String(courseName || "").trim();
+  if (!cname) return false;
+  if (/\b(?:gmb|gma|gmi|scratch|robotics|vex|lego|microbit|web\s*developer|app\s*producer|computer\s*scientist)\b/i.test(cname)) {
+    return false;
+  }
+  if (/\b(?:gb|ga|gi)\b/i.test(cname)) {
+    return true;
+  }
+  return /\bgame\s*creator\b/i.test(cname) && /\bgamemaker\b/i.test(cname);
+}
+
 const DIGEST_EXCLUDED_DIR_NAMES = new Set([
   ".git",
   ".svn",
@@ -746,10 +778,10 @@ export function classifySpckRelatedLink(link: {
   const nameStr = stripVietnameseDiacritics(String(link?.name || "").trim()).toLowerCase();
 
   if (
-    /\.github\.io\b|\.vercel\.app\b|\.netlify\.app\b|\.pages\.dev\b|\.web\.app\b|\.firebaseapp\.com\b|scratch\.mit\.edu\/projects\/|replit\.com\/|repl\.co\b|codepen\.io\/|itch\.io\/|makecode\.com\/|tinkercad\.com\/|figma\.com\/proto/i.test(
+    /\.github\.io\b|\.vercel\.app\b|\.netlify\.app\b|\.pages\.dev\b|\.web\.app\b|\.firebaseapp\.com\b|scratch\.mit\.edu\/projects\/|replit\.com\/|repl\.co\b|codepen\.io\/|itch\.io\/|gx\.games\/|makecode\.com\/|tinkercad\.com\/|figma\.com\/proto/i.test(
       urlStr
     ) ||
-    /(?:chay\s*thu|live\s*demo|web\s*demo|su\s*dung\s*san\s*pham|trai\s*nghiem|choi\s*thu)/i.test(
+    /(?:chay\s*thu|live\s*demo|web\s*demo|su\s*dung\s*san\s*pham|trai\s*nghiem|choi\s*thu|choi\s*game)/i.test(
       nameStr
     )
   ) {

@@ -13,6 +13,7 @@ import {
 } from "@/components/final-project";
 import type {
   ClassOption,
+  GxGamesAuthStatusUI,
   RelatedLinkItem,
   ScannedFolderUIItem,
   SelectedClassMetaUI,
@@ -104,6 +105,10 @@ export default function FinalProjectPage() {
     "https://github.com/Banhtalon/WEB_PRODUCT_SHOW.git"
   );
   const [deployingWeb, setDeployingWeb] = useState<boolean>(false);
+  const [deployingGxGames, setDeployingGxGames] = useState<boolean>(false);
+  const [gxGamesStatus, setGxGamesStatus] = useState<GxGamesAuthStatusUI | null>(null);
+  const [loadingGxGamesStatus, setLoadingGxGamesStatus] = useState<boolean>(false);
+  const [gxGamesLoginUrl, setGxGamesLoginUrl] = useState<string>("");
   const [templateSheetUrl, setTemplateSheetUrl] = useState<string>("");
   const [demoDateInput, setDemoDateInput] = useState<string>("");
   const [demoSheetTitle, setDemoSheetTitle] = useState<string>(
@@ -2519,6 +2524,7 @@ export default function FinalProjectPage() {
     uploading ||
     uploadingDrive ||
     deployingWeb ||
+    deployingGxGames ||
     creatingDemoSheet ||
     capturingScreenshots ||
     importingYoutube ||
@@ -2666,6 +2672,14 @@ export default function FinalProjectPage() {
           setWebRepoUrl,
           deployingWeb,
           setDeployingWeb,
+          deployingGxGames,
+          setDeployingGxGames,
+          gxGamesStatus,
+          setGxGamesStatus,
+          loadingGxGamesStatus,
+          setLoadingGxGamesStatus,
+          gxGamesLoginUrl,
+          setGxGamesLoginUrl,
           templateSheetUrl,
           setTemplateSheetUrl,
           demoDateInput,

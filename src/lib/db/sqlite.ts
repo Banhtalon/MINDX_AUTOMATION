@@ -186,6 +186,10 @@ function initSchema(db: Database.Database) {
       lastPreppedFolderDigest TEXT NOT NULL DEFAULT '',
       lastDriveUploadedDigest TEXT NOT NULL DEFAULT '',
       lastWebDeployedDigest TEXT NOT NULL DEFAULT '',
+      lastGxGamesDeployedDigest TEXT NOT NULL DEFAULT '',
+      gxGamesGameId TEXT NOT NULL DEFAULT '',
+      gxGamesStudioId TEXT NOT NULL DEFAULT '',
+      gxGamesLastVersion TEXT NOT NULL DEFAULT '',
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(classId, studentId)
@@ -504,6 +508,26 @@ function initSchema(db: Database.Database) {
     if (spckCols.length > 0 && !spckCols.some((c) => c.name === "lastWebDeployedDigest")) {
       db.exec(
         `ALTER TABLE spck_uploads ADD COLUMN lastWebDeployedDigest TEXT NOT NULL DEFAULT ''`
+      );
+    }
+    if (spckCols.length > 0 && !spckCols.some((c) => c.name === "lastGxGamesDeployedDigest")) {
+      db.exec(
+        `ALTER TABLE spck_uploads ADD COLUMN lastGxGamesDeployedDigest TEXT NOT NULL DEFAULT ''`
+      );
+    }
+    if (spckCols.length > 0 && !spckCols.some((c) => c.name === "gxGamesGameId")) {
+      db.exec(
+        `ALTER TABLE spck_uploads ADD COLUMN gxGamesGameId TEXT NOT NULL DEFAULT ''`
+      );
+    }
+    if (spckCols.length > 0 && !spckCols.some((c) => c.name === "gxGamesStudioId")) {
+      db.exec(
+        `ALTER TABLE spck_uploads ADD COLUMN gxGamesStudioId TEXT NOT NULL DEFAULT ''`
+      );
+    }
+    if (spckCols.length > 0 && !spckCols.some((c) => c.name === "gxGamesLastVersion")) {
+      db.exec(
+        `ALTER TABLE spck_uploads ADD COLUMN gxGamesLastVersion TEXT NOT NULL DEFAULT ''`
       );
     }
     migrateSpckSessionSubmissions(db);
@@ -1893,6 +1917,10 @@ export interface SpckUploadRecord {
   lastPreppedFolderDigest?: string;
   lastDriveUploadedDigest?: string;
   lastWebDeployedDigest?: string;
+  lastGxGamesDeployedDigest?: string;
+  gxGamesGameId?: string;
+  gxGamesStudioId?: string;
+  gxGamesLastVersion?: string;
 }
 
 export interface SpckSubmissionSnapshot {
@@ -2588,7 +2616,7 @@ export const spckUploadRepo = {
     const db = getDb();
     const existing = db
       .prepare(
-        `SELECT localFolderPath, isConfirmedByTeacher, projectTitle, baseProjectTitle, thumbnailPath, screenshotsJson, attachmentsJson, youtubeUrlsJson, relatedLinksJson, teacherComment, contentHash, status, verifiedAt, draftSeq, sessionResultsJson, hasLegacyUnknownSessionHistory, legacyHistoryMetaJson, historyCorrupted, historyCorruptedReason, approvedSessionNumber, pendingPortalConfirmation, lastPreppedFolderDigest, lastDriveUploadedDigest, lastWebDeployedDigest FROM spck_uploads WHERE classId = ? AND studentId = ?`
+        `SELECT localFolderPath, isConfirmedByTeacher, projectTitle, baseProjectTitle, thumbnailPath, screenshotsJson, attachmentsJson, youtubeUrlsJson, relatedLinksJson, teacherComment, contentHash, status, verifiedAt, draftSeq, sessionResultsJson, hasLegacyUnknownSessionHistory, legacyHistoryMetaJson, historyCorrupted, historyCorruptedReason, approvedSessionNumber, pendingPortalConfirmation, lastPreppedFolderDigest, lastDriveUploadedDigest, lastWebDeployedDigest, lastGxGamesDeployedDigest, gxGamesGameId, gxGamesStudioId, gxGamesLastVersion FROM spck_uploads WHERE classId = ? AND studentId = ?`
       )
       .get(record.classId, record.studentId) as
       | {
@@ -2616,6 +2644,10 @@ export const spckUploadRepo = {
           lastPreppedFolderDigest?: string;
           lastDriveUploadedDigest?: string;
           lastWebDeployedDigest?: string;
+          lastGxGamesDeployedDigest?: string;
+          gxGamesGameId?: string;
+          gxGamesStudioId?: string;
+          gxGamesLastVersion?: string;
         }
       | undefined;
 
@@ -2760,6 +2792,24 @@ export const spckUploadRepo = {
         : folderKeyUnchanged
         ? existing?.lastWebDeployedDigest ?? ""
         : "";
+    const nextLastGxGamesDeployedDigest =
+      record.lastGxGamesDeployedDigest !== undefined
+        ? String(record.lastGxGamesDeployedDigest || "")
+        : folderKeyUnchanged
+        ? existing?.lastGxGamesDeployedDigest ?? ""
+        : "";
+    const nextGxGamesGameId =
+      record.gxGamesGameId !== undefined
+        ? String(record.gxGamesGameId || "")
+        : existing?.gxGamesGameId ?? "";
+    const nextGxGamesStudioId =
+      record.gxGamesStudioId !== undefined
+        ? String(record.gxGamesStudioId || "")
+        : existing?.gxGamesStudioId ?? "";
+    const nextGxGamesLastVersion =
+      record.gxGamesLastVersion !== undefined
+        ? String(record.gxGamesLastVersion || "")
+        : existing?.gxGamesLastVersion ?? "";
 
     const stmt = db.prepare(`
       INSERT INTO spck_uploads (
@@ -2770,7 +2820,8 @@ export const spckUploadRepo = {
         hasLegacyUnknownSessionHistory, legacyHistoryMetaJson,
         historyCorrupted, historyCorruptedReason, approvedSessionNumber,
         pendingPortalConfirmation, lastPreppedFolderDigest,
-        lastDriveUploadedDigest, lastWebDeployedDigest, updatedAt
+        lastDriveUploadedDigest, lastWebDeployedDigest,
+        lastGxGamesDeployedDigest, gxGamesGameId, gxGamesStudioId, gxGamesLastVersion, updatedAt
       )
       VALUES (
         @classId, @studentId, @localFolderPath, @matchScore, @isConfirmedByTeacher,
@@ -2780,7 +2831,8 @@ export const spckUploadRepo = {
         @hasLegacyUnknownSessionHistory, @legacyHistoryMetaJson,
         @historyCorrupted, @historyCorruptedReason, @approvedSessionNumber,
         @pendingPortalConfirmation, @lastPreppedFolderDigest,
-        @lastDriveUploadedDigest, @lastWebDeployedDigest, datetime('now', 'localtime')
+        @lastDriveUploadedDigest, @lastWebDeployedDigest,
+        @lastGxGamesDeployedDigest, @gxGamesGameId, @gxGamesStudioId, @gxGamesLastVersion, datetime('now', 'localtime')
       )
       ON CONFLICT(classId, studentId) DO UPDATE SET
         localFolderPath = excluded.localFolderPath,
@@ -2809,6 +2861,10 @@ export const spckUploadRepo = {
         lastPreppedFolderDigest = excluded.lastPreppedFolderDigest,
         lastDriveUploadedDigest = excluded.lastDriveUploadedDigest,
         lastWebDeployedDigest = excluded.lastWebDeployedDigest,
+        lastGxGamesDeployedDigest = excluded.lastGxGamesDeployedDigest,
+        gxGamesGameId = excluded.gxGamesGameId,
+        gxGamesStudioId = excluded.gxGamesStudioId,
+        gxGamesLastVersion = excluded.gxGamesLastVersion,
         updatedAt = datetime('now', 'localtime')
     `);
     const res = stmt.run({
@@ -2840,6 +2896,10 @@ export const spckUploadRepo = {
       lastPreppedFolderDigest: nextLastPreppedFolderDigest,
       lastDriveUploadedDigest: nextLastDriveUploadedDigest,
       lastWebDeployedDigest: nextLastWebDeployedDigest,
+      lastGxGamesDeployedDigest: nextLastGxGamesDeployedDigest,
+      gxGamesGameId: nextGxGamesGameId,
+      gxGamesStudioId: nextGxGamesStudioId,
+      gxGamesLastVersion: nextGxGamesLastVersion,
     });
 
     return res;
@@ -2869,6 +2929,10 @@ export const spckUploadRepo = {
           lastPreppedFolderDigest?: string;
           lastDriveUploadedDigest?: string;
           lastWebDeployedDigest?: string;
+          lastGxGamesDeployedDigest?: string;
+          gxGamesGameId?: string;
+          gxGamesStudioId?: string;
+          gxGamesLastVersion?: string;
           syncSessionNumber?: SpckSessionSlotNumber;
           forceSyncTargetSession?: boolean;
           syncAllUnverifiedSessions?: boolean;
@@ -2887,6 +2951,10 @@ export const spckUploadRepo = {
       lastPreppedFolderDigest?: string;
       lastDriveUploadedDigest?: string;
       lastWebDeployedDigest?: string;
+      lastGxGamesDeployedDigest?: string;
+      gxGamesGameId?: string;
+      gxGamesStudioId?: string;
+      gxGamesLastVersion?: string;
       syncSessionNumber?: SpckSessionSlotNumber;
       forceSyncTargetSession?: boolean;
       syncAllUnverifiedSessions?: boolean;
@@ -2942,6 +3010,22 @@ export const spckUploadRepo = {
       params.lastWebDeployedDigest !== undefined
         ? params.lastWebDeployedDigest
         : existing.lastWebDeployedDigest ?? "";
+    const nextGxDigest =
+      params.lastGxGamesDeployedDigest !== undefined
+        ? params.lastGxGamesDeployedDigest
+        : existing.lastGxGamesDeployedDigest ?? "";
+    const nextGxGameId =
+      params.gxGamesGameId !== undefined
+        ? params.gxGamesGameId
+        : existing.gxGamesGameId ?? "";
+    const nextGxStudioId =
+      params.gxGamesStudioId !== undefined
+        ? params.gxGamesStudioId
+        : existing.gxGamesStudioId ?? "";
+    const nextGxLastVersion =
+      params.gxGamesLastVersion !== undefined
+        ? params.gxGamesLastVersion
+        : existing.gxGamesLastVersion ?? "";
 
     const db = getDb();
     const sessionRowsMap = spckSessionRepo.findByStudent(params.classId, params.studentId);
@@ -2969,6 +3053,10 @@ export const spckUploadRepo = {
              lastPreppedFolderDigest = ?,
              lastDriveUploadedDigest = ?,
              lastWebDeployedDigest = ?,
+             lastGxGamesDeployedDigest = ?,
+             gxGamesGameId = ?,
+             gxGamesStudioId = ?,
+             gxGamesLastVersion = ?,
              draftSeq = COALESCE(draftSeq, 0) + 1,
              updatedAt = datetime('now', 'localtime')
          WHERE classId = ? AND studentId = ?`
@@ -2985,6 +3073,10 @@ export const spckUploadRepo = {
         nextDigest ?? "",
         nextDriveDigest ?? "",
         nextWebDigest ?? "",
+        nextGxDigest ?? "",
+        nextGxGameId ?? "",
+        nextGxStudioId ?? "",
+        nextGxLastVersion ?? "",
         params.classId,
         params.studentId
       );
@@ -3003,6 +3095,10 @@ export const spckUploadRepo = {
         lastPreppedFolderDigest: nextDigest,
         lastDriveUploadedDigest: nextDriveDigest,
         lastWebDeployedDigest: nextWebDigest,
+        lastGxGamesDeployedDigest: nextGxDigest,
+        gxGamesGameId: nextGxGameId,
+        gxGamesStudioId: nextGxStudioId,
+        gxGamesLastVersion: nextGxLastVersion,
       });
     }
 

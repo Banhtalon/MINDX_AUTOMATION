@@ -35,6 +35,8 @@ package-lock.json.bak
 /data/config/teacher_browsed_dirs.json
 /data/config/lms_class_ids.json
 /data/config/substitute_classes.json
+/data/config/gxgames_auth.json
+/data/config/gxgames_guest_licence.plist
 
 # Environment variables & secrets
 .env

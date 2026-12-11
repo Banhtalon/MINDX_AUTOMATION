@@ -56,8 +56,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     handleSyncDriveThumbnails,
     syncingDriveThumbnails,
     isWebClassOrProduct,
+    isGameMakerGxClass,
     handleDeployWebToGithubPages,
     deployingWeb,
+    handleDeployGameMakerToGxGames,
+    deployingGxGames,
     selectedClassId,
     bumpRowDraftSeq,
     handleCaptureAppScreenshots,
@@ -125,10 +128,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     /drive\.google\.com/i.test(row.relatedLinksText || "") ||
     readiness.hasSourceStorageLink;
   const hasWebLiveResource =
-    /github\.io|vercel\.app|netlify\.app|replit|scratch\.mit\.edu|Link Web Chạy Thử/i.test(
+    /github\.io|vercel\.app|netlify\.app|replit|scratch\.mit\.edu|gx\.games|Link Web Chạy Thử|Link Chơi Game GX\.games/i.test(
       row.relatedLinksText || ""
     ) ||
-    (isWebClassOrProduct && readiness.hasDirectUseLink);
+    (isWebClassOrProduct && readiness.hasDirectUseLink) ||
+    (isGameMakerGxClass && readiness.hasDirectUseLink);
   const hasSlideResource = Boolean(readiness.hasSlideResource);
   const hasMissingS14DemoScore =
     selectedSessionNumber === 14 &&
@@ -776,6 +780,34 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     : "🔄 Làm mới trọn gói"}
                 </button>
               )}
+
+              {isGameMakerGxClass &&
+                row.assignedStudentId &&
+                row.folderPath &&
+                !isSpckExemptClass && (
+                  <button
+                    type="button"
+                    data-testid={`spck-row-gxgames-btn-${row.assignedStudentId}`}
+                    onClick={() =>
+                      row.assignedStudentId &&
+                      void handleDeployGameMakerToGxGames([row.assignedStudentId])
+                    }
+                    disabled={isAnyOperationBusy || isDupeStudent}
+                    title={
+                      rowToolErrors.gxgames ||
+                      "Đóng gói & đẩy riêng game GameMaker của học viên này lên GX.games"
+                    }
+                    className={`${
+                      rowToolErrors.gxgames ? "spck-pill-warning" : "spck-pill-neutral"
+                    } px-2.5 py-1 rounded-md disabled:opacity-40 text-xs font-semibold cursor-pointer`}
+                  >
+                    {deployingGxGames
+                      ? "⏳ Đang Up GX..."
+                      : rowToolErrors.gxgames
+                      ? "🔄 Thử lại Up GX.games"
+                      : "🎮 Up GX.games"}
+                  </button>
+                )}
 
               {row.assignedStudentId && row.hasPortalBackup && (
                 <button

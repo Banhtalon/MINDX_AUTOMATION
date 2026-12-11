@@ -1,5 +1,30 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.13] - 2026-12-11
+> **Tự Động Đóng Gói & Đẩy Game GameMaker (`GB`, `GA`, `GI`) Lên GX.games Bằng Nút Bấm Riêng — Đạt Kiểm Định Độc Lập `GX.games Final Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `4/4` bộ kiểm thử cô lập `os.tmpdir()` + E2E Sáng/Tối WCAG AA `>= 4.5:1` PASS, bảo toàn `100%` SHA-256 dữ liệu thật & `next-env.d.ts`).**
+
+### 🎮 Đóng gói GameMaker cục bộ & Đẩy tự động lên GX.games (`GB`, `GA`, `GI`)
+- **Phạm vi khóa học & phân loại đường dẫn (`src/lib/local-files/spck-scanner.ts`, `src/lib/spck/spck-ui-helpers.ts`):**
+  - Xuất `isGameMakerGxTrack` và `isGameMakerGxClassUi` giới hạn chặt chỉ áp dụng cho **3 khóa GameMaker `GB`, `GA`, `GI`** (loại trừ `GMB`/`GMA`/`GMI`, Web, CS, App, Scratch và Robotics).
+  - Cập nhật `classifySpckRelatedLink` & `classifyUiLinkCategory` nhận diện `gx.games/` là sản phẩm chạy thử (`LIVE_PRODUCT`).
+- **Bộ đóng gói GameMaker cục bộ (`[NEW] src/lib/gxgames/gamemaker-packager.ts`):**
+  - Tự động phát hiện `GameMakerStudio2-LTS2026` (`Igor.exe`, `ProjectTool.exe`, `Prefabs`, module `operagx`) kèm tùy chọn biến môi trường ghi đè.
+  - Tự lấy và gia hạn khóa khách miễn phí chính chủ lưu cô lập tại `<resolveConfigDir()>/gxgames_guest_licence.plist`.
+  - Giải nén an toàn `.yyz` / sao chép `.yyp` vào `os.tmpdir()` (chặn Zip Slip, symlink, giới hạn `6.000` tệp / `150 MB` đơn tệp / `900 MB` giải nén / `1 GB` gói ra), **tự vá âm thanh trống (`soundFile: ""`) bằng WAV im lặng `2 KB` chỉ trên bản sao tạm**, biên dịch `OperaGXPackage_Zip` đơn luồng có hủy cây tiến trình khi bấm Stop Bot hoặc quá hạn.
+- **Cổng OAuth2 & REST API chính thức GX.games (`[NEW] src/lib/gxgames/gxgames-auth.ts`, `[NEW] src/lib/gxgames/gxgames-client.ts`, `[NEW] src/lib/gxgames/spck-gxgames-deployer.ts`):**
+  - Đăng nhập Opera OAuth2 (`gxe-gamemaker-cli`) 1 lần qua máy chủ callback tạm chỉ bind `127.0.0.1:53784`, kiểm tra CSRF `state`, lưu nguyên tử `gxgames_auth.json`, tự gia hạn token đơn luồng (`refresh_token`), tuyệt đối không trả token về giao diện.
+  - Gọi trực tiếp REST API `https://api.gx.games/gamedev/*` (dựng `FormData` mới qua factory khi thử lại HTTP `401`), kiểm tra trước trần `5` link (`MAX_SPCK_RELATED_LINKS`) trước khi biên dịch/`createGame`, tự chuẩn hóa ảnh bìa 16:9 (`960×540` PNG, kể cả Logo MindX 3:2) + 1–3 ảnh gameplay, đặt tên duy nhất `[<Mã lớp ngắn>] <Tên dự án> - <Tên rút gọn HS>` (tự xử lý `game_name_taken`/`invalid_characters_in_name`), tái sử dụng đúng `gxGamesGameId` và tự tăng version `1.0.0.0 → 1.0.1.0` qua Buổi 12 → 13 → 14 (tự phục hồi `version_number_too_low`), bỏ qua nhanh bài không đổi, cô lập lỗi từng học sinh và gắn link `https://gx.games/games/<id>` vào `relatedLinksJson`.
+- **Cơ sở dữ liệu, Bảo mật & API Routes (`src/lib/db/sqlite.ts`, `.gitignore`, `src/lib/security/secret-redactor.ts`, `[NEW] src/app/api/spck/{gxgames-auth,deploy-gxgames}/route.ts`):**
+  - Thêm 4 cột vào `spck_uploads` (`lastGxGamesDeployedDigest`, `gxGamesGameId`, `gxGamesStudioId`, `gxGamesLastVersion`) cùng migration tự động, giữ trọn Rule 4 cho các buổi đã duyệt.
+  - Bổ sung `/data/config/gxgames_auth.json` và `/data/config/gxgames_guest_licence.plist` vào `.gitignore`; che thêm tham số `code=` OAuth trong `redactSecrets`.
+  - Bảo vệ cả 2 route mới bằng `validateLocalRequest`, kiểm tra chặt JSON object (từ chối mảng/lỗi cú pháp `HTTP 400`) và khóa cứng phạm vi `GB`/`GA`/`GI`.
+- **Giao diện `/final-project` (`src/components/final-project/{types,useSpckWorkflow,ToolsDrawer,StudentRow}.ts(x)`, `src/app/final-project/page.tsx`):**
+  - Thêm nút bấm riêng `🎮 Up GX.games` trên thanh công cụ bảng học sinh (chỉ hiện với lớp `GB`/`GA`/`GI`, không chạy gộp trong Bước 1), khung Đăng nhập + chọn Studio + `🎮 Đẩy GX.games cả lớp` trong Ngăn 2 (`⚙️ Tùy chọn nâng cao`), và nút `🎮 Up GX.games` / `🔄 Thử lại Up GX.games` trên từng dòng học sinh.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.13`)
+- Thêm `[NEW] scripts/test-spck-gxgames-v3912.ts` (`[GX-01..05]`): kiểm chứng phạm vi `GB`/`GA`/`GI`, OAuth2 `127.0.0.1` + CSRF `state` + single-flight refresh + không lộ token, Zip Slip + tự vá âm thanh trống + biên dịch `Igor.exe` thật (`1.90 MB` trong `~5–6s`), điều phối GX.games trên mock backend + TEMP SQLite (tạo mới, chuẩn hóa ảnh 16:9, fast-skip, tái sử dụng `gameId` + phục hồi `version_number_too_low`, `401` retry multipart `FormData`, kiểm tra trước trần 5 link, Rule 4, cô lập lỗi), và E2E Chromium Sáng/Tối (`1280×800` & `1440×900`, WCAG AA `>= 4.5:1`, `0px` tràn ngang).
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-spck-gxgames-v3912`, `test-spck-streamlined-v355`, `test-spck-v360`, `test-neo-brutalism-ui-v390` (`9/9` trang Sáng/Tối), kiểm định độc lập `GX.games Final Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2), và `graphify update .` offline.
+
 ## [v3.9.12] - 2026-12-11
 > **Nâng Cấp Nhẹ Bộ AI Chấm Nháp Bảng Demo Chống Trượt `HTTP 503`, Tự Chấm Bù Lượt 2, Làm Nhẹ Gói Gửi AI & Báo Rõ Học Viên Bị Bỏ Qua Trên Live Log — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `6/6` bộ kiểm thử cô lập `os.tmpdir()` PASS, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
 

@@ -237,6 +237,35 @@ export function isDefaultUiProductTitle(
   return false;
 }
 
+export function isGameMakerGxClassUi(
+  classId?: string | null,
+  courseName?: string | null
+): boolean {
+  const upperId = String(classId || "").trim().toUpperCase();
+  if (/(?:^|[-_\s])(PTB|CSB)(?:\d|$|[-_\s])/i.test(upperId)) {
+    return false;
+  }
+  if (/(?:^|[-_\s])(GB|GA|GI)(?:\d|$|[-_\s])/i.test(upperId)) {
+    return true;
+  }
+  if (
+    /(?:^|[-_\s])(PTA|PTI|CSA|CSI|JSB|JSA|JSI|GMB|GMA|GMI|SB|SA|SI|ROB|VEX|PREB|PREA|PREI|ARMB|ARMA|ARMI|SEMIB|SEMIA|SEMII)(?:\d|$|[-_\s])/i.test(
+      upperId
+    )
+  ) {
+    return false;
+  }
+  const cname = String(courseName || "").trim();
+  if (!cname) return false;
+  if (/\b(?:gmb|gma|gmi|scratch|robotics|vex|lego|microbit|web\s*developer|app\s*producer|computer\s*scientist)\b/i.test(cname)) {
+    return false;
+  }
+  if (/\b(?:gb|ga|gi)\b/i.test(cname)) {
+    return true;
+  }
+  return /\bgame\s*creator\b/i.test(cname) && /\bgamemaker\b/i.test(cname);
+}
+
 export function classifyUiLinkCategory(url: string): {
   category: "LIVE_PRODUCT" | "SOURCE_DOWNLOAD" | "OTHER_DOC";
   label: string;
@@ -251,6 +280,7 @@ export function classifyUiLinkCategory(url: string): {
     u.includes("replit.com") ||
     u.includes("codepen.io") ||
     u.includes("itch.io") ||
+    u.includes("gx.games/") ||
     u.includes("roblox.com/games")
   ) {
     return {
@@ -1194,6 +1224,7 @@ const spckUiHelpersBundle = {
   DEMO_SCORE_ITEMS_ROBOTICS_UI,
   DEMO_SCORE_ITEMS_LEGO_ROBOTICS_UI,
   isLegoRoboticsClassUi,
+  isGameMakerGxClassUi,
   getCompetencyItemsForClassUi,
   extractSession14TagLabelsFromConfig,
   getStageMeta,
