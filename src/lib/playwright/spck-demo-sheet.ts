@@ -18,13 +18,14 @@ import type { Frame, Page } from "playwright";
 import { getDb, jobLogRepo, spckUploadRepo, studentRepo } from "../db/sqlite";
 import {
   summarizeSafeGeminiErrorForLog,
-  type GeminiRetryOptions,
 } from "../gemini/client";
 import {
   extractDemoTemplateRubricStructure,
   generateDemoSheetAiPreScoresForClass,
   type DemoSheetAiScorerOverride,
   type DemoSheetAiSkipReasons,
+  type DemoSheetRetryOptions,
+  type DemoSheetSkippedStudentDetail,
   type DemoTemplateRubricStructure,
   type StudentDemoAiPreScoreResult,
 } from "../gemini/spck-demo-sheet-scorer";
@@ -100,7 +101,7 @@ export interface CreateDemoSheetOptions {
   /** @internal Test-only AI scorer override to avoid live Gemini network calls in unit tests */
   _testAiScorerOverride?: DemoSheetAiScorerOverride;
   /** @internal Test-only retry options for Gemini backoff verification */
-  _testRetryOptions?: GeminiRetryOptions & { interStudentDelayMs?: number };
+  _testRetryOptions?: DemoSheetRetryOptions;
   /** @internal Test-only Playwright Page & origin overrides for isolated DOM verification */
   _testHarness?: {
     page: Page;
@@ -129,6 +130,21 @@ export interface CreateDemoSheetResult {
   aiPreScoredCount?: number;
   aiSkippedCount?: number;
   aiSkipReasons?: DemoSheetAiSkipReasons;
+  aiSkippedStudents?: DemoSheetSkippedStudentDetail[];
+  aiRecoveredInSecondPassCount?: number;
+}
+
+export function formatDemoSheetSkippedStudentLabel(
+  item: DemoSheetSkippedStudentDetail
+): string {
+  const name = String(item?.fullName || "").trim() || "HV";
+  if (item.reason === "NO_PROJECT_EVIDENCE") {
+    return `${name} (chưa có tệp/link bài nộp)`;
+  }
+  if (item.reason === "PARSE_ERROR") {
+    return `${name} (tệp dự án lỗi đọc tự động)`;
+  }
+  return `${name} (${item.errorSummary || "lỗi gọi AI"})`;
 }
 
 function escapeXml(str: string): string {
@@ -2878,8 +2894,12 @@ export async function createAndUploadClassDemoSheetToDrive(
     preScoredCount: number;
     skippedCount: number;
     skipReasons: DemoSheetAiSkipReasons;
+    skippedStudents: DemoSheetSkippedStudentDetail[];
+    recoveredInSecondPassCount: number;
+    textOnlyFallbackCount: number;
   } | null = null;
   let aiTopLevelFailed = false;
+  let aiTopLevelErrorSummary = "";
 
   // Run AI pre-grading before entering SequentialTaskQueue so Playwright browser lock stays free during Gemini calls.
   if (shouldRunAiPreScore && preloadedSavedTemplateBuf) {
@@ -2893,10 +2913,9 @@ export async function createAndUploadClassDemoSheetToDrive(
     }).catch((err) => {
       if (isDemoSheetStopped()) throw err;
       aiTopLevelFailed = true;
+      aiTopLevelErrorSummary = summarizeSafeGeminiErrorForLog(err);
       console.warn(
-        `[spck-demo-sheet] AI pre-score fallback for ${normalizedClassId}: ${summarizeSafeGeminiErrorForLog(
-          err
-        )}`
+        `[spck-demo-sheet] AI pre-score fallback for ${normalizedClassId}: ${aiTopLevelErrorSummary}`
       );
       return null;
     });
@@ -2952,12 +2971,56 @@ export async function createAndUploadClassDemoSheetToDrive(
           }).catch((err) => {
             if (isDemoSheetStopped()) throw err;
             aiTopLevelFailed = true;
+            aiTopLevelErrorSummary = summarizeSafeGeminiErrorForLog(err);
             console.warn(
-              `[spck-demo-sheet] Custom template AI pre-score fallback for ${normalizedClassId}: ${summarizeSafeGeminiErrorForLog(
-                err
-              )}`
+              `[spck-demo-sheet] Custom template AI pre-score fallback for ${normalizedClassId}: ${aiTopLevelErrorSummary}`
             );
             return null;
+          });
+        }
+
+        // Surface Pass 2 recovery and skipped-student details in Live Log (INFO/WARN only — never SUCCESS,
+        // preserving `WHERE jobType = 'SPCK_DEMO_SHEET' AND level = 'SUCCESS'` URL lookups).
+        if (aiAnnotationsResult) {
+          if (aiAnnotationsResult.recoveredInSecondPassCount > 0) {
+            jobLogRepo.add({
+              jobId: `DEMO_SHEET_AI_RECOVER_${normalizedClassId}_${Date.now()}`,
+              jobType: "SPCK_DEMO_SHEET",
+              classId: normalizedClassId,
+              level: "INFO",
+              message: `AI chấm nháp đã tự chấm bù thành công lượt 2 cho ${aiAnnotationsResult.recoveredInSecondPassCount}/${studentTabs.length} HV${
+                aiAnnotationsResult.textOnlyFallbackCount > 0
+                  ? ` (${aiAnnotationsResult.textOnlyFallbackCount} HV chuyển chế độ nhẹ chỉ đọc mã nguồn do ảnh > 1,5 MB)`
+                  : ""
+              }.`,
+            });
+          }
+          if (aiAnnotationsResult.skippedStudents.length > 0) {
+            jobLogRepo.add({
+              jobId: `DEMO_SHEET_AI_WARN_${normalizedClassId}_${Date.now()}`,
+              jobType: "SPCK_DEMO_SHEET",
+              classId: normalizedClassId,
+              level: "WARN",
+              message: `AI chấm nháp bỏ qua ${aiAnnotationsResult.skippedStudents.length}/${studentTabs.length} HV (giữ mặc định 'Tốt' để GK chấm trực tiếp): ${aiAnnotationsResult.skippedStudents
+                .map(formatDemoSheetSkippedStudentLabel)
+                .join("; ")}`,
+              detailsJson: JSON.stringify({
+                skippedCount: aiAnnotationsResult.skippedStudents.length,
+                totalStudents: studentTabs.length,
+                skipReasons: aiAnnotationsResult.skipReasons,
+                skippedStudents: aiAnnotationsResult.skippedStudents,
+              }),
+            });
+          }
+        } else if (shouldRunAiPreScore && aiTopLevelFailed) {
+          jobLogRepo.add({
+            jobId: `DEMO_SHEET_AI_WARN_${normalizedClassId}_${Date.now()}`,
+            jobType: "SPCK_DEMO_SHEET",
+            classId: normalizedClassId,
+            level: "WARN",
+            message: `AI chấm nháp tạm bỏ qua toàn lớp (${studentTabs.length} HV, giữ mặc định 'Tốt' để GK chấm trực tiếp): ${
+              aiTopLevelErrorSummary || "lỗi gọi AI"
+            }`,
           });
         }
 
@@ -3236,10 +3299,20 @@ export async function createAndUploadClassDemoSheetToDrive(
         }
 
         const googleSheetUrl = `${sheetsBaseUrl}/spreadsheets/d/${nativeSpreadsheetId}/edit?usp=sharing`;
+        const skippedLabelList =
+          aiAnnotationsResult && aiAnnotationsResult.skippedStudents.length > 0
+            ? aiAnnotationsResult.skippedStudents
+                .map(formatDemoSheetSkippedStudentLabel)
+                .join(", ")
+            : "";
         const aiSummaryText =
           aiAnnotationsResult && aiAnnotationsResult.preScoredCount > 0
-            ? `, AI chấm nháp & gợi ý BGK: ${aiAnnotationsResult.preScoredCount}/${studentTabs.length} HV`
-            : "";
+            ? `, AI chấm nháp & gợi ý BGK: ${aiAnnotationsResult.preScoredCount}/${studentTabs.length} HV${
+                skippedLabelList ? ` (bỏ qua: ${skippedLabelList})` : ""
+              }`
+            : skippedLabelList
+              ? `, AI chấm nháp bỏ qua: ${skippedLabelList}`
+              : "";
         jobLogRepo.add({
           jobId: `DEMO_SHEET_${normalizedClassId}_${Date.now()}`,
           jobType: "SPCK_DEMO_SHEET",
@@ -3273,6 +3346,8 @@ export async function createAndUploadClassDemoSheetToDrive(
             (shouldRunAiPreScore && aiTopLevelFailed
               ? { noEvidenceCount: 0, parseErrorCount: 0, aiErrorCount: studentTabs.length }
               : undefined),
+          aiSkippedStudents: aiAnnotationsResult?.skippedStudents ?? [],
+          aiRecoveredInSecondPassCount: aiAnnotationsResult?.recoveredInSecondPassCount ?? 0,
         };
       } finally {
         if (ephemeralDriveIdsToTrash.size > 0 && classDriveFolderId && !isDemoSheetStopped()) {

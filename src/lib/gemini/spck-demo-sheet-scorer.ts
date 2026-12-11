@@ -28,6 +28,7 @@ import {
 import {
   callGeminiWithRetry,
   getGeminiModel,
+  isTransientGeminiError,
   sleepAbortable,
   summarizeSafeGeminiErrorForLog,
   type GeminiRetryOptions,
@@ -89,6 +90,161 @@ export interface DemoSheetAiSkipReasons {
   noEvidenceCount: number;
   parseErrorCount: number;
   aiErrorCount: number;
+}
+
+export interface DemoSheetSkippedStudentDetail {
+  studentId: string;
+  fullName: string;
+  tabName: string;
+  reason: "NO_PROJECT_EVIDENCE" | "PARSE_ERROR" | "AI_ERROR";
+  /** Strictly non-secret, non-PII error summary from summarizeSafeGeminiErrorForLog when reason === "AI_ERROR" */
+  errorSummary?: string;
+}
+
+export interface DemoSheetRetryOptions extends GeminiRetryOptions {
+  interStudentDelayMs?: number;
+  /** Enable automatic end-of-batch second pass for students who hit transient 503/429/network errors (default: true). */
+  enableRecoveryPass?: boolean;
+  /** Cooldown before starting Pass 2 recovery (default: 5000ms live; 0ms when _testAiScorerOverride is provided). */
+  recoveryCooldownMs?: number;
+  /** Max retries per student during Pass 2 recovery (default: min(2, pass1MaxRetries)). */
+  recoveryMaxRetries?: number;
+  /** Decoded image byte ceiling above which Pass 2 drops heavy images to text-only/light fallback (default: 1.5 MB). */
+  heavyImageFallbackThresholdBytes?: number;
+}
+
+export const DEMO_SHEET_HEAVY_IMAGE_FALLBACK_BYTES = Math.round(1.5 * 1024 * 1024);
+
+const TRIMMED_LMS_ARCHIVE_RE = /[\\/]spck_lms_trim_[^\\/]+\.zip$/i;
+const SLIDE_ONLY_EXTS = new Set([".pptx", ".ppt", ".pdf"]);
+
+function isExistingNonSymlinkFileSafe(rawPath: string): boolean {
+  try {
+    const resolved = path.resolve(rawPath);
+    const safePath = assertPathAllowed(resolved);
+    if (!fs.existsSync(safePath)) return false;
+    const lstat = fs.lstatSync(safePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deduplicates candidate project files from local folder scan + DB attachments (case-insensitively on Windows)
+ * and omits redundant `temp_submissions/spck_lms_trim_*.zip` archives whenever a real non-slide source/project
+ * file (e.g., `.yyz`, `.yyp`, `.sb3`, `.py`, `.js`) already exists, preventing double-parsing & prompt bloat.
+ * Keeps `spck_lms_trim_*.zip` intact when it is the sole surviving code source (e.g., folder only has slides).
+ */
+export function dedupeDemoCandidateFiles(
+  folderFiles: string[],
+  dbAttachments: string[],
+  options?: { verifyDbAttachmentExists?: boolean }
+): string[] {
+  const verifyDbExists = options?.verifyDbAttachmentExists !== false;
+  const seenKeys = new Set<string>();
+  const uniqueEntries: Array<{ rawPath: string; fromFolder: boolean }> = [];
+
+  const pushUnique = (raw: string, fromFolder: boolean) => {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return;
+    const resolved = path.resolve(trimmed);
+    const dedupeKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    uniqueEntries.push({ rawPath: trimmed, fromFolder });
+  };
+
+  for (const p of folderFiles || []) pushUnique(p, true);
+  for (const p of dbAttachments || []) pushUnique(p, false);
+
+  const hasNonTrimmedCodeOrProjectFile = uniqueEntries.some(({ rawPath, fromFolder }) => {
+    if (TRIMMED_LMS_ARCHIVE_RE.test(rawPath)) return false;
+    const ext = path.extname(rawPath).toLowerCase();
+    if (SLIDE_ONLY_EXTS.has(ext)) return false;
+    if (fromFolder) return true;
+    return verifyDbExists ? isExistingNonSymlinkFileSafe(rawPath) : true;
+  });
+
+  if (!hasNonTrimmedCodeOrProjectFile) {
+    return uniqueEntries.map((e) => e.rawPath);
+  }
+
+  return uniqueEntries
+    .filter((e) => !TRIMMED_LMS_ARCHIVE_RE.test(e.rawPath))
+    .map((e) => e.rawPath);
+}
+
+/**
+ * Computes exact decoded byte size from a base64 image string in O(1) without allocating a Buffer.
+ */
+export function estimateImagePartDecodedBytes(base64Data: string): number {
+  const trimmed = String(base64Data || "").trim();
+  if (!trimmed) return 0;
+  const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+}
+
+export function estimateImagePartsDecodedBytes(
+  imageParts: Array<{ inlineData: { data: string; mimeType: string } }>
+): number {
+  let total = 0;
+  for (const part of imageParts || []) {
+    total += estimateImagePartDecodedBytes(part?.inlineData?.data || "");
+  }
+  return total;
+}
+
+/**
+ * Selects multimodal image parts for Pass 2 recovery after a transient Pass 1 failure:
+ * - If total decoded image size <= threshold (default 1.5 MB), preserves images unchanged.
+ * - If > threshold and code/project/link text evidence exists, drops all images to run lightweight text-only scoring.
+ * - If > threshold and NO code/link evidence exists (e.g. visual-only Robotics), keeps at most 1 light image (<= threshold),
+ *   or drops to text-only if all images exceed the threshold.
+ */
+export function selectRecoveryImageParts(params: {
+  imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
+  hasCodeOrLinkEvidence: boolean;
+  thresholdBytes?: number;
+}): {
+  parts: Array<{ inlineData: { data: string; mimeType: string } }>;
+  droppedHeavyImages: boolean;
+  originalBytes: number;
+} {
+  const threshold =
+    typeof params.thresholdBytes === "number" &&
+    Number.isFinite(params.thresholdBytes) &&
+    params.thresholdBytes >= 0
+      ? params.thresholdBytes
+      : DEMO_SHEET_HEAVY_IMAGE_FALLBACK_BYTES;
+  const originalBytes = estimateImagePartsDecodedBytes(params.imageParts);
+  if (params.imageParts.length === 0 || originalBytes <= threshold) {
+    return {
+      parts: params.imageParts,
+      droppedHeavyImages: false,
+      originalBytes,
+    };
+  }
+
+  if (params.hasCodeOrLinkEvidence) {
+    return {
+      parts: [],
+      droppedHeavyImages: true,
+      originalBytes,
+    };
+  }
+
+  const lightCandidates = params.imageParts
+    .map((part) => ({ part, bytes: estimateImagePartDecodedBytes(part.inlineData.data) }))
+    .filter((item) => item.bytes > 0 && item.bytes <= threshold)
+    .sort((a, b) => a.bytes - b.bytes);
+
+  return {
+    parts: lightCandidates.length > 0 ? [lightCandidates[0].part] : [],
+    droppedHeavyImages: true,
+    originalBytes,
+  };
 }
 
 export type DemoSheetAiScorerOverride = (input: {
@@ -641,12 +797,15 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
   templateBuffer: Buffer;
   localClassFolderPath?: string;
   _testAiScorerOverride?: DemoSheetAiScorerOverride;
-  _testRetryOptions?: GeminiRetryOptions & { interStudentDelayMs?: number };
+  _testRetryOptions?: DemoSheetRetryOptions;
 }): Promise<{
   byTabName: Record<string, StudentDemoAiPreScoreResult>;
   preScoredCount: number;
   skippedCount: number;
   skipReasons: DemoSheetAiSkipReasons;
+  skippedStudents: DemoSheetSkippedStudentDetail[];
+  recoveredInSecondPassCount: number;
+  textOnlyFallbackCount: number;
 }> {
   const normalizedClassId = String(params.classId || "").trim().toUpperCase();
   const structure = extractDemoTemplateRubricStructure(params.templateBuffer);
@@ -675,7 +834,185 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     parseErrorCount: 0,
     aiErrorCount: 0,
   };
+  const skippedStudents: DemoSheetSkippedStudentDetail[] = [];
+  let recoveredInSecondPassCount = 0;
+  let textOnlyFallbackCount = 0;
   let liveGeminiCallCount = 0;
+
+  const interStudentDelayMs =
+    params._testRetryOptions?.interStudentDelayMs ??
+    (params._testAiScorerOverride ? 0 : 800);
+  const recoveryPassEnabled = params._testRetryOptions?.enableRecoveryPass !== false;
+
+  interface QueuedTransientStudent {
+    stu: { studentId: string; fullName: string; tabName: string };
+    anonymousToken: string;
+    promptSections: string;
+    systemInstruction: string;
+    scorableCriteria: DemoRubricCriterionRow[];
+    hasSlideFileOrLink: boolean;
+    hasVideoOrExperienceLink: boolean;
+    imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
+    hasCodeOrLinkEvidence: boolean;
+  }
+  const transientRetryQueue: QueuedTransientStudent[] = [];
+
+  const invokeStudentDemoPreScore = async (input: {
+    stu: { studentId: string; fullName: string; tabName: string };
+    anonymousToken: string;
+    promptSections: string;
+    systemInstruction: string;
+    scorableCriteria: DemoRubricCriterionRow[];
+    hasSlideFileOrLink: boolean;
+    hasVideoOrExperienceLink: boolean;
+    imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
+    retryConfig: GeminiRetryOptions;
+  }): Promise<StudentDemoAiPreScoreResult> => {
+    let parsedOutput: {
+      criteria: Array<{ rowNumber: number; rating: unknown; evidenceNote?: string }>;
+      bgkQuestions: string[];
+    };
+
+    if (params._testAiScorerOverride) {
+      parsedOutput = await callGeminiWithRetry(
+        () =>
+          params._testAiScorerOverride!({
+            classId: normalizedClassId,
+            anonymousToken: input.anonymousToken,
+            courseProfile: String(courseProfile),
+            promptText: input.promptSections,
+            imagePartsCount: input.imageParts.length,
+            scorableCriteria: input.scorableCriteria,
+          }),
+        input.retryConfig
+      );
+    } else {
+      const model = getGeminiModel(undefined, 0.2, input.systemInstruction);
+      const rawGen = ((model as any).__rawGenerateContent ||
+        model.generateContent.bind(model)) as typeof model.generateContent;
+      const userParts: any[] = [{ text: input.promptSections }, ...input.imageParts];
+
+      const invokeLiveRawText = async (temperature: number): Promise<string> => {
+        const result = await callGeminiWithRetry(
+          () =>
+            rawGen({
+              contents: [{ role: "user", parts: userParts }],
+              generationConfig: {
+                temperature,
+                responseMimeType: "application/json",
+              },
+            }),
+          input.retryConfig
+        );
+        return result.response.text();
+      };
+
+      const firstRawText = await invokeLiveRawText(0.2);
+      try {
+        parsedOutput = parseJsonObjectFromModelText(firstRawText);
+      } catch (jsonErr) {
+        if (checkAborted()) {
+          throw jsonErr;
+        }
+        await sleepAbortable(400, params._testRetryOptions?.shouldAbort);
+        const repairedRawText = await invokeLiveRawText(0.1);
+        parsedOutput = parseJsonObjectFromModelText(repairedRawText);
+      }
+    }
+
+    const scorableMap = new Map(input.scorableCriteria.map((c) => [c.rowNumber, c]));
+    const aiCriterionMap = new Map<
+      number,
+      { rating: DemoCriterionGradeValue; evidenceNote: string }
+    >();
+    for (const item of Array.isArray(parsedOutput?.criteria) ? parsedOutput.criteria : []) {
+      const rowNum = Number(item?.rowNumber);
+      if (!scorableMap.has(rowNum)) continue;
+      const rating = normalizeGeminiRating(item?.rating);
+      const noteRaw = deAnonymizeSpckText(
+        String(item?.evidenceNote || "").trim(),
+        input.anonymousToken,
+        input.stu.fullName
+      ).replace(/\r?\n+/g, " ");
+      const cleanNote = stripLeadingAiSuggestionLabel(noteRaw);
+      aiCriterionMap.set(rowNum, {
+        rating,
+        evidenceNote: cleanNote || "Đã đối chiếu mã nguồn/tư liệu dự án.",
+      });
+    }
+
+    const criteriaByRow: Record<number, StudentDemoAiCriterionAnnotation> = {};
+    for (const row of structure.criteriaRows) {
+      if (row.scorability === "LIVE_JUDGE_ONLY") {
+        criteriaByRow[row.rowNumber] = {
+          rowNumber: row.rowNumber,
+          rating: "Tốt",
+          isAiScored: false,
+          columnGNote: "[GK chấm trực tiếp khi con thuyết trình & trả lời vấn đáp]",
+        };
+        continue;
+      }
+      if (row.scorability === "CONDITIONAL_SLIDE" && !input.hasSlideFileOrLink) {
+        criteriaByRow[row.rowNumber] = {
+          rowNumber: row.rowNumber,
+          rating: "Tốt",
+          isAiScored: false,
+          columnGNote: "[Chưa có Slide trong thư mục - GK chấm trực tiếp]",
+        };
+        continue;
+      }
+      if (
+        row.scorability === "CONDITIONAL_VIDEO_OR_LINK" &&
+        !input.hasVideoOrExperienceLink
+      ) {
+        criteriaByRow[row.rowNumber] = {
+          rowNumber: row.rowNumber,
+          rating: "Tốt",
+          isAiScored: false,
+          columnGNote: "[Chưa có Video/Link trải nghiệm - GK kiểm tra trực tiếp]",
+        };
+        continue;
+      }
+
+      const aiPick = aiCriterionMap.get(row.rowNumber);
+      if (aiPick) {
+        criteriaByRow[row.rowNumber] = {
+          rowNumber: row.rowNumber,
+          rating: aiPick.rating,
+          isAiScored: true,
+          columnGNote: aiPick.evidenceNote,
+        };
+      } else {
+        criteriaByRow[row.rowNumber] = {
+          rowNumber: row.rowNumber,
+          rating: row.defaultRating,
+          isAiScored: false,
+          columnGNote: `[Mặc định '${row.defaultRating}'] GK xem thêm trực tiếp khi demo.`,
+        };
+      }
+    }
+
+    const cleanQuestions = (
+      Array.isArray(parsedOutput?.bgkQuestions) ? parsedOutput.bgkQuestions : []
+    )
+      .map((q) =>
+        stripLeadingAiSuggestionLabel(
+          deAnonymizeSpckText(
+            String(q || "").trim(),
+            input.anonymousToken,
+            input.stu.fullName
+          ).replace(/\r?\n+/g, " ")
+        )
+      )
+      .filter(Boolean)
+      .slice(0, 3);
+
+    return {
+      studentId: input.stu.studentId,
+      criteriaByRow,
+      bgkQuestions: cleanQuestions,
+    };
+  };
 
   for (let idx = 0; idx < params.studentTabs.length; idx++) {
     if (checkAborted()) {
@@ -726,8 +1063,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       ? walkStudentFilesSafe(folderPath, 3)
       : { codeAndDocFiles: [], imageFiles: [], videoFiles: [] };
 
-    const allCandidateFiles = Array.from(
-      new Set([...folderScan.codeAndDocFiles, ...dbAttachments])
+    const allCandidateFiles = dedupeDemoCandidateFiles(
+      folderScan.codeAndDocFiles,
+      dbAttachments
     );
     const hasLinksOrMedia =
       relatedLinks.length > 0 ||
@@ -739,6 +1077,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     if (allCandidateFiles.length === 0 && !hasLinksOrMedia) {
       skippedCount += 1;
       skipReasons.noEvidenceCount += 1;
+      skippedStudents.push({
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        tabName: stu.tabName,
+        reason: "NO_PROJECT_EVIDENCE",
+      });
       byTabName[stu.tabName] = buildDefaultAnnotationsResult(
         stu.studentId,
         structure,
@@ -828,6 +1172,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     if (parseSuccessCount === 0 && parseErrorCount > 0 && candidateScreenshots.length === 0) {
       skippedCount += 1;
       skipReasons.parseErrorCount += 1;
+      skippedStudents.push({
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        tabName: stu.tabName,
+        reason: "PARSE_ERROR",
+      });
       byTabName[stu.tabName] = buildDefaultAnnotationsResult(
         stu.studentId,
         structure,
@@ -936,167 +1286,37 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       dbRec?.thumbnailPath || undefined,
       candidateScreenshots
     );
+    const hasCodeOrLinkEvidence =
+      parseSuccessCount > 0 ||
+      relatedLinks.length > 0 ||
+      dbYoutubeUrls.length > 0 ||
+      folderScan.videoFiles.length > 0;
 
     try {
-      const interStudentDelayMs =
-        params._testRetryOptions?.interStudentDelayMs ??
-        (params._testAiScorerOverride ? 0 : 450);
       if (liveGeminiCallCount > 0 && interStudentDelayMs > 0) {
         await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
       }
       liveGeminiCallCount += 1;
 
-      const retryConfig: GeminiRetryOptions = {
-        maxRetries: 3,
-        baseDelayMs: 1600,
-        maxDelayMs: 8000,
+      const pass1RetryConfig: GeminiRetryOptions = {
+        maxRetries: 5,
+        baseDelayMs: 2000,
+        maxDelayMs: 12000,
         ...params._testRetryOptions,
         label: `demo-scorer:${normalizedClassId}/${anonymousToken}`,
       };
 
-      let parsedOutput: {
-        criteria: Array<{ rowNumber: number; rating: unknown; evidenceNote?: string }>;
-        bgkQuestions: string[];
-      };
-
-      if (params._testAiScorerOverride) {
-        parsedOutput = await callGeminiWithRetry(
-          () =>
-            params._testAiScorerOverride!({
-              classId: normalizedClassId,
-              anonymousToken,
-              courseProfile: String(courseProfile),
-              promptText: promptSections,
-              imagePartsCount: imageParts.length,
-              scorableCriteria,
-            }),
-          retryConfig
-        );
-      } else {
-        const model = getGeminiModel(undefined, 0.2, systemInstruction);
-        const rawGen = ((model as any).__rawGenerateContent ||
-          model.generateContent.bind(model)) as typeof model.generateContent;
-        const userParts: any[] = [{ text: promptSections }, ...imageParts];
-
-        const invokeLiveRawText = async (temperature: number): Promise<string> => {
-          const result = await callGeminiWithRetry(
-            () =>
-              rawGen({
-                contents: [{ role: "user", parts: userParts }],
-                generationConfig: {
-                  temperature,
-                  responseMimeType: "application/json",
-                },
-              }),
-            retryConfig
-          );
-          return result.response.text();
-        };
-
-        const firstRawText = await invokeLiveRawText(0.2);
-        try {
-          parsedOutput = parseJsonObjectFromModelText(firstRawText);
-        } catch (jsonErr) {
-          if (checkAborted()) {
-            throw jsonErr;
-          }
-          await sleepAbortable(400, params._testRetryOptions?.shouldAbort);
-          const repairedRawText = await invokeLiveRawText(0.1);
-          parsedOutput = parseJsonObjectFromModelText(repairedRawText);
-        }
-      }
-
-      const scorableMap = new Map(scorableCriteria.map((c) => [c.rowNumber, c]));
-      const aiCriterionMap = new Map<
-        number,
-        { rating: DemoCriterionGradeValue; evidenceNote: string }
-      >();
-      for (const item of Array.isArray(parsedOutput?.criteria) ? parsedOutput.criteria : []) {
-        const rowNum = Number(item?.rowNumber);
-        if (!scorableMap.has(rowNum)) continue;
-        const rating = normalizeGeminiRating(item?.rating);
-        const noteRaw = deAnonymizeSpckText(
-          String(item?.evidenceNote || "").trim(),
-          anonymousToken,
-          stu.fullName
-        ).replace(/\r?\n+/g, " ");
-        const cleanNote = stripLeadingAiSuggestionLabel(noteRaw);
-        aiCriterionMap.set(rowNum, {
-          rating,
-          evidenceNote: cleanNote || "Đã đối chiếu mã nguồn/tư liệu dự án.",
-        });
-      }
-
-      const criteriaByRow: Record<number, StudentDemoAiCriterionAnnotation> = {};
-      for (const row of structure.criteriaRows) {
-        if (row.scorability === "LIVE_JUDGE_ONLY") {
-          criteriaByRow[row.rowNumber] = {
-            rowNumber: row.rowNumber,
-            rating: "Tốt",
-            isAiScored: false,
-            columnGNote: "[GK chấm trực tiếp khi con thuyết trình & trả lời vấn đáp]",
-          };
-          continue;
-        }
-        if (row.scorability === "CONDITIONAL_SLIDE" && !hasSlideFileOrLink) {
-          criteriaByRow[row.rowNumber] = {
-            rowNumber: row.rowNumber,
-            rating: "Tốt",
-            isAiScored: false,
-            columnGNote: "[Chưa có Slide trong thư mục - GK chấm trực tiếp]",
-          };
-          continue;
-        }
-        if (
-          row.scorability === "CONDITIONAL_VIDEO_OR_LINK" &&
-          !hasVideoOrExperienceLink
-        ) {
-          criteriaByRow[row.rowNumber] = {
-            rowNumber: row.rowNumber,
-            rating: "Tốt",
-            isAiScored: false,
-            columnGNote: "[Chưa có Video/Link trải nghiệm - GK kiểm tra trực tiếp]",
-          };
-          continue;
-        }
-
-        const aiPick = aiCriterionMap.get(row.rowNumber);
-        if (aiPick) {
-          criteriaByRow[row.rowNumber] = {
-            rowNumber: row.rowNumber,
-            rating: aiPick.rating,
-            isAiScored: true,
-            columnGNote: aiPick.evidenceNote,
-          };
-        } else {
-          criteriaByRow[row.rowNumber] = {
-            rowNumber: row.rowNumber,
-            rating: row.defaultRating,
-            isAiScored: false,
-            columnGNote: `[Mặc định '${row.defaultRating}'] GK xem thêm trực tiếp khi demo.`,
-          };
-        }
-      }
-
-      const cleanQuestions = (
-        Array.isArray(parsedOutput?.bgkQuestions) ? parsedOutput.bgkQuestions : []
-      )
-        .map((q) =>
-          stripLeadingAiSuggestionLabel(
-            deAnonymizeSpckText(String(q || "").trim(), anonymousToken, stu.fullName).replace(
-              /\r?\n+/g,
-              " "
-            )
-          )
-        )
-        .filter(Boolean)
-        .slice(0, 3);
-
-      byTabName[stu.tabName] = {
-        studentId: stu.studentId,
-        criteriaByRow,
-        bgkQuestions: cleanQuestions,
-      };
+      byTabName[stu.tabName] = await invokeStudentDemoPreScore({
+        stu,
+        anonymousToken,
+        promptSections,
+        systemInstruction,
+        scorableCriteria,
+        hasSlideFileOrLink,
+        hasVideoOrExperienceLink,
+        imageParts,
+        retryConfig: pass1RetryConfig,
+      });
       preScoredCount += 1;
     } catch (err) {
       if (
@@ -1105,21 +1325,153 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       ) {
         throw err;
       }
-      console.warn(
-        `[spck-demo-sheet-scorer] AI pre-score fallback for ${normalizedClassId}/${anonymousToken}: ${summarizeSafeGeminiErrorForLog(
-          err
-        )}`
-      );
-      skippedCount += 1;
-      skipReasons.aiErrorCount += 1;
-      byTabName[stu.tabName] = buildDefaultAnnotationsResult(
-        stu.studentId,
-        structure,
-        "AI_ERROR",
-        "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
-      );
+      const safeErrSummary = summarizeSafeGeminiErrorForLog(err);
+      const isTransient = isTransientGeminiError(err);
+      if (isTransient && recoveryPassEnabled) {
+        console.warn(
+          `[spck-demo-sheet-scorer] AI pre-score pass-1 transient failure (queued for recovery) for ${normalizedClassId}/${anonymousToken}: ${safeErrSummary}`
+        );
+        transientRetryQueue.push({
+          stu,
+          anonymousToken,
+          promptSections,
+          systemInstruction,
+          scorableCriteria,
+          hasSlideFileOrLink,
+          hasVideoOrExperienceLink,
+          imageParts,
+          hasCodeOrLinkEvidence,
+        });
+      } else {
+        console.warn(
+          `[spck-demo-sheet-scorer] AI pre-score fallback for ${normalizedClassId}/${anonymousToken}: ${safeErrSummary}`
+        );
+        skippedCount += 1;
+        skipReasons.aiErrorCount += 1;
+        skippedStudents.push({
+          studentId: stu.studentId,
+          fullName: stu.fullName,
+          tabName: stu.tabName,
+          reason: "AI_ERROR",
+          errorSummary: safeErrSummary,
+        });
+        byTabName[stu.tabName] = buildDefaultAnnotationsResult(
+          stu.studentId,
+          structure,
+          "AI_ERROR",
+          "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+        );
+      }
     }
   }
 
-  return { byTabName, preScoredCount, skippedCount, skipReasons };
+  // Pass 2 Recovery: after the full class pass, retry students who hit transient 503/429/network errors,
+  // automatically dropping heavy images (> 1.5 MB) to lightweight text-only/light fallback.
+  if (transientRetryQueue.length > 0 && recoveryPassEnabled) {
+    if (checkAborted()) {
+      throw new Error(
+        "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
+      );
+    }
+
+    const recoveryCooldownMs =
+      params._testRetryOptions?.recoveryCooldownMs ??
+      (params._testAiScorerOverride ? 0 : 5000);
+    if (recoveryCooldownMs > 0) {
+      await sleepAbortable(recoveryCooldownMs, params._testRetryOptions?.shouldAbort);
+    }
+
+    const pass1ConfiguredMaxRetries =
+      typeof params._testRetryOptions?.maxRetries === "number" &&
+      Number.isFinite(params._testRetryOptions.maxRetries)
+        ? params._testRetryOptions.maxRetries
+        : 5;
+    const recoveryMaxRetries =
+      typeof params._testRetryOptions?.recoveryMaxRetries === "number" &&
+      Number.isFinite(params._testRetryOptions.recoveryMaxRetries)
+        ? Math.max(0, Math.floor(params._testRetryOptions.recoveryMaxRetries))
+        : Math.min(2, Math.max(0, Math.floor(pass1ConfiguredMaxRetries)));
+
+    for (let qIdx = 0; qIdx < transientRetryQueue.length; qIdx++) {
+      if (checkAborted()) {
+        throw new Error(
+          "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
+        );
+      }
+      if (qIdx > 0 && interStudentDelayMs > 0) {
+        await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
+      }
+
+      const item = transientRetryQueue[qIdx];
+      const recoveryImg = selectRecoveryImageParts({
+        imageParts: item.imageParts,
+        hasCodeOrLinkEvidence: item.hasCodeOrLinkEvidence,
+        thresholdBytes: params._testRetryOptions?.heavyImageFallbackThresholdBytes,
+      });
+
+      const pass2RetryConfig: GeminiRetryOptions = {
+        maxRetries: recoveryMaxRetries,
+        baseDelayMs: params._testRetryOptions?.baseDelayMs ?? 2000,
+        maxDelayMs: params._testRetryOptions?.maxDelayMs ?? 12000,
+        maxRetryHintMs: params._testRetryOptions?.maxRetryHintMs,
+        shouldAbort: params._testRetryOptions?.shouldAbort,
+        label: `demo-scorer-p2:${normalizedClassId}/${item.anonymousToken}`,
+      };
+
+      try {
+        byTabName[item.stu.tabName] = await invokeStudentDemoPreScore({
+          stu: item.stu,
+          anonymousToken: item.anonymousToken,
+          promptSections: item.promptSections,
+          systemInstruction: item.systemInstruction,
+          scorableCriteria: item.scorableCriteria,
+          hasSlideFileOrLink: item.hasSlideFileOrLink,
+          hasVideoOrExperienceLink: item.hasVideoOrExperienceLink,
+          imageParts: recoveryImg.parts,
+          retryConfig: pass2RetryConfig,
+        });
+        preScoredCount += 1;
+        recoveredInSecondPassCount += 1;
+        if (recoveryImg.droppedHeavyImages) {
+          textOnlyFallbackCount += 1;
+        }
+      } catch (err2) {
+        if (
+          checkAborted() ||
+          /dừng khẩn cấp|đã dừng tác vụ/i.test(err2 instanceof Error ? err2.message : String(err2))
+        ) {
+          throw err2;
+        }
+        const safeErr2 = summarizeSafeGeminiErrorForLog(err2);
+        console.warn(
+          `[spck-demo-sheet-scorer] AI pre-score fallback (after recovery pass) for ${normalizedClassId}/${item.anonymousToken}: ${safeErr2}`
+        );
+        skippedCount += 1;
+        skipReasons.aiErrorCount += 1;
+        skippedStudents.push({
+          studentId: item.stu.studentId,
+          fullName: item.stu.fullName,
+          tabName: item.stu.tabName,
+          reason: "AI_ERROR",
+          errorSummary: safeErr2,
+        });
+        byTabName[item.stu.tabName] = buildDefaultAnnotationsResult(
+          item.stu.studentId,
+          structure,
+          "AI_ERROR",
+          "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+        );
+      }
+    }
+  }
+
+  return {
+    byTabName,
+    preScoredCount,
+    skippedCount,
+    skipReasons,
+    skippedStudents,
+    recoveredInSecondPassCount,
+    textOnlyFallbackCount,
+  };
 }

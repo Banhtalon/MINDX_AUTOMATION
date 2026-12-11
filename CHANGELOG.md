@@ -1,5 +1,30 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.12] - 2026-12-11
+> **Nâng Cấp Nhẹ Bộ AI Chấm Nháp Bảng Demo Chống Trượt `HTTP 503`, Tự Chấm Bù Lượt 2, Làm Nhẹ Gói Gửi AI & Báo Rõ Học Viên Bị Bỏ Qua Trên Live Log — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `6/6` bộ kiểm thử cô lập `os.tmpdir()` PASS, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
+
+### 🛡️ Chống trượt `HTTP 503` & Tự chấm bù Lượt 2 (`src/lib/gemini/spck-demo-sheet-scorer.ts`)
+- **Nâng độ lì Lượt 1 & giãn nhịp gọi Gemini:** tăng mặc định Lượt 1 lên `maxRetries: 5`, `baseDelayMs: 2000`, `maxDelayMs: 12000`, `interStudentDelayMs: 800` (vẫn cho phép `_testRetryOptions` ghi đè để test chạy nhanh).
+- **Vòng Lượt 2 tự chấm bù cuối lô (`Pass 2 Recovery`):**
+  - Tách logic gọi AI + sửa JSON 1 lần ở `temperature = 0.1` + giải ẩn danh + dựng Cột D/G vào helper nội bộ dùng chung `invokeStudentDemoPreScore`.
+  - Chỉ đưa học viên gặp lỗi tạm thời (`isTransientGeminiError(err) === true` như `503`/`429`/lỗi mạng) vào hàng đợi Lượt 2 sau nhịp hạ nhiệt `recoveryCooldownMs: 5000ms`; lỗi vĩnh viễn (`HTTP 401`/`403`/`400`/`SAFETY`/JSON hỏng) giữ nguyên fail-fast không thử lại thừa; tôn trọng tuyệt đối Stop Bot (`__mindxQueueStopped` / `shouldAbort`) cắt ngang tức thì `<200ms`.
+- **Làm nhẹ gói gửi AI (`dedupeDemoCandidateFiles`, `selectRecoveryImageParts`):**
+  - Xuất `dedupeDemoCandidateFiles`: khử trùng đường dẫn (không phân biệt hoa/thường trên Windows) và bỏ tệp nén phụ `temp_submissions/spck_lms_trim_*.zip` khi đã có tệp mã nguồn/dự án gốc (`.yyz`, `.yyp`, `.sb3`, `.py`, ...) trong thư mục; vẫn giữ `spck_lms_trim_*.zip` nếu là nguồn mã duy nhất (vd thư mục chỉ có slide hoặc tệp gốc đã xóa).
+  - Xuất `estimateImagePartDecodedBytes`, `estimateImagePartsDecodedBytes`, `selectRecoveryImageParts` (`DEMO_SHEET_HEAVY_IMAGE_FALLBACK_BYTES = 1,5 MB`): nếu học viên có tổng ảnh `> 1,5 MB` bị trượt Lượt 1 vì lỗi tạm thời, Lượt 2 tự chuyển sang chế độ nhẹ chỉ gửi mã nguồn + tóm tắt (`imageParts: []`) hoặc giữ tối đa `1` ảnh nhẹ `<= 1,5 MB` cho dự án Robotics không có mã nguồn.
+- **Trả cấu trúc chi tiết an toàn:** mở rộng kết quả trả về thêm `skippedStudents: DemoSheetSkippedStudentDetail[]`, `recoveredInSecondPassCount`, `textOnlyFallbackCount`; giữ `console.warn` sạch `0` PII và `0` chuỗi ngoại lệ thô.
+
+### 📋 Hiển thị rõ trên Live Log & Banner UI (`src/lib/playwright/spck-demo-sheet.ts`, `src/components/final-project/useSpckWorkflow.ts`)
+- **`src/lib/playwright/spck-demo-sheet.ts`:**
+  - Xuất `formatDemoSheetSkippedStudentLabel`, mở rộng `CreateDemoSheetResult` thêm `aiSkippedStudents` & `aiRecoveredInSecondPassCount`.
+  - Ghi `jobLogRepo.add` mức `INFO` khi tự chấm bù Lượt 2 thành công và mức `WARN` liệt kê rõ tên học viên bị bỏ qua cùng lý do an toàn từ `summarizeSafeGeminiErrorForLog` (chỉ dùng `INFO`/`WARN`, giữ nguyên bản ghi `level: "SUCCESS"` duy nhất có `: ${googleSheetUrl}` ở cuối để không ảnh hưởng `resolveDefaultDemoSheetUrlForClass` và `/api/spck/list`).
+- **`src/components/final-project/useSpckWorkflow.ts`:**
+  - Hiển thị ngay danh sách học viên bị bỏ qua + lý do ngắn gọn trên banner kết quả tạo Google Sheet Demo ở cả nhánh chấm được một phần lẫn nhánh `0` HV, chuyển kiểu banner sang `"warning"` khi có học viên trượt lỗi AI.
+
+### 🧪 Kiểm thử & Kiểm định Độc lập (`v3.9.12`)
+- Thêm `[NEW] scripts/test-demo-sheet-503-recovery-v3912.ts` (`[D503-01..06]`): kiểm tra `dedupeDemoCandidateFiles`, `selectRecoveryImageParts`, tái hiện ca `VT-C4K-GI34` (`Võ Hải Nhật Khang`) tự hồi phục Lượt 2 không kèm ảnh nặng, `HTTP 401` fail-fast `1` lần gọi, chống rò rỉ bí mật/PII, Stop Bot cắt ngang `<200ms`, và E2E `createAndUploadClassDemoSheetToDrive` xác minh Live Log `INFO`/`WARN` + giữ nguyên trích xuất `SUCCESS` URL.
+- Cập nhật đồng bộ assertion mục `5e` trong `scripts/test-demo-sheet-resilience-v364.ts` xác minh cả Lượt 1 + Lượt 2 sạch `0` PII/canary.
+- **Toàn bộ cổng kiểm thử & kiểm định độc lập PASS (`exit 0`, cô lập `os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-demo-sheet-503-recovery-v3912`, `test-demo-sheet-resilience-v364`, `test-demo-sheet-yellow-v365`, `test-demo-ai-and-drive-reupload-v351`, `test-robotics-demo-templates-v389`, `test-spck-streamlined-v355`, và kiểm định độc lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2).
+
 ## [v3.9.11] - 2026-12-10
 > **Tinh Gọn Mã Thừa Nội Bộ, Gắn Lối Tắt Teaching AI QC / Học Bù, Chặn `substitute_classes.json` & Đồng Bộ Barem `PTI_SESSION_05` — Đạt Kiểm Định Độc Lập `Neon XHigh Independent Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `14/14` bộ kiểm thử hồi quy & E2E Sáng/Tối PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 tệp cấu hình & `next-env.d.ts`).**
 

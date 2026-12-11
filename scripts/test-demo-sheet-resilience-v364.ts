@@ -967,7 +967,11 @@ async function main() {
       console.warn = origWarn;
     }
 
-    assert.equal(capturedPromptTexts.length, 2, "Phải gọi ban đầu + thử lại 1 lần với 503!");
+    assert.equal(
+      capturedPromptTexts.length,
+      4,
+      "Phải gọi Lượt 1 (1+1) và tự chấm bù Lượt 2 (1+1) với 503!"
+    );
     const linksMatch = capturedPromptTexts[0].match(
       /CÁC ĐƯỜNG DẪN LIÊN QUAN:\n([\s\S]*?)(?:\n\n|$)/
     );

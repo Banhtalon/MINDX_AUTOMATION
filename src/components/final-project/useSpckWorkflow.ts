@@ -1870,6 +1870,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const skipReasons = dSheet?.aiSkipReasons as
         | { noEvidenceCount?: number; parseErrorCount?: number; aiErrorCount?: number }
         | undefined;
+      const skippedStudents = Array.isArray(dSheet?.aiSkippedStudents)
+        ? (dSheet.aiSkippedStudents as Array<{
+            fullName?: string;
+            reason?: string;
+            errorSummary?: string;
+          }>)
+        : [];
       const fallbackReasons: string[] = [];
       if ((skipReasons?.noEvidenceCount || 0) > 0) {
         fallbackReasons.push("chưa có tệp/link bài nộp");
@@ -1881,9 +1888,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         fallbackReasons.push("không gọi được AI chấm nháp lúc này");
       }
 
+      const skippedStudentsSummary =
+        skippedStudents.length > 0
+          ? ` (bỏ qua, giữ 'Tốt': ${skippedStudents
+              .map((item) => {
+                const name = String(item?.fullName || "").trim() || "HV";
+                const why =
+                  item?.reason === "NO_PROJECT_EVIDENCE"
+                    ? "chưa có bài nộp"
+                    : item?.reason === "PARSE_ERROR"
+                    ? "lỗi đọc tệp"
+                    : item?.errorSummary || "lỗi AI";
+                return `${name} — ${why}`;
+              })
+              .join("; ")})`
+          : "";
+
       const aiSummaryPart =
         typeof dSheet?.aiPreScoredCount === "number" && dSheet.aiPreScoredCount > 0
-          ? ` — AI đã chấm nháp phần sản phẩm & gợi ý câu hỏi BGK (Cột G) cho ${dSheet.aiPreScoredCount}/${dSheet?.studentCount || 0} học viên`
+          ? ` — AI đã chấm nháp phần sản phẩm & gợi ý câu hỏi BGK (Cột G) cho ${dSheet.aiPreScoredCount}/${dSheet?.studentCount || 0} học viên${skippedStudentsSummary}`
           : enableAiPreScore &&
             dSheet?.aiPreScoredCount === 0 &&
             (dSheet?.aiSkippedCount || 0) > 0
@@ -1891,11 +1914,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               fallbackReasons.length > 0
                 ? fallbackReasons.join(", ")
                 : "giám khảo chấm trực tiếp"
-            })`
+            })${skippedStudentsSummary}`
           : "";
 
+      const hasAiErrorSkip =
+        skippedStudents.some((s) => s?.reason === "AI_ERROR") ||
+        (skipReasons?.aiErrorCount || 0) > 0;
+
       setBannerMessage({
-        type: "success",
+        type: hasAiErrorSkip ? "warning" : "success",
         text: `Đã tạo Google Trang tính "${dSheet?.sheetTitle}" gồm ${dSheet?.studentCount || 0} tab học viên (Ngày Demo Buổi 14: ${dSheet?.demoDate})${aiSummaryPart} trực tiếp trong thư mục Google Drive của lớp để giám khảo chấm!`,
       });
     } catch (err) {
