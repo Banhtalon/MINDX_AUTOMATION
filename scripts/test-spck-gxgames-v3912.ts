@@ -97,6 +97,9 @@ function startMockGxBackend() {
   let force401Once = false;
   let forceBundle401Once = false;
   let forceNameTakenOnce = false;
+  let forceStrictAsciiNameOnce = false;
+  let forceStrictAlnumNameOnce = false;
+  let forceMaxLen40Once = false;
   let forceVersionTooLowOnce = false;
   let forceMaxGames = false;
   let forceSignupIncomplete = false;
@@ -243,6 +246,25 @@ function startMockGxBackend() {
       if (!payload.name || payload.gameEngine !== "game-maker") {
         return sendJson(400, { errors: [{ code: "invalid_request_payload" }] });
       }
+      // Enforce real GX Dev validation rules (maxLength 50 & no []/() brackets)
+      const nameErrors: Array<{ code: string }> = [];
+      if (payload.name.length > 50) {
+        nameErrors.push({ code: "game_name_too_long" });
+      }
+      if (/[\[\]()]/.test(payload.name)) {
+        nameErrors.push({ code: "invalid_characters_in_name" });
+      }
+      if (forceMaxLen40Once && payload.name.length > 40) {
+        nameErrors.push({ code: "game_name_too_long" });
+      }
+      if (forceStrictAsciiNameOnce && /[^\x20-\x7E]/.test(payload.name)) {
+        nameErrors.push({ code: "invalid_characters_in_name" });
+      } else if (forceStrictAlnumNameOnce && /[^A-Za-z0-9 ]/.test(payload.name)) {
+        nameErrors.push({ code: "invalid_characters_in_name" });
+      }
+      if (nameErrors.length > 0) {
+        return sendJson(400, { errors: nameErrors });
+      }
       gameSeq++;
       const gameId = `gxm-${gameSeq}`;
       games.set(gameId, {
@@ -377,6 +399,15 @@ function startMockGxBackend() {
     setForceNameTakenOnce: (v: boolean) => {
       forceNameTakenOnce = v;
     },
+    setForceStrictAsciiNameOnce: (v: boolean) => {
+      forceStrictAsciiNameOnce = v;
+    },
+    setForceStrictAlnumNameOnce: (v: boolean) => {
+      forceStrictAlnumNameOnce = v;
+    },
+    setForceMaxLen40Once: (v: boolean) => {
+      forceMaxLen40Once = v;
+    },
     setForceVersionTooLowOnce: (v: boolean) => {
       forceVersionTooLowOnce = v;
     },
@@ -421,9 +452,11 @@ async function main() {
   } = await import("../src/lib/gxgames/gamemaker-packager");
   const {
     buildGxGamesUniqueTitle,
+    GX_GAMES_MAX_TITLE_LENGTH,
     incrementGxGamesVersion,
     SpckGxGamesDeployer,
   } = await import("../src/lib/gxgames/spck-gxgames-deployer");
+  const { computeDriveUploadTimeoutMs } = await import("../src/lib/playwright/spck-drive-uploader");
   const {
     closeDb,
     computeSpckContentHash,
@@ -484,7 +517,8 @@ async function main() {
     const uiCls = classifyUiLinkCategory("https://gx.games/games/abc123");
     assert.equal(uiCls.category, "LIVE_PRODUCT");
 
-    // Verify helper pure functions
+    // Verify helper pure functions (GX Dev maxLength <= 50, no []/() brackets, no duplicated student name)
+    assert.equal(GX_GAMES_MAX_TITLE_LENGTH, 50);
     const t0 = buildGxGamesUniqueTitle({
       classId: "VT-C4K-GA38",
       projectTitle: "Space Shooter",
@@ -492,7 +526,9 @@ async function main() {
       studentId: "stu-1",
       attempt: 0,
     });
-    assert.equal(t0, "[GA38] Space Shooter - Minh Anh");
+    assert.equal(t0, "GA38 - Space Shooter - Minh Anh");
+    assert.ok(t0.length <= 50 && !/[\[\]()]/.test(t0));
+
     const t1 = buildGxGamesUniqueTitle({
       classId: "VT-C4K-GA38",
       projectTitle: "Space Shooter",
@@ -500,10 +536,59 @@ async function main() {
       studentId: "stu-1",
       attempt: 1,
     });
-    assert.ok(t1.startsWith("[GA38] Space Shooter - Minh Anh (") && t1.length <= 64);
+    assert.match(t1, /^GA38 - Space Shooter - Minh Anh [A-F0-9]{4}$/);
+    assert.ok(t1.length <= 50 && !/[\[\]()]/.test(t1));
+
+    // Real GI34 student titles that already include "- <FullName>" must NOT duplicate student name & must stay <= 50
+    const gi34Samples = [
+      ["Game Khám Phá Mê Cung 2D - Bùi Đăng Khoa", "Bùi Đăng Khoa", "GI34 - Game Khám Phá Mê Cung 2D - Đăng Khoa"],
+      ["Platformer run - Đỗ Tấn Phát", "Đỗ Tấn Phát", "GI34 - Platformer run - Tấn Phát"],
+      ["MidNight Terminal - Phạm Phú Quang", "Phạm Phú Quang", "GI34 - MidNight Terminal - Phú Quang"],
+      ["plants vs zombie demo - Lê Thế Khải - Nguyễn Hoàng Nhật Vũ", "Nguyễn Hoàng Nhật Vũ", ""],
+    ];
+    for (const [proj, full, exactExpected] of gi34Samples) {
+      const built = buildGxGamesUniqueTitle({
+        classId: "VT-C4K-GI34",
+        projectTitle: proj,
+        fullName: full,
+        studentId: `stu-${full}`,
+      });
+      assert.ok(built.length <= 50, `Title '${built}' must be <= 50 chars`);
+      assert.equal(/[\[\]()]/.test(built), false, `Title '${built}' must not contain brackets`);
+      if (exactExpected) {
+        assert.equal(built, exactExpected);
+      }
+      const alnum = buildGxGamesUniqueTitle({
+        classId: "VT-C4K-GI34",
+        projectTitle: proj,
+        fullName: full,
+        studentId: `stu-${full}`,
+        charMode: "ascii_alnum",
+        maxLength: 32,
+      });
+      assert.ok(alnum.length <= 32, `Shrunk alnum title '${alnum}' must be <= 32 chars`);
+      assert.match(alnum, /^[A-Za-z0-9 ]+$/, `ascii_alnum title '${alnum}' must be strictly alphanumeric + space`);
+    }
+
     assert.equal(incrementGxGamesVersion(""), "1.0.0.0");
     assert.equal(incrementGxGamesVersion("1.0.0.0"), "1.0.1.0");
     assert.equal(incrementGxGamesVersion("1.0.5.0"), "1.0.6.0");
+
+    // Verify Google Drive upload timeout scales with file size while keeping small files at 45s
+    const smallTmp = path.join(tmpRoot, "drive_small_1mb.bin");
+    const big70Tmp = path.join(tmpRoot, "drive_big_70mb.bin");
+    const huge200Tmp = path.join(tmpRoot, "drive_huge_200mb.bin");
+    fs.writeFileSync(smallTmp, Buffer.alloc(1024));
+    fs.writeFileSync(big70Tmp, "");
+    fs.truncateSync(big70Tmp, 70 * 1024 * 1024);
+    fs.writeFileSync(huge200Tmp, "");
+    fs.truncateSync(huge200Tmp, 200 * 1024 * 1024);
+    assert.equal(computeDriveUploadTimeoutMs([smallTmp]), 45_000, "Small 1-file upload must keep 45s baseline");
+    assert.equal(computeDriveUploadTimeoutMs([big70Tmp]), 207_000, "70 MB zip must get ~207s upload budget");
+    assert.equal(computeDriveUploadTimeoutMs([huge200Tmp]), 420_000, "200 MB upload must clamp at 420s cap");
+    fs.unlinkSync(smallTmp);
+    fs.unlinkSync(big70Tmp);
+    fs.unlinkSync(huge200Tmp);
 
     console.log("  [PASS] [GX-01] Track scope & link classification verified.");
   }
@@ -1150,6 +1235,45 @@ async function main() {
       });
       assert.equal(runSignup.failedStudentsCount, 1);
       assert.match(runSignup.results[0].errorMessage || "", /dev\.gx\.games/i);
+
+      // Verify automatic fallback for invalid_characters_in_name (unicode -> ascii_dash -> ascii_alnum) + game_name_too_long (50 -> 40)
+      const stu4Dir = path.join(tmpRoot, "GA38", "Dang_Khoa");
+      fs.mkdirSync(stu4Dir, { recursive: true });
+      dummyYyz.writeZip(path.join(stu4Dir, "me_cung.yyz"));
+      studentRepo.upsert({
+        studentId: "stu-ga-4",
+        classId,
+        fullName: "Bùi Đăng Khoa",
+        isActive: 1,
+      });
+      spckUploadRepo.upsert({
+        ...baseRec1,
+        studentId: "stu-ga-4",
+        localFolderPath: stu4Dir,
+        projectTitle: "Game Khám Phá Mê Cung 2D - Bùi Đăng Khoa",
+        baseProjectTitle: "Game Khám Phá Mê Cung 2D - Bùi Đăng Khoa",
+        relatedLinksJson: "[]",
+      });
+      mockBackend.setForceStrictAsciiNameOnce(true);
+      mockBackend.setForceStrictAlnumNameOnce(true);
+      mockBackend.setForceMaxLen40Once(true);
+      let runTitleFallback;
+      try {
+        runTitleFallback = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-ga-4"],
+          packagerFn: mockPackager,
+        });
+      } finally {
+        mockBackend.setForceStrictAsciiNameOnce(false);
+        mockBackend.setForceStrictAlnumNameOnce(false);
+        mockBackend.setForceMaxLen40Once(false);
+      }
+      assert.equal(runTitleFallback.deployedStudentsCount, 1, "Title char & length fallback must recover cleanly");
+      const fallbackGame = mockBackend.games.get(runTitleFallback.results[0].gameId!);
+      assert.ok(fallbackGame && fallbackGame.title.length <= 40, "Recovered title must fit <= 40 chars");
+      assert.match(fallbackGame!.title, /^[A-Za-z0-9 ]+$/, "Recovered title must downgrade cleanly to ascii_alnum");
 
       console.log("  [PASS] [GX-04] Deployer E2E, fast-skip, version reuse, 401 refresh & Rule 4 verified.");
     }

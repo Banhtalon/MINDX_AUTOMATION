@@ -1,5 +1,23 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.14] - 2026-12-12
+> **Bản vá Nóng Chuẩn Hóa Tên Game GX.games (`<= 50` Ký Tự, Không Dấu Ngoặc / Lặp Tên HS) & Tự Tăng Thời Gian Chờ Google Drive Theo Dung Lượng MB — Đạt Kiểm Định Độc Lập `GX.games Title & Drive Timeout Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` + `test-drive-tray-and-autoprep-v354` `R354-01..06` PASS, bảo toàn `100%` `data/` & `next-env.d.ts`).**
+
+### 🎮 Sửa lỗi `game_name_too_long` & `invalid_characters_in_name` khi đẩy GX.games (`src/lib/gxgames/spck-gxgames-deployer.ts`)
+- **Chuẩn hóa độ dài & ký tự theo đúng quy định `dev.gx.games`:**
+  - Hạ giới hạn tên game về `GX_GAMES_MAX_TITLE_LENGTH = 50` (khớp chính xác `maxLength: 50` trên cổng `dev.gx.games`), bỏ toàn bộ ngoặc vuông `[` `]` và ngoặc tròn `(` `)` khỏi mẫu tên game (`GI34 - Platformer run - Tấn Phát`).
+  - Bổ sung `stripTrailingStudentName` gỡ tự động phần `- <Họ tên HS>` bị lặp ở cuối `projectTitle`, dùng `stripVietnameseAccentsPreserveCase` giữ đúng chữ hoa/thường khi hạ cấp không dấu.
+- **Vòng thử lại độc lập 3 trục khi tạo game (`createGame`) & cập nhật metadata (`updateGame`):**
+  - Tách riêng hạ cấp bộ ký tự (`unicode_dash → ascii_dash → ascii_alnum`), thu gọn độ dài (`50 → 40 → 32`) và đổi hậu tố trùng tên (`nameTakenAttempt: 0..3`, hậu tố ` XXXX` không ngoặc) để lỗi ký tự/độ dài không tự cộng thêm hậu tố trùng tên thừa.
+  - Rút gọn `sanitizeGxGamesShortDescription` xuống `<= 160` ký tự và thêm nhánh dự phòng ASCII khi `updateGame` gặp `short_description_too_long`/`invalid_characters_in_name` hoặc trùng tên trên game tái sử dụng.
+
+### ☁️ Tự tăng thời gian chờ tải Google Drive theo dung lượng MB (`src/lib/playwright/spck-drive-uploader.ts`)
+- Xuất `computeDriveUploadTimeoutMs(localFilePaths)` cộng thêm `~2,5 giây/MB` vào thời gian chờ xác nhận tải Google Drive (`45s` cho tệp nhỏ, `~207s` cho gói `70 MB` như bài `Lê Thế Khải` `VT-C4K-GI34`, tối đa `420s` / 7 phút cho gói `150 MB`) và căn chỉnh `maxPollIterations` để không cắt sớm trước `uploadDeadline`.
+
+### 🧪 Kiểm thử & Xác minh (`scripts/test-spck-gxgames-v3912.ts`)
+- Nâng cấp mock `POST /gamedev/games` kiểm tra thực tế `> 50` ký tự và ngoặc `[ ] ( )`; bổ sung kiểm thử mẫu tên thật `VT-C4K-GI34`, hạ cấp tự động `unicode_dash → ascii_dash → ascii_alnum` + co `50 → 40`, và công thức `computeDriveUploadTimeoutMs` (`1 KB` → `45s`, `70 MB` → `207s`, `200 MB` → `420s`).
+- PASS trọn bộ `tsc --noEmit --incremental false`, `test-spck-gxgames-v3912`, `test-drive-tray-and-autoprep-v354`, kiểm định độc lập (`VERDICT: GO`, `0` lỗi P0/P1/P2), và `graphify update .` offline.
+
 ## [v3.9.13+] - 2026-12-12
 > **Bản vá Nóng Đăng Nhập Opera OAuth2 Cho GX.games — Bổ Sung RFC 7636 PKCE (`S256`) & Gia Cố Vòng Đời Callback Cục Bộ — Đạt Kiểm Định Độc Lập `GX.games PKCE Fix Auditor` Round 2 (`VERDICT: GO`, đóng trọn `2/2` P2 & `1/1` P3, `0` lỗi mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` PASS, bảo toàn `100%` `data/` & `next-env.d.ts`).**
 

@@ -1621,6 +1621,31 @@ async function renameDriveItemIfNeeded(
   await page.waitForTimeout(700);
 }
 
+/**
+ * Computes Google Drive upload confirmation timeout scaled by BOTH file count
+ * and total file size (~2.5s per MB), keeping small files at 45s while allowing
+ * heavy 70–150 MB `.zip` bundles up to 7 minutes to finish uploading cleanly.
+ */
+export function computeDriveUploadTimeoutMs(localFilePaths: string[]): number {
+  let totalBytes = 0;
+  for (const filePath of localFilePaths) {
+    try {
+      const st = fs.statSync(filePath);
+      if (st.isFile() && Number.isFinite(st.size) && st.size > 0) {
+        totalBytes += st.size;
+      }
+    } catch {
+      // Ignore stat errors and rely on minimum baseline timeout
+    }
+  }
+  const totalMb = totalBytes / (1024 * 1024);
+  const sizeBonusMs = Math.ceil(totalMb * 2_500);
+  return Math.min(
+    420_000,
+    Math.max(45_000, 30_000 + localFilePaths.length * 2_000 + sizeBonusMs)
+  );
+}
+
 export async function uploadFilesIntoDriveFolder(
   page: Page,
   studentDriveFolderId: string,
@@ -1693,12 +1718,9 @@ export async function uploadFilesIntoDriveFolder(
   const exactExpectedByLower = new Map<string, string>(
     localFilePaths.map((p) => [path.basename(p).toLowerCase(), path.basename(p)])
   );
-  const uploadTimeoutMs = Math.min(
-    180_000,
-    Math.max(45_000, 30_000 + localFilePaths.length * 2_000)
-  );
+  const uploadTimeoutMs = computeDriveUploadTimeoutMs(localFilePaths);
   const uploadDeadline = Date.now() + uploadTimeoutMs;
-  const maxPollIterations = Math.max(40, Math.floor(uploadTimeoutMs / 1125));
+  const maxPollIterations = Math.max(40, Math.ceil(uploadTimeoutMs / 1000) + 10);
   let pollIterations = 0;
   let verifiedAllPresent = false;
   let sawIncompleteUploadProgress = false;

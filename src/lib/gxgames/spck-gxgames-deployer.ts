@@ -34,7 +34,10 @@ import {
 import { taskQueue } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
-import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
+import {
+  stripVietnameseAccentsPreserveCase,
+  stripVietnameseDiacritics,
+} from "../utils/vietnamese-match";
 import {
   detectLocalGameMakerToolchain,
   packageGameMakerToOperaGxZip,
@@ -128,17 +131,75 @@ function extractShortStudentName(fullName: string): string {
   return words.join(" ") || "Student";
 }
 
-function cleanGxNameChars(raw: string, asciiOnly = false): string {
-  const base = asciiOnly ? stripVietnameseDiacritics(raw) : raw;
-  return base
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
-    .replace(/\s+/g, " ")
+export const GX_GAMES_MAX_TITLE_LENGTH = 50;
+
+export type GxGamesTitleCharMode = "unicode_dash" | "ascii_dash" | "ascii_alnum";
+
+function normalizeNameForCompare(raw: string): string {
+  return stripVietnameseDiacritics(String(raw || ""))
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
 
 /**
- * Builds a clean, globally-unique GX.games game title following the MindX template:
- * `[<shortClassCode>] <cleanTitle> - <shortStudentName>` (clamped <= 64 chars).
+ * Strips duplicate trailing `- <fullName>` or `- <shortStudent>` segments
+ * commonly appended to MindX SPCK `projectTitle` values so GX.games titles
+ * stay concise and never repeat the student's name twice.
+ */
+function stripTrailingStudentName(
+  rawTitle: string,
+  fullName: string,
+  shortStudent: string
+): string {
+  const candidates = new Set(
+    [normalizeNameForCompare(fullName), normalizeNameForCompare(shortStudent)].filter(Boolean)
+  );
+  if (candidates.size === 0) return rawTitle.trim();
+
+  let current = rawTitle.trim();
+  for (let pass = 0; pass < 2; pass++) {
+    const match = /^(.*?)\s*[-–—]\s*([^-–—]+)$/.exec(current);
+    if (!match) break;
+    const head = match[1].trim();
+    const tailNorm = normalizeNameForCompare(match[2]);
+    if (head && tailNorm && candidates.has(tailNorm)) {
+      current = head;
+    } else {
+      break;
+    }
+  }
+  return current;
+}
+
+function cleanGxNameChars(raw: string, mode: GxGamesTitleCharMode): string {
+  const input = String(raw || "");
+  if (mode === "ascii_alnum") {
+    return stripVietnameseAccentsPreserveCase(input)
+      .replace(/[^A-Za-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  if (mode === "ascii_dash") {
+    return stripVietnameseAccentsPreserveCase(input)
+      .replace(/[^A-Za-z0-9\s-]/g, " ")
+      .replace(/-+/g, "-")
+      .replace(/\s+/g, " ")
+      .replace(/^[\s-]+|[\s-]+$/g, "")
+      .trim();
+  }
+  return input
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .replace(/-+/g, "-")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s-]+|[\s-]+$/g, "")
+    .trim();
+}
+
+/**
+ * Builds a clean, globally-unique GX.games game title without brackets (`[]`/`()`),
+ * clamped strictly to `<= 50` chars (GX Dev's hard `maxLength: 50` limit):
+ * `<shortClassCode> - <cleanTitle> - <shortStudentName>` (or space-separated in `ascii_alnum` mode).
  */
 export function buildGxGamesUniqueTitle(params: {
   classId: string;
@@ -147,36 +208,70 @@ export function buildGxGamesUniqueTitle(params: {
   studentId: string;
   attempt?: number;
   asciiOnly?: boolean;
+  charMode?: GxGamesTitleCharMode;
+  maxLength?: number;
 }): string {
-  const asciiOnly = params.asciiOnly === true;
-  const shortCode = extractSpckClassFolderCode(params.classId).shortCode || params.classId.trim();
-  const shortStudent = cleanGxNameChars(extractShortStudentName(params.fullName), asciiOnly);
+  const mode: GxGamesTitleCharMode =
+    params.charMode || (params.asciiOnly === true ? "ascii_dash" : "unicode_dash");
+  const maxLen = Math.max(
+    16,
+    Math.min(
+      GX_GAMES_MAX_TITLE_LENGTH,
+      Math.floor(params.maxLength || GX_GAMES_MAX_TITLE_LENGTH)
+    )
+  );
+
+  const rawShortCode = extractSpckClassFolderCode(params.classId).shortCode || params.classId.trim();
+  const shortCode = cleanGxNameChars(
+    rawShortCode,
+    mode === "ascii_alnum" ? "ascii_alnum" : "ascii_dash"
+  ).slice(0, 10);
+  const rawShortStudent = extractShortStudentName(params.fullName);
+  let shortStudent = cleanGxNameChars(rawShortStudent, mode);
+
   const rawBaseTitle = stripSpckSessionSuffix(String(params.projectTitle || "").trim());
+  const dedupedBaseTitle = stripTrailingStudentName(rawBaseTitle, params.fullName, rawShortStudent);
   const effectiveTitle =
-    !rawBaseTitle || isDefaultSpckProductTitle(rawBaseTitle, params.fullName)
+    !dedupedBaseTitle || isDefaultSpckProductTitle(dedupedBaseTitle, params.fullName)
       ? "GameMaker Project"
-      : cleanGxNameChars(rawBaseTitle, asciiOnly) || "GameMaker Project";
+      : cleanGxNameChars(dedupedBaseTitle, mode) || "GameMaker Project";
 
   const attempt = Math.max(0, Math.floor(params.attempt || 0));
   const suffix =
     attempt === 0
       ? ""
-      : ` (${crypto
+      : ` ${crypto
           .createHash("sha256")
           .update(`${params.classId}|${params.studentId}|${attempt}`)
           .digest("hex")
           .slice(0, 4)
-          .toUpperCase()})`;
+          .toUpperCase()}`;
 
-  const prefix = `[${shortCode}] `;
-  const tail = ` - ${shortStudent}${suffix}`;
-  const maxTitleLen = Math.max(8, 64 - prefix.length - tail.length);
+  const sep = mode === "ascii_alnum" ? " " : " - ";
+  const prefix = shortCode ? `${shortCode}${sep}` : "";
+
+  let tail = shortStudent ? `${sep}${shortStudent}${suffix}` : suffix;
+  if (prefix.length + tail.length + 6 > maxLen && shortStudent) {
+    const availStudent = maxLen - prefix.length - sep.length - suffix.length - 6;
+    if (availStudent >= 3) {
+      shortStudent = shortStudent.slice(0, availStudent).replace(/[\s-]+$/g, "").trim();
+      tail = shortStudent ? `${sep}${shortStudent}${suffix}` : suffix;
+    } else {
+      tail = suffix;
+    }
+  }
+
+  const maxTitleLen = Math.max(4, maxLen - prefix.length - tail.length);
   const clippedTitle =
     effectiveTitle.length > maxTitleLen
-      ? effectiveTitle.slice(0, maxTitleLen).trim()
+      ? effectiveTitle.slice(0, maxTitleLen).replace(/[\s-]+$/g, "").trim()
       : effectiveTitle;
 
-  return `${prefix}${clippedTitle}${tail}`.slice(0, 64).trim();
+  return `${prefix}${clippedTitle || "Game"}${tail}`
+    .replace(/\s+/g, " ")
+    .slice(0, maxLen)
+    .replace(/[\s-]+$/g, "")
+    .trim();
 }
 
 /**
@@ -195,7 +290,7 @@ export function incrementGxGamesVersion(prevVersion?: string | null): string {
 }
 
 /**
- * Generates a clean non-empty short description (<= 240 chars) for GX.games metadata.
+ * Generates a clean non-empty short description (<= 160 chars) for GX.games metadata.
  */
 export function sanitizeGxGamesShortDescription(params: {
   classId: string;
@@ -203,10 +298,13 @@ export function sanitizeGxGamesShortDescription(params: {
   teacherComment?: string;
 }): string {
   const shortCode = extractSpckClassFolderCode(params.classId).shortCode || params.classId.trim();
-  const cleanTitle = stripSpckSessionSuffix(String(params.projectTitle || "").trim());
+  const cleanTitle = stripSpckSessionSuffix(String(params.projectTitle || "").trim())
+    .replace(/[\x00-\x1F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const fallback = cleanTitle
-    ? `Sản phẩm cuối khóa ${shortCode} (${cleanTitle}) được thực hiện bằng GameMaker tại MindX Technology School.`
-    : `Sản phẩm cuối khóa ${shortCode} được thực hiện bằng GameMaker tại MindX Technology School.`;
+    ? `Sản phẩm cuối khóa ${shortCode} (${cleanTitle}) thực hiện bằng GameMaker tại MindX.`
+    : `Sản phẩm cuối khóa ${shortCode} thực hiện bằng GameMaker tại MindX Technology School.`;
 
   const rawComment = String(params.teacherComment || "")
     .replace(/<[^>]+>/g, " ")
@@ -215,12 +313,12 @@ export function sanitizeGxGamesShortDescription(params: {
     .trim();
 
   if (!rawComment || rawComment.length < 20) {
-    return fallback.slice(0, 240);
+    return fallback.slice(0, 160).trim();
   }
 
-  // Keep concise first sentence(s) without overloading store description
-  const candidate = `${cleanTitle ? `${cleanTitle} — ` : ""}Sản phẩm cuối khóa ${shortCode} tại MindX Technology School.`;
-  return candidate.slice(0, 240);
+  // Keep concise single-sentence store description without em-dash or control chars
+  const candidate = `${cleanTitle ? `${cleanTitle} - ` : ""}Sản phẩm cuối khóa ${shortCode} tại MindX Technology School.`;
+  return candidate.slice(0, 160).trim();
 }
 
 async function loadAndNormalize16x9Png(imagePaths: string[], seedFallback: string): Promise<Buffer> {
@@ -535,16 +633,22 @@ export class SpckGxGamesDeployer {
         }
 
         if (!gameId) {
-          let asciiFallback = false;
+          const charModes: GxGamesTitleCharMode[] = ["unicode_dash", "ascii_dash", "ascii_alnum"];
+          const maxLengths = [GX_GAMES_MAX_TITLE_LENGTH, 40, 32];
+          let modeIdx = 0;
+          let lenIdx = 0;
+          let nameTakenAttempt = 0;
           let createdId = "";
-          for (let attempt = 0; attempt < 4; attempt++) {
+
+          for (let call = 0; call < 10; call++) {
             const candidateTitle = buildGxGamesUniqueTitle({
               classId: normalizedClassId,
               projectTitle: record.baseProjectTitle || record.projectTitle,
               fullName,
               studentId: record.studentId,
-              attempt,
-              asciiOnly: asciiFallback,
+              attempt: nameTakenAttempt,
+              charMode: charModes[modeIdx],
+              maxLength: maxLengths[lenIdx],
             });
             try {
               const created = await client.createGame({
@@ -556,11 +660,26 @@ export class SpckGxGamesDeployer {
               break;
             } catch (createErr) {
               if (createErr instanceof GxGamesApiError) {
-                if (createErr.hasCode("invalid_characters_in_name") && !asciiFallback) {
-                  asciiFallback = true;
-                  continue;
+                let shouldRetry = false;
+                if (
+                  createErr.hasCode("invalid_characters_in_name") &&
+                  modeIdx < charModes.length - 1
+                ) {
+                  modeIdx++;
+                  shouldRetry = true;
                 }
-                if (createErr.hasCode("game_name_taken") && attempt < 3) {
+                if (
+                  createErr.hasCode("game_name_too_long") &&
+                  lenIdx < maxLengths.length - 1
+                ) {
+                  lenIdx++;
+                  shouldRetry = true;
+                }
+                if (createErr.hasCode("game_name_taken") && nameTakenAttempt < 3) {
+                  nameTakenAttempt++;
+                  shouldRetry = true;
+                }
+                if (shouldRetry) {
                   continue;
                 }
               }
@@ -569,7 +688,7 @@ export class SpckGxGamesDeployer {
           }
           if (!createdId) {
             throw new Error(
-              `Không thể tạo game mới cho '${fullName}' vì tên game bị trùng nhiều lần trên GX.games.`
+              `Không thể tạo game mới cho '${fullName}' vì tên game bị trùng hoặc không hợp lệ nhiều lần trên GX.games.`
             );
           }
           gameId = createdId;
@@ -646,17 +765,32 @@ export class SpckGxGamesDeployer {
             platforms: ["DESKTOP"],
           });
         } catch (metaErr) {
-          if (
-            isReusedExistingGame &&
-            metaErr instanceof GxGamesApiError &&
-            metaErr.hasCode("game_name_taken")
-          ) {
-            // Keep server's existing title while updating required publish fields
-            await client.updateGame(gameId, {
-              shortDescription,
-              ageRating: "EVERYONE",
-              platforms: ["DESKTOP"],
-            });
+          if (metaErr instanceof GxGamesApiError) {
+            const isTitleIssue =
+              metaErr.hasCode("game_name_taken") ||
+              metaErr.hasCode("invalid_characters_in_name") ||
+              metaErr.hasCode("game_name_too_long");
+            const isDescIssue =
+              metaErr.hasCode("short_description_too_long") ||
+              metaErr.hasCode("invalid_characters_in_name");
+
+            if ((isReusedExistingGame && isTitleIssue) || isDescIssue) {
+              const safeShortCode = cleanGxNameChars(
+                extractSpckClassFolderCode(normalizedClassId).shortCode || normalizedClassId,
+                "ascii_alnum"
+              );
+              const fallbackDesc = isDescIssue
+                ? `MindX ${safeShortCode || "GameMaker"} final project.`
+                : shortDescription;
+              await client.updateGame(gameId, {
+                ...(isReusedExistingGame && isTitleIssue ? {} : { title: effectiveTitle }),
+                shortDescription: fallbackDesc,
+                ageRating: "EVERYONE",
+                platforms: ["DESKTOP"],
+              });
+            } else {
+              throw metaErr;
+            }
           } else {
             throw metaErr;
           }
