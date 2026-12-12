@@ -1,5 +1,19 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.13+] - 2026-12-12
+> **Bản vá Nóng Đăng Nhập Opera OAuth2 Cho GX.games — Bổ Sung RFC 7636 PKCE (`S256`) & Gia Cố Vòng Đời Callback Cục Bộ — Đạt Kiểm Định Độc Lập `GX.games PKCE Fix Auditor` Round 2 (`VERDICT: GO`, đóng trọn `2/2` P2 & `1/1` P3, `0` lỗi mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` PASS, bảo toàn `100%` `data/` & `next-env.d.ts`).**
+
+### 🔐 Khắc phục lỗi `Code challenge required.` khi đăng nhập GX.games
+- **Bổ sung RFC 7636 PKCE (`S256`) (`src/lib/gxgames/gxgames-auth.ts`, `src/lib/security/secret-redactor.ts`):**
+  - Xuất `generatePkcePair()` sinh `codeVerifier` ngẫu nhiên 256-bit (`43` ký tự `base64url`) và `codeChallenge = base64url(SHA256(codeVerifier))` không padding (`S256`).
+  - Bổ sung `code_challenge` và `code_challenge_method=S256` vào đường dẫn `/oauth2/v1/authorize/` (giữ nguyên `+` trong `scope`), chỉ gửi `code_verifier` ở bước đổi `grant_type=authorization_code` (không gửi ở `refresh_token`), giữ `codeVerifier` tuyệt đối trong bộ nhớ máy chủ (không trả về giao diện hay lưu tệp) và mở rộng `redactSecrets` che `code_verifier`/`codeVerifier`.
+- **Gia cố vòng đời máy chủ callback `127.0.0.1:53784` (`src/lib/gxgames/gxgames-auth.ts`):**
+  - Xếp hàng tuần tự `startInteractiveOAuthLogin()` (`__mindxGxOAuthStartChain`) để bấm đăng nhập liên tiếp/đồng thời không đụng cổng `EADDRINUSE`.
+  - Gửi header `Connection: close` trên mọi phản hồi HTML, khóa `expectedLoginSessionId` trong `scheduleGracefulTeardown()`, thêm cờ `callbackHandled` sau kiểm tra CSRF `state` trả `HTTP 409` khi trình duyệt tải lại callback trùng lặp, và quản lý `ClosingOAuthServerState` kèm `closeAllConnections()` trên `fallbackTimer`/khởi động lại để luôn giải phóng cổng sạch sẽ.
+- **Kiểm thử & Xác minh (`scripts/test-spck-gxgames-v3912.ts`):**
+  - Nâng cấp mock `/oauth2/v1/token/` xác minh chặt `SHA256(code_verifier) === code_challenge` (cấm gửi `code_verifier` ở `refresh_token`); mở rộng `[GX-02]` kiểm chứng toàn vẹn HTML phản hồi, `/favicon.ico` (`204`), gọi song song `startInteractiveOAuthLogin()`, callback trùng lặp (`409`), và che `code_verifier`.
+  - PASS trọn bộ `tsc --noEmit --incremental false`, `test-spck-gxgames-v3912` (`[GX-01..05]`), kiểm tra trực tiếp `https://oauth2.opera-api.com/oauth2/v1/authorize/` (`HTTP 302`, có `code_challenge` & `S256`, `0` lỗi), kiểm định độc lập Round 2 (`VERDICT: GO`), và `graphify update .` offline.
+
 ## [v3.9.13] - 2026-12-11
 > **Tự Động Đóng Gói & Đẩy Game GameMaker (`GB`, `GA`, `GI`) Lên GX.games Bằng Nút Bấm Riêng — Đạt Kiểm Định Độc Lập `GX.games Final Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `4/4` bộ kiểm thử cô lập `os.tmpdir()` + E2E Sáng/Tối WCAG AA `>= 4.5:1` PASS, bảo toàn `100%` SHA-256 dữ liệu thật & `next-env.d.ts`).**
 

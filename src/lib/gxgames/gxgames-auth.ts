@@ -203,30 +203,138 @@ export function updateCachedGxGamesStudios(
   return getPublicGxGamesAuthStatus();
 }
 
+export function generatePkcePair(): {
+  codeVerifier: string;
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+} {
+  const codeVerifier = crypto.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto
+    .createHash("sha256")
+    .update(codeVerifier)
+    .digest("base64url");
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+  };
+}
+
 interface PendingOAuthServerState {
   server: http.Server;
   timer: ReturnType<typeof setTimeout>;
   loginSessionId: string;
 }
 
+interface ClosingOAuthServerState {
+  server: http.Server;
+  promise: Promise<void>;
+}
+
 const globalAuthSlot = globalThis as unknown as {
   __mindxGxOAuthPending?: PendingOAuthServerState | null;
+  __mindxGxOAuthClosing?: ClosingOAuthServerState | null;
+  __mindxGxOAuthStartChain?: Promise<void> | null;
   __mindxGxRefreshPromise?: Promise<string> | null;
 };
 
-export function cancelPendingOAuthLoginServer(): void {
+function closeHttpServerSafely(
+  server: http.Server,
+  options?: { forceConnections?: boolean }
+): Promise<void> {
+  const closePromise = new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(fallbackTimer);
+      resolve();
+    };
+    const fallbackTimer = setTimeout(() => {
+      try {
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+      } catch {
+        // ignore
+      }
+      finish();
+    }, 1000);
+    fallbackTimer.unref?.();
+    try {
+      server.close(() => finish());
+    } catch {
+      finish();
+    }
+    try {
+      if (options?.forceConnections && typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      } else if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  const entry: ClosingOAuthServerState = {
+    server,
+    promise: closePromise,
+  };
+  const wrapped = closePromise.finally(() => {
+    if (globalAuthSlot.__mindxGxOAuthClosing === entry) {
+      globalAuthSlot.__mindxGxOAuthClosing = null;
+    }
+  });
+  entry.promise = wrapped;
+  globalAuthSlot.__mindxGxOAuthClosing = entry;
+  return wrapped;
+}
+
+export function cancelPendingOAuthLoginServer(options?: {
+  forceConnections?: boolean;
+  expectedLoginSessionId?: string;
+}): void {
   const pending = globalAuthSlot.__mindxGxOAuthPending;
   if (!pending) return;
+  if (
+    options?.expectedLoginSessionId &&
+    pending.loginSessionId !== options.expectedLoginSessionId
+  ) {
+    return;
+  }
   globalAuthSlot.__mindxGxOAuthPending = null;
   try {
     clearTimeout(pending.timer);
   } catch {
     // ignore
   }
-  try {
-    pending.server.close();
-  } catch {
-    // ignore
+  void closeHttpServerSafely(pending.server, {
+    forceConnections: options?.forceConnections ?? true,
+  });
+}
+
+async function closePendingOAuthLoginServerAsync(): Promise<void> {
+  const pending = globalAuthSlot.__mindxGxOAuthPending;
+  if (pending) {
+    globalAuthSlot.__mindxGxOAuthPending = null;
+    try {
+      clearTimeout(pending.timer);
+    } catch {
+      // ignore
+    }
+    await closeHttpServerSafely(pending.server, { forceConnections: true });
+  }
+  const closing = globalAuthSlot.__mindxGxOAuthClosing;
+  if (closing) {
+    try {
+      if (typeof closing.server.closeAllConnections === "function") {
+        closing.server.closeAllConnections();
+      }
+    } catch {
+      // ignore
+    }
+    await closing.promise;
   }
 }
 
@@ -309,8 +417,16 @@ async function exchangeOperaToken(
       error_description?: string;
     } | null;
     const rawDetail = errJson?.error_description || errJson?.error || res.statusText;
+    const extraSecrets = [
+      params.code_verifier || "",
+      params.refresh_token || "",
+      params.code || "",
+    ].filter(Boolean);
     throw new Error(
-      redactSecrets(`Đổi token Opera OAuth2 thất bại (HTTP ${res.status}): ${rawDetail}`)
+      redactSecrets(
+        `Đổi token Opera OAuth2 thất bại (HTTP ${res.status}): ${rawDetail}`,
+        extraSecrets
+      )
     );
   }
 
@@ -386,17 +502,38 @@ async function fetchInitialProfileAndStudios(accessToken: string): Promise<{
  * Starts the temporary local-only (`127.0.0.1`) OAuth2 callback server and returns
  * the official Opera authorization URL for the browser to open.
  */
-export async function startInteractiveOAuthLogin(): Promise<{
+export function startInteractiveOAuthLogin(): Promise<{
   authorizeUrl: string;
   loginSessionId: string;
   redirectUri: string;
 }> {
-  cancelPendingOAuthLoginServer();
+  const prev = globalAuthSlot.__mindxGxOAuthStartChain ?? Promise.resolve();
+  const run = prev
+    .catch(() => {
+      // Previous start attempt failed; proceed cleanly with new attempt
+    })
+    .then(() => startInteractiveOAuthLoginSerialized());
+
+  globalAuthSlot.__mindxGxOAuthStartChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function startInteractiveOAuthLoginSerialized(): Promise<{
+  authorizeUrl: string;
+  loginSessionId: string;
+  redirectUri: string;
+}> {
+  await closePendingOAuthLoginServerAsync();
 
   const port = getOAuthRedirectPort();
   const redirectUri = `http://localhost:${port}/`;
   const expectedState = crypto.randomBytes(16).toString("hex");
   const loginSessionId = crypto.randomBytes(8).toString("hex");
+  const { codeVerifier, codeChallenge, codeChallengeMethod } = generatePkcePair();
+  let callbackHandled = false;
 
   const authUrl = new URL("/oauth2/v1/authorize/", getOperaOAuthBaseUrl());
   authUrl.search =
@@ -405,13 +542,15 @@ export async function startInteractiveOAuthLogin(): Promise<{
       client_id: GXGAMES_OAUTH_CLIENT_ID,
       redirect_uri: redirectUri,
       state: expectedState,
+      code_challenge: codeChallenge,
+      code_challenge_method: codeChallengeMethod,
     }).toString() + `&scope=${GXGAMES_OAUTH_SCOPES}`;
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || "/", redirectUri);
     // Ignore unrelated browser favicon requests
     if (reqUrl.pathname === "/favicon.ico") {
-      res.writeHead(204);
+      res.writeHead(204, { Connection: "close" });
       res.end();
       return;
     }
@@ -421,8 +560,32 @@ export async function startInteractiveOAuthLogin(): Promise<{
     const errDesc =
       reqUrl.searchParams.get("error_description") || reqUrl.searchParams.get("error");
 
+    const scheduleGracefulTeardown = () => {
+      if (globalAuthSlot.__mindxGxOAuthPending?.loginSessionId === loginSessionId) {
+        cancelPendingOAuthLoginServer({
+          forceConnections: false,
+          expectedLoginSessionId: loginSessionId,
+        });
+      } else {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+      }
+      res.once("finish", () => {
+        try {
+          if (typeof server.closeIdleConnections === "function") {
+            server.closeIdleConnections();
+          }
+        } catch {
+          // ignore
+        }
+      });
+    };
+
     if (state !== expectedState) {
-      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
       res.end(
         renderOAuthResultHtml(
           false,
@@ -432,13 +595,25 @@ export async function startInteractiveOAuthLogin(): Promise<{
       return;
     }
 
-    if (!code) {
-      cancelPendingOAuthLoginServer();
-      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+    if (callbackHandled) {
+      res.writeHead(409, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
       res.end(
         renderOAuthResultHtml(
           false,
-          redactSecrets(errDesc || "Không nhận được mã xác thực từ Opera.")
+          "Phiên đăng nhập này đang được xử lý hoặc đã hoàn tất. Bạn có thể đóng tab này."
+        )
+      );
+      return;
+    }
+    callbackHandled = true;
+
+    if (!code) {
+      scheduleGracefulTeardown();
+      res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+      res.end(
+        renderOAuthResultHtml(
+          false,
+          redactSecrets(errDesc || "Không nhận được mã xác thực từ Opera.", [codeVerifier])
         )
       );
       return;
@@ -449,6 +624,7 @@ export async function startInteractiveOAuthLogin(): Promise<{
         grant_type: "authorization_code",
         code,
         redirect_uri: redirectUri,
+        code_verifier: codeVerifier,
       });
       const existing = readStoredGxGamesAuth();
       const { profileName, studios } = await fetchInitialProfileAndStudios(tokens.accessToken);
@@ -469,14 +645,17 @@ export async function startInteractiveOAuthLogin(): Promise<{
         updatedAt: new Date().toISOString(),
       });
 
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      scheduleGracefulTeardown();
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
       res.end(renderOAuthResultHtml(true));
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-      res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err), [
+        codeVerifier,
+        code,
+      ]);
+      scheduleGracefulTeardown();
+      res.writeHead(500, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
       res.end(renderOAuthResultHtml(false, msg));
-    } finally {
-      cancelPendingOAuthLoginServer();
     }
   });
 

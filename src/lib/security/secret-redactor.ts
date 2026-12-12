@@ -85,12 +85,12 @@ export function redactSecrets(input: unknown, extraSecrets?: string[]): string {
     .replace(/(["']?X-CSRF-TOKEN["']?\s*:\s*["']?)[^\s"',;]+/gi, "$1[REDACTED]")
     .replace(/(\b(?:const|let|var)\s+csrfToken\s*=\s*["'])[^"']*(["'])/gi, "$1[REDACTED]$2")
     .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED_JWT]")
-    .replace(/([?&](?:password|passwd|pwd|token|api_?key|access_token|id_token|refresh_token|csrf_token|key|code)=)[^&\s"']+/gi, "$1[REDACTED]")
-    .replace(/(\b(?:refresh_token|id_token|access_token)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/([?&](?:password|passwd|pwd|token|api_?key|access_token|id_token|refresh_token|csrf_token|key|code|code_verifier)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/(\b(?:refresh_token|id_token|access_token|code_verifier)=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/(\bcsrf_token(?:=|%3D))[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/((?:PHPSESSID|\bsession)\s*=\s*)[^;\s"']+/gi, "$1[REDACTED]")
     .replace(
-      /("(?:password|adminLmsPassword|adminTeachingPassword|teachingPassword|lmsPassword|geminiApiKey|apiKey|firebaseApiKey|accessToken|refreshToken|idToken|customToken|authorization|id_token|refresh_token|access_token|csrf_token|csrfToken|x-csrf-token)"\s*:\s*")[^"]*"/gi,
+      /("(?:password|adminLmsPassword|adminTeachingPassword|teachingPassword|lmsPassword|geminiApiKey|apiKey|firebaseApiKey|accessToken|refreshToken|idToken|customToken|authorization|id_token|refresh_token|access_token|csrf_token|csrfToken|x-csrf-token|codeVerifier|code_verifier)"\s*:\s*")[^"]*"/gi,
       '$1[REDACTED]"'
     );
 

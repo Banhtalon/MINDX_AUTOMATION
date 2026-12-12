@@ -92,6 +92,8 @@ function makeFakeValidBundleZip(): Buffer {
 function startMockGxBackend() {
   let tokenIssueCount = 0;
   let refreshCount = 0;
+  let expectedCodeChallenge: string | null = null;
+  let tokenDelayMs = 0;
   let force401Once = false;
   let forceBundle401Once = false;
   let forceNameTakenOnce = false;
@@ -135,11 +137,33 @@ function startMockGxBackend() {
       res.end(JSON.stringify(payload));
     };
 
-    // OAuth2 Token endpoint
+    // OAuth2 Token endpoint (strict RFC 7636 PKCE S256 verification)
     if (method === "POST" && reqUrl.pathname === "/oauth2/v1/token/") {
       const params = new URLSearchParams(bodyText);
       const grantType = params.get("grant_type");
       if (grantType === "authorization_code") {
+        if (tokenDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, tokenDelayMs));
+        }
+        const codeVerifier = params.get("code_verifier") || "";
+        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) {
+          return sendJson(400, {
+            error: "invalid_grant",
+            error_description: "Invalid or missing code_verifier.",
+          });
+        }
+        if (expectedCodeChallenge) {
+          const computedChallenge = crypto
+            .createHash("sha256")
+            .update(codeVerifier)
+            .digest("base64url");
+          if (computedChallenge !== expectedCodeChallenge) {
+            return sendJson(400, {
+              error: "invalid_grant",
+              error_description: "Invalid code_verifier.",
+            });
+          }
+        }
         tokenIssueCount++;
         return sendJson(200, {
           access_token: `mock_gx_access_tok_${tokenIssueCount}_SECRET`,
@@ -148,6 +172,12 @@ function startMockGxBackend() {
         });
       }
       if (grantType === "refresh_token") {
+        if (params.get("code_verifier") !== null) {
+          return sendJson(400, {
+            error: "invalid_request",
+            error_description: "code_verifier must not be sent on refresh_token grant.",
+          });
+        }
         refreshCount++;
         return sendJson(200, {
           access_token: `mock_gx_refreshed_tok_${refreshCount}_SECRET`,
@@ -330,7 +360,14 @@ function startMockGxBackend() {
     server,
     games,
     callLog,
+    getTokenIssueCount: () => tokenIssueCount,
     getRefreshCount: () => refreshCount,
+    setExpectedCodeChallenge: (v: string | null) => {
+      expectedCodeChallenge = v;
+    },
+    setTokenDelayMs: (ms: number) => {
+      tokenDelayMs = ms;
+    },
     setForce401Once: (v: boolean) => {
       force401Once = v;
     },
@@ -367,6 +404,7 @@ async function main() {
   const {
     cancelPendingOAuthLoginServer,
     clearGxGamesAuth,
+    generatePkcePair,
     getPublicGxGamesAuthStatus,
     getValidGxGamesAccessToken,
     readStoredGxGamesAuth,
@@ -493,26 +531,87 @@ async function main() {
         ".gitignore must block gxgames_guest_licence.plist"
       );
 
+      // Direct RFC 7636 PKCE helper validation
+      const pkceSample = generatePkcePair();
+      assert.equal(pkceSample.codeChallengeMethod, "S256");
+      assert.match(pkceSample.codeVerifier, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(
+        crypto.createHash("sha256").update(pkceSample.codeVerifier).digest("base64url"),
+        pkceSample.codeChallenge,
+        "PKCE S256 challenge must equal base64url(SHA256(verifier))"
+      );
+
       clearGxGamesAuth();
-      const loginStart = await startInteractiveOAuthLogin();
+      // 1. Simulate OAuth error callback, verify full non-truncated HTML, then concurrent retry (must NOT hit EADDRINUSE)
+      const firstLogin = await startInteractiveOAuthLogin();
+      const firstUrl = new URL(firstLogin.authorizeUrl);
+      const firstState = firstUrl.searchParams.get("state") || "";
+      const errCbRes = await fetch(
+        `http://127.0.0.1:${testOAuthPort}/?error=access_denied&state=${encodeURIComponent(firstState)}`
+      );
+      const errCbHtml = await errCbRes.text();
+      assert.equal(errCbRes.status, 400, "Error callback without code must return HTTP 400");
+      assert.ok(errCbHtml.includes("</html>") && errCbHtml.includes("access_denied"), "Error callback HTML must be complete and non-truncated");
+      assert.equal(getPublicGxGamesAuthStatus().authenticated, false);
+
+      // 2. Concurrent startInteractiveOAuthLogin() calls must serialize cleanly without EADDRINUSE
+      const [, loginStart] = await Promise.all([
+        startInteractiveOAuthLogin(),
+        startInteractiveOAuthLogin(),
+      ]);
       const authUrl = new URL(loginStart.authorizeUrl);
       const validState = authUrl.searchParams.get("state") || "";
+      const codeChallenge = authUrl.searchParams.get("code_challenge") || "";
+      const codeChallengeMethod = authUrl.searchParams.get("code_challenge_method") || "";
       assert.ok(validState.length >= 16, "OAuth state must be random hex");
+      assert.match(codeChallenge, /^[A-Za-z0-9_-]{43}$/, "OAuth authorize URL must include S256 code_challenge");
+      assert.equal(codeChallengeMethod, "S256", "OAuth authorize URL must specify code_challenge_method=S256");
+      assert.equal(
+        JSON.stringify(loginStart).includes("code_verifier") ||
+          JSON.stringify(loginStart).includes("codeVerifier"),
+        false,
+        "startInteractiveOAuthLogin must NEVER return code_verifier to caller"
+      );
       assert.ok(
         loginStart.authorizeUrl.includes("scope=https://api.gx.games/gamedev:write+https://api.gx.games/gamedev:read"),
         "OAuth scope must preserve + separator expected by Opera OAuth2"
       );
+      mockBackend.setExpectedCodeChallenge(codeChallenge);
 
-      // Tampered state MUST be rejected (HTTP 400) and leave user unauthenticated
+      // 3. Favicon request returns 204 and keeps callback server active
+      const favRes = await fetch(`http://127.0.0.1:${testOAuthPort}/favicon.ico`);
+      assert.equal(favRes.status, 204, "/favicon.ico must return HTTP 204");
+
+      // 4. Tampered state MUST be rejected (HTTP 400) and leave user unauthenticated
       const badRes = await fetch(`http://127.0.0.1:${testOAuthPort}/?code=fake_code&state=tampered`);
+      const badHtml = await badRes.text();
       assert.equal(badRes.status, 400, "Mismatched state must return HTTP 400");
+      assert.ok(badHtml.includes("</html>"), "State-mismatch HTML must be complete");
       assert.equal(getPublicGxGamesAuthStatus().authenticated, false);
 
-      // Valid state + code -> exchanges token, fetches studios, stores in tmpConfigDir, closes server
-      const okRes = await fetch(
-        `http://127.0.0.1:${testOAuthPort}/?code=valid_code_123&state=${encodeURIComponent(validState)}`
-      );
+      // 5. Duplicate concurrent valid callbacks: only 1 redeems the code (200), duplicate gets 409
+      const tokenCountBefore = mockBackend.getTokenIssueCount();
+      mockBackend.setTokenDelayMs(150);
+      const cbUrl = `http://127.0.0.1:${testOAuthPort}/?code=valid_code_123&state=${encodeURIComponent(validState)}`;
+      const firstValidPromise = fetch(cbUrl);
+      await new Promise((r) => setTimeout(r, 30));
+      const dupValidRes = await fetch(cbUrl);
+      const okRes = await firstValidPromise;
+      mockBackend.setTokenDelayMs(0);
+      mockBackend.setExpectedCodeChallenge(null);
+
+      const okHtml = await okRes.text();
+      const dupHtml = await dupValidRes.text();
       assert.equal(okRes.status, 200, "Valid OAuth callback must return HTTP 200");
+      assert.ok(okHtml.includes("</html>") && okHtml.includes("thành công"), "Success callback HTML must be complete");
+      assert.equal(okHtml.includes("mock_gx_access_tok"), false, "Success HTML must not leak token");
+      assert.equal(dupValidRes.status, 409, "Duplicate in-flight callback must return HTTP 409");
+      assert.ok(dupHtml.includes("</html>"), "Duplicate callback HTML must be complete");
+      assert.equal(
+        mockBackend.getTokenIssueCount() - tokenCountBefore,
+        1,
+        "Single-use authorization code must only be exchanged once"
+      );
 
       const pubStatus = getPublicGxGamesAuthStatus();
       assert.equal(pubStatus.authenticated, true);
@@ -533,14 +632,16 @@ async function main() {
       assert.ok(stored?.accessToken.includes("mock_gx_access_tok"));
       assert.ok(fs.existsSync(path.join(tmpConfigDir, "gxgames_auth.json")));
 
-      // Redaction check
+      // Redaction check (including code_verifier)
       const redacted = redactSecrets(
-        `Auth failed Authorization: Bearer ${stored!.accessToken} ?code=oauth_code_999&refresh_token=${stored!.refreshToken}`,
+        `Auth failed Authorization: Bearer ${stored!.accessToken} ?code=oauth_code_999&code_verifier=pkce_secret_verifier_12345&refresh_token=${stored!.refreshToken} {"code_verifier":"pkce_json_secret_999"}`,
         [stored!.accessToken, stored!.refreshToken || ""]
       );
       assert.equal(redacted.includes("mock_gx_access_tok"), false);
       assert.equal(redacted.includes("mock_gx_refresh_tok"), false);
       assert.equal(redacted.includes("oauth_code_999"), false);
+      assert.equal(redacted.includes("pkce_secret_verifier_12345"), false);
+      assert.equal(redacted.includes("pkce_json_secret_999"), false);
 
       setSelectedGxGamesStudio("studio-mindx-2", "MindX Showcase 2026");
       assert.equal(getPublicGxGamesAuthStatus().selectedStudioId, "studio-mindx-2");
