@@ -1013,7 +1013,14 @@ async function resolveProductsForStudent(params: {
     selectedOpt = options.find((o) => o.value === targetVal);
   } else if (override?.productLiveUrl) {
     const targetVal = encodeDemoEntryOption("url", override.productLiveUrl);
-    selectedOpt = options.find((o) => o.value === targetVal);
+    const normOverrideUrl = override.productLiveUrl.trim().replace(/\/+$/, "").toLowerCase();
+    selectedOpt =
+      options.find((o) => o.value === targetVal) ||
+      options.find(
+        (o) =>
+          o.value.startsWith("url:") &&
+          o.value.slice(4).trim().replace(/\/+$/, "").toLowerCase() === normOverrideUrl
+      );
   }
   if (!selectedOpt) {
     selectedOpt = options[0];

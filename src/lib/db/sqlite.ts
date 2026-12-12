@@ -10289,4 +10289,79 @@ export const demoDayRepo = {
     }
     return runTx();
   },
+
+  /**
+   * Automatically unpins stale local GameMaker file overrides (`.yyz` / `.yyp`) or an
+   * outdated GX.games URL override for a student in `demo_day_sessions` after a fresh
+   * GX.games deployment succeeds, while strictly preserving `slideUrl`, `slideRelPath`,
+   * `customTitle`, `excluded`, presentation order, and all other students' overrides.
+   */
+  clearStaleGameMakerFileOverride(
+    rawClassId: string,
+    rawStudentId: string,
+    newLiveGxUrl?: string
+  ): boolean {
+    const classId = String(rawClassId || "").trim().toUpperCase();
+    const studentId = String(rawStudentId || "").replace(/[\x00-\x1F]/g, "").trim().slice(0, 120);
+    if (!classId || !studentId) return false;
+
+    const normNewUrl = String(newLiveGxUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+    const isGxGamesUrl = (rawUrl: string): boolean => {
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+        return host === "gx.games" && /^\/games\/[^/]+/i.test(parsed.pathname);
+      } catch {
+        return false;
+      }
+    };
+
+    const db = getDb();
+    const runTx = (): boolean => {
+      const existing = db
+        .prepare(`SELECT overridesJson, rowVer FROM demo_day_sessions WHERE classId = ?`)
+        .get(classId) as { overridesJson?: string; rowVer?: number } | undefined;
+      if (!existing) return false;
+
+      const overrides = sanitizeDemoOverridesObject(existing.overridesJson);
+      const entry = overrides[studentId];
+      if (!entry) return false;
+
+      let changed = false;
+      if (entry.productRelPath && /\.(yyz|yyp)$/i.test(entry.productRelPath)) {
+        delete entry.productRelPath;
+        changed = true;
+      }
+      if (entry.productLiveUrl && isGxGamesUrl(entry.productLiveUrl)) {
+        const normOldUrl = entry.productLiveUrl.trim().replace(/\/+$/, "").toLowerCase();
+        if (normNewUrl && normOldUrl !== normNewUrl) {
+          delete entry.productLiveUrl;
+          changed = true;
+        }
+      }
+
+      if (!changed) return false;
+
+      if (Object.keys(entry).length === 0) {
+        delete overrides[studentId];
+      } else {
+        overrides[studentId] = entry;
+      }
+
+      const nextRowVer = Number(existing.rowVer || 1) + 1;
+      db.prepare(`
+        UPDATE demo_day_sessions
+        SET overridesJson = ?, rowVer = ?, updatedAt = datetime('now', 'localtime')
+        WHERE classId = ?
+      `).run(JSON.stringify(overrides), nextRowVer, classId);
+
+      return true;
+    };
+
+    if (typeof (db as any).transaction === "function") {
+      return (db as any).transaction(runTx)();
+    }
+    return runTx();
+  },
 };

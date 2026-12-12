@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  demoDayRepo,
   isDefaultSpckProductTitle,
   jobLogRepo,
   spckSessionRepo,
@@ -547,6 +548,17 @@ export class SpckGxGamesDeployer {
               digestInfo.digest === record.lastGxGamesDeployedDigest
             ) {
               syncGxLinkSessionsIfNeeded(record.studentId);
+              if (Array.isArray(options.studentIds) && options.studentIds.length === 1) {
+                try {
+                  demoDayRepo.clearStaleGameMakerFileOverride(
+                    normalizedClassId,
+                    record.studentId,
+                    existingGxLink.url
+                  );
+                } catch {
+                  // Non-fatal: Demo Day override cleanup must never block GX.games deploy
+                }
+              }
               skippedUnchangedCount++;
               results.push({
                 studentId: record.studentId,
@@ -851,6 +863,16 @@ export class SpckGxGamesDeployer {
           },
           record.localFolderPath
         );
+
+        try {
+          demoDayRepo.clearStaleGameMakerFileOverride(
+            normalizedClassId,
+            record.studentId,
+            liveUrl
+          );
+        } catch {
+          // Non-fatal: Demo Day override cleanup must never fail an already-published GX.games deploy
+        }
 
         jobLogRepo.add({
           jobId,

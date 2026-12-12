@@ -1,5 +1,16 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.15+] - 2026-12-12
+> **Bản vá Nóng Tự Động Gỡ Ghim Tệp `.yyz`/`.yyp` Cũ Trên Trang Thi Demo Khi Đẩy GX.games Thành Công — Đạt Kiểm Định Độc Lập `GX.games Auto-Unpin Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` + `test-demo-day-showdown-v3915` `[SD-01..04]` + `test-demo-day-v380` `[DD-01..04]` + probe đối kháng cô lập `os.tmpdir()` PASS).**
+
+### 🎮 Tự động gỡ ghim GameMaker cũ trên `/demo-day` sau khi đẩy GX.games
+- **Nguyên nhân thực tế (`VT-C4K-GI34` — `Võ Hải Nhật Khang`):** Học sinh từng được chọn tay tệp `.yyz` trên trang Thi Demo từ trước lúc đẩy lên GX.games bị giữ lại `productRelPath: "spck Khang.yyz"` trong `demo_day_sessions.overridesJson`, khiến lựa chọn cũ đè lên nút `🎮 Chơi GX.games` mới trên Sân khấu.
+- **Gỡ ghim nguyên tử trong SQLite (`src/lib/db/sqlite.ts`):** Bổ sung `demoDayRepo.clearStaleGameMakerFileOverride(classId, studentId, newLiveGxUrl)` chạy trong `db.transaction` có tăng `rowVer` chuẩn CAS; chỉ gỡ `productRelPath` đuôi `.yyz`/`.yyp` và `productLiveUrl` trỏ link `gx.games/games/` cũ bị thay thế, tự dọn key rỗng, bảo toàn `100%` `slideUrl`, `slideRelPath`, `customTitle`, `excluded`, thứ tự thi, tệp `.exe`/`.html`/`.py`/`.zip` và dữ liệu các học sinh khác.
+- **Tích hợp luồng đẩy GX.games & so khớp URL mềm (`src/lib/gxgames/spck-gxgames-deployer.ts`, `src/lib/demo-day/demo-day-inspector.ts`):**
+  - Tự động gọi `clearStaleGameMakerFileOverride` ngay sau khi đẩy mới/cập nhật GX.games thành công và khi bấm đẩy đích danh 1 học sinh (`studentIds.length === 1`) ở nhánh `skippedUnchanged`; vẫn tôn trọng lựa chọn chạy từ máy của các bạn `skippedUnchanged` trong chế độ đẩy cả lớp.
+  - Bổ sung fallback so khớp `override.productLiveUrl` không nhạy cảm dấu `/` cuối và chữ hoa/thường trong `demo-day-inspector.ts`.
+- **Kiểm thử hồi quy (`scripts/test-spck-gxgames-v3912.ts`):** Bổ sung ca kiểm thử tự gỡ ghim vào `[GX-04]` (gỡ `.yyz`/`.yyp` khi deploy mới & đẩy lẻ `studentIds.length === 1`, giữ nguyên khi đẩy cả lớp/nhiều học sinh không đổi, giữ nguyên `.exe`, gỡ URL GX.games cũ bị thay thế, xác nhận `inspectClassDemoDayState` chọn lại `GAMEMAKER_GX` + `localFallbackProduct`), PASS toàn bộ `tsc --noEmit --incremental false`, `test-spck-gxgames-v3912`, `test-demo-day-showdown-v3915`, `test-demo-day-v380` và `graphify update .` offline.
+
 ## [v3.9.15] - 2026-12-12
 > **Nâng Cấp Toàn Diện Trang Thi & Demo Cuối Khóa (`/demo-day` Showdown) — Vòng Xoay Bốc Thăm Neo-Brutalism, Bộ Chạy 1-Click Đủ Mọi Khóa Học, Trình Xem Slide Tích Hợp & Tiền Kiểm Tra Lớp — Đạt Kiểm Định Độc Lập Round 2 (`VERDICT: GO`, đóng trọn `1/1` P1 & `3/3` P2 Round 1, `0` lỗi P0/P1/P2 mở, `5/5` bộ kiểm thử + `tsc --noEmit --incremental false` PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `13/13` tệp dữ liệu thật & `next-env.d.ts`).**
 

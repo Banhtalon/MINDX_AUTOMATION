@@ -460,11 +460,13 @@ async function main() {
   const {
     closeDb,
     computeSpckContentHash,
+    demoDayRepo,
     getDb,
     spckSessionRepo,
     spckUploadRepo,
     studentRepo,
   } = await import("../src/lib/db/sqlite");
+  const { inspectClassDemoDayState } = await import("../src/lib/demo-day/demo-day-inspector");
 
   // ---------------------------------------------------------------------------
   // [GX-01] Track Scope (GB/GA/GI ONLY) & gx.games Link Classification
@@ -1275,7 +1277,143 @@ async function main() {
       assert.ok(fallbackGame && fallbackGame.title.length <= 40, "Recovered title must fit <= 40 chars");
       assert.match(fallbackGame!.title, /^[A-Za-z0-9 ]+$/, "Recovered title must downgrade cleanly to ascii_alnum");
 
-      console.log("  [PASS] [GX-04] Deployer E2E, fast-skip, version reuse, 401 refresh & Rule 4 verified.");
+      // Verify automatic unpin of stale Demo Day `.yyz`/`.yyp` & outdated GX.games overrides (v3.9.15+)
+      {
+        const stu5Dir = path.join(tmpRoot, "GA38", "Nhat_Khang");
+        fs.mkdirSync(stu5Dir, { recursive: true });
+        dummyYyz.writeZip(path.join(stu5Dir, "spck Khang.yyz"));
+        studentRepo.upsert({
+          studentId: "stu-ga-5",
+          classId,
+          fullName: "Võ Hải Nhật Khang",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          studentId: "stu-ga-5",
+          localFolderPath: stu5Dir,
+          projectTitle: "Game Lost Realm - Võ Hải Nhật Khang",
+          baseProjectTitle: "Game Lost Realm - Võ Hải Nhật Khang",
+          relatedLinksJson: "[]",
+        });
+
+        // Seed Demo Day session with stale `.yyz` pin for stu-ga-5 + `.exe` pin for stu-ga-4 + `.yyz` pin for unchanged stu-ga-1
+        demoDayRepo.upsert({
+          classId,
+          order: ["stu-ga-5", "stu-ga-1", "stu-ga-4"],
+          currentStudentId: "stu-ga-5",
+          completedStudentIds: ["stu-ga-4"],
+          overrides: {
+            "stu-ga-5": {
+              slideUrl: "https://canva.link/khang-slide",
+              productRelPath: "spck Khang.yyz",
+              customTitle: "Lost Realm Demo",
+            },
+            "stu-ga-1": {
+              slideUrl: "https://canva.link/minh-anh-slide",
+              productRelPath: "space_game.yyz",
+            },
+            "stu-ga-4": {
+              slideUrl: "https://canva.link/khoa-slide",
+              productRelPath: "custom_build.exe",
+            },
+          },
+        });
+
+        // 1. Fresh deploy for stu-ga-5 must auto-unpin `spck Khang.yyz` while preserving slideUrl/customTitle/order/others
+        const runUnpinFresh = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-ga-5"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(runUnpinFresh.deployedStudentsCount, 1);
+        const khangGxUrl = runUnpinFresh.results[0].liveGameUrl!;
+        assert.ok(khangGxUrl.startsWith("https://gx.games/games/"));
+
+        const sessAfterFresh = demoDayRepo.findByClass(classId)!;
+        const ovAfterFresh = JSON.parse(sessAfterFresh.overridesJson) as Record<
+          string,
+          { slideUrl?: string; productRelPath?: string; productLiveUrl?: string; customTitle?: string }
+        >;
+        assert.equal(ovAfterFresh["stu-ga-5"]?.productRelPath, undefined, "Fresh GX deploy must unpin stale .yyz override");
+        assert.equal(ovAfterFresh["stu-ga-5"]?.slideUrl, "https://canva.link/khang-slide", "slideUrl must be preserved");
+        assert.equal(ovAfterFresh["stu-ga-5"]?.customTitle, "Lost Realm Demo", "customTitle must be preserved");
+        assert.equal(ovAfterFresh["stu-ga-1"]?.productRelPath, "space_game.yyz", "Other students must remain untouched");
+        assert.equal(ovAfterFresh["stu-ga-4"]?.productRelPath, "custom_build.exe", "Non-.yyz/.yyp pin (.exe) must remain untouched");
+        assert.equal(sessAfterFresh.currentStudentId, "stu-ga-5", "currentStudentId must be preserved");
+        assert.deepEqual(JSON.parse(sessAfterFresh.orderJson), ["stu-ga-5", "stu-ga-1", "stu-ga-4"], "order must be preserved");
+
+        // Verify Demo Day inspector now picks GAMEMAKER_GX + localFallbackProduct automatically for stu-ga-5
+        const demoStateAfterUnpin = await inspectClassDemoDayState(classId);
+        const khangDemoItem = demoStateAfterUnpin.students.find((s) => s.studentId === "stu-ga-5");
+        assert.equal(khangDemoItem?.product.kind, "GAMEMAKER_GX", "Demo Day must now prioritize GX.games after auto-unpin");
+        assert.equal(khangDemoItem?.product.url, khangGxUrl);
+        assert.equal(khangDemoItem?.localFallbackProduct?.relPath, "spck Khang.yyz", "Local fallback must appear after auto-unpin");
+
+        // 2. Class-wide / multi-student deploy (including UI batch array) must NOT clear manual `.yyz` pin for unchanged skipped student (stu-ga-1)
+        const runClassSkipped = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId,
+          studioId: "studio-mindx-1",
+          packagerFn: mockPackager,
+        });
+        assert.ok(runClassSkipped.skippedUnchangedCount >= 1);
+        const runMultiBatchSkipped = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-ga-1", "stu-ga-5"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(runMultiBatchSkipped.skippedUnchangedCount, 2);
+        const ovAfterClassSkip = JSON.parse(demoDayRepo.findByClass(classId)!.overridesJson) as Record<
+          string,
+          { productRelPath?: string; slideUrl?: string }
+        >;
+        assert.equal(
+          ovAfterClassSkip["stu-ga-1"]?.productRelPath,
+          "space_game.yyz",
+          "Class-wide / multi-student skippedUnchanged must preserve teacher's intentional local pin"
+        );
+
+        // 3. Explicit single-student deploy on unchanged student (stu-ga-1) MUST unpin stale `.yyz`
+        const runExplicitSingle = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-ga-1"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(runExplicitSingle.skippedUnchangedCount, 1);
+        const ovAfterExplicitSingle = JSON.parse(demoDayRepo.findByClass(classId)!.overridesJson) as Record<
+          string,
+          { productRelPath?: string; slideUrl?: string }
+        >;
+        assert.equal(
+          ovAfterExplicitSingle["stu-ga-1"]?.productRelPath,
+          undefined,
+          "Explicit single-student GX deploy must unpin stale .yyz override even when bundle unchanged"
+        );
+        assert.equal(ovAfterExplicitSingle["stu-ga-1"]?.slideUrl, "https://canva.link/minh-anh-slide");
+
+        // 4. Outdated GX.games URL override must be cleared while non-.yyz/.yyp (.exe) is never cleared
+        const clearedExe = demoDayRepo.clearStaleGameMakerFileOverride(classId, "stu-ga-4", khangGxUrl);
+        assert.equal(clearedExe, false, "Non-.yyz/.yyp override (.exe) must not be cleared");
+
+        demoDayRepo.upsert({
+          classId,
+          overrides: {
+            ...ovAfterExplicitSingle,
+            "stu-ga-5": {
+              productLiveUrl: "https://gx.games/games/old-deleted-game-id",
+            },
+          },
+        });
+        const clearedOldGx = demoDayRepo.clearStaleGameMakerFileOverride(classId, "stu-ga-5", khangGxUrl);
+        assert.equal(clearedOldGx, true, "Outdated GX.games URL override must be cleared");
+        const ovFinal = JSON.parse(demoDayRepo.findByClass(classId)!.overridesJson) as Record<string, unknown>;
+        assert.equal(ovFinal["stu-ga-5"], undefined, "Empty override entry must be pruned cleanly");
+      }
+
+      console.log("  [PASS] [GX-04] Deployer E2E, fast-skip, version reuse, 401 refresh, Rule 4 & Demo Day auto-unpin verified.");
     }
 
     // -------------------------------------------------------------------------
