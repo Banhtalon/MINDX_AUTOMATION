@@ -3,19 +3,60 @@
 import React, { useState } from "react";
 import type { DemoDayStudentItem } from "@/lib/demo-day/demo-day-helpers";
 
+export interface DemoPreflightStudentStatus {
+  studentId: string;
+  fullName: string;
+  hasSlide: boolean;
+  hasProduct: boolean;
+  hasLocalWasmCache: boolean;
+  needsZipUnpack: boolean;
+  missingPackages: string[];
+  syntaxErrorsCount: number;
+  ready: boolean;
+  note?: string;
+}
+
+export interface DemoPreflightReport {
+  env: {
+    gmInstalled: boolean;
+    gmRuntimeVersion?: string;
+    pythonVenvExists: boolean;
+    officeSlideEngine: "libreoffice" | "powerpoint" | "builtin";
+  };
+  missingAllowlistedPackages: string[];
+  students: DemoPreflightStudentStatus[];
+  message: string;
+}
+
 interface DemoPrepViewProps {
   students: DemoDayStudentItem[];
   demoSheetUrl: string;
   hasAnyGameMakerProject: boolean;
   busy: boolean;
   preppingGm: boolean;
+  preflightReport: DemoPreflightReport | null;
+  preflightBusy: "check" | "prep" | "install" | null;
+  preflightOpen: boolean;
+  onPreflightOpenChange: (open: boolean) => void;
+  onPreflightCheck: () => void;
+  onPreflightPrep: () => void;
+  onInstallPythonDeps: (packages: string[]) => void;
   onMoveOrder: (index: number, delta: -1 | 1) => void;
   onToggleExcluded: (studentId: string, nextExcluded: boolean) => void;
   onSaveSlideUrl: (studentId: string, slideUrl: string) => void;
   onChangeEntry: (studentId: string, entryValue: string) => void;
   onTestRun: (student: DemoDayStudentItem) => void;
+  onTestLocalRun: (student: DemoDayStudentItem) => void;
   onPrepGameMakerAll: () => void;
   onRefresh: () => void;
+}
+
+function formatOfficeEngineLabel(
+  engine: DemoPreflightReport["env"]["officeSlideEngine"]
+): string {
+  if (engine === "libreoffice") return "LibreOffice PDF";
+  if (engine === "powerpoint") return "PowerPoint";
+  return "Trình xem tích hợp";
 }
 
 export function DemoPrepView({
@@ -24,11 +65,19 @@ export function DemoPrepView({
   hasAnyGameMakerProject,
   busy,
   preppingGm,
+  preflightReport,
+  preflightBusy,
+  preflightOpen,
+  onPreflightOpenChange,
+  onPreflightCheck,
+  onPreflightPrep,
+  onInstallPythonDeps,
   onMoveOrder,
   onToggleExcluded,
   onSaveSlideUrl,
   onChangeEntry,
   onTestRun,
+  onTestLocalRun,
   onPrepGameMakerAll,
   onRefresh,
 }: DemoPrepViewProps) {
@@ -39,6 +88,8 @@ export function DemoPrepView({
   const readyCount = presentStudents.filter(
     (s) => s.slide.kind !== "MISSING" && s.product.kind !== "MISSING"
   ).length;
+  const missingPackages = preflightReport?.missingAllowlistedPackages || [];
+  const isAnyBusy = busy || preppingGm || Boolean(preflightBusy);
 
   const commitSlideSave = (studentId: string) => {
     const val = String(slideDrafts[studentId] || "").trim();
@@ -66,13 +117,50 @@ export function DemoPrepView({
         </span>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="dd-preflight-check-btn"
+            disabled={isAnyBusy || students.length === 0}
+            onClick={onPreflightCheck}
+            title="Kiểm tra nhanh môi trường, bài nộp, Slide và thư viện thiếu"
+            className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            {preflightBusy === "check" ? "⏳ Đang kiểm tra..." : "🔍 Kiểm tra lớp"}
+          </button>
+
+          <button
+            type="button"
+            data-testid="dd-preflight-prep-btn"
+            disabled={isAnyBusy || students.length === 0}
+            onClick={onPreflightPrep}
+            title="Chuẩn bị sẵn cache GameMaker, giải nén ZIP và chuyển đổi Slide cho cả lớp"
+            className="dd-btn-product mindx-dark-keep px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+          >
+            {preflightBusy === "prep" ? "⏳ Đang chuẩn bị..." : "⚡ Chuẩn bị cả lớp"}
+          </button>
+
+          {missingPackages.length > 0 && (
+            <button
+              type="button"
+              data-testid="dd-install-py-deps-btn"
+              disabled={isAnyBusy}
+              onClick={() => onInstallPythonDeps(missingPackages)}
+              title={`Cài tự động thư viện Python hợp lệ: ${missingPackages.join(", ")}`}
+              className="neo-btn-emerald mindx-dark-keep px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            >
+              {preflightBusy === "install"
+                ? "⏳ Đang cài..."
+                : `📦 Cài thư viện thiếu (${missingPackages.length})`}
+            </button>
+          )}
+
           {demoSheetUrl && (
             <a
               href={demoSheetUrl}
               target="_blank"
               rel="noreferrer"
               data-testid="dd-judge-sheet-link"
-              className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1 cursor-pointer"
+              className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <span>📊 Bảng điểm ↗</span>
             </a>
@@ -82,9 +170,9 @@ export function DemoPrepView({
             <button
               type="button"
               data-testid="dd-prep-gm-btn"
-              disabled={busy || preppingGm}
+              disabled={isAnyBusy}
               onClick={onPrepGameMakerAll}
-              className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50"
+              className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               {preppingGm ? "⏳ Đang giải nén..." : "⚡ Giải nén GM"}
             </button>
@@ -93,20 +181,156 @@ export function DemoPrepView({
           <button
             type="button"
             data-testid="dd-refresh-btn"
-            disabled={busy}
+            disabled={isAnyBusy}
             onClick={onRefresh}
-            className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50"
+            className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             🔄 Làm mới
           </button>
         </div>
       </div>
 
+      {/* Collapsible Pre-flight Diagnostics Panel (collapsed by default unless checked or issues found) */}
+      <details
+        data-testid="dd-preflight-details"
+        open={preflightOpen}
+        onToggle={(e) => onPreflightOpenChange(e.currentTarget.open)}
+        className="neo-details-bar rounded-2xl px-4 py-2.5"
+      >
+        <summary className="cursor-pointer select-none text-xs sm:text-sm font-extrabold flex flex-wrap items-center justify-between gap-2 list-none">
+          <span>
+            {preflightReport
+              ? `🩺 Kết quả kiểm tra: ${preflightReport.message}`
+              : "🩺 Kiểm tra tiền kỳ (Pre-flight)"}
+          </span>
+          {preflightReport && (
+            <span className="flex items-center gap-1.5">
+              <span className="dd-pill-primary px-2 py-0.5 rounded-md text-xs font-extrabold">
+                Sẵn sàng:{" "}
+                {preflightReport.students.filter((s) => s.ready).length}/
+                {preflightReport.students.length}
+              </span>
+              {missingPackages.length > 0 && (
+                <span className="dd-pill-error px-2 py-0.5 rounded-md text-xs font-extrabold">
+                  Thiếu {missingPackages.length} gói
+                </span>
+              )}
+            </span>
+          )}
+        </summary>
+
+        {preflightReport ? (
+          <div className="mt-3 pt-2.5 border-t dd-divider space-y-2.5">
+            {/* Environment Chips */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`px-2.5 py-1 rounded-lg text-xs font-extrabold ${
+                  preflightReport.env.gmInstalled
+                    ? "dd-pill-success"
+                    : "dd-pill-warning"
+                }`}
+              >
+                🎮 GameMaker:{" "}
+                {preflightReport.env.gmInstalled
+                  ? preflightReport.env.gmRuntimeVersion || "Sẵn sàng"
+                  : "Chưa cài"}
+              </span>
+
+              <span
+                className={`px-2.5 py-1 rounded-lg text-xs font-extrabold ${
+                  preflightReport.env.pythonVenvExists
+                    ? "dd-pill-success"
+                    : "dd-pill-warning"
+                }`}
+              >
+                🐍 Python Venv:{" "}
+                {preflightReport.env.pythonVenvExists ? "Sẵn sàng" : "Chưa tạo"}
+              </span>
+
+              <span className="dd-pill-primary px-2.5 py-1 rounded-lg text-xs font-extrabold">
+                🎞️ Slide: {formatOfficeEngineLabel(preflightReport.env.officeSlideEngine)}
+              </span>
+
+              {missingPackages.length > 0 && (
+                <span className="dd-pill-error px-2.5 py-1 rounded-lg text-xs font-extrabold">
+                  📦 Thiếu: {missingPackages.join(", ")}
+                </span>
+              )}
+            </div>
+
+            {/* Per-student readiness rows */}
+            {preflightReport.students.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                {preflightReport.students.map((st) => (
+                  <div
+                    key={st.studentId}
+                    className="dd-subtle-box rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="font-extrabold dd-title truncate">
+                      {st.ready ? "✅" : "⚠️"} {st.fullName}
+                    </span>
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-bold ${
+                          st.hasSlide ? "dd-pill-success" : "dd-pill-warning"
+                        }`}
+                      >
+                        Slide
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-bold ${
+                          st.hasProduct ? "dd-pill-success" : "dd-pill-error"
+                        }`}
+                      >
+                        SP
+                      </span>
+                      {st.hasLocalWasmCache && (
+                        <span className="dd-pill-primary px-1.5 py-0.5 rounded font-bold">
+                          WASM
+                        </span>
+                      )}
+                      {st.needsZipUnpack && (
+                        <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
+                          Cần giải nén
+                        </span>
+                      )}
+                      {st.syntaxErrorsCount > 0 && (
+                        <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
+                          {st.syntaxErrorsCount} lỗi cú pháp
+                        </span>
+                      )}
+                      {st.missingPackages.length > 0 && (
+                        <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
+                          Thiếu: {st.missingPackages.join(", ")}
+                        </span>
+                      )}
+                      {st.note && (
+                        <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
+                          {st.note}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-2 pt-2 border-t dd-divider text-xs font-bold">
+            Bấm &ldquo;🔍 Kiểm tra lớp&rdquo; để quét trạng thái Slide, sản phẩm và thư viện.
+          </div>
+        )}
+      </details>
+
       {/* Student Prep Rows */}
       <div className="space-y-2">
         {students.map((stu, idx) => {
           const isEditingSlide =
             stu.slide.kind === "MISSING" || Boolean(editingSlideIds[stu.studentId]);
+          const hasLocalFallback = Boolean(
+            stu.localFallbackProduct && stu.localFallbackProduct.kind !== "MISSING"
+          );
 
           return (
             <div
@@ -228,7 +452,7 @@ export function DemoPrepView({
                       data-testid={`dd-save-slide-${stu.studentId}`}
                       disabled={busy}
                       onClick={() => commitSlideSave(stu.studentId)}
-                      className="dd-btn-product px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
+                      className="dd-btn-product mindx-dark-keep px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
                     >
                       Lưu
                     </button>
@@ -251,7 +475,7 @@ export function DemoPrepView({
                 )}
               </div>
 
-              {/* Entry Selector + Test Run */}
+              {/* Entry Selector + Test Run (+ optional Local Fallback Test) */}
               <div className="flex items-center gap-1.5 shrink-0">
                 <select
                   data-testid={`dd-entry-select-${stu.studentId}`}
@@ -276,10 +500,23 @@ export function DemoPrepView({
                   data-testid={`dd-test-run-${stu.studentId}`}
                   disabled={busy || stu.product.kind === "MISSING"}
                   onClick={() => onTestRun(stu)}
-                  className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                 >
                   ▶️ Thử
                 </button>
+
+                {hasLocalFallback && (
+                  <button
+                    type="button"
+                    data-testid={`dd-test-local-${stu.studentId}`}
+                    disabled={busy}
+                    onClick={() => onTestLocalRun(stu)}
+                    title="Chạy thử bản dự phòng từ máy"
+                    className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    💻 Thử máy
+                  </button>
+                )}
               </div>
             </div>
           );

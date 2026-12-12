@@ -23,6 +23,7 @@ interface DemoTopBarProps {
   onClassesRefreshed: (nextClasses: ClassPickerOption[]) => void;
   onModeChange: (nextMode: DemoMode) => void;
   onShuffle: () => void;
+  onOpenWheel: () => void;
 }
 
 export function DemoTopBar({
@@ -38,6 +39,7 @@ export function DemoTopBar({
   onClassesRefreshed,
   onModeChange,
   onShuffle,
+  onOpenWheel,
 }: DemoTopBarProps) {
   const pillClass =
     statusPill?.tone === "error"
@@ -114,9 +116,22 @@ export function DemoTopBar({
 
         <button
           type="button"
+          data-testid="dd-wheel-btn"
+          disabled={busy || !hasStudents}
+          onClick={onOpenWheel}
+          title="Mở vòng quay chọn thứ tự trình bày (phím W)"
+          className="neo-btn-yellow mindx-dark-keep px-3.5 py-2 rounded-xl text-xs sm:text-sm font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+        >
+          <span>🎡</span>
+          <span>Vòng xoay</span>
+        </button>
+
+        <button
+          type="button"
           data-testid="dd-shuffle-btn"
           disabled={busy || !hasStudents}
           onClick={onShuffle}
+          title="Xáo trộn ngẫu nhiên thứ tự ngay lập tức"
           className="dd-btn-slide px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
         >
           <span>🎲</span>

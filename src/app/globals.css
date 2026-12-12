@@ -2177,5 +2177,75 @@ html[data-theme="dark"] .dd-input::placeholder {
   color: #94a3b8;
 }
 
+/* Preserve ink-black text on bright yellow CTA buttons even when mindx-dark-keep is applied */
+html[data-theme="light"] body .mindx-main.mindx-main .neo-btn-yellow.mindx-dark-keep,
+html[data-theme="light"] body .mindx-main.mindx-main .neo-btn-yellow.mindx-dark-keep *,
+html[data-theme="dark"] .neo-btn-yellow.mindx-dark-keep,
+html[data-theme="dark"] .neo-btn-yellow.mindx-dark-keep * {
+  color: #0f172a !important;
+}
+
+.dd-btn-slide:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0px #0f172a;
+}
+html[data-theme="dark"] .dd-btn-slide:active:not(:disabled) {
+  box-shadow: 1px 1px 0px #020617;
+}
+.dd-btn-product:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0px #0f172a;
+}
+html[data-theme="dark"] .dd-btn-product:active:not(:disabled) {
+  box-shadow: 1px 1px 0px #020617;
+}
+
+/* Showdown Countdown Timer Pills (WCAG AA >= 6.4:1 Light & Dark) */
+.dd-timer-normal {
+  background-color: #f1f5f9;
+  border: 2px solid #0f172a;
+  box-shadow: 2px 2px 0px #0f172a;
+  color: #0f172a;
+}
+.dd-timer-normal:hover {
+  background-color: #e2e8f0;
+}
+html[data-theme="dark"] .dd-timer-normal {
+  background-color: #1e293b;
+  border-color: #475569;
+  box-shadow: 2px 2px 0px #020617;
+  color: #f8fafc;
+}
+html[data-theme="dark"] .dd-timer-normal:hover {
+  background-color: #334155;
+}
+
+.dd-timer-warning {
+  background-color: #fef3c7;
+  border: 2px solid #b45309;
+  box-shadow: 2px 2px 0px #0f172a;
+  color: #78350f;
+}
+html[data-theme="dark"] .dd-timer-warning {
+  background-color: #78350f;
+  border-color: #fbbf24;
+  box-shadow: 2px 2px 0px #020617;
+  color: #fef3c7;
+}
+
+.dd-timer-expired {
+  background-color: #fee2e2;
+  border: 2px solid #dc2626;
+  box-shadow: 2px 2px 0px #0f172a;
+  color: #991b1b;
+}
+html[data-theme="dark"] .dd-timer-expired {
+  background-color: #7f1d1d;
+  border-color: #f87171;
+  box-shadow: 2px 2px 0px #020617;
+  color: #fee2e2;
+}
+
+
 
 

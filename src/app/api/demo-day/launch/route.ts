@@ -1,5 +1,6 @@
 import path from "node:path";
 import { NextResponse } from "next/server";
+import { normalizeOnlineSlidePresentationUrl } from "@/lib/demo-day/demo-day-helpers";
 import {
   DemoDayClassNotFoundError,
   resolveStudentDemoLaunchTargets,
@@ -8,6 +9,7 @@ import {
   getActiveDemoProcessCount,
   launchLocalProductFile,
   launchLocalSlideFile,
+  openPptxForViewer,
   resolveSafeStudentFile,
   stageGameMakerProjectToTemp,
   stopActiveDemoProcesses,
@@ -66,7 +68,10 @@ export async function POST(req: Request) {
       for (const t of targets) {
         if (!t.studentRootDir) continue;
         const gmOption = t.item.entryOptions.find(
-          (o) => o.kind === "GAMEMAKER_YYZ" || o.kind === "GAMEMAKER_YYP"
+          (o) =>
+            o.kind === "GAMEMAKER_YYZ" ||
+            o.kind === "GAMEMAKER_YYP" ||
+            o.kind === "GAMEMAKER_LOCAL_WASM"
         );
         if (!gmOption) continue;
         const relPath = gmOption.value.startsWith("file:")
@@ -112,6 +117,31 @@ export async function POST(req: Request) {
       );
     }
 
+    if (action === "GET_PPTX_SLIDES") {
+      const requestedRel =
+        typeof body.relPath === "string" && body.relPath.trim()
+          ? body.relPath.trim()
+          : "";
+      const relPath = requestedRel || target.item.slide.relPath || "";
+      if (!relPath) {
+        return NextResponse.json(
+          { success: false, error: "Học sinh này chưa có tệp Slide .pptx." },
+          { status: 404 }
+        );
+      }
+
+      const payload = openPptxForViewer({
+        studentRootDir: target.studentRootDir,
+        relPath,
+      });
+
+      return NextResponse.json({
+        success: true,
+        payload,
+        activeProcessCount: getActiveDemoProcessCount(),
+      });
+    }
+
     if (action === "OPEN_SLIDE") {
       const requestedRel =
         typeof body.relPath === "string" && body.relPath.trim()
@@ -131,7 +161,7 @@ export async function POST(req: Request) {
       if (target.item.slide.url) {
         return NextResponse.json({
           success: true,
-          openUrl: target.item.slide.url,
+          openUrl: normalizeOnlineSlidePresentationUrl(target.item.slide.url),
           activeProcessCount: getActiveDemoProcessCount(),
           message: "✓ Đã mở Slide",
         });
@@ -153,6 +183,116 @@ export async function POST(req: Request) {
       );
     }
 
+    if (action === "LAUNCH_LOCAL_PRODUCT") {
+      const requestedRel =
+        typeof body.relPath === "string" && body.relPath.trim()
+          ? body.relPath.trim()
+          : "";
+      const relPath =
+        requestedRel ||
+        target.item.localFallbackProduct?.relPath ||
+        target.item.product.relPath ||
+        "";
+
+      if (!relPath) {
+        return NextResponse.json(
+          { success: false, error: "Học sinh này chưa có tệp sản phẩm trên máy để chạy." },
+          { status: 404 }
+        );
+      }
+
+      const ext = path.extname(relPath).toLowerCase();
+      if (ext === ".html" || ext === ".htm") {
+        resolveSafeStudentFile(target.studentRootDir, relPath);
+        const previewUrl = await ensureStudentWebPreviewUrl(
+          target.studentRootDir,
+          relPath
+        );
+        return NextResponse.json({
+          success: true,
+          openUrl: previewUrl,
+          activeProcessCount: getActiveDemoProcessCount(),
+          message: "✓ Đã mở Web từ máy",
+        });
+      }
+
+      const res = await launchLocalProductFile({
+        classId,
+        studentId,
+        studentRootDir: target.studentRootDir,
+        relPath,
+        preferLocalWasm: true,
+        coursePrefix: target.coursePrefix,
+      });
+
+      if (!res.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: res.error || "Không thể khởi chạy sản phẩm trên máy.",
+            activeProcessCount: res.activeProcessCount,
+          },
+          { status: 422 }
+        );
+      }
+
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    if (action === "LAUNCH_GAMEMAKER_IDE") {
+      const requestedRel =
+        typeof body.relPath === "string" && body.relPath.trim()
+          ? body.relPath.trim()
+          : "";
+      const fallbackGmOpt = target.item.entryOptions.find(
+        (o) =>
+          o.kind === "GAMEMAKER_YYP" ||
+          o.kind === "GAMEMAKER_YYZ" ||
+          o.kind === "GAMEMAKER_LOCAL_WASM"
+      );
+      const fallbackOptRel = fallbackGmOpt
+        ? fallbackGmOpt.value.startsWith("file:")
+          ? fallbackGmOpt.value.slice(5)
+          : fallbackGmOpt.label
+        : "";
+
+      const relPath =
+        requestedRel ||
+        target.item.localFallbackProduct?.relPath ||
+        target.item.product.relPath ||
+        fallbackOptRel;
+
+      if (!relPath) {
+        return NextResponse.json(
+          { success: false, error: "Học sinh này chưa có dự án GameMaker (.yyp/.yyz) để mở IDE." },
+          { status: 404 }
+        );
+      }
+
+      const res = await launchLocalProductFile({
+        classId,
+        studentId,
+        studentRootDir: target.studentRootDir,
+        relPath,
+        forceIde: true,
+        preferLocalWasm: false,
+        coursePrefix: target.coursePrefix,
+      });
+
+      if (!res.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: res.error || "Không thể mở GameMaker IDE.",
+            activeProcessCount: res.activeProcessCount,
+          },
+          { status: 422 }
+        );
+      }
+
+      return NextResponse.json({ success: true, ...res });
+    }
+
     if (action === "LAUNCH_PRODUCT" || action === "TEST_PRODUCT") {
       const requestedRel =
         typeof body.relPath === "string" && body.relPath.trim()
@@ -166,6 +306,15 @@ export async function POST(req: Request) {
           openUrl: target.item.product.url,
           activeProcessCount: getActiveDemoProcessCount(),
           message: "✓ Đã mở sản phẩm",
+        });
+      }
+
+      if (!requestedRel && target.item.product.kind === "ROBOTICS_GALLERY") {
+        return NextResponse.json({
+          success: true,
+          galleryImages: target.item.galleryImages || [],
+          activeProcessCount: getActiveDemoProcessCount(),
+          message: "✓ Đã mở thư viện ảnh Robot",
         });
       }
 
@@ -197,6 +346,8 @@ export async function POST(req: Request) {
         studentRootDir: target.studentRootDir,
         relPath,
         isTest: action === "TEST_PRODUCT",
+        preferLocalWasm: true,
+        coursePrefix: target.coursePrefix,
       });
 
       if (!res.ok) {

@@ -21,12 +21,19 @@ export type DemoSlideKind =
 
 export type DemoProductKind =
   | "PYTHON"
+  | "PYTHON_STREAMLIT"
+  | "PYTHON_WEB"
+  | "PYTHON_CONSOLE"
   | "WEB_LOCAL"
   | "WEB_URL"
+  | "GAMEMAKER_GX"
+  | "GAMEMAKER_LOCAL_WASM"
   | "GAMEMAKER_EXE"
   | "GAMEMAKER_YYP"
   | "GAMEMAKER_YYZ"
+  | "SCRATCH_ONLINE"
   | "SCRATCH_SB3"
+  | "ROBOTICS_GALLERY"
   | "LOCAL_VIDEO"
   | "YOUTUBE_URL"
   | "MISSING";
@@ -67,6 +74,29 @@ export interface DemoDayStudentItem {
   entryOptions: DemoEntryOption[];
   selectedEntryValue: string;
   hasGameMakerArchive: boolean;
+  localFallbackProduct?: DemoProductSource;
+  hasLocalGameMakerWasmCache?: boolean;
+  galleryImages?: string[];
+  slidePreviewUrl?: string;
+}
+
+export interface PptxViewerImage {
+  dataUrl: string;
+  alt: string;
+}
+
+export interface PptxViewerSlide {
+  index: number;
+  title: string;
+  bullets: string[];
+  images: PptxViewerImage[];
+}
+
+export interface PptxViewerPayload {
+  fileName: string;
+  slideCount: number;
+  truncated: boolean;
+  slides: PptxViewerSlide[];
 }
 
 export interface DemoDayClassStateResponse {
@@ -238,6 +268,117 @@ export function getDemoTrackBadge(track: DemoTrackCategory): string {
       return "🤖 Robotics";
     default:
       return "💻 Dự án";
+  }
+}
+
+/**
+ * Normalizes online presentation URLs for clean Demo Day fullscreen presentation:
+ * - Converts Google Slides `/presentation/d/<id>/edit...` (or `/view`, `/preview`, bare ID)
+ *   into `/presentation/d/<id>/present` (stripping edit query & `#slide=...` hash so presentation starts from slide 1).
+ * - Preserves valid Canva and other HTTP(S) URLs untouched.
+ */
+export function normalizeOnlineSlidePresentationUrl(url: string): string {
+  const trimmed = String(url || "").trim();
+  if (!trimmed) return "";
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return trimmed;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  if (host === "docs.google.com") {
+    const match = parsed.pathname.match(
+      /^\/presentation(?:\/u\/\d+)?\/d\/([a-zA-Z0-9_-]+)(?:\/(?:edit|view|preview)(?:\/.*)?)?\/?$/i
+    );
+    if (match) {
+      const presentationId = match[1];
+      return `https://docs.google.com/presentation/d/${presentationId}/present`;
+    }
+  }
+
+  return trimmed;
+}
+
+/**
+ * Concise 2-4 word Vietnamese primary action label for a Demo Day product.
+ * Never exposes file paths or extensions (`.yyz`, `.pptx`, etc.).
+ */
+export function getDemoPrimaryActionLabel(product: DemoProductSource): string {
+  switch (product?.kind) {
+    case "GAMEMAKER_GX":
+      return "🎮 Chơi GX.games";
+    case "GAMEMAKER_LOCAL_WASM":
+      return "🎮 Chơi Offline";
+    case "GAMEMAKER_EXE":
+    case "GAMEMAKER_YYP":
+    case "GAMEMAKER_YYZ":
+      return "🎮 Chạy GameMaker";
+    case "PYTHON_STREAMLIT":
+      return "📊 Mở Streamlit";
+    case "PYTHON_WEB":
+      return "⚡ Mở Web Python";
+    case "PYTHON_CONSOLE":
+      return "💻 Chạy Terminal";
+    case "PYTHON":
+      return "🐍 Chạy App Python";
+    case "WEB_LOCAL":
+    case "WEB_URL":
+      return "🌐 Mở Web";
+    case "SCRATCH_ONLINE":
+    case "SCRATCH_SB3":
+      return "🐱 Chơi Scratch";
+    case "ROBOTICS_GALLERY":
+      return "🤖 Xem Ảnh Robot";
+    case "LOCAL_VIDEO":
+    case "YOUTUBE_URL":
+      return "🎬 Mở Video";
+    default:
+      return "🚀 Mở Sản Phẩm";
+  }
+}
+
+/**
+ * Concise 2-4 word Vietnamese action label for opening/viewing a student's Slide.
+ * Never exposes file paths or extensions.
+ */
+export function getDemoSlideActionLabel(slide: DemoSlideSource): string {
+  switch (slide?.kind) {
+    case "CANVA":
+      return "🎨 Mở Canva";
+    case "GOOGLE_SLIDES":
+      return "📊 Mở Google Slides";
+    case "LOCAL_PDF":
+      return "📄 Mở Slide PDF";
+    case "LOCAL_PPTX":
+      return "🎞️ Xem Slide";
+    case "WEB_SLIDE":
+    default:
+      return "🎨 Mở Slide";
+  }
+}
+
+/**
+ * Concise Vietnamese label for the secondary local fallback action button.
+ */
+export function getDemoLocalFallbackLabel(
+  localProduct?: DemoProductSource
+): string {
+  switch (localProduct?.kind) {
+    case "GAMEMAKER_LOCAL_WASM":
+    case "GAMEMAKER_EXE":
+    case "GAMEMAKER_YYP":
+    case "GAMEMAKER_YYZ":
+    case "WEB_LOCAL":
+      return "💻 Chạy từ máy";
+    default:
+      return "💻 Mở bản máy";
   }
 }
 

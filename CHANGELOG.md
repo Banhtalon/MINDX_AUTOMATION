@@ -1,5 +1,37 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.15] - 2026-12-12
+> **Nâng Cấp Toàn Diện Trang Thi & Demo Cuối Khóa (`/demo-day` Showdown) — Vòng Xoay Bốc Thăm Neo-Brutalism, Bộ Chạy 1-Click Đủ Mọi Khóa Học, Trình Xem Slide Tích Hợp & Tiền Kiểm Tra Lớp — Đạt Kiểm Định Độc Lập Round 2 (`VERDICT: GO`, đóng trọn `1/1` P1 & `3/3` P2 Round 1, `0` lỗi P0/P1/P2 mở, `5/5` bộ kiểm thử + `tsc --noEmit --incremental false` PASS cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `13/13` tệp dữ liệu thật & `next-env.d.ts`).**
+
+### 🎡 Vòng xoay Showdown, Bộ Đếm Giờ & Giao Diện Sân Khấu Neo-Brutalism
+- **Vòng xoay bốc thăm trực quan (`[NEW] src/components/demo-day/DemoSpinWheelModal.tsx`, `DemoTopBar.tsx`):**
+  - Thêm nút `🎡 Vòng xoay` (`dd-wheel-btn`, giữ nguyên nút `🎲 Bốc thăm` `dd-shuffle-btn` tương thích ngược v3.8.0) với canvas High-DPI viền đen đậm, vật lý quay mượt (tự rút gọn `250ms` khi bật `prefers-reduced-motion` hoặc `data-demo-fast-spin="1"`), âm thanh Web Audio API + nút tắt/mở tiếng (`dd-wheel-sound-btn`), hiệu ứng pháo giấy, thẻ công bố người lên sân khấu (`dd-wheel-winner-card` với `🎤 Lên sân khấu ngay` & `🎡 Quay tiếp bạn kế`), và bảng thứ tự trực tiếp hỗ trợ `⚡ Xếp nhanh phần còn lại` (Fisher-Yates) + `✅ Lưu thứ tự`.
+- **Nâng cấp Sân khấu & Tab Chuẩn bị (`DemoStageView.tsx`, `DemoPrepView.tsx`, `src/app/demo-day/page.tsx`, `src/app/globals.css`, `index.ts`):**
+  - Thêm bộ đếm ngược thuyết trình (`dd-stage-timer-btn`, chuyển nhanh `3p`/`5p`, đổi hổ phách `<30s` và đỏ `00:00`), hàng nút phụ `💻 Chạy từ máy` (`dd-run-local-btn`) & `📸 Ảnh Robot` (`dd-open-gallery-btn`), phím tắt sân khấu (`ArrowLeft`/`ArrowRight`/`S`/`P`/`L`/`W`/`Escape`), và nhãn hành động tiếng Việt gọn `2–4` từ (tuyệt đối không lộ đường dẫn ổ cứng hay đuôi `.yyz`/`.pptx`).
+  - Thêm khối Tiền kiểm tra lớp trên tab Chuẩn bị (`🔍 Kiểm tra lớp` `dd-preflight-check-btn`, `⚡ Chuẩn bị cả lớp` `dd-preflight-prep-btn`, nút có điều kiện `📦 Cài thư viện thiếu` `dd-install-py-deps-btn`, báo cáo gập gọn `<details data-testid="dd-preflight-details">`, và nút `💻 Thử máy` `dd-test-local-*` trên từng học sinh có bản dự phòng máy).
+
+### 🎮 Bộ Chạy 1-Click Đủ Mọi Khóa Học (GameMaker 2 Tầng, Python 4 Chế Độ, Web/Zip, Scratch, Robotics)
+- **GameMaker 2 tầng (`[NEW] src/lib/demo-day/demo-gm-local-runner.ts`, `demo-day-inspector.ts`, `demo-day-launcher.ts`):**
+  - Ưu tiên link `GAMEMAKER_GX` (`upload.gxGamesGameId` + `gx.games/games/`) làm nút chính `🎮 Chơi GX.games` và tự gắn `localFallbackProduct` (`.exe` → cache WASM → `.yyp` → `.yyz`).
+  - Biên dịch Offline OperaGX WASM qua `Igor.exe` (`packageGameMakerToOperaGxZip`) vào vùng cache cô lập `os.tmpdir()/mindx-demo-gm-wasm/<hash>/` (không sửa 1 byte thư mục học sinh), phục vụ trên tuyến `/gm/<36-hex>/index.html` kèm `COOP`/`COEP`/`CORP` hỗ trợ `SharedArrayBuffer`, và tự chuyển sang mở GameMaker IDE nếu máy thiếu runtime.
+- **Python 4 chế độ & Cài thư viện khóa Allowlist (`[NEW] src/lib/demo-day/demo-python-runner.ts`):**
+  - Tự phân loại `PYTHON` (PyQt6/Tkinter/Pygame), `PYTHON_STREAMLIT` (cổng `127.0.0.1` động + kiểm tra `/_stcore/health`), `PYTHON_WEB` (FastAPI/Uvicorn/Flask/Gradio trên `127.0.0.1`), và `PYTHON_CONSOLE` (cửa sổ Terminal UTF-8 dùng tệp chạy tĩnh đọc biến môi trường, chống shell injection).
+  - Tuyệt đối không chạy `.venv` của học sinh, gắn `PYTHONDONTWRITEBYTECODE=1` + `PYTHONPYCACHEPREFIX` trong `os.tmpdir()` (0 tạo `__pycache__`), quét import + kiểm tra cú pháp `py_compile`, và chỉ cho phép cài các gói trong `ALLOWED_DEMO_PYTHON_PACKAGES` (`32` gói chuẩn MindX) vào `data/streamlit-venv`.
+- **Giải nén `.zip` an toàn, Scratch & Thư viện ảnh Robotics (`[NEW] src/lib/demo-day/demo-archive-stager.ts`, `demo-web-preview-server.ts`, `[NEW] DemoRoboticsGalleryModal.tsx`):**
+  - `stageZipArchiveToTemp` giải nén `.zip` vào `os.tmpdir()/mindx-demo-zip-stage/<hash>/` có cache `.ready.json` kèm kiểm soát chặt Zip Slip, symlink, `isSensitiveSecretFile`, `<= 5.000` tệp, `<= 100 MB`/tệp, `<= 300 MB` tổng, tỷ lệ `<= 100`, bỏ qua `__MACOSX`/`.git`/`node_modules`/`.venv`; phục vụ Web từ `.zip` qua tuyến loopback `/z/<36-hex>/...` và chạy `.py` từ `.zip` qua đủ 4 chế độ `launchPythonSmart`.
+  - Nhận diện `scratch.mit.edu/projects/<id>` → `/fullscreen` ưu tiên trước `.sb3`; mở `.sb3` trên `turbowarp.org/fullscreen` qua CORS hẹp (`Access-Control-Allow-Origin: https://turbowarp.org`, `Access-Control-Allow-Private-Network: true`, `OPTIONS` chỉ áp dụng cho `.sb3`).
+  - Quét ảnh Robotics (`.jpg/.jpeg/.png/.webp`, độ sâu `<= 2`, tối đa `12` ảnh) vào `galleryImages` + `ROBOTICS_GALLERY` xem toàn màn hình bằng `DemoRoboticsGalleryModal`.
+
+### 🎞️ Trình Xem Slide Không Phụ Thuộc PowerPoint & API Tiền Kiểm Tra
+- **Động cơ Slide đa tầng (`[NEW] src/lib/demo-day/demo-pptx-parser.ts`, `[NEW] DemoPptxViewerModal.tsx`, `src/app/api/demo-day/{launch,preflight}/route.ts`):**
+  - Chuẩn hóa link Google Slides `/edit` → `/present` (cắt sạch query & `#slide=`), giữ nguyên link Canva/Slide online khác.
+  - Phục vụ Slide `.pdf` cục bộ & PDF chuyển đổi từ LibreOffice headless qua tuyến `/slide/<36-hex>/...` (`Content-Disposition: inline`), fallback PowerPoint `/S` hoặc trình xem `.pptx` tích hợp trên trình duyệt (`parsePptxForBrowserViewer`: `<= 50 MB`, `<= 80` slide, sắp xếp số slide chuẩn, giải mã thực thể XML 1 lượt, tối đa `4` ảnh/slide `<= 3 MB`).
+  - Bổ sung hành động `LAUNCH_LOCAL_PRODUCT`, `LAUNCH_GAMEMAKER_IDE`, `GET_PPTX_SLIDES` trong `/api/demo-day/launch` và tuyến mới `[NEW] src/app/api/demo-day/preflight/route.ts` (`CHECK_CLASS`, `PREP_CLASS_ALL` tôn trọng Stop Bot, `INSTALL_PYTHON_DEPS`) có `validateLocalRequest` + kiểm tra JSON chặt chẽ.
+
+### 🛡️ Đóng Lỗi Kiểm Định Độc Lập Round 1 → Round 2 & Kiểm Thử (`scripts/test-demo-day-showdown-v3915.ts`)
+- Đóng trọn `4/4` phát hiện từ kiểm định độc lập Round 1: `[P1-01]` lọc sạch biến môi trường bí mật (`buildSanitizedChildEnv`/`buildSanitizedOfficeEnv`) trên mọi lệnh `spawn`/`spawnSync` (PowerShell open, PowerPoint, LibreOffice, GameMaker IDE, student `.exe`); `[P2-01]` cắt `#slide=` khi chuẩn hóa Google Slides `/edit` → `/present`; `[P2-02]` định tuyến `.py` giải nén từ `.zip` chạy đủ 4 chế độ qua `launchPythonSmart` có xác thực containment `ZIP_STAGE_CACHE_ROOT`; `[P2-03]` định dạng rõ lỗi từng học sinh và vẫn làm mới `loadState` khi `PREP_CLASS_ALL`/`PREP_GAMEMAKER_CLASS` lỗi cục bộ.
+- **Toàn bộ `5/5` bộ kiểm thử & kiểm định độc lập Round 2 PASS (`exit 0`, cô lập `os.tmpdir()`):** `npx.cmd tsc --noEmit --incremental false`, `scripts/test-demo-day-v380.ts` (`[DD-01..DD-04]`), `[NEW] scripts/test-demo-day-showdown-v3915.ts` (`[SD-01..SD-04]`, biên dịch `Igor.exe` thật `6.1s` + COOP/COEP + E2E Light/Dark `:3097` WCAG AA `>= 4.5:1`), `scripts/test-spck-gxgames-v3912.ts` (`[GX-01..05]`), `scripts/test-neo-brutalism-ui-v390.ts` (`9/9` trang Sáng/Tối), và `graphify update .` offline.
+
 ## [v3.9.14] - 2026-12-12
 > **Bản vá Nóng Chuẩn Hóa Tên Game GX.games (`<= 50` Ký Tự, Không Dấu Ngoặc / Lặp Tên HS) & Tự Tăng Thời Gian Chờ Google Drive Theo Dung Lượng MB — Đạt Kiểm Định Độc Lập `GX.games Title & Drive Timeout Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` + `test-drive-tray-and-autoprep-v354` `R354-01..06` PASS, bảo toàn `100%` `data/` & `next-env.d.ts`).**
 

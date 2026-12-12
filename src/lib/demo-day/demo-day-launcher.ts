@@ -1,8 +1,9 @@
 /**
  * MINDX AUTOMATION BOT - DEMO DAY SAFE LOCAL LAUNCHER & GAMEMAKER STAGER
  * Strictly validates containment inside an allowlisted student SPCK folder (no symlinks,
- * no traversal, no forbidden executables) before launching Python apps, GameMaker LTS 2026
- * projects (staged safely into `os.tmpdir()`), or local Slide files (`.pptx`/`.pdf`).
+ * no traversal, no forbidden executables) before launching Python (4-mode smart runner),
+ * GameMaker (Offline OperaGX WASM -> IDE fallback), Web/Zip archives, Scratch TurboWarp,
+ * or local Slide files (PDF inline / LibreOffice PDF / PowerPoint / Built-in PPTX viewer).
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -13,7 +14,26 @@ import path from "node:path";
 import zlib from "node:zlib";
 import AdmZip from "adm-zip";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
+import { detectCoursePrefixFromClassId } from "../playwright/spck-drive-uploader";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { stageZipArchiveToTemp } from "./demo-archive-stager";
+import type { PptxViewerPayload } from "./demo-day-helpers";
+import { buildOrGetGameMakerLocalWasm } from "./demo-gm-local-runner";
+import {
+  convertPptxToCachedPdfIfPossible,
+  detectLocalSlideOfficeTools,
+  parsePptxForBrowserViewer,
+} from "./demo-pptx-parser";
+import {
+  classifyPythonFile,
+  launchPythonSmart,
+} from "./demo-python-runner";
+import {
+  ensureLocalSlidePdfPreviewUrl,
+  ensureStagedZipWebPreviewUrl,
+  ensureStudentFilePreviewUrl,
+  ensureStudentWebPreviewUrl,
+} from "./demo-web-preview-server";
 
 export const ALLOWED_LOCAL_SLIDE_EXTS = new Set([".pptx", ".ppt", ".pdf"]);
 export const ALLOWED_LAUNCH_PRODUCT_EXTS = new Set([
@@ -24,6 +44,7 @@ export const ALLOWED_LAUNCH_PRODUCT_EXTS = new Set([
   ".yyz",
   ".exe",
   ".sb3",
+  ".zip",
   ".mp4",
   ".webm",
   ".mov",
@@ -35,7 +56,7 @@ const MAX_GAMEMAKER_SINGLE_ENTRY_BYTES = 200 * 1024 * 1024;
 const MAX_GAMEMAKER_ARCHIVE_ENTRIES = 8000;
 const MAX_GAMEMAKER_COMPRESSION_RATIO = 100;
 const DUPLICATE_LAUNCH_COOLDOWN_MS = 1800;
-const PYTHON_CRASH_WAIT_MS = 1200;
+const DRAFT_DIR_REGEX = /^(draf|draft|drafts|backup|backups|old|temp|tmp|archive)$/i;
 
 interface ActiveDemoProcInfo {
   pid: number;
@@ -62,8 +83,11 @@ export interface DemoLaunchResult {
   debounced?: boolean;
   dryRun?: boolean;
   pid?: number;
+  openUrl?: string;
   stagedYypPath?: string;
   reusedCache?: boolean;
+  useBuiltinPptxViewer?: boolean;
+  payload?: PptxViewerPayload;
   activeProcessCount: number;
 }
 
@@ -71,7 +95,6 @@ const g = globalThis as unknown as {
   __mindxDemoActiveProcs?: Map<number, ActiveDemoProcInfo>;
   __mindxDemoLaunchCooldowns?: Map<string, number>;
   __mindxDemoDryRunLog?: DryRunLaunchRecord[];
-  __mindxDemoPythonCmd?: { cmd: string; prefixArgs: string[] } | null;
   __mindxDemoGameMakerExe?: string | null;
 };
 
@@ -278,41 +301,6 @@ export function stopActiveDemoProcesses(): {
     stoppedCount,
     activeProcessCount: getActiveDemoProcessCount(),
   };
-}
-
-function resolvePythonExecutable(): { cmd: string; prefixArgs: string[] } {
-  if (g.__mindxDemoPythonCmd) {
-    return g.__mindxDemoPythonCmd;
-  }
-  const candidates: Array<{ cmd: string; prefixArgs: string[] }> =
-    process.platform === "win32"
-      ? [
-          { cmd: "python", prefixArgs: [] },
-          { cmd: "py", prefixArgs: ["-3"] },
-        ]
-      : [
-          { cmd: "python3", prefixArgs: [] },
-          { cmd: "python", prefixArgs: [] },
-        ];
-
-  for (const cand of candidates) {
-    try {
-      const probe = spawnSync(cand.cmd, [...cand.prefixArgs, "--version"], {
-        stdio: "ignore",
-        windowsHide: true,
-        shell: false,
-        timeout: 4000,
-      });
-      if (probe.status === 0) {
-        g.__mindxDemoPythonCmd = cand;
-        return cand;
-      }
-    } catch {
-      // Try next
-    }
-  }
-
-  throw new Error("Không tìm thấy Python trên máy tính này.");
 }
 
 function resolveGameMakerExecutable(): string | null {
@@ -611,6 +599,37 @@ export function stageGameMakerProjectToTemp(params: {
   }
 }
 
+const FORBIDDEN_CHILD_ENV_REGEX =
+  /(?:PASSWORD|PASS|SECRET|TOKEN|API_KEY|PRIVATE_KEY|COOKIE|AUTH|CREDENTIAL|TEACHING|LMS|GEMINI|GITHUB|OPENAI|ANTHROPIC|GOOGLE_API)/i;
+
+function buildSanitizedChildEnv(
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    NODE_ENV:
+      process.env.NODE_ENV === "development" || process.env.NODE_ENV === "test"
+        ? process.env.NODE_ENV
+        : "production",
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === "NODE_ENV" || typeof v !== "string" || FORBIDDEN_CHILD_ENV_REGEX.test(k)) {
+      continue;
+    }
+    env[k] = v;
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (!FORBIDDEN_CHILD_ENV_REGEX.test(k)) {
+        env[k] = v;
+      }
+    }
+  }
+  return env;
+}
+
 function spawnWindowsShellOpen(targetPath: string): void {
   if (process.platform !== "win32") {
     throw new Error("Mở tệp trực tiếp chỉ hỗ trợ trên Windows.");
@@ -626,10 +645,9 @@ function spawnWindowsShellOpen(targetPath: string): void {
       "Start-Process -LiteralPath $env:MINDX_LAUNCH_TARGET",
     ],
     {
-      env: {
-        ...process.env,
+      env: buildSanitizedChildEnv({
         MINDX_LAUNCH_TARGET: targetPath,
-      },
+      }),
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -639,128 +657,74 @@ function spawnWindowsShellOpen(targetPath: string): void {
   child.unref();
 }
 
-function formatPythonCrashMessage(stderrText: string, fileName: string): string {
-  const modMatch = stderrText.match(/ModuleNotFoundError:\s*No module named\s*['"]([^'"]+)['"]/i);
-  if (modMatch) {
-    return `Thiếu thư viện '${modMatch[1]}' trên máy thầy khi chạy ${fileName}.`;
-  }
-  const syntaxMatch = stderrText.match(/SyntaxError:\s*([^\r\n]+)/i);
-  if (syntaxMatch) {
-    return `Lỗi cú pháp trong ${fileName}: ${syntaxMatch[1].slice(0, 120)}`;
-  }
-  const lastLine = stderrText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .pop();
-  return lastLine
-    ? `Không chạy được ${fileName}: ${lastLine.slice(0, 140)}`
-    : `Tệp ${fileName} bị thoát lỗi ngay khi mở.`;
+function pickBestHtmlInList(extractedFiles: string[]): string | null {
+  const htmls = extractedFiles
+    .filter((f) => {
+      const ext = path.posix.extname(f).toLowerCase();
+      return ext === ".html" || ext === ".htm";
+    })
+    .map((relPath) => {
+      const segs = relPath.split("/").filter(Boolean);
+      const depth = Math.max(0, segs.length - 1);
+      const inDraft = segs.some((s) => DRAFT_DIR_REGEX.test(s));
+      const baseLower = path.posix.basename(relPath).toLowerCase();
+      let rank = (inDraft ? 100 : 0) + depth * 20;
+      if (baseLower === "index.html" || baseLower === "index.htm") rank += 0;
+      else if (baseLower === "home.html" || baseLower === "trangchu.html" || baseLower === "main.html") rank += 5;
+      else if (baseLower.includes("404")) rank += 60;
+      else rank += 15;
+      return { relPath, rank };
+    })
+    .sort((a, b) => a.rank - b.rank || a.relPath.localeCompare(b.relPath, "en", { numeric: true }));
+  return htmls[0]?.relPath || null;
 }
 
-async function launchPythonFile(params: {
-  classId: string;
-  studentId: string;
-  safeFile: string;
-}): Promise<DemoLaunchResult> {
-  const fileName = path.basename(params.safeFile);
-  if (isDryRunMode() && !allowPythonInDryRun()) {
-    pushDryRunRecord({
-      timestamp: new Date().toISOString(),
-      action: "LAUNCH_PYTHON",
-      classId: params.classId,
-      studentId: params.studentId,
-      filePath: params.safeFile,
-    });
-    return {
-      ok: true,
-      dryRun: true,
-      message: `✓ Đã bật ${fileName}`,
-      activeProcessCount: getActiveDemoProcessCount(),
-    };
+function pickBestPyInList(stagedDir: string, extractedFiles: string[]): string | null {
+  const pys = extractedFiles
+    .filter((f) => path.posix.extname(f).toLowerCase() === ".py")
+    .map((relPath) => {
+      const segs = relPath.split("/").filter(Boolean);
+      const depth = Math.max(0, segs.length - 1);
+      const inDraft = segs.some((s) => DRAFT_DIR_REGEX.test(s));
+      const baseLower = path.posix.basename(relPath).toLowerCase();
+      let score = (inDraft ? -50 : 0) - depth * 12;
+      if (baseLower === "main.py") score += 120;
+      else if (baseLower === "app.py" || baseLower === "run.py" || baseLower === "spck.py" || baseLower === "streamlit_app.py") score += 100;
+      else if (baseLower === "server.py" || baseLower === "api.py") score += 85;
+      else if (baseLower === "__init__.py" || baseLower.startsWith("test_")) score -= 80;
+      try {
+        const content = fs.readFileSync(path.join(stagedDir, ...segs), "utf8").slice(0, 16384);
+        if (/\bstreamlit\b/.test(content)) score += 65;
+        if (/\bFastAPI\s*\(|\bFlask\s*\(|\buvicorn\.run\s*\(/.test(content)) score += 55;
+        if (/\bQApplication\s*\(/.test(content)) score += 60;
+        if (/if\s+__name__\s*==\s*['"]__main__['"]/.test(content)) score += 35;
+      } catch {
+        // Ignore read error
+      }
+      return { relPath, score };
+    })
+    .sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath, "en", { numeric: true }));
+  return pys[0]?.relPath || null;
+}
+
+/**
+ * Validates and parses a student `.pptx` slide deck for the built-in browser slide viewer.
+ */
+export function openPptxForViewer(params: {
+  studentRootDir: string;
+  relPath: string;
+}): PptxViewerPayload {
+  const safeFile = resolveSafeStudentFile(params.studentRootDir, params.relPath);
+  const ext = path.extname(safeFile).toLowerCase();
+  if (ext === ".ppt") {
+    throw new Error(
+      "Trình xem tích hợp chỉ hỗ trợ định dạng .pptx (tệp .ppt cũ cần PowerPoint hoặc LibreOffice)."
+    );
   }
-
-  stopActiveDemoProcesses();
-  const py = resolvePythonExecutable();
-
-  return new Promise<DemoLaunchResult>((resolve) => {
-    const child = spawn(py.cmd, [...py.prefixArgs, params.safeFile], {
-      cwd: path.dirname(params.safeFile),
-      env: {
-        ...process.env,
-        PYTHONUTF8: "1",
-        PYTHONIOENCODING: "utf-8",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: false,
-      shell: false,
-    });
-
-    let stderrBuf = "";
-    let settled = false;
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBuf.length < 8192) {
-        stderrBuf += chunk.toString("utf8");
-      }
-    });
-
-    child.once("error", (err) => {
-      if (settled) return;
-      settled = true;
-      resolve({
-        ok: false,
-        error: `Không khởi chạy được Python cho ${fileName}: ${err.message}`,
-        activeProcessCount: getActiveDemoProcessCount(),
-      });
-    });
-
-    child.once("exit", (code) => {
-      if (child.pid) {
-        getActiveProcsMap().delete(child.pid);
-      }
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) {
-        resolve({
-          ok: true,
-          pid: child.pid,
-          message: `✓ Đã chạy xong ${fileName}`,
-          activeProcessCount: getActiveDemoProcessCount(),
-        });
-      } else {
-        resolve({
-          ok: false,
-          error: formatPythonCrashMessage(stderrBuf, fileName),
-          activeProcessCount: getActiveDemoProcessCount(),
-        });
-      }
-    });
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      if (child.pid) {
-        getActiveProcsMap().set(child.pid, {
-          pid: child.pid,
-          classId: params.classId.toUpperCase(),
-          studentId: params.studentId,
-          fileName,
-          startedAtMs: Date.now(),
-        });
-      }
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-      child.unref();
-      resolve({
-        ok: true,
-        pid: child.pid,
-        message: `✓ Đang chạy ${fileName}`,
-        activeProcessCount: getActiveDemoProcessCount(),
-      });
-    }, PYTHON_CRASH_WAIT_MS);
-  });
+  if (ext !== ".pptx") {
+    throw new Error("Chỉ hỗ trợ đọc Slide định dạng .pptx.");
+  }
+  return parsePptxForBrowserViewer(safeFile);
 }
 
 export async function launchLocalSlideFile(params: {
@@ -775,17 +739,16 @@ export async function launchLocalSlideFile(params: {
     throw new Error("Chỉ hỗ trợ mở tệp Slide .pptx, .ppt hoặc .pdf.");
   }
 
-  if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_SLIDE")) {
-    return {
-      ok: true,
-      debounced: true,
-      message: "✓ Đang mở Slide",
-      activeProcessCount: getActiveDemoProcessCount(),
-    };
-  }
-
   const fileName = path.basename(safeFile);
   if (isDryRunMode()) {
+    if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_SLIDE")) {
+      return {
+        ok: true,
+        debounced: true,
+        message: "✓ Đang mở Slide",
+        activeProcessCount: getActiveDemoProcessCount(),
+      };
+    }
     pushDryRunRecord({
       timestamp: new Date().toISOString(),
       action: "OPEN_SLIDE",
@@ -801,6 +764,77 @@ export async function launchLocalSlideFile(params: {
     };
   }
 
+  // 1. Local PDF -> serve inline via loopback preview server
+  if (ext === ".pdf") {
+    const openUrl = await ensureLocalSlidePdfPreviewUrl(safeFile);
+    return {
+      ok: true,
+      openUrl,
+      message: "✓ Đã mở Slide PDF",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  // 2. Local .pptx / .ppt: LibreOffice PDF -> PowerPoint slideshow -> Built-in PPTX browser viewer
+  const tools = detectLocalSlideOfficeTools();
+  if (tools.libreOfficeExe) {
+    const converted = convertPptxToCachedPdfIfPossible(safeFile);
+    if (converted) {
+      const openUrl = await ensureLocalSlidePdfPreviewUrl(converted.pdfPath);
+      return {
+        ok: true,
+        openUrl,
+        reusedCache: converted.reusedCache,
+        message: "✓ Đã mở Slide PDF",
+        activeProcessCount: getActiveDemoProcessCount(),
+      };
+    }
+  }
+
+  if (tools.powerPointExe) {
+    if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_SLIDE")) {
+      return {
+        ok: true,
+        debounced: true,
+        message: "✓ Đang mở Slide",
+        activeProcessCount: getActiveDemoProcessCount(),
+      };
+    }
+    const child = spawn(tools.powerPointExe, ["/S", safeFile], {
+      cwd: path.dirname(safeFile),
+      env: buildSanitizedChildEnv(),
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+      shell: false,
+    });
+    child.unref();
+    return {
+      ok: true,
+      message: "✓ Đã bật trình chiếu PowerPoint",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (ext === ".pptx") {
+    const payload = parsePptxForBrowserViewer(safeFile);
+    return {
+      ok: true,
+      useBuiltinPptxViewer: true,
+      payload,
+      message: "✓ Đã mở Slide tích hợp",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_SLIDE")) {
+    return {
+      ok: true,
+      debounced: true,
+      message: "✓ Đang mở Slide",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
   spawnWindowsShellOpen(safeFile);
   return {
     ok: true,
@@ -815,6 +849,9 @@ export async function launchLocalProductFile(params: {
   studentRootDir: string;
   relPath: string;
   isTest?: boolean;
+  preferLocalWasm?: boolean;
+  forceIde?: boolean;
+  coursePrefix?: string | null;
 }): Promise<DemoLaunchResult> {
   const safeFile = resolveSafeStudentFile(params.studentRootDir, params.relPath);
   const ext = path.extname(safeFile).toLowerCase();
@@ -837,23 +874,78 @@ export async function launchLocalProductFile(params: {
     };
   }
 
+  const resolvedPrefix =
+    params.coursePrefix !== undefined
+      ? params.coursePrefix
+      : detectCoursePrefixFromClassId(params.classId);
+
+  if (ext === ".html" || ext === ".htm") {
+    const openUrl = await ensureStudentWebPreviewUrl(params.studentRootDir, params.relPath);
+    return {
+      ok: true,
+      openUrl,
+      message: "✓ Đã mở Web",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
   if (ext === ".py") {
-    return launchPythonFile({
+    const pyKind = classifyPythonFile(safeFile, resolvedPrefix);
+    const res = await launchPythonSmart({
       classId: params.classId,
       studentId: params.studentId,
       safeFile,
+      kind: pyKind,
+      registerProcess: (pid, regFileName) => {
+        getActiveProcsMap().set(pid, {
+          pid,
+          classId: params.classId.toUpperCase(),
+          studentId: params.studentId,
+          fileName: regFileName,
+          startedAtMs: Date.now(),
+        });
+      },
+      unregisterProcess: (pid) => {
+        getActiveProcsMap().delete(pid);
+      },
+      stopPrevious: () => {
+        stopActiveDemoProcesses();
+      },
+      getActiveCount: getActiveDemoProcessCount,
+      dryRun: isDryRunMode(),
+      allowPythonInDryRun: allowPythonInDryRun(),
     });
+
+    if (res.dryRun) {
+      pushDryRunRecord({
+        timestamp: new Date().toISOString(),
+        action: "LAUNCH_PYTHON",
+        classId: params.classId,
+        studentId: params.studentId,
+        filePath: safeFile,
+      });
+    }
+
+    return {
+      ok: res.ok,
+      message: res.message,
+      error: res.error,
+      openUrl: res.openUrl,
+      pid: res.pid,
+      dryRun: res.dryRun,
+      activeProcessCount: res.activeProcessCount,
+    };
   }
 
   if (ext === ".yyz" || ext === ".yyp") {
-    const staged = stageGameMakerProjectToTemp({
-      classId: params.classId,
-      studentId: params.studentId,
-      studentRootDir: params.studentRootDir,
-      relPath: params.relPath,
-    });
-
+    // Preserve exact dry-run staging behavior for isolated tests
     if (isDryRunMode()) {
+      const staged = stageGameMakerProjectToTemp({
+        classId: params.classId,
+        studentId: params.studentId,
+        studentRootDir: params.studentRootDir,
+        relPath: params.relPath,
+      });
       pushDryRunRecord({
         timestamp: new Date().toISOString(),
         action: "LAUNCH_GAMEMAKER",
@@ -873,10 +965,45 @@ export async function launchLocalProductFile(params: {
       };
     }
 
+    const shouldTryWasm = !params.forceIde && params.preferLocalWasm !== false;
+    let wasmFallbackNote = "";
+    if (shouldTryWasm) {
+      try {
+        const wasmRes = await buildOrGetGameMakerLocalWasm({
+          classId: params.classId,
+          studentId: params.studentId,
+          studentRootDir: params.studentRootDir,
+          relPath: params.relPath,
+        });
+        return {
+          ok: true,
+          openUrl: wasmRes.previewUrl,
+          reusedCache: wasmRes.reusedCache,
+          message: wasmRes.reusedCache
+            ? "✓ Mở game Offline (từ cache)"
+            : "✓ Đã build & mở game Offline",
+          activeProcessCount: getActiveDemoProcessCount(),
+        };
+      } catch (err: unknown) {
+        wasmFallbackNote =
+          err instanceof Error && err.message
+            ? err.message.slice(0, 120)
+            : "Build WASM không khả dụng";
+      }
+    }
+
+    const staged = stageGameMakerProjectToTemp({
+      classId: params.classId,
+      studentId: params.studentId,
+      studentRootDir: params.studentRootDir,
+      relPath: params.relPath,
+    });
+
     const gmExe = resolveGameMakerExecutable();
     if (gmExe) {
       const child = spawn(gmExe, [staged.stagedYypPath], {
         cwd: path.dirname(staged.stagedYypPath),
+        env: buildSanitizedChildEnv(),
         detached: true,
         stdio: "ignore",
         windowsHide: false,
@@ -891,7 +1018,127 @@ export async function launchLocalProductFile(params: {
       ok: true,
       stagedYypPath: staged.stagedYypPath,
       reusedCache: staged.reusedCache,
-      message: "✓ Đã mở GameMaker (bấm F5 để chơi)",
+      message: wasmFallbackNote
+        ? `⚠️ Đã chuyển sang mở GameMaker IDE (bấm F5 để chơi) — ${wasmFallbackNote}`
+        : "✓ Đã mở GameMaker (bấm F5 để chơi)",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (ext === ".zip") {
+    const staged = stageZipArchiveToTemp({
+      classId: params.classId,
+      studentId: params.studentId,
+      studentRootDir: params.studentRootDir,
+      relPath: params.relPath,
+    });
+
+    const bestHtml = pickBestHtmlInList(staged.extractedFiles);
+    const bestPy = pickBestPyInList(staged.stagedDir, staged.extractedFiles);
+    const isWebTrack = /^(JSB|JSA|JSI|WEB)/i.test(String(resolvedPrefix || ""));
+    const chooseHtml = isWebTrack ? Boolean(bestHtml) : !bestPy && Boolean(bestHtml);
+
+    if (chooseHtml && bestHtml) {
+      const openUrl = await ensureStagedZipWebPreviewUrl(staged.stagedDir, bestHtml);
+      if (isDryRunMode()) {
+        pushDryRunRecord({
+          timestamp: new Date().toISOString(),
+          action: "LAUNCH_ZIP_WEB",
+          classId: params.classId,
+          studentId: params.studentId,
+          filePath: safeFile,
+          reusedCache: staged.reusedCache,
+        });
+      }
+      return {
+        ok: true,
+        openUrl,
+        reusedCache: staged.reusedCache,
+        ...(isDryRunMode() ? { dryRun: true } : {}),
+        message: "✓ Đã giải nén & mở Web",
+        activeProcessCount: getActiveDemoProcessCount(),
+      };
+    }
+
+    if (bestPy) {
+      const stagedPyFile = path.resolve(staged.stagedDir, ...bestPy.split("/"));
+      const pyKind = classifyPythonFile(stagedPyFile, resolvedPrefix);
+      const res = await launchPythonSmart({
+        classId: params.classId,
+        studentId: params.studentId,
+        safeFile: stagedPyFile,
+        kind: pyKind,
+        registerProcess: (pid, regFileName) => {
+          getActiveProcsMap().set(pid, {
+            pid,
+            classId: params.classId.toUpperCase(),
+            studentId: params.studentId,
+            fileName: regFileName,
+            startedAtMs: Date.now(),
+          });
+        },
+        unregisterProcess: (pid) => {
+          getActiveProcsMap().delete(pid);
+        },
+        stopPrevious: () => {
+          stopActiveDemoProcesses();
+        },
+        getActiveCount: getActiveDemoProcessCount,
+        dryRun: isDryRunMode(),
+        allowPythonInDryRun: allowPythonInDryRun(),
+      });
+      if (res.dryRun) {
+        pushDryRunRecord({
+          timestamp: new Date().toISOString(),
+          action: "LAUNCH_PYTHON",
+          classId: params.classId,
+          studentId: params.studentId,
+          filePath: stagedPyFile,
+          reusedCache: staged.reusedCache,
+        });
+      }
+      return {
+        ok: res.ok,
+        message: res.message,
+        error: res.error,
+        openUrl: res.openUrl,
+        pid: res.pid,
+        dryRun: res.dryRun,
+        reusedCache: staged.reusedCache,
+        activeProcessCount: res.activeProcessCount,
+      };
+    }
+
+    return {
+      ok: false,
+      error: "Gói .zip không chứa tệp .html hoặc .py hợp lệ để khởi chạy.",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (ext === ".sb3") {
+    const sb3Url = await ensureStudentFilePreviewUrl(params.studentRootDir, params.relPath);
+    const openUrl = `https://turbowarp.org/fullscreen?project_url=${encodeURIComponent(sb3Url)}`;
+    if (isDryRunMode()) {
+      pushDryRunRecord({
+        timestamp: new Date().toISOString(),
+        action: "LAUNCH_SCRATCH",
+        classId: params.classId,
+        studentId: params.studentId,
+        filePath: safeFile,
+      });
+      return {
+        ok: true,
+        dryRun: true,
+        openUrl,
+        message: "✓ Đã mở Scratch trên trình duyệt",
+        activeProcessCount: getActiveDemoProcessCount(),
+      };
+    }
+    return {
+      ok: true,
+      openUrl,
+      message: "✓ Đã mở Scratch trên trình duyệt",
       activeProcessCount: getActiveDemoProcessCount(),
     };
   }
@@ -916,6 +1163,7 @@ export async function launchLocalProductFile(params: {
 
     const child = spawn(safeFile, [], {
       cwd: path.dirname(safeFile),
+      env: buildSanitizedChildEnv(),
       detached: true,
       stdio: "ignore",
       windowsHide: false,
@@ -940,7 +1188,7 @@ export async function launchLocalProductFile(params: {
     };
   }
 
-  // Fallback for .mp4, .webm, .mov, .sb3
+  // Fallback for local video (.mp4, .webm, .mov)
   if (isDryRunMode()) {
     pushDryRunRecord({
       timestamp: new Date().toISOString(),

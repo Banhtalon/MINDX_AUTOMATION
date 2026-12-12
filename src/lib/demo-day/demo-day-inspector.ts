@@ -2,9 +2,11 @@
  * MINDX AUTOMATION BOT - DEMO DAY CLASS INSPECTOR
  * Reuses existing SQLite SPCK submissions, student roster, thumbnails, and local SPCK folders
  * in read-only mode (never mutating `spck_uploads` or original student files) to prepare
- * Slides, Canva links, and local executable product entries for Demo Day.
+ * Slides, Canva links, GameMaker 2-tier (GX.games + Offline WASM/Local), Python 4-mode,
+ * Web/Zip, Scratch, and Robotics Gallery targets for Demo Day.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getClassDemoSheetMeta } from "@/app/api/spck/list/route";
@@ -26,6 +28,7 @@ import {
 } from "../local-files/spck-scanner";
 import { detectCoursePrefixFromClassId } from "../playwright/spck-drive-uploader";
 import { assertPathAllowed, isPathAllowed } from "../security/path-allowlist";
+import { ZIP_STAGE_CACHE_ROOT } from "./demo-archive-stager";
 import {
   cleanDemoProjectTitle,
   detectSlideLinkMeta,
@@ -43,7 +46,14 @@ import {
   type DemoTrackCategory,
 } from "./demo-day-helpers";
 import { getActiveDemoProcessCount } from "./demo-day-launcher";
-import { ensureStudentWebPreviewUrl } from "./demo-web-preview-server";
+import { getCachedGameMakerWasmDir } from "./demo-gm-local-runner";
+import { classifyPythonFile, type PythonRunKind } from "./demo-python-runner";
+import {
+  ensureGameMakerWasmPreviewUrl,
+  ensureLocalSlidePdfPreviewUrl,
+  ensureStagedZipWebPreviewUrl,
+  ensureStudentWebPreviewUrl,
+} from "./demo-web-preview-server";
 
 const SKIP_SCAN_DIRS = new Set([
   "node_modules",
@@ -69,17 +79,32 @@ const SKIP_SCAN_DIRS = new Set([
 
 const DRAFT_DIR_REGEX = /^(draf|draft|drafts|backup|backups|old|temp|tmp|archive)$/i;
 const IMAGE_THUMB_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const GALLERY_RASTER_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 const IGNORED_EXE_REGEX = /^(unins|setup|install|vcredist|dxsetup)/i;
+const MAX_GALLERY_IMAGES = 12;
 
 interface ScannedStudentFiles {
   slideFiles: Array<{ relPath: string; depth: number; inDraft: boolean; ext: string }>;
-  pyFiles: Array<{ relPath: string; depth: number; inDraft: boolean; score: number }>;
+  pyFiles: Array<{
+    relPath: string;
+    depth: number;
+    inDraft: boolean;
+    score: number;
+    kind: PythonRunKind;
+  }>;
   htmlFiles: Array<{ relPath: string; depth: number; inDraft: boolean; rank: number }>;
   exeFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   yypFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   yyzFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   sb3Files: Array<{ relPath: string; depth: number; inDraft: boolean }>;
+  zipFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   videoFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
+  galleryImageFiles: Array<{
+    relPath: string;
+    fullPath: string;
+    depth: number;
+    inDraft: boolean;
+  }>;
   linksTxtUrls: Array<{ name: string; url: string }>;
   linksTxtYoutube: string[];
   linksTxtCustomTitle: string;
@@ -89,6 +114,11 @@ export interface InternalStudentDemoTarget {
   studentId: string;
   fullName: string;
   studentRootDir: string;
+  coursePrefix: string | null;
+  trackCategory: DemoTrackCategory;
+  hasPyFiles: boolean;
+  scannedZipRelPaths: string[];
+  needsZipUnpack: boolean;
   item: DemoDayStudentItem;
 }
 
@@ -97,11 +127,7 @@ function resolveDemoTrackCategory(
   courseName?: string | null
 ): DemoTrackCategory {
   const prefix = String(coursePrefix || "").toUpperCase();
-  if (/^(PTB|PTA|PTI|CSB|CSA|CSI|PY)/.test(prefix)) {
-    if (prefix === "CSA" || prefix === "CSI") {
-      // CSA/CSI can contain Python or Web; Python fallback handled gracefully
-      return "PYTHON";
-    }
+  if (/^(PTB|PTA|PTI|PSI|CSB|CSA|CSI|PY)/.test(prefix)) {
     return "PYTHON";
   }
   if (/^(JSB|JSA|JSI|WEB)/.test(prefix)) return "WEB";
@@ -169,7 +195,8 @@ function resolveSafeStudentDirectory(
 
 function resolveStudentThumbnailPath(
   studentRootDir: string,
-  candidateDbPaths: string[]
+  candidateDbPaths: string[],
+  fallbackGalleryImages?: string[]
 ): string {
   for (const cand of candidateDbPaths) {
     const valid = isValidLocalImagePath(cand);
@@ -212,24 +239,71 @@ function resolveStudentThumbnailPath(
     }
   }
 
+  if (fallbackGalleryImages && fallbackGalleryImages.length > 0) {
+    for (const imgPath of fallbackGalleryImages) {
+      const valid = isValidLocalImagePath(imgPath);
+      if (valid) return valid;
+    }
+  }
+
   const fallback = isValidLocalImagePath(DEFAULT_SPCK_THUMBNAIL_PATH);
   return fallback || DEFAULT_SPCK_THUMBNAIL_PATH;
 }
 
-function scorePythonEntryFile(filePath: string, relPath: string, depth: number, inDraft: boolean): number {
+function scorePythonEntryFile(
+  filePath: string,
+  relPath: string,
+  depth: number,
+  inDraft: boolean
+): number {
   let score = inDraft ? -50 : 0;
   score -= depth * 12;
   const baseLower = path.basename(relPath).toLowerCase();
 
   if (baseLower === "main.py") score += 120;
-  else if (baseLower === "app.py" || baseLower === "run.py" || baseLower === "spck.py") score += 100;
-  else if (baseLower === "login.py" || baseLower === "home.py" || baseLower === "trangchu.py") score += 75;
-  else if (baseLower === "index.py" || baseLower === "game.py" || baseLower === "start.py") score += 65;
-  else if (baseLower === "__init__.py" || baseLower.startsWith("test_")) score -= 80;
-  else if (baseLower.startsWith("ui_") || baseLower.endsWith("_ui.py")) score -= 25;
+  else if (
+    baseLower === "app.py" ||
+    baseLower === "run.py" ||
+    baseLower === "spck.py" ||
+    baseLower === "streamlit_app.py"
+  ) {
+    score += 100;
+  } else if (baseLower === "server.py" || baseLower === "api.py") {
+    score += 85;
+  } else if (
+    baseLower === "login.py" ||
+    baseLower === "home.py" ||
+    baseLower === "trangchu.py"
+  ) {
+    score += 75;
+  } else if (
+    baseLower === "index.py" ||
+    baseLower === "game.py" ||
+    baseLower === "start.py"
+  ) {
+    score += 65;
+  } else if (baseLower === "__init__.py" || baseLower.startsWith("test_")) {
+    score -= 80;
+  } else if (baseLower.startsWith("ui_") || baseLower.endsWith("_ui.py")) {
+    score -= 25;
+  }
 
   try {
     const content = fs.readFileSync(filePath, "utf8").slice(0, 32768);
+    if (
+      /^\s*(?:import\s+streamlit\b|from\s+streamlit\b)/m.test(content) ||
+      /\bst\.set_page_config\s*\(/.test(content)
+    ) {
+      score += 65;
+    }
+    if (
+      /\bFastAPI\s*\(/.test(content) ||
+      /\buvicorn\.run\s*\(/.test(content) ||
+      /\bFlask\s*\(/.test(content) ||
+      /\bgr\.(?:Interface|Blocks|ChatInterface)\s*\(/.test(content)
+    ) {
+      score += 55;
+    }
     if (/\bQApplication\s*\(/.test(content)) score += 60;
     if (/\b(?:Tk|CTk)\s*\(/.test(content) || /\.mainloop\s*\(/.test(content)) score += 50;
     if (/\bpygame\.init\s*\(/.test(content)) score += 50;
@@ -247,13 +321,135 @@ function scoreHtmlEntryFile(relPath: string, depth: number, inDraft: boolean): n
   rank += depth * 20;
   const baseLower = path.basename(relPath).toLowerCase();
   if (baseLower === "index.html" || baseLower === "index.htm") rank += 0;
-  else if (baseLower === "home.html" || baseLower === "trangchu.html" || baseLower === "main.html") rank += 5;
-  else if (baseLower.includes("404")) rank += 60;
+  else if (
+    baseLower === "home.html" ||
+    baseLower === "trangchu.html" ||
+    baseLower === "main.html"
+  ) {
+    rank += 5;
+  } else if (baseLower.includes("404")) rank += 60;
   else rank += 15;
   return rank;
 }
 
-function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
+function isGxGamesUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    return host === "gx.games" && /^\/games\/[^/]+/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeScratchOnlineUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "scratch.mit.edu") return null;
+    const match = parsed.pathname.match(/^\/projects\/(\d+)/i);
+    if (!match) return null;
+    return `https://scratch.mit.edu/projects/${match[1]}/fullscreen`;
+  } catch {
+    return null;
+  }
+}
+
+function lookupCachedZipStageSync(params: {
+  classId: string;
+  studentId: string;
+  studentRootDir: string;
+  relPath: string;
+}): { stagedDir: string; extractedFiles: string[] } | null {
+  try {
+    const candidatePath = path.resolve(params.studentRootDir, ...params.relPath.split("/"));
+    const st = fs.lstatSync(candidatePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const realFile = fs.realpathSync(candidatePath);
+
+    const stageKey = crypto
+      .createHash("sha256")
+      .update(`${params.classId.toUpperCase()}|${params.studentId}|${realFile}`)
+      .digest("hex")
+      .slice(0, 16);
+    const stagedDir = path.join(ZIP_STAGE_CACHE_ROOT, stageKey);
+    const readyPath = path.join(stagedDir, ".ready.json");
+    if (!fs.existsSync(readyPath)) return null;
+
+    const dirStat = fs.lstatSync(stagedDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+
+    const meta = JSON.parse(fs.readFileSync(readyPath, "utf8")) as {
+      sourcePath?: string;
+      size?: number;
+      mtimeMs?: number;
+      extractedFiles?: unknown;
+    };
+    if (
+      meta.sourcePath !== realFile ||
+      meta.size !== st.size ||
+      meta.mtimeMs !== st.mtimeMs ||
+      !Array.isArray(meta.extractedFiles)
+    ) {
+      return null;
+    }
+
+    const extractedFiles = meta.extractedFiles.filter(
+      (f): f is string => typeof f === "string" && f.length > 0
+    );
+    return {
+      stagedDir: fs.realpathSync(stagedDir),
+      extractedFiles,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pickBestHtmlFromExtracted(extractedFiles: string[]): string | null {
+  const htmls = extractedFiles
+    .filter((f) => {
+      const ext = path.posix.extname(f).toLowerCase();
+      return ext === ".html" || ext === ".htm";
+    })
+    .map((relPath) => {
+      const segs = relPath.split("/").filter(Boolean);
+      const depth = Math.max(0, segs.length - 1);
+      const inDraft = segs.some((s) => DRAFT_DIR_REGEX.test(s));
+      return { relPath, rank: scoreHtmlEntryFile(relPath, depth, inDraft) };
+    })
+    .sort((a, b) => a.rank - b.rank || a.relPath.localeCompare(b.relPath, "en", { numeric: true }));
+  return htmls[0]?.relPath || null;
+}
+
+function pickBestPyFromExtracted(
+  stagedDir: string,
+  extractedFiles: string[]
+): string | null {
+  const pys = extractedFiles
+    .filter((f) => path.posix.extname(f).toLowerCase() === ".py")
+    .map((relPath) => {
+      const segs = relPath.split("/").filter(Boolean);
+      const depth = Math.max(0, segs.length - 1);
+      const inDraft = segs.some((s) => DRAFT_DIR_REGEX.test(s));
+      const absPath = path.join(stagedDir, ...segs);
+      return {
+        relPath,
+        score: scorePythonEntryFile(absPath, relPath, depth, inDraft),
+      };
+    })
+    .sort(
+      (a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath, "en", { numeric: true })
+    );
+  return pys[0]?.relPath || null;
+}
+
+function scanStudentFilesForDemo(
+  studentRootDir: string,
+  coursePrefix: string | null
+): ScannedStudentFiles {
   const result: ScannedStudentFiles = {
     slideFiles: [],
     pyFiles: [],
@@ -262,7 +458,9 @@ function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
     yypFiles: [],
     yyzFiles: [],
     sb3Files: [],
+    zipFiles: [],
     videoFiles: [],
+    galleryImageFiles: [],
     linksTxtUrls: [],
     linksTxtYoutube: [],
     linksTxtCustomTitle: "",
@@ -336,6 +534,7 @@ function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
           depth,
           inDraft,
           score: scorePythonEntryFile(fullPath, relPath, depth, inDraft),
+          kind: classifyPythonFile(fullPath, coursePrefix),
         });
       } else if (ext === ".html" || ext === ".htm") {
         result.htmlFiles.push({
@@ -352,8 +551,17 @@ function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
         result.yyzFiles.push({ relPath, depth, inDraft });
       } else if (ext === ".sb3") {
         result.sb3Files.push({ relPath, depth, inDraft });
+      } else if (
+        ext === ".zip" &&
+        depth <= 2 &&
+        !lower.startsWith("spck_lms_trim_") &&
+        !lower.endsWith("_gamemaker.zip")
+      ) {
+        result.zipFiles.push({ relPath, depth, inDraft });
       } else if (ext === ".mp4" || ext === ".webm" || ext === ".mov") {
         result.videoFiles.push({ relPath, depth, inDraft });
+      } else if (depth <= 2 && GALLERY_RASTER_EXTS.has(ext) && st.size > 0) {
+        result.galleryImageFiles.push({ relPath, fullPath, depth, inDraft });
       }
     }
   };
@@ -377,7 +585,10 @@ function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
   result.htmlFiles.sort(
     (a, b) => a.rank - b.rank || a.relPath.localeCompare(b.relPath, "en", { numeric: true })
   );
-  const sortSimple = (a: { depth: number; inDraft: boolean; relPath: string }, b: { depth: number; inDraft: boolean; relPath: string }) =>
+  const sortSimple = (
+    a: { depth: number; inDraft: boolean; relPath: string },
+    b: { depth: number; inDraft: boolean; relPath: string }
+  ) =>
     Number(a.inDraft) - Number(b.inDraft) ||
     a.depth - b.depth ||
     a.relPath.localeCompare(b.relPath, "en", { numeric: true });
@@ -385,7 +596,12 @@ function scanStudentFilesForDemo(studentRootDir: string): ScannedStudentFiles {
   result.yypFiles.sort(sortSimple);
   result.yyzFiles.sort(sortSimple);
   result.sb3Files.sort(sortSimple);
+  result.zipFiles.sort(sortSimple);
   result.videoFiles.sort(sortSimple);
+  result.galleryImageFiles.sort(sortSimple);
+  if (result.galleryImageFiles.length > MAX_GALLERY_IMAGES) {
+    result.galleryImageFiles = result.galleryImageFiles.slice(0, MAX_GALLERY_IMAGES);
+  }
 
   return result;
 }
@@ -426,7 +642,12 @@ function resolveSlideForStudent(
   }
 
   // Prefer online Canva -> Google Slides -> other web slide links
-  const onlineCandidates: Array<{ kind: "CANVA" | "GOOGLE_SLIDES" | "WEB_SLIDE"; label: string; url: string; priority: number }> = [];
+  const onlineCandidates: Array<{
+    kind: "CANVA" | "GOOGLE_SLIDES" | "WEB_SLIDE";
+    label: string;
+    url: string;
+    priority: number;
+  }> = [];
   for (const link of mergedLinks) {
     const meta = detectSlideLinkMeta(link);
     if (!meta) continue;
@@ -452,18 +673,39 @@ function resolveSlideForStudent(
 }
 
 async function resolveProductsForStudent(params: {
+  classId: string;
+  studentId: string;
   studentRootDir: string;
+  coursePrefix: string | null;
   trackCategory: DemoTrackCategory;
   scanned: ScannedStudentFiles;
   mergedLinks: Array<{ name: string; url: string }>;
   mergedYoutube: string[];
+  gxGamesGameId?: string;
+  galleryImages: string[];
   override?: DemoDayStudentOverride;
 }): Promise<{
   product: DemoProductSource;
+  localFallbackProduct?: DemoProductSource;
+  hasLocalGameMakerWasmCache: boolean;
+  needsZipUnpack: boolean;
   entryOptions: DemoEntryOption[];
   selectedEntryValue: string;
 }> {
-  const { studentRootDir, trackCategory, scanned, mergedLinks, mergedYoutube, override } = params;
+  const {
+    classId,
+    studentId,
+    studentRootDir,
+    coursePrefix,
+    trackCategory,
+    scanned,
+    mergedLinks,
+    mergedYoutube,
+    gxGamesGameId,
+    galleryImages,
+    override,
+  } = params;
+
   const options: DemoEntryOption[] = [];
   const previewUrlByRelPath = new Map<string, string>();
   const seenValues = new Set<string>();
@@ -474,12 +716,142 @@ async function resolveProductsForStudent(params: {
     options.push(opt);
   };
 
+  // Pre-check cached local GameMaker WASM builds (fast sync <2ms per file)
+  const cachedWasmPreviewByRelPath = new Map<string, string>();
+  if (studentRootDir) {
+    for (const gmFile of [...scanned.yypFiles, ...scanned.yyzFiles]) {
+      const cachedDir = getCachedGameMakerWasmDir({
+        classId,
+        studentId,
+        studentRootDir,
+        relPath: gmFile.relPath,
+      });
+      if (cachedDir) {
+        try {
+          const url = await ensureGameMakerWasmPreviewUrl(cachedDir);
+          cachedWasmPreviewByRelPath.set(gmFile.relPath, url);
+          previewUrlByRelPath.set(gmFile.relPath, url);
+        } catch {
+          // Ignore preview registration error
+        }
+      }
+    }
+  }
+  const hasLocalGameMakerWasmCache = cachedWasmPreviewByRelPath.size > 0;
+
+  // Collect GX.games live URLs (from upload.gxGamesGameId + mergedLinks)
+  const gxUrls: string[] = [];
+  const gxSeen = new Set<string>();
+  const pushGxUrl = (u: string) => {
+    const clean = u.trim();
+    if (!clean) return;
+    const key = clean.replace(/\/+$/, "").toLowerCase();
+    if (gxSeen.has(key)) return;
+    gxSeen.add(key);
+    gxUrls.push(clean);
+  };
+  for (const link of mergedLinks) {
+    if (isGxGamesUrl(link.url)) {
+      pushGxUrl(link.url);
+    }
+  }
+  const cleanGxId = String(gxGamesGameId || "").trim();
+  if (cleanGxId) {
+    const encodedId = encodeURIComponent(cleanGxId).toLowerCase();
+    const alreadyCovered = gxUrls.some((u) =>
+      u.toLowerCase().includes(`/games/${encodedId}`) ||
+      u.toLowerCase().includes(`/games/${cleanGxId.toLowerCase()}`)
+    );
+    if (!alreadyCovered) {
+      pushGxUrl(`https://gx.games/games/${encodeURIComponent(cleanGxId)}`);
+    }
+  }
+
+  // Collect Scratch Online URLs (normalized to /fullscreen)
+  const scratchOnlineUrls: string[] = [];
+  const scratchSeen = new Set<string>();
+  for (const link of mergedLinks) {
+    const norm = normalizeScratchOnlineUrl(link.url);
+    if (norm && !scratchSeen.has(norm)) {
+      scratchSeen.add(norm);
+      scratchOnlineUrls.push(norm);
+    }
+  }
+
+  // Check Zip fallback discovery only when no unpacked .html or .py files exist
+  let needsZipUnpack = false;
+  let zipOptionsAdded = false;
+  const addZipOptionsIfNeeded = async () => {
+    if (zipOptionsAdded) return;
+    zipOptionsAdded = true;
+    if (
+      !studentRootDir ||
+      scanned.htmlFiles.length > 0 ||
+      scanned.pyFiles.length > 0 ||
+      scanned.zipFiles.length === 0
+    ) {
+      return;
+    }
+
+    let anyCached = false;
+    for (const zf of scanned.zipFiles) {
+      const cached = lookupCachedZipStageSync({
+        classId,
+        studentId,
+        studentRootDir,
+        relPath: zf.relPath,
+      });
+
+      if (cached) {
+        anyCached = true;
+        const bestHtml = pickBestHtmlFromExtracted(cached.extractedFiles);
+        const bestPy = pickBestPyFromExtracted(cached.stagedDir, cached.extractedFiles);
+        const preferWeb = trackCategory === "WEB" || (!bestPy && Boolean(bestHtml));
+        if (preferWeb && bestHtml) {
+          try {
+            const url = await ensureStagedZipWebPreviewUrl(cached.stagedDir, bestHtml);
+            previewUrlByRelPath.set(zf.relPath, url);
+          } catch {
+            // Ignore preview registration error
+          }
+          pushOption({
+            value: encodeDemoEntryOption("file", zf.relPath),
+            label: `${zf.relPath} (Web)`,
+            kind: "WEB_LOCAL",
+          });
+          continue;
+        }
+        if (bestPy) {
+          const absPy = path.join(cached.stagedDir, ...bestPy.split("/"));
+          const pyKind = classifyPythonFile(absPy, coursePrefix);
+          pushOption({
+            value: encodeDemoEntryOption("file", zf.relPath),
+            label: `${zf.relPath} (Python)`,
+            kind: pyKind,
+          });
+          continue;
+        }
+      }
+
+      // Not cached yet: expose .zip entry so 1-click launch unpacks on demand
+      pushOption({
+        value: encodeDemoEntryOption("file", zf.relPath),
+        label: `${zf.relPath} (Giải nén chạy ngay)`,
+        kind: trackCategory === "WEB" ? "WEB_LOCAL" : "PYTHON",
+      });
+    }
+
+    if (!anyCached && scanned.zipFiles.length > 0) {
+      needsZipUnpack = true;
+    }
+  };
+
   const addPythonOptions = () => {
     for (const f of scanned.pyFiles) {
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
         label: f.relPath,
-        kind: "PYTHON",
+        kind: f.kind,
       });
     }
   };
@@ -502,6 +874,8 @@ async function resolveProductsForStudent(params: {
     }
     for (const l of mergedLinks) {
       if (detectSlideLinkMeta(l)) continue;
+      if (isGxGamesUrl(l.url)) continue;
+      if (normalizeScratchOnlineUrl(l.url)) continue;
       const cls = classifySpckRelatedLink(l);
       if (cls.category === "LIVE_PRODUCT") {
         let labelHost = "Web Online";
@@ -518,6 +892,15 @@ async function resolveProductsForStudent(params: {
   };
 
   const addGameMakerOptions = () => {
+    // Tier 1: GX.games live URLs (highest priority)
+    for (const gxUrl of gxUrls) {
+      pushOption({
+        value: encodeDemoEntryOption("url", gxUrl),
+        label: "GX.games (Chơi ngay)",
+        kind: "GAMEMAKER_GX",
+      });
+    }
+    // Tier 2: Local executable / Offline WASM cache / .yyp / .yyz
     for (const f of scanned.exeFiles) {
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
@@ -526,22 +909,31 @@ async function resolveProductsForStudent(params: {
       });
     }
     for (const f of scanned.yypFiles) {
+      const hasWasm = cachedWasmPreviewByRelPath.has(f.relPath);
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
-        label: f.relPath,
-        kind: "GAMEMAKER_YYP",
+        label: hasWasm ? `${f.relPath} (Offline WASM)` : f.relPath,
+        kind: hasWasm ? "GAMEMAKER_LOCAL_WASM" : "GAMEMAKER_YYP",
       });
     }
     for (const f of scanned.yyzFiles) {
+      const hasWasm = cachedWasmPreviewByRelPath.has(f.relPath);
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
-        label: f.relPath,
-        kind: "GAMEMAKER_YYZ",
+        label: hasWasm ? `${f.relPath} (Offline WASM)` : f.relPath,
+        kind: hasWasm ? "GAMEMAKER_LOCAL_WASM" : "GAMEMAKER_YYZ",
       });
     }
   };
 
-  const addFallbackOptions = () => {
+  const addScratchOptions = () => {
+    for (const sUrl of scratchOnlineUrls) {
+      pushOption({
+        value: encodeDemoEntryOption("url", sUrl),
+        label: "Scratch Online",
+        kind: "SCRATCH_ONLINE",
+      });
+    }
     for (const f of scanned.sb3Files) {
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
@@ -549,6 +941,9 @@ async function resolveProductsForStudent(params: {
         kind: "SCRATCH_SB3",
       });
     }
+  };
+
+  const addVideoOptions = () => {
     for (const f of scanned.videoFiles) {
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
@@ -567,25 +962,49 @@ async function resolveProductsForStudent(params: {
 
   if (trackCategory === "WEB") {
     await addWebOptions();
+    await addZipOptionsIfNeeded();
     addPythonOptions();
     addGameMakerOptions();
-    addFallbackOptions();
+    addScratchOptions();
+    addVideoOptions();
   } else if (trackCategory === "GAMEMAKER") {
     addGameMakerOptions();
     addPythonOptions();
     await addWebOptions();
-    addFallbackOptions();
-  } else if (trackCategory === "SCRATCH" || trackCategory === "ROBOTICS") {
-    addFallbackOptions();
+    await addZipOptionsIfNeeded();
+    addScratchOptions();
+    addVideoOptions();
+  } else if (trackCategory === "SCRATCH") {
+    addScratchOptions();
+    addVideoOptions();
+    addPythonOptions();
+    await addWebOptions();
+    addGameMakerOptions();
+  } else if (trackCategory === "ROBOTICS") {
+    addVideoOptions();
+    if (
+      scanned.videoFiles.length === 0 &&
+      mergedYoutube.length === 0 &&
+      galleryImages.length > 0
+    ) {
+      pushOption({
+        value: "gallery:robotics",
+        label: "Ảnh Robot",
+        kind: "ROBOTICS_GALLERY",
+      });
+    }
+    addScratchOptions();
     addPythonOptions();
     await addWebOptions();
     addGameMakerOptions();
   } else {
     // PYTHON or OTHER
     addPythonOptions();
+    await addZipOptionsIfNeeded();
     await addWebOptions();
     addGameMakerOptions();
-    addFallbackOptions();
+    addScratchOptions();
+    addVideoOptions();
   }
 
   let selectedOpt: DemoEntryOption | undefined;
@@ -603,35 +1022,115 @@ async function resolveProductsForStudent(params: {
   if (!selectedOpt) {
     return {
       product: { kind: "MISSING", label: "Chưa có sản phẩm" },
+      hasLocalGameMakerWasmCache,
+      needsZipUnpack,
       entryOptions: options,
       selectedEntryValue: "",
     };
   }
 
-  const parsed = parseDemoEntryOption(selectedOpt.value);
   let product: DemoProductSource;
-  if (parsed?.type === "url") {
+  if (selectedOpt.kind === "ROBOTICS_GALLERY") {
     product = {
-      kind: selectedOpt.kind,
-      label: selectedOpt.label,
-      url: parsed.target,
+      kind: "ROBOTICS_GALLERY",
+      label: "Ảnh Robot",
     };
   } else {
-    const relPath = parsed?.target || selectedOpt.label;
-    const previewUrl =
-      selectedOpt.kind === "WEB_LOCAL"
-        ? previewUrlByRelPath.get(relPath)
-        : undefined;
-    product = {
-      kind: selectedOpt.kind as DemoProductKind,
-      label: selectedOpt.label,
-      relPath,
-      ...(previewUrl ? { previewUrl } : {}),
-    };
+    const parsed = parseDemoEntryOption(selectedOpt.value);
+    if (parsed?.type === "url") {
+      product = {
+        kind: selectedOpt.kind,
+        label: selectedOpt.label,
+        url: parsed.target,
+      };
+    } else {
+      const relPath = parsed?.target || selectedOpt.label;
+      const previewUrl =
+        selectedOpt.kind === "WEB_LOCAL" || selectedOpt.kind === "GAMEMAKER_LOCAL_WASM"
+          ? previewUrlByRelPath.get(relPath)
+          : undefined;
+      product = {
+        kind: selectedOpt.kind as DemoProductKind,
+        label: selectedOpt.label,
+        relPath,
+        ...(previewUrl ? { previewUrl } : {}),
+      };
+    }
+  }
+
+  // Compute localFallbackProduct when primary product is online
+  let localFallbackProduct: DemoProductSource | undefined;
+  if (product.kind === "GAMEMAKER_GX") {
+    if (scanned.exeFiles.length > 0) {
+      const f = scanned.exeFiles[0];
+      localFallbackProduct = {
+        kind: "GAMEMAKER_EXE",
+        label: f.relPath,
+        relPath: f.relPath,
+      };
+    } else {
+      const cachedGmFile = [...scanned.yypFiles, ...scanned.yyzFiles].find((f) =>
+        cachedWasmPreviewByRelPath.has(f.relPath)
+      );
+      if (cachedGmFile) {
+        localFallbackProduct = {
+          kind: "GAMEMAKER_LOCAL_WASM",
+          label: cachedGmFile.relPath,
+          relPath: cachedGmFile.relPath,
+          previewUrl: cachedWasmPreviewByRelPath.get(cachedGmFile.relPath),
+        };
+      } else if (scanned.yypFiles.length > 0) {
+        const f = scanned.yypFiles[0];
+        localFallbackProduct = {
+          kind: "GAMEMAKER_YYP",
+          label: f.relPath,
+          relPath: f.relPath,
+        };
+      } else if (scanned.yyzFiles.length > 0) {
+        const f = scanned.yyzFiles[0];
+        localFallbackProduct = {
+          kind: "GAMEMAKER_YYZ",
+          label: f.relPath,
+          relPath: f.relPath,
+        };
+      }
+    }
+  } else if (product.kind === "WEB_URL") {
+    if (scanned.htmlFiles.length > 0) {
+      const firstHtml = scanned.htmlFiles[0];
+      const prev = previewUrlByRelPath.get(firstHtml.relPath);
+      localFallbackProduct = {
+        kind: "WEB_LOCAL",
+        label: firstHtml.relPath,
+        relPath: firstHtml.relPath,
+        ...(prev ? { previewUrl: prev } : {}),
+      };
+    } else if (scanned.zipFiles.length > 0) {
+      const firstZip = scanned.zipFiles[0];
+      const prev = previewUrlByRelPath.get(firstZip.relPath);
+      localFallbackProduct = {
+        kind: "WEB_LOCAL",
+        label: firstZip.relPath,
+        relPath: firstZip.relPath,
+        ...(prev ? { previewUrl: prev } : {}),
+      };
+    }
+  } else if (product.kind === "SCRATCH_ONLINE") {
+    if (scanned.sb3Files.length > 0) {
+      const firstSb3 = scanned.sb3Files[0];
+      localFallbackProduct = {
+        kind: "SCRATCH_SB3",
+        label: firstSb3.relPath,
+        relPath: firstSb3.relPath,
+      };
+    }
   }
 
   return {
     product,
+    ...(localFallbackProduct ? { localFallbackProduct } : {}),
+    hasLocalGameMakerWasmCache,
+    needsZipUnpack,
     entryOptions: options,
     selectedEntryValue: selectedOpt.value,
   };
@@ -641,16 +1140,26 @@ function inferDisplayTrackCategory(
   classTrack: DemoTrackCategory,
   productKind: DemoProductKind
 ): DemoTrackCategory {
-  if (productKind === "PYTHON") return "PYTHON";
+  if (
+    productKind === "PYTHON" ||
+    productKind === "PYTHON_STREAMLIT" ||
+    productKind === "PYTHON_WEB" ||
+    productKind === "PYTHON_CONSOLE"
+  ) {
+    return "PYTHON";
+  }
   if (productKind === "WEB_LOCAL" || productKind === "WEB_URL") return "WEB";
   if (
+    productKind === "GAMEMAKER_GX" ||
+    productKind === "GAMEMAKER_LOCAL_WASM" ||
     productKind === "GAMEMAKER_EXE" ||
     productKind === "GAMEMAKER_YYP" ||
     productKind === "GAMEMAKER_YYZ"
   ) {
     return "GAMEMAKER";
   }
-  if (productKind === "SCRATCH_SB3") return "SCRATCH";
+  if (productKind === "SCRATCH_ONLINE" || productKind === "SCRATCH_SB3") return "SCRATCH";
+  if (productKind === "ROBOTICS_GALLERY") return "ROBOTICS";
   if (productKind === "LOCAL_VIDEO" || productKind === "YOUTUBE_URL") {
     return classTrack === "ROBOTICS" ? "ROBOTICS" : classTrack;
   }
@@ -714,14 +1223,27 @@ async function buildInspectedStudentsForClass(
       stu.studentId
     );
 
-    const scanned = scanStudentFilesForDemo(studentRootDir);
+    const scanned = scanStudentFilesForDemo(studentRootDir, coursePrefix);
 
-    const thumbPath = resolveStudentThumbnailPath(studentRootDir, [
-      s14?.thumbnailPath || "",
-      s13?.thumbnailPath || "",
-      s12?.thumbnailPath || "",
-      upload?.thumbnailPath || "",
-    ]);
+    const galleryImages =
+      classTrack === "ROBOTICS" && scanned.galleryImageFiles.length > 0
+        ? scanned.galleryImageFiles.map(
+            (img) => `/api/spck/thumbnail?path=${encodeURIComponent(img.fullPath)}`
+          )
+        : [];
+
+    const thumbPath = resolveStudentThumbnailPath(
+      studentRootDir,
+      [
+        s14?.thumbnailPath || "",
+        s13?.thumbnailPath || "",
+        s12?.thumbnailPath || "",
+        upload?.thumbnailPath || "",
+      ],
+      classTrack === "ROBOTICS"
+        ? scanned.galleryImageFiles.map((img) => img.fullPath)
+        : undefined
+    );
     const thumbnailUrl = `/api/spck/thumbnail?path=${encodeURIComponent(thumbPath)}`;
 
     const linkSeen = new Set<string>();
@@ -771,15 +1293,37 @@ async function buildInspectedStudentsForClass(
 
     const override = overrides[stu.studentId];
     const slide = resolveSlideForStudent(scanned, mergedLinks, override);
-    const { product, entryOptions, selectedEntryValue } =
-      await resolveProductsForStudent({
-        studentRootDir,
-        trackCategory: classTrack,
-        scanned,
-        mergedLinks,
-        mergedYoutube,
-        override,
-      });
+
+    let slidePreviewUrl: string | undefined;
+    if (slide.kind === "LOCAL_PDF" && slide.relPath && studentRootDir) {
+      try {
+        const absPdfPath = path.join(studentRootDir, ...slide.relPath.split("/"));
+        slidePreviewUrl = await ensureLocalSlidePdfPreviewUrl(absPdfPath);
+      } catch {
+        // Non-fatal: fallback to launch action on click
+      }
+    }
+
+    const {
+      product,
+      localFallbackProduct,
+      hasLocalGameMakerWasmCache,
+      needsZipUnpack,
+      entryOptions,
+      selectedEntryValue,
+    } = await resolveProductsForStudent({
+      classId,
+      studentId: stu.studentId,
+      studentRootDir,
+      coursePrefix,
+      trackCategory: classTrack,
+      scanned,
+      mergedLinks,
+      mergedYoutube,
+      gxGamesGameId: upload?.gxGamesGameId,
+      galleryImages,
+      override,
+    });
 
     const rawTitle =
       override?.customTitle ||
@@ -797,6 +1341,11 @@ async function buildInspectedStudentsForClass(
       studentId: stu.studentId,
       fullName: stu.fullName,
       studentRootDir,
+      coursePrefix,
+      trackCategory: displayTrack,
+      hasPyFiles: scanned.pyFiles.length > 0,
+      scannedZipRelPaths: scanned.zipFiles.map((z) => z.relPath),
+      needsZipUnpack,
       item: {
         studentId: stu.studentId,
         fullName: stu.fullName,
@@ -813,6 +1362,10 @@ async function buildInspectedStudentsForClass(
         selectedEntryValue,
         hasGameMakerArchive:
           scanned.yyzFiles.length > 0 || scanned.yypFiles.length > 0,
+        ...(localFallbackProduct ? { localFallbackProduct } : {}),
+        hasLocalGameMakerWasmCache,
+        ...(galleryImages.length > 0 ? { galleryImages } : {}),
+        ...(slidePreviewUrl ? { slidePreviewUrl } : {}),
       },
     });
   }

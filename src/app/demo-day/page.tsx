@@ -1,22 +1,67 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   readSavedClassCode,
   writeSavedClassCode,
   type ClassPickerOption,
 } from "@/components/class-picker";
 import {
+  DemoPptxViewerModal,
   DemoPrepView,
+  DemoRoboticsGalleryModal,
+  DemoSpinWheelModal,
   DemoStageView,
   DemoTopBar,
   type DemoMode,
+  type DemoPreflightReport,
   type DemoStatusPill,
 } from "@/components/demo-day";
-import type {
-  DemoDayClassStateResponse,
-  DemoDayStudentItem,
+import {
+  normalizeOnlineSlidePresentationUrl,
+  type DemoDayClassStateResponse,
+  type DemoDayStudentItem,
+  type PptxViewerPayload,
 } from "@/lib/demo-day/demo-day-helpers";
+
+interface PptxModalState {
+  isOpen: boolean;
+  studentName: string;
+  projectTitle: string;
+  payload: PptxViewerPayload | null;
+  loading: boolean;
+  error: string | null;
+}
+
+interface GalleryModalState {
+  isOpen: boolean;
+  studentName: string;
+  projectTitle: string;
+  images: string[];
+}
+
+function formatBatchErrorItems(rawErrors: unknown): string[] {
+  if (!Array.isArray(rawErrors)) return [];
+  const formatted: string[] = [];
+  for (const item of rawErrors) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) formatted.push(trimmed);
+    } else if (item && typeof item === "object") {
+      const rec = item as {
+        fullName?: unknown;
+        studentId?: unknown;
+        error?: unknown;
+      };
+      const who = String(rec.fullName || rec.studentId || "").trim();
+      const errText = String(rec.error || "").trim();
+      if (who && errText) formatted.push(`${who}: ${errText}`);
+      else if (errText) formatted.push(errText);
+      else if (who) formatted.push(who);
+    }
+  }
+  return formatted;
+}
 
 export default function DemoDayPage() {
   const [data, setData] = useState<DemoDayClassStateResponse | null>(null);
@@ -28,6 +73,29 @@ export default function DemoDayPage() {
   const [launchingAction, setLaunchingAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [statusPill, setStatusPill] = useState<DemoStatusPill | null>(null);
+
+  // Wave 2 modals & pre-flight state
+  const [wheelOpen, setWheelOpen] = useState(false);
+  const [pptxModal, setPptxModal] = useState<PptxModalState>({
+    isOpen: false,
+    studentName: "",
+    projectTitle: "",
+    payload: null,
+    loading: false,
+    error: null,
+  });
+  const [galleryModal, setGalleryModal] = useState<GalleryModalState>({
+    isOpen: false,
+    studentName: "",
+    projectTitle: "",
+    images: [],
+  });
+  const [preflightReport, setPreflightReport] =
+    useState<DemoPreflightReport | null>(null);
+  const [preflightBusy, setPreflightBusy] = useState<
+    "check" | "prep" | "install" | null
+  >(null);
+  const [preflightOpen, setPreflightOpen] = useState(false);
 
   const loadSeqRef = useRef(0);
   const autoSyncedClassesRef = useRef<Set<string>>(new Set());
@@ -294,6 +362,11 @@ export default function DemoDayPage() {
   const handleClassChange = useCallback(
     async (nextClassId: string) => {
       if (!nextClassId) return;
+      setWheelOpen(false);
+      setPptxModal((prev) => ({ ...prev, isOpen: false }));
+      setGalleryModal((prev) => ({ ...prev, isOpen: false }));
+      setPreflightReport(null);
+      setPreflightOpen(false);
       if ((data?.activeProcessCount || 0) > 0) {
         await callStopProcesses();
       }
@@ -341,6 +414,31 @@ export default function DemoDayPage() {
       "primary"
     );
   }, [callStopProcesses, data, persistSave]);
+
+  const handleApplyWheelOrder = useCallback(
+    async (orderedPresentIds: string[], startStudentId?: string) => {
+      if (!data?.classId || orderedPresentIds.length === 0) return;
+      if (data.activeProcessCount > 0) {
+        await callStopProcesses();
+      }
+      const presentSet = new Set(orderedPresentIds);
+      const excludedTailIds = data.students
+        .filter((s) => !presentSet.has(s.studentId))
+        .map((s) => s.studentId);
+      const fullOrder = [...orderedPresentIds, ...excludedTailIds];
+      const nextCurrent = startStudentId || orderedPresentIds[0];
+
+      await persistSave(
+        {
+          order: fullOrder,
+          currentStudentId: nextCurrent,
+        },
+        "✓ Đã lưu thứ tự",
+        "success"
+      );
+    },
+    [callStopProcesses, data, persistSave]
+  );
 
   const handleSelectStudent = useCallback(
     async (studentId: string) => {
@@ -418,8 +516,17 @@ export default function DemoDayPage() {
       if (!data?.classId || student.slide.kind === "MISSING") return;
       setErrorBanner(null);
 
+      // Direct local PDF preview URL when already staged
+      if (student.slidePreviewUrl) {
+        openExternalTab(student.slidePreviewUrl);
+        showPill("✓ Đã mở Slide PDF", "success");
+        return;
+      }
+
+      // Online presentation URL (Google Slides auto-normalized to /present)
       if (student.slide.url) {
-        openExternalTab(student.slide.url);
+        const presentUrl = normalizeOnlineSlidePresentationUrl(student.slide.url);
+        openExternalTab(presentUrl || student.slide.url);
         showPill("✓ Đã mở Slide", "success");
         return;
       }
@@ -442,6 +549,69 @@ export default function DemoDayPage() {
           showPill("✕ Lỗi mở Slide", "error");
           return;
         }
+
+        if (json.useBuiltinPptxViewer) {
+          if (json.payload) {
+            setPptxModal({
+              isOpen: true,
+              studentName: student.fullName,
+              projectTitle: student.projectTitle,
+              payload: json.payload as PptxViewerPayload,
+              loading: false,
+              error: null,
+            });
+            showPill("✓ Đã mở trình chiếu Slide", "success");
+            return;
+          }
+
+          // Fallback fetch via GET_PPTX_SLIDES when payload is loaded lazily
+          setPptxModal({
+            isOpen: true,
+            studentName: student.fullName,
+            projectTitle: student.projectTitle,
+            payload: null,
+            loading: true,
+            error: null,
+          });
+          try {
+            const slideRes = await fetch("/api/demo-day/launch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "GET_PPTX_SLIDES",
+                classId: data.classId,
+                studentId: student.studentId,
+                relPath: student.slide.relPath,
+              }),
+            });
+            const slideJson = await slideRes.json();
+            if (!slideRes.ok || !slideJson?.success || !slideJson?.payload) {
+              setPptxModal((prev) => ({
+                ...prev,
+                loading: false,
+                error: slideJson?.error || "Không đọc được nội dung Slide.",
+              }));
+              return;
+            }
+            setPptxModal((prev) => ({
+              ...prev,
+              payload: slideJson.payload as PptxViewerPayload,
+              loading: false,
+              error: null,
+            }));
+          } catch (slideErr: unknown) {
+            setPptxModal((prev) => ({
+              ...prev,
+              loading: false,
+              error:
+                slideErr instanceof Error
+                  ? slideErr.message
+                  : "Lỗi kết nối khi tải Slide.",
+            }));
+          }
+          return;
+        }
+
         if (json.openUrl) {
           openExternalTab(json.openUrl);
         }
@@ -457,10 +627,32 @@ export default function DemoDayPage() {
     [data?.classId, openExternalTab, showPill]
   );
 
+  const handleOpenGallery = useCallback(
+    (student: DemoDayStudentItem) => {
+      const images = student.galleryImages || [];
+      if (images.length === 0) {
+        showPill("⚠️ Chưa có ảnh Robot", "warning");
+        return;
+      }
+      setGalleryModal({
+        isOpen: true,
+        studentName: student.fullName,
+        projectTitle: student.projectTitle,
+        images,
+      });
+    },
+    [showPill]
+  );
+
   const handleRunProduct = useCallback(
     async (student: DemoDayStudentItem, isTest = false) => {
       if (!data?.classId || student.product.kind === "MISSING") return;
       setErrorBanner(null);
+
+      if (student.product.kind === "ROBOTICS_GALLERY") {
+        handleOpenGallery(student);
+        return;
+      }
 
       const directUrl = student.product.previewUrl || student.product.url;
       if (directUrl) {
@@ -506,6 +698,65 @@ export default function DemoDayPage() {
       } catch (err: unknown) {
         setErrorBanner(
           err instanceof Error ? err.message : "Lỗi kết nối khi chạy sản phẩm."
+        );
+      } finally {
+        setLaunchingAction(null);
+      }
+    },
+    [data?.classId, handleOpenGallery, openExternalTab, showPill]
+  );
+
+  const handleRunLocalProduct = useCallback(
+    async (student: DemoDayStudentItem, isTest = false) => {
+      const localProd = student.localFallbackProduct;
+      if (!data?.classId || !localProd || localProd.kind === "MISSING") return;
+      setErrorBanner(null);
+
+      const directUrl = localProd.previewUrl || localProd.url;
+      if (directUrl) {
+        openExternalTab(directUrl);
+        showPill(isTest ? "✓ Chạy thử máy OK" : "✓ Đã mở bản máy", "primary");
+        return;
+      }
+
+      setLaunchingAction("LOCAL");
+      try {
+        const res = await fetch("/api/demo-day/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "LAUNCH_LOCAL_PRODUCT",
+            classId: data.classId,
+            studentId: student.studentId,
+            ...(localProd.relPath ? { relPath: localProd.relPath } : {}),
+          }),
+        });
+        const json = await res.json();
+        if (typeof json?.activeProcessCount === "number") {
+          setData((prev) =>
+            prev
+              ? { ...prev, activeProcessCount: json.activeProcessCount }
+              : prev
+          );
+        }
+        if (!res.ok || !json?.success) {
+          setErrorBanner(json?.error || "Không thể chạy bản từ máy.");
+          showPill("✕ Lỗi chạy máy", "error");
+          return;
+        }
+        if (json.openUrl) {
+          openExternalTab(json.openUrl);
+        }
+        showPill(
+          json.message ||
+            (isTest ? "✓ Chạy thử máy OK" : "✓ Đang mở bản máy"),
+          "primary"
+        );
+      } catch (err: unknown) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi chạy bản từ máy."
         );
       } finally {
         setLaunchingAction(null);
@@ -599,12 +850,28 @@ export default function DemoDayPage() {
         }),
       });
       const json = await res.json();
-      if (!res.ok || !json?.success) {
+      if (!res.ok) {
         setErrorBanner(json?.error || "Không giải nén được dự án GameMaker.");
         showPill("✕ Lỗi giải nén", "error");
         return;
       }
-      showPill(json.message || "✓ Đã giải nén GM", "success");
+      const formattedErrors = formatBatchErrorItems(json?.errors);
+      const hasErrors = formattedErrors.length > 0;
+      const isPartialFailure = !json?.success || hasErrors;
+      if (Number(json?.stagedCount || 0) > 0) {
+        await loadState(data.classId, false, false);
+      }
+      if (hasErrors) {
+        setErrorBanner(formattedErrors.join(" | "));
+      } else if (!json?.success) {
+        setErrorBanner(
+          json?.error || json?.message || "Không giải nén được dự án GameMaker."
+        );
+      }
+      showPill(
+        json?.message || (isPartialFailure ? "⚠️ Giải nén có lỗi" : "✓ Đã giải nén GM"),
+        isPartialFailure ? "warning" : "success"
+      );
     } catch (err: unknown) {
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi giải nén GameMaker."
@@ -612,7 +879,228 @@ export default function DemoDayPage() {
     } finally {
       setPreppingGm(false);
     }
+  }, [data?.classId, loadState, showPill]);
+
+  const handlePreflightCheck = useCallback(async () => {
+    if (!data?.classId) return;
+    setPreflightBusy("check");
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/demo-day/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CHECK_CLASS",
+          classId: data.classId,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) {
+        setErrorBanner(json?.error || "Không thể kiểm tra lớp.");
+        showPill("✕ Lỗi kiểm tra", "error");
+        return;
+      }
+      const report: DemoPreflightReport = {
+        env: json.env || {
+          gmInstalled: false,
+          pythonVenvExists: false,
+          officeSlideEngine: "builtin",
+        },
+        missingAllowlistedPackages: Array.isArray(json.missingAllowlistedPackages)
+          ? json.missingAllowlistedPackages
+          : [],
+        students: Array.isArray(json.students) ? json.students : [],
+        message: String(json.message || "Đã kiểm tra lớp"),
+      };
+      setPreflightReport(report);
+      setPreflightOpen(true);
+      const hasIssues =
+        report.missingAllowlistedPackages.length > 0 ||
+        report.students.some((s) => !s.ready || s.syntaxErrorsCount > 0);
+      showPill(report.message, hasIssues ? "warning" : "success");
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Lỗi kết nối khi kiểm tra lớp."
+      );
+    } finally {
+      setPreflightBusy(null);
+    }
   }, [data?.classId, showPill]);
+
+  const handlePreflightPrep = useCallback(async () => {
+    if (!data?.classId) return;
+    setPreflightBusy("prep");
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/demo-day/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "PREP_CLASS_ALL",
+          classId: data.classId,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setErrorBanner(json?.error || "Không thể chuẩn bị dữ liệu cả lớp.");
+        showPill("✕ Lỗi chuẩn bị", "error");
+        return;
+      }
+      const formattedErrors = formatBatchErrorItems(json?.errors);
+      const hasErrors = formattedErrors.length > 0;
+      const isPartialOrStopped = !json?.success || hasErrors;
+      await loadState(data.classId, false, false);
+      if (hasErrors) {
+        setErrorBanner(formattedErrors.join(" | "));
+      } else if (!json?.success) {
+        setErrorBanner(
+          json?.error || json?.message || "Chuẩn bị dữ liệu lớp chưa hoàn tất."
+        );
+      }
+      showPill(
+        json?.message ||
+          (isPartialOrStopped ? "⚠️ Chuẩn bị có lỗi" : "✓ Đã chuẩn bị cả lớp"),
+        isPartialOrStopped ? "warning" : "success"
+      );
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Lỗi kết nối khi chuẩn bị lớp."
+      );
+    } finally {
+      setPreflightBusy(null);
+    }
+  }, [data?.classId, loadState, showPill]);
+
+  const handleInstallPythonDeps = useCallback(
+    async (packages: string[]) => {
+      if (!data?.classId || packages.length === 0) return;
+      setPreflightBusy("install");
+      setErrorBanner(null);
+      try {
+        const res = await fetch("/api/demo-day/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "INSTALL_PYTHON_DEPS",
+            classId: data.classId,
+            packages,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.success) {
+          setErrorBanner(json?.error || "Không thể cài thư viện Python.");
+          showPill("✕ Lỗi cài gói", "error");
+          return;
+        }
+        showPill(json.message || "✓ Đã cài thư viện", "success");
+      } catch (err: unknown) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi cài thư viện Python."
+        );
+        return;
+      } finally {
+        setPreflightBusy(null);
+      }
+      // Re-run class check so missing package list refreshes cleanly
+      await handlePreflightCheck();
+    },
+    [data?.classId, handlePreflightCheck, showPill]
+  );
+
+  // Stage keyboard shortcuts (disabled inside inputs or while any modal is open)
+  useEffect(() => {
+    const anyModalOpen =
+      wheelOpen || pptxModal.isOpen || galleryModal.isOpen;
+    if (mode !== "stage" || anyModalOpen || !data || data.students.length === 0) {
+      return;
+    }
+
+    const activeIdx = Math.max(
+      0,
+      data.students.findIndex((s) => s.studentId === data.currentStudentId)
+    );
+    const currentStu = data.students[activeIdx] || null;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        void handlePrev();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        void handleNext();
+      } else if ((e.key === "s" || e.key === "S") && currentStu) {
+        if (currentStu.slide.kind !== "MISSING" && launchingAction !== "SLIDE") {
+          e.preventDefault();
+          void handleOpenSlide(currentStu);
+        }
+      } else if ((e.key === "p" || e.key === "P") && currentStu) {
+        if (currentStu.product.kind !== "MISSING" && launchingAction !== "PRODUCT") {
+          e.preventDefault();
+          void handleRunProduct(currentStu, false);
+        }
+      } else if ((e.key === "l" || e.key === "L") && currentStu) {
+        if (
+          currentStu.localFallbackProduct &&
+          currentStu.localFallbackProduct.kind !== "MISSING" &&
+          launchingAction !== "LOCAL"
+        ) {
+          e.preventDefault();
+          void handleRunLocalProduct(currentStu, false);
+        }
+      } else if (e.key === "w" || e.key === "W") {
+        if (data.students.some((s) => !s.excluded)) {
+          e.preventDefault();
+          setWheelOpen(true);
+        }
+      } else if (e.key === "Escape" && (data.activeProcessCount || 0) > 0) {
+        e.preventDefault();
+        void handleStopApps();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    data,
+    galleryModal.isOpen,
+    handleNext,
+    handleOpenSlide,
+    handlePrev,
+    handleRunLocalProduct,
+    handleRunProduct,
+    handleStopApps,
+    launchingAction,
+    mode,
+    pptxModal.isOpen,
+    wheelOpen,
+  ]);
+
+  const wheelStudents = useMemo(
+    () =>
+      (data?.students || []).map((s) => ({
+        studentId: s.studentId,
+        fullName: s.fullName,
+        projectTitle: s.projectTitle,
+        thumbnailUrl: s.thumbnailUrl,
+        excluded: s.excluded,
+        completed: s.completed,
+      })),
+    [data?.students]
+  );
 
   return (
     <div className="max-w-7xl mx-auto px-3 sm:px-6 py-4 space-y-4">
@@ -623,12 +1111,19 @@ export default function DemoDayPage() {
         substituteMainTeacher={data?.substituteMainTeacher || ""}
         mode={mode}
         statusPill={statusPill}
-        busy={isLoading || isAutoSyncing || isSaving || Boolean(launchingAction)}
+        busy={
+          isLoading ||
+          isAutoSyncing ||
+          isSaving ||
+          Boolean(launchingAction) ||
+          Boolean(preflightBusy)
+        }
         hasStudents={Boolean(data && data.students.length > 0)}
         onClassChange={(code) => void handleClassChange(code)}
         onClassesRefreshed={handleClassesRefreshed}
         onModeChange={setMode}
         onShuffle={() => void handleShuffle()}
+        onOpenWheel={() => setWheelOpen(true)}
       />
 
       {isAutoSyncing && (
@@ -673,6 +1168,8 @@ export default function DemoDayPage() {
           onNext={() => void handleNext()}
           onOpenSlide={(stu) => void handleOpenSlide(stu)}
           onRunProduct={(stu) => void handleRunProduct(stu, false)}
+          onRunLocalProduct={(stu) => void handleRunLocalProduct(stu, false)}
+          onOpenGallery={(stu) => handleOpenGallery(stu)}
           onStopApps={() => void handleStopApps()}
         />
       ) : (
@@ -682,15 +1179,54 @@ export default function DemoDayPage() {
           hasAnyGameMakerProject={Boolean(data?.hasAnyGameMakerProject)}
           busy={isLoading || isSaving || Boolean(launchingAction)}
           preppingGm={preppingGm}
+          preflightReport={preflightReport}
+          preflightBusy={preflightBusy}
+          preflightOpen={preflightOpen}
+          onPreflightOpenChange={setPreflightOpen}
+          onPreflightCheck={() => void handlePreflightCheck()}
+          onPreflightPrep={() => void handlePreflightPrep()}
+          onInstallPythonDeps={(pkgs) => void handleInstallPythonDeps(pkgs)}
           onMoveOrder={(idx, delta) => void handleMoveOrder(idx, delta)}
           onToggleExcluded={(sid, next) => void handleToggleExcluded(sid, next)}
           onSaveSlideUrl={(sid, url) => void handleSaveSlideUrl(sid, url)}
           onChangeEntry={(sid, val) => void handleChangeEntry(sid, val)}
           onTestRun={(stu) => void handleRunProduct(stu, true)}
+          onTestLocalRun={(stu) => void handleRunLocalProduct(stu, true)}
           onPrepGameMakerAll={() => void handlePrepGameMakerAll()}
           onRefresh={() => void loadState(data?.classId)}
         />
       )}
+
+      {/* Spinning Wheel Modal */}
+      <DemoSpinWheelModal
+        isOpen={wheelOpen}
+        students={wheelStudents}
+        busy={isSaving}
+        onClose={() => setWheelOpen(false)}
+        onApplyOrder={(orderedPresentIds, startStudentId) =>
+          handleApplyWheelOrder(orderedPresentIds, startStudentId)
+        }
+      />
+
+      {/* Built-in PPTX Slide Viewer Modal */}
+      <DemoPptxViewerModal
+        isOpen={pptxModal.isOpen}
+        studentName={pptxModal.studentName}
+        projectTitle={pptxModal.projectTitle}
+        payload={pptxModal.payload}
+        loading={pptxModal.loading}
+        error={pptxModal.error}
+        onClose={() => setPptxModal((prev) => ({ ...prev, isOpen: false }))}
+      />
+
+      {/* Robotics Gallery Lightbox Modal */}
+      <DemoRoboticsGalleryModal
+        isOpen={galleryModal.isOpen}
+        studentName={galleryModal.studentName}
+        projectTitle={galleryModal.projectTitle}
+        images={galleryModal.images}
+        onClose={() => setGalleryModal((prev) => ({ ...prev, isOpen: false }))}
+      />
     </div>
   );
 }
