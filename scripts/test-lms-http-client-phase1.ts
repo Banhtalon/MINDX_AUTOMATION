@@ -67,7 +67,9 @@ async function main() {
     clearMindxDnsCacheForTest,
     fetchMindxResourceBuffer,
     fetchMindxResourceJson,
+    isGraphqlMutationQuery,
     isLmsApiReadEnabled,
+    isTransientLmsNetworkError,
     lmsHttpClient,
     resolveLmsTokenFilePath,
     selectBestFirebaseIdbCandidate,
@@ -1160,7 +1162,362 @@ async function main() {
     taskQueue.resumeQueue();
 
     console.log("  ✅ [P1-07] PASS: Toàn bộ kiểm thử hồi quy Neon XHigh F02/F05/F07/F08 đều xanh");
-    console.log("\n🎉 TOÀN BỘ 7 NHÓM KIỂM THỬ ĐỢT 1 ([P1-01]..[P1-07]) ĐỀU PASS 100%!");
+
+    // -------------------------------------------------------------------------
+    // [P1-08] Transient Network Retry (ECONNRESET/ETIMEDOUT), Mutation No-Retry,
+    //         IPv4/Fresh-Socket Transport Guards & SSO skipNavigation Guard
+    // -------------------------------------------------------------------------
+    assert.equal(isTransientLmsNetworkError(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })), true);
+    assert.equal(isTransientLmsNetworkError(new Error("Quá thời gian chờ (15000ms) khi kết nối tới securetoken.googleapis.com.")), true);
+    assert.equal(isTransientLmsNetworkError(new Error("QUEUE_STOPPED: Tác vụ đã bị dừng")), false);
+    assert.equal(isTransientLmsNetworkError(new Error("Invalid input payload")), false);
+
+    assert.equal(isGraphqlMutationQuery("query LmsGetClasses { classes { data { id } } }"), false);
+    assert.equal(isGraphqlMutationQuery("query { items { mutationCount } }"), false);
+    assert.equal(isGraphqlMutationQuery("query { mutation { id } }"), false);
+    assert.equal(isGraphqlMutationQuery("query mutation { id }"), false);
+    assert.equal(isGraphqlMutationQuery("mutation UpdateSlotComment($p: X) { updateSlotComment(payload: $p) { id } }"), true);
+    assert.equal(isGraphqlMutationQuery("# leading comment\nmutation { doWrite }"), true);
+    assert.equal(isGraphqlMutationQuery("fragment F on T { id }\nmutation Save($x: Int) { save(x: $x) }"), true);
+    // Round 1 [P1-01] adversarial GraphQL mutation variants
+    assert.equal(
+      isGraphqlMutationQuery('fragment F on T { note(s: "item #1") }\nmutation UpdateRecord($x: String = "ok") { updateRecord(x: $x) { id } }'),
+      true,
+      "[P1-01]: '#' trong chuỗi không được cắt nhầm mutation"
+    );
+    assert.equal(
+      isGraphqlMutationQuery('fragment F on T { note(s: """hello "world""") }\nmutation UpdateRecord($x: String = "ok") { updateRecord(x: $x) { id } }'),
+      true,
+      "[P1-01]: Block string chứa dấu ngoặc kép đơn không được nuốt mutation"
+    );
+    assert.equal(isGraphqlMutationQuery("mutation @client { doWrite }"), true, "[P1-01]: Directive @client");
+    assert.equal(isGraphqlMutationQuery("mutation UpdateRecord @trace { updateRecord { id } }"), true, "[P1-01]: Named mutation + directive");
+    assert.equal(isGraphqlMutationQuery("fragment F on T { id },mutation { doWrite }"), true, "[P1-01]: Insignificant comma before mutation");
+    assert.equal(isGraphqlMutationQuery("mutation,Save { doWrite }"), true, "[P1-01]: Insignificant comma after mutation");
+
+    assert.ok(
+      httpClientSrc.includes("agent: false") && httpClientSrc.includes("family: 4"),
+      "[P1-08]: mindxNodeHttpRequest phải tắt keep-alive socket pool (agent: false) và ưu tiên IPv4 (family: 4) cho host ngoài"
+    );
+
+    // Round 1 [P2-01]: Transfer-Encoding: chunked MUST NOT collide with auto-added Content-Length (RFC 9112)
+    {
+      const httpMod = await import("node:http");
+      const { mindxNodeHttpRequest } = lmsHttpMod;
+      const teServer = httpMod.createServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += c.toString("utf8")));
+        req.on("end", () => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              hasCL: "content-length" in req.headers,
+              te: req.headers["transfer-encoding"] || null,
+              body,
+            })
+          );
+        });
+      });
+      await new Promise<void>((resolve) => teServer.listen(0, "127.0.0.1", resolve));
+      const tePort = (teServer.address() as any).port;
+      const prevTestTransport = (globalThis as any).__mindxLmsHttpTransportForTest;
+      setLmsHttpTransportForTest(null);
+      try {
+        const teResp = await mindxNodeHttpRequest({
+          url: `http://127.0.0.1:${tePort}/te-check`,
+          method: "POST",
+          headers: { "Transfer-Encoding": "chunked" },
+          body: "hello",
+          timeoutMs: 5000,
+        });
+        assert.equal(teResp.status, 200, "[P2-01]: Request có Transfer-Encoding: chunked phải trả HTTP 200, không lỗi 400");
+        const teJson = JSON.parse(teResp.body.toString("utf8"));
+        assert.equal(teJson.hasCL, false, "[P2-01]: Không được chèn Content-Length khi đã có Transfer-Encoding");
+        assert.equal(teJson.body, "hello");
+      } finally {
+        setLmsHttpTransportForTest(prevTestTransport ?? null);
+        await new Promise<void>((resolve) => teServer.close(() => resolve()));
+      }
+    }
+
+    // 8a. Read query recovers cleanly after 2 transient ECONNRESET errors (succeeds on 3rd attempt)
+    let readResetAttempts = 0;
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        readResetAttempts++;
+        if (readResetAttempts <= 2) {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ data: { recovered: true } })),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+    const recoveredRead = await lmsHttpClient.gql<any>({
+      role: "TEACHER",
+      query: "query CheckRecovery { recovered }",
+    });
+    assert.equal(recoveredRead.data?.recovered, true);
+    assert.equal(readResetAttempts, 3, "[P1-08]: Read query phải tự thử lại khi gặp read ECONNRESET");
+
+    // 8b. Mutation MUST NOT retry on ECONNRESET (fails on attempt 1 so writes are never duplicated)
+    let mutationAttempts = 0;
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        mutationAttempts++;
+        throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+    await assert.rejects(
+      () =>
+        lmsHttpClient.gql<any>({
+          role: "TEACHER",
+          query: "mutation WriteOnce($p: String) { updateSomething(p: $p) }",
+        }),
+      /ECONNRESET/
+    );
+    assert.equal(mutationAttempts, 1, "[P1-08]: GraphQL mutation tuyệt đối không được tự thử lại sau lỗi socket");
+
+    // 8c. Firebase token refresh recovers after 1 transient timeout without falling back to Playwright
+    let refreshTransientAttempts = 0;
+    const bootstrapBeforeRefreshRetry = bootstrapCount;
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("securetoken.googleapis.com")) {
+        refreshTransientAttempts++;
+        if (refreshTransientAttempts === 1) {
+          throw new Error("Quá thời gian chờ (15000ms) khi kết nối tới securetoken.googleapis.com.");
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              id_token: refreshedTeacherJwt,
+              refresh_token: "refresh_teacher_v3",
+              expires_in: "3600",
+              user_id: "uid_teacher_1",
+            })
+          ),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+    const refreshedAfterTimeout = await lmsHttpClient.getValidTokenRecord("TEACHER", {
+      forceRefresh: true,
+    });
+    assert.equal(refreshTransientAttempts, 2, "[P1-08]: refreshFirebaseIdToken phải thử lại 1 lần khi timeout");
+    assert.equal(bootstrapCount, bootstrapBeforeRefreshRetry, "[P1-08]: Refresh thành công ở lần thử 2 không được gọi Playwright");
+    assert.equal(refreshedAfterTimeout.refreshToken, "refresh_teacher_v3");
+
+    // 8d. AuthService.checkAuthStatus with skipNavigation:true must NEVER call page.goto() during SSO redirect
+    const { authService: authSvcP8 } = await import("../src/lib/playwright/auth");
+    let gotoCountDuringSso = 0;
+    const fakeSsoPage = {
+      url: () => "https://base.mindx.edu.vn/callback?code=abc",
+      goto: async () => {
+        gotoCountDuringSso++;
+      },
+      waitForTimeout: async () => {},
+      locator: () => ({
+        first: () => ({
+          isVisible: async () => false,
+        }),
+      }),
+    };
+    const prevBmGetPage = bmInstance.getPage;
+    bmInstance.getPage = async () => fakeSsoPage;
+    try {
+      const ssoStatus = await authSvcP8.checkAuthStatus("LMS", {
+        role: "TEACHER",
+        skipNavigation: true,
+        maxPollAttempts: 2,
+      });
+      assert.equal(ssoStatus.isAuthenticated, false);
+      assert.equal(
+        gotoCountDuringSso,
+        0,
+        "[P1-08]: checkAuthStatus(skipNavigation:true) không được gọi page.goto() cắt ngang SSO redirect"
+      );
+
+      // Round 1 [P3-01]: checkAuthStatus poll loop must abort immediately on QUEUE_STOPPED
+      const fakeSlowLmsPage = {
+        url: () => "https://lms.mindx.edu.vn/admin/classes",
+        goto: async () => {},
+        waitForTimeout: async () => {
+          taskQueue.stopQueue();
+        },
+        locator: () => ({
+          first: () => ({
+            isVisible: async () => false,
+          }),
+        }),
+      };
+      bmInstance.getPage = async () => fakeSlowLmsPage;
+      await assert.rejects(
+        () =>
+          authSvcP8.checkAuthStatus("LMS", {
+            role: "TEACHER",
+            skipNavigation: true,
+            maxPollAttempts: 10,
+          }),
+        /QUEUE_STOPPED/,
+        "[P3-01]: checkAuthStatus phải dừng ngay khi bấm Stop Bot trong vòng poll"
+      );
+      taskQueue.resumeQueue();
+    } finally {
+      taskQueue.resumeQueue();
+      bmInstance.getPage = prevBmGetPage;
+    }
+
+    // 8e. ClassSyncer.fetchRunningClasses Playwright fallback:
+    //     - Stalled/blank /admin/classes recovers via 1 clean reload
+    //     - Load-error banner fails fast WITHOUT reloading and preserves running_classes.json
+    //     - Confirmed empty table ("No classes") succeeds with [] without reloading
+    {
+      const { chromium } = await import("playwright");
+      const browserP8 = await chromium.launch({ headless: true });
+      const origEnsureAuthP8 = authSvcP8.ensureAuthenticated;
+      const prevBmGetPage2 = bmInstance.getPage;
+      try {
+        const pageP8 = await browserP8.newPage();
+        let docReloadCount = 0;
+        let docMode: "BLANK_THEN_ROWS" | "LOAD_ERROR" | "CONFIRMED_EMPTY" = "BLANK_THEN_ROWS";
+        await pageP8.route("**/*", async (route) => {
+          if (route.request().resourceType() === "document") {
+            docReloadCount++;
+            if (docMode === "BLANK_THEN_ROWS") {
+              const html =
+                docReloadCount === 1
+                  ? '<html><body><div id="root"></div></body></html>'
+                  : '<html><body><table><tbody><tr><td>1</td><td>VT-C4K-GI34</td><td>GI</td><td>VT</td><td>Running</td></tr></tbody></table></body></html>';
+              await route.fulfill({ status: 200, contentType: "text/html", body: html });
+            } else if (docMode === "LOAD_ERROR") {
+              await route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                body: '<html><body><input placeholder="Search classes" /><main>Unable to load classes. Try again.</main></body></html>',
+              });
+            } else {
+              await route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                body: '<html><body><table><tbody><tr><td>No classes</td></tr></tbody></table></body></html>',
+              });
+            }
+            return;
+          }
+          await route.abort();
+        });
+
+        bmInstance.getPage = async () => pageP8;
+        (authSvcP8 as any).ensureAuthenticated = async () => {};
+        (pageP8 as any).waitForTimeout = async () => {};
+
+        // Case 1: Blank/stalled /admin/classes -> reloads once -> scrapes VT-C4K-GI34
+        docMode = "BLANK_THEN_ROWS";
+        docReloadCount = 0;
+        await pageP8.goto("https://lms.mindx.edu.vn/admin/classes");
+        const rReloaded = await ClassSyncer.fetchRunningClasses({
+          forcePlaywright: true,
+          persistToConfig: true,
+        });
+        assert.equal(rReloaded.success, true, "[P1-08e]: Tab trắng bị treo phải tự reload 1 lần và lấy được lớp");
+        assert.equal(docReloadCount, 2, "[P1-08e]: Phải reload đúng 1 lần (initial + 1 reload = 2)");
+        assert.equal(rReloaded.classes.some((c: any) => c.classCode === "VT-C4K-GI34"), true);
+
+        // Case 2: Load error -> fails fast WITHOUT reload, preserves cache
+        docMode = "LOAD_ERROR";
+        docReloadCount = 0;
+        await pageP8.goto("https://lms.mindx.edu.vn/admin/classes");
+        const cacheBeforeErr = jsonCfgMod.getRunningClasses();
+        const rLoadErr = await ClassSyncer.fetchRunningClasses({
+          forcePlaywright: true,
+          persistToConfig: true,
+        });
+        assert.equal(rLoadErr.success, false, "[P1-08e]: Trang báo lỗi tải phải trả success:false");
+        assert.equal(docReloadCount, 1, "[P1-08e]: Trang đã báo Unable to load không được reload thừa");
+        assert.deepEqual(jsonCfgMod.getRunningClasses(), cacheBeforeErr, "[P1-08e]: Phải bảo toàn cache khi lỗi tải");
+
+        // Case 3: Confirmed empty table -> succeeds with [] without reload
+        docMode = "CONFIRMED_EMPTY";
+        docReloadCount = 0;
+        await pageP8.goto("https://lms.mindx.edu.vn/admin/classes");
+        const rEmpty = await ClassSyncer.fetchRunningClasses({
+          forcePlaywright: true,
+          persistToConfig: true,
+        });
+        assert.equal(rEmpty.success, true, "[P1-08e]: Bảng rỗng xác nhận (No classes) phải trả success:true");
+        assert.equal(docReloadCount, 1, "[P1-08e]: Bảng rỗng xác nhận không được reload thừa");
+        assert.deepEqual(rEmpty.classes, []);
+
+        // Case 4 (Round 1 [P2-02]): Redirected to SSO login -> bail fast (0 reload, clear auth-expired error, preserve cache)
+        fs.writeFileSync(
+          path.join(tmpRoot, "running_classes.json"),
+          JSON.stringify([{ classCode: "VT-C4K-GI34", status: "Running" }]),
+          "utf8"
+        );
+        let waitTicksOnLogin = 0;
+        (pageP8 as any).waitForTimeout = async () => {
+          waitTicksOnLogin++;
+        };
+        await pageP8.unrouteAll({ behavior: "wait" });
+        docReloadCount = 0;
+        await pageP8.route("**/*", async (route) => {
+          if (route.request().resourceType() === "document") {
+            docReloadCount++;
+            if (route.request().url().includes("lms.mindx.edu.vn")) {
+              await route.fulfill({
+                status: 302,
+                headers: { Location: "https://base.mindx.edu.vn/login?callbackUrl=/admin/classes" },
+                body: "",
+              });
+            } else {
+              await route.fulfill({
+                status: 200,
+                contentType: "text/html",
+                body: '<html><body><input type="password" /></body></html>',
+              });
+            }
+            return;
+          }
+          await route.abort();
+        });
+        await pageP8.goto("https://lms.mindx.edu.vn/admin/classes");
+        docReloadCount = 0;
+        waitTicksOnLogin = 0;
+        const rLoginRedirect = await ClassSyncer.fetchRunningClasses({
+          forcePlaywright: true,
+          persistToConfig: true,
+        });
+        assert.equal(rLoginRedirect.success, false, "[P2-02]: Bị đẩy về trang login phải trả success:false");
+        assert.match(
+          String(rLoginRedirect.error || ""),
+          /đăng nhập|hết hạn/i,
+          "[P2-02]: Phải báo rõ lỗi phiên đăng nhập hết hạn thay vì lỗi bảng chung chung"
+        );
+        assert.equal(
+          waitTicksOnLogin <= 10,
+          true,
+          `[P2-02]: Không được treo 50-90 tick trên trang login (actual=${waitTicksOnLogin})`
+        );
+        assert.equal(
+          jsonCfgMod.getRunningClasses().some((c: any) => c.classCode === "VT-C4K-GI34"),
+          true,
+          "[P2-02]: Phải bảo toàn cache running_classes.json khi bị chuyển về trang login"
+        );
+      } finally {
+        bmInstance.getPage = prevBmGetPage2;
+        authSvcP8.ensureAuthenticated = origEnsureAuthP8;
+        await browserP8.close();
+      }
+    }
+
+    console.log("  ✅ [P1-08] PASS: Tự phục hồi ECONNRESET/IPv4/refresh, chống cắt ngang SSO & reload bảng lớp");
+    console.log("\n🎉 TOÀN BỘ 8 NHÓM KIỂM THỬ ĐỢT 1 ([P1-01]..[P1-08]) ĐỀU PASS 100%!");
   } finally {
     bmInstance.getPage = origGetPage;
     bmInstance.getContext = origGetContext;

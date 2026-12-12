@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import net from "node:net";
 import dnsCallback from "node:dns";
 import dnsPromises from "node:dns/promises";
 import http from "node:http";
@@ -126,6 +127,161 @@ const globalForLmsHttp = globalThis as unknown as {
 export function isQueueStoppedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return /QUEUE_STOPPED/i.test(msg);
+}
+
+const TRANSIENT_LMS_NET_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_SOCKET_CONNECTION_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+export function isTransientLmsNetworkError(err: unknown): boolean {
+  if (!err || isQueueStoppedError(err)) return false;
+  const anyErr = err as any;
+  const codes = [
+    String(anyErr?.code || "").trim().toUpperCase(),
+    String(anyErr?.cause?.code || "").trim().toUpperCase(),
+  ].filter(Boolean);
+  if (codes.some((c) => TRANSIENT_LMS_NET_ERROR_CODES.has(c))) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH)\b|socket hang up|TLS socket disconnected|Client network socket disconnected|Quá thời gian chờ/i.test(
+    msg
+  );
+}
+
+export function isGraphqlMutationQuery(query: string): boolean {
+  const src = String(query || "");
+  const len = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let prevTopBoundary = true;
+
+  while (i < len) {
+    const ch = src[i];
+    // Skip GraphQL ignored tokens: whitespace, BOM, insignificant commas
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === "\uFEFF" ||
+      ch === ","
+    ) {
+      i++;
+      continue;
+    }
+    // Comment (# to end of line) — only outside strings
+    if (ch === "#") {
+      while (i < len && src[i] !== "\n" && src[i] !== "\r") i++;
+      continue;
+    }
+    // Block string ("""..."""), honoring escaped \"""
+    if (ch === '"' && src[i + 1] === '"' && src[i + 2] === '"') {
+      i += 3;
+      while (i < len) {
+        if (
+          src[i] === "\\" &&
+          src[i + 1] === '"' &&
+          src[i + 2] === '"' &&
+          src[i + 3] === '"'
+        ) {
+          i += 4;
+          continue;
+        }
+        if (src[i] === '"' && src[i + 1] === '"' && src[i + 2] === '"') {
+          i += 3;
+          break;
+        }
+        i++;
+      }
+      if (braceDepth === 0 && parenDepth === 0) prevTopBoundary = false;
+      continue;
+    }
+    // Regular string literal ("...")
+    if (ch === '"') {
+      i++;
+      while (i < len) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"' || src[i] === "\n" || src[i] === "\r") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      if (braceDepth === 0 && parenDepth === 0) prevTopBoundary = false;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      if (braceDepth === 0 && parenDepth === 0) prevTopBoundary = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth--;
+      i++;
+      continue;
+    }
+    // GraphQL Name token: /[_A-Za-z][_0-9A-Za-z]*/
+    if (
+      (ch >= "A" && ch <= "Z") ||
+      (ch >= "a" && ch <= "z") ||
+      ch === "_"
+    ) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (
+          (c >= "A" && c <= "Z") ||
+          (c >= "a" && c <= "z") ||
+          (c >= "0" && c <= "9") ||
+          c === "_"
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (braceDepth === 0 && parenDepth === 0) {
+        const word = src.slice(start, i);
+        if (prevTopBoundary && word === "mutation") {
+          return true;
+        }
+        prevTopBoundary = false;
+      }
+      continue;
+    }
+    if (braceDepth === 0 && parenDepth === 0) {
+      prevTopBoundary = false;
+    }
+    i++;
+  }
+  return false;
 }
 
 /**
@@ -370,23 +526,53 @@ export async function mindxNodeHttpRequest(params: {
       return;
     }
 
+    const bareHost = lowerHost.replace(/^\[|\]$/g, "");
+    const isLoopbackHost =
+      bareHost === "localhost" ||
+      bareHost === "127.0.0.1" ||
+      bareHost === "::1";
+    const shouldForceIpv4 =
+      !needsMindxDns && !isLoopbackHost && net.isIPv6(bareHost) === false;
+
+    const finalHeaders: Record<string, string> = {
+      Host: parsed.host,
+      ...headers,
+    };
+    if (params.body !== undefined && params.body !== null) {
+      const hasContentLength = Object.keys(finalHeaders).some(
+        (k) => k.toLowerCase() === "content-length"
+      );
+      const hasTransferEncoding = Object.keys(finalHeaders).some(
+        (k) => k.toLowerCase() === "transfer-encoding"
+      );
+      if (!hasContentLength && !hasTransferEncoding) {
+        const byteLen = Buffer.isBuffer(params.body)
+          ? params.body.byteLength
+          : Buffer.byteLength(String(params.body), "utf8");
+        finalHeaders["Content-Length"] = String(byteLen);
+      }
+    }
+
     const reqOptions: https.RequestOptions = {
       protocol: parsed.protocol,
       hostname: parsed.hostname,
       port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
       path: `${parsed.pathname}${parsed.search}`,
       method,
-      headers: {
-        Host: parsed.host,
-        ...headers,
-      },
+      // Fresh socket avoids Node's default keepAlive globalAgent handing back stale closed LMS sockets (read ECONNRESET).
+      agent: false,
+      headers: finalHeaders,
       ...(isHttps
         ? {
             servername: parsed.hostname,
             rejectUnauthorized: true,
           }
         : {}),
-      ...(needsMindxDns ? { lookup: createMindxDnsLookup(ips) as any } : {}),
+      ...(needsMindxDns
+        ? { lookup: createMindxDnsLookup(ips) as any }
+        : shouldForceIpv4
+          ? { family: 4 }
+          : {}),
     };
 
     const transportModule = isHttps ? https : http;
@@ -1010,16 +1196,32 @@ export class LmsHttpClient {
         refresh_token: cached.refreshToken,
       }).toString();
 
-      const resp = await mindxNodeHttpRequest({
-        url: tokenUrl,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
-        },
-        body: bodyStr,
-        timeoutMs: 15000,
-      });
+      let resp!: LmsHttpTransportResponse;
+      const maxRefreshAttempts = 2;
+      for (let attemptIdx = 0; attemptIdx < maxRefreshAttempts; attemptIdx++) {
+        try {
+          resp = await mindxNodeHttpRequest({
+            url: tokenUrl,
+            method: "POST",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              Accept: "application/json",
+            },
+            body: bodyStr,
+            timeoutMs: 15000,
+          });
+          break;
+        } catch (netErr) {
+          if (
+            attemptIdx + 1 >= maxRefreshAttempts ||
+            !isTransientLmsNetworkError(netErr)
+          ) {
+            throw netErr;
+          }
+          const retryDelayMs = globalForLmsHttp.__mindxLmsHttpTransportForTest ? 10 : 400;
+          await paceLmsBatchRequest(retryDelayMs);
+        }
+      }
 
       const parsed = (() => {
         try {
@@ -1333,6 +1535,8 @@ export class LmsHttpClient {
       tokenRec.firebaseApiKey,
     ];
 
+    const allowTransientRetry = !isGraphqlMutationQuery(params.query);
+
     const executeWithToken = async (rec: CachedLmsFirebaseToken) => {
       activeSecrets.push(rec.idToken, rec.refreshToken, rec.firebaseApiKey);
       const bodyStr = JSON.stringify({
@@ -1340,18 +1544,38 @@ export class LmsHttpClient {
         ...(params.variables !== undefined ? { variables: params.variables } : {}),
         ...(params.operationName ? { operationName: params.operationName } : {}),
       });
-      const resp = await mindxNodeHttpRequest({
-        url: this.lmsApiUrl,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          authorization: rec.idToken,
-          "Content-Language": "vi",
-        },
-        body: bodyStr,
-        timeoutMs: params.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
-      });
+      const maxTransportAttempts = allowTransientRetry ? 3 : 1;
+      let resp!: LmsHttpTransportResponse;
+      for (let attemptIdx = 0; attemptIdx < maxTransportAttempts; attemptIdx++) {
+        try {
+          resp = await mindxNodeHttpRequest({
+            url: this.lmsApiUrl,
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              authorization: rec.idToken,
+              "Content-Language": "vi",
+            },
+            body: bodyStr,
+            timeoutMs: params.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+          });
+          break;
+        } catch (netErr) {
+          if (
+            attemptIdx + 1 >= maxTransportAttempts ||
+            !isTransientLmsNetworkError(netErr)
+          ) {
+            throw netErr;
+          }
+          const retryDelayMs = globalForLmsHttp.__mindxLmsHttpTransportForTest
+            ? 10
+            : attemptIdx === 0
+              ? 400
+              : 1000;
+          await paceLmsBatchRequest(retryDelayMs);
+        }
+      }
       let parsed: any = null;
       try {
         parsed = JSON.parse(resp.body.toString("utf8"));

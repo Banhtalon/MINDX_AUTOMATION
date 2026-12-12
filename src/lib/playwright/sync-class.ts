@@ -3495,12 +3495,110 @@ export class ClassSyncer {
         }
       }
 
-      // Wait for class table rows
-      await page
-        .locator("table tbody tr")
-        .first()
-        .waitFor({ state: "visible", timeout: 15000 })
-        .catch(() => {});
+      // Wait for class table rows (up to 25s for slow Vite/GraphQL hydration; bail fast on login redirect or load error)
+      const targetLmsHost = parseUrlParts(config.lmsUrl).hostname || "lms.mindx.edu.vn";
+      const waitForClassTableRows = async (maxWaitMs: number): Promise<boolean> => {
+        const ticks = Math.max(1, Math.ceil(maxWaitMs / 500));
+        for (let tick = 0; tick < ticks; tick++) {
+          safeEnsureQueueNotStoppedSync();
+          if (classListApiError) return false;
+          if (isLoginHostOrPath(page.url(), targetLmsHost)) return false;
+          const hasRow = await page
+            .locator("table tbody tr")
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (hasRow) return true;
+          const loadState = await page
+            .evaluate(() => {
+              const bodyText = (
+                document.body?.innerText ||
+                document.body?.textContent ||
+                ""
+              )
+                .replace(/\s+/g, " ")
+                .trim();
+              const hasLoadError =
+                /\b(unable to load|failed to load|error loading|try again|something went wrong|network error|bad gateway|service unavailable)\b/i.test(
+                  bodyText
+                );
+              const hasSpinner = Boolean(
+                document.querySelector(
+                  '.MuiCircularProgress-root, .ant-spin-spinning, [role="progressbar"], [aria-busy="true"]'
+                )
+              );
+              return { hasLoadError, hasSpinner };
+            })
+            .catch(() => ({ hasLoadError: false, hasSpinner: false }));
+          if (loadState.hasLoadError && !loadState.hasSpinner) {
+            return false;
+          }
+          await page.waitForTimeout(500);
+        }
+        return await page
+          .locator("table tbody tr")
+          .first()
+          .isVisible()
+          .catch(() => false);
+      };
+
+      const initialRowsReady = await waitForClassTableRows(25000);
+      if (!initialRowsReady && isLoginHostOrPath(page.url(), targetLmsHost)) {
+        throw new Error(
+          "Phiên đăng nhập MindX LMS đã hết hạn hoặc bị chuyển về trang đăng nhập."
+        );
+      }
+      if (!initialRowsReady && !classListApiError) {
+        const preReloadState = await page
+          .evaluate(() => {
+            const bodyText = (
+              document.body?.innerText ||
+              document.body?.textContent ||
+              ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+            const hasLoadError =
+              /\b(unable to load|failed to load|error loading|try again|something went wrong|network error|bad gateway|service unavailable)\b/i.test(
+                bodyText
+              );
+            const table = document.querySelector("table");
+            const tableText = (table?.innerText || table?.textContent || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            const isEmptyMsg = /\b(no classes|no data|no results|no records|không có lớp|chưa có lớp|không có dữ liệu)\b/i.test(
+              tableText
+            );
+            return { hasLoadError, isEmptyMsg };
+          })
+          .catch(() => ({ hasLoadError: false, isEmptyMsg: false }));
+
+        if (
+          !preReloadState.hasLoadError &&
+          !preReloadState.isEmptyMsg &&
+          /^https?:\/\//i.test(page.url()) &&
+          !isLoginHostOrPath(page.url(), targetLmsHost)
+        ) {
+          safeEnsureQueueNotStoppedSync();
+          // One clean reload of /admin/classes recovers stalled/blank SPA tabs without mutating cache.
+          const baseLmsUrl = config.lmsUrl
+            .replace(/\/+$/, "")
+            .replace(/\/(admin\/)?(classes|class|dashboard)$/i, "");
+          await page
+            .goto(`${baseLmsUrl}/admin/classes`, {
+              waitUntil: "domcontentloaded",
+              timeout: 25000,
+            })
+            .catch(() => {});
+          await interceptor.dismissForbiddenToast();
+          const reloadedRowsReady = await waitForClassTableRows(20000);
+          if (!reloadedRowsReady && isLoginHostOrPath(page.url(), targetLmsHost)) {
+            throw new Error(
+              "Phiên đăng nhập MindX LMS đã hết hạn hoặc bị chuyển về trang đăng nhập."
+            );
+          }
+        }
+      }
       await page.waitForTimeout(800);
 
       const collectedMap = new Map<string, RunningClassItem>();

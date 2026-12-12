@@ -1,5 +1,24 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.16+] - 2026-12-12
+> **Bản vá Nóng Chống Đứt Kết Nối `read ECONNRESET` / Treo IPv6 Gia Hạn Phiên LMS, Chống Cắt Ngang Đăng Nhập SSO & Tự Phục Hồi Bảng Lớp `/admin/classes` — Đạt Kiểm Định Độc Lập `LMS Connection & Auth Fix Auditor` Round 2 (`VERDICT: GO`, đóng trọn `4/4` phát hiện Round 1 `P1-01`/`P2-01`/`P2-02`/`P3-01`, `0` lỗi mở, `tsc --noEmit --incremental false` + trọn bộ kiểm thử hồi quy & probe đối kháng cô lập `os.tmpdir()` PASS).**
+
+### 🌐 Gia cố tầng kết nối MindX LMS thuần Node (`src/lib/lms/lms-http-client.ts`)
+- **Chấm dứt `read ECONNRESET` từ socket Keep-Alive cũ & treo IPv6 dưới Cloudflare WARP:**
+  - Truyền `agent: false` trên `mindxNodeHttpRequest` để không dùng lại socket giữ kết nối đã bị máy chủ LMS đóng ngầm; tự tính `Content-Length` chuẩn byte UTF-8 (chỉ khi caller không đặt `Content-Length` và không đặt `Transfer-Encoding` — tuân thủ RFC 9112 §6.1).
+  - Bật `family: 4` cho các host bên ngoài không thuộc `*.mindx.edu.vn` (như `securetoken.googleapis.com` — bảo toàn loopback & IPv6 literal), giúp gia hạn phiên Firebase nhanh ổn định (`~1–3s` thay vì kẹt `10–14s` trên IPv6).
+- **Tự thử lại an toàn cho truy vấn Đọc & Gia hạn phiên, khóa tuyệt đối không retry lệnh Ghi (`mutation`):**
+  - Xuất `isTransientLmsNetworkError` (nhận diện `ECONNRESET`/`ETIMEDOUT`/`EPIPE`/`socket hang up`/timeout, bỏ qua `QUEUE_STOPPED`) và bộ lexer GraphQL 1 lượt `isGraphqlMutationQuery` (bỏ qua whitespace/BOM/`,`, bỏ comment `#` ngoài chuỗi, đọc chuẩn block string `"""..."""` kể cả `\"""` và chuỗi `"..."`, theo dõi `braceDepth`/`parenDepth`/`prevTopBoundary`).
+  - Tự động thử lại tối đa `2` lần cho `refreshFirebaseIdToken` và `3` lần cho truy vấn đọc trong `LmsHttpClient.gql`, trong khi mọi `mutation` giữ nguyên `1` lần duy nhất để tuyệt đối không ghi đúp.
+
+### 🔐 Chống cắt ngang SSO & Tự phục hồi bảng lớp Playwright dự phòng (`src/lib/playwright/auth.ts`, `src/lib/playwright/sync-class.ts`)
+- **`src/lib/playwright/auth.ts`:** Bổ sung `skipNavigation`/`maxPollAttempts` vào `AuthOptions` & `checkAuthStatus`; vòng chờ sau khi gửi form đăng nhập giữ `skipNavigation: true` để không bao giờ gọi `page.goto()` cắt ngang luồng chuyển hướng `base.mindx.edu.vn` (chỉ thử điều hướng dự phòng 1 lần duy nhất tại `attempt === 10`), tăng ngưỡng chờ render form `base.mindx.edu.vn/login` (`15s → 25s`) & hydration Vite LMS (`12 → 24` lượt), đồng thời kiểm tra `ensureQueueNotStopped()` trong vòng poll và không chụp `debug_auth_*.png` khi bấm Stop Bot.
+- **`src/lib/playwright/sync-class.ts`:** Nâng cấp `fetchRunningClasses` nhánh Playwright dự phòng bằng `waitForClassTableRows(25000)` thoát sớm ngay khi gặp lỗi tải hoặc bị chuyển hướng về trang đăng nhập (`isLoginHostOrPath`), chỉ tự tải lại `/admin/classes` tối đa `1` lần khi gặp tab trắng/treo, và báo rõ lỗi phiên đăng nhập hết hạn trong khi bảo toàn `100%` bộ nhớ đệm `running_classes.json`.
+
+### 🧪 Kiểm thử & Đồ thị (`scripts/test-lms-http-client-phase1.ts`)
+- Bổ sung nhóm kiểm thử `[P1-08]` (bao phủ `isTransientLmsNetworkError`, bộ lexer `isGraphqlMutationQuery` cả các ca đối kháng Round 1, `Transfer-Encoding: chunked` RFC 9112, retry đọc vs không retry `mutation`, retry `refreshFirebaseIdToken`, `checkAuthStatus(skipNavigation)` + `QUEUE_STOPPED`, và 4 kịch bản Playwright fallback reload/load-error/empty/login-redirect).
+- PASS trọn bộ: `tsc --noEmit --incremental false`, `test-lms-http-client-phase1`, `test-workflow-streamline-stage1`, `test-admin-center-v350`, `test-lms-reliability-v280` (TEMP DB), `test-homework-grade-api-v3910`, kiểm định độc lập Round 2 (`VERDICT: GO`, `21/21` vector đối kháng), xác minh sống `API thuần` toàn bộ các lớp, và `graphify update .` offline.
+
 ## [v3.9.16] - 2026-12-12
 > **Xem Code Giám Khảo (`</> Xem code`) & Cập Nhật Nhanh Sát Giờ Thi Trên `/demo-day` — Đạt Kiểm Định Độc Lập `Demo Day v3.9.16 Auditor` Round 2 (`VERDICT: GO`, đóng trọn `5/5` P2 & `2/2` P3 Round 1, `0` lỗi P0/P1/P2 mở, `5/5` bộ kiểm thử + `tsc --noEmit --incremental false` + probe đối kháng cô lập `os.tmpdir()` PASS).**
 

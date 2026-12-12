@@ -13,6 +13,10 @@ export type LmsAuthRole = "TEACHER" | "ADMIN";
 
 export interface AuthOptions {
   role?: LmsAuthRole;
+  /** Inspect current page without calling page.goto() so in-flight SSO callbacks are never aborted. */
+  skipNavigation?: boolean;
+  /** Override SPA hydration poll attempts (500ms each). */
+  maxPollAttempts?: number;
 }
 
 export interface AuthStatusResult {
@@ -535,14 +539,24 @@ export class AuthService {
         }
       }
 
-      // Navigate to target system if not currently on targetHost
-      if (currentParts.hostname !== targetHost || isLoginHostOrPath(currentUrl, targetHost)) {
+      // Navigate to target system if not currently on targetHost (skip while awaiting an in-flight SSO redirect)
+      if (
+        !options?.skipNavigation &&
+        (currentParts.hostname !== targetHost || isLoginHostOrPath(currentUrl, targetHost))
+      ) {
         await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
         await page.waitForTimeout(1000);
       }
 
-      // Poll up to 12 times (6s) to let client-side SPA session checks / SSO redirects settle
-      for (let attempt = 0; attempt < 12; attempt++) {
+      // Poll to let client-side SPA session checks / Vite chunks / SSO redirects settle
+      const maxPollAttempts =
+        typeof options?.maxPollAttempts === "number" && options.maxPollAttempts > 0
+          ? Math.floor(options.maxPollAttempts)
+          : system === "LMS"
+            ? 24
+            : 12;
+      for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
+        ensureQueueNotStopped();
         const activeUrl = page.url();
         const { hostname } = parseUrlParts(activeUrl);
 
@@ -626,7 +640,11 @@ export class AuthService {
         username,
         role,
       };
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/QUEUE_STOPPED/i.test(msg)) {
+        throw err;
+      }
       return {
         system,
         isAuthenticated: false,
@@ -770,7 +788,7 @@ export class AuthService {
 
       const fillAndSubmit = async (loginUser: string) => {
         const usernameInput = page.locator(userInputSelector).first();
-        await usernameInput.waitFor({ state: "visible", timeout: 15000 });
+        await usernameInput.waitFor({ state: "visible", timeout: 25000 });
         await usernameInput.click({ force: true }).catch(() => {});
         await usernameInput.fill("");
         await usernameInput.fill(loginUser);
@@ -778,7 +796,7 @@ export class AuthService {
           await usernameInput.pressSequentially(loginUser, { delay: 15 });
         }
 
-        await passwordInput.waitFor({ state: "visible", timeout: 15000 });
+        await passwordInput.waitFor({ state: "visible", timeout: 25000 });
         await passwordInput.click({ force: true }).catch(() => {});
         await passwordInput.fill("");
         await passwordInput.fill(password);
@@ -829,10 +847,16 @@ export class AuthService {
       const fastErr = await checkSsoErrorWithRetry();
       if (fastErr) return fastErr;
 
-      // Wait for SSO navigation / redirect and indicator (up to 16s)
-      for (let attempt = 0; attempt < 8; attempt++) {
+      // Wait for SSO navigation / redirect and SPA hydration (up to ~55s worst-case) without aborting in-flight redirects
+      for (let attempt = 0; attempt < 15; attempt++) {
+        ensureQueueNotStopped();
         await page.waitForTimeout(1800);
-        const postStatus = await this.checkAuthStatus(system, { role });
+        const allowSingleFallbackGoto = attempt === 10;
+        const postStatus = await this.checkAuthStatus(system, {
+          role,
+          skipNavigation: !allowSingleFallbackGoto,
+          maxPollAttempts: 4,
+        });
         if (postStatus.isAuthenticated) {
           if (system === "LMS") {
             const detected =
@@ -863,11 +887,18 @@ export class AuthService {
         message: `Đã gửi form đăng nhập ${system} nhưng chưa phát hiện phiên thành công. Vui lòng kiểm tra lại tài khoản.`,
       };
     } catch (err) {
+      const errMsg = sanitizeErrorMessage(err);
+      if (/QUEUE_STOPPED/i.test(errMsg)) {
+        return {
+          success: false,
+          message: errMsg,
+        };
+      }
       await page.screenshot({ path: `data/debug_auth_${system}_failed.png` }).catch(() => {});
       return {
         success: false,
         message: redactSecrets(
-          `Lỗi đăng nhập ${system} (URL: ${page.url()}): ${sanitizeErrorMessage(err)}`
+          `Lỗi đăng nhập ${system} (URL: ${page.url()}): ${errMsg}`
         ),
       };
     }
