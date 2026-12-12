@@ -96,6 +96,7 @@ const g = globalThis as unknown as {
   __mindxDemoLaunchCooldowns?: Map<string, number>;
   __mindxDemoDryRunLog?: DryRunLaunchRecord[];
   __mindxDemoGameMakerExe?: string | null;
+  __mindxDemoVsCodeExe?: string | null;
 };
 
 function getActiveProcsMap(): Map<number, ActiveDemoProcInfo> {
@@ -303,7 +304,7 @@ export function stopActiveDemoProcesses(): {
   };
 }
 
-function resolveGameMakerExecutable(): string | null {
+export function resolveGameMakerExecutable(): string | null {
   if (g.__mindxDemoGameMakerExe !== undefined) {
     return g.__mindxDemoGameMakerExe;
   }
@@ -354,6 +355,240 @@ function resolveGameMakerExecutable(): string | null {
 
   g.__mindxDemoGameMakerExe = null;
   return null;
+}
+
+export function resolveVsCodeExecutable(): string | null {
+  if (g.__mindxDemoVsCodeExe !== undefined) {
+    if (!g.__mindxDemoVsCodeExe || fs.existsSync(g.__mindxDemoVsCodeExe)) {
+      return g.__mindxDemoVsCodeExe;
+    }
+    g.__mindxDemoVsCodeExe = undefined;
+  }
+
+  if (process.platform === "win32") {
+    const candidates = [
+      path.join(
+        process.env.LOCALAPPDATA || "",
+        "Programs",
+        "Microsoft VS Code",
+        "Code.exe"
+      ),
+      "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+      "C:\\Program Files (x86)\\Microsoft VS Code\\Code.exe",
+    ];
+    for (const cand of candidates) {
+      if (cand && fs.existsSync(cand)) {
+        g.__mindxDemoVsCodeExe = cand;
+        return cand;
+      }
+    }
+
+    try {
+      const res = spawnSync("where", ["code.exe"], {
+        encoding: "utf8",
+        windowsHide: true,
+        shell: false,
+        timeout: 3000,
+      });
+      if (res.status === 0 && res.stdout) {
+        const firstLine = res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.toLowerCase().endsWith(".exe") && fs.existsSync(l));
+        if (firstLine) {
+          g.__mindxDemoVsCodeExe = firstLine;
+          return firstLine;
+        }
+      }
+    } catch {
+      // Ignore PATH probe error
+    }
+  } else {
+    try {
+      const res = spawnSync("which", ["code"], {
+        encoding: "utf8",
+        shell: false,
+        timeout: 3000,
+      });
+      if (res.status === 0 && res.stdout) {
+        const firstLine = res.stdout.split(/\r?\n/)[0]?.trim();
+        if (firstLine && fs.existsSync(firstLine)) {
+          g.__mindxDemoVsCodeExe = firstLine;
+          return firstLine;
+        }
+      }
+    } catch {
+      // Ignore PATH probe error
+    }
+  }
+
+  g.__mindxDemoVsCodeExe = null;
+  return null;
+}
+
+function resolveSafeStudentDirectoryStrict(studentRootDir: string): string {
+  const rawRoot = String(studentRootDir || "").trim();
+  if (!rawRoot || rawRoot.includes("\0")) {
+    throw new Error("Thiếu đường dẫn thư mục bài làm của học sinh.");
+  }
+  const safeRoot = assertPathAllowed(rawRoot);
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(safeRoot);
+  } catch {
+    throw new Error("Không tìm thấy thư mục bài làm của học sinh.");
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error("Thư mục học sinh không hợp lệ hoặc là symlink.");
+  }
+  return fs.realpathSync(safeRoot);
+}
+
+export function openProjectInVsCode(params: {
+  classId: string;
+  studentId: string;
+  studentRootDir: string;
+  entryRelPath?: string;
+  strictEntryRelPath?: boolean;
+  stagedZipRelPath?: string;
+}): DemoLaunchResult {
+  const safeRoot = resolveSafeStudentDirectoryStrict(params.studentRootDir);
+  let openDir = safeRoot;
+  let openFile: string | undefined;
+
+  if (params.strictEntryRelPath && params.entryRelPath) {
+    // Explicit caller-supplied relPath MUST fail-closed on traversal / symlink / sensitive file
+    openFile = resolveSafeStudentFile(safeRoot, params.entryRelPath);
+  }
+
+  if (params.stagedZipRelPath) {
+    const staged = stageZipArchiveToTemp({
+      classId: params.classId,
+      studentId: params.studentId,
+      studentRootDir: safeRoot,
+      relPath: params.stagedZipRelPath,
+    });
+    openDir = staged.stagedDir;
+  } else if (!params.strictEntryRelPath && params.entryRelPath) {
+    try {
+      openFile = resolveSafeStudentFile(safeRoot, params.entryRelPath);
+    } catch {
+      openFile = undefined;
+    }
+  }
+
+  if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_CODE_VSCODE")) {
+    return {
+      ok: true,
+      debounced: true,
+      message: "✓ Đang mở VS Code",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (isDryRunMode()) {
+    pushDryRunRecord({
+      timestamp: new Date().toISOString(),
+      action: "OPEN_CODE_VSCODE",
+      classId: params.classId,
+      studentId: params.studentId,
+      filePath: openFile || openDir,
+    });
+    return {
+      ok: true,
+      dryRun: true,
+      message: "✓ Đã mở dự án bằng VS Code",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  const vsCodeExe = resolveVsCodeExecutable();
+  if (!vsCodeExe) {
+    return {
+      ok: false,
+      error: "Không tìm thấy phần mềm VS Code trên máy. Thầy có thể xem code trực tiếp trên trình duyệt hoặc bấm Mở thư mục.",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  const args = ["--new-window", openDir];
+  if (openFile) {
+    args.push(openFile);
+  }
+  const child = spawn(vsCodeExe, args, {
+    cwd: openDir,
+    env: buildSanitizedChildEnv(),
+    detached: true,
+    stdio: "ignore",
+    windowsHide: false,
+    shell: false,
+  });
+  child.on("error", () => {
+    // Prevent unhandled 'error' event from crashing Next.js if Code.exe moves/disappears
+    g.__mindxDemoVsCodeExe = undefined;
+  });
+  child.unref();
+
+  return {
+    ok: true,
+    message: "✓ Đã mở dự án bằng VS Code",
+    activeProcessCount: getActiveDemoProcessCount(),
+  };
+}
+
+export function openStudentFolderInExplorer(params: {
+  classId: string;
+  studentId: string;
+  studentRootDir: string;
+}): DemoLaunchResult {
+  const safeDir = resolveSafeStudentDirectoryStrict(params.studentRootDir);
+
+  if (checkAndRecordCooldown(params.classId, params.studentId, "OPEN_STUDENT_FOLDER")) {
+    return {
+      ok: true,
+      debounced: true,
+      message: "✓ Đang mở thư mục",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (isDryRunMode()) {
+    pushDryRunRecord({
+      timestamp: new Date().toISOString(),
+      action: "OPEN_STUDENT_FOLDER",
+      classId: params.classId,
+      studentId: params.studentId,
+      filePath: safeDir,
+    });
+    return {
+      ok: true,
+      dryRun: true,
+      message: "✓ Đã mở thư mục bài làm",
+      activeProcessCount: getActiveDemoProcessCount(),
+    };
+  }
+
+  if (process.platform === "win32") {
+    const child = spawn("explorer.exe", [safeDir], {
+      env: buildSanitizedChildEnv(),
+      detached: true,
+      stdio: "ignore",
+      windowsHide: false,
+      shell: false,
+    });
+    child.on("error", () => {
+      // Prevent unhandled async spawn error from crashing server process
+    });
+    child.unref();
+  } else {
+    spawnWindowsShellOpen(safeDir);
+  }
+
+  return {
+    ok: true,
+    message: "✓ Đã mở thư mục bài làm",
+    activeProcessCount: getActiveDemoProcessCount(),
+  };
 }
 
 function copyProjectTreeSafe(srcDir: string, destDir: string): void {

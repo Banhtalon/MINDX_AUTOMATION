@@ -1343,6 +1343,22 @@ async function buildInspectedStudentsForClass(
 
     const projectTitle = cleanDemoProjectTitle(rawTitle, stu.fullName);
     const displayTrack = inferDisplayTrackCategory(classTrack, product.kind);
+    const hasCodeViewer = Boolean(
+      studentRootDir ||
+        entryOptions.some(
+          (o) =>
+            o.kind === "SCRATCH_ONLINE" ||
+            o.kind === "SCRATCH_SB3" ||
+            o.kind === "GAMEMAKER_YYZ" ||
+            o.kind === "GAMEMAKER_YYP" ||
+            o.kind === "GAMEMAKER_LOCAL_WASM" ||
+            o.kind === "PYTHON" ||
+            o.kind === "PYTHON_STREAMLIT" ||
+            o.kind === "PYTHON_WEB" ||
+            o.kind === "PYTHON_CONSOLE" ||
+            o.kind === "WEB_LOCAL"
+        )
+    );
 
     targets.push({
       studentId: stu.studentId,
@@ -1371,6 +1387,7 @@ async function buildInspectedStudentsForClass(
           scanned.yyzFiles.length > 0 || scanned.yypFiles.length > 0,
         ...(localFallbackProduct ? { localFallbackProduct } : {}),
         hasLocalGameMakerWasmCache,
+        hasCodeViewer,
         ...(galleryImages.length > 0 ? { galleryImages } : {}),
         ...(slidePreviewUrl ? { slidePreviewUrl } : {}),
       },

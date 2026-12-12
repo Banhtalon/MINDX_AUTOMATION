@@ -2246,6 +2246,59 @@ html[data-theme="dark"] .dd-timer-expired {
   color: #fee2e2;
 }
 
+/* Demo Day Projector Code Viewer (WCAG AA >= 5.1:1 Light & Dark) */
+.dd-code-surface {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+html[data-theme="dark"] .dd-code-surface {
+  background-color: #0b1224;
+  color: #f8fafc;
+}
+.dd-code-gutter {
+  color: #475569;
+  user-select: none;
+}
+html[data-theme="dark"] .dd-code-gutter {
+  color: #94a3b8;
+}
+.dd-code-text {
+  color: #0f172a;
+}
+html[data-theme="dark"] .dd-code-text {
+  color: #f8fafc;
+}
+.dd-code-tok-keyword {
+  color: #1d4ed8;
+  font-weight: 700;
+}
+html[data-theme="dark"] .dd-code-tok-keyword {
+  color: #93c5fd;
+  font-weight: 700;
+}
+.dd-code-tok-string {
+  color: #15803d;
+}
+html[data-theme="dark"] .dd-code-tok-string {
+  color: #86efac;
+}
+.dd-code-tok-comment {
+  color: #475569;
+  font-style: italic;
+}
+html[data-theme="dark"] .dd-code-tok-comment {
+  color: #cbd5e1;
+  font-style: italic;
+}
+.dd-code-tok-number {
+  color: #9a3412;
+  font-weight: 600;
+}
+html[data-theme="dark"] .dd-code-tok-number {
+  color: #fdba74;
+  font-weight: 600;
+}
+
 
 
 

@@ -28,7 +28,20 @@ export interface DemoPreflightReport {
   message: string;
 }
 
+export interface DemoPortalQuickStatus {
+  isRunning: boolean;
+  stateVersion: number;
+  classId: string;
+  primaryShareUrl: string;
+  publicTunnelUrl: string | null;
+  lanUrl: string;
+  localUrl: string;
+  tunnelStatus: "STOPPED" | "STARTING" | "READY" | "LAN_ONLY";
+  submissionsCount: number;
+}
+
 interface DemoPrepViewProps {
+  classId: string;
   students: DemoDayStudentItem[];
   demoSheetUrl: string;
   hasAnyGameMakerProject: boolean;
@@ -37,10 +50,15 @@ interface DemoPrepViewProps {
   preflightReport: DemoPreflightReport | null;
   preflightBusy: "check" | "prep" | "install" | null;
   preflightOpen: boolean;
+  portalStatus: DemoPortalQuickStatus | null;
+  portalBusy: boolean;
+  refreshingStudentId: string | null;
   onPreflightOpenChange: (open: boolean) => void;
   onPreflightCheck: () => void;
   onPreflightPrep: () => void;
   onInstallPythonDeps: (packages: string[]) => void;
+  onTogglePortal: () => void;
+  onQuickRefreshStudent: (studentId: string) => void;
   onMoveOrder: (index: number, delta: -1 | 1) => void;
   onToggleExcluded: (studentId: string, nextExcluded: boolean) => void;
   onSaveSlideUrl: (studentId: string, slideUrl: string) => void;
@@ -60,6 +78,7 @@ function formatOfficeEngineLabel(
 }
 
 export function DemoPrepView({
+  classId,
   students,
   demoSheetUrl,
   hasAnyGameMakerProject,
@@ -68,10 +87,15 @@ export function DemoPrepView({
   preflightReport,
   preflightBusy,
   preflightOpen,
+  portalStatus,
+  portalBusy,
+  refreshingStudentId,
   onPreflightOpenChange,
   onPreflightCheck,
   onPreflightPrep,
   onInstallPythonDeps,
+  onTogglePortal,
+  onQuickRefreshStudent,
   onMoveOrder,
   onToggleExcluded,
   onSaveSlideUrl,
@@ -83,13 +107,38 @@ export function DemoPrepView({
 }: DemoPrepViewProps) {
   const [slideDrafts, setSlideDrafts] = useState<Record<string, string>>({});
   const [editingSlideIds, setEditingSlideIds] = useState<Record<string, boolean>>({});
+  const [showPortalQr, setShowPortalQr] = useState<boolean>(false);
+  const [copiedPortalUrl, setCopiedPortalUrl] = useState<boolean>(false);
 
   const presentStudents = students.filter((s) => !s.excluded);
   const readyCount = presentStudents.filter(
     (s) => s.slide.kind !== "MISSING" && s.product.kind !== "MISSING"
   ).length;
   const missingPackages = preflightReport?.missingAllowlistedPackages || [];
-  const isAnyBusy = busy || preppingGm || Boolean(preflightBusy);
+  const isAnyBusy =
+    busy || preppingGm || Boolean(preflightBusy) || Boolean(refreshingStudentId);
+  const isPortalRunningForClass = Boolean(
+    portalStatus?.isRunning &&
+      (!portalStatus.classId ||
+        portalStatus.classId.toUpperCase() === classId.toUpperCase())
+  );
+  const portalShareUrl =
+    portalStatus?.publicTunnelUrl ||
+    portalStatus?.primaryShareUrl ||
+    portalStatus?.lanUrl ||
+    portalStatus?.localUrl ||
+    "";
+
+  const handleCopyPortalLink = () => {
+    if (!portalShareUrl) return;
+    navigator.clipboard
+      ?.writeText(portalShareUrl)
+      .then(() => {
+        setCopiedPortalUrl(true);
+        setTimeout(() => setCopiedPortalUrl(false), 1800);
+      })
+      .catch(() => {});
+  };
 
   const commitSlideSave = (studentId: string) => {
     const val = String(slideDrafts[studentId] || "").trim();
@@ -117,6 +166,25 @@ export function DemoPrepView({
         </span>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="dd-portal-toggle-btn"
+            disabled={portalBusy || !classId}
+            onClick={onTogglePortal}
+            title="Mở link / mã QR để học sinh gửi bản sửa bài mới sát giờ thi vào đúng thư mục lớp"
+            className={`${
+              isPortalRunningForClass
+                ? "dd-pill-error"
+                : "neo-btn-yellow mindx-dark-keep"
+            } px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black cursor-pointer disabled:opacity-50 whitespace-nowrap`}
+          >
+            {portalBusy
+              ? "⏳..."
+              : isPortalRunningForClass
+                ? "⏹ Tắt thu bài"
+                : "📡 Thu bài nhanh"}
+          </button>
+
           <button
             type="button"
             data-testid="dd-preflight-check-btn"
@@ -189,6 +257,82 @@ export function DemoPrepView({
           </button>
         </div>
       </div>
+
+      {/* Active Student Upload Portal Strip (shown only when running for this class) */}
+      {isPortalRunningForClass && (
+        <div
+          data-testid="dd-portal-active-bar"
+          className="dd-shell-card rounded-2xl px-4 py-2.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="dd-pill-success px-2.5 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap">
+                🟢 Cổng thu bài đang mở
+              </span>
+              <span className="dd-pill-primary px-2 py-1 rounded-lg text-xs font-extrabold whitespace-nowrap">
+                Đã nhận {portalStatus?.submissionsCount || 0} bài
+              </span>
+              {portalShareUrl && (
+                <a
+                  href={portalShareUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="dd-portal-share-url"
+                  className="text-xs sm:text-sm font-extrabold underline truncate max-w-[320px] dd-title"
+                >
+                  {portalShareUrl}
+                </a>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {portalShareUrl && (
+                <button
+                  type="button"
+                  data-testid="dd-portal-copy-btn"
+                  onClick={handleCopyPortalLink}
+                  className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  {copiedPortalUrl ? "✓ Đã copy" : "📋 Copy link"}
+                </button>
+              )}
+              {portalShareUrl && (
+                <button
+                  type="button"
+                  data-testid="dd-portal-qr-btn"
+                  onClick={() => setShowPortalQr((v) => !v)}
+                  className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  {showPortalQr ? "Ẩn QR" : "📱 Mã QR"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showPortalQr && portalShareUrl && (
+            <div
+              data-testid="dd-portal-qr-box"
+              className="pt-2 border-t dd-divider flex flex-wrap items-center gap-4"
+            >
+              <img
+                src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(
+                  portalShareUrl
+                )}`}
+                alt={`Mã QR nộp bài lớp ${classId}`}
+                className="w-36 h-36 rounded-xl border-2 border-[#0f172a] bg-white p-1.5 shrink-0"
+              />
+              <div className="space-y-1">
+                <div className="text-sm font-extrabold dd-title">
+                  Mã QR gửi bài sửa mới — Lớp {classId}
+                </div>
+                <div className="text-xs font-bold dd-muted">
+                  Học sinh quét mã để gửi bản mới, sau đó thầy bấm &ldquo;🔄 Cập nhật&rdquo; ở dòng bạn đó.
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Collapsible Pre-flight Diagnostics Panel (collapsed by default unless checked or issues found) */}
       <details
@@ -509,7 +653,7 @@ export function DemoPrepView({
                   <button
                     type="button"
                     data-testid={`dd-test-local-${stu.studentId}`}
-                    disabled={busy}
+                    disabled={isAnyBusy}
                     onClick={() => onTestLocalRun(stu)}
                     title="Chạy thử bản dự phòng từ máy"
                     className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
@@ -517,6 +661,19 @@ export function DemoPrepView({
                     💻 Thử máy
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  data-testid={`dd-quick-refresh-${stu.studentId}`}
+                  disabled={isAnyBusy || !stu.hasFolder}
+                  onClick={() => onQuickRefreshStudent(stu.studentId)}
+                  title="Quét lại file vừa sửa & đẩy nhanh GX.games (giữ nguyên link cũ) hoặc làm mới bản chạy máy"
+                  className="dd-btn-slide px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {refreshingStudentId === stu.studentId
+                    ? "⏳ Đang cập nhật..."
+                    : "🔄 Cập nhật"}
+                </button>
               </div>
             </div>
           );

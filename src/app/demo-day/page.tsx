@@ -7,6 +7,7 @@ import {
   type ClassPickerOption,
 } from "@/components/class-picker";
 import {
+  DemoCodeViewerModal,
   DemoPptxViewerModal,
   DemoPrepView,
   DemoRoboticsGalleryModal,
@@ -14,6 +15,7 @@ import {
   DemoStageView,
   DemoTopBar,
   type DemoMode,
+  type DemoPortalQuickStatus,
   type DemoPreflightReport,
   type DemoStatusPill,
 } from "@/components/demo-day";
@@ -21,8 +23,19 @@ import {
   normalizeOnlineSlidePresentationUrl,
   type DemoDayClassStateResponse,
   type DemoDayStudentItem,
+  type DemoProjectCodePayload,
   type PptxViewerPayload,
 } from "@/lib/demo-day/demo-day-helpers";
+
+interface CodeModalState {
+  isOpen: boolean;
+  studentId: string;
+  studentName: string;
+  projectTitle: string;
+  payload: DemoProjectCodePayload | null;
+  loading: boolean;
+  error: string | null;
+}
 
 interface PptxModalState {
   isOpen: boolean;
@@ -90,6 +103,19 @@ export default function DemoDayPage() {
     projectTitle: "",
     images: [],
   });
+  const [codeModal, setCodeModal] = useState<CodeModalState>({
+    isOpen: false,
+    studentId: "",
+    studentName: "",
+    projectTitle: "",
+    payload: null,
+    loading: false,
+    error: null,
+  });
+  const [openingCodeTool, setOpeningCodeTool] = useState<string | null>(null);
+  const [portalStatus, setPortalStatus] = useState<DemoPortalQuickStatus | null>(null);
+  const [portalBusy, setPortalBusy] = useState(false);
+  const [refreshingStudentId, setRefreshingStudentId] = useState<string | null>(null);
   const [preflightReport, setPreflightReport] =
     useState<DemoPreflightReport | null>(null);
   const [preflightBusy, setPreflightBusy] = useState<
@@ -98,6 +124,9 @@ export default function DemoDayPage() {
   const [preflightOpen, setPreflightOpen] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const codeReqSeqRef = useRef(0);
+  const activeClassIdRef = useRef<string>("");
+  const lastPortalSubSigRef = useRef<string>("");
   const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -197,6 +226,7 @@ export default function DemoDayPage() {
         const resolvedCode = String(loadedData.classId || "")
           .trim()
           .toUpperCase();
+        activeClassIdRef.current = resolvedCode;
         if (resolvedCode) {
           writeSavedClassCode(resolvedCode);
         }
@@ -365,8 +395,11 @@ export default function DemoDayPage() {
       setWheelOpen(false);
       setPptxModal((prev) => ({ ...prev, isOpen: false }));
       setGalleryModal((prev) => ({ ...prev, isOpen: false }));
+      setCodeModal((prev) => ({ ...prev, isOpen: false }));
       setPreflightReport(null);
       setPreflightOpen(false);
+      activeClassIdRef.current = nextClassId.trim().toUpperCase();
+      lastPortalSubSigRef.current = "";
       if ((data?.activeProcessCount || 0) > 0) {
         await callStopProcesses();
       }
@@ -643,6 +676,314 @@ export default function DemoDayPage() {
     },
     [showPill]
   );
+
+  const handleOpenCode = useCallback(
+    async (student: DemoDayStudentItem) => {
+      if (!data?.classId) return;
+      const reqSeq = ++codeReqSeqRef.current;
+      setErrorBanner(null);
+      setLaunchingAction("CODE");
+      setCodeModal({
+        isOpen: true,
+        studentId: student.studentId,
+        studentName: student.fullName,
+        projectTitle: student.projectTitle,
+        payload: null,
+        loading: true,
+        error: null,
+      });
+      try {
+        const res = await fetch("/api/demo-day/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "GET_PROJECT_CODE",
+            classId: data.classId,
+            studentId: student.studentId,
+          }),
+        });
+        const json = await res.json();
+        if (reqSeq !== codeReqSeqRef.current) return;
+        if (!res.ok || !json?.success || !json?.payload) {
+          setCodeModal((prev) => ({
+            ...prev,
+            loading: false,
+            error: json?.error || "Không thể đọc mã nguồn dự án.",
+          }));
+          return;
+        }
+        setCodeModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: null,
+          payload: json.payload as DemoProjectCodePayload,
+        }));
+      } catch (err: unknown) {
+        if (reqSeq !== codeReqSeqRef.current) return;
+        setCodeModal((prev) => ({
+          ...prev,
+          loading: false,
+          error:
+            err instanceof Error ? err.message : "Lỗi kết nối khi đọc mã nguồn.",
+        }));
+      } finally {
+        if (reqSeq === codeReqSeqRef.current) {
+          setLaunchingAction(null);
+        }
+      }
+    },
+    [data?.classId]
+  );
+
+  const handleOpenExternalCodeTool = useCallback(
+    async (
+      toolKey: "VSCODE" | "GM_IDE" | "FOLDER",
+      action: "OPEN_CODE_VSCODE" | "LAUNCH_GAMEMAKER_IDE" | "OPEN_STUDENT_FOLDER"
+    ) => {
+      if (!data?.classId || !codeModal.studentId) return;
+      setOpeningCodeTool(toolKey);
+      setErrorBanner(null);
+      try {
+        const res = await fetch("/api/demo-day/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            classId: data.classId,
+            studentId: codeModal.studentId,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.success) {
+          setErrorBanner(json?.error || "Không thể mở công cụ xem code.");
+          showPill("✕ Lỗi mở công cụ", "error");
+          return;
+        }
+        showPill(json.message || "✓ Đã mở", "success");
+      } catch (err: unknown) {
+        setErrorBanner(
+          err instanceof Error ? err.message : "Lỗi kết nối khi mở công cụ xem code."
+        );
+      } finally {
+        setOpeningCodeTool(null);
+      }
+    },
+    [codeModal.studentId, data?.classId, showPill]
+  );
+
+  const computePortalSubmissionsSig = useCallback((submissions: unknown): string => {
+    if (!Array.isArray(submissions)) return "";
+    return submissions
+      .map((item) => {
+        const rec = item as {
+          studentId?: unknown;
+          submittedAt?: unknown;
+          filesCount?: unknown;
+          totalBytes?: unknown;
+        };
+        return `${String(rec?.studentId || "")}:${String(rec?.submittedAt || "")}:${Number(
+          rec?.filesCount || 0
+        )}:${Number(rec?.totalBytes || 0)}`;
+      })
+      .sort()
+      .join("|");
+  }, []);
+
+  const syncPortalStatus = useCallback(
+    async (targetClassId: string, knownVersion?: number) => {
+      const normTarget = String(targetClassId || "").trim().toUpperCase();
+      if (!normTarget) return;
+      try {
+        const qs = new URLSearchParams({
+          classId: normTarget,
+          sessionNumber: "14",
+        });
+        if (typeof knownVersion === "number") {
+          qs.set("knownStateVersion", String(knownVersion));
+        }
+        const res = await fetch(`/api/spck/student-portal?${qs.toString()}`);
+        const json = await res.json();
+        if (activeClassIdRef.current && activeClassIdRef.current !== normTarget) {
+          return;
+        }
+        if (!res.ok || !json?.success || !json?.portalStatus) return;
+        const ps = json.portalStatus as {
+          isRunning?: boolean;
+          stateVersion?: number;
+          classId?: string;
+          primaryShareUrl?: string;
+          publicTunnelUrl?: string | null;
+          lanUrl?: string;
+          localUrl?: string;
+          tunnelStatus?: "STOPPED" | "STARTING" | "READY" | "LAN_ONLY";
+          submissions?: unknown[];
+        };
+        const subCount = Array.isArray(ps.submissions) ? ps.submissions.length : 0;
+        const subSig = computePortalSubmissionsSig(ps.submissions);
+        const nextStatus: DemoPortalQuickStatus = {
+          isRunning: Boolean(ps.isRunning),
+          stateVersion: Number(ps.stateVersion || 0),
+          classId: String(ps.classId || ""),
+          primaryShareUrl: String(ps.primaryShareUrl || ""),
+          publicTunnelUrl: ps.publicTunnelUrl || null,
+          lanUrl: String(ps.lanUrl || ""),
+          localUrl: String(ps.localUrl || ""),
+          tunnelStatus: ps.tunnelStatus || "STOPPED",
+          submissionsCount: subCount,
+        };
+        setPortalStatus(nextStatus);
+        if (
+          knownVersion !== undefined &&
+          json.unchanged === false &&
+          subSig &&
+          subSig !== lastPortalSubSigRef.current
+        ) {
+          lastPortalSubSigRef.current = subSig;
+          if (!activeClassIdRef.current || activeClassIdRef.current === normTarget) {
+            await loadState(normTarget, false, false);
+            showPill("📥 Đã nhận bài nộp mới!", "success");
+          }
+        } else if (knownVersion === undefined) {
+          lastPortalSubSigRef.current = subSig;
+        }
+      } catch {
+        // Non-fatal portal status check
+      }
+    },
+    [computePortalSubmissionsSig, loadState, showPill]
+  );
+
+  const handleTogglePortal = useCallback(async () => {
+    if (!data?.classId) return;
+    const isRunningForClass = Boolean(
+      portalStatus?.isRunning &&
+        (!portalStatus.classId ||
+          portalStatus.classId.toUpperCase() === data.classId.toUpperCase())
+    );
+    setPortalBusy(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/spck/student-portal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          isRunningForClass
+            ? { action: "stop", classId: data.classId, sessionNumber: 14 }
+            : {
+                action: "start",
+                classId: data.classId,
+                sessionNumber: 14,
+                autoUploadDrive: false,
+                requireTeacherConfirmation: false,
+              }
+        ),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success || !json?.portalStatus) {
+        setErrorBanner(json?.error || "Không thể bật/tắt Cổng Thu Bài Học Sinh.");
+        showPill("✕ Lỗi cổng thu bài", "error");
+        return;
+      }
+      const ps = json.portalStatus;
+      const subCount = Array.isArray(ps.submissions) ? ps.submissions.length : 0;
+      lastPortalSubSigRef.current = computePortalSubmissionsSig(ps.submissions);
+      setPortalStatus({
+        isRunning: Boolean(ps.isRunning),
+        stateVersion: Number(ps.stateVersion || 0),
+        classId: String(ps.classId || ""),
+        primaryShareUrl: String(ps.primaryShareUrl || ""),
+        publicTunnelUrl: ps.publicTunnelUrl || null,
+        lanUrl: String(ps.lanUrl || ""),
+        localUrl: String(ps.localUrl || ""),
+        tunnelStatus: ps.tunnelStatus || "STOPPED",
+        submissionsCount: subCount,
+      });
+      showPill(
+        isRunningForClass ? "✓ Đã tắt cổng thu bài" : "📡 Đã mở cổng thu bài",
+        isRunningForClass ? "warning" : "success"
+      );
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Lỗi kết nối khi mở Cổng Thu Bài."
+      );
+    } finally {
+      setPortalBusy(false);
+    }
+  }, [computePortalSubmissionsSig, data?.classId, portalStatus, showPill]);
+
+  const handleQuickRefreshStudent = useCallback(
+    async (studentId: string) => {
+      if (!data?.classId || !studentId) return;
+      setRefreshingStudentId(studentId);
+      setErrorBanner(null);
+      try {
+        const res = await fetch("/api/demo-day/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "QUICK_REFRESH_STUDENT",
+            classId: data.classId,
+            studentId,
+            syncGxGames: true,
+          }),
+        });
+        const json = await res.json();
+        if (json?.updatedState) {
+          setData(json.updatedState as DemoDayClassStateResponse);
+        }
+        if (!res.ok || !json?.success) {
+          setErrorBanner(
+            json?.error || json?.warning || "Không thể cập nhật nhanh bài học sinh."
+          );
+          showPill("✕ Lỗi cập nhật", "error");
+          return;
+        }
+        if (json?.warning) {
+          showPill(json.message || "⚠️ Đã làm mới (có lưu ý)", "warning");
+        } else {
+          showPill(json.message || "✓ Đã cập nhật xong", "success");
+        }
+      } catch (err: unknown) {
+        setErrorBanner(
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi cập nhật bài học sinh."
+        );
+      } finally {
+        setRefreshingStudentId(null);
+      }
+    },
+    [data?.classId, showPill]
+  );
+
+  // Sync Student Portal status on Prep tab & light 4s poll while portal is actively running
+  useEffect(() => {
+    if (mode !== "prep" || !data?.classId) return;
+    void syncPortalStatus(data.classId);
+  }, [data?.classId, mode, syncPortalStatus]);
+
+  useEffect(() => {
+    if (
+      mode !== "prep" ||
+      !data?.classId ||
+      !portalStatus?.isRunning ||
+      (portalStatus.classId &&
+        portalStatus.classId.toUpperCase() !== data.classId.toUpperCase())
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void syncPortalStatus(data.classId, portalStatus.stateVersion);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [
+    data?.classId,
+    mode,
+    portalStatus?.classId,
+    portalStatus?.isRunning,
+    portalStatus?.stateVersion,
+    syncPortalStatus,
+  ]);
 
   const handleRunProduct = useCallback(
     async (student: DemoDayStudentItem, isTest = false) => {
@@ -1012,7 +1353,7 @@ export default function DemoDayPage() {
   // Stage keyboard shortcuts (disabled inside inputs or while any modal is open)
   useEffect(() => {
     const anyModalOpen =
-      wheelOpen || pptxModal.isOpen || galleryModal.isOpen;
+      wheelOpen || pptxModal.isOpen || galleryModal.isOpen || codeModal.isOpen;
     if (mode !== "stage" || anyModalOpen || !data || data.students.length === 0) {
       return;
     }
@@ -1061,6 +1402,14 @@ export default function DemoDayPage() {
           e.preventDefault();
           void handleRunLocalProduct(currentStu, false);
         }
+      } else if ((e.key === "c" || e.key === "C") && currentStu) {
+        if (
+          (currentStu.hasCodeViewer || currentStu.hasFolder) &&
+          launchingAction !== "CODE"
+        ) {
+          e.preventDefault();
+          void handleOpenCode(currentStu);
+        }
       } else if (e.key === "w" || e.key === "W") {
         if (data.students.some((s) => !s.excluded)) {
           e.preventDefault();
@@ -1075,9 +1424,11 @@ export default function DemoDayPage() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    codeModal.isOpen,
     data,
     galleryModal.isOpen,
     handleNext,
+    handleOpenCode,
     handleOpenSlide,
     handlePrev,
     handleRunLocalProduct,
@@ -1170,10 +1521,12 @@ export default function DemoDayPage() {
           onRunProduct={(stu) => void handleRunProduct(stu, false)}
           onRunLocalProduct={(stu) => void handleRunLocalProduct(stu, false)}
           onOpenGallery={(stu) => handleOpenGallery(stu)}
+          onOpenCode={(stu) => void handleOpenCode(stu)}
           onStopApps={() => void handleStopApps()}
         />
       ) : (
         <DemoPrepView
+          classId={data?.classId || ""}
           students={data?.students || []}
           demoSheetUrl={data?.demoSheetUrl || ""}
           hasAnyGameMakerProject={Boolean(data?.hasAnyGameMakerProject)}
@@ -1182,10 +1535,15 @@ export default function DemoDayPage() {
           preflightReport={preflightReport}
           preflightBusy={preflightBusy}
           preflightOpen={preflightOpen}
+          portalStatus={portalStatus}
+          portalBusy={portalBusy}
+          refreshingStudentId={refreshingStudentId}
           onPreflightOpenChange={setPreflightOpen}
           onPreflightCheck={() => void handlePreflightCheck()}
           onPreflightPrep={() => void handlePreflightPrep()}
           onInstallPythonDeps={(pkgs) => void handleInstallPythonDeps(pkgs)}
+          onTogglePortal={() => void handleTogglePortal()}
+          onQuickRefreshStudent={(sid) => void handleQuickRefreshStudent(sid)}
           onMoveOrder={(idx, delta) => void handleMoveOrder(idx, delta)}
           onToggleExcluded={(sid, next) => void handleToggleExcluded(sid, next)}
           onSaveSlideUrl={(sid, url) => void handleSaveSlideUrl(sid, url)}
@@ -1226,6 +1584,31 @@ export default function DemoDayPage() {
         projectTitle={galleryModal.projectTitle}
         images={galleryModal.images}
         onClose={() => setGalleryModal((prev) => ({ ...prev, isOpen: false }))}
+      />
+
+      {/* Judge Project Code Viewer Modal */}
+      <DemoCodeViewerModal
+        isOpen={codeModal.isOpen}
+        studentName={codeModal.studentName}
+        projectTitle={codeModal.projectTitle}
+        payload={codeModal.payload}
+        loading={codeModal.loading}
+        error={codeModal.error}
+        openingTool={openingCodeTool}
+        onClose={() => {
+          codeReqSeqRef.current += 1;
+          setLaunchingAction((prev) => (prev === "CODE" ? null : prev));
+          setCodeModal((prev) => ({ ...prev, isOpen: false }));
+        }}
+        onOpenVsCode={() =>
+          void handleOpenExternalCodeTool("VSCODE", "OPEN_CODE_VSCODE")
+        }
+        onOpenGameMakerIde={() =>
+          void handleOpenExternalCodeTool("GM_IDE", "LAUNCH_GAMEMAKER_IDE")
+        }
+        onOpenFolder={() =>
+          void handleOpenExternalCodeTool("FOLDER", "OPEN_STUDENT_FOLDER")
+        }
       />
     </div>
   );

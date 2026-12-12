@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { stageZipArchiveToTemp } from "@/lib/demo-day/demo-archive-stager";
 import {
   DemoDayClassNotFoundError,
+  inspectClassDemoDayState,
   resolveStudentDemoLaunchTargets,
 } from "@/lib/demo-day/demo-day-inspector";
 import { resolveSafeStudentFile } from "@/lib/demo-day/demo-day-launcher";
@@ -19,11 +20,18 @@ import {
   installAllowedDemoPythonPackages,
   scanStudentPythonImports,
 } from "@/lib/demo-day/demo-python-runner";
+import {
+  getActiveGxGamesSecretValues,
+  readStoredGxGamesAuth,
+} from "@/lib/gxgames/gxgames-auth";
+import { SpckGxGamesDeployer } from "@/lib/gxgames/spck-gxgames-deployer";
+import { isGameMakerGxTrack } from "@/lib/local-files/spck-scanner";
 import { taskQueue } from "@/lib/queue/task-queue";
 import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
+import { redactSecrets } from "@/lib/security/secret-redactor";
 
 function isEmergencyStopped(): boolean {
   return (
@@ -342,6 +350,248 @@ export async function POST(req: Request) {
         },
         { status }
       );
+    }
+
+    if (action === "QUICK_REFRESH_STUDENT") {
+      if (isEmergencyStopped()) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
+          },
+          { status: 409 }
+        );
+      }
+
+      const studentId = String(body.studentId || "").trim();
+      const targets = await resolveStudentDemoLaunchTargets(classId);
+      const target = targets.find((t) => t.studentId === studentId);
+      if (!studentId || !target) {
+        return NextResponse.json(
+          { success: false, error: "Không tìm thấy học sinh trong lớp." },
+          { status: 404 }
+        );
+      }
+
+      const syncGxGames = body.syncGxGames !== false;
+      const gmToolchain = getLocalGameMakerWasmToolchainInfo();
+      const officeTools = detectLocalSlideOfficeTools();
+
+      let gxGamesUpdated = false;
+      let gxGamesUnchanged = false;
+      let gxGamesVersion: string | undefined;
+      let gxGamesFallbackNote = "";
+      let localWasmUpdated = false;
+      let localWasmReady = false;
+      let zipUnpacked = false;
+      let zipError = "";
+      let convertedSlide = false;
+      let missingPackages: string[] = [];
+      let syntaxErrorsCount = 0;
+
+      // 1. GameMaker: prioritize pushing fresh update to GX.games (same link), fallback to local Offline WASM
+      if (target.studentRootDir && target.item.hasGameMakerArchive) {
+        const gmRel = findGameMakerArchiveRelPath(
+          target.item.entryOptions,
+          target.item.localFallbackProduct?.relPath
+        );
+        const storedGxAuth = isGameMakerGxTrack(classId) ? readStoredGxGamesAuth() : null;
+        const canDeployGx = Boolean(
+          syncGxGames &&
+            isGameMakerGxTrack(classId) &&
+            storedGxAuth?.selectedStudioId &&
+            (storedGxAuth.accessToken || storedGxAuth.refreshToken)
+        );
+
+        let shouldBuildLocalWasm = !canDeployGx;
+        if (canDeployGx && storedGxAuth?.selectedStudioId) {
+          try {
+            const batch = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+              classId,
+              studioId: storedGxAuth.selectedStudioId,
+              studentIds: [studentId],
+              syncAllUnverifiedSessions: true,
+            });
+            const stuRes = batch.results.find((r) => r.studentId === studentId);
+            if (stuRes?.status === "SUCCESS") {
+              gxGamesVersion = stuRes.version;
+              if (stuRes.skippedUnchanged) {
+                gxGamesUnchanged = true;
+              } else {
+                gxGamesUpdated = true;
+              }
+            } else {
+              gxGamesFallbackNote = redactSecrets(
+                stuRes?.errorMessage || "Không đẩy được GX.games",
+                getActiveGxGamesSecretValues()
+              );
+              shouldBuildLocalWasm = true;
+            }
+          } catch (err: unknown) {
+            gxGamesFallbackNote = redactSecrets(
+              err instanceof Error ? err.message : "Không kết nối được GX.games",
+              getActiveGxGamesSecretValues()
+            );
+            shouldBuildLocalWasm = true;
+          }
+        }
+
+        if (isEmergencyStopped()) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
+            },
+            { status: 409 }
+          );
+        }
+
+        if (shouldBuildLocalWasm && gmRel && gmToolchain.installed) {
+          try {
+            const wasmRes = await buildOrGetGameMakerLocalWasm({
+              classId,
+              studentId,
+              studentRootDir: target.studentRootDir,
+              relPath: gmRel,
+            });
+            localWasmReady = true;
+            localWasmUpdated = !wasmRes.reusedCache;
+          } catch (err: unknown) {
+            if (!gxGamesFallbackNote) {
+              gxGamesFallbackNote = redactSecrets(
+                err instanceof Error ? err.message : "Lỗi build Offline WASM",
+                getActiveGxGamesSecretValues()
+              );
+            }
+          }
+        }
+      }
+
+      if (isEmergencyStopped()) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
+          },
+          { status: 409 }
+        );
+      }
+
+      // 2. Web / Python .zip archive re-staging (auto-invalidates cache when size/mtimeMs changes)
+      if (target.studentRootDir && target.scannedZipRelPaths.length > 0) {
+        try {
+          const staged = stageZipArchiveToTemp({
+            classId,
+            studentId,
+            studentRootDir: target.studentRootDir,
+            relPath: target.scannedZipRelPaths[0],
+          });
+          zipUnpacked = !staged.reusedCache;
+        } catch (err: unknown) {
+          zipError = redactSecrets(
+            err instanceof Error ? err.message : "Lỗi giải nén gói .zip mới",
+            getActiveGxGamesSecretValues()
+          );
+        }
+      }
+
+      if (isEmergencyStopped()) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
+          },
+          { status: 409 }
+        );
+      }
+
+      // 3. Local .pptx slide cache refresh (when LibreOffice is installed)
+      if (
+        target.studentRootDir &&
+        officeTools.libreOfficeExe &&
+        target.item.slide.kind === "LOCAL_PPTX" &&
+        target.item.slide.relPath
+      ) {
+        try {
+          const safeSlidePath = resolveSafeStudentFile(
+            target.studentRootDir,
+            target.item.slide.relPath
+          );
+          const conv = convertPptxToCachedPdfIfPossible(safeSlidePath);
+          if (conv && !conv.reusedCache) {
+            convertedSlide = true;
+          }
+        } catch {
+          // Non-fatal slide conversion error
+        }
+      }
+
+      // 4. Python quick syntax & import check
+      if (
+        target.studentRootDir &&
+        (target.hasPyFiles || target.trackCategory === "PYTHON")
+      ) {
+        try {
+          const scan = scanStudentPythonImports(target.studentRootDir);
+          missingPackages = scan.missingAllowlistedPackages;
+          syntaxErrorsCount = scan.syntaxErrors.length;
+        } catch {
+          // Non-fatal scan error
+        }
+      }
+
+      const updatedState = await inspectClassDemoDayState(classId);
+
+      const summaryParts: string[] = [];
+      if (gxGamesUpdated) {
+        summaryParts.push(
+          `đẩy GX.games mới${gxGamesVersion ? ` v${gxGamesVersion}` : ""}`
+        );
+      } else if (gxGamesUnchanged) {
+        summaryParts.push("GX.games đã là bản mới nhất");
+      }
+      if (localWasmUpdated) {
+        summaryParts.push("build mới bản chạy từ máy");
+      } else if (localWasmReady) {
+        summaryParts.push("bản chạy từ máy đã sẵn sàng");
+      }
+      if (zipUnpacked) {
+        summaryParts.push("giải nén gói .zip mới");
+      }
+      if (convertedSlide) {
+        summaryParts.push("làm mới Slide PDF");
+      }
+      if (missingPackages.length > 0) {
+        summaryParts.push(`thiếu ${missingPackages.join(", ")}`);
+      }
+      if (syntaxErrorsCount > 0) {
+        summaryParts.push(`${syntaxErrorsCount} lỗi cú pháp Python`);
+      }
+
+      const combinedWarning = [gxGamesFallbackNote, zipError].filter(Boolean).join(" • ");
+      const message = zipError
+        ? `⚠️ ${target.fullName}: ${zipError}`
+        : summaryParts.length > 0
+          ? `✓ ${target.fullName}: ${summaryParts.join(" • ")}`
+          : combinedWarning
+            ? `⚠️ ${target.fullName}: ${combinedWarning}`
+            : `✓ Đã quét mới bài của ${target.fullName}`;
+
+      return NextResponse.json({
+        success: !zipError,
+        gxGamesUpdated,
+        gxGamesUnchanged,
+        localWasmUpdated,
+        localWasmReady,
+        zipUnpacked,
+        convertedSlide,
+        missingPackages,
+        syntaxErrorsCount,
+        ...(combinedWarning ? { warning: combinedWarning } : {}),
+        ...(zipError ? { error: zipError } : {}),
+        message,
+        updatedState,
+      });
     }
 
     return NextResponse.json(

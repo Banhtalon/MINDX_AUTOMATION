@@ -20,6 +20,7 @@ interface DemoStageViewProps {
   onRunProduct: (student: DemoDayStudentItem) => void;
   onRunLocalProduct: (student: DemoDayStudentItem) => void;
   onOpenGallery: (student: DemoDayStudentItem) => void;
+  onOpenCode: (student: DemoDayStudentItem) => void;
   onStopApps: () => void;
 }
 
@@ -42,6 +43,7 @@ export function DemoStageView({
   onRunProduct,
   onRunLocalProduct,
   onOpenGallery,
+  onOpenCode,
   onStopApps,
 }: DemoStageViewProps) {
   const [failedThumbKeys, setFailedThumbKeys] = useState<Record<string, boolean>>({});
@@ -106,6 +108,9 @@ export function DemoStageView({
   const galleryCount = currentStudent.galleryImages?.length || 0;
   const showGalleryShortcut =
     galleryCount > 0 && currentStudent.product.kind !== "ROBOTICS_GALLERY";
+  const showCodeShortcut = Boolean(
+    currentStudent.hasCodeViewer || currentStudent.hasFolder
+  );
 
   const timerToneClass =
     secondsLeft === 0
@@ -273,8 +278,21 @@ export function DemoStageView({
             </button>
           </div>
 
-          {(hasLocalFallback || showGalleryShortcut) && (
+          {(hasLocalFallback || showGalleryShortcut || showCodeShortcut) && (
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {showCodeShortcut && (
+                <button
+                  type="button"
+                  data-testid="dd-view-code-btn"
+                  disabled={launchingAction === "CODE"}
+                  onClick={() => onOpenCode(currentStudent)}
+                  title="Xem nhanh mã nguồn dự án cho Giám khảo (phím C)"
+                  className="dd-btn-slide px-3.5 py-2 rounded-xl text-xs sm:text-sm font-extrabold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {launchingAction === "CODE" ? "⏳ Đang đọc..." : "</> Xem code"}
+                </button>
+              )}
+
               {hasLocalFallback && (
                 <button
                   type="button"

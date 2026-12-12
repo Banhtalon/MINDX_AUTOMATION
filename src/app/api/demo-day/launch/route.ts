@@ -1,5 +1,6 @@
 import path from "node:path";
 import { NextResponse } from "next/server";
+import { inspectStudentProjectCode } from "@/lib/demo-day/demo-code-inspector";
 import { normalizeOnlineSlidePresentationUrl } from "@/lib/demo-day/demo-day-helpers";
 import {
   DemoDayClassNotFoundError,
@@ -10,6 +11,8 @@ import {
   launchLocalProductFile,
   launchLocalSlideFile,
   openPptxForViewer,
+  openProjectInVsCode,
+  openStudentFolderInExplorer,
   resolveSafeStudentFile,
   stageGameMakerProjectToTemp,
   stopActiveDemoProcesses,
@@ -115,6 +118,93 @@ export async function POST(req: Request) {
         { success: false, error: "Không tìm thấy học sinh trong lớp." },
         { status: 404 }
       );
+    }
+
+    if (action === "GET_PROJECT_CODE") {
+      const payload = await inspectStudentProjectCode({
+        classId,
+        studentId,
+        studentRootDir: target.studentRootDir,
+        trackCategory: target.trackCategory,
+        scannedZipRelPaths: target.scannedZipRelPaths,
+        item: target.item,
+      });
+
+      return NextResponse.json({
+        success: true,
+        payload,
+        activeProcessCount: getActiveDemoProcessCount(),
+      });
+    }
+
+    if (action === "OPEN_CODE_VSCODE") {
+      if (!target.studentRootDir) {
+        return NextResponse.json(
+          { success: false, error: "Học sinh này chưa có thư mục bài làm trên máy." },
+          { status: 404 }
+        );
+      }
+
+      const requestedRel =
+        typeof body.relPath === "string" && body.relPath.trim()
+          ? body.relPath.trim()
+          : "";
+      const hasDirectCodeFiles =
+        target.hasPyFiles ||
+        target.item.entryOptions.some(
+          (o) =>
+            o.kind === "WEB_LOCAL" &&
+            !o.value.toLowerCase().endsWith(".zip")
+        );
+      const stagedZipRelPath =
+        !hasDirectCodeFiles && target.scannedZipRelPaths.length > 0
+          ? target.scannedZipRelPaths[0]
+          : undefined;
+      const defaultEntryRel =
+        requestedRel ||
+        (target.item.product.relPath &&
+        !target.item.product.relPath.toLowerCase().endsWith(".zip")
+          ? target.item.product.relPath
+          : undefined);
+
+      const res = openProjectInVsCode({
+        classId,
+        studentId,
+        studentRootDir: target.studentRootDir,
+        entryRelPath: defaultEntryRel,
+        strictEntryRelPath: Boolean(requestedRel),
+        stagedZipRelPath,
+      });
+
+      if (!res.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: res.error || "Không thể mở VS Code.",
+            activeProcessCount: res.activeProcessCount,
+          },
+          { status: 422 }
+        );
+      }
+
+      return NextResponse.json({ success: true, ...res });
+    }
+
+    if (action === "OPEN_STUDENT_FOLDER") {
+      if (!target.studentRootDir) {
+        return NextResponse.json(
+          { success: false, error: "Học sinh này chưa có thư mục bài làm trên máy." },
+          { status: 404 }
+        );
+      }
+
+      const res = openStudentFolderInExplorer({
+        classId,
+        studentId,
+        studentRootDir: target.studentRootDir,
+      });
+
+      return NextResponse.json({ success: true, ...res });
     }
 
     if (action === "GET_PPTX_SLIDES") {

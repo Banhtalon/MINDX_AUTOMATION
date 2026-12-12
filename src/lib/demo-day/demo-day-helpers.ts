@@ -76,8 +76,51 @@ export interface DemoDayStudentItem {
   hasGameMakerArchive: boolean;
   localFallbackProduct?: DemoProductSource;
   hasLocalGameMakerWasmCache?: boolean;
+  hasCodeViewer?: boolean;
   galleryImages?: string[];
   slidePreviewUrl?: string;
+}
+
+export type DemoCodeLanguage =
+  | "gml"
+  | "python"
+  | "html"
+  | "css"
+  | "javascript"
+  | "typescript"
+  | "json"
+  | "sql"
+  | "text";
+
+export interface DemoCodeFileItem {
+  id: string;
+  displayPath: string;
+  groupLabel: string;
+  language: DemoCodeLanguage;
+  lineCount: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface DemoProjectCodePayload {
+  sourceKind:
+    | "GAMEMAKER_ARCHIVE"
+    | "LOCAL_FOLDER"
+    | "ZIP_ARCHIVE"
+    | "SCRATCH"
+    | "ROBOTICS"
+    | "EMPTY";
+  summaryLabel: string;
+  hiddenSensitiveCount: number;
+  truncatedFilesCount: number;
+  files: DemoCodeFileItem[];
+  externalTools: {
+    canOpenVsCode: boolean;
+    canOpenGameMakerIde: boolean;
+    canOpenFolder: boolean;
+    scratchEditorUrl?: string;
+    roboticsWebUrl?: string;
+  };
 }
 
 export interface PptxViewerImage {
@@ -304,6 +347,26 @@ export function normalizeOnlineSlidePresentationUrl(url: string): string {
   }
 
   return trimmed;
+}
+
+/**
+ * Converts a Scratch project URL (`scratch.mit.edu/projects/<id>[/fullscreen]`) into
+ * the Scratch Editor ("See Inside") URL so judges can inspect block code in 1 click.
+ */
+export function buildScratchEditorUrl(rawUrl: string): string | null {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "scratch.mit.edu") return null;
+    const match = parsed.pathname.match(/^\/projects\/(\d+)/i);
+    if (!match) return null;
+    return `https://scratch.mit.edu/projects/${match[1]}/editor`;
+  } catch {
+    return null;
+  }
 }
 
 /**

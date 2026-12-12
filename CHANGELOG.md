@@ -1,5 +1,27 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.16] - 2026-12-12
+> **Xem Code Giám Khảo (`</> Xem code`) & Cập Nhật Nhanh Sát Giờ Thi Trên `/demo-day` — Đạt Kiểm Định Độc Lập `Demo Day v3.9.16 Auditor` Round 2 (`VERDICT: GO`, đóng trọn `5/5` P2 & `2/2` P3 Round 1, `0` lỗi P0/P1/P2 mở, `5/5` bộ kiểm thử + `tsc --noEmit --incremental false` + probe đối kháng cô lập `os.tmpdir()` PASS).**
+
+### 💻 Trình Xem Code Cho Giám Khảo & Mở Công Cụ Ngoài (Đủ 5 Nhóm Khóa Học)
+- **Động cơ đọc mã nguồn an toàn (`[NEW] src/lib/demo-day/demo-code-inspector.ts`, `demo-day-helpers.ts`, `demo-day-inspector.ts`):**
+  - Đọc trực tiếp `.gml` trong `.yyz`/`.yyp` của GameMaker (nhóm `Scripts`/`Objects`, bỏ event rỗng, 0 sửa file gốc), quét file mã nguồn Web/Python/CS rời hoặc giải nén từ `.zip`, trả link `scratch.mit.edu/projects/<id>/editor` / `turbowarp.org/editor` cho Scratch, và danh sách `.iqblocks`/`.v5blocks`/`.llsp3` + `codeiq.vex.com` cho Robotics.
+  - Bảo mật máy chiếu 2 lớp: chặn root/child symlink & junction, chặn `.yyz` `> 250 MB`, chỉ chấp nhận method `0`/`8`, giới hạn `2 MB` fallback & `<= 10` lần inflate lỗi chống zip-bomb; ẩn tuyệt đối `.env*`, `credentials.json`, `firebase-adminsdk*`, `.pem`/`.key` và file `> 64 KB` chứa khối PEM; che các khóa bí mật hardcode (`AIza...`, `sk-...`, `gsk_...`, `ghp_...`, `bot_token`, `email_password`, khối PEM nhiều dòng/cắt cụt) qua `sanitizeCodeForProjector`.
+- **Hành động mở công cụ ngoài an toàn (`src/lib/demo-day/demo-day-launcher.ts`, `src/app/api/demo-day/launch/route.ts`):**
+  - Bổ sung `GET_PROJECT_CODE`, `OPEN_CODE_VSCODE` (`strictEntryRelPath` fail-closed `HTTP 403` cho `relPath` độc hại, tự xác thực lại cache `Code.exe`), `OPEN_STUDENT_FOLDER`, đều dùng `assertPathAllowed` + `buildSanitizedChildEnv()` + `shell: false` + `child.on("error")` chống crash tiến trình và hỗ trợ dry-run.
+- **Hộp Xem Code Máy Chiếu Neo-Brutalism (`[NEW] src/components/demo-day/DemoCodeViewerModal.tsx`, `DemoStageView.tsx`, `globals.css`):**
+  - Thêm nút phụ `</> Xem code` (`dd-view-code-btn`, phím tắt `C`) trên Sân khấu; modal 2 cột có phóng/thu chữ `14px–24px` (`A-`/`A+`), toàn màn hình (`⛶`), tìm kiếm nhanh, tô màu cú pháp bằng React elements thuần (`0 dangerouslySetInnerHTML`), dải báo số tệp nhạy cảm đã ẩn, và nút mở nhanh **VS Code** / **GameMaker IDE** / **Scratch Editor** / **VEXcode Web** / **Thư mục**.
+
+### ⚡ Cập Nhật Nhanh Sát Giờ Thi & Lối Tắt Cổng Thu Bài Trên Tab Chuẩn Bị
+- **API Cập nhật 1 học sinh (`src/app/api/demo-day/preflight/route.ts`):** Bổ sung `QUICK_REFRESH_STUDENT` — ưu tiên đẩy phiên bản mới lên đúng link **GX.games** cũ (tự gỡ ghim file cũ `v3.9.15+`) và tự lùi về build **Offline WASM** nếu mất mạng/chưa đăng nhập, tự giải nén lại `.zip` mới, làm mới Slide PDF (LibreOffice), kiểm tra nhanh Python, tách `zipError` đã lọc `redactSecrets` với nhãn `⚠️`, và dừng khẩn cấp `HTTP 409` tức thì khi kích hoạt Stop Bot giữa chừng.
+- **Giao diện Tab Chuẩn bị (`src/components/demo-day/DemoPrepView.tsx`, `src/app/demo-day/page.tsx`):**
+  - Thêm nút **`📡 Thu bài nhanh`** (`dd-portal-toggle-btn`) tái sử dụng `/api/spck/student-portal` (`autoUploadDrive: false`), dải đang mở (`dd-portal-active-bar`) có link chia sẻ, Copy link, mã QR to chiếu bảng, tự poll `4s` bằng chữ ký `studentId:submittedAt:filesCount:totalBytes` + khóa `activeClassIdRef` bắt trọn cả học sinh nộp lại bản mới.
+  - Thêm nút **`🔄 Cập nhật`** (`dd-quick-refresh-*`) riêng cho từng học sinh ngay trên danh sách Chuẩn bị.
+
+### 🧪 Kiểm Thử & Kiểm Định Độc Lập (`scripts/test-demo-day-code-and-refresh-v3916.ts`)
+- Bổ sung `[NEW] scripts/test-demo-day-code-and-refresh-v3916.ts` (`[CR-01..CR-03]` + hồi quy Round 1 `[P2-02]`, `[P2-05a]`, `[P2-05c]`, `[P3-01]`, `[P3-03]`, Playwright E2E `:3098 --webpack` Light/Dark WCAG AA `>= 4.5:1` & `0px` tràn ngang).
+- PASS trọn bộ: `tsc --noEmit --incremental false`, `test-demo-day-code-and-refresh-v3916`, `test-demo-day-showdown-v3915`, `test-demo-day-v380`, `test-spck-gxgames-v3912`, `test-neo-brutalism-ui-v390` (`9/9` trang Sáng/Tối), probe đối kháng độc lập Round 2 và `graphify update .` offline.
+
 ## [v3.9.15+] - 2026-12-12
 > **Bản vá Nóng Tự Động Gỡ Ghim Tệp `.yyz`/`.yyp` Cũ Trên Trang Thi Demo Khi Đẩy GX.games Thành Công — Đạt Kiểm Định Độc Lập `GX.games Auto-Unpin Auditor` (`VERDICT: GO`, `0` lỗi P0/P1/P2 mở, `tsc --noEmit --incremental false` + `test-spck-gxgames-v3912` `[GX-01..05]` + `test-demo-day-showdown-v3915` `[SD-01..04]` + `test-demo-day-v380` `[DD-01..04]` + probe đối kháng cô lập `os.tmpdir()` PASS).**
 

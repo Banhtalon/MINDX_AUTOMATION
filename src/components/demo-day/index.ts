@@ -2,6 +2,7 @@ export { DemoTopBar, type DemoMode, type DemoStatusPill } from "./DemoTopBar";
 export { DemoStageView } from "./DemoStageView";
 export {
   DemoPrepView,
+  type DemoPortalQuickStatus,
   type DemoPreflightReport,
   type DemoPreflightStudentStatus,
 } from "./DemoPrepView";
@@ -18,3 +19,7 @@ export {
   DemoRoboticsGalleryModal,
   type DemoRoboticsGalleryModalProps,
 } from "./DemoRoboticsGalleryModal";
+export {
+  DemoCodeViewerModal,
+  type DemoCodeViewerModalProps,
+} from "./DemoCodeViewerModal";
