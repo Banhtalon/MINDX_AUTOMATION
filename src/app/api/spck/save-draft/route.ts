@@ -50,6 +50,42 @@ function isPathInsideDirectory(rawFilePath: string, rawDirPath: string): boolean
   }
 }
 
+function normalizeSpckUrlForCompare(raw: unknown): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hostname = parsed.hostname.toLowerCase();
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function parseStringArraySafe(raw?: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseRelatedLinksSafe(
+  raw?: string | null
+): Array<{ name: string; url: string; category?: string }> {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
   if (guard) return guard;
@@ -116,11 +152,12 @@ export async function POST(req: Request) {
     }
 
     const existing = spckUploadRepo.findOne(classId, studentId);
-    const existingSessionDraft = spckSessionRepo.getOrInitSessionDraft(
+    const existingSessionDraft = spckSessionRepo.findOne(
       classId,
       studentId,
       sessionNumber
     );
+    const currentDraftVersion = existingSessionDraft?.draftVersion ?? 1;
 
     const incomingSeq =
       typeof body.draftSeq === "number" && Number.isFinite(body.draftSeq)
@@ -158,19 +195,19 @@ export async function POST(req: Request) {
         prevSession &&
         prevSession.clientSessionId === clientSessionId &&
         incomingSeq > prevSession.seq &&
-        prevSession.lastSavedVersion === existingSessionDraft.draftVersion &&
+        prevSession.lastSavedVersion === currentDraftVersion &&
         expectedVersion !== undefined &&
-        expectedVersion < existingSessionDraft.draftVersion
+        expectedVersion < currentDraftVersion
     );
 
     const effectiveExpectedVersion = isRapidSameClientSequentialSave
-      ? existingSessionDraft.draftVersion
+      ? currentDraftVersion
       : expectedVersion;
 
     if (
       effectiveExpectedVersion !== undefined &&
       Number.isFinite(effectiveExpectedVersion) &&
-      effectiveExpectedVersion !== existingSessionDraft.draftVersion
+      effectiveExpectedVersion !== currentDraftVersion
     ) {
       const latestEnriched =
         buildEnrichedClassSpckRecords(classId, sessionNumber).find(
@@ -180,25 +217,17 @@ export async function POST(req: Request) {
         {
           success: false,
           conflict: true,
-          error: `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã được cập nhật ở tab/tác vụ khác (version hiện tại: ${existingSessionDraft.draftVersion}). Vui lòng tải lại trước khi lưu.`,
-          currentDraftVersion: existingSessionDraft.draftVersion,
-          currentSessionDraft: existingSessionDraft,
+          error: `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã được cập nhật ở tab/tác vụ khác (version hiện tại: ${currentDraftVersion}). Vui lòng tải lại trước khi lưu.`,
+          currentDraftVersion,
+          currentSessionDraft: existingSessionDraft ?? null,
           currentRecord: latestEnriched,
         },
         { status: 409 }
       );
     }
 
-    if (clientSessionId && incomingSeq !== null) {
-      latestSessionDraftByStudent.set(studentSessionKey, {
-        clientSessionId,
-        seq: incomingSeq,
-        lastSavedVersion: prevSession?.lastSavedVersion,
-      });
-    }
-
     const prevRawFolderPath = String(
-      existing?.localFolderPath || existingSessionDraft.localFolderPath || ""
+      existingSessionDraft?.localFolderPath || existing?.localFolderPath || ""
     ).trim();
     const prevCanonicalFolderPath = prevRawFolderPath
       ? canonicalizeSpckFolderPath(prevRawFolderPath)
@@ -208,7 +237,7 @@ export async function POST(req: Request) {
     const rawFolderPath =
       body.localFolderPath !== undefined
         ? String(body.localFolderPath || "").trim()
-        : existingSessionDraft.localFolderPath || existing?.localFolderPath || "";
+        : existingSessionDraft?.localFolderPath || existing?.localFolderPath || "";
     const localFolderPath = rawFolderPath ? canonicalizeSpckFolderPath(rawFolderPath) : "";
     const folderKey = normalizeSpckFolderKey(localFolderPath);
     const folderChanged = Boolean(
@@ -219,43 +248,37 @@ export async function POST(req: Request) {
         prevCanonicalFolderPath &&
         (!localFolderPath || !isPathInsideDirectory(localFolderPath, prevCanonicalFolderPath))
     );
-
-    let duplicateBindingToReassign: string | null = null;
-
-    if (folderKey) {
-      const classRecords = spckUploadRepo.findByClass(classId);
-      const duplicateBinding = classRecords.find(
-        (r) =>
-          r.studentId !== studentId &&
-          normalizeSpckFolderKey(r.localFolderPath) === folderKey
-      );
-      if (duplicateBinding) {
-        const requestedReassignFrom = String(body.reassignFromStudentId || "").trim();
-        const hasExplicitReassignFlag =
-          requestedReassignFrom === duplicateBinding.studentId ||
-          body.reassignFolder === true;
-        const isExplicitReassignment =
-          Boolean(body.isConfirmedByTeacher) &&
-          (hasExplicitReassignFlag ||
-            (duplicateBinding.status !== "APPROVED" &&
-              duplicateBinding.status !== "VERIFIED" &&
-              /đổi\s*học\s*viên|chuyển\s*học\s*viên|reassign/i.test(
-                String(body.teacherComment || "")
-              )));
-
-        if (!isExplicitReassignment) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Thư mục '${localFolderPath}' đã được ghép với học viên '${duplicateBinding.studentId}'. Không thể ghép trùng 1 thư mục cho 2 học viên.`,
-            },
-            { status: 409 }
-          );
-        }
-
-        duplicateBindingToReassign = duplicateBinding.studentId;
-      }
-    }
+    const keepExistingLinksOnFolderChange =
+      body?.keepExistingLinksOnFolderChange === true;
+    const existingMatchesPrevFolder = Boolean(
+      existing &&
+        prevFolderKey &&
+        normalizeSpckFolderKey(existing.localFolderPath) === prevFolderKey
+    );
+    const prevYoutubeUrlSet = new Set<string>(
+      folderChanged && !keepExistingLinksOnFolderChange
+        ? [
+            ...parseStringArraySafe(existingSessionDraft?.youtubeUrlsJson),
+            ...(existingMatchesPrevFolder
+              ? parseStringArraySafe(existing?.youtubeUrlsJson)
+              : []),
+          ]
+            .map(normalizeSpckUrlForCompare)
+            .filter(Boolean)
+        : []
+    );
+    const prevRelatedUrlSet = new Set<string>(
+      folderChanged && !keepExistingLinksOnFolderChange
+        ? [
+            ...parseRelatedLinksSafe(existingSessionDraft?.relatedLinksJson),
+            ...(existingMatchesPrevFolder
+              ? parseRelatedLinksSafe(existing?.relatedLinksJson)
+              : []),
+          ]
+            .map((l) => normalizeSpckUrlForCompare(l?.url))
+            .filter(Boolean)
+        : []
+    );
 
     const hasPendingPortalConfirmation = studentPortalManager.hasUnconfirmedSubmission(
       classId,
@@ -273,12 +296,12 @@ export async function POST(req: Request) {
       ? body.isConfirmedByTeacher
         ? 1
         : 0
-      : existingSessionDraft.isConfirmedByTeacher ?? existing?.isConfirmedByTeacher ?? 0;
+      : existingSessionDraft?.isConfirmedByTeacher ?? existing?.isConfirmedByTeacher ?? 0;
 
     const rawTitleInput =
       body.projectTitle !== undefined
         ? String(body.projectTitle || "")
-        : existingSessionDraft.projectTitle ||
+        : existingSessionDraft?.projectTitle ||
           existing?.baseProjectTitle ||
           existing?.projectTitle ||
           `SPCK ${student.fullName}`;
@@ -304,7 +327,7 @@ export async function POST(req: Request) {
 
     const rawFallbackThumb = folderChanged
       ? ""
-      : existingSessionDraft.thumbnailPath || existing?.thumbnailPath || "";
+      : existingSessionDraft?.thumbnailPath || existing?.thumbnailPath || "";
     const rawCandidateThumbnailPath =
       body.thumbnailPath !== undefined
         ? String(body.thumbnailPath || "").trim()
@@ -327,7 +350,7 @@ export async function POST(req: Request) {
         : folderChanged
         ? []
         : (
-            existingSessionDraft.screenshotsJson
+            existingSessionDraft?.screenshotsJson
               ? JSON.parse(existingSessionDraft.screenshotsJson)
               : existing?.screenshotsJson
               ? JSON.parse(existing.screenshotsJson)
@@ -352,12 +375,12 @@ export async function POST(req: Request) {
     const healedAppShots = resolveValidAppShotResources({
       localFolderPath: folderChanged
         ? localFolderPath
-        : localFolderPath || existingSessionDraft.localFolderPath || existing?.localFolderPath,
+        : localFolderPath || existingSessionDraft?.localFolderPath || existing?.localFolderPath,
       thumbnailPath: candidateThumbnailPath,
       screenshots: candidateScreenshots,
       fallbackThumbnailPath: folderChanged
         ? ""
-        : existing?.thumbnailPath || existingSessionDraft.thumbnailPath,
+        : existing?.thumbnailPath || existingSessionDraft?.thumbnailPath,
       fallbackScreenshots: existingDbScreens,
     });
     const thumbnailPath = healedAppShots.thumbnailPath;
@@ -369,7 +392,7 @@ export async function POST(req: Request) {
         : folderChanged
         ? []
         : (
-            existingSessionDraft.attachmentsJson
+            existingSessionDraft?.attachmentsJson
               ? JSON.parse(existingSessionDraft.attachmentsJson)
               : existing?.attachmentsJson
               ? JSON.parse(existing.attachmentsJson)
@@ -383,13 +406,19 @@ export async function POST(req: Request) {
     const rawYoutubeUrls: string[] = Array.isArray(body.youtubeUrls)
       ? body.youtubeUrls
           .map((u: string) => String(u || "").trim())
-          .filter(Boolean)
-      : folderChanged
+          .filter(
+            (u: string) =>
+              Boolean(u) &&
+              (!folderChanged ||
+                keepExistingLinksOnFolderChange ||
+                !prevYoutubeUrlSet.has(normalizeSpckUrlForCompare(u)))
+          )
+      : folderChanged && !keepExistingLinksOnFolderChange
       ? []
-      : existingSessionDraft.youtubeUrlsJson
-      ? JSON.parse(existingSessionDraft.youtubeUrlsJson)
+      : existingSessionDraft?.youtubeUrlsJson
+      ? parseStringArraySafe(existingSessionDraft.youtubeUrlsJson)
       : existing?.youtubeUrlsJson
-      ? JSON.parse(existing.youtubeUrlsJson)
+      ? parseStringArraySafe(existing.youtubeUrlsJson)
       : [];
 
     const rawRelatedLinks: Array<{ name: string; url: string; category?: string }> =
@@ -399,13 +428,19 @@ export async function POST(req: Request) {
               name: String(l?.name || "Link sản phẩm").trim().slice(0, 80),
               url: String(l?.url || "").trim(),
             }))
-            .filter((l: { name: string; url: string }) => Boolean(l.url))
-        : folderChanged
+            .filter(
+              (l: { name: string; url: string }) =>
+                Boolean(l.url) &&
+                (!folderChanged ||
+                  keepExistingLinksOnFolderChange ||
+                  !prevRelatedUrlSet.has(normalizeSpckUrlForCompare(l.url)))
+            )
+        : folderChanged && !keepExistingLinksOnFolderChange
         ? []
-        : existingSessionDraft.relatedLinksJson
-        ? JSON.parse(existingSessionDraft.relatedLinksJson)
+        : existingSessionDraft?.relatedLinksJson
+        ? parseRelatedLinksSafe(existingSessionDraft.relatedLinksJson)
         : existing?.relatedLinksJson
-        ? JSON.parse(existing.relatedLinksJson)
+        ? parseRelatedLinksSafe(existing.relatedLinksJson)
         : [];
 
     const limitCheck = validateSpckResourceLimits({
@@ -427,18 +462,24 @@ export async function POST(req: Request) {
     const teacherComment =
       body.teacherComment !== undefined
         ? String(body.teacherComment ?? "")
-        : existingSessionDraft.teacherComment ?? existing?.teacherComment ?? "";
+        : existingSessionDraft
+        ? existingSessionDraft.teacherComment ?? ""
+        : undefined;
 
     const teacherNote =
       body.teacherNote !== undefined
         ? String(body.teacherNote ?? "")
-        : existingSessionDraft.teacherNote ?? "";
+        : existingSessionDraft
+        ? existingSessionDraft.teacherNote ?? ""
+        : undefined;
 
     const quickTagsJson = Array.isArray(body.quickTags)
       ? JSON.stringify(body.quickTags)
       : typeof body.quickTagsJson === "string"
       ? body.quickTagsJson
-      : existingSessionDraft.quickTagsJson ?? "[]";
+      : existingSessionDraft
+      ? existingSessionDraft.quickTagsJson ?? "[]"
+      : undefined;
 
     const matchScore =
       typeof body.matchScore === "number"
@@ -453,8 +494,130 @@ export async function POST(req: Request) {
     const db = getDb();
     let sessionConflict = false;
     let savedSessionRow = existingSessionDraft;
+    let txConflictPayload: Record<string, unknown> | null = null;
+    let duplicateBindingToReassign: string | null = null;
 
     const runSaveDraftTx = db.transaction(() => {
+      // P1.1: Atomic multi-owner conflict detection + explicit reassignment + source-owner version CAS
+      // inside BEGIN IMMEDIATE (ZERO comment-text regex heuristics!).
+      if (folderKey) {
+        const uploadOwners = db
+          .prepare(
+            `SELECT studentId, localFolderPath, draftSeq
+             FROM spck_uploads
+             WHERE classId = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+          )
+          .all(classId, studentId) as Array<{
+          studentId: string;
+          localFolderPath: string;
+          draftSeq?: number;
+        }>;
+        const sessionOwners = db
+          .prepare(
+            `SELECT studentId, localFolderPath, draftVersion
+             FROM spck_session_submissions
+             WHERE classId = ? AND studentId != ? AND sessionNumber = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+          )
+          .all(classId, studentId, sessionNumber) as Array<{
+          studentId: string;
+          localFolderPath: string;
+          draftVersion?: number;
+        }>;
+
+        const conflictingSet = new Set<string>();
+        for (const u of uploadOwners) {
+          if (normalizeSpckFolderKey(u.localFolderPath) === folderKey) {
+            conflictingSet.add(u.studentId);
+          }
+        }
+        for (const s of sessionOwners) {
+          if (normalizeSpckFolderKey(s.localFolderPath) === folderKey) {
+            conflictingSet.add(s.studentId);
+          }
+        }
+        const conflictingStudentIds = Array.from(conflictingSet).sort();
+
+        if (conflictingStudentIds.length >= 2) {
+          txConflictPayload = {
+            success: false,
+            conflict: true,
+            conflictReason: "MULTI_OWNER_FOLDER_CONFLICT",
+            conflictingStudentIds,
+            error: `Thư mục '${localFolderPath}' đang bị gắn trùng cho ${conflictingStudentIds.length} học viên (${conflictingStudentIds.join(", ")}). Không thể lưu hoặc chuyển học viên trước khi tách thư mục xung đột.`,
+          };
+          throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
+        }
+
+        if (conflictingStudentIds.length === 1) {
+          const singleOwnerId = conflictingStudentIds[0];
+          const requestedReassignFrom = String(body.reassignFromStudentId || "").trim();
+          const isExplicitReassignRequest =
+            Boolean(body.isConfirmedByTeacher) &&
+            body.reassignFolder === true &&
+            requestedReassignFrom === singleOwnerId;
+
+          const sourceSessionRow = db
+            .prepare(
+              `SELECT draftVersion
+               FROM spck_session_submissions
+               WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+            )
+            .get(classId, singleOwnerId, sessionNumber) as
+            | { draftVersion?: number }
+            | undefined;
+          const sourceUploadRow = db
+            .prepare(
+              `SELECT draftSeq
+               FROM spck_uploads
+               WHERE classId = ? AND studentId = ?`
+            )
+            .get(classId, singleOwnerId) as { draftSeq?: number } | undefined;
+
+          const currentSourceVersion =
+            typeof sourceSessionRow?.draftVersion === "number" &&
+            Number.isFinite(sourceSessionRow.draftVersion)
+              ? Math.floor(sourceSessionRow.draftVersion)
+              : typeof sourceUploadRow?.draftSeq === "number" &&
+                Number.isFinite(sourceUploadRow.draftSeq)
+              ? Math.floor(sourceUploadRow.draftSeq)
+              : 0;
+
+          if (!isExplicitReassignRequest) {
+            txConflictPayload = {
+              success: false,
+              conflict: true,
+              conflictReason: "FOLDER_CONFLICT",
+              conflictingStudentIds: [singleOwnerId],
+              currentSourceVersion,
+              error: `Thư mục '${localFolderPath}' đã được ghép với học viên '${singleOwnerId}'. Không thể ghép trùng 1 thư mục cho 2 học viên (cần xác nhận chuyển thư mục tường minh).`,
+            };
+            throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
+          }
+
+          const rawSourceExpVer = body?.reassignFromExpectedVersion;
+          const minAllowedSourceVer = sourceSessionRow ? 1 : 0;
+          const isValidSourceVersion =
+            typeof rawSourceExpVer === "number" &&
+            Number.isInteger(rawSourceExpVer) &&
+            rawSourceExpVer >= minAllowedSourceVer &&
+            rawSourceExpVer === currentSourceVersion;
+
+          if (!isValidSourceVersion) {
+            txConflictPayload = {
+              success: false,
+              conflict: true,
+              conflictReason: "REASSIGN_SOURCE_VERSION_CONFLICT",
+              conflictingStudentIds: [singleOwnerId],
+              currentSourceVersion,
+              error: `[Stale Conflict] Phiên bản của học viên nguồn '${singleOwnerId}' đã thay đổi hoặc thiếu reassignFromExpectedVersion (hiện tại: ${currentSourceVersion}). Vui lòng tải lại trước khi chuyển thư mục.`,
+            };
+            throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
+          }
+
+          duplicateBindingToReassign = singleOwnerId;
+        }
+      }
+
       const saveDraftRes = spckSessionRepo.saveSessionDraft({
         classId,
         studentId,
@@ -481,41 +644,74 @@ export async function POST(req: Request) {
       }
 
       if (duplicateBindingToReassign) {
-        // T16 + A7: Detach folder & scrub ALL stale folder-bound resources (files + links) from previous student
-        // across both spck_uploads & spck_session_submissions WITHOUT deleting their verified submission history.
-        db.prepare(
-          `UPDATE spck_uploads
-           SET localFolderPath = '',
-               thumbnailPath = '',
-               screenshotsJson = '[]',
-               attachmentsJson = '[]',
-               youtubeUrlsJson = '[]',
-               relatedLinksJson = '[]',
-               matchScore = 0,
-               isConfirmedByTeacher = 0,
-               status = 'WAITING_APPROVAL',
-               contentHash = '',
-               approvedSessionNumber = NULL,
-               draftSeq = COALESCE(draftSeq, 0) + 1,
-               updatedAt = CURRENT_TIMESTAMP
-           WHERE classId = ? AND studentId = ?`
-        ).run(classId, duplicateBindingToReassign);
+        // P1.2 + T16 + A7: Session-scoped detachment!
+        // ONLY scrub spck_uploads / spck_session_submissions rows whose OWN localFolderPath matches
+        // the transferred folderKey. Independent sessions (e.g. Session 12/13 on another folder)
+        // stay 100% untouched, and verified history (lastVerifiedAt / lastVerifiedLmsWorkId) is preserved.
+        const ownerUploadRow = db
+          .prepare(
+            `SELECT localFolderPath
+             FROM spck_uploads
+             WHERE classId = ? AND studentId = ?`
+          )
+          .get(classId, duplicateBindingToReassign) as
+          | { localFolderPath?: string }
+          | undefined;
 
-        db.prepare(
-          `UPDATE spck_session_submissions
-           SET localFolderPath = '',
-               thumbnailPath = '',
-               screenshotsJson = '[]',
-               attachmentsJson = '[]',
-               youtubeUrlsJson = '[]',
-               relatedLinksJson = '[]',
-               isConfirmedByTeacher = 0,
-               draftVersion = COALESCE(draftVersion, 1) + 1,
-               draftStatus = CASE WHEN draftStatus = 'APPROVED' THEN 'WAITING_APPROVAL' ELSE draftStatus END,
-               approvedContentHash = '',
-               updatedAt = CURRENT_TIMESTAMP
-           WHERE classId = ? AND studentId = ?`
-        ).run(classId, duplicateBindingToReassign);
+        if (
+          ownerUploadRow &&
+          normalizeSpckFolderKey(ownerUploadRow.localFolderPath) === folderKey
+        ) {
+          db.prepare(
+            `UPDATE spck_uploads
+             SET localFolderPath = '',
+                 thumbnailPath = '',
+                 screenshotsJson = '[]',
+                 attachmentsJson = '[]',
+                 youtubeUrlsJson = '[]',
+                 relatedLinksJson = '[]',
+                 matchScore = 0,
+                 isConfirmedByTeacher = 0,
+                 status = 'WAITING_APPROVAL',
+                 contentHash = '',
+                 approvedSessionNumber = NULL,
+                 draftSeq = COALESCE(draftSeq, 0) + 1,
+                 updatedAt = CURRENT_TIMESTAMP
+             WHERE classId = ? AND studentId = ?`
+          ).run(classId, duplicateBindingToReassign);
+        }
+
+        const ownerSessionRows = db
+          .prepare(
+            `SELECT sessionNumber, localFolderPath
+             FROM spck_session_submissions
+             WHERE classId = ? AND studentId = ?`
+          )
+          .all(classId, duplicateBindingToReassign) as Array<{
+          sessionNumber: number;
+          localFolderPath: string;
+        }>;
+
+        for (const ownerSess of ownerSessionRows) {
+          if (normalizeSpckFolderKey(ownerSess.localFolderPath) !== folderKey) {
+            continue;
+          }
+          db.prepare(
+            `UPDATE spck_session_submissions
+             SET localFolderPath = '',
+                 thumbnailPath = '',
+                 screenshotsJson = '[]',
+                 attachmentsJson = '[]',
+                 youtubeUrlsJson = '[]',
+                 relatedLinksJson = '[]',
+                 isConfirmedByTeacher = 0,
+                 draftVersion = COALESCE(draftVersion, 1) + 1,
+                 draftStatus = CASE WHEN draftStatus = 'APPROVED' THEN 'WAITING_APPROVAL' ELSE draftStatus END,
+                 approvedContentHash = '',
+                 updatedAt = CURRENT_TIMESTAMP
+             WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+          ).run(classId, duplicateBindingToReassign, ownerSess.sessionNumber);
+        }
       }
 
       savedSessionRow = saveDraftRes.record;
@@ -564,7 +760,7 @@ export async function POST(req: Request) {
             : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
         teacherComment: preserveOtherApprovedSession
           ? existing!.teacherComment
-          : teacherComment,
+          : savedSessionRow.teacherComment,
         contentHash: preserveOtherApprovedSession
           ? existing!.contentHash
           : savedSessionRow.draftStatus === "APPROVED"
@@ -590,25 +786,42 @@ export async function POST(req: Request) {
       });
     });
     try {
-      runSaveDraftTx();
+      if (typeof (runSaveDraftTx as any).immediate === "function") {
+        (runSaveDraftTx as any).immediate();
+      } else {
+        runSaveDraftTx();
+      }
     } catch (txErr) {
       if (
-        !(txErr instanceof Error && txErr.message === "__SPCK_SAVE_DRAFT_VERSION_CONFLICT__")
+        !(
+          txErr instanceof Error &&
+          (txErr.message === "__SPCK_SAVE_DRAFT_VERSION_CONFLICT__" ||
+            txErr.message === "__SPCK_SAVE_DRAFT_TX_CONFLICT__")
+        )
       ) {
         throw txErr;
       }
     }
 
+    if (txConflictPayload) {
+      return NextResponse.json(txConflictPayload, { status: 409 });
+    }
+
     if (sessionConflict) {
+      const conflictVer = savedSessionRow?.draftVersion ?? currentDraftVersion;
       return NextResponse.json(
         {
           success: false,
           conflict: true,
-          error: `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã được cập nhật ở tab/tác vụ khác (version hiện tại: ${savedSessionRow.draftVersion}). Vui lòng tải lại trước khi lưu.`,
-          currentDraftVersion: savedSessionRow.draftVersion,
+          error: `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã được cập nhật ở tab/tác vụ khác (version hiện tại: ${conflictVer}). Vui lòng tải lại trước khi lưu.`,
+          currentDraftVersion: conflictVer,
         },
         { status: 409 }
       );
+    }
+
+    if (!savedSessionRow) {
+      throw new Error("Không thể lưu bản nháp SPCK (thiếu dữ liệu phiên).");
     }
 
     if (clientSessionId && incomingSeq !== null) {

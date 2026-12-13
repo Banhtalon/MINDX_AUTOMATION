@@ -312,6 +312,7 @@ export interface SpckWorkflowHookParams {
       autoRetryOnConflict?: boolean;
       silentErrorBanner?: boolean;
       isAutoSave?: boolean;
+      keepExistingLinksOnFolderChange?: boolean;
     }
   ) => Promise<boolean>;
   handleReloadConflictRow: (row: ScannedFolderUIItem) => Promise<void>;

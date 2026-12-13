@@ -346,8 +346,14 @@ async function main() {
 
       if (op === "GetClassWriteContext" || op === "GetClassById" || op === "GetClassByIdSafe") {
         const cls = mockClassesDb.get(String(vars.id || ""));
+        // Field-aware GraphQL honesty: real MindX LMS `Class` schema does NOT expose `numberOfStudents`
+        // (verified HTTP 400 GRAPHQL_VALIDATION_FAILED). Only include `numberOfStudents` if explicitly queried!
+        const projectedCls = cls ? { ...cls } : null;
+        if (projectedCls && !/\bnumberOfStudents\b/.test(queryStr)) {
+          delete projectedCls.numberOfStudents;
+        }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: { classesById: cls || null } }));
+        res.end(JSON.stringify({ data: { classesById: projectedCls } }));
         return;
       }
 
@@ -405,8 +411,14 @@ async function main() {
           returnedCount: sliced.length,
         });
 
+        const worksConn: Record<string, any> = { data: sliced };
+        // Field-aware GraphQL honesty: real MindX LMS `FindStudentWorkResult` does NOT expose `pagination.total`.
+        // Only emit `pagination.total` if the incoming query explicitly selects `pagination`.
+        if (/\bpagination\b/.test(queryStr)) {
+          worksConn.pagination = { total: matched.length };
+        }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: { findAllStudentWorks: { data: sliced } } }));
+        res.end(JSON.stringify({ data: { findAllStudentWorks: worksConn } }));
         return;
       }
 
@@ -1254,17 +1266,42 @@ async function main() {
     }
 
     seedDel22Works();
+    // Sub-case 4B-1 (A2 field-aware honesty): Current production GraphQL queries do NOT receive
+    // server totals (`pagination.total` / `numberOfStudents` do not exist on real MindX LMS).
+    // Untargeted whole-session delete on a 22-work class MUST fail closed before the first delete!
     deleteWorkCalls = 0;
+    await assert.rejects(
+      () =>
+        clearSessionSpckViaApi({
+          classId: del22ClassCode,
+          sessionNumber: 14,
+          lmsClassIdOverride: del22LmsId,
+          graphqlEndpoint: gqlUrl,
+        }),
+      /không cung cấp tổng số bản ghi độc lập|chọn xóa đích danh|Read-after-Write/i,
+      "CAP20-04B (untargeted): khi truy vấn thật không có total/numberOfStudents và chạm trần 20, xóa cả buổi phải dừng fail-closed!"
+    );
+    assert.strictEqual(deleteWorkCalls, 0, "CAP20-04B (untargeted): 0 DeleteStudentWork khi fail-closed!");
+    assert.strictEqual(
+      studentWorksDb.filter(
+        (w) => w.classId === del22LmsId && w.classSessionId === del22Slot14 && !isLmsStudentWorkDeleted(w)
+      ).length,
+      22,
+      "CAP20-04B (untargeted): cả 22 bài phải còn nguyên vẹn"
+    );
+
+    // Sub-case 4B-2: Targeted multi-student delete (`studentIds` explicit) deletes all 22/22 cleanly!
     const del4b = await clearSessionSpckViaApi({
       classId: del22ClassCode,
       sessionNumber: 14,
+      studentIds: del22Students.map((s) => s.id),
       lmsClassIdOverride: del22LmsId,
       graphqlEndpoint: gqlUrl,
     });
     assert.strictEqual(
       del4b.deletedCount,
       22,
-      `CAP20-04B: xóa cả Buổi 14 lớp 22 HS phải xóa đủ 22/22 bài (kể cả #21 & #22), thực tế=${del4b.deletedCount}`
+      `CAP20-04B: xóa đích danh đủ 22 HS Buổi 14 phải xóa đủ 22/22 bài (kể cả #21 & #22), thực tế=${del4b.deletedCount}`
     );
     assert.strictEqual(deleteWorkCalls, 22);
     assert.strictEqual(
@@ -1293,6 +1330,7 @@ async function main() {
           clearSessionSpckViaApi({
             classId: del22ClassCode,
             sessionNumber: 14,
+            studentIds: del22Students.map((s) => s.id),
             lmsClassIdOverride: del22LmsId,
             graphqlEndpoint: gqlUrl,
           }),

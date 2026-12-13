@@ -496,7 +496,8 @@ export function extractDemoTemplateRubricStructure(
 
 function walkStudentFilesSafe(
   rootDir: string,
-  maxDepth = 3
+  maxDepth = 3,
+  excludedDirKeys?: Set<string>
 ): {
   codeAndDocFiles: string[];
   imageFiles: string[];
@@ -518,6 +519,11 @@ function walkStudentFilesSafe(
     return { codeAndDocFiles, imageFiles, videoFiles };
   }
 
+  const rootDirKey = process.platform === "win32" ? realSafeRoot.toLowerCase() : realSafeRoot;
+  if (excludedDirKeys?.has(rootDirKey)) {
+    return { codeAndDocFiles, imageFiles, videoFiles };
+  }
+
   const visit = (dir: string, depth: number) => {
     if (depth > maxDepth) return;
     let entries: fs.Dirent[];
@@ -533,11 +539,12 @@ function walkStudentFilesSafe(
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
       let lstat: fs.Stats;
+      let realChild: string;
       try {
         assertPathAllowed(fullPath);
         lstat = fs.lstatSync(fullPath);
         if (lstat.isSymbolicLink()) continue;
-        const realChild = fs.realpathSync(fullPath);
+        realChild = fs.realpathSync(fullPath);
         const rel = path.relative(realSafeRoot, realChild);
         if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
       } catch {
@@ -545,6 +552,8 @@ function walkStudentFilesSafe(
       }
       if (lstat.isDirectory()) {
         if (IGNORED_PROJECT_DIRS.has(entry.name.toLowerCase())) continue;
+        const childDirKey = process.platform === "win32" ? realChild.toLowerCase() : realChild;
+        if (excludedDirKeys?.has(childDirKey)) continue;
         visit(fullPath, depth + 1);
       } else if (lstat.isFile()) {
         // Never treat 0-byte video/image/code files (e.g. 0-byte empty.mp4) as usable evidence
@@ -702,12 +711,44 @@ export function collectClassSubdirectoryKeys(localClassFolderPath?: string | nul
   return keys;
 }
 
+function isDirKeyStrictAncestorOf(ancestorKey: string, descendantKey: string): boolean {
+  if (!ancestorKey || !descendantKey || ancestorKey === descendantKey) return false;
+  return (
+    descendantKey.startsWith(ancestorKey + path.sep) ||
+    descendantKey.startsWith(ancestorKey + "/") ||
+    descendantKey.startsWith(ancestorKey + "\\")
+  );
+}
+
+/**
+ * Computes the directory keys to exclude when walking inside `validatedAssignedDir` or checking
+ * files already inside `validatedAssignedDir`: excludes any forbidden sibling/child/contested key
+ * while NOT falsely excluding a broader ancestor directory (e.g., parent folder `outer/` owned by P
+ * must NEVER block Q's own files inside nested child folder `outer/inner/`).
+ */
+export function buildNonAncestorForbiddenDirKeys(
+  assignedKey: string | null,
+  forbiddenDirKeys: Set<string>
+): Set<string> {
+  if (!assignedKey || forbiddenDirKeys.size === 0) {
+    return new Set<string>(forbiddenDirKeys);
+  }
+  const filtered = new Set<string>();
+  for (const dirKey of forbiddenDirKeys) {
+    if (!isDirKeyStrictAncestorOf(dirKey, assignedKey)) {
+      filtered.add(dirKey);
+    }
+  }
+  return filtered;
+}
+
 /**
  * Defense-in-depth file-ownership guard for Demo AI pre-scoring:
- *   - NEVER allows any DB attachment/screenshot/thumbnail inside `forbiddenDirKeys`
- *     (contested folders, other students' folders, or unassigned subdirectories of `localClassFolderPath`).
- *   - When the student has a validated assigned folder, ONLY allows files residing inside that folder
- *     (plus valid non-forbidden per-student `spck_lms_trim_*.zip` archives).
+ *   - NEVER allows any DB attachment/screenshot/thumbnail inside a more-specific forbidden directory
+ *     (e.g., nested child folder `outer/inner/` owned by Q when evaluating parent folder `outer/` owned by P),
+ *     a contested folder, or any external/ancestor/other-student folder.
+ *   - Symmetrically allows Q's own files inside `outer/inner/` even when P owns ancestor `outer/`,
+ *     while rejecting `outer/parent.py` for Q and rejecting `outer/inner/child.py` for P.
  */
 export function isDemoDbFileAllowedForStudent(params: {
   filePath: string;
@@ -716,16 +757,24 @@ export function isDemoDbFileAllowedForStudent(params: {
 }): boolean {
   const trimmed = String(params.filePath || "").trim();
   if (!trimmed) return false;
-  if (isFileInsideAnyDirectoryKey(trimmed, params.forbiddenDirKeys)) {
-    return false;
+  const assignedKey = params.validatedAssignedDir?.key || null;
+
+  if (assignedKey) {
+    const insideAssigned = isFileInsideAnyDirectoryKey(trimmed, new Set([assignedKey]));
+    if (insideAssigned) {
+      const nonAncestorForbidden = buildNonAncestorForbiddenDirKeys(
+        assignedKey,
+        params.forbiddenDirKeys
+      );
+      return !isFileInsideAnyDirectoryKey(trimmed, nonAncestorForbidden);
+    }
+    if (isFileInsideAnyDirectoryKey(trimmed, params.forbiddenDirKeys)) {
+      return false;
+    }
+    return TRIMMED_LMS_ARCHIVE_RE.test(trimmed);
   }
-  if (params.validatedAssignedDir) {
-    if (isFileInsideAnyDirectoryKey(trimmed, new Set([params.validatedAssignedDir.key]))) {
-      return true;
-    }
-    if (TRIMMED_LMS_ARCHIVE_RE.test(trimmed)) {
-      return true;
-    }
+
+  if (isFileInsideAnyDirectoryKey(trimmed, params.forbiddenDirKeys)) {
     return false;
   }
   return true;
@@ -1576,8 +1625,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         ? trustedDbRec.thumbnailPath.trim()
         : "";
 
+    const walkExcludedDirKeys = buildNonAncestorForbiddenDirKeys(
+      validatedAssignedDir?.key || null,
+      forbiddenDirKeys
+    );
     const folderScan = folderPath
-      ? walkStudentFilesSafe(folderPath, 3)
+      ? walkStudentFilesSafe(folderPath, 3, walkExcludedDirKeys)
       : { codeAndDocFiles: [], imageFiles: [], videoFiles: [] };
 
     const allCandidateFiles = dedupeDemoCandidateFiles(

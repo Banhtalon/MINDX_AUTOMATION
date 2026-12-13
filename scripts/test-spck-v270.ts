@@ -2125,6 +2125,8 @@ async function runV270Tests() {
       teacherNote: "Tăng version của STU_V270_03 trước khi thử chuyển thư mục lỗi",
       updateSharedPool: false,
     });
+    const stu1SourceVerBeforeReassign =
+      spckSessionRepo.findOne(testClassCoding, "STU_V270_01", 12)?.draftVersion ?? 1;
     const rejectedReassignResp = await saveDraftPost(
       makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
         classId: testClassCoding,
@@ -2135,6 +2137,7 @@ async function runV270Tests() {
         isConfirmedByTeacher: true,
         reassignFromStudentId: "STU_V270_01",
         reassignFolder: true,
+        reassignFromExpectedVersion: stu1SourceVerBeforeReassign,
         projectTitle: "Thử chuyển lỗi",
         thumbnailPath: thumb16x9Path,
       })
@@ -2160,6 +2163,7 @@ async function runV270Tests() {
         isConfirmedByTeacher: true,
         reassignFromStudentId: "STU_V270_01",
         reassignFolder: true,
+        reassignFromExpectedVersion: stu1SourceVerBeforeReassign,
         projectTitle: "Web Vũ Trụ Của Gia Huy",
         thumbnailPath: thumb16x9Path,
         attachments: [codeFile1],

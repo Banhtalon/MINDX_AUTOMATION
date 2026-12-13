@@ -118,6 +118,7 @@ export async function POST(req: Request) {
         isCallerHashMismatch ||
         sessDraft.draftStatus === "APPROVED" ||
         sessDraft.draftStatus === "VERIFIED" ||
+        sessDraft.draftStatus === "PENDING_VERIFICATION" ||
         sessDraft.draftStatus === "SAVING";
       const dbSpck = spckUploadRepo.findOne(classId, studentId);
       const effectiveFolderPath = String(
@@ -297,6 +298,7 @@ export async function POST(req: Request) {
             !isRowBlockedFromRouteAutoUpgrade &&
             sessDraft.draftStatus !== "APPROVED" &&
             sessDraft.draftStatus !== "VERIFIED" &&
+            sessDraft.draftStatus !== "PENDING_VERIFICATION" &&
             sessDraft.draftStatus !== "SAVING"
           ) {
             const savedTagsRes = spckSessionRepo.saveSessionDraft({

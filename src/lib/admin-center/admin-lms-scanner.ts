@@ -945,26 +945,85 @@ export function resolveSlotBySessionNumber(
   return null;
 }
 
+export function isAdminSpckWorkDeleted(work: any): boolean {
+  if (!work || typeof work !== "object") return true;
+  return (
+    work.isDeleted === true ||
+    String(work.isDeleted || "").trim().toLowerCase() === "true" ||
+    String(work.status || "").trim().toUpperCase() === "DELETED"
+  );
+}
+
+export interface SpckWorkSessionResolution {
+  sessionNumber: 12 | 13 | 14 | null;
+  conflictReason: string | null;
+}
+
+export function inspectSpckWorkSession(
+  work: any,
+  slotIdToSession: Map<string, 12 | 13 | 14>,
+  options?: {
+    allSlotIdToSession?: Map<string, number>;
+    spckSessionToSlotId?: Map<12 | 13 | 14, string>;
+  }
+): SpckWorkSessionResolution {
+  const isSpckSession = (sn: number | null | undefined): sn is 12 | 13 | 14 =>
+    sn === 12 || sn === 13 || sn === 14;
+
+  const wSid = String(work?.classSessionId || "").trim();
+  const mappedSpckSn = wSid ? slotIdToSession.get(wSid) : undefined;
+  const mappedAnySn = wSid
+    ? options?.allSlotIdToSession?.get(wSid) ?? mappedSpckSn
+    : undefined;
+
+  const rawExplicit = work?.classSessionNumber;
+  let explicitSn: number | null = null;
+  if (rawExplicit !== null && rawExplicit !== undefined && String(rawExplicit).trim() !== "") {
+    const parsed = Number(rawExplicit);
+    if (Number.isInteger(parsed) && parsed > 0) {
+      explicitSn = parsed;
+    }
+  }
+
+  const workIdLabel = String(work?.id ?? work?._id ?? "").trim() || "<unknown>";
+
+  if (
+    mappedAnySn !== undefined &&
+    explicitSn !== null &&
+    mappedAnySn !== explicitSn &&
+    (isSpckSession(mappedAnySn) || isSpckSession(explicitSn))
+  ) {
+    return {
+      sessionNumber: null,
+      conflictReason: `[Session Conflict] Bài SPCK (${workIdLabel}) mâu thuẫn giữa classSessionId (Buổi ${mappedAnySn}) và classSessionNumber (Buổi ${explicitSn}).`,
+    };
+  }
+
+  if (isSpckSession(explicitSn) && wSid && options?.spckSessionToSlotId) {
+    const expectedSlotId = options.spckSessionToSlotId.get(explicitSn);
+    if (expectedSlotId && wSid !== expectedSlotId) {
+      return {
+        sessionNumber: null,
+        conflictReason: `[Session Conflict] Bài SPCK (${workIdLabel}) khai báo Buổi ${explicitSn} nhưng classSessionId (${wSid}) không khớp mã buổi hiện tại (${expectedSlotId}).`,
+      };
+    }
+  }
+
+  if (isSpckSession(mappedSpckSn)) {
+    return { sessionNumber: mappedSpckSn, conflictReason: null };
+  }
+  if (isSpckSession(explicitSn)) {
+    return { sessionNumber: explicitSn, conflictReason: null };
+  }
+  return { sessionNumber: null, conflictReason: null };
+}
+
 export function resolveSingleSpckWorkSession(
   work: any,
   slotIdToSession: Map<string, 12 | 13 | 14>
 ): 12 | 13 | 14 | null {
-  const wSid = String(work?.classSessionId || "").trim();
-  const mappedSn = wSid ? slotIdToSession.get(wSid) : undefined;
-  if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) {
-    return mappedSn;
-  }
-  const rawExplicit = work?.classSessionNumber;
-  if (rawExplicit !== null && rawExplicit !== undefined && String(rawExplicit).trim() !== "") {
-    const explicitSn = Number(rawExplicit);
-    if (
-      Number.isInteger(explicitSn) &&
-      (explicitSn === 12 || explicitSn === 13 || explicitSn === 14)
-    ) {
-      return explicitSn as 12 | 13 | 14;
-    }
-  }
-  return null;
+  const res = inspectSpckWorkSession(work, slotIdToSession);
+  return res.conflictReason ? null : res.sessionNumber;
 }
 
 export interface ComputeAdminClassAuditsInput {
@@ -2125,25 +2184,32 @@ export function computeAdminClassAudits(
   const cleanWorksError = input.worksError
     ? redactSecrets(String(input.worksError).trim())
     : "";
-  const spckDataUnavailable = Boolean(spckApplicable && cleanWorksError);
-  const spckMediaFieldsUnavailable = Boolean(
-    spckApplicable && !spckDataUnavailable && input.spckMediaFieldsUnavailable
-  );
+  let spckDataUnavailable = Boolean(spckApplicable && cleanWorksError);
+  let spckDataUnavailableReason = cleanWorksError;
 
   const works =
     !spckDataUnavailable && Array.isArray(input.studentWorks)
-      ? input.studentWorks.filter(
-          (w) =>
-            w?.isDeleted !== true &&
-            String(w?.isDeleted || "").toLowerCase() !== "true"
-        )
+      ? input.studentWorks.filter((w) => !isAdminSpckWorkDeleted(w))
       : [];
 
+  const isOneBasedSpckSlots = detectOneBasedSlotIndex(slots);
   const slotIdToSession = new Map<string, 12 | 13 | 14>();
+  const spckSessionToSlotId = new Map<12 | 13 | 14, string>();
+  const allSlotIdToSession = new Map<string, number>();
+  for (let i = 0; i < slots.length; i++) {
+    const sid = String(slots[i]?._id || slots[i]?.id || "").trim();
+    if (sid) {
+      allSlotIdToSession.set(sid, resolveSlotSessionNumber(slots[i], i, isOneBasedSpckSlots));
+    }
+  }
   for (const sn of [12, 13, 14] as const) {
     const slotObj = resolveSlotBySessionNumber(slots, sn);
     const sid = String(slotObj?._id || slotObj?.id || "").trim();
-    if (sid) slotIdToSession.set(sid, sn);
+    if (sid) {
+      slotIdToSession.set(sid, sn);
+      spckSessionToSlotId.set(sn, sid);
+      allSlotIdToSession.set(sid, sn);
+    }
   }
 
   const buildEmptySpckSlot = (sn: 12 | 13 | 14): AdminSpckSlotAuditItem => ({
@@ -2207,20 +2273,39 @@ export function computeAdminClassAudits(
 
   if (spckApplicable) {
     if (!spckDataUnavailable) {
-      // Deterministic single-session bucketing: every work contributes to AT MOST ONE session (P2.4)
+      // Deterministic single-session bucketing + fail-closed active session conflict guard (P2.4 + A8 v3.9.25)
       const worksBySpckSession: Record<12 | 13 | 14, any[]> = {
         12: [],
         13: [],
         14: [],
       };
+      const sessionConflictReasons: string[] = [];
       for (const w of works) {
-        const resolvedSn = resolveSingleSpckWorkSession(w, slotIdToSession);
-        if (resolvedSn !== null) {
-          worksBySpckSession[resolvedSn].push(w);
+        const res = inspectSpckWorkSession(w, slotIdToSession, {
+          allSlotIdToSession,
+          spckSessionToSlotId,
+        });
+        if (res.conflictReason) {
+          sessionConflictReasons.push(res.conflictReason);
+        } else if (res.sessionNumber !== null) {
+          worksBySpckSession[res.sessionNumber].push(w);
         }
       }
 
-      if (isLegoClass) {
+      if (sessionConflictReasons.length > 0) {
+        spckDataUnavailable = true;
+        spckDataUnavailableReason = redactSecrets(
+          sessionConflictReasons.length === 1
+            ? sessionConflictReasons[0]
+            : `${sessionConflictReasons[0]} (+${sessionConflictReasons.length - 1} xung đột khác)`
+        );
+      }
+
+      const spckMediaFieldsUnavailableForRun = Boolean(
+        !spckDataUnavailable && input.spckMediaFieldsUnavailable
+      );
+
+      if (!spckDataUnavailable && isLegoClass) {
         // LEGO ROB4/ROB6 (2A): Session 12 is a normal class (exempt), and Sessions 13-14 share 1 photo-only SPCK requirement
         const clusterTargetSn: 13 | 14 =
           currentSessionNumber >= 14 || isFinishedClass ? 14 : 13;
@@ -2272,12 +2357,12 @@ export function computeAdminClassAudits(
           const bestWork =
             stuWorks.find(
               (w) =>
-                (spckMediaFieldsUnavailable || doesWorkHaveImageOrLink(w)) &&
+                (spckMediaFieldsUnavailableForRun || doesWorkHaveImageOrLink(w)) &&
                 stripHtmlPlain(
                   w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
                 ).length > 0
             ) ||
-            stuWorks.find((w) => !spckMediaFieldsUnavailable && doesWorkHaveImageOrLink(w)) ||
+            stuWorks.find((w) => !spckMediaFieldsUnavailableForRun && doesWorkHaveImageOrLink(w)) ||
             stuWorks.find(
               (w) =>
                 stripHtmlPlain(
@@ -2286,7 +2371,7 @@ export function computeAdminClassAudits(
             ) ||
             stuWorks[0];
 
-          if (!spckMediaFieldsUnavailable && !doesWorkHaveImageOrLink(bestWork)) {
+          if (!spckMediaFieldsUnavailableForRun && !doesWorkHaveImageOrLink(bestWork)) {
             clusterSlot.missingImageOrLinkStudents.push(stu.fullName);
             totalMissingMediaOrLinks++;
           }
@@ -2306,7 +2391,7 @@ export function computeAdminClassAudits(
         }
 
         spckSlots[String(clusterTargetSn) as "13" | "14"] = clusterSlot;
-      } else {
+      } else if (!spckDataUnavailable) {
         for (const sn of [12, 13, 14] as const) {
           const slotObj = resolveSlotBySessionNumber(slots, sn);
           const slotWorks = worksBySpckSession[sn];
@@ -2344,12 +2429,12 @@ export function computeAdminClassAudits(
               const stuWork =
                 stuWorks.find(
                   (w) =>
-                    (spckMediaFieldsUnavailable || doesWorkHaveImageOrLink(w)) &&
+                    (spckMediaFieldsUnavailableForRun || doesWorkHaveImageOrLink(w)) &&
                     stripHtmlPlain(
                       w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
                     ).length > 0
                 ) ||
-                stuWorks.find((w) => !spckMediaFieldsUnavailable && doesWorkHaveImageOrLink(w)) ||
+                stuWorks.find((w) => !spckMediaFieldsUnavailableForRun && doesWorkHaveImageOrLink(w)) ||
                 stuWorks.find(
                   (w) =>
                     stripHtmlPlain(
@@ -2366,7 +2451,7 @@ export function computeAdminClassAudits(
 
               slotAudit.uploadedCount++;
               const latest = stuWork?.latestData || {};
-              if (!spckMediaFieldsUnavailable && !doesWorkHaveImageOrLink(stuWork)) {
+              if (!spckMediaFieldsUnavailableForRun && !doesWorkHaveImageOrLink(stuWork)) {
                 slotAudit.missingImageOrLinkStudents.push(stu.fullName);
                 totalMissingMediaOrLinks++;
               }
@@ -2475,12 +2560,15 @@ export function computeAdminClassAudits(
     }
   }
 
+  const spckMediaFieldsUnavailable = Boolean(
+    spckApplicable && !spckDataUnavailable && input.spckMediaFieldsUnavailable
+  );
   const spckAudit: AdminSpckAuditSummary = {
     applicable: spckApplicable,
     ...(spckDataUnavailable
       ? {
           dataUnavailable: true,
-          dataUnavailableReason: cleanWorksError,
+          dataUnavailableReason: spckDataUnavailableReason,
         }
       : { dataUnavailable: false }),
     ...(spckMediaFieldsUnavailable ? { mediaFieldsUnavailable: true } : {}),
@@ -3610,6 +3698,7 @@ export function extractSpckScopeFromClassPayload(clsPayload: any): {
   classSessionIds: string[];
   studentIds: string[];
   sessionScopeIncomplete: boolean;
+  expectedMinStudentCount?: number;
 } {
   const slots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
   const sessionIdSet = new Set<string>();
@@ -3641,10 +3730,25 @@ export function extractSpckScopeFromClassPayload(clsPayload: any): {
     }
   }
 
+  let expectedMinStudentCount = 0;
+  for (const rawCount of [
+    clsPayload?.numberOfStudents,
+    clsPayload?.totalStudents,
+    clsPayload?.studentsCount,
+    clsPayload?.studentCount,
+  ]) {
+    if (rawCount === null || rawCount === undefined || rawCount === "") continue;
+    const n = Number(rawCount);
+    if (Number.isInteger(n) && n > expectedMinStudentCount) {
+      expectedMinStudentCount = n;
+    }
+  }
+
   return {
     classSessionIds: Array.from(sessionIdSet),
     studentIds: Array.from(studentIdSet),
     sessionScopeIncomplete,
+    ...(expectedMinStudentCount > 0 ? { expectedMinStudentCount } : {}),
   };
 }
 
@@ -4316,9 +4420,32 @@ export async function fetchSingleLmsClassGqlInAdminSession(
             }
             const allStuIds = Array.from(stuIdSet);
 
+            let expectedMinStudentCount = 0;
+            for (const rawCount of [
+              resolvedClsPayload?.numberOfStudents,
+              resolvedClsPayload?.totalStudents,
+              resolvedClsPayload?.studentsCount,
+              resolvedClsPayload?.studentCount,
+            ]) {
+              if (rawCount === null || rawCount === undefined || rawCount === "") continue;
+              const n = Number(rawCount);
+              if (Number.isInteger(n) && n > expectedMinStudentCount) {
+                expectedMinStudentCount = n;
+              }
+            }
+            const unlistedStuIds = new Set<string>();
+            for (const w of firstWorks.raw) {
+              const sid = String(w?.studentId || "").trim();
+              if (sid && !stuIdSet.has(sid)) unlistedStuIds.add(sid);
+            }
+
             const collectedChunks: any[][] = [firstWorks.raw];
             if (allStuIds.length === 0) {
               worksErr = TRUNCATED_ERR;
+            } else if (expectedMinStudentCount > 0 && allStuIds.length < expectedMinStudentCount) {
+              worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (chỉ có ${allStuIds.length}/${expectedMinStudentCount} học viên trong danh sách lớp).`;
+            } else if (unlistedStuIds.size > 0) {
+              worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${unlistedStuIds.size} học viên ngoài danh sách lớp).`;
             } else {
               for (const stuId of allStuIds) {
                 const stuRes = await runWorksOnce({
@@ -4583,6 +4710,7 @@ export async function fetchSingleLmsClassViaAdminApi(
     classSessionIds: spckScope.classSessionIds,
     studentIds: spckScope.studentIds,
     sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
+    expectedMinStudentCount: spckScope.expectedMinStudentCount,
   });
   if (worksRes.error || !Array.isArray(worksRes.works)) {
     throw new Error(
@@ -5087,6 +5215,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           classSessionIds: spckScope.classSessionIds,
           studentIds: spckScope.studentIds,
           sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
+          expectedMinStudentCount: spckScope.expectedMinStudentCount,
         });
         if (worksRes.error || !Array.isArray(worksRes.works)) {
           worksError =
@@ -6610,9 +6739,35 @@ export async function scanAdminCenterClasses(options?: {
                             }
                             const allStuIds = Array.from(stuIdSet);
 
+                            let expectedMinStudentCount = 0;
+                            for (const rawCount of [
+                              clsPayload?.numberOfStudents,
+                              clsPayload?.totalStudents,
+                              clsPayload?.studentsCount,
+                              clsPayload?.studentCount,
+                            ]) {
+                              if (rawCount === null || rawCount === undefined || rawCount === "") continue;
+                              const n = Number(rawCount);
+                              if (Number.isInteger(n) && n > expectedMinStudentCount) {
+                                expectedMinStudentCount = n;
+                              }
+                            }
+                            const unlistedStuIds = new Set<string>();
+                            for (const w of firstWorks.raw) {
+                              const sid = String(w?.studentId || "").trim();
+                              if (sid && !stuIdSet.has(sid)) unlistedStuIds.add(sid);
+                            }
+
                             const collectedChunks: any[][] = [firstWorks.raw];
                             if (allStuIds.length === 0) {
                               worksError = TRUNCATED_ERR;
+                            } else if (
+                              expectedMinStudentCount > 0 &&
+                              allStuIds.length < expectedMinStudentCount
+                            ) {
+                              worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (chỉ có ${allStuIds.length}/${expectedMinStudentCount} học viên trong danh sách lớp).`;
+                            } else if (unlistedStuIds.size > 0) {
+                              worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${unlistedStuIds.size} học viên ngoài danh sách lớp).`;
                             } else {
                               for (const stuId of allStuIds) {
                                 const stuRes = await runWorksOnce({

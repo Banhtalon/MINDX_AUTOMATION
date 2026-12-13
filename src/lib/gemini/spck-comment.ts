@@ -2006,22 +2006,24 @@ export class SpckCommentGenerator {
         continue;
       }
 
-      // F01 / P1-08: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED session row
+      // F01 / P1-08: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / PENDING_VERIFICATION session row
       // unless per-student `item.allowOverwriteVerified === true` (NO batch-level fallback!).
       // Historical `lastVerifiedAt` alone must NOT block rows whose current draftStatus is already demoted (e.g. WAITING_APPROVAL/DRAFT).
       if (
         initialSessionStatus === "APPROVED" ||
-        initialSessionStatus === "VERIFIED"
+        initialSessionStatus === "VERIFIED" ||
+        initialSessionStatus === "PENDING_VERIFICATION"
       ) {
         if (!itemCanOverwriteLocked) {
           const callerExpectedUnlocked =
             callerExpectedStatus !== undefined &&
             callerExpectedStatus !== "APPROVED" &&
-            callerExpectedStatus !== "VERIFIED";
+            callerExpectedStatus !== "VERIFIED" &&
+            callerExpectedStatus !== "PENDING_VERIFICATION";
           results.push(
             buildPreCallStaleResult(
               !callerExpectedUnlocked,
-              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt hoặc nộp lên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
+              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt, đã nộp hoặc đang chờ đối chiếu trên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
             )
           );
           continue;
@@ -2680,9 +2682,11 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           ? itemCanOverwriteLocked
             ? currentSessionRow.draftStatus !== initialSessionStatus &&
               (currentSessionRow.draftStatus === "APPROVED" ||
-                currentSessionRow.draftStatus === "VERIFIED")
+                currentSessionRow.draftStatus === "VERIFIED" ||
+                currentSessionRow.draftStatus === "PENDING_VERIFICATION")
             : currentSessionRow.draftStatus === "APPROVED" ||
-              currentSessionRow.draftStatus === "VERIFIED"
+              currentSessionRow.draftStatus === "VERIFIED" ||
+              currentSessionRow.draftStatus === "PENDING_VERIFICATION"
           : false;
 
         const sessionConcurrentlyEdited =
@@ -2702,7 +2706,8 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
             (currentDbRow.contentHash ?? "") !== initialHash ||
             (currentDbRow.status !== initialDbStatus &&
               (currentDbRow.status === "APPROVED" ||
-                currentDbRow.status === "VERIFIED")));
+                currentDbRow.status === "VERIFIED" ||
+                currentDbRow.status === "PENDING_VERIFICATION")));
 
         if (sessionConcurrentlyEdited || sharedConcurrentlyEdited) {
           results.push({

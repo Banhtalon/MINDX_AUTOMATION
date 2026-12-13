@@ -1007,6 +1007,7 @@ export default function FinalProjectPage() {
       autoRetryOnConflict?: boolean;
       silentErrorBanner?: boolean;
       isAutoSave?: boolean;
+      keepExistingLinksOnFolderChange?: boolean;
     }
   ): Promise<boolean> => {
     const merged = { ...row, ...overrides };
@@ -1075,15 +1076,69 @@ export default function FinalProjectPage() {
       activeUiClassId = selectedClassId;
     }
     const rowKey = `${requestClassId}::S${targetSessionNum}::${rowIdentityKeyLocal(merged)}`;
+    const sourceRowKey = `${requestClassId}::S${targetSessionNum}::${rowIdentityKeyLocal(row)}`;
     const seq = ++clientDraftSequence;
     latestRowSaveSequence.set(rowKey, seq);
+
+    const normUrlLocal = (raw: unknown) => {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) return "";
+      try {
+        const parsed = new URL(trimmed);
+        parsed.hostname = parsed.hostname.toLowerCase();
+        return parsed.toString().replace(/\/+$/, "");
+      } catch {
+        return trimmed.replace(/\/+$/, "").toLowerCase();
+      }
+    };
+    const serializeLinksLocal = (
+      links: Array<{ name?: string; url?: string; category?: string }>
+    ) =>
+      typeof serializeRelatedLinksToText === "function"
+        ? serializeRelatedLinksToText(links as any)
+        : (links || [])
+            .map((l) => `${l?.name || "Link sản phẩm"} | ${l?.url || ""}`)
+            .join("\n");
+
+    const prevFolderNorm = normFolderLocal(row.folderPath);
+    const nextFolderNorm = normFolderLocal(merged.folderPath);
+    const isFolderChanged = Boolean(
+      overrides &&
+        "folderPath" in overrides &&
+        prevFolderNorm &&
+        nextFolderNorm !== prevFolderNorm
+    );
+    const keepExistingLinksOnFolderChange = Boolean(
+      options?.keepExistingLinksOnFolderChange
+    );
+
+    let youtubeUrls = parseYoutubeUrlsFromText(merged.youtubeUrlsText);
+    let relatedLinks = parseRelatedLinksFromText(merged.relatedLinksText);
+    if (isFolderChanged && !keepExistingLinksOnFolderChange) {
+      const oldYoutubeSet = new Set(
+        parseYoutubeUrlsFromText(row.youtubeUrlsText)
+          .map(normUrlLocal)
+          .filter(Boolean)
+      );
+      const oldRelatedSet = new Set(
+        parseRelatedLinksFromText(row.relatedLinksText)
+          .map((l) => normUrlLocal(l?.url))
+          .filter(Boolean)
+      );
+      youtubeUrls = youtubeUrls.filter(
+        (u) => !oldYoutubeSet.has(normUrlLocal(u))
+      );
+      relatedLinks = relatedLinks.filter(
+        (l) => !oldRelatedSet.has(normUrlLocal(l?.url))
+      );
+      merged.youtubeUrlsText = youtubeUrls.join("\n");
+      merged.relatedLinksText = serializeLinksLocal(relatedLinks);
+    }
 
     if (overrides && Object.keys(overrides).length > 0) {
       setRows((prev) => updateTargetRowLocal(prev, () => ({ ...merged })));
     }
 
-    let youtubeUrls = parseYoutubeUrlsFromText(merged.youtubeUrlsText);
-    let relatedLinks = parseRelatedLinksFromText(merged.relatedLinksText);
     const isStudentChanged = Boolean(
       overrides?.assignedStudentId &&
         overrides.assignedStudentId !== row.assignedStudentId
@@ -1108,6 +1163,12 @@ export default function FinalProjectPage() {
       if (prevInFlight) {
         await prevInFlight.catch(() => null);
       }
+      if (isStudentChanged && sourceRowKey !== rowKey) {
+        const prevSourceInFlight = _inFlightMap.get(sourceRowKey);
+        if (prevSourceInFlight) {
+          await prevSourceInFlight.catch(() => null);
+        }
+      }
       const knownVer = prevInFlight ? _knownVerMap.get(rowKey) : undefined;
       const effectiveExpectedVersion = isStudentChanged
         ? overrides?.draftVersion ??
@@ -1121,6 +1182,18 @@ export default function FinalProjectPage() {
           knownVer > merged.draftVersion
         ? knownVer
         : merged.draftVersion;
+      const knownSourceVer = isStudentChanged
+        ? _knownVerMap.get(sourceRowKey)
+        : undefined;
+      const reassignFromExpectedVersion = reassignFromStudentId
+        ? typeof knownSourceVer === "number" &&
+          typeof row.draftVersion === "number" &&
+          knownSourceVer > row.draftVersion
+          ? knownSourceVer
+          : typeof row.draftVersion === "number"
+          ? row.draftVersion
+          : knownSourceVer
+        : undefined;
 
       const postSaveDraft = async (expVer: number | undefined) => {
         const res = await fetch("/api/spck/save-draft", {
@@ -1143,6 +1216,9 @@ export default function FinalProjectPage() {
             attachments: merged.attachments,
             youtubeUrls,
             relatedLinks,
+            keepExistingLinksOnFolderChange: isFolderChanged
+              ? keepExistingLinksOnFolderChange
+              : undefined,
             teacherComment: merged.teacherComment,
             teacherNote: merged.teacherNote,
             quickTags: merged.quickTags,
@@ -1150,6 +1226,7 @@ export default function FinalProjectPage() {
             clientSessionId: pageSessionId,
             reassignFromStudentId,
             reassignFolder: Boolean(reassignFromStudentId),
+            reassignFromExpectedVersion,
           }),
         });
         const data = await res.json();
@@ -1210,7 +1287,7 @@ export default function FinalProjectPage() {
             if (!(overrides && "relatedLinksText" in overrides)) {
               const srvLinks = parseConflictJsonArr(srvDraft.relatedLinksJson);
               relatedLinks = srvLinks;
-              merged.relatedLinksText = serializeRelatedLinksToText(srvLinks);
+              merged.relatedLinksText = serializeLinksLocal(srvLinks);
             }
             ({ res, data } = await postSaveDraft(data.currentDraftVersion));
           }
@@ -1227,6 +1304,9 @@ export default function FinalProjectPage() {
             });
             return false;
           }
+          if (isStudentChanged && sourceRowKey !== rowKey) {
+            _knownVerMap.delete(sourceRowKey);
+          }
           const resolvedNextDraftVersion =
             data.sessionDraft?.draftVersion ??
             data.record?.draftVersion ??
@@ -1239,12 +1319,40 @@ export default function FinalProjectPage() {
               _knownVerMap.set(rowKey, resolvedNextDraftVersion);
             }
           }
+          const resolvedThumbPath =
+            isFolderChanged && typeof data.sessionDraft?.thumbnailPath === "string"
+              ? data.sessionDraft.thumbnailPath
+              : merged.thumbnailPath;
+          const resolvedScreenshots =
+            isFolderChanged && data.sessionDraft?.screenshotsJson !== undefined
+              ? parseConflictJsonArr(data.sessionDraft.screenshotsJson)
+              : merged.screenshots;
+          const resolvedAttachments =
+            isFolderChanged && data.sessionDraft?.attachmentsJson !== undefined
+              ? parseConflictJsonArr(data.sessionDraft.attachmentsJson)
+              : merged.attachments;
+          const resolvedYoutubeUrlsText =
+            isFolderChanged && data.sessionDraft?.youtubeUrlsJson !== undefined
+              ? parseConflictJsonArr(data.sessionDraft.youtubeUrlsJson).join("\n")
+              : merged.youtubeUrlsText;
+          const resolvedRelatedLinksText =
+            isFolderChanged && data.sessionDraft?.relatedLinksJson !== undefined
+              ? serializeLinksLocal(
+                  parseConflictJsonArr(data.sessionDraft.relatedLinksJson)
+                )
+              : merged.relatedLinksText;
+
           const resolvedSavedRow: ScannedFolderUIItem = {
             ...merged,
             projectTitle: data.record?.projectTitle || merged.projectTitle,
             baseProjectTitle:
               data.record?.baseProjectTitle ||
               stripUiSessionSuffix(data.record?.projectTitle || merged.projectTitle),
+            thumbnailPath: resolvedThumbPath,
+            screenshots: resolvedScreenshots,
+            attachments: resolvedAttachments,
+            youtubeUrlsText: resolvedYoutubeUrlsText,
+            relatedLinksText: resolvedRelatedLinksText,
             status: data.record?.status || merged.status,
             contentHash: data.record?.contentHash || "",
             errorMessage: data.record?.errorMessage || null,
@@ -1303,11 +1411,11 @@ export default function FinalProjectPage() {
                   baseProjectTitle:
                     data.record.baseProjectTitle ||
                     stripUiSessionSuffix(data.record.projectTitle || merged.projectTitle),
-                  thumbnailPath: merged.thumbnailPath,
-                  screenshots: merged.screenshots,
-                  attachments: merged.attachments,
-                  youtubeUrlsText: merged.youtubeUrlsText,
-                  relatedLinksText: merged.relatedLinksText,
+                  thumbnailPath: resolvedThumbPath,
+                  screenshots: resolvedScreenshots,
+                  attachments: resolvedAttachments,
+                  youtubeUrlsText: resolvedYoutubeUrlsText,
+                  relatedLinksText: resolvedRelatedLinksText,
                   teacherComment: merged.teacherComment,
                   teacherNote: merged.teacherNote,
                   quickTags: merged.quickTags,
@@ -1342,7 +1450,27 @@ export default function FinalProjectPage() {
           } as any;
         }
 
-        if (typeof data?.currentDraftVersion === "number") {
+        if (isStudentChanged) {
+          const isSourceVersionConflict =
+            data?.conflictReason === "REASSIGN_SOURCE_VERSION_CONFLICT";
+          setRows((prev) =>
+            updateTargetRowLocal(prev, () => ({
+              ...row,
+              ...(isSourceVersionConflict
+                ? {
+                    hasVersionConflict: true,
+                    conflictServerVersion:
+                      typeof data?.currentSourceVersion === "number"
+                        ? data.currentSourceVersion
+                        : null,
+                    conflictMessage:
+                      data?.error ||
+                      "Phiên bản của học viên nguồn đã thay đổi ở tab/tác vụ khác. Vui lòng tải lại trước khi chuyển thư mục.",
+                  }
+                : {}),
+            }))
+          );
+        } else if (typeof data?.currentDraftVersion === "number") {
           const srvDraft = data?.currentSessionDraft;
           const srvRecord = data?.currentRecord;
           setRows((prev) =>
@@ -1363,7 +1491,7 @@ export default function FinalProjectPage() {
                   screenshots: parseConflictJsonArr(srvDraft.screenshotsJson),
                   attachments: parseConflictJsonArr(srvDraft.attachmentsJson),
                   youtubeUrlsText: srvYt.join("\n"),
-                  relatedLinksText: serializeRelatedLinksToText(srvLinks),
+                  relatedLinksText: serializeLinksLocal(srvLinks),
                   teacherComment: srvDraft.teacherComment ?? r.teacherComment,
                   teacherNote: srvDraft.teacherNote ?? r.teacherNote,
                   quickTags: parseConflictJsonArr(srvDraft.quickTagsJson),
@@ -1402,6 +1530,9 @@ export default function FinalProjectPage() {
         }
         return false;
       } catch (err) {
+        if (isStudentChanged) {
+          setRows((prev) => updateTargetRowLocal(prev, () => ({ ...row })));
+        }
         if (!options?.silentErrorBanner) {
           setBannerMessage({
             type: "error",
@@ -1679,7 +1810,9 @@ export default function FinalProjectPage() {
     }
 
     const isRowLockedVerified = (r: ScannedFolderUIItem) =>
-      r.status === "APPROVED" || r.status === "VERIFIED";
+      r.status === "APPROVED" ||
+      r.status === "VERIFIED" ||
+      (r.status as string) === "PENDING_VERIFICATION";
     const isRowSaving = (r: ScannedFolderUIItem) => r.status === "SAVING";
     const lockedRows = allTargetRows.filter(isRowLockedVerified);
     const savingRows = allTargetRows.filter(isRowSaving);
@@ -1697,7 +1830,7 @@ export default function FinalProjectPage() {
       const parts: string[] = [];
       if (lockedRows.length > 0) {
         parts.push(
-          `${lockedRows.length}/${allTargetRows.length} học viên đã duyệt hoặc đã nộp lên LMS (giữ nguyên không ghi đè)`
+          `${lockedRows.length}/${allTargetRows.length} học viên đã duyệt, đã nộp hoặc đang chờ đối chiếu trên LMS (giữ nguyên không ghi đè)`
         );
       }
       if (savingRows.length > 0) {
@@ -1772,6 +1905,14 @@ export default function FinalProjectPage() {
         preSkippedVerifiedRows = lockedRows;
         preSkippedSavingRows = savingRows;
       }
+    } else if (lockedRows.length > 0 || savingRows.length > 0) {
+      effectiveAllowOverwriteVerified = false;
+      if (unlockedRows.length === 0) {
+        return buildAllLockedAbortedSummary();
+      }
+      targetRows = unlockedRows;
+      preSkippedVerifiedRows = lockedRows;
+      preSkippedSavingRows = savingRows;
     }
 
     if (!activeUiClassId) {
@@ -2727,14 +2868,20 @@ export default function FinalProjectPage() {
           .filter((r: SpckRecordRow) => !r.classId || r.classId === requestClassId)
           .map((r: SpckRecordRow) => [r.studentId, r])
       );
-      const verifiedAfterUploadSet = new Set<string>(
+      const versionAdvancedAfterUploadSet = new Set<string>(
         Array.isArray(uploadData.uploadResult?.results)
           ? uploadData.uploadResult.results
-              .filter((it: any) => it?.status === "VERIFIED" && it?.studentId)
+              .filter(
+                (it: any) =>
+                  (it?.status === "VERIFIED" ||
+                    it?.status === "PENDING_VERIFICATION") &&
+                  it?.studentId
+              )
               .map((it: any) => String(it.studentId))
-          : approvedIds.filter(
-              (sid) => postUploadMap.get(sid)?.status === "VERIFIED"
-            )
+          : approvedIds.filter((sid) => {
+              const st = postUploadMap.get(sid)?.status as string | undefined;
+              return st === "VERIFIED" || st === "PENDING_VERIFICATION";
+            })
       );
       const _knownVerMapUpload: Map<string, number> =
         typeof latestKnownDraftVersionByRow !== "undefined"
@@ -2752,11 +2899,13 @@ export default function FinalProjectPage() {
           }
           const rec = postUploadMap.get(row.assignedStudentId);
           if (!rec) return row;
-          const didVerifyOk = verifiedAfterUploadSet.has(row.assignedStudentId);
-          const nextVer = didVerifyOk
+          const didAdvanceVersion = versionAdvancedAfterUploadSet.has(
+            row.assignedStudentId
+          );
+          const nextVer = didAdvanceVersion
             ? rec.draftVersion ?? row.draftVersion
             : row.draftVersion;
-          if (didVerifyOk && typeof nextVer === "number" && row.assignedStudentId) {
+          if (didAdvanceVersion && typeof nextVer === "number" && row.assignedStudentId) {
             const rKey = getSpckRowCacheKey(requestClassId, targetSessionNum, row);
             const prevKnown = _knownVerMapUpload.get(rKey) ?? 0;
             if (nextVer >= prevKnown) {
@@ -2776,7 +2925,7 @@ export default function FinalProjectPage() {
               parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
             sessionHistory: rec.sessionHistory || row.sessionHistory,
             hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            ...(didVerifyOk
+            ...(didAdvanceVersion
               ? {
                   hasVersionConflict: false,
                   conflictServerVersion: null,
@@ -2789,6 +2938,12 @@ export default function FinalProjectPage() {
 
       const uSummary = uploadData.uploadResult;
       const verifiedItems: Array<{ studentId: string; studentName: string }> = [];
+      const pendingVerificationItems: Array<{
+        studentId: string;
+        studentName: string;
+        reason: string;
+      }> = [];
+      const pendingVerificationIdSet = new Set<string>();
       const failedItems: Array<{
         studentId: string;
         studentName: string;
@@ -2808,6 +2963,20 @@ export default function FinalProjectPage() {
         reason,
       }));
 
+      const pushPendingVerification = (
+        sid: string,
+        sName: string,
+        rawReason?: string | null
+      ) => {
+        const reason = String(
+          rawReason ||
+            "Đã gửi lên LMS nhưng danh sách đang ở trần 20 bản ghi — cần kiểm tra thủ công trên LMS trước khi gửi lại."
+        );
+        pendingVerificationIdSet.add(sid);
+        pendingVerificationItems.push({ studentId: sid, studentName: sName, reason });
+        skippedItems.push({ studentId: sid, studentName: sName, reason });
+      };
+
       if (Array.isArray(uSummary?.results)) {
         const reportedIds = new Set<string>();
         for (const item of uSummary.results) {
@@ -2817,6 +2986,8 @@ export default function FinalProjectPage() {
           const sName = resolveStudentLabel(sid);
           if (item.status === "VERIFIED") {
             verifiedItems.push({ studentId: sid, studentName: sName });
+          } else if (item.status === "PENDING_VERIFICATION") {
+            pushPendingVerification(sid, sName, item.errorMessage);
           } else if (item.status === "FAILED") {
             failedItems.push({
               studentId: sid,
@@ -2843,14 +3014,17 @@ export default function FinalProjectPage() {
         for (const sid of approvedIds) {
           if (!reportedIds.has(sid)) {
             const rec = postUploadMap.get(sid);
+            const recStatus = rec?.status as string | undefined;
             const sName = resolveStudentLabel(sid);
-            if (rec?.status === "VERIFIED") {
+            if (recStatus === "VERIFIED") {
               verifiedItems.push({ studentId: sid, studentName: sName });
-            } else if (rec?.status === "FAILED") {
+            } else if (recStatus === "PENDING_VERIFICATION") {
+              pushPendingVerification(sid, sName, rec?.errorMessage);
+            } else if (recStatus === "FAILED") {
               failedItems.push({
                 studentId: sid,
                 studentName: sName,
-                reason: String(rec.errorMessage || "Lỗi khi nộp lên LMS."),
+                reason: String(rec?.errorMessage || "Lỗi khi nộp lên LMS."),
               });
             } else {
               skippedItems.push({
@@ -2867,14 +3041,17 @@ export default function FinalProjectPage() {
       } else {
         for (const sid of approvedIds) {
           const rec = postUploadMap.get(sid);
+          const recStatus = rec?.status as string | undefined;
           const sName = resolveStudentLabel(sid);
-          if (rec?.status === "VERIFIED") {
+          if (recStatus === "VERIFIED") {
             verifiedItems.push({ studentId: sid, studentName: sName });
-          } else if (rec?.status === "FAILED") {
+          } else if (recStatus === "PENDING_VERIFICATION") {
+            pushPendingVerification(sid, sName, rec?.errorMessage);
+          } else if (recStatus === "FAILED") {
             failedItems.push({
               studentId: sid,
               studentName: sName,
-              reason: String(rec.errorMessage || "Lỗi khi nộp lên LMS."),
+              reason: String(rec?.errorMessage || "Lỗi khi nộp lên LMS."),
             });
           } else if (rec) {
             skippedItems.push({
@@ -2898,15 +3075,21 @@ export default function FinalProjectPage() {
           ? failedItems.length
           : Number(uSummary?.failedCount || 0);
       const skippedCount = skippedItems.length;
+      const pendingVerificationCount = pendingVerificationItems.length;
       const absentExemptSkippedCount = skippedItems.filter((s) =>
         /vắng\s+mặt.*miễn\s+nộp/i.test(String(s.reason || ""))
       ).length;
       const nonExemptSkippedItems = skippedItems.filter(
-        (s) => !/vắng\s+mặt.*miễn\s+nộp/i.test(String(s.reason || ""))
+        (s) =>
+          !/vắng\s+mặt.*miễn\s+nộp/i.test(String(s.reason || "")) &&
+          !pendingVerificationIdSet.has(s.studentId)
       );
       const unsubmittedCount = Math.max(
         0,
-        totalSelected - verifiedCount - absentExemptSkippedCount
+        totalSelected -
+          verifiedCount -
+          absentExemptSkippedCount -
+          pendingVerificationCount
       );
       const retryStudentIds = Array.from(
         new Set([
@@ -2929,14 +3112,15 @@ export default function FinalProjectPage() {
 
       if (retryStudentIds.length > 0) {
         setSelectedStudentIds(retryStudentIds);
-      } else if (absentExemptSkippedCount > 0) {
+      } else if (absentExemptSkippedCount > 0 || pendingVerificationCount > 0) {
         setSelectedStudentIds([]);
       }
 
       if (
         unsubmittedCount === 0 &&
         failedCount === 0 &&
-        nonExemptSkippedItems.length === 0
+        nonExemptSkippedItems.length === 0 &&
+        pendingVerificationCount === 0
       ) {
         setBannerMessage({
           type: "success",
@@ -2945,11 +3129,32 @@ export default function FinalProjectPage() {
               ? `Đã nộp ${verifiedCount}/${Math.max(0, totalSelected - absentExemptSkippedCount)} bài học viên có mặt — Buổi ${targetSessionNum} (Đã miễn nộp ${absentExemptSkippedCount} học viên vắng mặt).`
               : `Đã nộp ${verifiedCount}/${totalSelected} bài — Buổi ${targetSessionNum} (Đã đối chiếu VERIFIED đầy đủ trên LMS, lỗi 0, bỏ qua 0).`,
         });
+      } else if (
+        pendingVerificationCount > 0 &&
+        failedCount === 0 &&
+        nonExemptSkippedItems.length === 0
+      ) {
+        setBannerMessage({
+          type: "warning",
+          text: `Đã gửi bài lên LMS (Buổi ${targetSessionNum}): ${verifiedCount} đã đối chiếu VERIFIED, ${pendingVerificationCount} chờ đối chiếu thủ công do trần 20 bản ghi LMS (${pendingVerificationItems
+            .map((p) => `${p.studentName}: ${p.reason}`)
+            .join("; ")}). Vui lòng kiểm tra trực tiếp trên LMS trước khi gửi lại.`,
+        });
       } else {
         const detailParts: string[] = [];
-        if (skippedCount > 0) {
+        if (pendingVerificationCount > 0) {
           detailParts.push(
-            `Bị bỏ qua ${skippedCount}: ${skippedItems
+            `Chờ đối chiếu thủ công (trần 20 LMS) ${pendingVerificationCount}: ${pendingVerificationItems
+              .map((p) => `${p.studentName} (${p.reason})`)
+              .join("; ")}`
+          );
+        }
+        const otherSkippedItems = skippedItems.filter(
+          (s) => !pendingVerificationIdSet.has(s.studentId)
+        );
+        if (otherSkippedItems.length > 0) {
+          detailParts.push(
+            `Bị bỏ qua ${otherSkippedItems.length}: ${otherSkippedItems
               .map((s) => `${s.studentName} (${s.reason})`)
               .join("; ")}`
           );
@@ -2962,7 +3167,10 @@ export default function FinalProjectPage() {
           );
         }
         setBannerMessage({
-          type: verifiedCount > 0 ? "warning" : "error",
+          type:
+            verifiedCount > 0 || pendingVerificationCount > 0
+              ? "warning"
+              : "error",
           text: `Đã nộp ${verifiedCount}/${totalSelected} bài (Buổi ${targetSessionNum}) — ${unsubmittedCount} bài chưa nộp${
             detailParts.length > 0 ? ` • ${detailParts.join(" | ")}` : ""
           }.`,

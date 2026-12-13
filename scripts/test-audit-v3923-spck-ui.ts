@@ -870,7 +870,10 @@ async function main() {
         stripImportsAndExportsForVm(pageSrc.slice(0, pageCut.index)) +
         `\n  return {\n` +
         `    selectedClassId, setSelectedClassId,\n` +
+        `    setActiveUiClassId: (v: string) => { activeUiClassId = v; },\n` +
         `    selectedSessionNumber, setSelectedSessionNumber,\n` +
+        `    selectedStudentIds, setSelectedStudentIds,\n` +
+        `    bannerMessage, lastSubmissionSummary,\n` +
         `    rows, setRows,\n` +
         `    persistRowDraft,\n` +
         `    handleGenerateAiComments,\n` +
@@ -886,34 +889,47 @@ async function main() {
       const pageHooks = createMiniReactHooksRuntime();
       const networkLog: Array<{ path: string; status: number; body: any; response: any }> = [];
 
+      let geminiCallCount = 0;
       const origGetModel = GoogleGenerativeAI.prototype.getGenerativeModel;
       GoogleGenerativeAI.prototype.getGenerativeModel = function () {
         return {
-          generateContent: async () => ({
-            response: {
-              text: () =>
-                JSON.stringify({
-                  attitudeSummary: "Con tập trung hoàn thiện dự án tốt.",
-                  productAndDesignEvaluation: "Giao diện sáng rõ, đầy đủ tính năng chính.",
-                  technicalApplicationEvaluation: "Vận dụng tốt kiến thức lập trình đã học.",
-                }),
-            },
-          }),
+          generateContent: async () => {
+            geminiCallCount++;
+            return {
+              response: {
+                text: () =>
+                  JSON.stringify({
+                    attitudeSummary: "Con tập trung hoàn thiện dự án tốt.",
+                    productAndDesignEvaluation: "Giao diện sáng rõ, đầy đủ tính năng chính.",
+                    technicalApplicationEvaluation: "Vận dụng tốt kiến thức lập trình đã học.",
+                  }),
+              },
+            };
+          },
         } as any;
       };
+
+      let customFetchHandler:
+        | ((u: URL, parsedBody: any, method: string) => Promise<Response | null>)
+        | null = null;
 
       try {
         const vmFetch = async (input: string, init?: any) => {
           const u = new URL(String(input), "http://127.0.0.1:3000");
           const method = String(init?.method || "GET").toUpperCase();
           const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined;
-          let res: Response;
-          if (u.pathname === "/api/spck/save-draft") {
-            res = await spckSaveDraftPost(localReq(u.toString(), parsedBody, method));
-          } else if (u.pathname === "/api/spck/generate-ai") {
-            res = await spckGenerateAiPost(localReq(u.toString(), parsedBody, method));
-          } else {
-            res = Response.json({ success: true });
+          let res: Response | null = null;
+          if (customFetchHandler) {
+            res = await customFetchHandler(u, parsedBody, method);
+          }
+          if (!res) {
+            if (u.pathname === "/api/spck/save-draft") {
+              res = await spckSaveDraftPost(localReq(u.toString(), parsedBody, method));
+            } else if (u.pathname === "/api/spck/generate-ai") {
+              res = await spckGenerateAiPost(localReq(u.toString(), parsedBody, method));
+            } else {
+              res = Response.json({ success: true });
+            }
           }
           const json = await res.json();
           networkLog.push({ path: u.pathname, status: res.status, body: parsedBody, response: json });
@@ -1308,13 +1324,956 @@ async function main() {
         );
 
         console.log("   [PASS] [G4-E2E] đạt 100%.");
+
+        // =====================================================================
+        // [5/5] [V3925: P1.1 + P1.2 + A7] Multi-owner 409, Source Version CAS,
+        //       Session-scoped Reassignment Cleanup, & Folder-Change URL Cleanup
+        // =====================================================================
+        console.log("\n[5/5] [V3925] Kiểm tra P1.1 (multi-owner & CAS), P1.2 (session-scoped cleanup), A7 (URL cleanup)...");
+
+        const cidV25 = "CLASS_V3925_AUDIT";
+        for (const sn of [12, 13, 14] as const) {
+          getDb()
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-13')`
+            )
+            .run(`${cidV25}_S${sn}`, cidV25, cidV25, sn);
+        }
+        const v25Students = ["A", "B", "C", "S1", "S2", "X", "Y", "Z", "W", "D", "X2"];
+        for (const sid of v25Students) {
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: sid,
+            fullName: `Student ${sid}`,
+            isActive: 1,
+          });
+        }
+
+        const makeV25Dir = (name: string, fileName = "main.py") => {
+          const dir = path.join(tempSpckRoot, "V3925", name);
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, fileName);
+          fs.writeFileSync(file, `print('${name}')\n`, "utf8");
+          return { dir, file };
+        };
+
+        // --- 5a. [P1.1] Multi-owner folder conflict (twoOwners) + zero comment regex ---
+        const sharedP11 = makeV25Dir("shared_p11");
+        const otherA13 = makeV25Dir("other_a13");
+        const otherB13 = makeV25Dir("other_b13");
+        for (const owner of ["A", "B"] as const) {
+          const other13 = owner === "A" ? otherA13.dir : otherB13.dir;
+          getDb()
+            .prepare(
+              `INSERT INTO spck_uploads (classId, studentId, localFolderPath, isConfirmedByTeacher, projectTitle, relatedLinksJson, draftSeq)
+               VALUES (?, ?, ?, 1, ?, ?, 2)`
+            )
+            .run(
+              cidV25,
+              owner,
+              sharedP11.dir,
+              `SPCK ${owner}`,
+              JSON.stringify([{ name: owner, url: `https://example.org/${owner}` }])
+            );
+          for (const sn of [13, 14] as const) {
+            getDb()
+              .prepare(
+                `INSERT INTO spck_session_submissions
+                  (classId, studentId, sessionNumber, stageNumber, localFolderPath, isConfirmedByTeacher, projectTitle, relatedLinksJson, draftVersion, lastVerifiedLmsWorkId)
+                 VALUES (?, ?, ?, ?, ?, 1, ?, ?, 3, ?)`
+              )
+              .run(
+                cidV25,
+                owner,
+                sn,
+                2,
+                sn === 13 ? other13 : sharedP11.dir,
+                `SPCK ${owner} B${sn}`,
+                JSON.stringify([{ name: `${owner}-${sn}`, url: `https://example.org/${owner}-${sn}` }]),
+                `${owner}-${sn}`
+              );
+          }
+        }
+
+        assert.equal(spckSessionRepo.findOne(cidV25, "C", 14), undefined);
+        assert.equal(spckUploadRepo.findOne(cidV25, "C"), undefined);
+
+        // twoOwners: C tries to reassign sharedP11 from B -> MUST return HTTP 409 MULTI_OWNER_FOLDER_CONFLICT with 0 DB mutations!
+        const twoOwnersRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "C",
+            sessionNumber: 14,
+            localFolderPath: sharedP11.dir,
+            isConfirmedByTeacher: true,
+            reassignFolder: true,
+            reassignFromStudentId: "B",
+            reassignFromExpectedVersion: 3,
+            projectTitle: "SPCK C",
+          })
+        );
+        const twoOwnersJson = await twoOwnersRes.json();
+        assert.equal(twoOwnersRes.status, 409, "[P1.1] twoOwners PHẢI bị chặn HTTP 409!");
+        assert.equal(twoOwnersJson.conflictReason, "MULTI_OWNER_FOLDER_CONFLICT");
+        assert.deepEqual(twoOwnersJson.conflictingStudentIds, ["A", "B"]);
+        assert.equal(
+          spckSessionRepo.findOne(cidV25, "C", 14),
+          undefined,
+          "[P1.1] 409 twoOwners tuyệt đối KHÔNG được tạo dòng mới cho C trong spck_session_submissions!"
+        );
+        assert.equal(
+          spckUploadRepo.findOne(cidV25, "C"),
+          undefined,
+          "[P1.1] 409 twoOwners tuyệt đối KHÔNG được tạo dòng mới cho C trong spck_uploads!"
+        );
+        assert.equal(spckUploadRepo.findOne(cidV25, "A")?.localFolderPath, sharedP11.dir);
+        assert.equal(spckUploadRepo.findOne(cidV25, "B")?.localFolderPath, sharedP11.dir);
+        assert.equal(spckSessionRepo.findOne(cidV25, "A", 14)?.draftVersion, 3);
+        assert.equal(spckSessionRepo.findOne(cidV25, "B", 14)?.draftVersion, 3);
+
+        // plainComment & negativeComment on B MUST return HTTP 409 (comment regex heuristic is 100% dead!)
+        for (const commentText of [
+          "Nhận xét bình thường.",
+          "Không đổi học viên, chỉ sửa nhận xét.",
+          "đổi học viên / chuyển học viên / reassign",
+        ]) {
+          const commentRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: "B",
+              sessionNumber: 14,
+              expectedVersion: 3,
+              localFolderPath: sharedP11.dir,
+              isConfirmedByTeacher: true,
+              teacherComment: commentText,
+              reassignFolder: false,
+            })
+          );
+          const commentJson = await commentRes.json();
+          assert.equal(
+            commentRes.status,
+            409,
+            `[P1.1] Nhận xét '${commentText}' trên thư mục trùng PHẢI trả HTTP 409!`
+          );
+          assert.equal(commentJson.conflictReason, "FOLDER_CONFLICT");
+          assert.deepEqual(commentJson.conflictingStudentIds, ["A"]);
+          assert.equal(spckUploadRepo.findOne(cidV25, "A")?.localFolderPath, sharedP11.dir);
+          assert.equal(
+            JSON.parse(spckSessionRepo.findOne(cidV25, "A", 13)!.relatedLinksJson).length,
+            1,
+            "[P1.1] Nhận xét trên B tuyệt đối KHÔNG được xóa dữ liệu của A!"
+          );
+          assert.equal(spckSessionRepo.findOne(cidV25, "B", 14)?.draftVersion, 3);
+        }
+
+        // --- 5b. [P1.1] Single-owner reassignment requires ALL 4 conditions + atomic source version CAS ---
+        const singleDir = makeV25Dir("single_s1");
+        const initS1Res = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S1",
+            sessionNumber: 14,
+            localFolderPath: singleDir.dir,
+            isConfirmedByTeacher: true,
+            projectTitle: "SPCK S1",
+            attachments: [singleDir.file],
+          })
+        );
+        assert.equal(initS1Res.status, 200);
+        const s1Ver = (await initS1Res.json()).sessionDraft.draftVersion;
+        assert.ok(s1Ver >= 2);
+
+        // Missing reassignFolder
+        const noFlagRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S2",
+            sessionNumber: 14,
+            localFolderPath: singleDir.dir,
+            isConfirmedByTeacher: true,
+            reassignFromStudentId: "S1",
+            reassignFromExpectedVersion: s1Ver,
+          })
+        );
+        assert.equal(noFlagRes.status, 409);
+        assert.equal(spckSessionRepo.findOne(cidV25, "S2", 14), undefined);
+
+        // Wrong reassignFromStudentId
+        const wrongFromRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S2",
+            sessionNumber: 14,
+            localFolderPath: singleDir.dir,
+            isConfirmedByTeacher: true,
+            reassignFolder: true,
+            reassignFromStudentId: "WRONG_ID",
+            reassignFromExpectedVersion: s1Ver,
+          })
+        );
+        assert.equal(wrongFromRes.status, 409);
+        assert.equal(spckSessionRepo.findOne(cidV25, "S2", 14), undefined);
+
+        // Unconfirmed teacher
+        const unconfirmedRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S2",
+            sessionNumber: 14,
+            localFolderPath: singleDir.dir,
+            isConfirmedByTeacher: false,
+            reassignFolder: true,
+            reassignFromStudentId: "S1",
+            reassignFromExpectedVersion: s1Ver,
+          })
+        );
+        assert.equal(unconfirmedRes.status, 409);
+        assert.equal(spckSessionRepo.findOne(cidV25, "S2", 14), undefined);
+
+        // Missing / zero / stale reassignFromExpectedVersion -> HTTP 409 REASSIGN_SOURCE_VERSION_CONFLICT + 0 mutations
+        for (const badVer of [undefined, 0, s1Ver - 1, s1Ver + 5]) {
+          const badVerRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: "S2",
+              sessionNumber: 14,
+              localFolderPath: singleDir.dir,
+              isConfirmedByTeacher: true,
+              reassignFolder: true,
+              reassignFromStudentId: "S1",
+              reassignFromExpectedVersion: badVer,
+            })
+          );
+          const badVerJson = await badVerRes.json();
+          assert.equal(badVerRes.status, 409);
+          assert.equal(badVerJson.conflictReason, "REASSIGN_SOURCE_VERSION_CONFLICT");
+          assert.equal(badVerJson.currentSourceVersion, s1Ver);
+          assert.equal(spckUploadRepo.findOne(cidV25, "S1")?.localFolderPath, singleDir.dir);
+          assert.equal(spckSessionRepo.findOne(cidV25, "S2", 14), undefined);
+        }
+
+        // Valid single-owner reassignment with all 4 conditions -> HTTP 200!
+        const okReassignRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S2",
+            sessionNumber: 14,
+            localFolderPath: singleDir.dir,
+            isConfirmedByTeacher: true,
+            reassignFolder: true,
+            reassignFromStudentId: "S1",
+            reassignFromExpectedVersion: s1Ver,
+            projectTitle: "SPCK S2",
+          })
+        );
+        assert.equal(okReassignRes.status, 200, "[P1.1] Đủ 4 điều kiện chuyển 1 chủ sở hữu PHẢI trả HTTP 200!");
+        assert.equal(spckUploadRepo.findOne(cidV25, "S1")?.localFolderPath, "");
+        assert.equal(spckUploadRepo.findOne(cidV25, "S2")?.localFolderPath, singleDir.dir);
+
+        // --- 5c. [P1.1-VM] Real persistRowDraft sends reassignFromExpectedVersion & reverts UI row on 409 ---
+        p.setActiveUiClassId(cidV25);
+        p.setSelectedClassId(cidV25);
+        p.setSelectedSessionNumber(14);
+        p.setRows([
+          makeRow({
+            folderName: "shared_p11",
+            folderPath: sharedP11.dir,
+            assignedStudentId: "A",
+            projectTitle: "SPCK A",
+            draftVersion: 3,
+          }),
+          makeRow({
+            folderName: "shared_p11",
+            folderPath: sharedP11.dir,
+            assignedStudentId: "B",
+            projectTitle: "SPCK B",
+            draftVersion: 3,
+          }),
+          makeRow({
+            folderName: "single_s1",
+            folderPath: singleDir.dir,
+            assignedStudentId: "S2",
+            projectTitle: "SPCK S2",
+            draftVersion: spckSessionRepo.findOne(cidV25, "S2", 14)!.draftVersion,
+          }),
+        ]);
+        p = renderSpck();
+
+        // VM twoOwners reassign B -> C: sends reassignFromExpectedVersion=3, server 409, UI rolls back B!
+        networkLog.length = 0;
+        const vmTwoOwnersOk = await p.persistRowDraft(p.rows[1], {
+          assignedStudentId: "C",
+          isConfirmedByTeacher: true,
+          projectTitle: "SPCK C",
+          isDirty: true,
+        });
+        assert.equal(vmTwoOwnersOk, false, "[P1.1-VM] twoOwners reassign qua persistRowDraft phải bị từ chối!");
+        assert.equal(networkLog[0].status, 409);
+        assert.equal(networkLog[0].body.reassignFromExpectedVersion, 3);
+        p = renderSpck();
+        assert.deepEqual(
+          p.rows.map((r: any) => r.assignedStudentId),
+          ["A", "B", "S2"],
+          "[P1.1-VM] Khi 409 multi-owner, UI PHẢI hoàn nguyên dòng B về 'B' (không kẹt ở 'C')!"
+        );
+
+        // VM stale source version on S2 -> S1: bump S2 version on server first, UI still holds old version
+        const oldS2Ver = p.rows[2].draftVersion;
+        const bumpS2Res = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "S2",
+            sessionNumber: 14,
+            expectedVersion: oldS2Ver,
+            teacherComment: "Tab 2 cập nhật S2",
+          })
+        );
+        assert.equal(bumpS2Res.status, 200);
+        const newS2Ver = (await bumpS2Res.json()).sessionDraft.draftVersion;
+        networkLog.length = 0;
+        const vmStaleSourceOk = await p.persistRowDraft(p.rows[2], {
+          assignedStudentId: "S1",
+          isConfirmedByTeacher: true,
+          isDirty: true,
+        });
+        assert.equal(vmStaleSourceOk, false);
+        assert.equal(networkLog[0].status, 409);
+        assert.equal(networkLog[0].response.conflictReason, "REASSIGN_SOURCE_VERSION_CONFLICT");
+        assert.equal(networkLog[0].body.reassignFromExpectedVersion, oldS2Ver);
+        p = renderSpck();
+        assert.equal(p.rows[2].assignedStudentId, "S2", "[P1.1-VM] Stale source version phải hoàn nguyên về S2!");
+        assert.equal(p.rows[2].hasVersionConflict, true);
+        assert.equal(p.rows[2].conflictServerVersion, newS2Ver);
+
+        // Verify StudentRow.tsx locks <select> on isDupeFolder
+        const studentRowSrc = fs.readFileSync(
+          path.join(ROOT, "src", "components", "final-project", "StudentRow.tsx"),
+          "utf8"
+        );
+        assert.ok(
+          studentRowSrc.includes("disabled={isAnyOperationBusy || isDupeFolder}"),
+          "[P1.1-UI] StudentRow.tsx phải khóa chọn đổi học viên khi isDupeFolder === true!"
+        );
+
+        // --- 5d. [P1.2] Session-scoped cleanup on reassignment (preserve independent S12/S13 & verified metadata) ---
+        const x12 = makeV25Dir("x_s12", "valid12.py");
+        const x13 = makeV25Dir("x_s13", "valid13.py");
+        const x14 = makeV25Dir("x_s14", "valid14.py");
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "X",
+                sessionNumber: 12,
+                localFolderPath: x12.dir,
+                isConfirmedByTeacher: true,
+                attachments: [x12.file],
+                youtubeUrls: ["https://youtu.be/x12video0001"],
+                relatedLinks: [{ name: "S12", url: "https://s12.example.invalid/" }],
+              })
+            )
+          ).status,
+          200
+        );
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "X",
+                sessionNumber: 13,
+                localFolderPath: x13.dir,
+                isConfirmedByTeacher: true,
+                attachments: [x13.file],
+                youtubeUrls: ["https://youtu.be/x13video0001"],
+                relatedLinks: [{ name: "S13", url: "https://s13.example.invalid/" }],
+              })
+            )
+          ).status,
+          200
+        );
+        const x14InitRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "X",
+            sessionNumber: 14,
+            localFolderPath: x14.dir,
+            isConfirmedByTeacher: true,
+            attachments: [x14.file],
+            youtubeUrls: ["https://youtu.be/x14video0001"],
+            relatedLinks: [{ name: "S14", url: "https://s14.example.invalid/" }],
+          })
+        );
+        assert.equal(x14InitRes.status, 200);
+        const x14Ver = (await x14InitRes.json()).sessionDraft.draftVersion;
+        getDb()
+          .prepare(
+            `UPDATE spck_session_submissions
+             SET lastVerifiedAt = '2026-12-12', lastVerifiedLmsWorkId = 'saved-work-14'
+             WHERE classId = ? AND studentId = 'X' AND sessionNumber = 14`
+          )
+          .run(cidV25);
+        getDb()
+          .prepare(
+            `UPDATE spck_session_submissions
+             SET draftStatus = 'APPROVED', approvedContentHash = 'hash-s12-keep'
+             WHERE classId = ? AND studentId = 'X' AND sessionNumber = 12`
+          )
+          .run(cidV25);
+
+        const x12Before = spckSessionRepo.findOne(cidV25, "X", 12)!;
+        const x13Before = spckSessionRepo.findOne(cidV25, "X", 13)!;
+
+        // Reassign x14.dir from X to Y on Session 14
+        const xToYRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "Y",
+            sessionNumber: 14,
+            localFolderPath: x14.dir,
+            isConfirmedByTeacher: true,
+            reassignFolder: true,
+            reassignFromStudentId: "X",
+            reassignFromExpectedVersion: x14Ver,
+            projectTitle: "SPCK Y",
+          })
+        );
+        assert.equal(xToYRes.status, 200);
+
+        // X's spck_uploads & Session 14 (which pointed to x14.dir) MUST be scrubbed while preserving verified history!
+        const xUploadAfter = spckUploadRepo.findOne(cidV25, "X")!;
+        const x14After = spckSessionRepo.findOne(cidV25, "X", 14)!;
+        assert.equal(xUploadAfter.localFolderPath, "");
+        assert.equal(xUploadAfter.attachmentsJson, "[]");
+        assert.equal(xUploadAfter.relatedLinksJson, "[]");
+        assert.equal(xUploadAfter.youtubeUrlsJson, "[]");
+        assert.equal(x14After.localFolderPath, "");
+        assert.equal(x14After.attachmentsJson, "[]");
+        assert.equal(x14After.relatedLinksJson, "[]");
+        assert.equal(x14After.youtubeUrlsJson, "[]");
+        assert.equal(x14After.lastVerifiedAt, "2026-12-12");
+        assert.equal(x14After.lastVerifiedLmsWorkId, "saved-work-14");
+
+        // X's independent Session 12 & Session 13 MUST remain 100% UNTOUCHED!
+        const x12After = spckSessionRepo.findOne(cidV25, "X", 12)!;
+        const x13After = spckSessionRepo.findOne(cidV25, "X", 13)!;
+        assert.equal(x12After.localFolderPath, x12.dir, "[P1.2] Buổi 12 độc lập của X phải giữ nguyên thư mục!");
+        assert.deepEqual(JSON.parse(x12After.attachmentsJson), [x12.file]);
+        assert.deepEqual(JSON.parse(x12After.youtubeUrlsJson), ["https://youtu.be/x12video0001"]);
+        assert.deepEqual(JSON.parse(x12After.relatedLinksJson), [
+          { name: "S12", url: "https://s12.example.invalid/" },
+        ]);
+        assert.equal(x12After.draftVersion, x12Before.draftVersion);
+        assert.equal(x12After.draftStatus, "APPROVED");
+        assert.equal(x12After.approvedContentHash, "hash-s12-keep");
+
+        assert.equal(x13After.localFolderPath, x13.dir, "[P1.2] Buổi 13 độc lập của X phải giữ nguyên thư mục!");
+        assert.deepEqual(JSON.parse(x13After.attachmentsJson), [x13.file]);
+        assert.deepEqual(JSON.parse(x13After.youtubeUrlsJson), ["https://youtu.be/x13video0001"]);
+        assert.deepEqual(JSON.parse(x13After.relatedLinksJson), [
+          { name: "S13", url: "https://s13.example.invalid/" },
+        ]);
+        assert.equal(x13After.draftVersion, x13Before.draftVersion);
+
+        // Also test Z where spck_uploads points to z12 (NOT z14) while Session 14 points to z14 -> spck_uploads MUST stay intact!
+        const z12 = makeV25Dir("z_s12", "z12.py");
+        const z14 = makeV25Dir("z_s14", "z14.py");
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "Z",
+                sessionNumber: 14,
+                localFolderPath: z14.dir,
+                isConfirmedByTeacher: true,
+              })
+            )
+          ).status,
+          200
+        );
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "Z",
+                sessionNumber: 12,
+                localFolderPath: z12.dir,
+                isConfirmedByTeacher: true,
+                relatedLinks: [{ name: "Z12", url: "https://z12.example.invalid/" }],
+              })
+            )
+          ).status,
+          200
+        );
+        const z14Ver = spckSessionRepo.findOne(cidV25, "Z", 14)!.draftVersion;
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "W",
+                sessionNumber: 14,
+                localFolderPath: z14.dir,
+                isConfirmedByTeacher: true,
+                reassignFolder: true,
+                reassignFromStudentId: "Z",
+                reassignFromExpectedVersion: z14Ver,
+              })
+            )
+          ).status,
+          200
+        );
+        assert.equal(spckSessionRepo.findOne(cidV25, "Z", 14)!.localFolderPath, "");
+        assert.equal(
+          spckUploadRepo.findOne(cidV25, "Z")!.localFolderPath,
+          z12.dir,
+          "[P1.2] spck_uploads của Z trỏ sang thư mục khác (z12) không được bị dọn khi chuyển z14!"
+        );
+
+        // --- 5e. [A7] Stale YouTube & relatedLinks stripped on folder change (API + VM persistRowDraft) ---
+        const d1 = makeV25Dir("d1", "d1.py");
+        const d2 = makeV25Dir("d2", "d2.py");
+        const d3 = makeV25Dir("d3", "d3.py");
+        const d4 = makeV25Dir("d4", "d4.py");
+        const d5 = makeV25Dir("d5", "d5.py");
+        const staleYt = "https://youtu.be/stale000001";
+        const staleLink = { name: "Old", url: "https://old.example.invalid/" };
+        const freshYt = "https://youtu.be/fresh000002";
+        const freshLink = { name: "Fresh", url: "https://fresh.example.invalid/" };
+
+        // A7a: Save D on d1 with stale links, switch d1 -> d2 resending stale attachments & URLs -> ALL stripped!
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "D",
+                sessionNumber: 14,
+                localFolderPath: d1.dir,
+                isConfirmedByTeacher: true,
+                attachments: [d1.file],
+                youtubeUrls: [staleYt],
+                relatedLinks: [staleLink],
+              })
+            )
+          ).status,
+          200
+        );
+        const a7aRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "D",
+            sessionNumber: 14,
+            localFolderPath: d2.dir,
+            isConfirmedByTeacher: true,
+            attachments: [d1.file],
+            youtubeUrls: [staleYt],
+            relatedLinks: [staleLink],
+          })
+        );
+        assert.equal(a7aRes.status, 200);
+        const a7aJson = await a7aRes.json();
+        assert.deepEqual(JSON.parse(a7aJson.sessionDraft.attachmentsJson), []);
+        assert.deepEqual(
+          JSON.parse(a7aJson.sessionDraft.youtubeUrlsJson),
+          [],
+          "[A7] Đổi thư mục gửi kèm YouTube cũ (mặc định) phải bị gọt sạch!"
+        );
+        assert.deepEqual(
+          JSON.parse(a7aJson.sessionDraft.relatedLinksJson),
+          [],
+          "[A7] Đổi thư mục gửi kèm relatedLinks cũ (mặc định) phải bị gọt sạch!"
+        );
+        assert.deepEqual(JSON.parse(spckUploadRepo.findOne(cidV25, "D")!.youtubeUrlsJson || "[]"), []);
+        assert.deepEqual(JSON.parse(spckUploadRepo.findOne(cidV25, "D")!.relatedLinksJson || "[]"), []);
+
+        // A7b: Seed d2 with staleYt/staleLink, then switch d2 -> d3 sending [stale, fresh] -> stale stripped, fresh kept!
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "D",
+                sessionNumber: 14,
+                localFolderPath: d2.dir,
+                isConfirmedByTeacher: true,
+                youtubeUrls: [staleYt],
+                relatedLinks: [staleLink],
+              })
+            )
+          ).status,
+          200
+        );
+        const a7bRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "D",
+            sessionNumber: 14,
+            localFolderPath: d3.dir,
+            isConfirmedByTeacher: true,
+            youtubeUrls: [staleYt, freshYt],
+            relatedLinks: [staleLink, freshLink],
+          })
+        );
+        assert.equal(a7bRes.status, 200);
+        const a7bJson = await a7bRes.json();
+        assert.deepEqual(JSON.parse(a7bJson.sessionDraft.youtubeUrlsJson), [freshYt]);
+        assert.deepEqual(JSON.parse(a7bJson.sessionDraft.relatedLinksJson), [freshLink]);
+
+        // A7c: Switch d3 -> d4 with explicit keepExistingLinksOnFolderChange: true -> fresh links preserved!
+        const a7cRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "D",
+            sessionNumber: 14,
+            localFolderPath: d4.dir,
+            isConfirmedByTeacher: true,
+            youtubeUrls: [freshYt],
+            relatedLinks: [freshLink],
+            keepExistingLinksOnFolderChange: true,
+          })
+        );
+        assert.equal(a7cRes.status, 200);
+        const a7cJson = await a7cRes.json();
+        assert.deepEqual(JSON.parse(a7cJson.sessionDraft.youtubeUrlsJson), [freshYt]);
+        assert.deepEqual(JSON.parse(a7cJson.sessionDraft.relatedLinksJson), [freshLink]);
+
+        // A7d: Real VM persistRowDraft switching folderPath d4 -> d5 strips stale URLs in request & syncs cleaned UI state!
+        p.setRows([
+          makeRow({
+            folderName: "d4",
+            folderPath: d4.dir,
+            assignedStudentId: "D",
+            projectTitle: "SPCK D",
+            youtubeUrlsText: freshYt,
+            relatedLinksText: `${freshLink.name} | ${freshLink.url}`,
+            draftVersion: a7cJson.sessionDraft.draftVersion,
+          }),
+        ]);
+        p = renderSpck();
+        networkLog.length = 0;
+        const vmFolderChangeRes = await p.persistRowDraft(p.rows[0], {
+          folderPath: d5.dir,
+          isDirty: true,
+        });
+        assert.ok(vmFolderChangeRes && vmFolderChangeRes.ok);
+        assert.deepEqual(
+          networkLog[0].body.youtubeUrls,
+          [],
+          "[A7-VM] persistRowDraft đổi thư mục không được gửi lại YouTube cũ!"
+        );
+        assert.deepEqual(
+          networkLog[0].body.relatedLinks,
+          [],
+          "[A7-VM] persistRowDraft đổi thư mục không được gửi lại relatedLinks cũ!"
+        );
+        assert.equal(networkLog[0].body.keepExistingLinksOnFolderChange, false);
+        p = renderSpck();
+        assert.equal(p.rows[0].youtubeUrlsText, "");
+        assert.equal(p.rows[0].relatedLinksText, "");
+
+        // A7e: Independent session non-regression — X2 edits S12 keeping s12 folder after saving S14 on s14 folder
+        const x2s12 = makeV25Dir("x2_s12", "s12.py");
+        const x2s14 = makeV25Dir("x2_s14", "s14.py");
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "X2",
+                sessionNumber: 12,
+                localFolderPath: x2s12.dir,
+                isConfirmedByTeacher: true,
+                attachments: [x2s12.file],
+                relatedLinks: [{ name: "X2-S12", url: "https://x2s12.example.invalid/" }],
+              })
+            )
+          ).status,
+          200
+        );
+        assert.equal(
+          (
+            await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: "X2",
+                sessionNumber: 14,
+                localFolderPath: x2s14.dir,
+                isConfirmedByTeacher: true,
+              })
+            )
+          ).status,
+          200
+        );
+        const editX2S12Res = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: "X2",
+            sessionNumber: 12,
+            localFolderPath: x2s12.dir,
+            isConfirmedByTeacher: true,
+            teacherComment: "Sửa nhận xét B12 giữ nguyên link",
+          })
+        );
+        assert.equal(editX2S12Res.status, 200);
+        const editX2S12Json = await editX2S12Res.json();
+        assert.deepEqual(
+          JSON.parse(editX2S12Json.sessionDraft.relatedLinksJson),
+          [{ name: "X2-S12", url: "https://x2s12.example.invalid/" }],
+          "[A7] Sửa nhận xét B12 (trên đúng thư mục s12) sau khi B14 dùng s14 không được làm mất link của B12!"
+        );
+
+        // --- 5f. [A1.1 UI] getSessionSlotDisplay surfaces PENDING_VERIFICATION distinctly ---
+        const pendingSlot = spckUiHelpers.getSessionSlotDisplay(
+          makeRow({
+            assignedStudentId: "D",
+            sessionHistory: {
+              classId: cidV25,
+              studentId: "D",
+              hasLegacyUnknownSessionHistory: false,
+              legacyNote: null,
+              historyCorrupted: false,
+              historyCorruptedReason: null,
+              sessions: {
+                "12": { sessionNumber: 12, stageLabel: "B12", displayState: "NOT_SUBMITTED", badgeLabel: "", draftVersion: 1, driftedFiles: [], lastAttemptStatus: null, lastAttemptAt: null, lastErrorMessage: null, lastVerifiedAt: null, lastVerifiedContentHash: "", lastVerifiedSnapshot: null, lmsWorkId: null },
+                "13": { sessionNumber: 13, stageLabel: "B13", displayState: "NOT_SUBMITTED", badgeLabel: "", draftVersion: 1, driftedFiles: [], lastAttemptStatus: null, lastAttemptAt: null, lastErrorMessage: null, lastVerifiedAt: null, lastVerifiedContentHash: "", lastVerifiedSnapshot: null, lmsWorkId: null },
+                "14": { sessionNumber: 14, stageLabel: "B14", displayState: "PENDING_VERIFICATION" as any, badgeLabel: "Đã gửi — chờ đối chiếu (trần 20)", draftVersion: 2, driftedFiles: [], lastAttemptStatus: "PENDING_VERIFICATION", lastAttemptAt: "2026-12-13", lastErrorMessage: "Danh sách LMS ở trần 20", lastVerifiedAt: null, lastVerifiedContentHash: "", lastVerifiedSnapshot: null, lmsWorkId: null },
+              },
+            },
+          }),
+          14
+        );
+        assert.equal(pendingSlot.tone, "amber");
+        assert.equal(pendingSlot.label, "Chờ đối chiếu");
+
+        // --- 5g. [P2-R1] PENDING_VERIFICATION full UI + Backend AI parity ---
+        const { POST: spckApprovePost } = await import("../src/app/api/spck/approve/route");
+        const { buildEnrichedClassSpckRecords } = await import("../src/lib/spck/spck-list-helpers");
+        const pvStuId = "PV_STU_01";
+        studentRepo.upsert({
+          classId: cidV25,
+          studentId: pvStuId,
+          fullName: "Phạm Chờ Đối Chiếu",
+          isActive: 1,
+        });
+        const pvDir = makeV25Dir("pv_stu_01", "game.py");
+        const pvThumb = path.join(pvDir.dir, "thumb.png");
+        fs.writeFileSync(
+          pvThumb,
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "base64"
+          )
+        );
+        const pvInitRes = await spckSaveDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidV25,
+            studentId: pvStuId,
+            sessionNumber: 14,
+            localFolderPath: pvDir.dir,
+            isConfirmedByTeacher: true,
+            projectTitle: "Game Đua Xe Không Gian",
+            thumbnailPath: pvThumb,
+            attachments: [pvDir.file],
+            teacherComment: "Nhận xét chuẩn đã sẵn sàng nộp LMS (B14).",
+            quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+          })
+        );
+        assert.equal(pvInitRes.status, 200);
+        const pvInitJson = await pvInitRes.json();
+        const pvStartVer = pvInitJson.sessionDraft.draftVersion;
+
+        p.setSelectedClassId(cidV25);
+        p.setSelectedSessionNumber(14);
+        p.setSelectedStudentIds([pvStuId]);
+        p.setRows([
+          makeRow({
+            folderName: "pv_stu_01",
+            folderPath: pvDir.dir,
+            assignedStudentId: pvStuId,
+            projectTitle: pvInitJson.sessionDraft.projectTitle,
+            thumbnailPath: pvThumb,
+            attachments: [pvDir.file],
+            teacherComment: "Nhận xét chuẩn đã sẵn sàng nộp LMS (B14).",
+            quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+            isConfirmedByTeacher: true,
+            draftVersion: pvStartVer,
+            status: "WAITING_APPROVAL",
+          }),
+        ]);
+        p = renderSpck();
+
+        const pvPendingMsg =
+          "Đã gửi sản phẩm lên LMS nhưng danh sách vượt trần 20 bản ghi nên chưa thể đối chiếu tự động.";
+        customFetchHandler = async (u, parsedBody, method) => {
+          if (u.pathname === "/api/spck/approve") {
+            return spckApprovePost(localReq(u.toString(), parsedBody, method));
+          }
+          if (u.pathname === "/api/spck/upload-lms") {
+            const approvedRow = spckSessionRepo.findOne(cidV25, pvStuId, 14)!;
+            spckUploadRepo.markPendingVerification(
+              cidV25,
+              pvStuId,
+              approvedRow.approvedContentHash,
+              14,
+              "lms-work-pv-20cap",
+              pvPendingMsg
+            );
+            const updatedRecs = buildEnrichedClassSpckRecords(cidV25, 14);
+            return Response.json({
+              success: true,
+              uploadResult: {
+                verifiedCount: 0,
+                pendingVerificationCount: 1,
+                failedCount: 0,
+                results: [
+                  {
+                    studentId: pvStuId,
+                    status: "PENDING_VERIFICATION",
+                    lmsWorkId: "lms-work-pv-20cap",
+                    errorMessage: pvPendingMsg,
+                  },
+                ],
+              },
+              records: updatedRecs,
+            });
+          }
+          return null;
+        };
+
+        try {
+          networkLog.length = 0;
+          const pvSummary = await p.handleApproveAndUpload([pvStuId], true, 14);
+          p = renderSpck();
+
+          const dbPvAfterUpload = spckSessionRepo.findOne(cidV25, pvStuId, 14)!;
+          assert.equal(dbPvAfterUpload.draftStatus, "PENDING_VERIFICATION");
+          assert.ok(
+            dbPvAfterUpload.draftVersion > pvStartVer,
+            "[P2-R1] markPendingVerification phải tăng draftVersion trong SQLite!"
+          );
+
+          // 1. UI row advances draftVersion & _knownVerMapUpload AND reflects PENDING_VERIFICATION
+          const uiPvRow = p.rows.find((r: any) => r.assignedStudentId === pvStuId);
+          assert.equal(
+            uiPvRow.status,
+            "PENDING_VERIFICATION",
+            "[P2-R1] UI phải hiển thị status PENDING_VERIFICATION!"
+          );
+          assert.equal(
+            uiPvRow.draftVersion,
+            dbPvAfterUpload.draftVersion,
+            "[P2-R1] UI phải cập nhật draftVersion đồng bộ với SQLite sau PENDING_VERIFICATION!"
+          );
+          const pvCacheKey = spckUiHelpers.getSpckRowCacheKey(cidV25, 14, uiPvRow);
+          assert.equal(
+            p.latestKnownDraftVersionByRow.get(pvCacheKey),
+            dbPvAfterUpload.draftVersion,
+            "[P2-R1] _knownVerMapUpload phải cập nhật version mới cho dòng PENDING_VERIFICATION!"
+          );
+
+          // 2. Excluded from retryStudentIds, deselected, and amber warning banner shown
+          assert.deepEqual(
+            Array.from(pvSummary?.retryStudentIds || []),
+            [],
+            "[P2-R1] Học viên PENDING_VERIFICATION tuyệt đối KHÔNG được đưa vào retryStudentIds!"
+          );
+          assert.deepEqual(
+            Array.from(p.selectedStudentIds || []),
+            [],
+            "[P2-R1] Học viên PENDING_VERIFICATION phải được bỏ chọn sau khi gửi để tránh bấm nộp lại mù quáng!"
+          );
+          assert.equal(
+            p.bannerMessage?.type,
+            "warning",
+            "[P2-R1] Banner tổng kết cho PENDING_VERIFICATION phải là cảnh báo màu vàng (warning)!"
+          );
+          assert.ok(
+            String(p.bannerMessage?.text || "").includes("trần 20"),
+            "[P2-R1] Banner phải nêu rõ nguyên nhân trần 20 bản ghi LMS cần kiểm tra thủ công!"
+          );
+
+          // 3a. UI batch AI lock: handleGenerateAiComments skips PENDING_VERIFICATION with 0 API calls!
+          networkLog.length = 0;
+          geminiCallCount = 0;
+          const uiAiLockedRes = await p.handleGenerateAiComments(undefined, {
+            targetStudentIds: [pvStuId],
+            skipConfirm: true,
+          });
+          assert.equal(
+            uiAiLockedRes?.abortedAllVerified,
+            true,
+            "[P2-R1] Batch AI trên UI phải khóa dòng PENDING_VERIFICATION!"
+          );
+          assert.equal(uiAiLockedRes?.skippedVerifiedCount, 1);
+          assert.equal(
+            networkLog.filter((n) => n.path === "/api/spck/generate-ai").length,
+            0,
+            "[P2-R1] UI không được gọi /api/spck/generate-ai khi tất cả dòng đều PENDING_VERIFICATION!"
+          );
+
+          // 3b. Backend AI lock: direct POST /api/spck/generate-ai without allowOverwriteVerified MUST skip PENDING_VERIFICATION (0 Gemini calls)!
+          const directAiRes = await spckGenerateAiPost(
+            localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+              classId: cidV25,
+              sessionNumber: 14,
+              allowOverwriteVerified: false,
+              students: [
+                {
+                  studentId: pvStuId,
+                  localFolderPath: pvDir.dir,
+                  quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+                  teacherNote: "Thử gọi trực tiếp API AI",
+                  expectedVersion: dbPvAfterUpload.draftVersion,
+                  expectedStatus: "PENDING_VERIFICATION",
+                  allowOverwriteVerified: false,
+                },
+              ],
+            })
+          );
+          assert.equal(directAiRes.status, 200);
+          const directAiJson = await directAiRes.json();
+          assert.equal(
+            geminiCallCount,
+            0,
+            "[P2-R1] Backend generate-ai tuyệt đối KHÔNG được gọi Gemini trên dòng PENDING_VERIFICATION!"
+          );
+          assert.equal(directAiJson.results[0].skippedBecauseVerified, true);
+          assert.equal(directAiJson.results[0].preservedExistingComment, true);
+          const dbPvAfterAi = spckSessionRepo.findOne(cidV25, pvStuId, 14)!;
+          assert.equal(dbPvAfterAi.draftStatus, "PENDING_VERIFICATION");
+          assert.equal(
+            dbPvAfterAi.teacherComment,
+            "Nhận xét chuẩn đã sẵn sàng nộp LMS (B14)."
+          );
+
+          // 4. Teacher's next edit via persistRowDraft MUST succeed HTTP 200 (NO false 409 Stale Conflict!)
+          networkLog.length = 0;
+          const nextEditRes = await p.persistRowDraft(uiPvRow, {
+            teacherNote: "Đã kiểm tra thủ công trên LMS",
+            isDirty: true,
+          });
+          assert.ok(
+            nextEditRes && nextEditRes.ok,
+            "[P2-R1] Lần sửa tiếp theo ngay sau PENDING_VERIFICATION phải lưu HTTP 200 (không bị false 409)!"
+          );
+          assert.equal(networkLog[0].status, 200);
+          assert.equal(networkLog[0].body.expectedVersion, dbPvAfterUpload.draftVersion);
+        } finally {
+          customFetchHandler = null;
+        }
+
+        console.log("   [PASS] [V3925: P1.1 + P1.2 + A7 + P2-R1] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }
     }
 
     console.log("\n==================================================================");
-    console.log("  ALL v3.9.23 SPCK UI TESTS (G2 & G4) PASSED 100%!");
+    console.log("  ALL v3.9.23–v3.9.25 SPCK UI TESTS (G2, G4, A6, P1.1, P1.2, A7) PASSED 100%!");
     console.log("==================================================================");
   } finally {
     try {

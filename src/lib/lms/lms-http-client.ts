@@ -57,6 +57,7 @@ export interface FindAllStudentWorksOptions {
   classSessionIds?: string[];
   studentIds?: string[];
   sessionScopeIncomplete?: boolean;
+  expectedMinStudentCount?: number;
 }
 
 function dedupeNonEmptyStrings(values?: string[]): string[] {
@@ -1938,6 +1939,26 @@ export class LmsHttpClient {
     const sessionIdList = dedupeNonEmptyStrings(options?.classSessionIds);
     const studentIdList = dedupeNonEmptyStrings(options?.studentIds);
     const sessionScopeIncomplete = Boolean(options?.sessionScopeIncomplete);
+    const expectedMinStudentCount =
+      typeof options?.expectedMinStudentCount === "number" &&
+      Number.isFinite(options.expectedMinStudentCount) &&
+      options.expectedMinStudentCount > 0
+        ? Math.floor(options.expectedMinStudentCount)
+        : 0;
+    const studentIdSet = new Set(studentIdList);
+
+    const findUnlistedStudentIds = (rows: any[]): string[] => {
+      const missing: string[] = [];
+      const seenMissing = new Set<string>();
+      for (const w of rows || []) {
+        const sid = String(w?.studentId || "").trim();
+        if (sid && !studentIdSet.has(sid) && !seenMissing.has(sid)) {
+          seenMissing.add(sid);
+          missing.push(sid);
+        }
+      }
+      return missing;
+    };
 
     let fullSchemaConfirmed = false;
     let useMinimalOnly = false;
@@ -1952,12 +1973,18 @@ export class LmsHttpClient {
       usedMinimalSchema: useMinimalOnly,
       error: err || "GraphQL findAllStudentWorks error",
     });
-    const makeTruncatedResult = () => ({
+    const makeTruncatedResult = (customError?: string) => ({
       works: null as any[] | null,
       truncated: true,
       usedMinimalSchema: useMinimalOnly,
-      error: `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (không thể xác minh đầy đủ).`,
+      error:
+        customError ||
+        `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (không thể xác minh đầy đủ).`,
     });
+    const makeIncompleteRosterResult = (detail: string) =>
+      makeTruncatedResult(
+        `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (${detail}).`
+      );
 
     const queryOnce = async (scope: {
       classSessionId?: string;
@@ -2058,6 +2085,17 @@ export class LmsHttpClient {
       if (studentIdList.length === 0) {
         return makeTruncatedResult();
       }
+      if (expectedMinStudentCount > 0 && studentIdList.length < expectedMinStudentCount) {
+        return makeIncompleteRosterResult(
+          `chỉ có ${studentIdList.length}/${expectedMinStudentCount} học viên trong danh sách lớp`
+        );
+      }
+      const sessUnlisted = findUnlistedStudentIds(sessRes.rawWorks);
+      if (sessUnlisted.length > 0) {
+        return makeIncompleteRosterResult(
+          `phát hiện ${sessUnlisted.length} học viên ngoài danh sách lớp`
+        );
+      }
       const chunks: any[][] = [sessRes.rawWorks];
       for (const stuId of studentIdList) {
         const sub = await queryOnce({
@@ -2091,6 +2129,17 @@ export class LmsHttpClient {
     if (studentIdList.length === 0) {
       return makeTruncatedResult();
     }
+    if (expectedMinStudentCount > 0 && studentIdList.length < expectedMinStudentCount) {
+      return makeIncompleteRosterResult(
+        `chỉ có ${studentIdList.length}/${expectedMinStudentCount} học viên trong danh sách lớp`
+      );
+    }
+    const initialUnlisted = findUnlistedStudentIds(initial.rawWorks);
+    if (initialUnlisted.length > 0) {
+      return makeIncompleteRosterResult(
+        `phát hiện ${initialUnlisted.length} học viên ngoài danh sách lớp`
+      );
+    }
 
     const collectedLists: any[][] = [initial.rawWorks];
     if (sessionIdList.length > 0 && !sessionScopeIncomplete) {
@@ -2099,6 +2148,12 @@ export class LmsHttpClient {
         const slotRes = await queryOnce({ classSessionId: slotId });
         if (slotRes.error || !slotRes.rawWorks) {
           return makeErrResult(slotRes.error);
+        }
+        const slotUnlisted = findUnlistedStudentIds(slotRes.rawWorks);
+        if (slotUnlisted.length > 0) {
+          return makeIncompleteRosterResult(
+            `phát hiện ${slotUnlisted.length} học viên ngoài danh sách lớp`
+          );
         }
         collectedLists.push(slotRes.rawWorks);
         if (slotRes.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {

@@ -436,8 +436,14 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
             <div className="flex items-center gap-1.5 min-w-0">
               <select
                 value={row.assignedStudentId}
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isDupeFolder}
+                title={
+                  isDupeFolder
+                    ? "Thư mục đang bị gắn trùng cho nhiều học viên — hãy tách thư mục xung đột trước khi chuyển học viên."
+                    : undefined
+                }
                 onChange={(e) => {
+                  if (isDupeFolder) return;
                   const newStuId = e.target.value;
                   const stu = students.find((s) => s.studentId === newStuId);
                   const updatedTitle = stu
@@ -830,7 +836,8 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>
                   Cảnh báo trùng thư mục SPCK: Nhiều học viên đang trỏ cùng một
-                  thư mục! Hãy tách thư mục riêng trước khi chạy AI hoặc duyệt/nộp.
+                  thư mục! Đã tạm khóa chuyển học viên, chạy AI và duyệt/nộp cho
+                  đến khi tách thư mục riêng.
                 </span>
               </div>
             )}

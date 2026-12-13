@@ -289,6 +289,59 @@ export function hasUnsavedLocalEditsForRow(params: {
   return curOverride !== savedOverride || curNote !== savedNote || curDecision !== savedDecision;
 }
 
+export interface UnsavedRubricEditInput {
+  savedRubric: Pick<
+    GradingRubricDto,
+    "assignmentTitle" | "assignmentPrompt" | "criteria"
+  > | null;
+  rubricTitle: string;
+  rubricPrompt: string;
+  rubricCriteria: Array<
+    Pick<
+      RubricCriterion,
+      "criterionId" | "name" | "maxPoints" | "description" | "expectedSnippetOrConcept"
+    >
+  >;
+  showRubricEditor: boolean;
+  rubricDirty?: boolean;
+  hasPendingRubricAttachments?: boolean;
+}
+
+export function hasUnsavedRubricEdits(input: UnsavedRubricEditInput): boolean {
+  if (input.rubricDirty || input.hasPendingRubricAttachments) {
+    return true;
+  }
+  const saved = input.savedRubric;
+  if (!saved) {
+    return Boolean(String(input.rubricPrompt || "").trim());
+  }
+  if (String(input.rubricTitle || "") !== String(saved.assignmentTitle || "")) {
+    return true;
+  }
+  if (String(input.rubricPrompt || "") !== String(saved.assignmentPrompt || "")) {
+    return true;
+  }
+  const savedCriteria = Array.isArray(saved.criteria) ? saved.criteria : [];
+  const curCriteria = Array.isArray(input.rubricCriteria) ? input.rubricCriteria : [];
+  if (curCriteria.length !== savedCriteria.length) {
+    return true;
+  }
+  for (let i = 0; i < curCriteria.length; i++) {
+    const cur = curCriteria[i];
+    const base = savedCriteria[i];
+    if (!cur || !base) return true;
+    if (
+      String(cur.name || "") !== String(base.name || "") ||
+      Math.round(Number(cur.maxPoints) || 0) !== Math.round(Number(base.maxPoints) || 0) ||
+      String(cur.description || "") !== String(base.description || "") ||
+      String(cur.expectedSnippetOrConcept || "") !== String(base.expectedSnippetOrConcept || "")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGuardResult {
   const {
     submissions,
@@ -480,11 +533,26 @@ export default function CheckpointGraderPanel({
   const overrideEditsRef = useRef<Record<string, string>>({});
   const decisionEditsRef = useRef<Record<string, "GRADE" | "REDO">>({});
   const dirtySubIdsRef = useRef<Record<string, boolean>>({});
+  const rubricRef = useRef<GradingRubricDto | null>(null);
+  const rubricTitleRef = useRef("");
+  const rubricPromptRef = useRef("");
+  const rubricCriteriaRef = useRef<RubricCriterion[]>([]);
+  const showRubricEditorRef = useRef(false);
+  const rubricDirtyRef = useRef(false);
+  const promptImagesRef = useRef<Array<{ name: string; dataUrl: string }>>([]);
+  const pendingDatasetFileRef = useRef<{ fileName: string; base64Data: string } | null>(null);
   submissionsRef.current = submissions;
   noteEditsRef.current = noteEdits;
   overrideEditsRef.current = overrideEdits;
   decisionEditsRef.current = decisionEdits;
   dirtySubIdsRef.current = dirtySubIds;
+  rubricRef.current = rubric;
+  rubricTitleRef.current = rubricTitle;
+  rubricPromptRef.current = rubricPrompt;
+  rubricCriteriaRef.current = rubricCriteria;
+  showRubricEditorRef.current = showRubricEditor;
+  promptImagesRef.current = promptImages;
+  pendingDatasetFileRef.current = pendingDatasetFile;
 
   const loadSeqRef = useRef(0);
   const draftSeqRef = useRef(1);
@@ -593,6 +661,7 @@ export default function CheckpointGraderPanel({
     targetLessonIdOverride?: string,
     refreshOptions?: {
       preserveUnsavedEdits?: boolean;
+      forceDiscardUnsavedEdits?: boolean;
       resetSubIds?: string[];
     }
   ) => {
@@ -638,21 +707,45 @@ export default function CheckpointGraderPanel({
         return;
       }
 
+      const canPreserveSameScope =
+        refreshOptions?.preserveUnsavedEdits !== false &&
+        !refreshOptions?.forceDiscardUnsavedEdits &&
+        lastLoadedScopeRef.current === expectedScope;
+
       if (rubricJson?.success && rubricJson.data) {
         setCourseCode(rubricJson.data.courseCode || "");
         setDatasetFiles(
           Array.isArray(rubricJson.data.datasetFiles) ? rubricJson.data.datasetFiles : []
         );
-        syncRubricToEditor(rubricJson.data.rubric || null, targetKind, targetStage, targetSessNum);
+        const incomingRubric: GradingRubricDto | null = rubricJson.data.rubric || null;
+        const hasLocalRubricWork =
+          canPreserveSameScope &&
+          (Boolean(showRubricEditorRef.current) ||
+            hasUnsavedRubricEdits({
+              savedRubric: rubricRef.current,
+              rubricTitle: rubricTitleRef.current,
+              rubricPrompt: rubricPromptRef.current,
+              rubricCriteria: rubricCriteriaRef.current,
+              showRubricEditor: showRubricEditorRef.current,
+              rubricDirty: rubricDirtyRef.current,
+              hasPendingRubricAttachments:
+                promptImagesRef.current.length > 0 || Boolean(pendingDatasetFileRef.current),
+            }));
+        if (hasLocalRubricWork) {
+          // Preserve open rubric editor & all unsaved rubric edits on same-scope reloads!
+          if (!rubricRef.current && incomingRubric) {
+            setRubric(incomingRubric);
+          }
+        } else {
+          rubricDirtyRef.current = false;
+          syncRubricToEditor(incomingRubric, targetKind, targetStage, targetSessNum);
+        }
       }
 
       if (subJson?.success && subJson.data) {
         const rows: SubmissionItemDto[] = Array.isArray(subJson.data.submissions)
           ? subJson.data.submissions
           : [];
-        const canPreserveSameScope =
-          Boolean(refreshOptions?.preserveUnsavedEdits) &&
-          lastLoadedScopeRef.current === expectedScope;
         const resetSubIdSet = new Set(refreshOptions?.resetSubIds || []);
         const prevSubById = new Map(submissionsRef.current.map((s) => [s.submissionId, s]));
         const preservedSubIds = new Set<string>();
@@ -806,6 +899,7 @@ export default function CheckpointGraderPanel({
     setDecisionEdits({});
     setDirtySubIds({});
     setSavingDraftSubIds({});
+    rubricDirtyRef.current = false;
     lastLoadedScopeRef.current = "";
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
@@ -850,6 +944,7 @@ export default function CheckpointGraderPanel({
         }))
       );
       setPromptImages((prev) => [...prev, ...converted].slice(0, 3));
+      rubricDirtyRef.current = true;
     } catch (err: any) {
       setBanner({ type: "error", text: err?.message || "Lỗi đọc ảnh đề bài." });
     }
@@ -865,6 +960,7 @@ export default function CheckpointGraderPanel({
         fileName: file.name,
         base64Data: dataUrl,
       });
+      rubricDirtyRef.current = true;
     } catch (err: any) {
       setBanner({ type: "error", text: err?.message || "Lỗi đọc tệp dataset mẫu." });
     }
@@ -903,6 +999,7 @@ export default function CheckpointGraderPanel({
         return;
       }
       const saved: GradingRubricDto = json.data.rubric;
+      rubricDirtyRef.current = false;
       setRubric(saved);
       setRubricTitle(saved.assignmentTitle);
       setRubricPrompt(saved.assignmentPrompt);
@@ -961,6 +1058,7 @@ export default function CheckpointGraderPanel({
         return;
       }
       const saved: GradingRubricDto = json.data.rubric;
+      rubricDirtyRef.current = false;
       setRubric(saved);
       setDatasetFiles(json.data.datasetFiles || []);
       setPendingDatasetFile(null);
@@ -1890,6 +1988,58 @@ export default function CheckpointGraderPanel({
     }
   };
 
+  const handleRefreshPanelData = async (discardUnsaved = false) => {
+    const hasAnyUnsavedStudent = submissionsRef.current.some((s) =>
+      hasUnsavedLocalEditsForRow({
+        row: s,
+        isCheckpointTarget,
+        overrideEdits: overrideEditsRef.current,
+        noteEdits: noteEditsRef.current,
+        decisionEdits: decisionEditsRef.current,
+        dirtySubIds: dirtySubIdsRef.current,
+        pendingDraftSubIds: pendingDraftPromisesRef.current,
+      })
+    );
+    const hasAnyUnsavedRubric = hasUnsavedRubricEdits({
+      savedRubric: rubricRef.current,
+      rubricTitle: rubricTitleRef.current,
+      rubricPrompt: rubricPromptRef.current,
+      rubricCriteria: rubricCriteriaRef.current,
+      showRubricEditor: showRubricEditorRef.current,
+      rubricDirty: rubricDirtyRef.current,
+      hasPendingRubricAttachments:
+        promptImagesRef.current.length > 0 || Boolean(pendingDatasetFileRef.current),
+    });
+    if (discardUnsaved && (hasAnyUnsavedStudent || hasAnyUnsavedRubric)) {
+      const confirmed =
+        typeof window !== "undefined" && typeof window.confirm === "function"
+          ? window.confirm(
+              "Bạn đang có chỉnh sửa chưa lưu (điểm/nhận xét học viên hoặc Barem). Bạn có chắc chắn muốn tải lại và hủy toàn bộ chỉnh sửa chưa lưu không?"
+            )
+          : false;
+      if (!confirmed) {
+        return;
+      }
+      await loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId,
+        { preserveUnsavedEdits: false, forceDiscardUnsavedEdits: true }
+      );
+      return;
+    }
+    await loadPanelData(
+      normalizedClass,
+      lessonKind,
+      stage,
+      homeworkSessionNumber,
+      homeworkLessonId,
+      { preserveUnsavedEdits: true }
+    );
+  };
+
   const handleSaveToLms = async (singleSubmissionId?: string) => {
     const saveGuard = validateBeforeSaveToLms({
       submissions,
@@ -2144,6 +2294,17 @@ export default function CheckpointGraderPanel({
     dirtySubIds,
     pendingDraftSubIds: activePendingDraftSubIds,
   });
+  const hasAnyUnsavedWork =
+    !batchSaveToLmsGuard.ok ||
+    hasUnsavedRubricEdits({
+      savedRubric: rubric,
+      rubricTitle,
+      rubricPrompt,
+      rubricCriteria,
+      showRubricEditor,
+      rubricDirty: rubricDirtyRef.current,
+      hasPendingRubricAttachments: promptImages.length > 0 || Boolean(pendingDatasetFile),
+    });
 
   const homeworkColumns: AvailableColumnDto[] = availableColumns.filter((c) => !c.isCheckpoint);
   const fallbackHomeworkOptions: AvailableColumnDto[] =
@@ -2384,7 +2545,10 @@ export default function CheckpointGraderPanel({
                       <input
                         type="text"
                         value={rubricTitle}
-                        onChange={(e) => setRubricTitle(e.target.value)}
+                        onChange={(e) => {
+                          rubricDirtyRef.current = true;
+                          setRubricTitle(e.target.value);
+                        }}
                         placeholder="VD: Bài kiểm tra định kỳ lần 1 (CP1)"
                         className="w-full px-3 py-2 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                       />
@@ -2464,7 +2628,10 @@ export default function CheckpointGraderPanel({
                     <textarea
                       rows={3}
                       value={rubricPrompt}
-                      onChange={(e) => setRubricPrompt(e.target.value)}
+                      onChange={(e) => {
+                        rubricDirtyRef.current = true;
+                        setRubricPrompt(e.target.value);
+                      }}
                       placeholder="Dán câu hỏi đề bài Checkpoint, tên file dữ liệu hoặc bấm AI Tạo Barem từ ảnh chụp đề..."
                       className="w-full px-3 py-2 rounded-lg text-xs border-2 border-[#0f172a] dark:border-slate-600 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                     />
@@ -2484,11 +2651,12 @@ export default function CheckpointGraderPanel({
                           <input
                             type="text"
                             value={crit.name}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              rubricDirtyRef.current = true;
                               setRubricCriteria((prev) =>
                                 prev.map((c, i) => (i === idx ? { ...c, name: e.target.value } : c))
-                              )
-                            }
+                              );
+                            }}
                             className="w-full px-2.5 py-1.5 rounded text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                           />
                         </div>
@@ -2502,15 +2670,16 @@ export default function CheckpointGraderPanel({
                             max={100}
                             step={1}
                             value={crit.maxPoints}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              rubricDirtyRef.current = true;
                               setRubricCriteria((prev) =>
                                 prev.map((c, i) =>
                                   i === idx
                                     ? { ...c, maxPoints: Math.round(Number(e.target.value) || 0) }
                                     : c
                                 )
-                              )
-                            }
+                              );
+                            }}
                             className="w-full px-2.5 py-1.5 rounded text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                           />
                         </div>
@@ -2521,13 +2690,14 @@ export default function CheckpointGraderPanel({
                           <input
                             type="text"
                             value={crit.description}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              rubricDirtyRef.current = true;
                               setRubricCriteria((prev) =>
                                 prev.map((c, i) =>
                                   i === idx ? { ...c, description: e.target.value } : c
                                 )
-                              )
-                            }
+                              );
+                            }}
                             className="w-full px-2.5 py-1.5 rounded text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                           />
                         </div>
@@ -2535,9 +2705,10 @@ export default function CheckpointGraderPanel({
                           <button
                             type="button"
                             disabled={rubricCriteria.length <= 1}
-                            onClick={() =>
-                              setRubricCriteria((prev) => prev.filter((_, i) => i !== idx))
-                            }
+                            onClick={() => {
+                              rubricDirtyRef.current = true;
+                              setRubricCriteria((prev) => prev.filter((_, i) => i !== idx));
+                            }}
                             className="p-1.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 disabled:opacity-30 cursor-pointer"
                             title="Xóa tiêu chí"
                           >
@@ -2552,7 +2723,8 @@ export default function CheckpointGraderPanel({
                     <button
                       type="button"
                       disabled={anyBusy || rubricCriteria.length >= 8}
-                      onClick={() =>
+                      onClick={() => {
+                        rubricDirtyRef.current = true;
                         setRubricCriteria((prev) =>
                           prev.length >= 8
                             ? prev
@@ -2566,8 +2738,8 @@ export default function CheckpointGraderPanel({
                                   expectedSnippetOrConcept: "",
                                 },
                               ]
-                        )
-                      }
+                        );
+                      }}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-slate-300 dark:border-slate-700 hover:bg-slate-200/60 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -2640,21 +2812,27 @@ export default function CheckpointGraderPanel({
 
                   <button
                     type="button"
+                    data-testid="cp-refresh-btn"
                     disabled={anyBusy}
-                    onClick={() =>
-                      void loadPanelData(
-                        normalizedClass,
-                        lessonKind,
-                        stage,
-                        homeworkSessionNumber,
-                        homeworkLessonId
-                      )
-                    }
+                    onClick={() => void handleRefreshPanelData(false)}
                     className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                    title="Làm mới trạng thái bài nộp"
+                    title="Làm mới trạng thái bài nộp (giữ nguyên các chỉnh sửa chưa lưu)"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isLoadingData ? "animate-spin" : ""}`} />
                   </button>
+
+                  {hasAnyUnsavedWork && (
+                    <button
+                      type="button"
+                      data-testid="cp-discard-reload-btn"
+                      disabled={anyBusy}
+                      onClick={() => void handleRefreshPanelData(true)}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-bold border border-rose-500/60 bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-100 dark:border-rose-400/60 hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      title="Hủy các chỉnh sửa chưa lưu (có hộp thoại xác nhận) và tải lại nguyên bản từ máy chủ"
+                    >
+                      <span>Hủy nháp &amp; tải lại</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

@@ -1168,6 +1168,16 @@ export function getSessionSlotDisplay(
         subLabel: "Vắng mặt trên LMS",
       };
     }
+    if ((histSlot.displayState as string) === "PENDING_VERIFICATION") {
+      return {
+        state: "NOT_SUBMITTED",
+        tone: "amber",
+        label: "Chờ đối chiếu",
+        detail: `Buổi ${sessionNum}: Đã gửi lên LMS nhưng danh sách đang ở trần 20 bản ghi nên chưa đối chiếu được — vui lòng kiểm tra lại trước khi gửi lại.${histSlot.lastErrorMessage ? ` (${histSlot.lastErrorMessage})` : ""}`,
+        subLabel: histSlot.badgeLabel || "Đã gửi — chờ đối chiếu (trần 20)",
+        errorMessage: histSlot.lastErrorMessage,
+      };
+    }
     if (histSlot.displayState === "FAILED") {
       return {
         state: "FAILED",

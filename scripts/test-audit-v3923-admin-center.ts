@@ -554,6 +554,8 @@ async function main() {
     extractSpckScopeFromClassPayload,
     resolveSlotBySessionNumber,
     resolveSingleSpckWorkSession,
+    inspectSpckWorkSession,
+    isAdminSpckWorkDeleted,
     fetchSingleLmsClassViaAdminApi,
     fetchSingleLmsClassGqlInAdminSession,
     scanAdminCenterClasses,
@@ -1308,7 +1310,9 @@ async function main() {
       assert.strictEqual(spckSwap1.slots["13"].uploadedCount, 0, "[P2.4b] 1-based swapped slots must count 0 for B13");
       assert.strictEqual(spckSwap1.slots["14"].uploadedCount, 7, "[P2.4b] 1-based swapped slots must count 7 for B14");
 
-      // P2.4c: Conflicting work (classSessionId points to B14, classSessionNumber says 13) -> ONLY 1 session (B14)!
+      // P2.4c (v3.9.25 aligned with lms-write-client.ts): Active conflicting work
+      // (classSessionId points to B14, classSessionNumber says 13) MUST fail closed ->
+      // dataUnavailable=true, 0 uploaded credited, 0 fake missing uploads!
       const slotMap = new Map<string, 12 | 13 | 14>([
         ["lms_p24_swap0_slot_12", 12],
         ["lms_p24_swap0_slot_13", 13],
@@ -1328,10 +1332,13 @@ async function main() {
           thumbnail: "https://resources.mindx.edu.vn/t.png",
         },
       };
+      const conflictInspection = inspectSpckWorkSession(conflictingWork, slotMap);
+      assert.strictEqual(conflictInspection.sessionNumber, null, "[P2.4c] Conflicting work must not resolve to a session");
+      assert.match(conflictInspection.conflictReason || "", /Session Conflict/i);
       assert.strictEqual(
         resolveSingleSpckWorkSession(conflictingWork, slotMap),
-        14,
-        "[P2.4c] Official slotIdToSession MUST win over conflicting classSessionNumber"
+        null,
+        "[P2.4c] resolveSingleSpckWorkSession must return null on conflicting work"
       );
       const auditConflict = computeAdminClassAudits({
         centerCode: "205ALHP",
@@ -1342,15 +1349,14 @@ async function main() {
       });
       const spckConflict = JSON.parse(auditConflict.spckAuditJson);
       assert.strictEqual(
-        spckConflict.slots["13"].uploadedCount,
-        0,
-        "[P2.4c] Conflicting work MUST NOT double-count into Session 13!"
+        spckConflict.dataUnavailable,
+        true,
+        "[P2.4c] Conflicting active work MUST mark spckAudit.dataUnavailable === true!"
       );
-      assert.strictEqual(
-        spckConflict.slots["14"].uploadedCount,
-        1,
-        "[P2.4c] Conflicting work MUST count strictly once in Session 14!"
-      );
+      assert.match(String(spckConflict.dataUnavailableReason || ""), /Session Conflict/i);
+      assert.strictEqual(spckConflict.slots["13"].uploadedCount, 0);
+      assert.strictEqual(spckConflict.slots["14"].uploadedCount, 0);
+      assert.strictEqual(spckConflict.totalMissingUploads, 0);
 
       // P2.4d: Swapped slots where ONLY sessions 1..13 occurred (B14 is future) -> currentSessionNumber MUST stay 13!
       const clsSwappedS13 = buildClassPayload({
@@ -1771,6 +1777,415 @@ async function main() {
       assert.strictEqual(rowA8Cap.spckAudit.totalMissingUploads, 0);
     }
     console.log("  -> PASS [A8]");
+
+    // =========================================================================
+    // [A8-V3925] Audit v3.9.24 A8 edge cases across ALL 3 paths (`Node`, `Web`, `Web-batch`):
+    //            1) `statusDeleted`: `{ status: "DELETED", isDeleted: null }` must NOT count as active!
+    //            2) `idVsNumber`: active conflict -> `dataUnavailable: true`, `totalMissingUploads: 0` (soft-deleted ignored)
+    //            3) `incompleteRoster`: unlisted student in initial 20 OR `numberOfStudents > roster` -> fail-closed!
+    // =========================================================================
+    console.log("\n[A8-V3925] Kiểm tra 3 ca biên A8 (statusDeleted, idVsNumber, incompleteRoster) qua cả 3 đường đọc...");
+    {
+      // 1) `statusDeleted`: status === "DELETED", isDeleted === null -> excluded from active uploads!
+      assert.strictEqual(isAdminSpckWorkDeleted({ status: "DELETED", isDeleted: null }), true);
+      assert.strictEqual(isAdminSpckWorkDeleted({ status: "deleted", isDeleted: undefined }), true);
+      assert.strictEqual(isAdminSpckWorkDeleted({ status: "SUBMITTED", isDeleted: "true" }), true);
+      assert.strictEqual(isAdminSpckWorkDeleted({ status: "SUBMITTED", isDeleted: null }), false);
+
+      const studentsDel = makeStudents("SDEL", 7);
+      const clsDel = buildClassPayload({
+        lmsClassId: "lms_a8_status_del",
+        classCode: "VT-C4K-A8DEL",
+        students: studentsDel,
+        occurredCount: 14,
+      });
+      const worksDel: any[] = buildWorksForSessions({
+        lmsClassId: clsDel.id,
+        students: studentsDel,
+        sessions: [12, 13, 14],
+      });
+      // Mark 21st work (B14, student #7) as status="DELETED", isDeleted=null
+      worksDel[worksDel.length - 1].status = "DELETED";
+      worksDel[worksDel.length - 1].isDeleted = null;
+
+      state.classesById.set(clsDel.id, clsDel);
+      state.worksByClassId.set(clsDel.id, worksDel);
+      state.worksModeByClassId.set(clsDel.id, "ok");
+
+      // Path 1 (Node): scanAdminCenterClasses
+      resetAdminScanProgressForTest();
+      const delScanNode = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-A8DEL",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(delScanNode.success, true);
+      const rowDelNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8DEL"
+      )!;
+      assert.strictEqual(rowDelNode.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowDelNode.spckAudit.slots["14"].uploadedCount, 6, "[statusDeleted Node] B14 must count 6 active, NOT 7!");
+      assert.strictEqual(rowDelNode.spckAudit.totalMissingUploads, 1);
+      assert.deepStrictEqual(rowDelNode.spckAudit.slots["14"].missingUploadStudents, [studentsDel[6].fullName]);
+
+      // Path 2 (Single-class Web VM): reads 21 raw works -> audit excludes status=DELETED
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const delWebSingle = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-A8DEL",
+          { lmsClassId: clsDel.id }
+        );
+        assert.strictEqual(delWebSingle.studentWorks.length, 21);
+        const delAuditWeb = computeAdminClassAudits({
+          centerCode: "205ALHP",
+          rawClassMeta: { classCode: "VT-C4K-A8DEL", lmsClassId: clsDel.id },
+          classByIdData: delWebSingle.classByIdData,
+          submissionGqlData: null,
+          studentWorks: delWebSingle.studentWorks,
+        });
+        const delSpckWeb = JSON.parse(delAuditWeb.spckAuditJson);
+        assert.strictEqual(delSpckWeb.slots["14"].uploadedCount, 6, "[statusDeleted Web] B14 must count 6!");
+        assert.strictEqual(delSpckWeb.totalMissingUploads, 1);
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Web-batch VM):
+      resetAdminScanProgressForTest();
+      const delScanBatch = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8DEL",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(delScanBatch.success, true);
+      const rowDelBatch = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8DEL"
+      )!;
+      assert.strictEqual(rowDelBatch.spckAudit.slots["14"].uploadedCount, 6, "[statusDeleted Web-batch] B14 must count 6!");
+      assert.strictEqual(rowDelBatch.spckAudit.totalMissingUploads, 1);
+
+      // 2) `idVsNumber`: work #21 has classSessionId=S14 & classSessionNumber=13 -> dataUnavailable=true across ALL 3 paths!
+      const studentsIdNum = makeStudents("IDN", 7);
+      const clsIdNum = buildClassPayload({
+        lmsClassId: "lms_a8_id_vs_num",
+        classCode: "VT-C4K-A8IDN",
+        students: studentsIdNum,
+        occurredCount: 14,
+      });
+      const worksIdNum = buildWorksForSessions({
+        lmsClassId: clsIdNum.id,
+        students: studentsIdNum,
+        sessions: [12, 13, 14],
+      });
+      worksIdNum[worksIdNum.length - 1].classSessionNumber = 13; // conflicts with classSessionId (slot 14)!
+
+      state.classesById.set(clsIdNum.id, clsIdNum);
+      state.worksByClassId.set(clsIdNum.id, worksIdNum);
+      state.worksModeByClassId.set(clsIdNum.id, "ok");
+
+      const kpiBeforeIdNum = buildAdminOverviewResponse({ includeMakeup: false }).kpis.spckAuditIssuesCount;
+
+      // Path 1 (Node):
+      resetAdminScanProgressForTest();
+      await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-A8IDN",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      const ovIdNumNode = buildAdminOverviewResponse({ includeMakeup: false });
+      const rowIdNumNode = ovIdNumNode.classes.find((c) => c.classCode === "VT-C4K-A8IDN")!;
+      assert.strictEqual(rowIdNumNode.spckAudit.dataUnavailable, true, "[idVsNumber Node] MUST mark dataUnavailable=true");
+      assert.match(rowIdNumNode.spckAudit.dataUnavailableReason || "", /Session Conflict/i);
+      assert.strictEqual(rowIdNumNode.spckAudit.slots["14"].uploadedCount, 0);
+      assert.strictEqual(rowIdNumNode.spckAudit.totalMissingUploads, 0);
+      assert.strictEqual(ovIdNumNode.kpis.spckAuditIssuesCount, kpiBeforeIdNum, "[idVsNumber] Must NOT inflate spckAuditIssuesCount");
+
+      // Path 2 (Single-class Web VM):
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const idNumWeb = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-A8IDN",
+          { lmsClassId: clsIdNum.id }
+        );
+        const idNumAuditWeb = computeAdminClassAudits({
+          centerCode: "205ALHP",
+          rawClassMeta: { classCode: "VT-C4K-A8IDN", lmsClassId: clsIdNum.id },
+          classByIdData: idNumWeb.classByIdData,
+          submissionGqlData: null,
+          studentWorks: idNumWeb.studentWorks,
+        });
+        const idNumSpckWeb = JSON.parse(idNumAuditWeb.spckAuditJson);
+        assert.strictEqual(idNumSpckWeb.dataUnavailable, true, "[idVsNumber Web] MUST mark dataUnavailable=true");
+        assert.strictEqual(idNumSpckWeb.totalMissingUploads, 0);
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Web-batch VM):
+      resetAdminScanProgressForTest();
+      await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8IDN",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      const rowIdNumBatch = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8IDN"
+      )!;
+      assert.strictEqual(rowIdNumBatch.spckAudit.dataUnavailable, true, "[idVsNumber Web-batch] MUST mark dataUnavailable=true");
+      assert.strictEqual(rowIdNumBatch.spckAudit.totalMissingUploads, 0);
+
+      // Stale foreign slotId while live slot 14 exists -> ALSO conflict!
+      const staleSlotWorks = buildWorksForSessions({
+        lmsClassId: clsIdNum.id,
+        students: studentsIdNum,
+        sessions: [12, 13, 14],
+      });
+      staleSlotWorks[staleSlotWorks.length - 1].classSessionId = "stale_foreign_slot_14";
+      const staleAudit = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-A8IDN", lmsClassId: clsIdNum.id },
+        classByIdData: clsIdNum,
+        submissionGqlData: null,
+        studentWorks: staleSlotWorks,
+      });
+      assert.strictEqual(JSON.parse(staleAudit.spckAuditJson).dataUnavailable, true, "[idVsNumber stale slotId] Must fail closed");
+
+      // Soft-deleted conflicting historical work alongside valid active works -> MUST NOT trigger false conflict!
+      const worksWithSoftDelConflict: any[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsIdNum.id,
+          students: studentsIdNum,
+          sessions: [12, 13, 14],
+        }),
+        {
+          id: "work_soft_del_conflict",
+          status: "DELETED",
+          studentId: studentsIdNum[6].id,
+          classSessionId: `${clsIdNum.id}_slot_14`,
+          classSessionNumber: 13,
+          classId: clsIdNum.id,
+          isDeleted: null,
+          latestData: { title: "Old deleted conflict", comment: "" },
+        },
+      ];
+      const softDelConflictAudit = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-A8IDN", lmsClassId: clsIdNum.id },
+        classByIdData: clsIdNum,
+        submissionGqlData: null,
+        studentWorks: worksWithSoftDelConflict,
+      });
+      const softDelConflictSpck = JSON.parse(softDelConflictAudit.spckAuditJson);
+      assert.strictEqual(softDelConflictSpck.dataUnavailable, false, "[idVsNumber soft-deleted] Historical deleted conflict must NOT block valid active audit!");
+      assert.strictEqual(softDelConflictSpck.slots["14"].uploadedCount, 7);
+      assert.strictEqual(softDelConflictSpck.totalMissingUploads, 0);
+
+      // 3A) `incompleteRoster` (exact Kiem_tra_A8.mjs repro): 6 students in payload.students (A7 omitted
+      //     from students & attendance), A7 appears in initial 20 works (B12/B13) + work #21 (B14, classSessionId="")
+      //     -> ALL 3 paths (`Node`, `Web`, `Web-batch`) MUST fail closed!
+      const all7Inc = makeStudents("INC", 7);
+      const only6Inc = all7Inc.slice(0, 6);
+      const clsInc = buildClassPayload({
+        lmsClassId: "lms_a8_inc_roster",
+        classCode: "VT-C4K-A8INC",
+        students: only6Inc, // A7 omitted from BOTH students and studentAttendance!
+        occurredCount: 14,
+      });
+      const worksInc21 = buildWorksForSessions({
+        lmsClassId: clsInc.id,
+        students: all7Inc,
+        sessions: [12, 13, 14],
+      });
+      worksInc21[worksInc21.length - 1].classSessionId = ""; // A7's B14 work (#21) has empty classSessionId!
+      state.classesById.set(clsInc.id, clsInc);
+      state.worksByClassId.set(clsInc.id, worksInc21);
+      state.worksModeByClassId.set(clsInc.id, "ok");
+
+      // Direct lmsHttpClient contract check
+      const incScope = extractSpckScopeFromClassPayload(clsInc);
+      assert.strictEqual(incScope.studentIds.length, 6);
+      const incDirect = await lmsHttpClient.findAllStudentWorks("ADMIN", clsInc.id, incScope);
+      assert.strictEqual(incDirect.works, null, "[incompleteRoster direct] MUST fail closed with works=null!");
+      assert.strictEqual(incDirect.truncated, true);
+      assert.match(String(incDirect.error || ""), /Truncated|chưa đầy đủ/i);
+
+      // Path 1a (Node single): rejects with Truncated
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-A8INC", { lmsClassId: clsInc.id }),
+        /Truncated|chưa đầy đủ/i,
+        "[incompleteRoster Path 1a] Must reject on unlisted student in 20-cap!"
+      );
+
+      // Path 1b (Node scan): dataUnavailable=true, totalMissingUploads=0
+      resetAdminScanProgressForTest();
+      const incScanNode = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-A8INC",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(incScanNode.success, false);
+      const rowIncNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8INC"
+      )!;
+      assert.strictEqual(rowIncNode.spckAudit.dataUnavailable, true, "[incompleteRoster Node] MUST set dataUnavailable=true");
+      assert.strictEqual(rowIncNode.spckAudit.slots["14"].uploadedCount, 0);
+      assert.strictEqual(rowIncNode.spckAudit.totalMissingUploads, 0);
+
+      // Path 2 (Single-class Web VM): rejects with Truncated
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-A8INC", {
+            lmsClassId: clsInc.id,
+          }),
+          /Truncated|chưa đầy đủ/i,
+          "[incompleteRoster Path 2 Web] Must fail closed!"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Web-batch VM): dataUnavailable=true, totalMissingUploads=0
+      const clsIncPw = buildClassPayload({
+        lmsClassId: "lms_a8_inc_roster_pw",
+        classCode: "VT-C4K-A8INCP",
+        students: only6Inc,
+        occurredCount: 14,
+      });
+      const worksIncPw = buildWorksForSessions({
+        lmsClassId: clsIncPw.id,
+        students: all7Inc,
+        sessions: [12, 13, 14],
+      });
+      worksIncPw[worksIncPw.length - 1].classSessionId = "";
+      state.classesById.set(clsIncPw.id, clsIncPw);
+      state.worksByClassId.set(clsIncPw.id, worksIncPw);
+      state.worksModeByClassId.set(clsIncPw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const incScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8INCP",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(incScanPw.success, false);
+      const rowIncPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8INCP"
+      )!;
+      assert.strictEqual(rowIncPw.spckAudit.dataUnavailable, true, "[incompleteRoster Web-batch] MUST set dataUnavailable=true");
+      assert.strictEqual(rowIncPw.spckAudit.totalMissingUploads, 0);
+
+      // 3B) `incompleteRoster` via `numberOfStudents` (missing 7th student NOT in first 20 items, only at #21!)
+      const clsCountMismatch: any = buildClassPayload({
+        lmsClassId: "lms_a8_count_mis",
+        classCode: "VT-C4K-A8CNT",
+        students: only6Inc,
+        occurredCount: 14,
+      });
+      clsCountMismatch.numberOfStudents = 7; // authoritative count says 7, roster only returned 6!
+      const worksOnly6First20: MockWork[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsCountMismatch.id,
+          students: only6Inc,
+          sessions: [12, 13, 14], // 18 works for A1..A6
+        }),
+        {
+          id: "extra_a1_del1",
+          status: "DELETED",
+          studentId: only6Inc[0].id,
+          classSessionId: `${clsCountMismatch.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsCountMismatch.id,
+          isDeleted: "true",
+          latestData: { title: "Del1", comment: "" },
+        },
+        {
+          id: "extra_a2_del2",
+          status: "DELETED",
+          studentId: only6Inc[1].id,
+          classSessionId: `${clsCountMismatch.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsCountMismatch.id,
+          isDeleted: "true",
+          latestData: { title: "Del2", comment: "" },
+        },
+        // 21st item is A7 (not in first 20 items!)
+        {
+          id: "hidden_a7_21",
+          status: "SUBMITTED",
+          studentId: all7Inc[6].id,
+          classSessionId: "",
+          classSessionNumber: 14,
+          classId: clsCountMismatch.id,
+          isDeleted: "false",
+          latestData: { title: "A7 Hidden", comment: "OK", thumbnail: "https://resources.mindx.edu.vn/t.png" },
+        },
+      ];
+      state.classesById.set(clsCountMismatch.id, clsCountMismatch);
+      state.worksByClassId.set(clsCountMismatch.id, worksOnly6First20);
+      state.worksModeByClassId.set(clsCountMismatch.id, "ok");
+
+      assert.strictEqual(extractSpckScopeFromClassPayload(clsCountMismatch).expectedMinStudentCount, 7);
+      // Path 1 (Node):
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-A8CNT", { lmsClassId: clsCountMismatch.id }),
+        /Truncated|6\/7/i,
+        "[incompleteRoster numberOfStudents Path 1] Must fail closed!"
+      );
+      // Path 2 (Web):
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-A8CNT", {
+            lmsClassId: clsCountMismatch.id,
+          }),
+          /Truncated|6\/7/i,
+          "[incompleteRoster numberOfStudents Path 2] Must fail closed!"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      // Path 3 (Web-batch):
+      resetAdminScanProgressForTest();
+      const cntScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8CNT",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(cntScanPw.success, false);
+      const rowCntPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8CNT"
+      )!;
+      assert.strictEqual(rowCntPw.spckAudit.dataUnavailable, true);
+      assert.match(rowCntPw.spckAudit.dataUnavailableReason || "", /6\/7|chưa đầy đủ/i);
+      assert.strictEqual(rowCntPw.spckAudit.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [A8-V3925]");
 
     // =========================================================================
     // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"

@@ -2372,7 +2372,7 @@ export function validateSpckTitleLength(
 
 export interface SpckSessionSubmissionResult {
   sessionNumber: SpckSessionSlotNumber;
-  status: "VERIFIED" | "FAILED";
+  status: "VERIFIED" | "PENDING_VERIFICATION" | "FAILED";
   submittedContentHash: string;
   verifiedAt?: string | null;
   lastVerifiedContentHash?: string | null;
@@ -2439,7 +2439,11 @@ export function inspectSpckSessionResultsRaw(raw?: string | null): SpckSessionRe
       corruptedReason = `Bản ghi lịch sử buổi ${key} không phải object hợp lệ.`;
       continue;
     }
-    if (entry.status !== "VERIFIED" && entry.status !== "FAILED") {
+    if (
+      entry.status !== "VERIFIED" &&
+      entry.status !== "PENDING_VERIFICATION" &&
+      entry.status !== "FAILED"
+    ) {
       corruptedReason = `Trạng thái lịch sử buổi ${key} không hợp lệ: "${String(entry.status)}".`;
       continue;
     }
@@ -2491,7 +2495,15 @@ export interface SpckUploadRecord {
   relatedLinksJson?: string;
   teacherComment?: string;
   contentHash?: string;
-  status: "INSUFFICIENT_INFO" | "DRAFT" | "WAITING_APPROVAL" | "APPROVED" | "SAVING" | "VERIFIED" | "FAILED";
+  status:
+    | "INSUFFICIENT_INFO"
+    | "DRAFT"
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "SAVING"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED";
   verifiedAt?: string | null;
   errorMessage?: string | null;
   draftSeq?: number;
@@ -2554,11 +2566,19 @@ export interface SpckSessionSubmissionRecord {
   quickTagsJson: string;
   draftVersion: number;
   isDraftInitialized: number;
-  draftStatus: "INSUFFICIENT_INFO" | "DRAFT" | "WAITING_APPROVAL" | "APPROVED" | "SAVING" | "VERIFIED" | "FAILED";
+  draftStatus:
+    | "INSUFFICIENT_INFO"
+    | "DRAFT"
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "SAVING"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED";
   approvedContentHash: string;
   approvedSnapshotJson: string;
   approvedAt: string | null;
-  lastAttemptStatus: "VERIFIED" | "FAILED" | null;
+  lastAttemptStatus: "VERIFIED" | "PENDING_VERIFICATION" | "FAILED" | null;
   lastAttemptHash: string;
   lastAttemptAt: string | null;
   lastErrorMessage: string | null;
@@ -3165,7 +3185,7 @@ function mergeSessionResultsPreservingHistory(
       )
       .all(classId, studentId) as Array<{
       sessionNumber: number;
-      lastAttemptStatus: "VERIFIED" | "FAILED" | null;
+      lastAttemptStatus: "VERIFIED" | "PENDING_VERIFICATION" | "FAILED" | null;
       lastAttemptHash: string;
       lastAttemptAt: string | null;
       lastErrorMessage: string | null;
@@ -3186,7 +3206,10 @@ function mergeSessionResultsPreservingHistory(
           lastVerifiedAt: sr.lastVerifiedAt || null,
           lmsWorkId: sr.lastVerifiedLmsWorkId || null,
           updatedAt: sr.lastAttemptAt || sr.lastVerifiedAt || "",
-          errorMessage: sr.lastAttemptStatus === "FAILED" ? sr.lastErrorMessage : null,
+          errorMessage:
+            sr.lastAttemptStatus === "FAILED" || sr.lastAttemptStatus === "PENDING_VERIFICATION"
+              ? sr.lastErrorMessage
+              : null,
         };
       }
     }
@@ -3801,6 +3824,7 @@ export const spckUploadRepo = {
           sessRow &&
           (sessRow.draftStatus === "APPROVED" ||
             sessRow.draftStatus === "SAVING" ||
+            sessRow.draftStatus === "PENDING_VERIFICATION" ||
             sessRow.draftStatus === "FAILED") &&
           verifySpckSessionIntegrity(sessRow, slot) &&
           (expectedContentHash === undefined ||
@@ -3813,6 +3837,7 @@ export const spckUploadRepo = {
         current &&
           (current.status === "APPROVED" ||
             current.status === "SAVING" ||
+            current.status === "PENDING_VERIFICATION" ||
             current.status === "FAILED") &&
           verifySpckContentIntegrity(current) &&
           (expectedContentHash === undefined || current.contentHash === expectedContentHash)
@@ -3888,6 +3913,119 @@ export const spckUploadRepo = {
           WHERE classId = ? AND studentId = ?
         `)
         .run(nowStr, nextSessionResultsJson, nowStr, classId, studentId);
+    }
+
+    return db
+      .prepare(`
+        UPDATE spck_uploads
+        SET sessionResultsJson = ?,
+            updatedAt = ?
+        WHERE classId = ? AND studentId = ?
+      `)
+      .run(nextSessionResultsJson, nowStr, classId, studentId);
+  },
+
+  markPendingVerification(
+    classId: string,
+    studentId: string,
+    expectedContentHash: string | undefined,
+    sessionNumber: number | undefined,
+    lmsWorkId: string | null | undefined,
+    pendingMessage: string
+  ) {
+    const db = getDb();
+    const current = db
+      .prepare(`SELECT * FROM spck_uploads WHERE classId = ? AND studentId = ?`)
+      .get(classId, studentId) as SpckUploadRecord | undefined;
+
+    const slot =
+      sessionNumber !== undefined && isValidSpckSessionSlot(sessionNumber)
+        ? (Number(sessionNumber) as SpckSessionSlotNumber)
+        : undefined;
+    const sessRow = slot ? spckSessionRepo.findOne(classId, studentId, slot) : undefined;
+
+    const isSessionRowValid = Boolean(
+      slot &&
+        sessRow &&
+        (sessRow.draftStatus === "APPROVED" ||
+          sessRow.draftStatus === "SAVING" ||
+          sessRow.draftStatus === "PENDING_VERIFICATION" ||
+          sessRow.draftStatus === "FAILED") &&
+        verifySpckSessionIntegrity(sessRow, slot) &&
+        (expectedContentHash === undefined ||
+          sessRow.approvedContentHash === expectedContentHash ||
+          computeSpckContentHash(sessRow) === expectedContentHash)
+    );
+
+    const isLegacyCurrentValid = Boolean(
+      current &&
+        (current.status === "APPROVED" ||
+          current.status === "SAVING" ||
+          current.status === "PENDING_VERIFICATION" ||
+          current.status === "FAILED") &&
+        verifySpckContentIntegrity(current) &&
+        (expectedContentHash === undefined || current.contentHash === expectedContentHash)
+    );
+
+    if (!current || (!isSessionRowValid && !isLegacyCurrentValid)) {
+      return { changes: 0, lastInsertRowid: 0 };
+    }
+
+    const nowRow = db
+      .prepare(`SELECT datetime('now', 'localtime') AS nowStr`)
+      .get() as { nowStr: string };
+    const nowStr = nowRow?.nowStr || new Date().toISOString();
+
+    const submittedHash =
+      expectedContentHash ||
+      (isSessionRowValid ? sessRow!.approvedContentHash : current.contentHash) ||
+      "";
+    const cleanWorkId = String(lmsWorkId || "").trim() || null;
+
+    let nextSessionResultsJson = current.sessionResultsJson || "{}";
+    if (slot) {
+      const sessKey = String(slot) as "12" | "13" | "14";
+      const parsedMap = parseSpckSessionResults(current.sessionResultsJson);
+      const prev = parsedMap[sessKey];
+      parsedMap[sessKey] = {
+        sessionNumber: slot,
+        status: "PENDING_VERIFICATION",
+        submittedContentHash: submittedHash,
+        verifiedAt: prev?.status === "VERIFIED" ? prev.verifiedAt : prev?.lastVerifiedAt ?? null,
+        lastVerifiedContentHash:
+          prev?.status === "VERIFIED"
+            ? prev.submittedContentHash
+            : prev?.lastVerifiedContentHash ?? null,
+        lastVerifiedAt:
+          prev?.status === "VERIFIED" ? prev.verifiedAt : prev?.lastVerifiedAt ?? null,
+        lmsWorkId: cleanWorkId ?? prev?.lmsWorkId ?? null,
+        updatedAt: nowStr,
+        errorMessage: pendingMessage,
+      };
+      nextSessionResultsJson = JSON.stringify(parsedMap);
+
+      spckSessionRepo.markSessionPendingVerificationFromUpload(
+        classId,
+        studentId,
+        slot,
+        submittedHash,
+        pendingMessage,
+        nowStr,
+        cleanWorkId
+      );
+    }
+
+    if (isLegacyCurrentValid || !slot || current.approvedSessionNumber === slot) {
+      return db
+        .prepare(`
+          UPDATE spck_uploads
+          SET status = 'PENDING_VERIFICATION',
+              errorMessage = ?,
+              sessionResultsJson = ?,
+              updatedAt = ?
+          WHERE classId = ? AND studentId = ?
+        `)
+        .run(pendingMessage, nextSessionResultsJson, nowStr, classId, studentId);
     }
 
     return db
@@ -3995,6 +4133,7 @@ export interface SpckSessionHistoryCellSummary {
     | "VERIFIED"
     | "VERIFIED_WITH_UNSUBMITTED_EDITS"
     | "VERIFIED_FILE_DRIFT"
+    | "PENDING_VERIFICATION"
     | "FAILED_AFTER_VERIFIED"
     | "FAILED"
     | "ABSENT_EXEMPT"
@@ -4010,7 +4149,7 @@ export interface SpckSessionHistoryCellSummary {
   hasNewerSharedResources: boolean;
   hasFileDriftAfterVerified: boolean;
   driftedFiles: string[];
-  lastAttemptStatus: "VERIFIED" | "FAILED" | null;
+  lastAttemptStatus: "VERIFIED" | "PENDING_VERIFICATION" | "FAILED" | null;
   lastAttemptAt: string | null;
   lastErrorMessage: string | null;
   lastVerifiedHash: string | null;
@@ -4406,7 +4545,11 @@ export const spckSessionRepo = {
           nextApprovedHash = "";
           nextApprovedSnapshot = "{}";
           nextApprovedAt = null;
-        } else if (nextDraftStatus === "VERIFIED" || nextDraftStatus === "APPROVED") {
+        } else if (
+          nextDraftStatus === "VERIFIED" ||
+          nextDraftStatus === "APPROVED" ||
+          nextDraftStatus === "PENDING_VERIFICATION"
+        ) {
           nextDraftStatus = "WAITING_APPROVAL";
         } else if (nextDraftStatus === "DRAFT" && nextComment.trim()) {
           nextDraftStatus = "WAITING_APPROVAL";
@@ -4416,7 +4559,8 @@ export const spckSessionRepo = {
       if (
         nextDraftStatus !== "APPROVED" &&
         nextDraftStatus !== "VERIFIED" &&
-        nextDraftStatus !== "SAVING"
+        nextDraftStatus !== "SAVING" &&
+        nextDraftStatus !== "PENDING_VERIFICATION"
       ) {
         nextApprovedHash = "";
         nextApprovedSnapshot = "{}";
@@ -4424,9 +4568,12 @@ export const spckSessionRepo = {
       }
 
       const statusDemotedFromApprovedOrVerified =
-        (current.draftStatus === "VERIFIED" || current.draftStatus === "APPROVED") &&
+        (current.draftStatus === "VERIFIED" ||
+          current.draftStatus === "APPROVED" ||
+          current.draftStatus === "PENDING_VERIFICATION") &&
         nextDraftStatus !== "VERIFIED" &&
-        nextDraftStatus !== "APPROVED";
+        nextDraftStatus !== "APPROVED" &&
+        nextDraftStatus !== "PENDING_VERIFICATION";
 
       const nextVersion =
         contentChangedFromCurrent ||
@@ -4814,6 +4961,51 @@ export const spckSessionRepo = {
       nowStr,
       lmsWorkId ?? null,
       JSON.stringify(snapshot),
+      nowStr,
+      classId,
+      studentId,
+      sessionNumber
+    );
+  },
+
+  markSessionPendingVerificationFromUpload(
+    classId: string,
+    studentId: string,
+    sessionNumber: SpckSessionSlotNumber,
+    submittedHash: string,
+    pendingMessage: string,
+    nowStr: string,
+    lmsWorkId?: string | null
+  ) {
+    const db = getDb();
+    const current = this.getOrInitSessionDraft(classId, studentId, sessionNumber);
+    const sessionAttemptHash =
+      current.approvedContentHash ||
+      submittedHash ||
+      computeSpckSessionContentHash(current, sessionNumber);
+    const persistedWorkId =
+      String(lmsWorkId || "").trim() || current.lastVerifiedLmsWorkId || null;
+
+    // Preserves any prior lastVerifiedHash/lastVerifiedAt/lastVerifiedSnapshotJson (never fakes VERIFIED),
+    // while storing draftStatus = 'PENDING_VERIFICATION' and persisting the confirmed mutated lmsWorkId.
+    db.prepare(
+      `UPDATE spck_session_submissions
+       SET draftStatus = 'PENDING_VERIFICATION',
+           draftVersion = draftVersion + 1,
+           approvedContentHash = ?,
+           lastAttemptStatus = 'PENDING_VERIFICATION',
+           lastAttemptHash = ?,
+           lastAttemptAt = ?,
+           lastErrorMessage = ?,
+           lastVerifiedLmsWorkId = ?,
+           updatedAt = ?
+       WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+    ).run(
+      sessionAttemptHash,
+      sessionAttemptHash,
+      nowStr,
+      pendingMessage,
+      persistedWorkId,
       nowStr,
       classId,
       studentId,
@@ -5324,6 +5516,12 @@ export const spckSessionRepo = {
       if (historyCorrupted && !lastAttemptStatus && !lastVerifiedAt) {
         displayState = "CORRUPTED";
         badgeLabel = "Cần kiểm tra";
+      } else if (
+        sRow?.draftStatus === "PENDING_VERIFICATION" ||
+        lastAttemptStatus === "PENDING_VERIFICATION"
+      ) {
+        displayState = "PENDING_VERIFICATION";
+        badgeLabel = "Đã gửi — chờ đối chiếu (trần 20)";
       } else if (lastAttemptStatus === "FAILED" && lastVerifiedAt) {
         displayState = "FAILED_AFTER_VERIFIED";
         badgeLabel = `Lỗi nộp lại (đã nộp ${lastVerifiedAt.slice(0, 10)})`;
