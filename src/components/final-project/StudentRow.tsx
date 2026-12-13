@@ -47,6 +47,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     toggleSelectStudent,
     setRows,
     persistRowDraft,
+    handleReloadConflictRow,
     handleApproveAndUpload,
     toggleExpandRow,
     handleSyncLatestResources,
@@ -75,6 +76,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     isSpckExemptClass,
     activeDemoScoreItems,
     handleSaveSession14EvalDraft,
+    handleReloadConflictSession14Eval,
     handleGenerateSession14EvalAi,
     handleApproveAndUploadSession14Eval,
     refreshingStudentId,
@@ -174,6 +176,39 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
 
   const thumbInsp = row.thumbnailInspection;
   const [thumbLoadFailed, setThumbLoadFailed] = useState(false);
+  const [copiedConflictKind, setCopiedConflictKind] = useState<
+    "spck" | "eval14" | null
+  >(null);
+
+  const copyTextToClipboard = async (
+    text: string,
+    kind: "spck" | "eval14"
+  ) => {
+    try {
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(text);
+      } else if (typeof document !== "undefined") {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedConflictKind(kind);
+      setTimeout(() => {
+        setCopiedConflictKind((prev) => (prev === kind ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard blocked in headless/restricted context
+    }
+  };
 
   useEffect(() => {
     setThumbLoadFailed(false);
@@ -266,7 +301,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
   };
 
   const rowContainerClass =
-    hasRowSubmissionError || Boolean(skippedUnreadyReason)
+    hasRowSubmissionError ||
+    Boolean(skippedUnreadyReason) ||
+    Boolean(row.hasVersionConflict) ||
+    Boolean(selectedSessionNumber === 14 && studentEval14?.hasVersionConflict)
       ? "spck-clean-row-error"
       : !readiness.ready && !row.isConfirmedByTeacher
       ? "spck-clean-row-warning"
@@ -681,6 +719,54 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
         </div>
       </div>
 
+      {/* P1-07 Version Conflict Alert Strip (Neo-Brutalism, WCAG AA >= 4.5:1 Light & Dark) */}
+      {row.hasVersionConflict && (
+        <div
+          data-testid={`spck-conflict-strip-${row.assignedStudentId || idx}`}
+          role="alert"
+          className="mx-3 mb-2.5 px-3 py-2 rounded-lg bg-[#fef2f2] text-[#7f1d1d] border-2 border-[#0f172a] shadow-[3px_3px_0_#0f172a] dark:bg-[#2a1215] dark:text-[#fecaca] dark:border-[#f87171] dark:shadow-[3px_3px_0_#020617] text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-1.5 font-bold min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="break-words">
+              {row.conflictMessage ||
+                "Phiên bản trên máy chủ đã thay đổi ở tab/tác vụ khác. Đã tạm khóa lưu tự động dòng này."}
+              {typeof row.conflictServerVersion === "number"
+                ? ` (Máy chủ: v${row.conflictServerVersion} • Màn hình: v${row.draftVersion ?? "?"})`
+                : ""}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid={`spck-conflict-copy-${row.assignedStudentId || idx}`}
+              onClick={() => {
+                const draftParts = [
+                  row.projectTitle ? `Tiêu đề: ${row.projectTitle}` : "",
+                  row.teacherNote ? `Ghi chú: ${row.teacherNote}` : "",
+                  row.teacherComment ? `Nhận xét:\n${row.teacherComment}` : "",
+                ].filter(Boolean);
+                void copyTextToClipboard(draftParts.join("\n\n"), "spck");
+              }}
+              className="neo-btn-neutral px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              {copiedConflictKind === "spck"
+                ? "✓ Đã chép"
+                : "📋 Chép nháp đang gõ"}
+            </button>
+            <button
+              type="button"
+              data-testid={`spck-conflict-reload-${row.assignedStudentId || idx}`}
+              disabled={isAnyOperationBusy}
+              onClick={() => void handleReloadConflictRow(row)}
+              className="neo-btn-yellow px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              🔄 Tải bản mới từ máy chủ
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Inline Warnings / Error Alerts (Always visible when present) */}
       {(() => {
         const visibleWarnings = row.warningReasons.filter(
@@ -968,7 +1054,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         )
                       );
                     }
-                    persistRowDraft(row, overrides);
+                    persistRowDraft(row, overrides, undefined, { isAutoSave: true });
                   }}
                   className={`w-full px-3 py-1.5 rounded bg-slate-950 border text-white text-xs ${
                     row.projectTitle.length > 100
@@ -1122,7 +1208,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       )
                     );
                   }}
-                  onBlur={() => persistRowDraft(row)}
+                  onBlur={() =>
+                    persistRowDraft(row, undefined, undefined, {
+                      isAutoSave: true,
+                    })
+                  }
                   placeholder="https://www.youtube.com/watch?v=..."
                   className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                 />
@@ -1156,7 +1246,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       )
                     );
                   }}
-                  onBlur={() => persistRowDraft(row)}
+                  onBlur={() =>
+                    persistRowDraft(row, undefined, undefined, {
+                      isAutoSave: true,
+                    })
+                  }
                   placeholder="Web chạy thử | https://... hoặc Kho file Drive | https://..."
                   className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
                 />
@@ -1355,7 +1449,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       )
                     );
                   }}
-                  onBlur={() => persistRowDraft(row)}
+                  onBlur={() =>
+                    persistRowDraft(row, undefined, undefined, {
+                      isAutoSave: true,
+                    })
+                  }
                   placeholder={getStageMeta(selectedSessionNumber).noteHint}
                   className="w-full px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs"
                 />
@@ -1395,7 +1493,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       )
                     );
                   }}
-                  onBlur={() => persistRowDraft(row)}
+                  onBlur={() =>
+                    persistRowDraft(row, undefined, undefined, {
+                      isAutoSave: true,
+                    })
+                  }
                   placeholder={getStageMeta(selectedSessionNumber).commentHint}
                   className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
                 />
@@ -1412,6 +1514,65 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </div>
               ) : (
                 <>
+                  {studentEval14.hasVersionConflict && (
+                    <div
+                      data-testid={`s14-eval-conflict-strip-${studentEval14.studentId}`}
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[#fef2f2] text-[#7f1d1d] border-2 border-[#0f172a] shadow-[3px_3px_0_#0f172a] dark:bg-[#2a1215] dark:text-[#fecaca] dark:border-[#f87171] dark:shadow-[3px_3px_0_#020617] text-xs flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-1.5 font-bold min-w-0">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span className="break-words">
+                          {studentEval14.conflictMessage ||
+                            "Phiên bản Thư tổng kết trên máy chủ đã thay đổi ở tab/tác vụ khác. Đã tạm khóa lưu tự động."}
+                          {typeof studentEval14.conflictServerVersion === "number"
+                            ? ` (Máy chủ: v${studentEval14.conflictServerVersion} • Màn hình: v${studentEval14.draftVersion})`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`s14-eval-conflict-copy-${studentEval14.studentId}`}
+                          onClick={() => {
+                            const parts = [
+                              studentEval14.learnedFromMindx
+                                ? `[Phần 1]\n${studentEval14.learnedFromMindx}`
+                                : "",
+                              studentEval14.suggestionsFromMindx
+                                ? `[Phần 2]\n${studentEval14.suggestionsFromMindx}`
+                                : "",
+                              studentEval14.futureDirection
+                                ? `[Phần 3]\n${studentEval14.futureDirection}`
+                                : "",
+                              studentEval14.awardRanking
+                                ? `[Phần 4]\n${studentEval14.awardRanking}`
+                                : "",
+                            ].filter(Boolean);
+                            void copyTextToClipboard(parts.join("\n\n"), "eval14");
+                          }}
+                          className="neo-btn-neutral px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedConflictKind === "eval14"
+                            ? "✓ Đã chép"
+                            : "📋 Chép nháp đang gõ"}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`s14-eval-conflict-reload-${studentEval14.studentId}`}
+                          disabled={isAnyOperationBusy}
+                          onClick={() =>
+                            void handleReloadConflictSession14Eval(
+                              studentEval14.studentId
+                            )
+                          }
+                          className="neo-btn-yellow px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        >
+                          🔄 Tải bản mới từ máy chủ
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-950 border border-indigo-800/50">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-bold text-indigo-300">
@@ -1592,9 +1753,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                           );
                         }}
                         onBlur={() =>
-                          handleSaveSession14EvalDraft(studentEval14.studentId, {
-                            learnedFromMindx: studentEval14.learnedFromMindx,
-                          })
+                          handleSaveSession14EvalDraft(
+                            studentEval14.studentId,
+                            {
+                              learnedFromMindx: studentEval14.learnedFromMindx,
+                            },
+                            { isAutoSave: true }
+                          )
                         }
                         className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
                       />
@@ -1633,7 +1798,8 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               {
                                 suggestionsFromMindx:
                                   studentEval14.suggestionsFromMindx,
-                              }
+                              },
+                              { isAutoSave: true }
                             )
                           }
                           className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
@@ -1671,7 +1837,8 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               studentEval14.studentId,
                               {
                                 futureDirection: studentEval14.futureDirection,
-                              }
+                              },
+                              { isAutoSave: true }
                             )
                           }
                           className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
@@ -1762,7 +1929,8 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               studentEval14.studentId,
                               {
                                 awardRanking: studentEval14.awardRanking || "",
-                              }
+                              },
+                              { isAutoSave: true }
                             )
                           }
                           placeholder="VD: Giải Nhất (4.25/5.0 điểm) hoặc nhập đầy đủ 3 gạch đầu dòng Điểm mạnh / Điểm cần cải thiện / Lời khuyên..."

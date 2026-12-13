@@ -34,6 +34,10 @@ export interface GxGamesGameDetails {
   ageRating?: string;
   platforms?: string[];
   version?: string;
+  publishedVersion?: string;
+  liveVersion?: string;
+  activeVersion?: string;
+  currentVersion?: string;
   studioId?: string;
   published?: boolean;
   isPublished?: boolean;
@@ -49,12 +53,18 @@ export interface GxGamesPublishResult {
   liveUrl: string;
   confirmedPublished: boolean;
   rawStatus?: string;
+  reportedVersion?: string;
+  versionConfirmed: boolean;
+  versionMismatch: boolean;
 }
 
 export interface GxPublishStateEvaluation {
   confirmedPublished: boolean;
   explicitlyUnpublished: boolean;
   rawStatus?: string;
+  reportedVersion?: string;
+  versionConfirmed: boolean;
+  versionMismatch: boolean;
 }
 
 const GX_UNPUBLISHED_STATUSES = new Set([
@@ -73,13 +83,21 @@ const GX_UNPUBLISHED_STATUSES = new Set([
 
 const GX_PUBLISHED_STATUSES = new Set(["PUBLISHED", "LIVE", "PUBLIC", "ACTIVE"]);
 
-export function evaluateGxPublishState(payload?: {
-  published?: unknown;
-  isPublished?: unknown;
-  status?: unknown;
-  state?: unknown;
-  publishStatus?: unknown;
-} | null): GxPublishStateEvaluation {
+export function evaluateGxPublishState(
+  payload?: {
+    published?: unknown;
+    isPublished?: unknown;
+    status?: unknown;
+    state?: unknown;
+    publishStatus?: unknown;
+    publishedVersion?: unknown;
+    liveVersion?: unknown;
+    activeVersion?: unknown;
+    currentVersion?: unknown;
+    version?: unknown;
+  } | null,
+  expectedVersion?: string
+): GxPublishStateEvaluation {
   const pubFlag =
     typeof payload?.published === "boolean"
       ? payload.published
@@ -91,23 +109,61 @@ export function evaluateGxPublishState(payload?: {
     ?.trim();
   const upperStatus = rawStatus ? rawStatus.toUpperCase() : "";
 
+  const reportedVersion = [
+    payload?.publishedVersion,
+    payload?.liveVersion,
+    payload?.activeVersion,
+    payload?.currentVersion,
+    payload?.version,
+  ]
+    .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+    ?.trim();
+
+  const expected = typeof expectedVersion === "string" ? expectedVersion.trim() : "";
+  const hasExpected = expected.length > 0;
+  const hasReported = Boolean(reportedVersion);
+  const versionMismatch = Boolean(hasExpected && hasReported && reportedVersion !== expected);
+  const versionConfirmed = Boolean(hasExpected && hasReported && reportedVersion === expected);
+
   if (pubFlag === false || (upperStatus && GX_UNPUBLISHED_STATUSES.has(upperStatus))) {
     return {
       confirmedPublished: false,
       explicitlyUnpublished: true,
+      versionConfirmed: false,
+      versionMismatch,
+      ...(reportedVersion ? { reportedVersion } : {}),
       ...(rawStatus ? { rawStatus } : {}),
     };
   }
+
+  if (versionMismatch) {
+    return {
+      confirmedPublished: false,
+      explicitlyUnpublished: false,
+      versionConfirmed: false,
+      versionMismatch: true,
+      ...(reportedVersion ? { reportedVersion } : {}),
+      ...(rawStatus ? { rawStatus } : {}),
+    };
+  }
+
   if (pubFlag === true || (upperStatus && GX_PUBLISHED_STATUSES.has(upperStatus))) {
     return {
       confirmedPublished: true,
       explicitlyUnpublished: false,
+      versionConfirmed,
+      versionMismatch: false,
+      ...(reportedVersion ? { reportedVersion } : {}),
       ...(rawStatus ? { rawStatus } : {}),
     };
   }
+
   return {
     confirmedPublished: false,
     explicitlyUnpublished: false,
+    versionConfirmed,
+    versionMismatch: false,
+    ...(reportedVersion ? { reportedVersion } : {}),
     ...(rawStatus ? { rawStatus } : {}),
   };
 }
@@ -160,6 +216,11 @@ const GX_ERROR_VI_MAP: Record<string, string> = {
   no_graphics_uploaded: "Cần ít nhất 1 ảnh chụp gameplay 16:9 để xuất bản lên GX.games.",
   no_platforms_added: "Cần chọn ít nhất 1 nền tảng (DESKTOP) để xuất bản.",
   no_release_for_track: "Chưa có bản build nào được tải lên trước khi xuất bản.",
+  publish_not_confirmed: "GX.games chưa xác nhận trạng thái xuất bản công khai cho bản build mới.",
+  publish_version_mismatch:
+    "GX.games vẫn đang báo phiên bản cũ thay vì phiên bản mới vừa tải lên.",
+  publish_version_unverified:
+    "GX.games không trả về số phiên bản đã xuất bản nên chưa thể xác minh bản mới đã lên live.",
   short_description_too_long: "Mô tả ngắn vượt quá giới hạn ký tự cho phép.",
   sign_in_required: "Phiên đăng nhập GX.games đã hết hạn. Vui lòng đăng nhập lại.",
   sign_up_not_completed:
@@ -578,7 +639,8 @@ export class GxGamesApiClient {
 
   public async publishGame(
     gameId: string,
-    reqOpts?: GxRequestOptions
+    reqOpts?: GxRequestOptions,
+    expectedVersion?: string
   ): Promise<GxGamesPublishResult> {
     const data = await gxRequest<Partial<GxGamesGameDetails>>({
       method: "POST",
@@ -587,7 +649,7 @@ export class GxGamesApiClient {
       timeoutMs: reqOpts?.timeoutMs,
     });
 
-    const evalState = evaluateGxPublishState(data);
+    const evalState = evaluateGxPublishState(data, expectedVersion);
     if (evalState.explicitlyUnpublished) {
       throw new GxGamesApiError(
         `GX.games từ chối hoặc chưa xác nhận xuất bản công khai game '${gameId}'${
@@ -608,6 +670,9 @@ export class GxGamesApiClient {
         ? candidateUrl.trim()
         : `https://gx.games/games/${encodeURIComponent(gameId)}`,
       confirmedPublished: evalState.confirmedPublished,
+      versionConfirmed: evalState.versionConfirmed,
+      versionMismatch: evalState.versionMismatch,
+      ...(evalState.reportedVersion ? { reportedVersion: evalState.reportedVersion } : {}),
       ...(evalState.rawStatus ? { rawStatus: evalState.rawStatus } : {}),
     };
   }

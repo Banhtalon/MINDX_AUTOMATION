@@ -508,7 +508,7 @@ export class ScoreScraper {
    */
   public static async scrapeClassScores(
     rawClassCode: string,
-    options?: { forcePlaywright?: boolean }
+    options?: { forcePlaywright?: boolean; apiOnly?: boolean }
   ): Promise<ClassScoreMatrixResult> {
     const classCode = rawClassCode.trim().toUpperCase();
     const classId = classCode;
@@ -533,6 +533,8 @@ export class ScoreScraper {
       let domPageForFallback: any = null;
       let sourceLabel: string | undefined;
       let usedApiFastPath = false;
+      let lastApiErrMsg = "";
+      let apiWarnLogged = false;
 
       if (safeIsLmsApiReadSc({ forcePlaywright: options?.forcePlaywright })) {
         try {
@@ -546,19 +548,54 @@ export class ScoreScraper {
           if (safeIsQueueStoppedSc(apiErr)) {
             throw apiErr;
           }
+          lastApiErrMsg = safeRedactSecretsSc(apiErr);
+          apiWarnLogged = true;
           jobLogRepo.add({
             jobId,
             jobType: "SCRAPE_SCORES",
             classId,
             level: "WARN",
-            message: `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${safeRedactSecretsSc(
-              apiErr
-            )}). Chuyển sang Playwright dự phòng...`,
+            message:
+              options?.apiOnly === true
+                ? `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Bỏ qua mở trình duyệt Playwright vì đang chạy chế độ chỉ-API (apiOnly).`
+                : `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Chuyển sang Playwright dự phòng...`,
           });
         }
       }
 
       if (!usedApiFastPath) {
+        if (options?.apiOnly === true) {
+          const skipReason =
+            lastApiErrMsg ||
+            "Chế độ chỉ-API (apiOnly) không cho phép khởi chạy trình duyệt Playwright dự phòng.";
+          if (!apiWarnLogged) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "SCRAPE_SCORES",
+              classId,
+              level: "WARN",
+              message: `Bỏ qua làm mới bảng điểm lớp ${classCode} bằng Playwright do đang ở chế độ chỉ-API (apiOnly): ${skipReason}`,
+            });
+          }
+          return {
+            success: false,
+            classId,
+            classCode,
+            columns: [],
+            rows: [],
+            summary: {
+              totalStudents: 0,
+              totalColumns: 0,
+              gradedCells: 0,
+              submittedUngradedCells: 0,
+              notSubmittedCells: 0,
+              redoCells: 0,
+              zeroScoreCells: 0,
+            },
+            scrapedAt: new Date().toISOString(),
+            error: skipReason,
+          };
+        }
         const browserManager = BrowserManager.getInstance();
         const page = await browserManager.getPage();
         const interceptor = createNetworkInterceptor(page);

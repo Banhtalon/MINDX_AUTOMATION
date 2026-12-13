@@ -33,11 +33,29 @@ import {
 } from "@/lib/security/local-guard";
 import { redactSecrets } from "@/lib/security/secret-redactor";
 
+function getCurrentStopEpoch(): number {
+  const queueEpoch = taskQueue.getStopEpoch();
+  const procEpoch = Number(
+    (process as unknown as { __mindxQueueStopEpoch?: number })?.__mindxQueueStopEpoch || 0
+  );
+  return Math.max(queueEpoch, procEpoch);
+}
+
 function isEmergencyStopped(startStopEpoch?: number): boolean {
   return (
     taskQueue.getStatus().isStopped ||
-    (startStopEpoch !== undefined && taskQueue.getStopEpoch() !== startStopEpoch) ||
+    (startStopEpoch !== undefined && getCurrentStopEpoch() !== startStopEpoch) ||
     (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
+  );
+}
+
+function emergencyStopResponse() {
+  return NextResponse.json(
+    {
+      success: false,
+      error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
+    },
+    { status: 409 }
   );
 }
 
@@ -194,8 +212,38 @@ export async function POST(req: Request) {
     }
 
     if (action === "PREP_CLASS_ALL") {
-      const startStopEpoch = taskQueue.getStopEpoch();
+      const startStopEpoch = getCurrentStopEpoch();
+      if (isEmergencyStopped(startStopEpoch)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+            message: "⚠️ Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+            builtWasmCount: 0,
+            reusedWasmCount: 0,
+            unpackedZipCount: 0,
+            convertedSlidesCount: 0,
+            errors: [],
+          },
+          { status: 409 }
+        );
+      }
       const targets = await resolveStudentDemoLaunchTargets(classId);
+      if (isEmergencyStopped(startStopEpoch)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+            message: "⚠️ Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+            builtWasmCount: 0,
+            reusedWasmCount: 0,
+            unpackedZipCount: 0,
+            convertedSlidesCount: 0,
+            errors: [],
+          },
+          { status: 409 }
+        );
+      }
       const gmToolchain = getLocalGameMakerWasmToolchainInfo();
       const officeTools = detectLocalSlideOfficeTools();
 
@@ -363,19 +411,16 @@ export async function POST(req: Request) {
     }
 
     if (action === "QUICK_REFRESH_STUDENT") {
-      const startStopEpoch = taskQueue.getStopEpoch();
+      const startStopEpoch = getCurrentStopEpoch();
       if (isEmergencyStopped(startStopEpoch)) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
-          },
-          { status: 409 }
-        );
+        return emergencyStopResponse();
       }
 
       const studentId = String(body.studentId || "").trim();
       const targets = await resolveStudentDemoLaunchTargets(classId);
+      if (isEmergencyStopped(startStopEpoch)) {
+        return emergencyStopResponse();
+      }
       const target = targets.find((t) => t.studentId === studentId);
       if (!studentId || !target) {
         return NextResponse.json(
@@ -418,14 +463,21 @@ export async function POST(req: Request) {
 
         let shouldBuildLocalWasm = !canDeployGx;
         if (canDeployGx && storedGxAuth?.selectedStudioId) {
+          if (isEmergencyStopped(startStopEpoch)) {
+            return emergencyStopResponse();
+          }
           try {
             const batch = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
               classId,
               studioId: storedGxAuth.selectedStudioId,
               studentIds: [studentId],
               syncAllUnverifiedSessions: true,
+              expectedStopEpoch: startStopEpoch,
               ...(gmRel ? { sourceRelPathOverride: gmRel } : {}),
             });
+            if (batch.abortedByEmergencyStop || isEmergencyStopped(startStopEpoch)) {
+              return emergencyStopResponse();
+            }
             const stuRes = batch.results.find((r) => r.studentId === studentId);
             if (stuRes?.status === "SUCCESS") {
               gxGamesVersion = stuRes.version;
@@ -442,6 +494,9 @@ export async function POST(req: Request) {
               shouldBuildLocalWasm = true;
             }
           } catch (err: unknown) {
+            if (isEmergencyStopped(startStopEpoch)) {
+              return emergencyStopResponse();
+            }
             gxGamesFallbackNote = redactSecrets(
               err instanceof Error ? err.message : "Không kết nối được GX.games",
               getActiveGxGamesSecretValues()
@@ -451,13 +506,7 @@ export async function POST(req: Request) {
         }
 
         if (isEmergencyStopped(startStopEpoch)) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
-            },
-            { status: 409 }
-          );
+          return emergencyStopResponse();
         }
 
         if (shouldBuildLocalWasm && gmRel && gmToolchain.installed) {
@@ -540,6 +589,10 @@ export async function POST(req: Request) {
         }
       }
 
+      if (isEmergencyStopped(startStopEpoch)) {
+        return emergencyStopResponse();
+      }
+
       // 4. Python quick syntax & import check
       if (
         target.studentRootDir &&
@@ -554,7 +607,15 @@ export async function POST(req: Request) {
         }
       }
 
+      if (isEmergencyStopped(startStopEpoch)) {
+        return emergencyStopResponse();
+      }
+
       const updatedState = await inspectClassDemoDayState(classId);
+
+      if (isEmergencyStopped(startStopEpoch)) {
+        return emergencyStopResponse();
+      }
 
       const summaryParts: string[] = [];
       if (gxGamesUpdated) {

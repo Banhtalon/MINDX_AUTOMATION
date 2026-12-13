@@ -42,6 +42,9 @@ export interface Session14EvalStudentInput {
   studentId: string;
   fullName: string;
   expectedVersion?: number;
+  allowOverwriteVerified?: boolean;
+  expectedStatus?: string;
+  expectedContentHash?: string;
   competencyScores?: Partial<SpckSession14CompetencyScores>;
   demoScores?: Partial<SpckSession14DemoScores>;
   quickTags?: string[];
@@ -461,9 +464,8 @@ export class Session14CourseSummaryGenerator {
   static async generateBatch(
     classId: string,
     students: Session14EvalStudentInput[],
-    options?: Session14EvalGenerateOptions
+    _options?: Session14EvalGenerateOptions
   ): Promise<Session14EvalAiResultItem[]> {
-    const allowOverwriteVerified = options?.allowOverwriteVerified === true;
     const normalizedClassId = String(classId || "").trim().toUpperCase();
     const classRoster = studentRepo.findByClass(normalizedClassId, false);
     const peerNames = classRoster.map((s) => s.fullName);
@@ -506,69 +508,99 @@ export class Session14CourseSummaryGenerator {
         item.expectedVersion !== undefined && Number.isFinite(item.expectedVersion)
           ? Number(item.expectedVersion)
           : evalRow.draftVersion;
+      const callerExpectedStatus =
+        item.expectedStatus !== undefined ? String(item.expectedStatus) : undefined;
+      const callerExpectedContentHash =
+        item.expectedContentHash !== undefined
+          ? String(item.expectedContentHash)
+          : undefined;
+      // P1-08 MANDATORY: Strict per-student overwrite authorization — NEVER fallback to batch-level options.allowOverwriteVerified!
+      const itemCanOverwriteLocked = item.allowOverwriteVerified === true;
+
+      const buildConflictResult = (
+        skippedBecauseVerified: boolean,
+        errorMessage: string,
+        rowRef: SpckSession14EvaluationRecord = evalRow,
+        promptSample?: string
+      ): Session14EvalAiResultItem => ({
+        studentId: item.studentId,
+        fullName: item.fullName,
+        status: "CONFLICT",
+        learnedFromMindx: rowRef.learnedFromMindx || "",
+        suggestionsFromMindx: rowRef.suggestionsFromMindx || "",
+        futureDirection: rowRef.futureDirection || "",
+        demoTotalScore: rowRef.demoTotalScore,
+        competencyTotalScore: rowRef.competencyTotalScore,
+        anonymizedFullToken: fullToken,
+        anonymizedShortToken: shortToken,
+        ...(promptSample ? { outboundPromptSample: promptSample } : {}),
+        preservedExisting: true,
+        skippedBecauseVerified,
+        draftVersion: rowRef.draftVersion,
+        errorMessage,
+        record: rowRef,
+      });
 
       if (evalRow.draftVersion !== initialVersion) {
-        results.push({
-          studentId: item.studentId,
-          fullName: item.fullName,
-          status: "CONFLICT",
-          learnedFromMindx: evalRow.learnedFromMindx || "",
-          suggestionsFromMindx: evalRow.suggestionsFromMindx || "",
-          futureDirection: evalRow.futureDirection || "",
-          demoTotalScore: evalRow.demoTotalScore,
-          competencyTotalScore: evalRow.competencyTotalScore,
-          anonymizedFullToken: fullToken,
-          anonymizedShortToken: shortToken,
-          preservedExisting: true,
-          draftVersion: evalRow.draftVersion,
-          errorMessage: `Phiên bản đánh giá của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${initialVersion}, current=${evalRow.draftVersion}). Giữ nguyên bản hiện tại.`,
-          record: evalRow,
-        });
-        continue;
-      }
-
-      if ((evalRow.status as string) === "SAVING") {
-        results.push({
-          studentId: item.studentId,
-          fullName: item.fullName,
-          status: "CONFLICT",
-          learnedFromMindx: evalRow.learnedFromMindx || "",
-          suggestionsFromMindx: evalRow.suggestionsFromMindx || "",
-          futureDirection: evalRow.futureDirection || "",
-          demoTotalScore: evalRow.demoTotalScore,
-          competencyTotalScore: evalRow.competencyTotalScore,
-          anonymizedFullToken: fullToken,
-          anonymizedShortToken: shortToken,
-          preservedExisting: true,
-          draftVersion: evalRow.draftVersion,
-          errorMessage:
-            "Bản đánh giá đang trong quá trình lưu/nộp lên LMS (SAVING). Giữ nguyên bản hiện tại.",
-          record: evalRow,
-        });
+        results.push(
+          buildConflictResult(
+            false,
+            `Phiên bản đánh giá của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${initialVersion}, current=${evalRow.draftVersion}). Giữ nguyên bản hiện tại.`
+          )
+        );
         continue;
       }
 
       if (
-        !allowOverwriteVerified &&
-        (evalRow.status === "APPROVED" || evalRow.status === "VERIFIED")
+        callerExpectedStatus !== undefined &&
+        evalRow.status !== callerExpectedStatus
       ) {
-        results.push({
-          studentId: item.studentId,
-          fullName: item.fullName,
-          status: "CONFLICT",
-          learnedFromMindx: evalRow.learnedFromMindx || "",
-          suggestionsFromMindx: evalRow.suggestionsFromMindx || "",
-          futureDirection: evalRow.futureDirection || "",
-          demoTotalScore: evalRow.demoTotalScore,
-          competencyTotalScore: evalRow.competencyTotalScore,
-          anonymizedFullToken: fullToken,
-          anonymizedShortToken: shortToken,
-          preservedExisting: true,
-          skippedBecauseVerified: true,
-          draftVersion: evalRow.draftVersion,
-          errorMessage: `Bản đánh giá đã được duyệt hoặc nộp lên LMS (${evalRow.status}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`,
-          record: evalRow,
-        });
+        results.push(
+          buildConflictResult(
+            false,
+            `Trạng thái đánh giá của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${callerExpectedStatus}, current=${evalRow.status}). Giữ nguyên bản hiện tại.`
+          )
+        );
+        continue;
+      }
+
+      if (
+        callerExpectedContentHash !== undefined &&
+        initialContentHash !== callerExpectedContentHash
+      ) {
+        results.push(
+          buildConflictResult(
+            false,
+            `Mã băm nội dung đánh giá của học viên ${item.studentId} đã thay đổi trước khi gọi AI. Giữ nguyên bản hiện tại.`
+          )
+        );
+        continue;
+      }
+
+      if ((evalRow.status as string) === "SAVING") {
+        results.push(
+          buildConflictResult(
+            false,
+            "Bản đánh giá đang trong quá trình lưu/nộp lên LMS (SAVING). Giữ nguyên bản hiện tại."
+          )
+        );
+        continue;
+      }
+
+      if (
+        (evalRow.status === "APPROVED" || evalRow.status === "VERIFIED") &&
+        !itemCanOverwriteLocked
+      ) {
+        const callerExpectedUnlocked =
+          callerExpectedStatus !== undefined &&
+          callerExpectedStatus !== "APPROVED" &&
+          callerExpectedStatus !== "VERIFIED";
+        results.push(
+          buildConflictResult(
+            !callerExpectedUnlocked,
+            `Bản đánh giá đã được duyệt hoặc nộp lên LMS (${evalRow.status}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
+          )
+        );
         continue;
       }
 
@@ -831,38 +863,26 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           );
         }
 
-        // Re-check record version & status after awaiting Gemini to prevent overwriting newer edits/approvals (F05)
+        // Re-check record version & status after awaiting Gemini to prevent overwriting newer edits/approvals (F05 / P1-08)
         const latestRowAfterAi = session14EvalRepo.getOrInit(normalizedClassId, item.studentId);
         const lockedStatusAfterAi =
           (latestRowAfterAi.status as string) === "SAVING" ||
-          (allowOverwriteVerified
-            ? (latestRowAfterAi.status !== initialStatus &&
-                (latestRowAfterAi.status === "APPROVED" ||
-                  latestRowAfterAi.status === "VERIFIED")) ||
-              (latestRowAfterAi.contentHash || "") !== initialContentHash ||
-              (latestRowAfterAi.verifiedAt ?? null) !== initialVerifiedAt
-            : latestRowAfterAi.status === "APPROVED" ||
-              latestRowAfterAi.status === "VERIFIED");
+          latestRowAfterAi.status !== initialStatus ||
+          (latestRowAfterAi.contentHash || "") !== initialContentHash ||
+          (latestRowAfterAi.verifiedAt ?? null) !== initialVerifiedAt ||
+          (!itemCanOverwriteLocked &&
+            (latestRowAfterAi.status === "APPROVED" ||
+              latestRowAfterAi.status === "VERIFIED"));
 
         if (latestRowAfterAi.draftVersion !== initialVersion || lockedStatusAfterAi) {
-          results.push({
-            studentId: item.studentId,
-            fullName: item.fullName,
-            status: "CONFLICT",
-            learnedFromMindx: latestRowAfterAi.learnedFromMindx,
-            suggestionsFromMindx: latestRowAfterAi.suggestionsFromMindx,
-            futureDirection: latestRowAfterAi.futureDirection,
-            demoTotalScore: latestRowAfterAi.demoTotalScore,
-            competencyTotalScore: latestRowAfterAi.competencyTotalScore,
-            anonymizedFullToken: fullToken,
-            anonymizedShortToken: shortToken,
-            outboundPromptSample: safePrompt,
-            preservedExisting: true,
-            draftVersion: latestRowAfterAi.draftVersion,
-            errorMessage:
+          results.push(
+            buildConflictResult(
+              false,
               "Bản đánh giá đã được chỉnh sửa hoặc duyệt trong lúc chờ AI phản hồi. Giữ nguyên bản mới của giáo viên.",
-            record: latestRowAfterAi,
-          });
+              latestRowAfterAi,
+              safePrompt
+            )
+          );
           continue;
         }
 
@@ -892,6 +912,9 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           classId: normalizedClassId,
           studentId: item.studentId,
           expectedVersion: initialVersion,
+          expectedStatus: initialStatus,
+          expectedContentHash: initialContentHash,
+          expectedVerifiedAt: initialVerifiedAt,
           ...(item.competencyScores !== undefined ? { competencyScores: compScores } : {}),
           ...(item.demoScores !== undefined ? { demoScores } : {}),
           learnedFromMindx,
@@ -900,28 +923,18 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           awardRanking: nextAwardRanking,
           ...(item.quickTags !== undefined ? { quickTags } : {}),
           ...(item.teacherNote !== undefined ? { teacherNote } : {}),
-          forceDemote: allowOverwriteVerified,
+          forceDemote: itemCanOverwriteLocked,
         });
 
         if (!saved.success || saved.conflict) {
-          results.push({
-            studentId: item.studentId,
-            fullName: item.fullName,
-            status: "CONFLICT",
-            learnedFromMindx: saved.record.learnedFromMindx,
-            suggestionsFromMindx: saved.record.suggestionsFromMindx,
-            futureDirection: saved.record.futureDirection,
-            demoTotalScore: saved.record.demoTotalScore,
-            competencyTotalScore: saved.record.competencyTotalScore,
-            anonymizedFullToken: fullToken,
-            anonymizedShortToken: shortToken,
-            outboundPromptSample: safePrompt,
-            preservedExisting: true,
-            draftVersion: saved.record.draftVersion,
-            errorMessage:
-              "Phát hiện xung đột phiên bản khi lưu kết quả AI. Giữ nguyên bản hiện tại của giáo viên.",
-            record: saved.record,
-          });
+          results.push(
+            buildConflictResult(
+              false,
+              "Phát hiện xung đột phiên bản/trạng thái khi lưu kết quả AI. Giữ nguyên bản hiện tại của giáo viên.",
+              saved.record,
+              safePrompt
+            )
+          );
           continue;
         }
 

@@ -62,6 +62,12 @@ export async function POST(req: Request) {
           typeof s?.expectedVersion === "number" && Number.isFinite(s.expectedVersion)
             ? s.expectedVersion
             : undefined,
+        expectedStatus:
+          typeof s?.expectedStatus === "string" ? s.expectedStatus : undefined,
+        expectedContentHash:
+          typeof s?.expectedContentHash === "string" ? s.expectedContentHash : undefined,
+        // P1-08 MANDATORY: Per-student overwrite authorization ONLY — NEVER fallback to body.allowOverwriteVerified!
+        allowOverwriteVerified: s?.allowOverwriteVerified === true,
         competencyScores: s?.competencyScores,
         demoScores: s?.demoScores,
         quickTags: Array.isArray(s?.quickTags) ? s.quickTags : undefined,

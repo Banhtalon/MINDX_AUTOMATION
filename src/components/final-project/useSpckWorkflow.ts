@@ -375,8 +375,13 @@ export interface SpckWorkflowHookParams {
     row: ScannedFolderUIItem,
     overrides?: Partial<ScannedFolderUIItem>,
     overrideSessionNumber?: 12 | 13 | 14,
-    options?: { autoRetryOnConflict?: boolean; silentErrorBanner?: boolean }
+    options?: {
+      autoRetryOnConflict?: boolean;
+      silentErrorBanner?: boolean;
+      isAutoSave?: boolean;
+    }
   ) => Promise<boolean>;
+  handleReloadConflictRow: (row: ScannedFolderUIItem) => Promise<void>;
   handleSessionChange: (nextSessionNum: 12 | 13 | 14) => Promise<void>;
   handleGenerateAiComments: (
     targetFolderPaths?: string[],
@@ -3585,7 +3590,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   const handleSaveSession14EvalDraft = async (
     studentId: string,
-    patch: Partial<Session14EvalItemUI>
+    patch: Partial<Session14EvalItemUI>,
+    options?: { isAutoSave?: boolean }
   ): Promise<{ success: boolean; record?: any; conflict?: boolean; error?: string }> => {
     const reqClassId = String(selectedClassId || "").trim().toUpperCase();
     const sid = String(studentId || "").trim();
@@ -3622,6 +3628,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       ? JSON.parse(JSON.stringify(liveBefore.find((r) => r.studentId === sid)))
       : undefined;
 
+    // P1-07: Lock auto-save on conflicted Session 14 eval row until reloaded
+    if (snapshotBeforeSend?.hasVersionConflict && options?.isAutoSave) {
+      return {
+        success: false,
+        conflict: true,
+        error:
+          snapshotBeforeSend.conflictMessage ||
+          "Phiên bản Thư tổng kết trên máy chủ đã thay đổi. Đã tạm khóa lưu tự động cho đến khi tải lại.",
+      };
+    }
+
     const saveKey = `${reqClassId}:${sid}`;
     const editableKeys = [
       "learnedFromMindx",
@@ -3656,10 +3673,36 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           const errMsg =
             data?.error ||
             `Lỗi khi lưu nháp đánh giá Buổi 14 (HTTP ${res.status}).`;
+          const isConflict = Boolean(data?.conflict || res.status === 409);
+          if (
+            isConflict &&
+            String(selectedClassId || "").trim().toUpperCase() === reqClassId &&
+            (!g.__s14LatestRenderedClassId ||
+              String(g.__s14LatestRenderedClassId).trim().toUpperCase() === reqClassId)
+          ) {
+            // P1-07: Never advance prevItem.draftVersion or lastServerSnapshots on conflict; lock auto-save
+            setSession14Evals((prev: Session14EvalItemUI[]) =>
+              (prev || []).map((prevItem) =>
+                prevItem.studentId === sid
+                  ? {
+                      ...prevItem,
+                      hasVersionConflict: true,
+                      conflictServerVersion:
+                        typeof data?.currentVersion === "number"
+                          ? data.currentVersion
+                          : typeof data?.record?.draftVersion === "number"
+                          ? data.record.draftVersion
+                          : null,
+                      conflictMessage: errMsg,
+                    }
+                  : prevItem
+              )
+            );
+          }
           setBannerMessage({ type: "error", text: errMsg });
           return {
             success: false,
-            conflict: Boolean(data?.conflict || res.status === 409),
+            conflict: isConflict,
             error: errMsg,
           };
         }
@@ -3677,12 +3720,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         const serverRecords: any[] = Array.isArray(data.records) ? data.records : [];
         const srvStudentRec =
           data.record || serverRecords.find((r: any) => r.studentId === sid);
-        if (srvStudentRec) {
-          runtime.lastServerSnapshots.set(
-            saveKey,
-            JSON.parse(JSON.stringify(srvStudentRec))
-          );
-        }
+        let shouldRecordServerSnap = Boolean(srvStudentRec);
 
         if (serverRecords.length > 0 || srvStudentRec) {
           setSession14Evals((prev: Session14EvalItemUI[]) => {
@@ -3747,13 +3785,45 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
                   }
                 }
               }
+              const hasStaleBaseFromServer = Boolean(
+                snapshotBeforeSend &&
+                  editableKeys.some((k) => {
+                    if (Object.prototype.hasOwnProperty.call(patch, k)) return false;
+                    return (
+                      JSON.stringify((srv as any)[k]) !==
+                      JSON.stringify((snapshotBeforeSend as any)[k])
+                    );
+                  })
+              );
+              if (hasUnsavedLocalEdit && hasStaleBaseFromServer) {
+                shouldRecordServerSnap = false;
+                return {
+                  ...prevItem,
+                  status: "WAITING_APPROVAL",
+                  contentHash: "",
+                  hasVersionConflict: true,
+                  conflictServerVersion:
+                    typeof srv.draftVersion === "number" ? srv.draftVersion : null,
+                  conflictMessage:
+                    "Phiên bản Thư tổng kết trên máy chủ đã thay đổi so với bản gốc bạn đang sửa. Đã tạm khóa lưu tự động.",
+                };
+              }
               if (hasUnsavedLocalEdit) {
                 merged.status = "WAITING_APPROVAL";
                 merged.contentHash = "";
               }
+              merged.hasVersionConflict = false;
+              merged.conflictServerVersion = null;
+              merged.conflictMessage = null;
               return merged;
             });
           });
+        }
+        if (shouldRecordServerSnap && srvStudentRec) {
+          runtime.lastServerSnapshots.set(
+            saveKey,
+            JSON.parse(JSON.stringify(srvStudentRec))
+          );
         }
 
         return { success: true, record: srvStudentRec };
@@ -3770,6 +3840,68 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
     runtime.inFlightSaves.set(saveKey, taskPromise);
     return taskPromise;
+  };
+
+  const handleReloadConflictSession14Eval = async (studentId: string) => {
+    const reqClassId = String(selectedClassId || "").trim().toUpperCase();
+    const sid = String(studentId || "").trim();
+    if (!reqClassId || !sid) return;
+    const g = globalThis as any;
+    try {
+      const res = await fetch(
+        `/api/spck/session14-eval?classId=${encodeURIComponent(reqClassId)}`
+      );
+      const data = await res.json();
+      if (String(selectedClassId || "").trim().toUpperCase() !== reqClassId) return;
+      if (
+        g.__s14LatestRenderedClassId &&
+        String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId
+      ) {
+        return;
+      }
+      if (!res.ok || !data?.success || !Array.isArray(data.records)) {
+        setBannerMessage({
+          type: "error",
+          text: data?.error || "Không thể tải bản Thư tổng kết mới nhất từ máy chủ.",
+        });
+        return;
+      }
+      const validRecords = enrichEvalRecordsWithAwards(
+        data.records.filter(
+          (r: any) => !r.classId || String(r.classId).trim().toUpperCase() === reqClassId
+        ),
+        data
+      );
+      const fresh = validRecords.find((r) => r.studentId === sid);
+      if (!fresh) {
+        setBannerMessage({
+          type: "warning",
+          text: "Không tìm thấy bản ghi đánh giá Buổi 14 của học viên trên máy chủ.",
+        });
+        return;
+      }
+      const cleanFresh: Session14EvalItemUI = {
+        ...fresh,
+        hasVersionConflict: false,
+        conflictServerVersion: null,
+        conflictMessage: null,
+      };
+      recordS14ServerSnapshots(reqClassId, [cleanFresh]);
+      setSession14Evals((prev: Session14EvalItemUI[]) =>
+        (prev || []).map((item) => (item.studentId === sid ? cleanFresh : item))
+      );
+      setBannerMessage({
+        type: "success",
+        text: `Đã tải bản Thư tổng kết mới nhất (v${cleanFresh.draftVersion}) của ${
+          cleanFresh.fullName || sid
+        } từ máy chủ và mở khóa lưu tự động.`,
+      });
+    } catch (err) {
+      setBannerMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
   const handleImportDemoScores = async (options?: {
@@ -4034,6 +4166,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const unlockedEvals = allTargeted.filter((e) => !isEvalLocked(e));
 
     let effectiveAllowOverwriteVerified = false;
+    let allowedEvalOverwriteSet = new Set<string>();
     let listToGen = allTargeted;
     let preSkippedVerifiedEvals: Session14EvalItemUI[] = [];
 
@@ -4057,7 +4190,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
     if (options?.allowOverwriteVerified !== undefined) {
       effectiveAllowOverwriteVerified = Boolean(options.allowOverwriteVerified);
-      if (!effectiveAllowOverwriteVerified) {
+      if (effectiveAllowOverwriteVerified) {
+        const explicitAllowed = Array.isArray(options.allowedOverwriteStudentIds)
+          ? options.allowedOverwriteStudentIds
+          : lockedEvals.map((e) => e.studentId);
+        allowedEvalOverwriteSet = new Set(
+          explicitAllowed.map((id) => String(id || "").trim()).filter(Boolean)
+        );
+      } else {
         if (unlockedEvals.length === 0) {
           return buildAllLockedEvalSummary();
         }
@@ -4076,6 +4216,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const confirmed = window.confirm(confirmMsg);
       if (confirmed) {
         effectiveAllowOverwriteVerified = true;
+        allowedEvalOverwriteSet = new Set(
+          lockedEvals.map((e) => e.studentId).filter(Boolean)
+        );
         listToGen = allTargeted;
       } else {
         effectiveAllowOverwriteVerified = false;
@@ -4098,6 +4241,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         return {
           studentId: ev.studentId,
           expectedVersion: ev.draftVersion,
+          expectedStatus: ev.status,
+          expectedContentHash: ev.contentHash || undefined,
+          allowOverwriteVerified: Boolean(
+            effectiveAllowOverwriteVerified &&
+              allowedEvalOverwriteSet.has(ev.studentId)
+          ),
           competencyScores: ev.competencyScores,
           demoScores: ev.demoScores,
           quickTags:
@@ -4147,6 +4296,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           bannerText: errText,
         };
       }
+      const resultsArr = Array.isArray(data.results) ? data.results : [];
+      const resultByStudent = new Map<string, any>(
+        resultsArr
+          .filter((r: any) => r?.studentId)
+          .map((r: any) => [String(r.studentId), r])
+      );
       if (Array.isArray(data.records)) {
         const validRecords = enrichEvalRecordsWithAwards(
           data.records.filter(
@@ -4154,7 +4309,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           ),
           data
         );
-        recordS14ServerSnapshots(reqClassId, validRecords);
         hydrateClassSummaryFromPayload(data, reqClassId, validRecords, {
           autoShowBox: true,
         });
@@ -4177,11 +4331,49 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             return prev;
           }
           const prevList = Array.isArray(prev) ? prev : [];
-          if (prevList.length === 0) return validRecords;
+          if (prevList.length === 0) {
+            recordS14ServerSnapshots(reqClassId, validRecords);
+            return validRecords;
+          }
           const prevMap = new Map(prevList.map((p) => [p.studentId, p]));
-          return validRecords.map((srv: any) => {
-            const prevItem = prevMap.get(srv.studentId);
-            if (!prevItem) return srv;
+          const srvMap = new Map(validRecords.map((s: any) => [s.studentId, s]));
+          const appliedCleanServerRecs: any[] = [];
+
+          const nextList = prevList.map((prevItem) => {
+            const r = resultByStudent.get(prevItem.studentId);
+            // P1-07: Student not targeted in this AI request MUST remain untouched (never bump draftVersion!)
+            if (!r) {
+              return prevItem;
+            }
+            const srv = srvMap.get(prevItem.studentId);
+
+            if (r.status === "CONFLICT") {
+              // P1-07: Never advance prevItem.draftVersion on CONFLICT; lock auto-save for non-skipped conflict
+              if (!r.skippedBecauseVerified) {
+                return {
+                  ...prevItem,
+                  hasVersionConflict: true,
+                  conflictServerVersion:
+                    typeof r.draftVersion === "number"
+                      ? r.draftVersion
+                      : typeof srv?.draftVersion === "number"
+                      ? srv.draftVersion
+                      : null,
+                  conflictMessage:
+                    r.errorMessage ||
+                    "Phiên bản Thư tổng kết trên máy chủ đã thay đổi ở tab/tác vụ khác. Đã tạm khóa lưu tự động.",
+                };
+              }
+              return prevItem;
+            }
+
+            if (r.status !== "SUCCESS" || !srv) {
+              return {
+                ...prevItem,
+                errorMessage: r.errorMessage || prevItem.errorMessage || null,
+              };
+            }
+
             if (
               typeof prevItem.draftVersion === "number" &&
               typeof srv.draftVersion === "number" &&
@@ -4189,8 +4381,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             ) {
               return prevItem;
             }
-            const merged: any = { ...prevItem, ...srv };
-            const snapBefore = snapshotsBefore.get(srv.studentId);
+
+            const snapBefore = snapshotsBefore.get(prevItem.studentId);
             let hasUnsavedLocalEdit = false;
             if (snapBefore) {
               for (const k of editableKeys) {
@@ -4198,17 +4390,51 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
                   JSON.stringify((prevItem as any)[k]) !==
                   JSON.stringify(snapBefore[k])
                 ) {
-                  merged[k] = (prevItem as any)[k];
                   hasUnsavedLocalEdit = true;
+                  break;
                 }
               }
             }
             if (hasUnsavedLocalEdit) {
-              merged.status = "WAITING_APPROVAL";
-              merged.contentHash = "";
+              // P1-07: Local user edit occurred while AI ran -> keep prevItem.draftVersion & local text UNCHANGED!
+              const serverVersionAdvanced =
+                typeof srv.draftVersion === "number" &&
+                srv.draftVersion !== prevItem.draftVersion;
+              return {
+                ...prevItem,
+                status: "WAITING_APPROVAL",
+                contentHash: "",
+                ...(serverVersionAdvanced
+                  ? {
+                      hasVersionConflict: true,
+                      conflictServerVersion: srv.draftVersion,
+                      conflictMessage:
+                        "AI đã tạo phiên bản mới trên máy chủ trong lúc bạn đang sửa trực tiếp. Đã giữ nguyên chữ đang gõ và tạm khóa lưu tự động.",
+                    }
+                  : {}),
+              };
             }
-            return merged;
+
+            appliedCleanServerRecs.push(srv);
+            return {
+              ...prevItem,
+              ...srv,
+              hasVersionConflict: false,
+              conflictServerVersion: null,
+              conflictMessage: null,
+            };
           });
+
+          for (const srv of validRecords) {
+            if (!prevMap.has(srv.studentId)) {
+              nextList.push(srv);
+              appliedCleanServerRecs.push(srv);
+            }
+          }
+          if (appliedCleanServerRecs.length > 0) {
+            recordS14ServerSnapshots(reqClassId, appliedCleanServerRecs);
+          }
+          return nextList;
         });
       }
       if (Array.isArray(data.results)) {
@@ -4230,7 +4456,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           autoShowBox: true,
         });
       }
-      const resultsArr = Array.isArray(data.results) ? data.results : [];
       const okCount = resultsArr.filter(
         (r: any) => r.status === "SUCCESS"
       ).length;
@@ -4637,9 +4862,73 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const approvedIds: string[] = Array.isArray(appData.approvedIds)
         ? appData.approvedIds
         : [];
+      const approvedIdSet = new Set(approvedIds);
       const approvalRejectedIds = flushedIds.filter(
         (sid) => !approvedIds.includes(sid)
       );
+      // P1-07 / P1-08: Sync incremented draftVersion & APPROVED status ONLY for students that actually succeeded approve (not conflicted, no unsaved local edit)
+      if (approvedIds.length > 0 && Array.isArray(appData.records) && appData.records.length > 0) {
+        const approveValidRecs = enrichEvalRecordsWithAwards(
+          appData.records.filter(
+            (r: any) => !r.classId || String(r.classId).trim().toUpperCase() === reqClassId
+          ),
+          appData
+        );
+        const approveSrvMap = new Map(approveValidRecs.map((r: any) => [r.studentId, r]));
+        const approveEditableKeys = [
+          "learnedFromMindx",
+          "suggestionsFromMindx",
+          "futureDirection",
+          "awardRanking",
+          "teacherNote",
+          "demoScores",
+          "competencyScores",
+          "quickTags",
+        ] as const;
+        setSession14Evals((prev: Session14EvalItemUI[]) => {
+          if (String(selectedClassId || "").trim().toUpperCase() !== reqClassId) {
+            return prev;
+          }
+          if (
+            g.__s14LatestRenderedClassId &&
+            String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId
+          ) {
+            return prev;
+          }
+          const syncedApprovedRecs: any[] = [];
+          const next = (prev || []).map((prevItem) => {
+            if (!approvedIdSet.has(prevItem.studentId) || prevItem.hasVersionConflict) {
+              return prevItem;
+            }
+            const srv = approveSrvMap.get(prevItem.studentId);
+            if (!srv) return prevItem;
+            const snapBefore = snapshotsBeforeUpload.get(prevItem.studentId);
+            const hasLocalEdit = Boolean(
+              snapBefore &&
+                approveEditableKeys.some(
+                  (k) =>
+                    JSON.stringify((prevItem as any)[k]) !==
+                    JSON.stringify(snapBefore[k])
+                )
+            );
+            if (hasLocalEdit) {
+              return prevItem;
+            }
+            syncedApprovedRecs.push(srv);
+            return {
+              ...prevItem,
+              ...srv,
+              hasVersionConflict: false,
+              conflictServerVersion: null,
+              conflictMessage: null,
+            };
+          });
+          if (syncedApprovedRecs.length > 0) {
+            recordS14ServerSnapshots(reqClassId, syncedApprovedRecs);
+          }
+          return next;
+        });
+      }
       if (
         approvedIds.length === 0 ||
         (!options?.allowPartialApproval &&
@@ -4712,7 +5001,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           ),
           upData
         );
-        recordS14ServerSnapshots(reqClassId, validRecords);
         const editableKeys = [
           "learnedFromMindx",
           "suggestionsFromMindx",
@@ -4742,11 +5030,21 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             return prev;
           }
           const prevList = Array.isArray(prev) ? prev : [];
-          if (prevList.length === 0) return validRecords;
+          if (prevList.length === 0) {
+            recordS14ServerSnapshots(reqClassId, validRecords);
+            return validRecords;
+          }
           const prevMap = new Map(prevList.map((p) => [p.studentId, p]));
-          return validRecords.map((srv: any) => {
-            const prevItem = prevMap.get(srv.studentId);
-            if (!prevItem) return srv;
+          const srvMap = new Map(validRecords.map((s: any) => [s.studentId, s]));
+          const syncedUploadRecs: any[] = [];
+
+          const nextList = prevList.map((prevItem) => {
+            // P1-07: Do NOT bump draftVersion for unrelated students or already-conflicted rows
+            if (!approvedIdSet.has(prevItem.studentId) || prevItem.hasVersionConflict) {
+              return prevItem;
+            }
+            const srv = srvMap.get(prevItem.studentId);
+            if (!srv) return prevItem;
             if (
               typeof prevItem.draftVersion === "number" &&
               typeof srv.draftVersion === "number" &&
@@ -4754,8 +5052,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             ) {
               return prevItem;
             }
-            const merged: any = { ...prevItem, ...srv };
-            const snapBefore = snapshotsBeforeUpload.get(srv.studentId);
+            const snapBefore = snapshotsBeforeUpload.get(prevItem.studentId);
             let hasUnsavedLocalEdit = false;
             if (snapBefore) {
               for (const k of editableKeys) {
@@ -4763,17 +5060,50 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
                   JSON.stringify((prevItem as any)[k]) !==
                   JSON.stringify(snapBefore[k])
                 ) {
-                  merged[k] = (prevItem as any)[k];
                   hasUnsavedLocalEdit = true;
+                  break;
                 }
               }
             }
             if (hasUnsavedLocalEdit) {
-              merged.status = "WAITING_APPROVAL";
-              merged.contentHash = "";
+              // Keep prevItem.draftVersion unchanged when user edited locally while upload ran
+              const serverVersionAdvanced =
+                typeof srv.draftVersion === "number" &&
+                srv.draftVersion !== prevItem.draftVersion;
+              return {
+                ...prevItem,
+                status: "WAITING_APPROVAL",
+                contentHash: "",
+                ...(serverVersionAdvanced
+                  ? {
+                      hasVersionConflict: true,
+                      conflictServerVersion: srv.draftVersion,
+                      conflictMessage:
+                        "Bản trên máy chủ đã được đối chiếu trong lúc bạn đang sửa trực tiếp. Đã giữ nguyên chữ đang gõ và tạm khóa lưu tự động.",
+                    }
+                  : {}),
+              };
             }
-            return merged;
+            syncedUploadRecs.push(srv);
+            return {
+              ...prevItem,
+              ...srv,
+              hasVersionConflict: false,
+              conflictServerVersion: null,
+              conflictMessage: null,
+            };
           });
+
+          for (const srv of validRecords) {
+            if (!prevMap.has(srv.studentId)) {
+              nextList.push(srv);
+              syncedUploadRecs.push(srv);
+            }
+          }
+          if (syncedUploadRecs.length > 0) {
+            recordS14ServerSnapshots(reqClassId, syncedUploadRecs);
+          }
+          return nextList;
         });
       } else if (Array.isArray(upData.uploadResult?.results)) {
         const resByStu = new Map<string, any>(
@@ -5712,6 +6042,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
     }
 
+    const allowedSpckOverwriteIds = allowOverwriteVerified
+      ? lockedSpckRows.map((r) => r.assignedStudentId).filter(Boolean)
+      : [];
+    const allowedEvalOverwriteIds = allowOverwriteVerified
+      ? lockedEvals.map((e) => e.studentId).filter(Boolean)
+      : [];
+
     const shouldRunSpck =
       targetedSpckRows.length > 0 &&
       (!targetStudentIds ||
@@ -5730,6 +6067,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         targetFolders && targetFolders.length > 0 ? targetFolders : undefined,
         {
           allowOverwriteVerified,
+          allowedOverwriteStudentIds: allowedSpckOverwriteIds,
           skipConfirm: true,
           silentBanner: combineBanners,
         }
@@ -5742,6 +6080,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     if (shouldRunEval) {
       evalSummary = await handleGenerateSession14EvalAi(targetStudentIds, {
         allowOverwriteVerified,
+        allowedOverwriteStudentIds: allowedEvalOverwriteIds,
         skipConfirm: true,
         silentBanner: combineBanners && Boolean(spckSummary),
       });
@@ -7169,6 +7508,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     handleTogglePortalAutoDrive,
     loadSession14Evals,
     handleSaveSession14EvalDraft,
+    handleReloadConflictSession14Eval,
     handleImportDemoScores,
     handleGenerateSession14EvalAi,
     handleApproveAndUploadSession14Eval,

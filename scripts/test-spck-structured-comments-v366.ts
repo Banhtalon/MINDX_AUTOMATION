@@ -946,12 +946,14 @@ async function main() {
         students: [
           {
             studentId: giVerifiedId,
+            allowOverwriteVerified: true,
             quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
             teacherNote: "Giáo viên xác nhận cho AI soạn lại bản đã nộp.",
             includePresentation: true,
           },
           {
             studentId: giSavingId,
+            allowOverwriteVerified: true,
             quickTags: ["✅ Đã hoàn thiện luồng chính"],
             teacherNote: "Đang SAVING tuyệt đối không được ghi đè.",
           },
@@ -1020,6 +1022,7 @@ async function main() {
         students: [
           {
             studentId: giVerifiedId,
+            allowOverwriteVerified: true,
             teacherNote: "Soạn lại Thư tổng kết 3 phần sau khi giáo viên xác nhận.",
           },
         ],
@@ -1078,6 +1081,7 @@ async function main() {
         {
           studentId: giVerifiedId,
           fullName: "Võ Hải Nhật Khang",
+          allowOverwriteVerified: true,
           quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
           teacherNote: "Kiểm tra race allowOverwriteVerified.",
           includePresentation: true,
@@ -1141,6 +1145,7 @@ async function main() {
           studentId: giVerifiedId,
           fullName: "Võ Hải Nhật Khang",
           expectedVersion: verS14ForRace.draftVersion,
+          allowOverwriteVerified: true,
           teacherNote: "Kiểm tra race S14 allowOverwriteVerified.",
         },
       ],

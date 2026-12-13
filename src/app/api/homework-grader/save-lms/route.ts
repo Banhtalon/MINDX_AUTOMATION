@@ -65,7 +65,10 @@ export async function POST(req: Request) {
           verifyOnly,
         });
         if (gradeRes.verifiedCount > 0 && body.refreshScores !== false) {
-          await ScoreScraper.scrapeClassScores(classCode).catch(() => null);
+          await ScoreScraper.scrapeClassScores(
+            classCode,
+            verifyOnly ? { apiOnly: true } : undefined
+          ).catch(() => null);
         }
         return gradeRes;
       },

@@ -28,6 +28,14 @@ export function verifyContentIntegrity(content: string, expectedHash?: string | 
   return calculateSha256(content) === expectedHash;
 }
 
+function runImmediateTransaction<T>(db: Database.Database, fn: () => T): T {
+  if (typeof (db as any).transaction !== "function") {
+    return fn();
+  }
+  const tx = db.transaction(fn);
+  return db.inTransaction ? tx() : tx.immediate();
+}
+
 /**
  * Returns the SQLite Database instance, initializing tables if needed.
  */
@@ -323,7 +331,8 @@ function initSchema(db: Database.Database) {
       submissionId TEXT PRIMARY KEY,
       gradedFileHash TEXT NOT NULL DEFAULT '',
       draftSeq INTEGER NOT NULL DEFAULT 0,
-      fieldSeqJson TEXT NOT NULL DEFAULT '{}'
+      fieldSeqJson TEXT NOT NULL DEFAULT '{}',
+      draftVersion INTEGER NOT NULL DEFAULT 1
     );
 
     -- 9. teaching_final_projects (v3.2.0 Teaching Final Project & 5-Task Timeline)
@@ -566,6 +575,17 @@ function initSchema(db: Database.Database) {
     }
     if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsSubmissionStatus")) {
       db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmissionStatus TEXT DEFAULT NULL`);
+    }
+  } catch {}
+
+  try {
+    const hwMetaCols = db
+      .prepare(`PRAGMA table_info(homework_submission_meta)`)
+      .all() as Array<{ name: string }>;
+    if (hwMetaCols.length > 0 && !hwMetaCols.some((c) => c.name === "draftVersion")) {
+      db.exec(
+        `ALTER TABLE homework_submission_meta ADD COLUMN draftVersion INTEGER NOT NULL DEFAULT 1`
+      );
     }
   } catch {}
 }
@@ -1432,6 +1452,7 @@ export interface HomeworkSubmissionRecord {
   lmsSubmittedAt?: string | null;
   lmsAttachmentsFingerprint?: string | null;
   lmsSubmissionStatus?: string | null;
+  draftVersion?: number;
 }
 
 export function hasVerifiableLmsVersionMeta(
@@ -1648,10 +1669,69 @@ export function computeHomeworkContentHash(record: {
   return calculateSha256(canonical);
 }
 
+export function computeLegacyV3918HomeworkContentHash(record: {
+  submissionId: string;
+  studentId: string;
+  classId: string;
+  sessionId: string;
+  fileHash?: string | null;
+  decision?: "GRADE" | "REDO" | string;
+  calculatedScore?: number | null;
+  teacherOverrideScore?: number | null;
+  criteriaGradesJson?: string | null;
+  feedbackHtml?: string | null;
+  lmsSubmittedCount?: number | null;
+  lmsSubmittedAt?: string | null;
+  lmsAttachmentsFingerprint?: string | null;
+  lmsSubmissionStatus?: string | null;
+}): string {
+  const effectiveScore =
+    typeof record.teacherOverrideScore === "number" && Number.isFinite(record.teacherOverrideScore)
+      ? record.teacherOverrideScore
+      : Number(record.calculatedScore ?? 0);
+  const normCount = normalizeLmsSubmittedCount(record.lmsSubmittedCount);
+  const normAt = normalizeLmsSubmittedAt(record.lmsSubmittedAt);
+  const normFp = normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint);
+  const normLmsStatus = normalizeLmsSubmissionStatus(record.lmsSubmissionStatus);
+  const hasLmsVersion =
+    normCount !== null || normAt !== null || normFp !== null || normLmsStatus !== null;
+
+  const canonical = JSON.stringify({
+    submissionId: String(record.submissionId || "").trim(),
+    studentId: String(record.studentId || "").trim(),
+    classId: String(record.classId || "").trim().toUpperCase(),
+    sessionId: String(record.sessionId || "").trim(),
+    fileHash: String(record.fileHash ?? ""),
+    decision: record.decision === "REDO" ? "REDO" : "GRADE",
+    effectiveScore,
+    criteriaGradesJson: String(record.criteriaGradesJson ?? "[]"),
+    feedbackHtml: String(record.feedbackHtml ?? ""),
+    ...(hasLmsVersion
+      ? {
+          lmsSubmittedCount: normCount,
+          lmsSubmittedAt: normAt ?? "",
+          lmsAttachmentsFingerprint: normFp ?? "",
+          lmsSubmissionStatus: normLmsStatus ?? "",
+        }
+      : {}),
+  });
+  return calculateSha256(canonical);
+}
+
+export function matchesHomeworkContentHash(
+  record: Parameters<typeof computeHomeworkContentHash>[0],
+  hash?: string | null
+): boolean {
+  if (!hash) return false;
+  return (
+    hash === computeHomeworkContentHash(record) ||
+    hash === computeLegacyV3918HomeworkContentHash(record)
+  );
+}
+
 export function verifyHomeworkContentIntegrity(record: HomeworkSubmissionRecord): boolean {
   if (!record || !record.contentHash) return false;
-  const compositeHash = computeHomeworkContentHash(record);
-  return record.contentHash === compositeHash;
+  return matchesHomeworkContentHash(record, record.contentHash);
 }
 
 function attachGradedFileHash(
@@ -1661,14 +1741,20 @@ function attachGradedFileHash(
   const db = getDb();
   const meta = db
     .prepare(
-      `SELECT gradedFileHash, draftSeq, fieldSeqJson FROM homework_submission_meta WHERE submissionId = ?`
+      `SELECT gradedFileHash, draftSeq, fieldSeqJson, draftVersion FROM homework_submission_meta WHERE submissionId = ?`
     )
     .get(row.submissionId) as
-    | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string }
+    | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string; draftVersion?: number }
     | undefined;
   const gHash = meta ? meta.gradedFileHash : row.fileHash ?? "";
   const dSeq = meta?.draftSeq ?? 0;
   const fSeqJson = meta?.fieldSeqJson ?? "{}";
+  const dVer =
+    typeof meta?.draftVersion === "number" &&
+    Number.isFinite(meta.draftVersion) &&
+    meta.draftVersion >= 1
+      ? Math.floor(meta.draftVersion)
+      : 1;
   Object.defineProperty(row, "_gradedFileHash", {
     value: gHash,
     enumerable: false,
@@ -1684,6 +1770,12 @@ function attachGradedFileHash(
     enumerable: false,
     configurable: true,
   });
+  Object.defineProperty(row, "_draftVersion", {
+    value: dVer,
+    enumerable: false,
+    configurable: true,
+  });
+  row.draftVersion = dVer;
   if (dSeq > 0) {
     (row as any).draftSeq = dSeq;
   }
@@ -1762,6 +1854,9 @@ export const homeworkSubmissionRepo = {
       let targetStatus = record.status || "PENDING";
       let targetHash = record.contentHash ?? "";
       let targetVerifiedAt = record.verifiedAt ?? null;
+      const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
+      const legacyV3918Hash = computeLegacyV3918HomeworkContentHash(effectiveRecordForHash);
+      let anyContentChangedOnExisting = false;
 
       if (
         existing &&
@@ -1801,19 +1896,56 @@ export const homeworkSubmissionRepo = {
           lmsAtChanged ||
           lmsFpChanged ||
           lmsResubmitted;
+        anyContentChangedOnExisting = anyContentChanged;
 
-        const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
-        if (anyContentChanged && (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)) {
+        const existingForHash = {
+          submissionId: record.submissionId,
+          studentId: existing.studentId,
+          classId: existing.classId,
+          sessionId: existing.sessionId,
+          fileHash: existing.fileHash,
+          decision: existing.decision,
+          calculatedScore: existing.calculatedScore,
+          teacherOverrideScore: existing.teacherOverrideScore,
+          criteriaGradesJson: existing.criteriaGradesJson,
+          feedbackHtml: existing.feedbackHtml,
+          lmsSubmittedCount: existing.lmsSubmittedCount,
+          lmsSubmittedAt: existing.lmsSubmittedAt,
+          lmsAttachmentsFingerprint: existing.lmsAttachmentsFingerprint,
+          lmsSubmissionStatus: existing.lmsSubmissionStatus,
+        };
+        const existingMatchesCurrentOrLegacy = matchesHomeworkContentHash(
+          existingForHash,
+          existing.contentHash
+        );
+
+        if (
+          anyContentChanged &&
+          (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)
+        ) {
           targetStatus = record.status === "PENDING" ? "PENDING" : "WAITING_APPROVAL";
           targetHash = "";
           targetVerifiedAt = null;
-        } else if (
-          existing.status === "PENDING_VERIFICATION" &&
-          !anyContentChanged &&
-          targetStatus === "APPROVED" &&
-          existing.contentHash === compositeHash
-        ) {
-          targetStatus = "PENDING_VERIFICATION";
+        } else if (!anyContentChanged) {
+          // If lmsSubmissionStatus transitioned legitimately (e.g. SUBMITTED -> MARKED, not a resubmission)
+          // on a legacy v3.9.18 row whose existing.contentHash matched the legacy formula, preserve status
+          // and upgrade targetHash to the canonical v3.9.21 hash.
+          const isLegitLegacyStatusTransition =
+            Boolean(existing.contentHash) &&
+            targetHash === existing.contentHash &&
+            existing.contentHash === computeLegacyV3918HomeworkContentHash(existingForHash) &&
+            !matchesHomeworkContentHash(effectiveRecordForHash, targetHash);
+          if (isLegitLegacyStatusTransition) {
+            targetHash = compositeHash;
+          }
+          if (
+            existing.status === "PENDING_VERIFICATION" &&
+            targetStatus === "APPROVED" &&
+            (existingMatchesCurrentOrLegacy ||
+              matchesHomeworkContentHash(effectiveRecordForHash, targetHash))
+          ) {
+            targetStatus = "PENDING_VERIFICATION";
+          }
         }
       }
 
@@ -1822,8 +1954,10 @@ export const homeworkSubmissionRepo = {
         targetStatus === "VERIFIED" ||
         targetStatus === "PENDING_VERIFICATION"
       ) {
-        const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
-        if (targetHash !== compositeHash) {
+        const isValidHash =
+          targetHash === compositeHash ||
+          (!anyContentChangedOnExisting && targetHash === legacyV3918Hash);
+        if (!isValidHash) {
           targetStatus = "WAITING_APPROVAL";
           targetHash = "";
           targetVerifiedAt = null;
@@ -1832,10 +1966,10 @@ export const homeworkSubmissionRepo = {
 
       const existingMeta = db
         .prepare(
-          `SELECT gradedFileHash, draftSeq, fieldSeqJson FROM homework_submission_meta WHERE submissionId = ?`
+          `SELECT gradedFileHash, draftSeq, fieldSeqJson, draftVersion FROM homework_submission_meta WHERE submissionId = ?`
         )
         .get(record.submissionId) as
-        | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string }
+        | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string; draftVersion?: number }
         | undefined;
 
       let nextGradedFileHash = existingMeta?.gradedFileHash ?? "";
@@ -1861,6 +1995,15 @@ export const homeworkSubmissionRepo = {
         typeof (record as any)._fieldSeqJson === "string"
           ? (record as any)._fieldSeqJson
           : existingMeta?.fieldSeqJson ?? "{}";
+      const prevDraftVersion =
+        typeof existingMeta?.draftVersion === "number" &&
+        Number.isFinite(existingMeta.draftVersion) &&
+        existingMeta.draftVersion >= 1
+          ? Math.floor(existingMeta.draftVersion)
+          : existing
+          ? 1
+          : 0;
+      const nextDraftVersion = Math.max(1, prevDraftVersion + 1);
 
       const stmt = db.prepare(`
         INSERT INTO homework_submissions (
@@ -1901,12 +2044,13 @@ export const homeworkSubmissionRepo = {
           updatedAt = datetime('now', 'localtime')
       `);
       const metaStmt = db.prepare(`
-        INSERT INTO homework_submission_meta (submissionId, gradedFileHash, draftSeq, fieldSeqJson)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO homework_submission_meta (submissionId, gradedFileHash, draftSeq, fieldSeqJson, draftVersion)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(submissionId) DO UPDATE SET
           gradedFileHash = excluded.gradedFileHash,
           draftSeq = excluded.draftSeq,
-          fieldSeqJson = excluded.fieldSeqJson
+          fieldSeqJson = excluded.fieldSeqJson,
+          draftVersion = excluded.draftVersion
       `);
       const res = stmt.run({
         classId: record.classId,
@@ -1932,7 +2076,13 @@ export const homeworkSubmissionRepo = {
         lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
         lmsSubmissionStatus: nextLmsSubmissionStatus,
       });
-      metaStmt.run(record.submissionId, nextGradedFileHash, nextDraftSeq, nextFieldSeqJson);
+      metaStmt.run(
+        record.submissionId,
+        nextGradedFileHash,
+        nextDraftSeq,
+        nextFieldSeqJson,
+        nextDraftVersion
+      );
       return res;
     });
     return runAtomicUpsert();
@@ -4097,6 +4247,11 @@ export const spckSessionRepo = {
     studentId: string;
     sessionNumber: unknown;
     expectedVersion?: number;
+    expectedStatus?: string;
+    expectedApprovedHash?: string;
+    expectedLastVerifiedAt?: string | null;
+    requireExplicitOverwriteForLocked?: boolean;
+    allowOverwriteVerified?: boolean;
     localFolderPath?: string;
     isConfirmedByTeacher?: number;
     projectTitle?: string;
@@ -4118,64 +4273,91 @@ export const spckSessionRepo = {
   } {
     const stageInfo = getSpckStageInfo(params.sessionNumber, "spckSessionRepo.saveSessionDraft");
     const db = getDb();
-    const current = this.getOrInitSessionDraft(
-      params.classId,
-      params.studentId,
-      stageInfo.sessionNumber
-    );
 
-    if (
-      params.expectedVersion !== undefined &&
-      Number.isFinite(params.expectedVersion) &&
-      Number(params.expectedVersion) !== current.draftVersion
-    ) {
-      return {
-        success: false,
-        conflict: true,
-        currentVersion: current.draftVersion,
-        record: current,
-      };
-    }
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInitSessionDraft(
+        params.classId,
+        params.studentId,
+        stageInfo.sessionNumber
+      );
 
-    const nextFolder =
-      params.localFolderPath !== undefined ? params.localFolderPath : current.localFolderPath;
-    const nextConfirmed =
-      params.isConfirmedByTeacher !== undefined
-        ? params.isConfirmedByTeacher
-        : current.isConfirmedByTeacher;
+      if (
+        (params.expectedVersion !== undefined &&
+          Number.isFinite(params.expectedVersion) &&
+          Number(params.expectedVersion) !== current.draftVersion) ||
+        (params.expectedStatus !== undefined && current.draftStatus !== params.expectedStatus) ||
+        (params.expectedApprovedHash !== undefined &&
+          (current.approvedContentHash ?? "") !== params.expectedApprovedHash) ||
+        (params.expectedLastVerifiedAt !== undefined &&
+          (current.lastVerifiedAt ?? null) !== params.expectedLastVerifiedAt) ||
+        (params.requireExplicitOverwriteForLocked &&
+          (current.draftStatus === "SAVING" ||
+            ((current.draftStatus === "APPROVED" || current.draftStatus === "VERIFIED") &&
+              params.allowOverwriteVerified !== true)))
+      ) {
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: current.draftVersion,
+          record: current,
+        };
+      }
 
-    const studentRow = db
-      .prepare(`SELECT fullName FROM students WHERE classId = ? AND studentId = ?`)
-      .get(params.classId, params.studentId) as { fullName?: string } | undefined;
+      const nextFolder =
+        params.localFolderPath !== undefined ? params.localFolderPath : current.localFolderPath;
+      const nextConfirmed =
+        params.isConfirmedByTeacher !== undefined
+          ? params.isConfirmedByTeacher
+          : current.isConfirmedByTeacher;
 
-    const rawTitleInput =
-      params.projectTitle !== undefined ? params.projectTitle : current.projectTitle;
-    const nextTitle = formatSpckSessionTitle(
-      rawTitleInput,
-      stageInfo.sessionNumber,
-      studentRow?.fullName
-    );
-    const nextBaseTitle = stripSpckSessionSuffix(nextTitle);
+      const studentRow = db
+        .prepare(`SELECT fullName FROM students WHERE classId = ? AND studentId = ?`)
+        .get(params.classId, params.studentId) as { fullName?: string } | undefined;
 
-    const nextThumb =
-      params.thumbnailPath !== undefined ? params.thumbnailPath : current.thumbnailPath;
-    const nextScreens =
-      params.screenshotsJson !== undefined ? params.screenshotsJson : current.screenshotsJson;
-    const nextAttach =
-      params.attachmentsJson !== undefined ? params.attachmentsJson : current.attachmentsJson;
-    const nextYt =
-      params.youtubeUrlsJson !== undefined ? params.youtubeUrlsJson : current.youtubeUrlsJson;
-    const nextLinks =
-      params.relatedLinksJson !== undefined ? params.relatedLinksJson : current.relatedLinksJson;
-    const nextComment =
-      params.teacherComment !== undefined ? params.teacherComment : current.teacherComment;
-    const nextNote =
-      params.teacherNote !== undefined ? params.teacherNote : current.teacherNote;
-    const nextTags =
-      params.quickTagsJson !== undefined ? params.quickTagsJson : current.quickTagsJson;
+      const rawTitleInput =
+        params.projectTitle !== undefined ? params.projectTitle : current.projectTitle;
+      const nextTitle = formatSpckSessionTitle(
+        rawTitleInput,
+        stageInfo.sessionNumber,
+        studentRow?.fullName
+      );
+      const nextBaseTitle = stripSpckSessionSuffix(nextTitle);
 
-    const candidateHash = computeSpckSessionContentHash(
-      {
+      const nextThumb =
+        params.thumbnailPath !== undefined ? params.thumbnailPath : current.thumbnailPath;
+      const nextScreens =
+        params.screenshotsJson !== undefined ? params.screenshotsJson : current.screenshotsJson;
+      const nextAttach =
+        params.attachmentsJson !== undefined ? params.attachmentsJson : current.attachmentsJson;
+      const nextYt =
+        params.youtubeUrlsJson !== undefined ? params.youtubeUrlsJson : current.youtubeUrlsJson;
+      const nextLinks =
+        params.relatedLinksJson !== undefined ? params.relatedLinksJson : current.relatedLinksJson;
+      const nextComment =
+        params.teacherComment !== undefined ? params.teacherComment : current.teacherComment;
+      const nextNote =
+        params.teacherNote !== undefined ? params.teacherNote : current.teacherNote;
+      const nextTags =
+        params.quickTagsJson !== undefined ? params.quickTagsJson : current.quickTagsJson;
+
+      const candidateHash = computeSpckSessionContentHash(
+        {
+          classId: params.classId,
+          studentId: params.studentId,
+          localFolderPath: nextFolder,
+          isConfirmedByTeacher: nextConfirmed,
+          projectTitle: nextTitle,
+          thumbnailPath: nextThumb,
+          screenshotsJson: nextScreens,
+          attachmentsJson: nextAttach,
+          youtubeUrlsJson: nextYt,
+          relatedLinksJson: nextLinks,
+          teacherComment: nextComment,
+        },
+        stageInfo.sessionNumber
+      );
+
+      const candidateLegacyHash = computeSpckContentHash({
         classId: params.classId,
         studentId: params.studentId,
         localFolderPath: nextFolder,
@@ -4187,212 +4369,214 @@ export const spckSessionRepo = {
         youtubeUrlsJson: nextYt,
         relatedLinksJson: nextLinks,
         teacherComment: nextComment,
-      },
-      stageInfo.sessionNumber
-    );
+      });
 
-    const candidateLegacyHash = computeSpckContentHash({
-      classId: params.classId,
-      studentId: params.studentId,
-      localFolderPath: nextFolder,
-      isConfirmedByTeacher: nextConfirmed,
-      projectTitle: nextTitle,
-      thumbnailPath: nextThumb,
-      screenshotsJson: nextScreens,
-      attachmentsJson: nextAttach,
-      youtubeUrlsJson: nextYt,
-      relatedLinksJson: nextLinks,
-      teacherComment: nextComment,
-    });
+      const contentChangedFromApproved =
+        Boolean(current.approvedContentHash) &&
+        current.approvedContentHash !== candidateHash &&
+        current.approvedContentHash !== candidateLegacyHash;
+      const verifiedByteDrift =
+        (current.draftStatus === "VERIFIED" || Boolean(current.lastVerifiedAt)) &&
+        ((Boolean(current.lastVerifiedHash) &&
+          current.lastVerifiedHash !== candidateHash &&
+          current.lastVerifiedHash !== candidateLegacyHash) ||
+          checkSpckSnapshotFileDrift(parseSpckSubmissionSnapshot(current.lastVerifiedSnapshotJson))
+            .hasFileDrift);
+      const contentChangedFromCurrent =
+        normalizeSpckFolderKey(nextFolder) !== normalizeSpckFolderKey(current.localFolderPath) ||
+        nextConfirmed !== current.isConfirmedByTeacher ||
+        nextTitle !== current.projectTitle ||
+        nextThumb !== current.thumbnailPath ||
+        nextScreens !== current.screenshotsJson ||
+        nextAttach !== current.attachmentsJson ||
+        nextYt !== current.youtubeUrlsJson ||
+        nextLinks !== current.relatedLinksJson ||
+        nextComment !== current.teacherComment ||
+        nextNote !== current.teacherNote ||
+        nextTags !== current.quickTagsJson;
 
-    const contentChangedFromApproved =
-      Boolean(current.approvedContentHash) &&
-      current.approvedContentHash !== candidateHash &&
-      current.approvedContentHash !== candidateLegacyHash;
-    const verifiedByteDrift =
-      (current.draftStatus === "VERIFIED" || Boolean(current.lastVerifiedAt)) &&
-      ((Boolean(current.lastVerifiedHash) &&
-        current.lastVerifiedHash !== candidateHash &&
-        current.lastVerifiedHash !== candidateLegacyHash) ||
-        checkSpckSnapshotFileDrift(parseSpckSubmissionSnapshot(current.lastVerifiedSnapshotJson))
-          .hasFileDrift);
-    const contentChangedFromCurrent =
-      normalizeSpckFolderKey(nextFolder) !== normalizeSpckFolderKey(current.localFolderPath) ||
-      nextConfirmed !== current.isConfirmedByTeacher ||
-      nextTitle !== current.projectTitle ||
-      nextThumb !== current.thumbnailPath ||
-      nextScreens !== current.screenshotsJson ||
-      nextAttach !== current.attachmentsJson ||
-      nextYt !== current.youtubeUrlsJson ||
-      nextLinks !== current.relatedLinksJson ||
-      nextComment !== current.teacherComment ||
-      nextNote !== current.teacherNote ||
-      nextTags !== current.quickTagsJson;
+      let nextDraftStatus = params.draftStatus || current.draftStatus || "WAITING_APPROVAL";
+      let nextApprovedHash = current.approvedContentHash || "";
+      let nextApprovedSnapshot = current.approvedSnapshotJson || "{}";
+      let nextApprovedAt = current.approvedAt || null;
 
-    let nextDraftStatus = params.draftStatus || current.draftStatus || "WAITING_APPROVAL";
-    let nextApprovedHash = current.approvedContentHash || "";
-    let nextApprovedSnapshot = current.approvedSnapshotJson || "{}";
-    let nextApprovedAt = current.approvedAt || null;
+      if (contentChangedFromApproved || contentChangedFromCurrent || verifiedByteDrift) {
+        if (nextApprovedHash && (contentChangedFromApproved || verifiedByteDrift)) {
+          nextDraftStatus = "WAITING_APPROVAL";
+          nextApprovedHash = "";
+          nextApprovedSnapshot = "{}";
+          nextApprovedAt = null;
+        } else if (nextDraftStatus === "VERIFIED" || nextDraftStatus === "APPROVED") {
+          nextDraftStatus = "WAITING_APPROVAL";
+        } else if (nextDraftStatus === "DRAFT" && nextComment.trim()) {
+          nextDraftStatus = "WAITING_APPROVAL";
+        }
+      }
 
-    if (contentChangedFromApproved || contentChangedFromCurrent || verifiedByteDrift) {
-      if (nextApprovedHash && (contentChangedFromApproved || verifiedByteDrift)) {
-        nextDraftStatus = "WAITING_APPROVAL";
+      if (
+        nextDraftStatus !== "APPROVED" &&
+        nextDraftStatus !== "VERIFIED" &&
+        nextDraftStatus !== "SAVING"
+      ) {
         nextApprovedHash = "";
         nextApprovedSnapshot = "{}";
         nextApprovedAt = null;
-      } else if (nextDraftStatus === "VERIFIED" || nextDraftStatus === "APPROVED") {
-        nextDraftStatus = "WAITING_APPROVAL";
-      } else if (nextDraftStatus === "DRAFT" && nextComment.trim()) {
-        nextDraftStatus = "WAITING_APPROVAL";
       }
-    }
 
-    if (
-      nextDraftStatus !== "APPROVED" &&
-      nextDraftStatus !== "VERIFIED" &&
-      nextDraftStatus !== "SAVING"
-    ) {
-      nextApprovedHash = "";
-      nextApprovedSnapshot = "{}";
-      nextApprovedAt = null;
-    }
+      const statusDemotedFromApprovedOrVerified =
+        (current.draftStatus === "VERIFIED" || current.draftStatus === "APPROVED") &&
+        nextDraftStatus !== "VERIFIED" &&
+        nextDraftStatus !== "APPROVED";
 
-    const statusDemotedFromApprovedOrVerified =
-      (current.draftStatus === "VERIFIED" || current.draftStatus === "APPROVED") &&
-      nextDraftStatus !== "VERIFIED" &&
-      nextDraftStatus !== "APPROVED";
+      const nextVersion =
+        contentChangedFromCurrent ||
+        contentChangedFromApproved ||
+        verifiedByteDrift ||
+        statusDemotedFromApprovedOrVerified
+          ? current.draftVersion + 1
+          : current.draftVersion;
 
-    const nextVersion =
-      contentChangedFromCurrent ||
-      contentChangedFromApproved ||
-      verifiedByteDrift ||
-      statusDemotedFromApprovedOrVerified
-        ? current.draftVersion + 1
-        : current.draftVersion;
+      const updateRes = db.prepare(
+        `UPDATE spck_session_submissions
+         SET stageNumber = ?,
+             localFolderPath = ?,
+             isConfirmedByTeacher = ?,
+             projectTitle = ?,
+             thumbnailPath = ?,
+             screenshotsJson = ?,
+             attachmentsJson = ?,
+             youtubeUrlsJson = ?,
+             relatedLinksJson = ?,
+             teacherComment = ?,
+             teacherNote = ?,
+             quickTagsJson = ?,
+             draftVersion = ?,
+             isDraftInitialized = 1,
+             draftStatus = ?,
+             approvedContentHash = ?,
+             approvedSnapshotJson = ?,
+             approvedAt = ?,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND sessionNumber = ?
+           AND draftVersion = ?
+           AND draftStatus = ?
+           AND COALESCE(approvedContentHash, '') = ?`
+      ).run(
+        stageInfo.stageNumber,
+        nextFolder,
+        nextConfirmed,
+        nextTitle,
+        nextThumb,
+        nextScreens,
+        nextAttach,
+        nextYt,
+        nextLinks,
+        nextComment,
+        nextNote,
+        nextTags,
+        nextVersion,
+        nextDraftStatus,
+        nextApprovedHash,
+        nextApprovedSnapshot,
+        nextApprovedAt,
+        params.classId,
+        params.studentId,
+        stageInfo.sessionNumber,
+        current.draftVersion,
+        current.draftStatus,
+        current.approvedContentHash ?? ""
+      );
 
-    db.prepare(
-      `UPDATE spck_session_submissions
-       SET stageNumber = ?,
-           localFolderPath = ?,
-           isConfirmedByTeacher = ?,
-           projectTitle = ?,
-           thumbnailPath = ?,
-           screenshotsJson = ?,
-           attachmentsJson = ?,
-           youtubeUrlsJson = ?,
-           relatedLinksJson = ?,
-           teacherComment = ?,
-           teacherNote = ?,
-           quickTagsJson = ?,
-           draftVersion = ?,
-           isDraftInitialized = 1,
-           draftStatus = ?,
-           approvedContentHash = ?,
-           approvedSnapshotJson = ?,
-           approvedAt = ?,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
-    ).run(
-      stageInfo.stageNumber,
-      nextFolder,
-      nextConfirmed,
-      nextTitle,
-      nextThumb,
-      nextScreens,
-      nextAttach,
-      nextYt,
-      nextLinks,
-      nextComment,
-      nextNote,
-      nextTags,
-      nextVersion,
-      nextDraftStatus,
-      nextApprovedHash,
-      nextApprovedSnapshot,
-      nextApprovedAt,
-      params.classId,
-      params.studentId,
-      stageInfo.sessionNumber
-    );
+      if (updateRes.changes !== 1) {
+        const fresh =
+          this.findOne(params.classId, params.studentId, stageInfo.sessionNumber) || current;
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: fresh.draftVersion,
+          record: fresh,
+        };
+      }
 
-    if (params.updateSharedPool !== false) {
-      const shared = spckUploadRepo.findOne(params.classId, params.studentId);
-      const sharedThumb =
-        params.thumbnailPath !== undefined
-          ? nextThumb
-          : shared?.thumbnailPath || nextThumb;
-      const sharedScreens =
-        params.screenshotsJson !== undefined
-          ? nextScreens
-          : shared?.screenshotsJson || nextScreens;
-      const sharedAttach =
-        params.attachmentsJson !== undefined
-          ? nextAttach
-          : shared?.attachmentsJson || nextAttach;
-      const sharedYt =
-        params.youtubeUrlsJson !== undefined
-          ? nextYt
-          : shared?.youtubeUrlsJson || nextYt;
-      const sharedLinks =
-        params.relatedLinksJson !== undefined
-          ? nextLinks
-          : shared?.relatedLinksJson || nextLinks;
+      if (params.updateSharedPool !== false) {
+        const shared = spckUploadRepo.findOne(params.classId, params.studentId);
+        const sharedThumb =
+          params.thumbnailPath !== undefined
+            ? nextThumb
+            : shared?.thumbnailPath || nextThumb;
+        const sharedScreens =
+          params.screenshotsJson !== undefined
+            ? nextScreens
+            : shared?.screenshotsJson || nextScreens;
+        const sharedAttach =
+          params.attachmentsJson !== undefined
+            ? nextAttach
+            : shared?.attachmentsJson || nextAttach;
+        const sharedYt =
+          params.youtubeUrlsJson !== undefined
+            ? nextYt
+            : shared?.youtubeUrlsJson || nextYt;
+        const sharedLinks =
+          params.relatedLinksJson !== undefined
+            ? nextLinks
+            : shared?.relatedLinksJson || nextLinks;
 
-      const sharedTitle =
-        params.projectTitle !== undefined ? nextTitle : shared?.projectTitle || nextTitle;
-      const sharedBaseTitle =
-        params.projectTitle !== undefined
-          ? nextBaseTitle
-          : shared?.baseProjectTitle || nextBaseTitle;
+        const sharedTitle =
+          params.projectTitle !== undefined ? nextTitle : shared?.projectTitle || nextTitle;
+        const sharedBaseTitle =
+          params.projectTitle !== undefined
+            ? nextBaseTitle
+            : shared?.baseProjectTitle || nextBaseTitle;
 
-      spckUploadRepo.upsert({
-        classId: params.classId,
-        studentId: params.studentId,
-        localFolderPath: nextFolder,
-        matchScore: shared?.matchScore ?? 1.0,
-        isConfirmedByTeacher: nextConfirmed,
-        projectTitle: sharedTitle,
-        baseProjectTitle: sharedBaseTitle,
-        thumbnailPath: sharedThumb,
-        screenshotsJson: sharedScreens,
-        attachmentsJson: sharedAttach,
-        youtubeUrlsJson: sharedYt,
-        relatedLinksJson: sharedLinks,
-        teacherComment: nextComment,
-        contentHash: nextApprovedHash
-          ? computeSpckContentHash({
-              classId: params.classId,
-              studentId: params.studentId,
-              localFolderPath: nextFolder,
-              isConfirmedByTeacher: nextConfirmed,
-              projectTitle: nextTitle,
-              thumbnailPath: nextThumb,
-              screenshotsJson: nextScreens,
-              attachmentsJson: nextAttach,
-              youtubeUrlsJson: nextYt,
-              relatedLinksJson: nextLinks,
-              teacherComment: nextComment,
-            })
-          : "",
-        status: nextDraftStatus,
-        draftSeq: (shared?.draftSeq ?? 0) + 1,
-        approvedSessionNumber: nextApprovedHash ? stageInfo.sessionNumber : null,
-      });
-    } else if (!nextApprovedHash) {
-      db.prepare(
-        `UPDATE spck_uploads
-         SET contentHash = '',
-             approvedSessionNumber = NULL,
-             verifiedAt = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN NULL ELSE verifiedAt END,
-             status = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN 'WAITING_APPROVAL' ELSE status END
-         WHERE classId = ? AND studentId = ? AND approvedSessionNumber = ?`
-      ).run(params.classId, params.studentId, stageInfo.sessionNumber);
-    }
+        spckUploadRepo.upsert({
+          classId: params.classId,
+          studentId: params.studentId,
+          localFolderPath: nextFolder,
+          matchScore: shared?.matchScore ?? 1.0,
+          isConfirmedByTeacher: nextConfirmed,
+          projectTitle: sharedTitle,
+          baseProjectTitle: sharedBaseTitle,
+          thumbnailPath: sharedThumb,
+          screenshotsJson: sharedScreens,
+          attachmentsJson: sharedAttach,
+          youtubeUrlsJson: sharedYt,
+          relatedLinksJson: sharedLinks,
+          teacherComment: nextComment,
+          contentHash: nextApprovedHash
+            ? computeSpckContentHash({
+                classId: params.classId,
+                studentId: params.studentId,
+                localFolderPath: nextFolder,
+                isConfirmedByTeacher: nextConfirmed,
+                projectTitle: nextTitle,
+                thumbnailPath: nextThumb,
+                screenshotsJson: nextScreens,
+                attachmentsJson: nextAttach,
+                youtubeUrlsJson: nextYt,
+                relatedLinksJson: nextLinks,
+                teacherComment: nextComment,
+              })
+            : "",
+          status: nextDraftStatus,
+          draftSeq: (shared?.draftSeq ?? 0) + 1,
+          approvedSessionNumber: nextApprovedHash ? stageInfo.sessionNumber : null,
+        });
+      } else if (!nextApprovedHash) {
+        db.prepare(
+          `UPDATE spck_uploads
+           SET contentHash = '',
+               approvedSessionNumber = NULL,
+               verifiedAt = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN NULL ELSE verifiedAt END,
+               status = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN 'WAITING_APPROVAL' ELSE status END
+           WHERE classId = ? AND studentId = ? AND approvedSessionNumber = ?`
+        ).run(params.classId, params.studentId, stageInfo.sessionNumber);
+      }
 
-    return {
-      success: true,
-      record: this.findOne(params.classId, params.studentId, stageInfo.sessionNumber)!,
-    };
+      return {
+        success: true,
+        record: this.findOne(params.classId, params.studentId, stageInfo.sessionNumber)!,
+      };
+    });
   },
 
   approveSessionDraft(
@@ -4408,136 +4592,151 @@ export const spckSessionRepo = {
   } {
     const stageInfo = getSpckStageInfo(rawSessionNumber, "spckSessionRepo.approveSessionDraft");
     const db = getDb();
-    const current = this.getOrInitSessionDraft(classId, studentId, stageInfo.sessionNumber);
 
-    if (
-      expectedVersion !== undefined &&
-      Number.isFinite(expectedVersion) &&
-      Number(expectedVersion) !== current.draftVersion
-    ) {
-      return {
-        success: false,
-        conflict: true,
-        reason: `Phiên bản bản nháp đã thay đổi (expected=${expectedVersion}, actual=${current.draftVersion}).`,
-        record: current,
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInitSessionDraft(classId, studentId, stageInfo.sessionNumber);
+
+      if (
+        expectedVersion !== undefined &&
+        Number.isFinite(expectedVersion) &&
+        Number(expectedVersion) !== current.draftVersion
+      ) {
+        return {
+          success: false,
+          conflict: true,
+          reason: `Phiên bản bản nháp đã thay đổi (expected=${expectedVersion}, actual=${current.draftVersion}).`,
+          record: current,
+        };
+      }
+
+      const formattedTitle = formatSpckSessionTitle(current.projectTitle, stageInfo.sessionNumber);
+      const titleCheck = validateSpckTitleLength(formattedTitle, stageInfo.sessionNumber);
+      if (!titleCheck.valid) {
+        return {
+          success: false,
+          reason: titleCheck.reason || "Tiêu đề dự án không hợp lệ.",
+          record: current,
+        };
+      }
+
+      if (Number(current.isConfirmedByTeacher) !== 1) {
+        return {
+          success: false,
+          reason: "Chưa xác nhận gán đúng học viên.",
+          record: current,
+        };
+      }
+
+      if (!String(current.thumbnailPath || "").trim()) {
+        return {
+          success: false,
+          reason: "Thiếu ảnh đại diện sản phẩm (Thumbnail*).",
+          record: current,
+        };
+      }
+
+      if (!String(current.teacherComment || "").trim()) {
+        return {
+          success: false,
+          reason: "Thiếu bình luận của giáo viên (Bình luận*).",
+          record: current,
+        };
+      }
+
+      const nowRow = db
+        .prepare(`SELECT datetime('now', 'localtime') AS nowStr`)
+        .get() as { nowStr: string };
+      const nowStr = nowRow?.nowStr || new Date().toISOString();
+
+      const updatedRecordForHash = {
+        ...current,
+        projectTitle: formattedTitle,
       };
-    }
+      const approvedSessionHash = computeSpckSessionContentHash(
+        updatedRecordForHash,
+        stageInfo.sessionNumber
+      );
+      const snapshot = buildSpckSubmissionSnapshot(
+        updatedRecordForHash,
+        stageInfo.sessionNumber,
+        approvedSessionHash,
+        nowStr
+      );
 
-    const formattedTitle = formatSpckSessionTitle(current.projectTitle, stageInfo.sessionNumber);
-    const titleCheck = validateSpckTitleLength(formattedTitle, stageInfo.sessionNumber);
-    if (!titleCheck.valid) {
-      return {
-        success: false,
-        reason: titleCheck.reason || "Tiêu đề dự án không hợp lệ.",
-        record: current,
-      };
-    }
-
-    if (Number(current.isConfirmedByTeacher) !== 1) {
-      return {
-        success: false,
-        reason: "Chưa xác nhận gán đúng học viên.",
-        record: current,
-      };
-    }
-
-    if (!String(current.thumbnailPath || "").trim()) {
-      return {
-        success: false,
-        reason: "Thiếu ảnh đại diện sản phẩm (Thumbnail*).",
-        record: current,
-      };
-    }
-
-    if (!String(current.teacherComment || "").trim()) {
-      return {
-        success: false,
-        reason: "Thiếu bình luận của giáo viên (Bình luận*).",
-        record: current,
-      };
-    }
-
-    const nowRow = db
-      .prepare(`SELECT datetime('now', 'localtime') AS nowStr`)
-      .get() as { nowStr: string };
-    const nowStr = nowRow?.nowStr || new Date().toISOString();
-
-    const updatedRecordForHash = {
-      ...current,
-      projectTitle: formattedTitle,
-    };
-    const approvedSessionHash = computeSpckSessionContentHash(
-      updatedRecordForHash,
-      stageInfo.sessionNumber
-    );
-    const snapshot = buildSpckSubmissionSnapshot(
-      updatedRecordForHash,
-      stageInfo.sessionNumber,
-      approvedSessionHash,
-      nowStr
-    );
-
-    db.prepare(
-      `UPDATE spck_session_submissions
-       SET projectTitle = ?,
-           draftStatus = 'APPROVED',
-           approvedContentHash = ?,
-           approvedSnapshotJson = ?,
-           approvedAt = ?,
-           updatedAt = ?
-       WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
-    ).run(
-      formattedTitle,
-      approvedSessionHash,
-      JSON.stringify(snapshot),
-      nowStr,
-      nowStr,
-      classId,
-      studentId,
-      stageInfo.sessionNumber
-    );
-
-    // Mirror active approved session onto spck_uploads for uploader & legacy compatibility
-    const shared = spckUploadRepo.findOne(classId, studentId);
-    const legacyHash = computeSpckContentHash({
-      classId,
-      studentId,
-      localFolderPath: current.localFolderPath,
-      isConfirmedByTeacher: current.isConfirmedByTeacher,
-      projectTitle: formattedTitle,
-      thumbnailPath: current.thumbnailPath,
-      screenshotsJson: current.screenshotsJson,
-      attachmentsJson: current.attachmentsJson,
-      youtubeUrlsJson: current.youtubeUrlsJson,
-      relatedLinksJson: current.relatedLinksJson,
-      teacherComment: current.teacherComment,
-    });
-    spckUploadRepo.upsert({
-      ...(shared || {
+      const appUpdateRes = db.prepare(
+        `UPDATE spck_session_submissions
+         SET projectTitle = ?,
+             draftStatus = 'APPROVED',
+             draftVersion = draftVersion + 1,
+             approvedContentHash = ?,
+             approvedSnapshotJson = ?,
+             approvedAt = ?,
+             updatedAt = ?
+         WHERE classId = ? AND studentId = ? AND sessionNumber = ? AND draftVersion = ?`
+      ).run(
+        formattedTitle,
+        approvedSessionHash,
+        JSON.stringify(snapshot),
+        nowStr,
+        nowStr,
         classId,
         studentId,
-        matchScore: 1.0,
-      }),
-      localFolderPath: current.localFolderPath,
-      isConfirmedByTeacher: current.isConfirmedByTeacher,
-      projectTitle: formattedTitle,
-      baseProjectTitle: stripSpckSessionSuffix(formattedTitle),
-      thumbnailPath: current.thumbnailPath,
-      screenshotsJson: current.screenshotsJson,
-      attachmentsJson: current.attachmentsJson,
-      youtubeUrlsJson: current.youtubeUrlsJson,
-      relatedLinksJson: current.relatedLinksJson,
-      teacherComment: current.teacherComment,
-      contentHash: legacyHash,
-      status: "APPROVED",
-      errorMessage: null,
-      approvedSessionNumber: stageInfo.sessionNumber,
-    });
+        stageInfo.sessionNumber,
+        current.draftVersion
+      );
 
-    return {
-      success: true,
-      record: this.findOne(classId, studentId, stageInfo.sessionNumber)!,
-    };
+      if (appUpdateRes.changes !== 1) {
+        const fresh = this.findOne(classId, studentId, stageInfo.sessionNumber) || current;
+        return {
+          success: false,
+          conflict: true,
+          reason: `Phiên bản bản nháp đã thay đổi đồng thời (actual=${fresh.draftVersion}).`,
+          record: fresh,
+        };
+      }
+
+      // Mirror active approved session onto spck_uploads for uploader & legacy compatibility
+      const shared = spckUploadRepo.findOne(classId, studentId);
+      const legacyHash = computeSpckContentHash({
+        classId,
+        studentId,
+        localFolderPath: current.localFolderPath,
+        isConfirmedByTeacher: current.isConfirmedByTeacher,
+        projectTitle: formattedTitle,
+        thumbnailPath: current.thumbnailPath,
+        screenshotsJson: current.screenshotsJson,
+        attachmentsJson: current.attachmentsJson,
+        youtubeUrlsJson: current.youtubeUrlsJson,
+        relatedLinksJson: current.relatedLinksJson,
+        teacherComment: current.teacherComment,
+      });
+      spckUploadRepo.upsert({
+        ...(shared || {
+          classId,
+          studentId,
+          matchScore: 1.0,
+        }),
+        localFolderPath: current.localFolderPath,
+        isConfirmedByTeacher: current.isConfirmedByTeacher,
+        projectTitle: formattedTitle,
+        baseProjectTitle: stripSpckSessionSuffix(formattedTitle),
+        thumbnailPath: current.thumbnailPath,
+        screenshotsJson: current.screenshotsJson,
+        attachmentsJson: current.attachmentsJson,
+        youtubeUrlsJson: current.youtubeUrlsJson,
+        relatedLinksJson: current.relatedLinksJson,
+        teacherComment: current.teacherComment,
+        contentHash: legacyHash,
+        status: "APPROVED",
+        errorMessage: null,
+        approvedSessionNumber: stageInfo.sessionNumber,
+      });
+
+      return {
+        success: true,
+        record: this.findOne(classId, studentId, stageInfo.sessionNumber)!,
+      };
+    });
   },
 
   markSessionVerifiedFromUpload(
@@ -4587,6 +4786,7 @@ export const spckSessionRepo = {
            relatedLinksJson = ?,
            teacherComment = ?,
            draftStatus = 'VERIFIED',
+           draftVersion = draftVersion + 1,
            approvedContentHash = ?,
            lastAttemptStatus = 'VERIFIED',
            lastAttemptHash = ?,
@@ -6295,6 +6495,10 @@ export const session14EvalRepo = {
     classId: string;
     studentId: string;
     expectedVersion?: number;
+    expectedStatus?: string;
+    expectedContentHash?: string;
+    expectedVerifiedAt?: string | null;
+    requireExplicitOverwriteForLocked?: boolean;
     competencyScores?: Partial<SpckSession14CompetencyScores> | string;
     competencySource?: Record<string, unknown> | string;
     demoScores?: Partial<SpckSession14DemoScores> | string;
@@ -6317,275 +6521,309 @@ export const session14EvalRepo = {
   } {
     const normalizedClassId = params.classId.trim().toUpperCase();
     const normalizedStudentId = params.studentId.trim();
-    const current = this.getOrInit(normalizedClassId, normalizedStudentId);
+    const db = getDb();
 
-    if (
-      params.expectedVersion !== undefined &&
-      Number.isFinite(params.expectedVersion) &&
-      Number(params.expectedVersion) !== current.draftVersion
-    ) {
-      return {
-        success: false,
-        conflict: true,
-        currentVersion: current.draftVersion,
-        record: current,
-      };
-    }
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInit(normalizedClassId, normalizedStudentId);
 
-    const currentComp = parseSession14CompetencyScores(current.competencyJson);
-    const nextComp =
-      params.competencyScores !== undefined
-        ? parseSession14CompetencyScores(
-            typeof params.competencyScores === "string"
-              ? params.competencyScores
-              : { ...currentComp, ...params.competencyScores }
-          )
-        : currentComp;
-    const nextCompJson = JSON.stringify(nextComp);
-    const nextCompTotal = calculateCompetencyAverageScore(nextComp, normalizedClassId);
-    const nextCompSourceJson =
-      params.competencySource !== undefined
-        ? typeof params.competencySource === "string"
-          ? params.competencySource
-          : JSON.stringify(params.competencySource || {})
-        : nextCompJson !== current.competencyJson
-        ? JSON.stringify({ source: "MANUAL_TEACHER_EDIT" })
-        : current.competencySourceJson || "{}";
+      const isLockedStatus = current.status === "APPROVED" || current.status === "VERIFIED";
+      const enforceExplicitOverwriteGuard =
+        params.requireExplicitOverwriteForLocked === true ||
+        params.forceDemote === false ||
+        params.expectedStatus !== undefined ||
+        params.expectedContentHash !== undefined ||
+        params.expectedVerifiedAt !== undefined;
 
-    const currentDemo = parseSession14DemoScores(current.demoScoresJson, normalizedClassId);
-    let allowRebalanceOnParam = true;
-    if (params.demoScores !== undefined && typeof params.demoScores === "object" && params.demoScores !== null) {
-      const paramKeys = Object.keys(params.demoScores).filter(
-        (k) => (params.demoScores as Record<string, unknown>)[k] !== undefined
-      );
-      if (paramKeys.length < 5) {
-        allowRebalanceOnParam = false;
-      } else {
-        let rawCurObj: Record<string, unknown> = {};
-        try {
-          rawCurObj = JSON.parse(current.demoScoresJson || "{}");
-        } catch {
-          rawCurObj = {};
-        }
-        const limits = getSession14DemoLimitsForClass(normalizedClassId);
-        const curHadNoExcess =
-          Number(rawCurObj.algorithm || 0) <= limits.algorithm + 1e-6 &&
-          Number(rawCurObj.creativity || 0) <= limits.creativity + 1e-6 &&
-          Number(rawCurObj.communication || 0) <= limits.communication + 1e-6 &&
-          Number(rawCurObj.problemSolving || 0) <= limits.problemSolving + 1e-6 &&
-          Number(rawCurObj.computerSkills || 0) <= limits.computerSkills + 1e-6;
-        const curSum =
-          Number(rawCurObj.algorithm || 0) +
-          Number(rawCurObj.creativity || 0) +
-          Number(rawCurObj.communication || 0) +
-          Number(rawCurObj.problemSolving || 0) +
-          Number(rawCurObj.computerSkills || 0);
-        if (curSum > 0 && curHadNoExcess) {
+      if (
+        (params.expectedVersion !== undefined &&
+          Number.isFinite(params.expectedVersion) &&
+          Number(params.expectedVersion) !== current.draftVersion) ||
+        (params.expectedStatus !== undefined && current.status !== params.expectedStatus) ||
+        (params.expectedContentHash !== undefined &&
+          (current.contentHash ?? "") !== params.expectedContentHash) ||
+        (params.expectedVerifiedAt !== undefined &&
+          (current.verifiedAt ?? null) !== params.expectedVerifiedAt) ||
+        (current.status as string) === "SAVING" ||
+        (enforceExplicitOverwriteGuard && isLockedStatus && params.forceDemote !== true)
+      ) {
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: current.draftVersion,
+          record: current,
+        };
+      }
+
+      const currentComp = parseSession14CompetencyScores(current.competencyJson);
+      const nextComp =
+        params.competencyScores !== undefined
+          ? parseSession14CompetencyScores(
+              typeof params.competencyScores === "string"
+                ? params.competencyScores
+                : { ...currentComp, ...params.competencyScores }
+            )
+          : currentComp;
+      const nextCompJson = JSON.stringify(nextComp);
+      const nextCompTotal = calculateCompetencyAverageScore(nextComp, normalizedClassId);
+      const nextCompSourceJson =
+        params.competencySource !== undefined
+          ? typeof params.competencySource === "string"
+            ? params.competencySource
+            : JSON.stringify(params.competencySource || {})
+          : nextCompJson !== current.competencyJson
+          ? JSON.stringify({ source: "MANUAL_TEACHER_EDIT" })
+          : current.competencySourceJson || "{}";
+
+      const currentDemo = parseSession14DemoScores(current.demoScoresJson, normalizedClassId);
+      let allowRebalanceOnParam = true;
+      if (params.demoScores !== undefined && typeof params.demoScores === "object" && params.demoScores !== null) {
+        const paramKeys = Object.keys(params.demoScores).filter(
+          (k) => (params.demoScores as Record<string, unknown>)[k] !== undefined
+        );
+        if (paramKeys.length < 5) {
           allowRebalanceOnParam = false;
+        } else {
+          let rawCurObj: Record<string, unknown> = {};
+          try {
+            rawCurObj = JSON.parse(current.demoScoresJson || "{}");
+          } catch {
+            rawCurObj = {};
+          }
+          const limits = getSession14DemoLimitsForClass(normalizedClassId);
+          const curHadNoExcess =
+            Number(rawCurObj.algorithm || 0) <= limits.algorithm + 1e-6 &&
+            Number(rawCurObj.creativity || 0) <= limits.creativity + 1e-6 &&
+            Number(rawCurObj.communication || 0) <= limits.communication + 1e-6 &&
+            Number(rawCurObj.problemSolving || 0) <= limits.problemSolving + 1e-6 &&
+            Number(rawCurObj.computerSkills || 0) <= limits.computerSkills + 1e-6;
+          const curSum =
+            Number(rawCurObj.algorithm || 0) +
+            Number(rawCurObj.creativity || 0) +
+            Number(rawCurObj.communication || 0) +
+            Number(rawCurObj.problemSolving || 0) +
+            Number(rawCurObj.computerSkills || 0);
+          if (curSum > 0 && curHadNoExcess) {
+            allowRebalanceOnParam = false;
+          }
         }
       }
-    }
-    const nextDemo =
-      params.demoScores !== undefined
-        ? parseSession14DemoScores(
-            typeof params.demoScores === "string"
-              ? params.demoScores
-              : { ...currentDemo, ...params.demoScores },
-            normalizedClassId,
-            { allowLegacyRebalance: allowRebalanceOnParam }
-          )
-        : currentDemo;
-    const nextDemoJson = JSON.stringify(nextDemo);
-    const nextDemoTotal = calculateDemoTotalScore(nextDemo);
-    const existingRawTotal = Number(current.demoRawTotalScore || 0);
-    const nextDemoRawTotal =
-      params.demoRawTotalScore !== undefined && Number.isFinite(Number(params.demoRawTotalScore))
-        ? Math.max(0, Math.round(Number(params.demoRawTotalScore) * 1000) / 1000)
-        : nextDemoJson !== JSON.stringify(currentDemo)
-        ? nextDemoTotal
-        : existingRawTotal > 0
-        ? existingRawTotal
-        : nextDemoTotal;
+      const nextDemo =
+        params.demoScores !== undefined
+          ? parseSession14DemoScores(
+              typeof params.demoScores === "string"
+                ? params.demoScores
+                : { ...currentDemo, ...params.demoScores },
+              normalizedClassId,
+              { allowLegacyRebalance: allowRebalanceOnParam }
+            )
+          : currentDemo;
+      const nextDemoJson = JSON.stringify(nextDemo);
+      const nextDemoTotal = calculateDemoTotalScore(nextDemo);
+      const existingRawTotal = Number(current.demoRawTotalScore || 0);
+      const nextDemoRawTotal =
+        params.demoRawTotalScore !== undefined && Number.isFinite(Number(params.demoRawTotalScore))
+          ? Math.max(0, Math.round(Number(params.demoRawTotalScore) * 1000) / 1000)
+          : nextDemoJson !== JSON.stringify(currentDemo)
+          ? nextDemoTotal
+          : existingRawTotal > 0
+          ? existingRawTotal
+          : nextDemoTotal;
 
-    const nextSourcePath =
-      params.demoSourcePath !== undefined ? params.demoSourcePath : current.demoSourcePath;
-    const nextJudgeNote =
-      params.demoJudgeNote !== undefined ? params.demoJudgeNote : current.demoJudgeNote;
-    const rawLearned =
-      params.learnedFromMindx !== undefined
-        ? params.learnedFromMindx
-        : current.learnedFromMindx;
-    const shouldAutoSyncLetterScores =
-      params.learnedFromMindx === undefined ||
-      params.demoScores !== undefined ||
-      params.competencyScores !== undefined;
-    const nextLearned = shouldAutoSyncLetterScores
-      ? syncSession14LetterScoreLines(rawLearned, nextDemoTotal, nextCompTotal)
-      : rawLearned;
-    const nextSuggestions =
-      params.suggestionsFromMindx !== undefined
-        ? params.suggestionsFromMindx
-        : current.suggestionsFromMindx;
-    const nextFuture =
-      params.futureDirection !== undefined ? params.futureDirection : current.futureDirection;
-    const nextAwardRanking =
-      params.awardRanking !== undefined ? params.awardRanking : current.awardRanking || "";
-    const curAwardRankGrade =
-      current.awardRankGrade !== undefined && current.awardRankGrade !== null
-        ? Number(current.awardRankGrade)
-        : null;
-    const nextAwardRankGrade =
-      params.awardRankGrade === undefined
-        ? curAwardRankGrade
-        : params.awardRankGrade === null || !Number.isFinite(Number(params.awardRankGrade))
-        ? null
-        : Math.min(5, Math.max(0, Math.round(Number(params.awardRankGrade))));
-    const nextTagsJson =
-      params.quickTags !== undefined
-        ? typeof params.quickTags === "string"
-          ? params.quickTags
-          : JSON.stringify(params.quickTags)
-        : current.quickTagsJson;
-    const nextNote =
-      params.teacherNote !== undefined ? params.teacherNote : current.teacherNote;
+      const nextSourcePath =
+        params.demoSourcePath !== undefined ? params.demoSourcePath : current.demoSourcePath;
+      const nextJudgeNote =
+        params.demoJudgeNote !== undefined ? params.demoJudgeNote : current.demoJudgeNote;
+      const rawLearned =
+        params.learnedFromMindx !== undefined
+          ? params.learnedFromMindx
+          : current.learnedFromMindx;
+      const shouldAutoSyncLetterScores =
+        params.learnedFromMindx === undefined ||
+        params.demoScores !== undefined ||
+        params.competencyScores !== undefined;
+      const nextLearned = shouldAutoSyncLetterScores
+        ? syncSession14LetterScoreLines(rawLearned, nextDemoTotal, nextCompTotal)
+        : rawLearned;
+      const nextSuggestions =
+        params.suggestionsFromMindx !== undefined
+          ? params.suggestionsFromMindx
+          : current.suggestionsFromMindx;
+      const nextFuture =
+        params.futureDirection !== undefined ? params.futureDirection : current.futureDirection;
+      const nextAwardRanking =
+        params.awardRanking !== undefined ? params.awardRanking : current.awardRanking || "";
+      const curAwardRankGrade =
+        current.awardRankGrade !== undefined && current.awardRankGrade !== null
+          ? Number(current.awardRankGrade)
+          : null;
+      const nextAwardRankGrade =
+        params.awardRankGrade === undefined
+          ? curAwardRankGrade
+          : params.awardRankGrade === null || !Number.isFinite(Number(params.awardRankGrade))
+          ? null
+          : Math.min(5, Math.max(0, Math.round(Number(params.awardRankGrade))));
+      const nextTagsJson =
+        params.quickTags !== undefined
+          ? typeof params.quickTags === "string"
+            ? params.quickTags
+            : JSON.stringify(params.quickTags)
+          : current.quickTagsJson;
+      const nextNote =
+        params.teacherNote !== undefined ? params.teacherNote : current.teacherNote;
 
-    const candidateHash = computeSession14EvalHash({
-      classId: normalizedClassId,
-      studentId: normalizedStudentId,
-      competencyJson: nextCompJson,
-      competencyTotalScore: nextCompTotal,
-      demoScoresJson: nextDemoJson,
-      demoTotalScore: nextDemoTotal,
-      learnedFromMindx: nextLearned,
-      suggestionsFromMindx: nextSuggestions,
-      futureDirection: nextFuture,
-      awardRanking: nextAwardRanking,
-      awardRankGrade: nextAwardRankGrade,
-    });
+      const candidateHash = computeSession14EvalHash({
+        classId: normalizedClassId,
+        studentId: normalizedStudentId,
+        competencyJson: nextCompJson,
+        competencyTotalScore: nextCompTotal,
+        demoScoresJson: nextDemoJson,
+        demoTotalScore: nextDemoTotal,
+        learnedFromMindx: nextLearned,
+        suggestionsFromMindx: nextSuggestions,
+        futureDirection: nextFuture,
+        awardRanking: nextAwardRanking,
+        awardRankGrade: nextAwardRankGrade,
+      });
 
-    const contentChangedFromApproved =
-      Boolean(current.contentHash) && current.contentHash !== candidateHash;
-    const contentChangedFromCurrent =
-      nextCompJson !== current.competencyJson ||
-      nextCompSourceJson !== (current.competencySourceJson || "{}") ||
-      nextDemoJson !== current.demoScoresJson ||
-      Math.abs(nextDemoRawTotal - existingRawTotal) > 1e-6 ||
-      nextSourcePath !== current.demoSourcePath ||
-      nextJudgeNote !== current.demoJudgeNote ||
-      nextLearned !== current.learnedFromMindx ||
-      nextSuggestions !== current.suggestionsFromMindx ||
-      nextFuture !== current.futureDirection ||
-      nextAwardRanking !== (current.awardRanking || "") ||
-      nextAwardRankGrade !== curAwardRankGrade ||
-      nextTagsJson !== current.quickTagsJson ||
-      nextNote !== current.teacherNote;
+      const contentChangedFromApproved =
+        Boolean(current.contentHash) && current.contentHash !== candidateHash;
+      const contentChangedFromCurrent =
+        nextCompJson !== current.competencyJson ||
+        nextCompSourceJson !== (current.competencySourceJson || "{}") ||
+        nextDemoJson !== current.demoScoresJson ||
+        Math.abs(nextDemoRawTotal - existingRawTotal) > 1e-6 ||
+        nextSourcePath !== current.demoSourcePath ||
+        nextJudgeNote !== current.demoJudgeNote ||
+        nextLearned !== current.learnedFromMindx ||
+        nextSuggestions !== current.suggestionsFromMindx ||
+        nextFuture !== current.futureDirection ||
+        nextAwardRanking !== (current.awardRanking || "") ||
+        nextAwardRankGrade !== curAwardRankGrade ||
+        nextTagsJson !== current.quickTagsJson ||
+        nextNote !== current.teacherNote;
 
-    let nextStatus = current.status;
-    let nextHash = current.contentHash;
-    let nextVerifiedAt = current.verifiedAt ?? null;
+      let nextStatus = current.status;
+      let nextHash = current.contentHash;
+      let nextVerifiedAt = current.verifiedAt ?? null;
 
-    if (contentChangedFromApproved || contentChangedFromCurrent) {
-      const hasAnyText = Boolean(
-        nextLearned.trim() ||
-          nextSuggestions.trim() ||
-          nextFuture.trim() ||
-          nextAwardRanking.trim() ||
-          nextAwardRankGrade !== null ||
-          nextDemoTotal > 0
-      );
-      if (current.status === "APPROVED" || current.status === "VERIFIED") {
+      if (contentChangedFromApproved || contentChangedFromCurrent) {
+        const hasAnyText = Boolean(
+          nextLearned.trim() ||
+            nextSuggestions.trim() ||
+            nextFuture.trim() ||
+            nextAwardRanking.trim() ||
+            nextAwardRankGrade !== null ||
+            nextDemoTotal > 0
+        );
+        if (current.status === "APPROVED" || current.status === "VERIFIED") {
+          nextStatus = "WAITING_APPROVAL";
+          nextHash = "";
+          nextVerifiedAt = null;
+        } else if (current.status === "DRAFT" && hasAnyText) {
+          nextStatus = "WAITING_APPROVAL";
+        } else if (current.status === "FAILED") {
+          nextStatus = "WAITING_APPROVAL";
+        }
+      } else if (
+        params.forceDemote &&
+        (current.status === "APPROVED" || current.status === "VERIFIED")
+      ) {
         nextStatus = "WAITING_APPROVAL";
         nextHash = "";
         nextVerifiedAt = null;
-      } else if (current.status === "DRAFT" && hasAnyText) {
-        nextStatus = "WAITING_APPROVAL";
-      } else if (current.status === "FAILED") {
-        nextStatus = "WAITING_APPROVAL";
       }
-    } else if (
-      params.forceDemote &&
-      (current.status === "APPROVED" || current.status === "VERIFIED")
-    ) {
-      nextStatus = "WAITING_APPROVAL";
-      nextHash = "";
-      nextVerifiedAt = null;
-    }
 
-    const statusDemoted =
-      (current.status === "APPROVED" || current.status === "VERIFIED") &&
-      nextStatus === "WAITING_APPROVAL";
-    const nextVersion =
-      contentChangedFromCurrent || statusDemoted
-        ? current.draftVersion + 1
-        : current.draftVersion;
+      const statusDemoted =
+        (current.status === "APPROVED" || current.status === "VERIFIED") &&
+        nextStatus === "WAITING_APPROVAL";
+      const nextVersion =
+        contentChangedFromCurrent || statusDemoted
+          ? current.draftVersion + 1
+          : current.draftVersion;
 
-    if (
-      current.status === "VERIFIED" &&
-      !contentChangedFromApproved &&
-      !contentChangedFromCurrent &&
-      nextStatus === "VERIFIED" &&
-      nextHash === current.contentHash &&
-      !current.errorMessage
-    ) {
+      if (
+        current.status === "VERIFIED" &&
+        !contentChangedFromApproved &&
+        !contentChangedFromCurrent &&
+        nextStatus === "VERIFIED" &&
+        nextHash === current.contentHash &&
+        !current.errorMessage
+      ) {
+        return {
+          success: true,
+          record: current,
+        };
+      }
+
+      const updateRes = db.prepare(
+        `UPDATE spck_session14_evaluations
+         SET competencyJson = ?,
+             competencyTotalScore = ?,
+             competencySourceJson = ?,
+             demoScoresJson = ?,
+             demoTotalScore = ?,
+             demoRawTotalScore = ?,
+             demoSourcePath = ?,
+             demoJudgeNote = ?,
+             learnedFromMindx = ?,
+             suggestionsFromMindx = ?,
+             futureDirection = ?,
+             awardRanking = ?,
+             awardRankGrade = ?,
+             quickTagsJson = ?,
+             teacherNote = ?,
+             draftVersion = ?,
+             status = ?,
+             contentHash = ?,
+             verifiedAt = ?,
+             errorMessage = NULL,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ?
+           AND draftVersion = ?
+           AND status = ?
+           AND COALESCE(contentHash, '') = ?`
+      ).run(
+        nextCompJson,
+        nextCompTotal,
+        nextCompSourceJson,
+        nextDemoJson,
+        nextDemoTotal,
+        nextDemoRawTotal,
+        nextSourcePath,
+        nextJudgeNote,
+        nextLearned,
+        nextSuggestions,
+        nextFuture,
+        nextAwardRanking,
+        nextAwardRankGrade,
+        nextTagsJson,
+        nextNote,
+        nextVersion,
+        nextStatus,
+        nextHash,
+        nextVerifiedAt,
+        normalizedClassId,
+        normalizedStudentId,
+        current.draftVersion,
+        current.status,
+        current.contentHash ?? ""
+      );
+
+      if (updateRes.changes !== 1) {
+        const fresh = this.findOne(normalizedClassId, normalizedStudentId) || current;
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: fresh.draftVersion,
+          record: fresh,
+        };
+      }
+
       return {
         success: true,
-        record: current,
+        record: this.findOne(normalizedClassId, normalizedStudentId)!,
       };
-    }
-
-    const db = getDb();
-    db.prepare(
-      `UPDATE spck_session14_evaluations
-       SET competencyJson = ?,
-           competencyTotalScore = ?,
-           competencySourceJson = ?,
-           demoScoresJson = ?,
-           demoTotalScore = ?,
-           demoRawTotalScore = ?,
-           demoSourcePath = ?,
-           demoJudgeNote = ?,
-           learnedFromMindx = ?,
-           suggestionsFromMindx = ?,
-           futureDirection = ?,
-           awardRanking = ?,
-           awardRankGrade = ?,
-           quickTagsJson = ?,
-           teacherNote = ?,
-           draftVersion = ?,
-           status = ?,
-           contentHash = ?,
-           verifiedAt = ?,
-           errorMessage = NULL,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ?`
-    ).run(
-      nextCompJson,
-      nextCompTotal,
-      nextCompSourceJson,
-      nextDemoJson,
-      nextDemoTotal,
-      nextDemoRawTotal,
-      nextSourcePath,
-      nextJudgeNote,
-      nextLearned,
-      nextSuggestions,
-      nextFuture,
-      nextAwardRanking,
-      nextAwardRankGrade,
-      nextTagsJson,
-      nextNote,
-      nextVersion,
-      nextStatus,
-      nextHash,
-      nextVerifiedAt,
-      normalizedClassId,
-      normalizedStudentId
-    );
-
-    return {
-      success: true,
-      record: this.findOne(normalizedClassId, normalizedStudentId)!,
-    };
+    });
   },
 
   approveDraft(
@@ -6601,102 +6839,118 @@ export const session14EvalRepo = {
   } {
     const normalizedClassId = classId.trim().toUpperCase();
     const normalizedStudentId = studentId.trim();
-    const current = this.getOrInit(normalizedClassId, normalizedStudentId);
-
-    if (
-      expectedVersion !== undefined &&
-      Number.isFinite(expectedVersion) &&
-      Number(expectedVersion) !== current.draftVersion
-    ) {
-      return {
-        success: false,
-        conflict: true,
-        currentVersion: current.draftVersion,
-        error: `Bản nháp đánh giá Buổi 14 của học viên ${normalizedStudentId} đã thay đổi (version=${current.draftVersion}).`,
-        record: current,
-      };
-    }
-
-    if (!current.learnedFromMindx.trim()) {
-      return {
-        success: false,
-        error: `Thiếu nội dung "Learned From Mindx" cho học viên ${normalizedStudentId}.`,
-        record: current,
-      };
-    }
-    if (!current.suggestionsFromMindx.trim()) {
-      return {
-        success: false,
-        error: `Thiếu nội dung "Suggestions From Mindx" cho học viên ${normalizedStudentId}.`,
-        record: current,
-      };
-    }
-    if (!current.futureDirection.trim()) {
-      return {
-        success: false,
-        error: `Thiếu nội dung "Future Direction" cho học viên ${normalizedStudentId}.`,
-        record: current,
-      };
-    }
-
-    const comp = parseSession14CompetencyScores(current.competencyJson);
-    const compTotal = calculateCompetencyAverageScore(comp, normalizedClassId);
-    const demo = parseSession14DemoScores(current.demoScoresJson, normalizedClassId);
-    const demoTotal = calculateDemoTotalScore(demo);
-
-    const scoreConsistency = verifySession14LetterScoreConsistency(
-      current.learnedFromMindx,
-      demoTotal,
-      compTotal
-    );
-    if (!scoreConsistency.ok) {
-      return {
-        success: false,
-        error: scoreConsistency.reason,
-        record: current,
-      };
-    }
-
-    const hash = computeSession14EvalHash({
-      classId: normalizedClassId,
-      studentId: normalizedStudentId,
-      competencyJson: JSON.stringify(comp),
-      competencyTotalScore: compTotal,
-      demoScoresJson: JSON.stringify(demo),
-      demoTotalScore: demoTotal,
-      learnedFromMindx: current.learnedFromMindx,
-      suggestionsFromMindx: current.suggestionsFromMindx,
-      futureDirection: current.futureDirection,
-      awardRanking: current.awardRanking,
-      awardRankGrade: current.awardRankGrade ?? null,
-    });
-
     const db = getDb();
-    db.prepare(
-      `UPDATE spck_session14_evaluations
-       SET competencyJson = ?,
-           competencyTotalScore = ?,
-           demoScoresJson = ?,
-           demoTotalScore = ?,
-           status = 'APPROVED',
-           contentHash = ?,
-           errorMessage = NULL,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ?`
-    ).run(
-      JSON.stringify(comp),
-      compTotal,
-      JSON.stringify(demo),
-      demoTotal,
-      hash,
-      normalizedClassId,
-      normalizedStudentId
-    );
 
-    return {
-      success: true,
-      record: this.findOne(normalizedClassId, normalizedStudentId)!,
-    };
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInit(normalizedClassId, normalizedStudentId);
+
+      if (
+        expectedVersion !== undefined &&
+        Number.isFinite(expectedVersion) &&
+        Number(expectedVersion) !== current.draftVersion
+      ) {
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: current.draftVersion,
+          error: `Bản nháp đánh giá Buổi 14 của học viên ${normalizedStudentId} đã thay đổi (version=${current.draftVersion}).`,
+          record: current,
+        };
+      }
+
+      if (!current.learnedFromMindx.trim()) {
+        return {
+          success: false,
+          error: `Thiếu nội dung "Learned From Mindx" cho học viên ${normalizedStudentId}.`,
+          record: current,
+        };
+      }
+      if (!current.suggestionsFromMindx.trim()) {
+        return {
+          success: false,
+          error: `Thiếu nội dung "Suggestions From Mindx" cho học viên ${normalizedStudentId}.`,
+          record: current,
+        };
+      }
+      if (!current.futureDirection.trim()) {
+        return {
+          success: false,
+          error: `Thiếu nội dung "Future Direction" cho học viên ${normalizedStudentId}.`,
+          record: current,
+        };
+      }
+
+      const comp = parseSession14CompetencyScores(current.competencyJson);
+      const compTotal = calculateCompetencyAverageScore(comp, normalizedClassId);
+      const demo = parseSession14DemoScores(current.demoScoresJson, normalizedClassId);
+      const demoTotal = calculateDemoTotalScore(demo);
+
+      const scoreConsistency = verifySession14LetterScoreConsistency(
+        current.learnedFromMindx,
+        demoTotal,
+        compTotal
+      );
+      if (!scoreConsistency.ok) {
+        return {
+          success: false,
+          error: scoreConsistency.reason,
+          record: current,
+        };
+      }
+
+      const hash = computeSession14EvalHash({
+        classId: normalizedClassId,
+        studentId: normalizedStudentId,
+        competencyJson: JSON.stringify(comp),
+        competencyTotalScore: compTotal,
+        demoScoresJson: JSON.stringify(demo),
+        demoTotalScore: demoTotal,
+        learnedFromMindx: current.learnedFromMindx,
+        suggestionsFromMindx: current.suggestionsFromMindx,
+        futureDirection: current.futureDirection,
+        awardRanking: current.awardRanking,
+        awardRankGrade: current.awardRankGrade ?? null,
+      });
+
+      const appUpdateRes = db.prepare(
+        `UPDATE spck_session14_evaluations
+         SET competencyJson = ?,
+             competencyTotalScore = ?,
+             demoScoresJson = ?,
+             demoTotalScore = ?,
+             draftVersion = draftVersion + 1,
+             status = 'APPROVED',
+             contentHash = ?,
+             errorMessage = NULL,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND draftVersion = ?`
+      ).run(
+        JSON.stringify(comp),
+        compTotal,
+        JSON.stringify(demo),
+        demoTotal,
+        hash,
+        normalizedClassId,
+        normalizedStudentId,
+        current.draftVersion
+      );
+
+      if (appUpdateRes.changes !== 1) {
+        const fresh = this.findOne(normalizedClassId, normalizedStudentId) || current;
+        return {
+          success: false,
+          conflict: true,
+          currentVersion: fresh.draftVersion,
+          error: `Bản nháp đánh giá Buổi 14 của học viên ${normalizedStudentId} đã thay đổi đồng thời (version=${fresh.draftVersion}).`,
+          record: fresh,
+        };
+      }
+
+      return {
+        success: true,
+        record: this.findOne(normalizedClassId, normalizedStudentId)!,
+      };
+    });
   },
 
   markVerified(
@@ -6706,27 +6960,37 @@ export const session14EvalRepo = {
   ): SpckSession14EvaluationRecord {
     const normalizedClassId = classId.trim().toUpperCase();
     const normalizedStudentId = studentId.trim();
-    const current = this.getOrInit(normalizedClassId, normalizedStudentId);
-    const currentHash = computeSession14EvalHash(current);
-
-    if (!expectedHash || currentHash !== expectedHash) {
-      throw new Error(
-        `[session14EvalRepo.markVerified] Sai lệch mã băm nội dung Buổi 14 của học viên ${normalizedStudentId}. Đã chặn đánh dấu VERIFIED.`
-      );
-    }
-
     const db = getDb();
-    db.prepare(
-      `UPDATE spck_session14_evaluations
-       SET status = 'VERIFIED',
-           contentHash = ?,
-           verifiedAt = datetime('now', 'localtime'),
-           errorMessage = NULL,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ?`
-    ).run(expectedHash, normalizedClassId, normalizedStudentId);
 
-    return this.findOne(normalizedClassId, normalizedStudentId)!;
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInit(normalizedClassId, normalizedStudentId);
+      const currentHash = computeSession14EvalHash(current);
+
+      if (!expectedHash || currentHash !== expectedHash) {
+        throw new Error(
+          `[session14EvalRepo.markVerified] Sai lệch mã băm nội dung Buổi 14 của học viên ${normalizedStudentId}. Đã chặn đánh dấu VERIFIED.`
+        );
+      }
+
+      const verUpdateRes = db.prepare(
+        `UPDATE spck_session14_evaluations
+         SET status = 'VERIFIED',
+             draftVersion = draftVersion + 1,
+             contentHash = ?,
+             verifiedAt = datetime('now', 'localtime'),
+             errorMessage = NULL,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND draftVersion = ?`
+      ).run(expectedHash, normalizedClassId, normalizedStudentId, current.draftVersion);
+
+      if (verUpdateRes.changes !== 1) {
+        throw new Error(
+          `[session14EvalRepo.markVerified] Phát hiện xung đột phiên bản đồng thời khi đánh dấu VERIFIED cho học viên ${normalizedStudentId}.`
+        );
+      }
+
+      return this.findOne(normalizedClassId, normalizedStudentId)!;
+    });
   },
 
   markFailed(

@@ -1118,7 +1118,8 @@ async function runV270Tests() {
         200,
         "handleApproveAndUpload phải gửi đúng draftVersion mới sau khi tự lưu nháp, trả về HTTP 200"
       );
-      assert.strictEqual(capturedApproveVersion, dbStu2AfterSubmit.draftVersion);
+      // v3.9.21 (P1-08): approveSessionDraft increments draftVersion by +1 atomically upon approval
+      assert.strictEqual(dbStu2AfterSubmit.draftVersion, capturedApproveVersion + 1);
     }
     console.log("  -> PASS T06 & T07.");
 

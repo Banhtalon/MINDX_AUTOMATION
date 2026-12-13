@@ -22,8 +22,10 @@ import {
 import { assertPathAllowed } from "../security/path-allowlist";
 import { detectSpckCourseProfile } from "../spck/spck-quick-tags";
 import {
+  matchFoldersToStudents,
   normalizeVietnameseName,
   stripVietnameseDiacritics,
+  type StudentCandidate,
 } from "../utils/vietnamese-match";
 import {
   callGeminiWithRetry,
@@ -566,73 +568,221 @@ function walkStudentFilesSafe(
   return { codeAndDocFiles, imageFiles, videoFiles };
 }
 
-function resolveStudentLocalFolder(params: {
-  studentId: string;
-  fullName: string;
-  dbFolderPath?: string | null;
+export interface ClassDemoStudentFolderMapParams {
+  studentTabs: Array<{ studentId: string; fullName: string }>;
+  allClassStudents?: Array<{ studentId: string; fullName: string; isActive?: number }>;
+  dbRecords?: Array<{
+    studentId: string;
+    localFolderPath?: string | null;
+    isConfirmedByTeacher?: number | boolean | null;
+  }>;
+  dbByStudentId?: Map<
+    string,
+    {
+      studentId?: string;
+      localFolderPath?: string | null;
+      isConfirmedByTeacher?: number | boolean | null;
+    }
+  >;
   localClassFolderPath?: string;
-}): string | null {
-  const dbFolder = String(params.dbFolderPath || "").trim();
-  if (dbFolder) {
-    try {
-      const safe = assertPathAllowed(path.resolve(dbFolder));
-      if (
-        fs.existsSync(safe) &&
-        !fs.lstatSync(safe).isSymbolicLink() &&
-        fs.statSync(safe).isDirectory()
-      ) {
-        return safe;
-      }
-    } catch {
-      // Fall through to class folder match
-    }
-  }
+}
 
-  const classRootRaw = String(params.localClassFolderPath || "").trim();
-  if (!classRootRaw) return null;
+function resolveValidatedLocalDirectory(
+  rawPath?: string | null
+): { safePath: string; key: string } | null {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return null;
   try {
-    const safeRoot = assertPathAllowed(path.resolve(classRootRaw));
-    if (
-      !fs.existsSync(safeRoot) ||
-      fs.lstatSync(safeRoot).isSymbolicLink() ||
-      !fs.statSync(safeRoot).isDirectory()
-    ) {
-      return null;
-    }
-    const targetNorm = normalizeVietnameseName(params.fullName);
-    if (!targetNorm) return null;
-    const targetTokens = targetNorm.split(/\s+/).filter(Boolean);
-
-    const subdirs = fs
-      .readdirSync(safeRoot, { withFileTypes: true })
-      .filter(
-        (d) =>
-          !d.isSymbolicLink() &&
-          d.isDirectory() &&
-          !d.name.startsWith(".") &&
-          !d.name.startsWith("_")
-      );
-
-    let bestPath: string | null = null;
-    let bestScore = 0;
-
-    for (const sub of subdirs) {
-      const dirNorm = normalizeVietnameseName(sub.name);
-      if (!dirNorm) continue;
-      if (dirNorm === targetNorm) {
-        return assertPathAllowed(path.join(safeRoot, sub.name));
-      }
-      const matchedTokens = targetTokens.filter((t) => dirNorm.includes(t));
-      const score = matchedTokens.length / Math.max(targetTokens.length, 1);
-      if (score > bestScore && score >= 0.6) {
-        bestScore = score;
-        bestPath = assertPathAllowed(path.join(safeRoot, sub.name));
-      }
-    }
-    return bestPath;
+    const resolved = path.resolve(trimmed);
+    const safePath = assertPathAllowed(resolved);
+    if (!fs.existsSync(safePath)) return null;
+    const lstat = fs.lstatSync(safePath);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return null;
+    const realPath = fs.realpathSync(safePath);
+    assertPathAllowed(realPath);
+    const key = process.platform === "win32" ? realPath.toLowerCase() : realPath;
+    return { safePath, key };
   } catch {
     return null;
   }
+}
+
+/**
+ * Builds a strictly 1-to-1 injective mapping from `studentId` -> local SPCK folder path (or `null`)
+ * for the whole class before AI pre-scoring:
+ *   - Pass 1: Accepts ONLY teacher-confirmed DB bindings (`isConfirmedByTeacher === 1` with an existing
+ *     non-symlink directory inside Path Allowlist). If >= 2 DB rows anomalously claim the exact same
+ *     normalized folder path, fails closed (neither student receives it, and the folder stays claimed).
+ *   - Pass 2: Runs `matchFoldersToStudents` on unclaimed non-symlink subdirectories of `localClassFolderPath`
+ *     against the FULL class student roster and assigns ONLY strict `autoConfirmed === true &&
+ *     requiresManualConfirmation === false` matches with zero duplicates, collisions, or ties.
+ *     NEVER auto-matches any fuzzy 85-95% candidate (`requiresManualConfirmation === true`).
+ */
+export function buildClassDemoStudentFolderMap(
+  params: ClassDemoStudentFolderMapParams
+): Map<string, string | null> {
+  const folderByStudentId = new Map<string, string | null>();
+  for (const stu of params.studentTabs || []) {
+    if (stu?.studentId) {
+      folderByStudentId.set(stu.studentId, null);
+    }
+  }
+
+  // Deduplicate DB records by studentId
+  const unifiedDbRecords = new Map<
+    string,
+    {
+      studentId: string;
+      localFolderPath?: string | null;
+      isConfirmedByTeacher?: number | boolean | null;
+    }
+  >();
+  for (const rec of params.dbRecords || []) {
+    if (rec?.studentId) {
+      unifiedDbRecords.set(rec.studentId, rec);
+    }
+  }
+  if (params.dbByStudentId) {
+    for (const [stuId, rec] of params.dbByStudentId.entries()) {
+      const effectiveId = rec?.studentId || stuId;
+      if (effectiveId && !unifiedDbRecords.has(effectiveId)) {
+        unifiedDbRecords.set(effectiveId, {
+          studentId: effectiveId,
+          localFolderPath: rec?.localFolderPath,
+          isConfirmedByTeacher: rec?.isConfirmedByTeacher,
+        });
+      }
+    }
+  }
+
+  // Pass 1: Collect strictly teacher-confirmed DB folders and detect anomalous shared claims
+  const dbClaimsByKey = new Map<string, Array<{ studentId: string; safePath: string }>>();
+  for (const [studentId, rec] of unifiedDbRecords.entries()) {
+    if (Number(rec.isConfirmedByTeacher) !== 1) continue;
+    const validated = resolveValidatedLocalDirectory(rec.localFolderPath);
+    if (!validated) continue;
+    const list = dbClaimsByKey.get(validated.key) || [];
+    list.push({ studentId, safePath: validated.safePath });
+    dbClaimsByKey.set(validated.key, list);
+  }
+
+  const claimedFolderKeys = new Set<string>();
+  const dbConfirmedStudentIds = new Set<string>();
+  for (const [folderKey, claimants] of dbClaimsByKey.entries()) {
+    // Always mark folderKey claimed so Pass 2 never hands out a DB-claimed or contested folder
+    claimedFolderKeys.add(folderKey);
+    if (claimants.length === 1) {
+      const { studentId, safePath } = claimants[0];
+      dbConfirmedStudentIds.add(studentId);
+      if (folderByStudentId.has(studentId)) {
+        folderByStudentId.set(studentId, safePath);
+      }
+    }
+    // If claimants.length >= 2: anomalous duplicate DB claim -> fail-closed (do not share)
+  }
+
+  // Pass 2: Unclaimed non-symlink subdirectories of localClassFolderPath -> strict 100% autoConfirmed only
+  const validatedClassRoot = resolveValidatedLocalDirectory(params.localClassFolderPath);
+  if (!validatedClassRoot) {
+    return folderByStudentId;
+  }
+
+  let realClassRoot: string;
+  let entries: fs.Dirent[];
+  try {
+    realClassRoot = fs.realpathSync(validatedClassRoot.safePath);
+    entries = fs.readdirSync(validatedClassRoot.safePath, { withFileTypes: true });
+  } catch {
+    return folderByStudentId;
+  }
+
+  entries.sort((a, b) => a.name.localeCompare(b.name, "en"));
+
+  const unclaimedSubfolders: Array<{ folderName: string; folderPath: string; folderKey: string }> =
+    [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name.startsWith("_")) continue;
+    if (entry.isSymbolicLink()) continue;
+    const childFullPath = path.join(validatedClassRoot.safePath, entry.name);
+    const validatedChild = resolveValidatedLocalDirectory(childFullPath);
+    if (!validatedChild) continue;
+    try {
+      const realChild = fs.realpathSync(validatedChild.safePath);
+      const rel = path.relative(realClassRoot, realChild);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    } catch {
+      continue;
+    }
+    if (claimedFolderKeys.has(validatedChild.key)) continue;
+    unclaimedSubfolders.push({
+      folderName: entry.name,
+      folderPath: validatedChild.safePath,
+      folderKey: validatedChild.key,
+    });
+  }
+
+  if (unclaimedSubfolders.length === 0) {
+    return folderByStudentId;
+  }
+
+  // Build FULL class student roster so duplicate-name / near-name collision guards always fire
+  const classStudentById = new Map<string, StudentCandidate>();
+  for (const stu of params.allClassStudents || []) {
+    if (stu?.studentId && stu.fullName) {
+      classStudentById.set(stu.studentId, {
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        isActive: stu.isActive,
+      });
+    }
+  }
+  for (const stu of params.studentTabs || []) {
+    if (stu?.studentId && stu.fullName && !classStudentById.has(stu.studentId)) {
+      classStudentById.set(stu.studentId, {
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+      });
+    }
+  }
+
+  const allClassStudents = Array.from(classStudentById.values());
+  if (allClassStudents.length === 0) {
+    return folderByStudentId;
+  }
+
+  const keyByFolderPath = new Map(unclaimedSubfolders.map((f) => [f.folderPath, f.folderKey]));
+  const matches = matchFoldersToStudents(
+    unclaimedSubfolders.map((f) => ({ folderName: f.folderName, folderPath: f.folderPath })),
+    allClassStudents
+  );
+
+  const assignedStudentIds = new Set<string>(dbConfirmedStudentIds);
+  for (const match of matches) {
+    if (
+      match.autoConfirmed !== true ||
+      match.requiresManualConfirmation !== false ||
+      match.hasDuplicateNameInClass ||
+      match.hasFolderCollision ||
+      match.hasTiedCandidates ||
+      !match.suggestedStudentId
+    ) {
+      continue;
+    }
+    if (assignedStudentIds.has(match.suggestedStudentId)) {
+      continue;
+    }
+    const folderKey = keyByFolderPath.get(match.folderPath);
+    if (!folderKey || claimedFolderKeys.has(folderKey)) {
+      continue;
+    }
+    claimedFolderKeys.add(folderKey);
+    assignedStudentIds.add(match.suggestedStudentId);
+    if (folderByStudentId.has(match.suggestedStudentId)) {
+      folderByStudentId.set(match.suggestedStudentId, match.folderPath);
+    }
+  }
+
+  return folderByStudentId;
 }
 
 function scrubContiguousNameSlugs(
@@ -1102,6 +1252,13 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
+  const studentFolderMap = buildClassDemoStudentFolderMap({
+    studentTabs: params.studentTabs,
+    allClassStudents: allClassDbStudents,
+    dbRecords: dbRows,
+    localClassFolderPath: params.localClassFolderPath,
+  });
+
   for (let idx = 0; idx < params.studentTabs.length; idx++) {
     if (checkAborted()) {
       throw new Error(
@@ -1111,15 +1268,34 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     const stu = params.studentTabs[idx];
     const anonymousToken = `STUDENT_${String(idx + 1).padStart(2, "0")}`;
     const dbRec = dbByStudentId.get(stu.studentId);
+    const folderPath = studentFolderMap.get(stu.studentId) ?? null;
+
+    // Never leak file paths/links from an unconfirmed local-folder DB guess or an anomalous
+    // multi-student contested DB folder binding.
+    const validatedDbDir = dbRec?.localFolderPath
+      ? resolveValidatedLocalDirectory(dbRec.localFolderPath)
+      : null;
+    const validatedAssignedDir = folderPath ? resolveValidatedLocalDirectory(folderPath) : null;
+    const hasUnconfirmedLocalFolderBinding =
+      Boolean(dbRec && String(dbRec.localFolderPath || "").trim()) &&
+      Number(dbRec!.isConfirmedByTeacher) !== 1 &&
+      (!validatedDbDir || !validatedAssignedDir || validatedDbDir.key !== validatedAssignedDir.key);
+    const hasContestedConfirmedDbFolder =
+      Boolean(dbRec && Number(dbRec.isConfirmedByTeacher) === 1 && validatedDbDir) &&
+      folderPath === null;
+    const trustedDbRec =
+      dbRec && !hasUnconfirmedLocalFolderBinding && !hasContestedConfirmedDbFolder
+        ? dbRec
+        : undefined;
 
     let relatedLinks: Array<{ name: string; url: string }> = [];
     let dbAttachments: string[] = [];
     let dbScreenshots: string[] = [];
     let dbYoutubeUrls: string[] = [];
 
-    if (dbRec) {
+    if (trustedDbRec) {
       try {
-        const parsedLinks = JSON.parse(dbRec.relatedLinksJson || "[]");
+        const parsedLinks = JSON.parse(trustedDbRec.relatedLinksJson || "[]");
         relatedLinks = Array.isArray(parsedLinks)
           ? parsedLinks
               .filter(
@@ -1135,19 +1311,19 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         relatedLinks = [];
       }
       try {
-        const parsedAtt = JSON.parse(dbRec.attachmentsJson || "[]");
+        const parsedAtt = JSON.parse(trustedDbRec.attachmentsJson || "[]");
         dbAttachments = Array.isArray(parsedAtt) ? parsedAtt : [];
       } catch {
         dbAttachments = [];
       }
       try {
-        const parsedShots = JSON.parse(dbRec.screenshotsJson || "[]");
+        const parsedShots = JSON.parse(trustedDbRec.screenshotsJson || "[]");
         dbScreenshots = Array.isArray(parsedShots) ? parsedShots : [];
       } catch {
         dbScreenshots = [];
       }
       try {
-        const parsedYt = JSON.parse(dbRec.youtubeUrlsJson || "[]");
+        const parsedYt = JSON.parse(trustedDbRec.youtubeUrlsJson || "[]");
         dbYoutubeUrls = Array.isArray(parsedYt)
           ? parsedYt
               .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
@@ -1157,13 +1333,6 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         dbYoutubeUrls = [];
       }
     }
-
-    const folderPath = resolveStudentLocalFolder({
-      studentId: stu.studentId,
-      fullName: stu.fullName,
-      dbFolderPath: dbRec?.localFolderPath,
-      localClassFolderPath: params.localClassFolderPath,
-    });
 
     const folderScan = folderPath
       ? walkStudentFilesSafe(folderPath, 3)
@@ -1177,9 +1346,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       (p) => !/default-spck-thumbnail\.png$/i.test(p) && isExistingNonSymlinkFileSafe(p)
     );
     const hasCustomThumbnail =
-      Boolean(dbRec?.thumbnailPath?.trim()) &&
-      !/default-spck-thumbnail\.png$/i.test(dbRec!.thumbnailPath!) &&
-      isExistingNonSymlinkFileSafe(dbRec!.thumbnailPath!);
+      Boolean(trustedDbRec?.thumbnailPath?.trim()) &&
+      !/default-spck-thumbnail\.png$/i.test(trustedDbRec!.thumbnailPath!) &&
+      isExistingNonSymlinkFileSafe(trustedDbRec!.thumbnailPath!);
     // Local .mp4/.mov video files are never sent to Gemini without extracted frames,
     // so they MUST NOT count as usable AI evidence by themselves.
     const hasLinksOrMedia =
@@ -1311,7 +1480,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     }
 
     const imageParts = buildMultimodalImageParts(
-      dbRec?.thumbnailPath || undefined,
+      trustedDbRec?.thumbnailPath || undefined,
       candidateScreenshots
     );
     const hasUsablePass1ImageEvidence = estimateImagePartsDecodedBytes(imageParts) > 0;
@@ -1405,9 +1574,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     const promptSections = [
       `MÃ HỌC VIÊN ẨN DANH: ${anonymousToken}`,
       `MÃ LỚP / CHỦ ĐỀ KHÓA HỌC: ${normalizedClassId} (${courseProfile})`,
-      dbRec?.projectTitle
+      trustedDbRec?.projectTitle
         ? `TÊN DỰ ÁN: ${anonymizeSpckText(
-            dbRec.projectTitle,
+            trustedDbRec.projectTitle,
             stu.fullName,
             anonymousToken,
             peerNames

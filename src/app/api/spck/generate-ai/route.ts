@@ -96,10 +96,29 @@ export async function POST(req: Request) {
         typeof s?.expectedVersion === "number" && Number.isFinite(s.expectedVersion)
           ? Number(s.expectedVersion)
           : undefined;
+      const callerExpectedStatus =
+        typeof s?.expectedStatus === "string" ? s.expectedStatus : undefined;
+      const callerExpectedApprovedHash =
+        typeof s?.expectedApprovedHash === "string" ? s.expectedApprovedHash : undefined;
+      // P1-08 MANDATORY: Per-student overwrite authorization ONLY — NEVER copy body.allowOverwriteVerified into student items!
+      const itemAllowOverwriteVerified = s?.allowOverwriteVerified === true;
       const isCallerVersionStale =
         callerExpectedVersion !== undefined &&
         callerExpectedVersion > 0 &&
         callerExpectedVersion !== initialDraftVersionBeforeRouteMutation;
+      const isCallerStatusMismatch =
+        callerExpectedStatus !== undefined &&
+        callerExpectedStatus !== sessDraft.draftStatus;
+      const isCallerHashMismatch =
+        callerExpectedApprovedHash !== undefined &&
+        callerExpectedApprovedHash !== (sessDraft.approvedContentHash ?? "");
+      const isRowBlockedFromRouteAutoUpgrade =
+        isCallerVersionStale ||
+        isCallerStatusMismatch ||
+        isCallerHashMismatch ||
+        sessDraft.draftStatus === "APPROVED" ||
+        sessDraft.draftStatus === "VERIFIED" ||
+        sessDraft.draftStatus === "SAVING";
       const dbSpck = spckUploadRepo.findOne(classId, studentId);
       const effectiveFolderPath = String(
         s?.localFolderPath || sessDraft.localFolderPath || dbSpck?.localFolderPath || ""
@@ -163,16 +182,17 @@ export async function POST(req: Request) {
               dbStu.fullName
             );
             resolvedProjectTitle = upgradedSessionTitle;
-            if (
-              !isCallerVersionStale &&
-              sessDraft.draftStatus !== "APPROVED" &&
-              sessDraft.draftStatus !== "VERIFIED" &&
-              sessDraft.draftStatus !== "SAVING"
-            ) {
+            if (!isRowBlockedFromRouteAutoUpgrade) {
               const savedTitleRes = spckSessionRepo.saveSessionDraft({
                 classId,
                 studentId,
                 sessionNumber: stageInfo.sessionNumber,
+                expectedVersion: sessDraft.draftVersion,
+                expectedStatus: sessDraft.draftStatus,
+                expectedApprovedHash: sessDraft.approvedContentHash ?? "",
+                expectedLastVerifiedAt: sessDraft.lastVerifiedAt ?? null,
+                requireExplicitOverwriteForLocked: true,
+                allowOverwriteVerified: false,
                 projectTitle: upgradedSessionTitle,
                 updateSharedPool:
                   !dbSpck?.projectTitle ||
@@ -183,8 +203,10 @@ export async function POST(req: Request) {
                     classId
                   ),
               });
-              sessDraft = savedTitleRes.record;
-              didMutateUnapprovedDraft = true;
+              if (!savedTitleRes.conflict) {
+                sessDraft = savedTitleRes.record;
+                didMutateUnapprovedDraft = true;
+              }
             }
           }
         } catch {
@@ -272,7 +294,7 @@ export async function POST(req: Request) {
         if (nextTags.length > resolvedQuickTags.length) {
           resolvedQuickTags = nextTags;
           if (
-            !isCallerVersionStale &&
+            !isRowBlockedFromRouteAutoUpgrade &&
             sessDraft.draftStatus !== "APPROVED" &&
             sessDraft.draftStatus !== "VERIFIED" &&
             sessDraft.draftStatus !== "SAVING"
@@ -281,23 +303,43 @@ export async function POST(req: Request) {
               classId,
               studentId,
               sessionNumber: stageInfo.sessionNumber,
+              expectedVersion: sessDraft.draftVersion,
+              expectedStatus: sessDraft.draftStatus,
+              expectedApprovedHash: sessDraft.approvedContentHash ?? "",
+              expectedLastVerifiedAt: sessDraft.lastVerifiedAt ?? null,
+              requireExplicitOverwriteForLocked: true,
+              allowOverwriteVerified: false,
               quickTagsJson: JSON.stringify(resolvedQuickTags),
               updateSharedPool: false,
             });
-            sessDraft = savedTagsRes.record;
-            didMutateUnapprovedDraft = true;
+            if (!savedTagsRes.conflict) {
+              sessDraft = savedTagsRes.record;
+              didMutateUnapprovedDraft = true;
+            }
           }
         }
       }
 
-      // If we just upgraded title/tags on an unapproved draft AND caller's expectedVersion matched prior version,
-      // align expectedVersion with the updated draftVersion so SpckCommentGenerator doesn't trigger a false self-conflict!
+      // If we just upgraded title/tags on an unapproved draft AND caller's expectedVersion/status/hash matched prior state,
+      // align them with the updated draft so SpckCommentGenerator doesn't trigger a false self-conflict!
       const effectiveExpectedVersion =
         didMutateUnapprovedDraft &&
         callerExpectedVersion !== undefined &&
         callerExpectedVersion === initialDraftVersionBeforeRouteMutation
           ? sessDraft.draftVersion
           : callerExpectedVersion;
+      const effectiveExpectedStatus =
+        didMutateUnapprovedDraft &&
+        callerExpectedStatus !== undefined &&
+        !isCallerStatusMismatch
+          ? sessDraft.draftStatus
+          : callerExpectedStatus;
+      const effectiveExpectedApprovedHash =
+        didMutateUnapprovedDraft &&
+        callerExpectedApprovedHash !== undefined &&
+        !isCallerHashMismatch
+          ? sessDraft.approvedContentHash ?? ""
+          : callerExpectedApprovedHash;
 
       const resolvedIncludePresentation =
         typeof s?.includePresentation === "boolean"
@@ -321,6 +363,9 @@ export async function POST(req: Request) {
         teacherNote: resolvedTeacherNote,
         includePresentation: resolvedIncludePresentation,
         expectedVersion: effectiveExpectedVersion,
+        expectedStatus: effectiveExpectedStatus,
+        expectedApprovedHash: effectiveExpectedApprovedHash,
+        allowOverwriteVerified: itemAllowOverwriteVerified,
         priorSession12Summary:
           typeof s?.priorSession12Summary === "string"
             ? s.priorSession12Summary

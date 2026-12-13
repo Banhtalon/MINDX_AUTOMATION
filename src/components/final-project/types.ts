@@ -228,6 +228,9 @@ export interface ScannedFolderUIItem {
   hasHtmlFiles?: boolean;
   hasPortalBackup?: boolean;
   isDirty?: boolean;
+  hasVersionConflict?: boolean;
+  conflictServerVersion?: number | null;
+  conflictMessage?: string | null;
 }
 
 export interface Session14CompetencyScoresUI {
@@ -287,6 +290,9 @@ export interface Session14EvalItemUI {
   contentHash: string;
   verifiedAt?: string | null;
   errorMessage?: string | null;
+  hasVersionConflict?: boolean;
+  conflictServerVersion?: number | null;
+  conflictMessage?: string | null;
 }
 
 export interface SpckBannerMessageUI {
@@ -446,6 +452,7 @@ export interface Session14ComboStatusUI {
 
 export interface GenerateSpckAiOptions {
   allowOverwriteVerified?: boolean;
+  allowedOverwriteStudentIds?: string[];
   skipConfirm?: boolean;
   silentBanner?: boolean;
 }
@@ -464,6 +471,7 @@ export interface GenerateSpckAiSummary {
 
 export interface GenerateSession14EvalAiOptions {
   allowOverwriteVerified?: boolean;
+  allowedOverwriteStudentIds?: string[];
   skipConfirm?: boolean;
   silentBanner?: boolean;
 }

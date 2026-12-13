@@ -107,6 +107,17 @@ interface MatrixVersionMeta {
   rawLmsStatus: string | null;
 }
 
+function parseExpectedDraftVersion(
+  obj: Record<string, any> | null | undefined
+): number | undefined {
+  if (!obj || typeof obj !== "object") return undefined;
+  const raw = obj.expectedDraftVersion !== undefined ? obj.expectedDraftVersion : obj.draftVersion;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.floor(raw);
+  }
+  return undefined;
+}
+
 function checkApprovalLmsVersionConflict(
   rec: HomeworkSubmissionRecord,
   reviewedPayload: Record<string, any> | null,
@@ -324,6 +335,10 @@ export async function POST(req: Request) {
             .filter((r) => !otherColSubIds.has(r.submissionId));
           const approvedIds: string[] = [];
           const skippedIds: Array<{ submissionId: string; reason: string }> = [];
+          const draftVersions: Record<string, number> = {};
+          const reviewedList = Array.isArray(body.reviewedSubmissions)
+            ? body.reviewedSubmissions
+            : null;
 
           for (const rec of records) {
             if (
@@ -339,6 +354,12 @@ export async function POST(req: Request) {
               continue;
             }
             const recMatrixMeta = matrixVersionBySubId.get(rec.submissionId);
+            const currentDraftVersion = Number((rec as any)._draftVersion ?? rec.draftVersion ?? 1);
+            const rev = reviewedList
+              ? reviewedList.find(
+                  (x: any) => String(x?.submissionId || "").trim() === rec.submissionId
+                )
+              : null;
             if (
               rec.status === "PENDING_VERIFICATION" &&
               verifyHomeworkContentIntegrity(rec) &&
@@ -356,7 +377,19 @@ export async function POST(req: Request) {
               verifyHomeworkContentIntegrity(rec) &&
               !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
             ) {
+              const revExpectedVerOnApproved = parseExpectedDraftVersion(rev);
+              if (
+                revExpectedVerOnApproved !== undefined &&
+                revExpectedVerOnApproved !== currentDraftVersion
+              ) {
+                skippedIds.push({
+                  submissionId: rec.submissionId,
+                  reason: `[Stale Conflict] Phiên bản bản nháp bài nộp (draftVersion) đã thay đổi ở tab hoặc phiên khác (expected=${revExpectedVerOnApproved}, current=${currentDraftVersion}). Vui lòng tải lại trước khi duyệt.`,
+                });
+                continue;
+              }
               approvedIds.push(rec.submissionId);
+              draftVersions[rec.submissionId] = currentDraftVersion;
               continue;
             }
 
@@ -397,19 +430,22 @@ export async function POST(req: Request) {
               }
             }
 
-            const reviewedList = Array.isArray(body.reviewedSubmissions)
-              ? body.reviewedSubmissions
-              : null;
-            const rev = reviewedList
-              ? reviewedList.find(
-                  (x: any) => String(x?.submissionId || "").trim() === rec.submissionId
-                )
-              : null;
             if (!rev) {
               skippedIds.push({
                 submissionId: rec.submissionId,
                 reason:
                   "[Stale Conflict] Thiếu thông tin phiên bản bài nộp đã xem trên giao diện (reviewedSubmissions).",
+              });
+              continue;
+            }
+            const revExpectedDraftVersion = parseExpectedDraftVersion(rev);
+            if (
+              revExpectedDraftVersion !== undefined &&
+              revExpectedDraftVersion !== currentDraftVersion
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: `[Stale Conflict] Phiên bản bản nháp bài nộp (draftVersion) đã thay đổi ở tab hoặc phiên khác (expected=${revExpectedDraftVersion}, current=${currentDraftVersion}). Vui lòng tải lại trước khi duyệt.`,
               });
               continue;
             }
@@ -588,13 +624,18 @@ export async function POST(req: Request) {
             };
             updated.contentHash = computeHomeworkContentHash(updated);
             homeworkSubmissionRepo.upsert(updated);
+            const savedApproved = homeworkSubmissionRepo.findBySubmissionId(rec.submissionId);
             approvedIds.push(rec.submissionId);
+            draftVersions[rec.submissionId] = Number(
+              (savedApproved as any)?._draftVersion ?? savedApproved?.draftVersion ?? currentDraftVersion + 1
+            );
           }
 
           return {
             approvedCount: approvedIds.length,
             approvedIds,
             skippedIds,
+            draftVersions,
           };
         })
         .immediate();
@@ -819,6 +860,25 @@ export async function POST(req: Request) {
             };
           }
 
+          const expectedManualDraftVer = parseExpectedDraftVersion(body);
+          const currentManualDraftVer = Number(
+            (existing as any)._draftVersion ?? existing.draftVersion ?? 1
+          );
+          if (
+            expectedManualDraftVer !== undefined &&
+            expectedManualDraftVer !== currentManualDraftVer
+          ) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                conflict: true,
+                currentDraftVersion: currentManualDraftVer,
+                error: `[Stale Conflict] Bản nháp bài nộp đã được cập nhật ở tab hoặc phiên khác (expected=${expectedManualDraftVer}, current=${currentManualDraftVer}). Vui lòng tải lại trước khi duyệt.`,
+              },
+            };
+          }
+
           const auditReason =
             typeof body.manualReason === "string" && body.manualReason.trim()
               ? body.manualReason.trim().slice(0, 300)
@@ -874,6 +934,10 @@ export async function POST(req: Request) {
               data: savedManual
                 ? {
                     ...savedManual,
+                    draftVersion: Number(
+                      (savedManual as any)._draftVersion ?? savedManual.draftVersion ?? 1
+                    ),
+                    draftSeq: Number((savedManual as any)._draftSeq ?? 0),
                     submissionVersionToken: computeSubmissionVersionToken(savedManual),
                   }
                 : savedManual,
@@ -888,6 +952,25 @@ export async function POST(req: Request) {
               success: false,
               error:
                 "Bài nộp chưa được tải hoặc chưa có bằng chứng đọc file hợp lệ (thiếu fileHash / parseStatus !== PARSED), không thể duyệt.",
+            },
+          };
+        }
+
+        const expectedSingleDraftVer = parseExpectedDraftVersion(body);
+        const currentSingleDraftVer = Number(
+          (existing as any)._draftVersion ?? existing.draftVersion ?? 1
+        );
+        if (
+          expectedSingleDraftVer !== undefined &&
+          expectedSingleDraftVer !== currentSingleDraftVer
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              conflict: true,
+              currentDraftVersion: currentSingleDraftVer,
+              error: `[Stale Conflict] Bản nháp bài nộp đã được cập nhật ở tab hoặc phiên khác (expected=${expectedSingleDraftVer}, current=${currentSingleDraftVer}). Vui lòng tải lại trước khi duyệt.`,
             },
           };
         }
@@ -1143,6 +1226,8 @@ export async function POST(req: Request) {
             data: saved
               ? {
                   ...saved,
+                  draftVersion: Number((saved as any)._draftVersion ?? saved.draftVersion ?? 1),
+                  draftSeq: Number((saved as any)._draftSeq ?? 0),
                   submissionVersionToken: computeSubmissionVersionToken(saved),
                 }
               : saved,

@@ -116,6 +116,8 @@ export interface SpckGxGamesDeployOptions {
   sourceRelPathOverride?: string;
   /** Optional per-student relative `.yyz`/`.yyp` overrides keyed by studentId */
   sourceRelPathOverridesByStudentId?: Record<string, string>;
+  /** Optional monotonic emergency-stop epoch captured by caller before async pre-steps */
+  expectedStopEpoch?: number;
   /** Optional dependency injection for isolated tests */
   packagerFn?: (opts: {
     studentFolderPath: string;
@@ -126,6 +128,8 @@ export interface SpckGxGamesDeployOptions {
   /** Optional dependency injection for isolated tests */
   apiClient?: GxGamesApiClient;
 }
+
+export type DeployClassGxGamesOptions = SpckGxGamesDeployOptions;
 
 function getCurrentStopEpoch(): number {
   const queueEpoch = taskQueue.getStopEpoch();
@@ -151,9 +155,14 @@ interface EmergencyStopAbortBridge {
   dispose: () => void;
 }
 
-function createEmergencyStopAbortBridge(): EmergencyStopAbortBridge {
+function createEmergencyStopAbortBridge(
+  initialStopEpochOverride?: number
+): EmergencyStopAbortBridge {
   const controller = new AbortController();
-  const startStopEpoch = getCurrentStopEpoch();
+  const startStopEpoch =
+    typeof initialStopEpochOverride === "number" && Number.isFinite(initialStopEpochOverride)
+      ? initialStopEpochOverride
+      : getCurrentStopEpoch();
   let latchedStopped = false;
 
   const triggerAbort = () => {
@@ -177,29 +186,38 @@ function createEmergencyStopAbortBridge(): EmergencyStopAbortBridge {
     return false;
   };
 
-  evaluateStopped();
+  let unsubscribe: (() => void) | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-  const unsubscribe = taskQueue.subscribeStatus((status) => {
-    if (
-      status.isStopped ||
-      status.stopEpoch !== startStopEpoch ||
-      isEmergencyStopped() ||
-      getCurrentStopEpoch() !== startStopEpoch
-    ) {
-      triggerAbort();
-    }
-  });
-  const pollTimer = setInterval(() => {
-    evaluateStopped();
-  }, 25);
-  pollTimer.unref?.();
+  if (!evaluateStopped()) {
+    unsubscribe = taskQueue.subscribeStatus((status) => {
+      if (
+        status.isStopped ||
+        status.stopEpoch !== startStopEpoch ||
+        isEmergencyStopped() ||
+        getCurrentStopEpoch() !== startStopEpoch
+      ) {
+        triggerAbort();
+      }
+    });
+    pollTimer = setInterval(() => {
+      evaluateStopped();
+    }, 25);
+    pollTimer.unref?.();
+  }
 
   const dispose = () => {
-    clearInterval(pollTimer);
-    try {
-      unsubscribe();
-    } catch {
-      // ignore cleanup errors
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (unsubscribe) {
+      try {
+        unsubscribe();
+      } catch {
+        // ignore cleanup errors
+      }
+      unsubscribe = null;
     }
   };
 
@@ -588,7 +606,7 @@ export class SpckGxGamesDeployer {
     // Create a permanently-latched emergency-stop bridge AT THE VERY START of the task
     // (before ANY await, including OAuth token refresh) so Stop -> Resume can never resurrect
     // a cancelled deploy task.
-    const stopBridge = createEmergencyStopAbortBridge();
+    const stopBridge = createEmergencyStopAbortBridge(options.expectedStopEpoch);
 
     try {
       stopBridge.assertNotStopped();
@@ -1013,6 +1031,8 @@ export class SpckGxGamesDeployer {
         gameId: string;
         createdCandidateTitle: string;
         studioId: string;
+        expectedVersion?: string;
+        wasPreviouslyPublished?: boolean;
       }): Promise<{
         checked: boolean;
         gameId?: string;
@@ -1043,21 +1063,33 @@ export class SpckGxGamesDeployer {
             };
           }
           const details = await client.getGameDetails(resolvedGameId, { timeoutMs: 8_000 });
-          const pubEval = evaluateGxPublishState(details);
-          const isPub = pubEval.confirmedPublished
-            ? true
-            : pubEval.explicitlyUnpublished
-            ? false
-            : undefined;
+          const pubEval = evaluateGxPublishState(details, params.expectedVersion);
+          const unverifiedNewVersion = Boolean(
+            pubEval.versionMismatch ||
+              (params.wasPreviouslyPublished && !pubEval.versionConfirmed)
+          );
+          const isPub =
+            pubEval.confirmedPublished && !unverifiedNewVersion
+              ? true
+              : pubEval.explicitlyUnpublished || unverifiedNewVersion
+              ? false
+              : undefined;
+          const reportedVer = pubEval.reportedVersion || details?.version;
           return {
             checked: true,
             gameId: resolvedGameId,
             studioId: details?.studioId || params.studioId,
-            version: details?.version,
+            version: reportedVer,
             published: isPub,
             note: `Đối chiếu từ xa GX.games: gameId=${resolvedGameId}, version=${
-              details?.version || "chưa có"
-            }, published=${isPub === undefined ? "không rõ" : String(isPub)}.`,
+              reportedVer || "chưa có"
+            }, published=${isPub === undefined ? "không rõ" : String(isPub)}${
+              pubEval.versionMismatch && params.expectedVersion
+                ? ` (lệch phiên bản kỳ vọng ${params.expectedVersion})`
+                : params.wasPreviouslyPublished && !pubEval.versionConfirmed
+                ? " (chưa xác minh được phiên bản mới đã xuất bản)"
+                : ""
+            }.`,
           };
         } catch (recErr) {
           if (recErr instanceof GxGamesApiError && recErr.hasCode("game_not_found")) {
@@ -1091,8 +1123,12 @@ export class SpckGxGamesDeployer {
 
         let gameId = "";
         let isReusedExistingGame = false;
+        let existingWasPublished = false;
+        let existingGameVersion = "";
+        let wasPreviouslyPublished = false;
         let createdCandidateTitle = "";
         let remoteMutationStarted = false;
+        let bundleUploaded = false;
         let publishDispatched = false;
         let publishCompleted = false;
         let uploadedVersion = "1.0.0.0";
@@ -1181,11 +1217,22 @@ export class SpckGxGamesDeployer {
               } else {
                 gameId = record.gxGamesGameId;
                 isReusedExistingGame = true;
+                const existingPubState = evaluateGxPublishState(existingDetails);
+                existingWasPublished = existingPubState.confirmedPublished;
+                existingGameVersion =
+                  existingPubState.reportedVersion ||
+                  (typeof existingDetails?.version === "string"
+                    ? existingDetails.version.trim()
+                    : "");
                 if (existingDetails?.title) {
                   effectiveTitle = existingDetails.title;
                 }
                 nextVersion = incrementGxGamesVersion(
-                  existingDetails?.version || record.gxGamesLastVersion
+                  (typeof existingDetails?.version === "string"
+                    ? existingDetails.version.trim()
+                    : "") ||
+                    existingGameVersion ||
+                    record.gxGamesLastVersion
                 );
               }
             } catch (detailErr) {
@@ -1270,6 +1317,13 @@ export class SpckGxGamesDeployer {
             nextVersion = "1.0.0.0";
           }
 
+          wasPreviouslyPublished = Boolean(
+            isReusedExistingGame &&
+              (existingWasPublished ||
+                Boolean(String(record.gxGamesLastVersion || "").trim()) ||
+                Boolean(existingGameVersion))
+          );
+
           // 3. Upload compiled zip bundle (auto-recover once on version_number_too_low)
           activeStage = "UPLOAD_BUNDLE";
           stopBridge.assertNotStopped();
@@ -1283,6 +1337,7 @@ export class SpckGxGamesDeployer {
               packaged.zipFileName,
               reqOpts
             );
+            bundleUploaded = true;
             stopBridge.assertNotStopped();
           } catch (bundleErr) {
             stopBridge.assertNotStopped();
@@ -1312,6 +1367,7 @@ export class SpckGxGamesDeployer {
                 packaged.zipFileName,
                 reqOpts
               );
+              bundleUploaded = true;
               stopBridge.assertNotStopped();
             } else {
               throw bundleErr;
@@ -1412,19 +1468,57 @@ export class SpckGxGamesDeployer {
           stopBridge.assertNotStopped();
           remoteMutationStarted = true;
           publishDispatched = true;
-          const publishRes = await client.publishGame(gameId, reqOpts);
+          const publishRes = await client.publishGame(gameId, reqOpts, uploadedVersion);
           const liveUrl = publishRes.liveUrl;
 
-          // Read-after-Write confirmation when /publish returns an empty/inconclusive body
-          if (!publishRes.confirmedPublished) {
+          // Read-after-Write confirmation whenever /publish is inconclusive, reports a mismatched
+          // version, OR does not confirm the new uploadedVersion on a previously-published game.
+          if (
+            !publishRes.confirmedPublished ||
+            publishRes.versionMismatch ||
+            (wasPreviouslyPublished && !publishRes.versionConfirmed)
+          ) {
             activeStage = "VERIFY_PUBLISH";
             stopBridge.assertNotStopped();
             const verifyDetails = await client.getGameDetails(gameId, reqOpts);
             stopBridge.assertNotStopped();
-            const verifyState = evaluateGxPublishState(verifyDetails);
+            const verifyState = evaluateGxPublishState(verifyDetails, uploadedVersion);
+
+            if (verifyState.explicitlyUnpublished) {
+              throw new GxGamesApiError(
+                `[publish_not_confirmed] GX.games chưa xác nhận trạng thái xuất bản công khai cho game '${gameId}'${
+                  verifyState.rawStatus
+                    ? ` (trạng thái: ${verifyState.rawStatus})`
+                    : verifyDetails?.published === false
+                    ? " (published=false)"
+                    : ""
+                }. Chưa lưu link hoặc dấu vân tay để lần đẩy sau thử lại.`,
+                502,
+                ["publish_not_confirmed"]
+              );
+            }
+
+            if (verifyState.versionMismatch) {
+              throw new GxGamesApiError(
+                `[publish_version_mismatch] GX.games chưa cập nhật phiên bản xuất bản mới cho game '${gameId}': máy chủ vẫn báo phiên bản cũ '${verifyState.reportedVersion}' thay vì '${uploadedVersion}'. Chưa lưu link hoặc dấu vân tay để lần đẩy sau thử lại.`,
+                502,
+                ["publish_version_mismatch", "publish_not_confirmed"]
+              );
+            }
+
+            if (wasPreviouslyPublished && !verifyState.versionConfirmed) {
+              throw new GxGamesApiError(
+                `[publish_version_unverified] GX.games chỉ báo trạng thái xuất bản nhưng không trả về số phiên bản khớp '${uploadedVersion}' cho game đã xuất bản trước đó '${gameId}'${
+                  verifyState.rawStatus ? ` (trạng thái: ${verifyState.rawStatus})` : ""
+                }. Chưa lưu link hoặc dấu vân tay để lần đẩy sau thử lại.`,
+                502,
+                ["publish_version_unverified", "publish_not_confirmed"]
+              );
+            }
+
             if (!verifyState.confirmedPublished) {
               throw new GxGamesApiError(
-                `GX.games chưa xác nhận trạng thái xuất bản công khai cho game '${gameId}'${
+                `[publish_not_confirmed] GX.games chưa xác nhận trạng thái xuất bản công khai cho game '${gameId}'${
                   verifyState.rawStatus
                     ? ` (trạng thái: ${verifyState.rawStatus})`
                     : verifyDetails?.published === false
@@ -1484,6 +1578,10 @@ export class SpckGxGamesDeployer {
                   gameId,
                   createdCandidateTitle,
                   studioId,
+                  ...(bundleUploaded || publishDispatched
+                    ? { expectedVersion: uploadedVersion }
+                    : {}),
+                  wasPreviouslyPublished,
                 })
               : {
                   checked: true,

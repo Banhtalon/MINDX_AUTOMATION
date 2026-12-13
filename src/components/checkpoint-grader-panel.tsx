@@ -84,6 +84,8 @@ interface SubmissionItemDto {
   lmsAttachmentsFingerprint?: string | null;
   lmsSubmissionStatus?: string | null;
   submissionVersionToken?: string;
+  draftVersion?: number;
+  draftSeq?: number;
   taskIndex?: number;
   taskLabel?: string;
   codePreview?: string;
@@ -265,8 +267,35 @@ export default function CheckpointGraderPanel({
   const activeScopeRef = useRef("");
   const loadSeqRef = useRef(0);
   const draftSeqRef = useRef(1);
+  const clientSessionIdRef = useRef<string>(
+    `hw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+  );
+  const latestSubDraftSeqRef = useRef<Record<string, number>>({});
+  const latestKnownDraftVersionRef = useRef<Record<string, number>>({});
   const pendingDraftPromisesRef = useRef<Record<string, Promise<SubmissionItemDto | null>>>({});
   const suppressBlurSaveRef = useRef<Record<string, boolean>>({});
+
+  const syncLoadedDraftMeta = (rows: SubmissionItemDto[]) => {
+    let maxServerDraftSeq = 0;
+    for (const r of rows) {
+      latestKnownDraftVersionRef.current[r.submissionId] =
+        typeof r.draftVersion === "number" &&
+        Number.isFinite(r.draftVersion) &&
+        r.draftVersion >= 1
+          ? Math.floor(r.draftVersion)
+          : 1;
+      if (
+        typeof r.draftSeq === "number" &&
+        Number.isFinite(r.draftSeq) &&
+        r.draftSeq > maxServerDraftSeq
+      ) {
+        maxServerDraftSeq = Math.floor(r.draftSeq);
+      }
+    }
+    if (maxServerDraftSeq > 0) {
+      draftSeqRef.current = Math.max(draftSeqRef.current, maxServerDraftSeq);
+    }
+  };
 
   const currentScopeKey = `${normalizedClass}::${lessonKind}::${sessionNumber}::${activeLessonId}`;
   activeScopeRef.current = currentScopeKey;
@@ -390,6 +419,7 @@ export default function CheckpointGraderPanel({
         const rows: SubmissionItemDto[] = Array.isArray(subJson.data.submissions)
           ? subJson.data.submissions
           : [];
+        syncLoadedDraftMeta(rows);
         setSubmissions(rows);
         setAbsentStudents(
           Array.isArray(subJson.data.absentOrUnsubmittedStudents)
@@ -499,6 +529,8 @@ export default function CheckpointGraderPanel({
     setDirtySubIds({});
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
+    latestSubDraftSeqRef.current = {};
+    latestKnownDraftVersionRef.current = {};
     setIsLoadingData(false);
     setIsGeneratingRubric(false);
     setIsSavingRubric(false);
@@ -699,6 +731,9 @@ export default function CheckpointGraderPanel({
       return sub;
     }
     const existingPending = pendingDraftPromisesRef.current[sub.submissionId];
+    const seq = ++draftSeqRef.current;
+    latestSubDraftSeqRef.current[sub.submissionId] = seq;
+
     const runSave = async (): Promise<SubmissionItemDto | null> => {
       if (existingPending) {
         await existingPending.catch(() => null);
@@ -742,7 +777,8 @@ export default function CheckpointGraderPanel({
           : nextDecisionOverride ?? decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
 
       const shouldIncludeCriteria = nextCriteria !== undefined || sub.criteriaGrades.length > 0;
-      const seq = ++draftSeqRef.current;
+      const expectedDraftVersion =
+        latestKnownDraftVersionRef.current[sub.submissionId] ?? sub.draftVersion ?? 1;
       const draftPayload: Record<string, unknown> = {
         classId: normalizedClass,
         sessionId,
@@ -752,6 +788,8 @@ export default function CheckpointGraderPanel({
         submissionId: sub.submissionId,
         originalFileName: sub.originalFileName,
         ...buildSubmissionVersionPayload(sub),
+        clientSessionId: clientSessionIdRef.current,
+        expectedDraftVersion,
         rubric: rubric || undefined,
         teacherOverrideScore: parsedOverride,
         decision: effectiveDecision,
@@ -770,8 +808,14 @@ export default function CheckpointGraderPanel({
       const json = await res.json().catch(() => null);
       if (activeScopeRef.current !== scopeAtStart) return null;
       if (!res.ok || !json?.success) {
-        if (json?.staleIgnored) {
-          return sub;
+        // If a newer local save from this tab is already queued behind this one,
+        // settle immediately with `null` (never await the newer promise, which awaits this one!)
+        // so the queued save unblocks immediately without circular deadlock or stale banner noise.
+        const hasNewerLocalSave =
+          Boolean(json?.staleIgnored) &&
+          (latestSubDraftSeqRef.current[sub.submissionId] ?? 0) > seq;
+        if (hasNewerLocalSave) {
+          return null;
         }
         setBanner({
           type: "error",
@@ -781,6 +825,15 @@ export default function CheckpointGraderPanel({
       }
 
       const updatedDb = json.data;
+      if (
+        typeof updatedDb?.draftVersion === "number" &&
+        Number.isFinite(updatedDb.draftVersion) &&
+        updatedDb.draftVersion >= 1
+      ) {
+        latestKnownDraftVersionRef.current[sub.submissionId] = Math.floor(
+          updatedDb.draftVersion
+        );
+      }
       let parsedCriteria: CriterionGradeDto[] = sub.criteriaGrades;
       try {
         parsedCriteria = JSON.parse(updatedDb.criteriaGradesJson || "[]");
@@ -1012,6 +1065,8 @@ export default function CheckpointGraderPanel({
           studentId: latest.studentId,
           submissionId: latest.submissionId,
           ...buildSubmissionVersionPayload(latest),
+          expectedDraftVersion:
+            latestKnownDraftVersionRef.current[latest.submissionId] ?? latest.draftVersion ?? 1,
           feedbackHtml: latest.feedbackHtml,
           decision: isCheckpointTarget ? "GRADE" : latest.decision || "GRADE",
           teacherOverrideScore: latest.teacherOverrideScore ?? null,
@@ -1029,6 +1084,15 @@ export default function CheckpointGraderPanel({
         return;
       }
       const updatedData = json.data || {};
+      if (
+        typeof updatedData.draftVersion === "number" &&
+        Number.isFinite(updatedData.draftVersion) &&
+        updatedData.draftVersion >= 1
+      ) {
+        latestKnownDraftVersionRef.current[latest.submissionId] = Math.floor(
+          updatedData.draftVersion
+        );
+      }
       const parsedCriteria = parseCriteriaGradesSafe(
         updatedData.criteriaGradesJson,
         latest.criteriaGrades
@@ -1142,6 +1206,7 @@ export default function CheckpointGraderPanel({
             ? rows.find((r) => r.studentId === sub.studentId)
             : undefined);
         if (refreshedRow) {
+          syncLoadedDraftMeta([refreshedRow]);
           setSubmissions((prev) =>
             prev.map((item) =>
               item.submissionId === sub.submissionId ? refreshedRow : item
@@ -1326,6 +1391,8 @@ export default function CheckpointGraderPanel({
           submissionId: sub.submissionId,
           studentId: sub.studentId,
           ...buildSubmissionVersionPayload(sub),
+          expectedDraftVersion:
+            latestKnownDraftVersionRef.current[sub.submissionId] ?? sub.draftVersion ?? 1,
           manualTeacherGradeOnParseError: true,
           teacherOverrideScore: parsedScore,
           feedbackHtml,
@@ -1347,6 +1414,15 @@ export default function CheckpointGraderPanel({
       }
 
       const updatedData = json.data || {};
+      if (
+        typeof updatedData.draftVersion === "number" &&
+        Number.isFinite(updatedData.draftVersion) &&
+        updatedData.draftVersion >= 1
+      ) {
+        latestKnownDraftVersionRef.current[sub.submissionId] = Math.floor(
+          updatedData.draftVersion
+        );
+      }
       const parsedCriteria = parseCriteriaGradesSafe(
         updatedData.criteriaGradesJson,
         sub.criteriaGrades
@@ -1421,7 +1497,9 @@ export default function CheckpointGraderPanel({
           curDec !== savedDec;
         if (hasDiff) {
           const flushed = await saveDraftForSubmission(s);
-          if (!flushed) return;
+          if (!flushed) {
+            return;
+          }
           nextMap.set(s.submissionId, flushed);
         }
       }
@@ -1438,6 +1516,8 @@ export default function CheckpointGraderPanel({
         .map((s) => ({
           submissionId: s.submissionId,
           ...buildSubmissionVersionPayload(s),
+          expectedDraftVersion:
+            latestKnownDraftVersionRef.current[s.submissionId] ?? s.draftVersion ?? 1,
           feedbackHtml: s.feedbackHtml,
           decision: isCheckpointTarget ? "GRADE" : s.decision || "GRADE",
           teacherOverrideScore: s.teacherOverrideScore ?? null,

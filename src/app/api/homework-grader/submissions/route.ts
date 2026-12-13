@@ -423,6 +423,8 @@ export async function GET(req: Request) {
         lmsSubmittedAt: normAt,
         lmsAttachmentsFingerprint: normFp,
         lmsSubmissionStatus: normLmsStatus,
+        draftVersion: Number((rec as any)._draftVersion ?? rec.draftVersion ?? 1),
+        draftSeq: Number((rec as any)._draftSeq ?? (rec as any).draftSeq ?? 0),
         submissionVersionToken: computeSubmissionVersionToken({
           fileHash: rec.fileHash,
           lmsSubmittedCount: normCount,
@@ -546,6 +548,17 @@ export async function POST(req: Request) {
     const txResult = getDb()
       .transaction(() => {
         const existing = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+        const currentDraftVersion = Number(
+          (existing as any)?._draftVersion ?? existing?.draftVersion ?? 1
+        );
+        const expectedDraftVersion =
+          typeof body.expectedDraftVersion === "number" &&
+          Number.isFinite(body.expectedDraftVersion)
+            ? Math.floor(body.expectedDraftVersion)
+            : undefined;
+        const incomingClientSessionId =
+          typeof body.clientSessionId === "string" ? body.clientSessionId.trim() : "";
+
         if (existing) {
           if (
             existing.classId !== classId ||
@@ -579,6 +592,22 @@ export async function POST(req: Request) {
               payload: {
                 success: false,
                 error: versionConflict,
+              },
+            };
+          }
+
+          // P1-01 CAS: Atomically reject stale tab/session edits using SQLite draftVersion
+          if (
+            expectedDraftVersion !== undefined &&
+            expectedDraftVersion !== currentDraftVersion
+          ) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                conflict: true,
+                currentDraftVersion,
+                error: `[Stale Conflict] Điểm/nhận xét bài nộp đã được cập nhật ở tab hoặc phiên khác (version hiện tại: ${currentDraftVersion}). Vui lòng tải lại trước khi lưu.`,
               },
             };
           }
@@ -774,6 +803,8 @@ export async function POST(req: Request) {
                 preservedPendingVerification: true,
                 data: {
                   ...existing,
+                  draftVersion: currentDraftVersion,
+                  draftSeq: Number((existing as any)._draftSeq ?? 0),
                   submissionVersionToken: computeSubmissionVersionToken(existing),
                 },
               },
@@ -792,11 +823,44 @@ export async function POST(req: Request) {
 
         // Per-field sequence check persisted in SQLite metadata (survives route reload & prevents cross-field loss)
         let nextDraftSeq = (existing as any)?._draftSeq ?? 0;
-        let fieldSeqMap: Record<string, number> = {};
+        let fieldSeqMap: Record<string, number | string> = {};
         try {
-          fieldSeqMap = JSON.parse((existing as any)?._fieldSeqJson || "{}");
+          const parsedMap = JSON.parse((existing as any)?._fieldSeqJson || "{}");
+          if (parsedMap && typeof parsedMap === "object" && !Array.isArray(parsedMap)) {
+            fieldSeqMap = parsedMap;
+          }
         } catch {
           fieldSeqMap = {};
+        }
+        const storedClientSessionId =
+          typeof fieldSeqMap.__clientSessionId === "string"
+            ? fieldSeqMap.__clientSessionId.trim()
+            : "";
+
+        const isCrossClientSession = Boolean(
+          existing &&
+            incomingClientSessionId &&
+            storedClientSessionId &&
+            incomingClientSessionId !== storedClientSessionId
+        );
+        if (isCrossClientSession) {
+          // MANDATORY P1-01: NEVER reset draftSeq / fieldSeqMap just because clientSessionId changed!
+          // Require explicit matching expectedDraftVersion proving the caller read the latest SQLite draftVersion.
+          if (
+            expectedDraftVersion === undefined ||
+            expectedDraftVersion !== currentDraftVersion
+          ) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                conflict: true,
+                currentDraftVersion,
+                error: `[Stale Conflict] Điểm/nhận xét bài nộp đã được cập nhật ở tab hoặc phiên khác (version hiện tại: ${currentDraftVersion}). Vui lòng tải lại trước khi lưu.`,
+              },
+            };
+          }
+          fieldSeqMap = { __clientSessionId: incomingClientSessionId };
         }
 
         if (typeof body.draftSeq === "number" && Number.isFinite(body.draftSeq)) {
@@ -817,25 +881,53 @@ export async function POST(req: Request) {
             touchedFields.push("_default");
           }
 
-          for (const f of touchedFields) {
-            const prevFieldSeq = fieldSeqMap[f] ?? 0;
-            if (body.draftSeq <= prevFieldSeq) {
-              return {
-                httpStatus: 409,
-                payload: {
-                  success: false,
-                  staleIgnored: true,
-                  error:
-                    "[Stale Conflict] Yêu cầu lưu nháp cũ đến sau bản mới hơn đã bị bỏ qua để tránh ghi đè.",
-                },
-              };
+          if (isCrossClientSession) {
+            // Verified expectedDraftVersion === currentDraftVersion above
+            for (const f of touchedFields) {
+              fieldSeqMap[f] = body.draftSeq;
             }
-          }
+            nextDraftSeq = body.draftSeq;
+          } else if (
+            incomingClientSessionId &&
+            !storedClientSessionId &&
+            expectedDraftVersion !== undefined &&
+            expectedDraftVersion === currentDraftVersion
+          ) {
+            // First save from new UI on a legacy row without __clientSessionId (verified against currentDraftVersion)
+            fieldSeqMap = { __clientSessionId: incomingClientSessionId };
+            for (const f of touchedFields) {
+              fieldSeqMap[f] = body.draftSeq;
+            }
+            nextDraftSeq = body.draftSeq;
+          } else {
+            for (const f of touchedFields) {
+              const rawPrev = fieldSeqMap[f];
+              const prevFieldSeq =
+                typeof rawPrev === "number" && Number.isFinite(rawPrev) ? rawPrev : 0;
+              if (body.draftSeq <= prevFieldSeq) {
+                return {
+                  httpStatus: 409,
+                  payload: {
+                    success: false,
+                    staleIgnored: true,
+                    currentDraftVersion,
+                    error:
+                      "[Stale Conflict] Yêu cầu lưu nháp cũ đến sau bản mới hơn đã bị bỏ qua để tránh ghi đè.",
+                  },
+                };
+              }
+            }
 
-          for (const f of touchedFields) {
-            fieldSeqMap[f] = body.draftSeq;
+            if (incomingClientSessionId) {
+              fieldSeqMap.__clientSessionId = incomingClientSessionId;
+            }
+            for (const f of touchedFields) {
+              fieldSeqMap[f] = body.draftSeq;
+            }
+            nextDraftSeq = Math.max(nextDraftSeq, body.draftSeq);
           }
-          nextDraftSeq = Math.max(nextDraftSeq, body.draftSeq);
+        } else if (incomingClientSessionId && !storedClientSessionId) {
+          fieldSeqMap.__clientSessionId = incomingClientSessionId;
         }
 
         const hasVerifiedFile = Boolean(
@@ -923,6 +1015,8 @@ export async function POST(req: Request) {
             data: saved
               ? {
                   ...saved,
+                  draftVersion: Number((saved as any)._draftVersion ?? saved.draftVersion ?? 1),
+                  draftSeq: Number((saved as any)._draftSeq ?? 0),
                   submissionVersionToken: computeSubmissionVersionToken(saved),
                 }
               : saved,

@@ -88,6 +88,9 @@ export interface SpckStudentCommentInput {
   teacherNote?: string;
   includePresentation?: boolean;
   expectedVersion?: number;
+  allowOverwriteVerified?: boolean;
+  expectedStatus?: string;
+  expectedApprovedHash?: string;
   priorSession12Summary?: string;
 }
 
@@ -1912,73 +1915,117 @@ export class SpckCommentGenerator {
         item.expectedVersion !== undefined && Number.isFinite(item.expectedVersion)
           ? Number(item.expectedVersion)
           : undefined;
+      const callerExpectedStatus =
+        item.expectedStatus !== undefined ? String(item.expectedStatus) : undefined;
+      const callerExpectedApprovedHash =
+        item.expectedApprovedHash !== undefined
+          ? String(item.expectedApprovedHash)
+          : undefined;
+      // P1-08 MANDATORY: Strict per-student overwrite authorization — NEVER fallback to batch-level context.allowOverwriteVerified!
+      const itemCanOverwriteLocked = item.allowOverwriteVerified === true;
 
-      // P1-01: Reject stale caller expectedVersion BEFORE calling Gemini (matches Session 14 Eval F05)
+      const buildPreCallStaleResult = (
+        skippedBecauseVerified: boolean,
+        errorMessage: string
+      ): GeneratedSpckCommentResult => {
+        const preservedComment =
+          initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
+        return {
+          studentId: item.studentId,
+          fullName: item.fullName,
+          sessionNumber: stageInfo.sessionNumber,
+          stageNumber: stageInfo.stageNumber,
+          stageCode: stageInfo.stageCode,
+          status: "WAITING_APPROVAL",
+          attitudeSummary: "",
+          productAndDesignEvaluation: "",
+          technicalApplicationEvaluation: "",
+          presentationEvaluation: "",
+          formattedTeacherComment: preservedComment,
+          hasPresentationEvidence: false,
+          anonymizedToken: anonymousToken,
+          staleIgnored: true,
+          skippedBecauseVerified,
+          preservedExistingComment: Boolean(preservedComment),
+          draftVersion: initialSessionVersion,
+          errorMessage,
+        };
+      };
+
+      // P1-01 / P1-08: Reject stale caller expectedVersion BEFORE calling Gemini (0 Gemini calls)
       if (
         callerExpectedVersion !== undefined &&
         callerExpectedVersion > 0 &&
         callerExpectedVersion !== initialSessionVersion
       ) {
-        const preservedComment =
-          initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
-        results.push({
-          studentId: item.studentId,
-          fullName: item.fullName,
-          sessionNumber: stageInfo.sessionNumber,
-          stageNumber: stageInfo.stageNumber,
-          stageCode: stageInfo.stageCode,
-          status: "WAITING_APPROVAL",
-          attitudeSummary: "",
-          productAndDesignEvaluation: "",
-          technicalApplicationEvaluation: "",
-          presentationEvaluation: "",
-          formattedTeacherComment: preservedComment,
-          hasPresentationEvidence: false,
-          anonymizedToken: anonymousToken,
-          staleIgnored: true,
-          skippedBecauseVerified: false,
-          preservedExistingComment: Boolean(preservedComment),
-          draftVersion: initialSessionVersion,
-          errorMessage: `Phiên bản bản nháp SPCK Buổi ${stageInfo.sessionNumber} của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${callerExpectedVersion}, current=${initialSessionVersion}). Giữ nguyên bản hiện tại.`,
-        });
+        results.push(
+          buildPreCallStaleResult(
+            false,
+            `Phiên bản bản nháp SPCK Buổi ${stageInfo.sessionNumber} của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${callerExpectedVersion}, current=${initialSessionVersion}). Giữ nguyên bản hiện tại.`
+          )
+        );
         continue;
       }
 
-      const allowOverwriteVerified = context.allowOverwriteVerified === true;
-      const isSavingLocked = initialSessionStatus === "SAVING";
-      const isVerifiedOrApprovedLocked =
-        !allowOverwriteVerified &&
-        (initialSessionStatus === "APPROVED" || initialSessionStatus === "VERIFIED");
-
-      // F01: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / SAVING session row
-      // (unless teacher explicitly opts in via allowOverwriteVerified for APPROVED/VERIFIED; SAVING is ALWAYS locked).
-      // Historical `lastVerifiedAt` alone must NOT block rows whose current draftStatus is already demoted (e.g. WAITING_APPROVAL/DRAFT).
-      if (isSavingLocked || isVerifiedOrApprovedLocked) {
-        const preservedComment =
-          initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
-        results.push({
-          studentId: item.studentId,
-          fullName: item.fullName,
-          sessionNumber: stageInfo.sessionNumber,
-          stageNumber: stageInfo.stageNumber,
-          stageCode: stageInfo.stageCode,
-          status: "WAITING_APPROVAL",
-          attitudeSummary: "",
-          productAndDesignEvaluation: "",
-          technicalApplicationEvaluation: "",
-          presentationEvaluation: "",
-          formattedTeacherComment: preservedComment,
-          hasPresentationEvidence: false,
-          anonymizedToken: anonymousToken,
-          staleIgnored: true,
-          skippedBecauseVerified: isVerifiedOrApprovedLocked,
-          preservedExistingComment: Boolean(preservedComment),
-          draftVersion: initialSessionVersion,
-          errorMessage: isVerifiedOrApprovedLocked
-            ? `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt hoặc nộp lên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
-            : `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đang trong quá trình lưu/nộp lên LMS (SAVING).`,
-        });
+      // P1-08: Reject stale caller expectedStatus BEFORE calling Gemini (e.g. another tab approved it while waiting in queue)
+      if (
+        callerExpectedStatus !== undefined &&
+        callerExpectedStatus !== initialSessionStatus
+      ) {
+        results.push(
+          buildPreCallStaleResult(
+            false,
+            `Trạng thái bản nháp SPCK Buổi ${stageInfo.sessionNumber} của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${callerExpectedStatus}, current=${initialSessionStatus}). Giữ nguyên bản hiện tại.`
+          )
+        );
         continue;
+      }
+
+      // P1-08: Reject stale caller expectedApprovedHash BEFORE calling Gemini
+      if (
+        callerExpectedApprovedHash !== undefined &&
+        callerExpectedApprovedHash !== initialApprovedHash
+      ) {
+        results.push(
+          buildPreCallStaleResult(
+            false,
+            `Mã băm đã duyệt của SPCK Buổi ${stageInfo.sessionNumber} (học viên ${item.studentId}) đã thay đổi trước khi gọi AI. Giữ nguyên bản hiện tại.`
+          )
+        );
+        continue;
+      }
+
+      // SAVING is ALWAYS locked (0 Gemini calls)
+      if (initialSessionStatus === "SAVING") {
+        results.push(
+          buildPreCallStaleResult(
+            false,
+            `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đang trong quá trình lưu/nộp lên LMS (SAVING).`
+          )
+        );
+        continue;
+      }
+
+      // F01 / P1-08: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED session row
+      // unless per-student `item.allowOverwriteVerified === true` (NO batch-level fallback!).
+      // Historical `lastVerifiedAt` alone must NOT block rows whose current draftStatus is already demoted (e.g. WAITING_APPROVAL/DRAFT).
+      if (
+        initialSessionStatus === "APPROVED" ||
+        initialSessionStatus === "VERIFIED"
+      ) {
+        if (!itemCanOverwriteLocked) {
+          const callerExpectedUnlocked =
+            callerExpectedStatus !== undefined &&
+            callerExpectedStatus !== "APPROVED" &&
+            callerExpectedStatus !== "VERIFIED";
+          results.push(
+            buildPreCallStaleResult(
+              !callerExpectedUnlocked,
+              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt hoặc nộp lên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
+            )
+          );
+          continue;
+        }
       }
 
       // RULE 5 ANTI-HALLUCINATION GUARDRAIL:
@@ -2630,7 +2677,7 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
         const currentRowDigest = currentDbRow ? computeSpckContentHash(currentDbRow) : "";
 
         const sessionStatusLockedAfterAi = currentSessionRow
-          ? allowOverwriteVerified
+          ? itemCanOverwriteLocked
             ? currentSessionRow.draftStatus !== initialSessionStatus &&
               (currentSessionRow.draftStatus === "APPROVED" ||
                 currentSessionRow.draftStatus === "VERIFIED")
@@ -2642,6 +2689,7 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           currentSessionRow &&
           (currentSessionRow.draftStatus === "SAVING" ||
             sessionStatusLockedAfterAi ||
+            currentSessionRow.draftStatus !== initialSessionStatus ||
             (currentSessionRow.lastVerifiedAt ?? null) !== initialLastVerifiedAt ||
             (currentSessionRow.approvedContentHash ?? "") !== initialApprovedHash ||
             currentSessionRow.draftVersion !== initialSessionVersion ||
@@ -2678,7 +2726,11 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
             anonymizedToken: anonymousToken,
             outboundPromptSample: prompt,
             staleIgnored: true,
+            skippedBecauseVerified: false,
+            preservedExistingComment: true,
             draftVersion: currentSessionRow?.draftVersion ?? initialSessionVersion,
+            errorMessage:
+              "Bản nháp SPCK đã được chỉnh sửa hoặc duyệt trong lúc chờ AI phản hồi. Giữ nguyên bản hiện tại.",
           });
           continue;
         }
@@ -2698,6 +2750,11 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           studentId: item.studentId,
           sessionNumber: stageInfo.sessionNumber,
           expectedVersion: initialSessionVersion,
+          expectedStatus: initialSessionStatus,
+          expectedApprovedHash: initialApprovedHash,
+          expectedLastVerifiedAt: initialLastVerifiedAt,
+          requireExplicitOverwriteForLocked: true,
+          allowOverwriteVerified: itemCanOverwriteLocked,
           ...(aiUpgradedModelCTitle ? { projectTitle: aiUpgradedModelCTitle } : {}),
           ...(aiUpgradedModelCTitle
             ? { updateSharedPool: sharedTitleNeedsAiUpgrade }
@@ -2726,6 +2783,14 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           anonymizedToken: anonymousToken,
           outboundPromptSample: prompt,
           staleIgnored: savedDraft.conflict === true,
+          ...(savedDraft.conflict === true
+            ? {
+                skippedBecauseVerified: false,
+                preservedExistingComment: true,
+                errorMessage:
+                  "Phát hiện xung đột phiên bản/trạng thái khi lưu kết quả AI. Giữ nguyên bản hiện tại.",
+              }
+            : {}),
           upgradedProjectTitle:
             !savedDraft.conflict && aiUpgradedModelCTitle ? aiUpgradedModelCTitle : undefined,
           draftVersion: savedDraft.record.draftVersion,

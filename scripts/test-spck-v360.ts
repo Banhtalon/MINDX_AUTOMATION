@@ -2606,17 +2606,33 @@ async function runTests() {
           1,
           `[GI34-UI] Khi bấm OK cũng chỉ hỏi confirm ĐÚNG 1 lần, thực tế: ${giOkState.confirms.length}`
         );
+        const spckOkCall = giOkState.calls.find((c: any) => c.path === "/api/spck/generate-ai");
+        const evalOkCall = giOkState.calls.find(
+          (c: any) => c.path === "/api/spck/session14-eval/generate-ai"
+        );
         assert.strictEqual(
-          giOkState.calls.find((c: any) => c.path === "/api/spck/generate-ai")?.body
-            ?.allowOverwriteVerified,
+          spckOkCall?.body?.allowOverwriteVerified,
           true,
           "[GI34-UI] Bấm OK phải gửi allowOverwriteVerified: true tới /api/spck/generate-ai!"
         );
         assert.strictEqual(
-          giOkState.calls.find((c: any) => c.path === "/api/spck/session14-eval/generate-ai")?.body
-            ?.allowOverwriteVerified,
+          evalOkCall?.body?.allowOverwriteVerified,
           true,
           "[GI34-UI] Bấm OK phải gửi allowOverwriteVerified: true tới /api/spck/session14-eval/generate-ai!"
+        );
+        assert.strictEqual(
+          (spckOkCall?.body?.students || []).every(
+            (s: any) => (s.studentId === "S1" || s.studentId === "S2") ? s.allowOverwriteVerified === true : s.allowOverwriteVerified === false
+          ),
+          true,
+          "[P1-08] Bấm OK phải cấp allowOverwriteVerified theo từng học viên đã xác nhận ở thời điểm bấm OK!"
+        );
+        assert.strictEqual(
+          (evalOkCall?.body?.students || []).every(
+            (s: any) => (s.studentId === "S1" || s.studentId === "S2") ? s.allowOverwriteVerified === true : s.allowOverwriteVerified === false
+          ),
+          true,
+          "[P1-08] Bấm OK phải cấp allowOverwriteVerified theo từng học viên cho Session 14 eval (S3_MISS chưa duyệt phải = false)!"
         );
 
         // --- Switch to Buổi 12 (`60%`, milestoneTaskCount=3) & Buổi 13 (`80%`, milestoneTaskCount=4) ---
