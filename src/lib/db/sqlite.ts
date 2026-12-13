@@ -4216,27 +4216,85 @@ export const spckSessionRepo = {
       )?.fullName ||
       "";
 
-    const baseTitle = stripSpckSessionSuffix(shared?.baseProjectTitle || shared?.projectTitle || "");
+    // Only reuse shared.teacherComment if no session rows exist at all and shared.teacherComment was already saved before v2.7.0
+    const existingSessionsBySlot = this.findByStudent(classId, studentId);
+    const existingSessionNumbers = Object.keys(existingSessionsBySlot)
+      .map((k) => Number(k))
+      .filter((n) => Number.isFinite(n));
+    const anyExistingSessions = existingSessionNumbers.length > 0;
+    const priorSessionNumbers = existingSessionNumbers
+      .filter((n) => n < stageInfo.sessionNumber)
+      .sort((a, b) => b - a);
+    const laterSessionNumbers = existingSessionNumbers.filter(
+      (n) => n > stageInfo.sessionNumber
+    );
+
+    // [P1-R1] Only inherit resources forward (12 -> 13 -> 14) or for pure legacy students
+    // with 0 existing session rows. NEVER clone backwards from a later session (e.g. S14 -> S12).
+    // When both prior and later sessions exist (e.g. S12 & S14 while initializing S13), inherit
+    // strictly from the latest prior session row rather than `shared` (which may mirror S14).
+    const canInheritResources = !anyExistingSessions || priorSessionNumbers.length > 0;
+    const latestPriorRow =
+      priorSessionNumbers.length > 0
+        ? existingSessionsBySlot[String(priorSessionNumbers[0]) as "12" | "13" | "14"]
+        : undefined;
+    const inheritanceSource = !canInheritResources
+      ? undefined
+      : anyExistingSessions && laterSessionNumbers.length > 0 && latestPriorRow
+        ? latestPriorRow
+        : shared || latestPriorRow;
+
+    const candidateFolderPath = inheritanceSource?.localFolderPath || "";
+    const candidateFolderKey = normalizeSpckFolderKey(candidateFolderPath);
+
+    // Even when inheriting forward or from legacy `shared`, never create a ghost duplicate owner
+    // if ANOTHER student already owns this folder at `stageInfo.sessionNumber` in `spck_session_submissions`.
+    let folderOwnedByOtherAtSession = false;
+    if (candidateFolderKey) {
+      const sameSessionRows = db
+        .prepare(
+          `SELECT studentId, localFolderPath
+           FROM spck_session_submissions
+           WHERE classId = ? AND sessionNumber = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+        )
+        .all(classId, stageInfo.sessionNumber, studentId) as Array<{
+        studentId: string;
+        localFolderPath: string;
+      }>;
+      folderOwnedByOtherAtSession = sameSessionRows.some(
+        (row) => normalizeSpckFolderKey(row.localFolderPath) === candidateFolderKey
+      );
+    }
+
+    const shouldInherit = Boolean(inheritanceSource) && !folderOwnedByOtherAtSession;
+
+    const baseTitle = shouldInherit
+      ? stripSpckSessionSuffix(
+          (inheritanceSource && "baseProjectTitle" in inheritanceSource
+            ? inheritanceSource.baseProjectTitle
+            : "") ||
+            inheritanceSource?.projectTitle ||
+            ""
+        )
+      : "";
     const formattedTitle = formatSpckSessionTitle(
       baseTitle,
       stageInfo.sessionNumber,
       student
     );
 
-    // Check if there is a previous session (e.g., Session 12 when initializing Session 13, or Session 13/12 when initializing Session 14)
-    // to inherit shared resources while keeping comment empty for the new session.
-    const folderPath = shared?.localFolderPath || "";
-    const isConfirmed = shared?.isConfirmedByTeacher ?? 0;
-    const thumbPath = shared?.thumbnailPath || "";
-    const screensJson = shared?.screenshotsJson || "[]";
-    const attachJson = shared?.attachmentsJson || "[]";
-    const ytJson = shared?.youtubeUrlsJson || "[]";
-    const linksJson = shared?.relatedLinksJson || "[]";
+    const folderPath = shouldInherit ? candidateFolderPath : "";
+    const isConfirmed = shouldInherit ? (inheritanceSource?.isConfirmedByTeacher ?? 0) : 0;
+    const thumbPath = shouldInherit ? (inheritanceSource?.thumbnailPath || "") : "";
+    const screensJson = shouldInherit ? (inheritanceSource?.screenshotsJson || "[]") : "[]";
+    const attachJson = shouldInherit ? (inheritanceSource?.attachmentsJson || "[]") : "[]";
+    const ytJson = shouldInherit ? (inheritanceSource?.youtubeUrlsJson || "[]") : "[]";
+    const linksJson = shouldInherit ? (inheritanceSource?.relatedLinksJson || "[]") : "[]";
 
-    // Only reuse shared.teacherComment if no session rows exist at all and shared.teacherComment was already saved before v2.7.0
-    const existingSessionsBySlot = this.findByStudent(classId, studentId);
-    const anyExistingSessions = Object.keys(existingSessionsBySlot).length > 0;
-    const initialComment = !anyExistingSessions && shared?.teacherComment ? shared.teacherComment : "";
+    const initialComment =
+      !anyExistingSessions && !folderOwnedByOtherAtSession && shared?.teacherComment
+        ? shared.teacherComment
+        : "";
 
     // Inherit Quick Tags from the most recent prior SPCK session (13 inherits from 12; 14 inherits from 13 or 12)
     let inheritedQuickTagsJson = "[]";

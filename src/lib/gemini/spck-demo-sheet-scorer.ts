@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import AdmZip from "adm-zip";
 import { anonymizeSpckText, deAnonymizeSpckText } from "../ai/pii-anonymizer";
-import { spckUploadRepo, studentRepo } from "../db/sqlite";
+import { getDb, spckUploadRepo, studentRepo } from "../db/sqlite";
 import { parseSubmissionFile } from "../file-parsers";
 import {
   parseSharedStringsXml,
@@ -577,6 +577,13 @@ function walkStudentFilesSafe(
   return { codeAndDocFiles, imageFiles, videoFiles };
 }
 
+export interface DemoSessionFolderBinding {
+  studentId: string;
+  sessionNumber?: number;
+  localFolderPath?: string | null;
+  isConfirmedByTeacher?: number | boolean | null;
+}
+
 export interface ClassDemoStudentFolderMapParams {
   studentTabs: Array<{ studentId: string; fullName: string }>;
   allClassStudents?: Array<{ studentId: string; fullName: string; isActive?: number }>;
@@ -585,6 +592,7 @@ export interface ClassDemoStudentFolderMapParams {
     localFolderPath?: string | null;
     isConfirmedByTeacher?: number | boolean | null;
   }>;
+  sessionFolderBindings?: DemoSessionFolderBinding[];
   dbByStudentId?: Map<
     string,
     {
@@ -617,15 +625,18 @@ function resolveValidatedLocalDirectory(
 }
 
 /**
- * Collects normalized directory keys claimed by >= 2 teacher-confirmed DB rows (`isConfirmedByTeacher === 1`).
- * Such contested directories MUST NEVER be assigned or leak stale attachments/screenshots/links into any student.
+ * Collects normalized directory keys claimed by >= 2 distinct students across teacher-confirmed
+ * `spck_uploads` rows and `spck_session_submissions` rows (`isConfirmedByTeacher === 1`).
+ * Such contested directories MUST NEVER be assigned or leak stale attachments/screenshots/links into any student,
+ * while a single student holding different folders across sessions remains valid and uncontested.
  */
 export function collectContestedConfirmedDbFolderKeys(
   dbRecords?: Array<{
     studentId: string;
     localFolderPath?: string | null;
     isConfirmedByTeacher?: number | boolean | null;
-  }>
+  }>,
+  sessionFolderBindings?: DemoSessionFolderBinding[]
 ): Set<string> {
   const uniqueByStudent = new Map<
     string,
@@ -636,16 +647,30 @@ export function collectContestedConfirmedDbFolderKeys(
       uniqueByStudent.set(rec.studentId, rec);
     }
   }
-  const claimCountByKey = new Map<string, number>();
-  for (const rec of uniqueByStudent.values()) {
+  const claimantsByKey = new Map<string, Set<string>>();
+  const recordClaimant = (studentId: string, key: string) => {
+    let set = claimantsByKey.get(key);
+    if (!set) {
+      set = new Set<string>();
+      claimantsByKey.set(key, set);
+    }
+    set.add(studentId);
+  };
+  for (const [studentId, rec] of uniqueByStudent.entries()) {
     if (Number(rec.isConfirmedByTeacher) !== 1) continue;
     const validated = resolveValidatedLocalDirectory(rec.localFolderPath);
     if (!validated) continue;
-    claimCountByKey.set(validated.key, (claimCountByKey.get(validated.key) || 0) + 1);
+    recordClaimant(studentId, validated.key);
+  }
+  for (const sessRec of sessionFolderBindings || []) {
+    if (!sessRec?.studentId || Number(sessRec.isConfirmedByTeacher) !== 1) continue;
+    const validated = resolveValidatedLocalDirectory(sessRec.localFolderPath);
+    if (!validated) continue;
+    recordClaimant(sessRec.studentId, validated.key);
   }
   const contested = new Set<string>();
-  for (const [key, count] of claimCountByKey.entries()) {
-    if (count >= 2) {
+  for (const [key, claimants] of claimantsByKey.entries()) {
+    if (claimants.size >= 2) {
       contested.add(key);
     }
   }
@@ -891,7 +916,17 @@ export function buildClassDemoStudentFolderMap(
   }
 
   // Pass 1: Collect strictly teacher-confirmed DB folders and detect anomalous shared claims
+  // across BOTH `spck_uploads` and per-session `spck_session_submissions` bindings.
   const dbClaimsByKey = new Map<string, Array<{ studentId: string; safePath: string }>>();
+  const allConfirmedClaimantsByKey = new Map<string, Set<string>>();
+  const addConfirmedClaimant = (folderKey: string, studentId: string) => {
+    let set = allConfirmedClaimantsByKey.get(folderKey);
+    if (!set) {
+      set = new Set<string>();
+      allConfirmedClaimantsByKey.set(folderKey, set);
+    }
+    set.add(studentId);
+  };
   for (const [studentId, rec] of unifiedDbRecords.entries()) {
     if (Number(rec.isConfirmedByTeacher) !== 1) continue;
     const validated = resolveValidatedLocalDirectory(rec.localFolderPath);
@@ -899,21 +934,32 @@ export function buildClassDemoStudentFolderMap(
     const list = dbClaimsByKey.get(validated.key) || [];
     list.push({ studentId, safePath: validated.safePath });
     dbClaimsByKey.set(validated.key, list);
+    addConfirmedClaimant(validated.key, studentId);
   }
 
   const claimedFolderKeys = new Set<string>();
+  for (const sessRec of params.sessionFolderBindings || []) {
+    if (!sessRec?.studentId || Number(sessRec.isConfirmedByTeacher) !== 1) continue;
+    const validated = resolveValidatedLocalDirectory(sessRec.localFolderPath);
+    if (!validated) continue;
+    claimedFolderKeys.add(validated.key);
+    addConfirmedClaimant(validated.key, sessRec.studentId);
+  }
+
   const dbConfirmedStudentIds = new Set<string>();
   for (const [folderKey, claimants] of dbClaimsByKey.entries()) {
     // Always mark folderKey claimed so Pass 2 never hands out a DB-claimed or contested folder
     claimedFolderKeys.add(folderKey);
-    if (claimants.length === 1) {
+    const allClaimants = allConfirmedClaimantsByKey.get(folderKey);
+    const isContestedAcrossSessions = Boolean(allClaimants && allClaimants.size >= 2);
+    if (!isContestedAcrossSessions && claimants.length === 1) {
       const { studentId, safePath } = claimants[0];
       dbConfirmedStudentIds.add(studentId);
       if (folderByStudentId.has(studentId)) {
         folderByStudentId.set(studentId, safePath);
       }
     }
-    // If claimants.length >= 2: anomalous duplicate DB claim -> fail-closed (do not share)
+    // If claimants.length >= 2 or contested across sessions: fail-closed (do not share)
   }
 
   // Pass 2: Unclaimed non-symlink subdirectories of localClassFolderPath -> strict 100% autoConfirmed only
@@ -1487,11 +1533,28 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
-  const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(dbRows);
+  let sessionFolderBindings: DemoSessionFolderBinding[] = [];
+  try {
+    sessionFolderBindings = getDb()
+      .prepare(
+        `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
+         FROM spck_session_submissions
+         WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+      )
+      .all(normalizedClassId) as DemoSessionFolderBinding[];
+  } catch {
+    sessionFolderBindings = [];
+  }
+
+  const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(
+    dbRows,
+    sessionFolderBindings
+  );
   const studentFolderMap = buildClassDemoStudentFolderMap({
     studentTabs: params.studentTabs,
     allClassStudents: allClassDbStudents,
     dbRecords: dbRows,
+    sessionFolderBindings,
     localClassFolderPath: params.localClassFolderPath,
   });
   const allClassSubdirKeys = collectClassSubdirectoryKeys(params.localClassFolderPath);
@@ -1518,8 +1581,8 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       (folderPath ? resolveValidatedLocalDirectory(folderPath) : null);
 
     // Build strict per-student forbidden directory set:
-    //   1) contested confirmed folders
-    //   2) any other student's assigned or DB-recorded folder
+    //   1) contested confirmed folders (across both `spck_uploads` and `spck_session_submissions`)
+    //   2) any other student's assigned, `spck_uploads`, or `spck_session_submissions` folder
     //   3) any subdirectory of localClassFolderPath that is NOT this student's exclusively assigned folder
     const forbiddenDirKeys = new Set<string>(contestedFolderKeys);
     for (const [otherStuId, otherDir] of validatedAssignedDirByStudent.entries()) {
@@ -1530,6 +1593,13 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     for (const otherDbRow of dbRows) {
       if (!otherDbRow || otherDbRow.studentId === stu.studentId) continue;
       const otherValidated = resolveValidatedLocalDirectory(otherDbRow.localFolderPath);
+      if (otherValidated) {
+        forbiddenDirKeys.add(otherValidated.key);
+      }
+    }
+    for (const otherSessRow of sessionFolderBindings) {
+      if (!otherSessRow || otherSessRow.studentId === stu.studentId) continue;
+      const otherValidated = resolveValidatedLocalDirectory(otherSessRow.localFolderPath);
       if (otherValidated) {
         forbiddenDirKeys.add(otherValidated.key);
       }

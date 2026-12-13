@@ -89,6 +89,7 @@ export interface SpckStudentCommentInput {
   includePresentation?: boolean;
   expectedVersion?: number;
   allowOverwriteVerified?: boolean;
+  allowOverwritePendingVerification?: boolean;
   expectedStatus?: string;
   expectedApprovedHash?: string;
   priorSession12Summary?: string;
@@ -2006,13 +2007,31 @@ export class SpckCommentGenerator {
         continue;
       }
 
-      // F01 / P1-08: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / PENDING_VERIFICATION session row
+      // B9: PENDING_VERIFICATION is strictly locked out of general allowOverwriteVerified (requires separate explicit flag).
+      const itemCanOverwritePending = item.allowOverwritePendingVerification === true;
+      if (initialSessionStatus === "PENDING_VERIFICATION") {
+        if (!itemCanOverwritePending) {
+          const callerExpectedUnlocked =
+            callerExpectedStatus !== undefined &&
+            callerExpectedStatus !== "APPROVED" &&
+            callerExpectedStatus !== "VERIFIED" &&
+            callerExpectedStatus !== "PENDING_VERIFICATION";
+          results.push(
+            buildPreCallStaleResult(
+              !callerExpectedUnlocked,
+              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đang chờ đối chiếu trên LMS (PENDING_VERIFICATION — trần 20 bản ghi). Giữ nguyên bản hiện tại, không mở khóa bằng tùy chọn ghi đè chung.`
+            )
+          );
+          continue;
+        }
+      }
+
+      // F01 / P1-08: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED session row
       // unless per-student `item.allowOverwriteVerified === true` (NO batch-level fallback!).
       // Historical `lastVerifiedAt` alone must NOT block rows whose current draftStatus is already demoted (e.g. WAITING_APPROVAL/DRAFT).
       if (
         initialSessionStatus === "APPROVED" ||
-        initialSessionStatus === "VERIFIED" ||
-        initialSessionStatus === "PENDING_VERIFICATION"
+        initialSessionStatus === "VERIFIED"
       ) {
         if (!itemCanOverwriteLocked) {
           const callerExpectedUnlocked =
@@ -2023,7 +2042,7 @@ export class SpckCommentGenerator {
           results.push(
             buildPreCallStaleResult(
               !callerExpectedUnlocked,
-              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt, đã nộp hoặc đang chờ đối chiếu trên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
+              `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt hoặc nộp lên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
             )
           );
           continue;
@@ -2679,14 +2698,14 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
         const currentRowDigest = currentDbRow ? computeSpckContentHash(currentDbRow) : "";
 
         const sessionStatusLockedAfterAi = currentSessionRow
-          ? itemCanOverwriteLocked
-            ? currentSessionRow.draftStatus !== initialSessionStatus &&
-              (currentSessionRow.draftStatus === "APPROVED" ||
-                currentSessionRow.draftStatus === "VERIFIED" ||
-                currentSessionRow.draftStatus === "PENDING_VERIFICATION")
-            : currentSessionRow.draftStatus === "APPROVED" ||
-              currentSessionRow.draftStatus === "VERIFIED" ||
-              currentSessionRow.draftStatus === "PENDING_VERIFICATION"
+          ? (currentSessionRow.draftStatus === "PENDING_VERIFICATION" &&
+              !itemCanOverwritePending) ||
+            (itemCanOverwriteLocked
+              ? currentSessionRow.draftStatus !== initialSessionStatus &&
+                (currentSessionRow.draftStatus === "APPROVED" ||
+                  currentSessionRow.draftStatus === "VERIFIED")
+              : currentSessionRow.draftStatus === "APPROVED" ||
+                currentSessionRow.draftStatus === "VERIFIED")
           : false;
 
         const sessionConcurrentlyEdited =

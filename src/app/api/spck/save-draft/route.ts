@@ -243,11 +243,23 @@ export async function POST(req: Request) {
     const folderChanged = Boolean(
       body.localFolderPath !== undefined && prevFolderKey && folderKey !== prevFolderKey
     );
-    const shouldStripOldFolderFiles = Boolean(
-      folderChanged &&
+    const keepExternalFilesOnFolderChange =
+      body?.keepExternalFilesOnFolderChange === true;
+    const shouldDropFileOnFolderChange = (filePath: string): boolean => {
+      if (!folderChanged || keepExternalFilesOnFolderChange) return false;
+      const trimmed = String(filePath || "").trim();
+      if (!trimmed) return false;
+      if (localFolderPath) {
+        // B4: Switching to a new folder (including moving down parent -> parent/child)
+        // must strip any file outside the new target folder!
+        return !isPathInsideDirectory(trimmed, localFolderPath);
+      }
+      // Clearing folder path to empty: strip files that belonged to the previous folder.
+      return Boolean(
         prevCanonicalFolderPath &&
-        (!localFolderPath || !isPathInsideDirectory(localFolderPath, prevCanonicalFolderPath))
-    );
+          isPathInsideDirectory(trimmed, prevCanonicalFolderPath)
+      );
+    };
     const keepExistingLinksOnFolderChange =
       body?.keepExistingLinksOnFolderChange === true;
     const existingMatchesPrevFolder = Boolean(
@@ -335,9 +347,7 @@ export async function POST(req: Request) {
         ? rawFallbackThumb
         : "";
     const candidateThumbnailPath =
-      shouldStripOldFolderFiles &&
-      rawCandidateThumbnailPath &&
-      isPathInsideDirectory(rawCandidateThumbnailPath, prevCanonicalFolderPath)
+      rawCandidateThumbnailPath && shouldDropFileOnFolderChange(rawCandidateThumbnailPath)
         ? ""
         : rawCandidateThumbnailPath;
     if (candidateThumbnailPath) {
@@ -356,10 +366,7 @@ export async function POST(req: Request) {
               ? JSON.parse(existing.screenshotsJson)
               : []
           ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
-    ).filter(
-      (p: string) =>
-        !shouldStripOldFolderFiles || !isPathInsideDirectory(p, prevCanonicalFolderPath)
-    );
+    ).filter((p: string) => !shouldDropFileOnFolderChange(p));
 
     const existingDbScreens: string[] = folderChanged
       ? []
@@ -398,10 +405,7 @@ export async function POST(req: Request) {
               ? JSON.parse(existing.attachmentsJson)
               : []
           ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
-    ).filter(
-      (p: string) =>
-        !shouldStripOldFolderFiles || !isPathInsideDirectory(p, prevCanonicalFolderPath)
-    );
+    ).filter((p: string) => !shouldDropFileOnFolderChange(p));
 
     const rawYoutubeUrls: string[] = Array.isArray(body.youtubeUrls)
       ? body.youtubeUrls
@@ -492,65 +496,180 @@ export async function POST(req: Request) {
         : currentSeq + 1;
 
     const db = getDb();
+    // UI-2: Resolve full student names alongside IDs for clear teacher-facing conflict messages.
+    const studentNameMap = new Map<string, string>();
+    try {
+      const classStudents =
+        typeof studentRepo.findByClass === "function"
+          ? studentRepo.findByClass(classId, false)
+          : (db
+              .prepare(`SELECT studentId, fullName FROM students WHERE classId = ?`)
+              .all(classId) as Array<{ studentId: string; fullName?: string }>);
+      for (const s of classStudents) {
+        const sid = String(s?.studentId || "").trim();
+        const fullName = String(s?.fullName || "").trim();
+        if (sid && fullName) {
+          studentNameMap.set(sid, fullName);
+        }
+      }
+    } catch {
+      // Fallback to IDs if lookup fails
+    }
+    const resolveStudentName = (sid: string): string => studentNameMap.get(sid) || sid;
+    const formatStudentLabel = (sid: string): string => {
+      const fullName = studentNameMap.get(sid);
+      return fullName ? `${fullName} (${sid})` : sid;
+    };
+
     let sessionConflict = false;
     let savedSessionRow = existingSessionDraft;
     let txConflictPayload: Record<string, unknown> | null = null;
     let duplicateBindingToReassign: string | null = null;
+    let anotherStudentOwnsFolderInSharedViaOtherSession = false;
 
     const runSaveDraftTx = db.transaction(() => {
-      // P1.1: Atomic multi-owner conflict detection + explicit reassignment + source-owner version CAS
-      // inside BEGIN IMMEDIATE (ZERO comment-text regex heuristics!).
+      // P1.1 + B1a + B1b + P1-R1: Atomic multi-owner conflict detection (counting ALL owners
+      // BEFORE excluding target studentId!) + stale reassignment guard + source-owner version CAS
+      // inside BEGIN IMMEDIATE.
+      // Cross-session rule (P1-R1): include `spck_uploads` owners ONLY when they are pure legacy
+      // `spck_uploads`-only owners (0 matching session rows in any session) or already own this
+      // target `sessionNumber` — NEVER let another student's mirror from a DIFFERENT session lock
+      // out this session!
+      const requestedReassignFrom = String(body.reassignFromStudentId || "").trim();
+      const isReassignAttempt = Boolean(
+        body.reassignFolder === true || requestedReassignFrom.length > 0
+      );
+
+      if (isReassignAttempt && !folderKey) {
+        const sourceIds = requestedReassignFrom ? [requestedReassignFrom] : [];
+        txConflictPayload = {
+          success: false,
+          conflict: true,
+          conflictReason: "REASSIGN_SOURCE_NOT_OWNER",
+          conflictingStudentIds: sourceIds,
+          conflictingStudentNames: sourceIds.map(resolveStudentName),
+          error: `Không thể chuyển thư mục rỗng từ học viên ${
+            requestedReassignFrom ? formatStudentLabel(requestedReassignFrom) : "(không xác định)"
+          }. Vui lòng tải lại dữ liệu trước khi thao tác.`,
+        };
+        throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
+      }
+
       if (folderKey) {
         const uploadOwners = db
           .prepare(
             `SELECT studentId, localFolderPath, draftSeq
              FROM spck_uploads
-             WHERE classId = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+             WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
           )
-          .all(classId, studentId) as Array<{
+          .all(classId) as Array<{
           studentId: string;
           localFolderPath: string;
           draftSeq?: number;
         }>;
-        const sessionOwners = db
+        const allClassSessionFolderRows = db
           .prepare(
-            `SELECT studentId, localFolderPath, draftVersion
+            `SELECT studentId, sessionNumber, localFolderPath, draftVersion
              FROM spck_session_submissions
-             WHERE classId = ? AND studentId != ? AND sessionNumber = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+             WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
           )
-          .all(classId, studentId, sessionNumber) as Array<{
+          .all(classId) as Array<{
           studentId: string;
+          sessionNumber: number;
           localFolderPath: string;
           draftVersion?: number;
         }>;
 
-        const conflictingSet = new Set<string>();
-        for (const u of uploadOwners) {
-          if (normalizeSpckFolderKey(u.localFolderPath) === folderKey) {
-            conflictingSet.add(u.studentId);
+        const targetSessionFolderOwners = new Set<string>();
+        const otherSessionFolderOwners = new Set<string>();
+        for (const s of allClassSessionFolderRows) {
+          if (normalizeSpckFolderKey(s.localFolderPath) !== folderKey) {
+            continue;
+          }
+          if (Number(s.sessionNumber) === sessionNumber) {
+            targetSessionFolderOwners.add(s.studentId);
+          } else {
+            otherSessionFolderOwners.add(s.studentId);
           }
         }
-        for (const s of sessionOwners) {
-          if (normalizeSpckFolderKey(s.localFolderPath) === folderKey) {
-            conflictingSet.add(s.studentId);
-          }
-        }
-        const conflictingStudentIds = Array.from(conflictingSet).sort();
 
-        if (conflictingStudentIds.length >= 2) {
+        const allOwnerSet = new Set<string>(targetSessionFolderOwners);
+        anotherStudentOwnsFolderInSharedViaOtherSession = false;
+        for (const u of uploadOwners) {
+          if (normalizeSpckFolderKey(u.localFolderPath) !== folderKey) {
+            continue;
+          }
+          const isStrictlyOtherSessionMirror =
+            otherSessionFolderOwners.has(u.studentId) &&
+            !targetSessionFolderOwners.has(u.studentId);
+          if (isStrictlyOtherSessionMirror) {
+            if (u.studentId !== studentId) {
+              anotherStudentOwnsFolderInSharedViaOtherSession = true;
+            }
+            continue;
+          }
+          allOwnerSet.add(u.studentId);
+        }
+        const allOwnerIds = Array.from(allOwnerSet).sort();
+
+        // B1b: If >= 2 students own folderKey (EVEN IF target studentId is one of them!),
+        // ALWAYS return HTTP 409 MULTI_OWNER_FOLDER_CONFLICT with 0 DB mutations!
+        if (allOwnerIds.length >= 2) {
+          const conflictingStudentNames = allOwnerIds.map(resolveStudentName);
+          const ownerLabels = allOwnerIds.map(formatStudentLabel).join(", ");
           txConflictPayload = {
             success: false,
             conflict: true,
             conflictReason: "MULTI_OWNER_FOLDER_CONFLICT",
-            conflictingStudentIds,
-            error: `Thư mục '${localFolderPath}' đang bị gắn trùng cho ${conflictingStudentIds.length} học viên (${conflictingStudentIds.join(", ")}). Không thể lưu hoặc chuyển học viên trước khi tách thư mục xung đột.`,
+            conflictingStudentIds: allOwnerIds,
+            conflictingStudentNames,
+            error: `Thư mục '${localFolderPath}' đang bị gắn trùng cho ${allOwnerIds.length} học viên (${ownerLabels}). Không thể lưu hoặc chuyển học viên trước khi tách thư mục xung đột.`,
           };
           throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
         }
 
-        if (conflictingStudentIds.length === 1) {
-          const singleOwnerId = conflictingStudentIds[0];
-          const requestedReassignFrom = String(body.reassignFromStudentId || "").trim();
+        // B1a: Any reassignment request MUST verify the named source student STILL uniquely owns folderKey!
+        if (isReassignAttempt) {
+          if (
+            !requestedReassignFrom ||
+            requestedReassignFrom === studentId ||
+            allOwnerIds.length !== 1 ||
+            allOwnerIds[0] !== requestedReassignFrom
+          ) {
+            const conflictIds =
+              allOwnerIds.length > 0
+                ? allOwnerIds
+                : requestedReassignFrom
+                ? [requestedReassignFrom]
+                : [];
+            const conflictingStudentNames = conflictIds.map(resolveStudentName);
+            const actualOwnerNote =
+              allOwnerIds.length === 1
+                ? ` (hiện đang thuộc ${formatStudentLabel(allOwnerIds[0])})`
+                : " (thư mục không còn thuộc học viên nguồn này)";
+            txConflictPayload = {
+              success: false,
+              conflict: true,
+              conflictReason: "REASSIGN_SOURCE_NOT_OWNER",
+              conflictingStudentIds: conflictIds,
+              conflictingStudentNames,
+              error: `[Stale Conflict] Yêu cầu chuyển thư mục '${localFolderPath}' từ ${
+                requestedReassignFrom
+                  ? formatStudentLabel(requestedReassignFrom)
+                  : "(không xác định)"
+              } không còn hợp lệ${actualOwnerNote}. Vui lòng tải lại dữ liệu trước khi chuyển thư mục.`,
+            };
+            throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
+          }
+        }
+
+        const otherOwnerId =
+          allOwnerIds.length === 1 && allOwnerIds[0] !== studentId ? allOwnerIds[0] : null;
+
+        if (otherOwnerId) {
+          const singleOwnerId = otherOwnerId;
+          const singleOwnerName = resolveStudentName(singleOwnerId);
+          const singleOwnerLabel = formatStudentLabel(singleOwnerId);
           const isExplicitReassignRequest =
             Boolean(body.isConfirmedByTeacher) &&
             body.reassignFolder === true &&
@@ -588,8 +707,9 @@ export async function POST(req: Request) {
               conflict: true,
               conflictReason: "FOLDER_CONFLICT",
               conflictingStudentIds: [singleOwnerId],
+              conflictingStudentNames: [singleOwnerName],
               currentSourceVersion,
-              error: `Thư mục '${localFolderPath}' đã được ghép với học viên '${singleOwnerId}'. Không thể ghép trùng 1 thư mục cho 2 học viên (cần xác nhận chuyển thư mục tường minh).`,
+              error: `Thư mục '${localFolderPath}' đã được ghép với học viên ${singleOwnerLabel}. Không thể ghép trùng 1 thư mục cho 2 học viên (cần xác nhận chuyển thư mục tường minh).`,
             };
             throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
           }
@@ -608,8 +728,9 @@ export async function POST(req: Request) {
               conflict: true,
               conflictReason: "REASSIGN_SOURCE_VERSION_CONFLICT",
               conflictingStudentIds: [singleOwnerId],
+              conflictingStudentNames: [singleOwnerName],
               currentSourceVersion,
-              error: `[Stale Conflict] Phiên bản của học viên nguồn '${singleOwnerId}' đã thay đổi hoặc thiếu reassignFromExpectedVersion (hiện tại: ${currentSourceVersion}). Vui lòng tải lại trước khi chuyển thư mục.`,
+              error: `[Stale Conflict] Phiên bản của học viên nguồn ${singleOwnerLabel} đã thay đổi hoặc thiếu reassignFromExpectedVersion (hiện tại: ${currentSourceVersion}). Vui lòng tải lại trước khi chuyển thư mục.`,
             };
             throw new Error("__SPCK_SAVE_DRAFT_TX_CONFLICT__");
           }
@@ -681,21 +802,23 @@ export async function POST(req: Request) {
           ).run(classId, duplicateBindingToReassign);
         }
 
-        const ownerSessionRows = db
+        // B2: Scope spck_session_submissions detachment STRICTLY to the requested sessionNumber!
+        // Never wipe or bump draftVersion on other sessions (e.g. Session 12/13) even if they point
+        // to the same folderKey, and preserve lastVerifiedAt / lastVerifiedLmsWorkId on the detached row.
+        const ownerTargetSessionRow = db
           .prepare(
             `SELECT sessionNumber, localFolderPath
              FROM spck_session_submissions
-             WHERE classId = ? AND studentId = ?`
+             WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
           )
-          .all(classId, duplicateBindingToReassign) as Array<{
-          sessionNumber: number;
-          localFolderPath: string;
-        }>;
+          .get(classId, duplicateBindingToReassign, sessionNumber) as
+          | { sessionNumber: number; localFolderPath?: string }
+          | undefined;
 
-        for (const ownerSess of ownerSessionRows) {
-          if (normalizeSpckFolderKey(ownerSess.localFolderPath) !== folderKey) {
-            continue;
-          }
+        if (
+          ownerTargetSessionRow &&
+          normalizeSpckFolderKey(ownerTargetSessionRow.localFolderPath) === folderKey
+        ) {
           db.prepare(
             `UPDATE spck_session_submissions
              SET localFolderPath = '',
@@ -710,7 +833,7 @@ export async function POST(req: Request) {
                  approvedContentHash = '',
                  updatedAt = CURRENT_TIMESTAMP
              WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
-          ).run(classId, duplicateBindingToReassign, ownerSess.sessionNumber);
+          ).run(classId, duplicateBindingToReassign, sessionNumber);
         }
       }
 
@@ -723,67 +846,103 @@ export async function POST(req: Request) {
           existing.approvedSessionNumber !== sessionNumber
       );
 
-      spckUploadRepo.upsert({
-        classId,
-        studentId,
-        localFolderPath,
-        matchScore,
-        isConfirmedByTeacher,
-        pendingPortalConfirmation: hasPendingPortalConfirmation
-          ? explicitTeacherConfirmation
-            ? 0
-            : 1
-          : 0,
-        projectTitle: preserveOtherApprovedSession
-          ? existing!.projectTitle
-          : projectTitle,
-        baseProjectTitle,
-        thumbnailPath:
-          body.thumbnailPath !== undefined || folderChanged
-            ? thumbnailPath
-            : existing?.thumbnailPath || thumbnailPath,
-        screenshotsJson:
-          Array.isArray(body.screenshots) || folderChanged
-            ? JSON.stringify(rawScreenshots)
-            : existing?.screenshotsJson || JSON.stringify(rawScreenshots),
-        attachmentsJson:
-          Array.isArray(body.attachments) || folderChanged
-            ? JSON.stringify(rawAttachments)
-            : existing?.attachmentsJson || JSON.stringify(rawAttachments),
-        youtubeUrlsJson:
-          Array.isArray(body.youtubeUrls) || folderChanged
-            ? JSON.stringify(rawYoutubeUrls)
-            : existing?.youtubeUrlsJson || JSON.stringify(rawYoutubeUrls),
-        relatedLinksJson:
-          Array.isArray(body.relatedLinks) || folderChanged
-            ? JSON.stringify(rawRelatedLinks)
-            : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
-        teacherComment: preserveOtherApprovedSession
-          ? existing!.teacherComment
-          : savedSessionRow.teacherComment,
-        contentHash: preserveOtherApprovedSession
-          ? existing!.contentHash
-          : savedSessionRow.draftStatus === "APPROVED"
-          ? savedSessionRow.approvedContentHash
-          : savedSessionRow.draftStatus === "VERIFIED"
-          ? savedSessionRow.lastVerifiedHash
-          : "",
-        status: preserveOtherApprovedSession
-          ? existing!.status
-          : savedSessionRow.draftStatus === "APPROVED"
-          ? "APPROVED"
-          : savedSessionRow.draftStatus === "VERIFIED"
-          ? "VERIFIED"
-          : "WAITING_APPROVAL",
-        verifiedAt: savedSessionRow.lastVerifiedAt ?? existing?.verifiedAt ?? null,
-        errorMessage: null,
-        draftSeq: nextDraftSeq,
-        approvedSessionNumber: preserveOtherApprovedSession
-          ? existing!.approvedSessionNumber
-          : savedSessionRow.draftStatus === "APPROVED" || savedSessionRow.draftStatus === "VERIFIED"
-          ? sessionNumber
-          : null,
-      });
+      // P1-R1: If another student currently owns `folderKey` in `spck_uploads` strictly via another
+      // session (e.g. DST owns `both` on S14 while SRC edits its preserved S12), NEVER mirror
+      // `folderKey` back into `spck_uploads(studentId).localFolderPath` (otherwise DST collides on S14!).
+      if (anotherStudentOwnsFolderInSharedViaOtherSession) {
+        if (existing) {
+          db.prepare(
+            `UPDATE spck_uploads
+             SET draftSeq = ?, updatedAt = CURRENT_TIMESTAMP
+             WHERE classId = ? AND studentId = ?`
+          ).run(nextDraftSeq, classId, studentId);
+        } else {
+          spckUploadRepo.upsert({
+            classId,
+            studentId,
+            localFolderPath: "",
+            matchScore: 0,
+            isConfirmedByTeacher: 0,
+            pendingPortalConfirmation: 0,
+            projectTitle,
+            baseProjectTitle,
+            thumbnailPath: "",
+            screenshotsJson: "[]",
+            attachmentsJson: "[]",
+            youtubeUrlsJson: "[]",
+            relatedLinksJson: "[]",
+            teacherComment: savedSessionRow.teacherComment,
+            contentHash: "",
+            status: "WAITING_APPROVAL",
+            verifiedAt: savedSessionRow.lastVerifiedAt ?? null,
+            errorMessage: null,
+            draftSeq: nextDraftSeq,
+            approvedSessionNumber: null,
+          });
+        }
+      } else {
+        spckUploadRepo.upsert({
+          classId,
+          studentId,
+          localFolderPath,
+          matchScore,
+          isConfirmedByTeacher,
+          pendingPortalConfirmation: hasPendingPortalConfirmation
+            ? explicitTeacherConfirmation
+              ? 0
+              : 1
+            : 0,
+          projectTitle: preserveOtherApprovedSession
+            ? existing!.projectTitle
+            : projectTitle,
+          baseProjectTitle,
+          thumbnailPath:
+            body.thumbnailPath !== undefined || folderChanged
+              ? thumbnailPath
+              : existing?.thumbnailPath || thumbnailPath,
+          screenshotsJson:
+            Array.isArray(body.screenshots) || folderChanged
+              ? JSON.stringify(rawScreenshots)
+              : existing?.screenshotsJson || JSON.stringify(rawScreenshots),
+          attachmentsJson:
+            Array.isArray(body.attachments) || folderChanged
+              ? JSON.stringify(rawAttachments)
+              : existing?.attachmentsJson || JSON.stringify(rawAttachments),
+          youtubeUrlsJson:
+            Array.isArray(body.youtubeUrls) || folderChanged
+              ? JSON.stringify(rawYoutubeUrls)
+              : existing?.youtubeUrlsJson || JSON.stringify(rawYoutubeUrls),
+          relatedLinksJson:
+            Array.isArray(body.relatedLinks) || folderChanged
+              ? JSON.stringify(rawRelatedLinks)
+              : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
+          teacherComment: preserveOtherApprovedSession
+            ? existing!.teacherComment
+            : savedSessionRow.teacherComment,
+          contentHash: preserveOtherApprovedSession
+            ? existing!.contentHash
+            : savedSessionRow.draftStatus === "APPROVED"
+            ? savedSessionRow.approvedContentHash
+            : savedSessionRow.draftStatus === "VERIFIED"
+            ? savedSessionRow.lastVerifiedHash
+            : "",
+          status: preserveOtherApprovedSession
+            ? existing!.status
+            : savedSessionRow.draftStatus === "APPROVED"
+            ? "APPROVED"
+            : savedSessionRow.draftStatus === "VERIFIED"
+            ? "VERIFIED"
+            : "WAITING_APPROVAL",
+          verifiedAt: savedSessionRow.lastVerifiedAt ?? existing?.verifiedAt ?? null,
+          errorMessage: null,
+          draftSeq: nextDraftSeq,
+          approvedSessionNumber: preserveOtherApprovedSession
+            ? existing!.approvedSessionNumber
+            : savedSessionRow.draftStatus === "APPROVED" || savedSessionRow.draftStatus === "VERIFIED"
+            ? sessionNumber
+            : null,
+        });
+      }
     });
     try {
       if (typeof (runSaveDraftTx as any).immediate === "function") {

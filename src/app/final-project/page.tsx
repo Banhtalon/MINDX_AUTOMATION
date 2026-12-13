@@ -78,9 +78,17 @@ const pageSessionId = `UI_${Date.now()}_${Math.random().toString(36).slice(2, 8)
 const latestRowSaveSequence = new Map<string, number>();
 const latestKnownDraftVersionByRow = new Map<string, number>();
 const inFlightRowSavePromises = new Map<string, Promise<any>>();
+const keepLinksOnFolderChangeByRow = new Map<string, boolean>();
 const getActiveUiClassIdStable = (): string => activeUiClassId;
 const bumpRowDraftSeqStable = (rowKey: string): void => {
   latestRowSaveSequence.set(rowKey, ++clientDraftSequence);
+};
+const setRowKeepLinksOnFolderChangeStable = (rowKey: string, keep: boolean): void => {
+  if (keep) {
+    keepLinksOnFolderChangeByRow.set(rowKey, true);
+  } else {
+    keepLinksOnFolderChangeByRow.delete(rowKey);
+  }
 };
 
 export default function FinalProjectPage() {
@@ -1108,9 +1116,14 @@ export default function FinalProjectPage() {
         prevFolderNorm &&
         nextFolderNorm !== prevFolderNorm
     );
-    const keepExistingLinksOnFolderChange = Boolean(
-      options?.keepExistingLinksOnFolderChange
-    );
+    const _keepLinksMap: Map<string, boolean> =
+      typeof keepLinksOnFolderChangeByRow !== "undefined"
+        ? keepLinksOnFolderChangeByRow
+        : ((globalThis as any).__spckKeepLinksOnFolderChangeByRow ||= new Map());
+    const keepExistingLinksOnFolderChange =
+      options?.keepExistingLinksOnFolderChange !== undefined
+        ? Boolean(options.keepExistingLinksOnFolderChange)
+        : Boolean(_keepLinksMap.get(sourceRowKey) || _keepLinksMap.get(rowKey));
 
     let youtubeUrls = parseYoutubeUrlsFromText(merged.youtubeUrlsText);
     let relatedLinks = parseRelatedLinksFromText(merged.relatedLinksText);
@@ -1810,27 +1823,39 @@ export default function FinalProjectPage() {
     }
 
     const isRowLockedVerified = (r: ScannedFolderUIItem) =>
-      r.status === "APPROVED" ||
-      r.status === "VERIFIED" ||
+      r.status === "APPROVED" || r.status === "VERIFIED";
+    const isRowPendingVerification = (r: ScannedFolderUIItem) =>
       (r.status as string) === "PENDING_VERIFICATION";
     const isRowSaving = (r: ScannedFolderUIItem) => r.status === "SAVING";
     const lockedRows = allTargetRows.filter(isRowLockedVerified);
+    const pendingVerificationRows = allTargetRows.filter(isRowPendingVerification);
     const savingRows = allTargetRows.filter(isRowSaving);
     const unlockedRows = allTargetRows.filter(
-      (r) => !isRowLockedVerified(r) && !isRowSaving(r)
+      (r) =>
+        !isRowLockedVerified(r) &&
+        !isRowPendingVerification(r) &&
+        !isRowSaving(r)
+    );
+    const overwritableRows = allTargetRows.filter(
+      (r) => !isRowPendingVerification(r) && !isRowSaving(r)
     );
 
     let effectiveAllowOverwriteVerified = false;
     let allowedOverwriteSet = new Set<string>();
-    let targetRows = allTargetRows;
-    let preSkippedVerifiedRows: ScannedFolderUIItem[] = [];
-    let preSkippedSavingRows: ScannedFolderUIItem[] = [];
+    let targetRows = overwritableRows;
+    let preSkippedVerifiedRows: ScannedFolderUIItem[] = [...pendingVerificationRows];
+    let preSkippedSavingRows: ScannedFolderUIItem[] = [...savingRows];
 
     const buildAllLockedAbortedSummary = (): GenerateSpckAiSummary => {
       const parts: string[] = [];
       if (lockedRows.length > 0) {
         parts.push(
-          `${lockedRows.length}/${allTargetRows.length} học viên đã duyệt, đã nộp hoặc đang chờ đối chiếu trên LMS (giữ nguyên không ghi đè)`
+          `${lockedRows.length}/${allTargetRows.length} học viên đã duyệt hoặc đã nộp lên LMS (giữ nguyên không ghi đè)`
+        );
+      }
+      if (pendingVerificationRows.length > 0) {
+        parts.push(
+          `${pendingVerificationRows.length} học viên đang chờ đối chiếu trên LMS (trần 20 bản ghi — cần kiểm tra trực tiếp trên LMS trước khi sửa/chạy lại AI)`
         );
       }
       if (savingRows.length > 0) {
@@ -1845,7 +1870,7 @@ export default function FinalProjectPage() {
       return {
         totalTargeted: allTargetRows.length,
         successCount: 0,
-        skippedVerifiedCount: lockedRows.length,
+        skippedVerifiedCount: lockedRows.length + pendingVerificationRows.length,
         staleConflictCount: savingRows.length,
         insufficientCount: 0,
         failedCount: 0,
@@ -1858,33 +1883,54 @@ export default function FinalProjectPage() {
     if (options?.allowOverwriteVerified !== undefined) {
       effectiveAllowOverwriteVerified = Boolean(options.allowOverwriteVerified);
       if (effectiveAllowOverwriteVerified) {
+        // B9: Even when allowOverwriteVerified=true, NEVER unlock PENDING_VERIFICATION or SAVING!
+        if (overwritableRows.length === 0) {
+          return buildAllLockedAbortedSummary();
+        }
         const explicitAllowed = Array.isArray(options.allowedOverwriteStudentIds)
           ? options.allowedOverwriteStudentIds
           : lockedRows.map((r) => r.assignedStudentId);
-        allowedOverwriteSet = new Set(
-          explicitAllowed.map((id) => String(id || "").trim()).filter(Boolean)
+        const pendingIdSet = new Set(
+          pendingVerificationRows.map((r) => r.assignedStudentId)
         );
+        allowedOverwriteSet = new Set(
+          explicitAllowed
+            .map((id) => String(id || "").trim())
+            .filter((id) => Boolean(id) && !pendingIdSet.has(id))
+        );
+        targetRows = overwritableRows;
+        preSkippedVerifiedRows = [...pendingVerificationRows];
+        preSkippedSavingRows = [...savingRows];
       } else {
         if (unlockedRows.length === 0) {
           return buildAllLockedAbortedSummary();
         }
         targetRows = unlockedRows;
-        preSkippedVerifiedRows = lockedRows;
-        preSkippedSavingRows = savingRows;
+        preSkippedVerifiedRows = [...lockedRows, ...pendingVerificationRows];
+        preSkippedSavingRows = [...savingRows];
       }
     } else if (
       lockedRows.length > 0 &&
       !options?.skipConfirm &&
       typeof window !== "undefined"
     ) {
+      const protectedExtraNotes: string[] = [];
+      if (pendingVerificationRows.length > 0) {
+        protectedExtraNotes.push(
+          `${pendingVerificationRows.length} học viên chờ đối chiếu trên LMS`
+        );
+      }
+      if (savingRows.length > 0) {
+        protectedExtraNotes.push(`${savingRows.length} học viên đang lưu lên LMS`);
+      }
+      const protectedExtraSuffix =
+        protectedExtraNotes.length > 0
+          ? ` (${protectedExtraNotes.join(", ")} sẽ tự động giữ nguyên)`
+          : "";
       const confirmMsg =
         unlockedRows.length === 0
-          ? savingRows.length > 0
-            ? `Có ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt/Đã nộp lên LMS (và ${savingRows.length} học viên đang lưu lên LMS sẽ tự động giữ nguyên).\n\n• Bấm OK để AI soạn lại ${lockedRows.length} học viên đã duyệt/đã nộp và chuyển về "Chờ duyệt".\n• Bấm Hủy để giữ nguyên toàn bộ.`
-            : `Tất cả ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS.\n\n• Bấm OK để AI soạn lại và chuyển về "Chờ duyệt" để kiểm tra trước khi nộp lại.\n• Bấm Hủy để giữ nguyên toàn bộ bản đã nộp.`
-          : `Có ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS${
-              savingRows.length > 0 ? ` (${savingRows.length} học viên đang lưu lên LMS)` : ""
-            }.\n\n• Bấm OK để AI soạn lại ${
+          ? `Tất cả ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS${protectedExtraSuffix}.\n\n• Bấm OK để AI soạn lại ${lockedRows.length} học viên đã duyệt/đã nộp và chuyển về "Chờ duyệt".\n• Bấm Hủy để giữ nguyên toàn bộ.`
+          : `Có ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS${protectedExtraSuffix}.\n\n• Bấm OK để AI soạn lại ${
               lockedRows.length + unlockedRows.length
             } học viên (các bản đã nộp sẽ chuyển về "Chờ duyệt").\n• Bấm Hủy để chỉ AI soạn cho ${
               unlockedRows.length
@@ -1895,24 +1941,31 @@ export default function FinalProjectPage() {
         allowedOverwriteSet = new Set(
           lockedRows.map((r) => r.assignedStudentId).filter(Boolean)
         );
-        targetRows = allTargetRows;
+        // B9: PENDING_VERIFICATION & SAVING remain strictly excluded even when general confirm returns true!
+        targetRows = overwritableRows;
+        preSkippedVerifiedRows = [...pendingVerificationRows];
+        preSkippedSavingRows = [...savingRows];
       } else {
         effectiveAllowOverwriteVerified = false;
         if (unlockedRows.length === 0) {
           return buildAllLockedAbortedSummary();
         }
         targetRows = unlockedRows;
-        preSkippedVerifiedRows = lockedRows;
-        preSkippedSavingRows = savingRows;
+        preSkippedVerifiedRows = [...lockedRows, ...pendingVerificationRows];
+        preSkippedSavingRows = [...savingRows];
       }
-    } else if (lockedRows.length > 0 || savingRows.length > 0) {
+    } else if (
+      lockedRows.length > 0 ||
+      pendingVerificationRows.length > 0 ||
+      savingRows.length > 0
+    ) {
       effectiveAllowOverwriteVerified = false;
       if (unlockedRows.length === 0) {
         return buildAllLockedAbortedSummary();
       }
       targetRows = unlockedRows;
-      preSkippedVerifiedRows = lockedRows;
-      preSkippedSavingRows = savingRows;
+      preSkippedVerifiedRows = [...lockedRows, ...pendingVerificationRows];
+      preSkippedSavingRows = [...savingRows];
     }
 
     if (!activeUiClassId) {
@@ -3757,6 +3810,7 @@ export default function FinalProjectPage() {
           handleImportYoutubeProducts,
           getActiveUiClassId: getActiveUiClassIdStable,
           bumpRowDraftSeq: bumpRowDraftSeqStable,
+          setRowKeepLinksOnFolderChange: setRowKeepLinksOnFolderChangeStable,
           isSelectedClassSubstitute: isSelectedClassLmsOnly,
           selectedSubstituteMainTeacher,
           autoSyncingSubstitute,

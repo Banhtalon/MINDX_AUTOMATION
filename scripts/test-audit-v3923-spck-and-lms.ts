@@ -203,6 +203,8 @@ async function main() {
   let deleteWorkCalls = 0;
   let nextWorkSeq = 1;
   let forceFullWorksSchemaFailure = false;
+  let failPostCreateSlotReadMode: "none" | "graphql" | "invalid_payload" | "corrupt_title" = "none";
+  let failPostCreateUnscopedReadNetwork = false;
   let onFindAllWorksHook:
     | ((vars: { classId?: string; classSessionId?: string; studentId?: string }) => Promise<void> | void)
     | null = null;
@@ -384,6 +386,23 @@ async function main() {
             ? String(vars.studentId ?? vars.payload?.studentId_equals).trim()
             : undefined;
 
+        if (failPostCreateSlotReadMode !== "none" && classSessionId && createWorkCalls > 0) {
+          if (failPostCreateSlotReadMode === "graphql") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ data: null, errors: [{ message: "Simulated read unavailable" }] }));
+            return;
+          }
+          if (failPostCreateSlotReadMode === "invalid_payload") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ data: { findAllStudentWorks: { data: null } } }));
+            return;
+          }
+        }
+        if (failPostCreateUnscopedReadNetwork && !classSessionId && createWorkCalls > 0) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ message: "Simulated post-write read 503" }));
+          return;
+        }
         if (onFindAllWorksHook) {
           await onFindAllWorksHook({ classId, classSessionId, studentId });
         }
@@ -394,8 +413,11 @@ async function main() {
           if (studentId && w.studentId !== studentId) return false;
           return true;
         });
-        const sliced = matched.slice(0, MINDX_HARD_CAP).map((w) =>
-          op === "AdminFindWorksMinimal"
+        const sliced = matched.slice(0, MINDX_HARD_CAP).map((w) => {
+          if (failPostCreateSlotReadMode === "corrupt_title" && classSessionId && createWorkCalls > 0 && w.isDeleted !== "true") {
+            return { ...w, latestData: { ...w.latestData, title: "MISMATCHED_LMS_TITLE" } };
+          }
+          return op === "AdminFindWorksMinimal"
             ? {
                 id: w.id,
                 status: w.status,
@@ -409,8 +431,8 @@ async function main() {
                   comment: w.latestData.comment,
                 },
               }
-            : w
-        );
+            : w;
+        });
 
         const worksConn: Record<string, any> = { data: sliced };
         // Field-aware GraphQL honesty: only emit `pagination.total` when explicitly selected by query
@@ -1335,6 +1357,109 @@ async function main() {
         "A1.1 (19 old ngay tại Buổi 14): vẫn phải đánh dấu PENDING_VERIFICATION từ phản hồi CreateStudentWork!"
       );
       assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.draftStatus, "PENDING_VERIFICATION");
+
+      // (b3) [V3926-B6] Post-create cap + slot-scoped read GraphQL error ("Simulated read unavailable"):
+      // MUST persist PENDING_VERIFICATION with saved `lastVerifiedLmsWorkId` (NOT FAILED with null ID),
+      // keep `lastVerifiedAt === null`, and block subsequent retries with 0 duplicate creates!
+      {
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        for (let k = 0; k < 19; k++) {
+          studentWorksDb.push(
+            makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `B6Del_${k}`, isDeleted: "true" })
+          );
+        }
+        approveA11("b6_slot_gql_err");
+        createWorkCalls = 0;
+        failPostCreateSlotReadMode = "graphql";
+        let resB6: any;
+        try {
+          resB6 = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          failPostCreateSlotReadMode = "none";
+        }
+        const liveIdB6 = activeP11()[0]?.id || "";
+        const rowB6 = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+        assert.strictEqual(createWorkCalls, 1, "B6 (slot GQL err): đúng 1 CreateStudentWork");
+        assert.strictEqual(activeP11().length, 1, "B6 (slot GQL err): đúng 1 bài hoạt động trên LMS");
+        assert.ok(Boolean(liveIdB6), "B6: bài tạo trên LMS phải có ID");
+        assert.strictEqual(rowB6.lastVerifiedLmsWorkId, liveIdB6, "B6: phải lưu lastVerifiedLmsWorkId vừa tạo!");
+        assert.strictEqual(rowB6.lastVerifiedAt, null, "B6: không được giả mạo lastVerifiedAt!");
+        assert.strictEqual(rowB6.draftStatus, "PENDING_VERIFICATION");
+        assert.strictEqual(rowB6.lastAttemptStatus, "PENDING_VERIFICATION");
+        assert.strictEqual(resB6.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(resB6.results[0]?.lmsWorkId, liveIdB6);
+        assert.strictEqual(resB6.pendingVerificationCount, 1);
+        assert.strictEqual(resB6.failedCount, 0);
+        assert.strictEqual(resB6.verifiedCount, 0);
+        assert.strictEqual(spckUploadRepo.findOne(p11ClassCode, p11StuId)?.status, "PENDING_VERIFICATION");
+
+        // Subsequent direct retry MUST keep 0 duplicate creates and preserve PENDING_VERIFICATION
+        const retryB6Direct = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "B6 retry trực tiếp: 0 tạo trùng!");
+        assert.strictEqual(activeP11().length, 1);
+        assert.strictEqual(retryB6Direct.pendingVerificationCount, 1);
+        assert.strictEqual(retryB6Direct.failedCount, 0);
+
+        // Subsequent re-approved retry MUST hit pre-write 20-cap and create 0 duplicates while keeping savedId
+        approveA11("b6_retry_reapproved");
+        const retryB6Reapproved = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "B6 retry sau duyệt lại: 0 tạo trùng!");
+        assert.strictEqual(activeP11().length, 1);
+        assert.strictEqual(retryB6Reapproved.failedCount, 1);
+        assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId, liveIdB6);
+      }
+
+      // (b4) [V3926-B6] Post-create unscoped readback HTTP 503 + slot read invalid payload -> PENDING_VERIFICATION with savedId!
+      {
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        approveA11("b6_unscoped_503");
+        createWorkCalls = 0;
+        failPostCreateUnscopedReadNetwork = true;
+        failPostCreateSlotReadMode = "invalid_payload";
+        let resB6Net: any;
+        try {
+          resB6Net = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          failPostCreateUnscopedReadNetwork = false;
+          failPostCreateSlotReadMode = "none";
+        }
+        const liveIdNet = activeP11()[0]?.id || "";
+        const rowNet = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+        assert.strictEqual(createWorkCalls, 1);
+        assert.strictEqual(activeP11().length, 1);
+        assert.strictEqual(rowNet.draftStatus, "PENDING_VERIFICATION");
+        assert.strictEqual(rowNet.lastVerifiedLmsWorkId, liveIdNet);
+        assert.strictEqual(rowNet.lastVerifiedAt, null);
+        assert.strictEqual(resB6Net.pendingVerificationCount, 1);
+        assert.strictEqual(resB6Net.failedCount, 0);
+      }
+
+      // (b5) [V3926-B6] Genuine slot readback data mismatch (corrupted title on LMS) MUST still fail strictly (`FAILED`, NOT `PENDING_VERIFICATION`)!
+      {
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        for (let k = 0; k < 19; k++) {
+          studentWorksDb.push(
+            makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `B6Mis_${k}`, isDeleted: "true" })
+          );
+        }
+        approveA11("b6_genuine_mismatch");
+        createWorkCalls = 0;
+        failPostCreateSlotReadMode = "corrupt_title";
+        let resB6Mis: any;
+        try {
+          resB6Mis = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          failPostCreateSlotReadMode = "none";
+        }
+        assert.strictEqual(resB6Mis.failedCount, 1, "B6 genuine mismatch: phải FAILED, không được đánh dấu PENDING_VERIFICATION!");
+        assert.strictEqual(resB6Mis.pendingVerificationCount, 0);
+        assert.strictEqual(resB6Mis.results[0]?.status, "FAILED");
+        assert.match(String(resB6Mis.results[0]?.errorMessage || ""), /không khớp 100%/i);
+        assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.draftStatus, "FAILED");
+      }
 
       // (c) 20 old soft-deleted rows in S12 -> stops BEFORE CreateStudentWork (`create: 0, live: 0, failed: 1`)!
       clearWorksForClass(p11LmsId);
@@ -3215,7 +3340,225 @@ async function main() {
     process.env.MINDX_LMS_API_WRITE = prevApiWriteEnv;
     console.log("  -> PASS [V3923-P1.3-BROWSER].");
 
-    console.log("\n=== ALL [V3923-CONTRACT, P1.1, P1.2, P1.3] TESTS PASSED 100%! ===");
+    // =========================================================================
+    // [V3926-P1-R1-DB] getOrInitSessionDraft: no backward clone (S14 -> S12/13)
+    // & no ghost duplicate owner at target session
+    // =========================================================================
+    console.log("\n[V3926-P1-R1-DB] Testing getOrInitSessionDraft forward-only & duplicate-owner guard...");
+    {
+      const r1Cls = "VT-C4K-P1R1-DB";
+      const bothDir = path.join(tmpRoot, "p1r1_both");
+      const soloDir = path.join(tmpRoot, "p1r1_solo");
+      const q12Dir = path.join(tmpRoot, "p1r1_q12");
+      const q14Dir = path.join(tmpRoot, "p1r1_q14");
+      const splitDir = path.join(tmpRoot, "p1r1_split");
+      const fwdDir = path.join(tmpRoot, "p1r1_fwd");
+      const legDir = path.join(tmpRoot, "p1r1_legacy");
+      for (const d of [bothDir, soloDir, q12Dir, q14Dir, splitDir, fwdDir, legDir]) {
+        fs.mkdirSync(d, { recursive: true });
+      }
+      const s12File = path.join(bothDir, "s12.py");
+      const s14File = path.join(bothDir, "s14.py");
+      const q12File = path.join(q12Dir, "q12.py");
+      const q14File = path.join(q14Dir, "q14.py");
+      const soloFile = path.join(soloDir, "solo14.py");
+      const fwdFile = path.join(fwdDir, "fwd12.py");
+      const legFile = path.join(legDir, "leg.py");
+      for (const f of [s12File, s14File, q12File, q14File, soloFile, fwdFile, legFile]) {
+        fs.writeFileSync(f, "print('ok')\n", "utf8");
+      }
+
+      for (const [sid, fullName] of [
+        ["SRC", "Nguyen Nguon"],
+        ["DST", "Tran Dich"],
+        ["SOLO", "Le MotMinh"],
+        ["Q_MID", "Pham Giua"],
+        ["Z1_FWD", "Hoang Truoc"],
+        ["Z2_S14", "Vu Buoi14"],
+        ["A1_LEG", "Dang CuA1"],
+        ["B1_S14", "Bui MoiB1"],
+        ["FWD_OK", "Do Tien"],
+        ["LEG_OK", "Ly DiSan"],
+      ]) {
+        studentRepo.upsert({ classId: r1Cls, studentId: sid, fullName, isActive: 1 });
+      }
+
+      // Case 1: B2 post-transfer state (SRC owns S12=both, DST owns S14=both & spck_uploads(DST)=both)
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "SRC",
+        sessionNumber: 12,
+        localFolderPath: bothDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "SPCK S12 SRC",
+        attachmentsJson: JSON.stringify([s12File]),
+        updateSharedPool: false,
+      });
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "DST",
+        sessionNumber: 14,
+        localFolderPath: bothDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "SPCK S14 DST",
+        thumbnailPath: p11Thumb,
+        attachmentsJson: JSON.stringify([s14File]),
+        youtubeUrlsJson: JSON.stringify(["https://youtu.be/dst14"]),
+        relatedLinksJson: JSON.stringify(["https://example.com/dst14"]),
+        updateSharedPool: true,
+      });
+      const dst12 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "DST", 12, "Tran Dich");
+      assert.strictEqual(dst12.localFolderPath, "", "P1-R1(1): DST S12 must NOT clone S14 folder backwards");
+      assert.strictEqual(dst12.isConfirmedByTeacher, 0, "P1-R1(1): DST S12 must NOT inherit confirmed flag");
+      assert.strictEqual(dst12.thumbnailPath, "", "P1-R1(1): DST S12 must NOT clone S14 thumbnail");
+      assert.strictEqual(dst12.attachmentsJson, "[]", "P1-R1(1): DST S12 must NOT clone S14 attachments");
+      assert.strictEqual(dst12.youtubeUrlsJson, "[]", "P1-R1(1): DST S12 must NOT clone S14 youtubeUrls");
+      assert.strictEqual(dst12.relatedLinksJson, "[]", "P1-R1(1): DST S12 must NOT clone S14 relatedLinks");
+      const dst13 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "DST", 13, "Tran Dich");
+      assert.strictEqual(dst13.localFolderPath, "", "P1-R1(1): DST S13 must NOT clone S14 folder backwards");
+      assert.strictEqual(dst13.attachmentsJson, "[]", "P1-R1(1): DST S13 must NOT clone S14 attachments");
+      assert.strictEqual(spckSessionRepo.findOne(r1Cls, "SRC", 12)?.localFolderPath, bothDir);
+
+      // Case 2: Solo student with ONLY S14 -> S12 must NOT clone backwards even if folder is uncontested at S12
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "SOLO",
+        sessionNumber: 14,
+        localFolderPath: soloDir,
+        isConfirmedByTeacher: 1,
+        attachmentsJson: JSON.stringify([soloFile]),
+        updateSharedPool: true,
+      });
+      const solo12 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "SOLO", 12, "Le MotMinh");
+      assert.strictEqual(solo12.localFolderPath, "", "P1-R1(2): SOLO S12 must NOT clone S14 backwards");
+      assert.strictEqual(solo12.attachmentsJson, "[]", "P1-R1(2): SOLO S12 attachments must be empty");
+
+      // Case 3: Student with S12 & S14 (shared mirrors S14) -> initializing S13 must inherit strictly from S12
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "Q_MID",
+        sessionNumber: 12,
+        localFolderPath: q12Dir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Du an S12",
+        attachmentsJson: JSON.stringify([q12File]),
+        updateSharedPool: true,
+      });
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "Q_MID",
+        sessionNumber: 14,
+        localFolderPath: q14Dir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Du an S14",
+        attachmentsJson: JSON.stringify([q14File]),
+        updateSharedPool: true,
+      });
+      const qMid13 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "Q_MID", 13, "Pham Giua");
+      assert.strictEqual(qMid13.localFolderPath, q12Dir, "P1-R1(3): S13 must inherit forward from S12, not backwards from S14");
+      assert.strictEqual(qMid13.attachmentsJson, JSON.stringify([q12File]));
+
+      // Case 4A: Forward inheritance blocked when another student already owns normalized folder at target session (S14)
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "Z1_FWD",
+        sessionNumber: 12,
+        localFolderPath: splitDir,
+        isConfirmedByTeacher: 1,
+        attachmentsJson: JSON.stringify([s12File]),
+        updateSharedPool: true,
+      });
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "Z2_S14",
+        sessionNumber: 14,
+        localFolderPath: splitDir + path.sep, // trailing slash / canonicalization check
+        isConfirmedByTeacher: 1,
+        attachmentsJson: JSON.stringify([s14File]),
+        updateSharedPool: true,
+      });
+      const z1S14 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "Z1_FWD", 14, "Hoang Truoc");
+      assert.strictEqual(z1S14.localFolderPath, "", "P1-R1(4A): Z1 S14 must NOT create ghost duplicate owner when Z2 owns folder at S14");
+      assert.strictEqual(z1S14.isConfirmedByTeacher, 0);
+      assert.strictEqual(z1S14.attachmentsJson, "[]");
+
+      // Case 4B: Pure legacy split-table (A1 only in spck_uploads, B1 owns splitDir at S14)
+      spckUploadRepo.upsert({
+        classId: r1Cls,
+        studentId: "A1_LEG",
+        localFolderPath: splitDir,
+        matchScore: 1,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Legacy A1",
+        baseProjectTitle: "Legacy A1",
+        thumbnailPath: p11Thumb,
+        screenshotsJson: "[]",
+        attachmentsJson: JSON.stringify([legFile]),
+        youtubeUrlsJson: "[]",
+        relatedLinksJson: "[]",
+        teacherComment: "Legacy comment A1",
+        contentHash: "",
+        status: "DRAFT",
+      });
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "B1_S14",
+        sessionNumber: 14,
+        localFolderPath: splitDir,
+        isConfirmedByTeacher: 1,
+        updateSharedPool: false,
+      });
+      const a1S14 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "A1_LEG", 14, "Dang CuA1");
+      assert.strictEqual(a1S14.localFolderPath, "", "P1-R1(4B): legacy A1 init at S14 must NOT create ghost duplicate owner");
+      assert.strictEqual(a1S14.isConfirmedByTeacher, 0);
+      assert.strictEqual(a1S14.attachmentsJson, "[]");
+      assert.strictEqual(a1S14.teacherComment, "");
+      assert.strictEqual(
+        spckUploadRepo.findOne(r1Cls, "A1_LEG")?.localFolderPath,
+        splitDir,
+        "P1-R1(4B): spck_uploads(A1_LEG) stays untouched so save-draft split-table conflict stays detected"
+      );
+
+      // Case 5: Normal forward (12 -> 13 -> 14) & uncontested pure legacy still inherit cleanly
+      spckSessionRepo.saveSessionDraft({
+        classId: r1Cls,
+        studentId: "FWD_OK",
+        sessionNumber: 12,
+        localFolderPath: fwdDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Game Tien",
+        attachmentsJson: JSON.stringify([fwdFile]),
+        updateSharedPool: true,
+      });
+      const fwd13 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "FWD_OK", 13, "Do Tien");
+      assert.strictEqual(fwd13.localFolderPath, fwdDir, "P1-R1(5): normal forward 12->13 must inherit");
+      assert.strictEqual(fwd13.attachmentsJson, JSON.stringify([fwdFile]));
+
+      spckUploadRepo.upsert({
+        classId: r1Cls,
+        studentId: "LEG_OK",
+        localFolderPath: legDir,
+        matchScore: 1,
+        isConfirmedByTeacher: 1,
+        projectTitle: "SPCK Di San",
+        baseProjectTitle: "SPCK Di San",
+        thumbnailPath: p11Thumb,
+        screenshotsJson: "[]",
+        attachmentsJson: JSON.stringify([legFile]),
+        youtubeUrlsJson: "[]",
+        relatedLinksJson: "[]",
+        teacherComment: "Nhan xet di san",
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+      });
+      const leg14 = spckSessionRepo.getOrInitSessionDraft(r1Cls, "LEG_OK", 14, "Ly DiSan");
+      assert.strictEqual(leg14.localFolderPath, legDir, "P1-R1(5): uncontested legacy student must still inherit");
+      assert.strictEqual(leg14.attachmentsJson, JSON.stringify([legFile]));
+      assert.strictEqual(leg14.teacherComment, "Nhan xet di san");
+    }
+    console.log("  -> PASS [V3926-P1-R1-DB].");
+
+    console.log("\n=== ALL [V3923-CONTRACT, P1.1, P1.2, P1.3, V3926-P1-R1-DB] TESTS PASSED 100%! ===");
   } finally {
     if (lmsHttpMod) {
       lmsHttpMod.setLmsHttpTransportForTest(null);

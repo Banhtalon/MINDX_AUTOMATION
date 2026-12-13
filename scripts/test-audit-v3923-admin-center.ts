@@ -2188,6 +2188,497 @@ async function main() {
     console.log("  -> PASS [A8-V3925]");
 
     // =========================================================================
+    // [B7-V3926] Unlisted-student parity across ALL 3 read paths + computeAdminClassAudits:
+    //            B7a (`adminSmall`: < 20 active work from unlisted student) + negative guards
+    //            B7b (`admin21`: >= 20 without numberOfStudents, #21 unlisted in Session 14)
+    // =========================================================================
+    console.log("\n[B7-V3926] Kiểm tra B7a (adminSmall < 20) & B7b (admin21 >= 20 không có numberOfStudents) trên cả 3 đường đọc...");
+    {
+      const all7B7 = makeStudents("B7S", 7);
+      const only6B7 = all7B7.slice(0, 6);
+
+      // ── B7a: 6 listed students, 7 active works in S14 (< 20 fast-path) ──
+      const clsB7aNode = buildClassPayload({
+        lmsClassId: "lms_b7a_small_node",
+        classCode: "VT-C4K-B7AN",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      const worksB7a7 = buildWorksForSessions({
+        lmsClassId: clsB7aNode.id,
+        students: all7B7,
+        sessions: [14],
+      });
+      state.classesById.set(clsB7aNode.id, clsB7aNode);
+      state.worksByClassId.set(clsB7aNode.id, worksB7a7);
+      state.worksModeByClassId.set(clsB7aNode.id, "ok");
+
+      // Direct lmsHttpClient Case 4 (class-wide < 20) & Case 3 (single-session < 20)
+      const b7aScope = extractSpckScopeFromClassPayload(clsB7aNode);
+      assert.strictEqual(b7aScope.studentIds.length, 6);
+      const b7aDirectC4 = await lmsHttpClient.findAllStudentWorks("ADMIN", clsB7aNode.id, b7aScope);
+      assert.strictEqual(b7aDirectC4.works, null, "[B7a direct C4] MUST fail closed when active work belongs to unlisted student!");
+      assert.strictEqual(b7aDirectC4.truncated, false);
+      assert.match(String(b7aDirectC4.error || ""), /Incomplete Roster|ngoài danh sách/i);
+
+      const b7aDirectC3 = await lmsHttpClient.findAllStudentWorks("ADMIN", clsB7aNode.id, {
+        classSessionId: `${clsB7aNode.id}_slot_14`,
+        studentIds: b7aScope.studentIds,
+      });
+      assert.strictEqual(b7aDirectC3.works, null, "[B7a direct C3] MUST fail closed when active work belongs to unlisted student!");
+      assert.match(String(b7aDirectC3.error || ""), /Incomplete Roster|ngoài danh sách/i);
+
+      // Path 1a (Node single): rejects
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-B7AN", { lmsClassId: clsB7aNode.id }),
+        /Incomplete Roster|ngoài danh sách/i,
+        "[B7a Path 1a Node] Must reject unlisted active student under 20!"
+      );
+
+      // Path 1b (Node scan): dataUnavailable=true, totalMissingUploads=0
+      resetAdminScanProgressForTest();
+      const b7aScanNode = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-B7AN",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(b7aScanNode.success, false);
+      const rowB7aNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7AN"
+      )!;
+      assert.strictEqual(rowB7aNode.spckAudit.dataUnavailable, true, "[B7a Node scan] dataUnavailable must be true");
+      assert.strictEqual(rowB7aNode.spckAudit.slots["14"].uploadedCount, 0);
+      assert.strictEqual(rowB7aNode.spckAudit.totalMissingUploads, 0);
+
+      // Path 2 (Single-class Playwright VM): rejects
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-B7AN", {
+            lmsClassId: clsB7aNode.id,
+          }),
+          /Incomplete Roster|ngoài danh sách/i,
+          "[B7a Path 2 Single Web] Must reject unlisted active student under 20!"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Playwright VM batch): dataUnavailable=true, totalMissingUploads=0
+      const clsB7aPw = buildClassPayload({
+        lmsClassId: "lms_b7a_small_pw",
+        classCode: "VT-C4K-B7AP",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      state.classesById.set(clsB7aPw.id, clsB7aPw);
+      state.worksByClassId.set(
+        clsB7aPw.id,
+        buildWorksForSessions({
+          lmsClassId: clsB7aPw.id,
+          students: all7B7,
+          sessions: [14],
+        })
+      );
+      state.worksModeByClassId.set(clsB7aPw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const b7aScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-B7AP",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(b7aScanPw.success, false);
+      const rowB7aPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7AP"
+      )!;
+      assert.strictEqual(rowB7aPw.spckAudit.dataUnavailable, true, "[B7a Batch Web] dataUnavailable must be true");
+      assert.strictEqual(rowB7aPw.spckAudit.slots["14"].uploadedCount, 0);
+      assert.strictEqual(rowB7aPw.spckAudit.totalMissingUploads, 0);
+
+      // Direct computeAdminClassAudits defense-in-depth (even if works passed without worksError)
+      const directB7aAudit = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-B7AN", lmsClassId: clsB7aNode.id },
+        classByIdData: clsB7aNode,
+        submissionGqlData: null,
+        studentWorks: worksB7a7,
+      });
+      const directB7aSpck = JSON.parse(directB7aAudit.spckAuditJson);
+      assert.strictEqual(directB7aSpck.dataUnavailable, true, "[B7a computeAdminClassAudits] defense-in-depth must set dataUnavailable=true");
+      assert.strictEqual(directB7aSpck.totalMissingUploads, 0);
+      assert.strictEqual(directB7aSpck.slots["14"].uploadedCount, 0);
+
+      // B7a Negative Guard 1: Soft-deleted works from unlisted 7th student on < 20 MUST NOT trigger false positive!
+      const clsB7aSoftDel = buildClassPayload({
+        lmsClassId: "lms_b7a_softdel_ok",
+        classCode: "VT-C4K-B7ASD",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      const worksB7aSoftDel: MockWork[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsB7aSoftDel.id,
+          students: only6B7,
+          sessions: [14],
+        }),
+        {
+          id: "unlisted_deleted_bool",
+          status: "SUBMITTED",
+          studentId: all7B7[6].id,
+          classSessionId: `${clsB7aSoftDel.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsB7aSoftDel.id,
+          isDeleted: "true",
+          latestData: { title: "Old Deleted", comment: "" },
+        },
+        {
+          id: "unlisted_deleted_status",
+          status: "DELETED",
+          studentId: "stu_unlisted_old_8",
+          classSessionId: `${clsB7aSoftDel.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsB7aSoftDel.id,
+          isDeleted: "false",
+          latestData: { title: "Old Status Deleted", comment: "" },
+        },
+      ];
+      state.classesById.set(clsB7aSoftDel.id, clsB7aSoftDel);
+      state.worksByClassId.set(clsB7aSoftDel.id, worksB7aSoftDel);
+      state.worksModeByClassId.set(clsB7aSoftDel.id, "ok");
+
+      const b7aSoftNode = await fetchSingleLmsClassViaAdminApi("VT-C4K-B7ASD", {
+        lmsClassId: clsB7aSoftDel.id,
+      });
+      assert.strictEqual(b7aSoftNode.studentWorks.length, 8, "[B7a Guard SoftDel Node] Must succeed");
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const b7aSoftSingle = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-B7ASD",
+          { lmsClassId: clsB7aSoftDel.id }
+        );
+        assert.strictEqual(b7aSoftSingle.studentWorks.length, 8, "[B7a Guard SoftDel Single] Must succeed");
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      resetAdminScanProgressForTest();
+      const b7aSoftScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-B7ASD",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(b7aSoftScanPw.success, true, "[B7a Guard SoftDel Batch] Must succeed");
+      const rowB7aSoft = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7ASD"
+      )!;
+      assert.strictEqual(rowB7aSoft.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowB7aSoft.spckAudit.slots["14"].uploadedCount, 6);
+
+      // B7a Negative Guard 2: Former/inactive student (`activeInClass: false`) in cls.students with active work MUST NOT trigger false positive!
+      const clsB7aInactive = buildClassPayload({
+        lmsClassId: "lms_b7a_inactive_ok",
+        classCode: "VT-C4K-B7AIN",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      clsB7aInactive.students.push({
+        activeInClass: false,
+        student: { id: all7B7[6].id, fullName: all7B7[6].fullName },
+      });
+      const worksB7aInactive = buildWorksForSessions({
+        lmsClassId: clsB7aInactive.id,
+        students: all7B7,
+        sessions: [14],
+      });
+      state.classesById.set(clsB7aInactive.id, clsB7aInactive);
+      state.worksByClassId.set(clsB7aInactive.id, worksB7aInactive);
+      state.worksModeByClassId.set(clsB7aInactive.id, "ok");
+
+      const b7aInactNode = await fetchSingleLmsClassViaAdminApi("VT-C4K-B7AIN", {
+        lmsClassId: clsB7aInactive.id,
+      });
+      assert.strictEqual(b7aInactNode.studentWorks.length, 7, "[B7a Guard Inactive Node] Must succeed");
+      const b7aInactAudit = JSON.parse(
+        computeAdminClassAudits({
+          centerCode: "205ALHP",
+          rawClassMeta: { classCode: "VT-C4K-B7AIN", lmsClassId: clsB7aInactive.id },
+          classByIdData: clsB7aInactive,
+          submissionGqlData: null,
+          studentWorks: worksB7aInactive,
+        }).spckAuditJson
+      );
+      assert.strictEqual(b7aInactAudit.dataUnavailable, false, "[B7a Guard Inactive] Must not fail closed for known inactive student");
+      assert.strictEqual(b7aInactAudit.slots["14"].uploadedCount, 6);
+
+      // ── B7b: 6 listed students, NO numberOfStudents, 20 works from the 6 listed + #21 unlisted in S14 ──
+      const clsB7b: any = buildClassPayload({
+        lmsClassId: "lms_b7b_admin21",
+        classCode: "VT-C4K-B7B21",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      delete clsB7b.numberOfStudents;
+      const worksB7b21: MockWork[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsB7b.id,
+          students: only6B7,
+          sessions: [12, 13, 14], // 18 works from the 6 listed students
+        }),
+        {
+          id: "b7b_del_1",
+          status: "DELETED",
+          studentId: only6B7[0].id,
+          classSessionId: `${clsB7b.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsB7b.id,
+          isDeleted: "true",
+          latestData: { title: "Del1", comment: "" },
+        },
+        {
+          id: "b7b_del_2",
+          status: "DELETED",
+          studentId: only6B7[1].id,
+          classSessionId: `${clsB7b.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsB7b.id,
+          isDeleted: "true",
+          latestData: { title: "Del2", comment: "" },
+        },
+        // Work #21 (past initial 20-cap!): unlisted 7th student WITH valid S14 classSessionId
+        {
+          id: "b7b_unlisted_s14_21",
+          status: "SUBMITTED",
+          studentId: all7B7[6].id,
+          classSessionId: `${clsB7b.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsB7b.id,
+          isDeleted: "false",
+          latestData: {
+            title: "Unlisted S14 #21",
+            comment: "OK",
+            thumbnail: "https://resources.mindx.edu.vn/t.png",
+          },
+        },
+      ];
+      state.classesById.set(clsB7b.id, clsB7b);
+      state.worksByClassId.set(clsB7b.id, worksB7b21);
+      state.worksModeByClassId.set(clsB7b.id, "ok");
+
+      assert.strictEqual(extractSpckScopeFromClassPayload(clsB7b).expectedMinStudentCount, undefined);
+
+      // Path 1a (Node single): rejects with Truncated
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-B7B21", { lmsClassId: clsB7b.id }),
+        /Truncated|chưa đầy đủ/i,
+        "[B7b Path 1a Node] Must reject unlisted #21 in Session 14 without numberOfStudents!"
+      );
+
+      // Path 1b (Node scan): dataUnavailable=true, totalMissingUploads=0
+      resetAdminScanProgressForTest();
+      const b7bScanNode = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-B7B21",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(b7bScanNode.success, false);
+      const rowB7bNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7B21"
+      )!;
+      assert.strictEqual(rowB7bNode.spckAudit.dataUnavailable, true, "[B7b Node scan] dataUnavailable must be true");
+      assert.strictEqual(rowB7bNode.spckAudit.totalMissingUploads, 0);
+
+      // Path 2 (Single-class Playwright VM): rejects with Truncated!
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-B7B21", {
+            lmsClassId: clsB7b.id,
+          }),
+          /Truncated|chưa đầy đủ/i,
+          "[B7b Path 2 Single Web] Must reject unlisted #21 in Session 14 without numberOfStudents!"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Playwright VM batch): fresh classCode -> dataUnavailable=true, totalMissingUploads=0!
+      const clsB7bPw: any = buildClassPayload({
+        lmsClassId: "lms_b7b_admin21_pw",
+        classCode: "VT-C4K-B7BPW",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      delete clsB7bPw.numberOfStudents;
+      const worksB7bPw: MockWork[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsB7bPw.id,
+          students: only6B7,
+          sessions: [12, 13, 14],
+        }),
+        {
+          id: "b7bpw_del_1",
+          status: "DELETED",
+          studentId: only6B7[0].id,
+          classSessionId: `${clsB7bPw.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsB7bPw.id,
+          isDeleted: "true",
+          latestData: { title: "Del1", comment: "" },
+        },
+        {
+          id: "b7bpw_del_2",
+          status: "DELETED",
+          studentId: only6B7[1].id,
+          classSessionId: `${clsB7bPw.id}_slot_12`,
+          classSessionNumber: 12,
+          classId: clsB7bPw.id,
+          isDeleted: "true",
+          latestData: { title: "Del2", comment: "" },
+        },
+        {
+          id: "b7bpw_unlisted_s14_21",
+          status: "SUBMITTED",
+          studentId: all7B7[6].id,
+          classSessionId: `${clsB7bPw.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsB7bPw.id,
+          isDeleted: "false",
+          latestData: {
+            title: "Unlisted S14 PW #21",
+            comment: "OK",
+            thumbnail: "https://resources.mindx.edu.vn/t.png",
+          },
+        },
+      ];
+      state.classesById.set(clsB7bPw.id, clsB7bPw);
+      state.worksByClassId.set(clsB7bPw.id, worksB7bPw);
+      state.worksModeByClassId.set(clsB7bPw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const b7bScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-B7BPW",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(b7bScanPw.success, false);
+      const rowB7bPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7BPW"
+      )!;
+      assert.strictEqual(rowB7bPw.spckAudit.dataUnavailable, true, "[B7b Batch Web] dataUnavailable must be true");
+      assert.strictEqual(rowB7bPw.spckAudit.slots["14"].uploadedCount, 0);
+      assert.strictEqual(rowB7bPw.spckAudit.totalMissingUploads, 0);
+
+      // B7b Extra Edge: Missing Slot 12 ID (`sessionScopeIncomplete: true`) while Slot 14 still exists -> STILL catches unlisted #21 in Slot 14 on ALL 3 paths!
+      const clsB7bIncSlot: any = buildClassPayload({
+        lmsClassId: "lms_b7b_incslot",
+        classCode: "VT-C4K-B7BIS",
+        students: only6B7,
+        occurredCount: 14,
+      });
+      clsB7bIncSlot.slots[11]._id = "";
+      clsB7bIncSlot.slots[11].id = "";
+      const worksB7bIncSlot: MockWork[] = [
+        ...buildWorksForSessions({
+          lmsClassId: clsB7bIncSlot.id,
+          students: only6B7,
+          sessions: [12, 13, 14],
+        }),
+        {
+          id: "b7bis_del_1",
+          status: "DELETED",
+          studentId: only6B7[0].id,
+          classSessionId: `${clsB7bIncSlot.id}_slot_13`,
+          classSessionNumber: 13,
+          classId: clsB7bIncSlot.id,
+          isDeleted: "true",
+          latestData: { title: "Del1", comment: "" },
+        },
+        {
+          id: "b7bis_del_2",
+          status: "DELETED",
+          studentId: only6B7[1].id,
+          classSessionId: `${clsB7bIncSlot.id}_slot_13`,
+          classSessionNumber: 13,
+          classId: clsB7bIncSlot.id,
+          isDeleted: "true",
+          latestData: { title: "Del2", comment: "" },
+        },
+        {
+          id: "b7bis_unlisted_s14_21",
+          status: "SUBMITTED",
+          studentId: all7B7[6].id,
+          classSessionId: `${clsB7bIncSlot.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsB7bIncSlot.id,
+          isDeleted: "false",
+          latestData: {
+            title: "Unlisted S14 IncSlot #21",
+            comment: "OK",
+            thumbnail: "https://resources.mindx.edu.vn/t.png",
+          },
+        },
+      ];
+      state.classesById.set(clsB7bIncSlot.id, clsB7bIncSlot);
+      state.worksByClassId.set(clsB7bIncSlot.id, worksB7bIncSlot);
+      state.worksModeByClassId.set(clsB7bIncSlot.id, "ok");
+
+      assert.strictEqual(extractSpckScopeFromClassPayload(clsB7bIncSlot).sessionScopeIncomplete, true);
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-B7BIS", { lmsClassId: clsB7bIncSlot.id }),
+        /Truncated|chưa đầy đủ/i,
+        "[B7b IncSlot Node] Must still catch unlisted #21 in Slot 14 when Slot 12 ID is missing!"
+      );
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-B7BIS", {
+            lmsClassId: clsB7bIncSlot.id,
+          }),
+          /Truncated|chưa đầy đủ/i,
+          "[B7b IncSlot Single Web] Must still catch unlisted #21 in Slot 14 when Slot 12 ID is missing!"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      resetAdminScanProgressForTest();
+      const b7bIncScanPw = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-B7BIS",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(b7bIncScanPw.success, false);
+      const rowB7bIncPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-B7BIS"
+      )!;
+      assert.strictEqual(rowB7bIncPw.spckAudit.dataUnavailable, true);
+      assert.strictEqual(rowB7bIncPw.spckAudit.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [B7-V3926]");
+
+    // =========================================================================
     // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"
     // =========================================================================
     console.log("\n[UI-SSR] Kiểm tra hiển thị UI Tab 3 cho trạng thái dataUnavailable & mediaFieldsUnavailable...");

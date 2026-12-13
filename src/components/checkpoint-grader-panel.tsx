@@ -712,7 +712,7 @@ export default function CheckpointGraderPanel({
         !refreshOptions?.forceDiscardUnsavedEdits &&
         lastLoadedScopeRef.current === expectedScope;
 
-      if (rubricJson?.success && rubricJson.data) {
+      if (rubricRes.ok && rubricJson?.success && rubricJson.data) {
         setCourseCode(rubricJson.data.courseCode || "");
         setDatasetFiles(
           Array.isArray(rubricJson.data.datasetFiles) ? rubricJson.data.datasetFiles : []
@@ -738,11 +738,25 @@ export default function CheckpointGraderPanel({
           }
         } else {
           rubricDirtyRef.current = false;
+          if (
+            refreshOptions?.forceDiscardUnsavedEdits ||
+            refreshOptions?.preserveUnsavedEdits === false
+          ) {
+            promptImagesRef.current = [];
+            pendingDatasetFileRef.current = null;
+            setPromptImages([]);
+            setPendingDatasetFile(null);
+          }
           syncRubricToEditor(incomingRubric, targetKind, targetStage, targetSessNum);
         }
+      } else if (!rubricRes.ok || rubricJson?.error) {
+        setBanner({
+          type: "error",
+          text: rubricJson?.error || "Không thể tải lại Barem chấm điểm từ máy chủ.",
+        });
       }
 
-      if (subJson?.success && subJson.data) {
+      if (subRes.ok && subJson?.success && subJson.data) {
         const rows: SubmissionItemDto[] = Array.isArray(subJson.data.submissions)
           ? subJson.data.submissions
           : [];
@@ -895,6 +909,8 @@ export default function CheckpointGraderPanel({
     setColumnInfo(null);
     setPromptImages([]);
     setPendingDatasetFile(null);
+    promptImagesRef.current = [];
+    pendingDatasetFileRef.current = null;
     setExpandedSubIds({});
     setDecisionEdits({});
     setDirtySubIds({});
@@ -1306,7 +1322,8 @@ export default function CheckpointGraderPanel({
       }
 
       const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
-      const gradedSubIds = gradedList
+      const prevSubById = new Map(submissionsRef.current.map((s) => [s.submissionId, s]));
+      const candidateGradedSubIds = gradedList
         .filter(
           (g) =>
             Boolean(g?.submissionId) &&
@@ -1318,6 +1335,26 @@ export default function CheckpointGraderPanel({
         )
         .map((g) => String(g.submissionId).trim())
         .filter(Boolean);
+      const preservedUnsavedGradedIds: string[] = [];
+      for (const subId of candidateGradedSubIds) {
+        const prevRow = prevSubById.get(subId);
+        if (
+          prevRow &&
+          hasUnsavedLocalEditsForRow({
+            row: prevRow,
+            isCheckpointTarget,
+            overrideEdits: overrideEditsRef.current,
+            noteEdits: noteEditsRef.current,
+            decisionEdits: decisionEditsRef.current,
+            dirtySubIds: dirtySubIdsRef.current,
+            pendingDraftSubIds: pendingDraftPromisesRef.current,
+          })
+        ) {
+          preservedUnsavedGradedIds.push(subId);
+        }
+      }
+      // Never force-reset rows with unsaved manual edits during batch AI reload:
+      // clean rows automatically sync fresh server results while dirty/failed-save rows stay protected.
       await loadPanelData(
         normalizedClass,
         lessonKind,
@@ -1326,7 +1363,6 @@ export default function CheckpointGraderPanel({
         homeworkLessonId,
         {
           preserveUnsavedEdits: true,
-          resetSubIds: gradedSubIds,
         }
       );
       const okCount = gradedList.filter(
@@ -1341,6 +1377,10 @@ export default function CheckpointGraderPanel({
         (g) => g.status === "FAILED" && g.parseStatus !== "PARSE_ERROR"
       );
       const failedCount = failedItems.length;
+      const preservedUnsavedNote =
+        preservedUnsavedGradedIds.length > 0
+          ? ` (Đã giữ nguyên bản nháp tay chưa lưu của ${preservedUnsavedGradedIds.length} học viên thay vì ghi đè bằng kết quả AI.)`
+          : "";
       if (failedCount > 0) {
         const firstErrRaw = String(
           failedItems[0]?.errorMessage || "AI trả về kết quả không hợp lệ."
@@ -1351,14 +1391,14 @@ export default function CheckpointGraderPanel({
           type: "error",
           text: `Đã chấm nháp ${okCount} bài hợp lệ, nhưng có ${failedCount} bài AI chấm lỗi${
             parseErrCount > 0 ? ` và ${parseErrCount} bài lỗi file` : ""
-          } (${firstErrShort}). Bạn có thể bấm "⚡ Chấm riêng" hoặc nhập điểm + nhận xét trực tiếp rồi bấm "Duyệt".`,
+          } (${firstErrShort}). Bạn có thể bấm "⚡ Chấm riêng" hoặc nhập điểm + nhận xét trực tiếp rồi bấm "Duyệt".${preservedUnsavedNote}`,
         });
       } else {
         setBanner({
-          type: "success",
+          type: preservedUnsavedGradedIds.length > 0 ? "info" : "success",
           text: `Đã tải & chấm nháp xong ${okCount} bài hợp lệ${
             parseErrCount > 0 ? ` (${parseErrCount} bài cảnh báo thiếu file code cần kiểm tra tay)` : ""
-          }. Giáo viên kiểm tra và bấm Duyệt!`,
+          }. Giáo viên kiểm tra và bấm Duyệt!${preservedUnsavedNote}`,
         });
       }
     } catch (err: any) {

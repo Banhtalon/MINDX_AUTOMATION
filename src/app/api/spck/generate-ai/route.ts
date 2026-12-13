@@ -100,8 +100,11 @@ export async function POST(req: Request) {
         typeof s?.expectedStatus === "string" ? s.expectedStatus : undefined;
       const callerExpectedApprovedHash =
         typeof s?.expectedApprovedHash === "string" ? s.expectedApprovedHash : undefined;
-      // P1-08 MANDATORY: Per-student overwrite authorization ONLY — NEVER copy body.allowOverwriteVerified into student items!
+      // P1-08 + B9 MANDATORY: Per-student overwrite authorization ONLY — NEVER copy body.allowOverwriteVerified
+      // into student items, and NEVER unlock PENDING_VERIFICATION via general allowOverwriteVerified!
       const itemAllowOverwriteVerified = s?.allowOverwriteVerified === true;
+      const itemAllowOverwritePendingVerification =
+        s?.allowOverwritePendingVerification === true;
       const isCallerVersionStale =
         callerExpectedVersion !== undefined &&
         callerExpectedVersion > 0 &&
@@ -368,6 +371,7 @@ export async function POST(req: Request) {
         expectedStatus: effectiveExpectedStatus,
         expectedApprovedHash: effectiveExpectedApprovedHash,
         allowOverwriteVerified: itemAllowOverwriteVerified,
+        allowOverwritePendingVerification: itemAllowOverwritePendingVerification,
         priorSession12Summary:
           typeof s?.priorSession12Summary === "string"
             ? s.priorSession12Summary

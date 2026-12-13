@@ -2273,32 +2273,67 @@ export function computeAdminClassAudits(
 
   if (spckApplicable) {
     if (!spckDataUnavailable) {
+      // B7a defense-in-depth: if the class payload carries any roster/attendance IDs,
+      // an active SPCK work belonging to a studentId outside that known class roster
+      // proves the class roster is incomplete -> fail closed instead of miscounting.
+      const knownClassStudentIds = new Set<string>();
+      for (const stu of activeLmsStudents) {
+        if (stu.id) knownClassStudentIds.add(stu.id);
+      }
+      for (const cs of rawCrmStudents) {
+        const sid = String(cs?.student?.id || cs?.studentId || cs?.id || "").trim();
+        if (sid) knownClassStudentIds.add(sid);
+      }
+      for (const s of slots) {
+        for (const att of s?.studentAttendance || []) {
+          const sid = String(att?.student?.id || att?.studentId || "").trim();
+          if (sid) knownClassStudentIds.add(sid);
+        }
+      }
+      if (knownClassStudentIds.size > 0) {
+        const unlistedActiveIds = new Set<string>();
+        for (const w of works) {
+          const sid = String(w?.studentId || "").trim();
+          if (sid && !knownClassStudentIds.has(sid)) {
+            unlistedActiveIds.add(sid);
+          }
+        }
+        if (unlistedActiveIds.size > 0) {
+          spckDataUnavailable = true;
+          spckDataUnavailableReason = redactSecrets(
+            `[Incomplete Roster] Danh sách học viên lớp chưa đầy đủ (phát hiện ${unlistedActiveIds.size} học viên có bài SPCK hoạt động ngoài danh sách lớp).`
+          );
+        }
+      }
+
       // Deterministic single-session bucketing + fail-closed active session conflict guard (P2.4 + A8 v3.9.25)
       const worksBySpckSession: Record<12 | 13 | 14, any[]> = {
         12: [],
         13: [],
         14: [],
       };
-      const sessionConflictReasons: string[] = [];
-      for (const w of works) {
-        const res = inspectSpckWorkSession(w, slotIdToSession, {
-          allSlotIdToSession,
-          spckSessionToSlotId,
-        });
-        if (res.conflictReason) {
-          sessionConflictReasons.push(res.conflictReason);
-        } else if (res.sessionNumber !== null) {
-          worksBySpckSession[res.sessionNumber].push(w);
+      if (!spckDataUnavailable) {
+        const sessionConflictReasons: string[] = [];
+        for (const w of works) {
+          const res = inspectSpckWorkSession(w, slotIdToSession, {
+            allSlotIdToSession,
+            spckSessionToSlotId,
+          });
+          if (res.conflictReason) {
+            sessionConflictReasons.push(res.conflictReason);
+          } else if (res.sessionNumber !== null) {
+            worksBySpckSession[res.sessionNumber].push(w);
+          }
         }
-      }
 
-      if (sessionConflictReasons.length > 0) {
-        spckDataUnavailable = true;
-        spckDataUnavailableReason = redactSecrets(
-          sessionConflictReasons.length === 1
-            ? sessionConflictReasons[0]
-            : `${sessionConflictReasons[0]} (+${sessionConflictReasons.length - 1} xung đột khác)`
-        );
+        if (sessionConflictReasons.length > 0) {
+          spckDataUnavailable = true;
+          spckDataUnavailableReason = redactSecrets(
+            sessionConflictReasons.length === 1
+              ? sessionConflictReasons[0]
+              : `${sessionConflictReasons[0]} (+${sessionConflictReasons.length - 1} xung đột khác)`
+          );
+        }
       }
 
       const spckMediaFieldsUnavailableForRun = Boolean(
@@ -4395,31 +4430,61 @@ export async function fetchSingleLmsClassGqlInAdminSession(
             return out;
           };
 
+          const clsSlots: any[] = Array.isArray(resolvedClsPayload?.slots)
+            ? resolvedClsPayload.slots
+            : [];
+          const stuIdSet = new Set<string>();
+          for (const entry of resolvedClsPayload?.students || []) {
+            const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
+            if (sid) stuIdSet.add(sid);
+          }
+          for (const s of clsSlots) {
+            for (const att of s?.studentAttendance || []) {
+              const sid = String(att?.student?.id || att?.studentId || "").trim();
+              if (sid) stuIdSet.add(sid);
+            }
+          }
+          const allStuIds = Array.from(stuIdSet);
+
+          const isRawWorkDeleted = (w: any): boolean => {
+            if (!w || typeof w !== "object") return true;
+            return (
+              w.isDeleted === true ||
+              String(w.isDeleted || "").trim().toLowerCase() === "true" ||
+              String(w.status || "").trim().toUpperCase() === "DELETED"
+            );
+          };
+          const findUnlistedStuIds = (rows: any[], activeOnly: boolean): string[] => {
+            if (stuIdSet.size === 0) return [];
+            const missing: string[] = [];
+            const seenMissing = new Set<string>();
+            for (const w of rows || []) {
+              if (activeOnly && isRawWorkDeleted(w)) continue;
+              const sid = String(w?.studentId || "").trim();
+              if (sid && !stuIdSet.has(sid) && !seenMissing.has(sid)) {
+                seenMissing.add(sid);
+                missing.push(sid);
+              }
+            }
+            return missing;
+          };
+
           const firstWorks = await runWorksOnce({ classId: lmsId });
           if (firstWorks.err || !firstWorks.raw) {
             worksErr = firstWorks.err;
           } else if (firstWorks.raw.length < HARD_CAP) {
-            studentWorks = mergeDedupeWorks([firstWorks.raw]);
+            const unlistedActive =
+              allStuIds.length > 0 ? findUnlistedStuIds(firstWorks.raw, true) : [];
+            if (unlistedActive.length > 0) {
+              worksErr = `[Incomplete Roster] Danh sách học viên lớp chưa đầy đủ (phát hiện ${unlistedActive.length} học viên có bài SPCK hoạt động ngoài danh sách lớp).`;
+              studentWorks = [];
+            } else {
+              studentWorks = mergeDedupeWorks([firstWorks.raw]);
+            }
           } else {
-            // A8: Always fan out across allStuIds WITHOUT classSessionId when class-wide query
-            // hits the 20-item hard cap so works missing classSessionId (e.g. classSessionId: ""
-            // with classSessionNumber: 14) are NEVER hidden even when all 3 slot IDs exist.
-            const clsSlots: any[] = Array.isArray(resolvedClsPayload?.slots)
-              ? resolvedClsPayload.slots
-              : [];
-            const stuIdSet = new Set<string>();
-            for (const entry of resolvedClsPayload?.students || []) {
-              const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
-              if (sid) stuIdSet.add(sid);
-            }
-            for (const s of clsSlots) {
-              for (const att of s?.studentAttendance || []) {
-                const sid = String(att?.student?.id || att?.studentId || "").trim();
-                if (sid) stuIdSet.add(sid);
-              }
-            }
-            const allStuIds = Array.from(stuIdSet);
-
+            // A8 + B7b: Inspect every known SPCK session slot first (catches unlisted students hidden
+            // past item #20 in a known slot when numberOfStudents is absent), then ALWAYS fan out
+            // across allStuIds WITHOUT classSessionId so works missing classSessionId are never hidden.
             let expectedMinStudentCount = 0;
             for (const rawCount of [
               resolvedClsPayload?.numberOfStudents,
@@ -4433,34 +4498,126 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 expectedMinStudentCount = n;
               }
             }
-            const unlistedStuIds = new Set<string>();
-            for (const w of firstWorks.raw) {
-              const sid = String(w?.studentId || "").trim();
-              if (sid && !stuIdSet.has(sid)) unlistedStuIds.add(sid);
+            const initialUnlisted = findUnlistedStuIds(firstWorks.raw, false);
+
+            const parseSlotIdx = (sl: any): number | null => {
+              if (!sl || sl.index === null || sl.index === undefined || sl.index === "") {
+                return null;
+              }
+              const n = Number(sl.index);
+              return Number.isInteger(n) && n >= 0 ? n : null;
+            };
+            const slotIndices: number[] = [];
+            for (const s of clsSlots) {
+              const idx = parseSlotIdx(s);
+              if (idx !== null) slotIndices.push(idx);
             }
+            const hasZeroIdx = slotIndices.includes(0);
+            const maxSlotIdx = slotIndices.length > 0 ? Math.max(...slotIndices) : -1;
+            const minSlotIdx = slotIndices.length > 0 ? Math.min(...slotIndices) : -1;
+            let isOneBasedIdx = false;
+            if (slotIndices.length > 0 && !hasZeroIdx) {
+              if (maxSlotIdx === 14) {
+                isOneBasedIdx = true;
+              } else if (minSlotIdx === 1) {
+                if (maxSlotIdx === clsSlots.length) {
+                  isOneBasedIdx = true;
+                } else {
+                  let zeroPosMatches = 0;
+                  let onePosMatches = 0;
+                  for (let i = 0; i < clsSlots.length; i++) {
+                    const idx = parseSlotIdx(clsSlots[i]);
+                    if (idx === i) zeroPosMatches++;
+                    if (idx === i + 1) onePosMatches++;
+                  }
+                  if (onePosMatches > zeroPosMatches) isOneBasedIdx = true;
+                }
+              }
+            }
+            const spckSlotIdSet = new Set<string>();
+            for (const sn of [12, 13, 14]) {
+              const targetIdx = isOneBasedIdx ? sn : sn - 1;
+              let slotObj = clsSlots.find((sl) => parseSlotIdx(sl) === targetIdx) || null;
+              if (!slotObj) {
+                const pos = sn - 1;
+                if (pos >= 0 && pos < clsSlots.length) {
+                  const cand = clsSlots[pos];
+                  const candIdx = parseSlotIdx(cand);
+                  if (candIdx === null || candIdx === targetIdx) slotObj = cand;
+                }
+              }
+              const sid = String(slotObj?._id || slotObj?.id || "").trim();
+              if (sid) spckSlotIdSet.add(sid);
+            }
+            const spckSlotIds = Array.from(spckSlotIdSet);
 
             const collectedChunks: any[][] = [firstWorks.raw];
             if (allStuIds.length === 0) {
               worksErr = TRUNCATED_ERR;
             } else if (expectedMinStudentCount > 0 && allStuIds.length < expectedMinStudentCount) {
               worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (chỉ có ${allStuIds.length}/${expectedMinStudentCount} học viên trong danh sách lớp).`;
-            } else if (unlistedStuIds.size > 0) {
-              worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${unlistedStuIds.size} học viên ngoài danh sách lớp).`;
+            } else if (initialUnlisted.length > 0) {
+              worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${initialUnlisted.length} học viên ngoài danh sách lớp).`;
             } else {
-              for (const stuId of allStuIds) {
-                const stuRes = await runWorksOnce({
-                  classId: lmsId,
-                  studentId: stuId,
-                });
-                if (stuRes.err || !stuRes.raw) {
-                  worksErr = stuRes.err;
-                  break;
+              if (spckSlotIds.length > 0) {
+                const overflowSlotIds: string[] = [];
+                for (const slotId of spckSlotIds) {
+                  const slotRes = await runWorksOnce({
+                    classId: lmsId,
+                    classSessionId: slotId,
+                  });
+                  if (slotRes.err || !slotRes.raw) {
+                    worksErr = slotRes.err;
+                    break;
+                  }
+                  const slotUnlisted = findUnlistedStuIds(slotRes.raw, false);
+                  if (slotUnlisted.length > 0) {
+                    worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${slotUnlisted.length} học viên ngoài danh sách lớp).`;
+                    break;
+                  }
+                  collectedChunks.push(slotRes.raw);
+                  if (slotRes.raw.length >= HARD_CAP) {
+                    overflowSlotIds.push(slotId);
+                  }
                 }
-                if (stuRes.raw.length >= HARD_CAP) {
-                  worksErr = TRUNCATED_ERR;
-                  break;
+                if (!worksErr) {
+                  for (const slotId of overflowSlotIds) {
+                    for (const stuId of allStuIds) {
+                      const stuSlotRes = await runWorksOnce({
+                        classId: lmsId,
+                        classSessionId: slotId,
+                        studentId: stuId,
+                      });
+                      if (stuSlotRes.err || !stuSlotRes.raw) {
+                        worksErr = stuSlotRes.err;
+                        break;
+                      }
+                      if (stuSlotRes.raw.length >= HARD_CAP) {
+                        worksErr = TRUNCATED_ERR;
+                        break;
+                      }
+                      collectedChunks.push(stuSlotRes.raw);
+                    }
+                    if (worksErr) break;
+                  }
                 }
-                collectedChunks.push(stuRes.raw);
+              }
+              if (!worksErr) {
+                for (const stuId of allStuIds) {
+                  const stuRes = await runWorksOnce({
+                    classId: lmsId,
+                    studentId: stuId,
+                  });
+                  if (stuRes.err || !stuRes.raw) {
+                    worksErr = stuRes.err;
+                    break;
+                  }
+                  if (stuRes.raw.length >= HARD_CAP) {
+                    worksErr = TRUNCATED_ERR;
+                    break;
+                  }
+                  collectedChunks.push(stuRes.raw);
+                }
               }
             }
             studentWorks = worksErr ? [] : mergeDedupeWorks(collectedChunks);
@@ -6715,30 +6872,62 @@ export async function scanAdminCenterClasses(options?: {
                             return out;
                           };
 
+                          const stuIdSet = new Set<string>();
+                          for (const entry of clsPayload?.students || []) {
+                            const sid = String(
+                              entry?.student?.id || entry?.studentId || entry?.id || ""
+                            ).trim();
+                            if (sid) stuIdSet.add(sid);
+                          }
+                          for (const s of slotsArr) {
+                            for (const att of s?.studentAttendance || []) {
+                              const sid = String(att?.student?.id || att?.studentId || "").trim();
+                              if (sid) stuIdSet.add(sid);
+                            }
+                          }
+                          const allStuIds = Array.from(stuIdSet);
+
+                          const isRawWorkDeleted = (w: any): boolean => {
+                            if (!w || typeof w !== "object") return true;
+                            return (
+                              w.isDeleted === true ||
+                              String(w.isDeleted || "").trim().toLowerCase() === "true" ||
+                              String(w.status || "").trim().toUpperCase() === "DELETED"
+                            );
+                          };
+                          const findUnlistedStuIds = (rows: any[], activeOnly: boolean): string[] => {
+                            if (stuIdSet.size === 0) return [];
+                            const missing: string[] = [];
+                            const seenMissing = new Set<string>();
+                            for (const w of rows || []) {
+                              if (activeOnly && isRawWorkDeleted(w)) continue;
+                              const sid = String(w?.studentId || "").trim();
+                              if (sid && !stuIdSet.has(sid) && !seenMissing.has(sid)) {
+                                seenMissing.add(sid);
+                                missing.push(sid);
+                              }
+                            }
+                            return missing;
+                          };
+
                           const firstWorks = await runWorksOnce({ classId: lmsId });
                           if (firstWorks.err || !firstWorks.raw) {
                             worksError = firstWorks.err;
                           } else if (firstWorks.raw.length < HARD_CAP) {
-                            studentWorks = mergeDedupeWorks([firstWorks.raw]);
+                            const unlistedActive =
+                              allStuIds.length > 0
+                                ? findUnlistedStuIds(firstWorks.raw, true)
+                                : [];
+                            if (unlistedActive.length > 0) {
+                              worksError = `[Incomplete Roster] Danh sách học viên lớp chưa đầy đủ (phát hiện ${unlistedActive.length} học viên có bài SPCK hoạt động ngoài danh sách lớp).`;
+                              studentWorks = [];
+                            } else {
+                              studentWorks = mergeDedupeWorks([firstWorks.raw]);
+                            }
                           } else {
-                            // A8: Always fan out across allStuIds WITHOUT classSessionId when class-wide query
-                            // hits the 20-item hard cap so works missing classSessionId (e.g. classSessionId: ""
-                            // with classSessionNumber: 14) are NEVER hidden even when all 3 slot IDs exist.
-                            const stuIdSet = new Set<string>();
-                            for (const entry of clsPayload?.students || []) {
-                              const sid = String(
-                                entry?.student?.id || entry?.studentId || entry?.id || ""
-                              ).trim();
-                              if (sid) stuIdSet.add(sid);
-                            }
-                            for (const s of slotsArr) {
-                              for (const att of s?.studentAttendance || []) {
-                                const sid = String(att?.student?.id || att?.studentId || "").trim();
-                                if (sid) stuIdSet.add(sid);
-                              }
-                            }
-                            const allStuIds = Array.from(stuIdSet);
-
+                            // A8 + B7b: Inspect every known SPCK session slot first (catches unlisted students hidden
+                            // past item #20 in a known slot when numberOfStudents is absent), then ALWAYS fan out
+                            // across allStuIds WITHOUT classSessionId so works missing classSessionId are never hidden.
                             let expectedMinStudentCount = 0;
                             for (const rawCount of [
                               clsPayload?.numberOfStudents,
@@ -6752,11 +6941,25 @@ export async function scanAdminCenterClasses(options?: {
                                 expectedMinStudentCount = n;
                               }
                             }
-                            const unlistedStuIds = new Set<string>();
-                            for (const w of firstWorks.raw) {
-                              const sid = String(w?.studentId || "").trim();
-                              if (sid && !stuIdSet.has(sid)) unlistedStuIds.add(sid);
+                            const initialUnlisted = findUnlistedStuIds(firstWorks.raw, false);
+
+                            const spckSlotIdSet = new Set<string>();
+                            for (const sn of [12, 13, 14]) {
+                              const targetIdx = isOneBasedIdx ? sn : sn - 1;
+                              let slotObj =
+                                slotsArr.find((sl) => parseSlotIdx(sl) === targetIdx) || null;
+                              if (!slotObj) {
+                                const pos = sn - 1;
+                                if (pos >= 0 && pos < slotsArr.length) {
+                                  const cand = slotsArr[pos];
+                                  const candIdx = parseSlotIdx(cand);
+                                  if (candIdx === null || candIdx === targetIdx) slotObj = cand;
+                                }
+                              }
+                              const sid = String(slotObj?._id || slotObj?.id || "").trim();
+                              if (sid) spckSlotIdSet.add(sid);
                             }
+                            const spckSlotIds = Array.from(spckSlotIdSet);
 
                             const collectedChunks: any[][] = [firstWorks.raw];
                             if (allStuIds.length === 0) {
@@ -6766,23 +6969,68 @@ export async function scanAdminCenterClasses(options?: {
                               allStuIds.length < expectedMinStudentCount
                             ) {
                               worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (chỉ có ${allStuIds.length}/${expectedMinStudentCount} học viên trong danh sách lớp).`;
-                            } else if (unlistedStuIds.size > 0) {
-                              worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${unlistedStuIds.size} học viên ngoài danh sách lớp).`;
+                            } else if (initialUnlisted.length > 0) {
+                              worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${initialUnlisted.length} học viên ngoài danh sách lớp).`;
                             } else {
-                              for (const stuId of allStuIds) {
-                                const stuRes = await runWorksOnce({
-                                  classId: lmsId,
-                                  studentId: stuId,
-                                });
-                                if (stuRes.err || !stuRes.raw) {
-                                  worksError = stuRes.err;
-                                  break;
+                              if (spckSlotIds.length > 0) {
+                                const overflowSlotIds: string[] = [];
+                                for (const slotId of spckSlotIds) {
+                                  const slotRes = await runWorksOnce({
+                                    classId: lmsId,
+                                    classSessionId: slotId,
+                                  });
+                                  if (slotRes.err || !slotRes.raw) {
+                                    worksError = slotRes.err;
+                                    break;
+                                  }
+                                  const slotUnlisted = findUnlistedStuIds(slotRes.raw, false);
+                                  if (slotUnlisted.length > 0) {
+                                    worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${slotUnlisted.length} học viên ngoài danh sách lớp).`;
+                                    break;
+                                  }
+                                  collectedChunks.push(slotRes.raw);
+                                  if (slotRes.raw.length >= HARD_CAP) {
+                                    overflowSlotIds.push(slotId);
+                                  }
                                 }
-                                if (stuRes.raw.length >= HARD_CAP) {
-                                  worksError = TRUNCATED_ERR;
-                                  break;
+                                if (!worksError) {
+                                  for (const slotId of overflowSlotIds) {
+                                    for (const stuId of allStuIds) {
+                                      const stuSlotRes = await runWorksOnce({
+                                        classId: lmsId,
+                                        classSessionId: slotId,
+                                        studentId: stuId,
+                                      });
+                                      if (stuSlotRes.err || !stuSlotRes.raw) {
+                                        worksError = stuSlotRes.err;
+                                        break;
+                                      }
+                                      if (stuSlotRes.raw.length >= HARD_CAP) {
+                                        worksError = TRUNCATED_ERR;
+                                        break;
+                                      }
+                                      collectedChunks.push(stuSlotRes.raw);
+                                    }
+                                    if (worksError) break;
+                                  }
                                 }
-                                collectedChunks.push(stuRes.raw);
+                              }
+                              if (!worksError) {
+                                for (const stuId of allStuIds) {
+                                  const stuRes = await runWorksOnce({
+                                    classId: lmsId,
+                                    studentId: stuId,
+                                  });
+                                  if (stuRes.err || !stuRes.raw) {
+                                    worksError = stuRes.err;
+                                    break;
+                                  }
+                                  if (stuRes.raw.length >= HARD_CAP) {
+                                    worksError = TRUNCATED_ERR;
+                                    break;
+                                  }
+                                  collectedChunks.push(stuRes.raw);
+                                }
                               }
                             }
                             studentWorks = worksError ? [] : mergeDedupeWorks(collectedChunks);

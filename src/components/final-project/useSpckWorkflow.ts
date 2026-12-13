@@ -331,6 +331,7 @@ export interface SpckWorkflowHookParams {
   ) => Promise<SpckToolStepResult | void>;
   getActiveUiClassId: () => string;
   bumpRowDraftSeq: (rowKey: string) => void;
+  setRowKeepLinksOnFolderChange?: (rowKey: string, keep: boolean) => void;
   isSelectedClassSubstitute?: boolean;
   selectedSubstituteMainTeacher?: string;
   autoSyncingSubstitute?: boolean;

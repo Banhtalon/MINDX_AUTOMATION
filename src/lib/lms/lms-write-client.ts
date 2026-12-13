@@ -2628,8 +2628,19 @@ export async function upsertClassSpckViaApi(options: {
       }
 
       // Mandatory Read-after-Write GraphQL Verification (includes unscoped student check + conflict detection)
+      const hasConfirmedMutationPayload = Boolean(
+        anyMutationDispatched &&
+          mutatedWorkId &&
+          (!mutatedWork?.latestData ||
+            isLatestDataEquivalent(
+              normalizeLatestDataForCompare(mutatedWork.latestData),
+              expectedNorm
+            ))
+      );
+
       let scopedVerifyWorks: any[] | null = null;
       let verifyCapError: LmsWriteStrictError | null = null;
+      let unscopedReadError: unknown = null;
       try {
         scopedVerifyWorks = await fetchStudentWorksScoped({
           lmsClassId,
@@ -2639,91 +2650,141 @@ export async function upsertClassSpckViaApi(options: {
           authTokenOverride: options.authTokenOverride,
         });
       } catch (verifyErr) {
+        if (isQueueStoppedError(verifyErr)) {
+          throw verifyErr;
+        }
         const isCapStrict =
           anyMutationDispatched &&
           verifyErr instanceof LmsWriteStrictError &&
           verifyErr.isHardCapTruncation;
-        if (!isCapStrict) {
+        const isOtherStrictError =
+          verifyErr instanceof LmsWriteStrictError && !verifyErr.isHardCapTruncation;
+        if (isCapStrict) {
+          verifyCapError = verifyErr;
+        } else if (!isOtherStrictError && hasConfirmedMutationPayload) {
+          // B6: Mutation ALREADY committed on LMS with confirmed `mutatedWorkId`, and only post-write
+          // readback hit a network/GraphQL/payload error — fall through to targeted verification / PENDING_VERIFICATION
+          // instead of recording `FAILED` and losing `mutatedWorkId`.
+          unscopedReadError = verifyErr;
+        } else {
           throw verifyErr;
         }
-        verifyCapError = verifyErr;
       }
 
-      if (verifyCapError && anyMutationDispatched) {
-        // A1.1: Write succeeded on LMS, pushing the student's total works across sessions to the 20-item hard cap
-        // (e.g. 19 soft-deleted historical rows + 1 newly created work = 20). Perform targeted slot-scoped read
-        // verification; NEVER fake VERIFIED and NEVER lose `mutatedWorkId` as if unsent — persist PENDING_VERIFICATION.
-        const slotVerifyData = await runLmsWriteGql<any>({
-          query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
-          variables: {
-            classId: lmsClassId,
-            classSessionId: slotId,
-            studentId: lmsStudentId,
-          },
-          operationName: "FindAllStudentWorks",
-          graphqlEndpoint: options.graphqlEndpoint,
-          authTokenOverride: options.authTokenOverride,
-        });
-        const slotVerifyRaw = slotVerifyData?.findAllStudentWorks?.data;
-        if (!Array.isArray(slotVerifyRaw)) {
-          throw new LmsWriteStrictError(
-            `[Read-after-Write] Phản hồi đối chiếu theo buổi sau khi ghi SPCK cho '${fullName}' không hợp lệ.`
-          );
-        }
-
+      if ((verifyCapError || unscopedReadError) && anyMutationDispatched) {
+        // A1.1 + B6: Write succeeded on LMS, but full unscoped Read-after-Write could not complete
+        // (20-item hard cap OR transient GraphQL/network read error). Attempt targeted slot-scoped read
+        // verification; NEVER fake VERIFIED and NEVER lose `mutatedWorkId` on a read error — persist
+        // PENDING_VERIFICATION (while still throwing strict FAILED on genuine ID/content/count mismatches).
         let confirmedWorkId = "";
         let slotVerifiedOnTarget = false;
-        if (slotVerifyRaw.length < LMS_STUDENT_WORKS_HARD_CAP) {
-          assertNoSpckSessionWorkConflicts({
-            works: slotVerifyRaw,
-            targetSessionNumber,
-            slotId,
-            targetStudentIds: new Set([lmsStudentId]),
+        let slotReadFallbackReason = "";
+
+        try {
+          const slotVerifyData = await runLmsWriteGql<any>({
+            query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
+            variables: {
+              classId: lmsClassId,
+              classSessionId: slotId,
+              studentId: lmsStudentId,
+            },
+            operationName: "FindAllStudentWorks",
+            graphqlEndpoint: options.graphqlEndpoint,
+            authTokenOverride: options.authTokenOverride,
           });
-          const slotActive = slotVerifyRaw.filter(
-            (w: any) =>
-              String(w?.studentId || "").trim() === lmsStudentId &&
-              doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
-              !isLmsStudentWorkDeleted(w)
-          );
-          if (slotActive.length !== 1) {
-            throw new LmsWriteStrictError(
-              `[Read-after-Write] Đối chiếu theo Buổi ${targetSessionNumber} sau khi ghi cho '${fullName}' mong đợi 1 bài hoạt động, thực tế có ${slotActive.length}.`
+          const slotVerifyRaw = slotVerifyData?.findAllStudentWorks?.data;
+          if (!Array.isArray(slotVerifyRaw)) {
+            if (hasConfirmedMutationPayload) {
+              confirmedWorkId = mutatedWorkId;
+              slotReadFallbackReason = "Phản hồi đối chiếu theo buổi không hợp lệ (không phải mảng).";
+            } else {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Phản hồi đối chiếu theo buổi sau khi ghi SPCK cho '${fullName}' không hợp lệ.`
+              );
+            }
+          } else if (slotVerifyRaw.length < LMS_STUDENT_WORKS_HARD_CAP) {
+            assertNoSpckSessionWorkConflicts({
+              works: slotVerifyRaw,
+              targetSessionNumber,
+              slotId,
+              targetStudentIds: new Set([lmsStudentId]),
+            });
+            const slotActive = slotVerifyRaw.filter(
+              (w: any) =>
+                String(w?.studentId || "").trim() === lmsStudentId &&
+                doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
+                !isLmsStudentWorkDeleted(w)
             );
+            if (slotActive.length !== 1) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Đối chiếu theo Buổi ${targetSessionNumber} sau khi ghi cho '${fullName}' mong đợi 1 bài hoạt động, thực tế có ${slotActive.length}.`
+              );
+            }
+            const slotWorkId = String(slotActive[0]?.id || "").trim();
+            if (mutatedWorkId && slotWorkId && slotWorkId !== mutatedWorkId) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Mã bài đọc lại theo Buổi ${targetSessionNumber} ('${slotWorkId}') không khớp mã bài vừa ghi ('${mutatedWorkId}') cho '${fullName}'.`
+              );
+            }
+            const slotActualNorm = normalizeLatestDataForCompare(slotActive[0]?.latestData);
+            if (!isLatestDataEquivalent(slotActualNorm, expectedNorm)) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Dữ liệu SPCK đọc lại theo Buổi ${targetSessionNumber} của '${fullName}' không khớp 100% với bản đã duyệt.`
+              );
+            }
+            confirmedWorkId = slotWorkId || mutatedWorkId;
+            slotVerifiedOnTarget = true;
+          } else if (hasConfirmedMutationPayload) {
+            confirmedWorkId = mutatedWorkId;
+          } else {
+            throw verifyCapError || unscopedReadError;
           }
-          const slotWorkId = String(slotActive[0]?.id || "").trim();
-          if (mutatedWorkId && slotWorkId && slotWorkId !== mutatedWorkId) {
-            throw new LmsWriteStrictError(
-              `[Read-after-Write] Mã bài đọc lại theo Buổi ${targetSessionNumber} ('${slotWorkId}') không khớp mã bài vừa ghi ('${mutatedWorkId}') cho '${fullName}'.`
-            );
+        } catch (slotReadErr) {
+          if (isQueueStoppedError(slotReadErr)) {
+            throw slotReadErr;
           }
-          const slotActualNorm = normalizeLatestDataForCompare(slotActive[0]?.latestData);
-          if (!isLatestDataEquivalent(slotActualNorm, expectedNorm)) {
-            throw new LmsWriteStrictError(
-              `[Read-after-Write] Dữ liệu SPCK đọc lại theo Buổi ${targetSessionNumber} của '${fullName}' không khớp 100% với bản đã duyệt.`
-            );
+          // Preserve strict failures for genuine Read-after-Write mismatches (count/ID/content/conflict)
+          if (
+            slotReadErr instanceof LmsWriteStrictError &&
+            !slotReadErr.isHardCapTruncation
+          ) {
+            throw slotReadErr;
           }
-          confirmedWorkId = slotWorkId || mutatedWorkId;
-          slotVerifiedOnTarget = true;
-        } else if (
-          mutatedWorkId &&
-          (!mutatedWork?.latestData ||
-            isLatestDataEquivalent(
-              normalizeLatestDataForCompare(mutatedWork.latestData),
-              expectedNorm
-            ))
-        ) {
+          if (!hasConfirmedMutationPayload) {
+            throw slotReadErr;
+          }
           confirmedWorkId = mutatedWorkId;
-        } else {
-          throw verifyCapError;
+          slotReadFallbackReason =
+            slotReadErr instanceof Error ? slotReadErr.message : String(slotReadErr);
         }
 
         assertStillApprovedForWrite("ngay trước khi đánh dấu PENDING_VERIFICATION");
-        const pendingMsg = `[Pending Verification] Đã gửi SPCK Buổi ${targetSessionNumber} lên LMS${
-          confirmedWorkId ? ` (ID ${confirmedWorkId})` : ""
-        }${
-          slotVerifiedOnTarget ? " và khớp nội dung trên buổi đích" : ""
-        }, nhưng cần đối chiếu thủ công do vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (không thể quét toàn khóa để loại trừ bản trùng thiếu classSessionId).`;
+        const unscopedReason = unscopedReadError
+          ? redactSecrets(
+              unscopedReadError instanceof Error
+                ? unscopedReadError.message
+                : String(unscopedReadError)
+            )
+          : "";
+        const slotReason = slotReadFallbackReason ? redactSecrets(slotReadFallbackReason) : "";
+        let pendingMsg: string;
+        if (slotReason) {
+          pendingMsg = `[Pending Verification] Đã gửi SPCK Buổi ${targetSessionNumber} lên LMS thành công${
+            confirmedWorkId ? ` (ID ${confirmedWorkId})` : ""
+          }, nhưng bước đọc đối chiếu sau ghi gặp lỗi (${slotReason}). Cần đối chiếu thủ công trên LMS trước khi gửi lại để tránh tạo bản trùng.`;
+        } else if (unscopedReason) {
+          pendingMsg = `[Pending Verification] Đã gửi SPCK Buổi ${targetSessionNumber} lên LMS${
+            confirmedWorkId ? ` (ID ${confirmedWorkId})` : ""
+          }${
+            slotVerifiedOnTarget ? " và khớp nội dung trên buổi đích" : ""
+          }, nhưng đọc đối chiếu toàn khóa gặp lỗi (${unscopedReason}). Cần đối chiếu thủ công trên LMS.`;
+        } else {
+          pendingMsg = `[Pending Verification] Đã gửi SPCK Buổi ${targetSessionNumber} lên LMS${
+            confirmedWorkId ? ` (ID ${confirmedWorkId})` : ""
+          }${
+            slotVerifiedOnTarget ? " và khớp nội dung trên buổi đích" : ""
+          }, nhưng cần đối chiếu thủ công do vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (không thể quét toàn khóa để loại trừ bản trùng thiếu classSessionId).`;
+        }
 
         const markPendingRes = spckUploadRepo.markPendingVerification(
           normalizedClassId,

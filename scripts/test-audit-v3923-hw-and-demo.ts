@@ -927,6 +927,10 @@ async function main() {
         `    handleReverifyLms,\n` +
         `    handleApproveAllEligible,\n` +
         `    handleDownloadAndGradeAi,\n` +
+        `    promptImages,\n` +
+        `    setPromptImages,\n` +
+        `    pendingDatasetFile,\n` +
+        `    setPendingDatasetFile,\n` +
         `    rubric,\n` +
         `    setRubric,\n` +
         `    rubricTitle,\n` +
@@ -972,6 +976,8 @@ async function main() {
       };
       let mockDownloadAndGradeMode: "error" | "partial" = "error";
       let mockServerRubric: any = null;
+      let mockRubricFetchError = false;
+      let mockDraft409ForSub2 = false;
       let mockConfirmResult = false;
       let confirmCallCount = 0;
 
@@ -1047,6 +1053,12 @@ async function main() {
       const panelFetch = async (url: string, init?: any) => {
         const u = String(url);
         if (u.includes("/api/homework-grader/rubric-ai")) {
+          if (mockRubricFetchError) {
+            return Response.json(
+              { success: false, error: "Mô phỏng lỗi tải Barem từ máy chủ" },
+              { status: 500 }
+            );
+          }
           return Response.json({
             success: true,
             data: { rubric: mockServerRubric, datasetFiles: [] },
@@ -1065,6 +1077,12 @@ async function main() {
         }
         if (u.includes("/api/homework-grader/submissions") && init?.method === "POST") {
           const reqBody = JSON.parse(init?.body || "{}");
+          if (mockDraft409ForSub2 && reqBody.submissionId === subId2) {
+            return Response.json(
+              { success: false, staleIgnored: true, error: "Simulated save conflict" },
+              { status: 409 }
+            );
+          }
           if (draftMode === "defer") {
             markDraftEntered?.();
             return await new Promise<Response>((resolve) => {
@@ -1604,6 +1622,77 @@ async function main() {
       approvedRows[0].teacherOverrideScore = 75;
       approvedRows[0].feedbackHtml = "<p>Old A</p>";
       try {
+        // [B5] Failed 409 draft save on a PARSED row followed by handleDownloadAndGradeAi returning
+        // grades for that SAME row MUST preserve unsaved manual edits ("91", "Review pending", dirty, guard=false)!
+        {
+          const origRow2 = { ...approvedRows[1] };
+          Object.assign(approvedRows[1], {
+            status: "WAITING_APPROVAL",
+            contentHash: "",
+            parseStatus: "PARSED",
+            teacherOverrideScore: null,
+            feedbackHtml: "<p>AI original</p>",
+          });
+          try {
+            await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3", {
+              preserveUnsavedEdits: false,
+            });
+            pApi = renderPanel();
+            pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId2]: "91" }));
+            pApi.setNoteEdits((prev: any) => ({ ...prev, [subId2]: "Review pending" }));
+            pApi.setDirtySubIds({ [subId2]: true });
+            pApi = renderPanel();
+            assert.equal(pApi.overrideEdits[subId2], "91");
+            assert.equal(pApi.noteEdits[subId2], "Review pending");
+            assert.equal(Boolean(pApi.dirtySubIds[subId2]), true);
+            assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+
+            const confirmBeforeB5 = confirmCallCount;
+            mockDraft409ForSub2 = true;
+            const failedSaveRes = await pApi.saveDraftForSubmission(pApi.submissions[1]);
+            mockDraft409ForSub2 = false;
+            pApi = renderPanel();
+            assert.equal(failedSaveRes, null, "[B5] Lưu nháp bị HTTP 409 phải trả về null!");
+            assert.equal(pApi.overrideEdits[subId2], "91");
+            assert.equal(pApi.noteEdits[subId2], "Review pending");
+            assert.equal(Boolean(pApi.dirtySubIds[subId2]), true);
+            assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+
+            mockDownloadAndGradeMode = "partial";
+            await pApi.handleDownloadAndGradeAi();
+            pApi = renderPanel();
+            assert.equal(
+              pApi.overrideEdits[subId2],
+              "91",
+              "[B5] handleDownloadAndGradeAi TUYỆT ĐỐI không được xóa điểm tay '91' sau lỗi lưu 409!"
+            );
+            assert.equal(
+              pApi.noteEdits[subId2],
+              "Review pending",
+              "[B5] handleDownloadAndGradeAi TUYỆT ĐỐI không được xóa nhận xét 'Review pending' sau lỗi lưu 409!"
+            );
+            assert.equal(
+              Boolean(pApi.dirtySubIds[subId2]),
+              true,
+              "[B5] dirtySubIds[subId2] PHẢI giữ nguyên true sau handleDownloadAndGradeAi!"
+            );
+            assert.equal(
+              pApi.batchSaveToLmsGuard.ok,
+              false,
+              "[B5] batchSaveToLmsGuard.ok PHẢI giữ nguyên false!"
+            );
+            assert.equal(confirmCallCount, confirmBeforeB5);
+            assert.match(
+              String(pApi.banner?.text || ""),
+              /giữ nguyên bản nháp tay chưa lưu/i,
+              "[B5] Banner phải thông báo rõ đã giữ nguyên bản nháp tay chưa lưu!"
+            );
+          } finally {
+            mockDraft409ForSub2 = false;
+            Object.assign(approvedRows[1], origRow2);
+          }
+        }
+
         for (const action of [
           "saveB",
           "verifyB",
@@ -1704,7 +1793,13 @@ async function main() {
           );
         }
 
-        // Explicit discard with confirm() === false -> keeps EVERYTHING untouched!
+        // Explicit discard with confirm() === false -> keeps EVERYTHING (including promptImages & pendingDatasetFile) untouched!
+        pApi.setPromptImages([{ name: "test.png", dataUrl: "data:image/png;base64,AA==" }]);
+        pApi.setPendingDatasetFile({ fileName: "draft.csv", base64Data: "eA==" });
+        pApi = renderPanel();
+        assert.equal(pApi.promptImages.length, 1);
+        assert.equal(pApi.pendingDatasetFile?.fileName, "draft.csv");
+
         confirmCallCount = 0;
         mockConfirmResult = false;
         await pApi.handleRefreshPanelData(true);
@@ -1713,27 +1808,69 @@ async function main() {
         assert.equal(pApi.overrideEdits[subId1], "91", "[P1.4] Bấm Hủy confirm -> giữ nguyên '91'!");
         assert.equal(pApi.rubricTitle, "Unsaved title", "[P1.4] Bấm Hủy confirm -> giữ nguyên Barem!");
         assert.equal(pApi.showRubricEditor, true);
+        assert.equal(pApi.promptImages.length, 1, "[B8] Hủy confirm -> phải giữ nguyên promptImages!");
+        assert.equal(
+          pApi.pendingDatasetFile?.fileName,
+          "draft.csv",
+          "[B8] Hủy confirm -> phải giữ nguyên pendingDatasetFile!"
+        );
+        assert.equal(pApi.hasAnyUnsavedWork, true);
 
-        // Explicit discard with confirm() === true -> cleanly resets both student edits and rubric editor!
+        // [B8] Confirmed discard when rubric reload FAILS (HTTP 500) -> MUST NOT clear promptImages/pendingDatasetFile/rubric!
+        mockConfirmResult = true;
+        mockRubricFetchError = true;
+        await pApi.handleRefreshPanelData(true);
+        mockRubricFetchError = false;
+        pApi = renderPanel();
+        assert.equal(confirmCallCount, 2);
+        assert.equal(
+          pApi.promptImages.length,
+          1,
+          "[B8] Nếu tải lại Barem thất bại, TUYỆT ĐỐI không được xóa promptImages!"
+        );
+        assert.equal(
+          pApi.pendingDatasetFile?.fileName,
+          "draft.csv",
+          "[B8] Nếu tải lại Barem thất bại, TUYỆT ĐỐI không được xóa pendingDatasetFile!"
+        );
+        assert.equal(
+          pApi.rubricTitle,
+          "Unsaved title",
+          "[B8] Nếu tải lại Barem thất bại, giữ nguyên tiêu đề Barem chưa lưu!"
+        );
+        assert.equal(pApi.hasAnyUnsavedWork, true);
+
+        // Re-apply student edit on Row 1 before testing full confirmed discard success
+        pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "91" }));
+        pApi.setNoteEdits((prev: any) => ({ ...prev, [subId1]: "New A typed by teacher" }));
+        pApi.setDirtySubIds({ [subId1]: true });
+        pApi = renderPanel();
+
+        // Explicit discard with confirm() === true AND server reload success -> cleanly resets student edits, rubric editor, promptImages, and pendingDatasetFile!
         mockConfirmResult = true;
         await pApi.handleRefreshPanelData(true);
         pApi = renderPanel();
-        assert.equal(confirmCallCount, 2);
+        assert.equal(confirmCallCount, 3);
         assert.equal(pApi.overrideEdits[subId1], "75", "[P1.4] Xác nhận hủy -> khôi phục điểm '75' từ máy chủ!");
         assert.equal(pApi.noteEdits[subId1], "Old A");
         assert.equal(pApi.rubricTitle, "Saved rubric");
         assert.equal(pApi.rubricPrompt, "Saved prompt");
         assert.equal(pApi.rubricCriteria[0]?.name, "Saved criterion");
         assert.equal(pApi.showRubricEditor, false);
+        assert.equal(pApi.promptImages.length, 0, "[B8] Xác nhận hủy & tải lại thành công -> phải xóa sạch promptImages!");
+        assert.equal(pApi.pendingDatasetFile, null, "[B8] Xác nhận hủy & tải lại thành công -> phải xóa sạch pendingDatasetFile!");
+        assert.equal(pApi.hasAnyUnsavedWork, false, "[B8] Sau hủy nháp thành công, hasAnyUnsavedWork phải về false!");
         assert.equal(pApi.batchSaveToLmsGuard.ok, true);
       } finally {
+        mockRubricFetchError = false;
+        mockDraft409ForSub2 = false;
         mockServerRubric = null;
         approvedRows[0].parseStatus = origParseStatusP14;
         approvedRows[0].teacherOverrideScore = origScoreP14;
         approvedRows[0].feedbackHtml = origFbP14;
       }
     }
-    console.log("  -> PASS [G3 + A5 + P1.4] (G3-A..B, A5, P2-F5a/b, P1.4 all 7 reload paths + confirm discard).");
+    console.log("  -> PASS [G3 + A5 + P1.4 + B5 + B8] (all 7 reload paths, failed-409 AI guard, confirm discard).");
 
     // =========================================================================
     // [G5] Contested Confirmed DB Folder Leak Isolation in Demo Sheet AI Scorer
@@ -2338,15 +2475,130 @@ async function main() {
       await runNestedOrderCheck("order_R_Q_P", [stuR, stuQ, stuP]);
       await runNestedOrderCheck("single_P_only", [stuP]);
       await runNestedOrderCheck("single_Q_only", [stuQ]);
+
+      // [B3] Session-aware Demo Sheet folder isolation:
+      // Clear P's DB file lists so P relies purely on walking `outerDir`, then save Q's Session 14
+      // at `innerDir` and Q's Session 12 at `Q_S12` (so `spck_uploads.localFolderPath` for Q moves
+      // to `Q_S12` while `spck_session_submissions` S14 STILL points to `outer/inner/`!).
+      // P MUST remain 100% isolated from Q's `outer/inner/` (both code & images) BEFORE and AFTER switch!
+      const cleanParentBeforeB3 = spckUploadRepo.findOne(cidNested, stuP.studentId)!;
+      spckUploadRepo.upsert({
+        ...cleanParentBeforeB3,
+        attachmentsJson: "[]",
+        screenshotsJson: "[]",
+        thumbnailPath: "",
+      });
+      await runNestedOrderCheck("B3_beforeSwitch_P", [stuP]);
+
+      const alternateQS12 = path.join(nestedRoot, "Q_S12");
+      fs.mkdirSync(alternateQS12, { recursive: true });
+      const qS12Py = path.join(alternateQS12, "q_s12.py");
+      fs.writeFileSync(qS12Py, "# MARKER_Q_S12_FILE\nprint('Q session 12')\n", "utf8");
+
+      const saveQSession = (sn: number, folder: string) =>
+        saveSpckDraftPost(
+          localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+            classId: cidNested,
+            studentId: stuQ.studentId,
+            sessionNumber: sn,
+            localFolderPath: folder,
+            isConfirmedByTeacher: true,
+            projectTitle: `Dự án Q buổi ${sn}`,
+          })
+        );
+      const qAt14 = await saveQSession(14, innerDir);
+      assert.equal(qAt14.status, 200, "[B3] Lưu Q buổi 14 tại innerDir phải thành công (200)!");
+      const qAt12 = await saveQSession(12, alternateQS12);
+      assert.equal(qAt12.status, 200, "[B3] Lưu Q buổi 12 tại Q_S12 phải thành công (200)!");
+
+      const qS14Db = spckSessionRepo.findOne(cidNested, stuQ.studentId, 14);
+      assert.equal(qS14Db?.localFolderPath, innerDir, "[B3] Buổi 14 của Q vẫn trỏ vào innerDir");
+      assert.equal(
+        spckUploadRepo.findOne(cidNested, stuQ.studentId)?.localFolderPath,
+        alternateQS12,
+        "[B3] spck_uploads của Q đã đổi sang Q_S12"
+      );
+
+      // Verify single-student multi-session (Q holding innerDir in S14 & Q_S12 in S12) is NOT contested,
+      // while cross-student session overlap (Z1 in S12 + Z2 in spck_uploads on same folder) IS contested!
+      const singleStuContested = collectContestedConfirmedDbFolderKeys(
+        spckUploadRepo.findByClass(cidNested),
+        [
+          { studentId: stuQ.studentId, sessionNumber: 14, localFolderPath: innerDir, isConfirmedByTeacher: 1 },
+          { studentId: stuQ.studentId, sessionNumber: 12, localFolderPath: alternateQS12, isConfirmedByTeacher: 1 },
+        ]
+      );
+      assert.equal(singleStuContested.size, 0, "[B3] 1 học viên giữ 2 thư mục ở 2 buổi KHÔNG được đánh dấu contested!");
+
+      const crossStuContested = collectContestedConfirmedDbFolderKeys(
+        [{ studentId: "STU_Z2", localFolderPath: alternateQS12, isConfirmedByTeacher: 1 }],
+        [{ studentId: "STU_Z1", sessionNumber: 12, localFolderPath: alternateQS12, isConfirmedByTeacher: 1 }]
+      );
+      assert.equal(
+        crossStuContested.size,
+        1,
+        "[B3] 2 học viên khác nhau cùng xác nhận 1 thư mục qua spck_uploads + spck_session_submissions PHẢI bị đánh dấu contested!"
+      );
+
+      // After switch: P MUST still see ONLY MARKER_NESTED_PARENT_P & 1 image (0 files/images from Q or R)!
+      await runNestedOrderCheck("B3_afterSwitch_P_only", [stuP]);
+
+      // Full class check after switch: P gets ONLY parent.py+parent_shot.png, Q gets Q_S12, R gets grandchild.py!
+      {
+        const capAfterSwitch = new Map<string, { promptText: string; imagePartsCount: number }>();
+        const tabsAll = [stuP, stuQ, stuR];
+        const tokMap = new Map(
+          tabsAll.map((t, idx) => [`STUDENT_${String(idx + 1).padStart(2, "0")}`, t.studentId])
+        );
+        await generateDemoSheetAiPreScoresForClass({
+          classId: cidNested,
+          studentTabs: tabsAll,
+          templateBuffer: csiTplBuf,
+          localClassFolderPath: nestedRoot,
+          _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+          _testAiScorerOverride: async ({
+            anonymousToken,
+            promptText,
+            imagePartsCount,
+            scorableCriteria,
+          }) => {
+            capAfterSwitch.set(tokMap.get(anonymousToken)!, { promptText, imagePartsCount });
+            return {
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Tốt" as const,
+                evidenceNote: "Đã kiểm tra B3.",
+              })),
+              bgkQuestions: ["Hỏi: Luồng chính? -> Đáp án: OK."],
+            };
+          },
+        });
+        const capP = capAfterSwitch.get(stuP.studentId)!;
+        assert.equal(capP.promptText.includes("MARKER_NESTED_PARENT_P"), true, "[B3:all] P phải có parent.py");
+        assert.equal(capP.promptText.includes("MARKER_NESTED_CHILD_Q"), false, "[B3:all] P TUYỆT ĐỐI không được rò rỉ child.py của Q!");
+        assert.equal(capP.promptText.includes("MARKER_NESTED_GRANDCHILD_R"), false, "[B3:all] P TUYỆT ĐỐI không được rò rỉ grandchild.py của R!");
+        assert.equal(capP.imagePartsCount, 1, "[B3:all] P chỉ có 1 ảnh parent_shot.png (không rò rỉ child_shot.png)!");
+
+        const capQ = capAfterSwitch.get(stuQ.studentId)!;
+        assert.equal(capQ.promptText.includes("MARKER_Q_S12_FILE"), true, "[B3:all] Q đọc đúng thư mục Q_S12 mới");
+        assert.equal(capQ.promptText.includes("MARKER_NESTED_PARENT_P"), false, "[B3:all] Q không nhận parent.py của P");
+        assert.equal(capQ.promptText.includes("MARKER_NESTED_GRANDCHILD_R"), false, "[B3:all] Q không nhận grandchild.py của R");
+
+        const capR = capAfterSwitch.get(stuR.studentId)!;
+        assert.equal(capR.promptText.includes("MARKER_NESTED_GRANDCHILD_R"), true, "[B3:all] R vẫn đọc đúng grandchild.py!");
+        assert.equal(capR.promptText.includes("MARKER_NESTED_PARENT_P"), false, "[B3:all] R không nhận parent.py của P");
+        assert.equal(capR.promptText.includes("MARKER_NESTED_CHILD_Q"), false, "[B3:all] R không nhận child.py của Q");
+        assert.equal(capR.imagePartsCount, 0, "[B3:all] R không nhận ảnh từ P/Q");
+      }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3] (G5-A..B, A7-A..C, P1-F4, P1.3 nested symmetry).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3] (G5-A..B, A7-A..C, P1-F4, P1.3 nested symmetry, B3 session-aware isolation).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.25 (G1, G3, G5, A5, A7, P1.3, P1.4)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.26 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

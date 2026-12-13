@@ -1938,7 +1938,6 @@ export class LmsHttpClient {
     const singleStudentId = String(options?.studentId || "").trim();
     const sessionIdList = dedupeNonEmptyStrings(options?.classSessionIds);
     const studentIdList = dedupeNonEmptyStrings(options?.studentIds);
-    const sessionScopeIncomplete = Boolean(options?.sessionScopeIncomplete);
     const expectedMinStudentCount =
       typeof options?.expectedMinStudentCount === "number" &&
       Number.isFinite(options.expectedMinStudentCount) &&
@@ -1947,10 +1946,24 @@ export class LmsHttpClient {
         : 0;
     const studentIdSet = new Set(studentIdList);
 
-    const findUnlistedStudentIds = (rows: any[]): string[] => {
+    const isRawWorkDeleted = (w: any): boolean => {
+      if (!w || typeof w !== "object") return true;
+      return (
+        w.isDeleted === true ||
+        String(w.isDeleted || "").trim().toLowerCase() === "true" ||
+        String(w.status || "").trim().toUpperCase() === "DELETED"
+      );
+    };
+
+    const findUnlistedStudentIds = (
+      rows: any[],
+      opts?: { activeOnly?: boolean }
+    ): string[] => {
+      if (studentIdSet.size === 0) return [];
       const missing: string[] = [];
       const seenMissing = new Set<string>();
       for (const w of rows || []) {
+        if (opts?.activeOnly && isRawWorkDeleted(w)) continue;
         const sid = String(w?.studentId || "").trim();
         if (sid && !studentIdSet.has(sid) && !seenMissing.has(sid)) {
           seenMissing.add(sid);
@@ -1985,6 +1998,12 @@ export class LmsHttpClient {
       makeTruncatedResult(
         `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (${detail}).`
       );
+    const makeIncompleteRosterUnderCapResult = (unlistedCount: number) => ({
+      works: null as any[] | null,
+      truncated: false,
+      usedMinimalSchema: useMinimalOnly,
+      error: `[Incomplete Roster] Danh sách học viên lớp chưa đầy đủ (phát hiện ${unlistedCount} học viên có bài SPCK hoạt động ngoài danh sách lớp).`,
+    });
 
     const queryOnce = async (scope: {
       classSessionId?: string;
@@ -2080,6 +2099,14 @@ export class LmsHttpClient {
         return makeErrResult(sessRes.error);
       }
       if (sessRes.rawWorks.length < LMS_STUDENT_WORKS_HARD_CAP) {
+        if (studentIdList.length > 0) {
+          const unlistedActive = findUnlistedStudentIds(sessRes.rawWorks, {
+            activeOnly: true,
+          });
+          if (unlistedActive.length > 0) {
+            return makeIncompleteRosterUnderCapResult(unlistedActive.length);
+          }
+        }
         return makeOkResult([sessRes.rawWorks]);
       }
       if (studentIdList.length === 0) {
@@ -2119,6 +2146,14 @@ export class LmsHttpClient {
       return makeErrResult(initial.error);
     }
     if (initial.rawWorks.length < LMS_STUDENT_WORKS_HARD_CAP) {
+      if (studentIdList.length > 0) {
+        const unlistedActive = findUnlistedStudentIds(initial.rawWorks, {
+          activeOnly: true,
+        });
+        if (unlistedActive.length > 0) {
+          return makeIncompleteRosterUnderCapResult(unlistedActive.length);
+        }
+      }
       return makeOkResult([initial.rawWorks]);
     }
 
@@ -2142,7 +2177,10 @@ export class LmsHttpClient {
     }
 
     const collectedLists: any[][] = [initial.rawWorks];
-    if (sessionIdList.length > 0 && !sessionScopeIncomplete) {
+    // Always inspect every known SPCK session slot first (even if another slot ID is missing)
+    // so unlisted students hidden past item #20 in any known slot are caught immediately (B7b),
+    // and overflowed slots still fan out by (slotId, studentId).
+    if (sessionIdList.length > 0) {
       const overflowSessionIds: string[] = [];
       for (const slotId of sessionIdList) {
         const slotRes = await queryOnce({ classSessionId: slotId });

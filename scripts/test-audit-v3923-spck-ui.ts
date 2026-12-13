@@ -876,6 +876,7 @@ async function main() {
         `    bannerMessage, lastSubmissionSummary,\n` +
         `    rows, setRows,\n` +
         `    persistRowDraft,\n` +
+        `    setRowKeepLinksOnFolderChange: setRowKeepLinksOnFolderChangeStable,\n` +
         `    handleGenerateAiComments,\n` +
         `    handleApproveAndUpload,\n` +
         `    duplicateFolderPaths,\n` +
@@ -1455,8 +1456,11 @@ async function main() {
             409,
             `[P1.1] Nhận xét '${commentText}' trên thư mục trùng PHẢI trả HTTP 409!`
           );
-          assert.equal(commentJson.conflictReason, "FOLDER_CONFLICT");
-          assert.deepEqual(commentJson.conflictingStudentIds, ["A"]);
+          assert.equal(commentJson.conflictReason, "MULTI_OWNER_FOLDER_CONFLICT");
+          assert.deepEqual(commentJson.conflictingStudentIds, ["A", "B"]);
+          assert.deepEqual(commentJson.conflictingStudentNames, ["Student A", "Student B"]);
+          assert.ok(String(commentJson.error || "").includes("Student A (A)"));
+          assert.ok(String(commentJson.error || "").includes("Student B (B)"));
           assert.equal(spckUploadRepo.findOne(cidV25, "A")?.localFolderPath, sharedP11.dir);
           assert.equal(
             JSON.parse(spckSessionRepo.findOne(cidV25, "A", 13)!.relatedLinksJson).length,
@@ -2267,6 +2271,524 @@ async function main() {
         }
 
         console.log("   [PASS] [V3925: P1.1 + P1.2 + A7 + P2-R1] đạt 100%.");
+
+        // =====================================================================
+        // [6/6] [V3926: B1a, B1b, B2, B4, B9, UI-1, UI-2]
+        // =====================================================================
+        console.log("\n[6/6] [V3926] Kiểm tra B1a/B1b, B2, B4, B9, UI-1 (toggle giữ link) & UI-2 (tên HV trong lỗi 409)...");
+
+        const v26ExtraStudents: Array<[string, string]> = [
+          ["OLD", "Nguyễn Văn Cũ"],
+          ["NEW", "Trần Thị Mới"],
+          ["ROOT", "Lê Thư Mục Gốc"],
+          ["SRC", "Phạm Học Viên Nguồn"],
+          ["DST", "Hoàng Học Viên Đích"],
+          ["PV_B9", "Đỗ Chờ Đối Chiếu B9"],
+          ["VER_B9", "Vũ Đã Xác Minh B9"],
+          ["UI1_STU", "Ngô Kiểm Thử Toggle"],
+        ];
+        for (const [sid, fullName] of v26ExtraStudents) {
+          studentRepo.upsert({ classId: cidV25, studentId: sid, fullName, isActive: 1 });
+        }
+
+        const v26Save = async (
+          id: string,
+          sn: number,
+          dir: string,
+          fields: Record<string, any> = {}
+        ) => {
+          const res = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: id,
+              sessionNumber: sn,
+              localFolderPath: dir,
+              isConfirmedByTeacher: true,
+              ...fields,
+            })
+          );
+          const data = await res.json();
+          return {
+            http: res.status,
+            version: data.sessionDraft?.draftVersion,
+            reason: data.conflictReason,
+            data,
+          };
+        };
+
+        // 6a. [B1a] Stale reassignment when source student already moved off folder -> HTTP 409, 0 mutations!
+        {
+          const first = makeV25Dir("b1a_old_src");
+          const next = makeV25Dir("b1a_new_src");
+          const dest = makeV25Dir("b1a_dst");
+          const a = await v26Save("OLD", 14, first.dir);
+          const b = await v26Save("NEW", 14, dest.dir, {
+            attachments: [dest.file],
+            youtubeUrls: ["https://youtu.be/destination1"],
+          });
+          const c = await v26Save("OLD", 14, next.dir, { expectedVersion: a.version });
+          assert.equal(c.http, 200);
+          const d = await v26Save("NEW", 14, first.dir, {
+            reassignFolder: true,
+            reassignFromStudentId: "OLD",
+            reassignFromExpectedVersion: a.version,
+            expectedVersion: b.version,
+          });
+          assert.equal(d.http, 409, "[B1a] Chuyển thư mục cũ khi nguồn đã rời đi PHẢI bị chặn HTTP 409!");
+          assert.equal(d.reason, "REASSIGN_SOURCE_NOT_OWNER");
+          assert.ok(
+            String(d.data.error || "").includes("Nguyễn Văn Cũ (OLD)"),
+            "[UI-2] Lỗi B1a phải hiển thị đầy đủ Họ tên (ID) của học viên nguồn!"
+          );
+          assert.deepEqual(d.data.conflictingStudentNames, ["Nguyễn Văn Cũ"]);
+          const rowNew = spckSessionRepo.findOne(cidV25, "NEW", 14)!;
+          assert.equal(rowNew.localFolderPath, dest.dir, "[B1a] Học viên đích phải giữ nguyên thư mục cũ!");
+          assert.equal(JSON.parse(rowNew.attachmentsJson).length, 1);
+          assert.equal(JSON.parse(rowNew.youtubeUrlsJson).length, 1);
+        }
+
+        // 6b. [B1b] Multi-owner folder where target student is ALREADY one of the owners (B -> A) -> HTTP 409, 0 mutations!
+        {
+          const same = await v26Save("A", 14, sharedP11.dir, {
+            expectedVersion: 3,
+            reassignFolder: true,
+            reassignFromStudentId: "B",
+            reassignFromExpectedVersion: 3,
+          });
+          assert.equal(
+            same.http,
+            409,
+            "[B1b] A & B cùng giữ thư mục -> chuyển B -> A PHẢI bị chặn HTTP 409!"
+          );
+          assert.equal(same.reason, "MULTI_OWNER_FOLDER_CONFLICT");
+          assert.deepEqual(same.data.conflictingStudentIds, ["A", "B"]);
+          assert.deepEqual(same.data.conflictingStudentNames, ["Student A", "Student B"]);
+          assert.equal(
+            spckSessionRepo.findOne(cidV25, "B", 14)?.localFolderPath,
+            sharedP11.dir,
+            "[B1b] B phải vẫn giữ nguyên ràng buộc thư mục (0 mutation)!"
+          );
+        }
+
+        // 6c. [B2] Reassigning Session 14 MUST NOT wipe or bump draftVersion on Session 12 sharing the SAME folder!
+        {
+          const both = makeV25Dir("b2_shared_across_sessions", "s14.py");
+          const earlier = makeV25Dir("b2_shared_across_sessions", "s12.py");
+          await v26Save("SRC", 12, both.dir, {
+            attachments: [earlier.file],
+            youtubeUrls: ["https://youtu.be/onlyfor12aa"],
+          });
+          const v14 = await v26Save("SRC", 14, both.dir, { attachments: [both.file] });
+          const upd12 = await v26Save("SRC", 12, both.dir, {
+            attachments: [earlier.file],
+            youtubeUrls: ["https://youtu.be/newfor12aaa"],
+          });
+          assert.equal(upd12.http, 200);
+          const before12 = spckSessionRepo.findOne(cidV25, "SRC", 12)!;
+          const moved14 = await v26Save("DST", 14, both.dir, {
+            reassignFolder: true,
+            reassignFromStudentId: "SRC",
+            reassignFromExpectedVersion: v14.version,
+          });
+          assert.equal(moved14.http, 200);
+          const after12 = spckSessionRepo.findOne(cidV25, "SRC", 12)!;
+          const after14 = spckSessionRepo.findOne(cidV25, "SRC", 14)!;
+          assert.equal(after14.localFolderPath, "", "[B2] Buổi 14 của SRC phải được tách!");
+          assert.equal(after12.localFolderPath, both.dir, "[B2] Buổi 12 của SRC phải giữ nguyên thư mục!");
+          assert.ok(after12.attachmentsJson.includes("s12.py"), "[B2] Buổi 12 của SRC phải giữ nguyên s12.py!");
+          assert.ok(
+            after12.youtubeUrlsJson.includes("newfor12aaa"),
+            "[B2] Buổi 12 của SRC phải giữ nguyên YouTube URL!"
+          );
+          assert.equal(
+            after12.draftVersion,
+            before12.draftVersion,
+            "[B2] draftVersion của Buổi 12 tuyệt đối không được tăng khi chuyển Buổi 14!"
+          );
+
+          // [P1-R1] Cross-session follow-up after B2 S14 transfer (SRC -> DST):
+          // (a) DST re-saving S14 -> HTTP 200
+          const dstResave14 = await v26Save("DST", 14, both.dir, {
+            expectedVersion: moved14.version,
+            teacherComment: "DST cập nhật nhận xét B14 sau chuyển thư mục",
+          });
+          assert.equal(
+            dstResave14.http,
+            200,
+            "[P1-R1] DST lưu lại Buổi 14 sau chuyển thư mục phải trả HTTP 200!"
+          );
+
+          // (b) buildEnrichedClassSpckRecords(cid, 12) leaves DST S12 empty (0 clone of both/s14.py) & SRC S12 intact
+          const list12Recs = buildEnrichedClassSpckRecords(cidV25, 12);
+          const dstList12 = list12Recs.find((r) => r.studentId === "DST");
+          const srcList12 = list12Recs.find((r) => r.studentId === "SRC");
+          assert.ok(dstList12 && srcList12);
+          assert.equal(
+            dstList12.localFolderPath,
+            "",
+            "[P1-R1] buildEnrichedClassSpckRecords(B12) KHÔNG được sao chép ngược thư mục B14 sang B12 của DST!"
+          );
+          assert.deepEqual(
+            JSON.parse(dstList12.attachmentsJson || "[]"),
+            [],
+            "[P1-R1] B12 của DST phải trống tệp đính kèm (không dính s14.py)!"
+          );
+          assert.equal(
+            spckSessionRepo.findOne(cidV25, "DST", 12)?.localFolderPath,
+            "",
+            "[P1-R1] DB spck_session_submissions(DST, 12) không được có ghost folder!"
+          );
+          assert.equal(srcList12.localFolderPath, both.dir);
+          assert.ok((srcList12.attachmentsJson || "").includes("s12.py"));
+
+          // (c) SRC re-saving S12 (explicit folder AND comment-only without localFolderPath) -> HTTP 200
+          //     without mirroring `both` back into spck_uploads(SRC) or blocking DST on S14!
+          const srcEdit12Explicit = await v26Save("SRC", 12, both.dir, {
+            expectedVersion: after12.draftVersion,
+            teacherComment: "SRC sửa nhận xét B12 (kèm folderPath)",
+          });
+          assert.equal(
+            srcEdit12Explicit.http,
+            200,
+            "[P1-R1] SRC sửa B12 (kèm folderPath) sau khi chuyển B14 cho DST phải trả HTTP 200!"
+          );
+          assert.equal(
+            spckUploadRepo.findOne(cidV25, "SRC")?.localFolderPath,
+            "",
+            "[P1-R1] Sửa B12 của SRC không được ghi ngược `both` vào spck_uploads(SRC)!"
+          );
+          const srcEdit12CommentOnlyRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: "SRC",
+              sessionNumber: 12,
+              expectedVersion: srcEdit12Explicit.version,
+              isConfirmedByTeacher: true,
+              teacherComment: "SRC sửa nhận xét B12 (chỉ comment, không gửi localFolderPath)",
+            })
+          );
+          assert.equal(
+            srcEdit12CommentOnlyRes.status,
+            200,
+            "[P1-R1] SRC sửa B12 (chỉ comment) phải trả HTTP 200!"
+          );
+          assert.equal(spckUploadRepo.findOne(cidV25, "SRC")?.localFolderPath, "");
+          assert.equal(spckUploadRepo.findOne(cidV25, "DST")?.localFolderPath, both.dir);
+
+          const dstResave14AfterSrc = await v26Save("DST", 14, both.dir, {
+            expectedVersion: dstResave14.version,
+            teacherComment: "DST vẫn lưu B14 bình thường sau khi SRC sửa B12",
+          });
+          assert.equal(
+            dstResave14AfterSrc.http,
+            200,
+            "[P1-R1] DST vẫn phải lưu được B14 sau khi SRC sửa B12!"
+          );
+
+          // (d) B1b split-table legacy spck_uploads(A1) + spck_session_submissions(B1, 14) STILL returns 409 MULTI_OWNER_FOLDER_CONFLICT for A1, B1, C1!
+          for (const [sid, fullName] of [
+            ["A1_SPLIT", "Nguyễn Chia Bảng A1"],
+            ["B1_SPLIT", "Trần Chia Bảng B1"],
+            ["C1_SPLIT", "Lê Chia Bảng C1"],
+          ] as const) {
+            studentRepo.upsert({ classId: cidV25, studentId: sid, fullName, isActive: 1 });
+          }
+          const splitDir = makeV25Dir("p1r1_split_table");
+          getDb()
+            .prepare(
+              `INSERT INTO spck_uploads (classId, studentId, localFolderPath, isConfirmedByTeacher, projectTitle, draftSeq)
+               VALUES (?, 'A1_SPLIT', ?, 1, 'Legacy A1', 1)`
+            )
+            .run(cidV25, splitDir.dir);
+          getDb()
+            .prepare(
+              `INSERT INTO spck_session_submissions
+                (classId, studentId, sessionNumber, stageNumber, localFolderPath, isConfirmedByTeacher, projectTitle, draftVersion)
+               VALUES (?, 'B1_SPLIT', 14, 2, ?, 1, 'Session14 B1', 2)`
+            )
+            .run(cidV25, splitDir.dir);
+          for (const targetSid of ["A1_SPLIT", "B1_SPLIT", "C1_SPLIT"] as const) {
+            const splitRes = await v26Save(targetSid, 14, splitDir.dir, {
+              teacherComment: `Thử lưu ${targetSid} trên thư mục split-table`,
+            });
+            assert.equal(
+              splitRes.http,
+              409,
+              `[P1-R1] Split-table legacy A1 + session B1 PHẢI chặn ${targetSid} với HTTP 409!`
+            );
+            assert.equal(splitRes.reason, "MULTI_OWNER_FOLDER_CONFLICT");
+            assert.deepEqual(splitRes.data.conflictingStudentIds, ["A1_SPLIT", "B1_SPLIT"]);
+          }
+        }
+
+        // 6d. [B4] Moving DOWN into a subfolder (parent -> parent/child) strips parent files outside new target folder!
+        {
+          const first = makeV25Dir("b4_parent", "parent.py");
+          const nested = makeV25Dir("b4_parent/child", "child.py");
+          const a = await v26Save("ROOT", 14, first.dir, { attachments: [first.file] });
+          assert.equal(a.http, 200);
+          const b = await v26Save("ROOT", 14, nested.dir, {
+            attachments: [first.file, nested.file],
+            expectedVersion: a.version,
+          });
+          assert.equal(b.http, 200);
+          const files = JSON.parse(
+            spckSessionRepo.findOne(cidV25, "ROOT", 14)!.attachmentsJson
+          );
+          assert.ok(files.includes(nested.file), "[B4] Tệp trong thư mục con mới phải được giữ lại!");
+          assert.ok(
+            !files.includes(first.file),
+            "[B4] Tệp ở thư mục cha (ngoài thư mục con mới) PHẢI bị loại bỏ!"
+          );
+
+          // Explicit keepExternalFilesOnFolderChange: true opt-in still works when requested
+          const nested2 = makeV25Dir("b4_parent/child/sub", "sub.py");
+          const c = await v26Save("ROOT", 14, nested2.dir, {
+            attachments: [nested.file, nested2.file],
+            expectedVersion: b.version,
+            keepExternalFilesOnFolderChange: true,
+          });
+          assert.equal(c.http, 200);
+          const filesKeep = JSON.parse(
+            spckSessionRepo.findOne(cidV25, "ROOT", 14)!.attachmentsJson
+          );
+          assert.ok(filesKeep.includes(nested.file) && filesKeep.includes(nested2.file));
+        }
+
+        // 6e. [B9] PENDING_VERIFICATION strictly locked out of general AI overwrite confirmation (UI + Backend)!
+        {
+          const pvDirB9 = makeV25Dir("pv_b9_dir", "app.py");
+          const verDirB9 = makeV25Dir("ver_b9_dir", "ver.py");
+          const pvInit = await v26Save("PV_B9", 14, pvDirB9.dir, {
+            projectTitle: "App Chờ Đối Chiếu",
+            teacherComment: "Nhận xét gốc chờ đối chiếu (KHÔNG ĐƯỢC GHI ĐÈ).",
+            quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+          });
+          assert.equal(pvInit.http, 200);
+          const verInit = await v26Save("VER_B9", 14, verDirB9.dir, {
+            projectTitle: "App Đã Xác Minh",
+            teacherComment: "Nhận xét gốc đã VERIFIED.",
+            quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+          });
+          assert.equal(verInit.http, 200);
+          getDb()
+            .prepare(
+              `UPDATE spck_session_submissions SET draftStatus = 'PENDING_VERIFICATION' WHERE classId = ? AND studentId = 'PV_B9' AND sessionNumber = 14`
+            )
+            .run(cidV25);
+          getDb()
+            .prepare(
+              `UPDATE spck_uploads SET status = 'PENDING_VERIFICATION' WHERE classId = ? AND studentId = 'PV_B9'`
+            )
+            .run(cidV25);
+          getDb()
+            .prepare(
+              `UPDATE spck_session_submissions SET draftStatus = 'VERIFIED' WHERE classId = ? AND studentId = 'VER_B9' AND sessionNumber = 14`
+            )
+            .run(cidV25);
+          getDb()
+            .prepare(
+              `UPDATE spck_uploads SET status = 'VERIFIED' WHERE classId = ? AND studentId = 'VER_B9'`
+            )
+            .run(cidV25);
+
+          const pvDbBefore = spckSessionRepo.findOne(cidV25, "PV_B9", 14)!;
+          const verDbBefore = spckSessionRepo.findOne(cidV25, "VER_B9", 14)!;
+
+          p.setActiveUiClassId(cidV25);
+          p.setSelectedClassId(cidV25);
+          p.setSelectedSessionNumber(14);
+          p.setRows([
+            makeRow({
+              folderName: "pv_b9_dir",
+              folderPath: pvDirB9.dir,
+              assignedStudentId: "PV_B9",
+              projectTitle: pvDbBefore.projectTitle,
+              teacherComment: pvDbBefore.teacherComment,
+              quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+              draftVersion: pvDbBefore.draftVersion,
+              status: "PENDING_VERIFICATION" as any,
+            }),
+            makeRow({
+              folderName: "ver_b9_dir",
+              folderPath: verDirB9.dir,
+              assignedStudentId: "VER_B9",
+              projectTitle: verDbBefore.projectTitle,
+              teacherComment: verDbBefore.teacherComment,
+              quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+              draftVersion: verDbBefore.draftVersion,
+              status: "VERIFIED",
+            }),
+          ]);
+          p = renderSpck();
+
+          // (i) Target ONLY PV_B9 with window.confirm returning true -> MUST NOT prompt, 0 API/Gemini calls, status stays PENDING_VERIFICATION!
+          let confirmPromptText = "";
+          (spckVmCtx as any).window.confirm = (msg: string) => {
+            confirmPromptText = msg;
+            return true;
+          };
+          networkLog.length = 0;
+          geminiCallCount = 0;
+          const onlyPendingRes = await p.handleGenerateAiComments(undefined, {
+            targetStudentIds: ["PV_B9"],
+          });
+          assert.equal(
+            confirmPromptText,
+            "",
+            "[B9] Khi tất cả dòng mục tiêu đều PENDING_VERIFICATION, không được bật hộp confirm ghi đè chung!"
+          );
+          assert.equal(onlyPendingRes?.abortedAllVerified, true);
+          assert.equal(networkLog.filter((n) => n.path === "/api/spck/generate-ai").length, 0);
+          assert.equal(geminiCallCount, 0);
+          const pvAfterOnly = spckSessionRepo.findOne(cidV25, "PV_B9", 14)!;
+          assert.equal(pvAfterOnly.draftStatus, "PENDING_VERIFICATION");
+          assert.equal(pvAfterOnly.teacherComment, pvDbBefore.teacherComment);
+
+          // (ii) Mixed batch [PV_B9, VER_B9] with window.confirm returning true -> VER_B9 runs AI, PV_B9 STILL excluded & untouched!
+          confirmPromptText = "";
+          networkLog.length = 0;
+          geminiCallCount = 0;
+          await p.handleGenerateAiComments(undefined, {
+            targetStudentIds: ["PV_B9", "VER_B9"],
+          });
+          (spckVmCtx as any).window.confirm = () => false;
+          assert.ok(
+            confirmPromptText.includes("chờ đối chiếu"),
+            "[B9] Hộp xác nhận cho lô hỗn hợp phải nêu rõ học viên chờ đối chiếu được giữ nguyên!"
+          );
+          const mixedAiCalls = networkLog.filter((n) => n.path === "/api/spck/generate-ai");
+          assert.equal(mixedAiCalls.length, 1);
+          assert.deepEqual(
+            mixedAiCalls[0].body.students.map((s: any) => s.studentId),
+            ["VER_B9"],
+            "[B9] Lô hỗn hợp bấm OK chỉ được gửi VER_B9, tuyệt đối KHÔNG gửi PV_B9!"
+          );
+          assert.equal(
+            spckSessionRepo.findOne(cidV25, "PV_B9", 14)!.draftStatus,
+            "PENDING_VERIFICATION"
+          );
+
+          // (iii) Direct backend POST /api/spck/generate-ai with allowOverwriteVerified: true STILL locks PENDING_VERIFICATION (0 Gemini calls)!
+          geminiCallCount = 0;
+          const backendForceRes = await spckGenerateAiPost(
+            localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+              classId: cidV25,
+              sessionNumber: 14,
+              allowOverwriteVerified: true,
+              students: [
+                {
+                  studentId: "PV_B9",
+                  localFolderPath: pvDirB9.dir,
+                  quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
+                  expectedVersion: pvDbBefore.draftVersion,
+                  expectedStatus: "PENDING_VERIFICATION",
+                  allowOverwriteVerified: true,
+                },
+              ],
+            })
+          );
+          assert.equal(backendForceRes.status, 200);
+          const backendForceJson = await backendForceRes.json();
+          assert.equal(
+            geminiCallCount,
+            0,
+            "[B9] Backend tuyệt đối KHÔNG gọi Gemini trên PENDING_VERIFICATION kể cả khi allowOverwriteVerified=true!"
+          );
+          assert.equal(backendForceJson.results[0].skippedBecauseVerified, true);
+          assert.equal(
+            spckSessionRepo.findOne(cidV25, "PV_B9", 14)!.draftStatus,
+            "PENDING_VERIFICATION"
+          );
+        }
+
+        // 6f. [UI-1] Keep old links opt-in toggle in StudentRow.tsx + page.tsx persistRowDraft
+        {
+          assert.ok(
+            studentRowSrc.includes("Giữ link cũ khi đổi thư mục"),
+            "[UI-1] StudentRow.tsx phải hiển thị checkbox 'Giữ link cũ khi đổi thư mục'!"
+          );
+          assert.ok(
+            studentRowSrc.includes("keepExistingLinksOnFolderChange"),
+            "[UI-1] StudentRow.tsx phải truyền keepExistingLinksOnFolderChange vào persistRowDraft!"
+          );
+
+          const uDir1 = makeV25Dir("ui1_dir1", "a.py");
+          const uDir2 = makeV25Dir("ui1_dir2", "b.py");
+          const uDir3 = makeV25Dir("ui1_dir3", "c.py");
+          const uYt = "https://youtu.be/ui1keep0001";
+          const uLink = { name: "Demo UI1", url: "https://ui1.example.invalid/" };
+          const uInit = await v26Save("UI1_STU", 14, uDir1.dir, {
+            youtubeUrls: [uYt],
+            relatedLinks: [uLink],
+          });
+          assert.equal(uInit.http, 200);
+
+          const ui1Row = makeRow({
+            folderName: "ui1_dir1",
+            folderPath: uDir1.dir,
+            assignedStudentId: "UI1_STU",
+            projectTitle: "SPCK UI1",
+            youtubeUrlsText: uYt,
+            relatedLinksText: `${uLink.name} | ${uLink.url}`,
+            draftVersion: uInit.version,
+          });
+          p.setRows([ui1Row]);
+          p = renderSpck();
+
+          // Opt-in checked -> changing folder keeps old links!
+          const ui1CacheKey = spckUiHelpers.getSpckRowCacheKey(cidV25, 14, p.rows[0]);
+          p.setRowKeepLinksOnFolderChange(ui1CacheKey, true);
+          networkLog.length = 0;
+          const keepRes = await p.persistRowDraft(p.rows[0], {
+            folderPath: uDir2.dir,
+            isDirty: true,
+          });
+          assert.ok(keepRes && keepRes.ok);
+          assert.equal(networkLog[0].body.keepExistingLinksOnFolderChange, true);
+          assert.deepEqual(networkLog[0].body.youtubeUrls, [uYt]);
+          p = renderSpck();
+          assert.equal(p.rows[0].youtubeUrlsText, uYt);
+          assert.ok(p.rows[0].relatedLinksText.includes(uLink.url));
+
+          // Opt-in unchecked (default) -> next folder change cleans old links!
+          p.setRowKeepLinksOnFolderChange(ui1CacheKey, false);
+          networkLog.length = 0;
+          const cleanRes = await p.persistRowDraft(p.rows[0], {
+            folderPath: uDir3.dir,
+            isDirty: true,
+          });
+          assert.ok(cleanRes && cleanRes.ok);
+          assert.equal(networkLog[0].body.keepExistingLinksOnFolderChange, false);
+          assert.deepEqual(networkLog[0].body.youtubeUrls, []);
+          p = renderSpck();
+          assert.equal(p.rows[0].youtubeUrlsText, "");
+          assert.equal(p.rows[0].relatedLinksText, "");
+        }
+
+        // 6g. [UI-2] Single-owner FOLDER_CONFLICT & REASSIGN_SOURCE_VERSION_CONFLICT include full student name + ID!
+        {
+          const ui2Dir = makeV25Dir("ui2_owner_dir");
+          const sInit = await v26Save("OLD", 14, ui2Dir.dir);
+          assert.equal(sInit.http, 200);
+          const conflictRes = await v26Save("NEW", 14, ui2Dir.dir);
+          assert.equal(conflictRes.http, 409);
+          assert.equal(conflictRes.reason, "FOLDER_CONFLICT");
+          assert.deepEqual(conflictRes.data.conflictingStudentNames, ["Nguyễn Văn Cũ"]);
+          assert.ok(String(conflictRes.data.error || "").includes("Nguyễn Văn Cũ (OLD)"));
+
+          const staleSrcRes = await v26Save("NEW", 14, ui2Dir.dir, {
+            reassignFolder: true,
+            reassignFromStudentId: "OLD",
+            reassignFromExpectedVersion: sInit.version - 1,
+          });
+          assert.equal(staleSrcRes.http, 409);
+          assert.equal(staleSrcRes.reason, "REASSIGN_SOURCE_VERSION_CONFLICT");
+          assert.deepEqual(staleSrcRes.data.conflictingStudentNames, ["Nguyễn Văn Cũ"]);
+          assert.ok(String(staleSrcRes.data.error || "").includes("Nguyễn Văn Cũ (OLD)"));
+        }
+
+        console.log("   [PASS] [V3926: B1a, B1b, B2, B4, B9, UI-1, UI-2] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

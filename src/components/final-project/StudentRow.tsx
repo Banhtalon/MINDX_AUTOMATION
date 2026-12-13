@@ -69,6 +69,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     deployingGxGames,
     selectedClassId,
     bumpRowDraftSeq,
+    setRowKeepLinksOnFolderChange,
     handleCaptureAppScreenshots,
     handleOwnerUploadImage,
     session14TagLabels,
@@ -93,6 +94,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
   } = workflow;
 
   const rowKey = getSpckRowIdentityKey(row);
+  const rowCacheKey = getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row);
+  const [keepLinksOnFolderChange, setKeepLinksOnFolderChange] = useState<boolean>(false);
+  useEffect(() => {
+    setKeepLinksOnFolderChange(false);
+    setRowKeepLinksOnFolderChange?.(rowCacheKey, false);
+  }, [rowCacheKey, setRowKeepLinksOnFolderChange]);
   const legacyExpandedKey =
     String(row.folderPath || "").trim() || row.assignedStudentId || String(idx);
   const isCurrentRow = (candidate: ScannedFolderUIItem, candidateIdx: number) =>
@@ -466,7 +473,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       isCurrentRow(r, i) ? { ...r, ...overrides } : r
                     )
                   );
-                  persistRowDraft(row, overrides);
+                  persistRowDraft(row, overrides, undefined, {
+                    keepExistingLinksOnFolderChange: keepLinksOnFolderChange,
+                  });
                 }}
                 className="min-w-0 flex-1 max-w-[175px] px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-white text-xs font-bold focus:outline-none focus:border-blue-500"
               >
@@ -503,7 +512,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         isCurrentRow(r, i) ? { ...r, ...overrides } : r
                       )
                     );
-                    persistRowDraft(row, overrides);
+                    persistRowDraft(row, overrides, undefined, {
+                    keepExistingLinksOnFolderChange: keepLinksOnFolderChange,
+                  });
                   }}
                   className="rounded border-slate-500"
                 />
@@ -526,7 +537,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         isCurrentRow(r, i) ? { ...r, ...overrides } : r
                       )
                     );
-                    persistRowDraft(row, overrides);
+                    persistRowDraft(row, overrides, undefined, {
+                    keepExistingLinksOnFolderChange: keepLinksOnFolderChange,
+                  });
                   }}
                   className="spck-pill-warning px-2 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -1330,6 +1343,28 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     ))}
                   </div>
                 )}
+                {(row.folderPath ||
+                  row.youtubeUrlsText?.trim() ||
+                  row.relatedLinksText?.trim()) && (
+                  <label
+                    data-testid={`spck-keep-links-toggle-${row.assignedStudentId || idx}`}
+                    title="Mặc định khi đổi thư mục, hệ thống tự xóa YouTube/link cũ để tránh lẫn bài. Tích chọn để giữ lại link hiện có khi đổi thư mục."
+                    className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300 cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepLinksOnFolderChange}
+                      disabled={isAnyOperationBusy}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setKeepLinksOnFolderChange(checked);
+                        setRowKeepLinksOnFolderChange?.(rowCacheKey, checked);
+                      }}
+                      className="rounded border-slate-500 accent-amber-400"
+                    />
+                    <span>Giữ link cũ khi đổi thư mục</span>
+                  </label>
+                )}
               </div>
             </div>
 
@@ -1383,7 +1418,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         isCurrentRow(r, i) ? { ...r, ...overrides } : r
                       )
                     );
-                    persistRowDraft(row, overrides);
+                    persistRowDraft(row, overrides, undefined, {
+                    keepExistingLinksOnFolderChange: keepLinksOnFolderChange,
+                  });
                   };
 
                   return (

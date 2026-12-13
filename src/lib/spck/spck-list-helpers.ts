@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   getDb,
   isDefaultSpckProductTitle,
+  normalizeSpckFolderKey,
   spckSessionRepo,
   spckUploadRepo,
   validateSpckTitleLength,
@@ -188,7 +189,10 @@ export function buildEnrichedClassSpckRecords(
             sessionNumber,
             stu?.fullName
           );
-      let effectiveLocalFolderPath = sessRow.localFolderPath || rec.localFolderPath || "";
+      const isInitializedSession = Number(sessRow.isDraftInitialized ?? 0) === 1;
+      let effectiveLocalFolderPath = isInitializedSession
+        ? sessRow.localFolderPath || ""
+        : sessRow.localFolderPath || rec.localFolderPath || "";
       if (
         defaultClassFolder &&
         effectiveLocalFolderPath &&
@@ -206,13 +210,23 @@ export function buildEnrichedClassSpckRecords(
           effectiveLocalFolderPath = candidateInDefault;
         }
       }
-      let activeThumb = sessRow.thumbnailPath || rec.thumbnailPath || "";
+      let activeThumb = isInitializedSession
+        ? sessRow.thumbnailPath || ""
+        : sessRow.thumbnailPath || rec.thumbnailPath || "";
       const activeTitle = sessRow.projectTitle || rec.projectTitle || "";
       const activeComment = sessRow.teacherComment ?? "";
-      let activeScreensJson = sessRow.screenshotsJson || rec.screenshotsJson || "[]";
-      const activeAttachJson = sessRow.attachmentsJson || rec.attachmentsJson || "[]";
-      const activeYtJson = sessRow.youtubeUrlsJson || rec.youtubeUrlsJson || "[]";
-      const activeLinksJson = sessRow.relatedLinksJson || rec.relatedLinksJson || "[]";
+      let activeScreensJson = isInitializedSession
+        ? sessRow.screenshotsJson || "[]"
+        : sessRow.screenshotsJson || rec.screenshotsJson || "[]";
+      const activeAttachJson = isInitializedSession
+        ? sessRow.attachmentsJson || "[]"
+        : sessRow.attachmentsJson || rec.attachmentsJson || "[]";
+      const activeYtJson = isInitializedSession
+        ? sessRow.youtubeUrlsJson || "[]"
+        : sessRow.youtubeUrlsJson || rec.youtubeUrlsJson || "[]";
+      const activeLinksJson = isInitializedSession
+        ? sessRow.relatedLinksJson || "[]"
+        : sessRow.relatedLinksJson || rec.relatedLinksJson || "[]";
 
       if (
         !isSyntheticAbsent &&
@@ -246,7 +260,13 @@ export function buildEnrichedClassSpckRecords(
               rec.studentId,
               sessionNumber
             );
-            if (rec.status !== "APPROVED" && rec.status !== "VERIFIED") {
+            if (
+              rec.status !== "APPROVED" &&
+              rec.status !== "VERIFIED" &&
+              (!isInitializedSession ||
+                normalizeSpckFolderKey(rec.localFolderPath) ===
+                  normalizeSpckFolderKey(effectiveLocalFolderPath))
+            ) {
               db.prepare(
                 `UPDATE spck_uploads
                  SET thumbnailPath = ?, screenshotsJson = ?
@@ -298,6 +318,9 @@ export function buildEnrichedClassSpckRecords(
       return {
         ...rec,
         localFolderPath: effectiveLocalFolderPath,
+        isConfirmedByTeacher: isInitializedSession
+          ? Number(sessRow.isConfirmedByTeacher ?? 0)
+          : rec.isConfirmedByTeacher,
         hasPortalBackup,
         sessionNumber,
         projectTitle: activeTitle,
