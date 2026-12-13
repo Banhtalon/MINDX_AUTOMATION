@@ -269,6 +269,26 @@ export function sanitizeFocusClaimsWhenAttitudeHigh(
 }
 
 /**
+ * Normalizes Unicode to NFC and fixes recurring Gemini Vietnamese stuttering typos
+ * such as `"Đối đối với dự án cuối khóa"` -> `"Đối với dự án cuối khóa"` and
+ * `"Đối dự án cuối khóa"` / `"Đối sản phẩm cuối khóa"` -> `"Đối với ..."`.
+ */
+export function normalizeSession14VietnameseTypos(rawText: string): string {
+  if (!rawText) return "";
+  return String(rawText)
+    .normalize("NFC")
+    .replace(
+      /(?<![\p{L}\p{N}_])(Đối|đối)\s+đối\s+với(?![\p{L}\p{N}_])/giu,
+      (_m, first: string) => `${first[0] === first[0].toUpperCase() ? "Đối" : "đối"} với`
+    )
+    .replace(
+      /(^|[.!?;:,\n]\s*)(Đối|đối)\s+(dự\s+án|sản\s+phẩm)(?![\p{L}\p{N}_])/giu,
+      (_m, prefix: string, first: string, noun: string) =>
+        `${prefix}${first[0] === first[0].toUpperCase() ? "Đối" : "đối"} với ${noun}`
+    );
+}
+
+/**
  * Strips any project name / student name appended after "dự án cuối khóa" / "dự án sản phẩm cuối khóa"
  * so the course summary always reads cleanly as "Đối với dự án cuối khóa, [Tên] đã..."
  */
@@ -410,20 +430,23 @@ export function assembleLearnedFromMindxLetter(params: {
   const demoStr = formatScoreDisplay(params.demoTotalScore);
   const compStr = formatScoreDisplay(params.competencyTotalScore);
 
+  const cleanPara = (p: string) =>
+    normalizeSession14VietnameseTypos(stripRedundantLetterHeaderAndFooter(p));
+
   return [
     `Về kiến thức chuyên môn:`,
-    stripRedundantLetterHeaderAndFooter(params.knowledgeParagraph1),
-    stripRedundantLetterHeaderAndFooter(params.knowledgeParagraph2),
-    stripRedundantLetterHeaderAndFooter(params.knowledgeParagraph3),
+    cleanPara(params.knowledgeParagraph1),
+    cleanPara(params.knowledgeParagraph2),
+    cleanPara(params.knowledgeParagraph3),
     `Kết quả đánh giá:`,
     `Điểm Demo: ${demoStr} điểm`,
     `Điểm Năng lực: ${compStr} điểm`,
     `Về kỹ năng mềm (giao tiếp, hợp tác, thuyết trình):`,
-    stripRedundantLetterHeaderAndFooter(params.softSkillsParagraph1),
-    stripRedundantLetterHeaderAndFooter(params.softSkillsParagraph2),
+    cleanPara(params.softSkillsParagraph1),
+    cleanPara(params.softSkillsParagraph2),
     `Nhận xét cá nhân:`,
-    stripRedundantLetterHeaderAndFooter(params.personalParagraph1),
-    stripRedundantLetterHeaderAndFooter(params.personalParagraph2),
+    cleanPara(params.personalParagraph1),
+    cleanPara(params.personalParagraph2),
   ]
     .filter(Boolean)
     .join("\n");
@@ -723,9 +746,10 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
             item.fullName,
             callName
           );
-          return stripRedundantLetterHeaderAndFooter(withoutProjectName)
-            .replace(/\s+/g, " ")
-            .trim();
+          const typoFree = normalizeSession14VietnameseTypos(
+            stripRedundantLetterHeaderAndFooter(withoutProjectName)
+          );
+          return typoFree.replace(/\s+/g, " ").trim();
         };
 
         const knowledgeParagraph1 = cleanField(parsed.knowledgeParagraph1);

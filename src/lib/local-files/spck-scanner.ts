@@ -11,7 +11,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import AdmZip from "adm-zip";
-import { isRoboticsClassCode, normalizeSpckFolderKey, spckUploadRepo } from "../db/sqlite";
+import {
+  isDefaultSpckProductTitle,
+  isRoboticsClassCode,
+  normalizeSpckFolderKey,
+  spckUploadRepo,
+  stripSpckSessionSuffix,
+} from "../db/sqlite";
 import {
   ZIP_MAX_FILE_COUNT,
   ZIP_MAX_SINGLE_FILE_BYTES,
@@ -2437,6 +2443,11 @@ const GENERIC_FILLER_TOPIC_TOKENS = new Set([
   "nop",
   "thi",
   "tap",
+  "thuyet",
+  "trinh",
+  "yyz",
+  "yyp",
+  "sb3",
   "gml",
   "gamemaker",
   "scratch",
@@ -2585,15 +2596,9 @@ function isStudentNameOrFillerOnlyTopic(
   const stuTokenSet = new Set(stuTokens);
   const stuLastTwo = stuTokens.length >= 2 ? stuTokens.slice(-2).join("") : "";
   const stuFull = stuTokens.join("");
-  const meaningfulTokens = tokens.filter((tok, idx) => {
+  const nonNumericMeaningfulTokens = tokens.filter((tok, idx) => {
     if (!tok) return false;
-    // Allow 3-4 digit iconic game numbers (e.g. `Game 2048`, `Game 1945`, `1942`) when paired with another token
-    if (/^\d+$/.test(tok)) {
-      if (tok.length >= 3 && tok.length <= 4 && tokens.length >= 2) {
-        return true;
-      }
-      return false;
-    }
+    if (/^\d+$/.test(tok)) return false;
     // Treat `bai` as filler only when paired with `tap`/`lam`/`thi`/`nop` or small digits (`bai 1`) — NOT `Game Bài`!
     if (tok === "bai") {
       const nextTok = tokens[idx + 1] || "";
@@ -2618,11 +2623,27 @@ function isStudentNameOrFillerOnlyTopic(
     return true;
   });
 
-  if (meaningfulTokens.length === 0) {
-    return true;
+  if (nonNumericMeaningfulTokens.length > 0) {
+    return false;
   }
 
-  return false;
+  // Only allow 3-4 digit iconic game numbers (e.g. `Game 2048`, `Game 1945`, `Trò chơi 1942`)
+  // when EVERY non-numeric token is strictly a pure game label (`game`/`tro`/`choi`) —
+  // never when paired with student name, class code, or assignment/tool filler (`cuối khóa thuận GML 6767`, `SPCK 2026`).
+  const nonNumericTokens = tokens.filter((tok) => tok && !/^\d+$/.test(tok));
+  const hasIconicGameNumber = tokens.some(
+    (tok) => /^\d+$/.test(tok) && tok.length >= 3 && tok.length <= 4
+  );
+  if (
+    hasIconicGameNumber &&
+    tokens.length >= 2 &&
+    nonNumericTokens.length > 0 &&
+    nonNumericTokens.every((tok) => tok === "game" || tok === "tro" || tok === "choi")
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 function cleanCandidateTopicTitle(
@@ -2713,6 +2734,165 @@ export function isWeakOrJunkSpckTopic(
   }
 
   return cleanCandidateTopicTitle(base, studentDisplayName, classId, { maxLength: 200 }) === "";
+}
+
+/**
+ * Strips the SPCK session suffix (`— Buổi 12/13/14 (GĐ1/GĐ2)`) and the student's own
+ * trailing/leading `- <Full Name>` (accent- & case-insensitive, up to 2 passes) so UI inputs
+ * and class-wide summaries display only the clean project topic without duplicating the student's name.
+ */
+export function stripOwnStudentNameFromSpckTitle(
+  rawTitle: string,
+  studentDisplayName?: string
+): string {
+  let current = stripSpckSessionSuffix(String(rawTitle || "").trim())
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!current) return "";
+
+  const cleanName = String(studentDisplayName || "").replace(/\s+/g, " ").trim();
+  if (!cleanName) return current;
+
+  const normFull = normalizeVietnameseName(cleanName);
+  const nameTokens = normFull.split(/\s+/).filter(Boolean);
+  const candidateNorms = new Set<string>();
+  if (normFull) candidateNorms.add(normFull);
+  if (nameTokens.length >= 3) {
+    candidateNorms.add(nameTokens.slice(-2).join(" "));
+  }
+  if (candidateNorms.size === 0) return current;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    const trailMatch = /^(.*?)\s*[-–—|:]\s*([^-–—|:]+)$/.exec(current);
+    if (trailMatch) {
+      const head = trailMatch[1].trim();
+      const tailNorm = normalizeVietnameseName(trailMatch[2]);
+      if (head && tailNorm && candidateNorms.has(tailNorm)) {
+        current = head;
+        changed = true;
+      }
+    }
+    const leadMatch = /^([^-–—|:]+)\s*[-–—|:]\s*(.+)$/.exec(current);
+    if (leadMatch) {
+      const leadNorm = normalizeVietnameseName(leadMatch[1]);
+      const rest = leadMatch[2].trim();
+      if (rest && leadNorm && candidateNorms.has(leadNorm)) {
+        current = rest;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  return current.trim();
+}
+
+/**
+ * Detects whether a project title accidentally contains ANOTHER classmate's full name
+ * (e.g. `"plants vs zombie demo - Lê Thế Khải - Nguyễn Hoàng Nhật Vũ"` saved under Nhật Vũ
+ * due to form bleed on a shared browser). Returns the matched classmate's name, or `null` if clean.
+ */
+export function detectForeignClassmateNameInSpckTitle(
+  rawTitle: string,
+  ownFullName: string,
+  classPeerFullNames: string[]
+): string | null {
+  const withoutOwn = stripOwnStudentNameFromSpckTitle(rawTitle, ownFullName);
+  const normTitle = normalizeVietnameseName(withoutOwn);
+  if (!normTitle || !Array.isArray(classPeerFullNames) || classPeerFullNames.length === 0) {
+    return null;
+  }
+
+  const normOwn = normalizeVietnameseName(ownFullName || "");
+  const paddedOwn = normOwn ? ` ${normOwn} ` : "";
+  const paddedTitle = ` ${normTitle} `;
+
+  for (const peer of classPeerFullNames) {
+    const cleanPeer = String(peer || "").replace(/\s+/g, " ").trim();
+    if (!cleanPeer) continue;
+    const normPeer = normalizeVietnameseName(cleanPeer);
+    if (!normPeer || normPeer === normOwn) continue;
+    const peerTokens = normPeer.split(/\s+/).filter(Boolean);
+    // Require >= 2 words and >= 5 chars to avoid false positives on short common single words
+    if (peerTokens.length < 2 || normPeer.length < 5) continue;
+    if (paddedOwn && paddedOwn.includes(` ${normPeer} `)) continue;
+    if (paddedTitle.includes(` ${normPeer} `)) {
+      return cleanPeer;
+    }
+  }
+
+  return null;
+}
+
+function polishTopicTitleCasingForDisplay(rawTopic: string): string {
+  const trimmed = String(rawTopic || "").replace(/\s+/g, " ").trim();
+  if (!trimmed) return "";
+
+  const afterAllLower = smartTitleCaseIfAllLower(trimmed);
+  // For short pure-ASCII English game titles like `"Platformer run"` where the first word is capitalized
+  // but subsequent words are all lowercase, polish non-minor words to Title Case while preserving intentional
+  // camelCase/PascalCase (`MidNight`, `GameMaker`, `PyQt6`, `2D`).
+  if (/^[\x20-\x7E]+$/.test(afterAllLower)) {
+    const words = afterAllLower.split(/\s+/);
+    if (words.length >= 2 && words.length <= 4) {
+      return words
+        .map((word, idx) => {
+          if (idx > 0 && LOWERCASE_TITLE_MINOR_WORDS.has(word.toLowerCase())) {
+            return word.toLowerCase();
+          }
+          if (/^[a-z][a-z0-9'-]*$/.test(word)) {
+            return word.charAt(0).toUpperCase() + word.slice(1);
+          }
+          return word;
+        })
+        .join(" ");
+    }
+  }
+  return afterAllLower;
+}
+
+/**
+ * Produces a parent-ready project topic name for class-wide Session 14 Honor Summaries:
+ * - Blocks titles contaminated with another classmate's full name (`detectForeignClassmateNameInSpckTitle`)
+ * - Strips session suffix & student's own trailing `- <Full Name>` (never repeats student name twice)
+ * - Strips redundant trailing `demo` / `final` / `fix` / `backup` / `(1)` noise
+ * - Filters out default (`SPCK <Name>`) and junk filenames (`cuối khóa thuận GML 6767`, `BLANK GAME5`, ...)
+ * - Polishes capitalization cleanly (`plants vs zombie demo` -> `Plants vs Zombie`, `Platformer run` -> `Platformer Run`).
+ * Returns `""` when no clean topic exists so callers omit the project name instead of showing raw junk.
+ */
+export function formatSpckTopicForSummaryDisplay(
+  rawTitle: string,
+  studentDisplayName?: string,
+  classId?: string,
+  classPeerFullNames?: string[]
+): string {
+  const input = String(rawTitle || "").trim();
+  if (!input) return "";
+
+  if (
+    Array.isArray(classPeerFullNames) &&
+    classPeerFullNames.length > 0 &&
+    detectForeignClassmateNameInSpckTitle(input, studentDisplayName || "", classPeerFullNames)
+  ) {
+    return "";
+  }
+
+  let cleaned = stripOwnStudentNameFromSpckTitle(input, studentDisplayName)
+    .replace(/^(?:Dự\s+án|Đề\s+tài|Sản\s+phẩm\s+cuối\s+khóa|SPCK)\s*[:\-–—]\s*/giu, "")
+    .replace(/\s*\(\d+\)\s*$/iu, "")
+    .replace(/(?:\s+|[-–—|]\s*)(?:spck|final|demo|fix|backup|v\d+|copy)\s*$/iu, "")
+    .replace(/\s*\(\d+\)\s*$/iu, "")
+    .replace(/(?:\s+|[-–—|]\s*)(?:spck|final|demo|fix|backup|v\d+|copy)\s*$/iu, "")
+    .replace(/[.!?]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned) return "";
+  if (isDefaultSpckProductTitle(cleaned, studentDisplayName)) return "";
+  if (isWeakOrJunkSpckTopic(cleaned, studentDisplayName, classId)) return "";
+
+  return polishTopicTitleCasingForDisplay(cleaned);
 }
 
 /**

@@ -920,14 +920,23 @@ async function runTests() {
       );
       assert.strictEqual(resolveStudentAwardLabel(s2RecUi), "Đồng Giải Nhì");
 
-      // Auto-generated classSummary HTML check + teacher edit preservation + reset
+      // Auto-generated classSummary HTML check + score-free honor format + teacher edit preservation + reset
       assert.match(
         impJson.classSummary.summaryHtml,
         /<strong>BUỔI 14: TỔNG KẾT CUỐI KHÓA &amp; VINH DANH BẢO VỆ DỰ ÁN \(DEMO DAY\) — LỚP VT-C4K-JSB08<\/strong>/
       );
-      assert.ok(impJson.classSummary.bodyText.includes("🥇 Giải Nhất (4.25/5.0 điểm): Nguyễn Hoàng Anh"));
-      assert.ok(impJson.classSummary.bodyText.includes("🥈 Đồng Giải Nhì (4.125/5.0 điểm):"));
-      assert.ok(impJson.classSummary.bodyText.includes("🥉 Đồng Giải Ba (3.875/5.0 điểm):"));
+      assert.ok(impJson.classSummary.bodyText.includes("🥇 Giải Nhất: Nguyễn Hoàng Anh"));
+      assert.ok(impJson.classSummary.bodyText.includes("🥈 Đồng Giải Nhì:"));
+      assert.ok(impJson.classSummary.bodyText.includes("🥉 Đồng Giải Ba:"));
+      assert.ok(
+        impJson.classSummary.bodyText.includes("👏 Tuyên dương các học viên đã hoàn thành dự án cuối khóa:"),
+        "Summary phải có mục tuyên dương dạng danh sách cho nhóm hoàn thành!"
+      );
+      assert.ok(
+        !/\/\s*5(?:\.0)?\b/.test(impJson.classSummary.bodyText) &&
+          !/\/\s*5(?:\.0)?\b/.test(impJson.classSummary.summaryHtml),
+        "Summary chung Buổi 14 bắt buộc ẩn hoàn toàn điểm số!"
+      );
 
       const editSumRes = await s14EvalPost(
         localJsonRequest("http://127.0.0.1:3000/api/spck/session14-eval", {

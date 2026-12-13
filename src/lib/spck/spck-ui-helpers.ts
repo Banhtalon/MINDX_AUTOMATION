@@ -1104,11 +1104,15 @@ export function plainTextSummaryToHtml(plainText?: string | null): string {
       if (idx === 0 && /^BUỔI\s*14|^TỔNG\s*KẾT/i.test(line)) {
         return `<p><strong>${escapeHtmlText(line)}</strong></p>`;
       }
+      if (/^KẾT\s*QUẢ/i.test(line)) {
+        return `<p><strong>${escapeHtmlText(line)}</strong></p>`;
+      }
       const colonIdx = line.indexOf(":");
       if (
+        !/^-\s/.test(line) &&
         colonIdx > 0 &&
-        colonIdx <= 52 &&
-        /(?:Giải\s*(?:Nhất|Nhì|Ba)|Đồng\s*Giải|Hoàn\s*thành|Vinh\s*danh)/i.test(
+        colonIdx <= 68 &&
+        /(?:Giải\s*(?:Nhất|Nhì|Ba)|Đồng\s*Giải|Hoàn\s*thành|Vinh\s*danh|Tuyên\s*dương|Ghi\s*nhận)/i.test(
           line.slice(0, colonIdx)
         )
       ) {
@@ -1156,15 +1160,6 @@ export function buildDefaultSession14ClassSummaryText(
     ].join("\n");
   }
 
-  const formatScore = (ev: Session14EvalItemUI): string => {
-    const raw =
-      typeof ev.demoRawScore3dp === "number" && Number.isFinite(ev.demoRawScore3dp)
-        ? Math.round(ev.demoRawScore3dp * 1000) / 1000
-        : Math.round((Number(ev.demoTotalScore) || 0) * 100) / 100;
-    const threeDp = raw.toFixed(3);
-    return threeDp.endsWith("0") ? raw.toFixed(2) : threeDp;
-  };
-
   const firstGroup: Session14EvalItemUI[] = [];
   const secondGroup: Session14EvalItemUI[] = [];
   const thirdGroup: Session14EvalItemUI[] = [];
@@ -1180,37 +1175,31 @@ export function buildDefaultSession14ClassSummaryText(
 
   const lines: string[] = [
     `BUỔI 14: TỔNG KẾT CUỐI KHÓA & VINH DANH BẢO VỆ DỰ ÁN (DEMO DAY) — LỚP ${cid}`,
+    "KẾT QUẢ VINH DANH TỪ BAN GIÁM KHẢO:",
   ];
   if (firstGroup.length > 0) {
     const lbl = firstGroup.length > 1 ? "Đồng Giải Nhất" : "Giải Nhất";
     lines.push(
-      `🥇 ${lbl} (${formatScore(firstGroup[0])}/5.0): ${firstGroup
-        .map((e) => e.fullName || e.studentId)
-        .join(", ")}`
+      `🥇 ${lbl}: ${firstGroup.map((e) => e.fullName || e.studentId).join(", ")}.`
     );
   }
   if (secondGroup.length > 0) {
     const lbl = secondGroup.length > 1 ? "Đồng Giải Nhì" : "Giải Nhì";
     lines.push(
-      `🥈 ${lbl} (${formatScore(secondGroup[0])}/5.0): ${secondGroup
-        .map((e) => e.fullName || e.studentId)
-        .join(", ")}`
+      `🥈 ${lbl}: ${secondGroup.map((e) => e.fullName || e.studentId).join(", ")}.`
     );
   }
   if (thirdGroup.length > 0) {
     const lbl = thirdGroup.length > 1 ? "Đồng Giải Ba" : "Giải Ba";
     lines.push(
-      `🥉 ${lbl} (${formatScore(thirdGroup[0])}/5.0): ${thirdGroup
-        .map((e) => e.fullName || e.studentId)
-        .join(", ")}`
+      `🥉 ${lbl}: ${thirdGroup.map((e) => e.fullName || e.studentId).join(", ")}.`
     );
   }
   if (restGroup.length > 0) {
-    lines.push(
-      `👏 Hoàn thành tốt sản phẩm & bảo vệ cuối khóa: ${restGroup
-        .map((e) => `${e.fullName || e.studentId} (${formatScore(e)}/5.0)`)
-        .join(", ")}.`
-    );
+    lines.push("👏 Tuyên dương các học viên đã hoàn thành dự án cuối khóa:");
+    for (const e of restGroup) {
+      lines.push(`- ${e.fullName || e.studentId}`);
+    }
   }
   return lines.join("\n");
 }

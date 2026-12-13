@@ -35,7 +35,9 @@ import {
 import { SpckWebDeployer } from "../github/spck-web-deployer";
 import { captureClassAppScreenshotsAndSelectThumbnails } from "../local-files/spck-app-screenshotter";
 import {
+  buildAutoSuggestedSpckBaseTitle,
   computeStudentFolderContentDigest,
+  detectForeignClassmateNameInSpckTitle,
   formatModelCSpckTitle,
   isWeakOrJunkSpckTopic,
   isWebOrCsGithubTrack,
@@ -44,6 +46,7 @@ import {
   resolveTargetSpckClassFolder,
   sanitizeSpckTitle,
   scanStudentSpckFolderAsync,
+  stripOwnStudentNameFromSpckTitle,
   type StudentSpckPackage,
   validateSpckRelatedUrl,
   validateSpckYoutubeUrl,
@@ -2129,17 +2132,42 @@ class StudentPortalManager {
     const safeStudentFolder = assertPathAllowed(studentFolderPath);
 
     // Prepare optional links.txt content in memory before disk writes
+    const classPeerFullNames = studentRepo
+      .findByClass(activeClassId, false)
+      .map((s) => s.fullName);
     const rawTitle = String(body?.projectTitle || "")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 200);
+    const foreignPeerInRawTitle = rawTitle
+      ? detectForeignClassmateNameInSpckTitle(rawTitle, student.fullName, classPeerFullNames)
+      : null;
+    if (foreignPeerInRawTitle) {
+      jobLogRepo.add({
+        jobId: `STUDENT_SUBMIT_TITLE_GUARD_${Date.now()}`,
+        jobType: "SPCK_STUDENT_SUBMIT",
+        classId: activeClassId,
+        studentId: student.studentId,
+        level: "WARN",
+        message: `[StudentPortal] Bỏ qua tên sản phẩm gửi kèm của '${student.fullName}' vì phát hiện dính tên học viên khác trong lớp ('${foreignPeerInRawTitle}').`,
+      });
+    }
     const hasCustomStudentTitle =
       Boolean(rawTitle) &&
+      !foreignPeerInRawTitle &&
       !isDefaultSpckProductTitle(rawTitle, student.fullName) &&
       !isWeakOrJunkSpckTopic(rawTitle, student.fullName, activeClassId);
     const existingCleanTitle = stripSpckSessionSuffix(existingRecord?.projectTitle || "");
+    const foreignPeerInExistingTitle = existingCleanTitle
+      ? detectForeignClassmateNameInSpckTitle(
+          existingCleanTitle,
+          student.fullName,
+          classPeerFullNames
+        )
+      : null;
     const hasExistingCustomTitle =
       Boolean(existingCleanTitle) &&
+      !foreignPeerInExistingTitle &&
       !isDefaultSpckProductTitle(existingCleanTitle, student.fullName) &&
       !isWeakOrJunkSpckTopic(existingCleanTitle, student.fullName, activeClassId);
     const finalTitle = hasCustomStudentTitle
@@ -2368,10 +2396,34 @@ class StudentPortalManager {
           )
         ).slice(0, 5);
 
+        let safePackageTitle = String(packageData.projectTitle || "").trim();
+        if (
+          safePackageTitle &&
+          detectForeignClassmateNameInSpckTitle(
+            safePackageTitle,
+            student.fullName,
+            classPeerFullNames
+          )
+        ) {
+          const autoSuggested = buildAutoSuggestedSpckBaseTitle(
+            canonicalStudentFolder,
+            student.fullName,
+            activeClassId
+          );
+          safePackageTitle =
+            autoSuggested &&
+            !detectForeignClassmateNameInSpckTitle(
+              autoSuggested,
+              student.fullName,
+              classPeerFullNames
+            )
+              ? autoSuggested
+              : "";
+        }
         const effectiveSubmittedTitle =
           hasCustomStudentTitle || hasExistingCustomTitle
             ? finalTitle
-            : packageData.projectTitle || finalTitle;
+            : safePackageTitle || finalTitle;
 
         const commitDb = getDb().transaction(() => {
           spckUploadRepo.upsert({
@@ -2400,7 +2452,9 @@ class StudentPortalManager {
           this.syncStudentUnverifiedSessionDrafts(
             activeClassId,
             student.studentId,
-            hasCustomStudentTitle ? effectiveSubmittedTitle : undefined,
+            hasCustomStudentTitle || Boolean(foreignPeerInExistingTitle)
+              ? effectiveSubmittedTitle
+              : undefined,
             needTeacherConfirm ? 0 : 1
           );
         });
@@ -2450,16 +2504,14 @@ class StudentPortalManager {
       const shouldRunAutoPrep = !needTeacherConfirm && !isExempt;
       const shouldQueueDrive = shouldRunAutoPrep && this.autoUploadDrive;
 
+      const latestSubmittedRecord = spckUploadRepo.findOne(activeClassId, student.studentId);
       const submissionItem: StudentPortalSubmissionItem = {
         classId: activeClassId,
         studentId: student.studentId,
         fullName: student.fullName,
         folderName: path.basename(canonicalStudentFolder),
         folderPath: canonicalStudentFolder,
-        projectTitle:
-          hasCustomStudentTitle || hasExistingCustomTitle
-            ? finalTitle
-            : packageData.projectTitle || finalTitle,
+        projectTitle: latestSubmittedRecord?.projectTitle || finalTitle,
         filesCount: writtenFilesCount,
         totalBytes: totalRawBytes,
         submittedAt: new Date().toISOString(),
@@ -2528,6 +2580,20 @@ class StudentPortalManager {
     explicitBaseTitle?: string,
     confirmedOverride?: 0 | 1
   ): void {
+    const classStudents = studentRepo.findByClass(classId, false);
+    const peerNames = classStudents.map((s) => s.fullName);
+    const ownFullName =
+      classStudents.find((s) => s.studentId === studentId)?.fullName || "";
+    const latestShared = spckUploadRepo.findOne(classId, studentId);
+    const sharedBaseTitle = stripSpckSessionSuffix(
+      latestShared?.baseProjectTitle || latestShared?.projectTitle || ""
+    );
+    const sharedTitleIsCleanCustom =
+      Boolean(sharedBaseTitle) &&
+      !detectForeignClassmateNameInSpckTitle(sharedBaseTitle, ownFullName, peerNames) &&
+      !isDefaultSpckProductTitle(sharedBaseTitle, ownFullName) &&
+      !isWeakOrJunkSpckTopic(sharedBaseTitle, ownFullName, classId);
+
     for (const slotNum of [12, 13, 14] as const) {
       try {
         const sessRow = spckSessionRepo.findOne(classId, studentId, slotNum);
@@ -2545,7 +2611,25 @@ class StudentPortalManager {
           studentId,
           slotNum
         );
-        if (confirmedOverride !== undefined || explicitBaseTitle) {
+        const refreshedSess = spckSessionRepo.findOne(classId, studentId, slotNum) || sessRow;
+        const currentSessTitle = String(refreshedSess.projectTitle || "").trim();
+        const sessHasForeignPeer = Boolean(
+          currentSessTitle &&
+            detectForeignClassmateNameInSpckTitle(currentSessTitle, ownFullName, peerNames)
+        );
+        const sessHasWeakTitle = Boolean(
+          currentSessTitle &&
+            !sessHasForeignPeer &&
+            isWeakOrJunkSpckTopic(currentSessTitle, ownFullName, classId)
+        );
+        const healedTitle =
+          explicitBaseTitle ||
+          (sessHasForeignPeer
+            ? sharedBaseTitle || sanitizeSpckTitle(`SPCK ${ownFullName}`, ownFullName)
+            : sessHasWeakTitle && sharedTitleIsCleanCustom
+            ? sharedBaseTitle
+            : undefined);
+        if (confirmedOverride !== undefined || healedTitle) {
           spckSessionRepo.saveSessionDraft({
             classId,
             studentId,
@@ -2553,7 +2637,7 @@ class StudentPortalManager {
             ...(confirmedOverride !== undefined
               ? { isConfirmedByTeacher: confirmedOverride }
               : {}),
-            ...(explicitBaseTitle ? { projectTitle: explicitBaseTitle } : {}),
+            ...(healedTitle ? { projectTitle: healedTitle } : {}),
             updateSharedPool: false,
           });
         }
@@ -3144,18 +3228,32 @@ class StudentPortalManager {
       .findByClass(this.classId, false)
       .filter((s) => s.isActive !== 0);
 
+    const classPeerFullNames = students.map((s) => s.fullName);
+
     return students.map((stu) => {
       const sub = this.submissions.get(stu.studentId);
       const cleanedPriorTitle = stripSpckSessionSuffix(sub?.projectTitle || "");
+      const hasForeignPeerName = Boolean(
+        cleanedPriorTitle &&
+          detectForeignClassmateNameInSpckTitle(
+            cleanedPriorTitle,
+            stu.fullName,
+            classPeerFullNames
+          )
+      );
+      const ownStrippedTopic = cleanedPriorTitle
+        ? stripOwnStudentNameFromSpckTitle(cleanedPriorTitle, stu.fullName)
+        : "";
       const hasRealPriorTitle =
-        Boolean(cleanedPriorTitle) &&
+        Boolean(ownStrippedTopic) &&
+        !hasForeignPeerName &&
         !isDefaultSpckProductTitle(cleanedPriorTitle, stu.fullName) &&
         !isWeakOrJunkSpckTopic(cleanedPriorTitle, stu.fullName, this.classId);
       return {
         studentId: stu.studentId,
         fullName: stu.fullName,
         hasSubmitted: Boolean(sub),
-        projectTitle: hasRealPriorTitle ? cleanedPriorTitle : "",
+        projectTitle: hasRealPriorTitle ? ownStrippedTopic : "",
         filesCount: sub?.filesCount || 0,
         submittedAt: sub?.submittedAt || null,
         driveStatus: sub?.driveStatus || "IDLE",
@@ -3513,6 +3611,7 @@ class StudentPortalManager {
     let studentsData = ${serializePortalInlineJson(initialStudents)};
     let selectedFiles = [];
     let pollTimer = null;
+    let lastSelectedStudentId = studentSelect.value || '';
 
     function escapeHtml(str) {
       return String(str || '')
@@ -3609,9 +3708,18 @@ class StudentPortalManager {
     }
 
     studentSelect.addEventListener('change', () => {
-      const stu = studentsData.find(s => s.studentId === studentSelect.value);
+      const nextStudentId = studentSelect.value;
+      const switchedFromOtherStudent = Boolean(
+        lastSelectedStudentId && lastSelectedStudentId !== nextStudentId
+      );
+      lastSelectedStudentId = nextStudentId;
+      const stu = studentsData.find(s => s.studentId === nextStudentId);
       if (stu) {
-        if (stu.projectTitle) {
+        if (switchedFromOtherStudent) {
+          projectTitleInput.value = stu.projectTitle || '';
+          youtubeUrlInput.value = '';
+          presentationUrlInput.value = '';
+        } else if (stu.projectTitle) {
           if (!projectTitleInput.value.trim() || projectTitleInput.value.startsWith('SPCK ')) {
             projectTitleInput.value = stu.projectTitle;
           }
@@ -3626,6 +3734,11 @@ class StudentPortalManager {
           studentStatusHint.style.color = '#94a3b8';
         }
       } else {
+        if (switchedFromOtherStudent) {
+          projectTitleInput.value = '';
+          youtubeUrlInput.value = '';
+          presentationUrlInput.value = '';
+        }
         studentStatusHint.textContent = 'Hãy chọn đúng tên của con trong danh sách lớp.';
         studentStatusHint.style.color = '#94a3b8';
       }
@@ -3791,6 +3904,7 @@ class StudentPortalManager {
       }
 
       submitBtn.disabled = true;
+      studentSelect.disabled = true;
       progressWrap.style.display = 'block';
       progressBar.style.width = '10%';
       showStatus('warning', '⏳ Đang chuẩn bị và tải ' + selectedFiles.length + ' file lên hệ thống của Thầy...');
@@ -3832,7 +3946,6 @@ class StudentPortalManager {
 
         if (!data || !data.success) {
           showStatus('error', '❌ <strong>Lỗi khi nộp bài:</strong> ' + escapeHtml((data && data.error) || 'Không thể tải bài lên.'));
-          submitBtn.disabled = false;
           return;
         }
 
@@ -3840,6 +3953,15 @@ class StudentPortalManager {
         selectedFiles = [];
         renderSelectedFiles();
         await loadPortalStatus();
+        if (studentSelect.value === studentId) {
+          lastSelectedStudentId = studentId;
+          youtubeUrlInput.value = '';
+          presentationUrlInput.value = '';
+          const refreshedStudent = studentsData.find(s => s.studentId === studentId);
+          if (refreshedStudent) {
+            projectTitleInput.value = refreshedStudent.projectTitle || '';
+          }
+        }
 
         if (sub.driveStatus === 'QUEUED' || sub.driveStatus === 'UPLOADING') {
           showStatus(
@@ -3857,7 +3979,9 @@ class StudentPortalManager {
         }
       } catch (err) {
         showStatus('error', '❌ <strong>Lỗi kết nối khi nộp bài:</strong> ' + escapeHtml(err.message || String(err)));
-        submitBtn.disabled = false;
+      } finally {
+        studentSelect.disabled = false;
+        updateSubmitButtonState();
       }
     });
 

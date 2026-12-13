@@ -1,5 +1,32 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.18] - 2026-12-13
+> **Chuẩn Hóa Summary Vinh Danh Buổi 14 Ẩn Điểm Số, Chặn Dính Tên Bài Giữa Các Học Viên Trên Cổng Thu Bài, Siết Lọc Tên File Nháp & Vá Lặp Chữ Tiếng Việt Thư Tổng Kết — Đạt Kiểm Định Độc Lập `Session 14 & Portal Auditor` Round 2 (`VERDICT: GO`, đóng trọn `5/5` phát hiện Round 1 `P1-01`/`P2-01`/`P2-02`/`P3-01`/`P3-02`, `0` lỗi P0/P1/P2/P3 mở, PASS `tsc --noEmit --incremental false` + `5/5` bộ kiểm thử hồi quy/E2E + `3/3` probe đối kháng cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 `4/4` tệp dữ liệu thật & `next-env.d.ts`).**
+
+### 🏆 Summary Vinh Danh Buổi 14 Ẩn Điểm Số & Giao Diện Xem Trước (`/final-project`)
+- **Ẩn hoàn toàn điểm số công khai & dùng tên khóa chính thức (`src/lib/local-files/spck-demo-score-reader.ts`, `src/lib/spck/spck-ui-helpers.ts`):**
+  - Xuất `resolveSession14SummaryCourseLabel(classId)` ánh xạ đủ 25 mã khóa sang tên chính thức khớp MindX LMS (vd `GI` → `"Game Creator Intensive"`, `GB`/`GA` → `"Game Creator Basic/Advance"`, loại bỏ dấu ngoặc lồng `((...))`) và đồng bộ `resolveNextCourseWishLabel`.
+  - Cập nhật `buildClassSession14SummaryDraft` và fallback client `buildDefaultSession14ClassSummaryText` ẩn hoàn toàn điểm số (`X/5.0`, `4.125`...) trên mục `Summary` chung của lớp (chỉ vinh danh hạng Giải Nhất / Nhì / Ba kèm đề tài sạch; điểm chi tiết giữ trong Thư tổng kết riêng từng học viên).
+  - Tách nhóm học viên hoàn thành thành danh sách gạch đầu dòng `- Họ Tên — Đề tài "..."` dưới tiêu đề `👏 Tuyên dương các học viên đã hoàn thành dự án cuối khóa:`, đọc lần lượt `[s14?.projectTitle, shared?.baseProjectTitle, shared?.projectTitle]` để lấy đề tài sạch đầu tiên (tự khắc phục cả khi bản ghi `s14` cũ đã khóa `VERIFIED` bị dính tên bẩn).
+  - Nâng cấp `plainTextSummaryToHtml` in đậm tiêu đề `KẾT QUẢ...` & `Tuyên dương`/`Ghi nhận` và chặn bôi đậm nhầm dòng `- ` khi tên đề tài chứa dấu `:`.
+- **Nới rộng khung xem trước Summary (`src/components/final-project/ToolsDrawer.tsx`):** Tăng ô `s14-class-summary-textarea` từ `rows={3}` lên `rows={8}` (`min-h-[160px] resize-y`) để giáo viên đọc rõ toàn bộ nội dung trước khi đẩy lên LMS.
+
+### 🛡️ Chống Dính Tên Bài Học Viên Trên Cổng Thu Bài & Siết Bộ Lọc Tên Nháp (`src/lib/student-portal/student-portal-server.ts`, `src/lib/local-files/spck-scanner.ts`, `src/app/api/spck/scan/route.ts`)
+- **Lọc tên nháp & chuẩn hóa tên đề tài hiển thị (`spck-scanner.ts`):**
+  - Bổ sung `thuyet`, `trinh`, `yyz`, `yyp`, `sb3` vào `GENERIC_FILLER_TOPIC_TOKENS`; siết điều kiện giữ số 3–4 chữ số trong `isStudentNameOrFillerOnlyTopic` chỉ chấp nhận khi mọi từ còn lại là nhãn game thuần (`game`/`tro`/`choi`), chặn triệt để `cuối khóa thuận GML 6767`, `SPCK 2026`, `Thuận 6767` trong khi giữ nguyên `Game 2048`, `Game 1945`, `Trò chơi 2048`.
+  - Xuất `stripOwnStudentNameFromSpckTitle`, `detectForeignClassmateNameInSpckTitle` và `formatSpckTopicForSummaryDisplay` (chặn tên dính bạn cùng lớp, bỏ đuôi `- Họ Tên` chống lặp tên 2 lần, bỏ `demo`/`final`/`fix` thừa, chuẩn hóa viết hoa `Plants vs Zombie`, `Platformer Run`).
+- **Bảo vệ 3 tầng chống dính tên bài (`student-portal-server.ts`, `scan/route.ts`):**
+  - Client JS Cổng Thu Bài khởi tạo `lastSelectedStudentId = studentSelect.value || ''`, tự xóa/cập nhật `#projectTitle`/`#youtubeUrl`/`#presentationUrl` ngay khi đổi sang học sinh khác, khóa `studentSelect.disabled = true` trong suốt quá trình tải bài lên (mở lại ở `finally`), và chỉ cập nhật ô nhập sau upload nếu `studentSelect.value === studentId`.
+  - `/status` trả về tên đề tài đã cắt đuôi tên chính học sinh và loại bỏ tiêu đề bẩn.
+  - Phía server `/upload` và `/api/spck/scan` kiểm tra `detectForeignClassmateNameInSpckTitle` trên cả tên gửi từ form, tên cũ trong DB, `links.txt` lẫn fallback `buildAutoSuggestedSpckBaseTitle` (lùi an toàn về `SPCK <Họ Tên>` nếu vẫn chứa tên bạn cùng lớp), đồng thời tự chữa lành tiêu đề bẩn/nháp trên các bản nháp `spck_session_submissions` chưa duyệt (`12/13/14`) mà giữ nguyên `100%` dòng `APPROVED`/`VERIFIED`/`SAVING` theo Rule 4.
+
+### ✍️ Vá Lặp Chữ Tiếng Việt Trong Thư Tổng Kết Buổi 14 (`src/lib/gemini/session14-course-summary.ts`)
+- Xuất `normalizeSession14VietnameseTypos` (chuẩn hóa Unicode `NFC`, sửa `"Đối đối với"` → `"Đối với"`, và sửa `"Đối dự án"`/`"Đối sản phẩm"` neo theo ranh giới đầu câu/dấu câu để tuyệt đối không đụng các từ ghép `"phản đối"`, `"cân đối"`, `"tương đối"`, `"tuyệt đối"`), áp dụng trong cả `Session14CourseSummaryGenerator.generateBatch` lẫn `assembleLearnedFromMindxLetter`.
+
+### 🧪 Kiểm Thử & Đồ Thị
+- Tạo mới `scripts/test-session14-summary-and-portal-bleed-v3918.ts` (`[S14S-01..05]`, gồm Chromium E2E Cổng Thu Bài, khóa chọn tên khi upload, tự chữa lành `scan`/`upload` và kiểm thử 5 phát hiện Audit Vòng 1) và đồng bộ khẳng định ẩn điểm trên `scripts/test-spck-v360.ts`.
+- PASS trọn bộ cô lập `os.tmpdir()`: `tsc --noEmit --incremental false`, `test-session14-summary-and-portal-bleed-v3918`, `test-student-portal-html-and-upload`, `test-spck-oversized-yyz-and-modelc-title`, `test-spck-structured-comments-v366`, `test-spck-v360` và `graphify update .` offline.
+
 ## [v3.9.17] - 2026-12-12
 > **Đợt Vá Kiểm Toán Toàn Diện `9/9` Phát Hiện (`P1-01..03`, `P2-01..06`) Xuyên Suốt LMS, GX.games, Demo Day & AI Chấm Bảng Demo — Đạt Kiểm Định Đối Kháng Độc Lập `verifier` (`VERDICT: GO`, đóng trọn phát hiện P2 Vòng 1 bảo vệ `PENDING_VERIFICATION` khi duyệt lại / `Approve All`, `0` lỗi P0/P1/P2 mở, PASS `9/9` cổng kiểm thử tích hợp gồm `tsc --noEmit --incremental false` + `8` bộ hồi quy/E2E & `test-demo-sheet-yellow-v365` cô lập `os.tmpdir()`, bảo toàn `100%` SHA-256 dữ liệu thật & `next-env.d.ts`).**
 

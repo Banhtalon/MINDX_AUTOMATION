@@ -17,7 +17,6 @@ import {
   getDb,
   getSession14DemoLimitsForClass,
   isCsiClassCode,
-  isDefaultSpckProductTitle,
   isLegoRoboticsClassCode,
   isRoboticsClassCode,
   parseSession14CompetencyScores,
@@ -34,9 +33,9 @@ import {
   type SpckSession14DemoScores,
   type SpckSession14EvaluationRecord,
   spckUploadRepo,
-  stripSpckSessionSuffix,
   studentRepo,
 } from "../db/sqlite";
+import { formatSpckTopicForSummaryDisplay } from "./spck-scanner";
 import { authService } from "../playwright/auth";
 import { browserManager } from "../playwright/browser-manager";
 import { LmsHelpers } from "../playwright/lms-helpers";
@@ -487,6 +486,68 @@ function escapeHtmlText(raw: string): string {
     .replace(/"/g, "&quot;");
 }
 
+export function resolveSession14SummaryCourseLabel(classId: string): string {
+  const profile = detectSpckCourseProfile(classId);
+  switch (profile.coursePrefix) {
+    case "SB":
+      return "Scratch Basic";
+    case "SA":
+      return "Scratch Advance";
+    case "SI":
+      return "Scratch Intensive & Micro:bit";
+    case "GB":
+      return "Game Creator Basic";
+    case "GA":
+      return "Game Creator Advance";
+    case "GI":
+      return "Game Creator Intensive";
+    case "PTB":
+      return "Python Basic";
+    case "PTA":
+      return "Python App Advance";
+    case "PTI":
+      return "Python App Intensive";
+    case "JSB":
+      return "Web Developer Basic";
+    case "JSA":
+      return "Web Developer Advance";
+    case "JSI":
+      return "Web Developer Intensive";
+    case "CSB":
+      return "Computer Science Basic";
+    case "CSA":
+      return "Computer Science Advance";
+    case "CSI":
+      return "Computer Science Intensive";
+    case "PREB":
+      return "Robotics VEX GO Basic";
+    case "PREA":
+      return "Robotics VEX GO Advance";
+    case "PREI":
+      return "Robotics VEX GO Intensive";
+    case "ARMB":
+      return "Robotics VEX IQ Basic";
+    case "ARMA":
+      return "Robotics VEX IQ Advance";
+    case "ARMI":
+      return "Robotics VEX IQ Intensive";
+    case "SEMIB":
+      return "Robotics & Bán dẫn Basic";
+    case "SEMIA":
+      return "Robotics & Bán dẫn Advance";
+    case "SEMII":
+      return "Robotics & Bán dẫn Intensive";
+    case "ROB":
+      return "Robotics";
+    default: {
+      const stripped = String(profile.trackBadgeLabel || "")
+        .replace(/\s*\([^)]*\)\s*$/u, "")
+        .trim();
+      return stripped || "Lập trình & Công nghệ";
+    }
+  }
+}
+
 function resolveNextCourseWishLabel(classId: string): string {
   const profile = detectSpckCourseProfile(classId);
   switch (profile.coursePrefix) {
@@ -495,11 +556,11 @@ function resolveNextCourseWishLabel(classId: string): string {
     case "SA":
       return "khóa Scratch Intensive (SI)";
     case "SI":
-      return "khóa GameMaker Basic (GB)";
+      return "khóa Game Creator Basic (GB)";
     case "GB":
-      return "khóa GameMaker Advance (GA)";
+      return "khóa Game Creator Advance (GA)";
     case "GA":
-      return "khóa GameMaker Intensive (GI)";
+      return "khóa Game Creator Intensive (GI)";
     case "GI":
       return "khóa Python Basic (PTB) / Web Developer Basic (JSB)";
     case "PTB":
@@ -595,19 +656,33 @@ export function buildClassSession14SummaryDraft(
   const activeStudents = studentRepo
     .findByClass(normalizedClassId, false)
     .filter((s) => Number(s.isActive ?? 1) !== 0);
+  const classPeerFullNames = activeStudents.map((s) => s.fullName);
 
-  const rankings =
+  const rawRankings =
     customRankings ??
     computeClassDemoAwardRankings(
       activeStudents.map((stu) => {
         const ev = session14EvalRepo.getOrInit(normalizedClassId, stu.studentId);
         const s14 = spckSessionRepo.findOne(normalizedClassId, stu.studentId, 14);
         const shared = spckUploadRepo.findOne(normalizedClassId, stu.studentId);
-        const rawTitle =
-          s14?.projectTitle || shared?.baseProjectTitle || shared?.projectTitle || "";
-        const projectTitle = !isDefaultSpckProductTitle(rawTitle, stu.fullName)
-          ? stripSpckSessionSuffix(rawTitle)
-          : "";
+        const candidateTitles = [
+          s14?.projectTitle,
+          shared?.baseProjectTitle,
+          shared?.projectTitle,
+        ];
+        let projectTitle = "";
+        for (const cand of candidateTitles) {
+          const cleaned = formatSpckTopicForSummaryDisplay(
+            String(cand || ""),
+            stu.fullName,
+            normalizedClassId,
+            classPeerFullNames
+          );
+          if (cleaned) {
+            projectTitle = cleaned;
+            break;
+          }
+        }
         return {
           studentId: stu.studentId,
           fullName: stu.fullName,
@@ -621,19 +696,32 @@ export function buildClassSession14SummaryDraft(
       })
     );
 
+  // Always normalize customRankings titles as well (dedupe student name, drop junk/foreign names)
+  const effectivePeerNames =
+    classPeerFullNames.length > 0
+      ? classPeerFullNames
+      : rawRankings.map((r) => r.fullName).filter(Boolean);
+  const rankings: Session14AwardRankItem[] = rawRankings.map((r) => ({
+    ...r,
+    projectTitle: formatSpckTopicForSummaryDisplay(
+      r.projectTitle || "",
+      r.fullName,
+      normalizedClassId,
+      effectivePeerNames
+    ),
+  }));
+
   const scored = rankings.filter((r) => r.awardTier !== "UNSCORED" && r.rawTotalScore3dp > 0);
-  const profile = detectSpckCourseProfile(normalizedClassId);
-  const maxDemoVal = calculateDemoTotalScore(getSession14DemoLimitsForClass(normalizedClassId));
-  const maxDemoStr = maxDemoVal.toFixed(1);
+  const courseLabel = resolveSession14SummaryCourseLabel(normalizedClassId);
 
   const title = `BUỔI 14: TỔNG KẾT CUỐI KHÓA & VINH DANH BẢO VỆ DỰ ÁN (DEMO DAY) — LỚP ${normalizedClassId}`;
   const bodyLines: string[] = [];
 
   if (scored.length > 0) {
     bodyLines.push(
-      `Chúc mừng ${scored.length}/${Math.max(activeStudents.length, scored.length)} học viên lớp ${normalizedClassId} (khóa ${profile.trackBadgeLabel}) đã hoàn thành buổi thuyết trình và bảo vệ Sản phẩm cuối khóa (Demo Day) với tinh thần nghiêm túc, tự tin.`
+      `Chúc mừng ${scored.length}/${Math.max(activeStudents.length, scored.length)} học viên lớp ${normalizedClassId} (khóa ${courseLabel}) đã hoàn thành xuất sắc buổi thuyết trình và bảo vệ Sản phẩm cuối khóa (Demo Day) với tinh thần nghiêm túc, tự tin.`
     );
-    bodyLines.push("KẾT QUẢ VINH DANH CHÍNH THỨC TỪ BAN GIÁM KHẢO:");
+    bodyLines.push("KẾT QUẢ VINH DANH TỪ BAN GIÁM KHẢO:");
 
     const formatAwardLine = (
       icon: string,
@@ -642,16 +730,15 @@ export function buildClassSession14SummaryDraft(
       tiedLabel: string
     ) => {
       if (tierItems.length === 0) return;
-      const scoreLabel = `${tierItems[0].rawScoreText}/${maxDemoStr} điểm`;
       if (tierItems.length === 1) {
         const w = tierItems[0];
         const projPart = w.projectTitle ? ` — Đề tài "${w.projectTitle}"` : "";
-        bodyLines.push(`${icon} ${singleLabel} (${scoreLabel}): ${w.fullName}${projPart}.`);
+        bodyLines.push(`${icon} ${singleLabel}: ${w.fullName}${projPart}.`);
       } else {
         const listText = tierItems
           .map((w) => (w.projectTitle ? `${w.fullName} ("${w.projectTitle}")` : w.fullName))
           .join(", ");
-        bodyLines.push(`${icon} ${tiedLabel} (${scoreLabel}): ${listText}.`);
+        bodyLines.push(`${icon} ${tiedLabel}: ${listText}.`);
       }
     };
 
@@ -676,23 +763,20 @@ export function buildClassSession14SummaryDraft(
 
     const completed = scored.filter((r) => r.awardTier === "COMPLETED");
     if (completed.length > 0) {
-      const compList = completed
-        .map((c) =>
-          c.projectTitle
-            ? `${c.fullName} (${c.rawScoreText}/${maxDemoStr} — "${c.projectTitle}")`
-            : `${c.fullName} (${c.rawScoreText}/${maxDemoStr})`
-        )
-        .join(", ");
-      bodyLines.push(`👏 Ghi nhận hoàn thành dự án cuối khóa: ${compList}.`);
+      bodyLines.push("👏 Tuyên dương các học viên đã hoàn thành dự án cuối khóa:");
+      for (const c of completed) {
+        const projPart = c.projectTitle ? ` — Đề tài "${c.projectTitle}"` : "";
+        bodyLines.push(`- ${c.fullName}${projPart}`);
+      }
     }
   } else {
     bodyLines.push(
-      `Tổng kết cuối khóa & buổi bảo vệ Sản phẩm cuối khóa (Demo Day) lớp ${normalizedClassId} (khóa ${profile.trackBadgeLabel}).`
+      `Tổng kết cuối khóa & buổi bảo vệ Sản phẩm cuối khóa (Demo Day) lớp ${normalizedClassId} (khóa ${courseLabel}).`
     );
   }
 
   bodyLines.push(
-    `Trường học Công nghệ MindX chúc các con tiếp tục giữ vững đam mê sáng tạo và chinh phục ${resolveNextCourseWishLabel(normalizedClassId)} sắp tới!`
+    `Trường học Công nghệ MindX chúc các con luôn giữ vững đam mê sáng tạo và tự tin chinh phục ${resolveNextCourseWishLabel(normalizedClassId)} sắp tới!`
   );
 
   const bodyText = bodyLines.join("\n");

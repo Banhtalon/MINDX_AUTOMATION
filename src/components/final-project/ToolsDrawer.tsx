@@ -1183,9 +1183,9 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
             }
             onBlur={() => void handlePersistSession14ClassSummary()}
             disabled={isAnyOperationBusy}
-            rows={3}
+            rows={8}
             placeholder="Nội dung tổng kết buổi bảo vệ cuối khóa & vinh danh Giải Nhất / Nhì / Ba (tự động tạo từ bảng điểm BGK, thầy có thể sửa nhanh tại đây)..."
-            className="w-full px-3 py-2 rounded-lg bg-slate-950/90 border border-slate-700 text-slate-100 text-xs leading-relaxed focus:outline-none focus:border-amber-500 disabled:opacity-60"
+            className="w-full min-h-[160px] resize-y px-3 py-2 rounded-lg bg-slate-950/90 border border-slate-700 text-slate-100 text-xs leading-relaxed focus:outline-none focus:border-amber-500 disabled:opacity-60"
           />
         </div>
       )}

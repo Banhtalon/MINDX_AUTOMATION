@@ -26,10 +26,13 @@ import { isOwnerUploadImageActive } from "@/lib/local-files/spck-app-screenshott
 import {
   DEFAULT_SPCK_THUMBNAIL_PATH,
   MAX_SPCK_SCREENSHOTS,
+  buildAutoSuggestedSpckBaseTitle,
   computeStudentFolderContentDigest,
+  detectForeignClassmateNameInSpckTitle,
   inspectStudentProjectCodeSignals,
   isWeakOrJunkSpckTopic,
   resolveTargetSpckClassFolder,
+  sanitizeSpckTitle,
   scanClassSpckDirectoryAsync,
   validateSpckResourceLimits,
 } from "@/lib/local-files/spck-scanner";
@@ -441,15 +444,55 @@ export async function POST(req: Request) {
         item.packageData.allAttachments || item.packageData.attachments || [];
 
       const studentDisplayName = item.match.suggestedStudentName || item.folderName;
+      const classPeerFullNames = students.map((s) => s.fullName);
       const existingCleanTitle = stripSpckSessionSuffix(existing?.projectTitle || "");
+      const existingHasForeignPeer = Boolean(
+        existingCleanTitle &&
+          detectForeignClassmateNameInSpckTitle(
+            existingCleanTitle,
+            studentDisplayName,
+            classPeerFullNames
+          )
+      );
       const keepExistingCustomTitle =
         preserveStudentMetadata &&
         Boolean(existingCleanTitle) &&
+        !existingHasForeignPeer &&
         !isDefaultSpckProductTitle(existingCleanTitle, studentDisplayName) &&
         !isWeakOrJunkSpckTopic(existingCleanTitle, studentDisplayName, classId);
-      const resolvedProjectTitle = keepExistingCustomTitle
-        ? existingCleanTitle
-        : item.packageData.rawProjectTitle || item.packageData.projectTitle;
+      const scannedCandidateTitle =
+        item.packageData.rawProjectTitle || item.packageData.projectTitle;
+      const scannedHasForeignPeer = Boolean(
+        scannedCandidateTitle &&
+          detectForeignClassmateNameInSpckTitle(
+            scannedCandidateTitle,
+            studentDisplayName,
+            classPeerFullNames
+          )
+      );
+      let resolvedProjectTitle: string;
+      if (keepExistingCustomTitle) {
+        resolvedProjectTitle = existingCleanTitle;
+      } else if (scannedHasForeignPeer) {
+        const autoFallbackTitle = buildAutoSuggestedSpckBaseTitle(
+          canonicalItemFolder,
+          studentDisplayName,
+          classId
+        );
+        const autoFallbackHasForeignPeer = Boolean(
+          autoFallbackTitle &&
+            detectForeignClassmateNameInSpckTitle(
+              autoFallbackTitle,
+              studentDisplayName,
+              classPeerFullNames
+            )
+        );
+        resolvedProjectTitle = autoFallbackHasForeignPeer
+          ? sanitizeSpckTitle(`SPCK ${studentDisplayName}`, studentDisplayName)
+          : autoFallbackTitle;
+      } else {
+        resolvedProjectTitle = scannedCandidateTitle;
+      }
 
       const limitCheck = validateSpckResourceLimits({
         screenshots: finalScreenshots,
@@ -604,6 +647,51 @@ export async function POST(req: Request) {
             suggestedId,
             slotNum
           );
+        }
+        // Heal contaminated (foreign classmate name) or junk titles on unverified/unapproved session drafts
+        // without ever mutating APPROVED/VERIFIED/SAVING rows (Rule 4).
+        if (existingSess.draftStatus !== "SAVING") {
+          const latestSess = spckSessionRepo.findOne(classId, suggestedId, slotNum) || existingSess;
+          const sessTitle = String(latestSess.projectTitle || "").trim();
+          const sessHasForeignPeer = Boolean(
+            sessTitle &&
+              detectForeignClassmateNameInSpckTitle(
+                sessTitle,
+                studentDisplayName,
+                classPeerFullNames
+              )
+          );
+          const sessHasWeakTitle = Boolean(
+            sessTitle &&
+              !sessHasForeignPeer &&
+              isWeakOrJunkSpckTopic(sessTitle, studentDisplayName, classId)
+          );
+          const resolvedBase = stripSpckSessionSuffix(resolvedProjectTitle);
+          const resolvedIsCleanCustom =
+            Boolean(resolvedBase) &&
+            !detectForeignClassmateNameInSpckTitle(
+              resolvedBase,
+              studentDisplayName,
+              classPeerFullNames
+            ) &&
+            !isDefaultSpckProductTitle(resolvedBase, studentDisplayName) &&
+            !isWeakOrJunkSpckTopic(resolvedBase, studentDisplayName, classId);
+          if (sessHasForeignPeer || (sessHasWeakTitle && resolvedIsCleanCustom)) {
+            const healedSessTitle = formatSpckSessionTitle(
+              resolvedBase,
+              slotNum,
+              studentDisplayName
+            );
+            if (healedSessTitle && healedSessTitle !== sessTitle) {
+              spckSessionRepo.saveSessionDraft({
+                classId,
+                studentId: suggestedId,
+                sessionNumber: slotNum,
+                projectTitle: healedSessTitle,
+                updateSharedPool: false,
+              });
+            }
+          }
         }
       }
 
