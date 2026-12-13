@@ -12,7 +12,11 @@ import {
   type StudentRecord,
 } from "../db/sqlite";
 import { buildLmsClassCommentsUrl, isValidLmsClassCode } from "../lms/lms-class-url";
-import { LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY } from "../lms/lms-graphql-queries";
+import {
+  LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY,
+  LMS_FIND_ALL_STUDENT_WORKS_QUERY,
+  LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY,
+} from "../lms/lms-graphql-queries";
 import {
   isLmsApiReadEnabled,
   isQueueStoppedError,
@@ -3447,49 +3451,63 @@ const FALLBACK_SUBMISSION_LEGACY_QUERY = `
   }
 `;
 
-const FIND_ALL_STUDENT_WORKS_QUERY = `
-  query AdminFindWorks($classId: String) {
-    findAllStudentWorks(payload: { classId_equals: $classId }) {
-      data {
-        id
-        status
-        studentId
-        classSessionId
-        classSessionNumber
-        classId
-        isDeleted
-        latestData {
-          title
-          comment
-          thumbnail
-          imageUrl
-          attachmentUrls
-          videoUrls
-        }
-      }
-    }
-  }
-`;
+const FIND_ALL_STUDENT_WORKS_QUERY = LMS_FIND_ALL_STUDENT_WORKS_QUERY;
 
-const FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY = `
-  query AdminFindWorksMinimal($classId: String) {
-    findAllStudentWorks(payload: { classId_equals: $classId }) {
-      data {
-        id
-        status
-        studentId
-        classSessionId
-        classSessionNumber
-        classId
-        isDeleted
-        latestData {
-          title
-          comment
-        }
-      }
+const FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY = LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY;
+
+/**
+ * Extracts SPCK session slot IDs (Sessions 12/13/14) and all class student IDs from a fetched
+ * LMS class payload so `findAllStudentWorks` can bypass MindX LMS's 20-item hard cap.
+ */
+function extractSpckScopeFromClassPayload(clsPayload: any): {
+  classSessionIds: string[];
+  studentIds: string[];
+} {
+  const slots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
+  const hasZeroBasedIndex = slots.some(
+    (s) => s && s.index !== undefined && s.index !== null && Number(s.index) === 0
+  );
+  const hasOneBasedSession14 =
+    !hasZeroBasedIndex &&
+    slots.some((s) => s && s.index !== undefined && s.index !== null && Number(s.index) === 14);
+
+  const sessionIdSet = new Set<string>();
+  const addSlotId = (slotObj: any) => {
+    const sid = String(slotObj?._id || slotObj?.id || "").trim();
+    if (sid) sessionIdSet.add(sid);
+  };
+
+  for (const sn of [12, 13, 14]) {
+    const targetIdx = hasOneBasedSession14 ? sn : sn - 1;
+    const byIdx = slots.find(
+      (s) => s && s.index !== undefined && s.index !== null && Number(s.index) === targetIdx
+    );
+    if (byIdx) addSlotId(byIdx);
+    if (slots[sn - 1]) addSlotId(slots[sn - 1]);
+  }
+  if (sessionIdSet.size === 0 && slots.length > 0) {
+    for (const s of slots) addSlotId(s);
+  }
+
+  const studentIdSet = new Set<string>();
+  const roster: any[] = Array.isArray(clsPayload?.students) ? clsPayload.students : [];
+  for (const entry of roster) {
+    const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
+    if (sid) studentIdSet.add(sid);
+  }
+  for (const s of slots) {
+    const atts: any[] = Array.isArray(s?.studentAttendance) ? s.studentAttendance : [];
+    for (const att of atts) {
+      const sid = String(att?.student?.id || att?.studentId || "").trim();
+      if (sid) studentIdSet.add(sid);
     }
   }
-`;
+
+  return {
+    classSessionIds: Array.from(sessionIdSet),
+    studentIds: Array.from(studentIdSet),
+  };
+}
 
 export function buildLmsClassSearchCandidates(classCode: string): string[] {
   const code = String(classCode || "").trim().toUpperCase();
@@ -4076,26 +4094,153 @@ export async function fetchSingleLmsClassGqlInAdminSession(
           }
         }
 
-        let worksRes = await gql(worksQ, { classId: lmsId });
-        if (
-          ((Array.isArray(worksRes?.errors) && worksRes.errors.length > 0) ||
-            !Array.isArray(worksRes?.data?.findAllStudentWorks?.data)) &&
-          worksMinQ
-        ) {
-          worksRes = await gql(worksMinQ, { classId: lmsId });
-        }
-        const rawWorksData = worksRes?.data?.findAllStudentWorks?.data;
         let studentWorks: any[] = [];
         let worksErr = "";
-        if (
-          (Array.isArray(worksRes?.errors) && worksRes.errors.length > 0) ||
-          !Array.isArray(rawWorksData)
-        ) {
-          worksErr =
-            (Array.isArray(worksRes?.errors) && worksRes.errors[0]?.message) ||
-            `Không đọc được danh sách sản phẩm SPCK của lớp ${clsCode} từ LMS GraphQL.`;
-        } else {
-          studentWorks = rawWorksData;
+        {
+          let fullWorksSchemaConfirmed = false;
+          let useMinimalWorksOnly = false;
+          const runWorksOnce = async (scopeVars: Record<string, string>) => {
+            let wRes = await gql(
+              useMinimalWorksOnly && worksMinQ ? worksMinQ : worksQ,
+              scopeVars
+            );
+            const firstBad =
+              (Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
+              !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
+            if (!firstBad) {
+              if (!useMinimalWorksOnly) fullWorksSchemaConfirmed = true;
+              return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+            }
+            if (!useMinimalWorksOnly && !fullWorksSchemaConfirmed && worksMinQ) {
+              wRes = await gql(worksMinQ, scopeVars);
+              const minBad =
+                (Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
+                !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
+              if (!minBad) {
+                useMinimalWorksOnly = true;
+                return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+              }
+            }
+            return {
+              raw: null,
+              err:
+                (Array.isArray(wRes?.errors) && wRes.errors[0]?.message) ||
+                `Không đọc được danh sách sản phẩm SPCK của lớp ${clsCode} từ LMS GraphQL.`,
+            };
+          };
+
+          const mergeDedupeWorks = (chunks: any[][]) => {
+            const out: any[] = [];
+            const seen = new Set<string>();
+            for (const arr of chunks) {
+              for (const w of arr || []) {
+                if (!w || typeof w !== "object") continue;
+                const k = String(w.id ?? w._id ?? "").trim();
+                if (k) {
+                  if (seen.has(k)) continue;
+                  seen.add(k);
+                }
+                out.push(w);
+              }
+            }
+            return out;
+          };
+
+          const firstWorks = await runWorksOnce({ classId: lmsId });
+          if (firstWorks.err || !firstWorks.raw) {
+            worksErr = firstWorks.err;
+          } else if (firstWorks.raw.length < 20) {
+            studentWorks = mergeDedupeWorks([firstWorks.raw]);
+          } else {
+            // Bypass MindX LMS 20-item hard cap via SPCK slot IDs (12/13/14) + student IDs
+            const clsSlots: any[] = Array.isArray(resolvedClsPayload?.slots)
+              ? resolvedClsPayload.slots
+              : [];
+            const hasZeroIdx = clsSlots.some(
+              (s: any) => s && s.index !== undefined && s.index !== null && Number(s.index) === 0
+            );
+            const hasOneBased14 =
+              !hasZeroIdx &&
+              clsSlots.some(
+                (s: any) =>
+                  s && s.index !== undefined && s.index !== null && Number(s.index) === 14
+              );
+            const spckSlotSet = new Set<string>();
+            for (const sn of [12, 13, 14]) {
+              const targetIdx = hasOneBased14 ? sn : sn - 1;
+              const byIdx = clsSlots.find(
+                (s: any) =>
+                  s && s.index !== undefined && s.index !== null && Number(s.index) === targetIdx
+              );
+              const byIdxId = String(byIdx?._id || byIdx?.id || "").trim();
+              if (byIdxId) spckSlotSet.add(byIdxId);
+              const byPosId = String(clsSlots[sn - 1]?._id || clsSlots[sn - 1]?.id || "").trim();
+              if (byPosId) spckSlotSet.add(byPosId);
+            }
+            const spckSlotIds = Array.from(spckSlotSet);
+
+            const stuIdSet = new Set<string>();
+            for (const entry of resolvedClsPayload?.students || []) {
+              const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
+              if (sid) stuIdSet.add(sid);
+            }
+            for (const s of clsSlots) {
+              for (const att of s?.studentAttendance || []) {
+                const sid = String(att?.student?.id || att?.studentId || "").trim();
+                if (sid) stuIdSet.add(sid);
+              }
+            }
+            const allStuIds = Array.from(stuIdSet);
+
+            const collectedChunks: any[][] = [firstWorks.raw];
+            if (spckSlotIds.length > 0) {
+              const overflowSlots: string[] = [];
+              for (const slotId of spckSlotIds) {
+                const slotRes = await runWorksOnce({
+                  classId: lmsId,
+                  classSessionId: slotId,
+                });
+                if (slotRes.err || !slotRes.raw) {
+                  worksErr = slotRes.err;
+                  break;
+                }
+                collectedChunks.push(slotRes.raw);
+                if (slotRes.raw.length >= 20) {
+                  overflowSlots.push(slotId);
+                }
+              }
+              if (!worksErr && overflowSlots.length > 0 && allStuIds.length > 0) {
+                for (const slotId of overflowSlots) {
+                  for (const stuId of allStuIds) {
+                    const stuRes = await runWorksOnce({
+                      classId: lmsId,
+                      classSessionId: slotId,
+                      studentId: stuId,
+                    });
+                    if (stuRes.err || !stuRes.raw) {
+                      worksErr = stuRes.err;
+                      break;
+                    }
+                    collectedChunks.push(stuRes.raw);
+                  }
+                  if (worksErr) break;
+                }
+              }
+            } else if (allStuIds.length > 0) {
+              for (const stuId of allStuIds) {
+                const stuRes = await runWorksOnce({
+                  classId: lmsId,
+                  studentId: stuId,
+                });
+                if (stuRes.err || !stuRes.raw) {
+                  worksErr = stuRes.err;
+                  break;
+                }
+                collectedChunks.push(stuRes.raw);
+              }
+            }
+            studentWorks = worksErr ? [] : mergeDedupeWorks(collectedChunks);
+          }
         }
 
         return {
@@ -4332,8 +4477,12 @@ export async function fetchSingleLmsClassViaAdminApi(
     submissionGqlData = subRes.submissionGqlData;
   }
 
-  const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", lmsId);
-  if (worksRes.error) {
+  const spckScope = extractSpckScopeFromClassPayload(resolvedClsPayload);
+  const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", lmsId, {
+    classSessionIds: spckScope.classSessionIds,
+    studentIds: spckScope.studentIds,
+  });
+  if (worksRes.error || !Array.isArray(worksRes.works)) {
     throw new Error(
       redactSecrets(
         worksRes.error ||
@@ -4821,8 +4970,12 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       let studentLetters: any[] = [];
       let worksError = "";
       if (needsWorks) {
-        const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", item.lmsClassId);
-        if (worksRes.error) {
+        const spckScope = extractSpckScopeFromClassPayload(clsPayload);
+        const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", item.lmsClassId, {
+          classSessionIds: spckScope.classSessionIds,
+          studentIds: spckScope.studentIds,
+        });
+        if (worksRes.error || !Array.isArray(worksRes.works)) {
           worksError =
             worksRes.error || "Không đọc được danh sách sản phẩm SPCK (findAllStudentWorks) từ LMS GraphQL.";
         } else {
@@ -6210,24 +6363,161 @@ export async function scanAdminCenterClasses(options?: {
                       let studentLetters: any[] = [];
                       let worksError = "";
                       if (needsWorks) {
-                        let wRes = await gql(worksQ, { classId: lmsId });
-                        if (
-                          ((Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
-                            !Array.isArray(wRes?.data?.findAllStudentWorks?.data)) &&
-                          worksMinQ
-                        ) {
-                          wRes = await gql(worksMinQ, { classId: lmsId });
-                        }
-                        const rawWorksData = wRes?.data?.findAllStudentWorks?.data;
-                        if (
-                          (Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
-                          !Array.isArray(rawWorksData)
-                        ) {
-                          worksError =
-                            (Array.isArray(wRes?.errors) && wRes.errors[0]?.message) ||
-                            "Không đọc được danh sách sản phẩm SPCK (findAllStudentWorks) từ LMS GraphQL.";
-                        } else {
-                          studentWorks = rawWorksData;
+                        {
+                          let fullWorksSchemaConfirmed = false;
+                          let useMinimalWorksOnly = false;
+                          const runWorksOnce = async (scopeVars: Record<string, string>) => {
+                            let wRes = await gql(
+                              useMinimalWorksOnly && worksMinQ ? worksMinQ : worksQ,
+                              scopeVars
+                            );
+                            const firstBad =
+                              (Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
+                              !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
+                            if (!firstBad) {
+                              if (!useMinimalWorksOnly) fullWorksSchemaConfirmed = true;
+                              return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+                            }
+                            if (!useMinimalWorksOnly && !fullWorksSchemaConfirmed && worksMinQ) {
+                              wRes = await gql(worksMinQ, scopeVars);
+                              const minBad =
+                                (Array.isArray(wRes?.errors) && wRes.errors.length > 0) ||
+                                !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
+                              if (!minBad) {
+                                useMinimalWorksOnly = true;
+                                return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+                              }
+                            }
+                            return {
+                              raw: null,
+                              err:
+                                (Array.isArray(wRes?.errors) && wRes.errors[0]?.message) ||
+                                "Không đọc được danh sách sản phẩm SPCK (findAllStudentWorks) từ LMS GraphQL.",
+                            };
+                          };
+
+                          const mergeDedupeWorks = (chunks: any[][]) => {
+                            const out: any[] = [];
+                            const seen = new Set<string>();
+                            for (const arr of chunks) {
+                              for (const w of arr || []) {
+                                if (!w || typeof w !== "object") continue;
+                                const k = String(w.id ?? w._id ?? "").trim();
+                                if (k) {
+                                  if (seen.has(k)) continue;
+                                  seen.add(k);
+                                }
+                                out.push(w);
+                              }
+                            }
+                            return out;
+                          };
+
+                          const firstWorks = await runWorksOnce({ classId: lmsId });
+                          if (firstWorks.err || !firstWorks.raw) {
+                            worksError = firstWorks.err;
+                          } else if (firstWorks.raw.length < 20) {
+                            studentWorks = mergeDedupeWorks([firstWorks.raw]);
+                          } else {
+                            const hasZeroIdx = slotsArr.some(
+                              (s: any) =>
+                                s &&
+                                s.index !== undefined &&
+                                s.index !== null &&
+                                Number(s.index) === 0
+                            );
+                            const hasOneBased14 =
+                              !hasZeroIdx &&
+                              slotsArr.some(
+                                (s: any) =>
+                                  s &&
+                                  s.index !== undefined &&
+                                  s.index !== null &&
+                                  Number(s.index) === 14
+                              );
+                            const spckSlotSet = new Set<string>();
+                            for (const sn of [12, 13, 14]) {
+                              const targetIdx = hasOneBased14 ? sn : sn - 1;
+                              const byIdx = slotsArr.find(
+                                (s: any) =>
+                                  s &&
+                                  s.index !== undefined &&
+                                  s.index !== null &&
+                                  Number(s.index) === targetIdx
+                              );
+                              const byIdxId = String(byIdx?._id || byIdx?.id || "").trim();
+                              if (byIdxId) spckSlotSet.add(byIdxId);
+                              const byPosId = String(
+                                slotsArr[sn - 1]?._id || slotsArr[sn - 1]?.id || ""
+                              ).trim();
+                              if (byPosId) spckSlotSet.add(byPosId);
+                            }
+                            const spckSlotIds = Array.from(spckSlotSet);
+
+                            const stuIdSet = new Set<string>();
+                            for (const entry of clsPayload?.students || []) {
+                              const sid = String(
+                                entry?.student?.id || entry?.studentId || entry?.id || ""
+                              ).trim();
+                              if (sid) stuIdSet.add(sid);
+                            }
+                            for (const s of slotsArr) {
+                              for (const att of s?.studentAttendance || []) {
+                                const sid = String(att?.student?.id || att?.studentId || "").trim();
+                                if (sid) stuIdSet.add(sid);
+                              }
+                            }
+                            const allStuIds = Array.from(stuIdSet);
+
+                            const collectedChunks: any[][] = [firstWorks.raw];
+                            if (spckSlotIds.length > 0) {
+                              const overflowSlots: string[] = [];
+                              for (const slotId of spckSlotIds) {
+                                const slotRes = await runWorksOnce({
+                                  classId: lmsId,
+                                  classSessionId: slotId,
+                                });
+                                if (slotRes.err || !slotRes.raw) {
+                                  worksError = slotRes.err;
+                                  break;
+                                }
+                                collectedChunks.push(slotRes.raw);
+                                if (slotRes.raw.length >= 20) {
+                                  overflowSlots.push(slotId);
+                                }
+                              }
+                              if (!worksError && overflowSlots.length > 0 && allStuIds.length > 0) {
+                                for (const slotId of overflowSlots) {
+                                  for (const stuId of allStuIds) {
+                                    const stuRes = await runWorksOnce({
+                                      classId: lmsId,
+                                      classSessionId: slotId,
+                                      studentId: stuId,
+                                    });
+                                    if (stuRes.err || !stuRes.raw) {
+                                      worksError = stuRes.err;
+                                      break;
+                                    }
+                                    collectedChunks.push(stuRes.raw);
+                                  }
+                                  if (worksError) break;
+                                }
+                              }
+                            } else if (allStuIds.length > 0) {
+                              for (const stuId of allStuIds) {
+                                const stuRes = await runWorksOnce({
+                                  classId: lmsId,
+                                  studentId: stuId,
+                                });
+                                if (stuRes.err || !stuRes.raw) {
+                                  worksError = stuRes.err;
+                                  break;
+                                }
+                                collectedChunks.push(stuRes.raw);
+                              }
+                            }
+                            studentWorks = worksError ? [] : mergeDedupeWorks(collectedChunks);
+                          }
                         }
                         if (lettersQ) {
                           try {

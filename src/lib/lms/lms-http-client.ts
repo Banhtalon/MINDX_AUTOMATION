@@ -48,6 +48,46 @@ const TOKEN_EXPIRY_SAFETY_MARGIN_MS = 5 * 60 * 1000;
 const DEFAULT_HTTP_TIMEOUT_MS = 25000;
 const DEFAULT_RESOURCE_MAX_BYTES = 25 * 1024 * 1024;
 const DEFAULT_BATCH_PACE_MS = 300;
+export const LMS_STUDENT_WORKS_HARD_CAP = 20;
+
+export interface FindAllStudentWorksOptions {
+  timeoutMs?: number;
+  classSessionId?: string;
+  studentId?: string;
+  classSessionIds?: string[];
+  studentIds?: string[];
+}
+
+function dedupeNonEmptyStrings(values?: string[]): string[] {
+  if (!Array.isArray(values) || values.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    const clean = String(raw || "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function mergeDedupeStudentWorks(lists: any[][]): any[] {
+  const merged: any[] = [];
+  const seenIds = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== "object") continue;
+      const idKey = String(w.id ?? w._id ?? "").trim();
+      if (idKey) {
+        if (seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+      }
+      merged.push(w);
+    }
+  }
+  return merged;
+}
 
 export const NATIVE_GLOBAL_FETCH: typeof globalThis.fetch | undefined =
   typeof globalThis.fetch === "function" ? globalThis.fetch : undefined;
@@ -1854,50 +1894,204 @@ export class LmsHttpClient {
     };
   }
 
+  /**
+   * Fetches `StudentWork` rows via `findAllStudentWorks` with MindX LMS 20-item hard-cap bypass:
+   * - Single-scope (`classSessionId` / `studentId`): queries that exact filter directly.
+   *   If only `classSessionId` is provided and raw items `>= 20` (checked BEFORE filtering soft-deleted rows)
+   *   and `studentIds` is provided, adaptively fans out by `studentId` and dedupes by `id`.
+   * - Class-wide (`classSessionIds` / `studentIds`): runs 1 fast-path unfiltered query first; if `< 20` raw items,
+   *   returns immediately in 1 HTTP call. If `>= 20`, fans out by `classSessionIds` (and fans out any overflowed
+   *   session `>= 20` by `studentIds`), or directly by `studentIds` when `classSessionIds` is omitted.
+   * - Fail-closed: if ANY query/sub-query fails (GraphQL error, invalid `data`, or network error), returns
+   *   `{ works: null, error }` so callers NEVER mistake partial results for missing student works.
+   */
   public async findAllStudentWorks(
     role: LmsAuthRole,
     lmsClassId: string,
-    options?: { timeoutMs?: number }
-  ): Promise<{ works: any[]; error?: string }> {
+    options?: FindAllStudentWorksOptions
+  ): Promise<{ works: any[] | null; error?: string }> {
     const cleanId = String(lmsClassId || "").trim();
-    if (!cleanId) return { works: [], error: "Thiếu lmsClassId." };
+    if (!cleanId) return { works: null, error: "Thiếu lmsClassId." };
     const activeSecrets = [resolveLmsCredentialsForRole(role).password];
 
-    let res = await this.gql<any>({
-      role,
-      query: LMS_FIND_ALL_STUDENT_WORKS_QUERY,
-      variables: { classId: cleanId },
-      operationName: "AdminFindWorks",
-      timeoutMs: options?.timeoutMs,
-    });
+    const singleSessionId = String(options?.classSessionId || "").trim();
+    const singleStudentId = String(options?.studentId || "").trim();
+    const sessionIdList = dedupeNonEmptyStrings(options?.classSessionIds);
+    const studentIdList = dedupeNonEmptyStrings(options?.studentIds);
 
-    if (
-      (Array.isArray(res.errors) && res.errors.length > 0) ||
-      !Array.isArray(res.data?.findAllStudentWorks?.data)
-    ) {
-      res = await this.gql<any>({
-        role,
-        query: LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY,
-        variables: { classId: cleanId },
-        operationName: "AdminFindWorksMinimal",
-        timeoutMs: options?.timeoutMs,
-      });
-    }
+    let fullSchemaConfirmed = false;
+    let useMinimalOnly = false;
 
-    if (Array.isArray(res.errors) && res.errors.length > 0) {
-      return {
-        works: [],
-        error: redactSecrets(
-          String(res.errors[0]?.message || "GraphQL findAllStudentWorks error"),
-          activeSecrets
-        ),
-      };
-    }
+    const queryOnce = async (scope: {
+      classSessionId?: string;
+      studentId?: string;
+    }): Promise<{ rawWorks: any[] | null; error?: string }> => {
+      ensureQueueNotStopped();
+      const variables: Record<string, string> = { classId: cleanId };
+      if (scope.classSessionId) variables.classSessionId = scope.classSessionId;
+      if (scope.studentId) variables.studentId = scope.studentId;
 
-    const list = res.data?.findAllStudentWorks?.data;
-    return {
-      works: Array.isArray(list) ? list : [],
+      const runQuery = async (minimal: boolean) =>
+        await this.gql<any>({
+          role,
+          query: minimal
+            ? LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY
+            : LMS_FIND_ALL_STUDENT_WORKS_QUERY,
+          variables,
+          operationName: minimal ? "AdminFindWorksMinimal" : "AdminFindWorks",
+          timeoutMs: options?.timeoutMs,
+        });
+
+      try {
+        let res = await runQuery(useMinimalOnly);
+        const firstFailed =
+          (Array.isArray(res.errors) && res.errors.length > 0) ||
+          !Array.isArray(res.data?.findAllStudentWorks?.data);
+
+        if (!firstFailed) {
+          if (!useMinimalOnly) fullSchemaConfirmed = true;
+          return { rawWorks: res.data.findAllStudentWorks.data };
+        }
+
+        // Only fall back to minimal schema on initial schema mismatch (never downgrade mid-fan-out)
+        if (!useMinimalOnly && !fullSchemaConfirmed) {
+          res = await runQuery(true);
+          const minFailed =
+            (Array.isArray(res.errors) && res.errors.length > 0) ||
+            !Array.isArray(res.data?.findAllStudentWorks?.data);
+          if (!minFailed) {
+            useMinimalOnly = true;
+            return { rawWorks: res.data.findAllStudentWorks.data };
+          }
+        }
+
+        const errMsg =
+          Array.isArray(res.errors) && res.errors.length > 0
+            ? String(res.errors[0]?.message || "GraphQL findAllStudentWorks error")
+            : "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ.";
+        return {
+          rawWorks: null,
+          error: redactSecrets(errMsg, activeSecrets),
+        };
+      } catch (err) {
+        if (isQueueStoppedError(err)) throw err;
+        return {
+          rawWorks: null,
+          error: redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets),
+        };
+      }
     };
+
+    // Case 1: Single student + single session
+    if (singleSessionId && singleStudentId) {
+      const single = await queryOnce({
+        classSessionId: singleSessionId,
+        studentId: singleStudentId,
+      });
+      if (single.error || !single.rawWorks) {
+        return { works: null, error: single.error || "GraphQL findAllStudentWorks error" };
+      }
+      return { works: mergeDedupeStudentWorks([single.rawWorks]) };
+    }
+
+    // Case 2: Single student (optional session list)
+    if (singleStudentId) {
+      if (sessionIdList.length > 0) {
+        const chunks: any[][] = [];
+        for (const sid of sessionIdList) {
+          const sub = await queryOnce({
+            classSessionId: sid,
+            studentId: singleStudentId,
+          });
+          if (sub.error || !sub.rawWorks) {
+            return { works: null, error: sub.error || "GraphQL findAllStudentWorks error" };
+          }
+          chunks.push(sub.rawWorks);
+        }
+        return { works: mergeDedupeStudentWorks(chunks) };
+      }
+      const single = await queryOnce({ studentId: singleStudentId });
+      if (single.error || !single.rawWorks) {
+        return { works: null, error: single.error || "GraphQL findAllStudentWorks error" };
+      }
+      return { works: mergeDedupeStudentWorks([single.rawWorks]) };
+    }
+
+    // Case 3: Single session (with adaptive student fan-out if raw items >= 20)
+    if (singleSessionId) {
+      const sessRes = await queryOnce({ classSessionId: singleSessionId });
+      if (sessRes.error || !sessRes.rawWorks) {
+        return { works: null, error: sessRes.error || "GraphQL findAllStudentWorks error" };
+      }
+      if (sessRes.rawWorks.length < LMS_STUDENT_WORKS_HARD_CAP || studentIdList.length === 0) {
+        return { works: mergeDedupeStudentWorks([sessRes.rawWorks]) };
+      }
+      const chunks: any[][] = [sessRes.rawWorks];
+      for (const stuId of studentIdList) {
+        const sub = await queryOnce({
+          classSessionId: singleSessionId,
+          studentId: stuId,
+        });
+        if (sub.error || !sub.rawWorks) {
+          return { works: null, error: sub.error || "GraphQL findAllStudentWorks error" };
+        }
+        chunks.push(sub.rawWorks);
+      }
+      return { works: mergeDedupeStudentWorks(chunks) };
+    }
+
+    // Case 4: Class-wide query — fast-path 1 call when total raw works < 20
+    const initial = await queryOnce({});
+    if (initial.error || !initial.rawWorks) {
+      return { works: null, error: initial.error || "GraphQL findAllStudentWorks error" };
+    }
+    if (initial.rawWorks.length < LMS_STUDENT_WORKS_HARD_CAP) {
+      return { works: mergeDedupeStudentWorks([initial.rawWorks]) };
+    }
+
+    // Hit 20-item hard cap (checked on raw data BEFORE filtering soft-deleted rows)
+    const collectedLists: any[][] = [initial.rawWorks];
+    if (sessionIdList.length > 0) {
+      const overflowSessionIds: string[] = [];
+      for (const slotId of sessionIdList) {
+        const slotRes = await queryOnce({ classSessionId: slotId });
+        if (slotRes.error || !slotRes.rawWorks) {
+          return { works: null, error: slotRes.error || "GraphQL findAllStudentWorks error" };
+        }
+        collectedLists.push(slotRes.rawWorks);
+        if (slotRes.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {
+          overflowSessionIds.push(slotId);
+        }
+      }
+      if (overflowSessionIds.length > 0 && studentIdList.length > 0) {
+        for (const slotId of overflowSessionIds) {
+          for (const stuId of studentIdList) {
+            const stuRes = await queryOnce({
+              classSessionId: slotId,
+              studentId: stuId,
+            });
+            if (stuRes.error || !stuRes.rawWorks) {
+              return { works: null, error: stuRes.error || "GraphQL findAllStudentWorks error" };
+            }
+            collectedLists.push(stuRes.rawWorks);
+          }
+        }
+      }
+      return { works: mergeDedupeStudentWorks(collectedLists) };
+    }
+
+    if (studentIdList.length > 0) {
+      for (const stuId of studentIdList) {
+        const stuRes = await queryOnce({ studentId: stuId });
+        if (stuRes.error || !stuRes.rawWorks) {
+          return { works: null, error: stuRes.error || "GraphQL findAllStudentWorks error" };
+        }
+        collectedLists.push(stuRes.rawWorks);
+      }
+      return { works: mergeDedupeStudentWorks(collectedLists) };
+    }
+
+    return { works: mergeDedupeStudentWorks(collectedLists) };
   }
 
   public async findClassesMissAttendOrComment(

@@ -628,8 +628,14 @@ export const LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_QUERY = `
 `;
 
 export const LMS_FIND_ALL_STUDENT_WORKS_QUERY = `
-  query AdminFindWorks($classId: String) {
-    findAllStudentWorks(payload: { classId_equals: $classId }) {
+  query AdminFindWorks($classId: String, $classSessionId: String, $studentId: String) {
+    findAllStudentWorks(
+      payload: {
+        classId_equals: $classId
+        classSessionId_equals: $classSessionId
+        studentId_equals: $studentId
+      }
+    ) {
       data {
         id
         status
@@ -652,8 +658,14 @@ export const LMS_FIND_ALL_STUDENT_WORKS_QUERY = `
 `;
 
 export const LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY = `
-  query AdminFindWorksMinimal($classId: String) {
-    findAllStudentWorks(payload: { classId_equals: $classId }) {
+  query AdminFindWorksMinimal($classId: String, $classSessionId: String, $studentId: String) {
+    findAllStudentWorks(
+      payload: {
+        classId_equals: $classId
+        classSessionId_equals: $classSessionId
+        studentId_equals: $studentId
+      }
+    ) {
       data {
         id
         status
@@ -730,8 +742,14 @@ export const LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY = `
 `;
 
 export const LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY = `
-  query FindAllStudentWorks($classId: String) {
-    findAllStudentWorks(payload: { classId_equals: $classId }) {
+  query FindAllStudentWorks($classId: String, $classSessionId: String, $studentId: String) {
+    findAllStudentWorks(
+      payload: {
+        classId_equals: $classId
+        classSessionId_equals: $classSessionId
+        studentId_equals: $studentId
+      }
+    ) {
       data {
         id
         status

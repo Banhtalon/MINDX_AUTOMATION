@@ -130,6 +130,7 @@ import {
 } from "../admin-center/admin-lms-scanner";
 import {
   DEFAULT_MINDX_LMS_API_URL,
+  LMS_STUDENT_WORKS_HARD_CAP,
   isQueueStoppedError,
   lmsHttpClient,
   mindxNodeHttpRequest,
@@ -1166,6 +1167,145 @@ export function isLmsStudentWorkDeleted(work: any): boolean {
   return false;
 }
 
+function mergeDedupeStudentWorksById(lists: any[][]): any[] {
+  const merged: any[] = [];
+  const seenIds = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== "object") continue;
+      const idKey = String(w.id ?? w._id ?? "").trim();
+      if (idKey) {
+        if (seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+      }
+      merged.push(w);
+    }
+  }
+  return merged;
+}
+
+function collectClassDocLmsStudentIds(classDoc: any, slot?: any): string[] {
+  const idSet = new Set<string>();
+  const roster: any[] = Array.isArray(classDoc?.students) ? classDoc.students : [];
+  for (const entry of roster) {
+    const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
+    if (sid) idSet.add(sid);
+  }
+  const slotAtt: any[] = Array.isArray(slot?.studentAttendance) ? slot.studentAttendance : [];
+  for (const att of slotAtt) {
+    const sid = String(att?.student?.id || att?.studentId || "").trim();
+    if (sid) idSet.add(sid);
+  }
+  const allSlots: any[] = Array.isArray(classDoc?.slots) ? classDoc.slots : [];
+  for (const s of allSlots) {
+    const atts: any[] = Array.isArray(s?.studentAttendance) ? s.studentAttendance : [];
+    for (const att of atts) {
+      const sid = String(att?.student?.id || att?.studentId || "").trim();
+      if (sid) idSet.add(sid);
+    }
+  }
+  return Array.from(idSet);
+}
+
+/**
+ * Fetches `StudentWork` rows via `LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY` scoped tightly
+ * so MindX LMS's hard 20-item server cap on `findAllStudentWorks` NEVER hides item #21+.
+ * - When `studentId` (and optional `slotId`) is provided: queries that exact student directly.
+ * - When `studentIds` (explicit non-empty target list) is provided: queries per `(slotId, studentId)`.
+ * - When only `slotId` (whole-session scope) is provided: queries `{ classId, classSessionId: slotId }`;
+ *   if raw response has `>= 20` items (BEFORE filtering soft-deleted rows) and `fallbackClassStudentIds`
+ *   is non-empty, fans out per student and dedupes by `id`.
+ * Fail-closed: throws immediately if any sub-query fails or returns non-array `data`.
+ */
+export async function fetchStudentWorksScoped(params: {
+  lmsClassId: string;
+  slotId?: string;
+  studentId?: string;
+  studentIds?: string[];
+  fallbackClassStudentIds?: string[];
+  graphqlEndpoint?: string;
+  authTokenOverride?: string;
+}): Promise<any[]> {
+  const cleanClassId = String(params.lmsClassId || "").trim();
+  const cleanSlotId = String(params.slotId || "").trim();
+  const cleanStudentId = String(params.studentId || "").trim();
+
+  const runScopedQuery = async (scope: {
+    classSessionId?: string;
+    studentId?: string;
+  }): Promise<any[]> => {
+    ensureQueueNotStopped();
+    const variables: Record<string, string> = { classId: cleanClassId };
+    if (scope.classSessionId) variables.classSessionId = scope.classSessionId;
+    if (scope.studentId) variables.studentId = scope.studentId;
+
+    const data = await runLmsWriteGql<any>({
+      query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
+      variables,
+      operationName: "FindAllStudentWorks",
+      graphqlEndpoint: params.graphqlEndpoint,
+      authTokenOverride: params.authTokenOverride,
+    });
+    const list = data?.findAllStudentWorks?.data;
+    if (!Array.isArray(list)) {
+      throw new Error(
+        "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ (không phải mảng)."
+      );
+    }
+    return list;
+  };
+
+  if (cleanStudentId) {
+    const raw = await runScopedQuery({
+      ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
+      studentId: cleanStudentId,
+    });
+    return mergeDedupeStudentWorksById([raw]);
+  }
+
+  const explicitTargets = Array.from(
+    new Set((params.studentIds || []).map((s) => String(s || "").trim()).filter(Boolean))
+  );
+  if (explicitTargets.length > 0) {
+    const chunks: any[][] = [];
+    for (const sid of explicitTargets) {
+      const raw = await runScopedQuery({
+        ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
+        studentId: sid,
+      });
+      chunks.push(raw);
+    }
+    return mergeDedupeStudentWorksById(chunks);
+  }
+
+  const initialRaw = await runScopedQuery({
+    ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
+  });
+  if (initialRaw.length < LMS_STUDENT_WORKS_HARD_CAP) {
+    return mergeDedupeStudentWorksById([initialRaw]);
+  }
+
+  const fallbackStudents = Array.from(
+    new Set(
+      (params.fallbackClassStudentIds || []).map((s) => String(s || "").trim()).filter(Boolean)
+    )
+  );
+  if (fallbackStudents.length === 0) {
+    return mergeDedupeStudentWorksById([initialRaw]);
+  }
+
+  const chunks: any[][] = [initialRaw];
+  for (const sid of fallbackStudents) {
+    const raw = await runScopedQuery({
+      ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
+      studentId: sid,
+    });
+    chunks.push(raw);
+  }
+  return mergeDedupeStudentWorksById(chunks);
+}
+
 function resolveClassCourseProcess(classDoc: any): any {
   return (
     classDoc?.courseProcess ||
@@ -1684,16 +1824,6 @@ export async function upsertClassSpckViaApi(options: {
   const slot = findSlotBySessionNumber(classDoc, targetSessionNumber);
   const slotId = String(slot._id);
 
-  const initialWorksData = await runLmsWriteGql<any>({
-    query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
-    variables: { classId: lmsClassId },
-    operationName: "FindAllStudentWorks",
-    graphqlEndpoint: options.graphqlEndpoint,
-    authTokenOverride: options.authTokenOverride,
-  });
-  let allWorks: any[] = Array.isArray(initialWorksData?.findAllStudentWorks?.data)
-    ? initialWorksData.findAllStudentWorks.data
-    : [];
   let anyMutationDispatched = false;
 
   const defaultThumbPath = path.resolve(
@@ -1823,7 +1953,17 @@ export async function upsertClassSpckViaApi(options: {
         );
       }
 
-      const activeForStudentSession = allWorks
+      // Query strictly scoped to (classId, classSessionId, studentId) so MindX LMS's 20-item hard cap
+      // never hides an existing work (prevents duplicate CreateStudentWork on retry).
+      const scopedInitialWorks = await fetchStudentWorksScoped({
+        lmsClassId,
+        slotId,
+        studentId: lmsStudentId,
+        graphqlEndpoint: options.graphqlEndpoint,
+        authTokenOverride: options.authTokenOverride,
+      });
+
+      const activeForStudentSession = scopedInitialWorks
         .filter(
           (w: any) =>
             String(w?.studentId || "").trim() === lmsStudentId &&
@@ -1897,18 +2037,15 @@ export async function upsertClassSpckViaApi(options: {
         anyMutationDispatched = true;
       }
 
-      // Mandatory Read-after-Write GraphQL Verification
-      const verifyData = await runLmsWriteGql<any>({
-        query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
-        variables: { classId: lmsClassId },
-        operationName: "FindAllStudentWorks",
+      // Mandatory Read-after-Write GraphQL Verification (scoped to exact student + session)
+      const scopedVerifyWorks = await fetchStudentWorksScoped({
+        lmsClassId,
+        slotId,
+        studentId: lmsStudentId,
         graphqlEndpoint: options.graphqlEndpoint,
         authTokenOverride: options.authTokenOverride,
       });
-      allWorks = Array.isArray(verifyData?.findAllStudentWorks?.data)
-        ? verifyData.findAllStudentWorks.data
-        : [];
-      const verifiedWorks = allWorks.filter(
+      const verifiedWorks = scopedVerifyWorks.filter(
         (w: any) =>
           String(w?.studentId || "").trim() === lmsStudentId &&
           String(w?.classSessionId || "").trim() === slotId &&
@@ -2056,18 +2193,19 @@ export async function clearSessionSpckViaApi(options: {
         )
       : null;
 
-  const worksData = await runLmsWriteGql<any>({
-    query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
-    variables: { classId: lmsClassId },
-    operationName: "FindAllStudentWorks",
+  const fallbackClassStudentIds = collectClassDocLmsStudentIds(classDoc, slot);
+  const explicitTargetStudentIds = targetLmsStudentSet ? Array.from(targetLmsStudentSet) : undefined;
+
+  const scopedWorksBeforeDelete = await fetchStudentWorksScoped({
+    lmsClassId,
+    slotId,
+    studentIds: explicitTargetStudentIds,
+    fallbackClassStudentIds,
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
-  const allWorks: any[] = Array.isArray(worksData?.findAllStudentWorks?.data)
-    ? worksData.findAllStudentWorks.data
-    : [];
 
-  const toDelete = allWorks.filter((w: any) => {
+  const toDelete = scopedWorksBeforeDelete.filter((w: any) => {
     if (String(w?.classSessionId || "").trim() !== slotId) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
@@ -2087,14 +2225,16 @@ export async function clearSessionSpckViaApi(options: {
   }
 
   // Read-after-Write GraphQL check: 0 active works remaining on slotId for target scope
-  const verifyData = await runLmsWriteGql<any>({
-    query: LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY,
-    variables: { classId: lmsClassId },
-    operationName: "FindAllStudentWorks",
+  // (scoped by studentId or adaptive >=20 fan-out so soft-deleted rows never push active works past item #20)
+  const scopedWorksAfterDelete = await fetchStudentWorksScoped({
+    lmsClassId,
+    slotId,
+    studentIds: explicitTargetStudentIds,
+    fallbackClassStudentIds,
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
-  const remaining = (verifyData?.findAllStudentWorks?.data || []).filter((w: any) => {
+  const remaining = scopedWorksAfterDelete.filter((w: any) => {
     if (String(w?.classSessionId || "").trim() !== slotId) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {

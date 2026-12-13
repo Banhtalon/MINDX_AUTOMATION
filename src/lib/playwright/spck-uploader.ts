@@ -795,6 +795,16 @@ export class SpckUploader {
           }
         }
 
+        let knownClassStudentIds: string[] = [];
+        try {
+          knownClassStudentIds = studentRepo
+            .findByClass(normalizedClassId, false)
+            .map((s) => String(s.studentId || "").trim())
+            .filter(Boolean);
+        } catch {
+          knownClassStudentIds = [];
+        }
+
         const clearSummary = await page.evaluate(
           async ({
             classCode,
@@ -802,6 +812,7 @@ export class SpckUploader {
             targetSessionId,
             capturedHdrs,
             requestedStudentList,
+            knownStudentIds,
             isCustomPage,
           }) => {
             const headers: Record<string, string> = {
@@ -877,52 +888,14 @@ export class SpckUploader {
             }
 
             const lmsClassId = matchedClass.id;
-
-            // 2. Find all StudentWorks for this class
-            const worksRes = await gql(
-              `query FindWorks($classId: String) {
-                findAllStudentWorks(payload: { classId_equals: $classId }) {
-                  data {
-                    id
-                    status
-                    studentId
-                    classSessionId
-                    classSessionNumber
-                    classId
-                    isDeleted
-                    latestData {
-                      title
-                      comment
-                    }
-                  }
-                }
-              }`,
-              { classId: lmsClassId }
-            );
-
-            if (Array.isArray(worksRes?.errors) && worksRes.errors.length > 0) {
-              return {
-                error: `Lỗi truy vấn danh sách SPCK trên LMS: ${
-                  worksRes.errors[0]?.message || "GraphQL error"
-                }`,
-              };
-            }
-
-            const rawWorksData = worksRes?.data?.findAllStudentWorks?.data;
-            if (!Array.isArray(rawWorksData)) {
-              return {
-                error:
-                  "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ (null hoặc thiếu mảng data).",
-              };
-            }
-
-            const allWorks = rawWorksData;
             const isNotDeleted = (w: any) =>
               w.isDeleted !== true && String(w.isDeleted || "").toLowerCase() !== "true";
 
             const isValidHex24 = (val: unknown): val is string =>
               typeof val === "string" && /^[a-f0-9]{24}$/i.test(val.trim());
 
+            // Resolve effectiveSessionId BEFORE querying StudentWorks so findAllStudentWorks can
+            // scope by `classSessionId_equals` (bypassing MindX LMS's 20-item hard cap).
             let effectiveSessionId = isValidHex24(targetSessionId)
               ? targetSessionId.trim()
               : "";
@@ -935,7 +908,18 @@ export class SpckUploader {
                 }`,
                 { id: lmsClassId }
               );
-              const slotsArr = slotRes?.data?.class?.slots;
+              let slotsArr = slotRes?.data?.class?.slots;
+              if (!Array.isArray(slotsArr)) {
+                const slotByIdRes = await gql(
+                  `query GetClassSlotsById($id: ID!) {
+                    classesById(id: $id) {
+                      slots { _id }
+                    }
+                  }`,
+                  { id: lmsClassId }
+                );
+                slotsArr = slotByIdRes?.data?.classesById?.slots;
+              }
               const slotIdx = Number(targetSession) - 1;
               if (Array.isArray(slotsArr) && slotIdx >= 0 && slotIdx < slotsArr.length) {
                 const candidateSlotId = slotsArr[slotIdx]?._id;
@@ -944,6 +928,183 @@ export class SpckUploader {
                 }
               }
             }
+
+            const FIND_WORKS_QUERY = `query FindWorks($classId: String, $classSessionId: String, $studentId: String) {
+              findAllStudentWorks(
+                payload: {
+                  classId_equals: $classId
+                  classSessionId_equals: $classSessionId
+                  studentId_equals: $studentId
+                }
+              ) {
+                data {
+                  id
+                  status
+                  studentId
+                  classSessionId
+                  classSessionNumber
+                  classId
+                  isDeleted
+                  latestData {
+                    title
+                    comment
+                  }
+                }
+              }
+            }`;
+
+            const VERIFY_WORKS_QUERY = `query VerifyWorks($classId: String, $classSessionId: String, $studentId: String) {
+              findAllStudentWorks(
+                payload: {
+                  classId_equals: $classId
+                  classSessionId_equals: $classSessionId
+                  studentId_equals: $studentId
+                }
+              ) {
+                data {
+                  id
+                  studentId
+                  classSessionId
+                  classSessionNumber
+                  isDeleted
+                  latestData { title }
+                }
+              }
+            }`;
+
+            const mergeDedupeWorks = (chunks: any[][]): any[] => {
+              const out: any[] = [];
+              const seen = new Set<string>();
+              for (const arr of chunks) {
+                for (const w of arr || []) {
+                  if (!w || typeof w !== "object") continue;
+                  const k = String(w.id ?? w._id ?? "").trim();
+                  if (k) {
+                    if (seen.has(k)) continue;
+                    seen.add(k);
+                  }
+                  out.push(w);
+                }
+              }
+              return out;
+            };
+
+            let cachedFallbackStudentIds: string[] | null = null;
+            const resolveFallbackStudentIds = async (): Promise<string[]> => {
+              if (cachedFallbackStudentIds !== null) return cachedFallbackStudentIds;
+              const idSet = new Set<string>();
+              for (const sid of Array.isArray(knownStudentIds) ? knownStudentIds : []) {
+                const clean = String(sid || "").trim();
+                if (clean) idSet.add(clean);
+              }
+              const byIdRes = await gql(
+                `query GetClassStudentsById($id: ID!) {
+                  classesById(id: $id) {
+                    students { student { id } }
+                  }
+                }`,
+                { id: lmsClassId }
+              );
+              let remoteStudents = byIdRes?.data?.classesById?.students;
+              if (!Array.isArray(remoteStudents)) {
+                const clsStuRes = await gql(
+                  `query GetClassStudents($id: ID!) {
+                    class(id: $id) {
+                      students { student { id } }
+                    }
+                  }`,
+                  { id: lmsClassId }
+                );
+                remoteStudents = clsStuRes?.data?.class?.students;
+              }
+              if (Array.isArray(remoteStudents)) {
+                for (const entry of remoteStudents) {
+                  const sid = String(entry?.student?.id || entry?.studentId || "").trim();
+                  if (sid) idSet.add(sid);
+                }
+              }
+              cachedFallbackStudentIds = Array.from(idSet);
+              return cachedFallbackStudentIds;
+            };
+
+            const fetchWorksScoped = async (
+              queryText: string,
+              mode: "find" | "verify"
+            ): Promise<{ data?: any[]; error?: string }> => {
+              const runSingle = async (vars: Record<string, string>) => {
+                const res = await gql(queryText, vars);
+                if (Array.isArray(res?.errors) && res.errors.length > 0) {
+                  return {
+                    error:
+                      mode === "verify"
+                        ? `Không thể xác minh trạng thái sau khi xóa SPCK trên LMS: ${
+                            res.errors[0]?.message || "GraphQL error"
+                          }`
+                        : `Lỗi truy vấn danh sách SPCK trên LMS: ${
+                            res.errors[0]?.message || "GraphQL error"
+                          }`,
+                  };
+                }
+                const arr = res?.data?.findAllStudentWorks?.data;
+                if (!Array.isArray(arr)) {
+                  return {
+                    error:
+                      mode === "verify"
+                        ? "Phản hồi xác minh sau khi xóa SPCK (VerifyWorks findAllStudentWorks.data) không hợp lệ (null hoặc thiếu mảng data)."
+                        : "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ (null hoặc thiếu mảng data).",
+                  };
+                }
+                return { data: arr };
+              };
+
+              const baseVars: Record<string, string> = { classId: lmsClassId };
+              if (effectiveSessionId) {
+                baseVars.classSessionId = effectiveSessionId;
+              }
+
+              const explicitStudents = Array.isArray(requestedStudentList)
+                ? Array.from(
+                    new Set(
+                      requestedStudentList.map((s: any) => String(s || "").trim()).filter(Boolean)
+                    )
+                  )
+                : [];
+              if (explicitStudents.length > 0) {
+                const chunks: any[][] = [];
+                for (const stuId of explicitStudents) {
+                  const sub = await runSingle({ ...baseVars, studentId: stuId });
+                  if (sub.error || !sub.data) return { error: sub.error };
+                  chunks.push(sub.data);
+                }
+                return { data: mergeDedupeWorks(chunks) };
+              }
+
+              const first = await runSingle(baseVars);
+              if (first.error || !first.data) return { error: first.error };
+              if (first.data.length < 20) {
+                return { data: mergeDedupeWorks([first.data]) };
+              }
+
+              // Raw response hit 20-item cap (checked BEFORE filtering soft-deleted rows) -> fan out by studentId
+              const fallbackStudents = await resolveFallbackStudentIds();
+              if (fallbackStudents.length === 0) {
+                return { data: mergeDedupeWorks([first.data]) };
+              }
+              const chunks: any[][] = [first.data];
+              for (const stuId of fallbackStudents) {
+                const sub = await runSingle({ ...baseVars, studentId: stuId });
+                if (sub.error || !sub.data) return { error: sub.error };
+                chunks.push(sub.data);
+              }
+              return { data: mergeDedupeWorks(chunks) };
+            };
+
+            // 2. Find StudentWorks scoped by session/student (anti-20-cap)
+            const worksScopedRes = await fetchWorksScoped(FIND_WORKS_QUERY, "find");
+            if (worksScopedRes.error || !worksScopedRes.data) {
+              return { error: worksScopedRes.error || "Không đọc được danh sách SPCK trên LMS." };
+            }
+            const allWorks = worksScopedRes.data;
 
             const isMissingSessionNum = (w: any): boolean => {
               const rawNum = w?.classSessionNumber;
@@ -1097,36 +1258,16 @@ export class SpckUploader {
               }
             }
 
-            // 3. Read-after-Write verification: re-query findAllStudentWorks
-            const verifyRes = await gql(
-              `query VerifyWorks($classId: String) {
-                findAllStudentWorks(payload: { classId_equals: $classId }) {
-                  data {
-                    id
-                    studentId
-                    classSessionId
-                    classSessionNumber
-                    isDeleted
-                    latestData { title }
-                  }
-                }
-              }`,
-              { classId: lmsClassId }
-            );
-            if (Array.isArray(verifyRes?.errors) && verifyRes.errors.length > 0) {
-              return {
-                error: `Không thể xác minh trạng thái sau khi xóa SPCK trên LMS: ${
-                  verifyRes.errors[0]?.message || "GraphQL error"
-                }`,
-              };
-            }
-            const rawVerifyWorksData = verifyRes?.data?.findAllStudentWorks?.data;
-            if (!Array.isArray(rawVerifyWorksData)) {
+            // 3. Read-after-Write verification: re-query findAllStudentWorks (scoped, anti-20-cap)
+            const verifyScopedRes = await fetchWorksScoped(VERIFY_WORKS_QUERY, "verify");
+            if (verifyScopedRes.error || !verifyScopedRes.data) {
               return {
                 error:
-                  "Phản hồi xác minh sau khi xóa SPCK (VerifyWorks findAllStudentWorks.data) không hợp lệ (null hoặc thiếu mảng data).",
+                  verifyScopedRes.error ||
+                  "Không thể xác minh trạng thái sau khi xóa SPCK trên LMS.",
               };
             }
+            const rawVerifyWorksData = verifyScopedRes.data;
             const relevantVerifyActiveWorks = rawVerifyWorksData.filter((w: any) => {
               if (!isNotDeleted(w)) return false;
               if (
@@ -1178,6 +1319,7 @@ export class SpckUploader {
             targetSessionId: capturedSessionId,
             capturedHdrs: capturedHeaders,
             requestedStudentList: requestedStudentIds,
+            knownStudentIds: knownClassStudentIds,
             isCustomPage: Boolean(options.customPage),
           }
         );
