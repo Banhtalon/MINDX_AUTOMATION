@@ -48,6 +48,10 @@ export interface Session14EvalStudentInput {
   teacherNote?: string;
 }
 
+export interface Session14EvalGenerateOptions {
+  allowOverwriteVerified?: boolean;
+}
+
 export interface Session14EvalAiResultItem {
   studentId: string;
   fullName: string;
@@ -61,6 +65,7 @@ export interface Session14EvalAiResultItem {
   anonymizedShortToken: string;
   outboundPromptSample?: string;
   preservedExisting?: boolean;
+  skippedBecauseVerified?: boolean;
   draftVersion?: number;
   errorMessage?: string;
   record?: SpckSession14EvaluationRecord;
@@ -455,8 +460,10 @@ export function assembleLearnedFromMindxLetter(params: {
 export class Session14CourseSummaryGenerator {
   static async generateBatch(
     classId: string,
-    students: Session14EvalStudentInput[]
+    students: Session14EvalStudentInput[],
+    options?: Session14EvalGenerateOptions
   ): Promise<Session14EvalAiResultItem[]> {
+    const allowOverwriteVerified = options?.allowOverwriteVerified === true;
     const normalizedClassId = String(classId || "").trim().toUpperCase();
     const classRoster = studentRepo.findByClass(normalizedClassId, false);
     const peerNames = classRoster.map((s) => s.fullName);
@@ -492,6 +499,9 @@ export class Session14CourseSummaryGenerator {
       const callName = formatSpckStudentCallName(item.fullName);
 
       const evalRow = session14EvalRepo.getOrInit(normalizedClassId, item.studentId);
+      const initialStatus = evalRow.status;
+      const initialContentHash = evalRow.contentHash || "";
+      const initialVerifiedAt = evalRow.verifiedAt ?? null;
       const initialVersion =
         item.expectedVersion !== undefined && Number.isFinite(item.expectedVersion)
           ? Number(item.expectedVersion)
@@ -512,6 +522,51 @@ export class Session14CourseSummaryGenerator {
           preservedExisting: true,
           draftVersion: evalRow.draftVersion,
           errorMessage: `Phiên bản đánh giá của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${initialVersion}, current=${evalRow.draftVersion}). Giữ nguyên bản hiện tại.`,
+          record: evalRow,
+        });
+        continue;
+      }
+
+      if ((evalRow.status as string) === "SAVING") {
+        results.push({
+          studentId: item.studentId,
+          fullName: item.fullName,
+          status: "CONFLICT",
+          learnedFromMindx: evalRow.learnedFromMindx || "",
+          suggestionsFromMindx: evalRow.suggestionsFromMindx || "",
+          futureDirection: evalRow.futureDirection || "",
+          demoTotalScore: evalRow.demoTotalScore,
+          competencyTotalScore: evalRow.competencyTotalScore,
+          anonymizedFullToken: fullToken,
+          anonymizedShortToken: shortToken,
+          preservedExisting: true,
+          draftVersion: evalRow.draftVersion,
+          errorMessage:
+            "Bản đánh giá đang trong quá trình lưu/nộp lên LMS (SAVING). Giữ nguyên bản hiện tại.",
+          record: evalRow,
+        });
+        continue;
+      }
+
+      if (
+        !allowOverwriteVerified &&
+        (evalRow.status === "APPROVED" || evalRow.status === "VERIFIED")
+      ) {
+        results.push({
+          studentId: item.studentId,
+          fullName: item.fullName,
+          status: "CONFLICT",
+          learnedFromMindx: evalRow.learnedFromMindx || "",
+          suggestionsFromMindx: evalRow.suggestionsFromMindx || "",
+          futureDirection: evalRow.futureDirection || "",
+          demoTotalScore: evalRow.demoTotalScore,
+          competencyTotalScore: evalRow.competencyTotalScore,
+          anonymizedFullToken: fullToken,
+          anonymizedShortToken: shortToken,
+          preservedExisting: true,
+          skippedBecauseVerified: true,
+          draftVersion: evalRow.draftVersion,
+          errorMessage: `Bản đánh giá đã được duyệt hoặc nộp lên LMS (${evalRow.status}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`,
           record: evalRow,
         });
         continue;
@@ -778,11 +833,18 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
 
         // Re-check record version & status after awaiting Gemini to prevent overwriting newer edits/approvals (F05)
         const latestRowAfterAi = session14EvalRepo.getOrInit(normalizedClassId, item.studentId);
-        if (
-          latestRowAfterAi.draftVersion !== initialVersion ||
-          latestRowAfterAi.status === "APPROVED" ||
-          latestRowAfterAi.status === "VERIFIED"
-        ) {
+        const lockedStatusAfterAi =
+          (latestRowAfterAi.status as string) === "SAVING" ||
+          (allowOverwriteVerified
+            ? (latestRowAfterAi.status !== initialStatus &&
+                (latestRowAfterAi.status === "APPROVED" ||
+                  latestRowAfterAi.status === "VERIFIED")) ||
+              (latestRowAfterAi.contentHash || "") !== initialContentHash ||
+              (latestRowAfterAi.verifiedAt ?? null) !== initialVerifiedAt
+            : latestRowAfterAi.status === "APPROVED" ||
+              latestRowAfterAi.status === "VERIFIED");
+
+        if (latestRowAfterAi.draftVersion !== initialVersion || lockedStatusAfterAi) {
           results.push({
             studentId: item.studentId,
             fullName: item.fullName,
@@ -838,6 +900,7 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           awardRanking: nextAwardRanking,
           ...(item.quickTags !== undefined ? { quickTags } : {}),
           ...(item.teacherNote !== undefined ? { teacherNote } : {}),
+          forceDemote: allowOverwriteVerified,
         });
 
         if (!saved.success || saved.conflict) {

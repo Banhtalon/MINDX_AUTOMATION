@@ -95,6 +95,7 @@ export interface SpckCommentContext {
   classId: string;
   sessionNumber: SpckSessionSlotNumber | number;
   courseName?: string;
+  allowOverwriteVerified?: boolean;
 }
 
 export interface GeneratedSpckCommentResult {
@@ -115,6 +116,7 @@ export interface GeneratedSpckCommentResult {
   anonymizedToken?: string;
   outboundPromptSample?: string;
   staleIgnored?: boolean;
+  skippedBecauseVerified?: boolean;
   preservedExistingComment?: boolean;
   upgradedProjectTitle?: string;
   draftVersion?: number;
@@ -1898,17 +1900,24 @@ export class SpckCommentGenerator {
       );
       const initialSessionComment = initialSessionRow.teacherComment ?? "";
       const initialSessionStatus = initialSessionRow.draftStatus ?? "";
+      const initialLastVerifiedAt = initialSessionRow.lastVerifiedAt ?? null;
+      const initialApprovedHash = initialSessionRow.approvedContentHash ?? "";
       const initialComment = initialDbRow?.teacherComment ?? "";
       const initialHash = initialDbRow?.contentHash ?? "";
       const initialDbStatus = initialDbRow?.status ?? "";
       const initialRowDigest = initialDbRow ? computeSpckContentHash(initialDbRow) : "";
 
-      // F01: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / SAVING session row
+      const initialSessionVersion = initialSessionRow.draftVersion;
+      const callerExpectedVersion =
+        item.expectedVersion !== undefined && Number.isFinite(item.expectedVersion)
+          ? Number(item.expectedVersion)
+          : undefined;
+
+      // P1-01: Reject stale caller expectedVersion BEFORE calling Gemini (matches Session 14 Eval F05)
       if (
-        Boolean(initialSessionRow.lastVerifiedAt) ||
-        initialSessionStatus === "APPROVED" ||
-        initialSessionStatus === "VERIFIED" ||
-        initialSessionStatus === "SAVING"
+        callerExpectedVersion !== undefined &&
+        callerExpectedVersion > 0 &&
+        callerExpectedVersion !== initialSessionVersion
       ) {
         const preservedComment =
           initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
@@ -1927,13 +1936,50 @@ export class SpckCommentGenerator {
           hasPresentationEvidence: false,
           anonymizedToken: anonymousToken,
           staleIgnored: true,
+          skippedBecauseVerified: false,
           preservedExistingComment: Boolean(preservedComment),
-          draftVersion: initialSessionRow.draftVersion,
+          draftVersion: initialSessionVersion,
+          errorMessage: `Phiên bản bản nháp SPCK Buổi ${stageInfo.sessionNumber} của học viên ${item.studentId} đã thay đổi trước khi gọi AI (expected=${callerExpectedVersion}, current=${initialSessionVersion}). Giữ nguyên bản hiện tại.`,
         });
         continue;
       }
 
-      const initialSessionVersion = initialSessionRow.draftVersion;
+      const allowOverwriteVerified = context.allowOverwriteVerified === true;
+      const isSavingLocked = initialSessionStatus === "SAVING";
+      const isVerifiedOrApprovedLocked =
+        !allowOverwriteVerified &&
+        (initialSessionStatus === "APPROVED" || initialSessionStatus === "VERIFIED");
+
+      // F01: NEVER overwrite `projectTitle` or demote an already APPROVED / VERIFIED / SAVING session row
+      // (unless teacher explicitly opts in via allowOverwriteVerified for APPROVED/VERIFIED; SAVING is ALWAYS locked).
+      // Historical `lastVerifiedAt` alone must NOT block rows whose current draftStatus is already demoted (e.g. WAITING_APPROVAL/DRAFT).
+      if (isSavingLocked || isVerifiedOrApprovedLocked) {
+        const preservedComment =
+          initialSessionComment.trim() || (initialDbRow?.teacherComment || "").trim();
+        results.push({
+          studentId: item.studentId,
+          fullName: item.fullName,
+          sessionNumber: stageInfo.sessionNumber,
+          stageNumber: stageInfo.stageNumber,
+          stageCode: stageInfo.stageCode,
+          status: "WAITING_APPROVAL",
+          attitudeSummary: "",
+          productAndDesignEvaluation: "",
+          technicalApplicationEvaluation: "",
+          presentationEvaluation: "",
+          formattedTeacherComment: preservedComment,
+          hasPresentationEvidence: false,
+          anonymizedToken: anonymousToken,
+          staleIgnored: true,
+          skippedBecauseVerified: isVerifiedOrApprovedLocked,
+          preservedExistingComment: Boolean(preservedComment),
+          draftVersion: initialSessionVersion,
+          errorMessage: isVerifiedOrApprovedLocked
+            ? `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đã được duyệt hoặc nộp lên LMS (${initialSessionStatus}). Giữ nguyên bản hiện tại để tránh ghi đè ngoài ý muốn.`
+            : `Nhận xét SPCK Buổi ${stageInfo.sessionNumber} đang trong quá trình lưu/nộp lên LMS (SAVING).`,
+        });
+        continue;
+      }
 
       // RULE 5 ANTI-HALLUCINATION GUARDRAIL:
       // If both quickTags and teacherNote are empty -> return INSUFFICIENT_INFO immediately without calling AI
@@ -2583,12 +2629,21 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
         const currentDbRow = spckUploadRepo.findOne(normalizedClassId, item.studentId);
         const currentRowDigest = currentDbRow ? computeSpckContentHash(currentDbRow) : "";
 
+        const sessionStatusLockedAfterAi = currentSessionRow
+          ? allowOverwriteVerified
+            ? currentSessionRow.draftStatus !== initialSessionStatus &&
+              (currentSessionRow.draftStatus === "APPROVED" ||
+                currentSessionRow.draftStatus === "VERIFIED")
+            : currentSessionRow.draftStatus === "APPROVED" ||
+              currentSessionRow.draftStatus === "VERIFIED"
+          : false;
+
         const sessionConcurrentlyEdited =
           currentSessionRow &&
-          (Boolean(currentSessionRow.lastVerifiedAt) ||
-            currentSessionRow.draftStatus === "APPROVED" ||
-            currentSessionRow.draftStatus === "VERIFIED" ||
-            currentSessionRow.draftStatus === "SAVING" ||
+          (currentSessionRow.draftStatus === "SAVING" ||
+            sessionStatusLockedAfterAi ||
+            (currentSessionRow.lastVerifiedAt ?? null) !== initialLastVerifiedAt ||
+            (currentSessionRow.approvedContentHash ?? "") !== initialApprovedHash ||
             currentSessionRow.draftVersion !== initialSessionVersion ||
             (currentSessionRow.teacherComment ?? "") !== initialSessionComment);
 

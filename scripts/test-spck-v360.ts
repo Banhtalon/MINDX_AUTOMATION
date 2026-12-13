@@ -1965,6 +1965,7 @@ async function runTests() {
                       teacherComment: commentReady ? "1. Về phần thuyết trình:\\nTốt.\\n2. Về phần sản phẩm cuối khóa:\\nHoàn chỉnh." : "",
                       contentHash: verifiedSession ? "HASH_OK_S1" : "",
                       status: verifiedSession ? "VERIFIED" : "WAITING_APPROVAL",
+                      verifiedAt: verifiedSession ? "2026-11-18T10:00:00Z" : null,
                       draftVersion: 3,
                       hasHtmlFiles: true,
                       sessionResultsJson: verifiedSession ? JSON.stringify({ [String(verifiedSession)]: { sessionNumber: verifiedSession, status: "VERIFIED", verifiedAt: "2026-11-18T10:00:00Z", contentHash: "HASH_OK_S1" } }) : "{}"
@@ -1988,6 +1989,7 @@ async function runTests() {
                       teacherComment: commentReady ? "1. Về phần thuyết trình:\\nỔn.\\n2. Về phần sản phẩm cuối khóa:\\nĐầy đủ." : "",
                       contentHash: verifiedSession ? "HASH_OK_S2" : "",
                       status: verifiedSession ? "VERIFIED" : "WAITING_APPROVAL",
+                      verifiedAt: verifiedSession ? "2026-11-18T10:00:00Z" : null,
                       draftVersion: 2,
                       hasHtmlFiles: true,
                       sessionResultsJson: verifiedSession ? JSON.stringify({ [String(verifiedSession)]: { sessionNumber: verifiedSession, status: "VERIFIED", verifiedAt: "2026-11-18T10:00:00Z", contentHash: "HASH_OK_S2" } }) : "{}"
@@ -2065,7 +2067,12 @@ async function runTests() {
                   let lmsVerifiedSession = 0;
                   let evalVerified = false;
 
-                  window.confirm = () => true;
+                  window.__confirmCalls = [];
+                  window.__confirmNext = true;
+                  window.confirm = (msg) => {
+                    window.__confirmCalls.push(String(msg || ""));
+                    return Boolean(window.__confirmNext);
+                  };
                   const origFetch = window.fetch.bind(window);
                   window.fetch = async (input, init) => {
                     const urlStr = typeof input === "string" ? input : input.url;
@@ -2280,13 +2287,18 @@ async function runTests() {
                     }
                     if (u.pathname === "/api/spck/session14-eval/generate-ai") {
                       aiGenerated = true;
+                      const reqStuIds = Array.isArray(body?.students)
+                        ? body.students.map((s) => s.studentId)
+                        : ["S1", "S2"];
+                      const mockResults = reqStuIds.map((sid) =>
+                        sid === "S3_MISS"
+                          ? { studentId: sid, fullName: "Ngô Hải Đăng", status: "INSUFFICIENT_INFO" }
+                          : { studentId: sid, status: "SUCCESS" }
+                      );
                       return json({
                         success: true,
-                        results: [
-                          { studentId: "S1", status: "SUCCESS" },
-                          { studentId: "S2", status: "SUCCESS" }
-                        ],
-                        records: makeS14Evals(true, false),
+                        results: mockResults,
+                        records: makeS14Evals(true, body?.allowOverwriteVerified ? false : evalVerified),
                         classSummary: {
                           classId: CLS,
                           title: "BUỔI 14: TỔNG KẾT CUỐI KHÓA & VINH DANH BẢO VỆ DỰ ÁN (DEMO DAY) — LỚP VT-C4K-JSB99",
@@ -2521,6 +2533,90 @@ async function runTests() {
           redundantSaveDrafts.length,
           0,
           "[F3] Khi không sửa tay sau AI, Bước 3 không được gọi lại save_draft thừa cho từng học viên!"
+        );
+
+        // --- [GI34-UI] Re-clicking `2. AI Soạn nhận xét` when S1 & S2 are already VERIFIED:
+        // (a) Cancel on single confirm -> keeps verified intact (0 SPCK calls, only unlocked S3_MISS sent to Eval) + truthful banner!
+        await uiPage.evaluate(() => {
+          (window as any).__apiCalls = [];
+          (window as any).__confirmCalls = [];
+          (window as any).__confirmNext = false;
+        });
+        await uiPage.locator('[data-testid="spck-main-step2-ai"]').click();
+        await uiPage.waitForFunction(
+          () =>
+            (window as any).__apiCalls.some(
+              (c: any) => c.path === "/api/spck/session14-eval/generate-ai"
+            ),
+          null,
+          { timeout: 8000 }
+        );
+        await uiPage.waitForTimeout(200);
+        const giCancelState = await uiPage.evaluate(() => ({
+          confirms: (window as any).__confirmCalls,
+          calls: (window as any).__apiCalls,
+          bodyText: document.body.innerText,
+        }));
+        assert.strictEqual(
+          giCancelState.confirms.length,
+          1,
+          `[GI34-UI] Bấm "2. AI Soạn nhận xét" chỉ được hỏi confirm ĐÚNG 1 lần (không hỏi đúp), thực tế: ${giCancelState.confirms.length}`
+        );
+        assert.strictEqual(
+          giCancelState.calls.filter((c: any) => c.path === "/api/spck/generate-ai").length,
+          0,
+          "[GI34-UI] Khi bấm Hủy và 2/2 SPCK đã VERIFIED -> không gọi thừa /api/spck/generate-ai!"
+        );
+        const evalCancelCall = giCancelState.calls.find(
+          (c: any) => c.path === "/api/spck/session14-eval/generate-ai"
+        );
+        assert.strictEqual(evalCancelCall?.body?.allowOverwriteVerified, false);
+        assert.deepStrictEqual(
+          (evalCancelCall?.body?.students || []).map((s: any) => s.studentId),
+          ["S3_MISS"],
+          "[GI34-UI] Khi bấm Hủy chỉ gửi học viên chưa duyệt (S3_MISS), giữ nguyên S1 & S2 đã VERIFIED!"
+        );
+        assert.ok(
+          giCancelState.bodyText.includes("đã duyệt") && !giCancelState.bodyText.includes("cho 0/3 học viên!"),
+          `[GI34-UI] Banner phải giải thích rõ lý do giữ nguyên bản đã duyệt/nộp LMS, không hiện mập mờ 'cho 0/N học viên!': ${giCancelState.bodyText.slice(0, 600)}`
+        );
+
+        // (b) OK on single confirm -> passes allowOverwriteVerified: true to BOTH endpoints!
+        await uiPage.evaluate(() => {
+          (window as any).__apiCalls = [];
+          (window as any).__confirmCalls = [];
+          (window as any).__confirmNext = true;
+        });
+        await uiPage.locator('[data-testid="spck-main-step2-ai"]').click();
+        await uiPage.waitForFunction(
+          () =>
+            (window as any).__apiCalls.some((c: any) => c.path === "/api/spck/generate-ai") &&
+            (window as any).__apiCalls.some(
+              (c: any) => c.path === "/api/spck/session14-eval/generate-ai"
+            ),
+          null,
+          { timeout: 8000 }
+        );
+        const giOkState = await uiPage.evaluate(() => ({
+          confirms: (window as any).__confirmCalls,
+          calls: (window as any).__apiCalls,
+        }));
+        assert.strictEqual(
+          giOkState.confirms.length,
+          1,
+          `[GI34-UI] Khi bấm OK cũng chỉ hỏi confirm ĐÚNG 1 lần, thực tế: ${giOkState.confirms.length}`
+        );
+        assert.strictEqual(
+          giOkState.calls.find((c: any) => c.path === "/api/spck/generate-ai")?.body
+            ?.allowOverwriteVerified,
+          true,
+          "[GI34-UI] Bấm OK phải gửi allowOverwriteVerified: true tới /api/spck/generate-ai!"
+        );
+        assert.strictEqual(
+          giOkState.calls.find((c: any) => c.path === "/api/spck/session14-eval/generate-ai")?.body
+            ?.allowOverwriteVerified,
+          true,
+          "[GI34-UI] Bấm OK phải gửi allowOverwriteVerified: true tới /api/spck/session14-eval/generate-ai!"
         );
 
         // --- Switch to Buổi 12 (`60%`, milestoneTaskCount=3) & Buổi 13 (`80%`, milestoneTaskCount=4) ---
@@ -2775,6 +2871,79 @@ async function runTests() {
         hNoteRace.states[4][0].teacherComment,
         "OLD AI BASED ON OLD NOTE",
         "[R38-U-note-race] Đổi ghi chú khi AI đang chạy không được ghi đè kết quả từ ghi chú cũ!"
+      );
+
+      // [GI34-P2-01 + P2-02] VM harness regression on real handleGenerateAiComments from page.tsx:
+      // 1) SAVING + unlocked row with allowOverwriteVerified=false must NOT silently drop SAVING row or print contradictory banner!
+      // 2) Regenerating VERIFIED row clears verifiedAt to null on the UI row!
+      const sentBodiesP2: any[] = [];
+      const hSavingP2 = buildR38VmHarness(
+        async (_url: string, opt: any) => {
+          const parsed = JSON.parse(opt.body);
+          sentBodiesP2.push(parsed);
+          return Response.json({
+            success: true,
+            results: (parsed.students || []).map((s: any) => ({
+              studentId: s.studentId,
+              status: "WAITING_APPROVAL",
+              formattedTeacherComment: `AI comment for ${s.studentId}`,
+              draftVersion: (s.expectedVersion || 1) + 1,
+            })),
+            records: (parsed.students || []).map((s: any) => ({
+              studentId: s.studentId,
+              status: "WAITING_APPROVAL",
+              verifiedAt: null,
+              draftVersion: (s.expectedVersion || 1) + 1,
+            })),
+          });
+        },
+        [
+          uiRowR38({
+            assignedStudentId: "R38_SAVING",
+            folderName: "Hoc Sinh Saving",
+            folderPath: path.join(r38StuDir, "saving"),
+            status: "SAVING",
+            verifiedAt: null,
+          }),
+          uiRowR38({
+            assignedStudentId: "R38_UNLOCKED",
+            folderName: "Hoc Sinh Unlocked",
+            folderPath: path.join(r38StuDir, "unlocked"),
+            status: "WAITING_APPROVAL",
+            verifiedAt: "2026-12-12 19:22:00",
+          }),
+        ]
+      );
+      const savingSummary = await hSavingP2.api.handleGenerateAiComments(undefined, {
+        allowOverwriteVerified: false,
+        skipConfirm: true,
+      });
+      assert.deepStrictEqual(
+        (sentBodiesP2[0]?.students || []).map((s: any) => s.studentId),
+        ["R38_UNLOCKED"],
+        "[GI34-P2-02] Chỉ gửi dòng chưa khóa, không gửi dòng SAVING"
+      );
+      assert.strictEqual(savingSummary.totalTargeted, 2);
+      assert.strictEqual(savingSummary.successCount, 1);
+      assert.strictEqual(
+        savingSummary.staleConflictCount,
+        1,
+        "[GI34-P2-02] Dòng SAVING bị lọc trước phải được cộng vào staleConflictCount!"
+      );
+      assert.ok(
+        savingSummary.bannerText.includes("1/2") &&
+          savingSummary.bannerText.includes("đang có thao tác lưu/xung đột khác") &&
+          savingSummary.bannerText.includes("Hoc Sinh Saving") &&
+          !savingSummary.bannerText.includes("chưa có nhận xét mới nào được tạo"),
+        `[GI34-P2-02] Banner phải nêu rõ dòng SAVING, không mâu thuẫn: ${savingSummary.bannerText}`
+      );
+      const updatedUnlockedRow = hSavingP2.states[4].find(
+        (r: any) => r.assignedStudentId === "R38_UNLOCKED"
+      );
+      assert.strictEqual(
+        updatedUnlockedRow?.verifiedAt ?? null,
+        null,
+        "[GI34-P2-01] Sau khi AI soạn lại sang WAITING_APPROVAL phải xóa sạch verifiedAt trên UI row!"
       );
     }
     console.log("  -> PASS V360-05.");

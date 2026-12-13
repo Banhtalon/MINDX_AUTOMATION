@@ -673,7 +673,623 @@ async function main() {
     );
     console.log("  -> PASS [V366-05].");
 
-    console.log("\n✅ TẤT CẢ 5/5 NHÓM KIỂM THỬ v3.6.6 ĐỀU PASS 100%!");
+    // =========================================================================
+    // V366-06: Hồi quy lỗi thực tế VT-C4K-GI34 (lastVerifiedAt chặn WAITING_APPROVAL,
+    //          Session 14 VERIFIED gọi lãng phí Gemini, và opt-in allowOverwriteVerified + concurrent guard)
+    // =========================================================================
+    console.log(
+      "\n[V366-06] Kiểm tra hồi quy GI34 (demoted WAITING_APPROVAL có lastVerifiedAt, pre-call skip VERIFIED = 0 Gemini call, allowOverwriteVerified + Rule 4 + concurrent edit)..."
+    );
+    const { POST: spckGenerateAiPost } = await import("../src/app/api/spck/generate-ai/route");
+    const { POST: s14GenerateAiPost } = await import(
+      "../src/app/api/spck/session14-eval/generate-ai/route"
+    );
+    const makeLocalPost = (url: string, body: unknown) =>
+      new Request(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          host: "127.0.0.1:3000",
+          origin: "http://127.0.0.1:3000",
+        },
+        body: JSON.stringify(body),
+      });
+
+    const giClassId = "VT-C4K-GI34";
+    const giDemotedId = "GI34_DEMOTED";
+    const giVerifiedId = "GI34_VERIFIED";
+    const giSavingId = "GI34_SAVING";
+    for (const [id, name] of [
+      [giDemotedId, "Đỗ Tấn Phát"],
+      [giVerifiedId, "Võ Hải Nhật Khang"],
+      [giSavingId, "Hoàng Huy Thuận"],
+    ]) {
+      studentRepo.upsert({
+        studentId: id,
+        classId: giClassId,
+        fullName: name,
+        isActive: 1,
+      });
+    }
+
+    const giThumbPath = path.join(tempRoot, "gi34_thumb.png");
+    fs.writeFileSync(
+      giThumbPath,
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+        "base64"
+      )
+    );
+
+    // Seed GI34_DEMOTED: verified yesterday, then teacher edited Quick Tags today -> draftStatus = WAITING_APPROVAL while lastVerifiedAt remains non-null
+    spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giDemotedId,
+      sessionNumber: 14,
+      localFolderPath: stuDir,
+      thumbnailPath: giThumbPath,
+      screenshotsJson: JSON.stringify([giThumbPath]),
+      isConfirmedByTeacher: 1,
+      projectTitle: "Game Phiêu Lưu Mê Cung - Đỗ Tấn Phát",
+      teacherComment: "Nhận xét cũ hôm qua",
+      quickTagsJson: JSON.stringify(["✅ Đã hoàn thiện luồng chính"]),
+      draftStatus: "WAITING_APPROVAL",
+    });
+    const appDemoted = spckSessionRepo.approveSessionDraft(giClassId, giDemotedId, 14);
+    assert.strictEqual(appDemoted.success, true, appDemoted.reason || "approveSessionDraft failed");
+    spckUploadRepo.markVerified(
+      giClassId,
+      giDemotedId,
+      appDemoted.record.approvedContentHash,
+      14,
+      "LMS_GI34_DEMOTED"
+    );
+    // Teacher edits Quick Tags today -> demotes to WAITING_APPROVAL, preserves lastVerifiedAt
+    const demotedAfterTagEdit = spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giDemotedId,
+      sessionNumber: 14,
+      quickTagsJson: JSON.stringify([
+        "🗣️ Trình bày tự tin, to rõ, mạch lạc",
+        "✅ Đã hoàn thiện luồng chính",
+      ]),
+    });
+    assert.strictEqual(demotedAfterTagEdit.record.draftStatus, "WAITING_APPROVAL");
+    assert.strictEqual(demotedAfterTagEdit.record.approvedContentHash, "");
+    assert.ok(
+      Boolean(demotedAfterTagEdit.record.lastVerifiedAt),
+      "Historical lastVerifiedAt phải được giữ nguyên sau khi hạ về WAITING_APPROVAL"
+    );
+
+    // Seed GI34_VERIFIED: VERIFIED yesterday (both SPCK S14 & Session 14 eval)
+    spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      sessionNumber: 14,
+      localFolderPath: stuDir,
+      thumbnailPath: giThumbPath,
+      screenshotsJson: JSON.stringify([giThumbPath]),
+      isConfirmedByTeacher: 1,
+      projectTitle: "Game Chiến Binh Rồng - Võ Hải Nhật Khang",
+      teacherComment: "Nhận xét SPCK đã nộp hôm qua",
+      quickTagsJson: JSON.stringify(["🗣️ Trình bày tự tin, to rõ, mạch lạc"]),
+      draftStatus: "WAITING_APPROVAL",
+    });
+    const appVer = spckSessionRepo.approveSessionDraft(giClassId, giVerifiedId, 14);
+    assert.strictEqual(appVer.success, true, appVer.reason || "approveSessionDraft failed");
+    spckUploadRepo.markVerified(
+      giClassId,
+      giVerifiedId,
+      appVer.record.approvedContentHash,
+      14,
+      "LMS_GI34_VER"
+    );
+    const verLastVerifiedAtBefore = spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!.lastVerifiedAt;
+    assert.ok(verLastVerifiedAtBefore);
+
+    session14EvalRepo.saveDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      demoScores: {
+        algorithm: 1.375,
+        creativity: 0.875,
+        communication: 0.5,
+        problemSolving: 0.75,
+        computerSkills: 0.75,
+      },
+      learnedFromMindx:
+        "Về kiến thức chuyên môn:\nKhang học tốt.\nKết quả đánh giá:\n- Điểm Demo: 4.25/5.0\n- Điểm Năng lực: 4.44/5.0\nVề kỹ năng mềm:\nTự tin.\nNhận xét cá nhân:\nRất tốt.",
+      suggestionsFromMindx: "Tiếp tục phát huy.",
+      futureDirection: "Khuyến khích lên khóa tiếp theo.",
+      teacherNote: "Hoàn thành tốt sản phẩm cuối khóa.",
+    });
+    const appS14Ver = session14EvalRepo.approveDraft(giClassId, giVerifiedId);
+    assert.strictEqual(appS14Ver.success, true);
+    session14EvalRepo.markVerified(giClassId, giVerifiedId, appS14Ver.record.contentHash);
+    const s14VerBefore = session14EvalRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(s14VerBefore.status, "VERIFIED");
+    assert.ok(s14VerBefore.contentHash);
+    assert.ok(s14VerBefore.verifiedAt);
+
+    // Seed GI34_SAVING: currently SAVING
+    spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giSavingId,
+      sessionNumber: 14,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Game Đua Xe - Hoàng Huy Thuận",
+      teacherComment: "Đang nộp lên LMS",
+      quickTagsJson: JSON.stringify(["✅ Đã hoàn thiện luồng chính"]),
+    });
+    db.prepare(
+      `UPDATE spck_session_submissions SET draftStatus = 'SAVING', approvedContentHash = 'HASH_SAVING'
+       WHERE classId = ? AND studentId = ? AND sessionNumber = 14`
+    ).run(giClassId, giSavingId);
+
+    // 1) Demoted WAITING_APPROVAL SPCK row with historical lastVerifiedAt MUST regenerate cleanly!
+    //    Meanwhile VERIFIED row with default allowOverwriteVerified=false MUST skip with 0 Gemini calls & skippedBecauseVerified=true!
+    let geminiCallCount = 0;
+    GoogleGenerativeAI.prototype.getGenerativeModel = function () {
+      return {
+        generateContent: async () => {
+          geminiCallCount += 1;
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  attitudeSummary: "Dự án hoàn thiện trọn vẹn với hệ thống màn chơi mượt mà.",
+                  productAndDesignEvaluation: "+ Nhân vật, bản đồ và hệ thống tính điểm hoạt động ổn định.",
+                  technicalApplicationEvaluation: "+ Có thể mở rộng thêm màn chơi thử thách ở khóa tiếp theo.",
+                  presentationEvaluation: "+ Trình bày tự tin, minh họa trực tiếp sản phẩm rõ ràng.",
+                }),
+            },
+          };
+        },
+      } as any;
+    };
+
+    const giDefaultSpckRes = await spckGenerateAiPost(
+      makeLocalPost("http://127.0.0.1:3000/api/spck/generate-ai", {
+        classId: giClassId,
+        sessionNumber: 14,
+        students: [
+          {
+            studentId: giDemotedId,
+            quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc", "✅ Đã hoàn thiện luồng chính"],
+            teacherNote: "Cập nhật nhận xét sau khi sửa thẻ đánh giá.",
+            includePresentation: true,
+          },
+          {
+            studentId: giVerifiedId,
+            quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
+            teacherNote: "Không nên gọi AI vì đang VERIFIED.",
+            includePresentation: true,
+          },
+        ],
+      })
+    );
+    const giDefaultSpckJson = await giDefaultSpckRes.json();
+    assert.strictEqual(giDefaultSpckJson.success, true);
+    assert.strictEqual(
+      geminiCallCount,
+      1,
+      "[GI34-01] Chỉ gọi Gemini đúng 1 lần cho GI34_DEMOTED (0 lần cho GI34_VERIFIED)!"
+    );
+    const demotedAiOut = giDefaultSpckJson.results.find((r: any) => r.studentId === giDemotedId);
+    const verifiedSkipOut = giDefaultSpckJson.results.find((r: any) => r.studentId === giVerifiedId);
+    assert.strictEqual(
+      Boolean(demotedAiOut.staleIgnored),
+      false,
+      "[GI34-01] Dòng WAITING_APPROVAL đã hạ trạng thái có lastVerifiedAt lịch sử KHÔNG được bị chặn staleIgnored!"
+    );
+    assert.ok(
+      demotedAiOut.formattedTeacherComment.includes("hệ thống màn chơi mượt mà"),
+      "[GI34-01] Phải lưu nhận xét AI mới cho dòng WAITING_APPROVAL có lastVerifiedAt lịch sử"
+    );
+    const demotedDbAfter = spckSessionRepo.findOne(giClassId, giDemotedId, 14)!;
+    assert.strictEqual(demotedDbAfter.draftStatus, "WAITING_APPROVAL");
+    assert.strictEqual(demotedDbAfter.approvedContentHash, "");
+    assert.ok(demotedDbAfter.lastVerifiedAt, "Phải giữ nguyên mốc lịch sử lastVerifiedAt");
+
+    assert.strictEqual(verifiedSkipOut.staleIgnored, true);
+    assert.strictEqual(
+      verifiedSkipOut.skippedBecauseVerified,
+      true,
+      "[GI34-01] Dòng VERIFIED bị bỏ qua mặc định phải gắn skippedBecauseVerified = true"
+    );
+    assert.strictEqual(
+      spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!.draftStatus,
+      "VERIFIED"
+    );
+
+    // 2) Default allowOverwriteVerified=false on VERIFIED Session 14 eval MUST skip BEFORE calling Gemini (0 calls!)
+    geminiCallCount = 0;
+    const giDefaultS14Res = await s14GenerateAiPost(
+      makeLocalPost("http://127.0.0.1:3000/api/spck/session14-eval/generate-ai", {
+        classId: giClassId,
+        students: [
+          {
+            studentId: giVerifiedId,
+            teacherNote: "Kiểm tra bỏ qua VERIFIED trước khi gọi Gemini.",
+          },
+        ],
+      })
+    );
+    const giDefaultS14Json = await giDefaultS14Res.json();
+    assert.strictEqual(giDefaultS14Json.success, true);
+    assert.strictEqual(
+      geminiCallCount,
+      0,
+      "[GI34-02] Session 14 eval đang VERIFIED với allowOverwriteVerified=false tuyệt đối KHÔNG được gọi Gemini (0 call)!"
+    );
+    assert.strictEqual(giDefaultS14Json.results[0].status, "CONFLICT");
+    assert.strictEqual(giDefaultS14Json.results[0].preservedExisting, true);
+    assert.strictEqual(giDefaultS14Json.results[0].skippedBecauseVerified, true);
+    assert.match(
+      giDefaultS14Json.results[0].errorMessage,
+      /VERIFIED.*Giữ nguyên bản hiện tại/i
+    );
+    const s14StillVer = session14EvalRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(s14StillVer.status, "VERIFIED");
+    assert.strictEqual(s14StillVer.contentHash, s14VerBefore.contentHash);
+    assert.strictEqual(s14StillVer.verifiedAt, s14VerBefore.verifiedAt);
+
+    // 3) Explicit allowOverwriteVerified=true on VERIFIED SPCK + SAVING row:
+    //    - VERIFIED regenerates cleanly -> WAITING_APPROVAL, approvedContentHash='', spck_uploads.contentHash='', lastVerifiedAt preserved!
+    //    - SAVING is STILL blocked with 0 Gemini calls!
+    geminiCallCount = 0;
+    const giOverwriteSpckRes = await spckGenerateAiPost(
+      makeLocalPost("http://127.0.0.1:3000/api/spck/generate-ai", {
+        classId: giClassId,
+        sessionNumber: 14,
+        allowOverwriteVerified: true,
+        students: [
+          {
+            studentId: giVerifiedId,
+            quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
+            teacherNote: "Giáo viên xác nhận cho AI soạn lại bản đã nộp.",
+            includePresentation: true,
+          },
+          {
+            studentId: giSavingId,
+            quickTags: ["✅ Đã hoàn thiện luồng chính"],
+            teacherNote: "Đang SAVING tuyệt đối không được ghi đè.",
+          },
+        ],
+      })
+    );
+    const giOverwriteSpckJson = await giOverwriteSpckRes.json();
+    assert.strictEqual(giOverwriteSpckJson.success, true);
+    assert.strictEqual(
+      geminiCallCount,
+      1,
+      "[GI34-03] Chỉ gọi Gemini cho GI34_VERIFIED (0 lần cho GI34_SAVING)!"
+    );
+    const verRegenOut = giOverwriteSpckJson.results.find((r: any) => r.studentId === giVerifiedId);
+    const savingSkipOut = giOverwriteSpckJson.results.find((r: any) => r.studentId === giSavingId);
+    assert.strictEqual(Boolean(verRegenOut.staleIgnored), false);
+    assert.strictEqual(verRegenOut.status, "WAITING_APPROVAL");
+    const verSpckAfter = spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!;
+    const verSharedAfter = spckUploadRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(verSpckAfter.draftStatus, "WAITING_APPROVAL");
+    assert.strictEqual(verSpckAfter.approvedContentHash, "");
+    assert.strictEqual(verSharedAfter.contentHash, "");
+    assert.strictEqual(
+      verSharedAfter.verifiedAt,
+      null,
+      "[GI34-P2-01] Khi hạ VERIFIED -> WAITING_APPROVAL (updateSharedPool: true) phải xóa sạch spck_uploads.verifiedAt"
+    );
+    assert.strictEqual(
+      verSpckAfter.lastVerifiedAt,
+      verLastVerifiedAtBefore,
+      "[GI34-03] Phải bảo toàn mốc lịch sử lastVerifiedAt sau khi AI soạn lại bản VERIFIED"
+    );
+    assert.strictEqual(savingSkipOut.staleIgnored, true);
+    assert.strictEqual(Boolean(savingSkipOut.skippedBecauseVerified), false);
+    assert.strictEqual(spckSessionRepo.findOne(giClassId, giSavingId, 14)!.draftStatus, "SAVING");
+
+    // 4) Explicit allowOverwriteVerified=true on VERIFIED Session 14 eval -> demotes to WAITING_APPROVAL, contentHash='', verifiedAt=null!
+    geminiCallCount = 0;
+    GoogleGenerativeAI.prototype.getGenerativeModel = function () {
+      return {
+        generateContent: async () => {
+          geminiCallCount += 1;
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  knowledgeParagraph1: "Trong khóa học, giáo viên ghi nhận STUDENT_SHORT_01 tiếp thu tốt các kiến thức GameMaker.",
+                  knowledgeParagraph2: "STUDENT_SHORT_01 cần tiếp tục rèn luyện kiểm thử kỹ logic va chạm trong game.",
+                  knowledgeParagraph3: "Đối với dự án cuối khóa, STUDENT_SHORT_01 hoàn thiện đầy đủ màn chơi và âm thanh.",
+                  softSkillsParagraph1: "STUDENT_SHORT_01 hợp tác tích cực với giáo viên trong suốt khóa học.",
+                  softSkillsParagraph2: "Trong phần thuyết trình, slide của STUDENT_SHORT_01 rõ ràng và mạch lạc.",
+                  personalParagraph1: "Giáo viên đánh giá cao nỗ lực hoàn thiện sản phẩm của STUDENT_SHORT_01.",
+                  personalParagraph2: "Giáo viên khuyến khích STUDENT_SHORT_01 tiếp tục phát huy tinh thần chủ động.",
+                  suggestionsFromMindx: "Giáo viên khuyến khích STUDENT_SHORT_01 duy trì thói quen kiểm thử kỹ mã nguồn trước khi hoàn thiện sản phẩm.",
+                  futureDirection: "STUDENT_SHORT_01 có nền tảng tốt và sẵn sàng bước sang các khóa học lập trình nâng cao tiếp theo.",
+                }),
+            },
+          };
+        },
+      } as any;
+    };
+    const giOverwriteS14Res = await s14GenerateAiPost(
+      makeLocalPost("http://127.0.0.1:3000/api/spck/session14-eval/generate-ai", {
+        classId: giClassId,
+        allowOverwriteVerified: true,
+        students: [
+          {
+            studentId: giVerifiedId,
+            teacherNote: "Soạn lại Thư tổng kết 3 phần sau khi giáo viên xác nhận.",
+          },
+        ],
+      })
+    );
+    const giOverwriteS14Json = await giOverwriteS14Res.json();
+    assert.strictEqual(giOverwriteS14Json.success, true);
+    assert.strictEqual(geminiCallCount, 1);
+    assert.strictEqual(giOverwriteS14Json.results[0].status, "SUCCESS");
+    const s14AfterRegen = session14EvalRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(s14AfterRegen.status, "WAITING_APPROVAL");
+    assert.strictEqual(s14AfterRegen.contentHash, "");
+    assert.strictEqual(
+      s14AfterRegen.verifiedAt,
+      null,
+      "[GI34-04] Khi hạ VERIFIED -> WAITING_APPROVAL phải xóa sạch verifiedAt (Rule 4)"
+    );
+    assert.ok(s14AfterRegen.draftVersion > s14VerBefore.draftVersion);
+
+    // 5) Concurrent edit guard when allowOverwriteVerified=true (BOTH SPCK & Session 14 eval MUST abort on concurrent draftVersion bump!)
+    // Re-verify GI34_VERIFIED for both SPCK and Session 14 eval first
+    const reAppSpck = spckSessionRepo.approveSessionDraft(giClassId, giVerifiedId, 14);
+    assert.strictEqual(reAppSpck.success, true);
+    spckUploadRepo.markVerified(giClassId, giVerifiedId, reAppSpck.record.approvedContentHash, 14, "LMS_GI34_VER2");
+    const reAppS14 = session14EvalRepo.approveDraft(giClassId, giVerifiedId);
+    assert.strictEqual(reAppS14.success, true);
+    session14EvalRepo.markVerified(giClassId, giVerifiedId, reAppS14.record.contentHash);
+
+    // 5a) Concurrent edit during SPCK AI with allowOverwriteVerified=true
+    let enteredSpckAi!: () => void;
+    let releaseSpckAi!: () => void;
+    const enteredSpckPromise = new Promise<void>((r) => (enteredSpckAi = r));
+    const pauseSpckPromise = new Promise<void>((r) => (releaseSpckAi = r));
+    GoogleGenerativeAI.prototype.getGenerativeModel = function () {
+      return {
+        generateContent: async () => {
+          enteredSpckAi();
+          await pauseSpckPromise;
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  attitudeSummary: "STALE_SPCK_AI_TEXT sản phẩm hoàn thiện khá đầy đủ.",
+                  productAndDesignEvaluation: "+ STALE_PRODUCT đã hoàn thiện màn chơi và giao diện chính.",
+                  technicalApplicationEvaluation: "+ STALE_TECH cần tối ưu thêm hiệu ứng âm thanh.",
+                  presentationEvaluation: "+ STALE_PRES trình bày rõ ràng nội dung dự án.",
+                }),
+            },
+          };
+        },
+      } as any;
+    };
+    const pendingSpckRace = SpckCommentGenerator.generateBatchSpckComments(
+      { classId: giClassId, sessionNumber: 14, allowOverwriteVerified: true },
+      [
+        {
+          studentId: giVerifiedId,
+          fullName: "Võ Hải Nhật Khang",
+          quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
+          teacherNote: "Kiểm tra race allowOverwriteVerified.",
+          includePresentation: true,
+        },
+      ]
+    );
+    await enteredSpckPromise;
+    spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      sessionNumber: 14,
+      teacherComment: "TEACHER_CONCURRENT_SPCK_EDIT",
+    });
+    releaseSpckAi();
+    const spckRaceOut = await pendingSpckRace;
+    assert.strictEqual(
+      spckRaceOut[0].staleIgnored,
+      true,
+      "[GI34-05a] Sửa đồng thời khi allowOverwriteVerified=true phải bị chặn staleIgnored=true!"
+    );
+    assert.strictEqual(
+      spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!.teacherComment,
+      "TEACHER_CONCURRENT_SPCK_EDIT"
+    );
+
+    // 5b) Concurrent edit during Session 14 Eval AI with allowOverwriteVerified=true
+    let enteredS14Ai!: () => void;
+    let releaseS14Ai!: () => void;
+    const enteredS14Promise = new Promise<void>((r) => (enteredS14Ai = r));
+    const pauseS14Promise = new Promise<void>((r) => (releaseS14Ai = r));
+    GoogleGenerativeAI.prototype.getGenerativeModel = function () {
+      return {
+        generateContent: async () => {
+          enteredS14Ai();
+          await pauseS14Promise;
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  knowledgeParagraph1: "STALE_1",
+                  knowledgeParagraph2: "STALE_2",
+                  knowledgeParagraph3: "STALE_3",
+                  softSkillsParagraph1: "STALE_4",
+                  softSkillsParagraph2: "STALE_5",
+                  personalParagraph1: "STALE_6",
+                  personalParagraph2: "STALE_7",
+                  suggestionsFromMindx: "STALE_SUGG",
+                  futureDirection: "STALE_FUTURE",
+                }),
+            },
+          };
+        },
+      } as any;
+    };
+    const verS14ForRace = session14EvalRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(verS14ForRace.status, "VERIFIED");
+    const pendingS14Race = Session14CourseSummaryGenerator.generateBatch(
+      giClassId,
+      [
+        {
+          studentId: giVerifiedId,
+          fullName: "Võ Hải Nhật Khang",
+          expectedVersion: verS14ForRace.draftVersion,
+          teacherNote: "Kiểm tra race S14 allowOverwriteVerified.",
+        },
+      ],
+      { allowOverwriteVerified: true }
+    );
+    await enteredS14Promise;
+    session14EvalRepo.saveDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      futureDirection: "TEACHER_CONCURRENT_S14_FUTURE",
+    });
+    releaseS14Ai();
+    const s14RaceOut = await pendingS14Race;
+    assert.strictEqual(
+      s14RaceOut[0].status,
+      "CONFLICT",
+      "[GI34-05b] Sửa đồng thời khi allowOverwriteVerified=true phải trả về CONFLICT!"
+    );
+    assert.strictEqual(
+      Boolean(s14RaceOut[0].skippedBecauseVerified),
+      false,
+      "[GI34-05b] Xung đột sửa đồng thời không được gắn nhầm skippedBecauseVerified!"
+    );
+    assert.strictEqual(
+      session14EvalRepo.findOne(giClassId, giVerifiedId)!.futureDirection,
+      "TEACHER_CONCURRENT_S14_FUTURE"
+    );
+
+    // 6) [P1-01] Stale caller expectedVersion MUST be rejected BEFORE calling Gemini AND before route auto-mutations!
+    const { buildEnrichedClassSpckRecords } = await import("../src/lib/spck/spck-list-helpers");
+    const tabBBefore = spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!;
+    const staleExpectedVerFromTabA = tabBBefore.draftVersion;
+    const tabBEdit = spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      sessionNumber: 14,
+      projectTitle: "GI-34 - Võ Hải Nhật Khang",
+      teacherComment: "TEACHER_TAB_B_EDIT",
+      quickTagsJson: JSON.stringify([]),
+      draftStatus: "WAITING_APPROVAL",
+    });
+    assert.ok(tabBEdit.record.draftVersion > staleExpectedVerFromTabA);
+    const tabBVersionAfterEdit = tabBEdit.record.draftVersion;
+
+    geminiCallCount = 0;
+    GoogleGenerativeAI.prototype.getGenerativeModel = function () {
+      return {
+        generateContent: async () => {
+          geminiCallCount += 1;
+          return {
+            response: {
+              text: () =>
+                JSON.stringify({
+                  attitudeSummary: "SHOULD_NEVER_RUN_STALE_VERSION",
+                  productAndDesignEvaluation: "+ SHOULD_NEVER_RUN_PRODUCT",
+                  technicalApplicationEvaluation: "+ SHOULD_NEVER_RUN_TECH",
+                  presentationEvaluation: "+ SHOULD_NEVER_RUN_PRES",
+                }),
+            },
+          };
+        },
+      } as any;
+    };
+    const staleVerRouteRes = await spckGenerateAiPost(
+      makeLocalPost("http://127.0.0.1:3000/api/spck/generate-ai", {
+        classId: giClassId,
+        sessionNumber: 14,
+        allowOverwriteVerified: true,
+        autoSuggestQuickTags: true,
+        students: [
+          {
+            studentId: giVerifiedId,
+            expectedVersion: staleExpectedVerFromTabA,
+            quickTags: ["🗣️ Trình bày tự tin, to rõ, mạch lạc"],
+            teacherNote: "Tab A stale overwrite attempt.",
+            includePresentation: true,
+          },
+        ],
+      })
+    );
+    const staleVerRouteJson = await staleVerRouteRes.json();
+    assert.strictEqual(staleVerRouteJson.success, true);
+    assert.strictEqual(
+      geminiCallCount,
+      0,
+      "[GI34-P1-01] expectedVersion cũ phải bị chặn TRƯỚC khi gọi Gemini (0 Gemini calls)!"
+    );
+    assert.strictEqual(staleVerRouteJson.results[0].staleIgnored, true);
+    assert.strictEqual(Boolean(staleVerRouteJson.results[0].skippedBecauseVerified), false);
+    const afterStaleVerSession = spckSessionRepo.findOne(giClassId, giVerifiedId, 14)!;
+    assert.strictEqual(
+      afterStaleVerSession.teacherComment,
+      "TEACHER_TAB_B_EDIT",
+      "[GI34-P1-01] Phải giữ nguyên 100% bản sửa của Tab B!"
+    );
+    assert.strictEqual(
+      afterStaleVerSession.draftVersion,
+      tabBVersionAfterEdit,
+      "[GI34-P1-01] Route tuyệt đối không được auto-mutate projectTitle/quickTagsJson khi expectedVersion đã cũ!"
+    );
+
+    // 7) [P2-01] Demoting VERIFIED SPCK row with updateSharedPool: false MUST ALSO clear spck_uploads.verifiedAt & buildEnrichedClassSpckRecords().verifiedAt!
+    const reAppP2 = spckSessionRepo.approveSessionDraft(giClassId, giVerifiedId, 14);
+    assert.strictEqual(reAppP2.success, true, reAppP2.reason || "reAppP2 failed");
+    spckUploadRepo.markVerified(
+      giClassId,
+      giVerifiedId,
+      reAppP2.record.approvedContentHash,
+      14,
+      "LMS_GI34_P2_01"
+    );
+    assert.ok(
+      spckUploadRepo.findOne(giClassId, giVerifiedId)!.verifiedAt,
+      "[GI34-P2-01] Precondition: verifiedAt phải khác null khi đang VERIFIED"
+    );
+    const demoteNoShared = spckSessionRepo.saveSessionDraft({
+      classId: giClassId,
+      studentId: giVerifiedId,
+      sessionNumber: 14,
+      teacherComment: "Nhận xét mới sau khi hạ với updateSharedPool=false",
+      draftStatus: "WAITING_APPROVAL",
+      updateSharedPool: false,
+    });
+    assert.strictEqual(demoteNoShared.record.draftStatus, "WAITING_APPROVAL");
+    assert.strictEqual(demoteNoShared.record.approvedContentHash, "");
+    assert.ok(
+      demoteNoShared.record.lastVerifiedAt,
+      "[GI34-P2-01] Mốc lịch sử lastVerifiedAt trên spck_session_submissions vẫn phải được bảo toàn"
+    );
+    const sharedAfterNoSharedDemote = spckUploadRepo.findOne(giClassId, giVerifiedId)!;
+    assert.strictEqual(sharedAfterNoSharedDemote.status, "WAITING_APPROVAL");
+    assert.strictEqual(sharedAfterNoSharedDemote.contentHash, "");
+    assert.strictEqual(
+      sharedAfterNoSharedDemote.verifiedAt,
+      null,
+      "[GI34-P2-01] Khi hạ VERIFIED -> WAITING_APPROVAL với updateSharedPool=false phải xóa sạch spck_uploads.verifiedAt!"
+    );
+    const enrichedAfterNoShared = buildEnrichedClassSpckRecords(giClassId, 14).find(
+      (r: any) => r.studentId === giVerifiedId
+    );
+    assert.strictEqual(
+      (enrichedAfterNoShared as any)?.verifiedAt ?? null,
+      null,
+      "[GI34-P2-01] buildEnrichedClassSpckRecords().verifiedAt phải bằng null sau khi hạ VERIFIED!"
+    );
+
+    console.log("  -> PASS [V366-06].");
+
+    console.log("\n✅ TẤT CẢ 6/6 NHÓM KIỂM THỬ v3.6.6 + GI34 ĐỀU PASS 100%!");
   } finally {
     GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
     try {

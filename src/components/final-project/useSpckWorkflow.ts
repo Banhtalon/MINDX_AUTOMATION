@@ -5,6 +5,10 @@ import {
   ClassOption,
   DEMO_SCORE_ITEMS_ROBOTICS_UI,
   DEMO_SCORE_ITEMS_UI,
+  GenerateSession14EvalAiOptions,
+  GenerateSession14EvalAiSummary,
+  GenerateSpckAiOptions,
+  GenerateSpckAiSummary,
   GxGamesAuthStatusUI,
   RelatedLinkItem,
   ScannedFolderUIItem,
@@ -374,7 +378,10 @@ export interface SpckWorkflowHookParams {
     options?: { autoRetryOnConflict?: boolean; silentErrorBanner?: boolean }
   ) => Promise<boolean>;
   handleSessionChange: (nextSessionNum: 12 | 13 | 14) => Promise<void>;
-  handleGenerateAiComments: (targetFolderPaths?: string[]) => Promise<void>;
+  handleGenerateAiComments: (
+    targetFolderPaths?: string[],
+    options?: GenerateSpckAiOptions
+  ) => Promise<GenerateSpckAiSummary | void>;
   handleApproveAndUpload: (
     targetStudentIds: string[],
     autoUploadAfterApprove?: boolean,
@@ -3974,7 +3981,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     generatedDemoSheetUrl,
   ]);
 
-  const handleGenerateSession14EvalAi = async (targetStudentIds?: string[]) => {
+  const handleGenerateSession14EvalAi = async (
+    targetStudentIds?: string[],
+    options?: GenerateSession14EvalAiOptions
+  ): Promise<GenerateSession14EvalAiSummary | void> => {
     if (!selectedClassId) return;
     const reqClassId = String(selectedClassId).trim().toUpperCase();
     const g = globalThis as any;
@@ -4009,17 +4019,78 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       return prev;
     });
 
-    const listToGen =
+    const allTargeted =
       targetStudentIds && targetStudentIds.length > 0
         ? liveStartList.filter((e) => targetStudentIds.includes(e.studentId))
         : liveStartList.filter(
             (e) =>
               activeStudentIdSet.size === 0 || activeStudentIdSet.has(e.studentId)
           );
-    if (listToGen.length === 0) return;
+    if (allTargeted.length === 0) return;
+
+    const isEvalLocked = (e: Session14EvalItemUI) =>
+      e.status === "APPROVED" || e.status === "VERIFIED";
+    const lockedEvals = allTargeted.filter(isEvalLocked);
+    const unlockedEvals = allTargeted.filter((e) => !isEvalLocked(e));
+
+    let effectiveAllowOverwriteVerified = false;
+    let listToGen = allTargeted;
+    let preSkippedVerifiedEvals: Session14EvalItemUI[] = [];
+
+    const buildAllLockedEvalSummary = (): GenerateSession14EvalAiSummary => {
+      const bannerText = `Tất cả ${lockedEvals.length}/${allTargeted.length} học viên đã có Thư tổng kết Buổi 14 ở trạng thái Đã duyệt hoặc Đã nộp lên LMS — đã giữ nguyên không ghi đè.`;
+      if (!options?.silentBanner) {
+        setBannerMessage({ type: "warning", text: bannerText });
+      }
+      return {
+        totalTargeted: allTargeted.length,
+        okCount: 0,
+        skippedVerifiedCount: lockedEvals.length,
+        conflictCount: 0,
+        insufficientCount: 0,
+        errorCount: 0,
+        bannerType: "warning",
+        bannerText,
+        abortedAllVerified: true,
+      };
+    };
+
+    if (options?.allowOverwriteVerified !== undefined) {
+      effectiveAllowOverwriteVerified = Boolean(options.allowOverwriteVerified);
+      if (!effectiveAllowOverwriteVerified) {
+        if (unlockedEvals.length === 0) {
+          return buildAllLockedEvalSummary();
+        }
+        listToGen = unlockedEvals;
+        preSkippedVerifiedEvals = lockedEvals;
+      }
+    } else if (
+      lockedEvals.length > 0 &&
+      !options?.skipConfirm &&
+      typeof window !== "undefined"
+    ) {
+      const confirmMsg =
+        unlockedEvals.length === 0
+          ? `Tất cả ${lockedEvals.length}/${allTargeted.length} học viên đã có Thư tổng kết Buổi 14 ở trạng thái Đã duyệt hoặc Đã nộp lên LMS.\n\n• Bấm OK để AI soạn lại và chuyển về "Chờ duyệt" để kiểm tra trước khi nộp lại.\n• Bấm Hủy để giữ nguyên toàn bộ bản đã nộp.`
+          : `Có ${lockedEvals.length}/${allTargeted.length} học viên đã có Thư tổng kết Buổi 14 ở trạng thái Đã duyệt hoặc Đã nộp lên LMS.\n\n• Bấm OK để AI soạn lại cả ${allTargeted.length} học viên (các bản đã nộp sẽ chuyển về "Chờ duyệt").\n• Bấm Hủy để chỉ AI soạn cho ${unlockedEvals.length} học viên chưa duyệt/chưa nộp và giữ nguyên ${lockedEvals.length} bạn đã nộp.`;
+      const confirmed = window.confirm(confirmMsg);
+      if (confirmed) {
+        effectiveAllowOverwriteVerified = true;
+        listToGen = allTargeted;
+      } else {
+        effectiveAllowOverwriteVerified = false;
+        if (unlockedEvals.length === 0) {
+          return buildAllLockedEvalSummary();
+        }
+        listToGen = unlockedEvals;
+        preSkippedVerifiedEvals = lockedEvals;
+      }
+    }
 
     setGeneratingS14EvalAi(true);
-    setBannerMessage(null);
+    if (!options?.silentBanner) {
+      setBannerMessage(null);
+    }
     try {
       const spckRowMap = new Map(rows.map((r) => [r.assignedStudentId, r]));
       const payloadStudents = listToGen.map((ev) => {
@@ -4042,6 +4113,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           classId: reqClassId,
+          allowOverwriteVerified: effectiveAllowOverwriteVerified,
           students: payloadStudents,
         }),
       });
@@ -4054,18 +4126,26 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         return;
       }
       if (!data.success) {
+        const errText = data.error || "Lỗi khi AI soạn Thư tổng kết Buổi 14.";
         for (const ev of listToGen) {
-          setStudentToolError(
-            ev.studentId,
-            "s14_ai",
-            data.error || "Lỗi khi AI soạn Thư tổng kết Buổi 14."
-          );
+          setStudentToolError(ev.studentId, "s14_ai", errText);
         }
-        setBannerMessage({
-          type: "error",
-          text: data.error || "Lỗi khi AI soạn Thư tổng kết Buổi 14.",
-        });
-        return;
+        if (!options?.silentBanner) {
+          setBannerMessage({
+            type: "error",
+            text: errText,
+          });
+        }
+        return {
+          totalTargeted: allTargeted.length,
+          okCount: 0,
+          skippedVerifiedCount: preSkippedVerifiedEvals.length,
+          conflictCount: 0,
+          insufficientCount: 0,
+          errorCount: listToGen.length,
+          bannerType: "error",
+          bannerText: errText,
+        };
       }
       if (Array.isArray(data.records)) {
         const validRecords = enrichEvalRecordsWithAwards(
@@ -4134,7 +4214,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       if (Array.isArray(data.results)) {
         for (const r of data.results) {
           if (!r?.studentId) continue;
-          if (r.status === "SUCCESS") {
+          if (r.status === "SUCCESS" || r.skippedBecauseVerified) {
             setStudentToolError(r.studentId, "s14_ai", null);
           } else {
             setStudentToolError(
@@ -4150,22 +4230,125 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           autoShowBox: true,
         });
       }
-      const okCount = (data.results || []).filter(
+      const resultsArr = Array.isArray(data.results) ? data.results : [];
+      const okCount = resultsArr.filter(
         (r: any) => r.status === "SUCCESS"
       ).length;
-      setBannerMessage({
-        type: okCount > 0 ? "success" : "warning",
-        text: `AI đã soạn xong Thư tổng kết 3 phần (Learned / Suggestions / Future Direction) cho ${okCount}/${listToGen.length} học viên!`,
-      });
+      const apiSkippedVerifiedItems = resultsArr.filter(
+        (r: any) => r.status === "CONFLICT" && Boolean(r.skippedBecauseVerified)
+      );
+      const conflictItems = resultsArr.filter(
+        (r: any) => r.status === "CONFLICT" && !r.skippedBecauseVerified
+      );
+      const insufficientItems = resultsArr.filter(
+        (r: any) => r.status === "INSUFFICIENT_INFO"
+      );
+      const errorItems = resultsArr.filter((r: any) => r.status === "ERROR");
+      const totalSkippedVerifiedCount =
+        preSkippedVerifiedEvals.length + apiSkippedVerifiedItems.length;
+      const skippedVerifiedNames = [
+        ...preSkippedVerifiedEvals.map((e) => e.fullName || e.studentId),
+        ...apiSkippedVerifiedItems.map((it: any) => it.fullName || it.studentId),
+      ];
+
+      let bannerType: "success" | "warning" | "error" = "success";
+      let bannerText = "";
+
+      if (
+        okCount >= allTargeted.length &&
+        totalSkippedVerifiedCount === 0 &&
+        conflictItems.length === 0 &&
+        insufficientItems.length === 0 &&
+        errorItems.length === 0
+      ) {
+        bannerType = "success";
+        bannerText = `AI đã soạn xong Thư tổng kết 3 phần (Learned / Suggestions / Future Direction) cho ${okCount}/${allTargeted.length} học viên!`;
+      } else {
+        const detailParts: string[] = [];
+        if (totalSkippedVerifiedCount > 0) {
+          detailParts.push(
+            `giữ nguyên ${totalSkippedVerifiedCount} học viên đã duyệt/nộp LMS${
+              skippedVerifiedNames.length > 0 && skippedVerifiedNames.length <= 4
+                ? ` (${skippedVerifiedNames.join(", ")})`
+                : ""
+            }`
+          );
+        }
+        if (conflictItems.length > 0) {
+          detailParts.push(
+            `${conflictItems.length} học viên bị xung đột chỉnh sửa đồng thời (${conflictItems
+              .map((it: any) => it.fullName || it.studentId)
+              .join(", ")})`
+          );
+        }
+        if (insufficientItems.length > 0) {
+          detailParts.push(
+            `${insufficientItems.length} học viên chưa đủ dữ liệu (${insufficientItems
+              .map((it: any) => it.fullName || it.studentId)
+              .join(", ")})`
+          );
+        }
+        if (errorItems.length > 0) {
+          detailParts.push(
+            `${errorItems.length} học viên lỗi AI (${errorItems
+              .map(
+                (it: any) =>
+                  `${it.fullName || it.studentId}: ${it.errorMessage || "Lỗi"}`
+              )
+              .join("; ")})`
+          );
+        }
+        if (detailParts.length === 0) {
+          detailParts.push("chưa có Thư tổng kết mới nào được tạo");
+        }
+        bannerType =
+          errorItems.length > 0 && okCount === 0
+            ? "error"
+            : okCount > 0 || totalSkippedVerifiedCount > 0
+            ? "warning"
+            : "error";
+        bannerText = `AI đã soạn Thư tổng kết 3 phần cho ${okCount}/${allTargeted.length} học viên — ${detailParts.join(
+          " | "
+        )}.`;
+      }
+
+      if (!options?.silentBanner) {
+        setBannerMessage({
+          type: bannerType,
+          text: bannerText,
+        });
+      }
+      return {
+        totalTargeted: allTargeted.length,
+        okCount,
+        skippedVerifiedCount: totalSkippedVerifiedCount,
+        conflictCount: conflictItems.length,
+        insufficientCount: insufficientItems.length,
+        errorCount: errorItems.length,
+        bannerType,
+        bannerText,
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       for (const ev of listToGen) {
         setStudentToolError(ev.studentId, "s14_ai", msg);
       }
-      setBannerMessage({
-        type: "error",
-        text: msg,
-      });
+      if (!options?.silentBanner) {
+        setBannerMessage({
+          type: "error",
+          text: msg,
+        });
+      }
+      return {
+        totalTargeted: allTargeted.length,
+        okCount: 0,
+        skippedVerifiedCount: preSkippedVerifiedEvals.length,
+        conflictCount: 0,
+        insufficientCount: 0,
+        errorCount: listToGen.length,
+        bannerType: "error",
+        bannerText: msg,
+      };
     } finally {
       setGeneratingS14EvalAi(false);
     }
@@ -5407,8 +5590,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     return ytRes;
   };
 
-  const handleGenerateAiComments = async (targetFolderPaths?: string[]) => {
-    await baseHandleGenerateAiComments(targetFolderPaths);
+  const handleGenerateAiComments = async (
+    targetFolderPaths?: string[],
+    options?: GenerateSpckAiOptions
+  ): Promise<GenerateSpckAiSummary | void> => {
+    return await baseHandleGenerateAiComments(targetFolderPaths, options);
   };
 
   const handleApproveAndUpload = async (
@@ -5425,23 +5611,166 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   const handleGenerateSession14AllAi = async (targetStudentIds?: string[]) => {
     if (!selectedClassId) return;
-    if (!isSpckExemptClass && rows.length > 0) {
-      const targetFolders =
-        targetStudentIds && targetStudentIds.length > 0
-          ? rows
-              .filter(
-                (r) =>
-                  r.assignedStudentId &&
-                  targetStudentIds.includes(r.assignedStudentId)
-              )
-              .map((r) => r.folderPath)
-              .filter(Boolean)
-          : undefined;
-      await handleGenerateAiComments(
-        targetFolders && targetFolders.length > 0 ? targetFolders : undefined
+    const reqClassId = String(selectedClassId).trim().toUpperCase();
+    const isStaleClassNow = () => {
+      const activeNow = String(getActiveUiClassId?.() || "").trim().toUpperCase();
+      return Boolean(activeNow && activeNow !== reqClassId);
+    };
+    const willConsiderSpck = !isSpckExemptClass && rows.length > 0;
+    const targetedSpckRows = willConsiderSpck
+      ? rows.filter(
+          (r) =>
+            r.assignedStudentId &&
+            (!targetStudentIds ||
+              targetStudentIds.length === 0 ||
+              targetStudentIds.includes(r.assignedStudentId))
+        )
+      : [];
+    const targetFolders =
+      targetStudentIds && targetStudentIds.length > 0
+        ? targetedSpckRows.map((r) => r.folderPath).filter(Boolean)
+        : undefined;
+
+    const targetedEvals =
+      targetStudentIds && targetStudentIds.length > 0
+        ? session14Evals.filter((e) => targetStudentIds.includes(e.studentId))
+        : session14Evals.filter(
+            (e) =>
+              activeStudentIdSet.size === 0 || activeStudentIdSet.has(e.studentId)
+          );
+
+    const lockedSpckRows = targetedSpckRows.filter(
+      (r) => r.status === "APPROVED" || r.status === "VERIFIED"
+    );
+    const savingSpckRows = targetedSpckRows.filter((r) => r.status === "SAVING");
+    const unlockedSpckRows = targetedSpckRows.filter(
+      (r) =>
+        r.status !== "APPROVED" &&
+        r.status !== "VERIFIED" &&
+        r.status !== "SAVING"
+    );
+    const lockedEvals = targetedEvals.filter(
+      (e) => e.status === "APPROVED" || e.status === "VERIFIED"
+    );
+    const unlockedEvals = targetedEvals.filter(
+      (e) => e.status !== "APPROVED" && e.status !== "VERIFIED"
+    );
+
+    const hasAnyLocked = lockedSpckRows.length > 0 || lockedEvals.length > 0;
+    const hasAnyUnlocked =
+      unlockedSpckRows.length > 0 || unlockedEvals.length > 0;
+
+    let allowOverwriteVerified = false;
+    if (hasAnyLocked && typeof window !== "undefined") {
+      const lockedParts: string[] = [];
+      if (lockedSpckRows.length > 0) {
+        lockedParts.push(
+          `${lockedSpckRows.length}/${targetedSpckRows.length} nhận xét SPCK Buổi 14`
+        );
+      }
+      if (lockedEvals.length > 0) {
+        lockedParts.push(
+          `${lockedEvals.length}/${targetedEvals.length} Thư tổng kết 3 phần`
+        );
+      }
+      const unlockedParts: string[] = [];
+      if (unlockedSpckRows.length > 0) {
+        unlockedParts.push(`${unlockedSpckRows.length} nhận xét SPCK`);
+      }
+      if (unlockedEvals.length > 0) {
+        unlockedParts.push(`${unlockedEvals.length} Thư tổng kết`);
+      }
+      const confirmMsg = !hasAnyUnlocked
+        ? savingSpckRows.length > 0
+          ? `Hiện có ${lockedParts.join(" và ")} ở trạng thái Đã duyệt/Đã nộp lên LMS (và ${savingSpckRows.length} học viên đang lưu lên LMS sẽ tự động giữ nguyên).\n\n• Bấm OK để AI soạn lại các bản đã duyệt/đã nộp và chuyển về "Chờ duyệt".\n• Bấm Hủy để giữ nguyên toàn bộ.`
+          : `Toàn bộ học viên đã có bản Đã duyệt hoặc Đã nộp lên LMS (${lockedParts.join(
+              " và "
+            )}).\n\n• Bấm OK để AI soạn lại toàn bộ và chuyển về "Chờ duyệt" để bạn kiểm tra trước khi nộp lại.\n• Bấm Hủy để giữ nguyên toàn bộ bản đã nộp.`
+        : `Hiện có ${lockedParts.join(
+            " và "
+          )} đang ở trạng thái Đã duyệt hoặc Đã nộp lên LMS${
+            savingSpckRows.length > 0 ? ` (${savingSpckRows.length} học viên đang lưu lên LMS)` : ""
+          }.\n\n• Bấm OK để AI soạn lại TẤT CẢ (các bản đã nộp sẽ chuyển về "Chờ duyệt").\n• Bấm Hủy để chỉ AI soạn cho phần chưa duyệt/chưa nộp (${unlockedParts.join(
+            " và "
+          )}) và giữ nguyên các bản đã nộp.`;
+
+      allowOverwriteVerified = window.confirm(confirmMsg);
+
+      if (!allowOverwriteVerified && !hasAnyUnlocked) {
+        const extraSaving =
+          savingSpckRows.length > 0
+            ? ` (${savingSpckRows.length} học viên đang lưu lên LMS)`
+            : "";
+        setBannerMessage({
+          type: "warning",
+          text: `Đã giữ nguyên toàn bộ bản đã duyệt/nộp lên LMS (${lockedParts.join(
+            " • "
+          )})${extraSaving}. Nếu muốn AI soạn lại, bấm "2. AI Soạn nhận xét" và chọn OK khi được hỏi xác nhận.`,
+        });
+        setShowSession14SummaryBox(true);
+        return;
+      }
+    }
+
+    const shouldRunSpck =
+      targetedSpckRows.length > 0 &&
+      (!targetStudentIds ||
+        targetStudentIds.length === 0 ||
+        (targetFolders && targetFolders.length > 0));
+    const shouldRunEval = targetedEvals.length > 0;
+    const combineBanners = shouldRunSpck && shouldRunEval;
+
+    if (combineBanners) {
+      setBannerMessage(null);
+    }
+
+    let spckSummary: GenerateSpckAiSummary | void = undefined;
+    if (shouldRunSpck) {
+      spckSummary = await handleGenerateAiComments(
+        targetFolders && targetFolders.length > 0 ? targetFolders : undefined,
+        {
+          allowOverwriteVerified,
+          skipConfirm: true,
+          silentBanner: combineBanners,
+        }
       );
     }
-    await handleGenerateSession14EvalAi(targetStudentIds);
+
+    if (isStaleClassNow()) return;
+
+    let evalSummary: GenerateSession14EvalAiSummary | void = undefined;
+    if (shouldRunEval) {
+      evalSummary = await handleGenerateSession14EvalAi(targetStudentIds, {
+        allowOverwriteVerified,
+        skipConfirm: true,
+        silentBanner: combineBanners && Boolean(spckSummary),
+      });
+    }
+
+    if (isStaleClassNow()) return;
+
+    if (combineBanners && spckSummary && evalSummary) {
+      const combinedType: "success" | "warning" | "error" =
+        spckSummary.bannerType === "error" || evalSummary.bannerType === "error"
+          ? "error"
+          : spckSummary.bannerType === "warning" ||
+            evalSummary.bannerType === "warning"
+          ? "warning"
+          : "success";
+      const combinedText =
+        combinedType === "success"
+          ? `Đã hoàn tất AI soạn nhận xét Buổi 14: SPCK (${spckSummary.successCount}/${spckSummary.totalTargeted} HV) và Thư tổng kết 3 phần (${evalSummary.okCount}/${evalSummary.totalTargeted} HV).`
+          : `[SPCK] ${spckSummary.bannerText} || [Thư 3 phần] ${evalSummary.bannerText}`;
+      setBannerMessage({
+        type: combinedType,
+        text: combinedText,
+      });
+    } else if (combineBanners && spckSummary && !evalSummary) {
+      setBannerMessage({
+        type: spckSummary.bannerType,
+        text: spckSummary.bannerText,
+      });
+    }
     setShowSession14SummaryBox(true);
   };
 

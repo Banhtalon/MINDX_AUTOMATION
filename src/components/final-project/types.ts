@@ -443,3 +443,39 @@ export interface Session14ComboStatusUI {
   teachingProgressResult?: SpckTeachingProgressPushResultUI | null;
   reportCardResult?: SpckReportCardChainResultUI | null;
 }
+
+export interface GenerateSpckAiOptions {
+  allowOverwriteVerified?: boolean;
+  skipConfirm?: boolean;
+  silentBanner?: boolean;
+}
+
+export interface GenerateSpckAiSummary {
+  totalTargeted: number;
+  successCount: number;
+  skippedVerifiedCount: number;
+  staleConflictCount: number;
+  insufficientCount: number;
+  failedCount: number;
+  bannerType: "success" | "warning" | "error";
+  bannerText: string;
+  abortedAllVerified?: boolean;
+}
+
+export interface GenerateSession14EvalAiOptions {
+  allowOverwriteVerified?: boolean;
+  skipConfirm?: boolean;
+  silentBanner?: boolean;
+}
+
+export interface GenerateSession14EvalAiSummary {
+  totalTargeted: number;
+  okCount: number;
+  skippedVerifiedCount: number;
+  conflictCount: number;
+  insufficientCount: number;
+  errorCount: number;
+  bannerType: "success" | "warning" | "error";
+  bannerText: string;
+  abortedAllVerified?: boolean;
+}

@@ -13,6 +13,8 @@ import {
 } from "@/components/final-project";
 import type {
   ClassOption,
+  GenerateSpckAiOptions,
+  GenerateSpckAiSummary,
   GxGamesAuthStatusUI,
   RelatedLinkItem,
   ScannedFolderUIItem,
@@ -1291,23 +1293,129 @@ export default function FinalProjectPage() {
     }
   };
 
-  const handleGenerateAiComments = async (targetFolderPaths?: string[]) => {
-    const targetRows = rows.filter(
+  const handleGenerateAiComments = async (
+    targetFolderPaths?: string[],
+    options?: GenerateSpckAiOptions
+  ): Promise<GenerateSpckAiSummary | void> => {
+    const allTargetRows = rows.filter(
       (r) =>
         r.assignedStudentId &&
         (!targetFolderPaths || targetFolderPaths.includes(r.folderPath))
     );
 
-    if (targetRows.length === 0) {
-      setBannerMessage({
-        type: "warning",
-        text: "Chưa có học viên nào được gán studentId để AI soạn nhận xét cuối khóa.",
-      });
-      return;
+    if (allTargetRows.length === 0) {
+      const bannerText =
+        "Chưa có học viên nào được gán studentId để AI soạn nhận xét cuối khóa.";
+      if (!options?.silentBanner) {
+        setBannerMessage({ type: "warning", text: bannerText });
+      }
+      return {
+        totalTargeted: 0,
+        successCount: 0,
+        skippedVerifiedCount: 0,
+        staleConflictCount: 0,
+        insufficientCount: 0,
+        failedCount: 0,
+        bannerType: "warning",
+        bannerText,
+      };
     }
 
     const requestClassId = selectedClassId;
     const requestSessionNum = selectedSessionNumber;
+    const safeStudentsList: StudentOption[] =
+      typeof students !== "undefined" && Array.isArray(students) ? students : [];
+    const studentNameById = new Map(
+      safeStudentsList.map((s) => [s.studentId, s.fullName])
+    );
+    const getRowDisplayName = (r: ScannedFolderUIItem) =>
+      studentNameById.get(r.assignedStudentId) || r.folderName || r.assignedStudentId;
+
+    const isRowLockedVerified = (r: ScannedFolderUIItem) =>
+      r.status === "APPROVED" || r.status === "VERIFIED";
+    const isRowSaving = (r: ScannedFolderUIItem) => r.status === "SAVING";
+    const lockedRows = allTargetRows.filter(isRowLockedVerified);
+    const savingRows = allTargetRows.filter(isRowSaving);
+    const unlockedRows = allTargetRows.filter(
+      (r) => !isRowLockedVerified(r) && !isRowSaving(r)
+    );
+
+    let effectiveAllowOverwriteVerified = false;
+    let targetRows = allTargetRows;
+    let preSkippedVerifiedRows: ScannedFolderUIItem[] = [];
+    let preSkippedSavingRows: ScannedFolderUIItem[] = [];
+
+    const buildAllLockedAbortedSummary = (): GenerateSpckAiSummary => {
+      const parts: string[] = [];
+      if (lockedRows.length > 0) {
+        parts.push(
+          `${lockedRows.length}/${allTargetRows.length} học viên đã duyệt hoặc đã nộp lên LMS (giữ nguyên không ghi đè)`
+        );
+      }
+      if (savingRows.length > 0) {
+        parts.push(`${savingRows.length} học viên đang lưu/nộp lên LMS`);
+      }
+      const bannerText = `Không gọi AI cho nhận xét SPCK Buổi ${requestSessionNum}: ${parts.join(
+        " | "
+      )}.`;
+      if (!options?.silentBanner) {
+        setBannerMessage({ type: "warning", text: bannerText });
+      }
+      return {
+        totalTargeted: allTargetRows.length,
+        successCount: 0,
+        skippedVerifiedCount: lockedRows.length,
+        staleConflictCount: savingRows.length,
+        insufficientCount: 0,
+        failedCount: 0,
+        bannerType: "warning",
+        bannerText,
+        abortedAllVerified: true,
+      };
+    };
+
+    if (options?.allowOverwriteVerified !== undefined) {
+      effectiveAllowOverwriteVerified = Boolean(options.allowOverwriteVerified);
+      if (!effectiveAllowOverwriteVerified) {
+        if (unlockedRows.length === 0) {
+          return buildAllLockedAbortedSummary();
+        }
+        targetRows = unlockedRows;
+        preSkippedVerifiedRows = lockedRows;
+        preSkippedSavingRows = savingRows;
+      }
+    } else if (
+      lockedRows.length > 0 &&
+      !options?.skipConfirm &&
+      typeof window !== "undefined"
+    ) {
+      const confirmMsg =
+        unlockedRows.length === 0
+          ? savingRows.length > 0
+            ? `Có ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt/Đã nộp lên LMS (và ${savingRows.length} học viên đang lưu lên LMS sẽ tự động giữ nguyên).\n\n• Bấm OK để AI soạn lại ${lockedRows.length} học viên đã duyệt/đã nộp và chuyển về "Chờ duyệt".\n• Bấm Hủy để giữ nguyên toàn bộ.`
+            : `Tất cả ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS.\n\n• Bấm OK để AI soạn lại và chuyển về "Chờ duyệt" để kiểm tra trước khi nộp lại.\n• Bấm Hủy để giữ nguyên toàn bộ bản đã nộp.`
+          : `Có ${lockedRows.length}/${allTargetRows.length} học viên đã có nhận xét SPCK Buổi ${requestSessionNum} ở trạng thái Đã duyệt hoặc Đã nộp lên LMS${
+              savingRows.length > 0 ? ` (${savingRows.length} học viên đang lưu lên LMS)` : ""
+            }.\n\n• Bấm OK để AI soạn lại ${
+              lockedRows.length + unlockedRows.length
+            } học viên (các bản đã nộp sẽ chuyển về "Chờ duyệt").\n• Bấm Hủy để chỉ AI soạn cho ${
+              unlockedRows.length
+            } học viên chưa duyệt/chưa nộp và giữ nguyên ${lockedRows.length} bạn đã nộp.`;
+      const confirmed = window.confirm(confirmMsg);
+      if (confirmed) {
+        effectiveAllowOverwriteVerified = true;
+        targetRows = allTargetRows;
+      } else {
+        effectiveAllowOverwriteVerified = false;
+        if (unlockedRows.length === 0) {
+          return buildAllLockedAbortedSummary();
+        }
+        targetRows = unlockedRows;
+        preSkippedVerifiedRows = lockedRows;
+        preSkippedSavingRows = savingRows;
+      }
+    }
+
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
@@ -1355,7 +1463,9 @@ export default function FinalProjectPage() {
         : ((globalThis as any).__spckLatestKnownDraftVersionByRow ||= new Map());
 
     setGeneratingAi(true);
-    setBannerMessage(null);
+    if (!options?.silentBanner) {
+      setBannerMessage(null);
+    }
     try {
       const hadInFlightSaves = _inFlightMap.size > 0;
       if (hadInFlightSaves) {
@@ -1392,6 +1502,7 @@ export default function FinalProjectPage() {
         body: JSON.stringify({
           classId: requestClassId,
           sessionNumber: requestSessionNum,
+          allowOverwriteVerified: effectiveAllowOverwriteVerified,
           students: payloadStudents,
         }),
       });
@@ -1400,11 +1511,23 @@ export default function FinalProjectPage() {
         return;
       }
       if (!data.success) {
-        setBannerMessage({
-          type: "error",
-          text: data.error || "Lỗi khi gọi AI soạn nhận xét cuối khóa.",
-        });
-        return;
+        const errText = data.error || "Lỗi khi gọi AI soạn nhận xét cuối khóa.";
+        if (!options?.silentBanner) {
+          setBannerMessage({
+            type: "error",
+            text: errText,
+          });
+        }
+        return {
+          totalTargeted: allTargetRows.length,
+          successCount: 0,
+          skippedVerifiedCount: preSkippedVerifiedRows.length,
+          staleConflictCount: preSkippedSavingRows.length,
+          insufficientCount: 0,
+          failedCount: targetRows.length,
+          bannerType: "error",
+          bannerText: errText,
+        };
       }
 
       const resultByStudent = new Map<string, any>(
@@ -1458,6 +1581,9 @@ export default function FinalProjectPage() {
               isDirty: true,
             };
           }
+          const keepLockedStatusOnNonWrite =
+            (gen.status === "FAILED" || gen.status === "INSUFFICIENT_INFO") &&
+            (row.status === "APPROVED" || row.status === "VERIFIED");
           return {
             ...row,
             projectTitle: updatedRec?.projectTitle || row.projectTitle,
@@ -1465,8 +1591,13 @@ export default function FinalProjectPage() {
               gen.status === "WAITING_APPROVAL"
                 ? gen.formattedTeacherComment
                 : row.teacherComment,
-            status: gen.status,
-            contentHash: "",
+            status: keepLockedStatusOnNonWrite ? row.status : gen.status,
+            contentHash:
+              gen.status === "WAITING_APPROVAL" ? "" : row.contentHash,
+            verifiedAt:
+              gen.status === "WAITING_APPROVAL"
+                ? updatedRec?.verifiedAt ?? null
+                : row.verifiedAt,
             errorMessage: gen.errorMessage || null,
             draftVersion: resolvedDraftVersion,
             sessionHistory: updatedRec?.sessionHistory || row.sessionHistory,
@@ -1489,22 +1620,48 @@ export default function FinalProjectPage() {
       const failedItems = generatedResults.filter(
         (item: any) => item.status === "FAILED"
       );
-      const staleItems = generatedResults.filter(
-        (item: any) => Boolean(item.staleIgnored)
+      const apiSkippedVerifiedItems = generatedResults.filter(
+        (item: any) => Boolean(item.staleIgnored) && Boolean(item.skippedBecauseVerified)
       );
+      const staleConflictItems = generatedResults.filter(
+        (item: any) => Boolean(item.staleIgnored) && !item.skippedBecauseVerified
+      );
+      const totalSkippedVerifiedCount =
+        preSkippedVerifiedRows.length + apiSkippedVerifiedItems.length;
+      const skippedVerifiedNames = [
+        ...preSkippedVerifiedRows.map(getRowDisplayName),
+        ...apiSkippedVerifiedItems.map((it: any) => it.fullName || it.studentId),
+      ];
+      const totalStaleConflictCount =
+        preSkippedSavingRows.length + staleConflictItems.length;
+      const staleConflictNames = [
+        ...preSkippedSavingRows.map(getRowDisplayName),
+        ...staleConflictItems.map((it: any) => it.fullName || it.studentId),
+      ];
+
+      let bannerType: "success" | "warning" | "error" = "success";
+      let bannerText = "";
 
       if (
         insufficientItems.length === 0 &&
         failedItems.length === 0 &&
-        staleItems.length === 0 &&
-        successCount >= targetRows.length
+        totalStaleConflictCount === 0 &&
+        totalSkippedVerifiedCount === 0 &&
+        successCount >= allTargetRows.length
       ) {
-        setBannerMessage({
-          type: "success",
-          text: `Đã hoàn tất AI soạn nhận xét Buổi ${requestSessionNum}${stageMeta.stageTitle ? ` (${stageMeta.stageTitle})` : ""} cho ${successCount}/${targetRows.length} học viên.`,
-        });
+        bannerType = "success";
+        bannerText = `Đã hoàn tất AI soạn nhận xét Buổi ${requestSessionNum}${stageMeta.stageTitle ? ` (${stageMeta.stageTitle})` : ""} cho ${successCount}/${allTargetRows.length} học viên.`;
       } else {
         const detailParts: string[] = [];
+        if (totalSkippedVerifiedCount > 0) {
+          detailParts.push(
+            `giữ nguyên ${totalSkippedVerifiedCount} học viên đã duyệt/nộp LMS${
+              skippedVerifiedNames.length > 0 && skippedVerifiedNames.length <= 4
+                ? ` (${skippedVerifiedNames.join(", ")})`
+                : ""
+            }`
+          );
+        }
         if (insufficientItems.length > 0) {
           detailParts.push(
             `${insufficientItems.length} học viên thiếu Quick Tags / Ghi chú (${insufficientItems
@@ -1519,25 +1676,61 @@ export default function FinalProjectPage() {
               .join("; ")})`
           );
         }
-        if (staleItems.length > 0) {
+        if (totalStaleConflictCount > 0) {
           detailParts.push(
-            `${staleItems.length} học viên đang có thao tác lưu khác (${staleItems
-              .map((it: any) => it.fullName || it.studentId)
-              .join(", ")})`
+            `${totalStaleConflictCount} học viên đang có thao tác lưu/xung đột khác (${staleConflictNames.join(
+              ", "
+            )})`
           );
         }
+        if (detailParts.length === 0) {
+          detailParts.push("chưa có nhận xét mới nào được tạo");
+        }
+        bannerType =
+          failedItems.length > 0 && successCount === 0
+            ? "error"
+            : successCount > 0 || totalSkippedVerifiedCount > 0
+            ? "warning"
+            : "error";
+        bannerText = `AI đã soạn ${successCount}/${allTargetRows.length} nhận xét SPCK Buổi ${requestSessionNum} — ${detailParts.join(
+          " | "
+        )}.`;
+      }
+
+      if (!options?.silentBanner) {
         setBannerMessage({
-          type: successCount > 0 ? "warning" : "error",
-          text: `AI đã soạn ${successCount}/${targetRows.length} nhận xét Buổi ${requestSessionNum}${
-            detailParts.length > 0 ? ` — ${detailParts.join(" | ")}` : ""
-          }.`,
+          type: bannerType,
+          text: bannerText,
         });
       }
+      return {
+        totalTargeted: allTargetRows.length,
+        successCount,
+        skippedVerifiedCount: totalSkippedVerifiedCount,
+        staleConflictCount: totalStaleConflictCount,
+        insufficientCount: insufficientItems.length,
+        failedCount: failedItems.length,
+        bannerType,
+        bannerText,
+      };
     } catch (err) {
-      setBannerMessage({
-        type: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      const errText = err instanceof Error ? err.message : String(err);
+      if (!options?.silentBanner) {
+        setBannerMessage({
+          type: "error",
+          text: errText,
+        });
+      }
+      return {
+        totalTargeted: allTargetRows.length,
+        successCount: 0,
+        skippedVerifiedCount: preSkippedVerifiedRows.length,
+        staleConflictCount: preSkippedSavingRows.length,
+        insufficientCount: 0,
+        failedCount: targetRows.length,
+        bannerType: "error",
+        bannerText: errText,
+      };
     } finally {
       setGeneratingAi(false);
     }

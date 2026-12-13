@@ -35,6 +35,7 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const classId = String(body?.classId || "").trim().toUpperCase();
+    const allowOverwriteVerified = body?.allowOverwriteVerified === true;
     const rawStudents: any[] = Array.isArray(body?.students) ? body.students : [];
 
     if (!classId || rawStudents.length === 0) {
@@ -90,6 +91,15 @@ export async function POST(req: Request) {
         stageInfo.sessionNumber,
         dbStu.fullName
       );
+      const initialDraftVersionBeforeRouteMutation = sessDraft.draftVersion;
+      const callerExpectedVersion =
+        typeof s?.expectedVersion === "number" && Number.isFinite(s.expectedVersion)
+          ? Number(s.expectedVersion)
+          : undefined;
+      const isCallerVersionStale =
+        callerExpectedVersion !== undefined &&
+        callerExpectedVersion > 0 &&
+        callerExpectedVersion !== initialDraftVersionBeforeRouteMutation;
       const dbSpck = spckUploadRepo.findOne(classId, studentId);
       const effectiveFolderPath = String(
         s?.localFolderPath || sessDraft.localFolderPath || dbSpck?.localFolderPath || ""
@@ -154,7 +164,7 @@ export async function POST(req: Request) {
             );
             resolvedProjectTitle = upgradedSessionTitle;
             if (
-              !sessDraft.lastVerifiedAt &&
+              !isCallerVersionStale &&
               sessDraft.draftStatus !== "APPROVED" &&
               sessDraft.draftStatus !== "VERIFIED" &&
               sessDraft.draftStatus !== "SAVING"
@@ -262,7 +272,7 @@ export async function POST(req: Request) {
         if (nextTags.length > resolvedQuickTags.length) {
           resolvedQuickTags = nextTags;
           if (
-            !sessDraft.lastVerifiedAt &&
+            !isCallerVersionStale &&
             sessDraft.draftStatus !== "APPROVED" &&
             sessDraft.draftStatus !== "VERIFIED" &&
             sessDraft.draftStatus !== "SAVING"
@@ -280,14 +290,12 @@ export async function POST(req: Request) {
         }
       }
 
-      const callerExpectedVersion =
-        typeof s?.expectedVersion === "number" && Number.isFinite(s.expectedVersion)
-          ? s.expectedVersion
-          : undefined;
       // If we just upgraded title/tags on an unapproved draft AND caller's expectedVersion matched prior version,
       // align expectedVersion with the updated draftVersion so SpckCommentGenerator doesn't trigger a false self-conflict!
       const effectiveExpectedVersion =
-        didMutateUnapprovedDraft && callerExpectedVersion !== undefined
+        didMutateUnapprovedDraft &&
+        callerExpectedVersion !== undefined &&
+        callerExpectedVersion === initialDraftVersionBeforeRouteMutation
           ? sessDraft.draftVersion
           : callerExpectedVersion;
 
@@ -325,6 +333,7 @@ export async function POST(req: Request) {
         classId,
         sessionNumber: stageInfo.sessionNumber,
         courseName: body?.courseName || classId,
+        allowOverwriteVerified,
       },
       inputs
     );

@@ -4247,8 +4247,26 @@ export const spckSessionRepo = {
       }
     }
 
+    if (
+      nextDraftStatus !== "APPROVED" &&
+      nextDraftStatus !== "VERIFIED" &&
+      nextDraftStatus !== "SAVING"
+    ) {
+      nextApprovedHash = "";
+      nextApprovedSnapshot = "{}";
+      nextApprovedAt = null;
+    }
+
+    const statusDemotedFromApprovedOrVerified =
+      (current.draftStatus === "VERIFIED" || current.draftStatus === "APPROVED") &&
+      nextDraftStatus !== "VERIFIED" &&
+      nextDraftStatus !== "APPROVED";
+
     const nextVersion =
-      contentChangedFromCurrent || contentChangedFromApproved || verifiedByteDrift
+      contentChangedFromCurrent ||
+      contentChangedFromApproved ||
+      verifiedByteDrift ||
+      statusDemotedFromApprovedOrVerified
         ? current.draftVersion + 1
         : current.draftVersion;
 
@@ -4360,6 +4378,15 @@ export const spckSessionRepo = {
         draftSeq: (shared?.draftSeq ?? 0) + 1,
         approvedSessionNumber: nextApprovedHash ? stageInfo.sessionNumber : null,
       });
+    } else if (!nextApprovedHash) {
+      db.prepare(
+        `UPDATE spck_uploads
+         SET contentHash = '',
+             approvedSessionNumber = NULL,
+             verifiedAt = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN NULL ELSE verifiedAt END,
+             status = CASE WHEN status IN ('APPROVED', 'VERIFIED') THEN 'WAITING_APPROVAL' ELSE status END
+         WHERE classId = ? AND studentId = ? AND approvedSessionNumber = ?`
+      ).run(params.classId, params.studentId, stageInfo.sessionNumber);
     }
 
     return {
@@ -6281,6 +6308,7 @@ export const session14EvalRepo = {
     awardRankGrade?: number | null;
     quickTags?: string[] | string;
     teacherNote?: string;
+    forceDemote?: boolean;
   }): {
     success: boolean;
     conflict?: boolean;
@@ -6468,16 +6496,28 @@ export const session14EvalRepo = {
       if (current.status === "APPROVED" || current.status === "VERIFIED") {
         nextStatus = "WAITING_APPROVAL";
         nextHash = "";
+        nextVerifiedAt = null;
       } else if (current.status === "DRAFT" && hasAnyText) {
         nextStatus = "WAITING_APPROVAL";
       } else if (current.status === "FAILED") {
         nextStatus = "WAITING_APPROVAL";
       }
+    } else if (
+      params.forceDemote &&
+      (current.status === "APPROVED" || current.status === "VERIFIED")
+    ) {
+      nextStatus = "WAITING_APPROVAL";
+      nextHash = "";
+      nextVerifiedAt = null;
     }
 
-    const nextVersion = contentChangedFromCurrent
-      ? current.draftVersion + 1
-      : current.draftVersion;
+    const statusDemoted =
+      (current.status === "APPROVED" || current.status === "VERIFIED") &&
+      nextStatus === "WAITING_APPROVAL";
+    const nextVersion =
+      contentChangedFromCurrent || statusDemoted
+        ? current.draftVersion + 1
+        : current.draftVersion;
 
     if (
       current.status === "VERIFIED" &&

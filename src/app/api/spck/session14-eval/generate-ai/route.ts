@@ -14,6 +14,7 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const classId = String(body?.classId || "").trim().toUpperCase();
+    const allowOverwriteVerified = body?.allowOverwriteVerified === true;
     const activeRoster = studentRepo
       .findByClass(classId, false)
       .filter((s) => Number(s.isActive ?? 1) !== 0);
@@ -68,7 +69,9 @@ export async function POST(req: Request) {
       });
     }
 
-    const results = await Session14CourseSummaryGenerator.generateBatch(classId, inputs);
+    const results = await Session14CourseSummaryGenerator.generateBatch(classId, inputs, {
+      allowOverwriteVerified,
+    });
     const records = buildEnrichedSession14EvalList(classId);
     const { classSummary, rankings } = getEffectiveClassSession14Summary(classId);
 
