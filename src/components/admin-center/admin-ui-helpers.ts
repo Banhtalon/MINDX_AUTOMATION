@@ -44,6 +44,9 @@ export function hasCodingBtvnIssue(cls: AdminClassRowDto): boolean {
 
 export function hasSpckAuditIssue(cls: AdminClassRowDto): boolean {
   if (!cls.spckAudit.applicable) return false;
+  if (cls.spckAudit.dataUnavailable) {
+    return cls.spckAudit.session14FinalEval.missingEvalStudents.length > 0;
+  }
   return (
     cls.spckAudit.totalMissingUploads > 0 ||
     cls.spckAudit.totalMissingMediaOrLinks > 0 ||

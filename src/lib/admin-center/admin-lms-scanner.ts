@@ -875,6 +875,98 @@ function extractBtvnLessonsFromGql(submissionGqlData: any): Array<{
     .filter((l) => l.id && !l.isCheckpoint);
 }
 
+function parseExplicitSlotIndex(slot: any): number | null {
+  if (!slot || slot.index === null || slot.index === undefined || slot.index === "") {
+    return null;
+  }
+  const n = Number(slot.index);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+export function detectOneBasedSlotIndex(slots: any[]): boolean {
+  if (!Array.isArray(slots) || slots.length === 0) return false;
+  const indices: number[] = [];
+  for (const s of slots) {
+    const idx = parseExplicitSlotIndex(s);
+    if (idx !== null) indices.push(idx);
+  }
+  if (indices.length === 0) return false;
+  if (indices.includes(0)) return false;
+  const maxIdx = Math.max(...indices);
+  const minIdx = Math.min(...indices);
+  if (maxIdx === 14) return true;
+  if (minIdx === 1) {
+    if (maxIdx === slots.length) return true;
+    let zeroPosMatches = 0;
+    let onePosMatches = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const idx = parseExplicitSlotIndex(slots[i]);
+      if (idx === i) zeroPosMatches++;
+      if (idx === i + 1) onePosMatches++;
+    }
+    if (onePosMatches > zeroPosMatches) return true;
+  }
+  return false;
+}
+
+export function resolveSlotSessionNumber(
+  slot: any,
+  arrayPos: number,
+  isOneBased: boolean
+): number {
+  const idx = parseExplicitSlotIndex(slot);
+  if (idx !== null) {
+    const sn = isOneBased ? idx : idx + 1;
+    if (sn >= 1) return sn;
+  }
+  return arrayPos + 1;
+}
+
+export function resolveSlotBySessionNumber(
+  slots: any[],
+  sessionNumber: number
+): any | null {
+  if (!Array.isArray(slots) || !Number.isInteger(sessionNumber) || sessionNumber <= 0) {
+    return null;
+  }
+  const isOneBased = detectOneBasedSlotIndex(slots);
+  const targetIdx = isOneBased ? sessionNumber : sessionNumber - 1;
+  const byIndex = slots.find((sl) => parseExplicitSlotIndex(sl) === targetIdx);
+  if (byIndex) return byIndex;
+
+  const pos = sessionNumber - 1;
+  if (pos >= 0 && pos < slots.length) {
+    const cand = slots[pos];
+    const candIdx = parseExplicitSlotIndex(cand);
+    if (candIdx === null || candIdx === targetIdx) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+export function resolveSingleSpckWorkSession(
+  work: any,
+  slotIdToSession: Map<string, 12 | 13 | 14>
+): 12 | 13 | 14 | null {
+  const wSid = String(work?.classSessionId || "").trim();
+  const mappedSn = wSid ? slotIdToSession.get(wSid) : undefined;
+  if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) {
+    return mappedSn;
+  }
+  const rawExplicit = work?.classSessionNumber;
+  if (rawExplicit !== null && rawExplicit !== undefined && String(rawExplicit).trim() !== "") {
+    const explicitSn = Number(rawExplicit);
+    if (
+      Number.isInteger(explicitSn) &&
+      (explicitSn === 12 || explicitSn === 13 || explicitSn === 14)
+    ) {
+      return explicitSn as 12 | 13 | 14;
+    }
+  }
+  return null;
+}
+
 export interface ComputeAdminClassAuditsInput {
   centerCode?: string;
   rawClassMeta: {
@@ -891,6 +983,8 @@ export interface ComputeAdminClassAuditsInput {
   submissionGqlData: any | null;
   studentWorks: any[];
   studentLetters?: any[];
+  worksError?: string;
+  spckMediaFieldsUnavailable?: boolean;
   teachingScheduleEntry?: TeachingScheduleClassEntry | null;
   teachingCheckRows?: TeachingCheckNhanXetEntry[];
   teachingDetail?: TeachingPerClassDetail | null;
@@ -963,7 +1057,9 @@ export function computeAdminClassAudits(
     }
   }
 
+  const isOneBasedSlots = detectOneBasedSlotIndex(slots);
   let latestOccurredIdx = -1;
+  let latestOccurredSessionNumber = 0;
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
     const attArr: any[] = Array.isArray(s?.studentAttendance)
@@ -980,30 +1076,40 @@ export function computeAdminClassAudits(
       input.teachingScheduleEntry?.timeSlot
     );
     if (hasAttendanceActivity || slotDatePassed || stripHtmlPlain(s?.summary).length > 0) {
-      latestOccurredIdx = i;
+      const slotSn = resolveSlotSessionNumber(s, i, isOneBasedSlots);
+      if (slotSn >= latestOccurredSessionNumber) {
+        latestOccurredSessionNumber = slotSn;
+        latestOccurredIdx = i;
+      }
     }
   }
 
   const teachingSessNum = Number(input.teachingScheduleEntry?.sessionNumber || 0);
   const isFinishedStatusInitial = /finish|completed|done/i.test(status);
+  const maxSlotSessionNumber = slots.reduce(
+    (mx, s, idx) => Math.max(mx, resolveSlotSessionNumber(s, idx, isOneBasedSlots)),
+    slots.length
+  );
   const occurredSessionNumber =
-    latestOccurredIdx >= 0
-      ? latestOccurredIdx + 1
+    latestOccurredSessionNumber > 0
+      ? latestOccurredSessionNumber
       : isFinishedStatusInitial
-      ? slots.length
+      ? maxSlotSessionNumber
       : 0;
   // Separate actual occurred LMS session from upcoming Teaching schedule so future CP1/CP2/DEMO schedule does NOT inflate alerts!
   const currentSessionNumber =
     slots.length > 0 ? occurredSessionNumber : teachingSessNum;
-  const evalSlotIdx =
+  const evalSlot =
     latestOccurredIdx >= 0
-      ? latestOccurredIdx
-      : currentSessionNumber > 0 && currentSessionNumber <= slots.length
-      ? currentSessionNumber - 1
-      : -1;
-  const evalSlot = evalSlotIdx >= 0 ? slots[evalSlotIdx] : null;
+      ? slots[latestOccurredIdx]
+      : currentSessionNumber > 0
+      ? resolveSlotBySessionNumber(slots, currentSessionNumber)
+      : null;
+  const evalSlotIdx = evalSlot ? slots.indexOf(evalSlot) : -1;
   const evaluatedSessionNumber =
-    evalSlotIdx >= 0 ? evalSlotIdx + 1 : currentSessionNumber;
+    latestOccurredSessionNumber > 0
+      ? latestOccurredSessionNumber
+      : currentSessionNumber;
   const evaluatedSessionDate =
     normalizeDateToIsoYmd(evalSlot?.date || evalSlot?.startTime) ||
     String(evalSlot?.date || "").trim();
@@ -1525,29 +1631,8 @@ export function computeAdminClassAudits(
   // Checkpoint Alert (Coding: Buổi 5, 9, 14; VEX Robotics: Buổi 4, 8, 14; LEGO ROB4/6: Buổi 5 & 9 check 7 sao năng lực, Buổi 14 Demo)
   let checkpointAlert: AdminWeeklyOpsSummary["checkpointAlert"] = null;
 
-  const findSlotForSessionNumber = (targetSession: number): any | null => {
-    const targetIdx = targetSession - 1;
-    const byIndex = slots.find(
-      (sl) =>
-        sl?.index !== null &&
-        sl?.index !== undefined &&
-        sl?.index !== "" &&
-        Number.isInteger(Number(sl.index)) &&
-        Number(sl.index) === targetIdx
-    );
-    if (byIndex) return byIndex;
-    if (targetIdx >= 0 && targetIdx < slots.length) {
-      const cand = slots[targetIdx];
-      const hasExplicitOtherIdx =
-        cand?.index !== null &&
-        cand?.index !== undefined &&
-        cand?.index !== "" &&
-        Number.isInteger(Number(cand.index)) &&
-        Number(cand.index) !== targetIdx;
-      if (!hasExplicitOtherIdx) return cand;
-    }
-    return null;
-  };
+  const findSlotForSessionNumber = (targetSession: number): any | null =>
+    resolveSlotBySessionNumber(slots, targetSession);
 
   const doesMakeupEntryMatchMilestone = (
     entry: TeachingHocBuEntry,
@@ -2037,15 +2122,26 @@ export function computeAdminClassAudits(
     (isLegoClass
       ? currentSessionNumber >= 13 || isFinishedClass
       : currentSessionNumber >= 12 || isFinishedClass);
-  const works = Array.isArray(input.studentWorks)
-    ? input.studentWorks.filter(
-        (w) => w?.isDeleted !== true && String(w?.isDeleted || "").toLowerCase() !== "true"
-      )
-    : [];
+  const cleanWorksError = input.worksError
+    ? redactSecrets(String(input.worksError).trim())
+    : "";
+  const spckDataUnavailable = Boolean(spckApplicable && cleanWorksError);
+  const spckMediaFieldsUnavailable = Boolean(
+    spckApplicable && !spckDataUnavailable && input.spckMediaFieldsUnavailable
+  );
+
+  const works =
+    !spckDataUnavailable && Array.isArray(input.studentWorks)
+      ? input.studentWorks.filter(
+          (w) =>
+            w?.isDeleted !== true &&
+            String(w?.isDeleted || "").toLowerCase() !== "true"
+        )
+      : [];
 
   const slotIdToSession = new Map<string, 12 | 13 | 14>();
   for (const sn of [12, 13, 14] as const) {
-    const slotObj = slots[sn - 1];
+    const slotObj = resolveSlotBySessionNumber(slots, sn);
     const sid = String(slotObj?._id || slotObj?.id || "").trim();
     if (sid) slotIdToSession.set(sid, sn);
   }
@@ -2110,165 +2206,190 @@ export function computeAdminClassAudits(
   };
 
   if (spckApplicable) {
-    if (isLegoClass) {
-      // LEGO ROB4/ROB6 (2A): Session 12 is a normal class (exempt), and Sessions 13-14 share 1 photo-only SPCK requirement
-      const clusterTargetSn: 13 | 14 =
-        currentSessionNumber >= 14 || isFinishedClass ? 14 : 13;
-      const clusterSlot = buildEmptySpckSlot(clusterTargetSn);
-      clusterSlot.sessionOccurred = true;
-      clusterSlot.isLegoCluster1314 = true;
-
-      const clusterWorks = works.filter((w) => {
-        const wSid = String(w?.classSessionId || "").trim();
-        const mappedSn = slotIdToSession.get(wSid);
-        if (mappedSn === 13 || mappedSn === 14) return true;
-        const explicitSn = Number(w?.classSessionNumber);
-        return explicitSn === 13 || explicitSn === 14;
-      });
-
-      const buildAttMapForSn = (sn: 13 | 14) => {
-        const byId = new Map<string, string>();
-        const byNorm = new Map<string, string>();
-        for (const att of slots[sn - 1]?.studentAttendance || []) {
-          const sid = String(att?.student?.id || att?.studentId || "").trim();
-          const sName = String(att?.student?.fullName || "").trim();
-          const tag = normalizeAttendanceTag(att?.status);
-          if (sid) byId.set(sid, tag);
-          if (sName) byNorm.set(normalizeVietnameseName(sName), tag);
-        }
-        return { byId, byNorm };
+    if (!spckDataUnavailable) {
+      // Deterministic single-session bucketing: every work contributes to AT MOST ONE session (P2.4)
+      const worksBySpckSession: Record<12 | 13 | 14, any[]> = {
+        12: [],
+        13: [],
+        14: [],
       };
-      const att13Map = buildAttMapForSn(13);
-      const att14Map = clusterTargetSn === 14 ? buildAttMapForSn(14) : null;
-
-      for (const stu of activeLmsStudents) {
-        const normStuName = normalizeVietnameseName(stu.fullName);
-        const tag13 = att13Map.byId.get(stu.id) || att13Map.byNorm.get(normStuName) || "UNMARKED";
-        const tag14 = att14Map
-          ? att14Map.byId.get(stu.id) || att14Map.byNorm.get(normStuName) || "UNMARKED"
-          : null;
-        const stuWorks = clusterWorks.filter(
-          (w) => String(w?.studentId || "").trim() === stu.id
-        );
-        const absentAllOccurred =
-          tag13 === "ABSENT" && (tag14 === null || tag14 === "ABSENT");
-        if (absentAllOccurred && stuWorks.length === 0) {
-          continue;
-        }
-
-        clusterSlot.requiredCount++;
-        if (stuWorks.length === 0) {
-          clusterSlot.missingUploadStudents.push(stu.fullName);
-          totalMissingUploads++;
-          continue;
-        }
-
-        clusterSlot.uploadedCount++;
-        const bestWork =
-          stuWorks.find(
-            (w) =>
-              doesWorkHaveImageOrLink(w) &&
-              stripHtmlPlain(
-                w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
-              ).length > 0
-          ) ||
-          stuWorks.find((w) => doesWorkHaveImageOrLink(w)) ||
-          stuWorks[0];
-
-        if (!doesWorkHaveImageOrLink(bestWork)) {
-          clusterSlot.missingImageOrLinkStudents.push(stu.fullName);
-          totalMissingMediaOrLinks++;
-        }
-
-        const spckComment = stripHtmlPlain(
-          bestWork?.latestData?.comment ||
-            bestWork?.latestData?.teacherComment ||
-            bestWork?.comment ||
-            ""
-        );
-        if (spckComment.length > 0) {
-          clusterSlot.commentedCount++;
-        } else {
-          clusterSlot.missingTeacherCommentStudents.push(stu.fullName);
-          totalMissingTeacherComments++;
+      for (const w of works) {
+        const resolvedSn = resolveSingleSpckWorkSession(w, slotIdToSession);
+        if (resolvedSn !== null) {
+          worksBySpckSession[resolvedSn].push(w);
         }
       }
 
-      spckSlots[String(clusterTargetSn) as "13" | "14"] = clusterSlot;
-    } else {
-      for (const sn of [12, 13, 14] as const) {
-        const slotIdx = sn - 1;
-        const slotObj = slots[slotIdx];
-        const slotWorks = works.filter((w) => {
-          const wSid = String(w?.classSessionId || "").trim();
-          const mappedSn = slotIdToSession.get(wSid);
-          if (mappedSn === sn) return true;
-          if (Number(w?.classSessionNumber) === sn) return true;
-          return false;
-        });
+      if (isLegoClass) {
+        // LEGO ROB4/ROB6 (2A): Session 12 is a normal class (exempt), and Sessions 13-14 share 1 photo-only SPCK requirement
+        const clusterTargetSn: 13 | 14 =
+          currentSessionNumber >= 14 || isFinishedClass ? 14 : 13;
+        const clusterSlot = buildEmptySpckSlot(clusterTargetSn);
+        clusterSlot.sessionOccurred = true;
+        clusterSlot.isLegoCluster1314 = true;
 
-        const occurred =
-          currentSessionNumber >= sn || isFinishedClass || slotWorks.length > 0;
-        const slotAudit = buildEmptySpckSlot(sn);
-        slotAudit.sessionOccurred = occurred;
+        const clusterWorks = [...worksBySpckSession[13], ...worksBySpckSession[14]];
 
-        if (occurred) {
-          const attById = new Map<string, string>();
-          const attByNorm = new Map<string, string>();
-          for (const att of slotObj?.studentAttendance || []) {
+        const buildAttMapForSn = (sn: 13 | 14) => {
+          const byId = new Map<string, string>();
+          const byNorm = new Map<string, string>();
+          const resolvedSlot = resolveSlotBySessionNumber(slots, sn);
+          for (const att of resolvedSlot?.studentAttendance || []) {
             const sid = String(att?.student?.id || att?.studentId || "").trim();
             const sName = String(att?.student?.fullName || "").trim();
             const tag = normalizeAttendanceTag(att?.status);
-            if (sid) attById.set(sid, tag);
-            if (sName) attByNorm.set(normalizeVietnameseName(sName), tag);
+            if (sid) byId.set(sid, tag);
+            if (sName) byNorm.set(normalizeVietnameseName(sName), tag);
+          }
+          return { byId, byNorm };
+        };
+        const att13Map = buildAttMapForSn(13);
+        const att14Map = clusterTargetSn === 14 ? buildAttMapForSn(14) : null;
+
+        for (const stu of activeLmsStudents) {
+          const normStuName = normalizeVietnameseName(stu.fullName);
+          const tag13 = att13Map.byId.get(stu.id) || att13Map.byNorm.get(normStuName) || "UNMARKED";
+          const tag14 = att14Map
+            ? att14Map.byId.get(stu.id) || att14Map.byNorm.get(normStuName) || "UNMARKED"
+            : null;
+          const stuWorks = clusterWorks.filter(
+            (w) => String(w?.studentId || "").trim() === stu.id
+          );
+          const absentAllOccurred =
+            tag13 === "ABSENT" && (tag14 === null || tag14 === "ABSENT");
+          if (absentAllOccurred && stuWorks.length === 0) {
+            continue;
           }
 
-          for (const stu of activeLmsStudents) {
-            const attTag =
-              attById.get(stu.id) ||
-              attByNorm.get(normalizeVietnameseName(stu.fullName)) ||
-              "UNMARKED";
-            // On sessions 12 & 13, ABSENT students are exempt from SPCK upload audit; session 14 requires everyone.
-            if ((sn === 12 || sn === 13) && attTag === "ABSENT") {
-              continue;
-            }
+          clusterSlot.requiredCount++;
+          if (stuWorks.length === 0) {
+            clusterSlot.missingUploadStudents.push(stu.fullName);
+            totalMissingUploads++;
+            continue;
+          }
 
-            slotAudit.requiredCount++;
-            const stuWork = slotWorks.find(
-              (w) => String(w?.studentId || "").trim() === stu.id
-            );
+          clusterSlot.uploadedCount++;
+          const bestWork =
+            stuWorks.find(
+              (w) =>
+                (spckMediaFieldsUnavailable || doesWorkHaveImageOrLink(w)) &&
+                stripHtmlPlain(
+                  w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
+                ).length > 0
+            ) ||
+            stuWorks.find((w) => !spckMediaFieldsUnavailable && doesWorkHaveImageOrLink(w)) ||
+            stuWorks.find(
+              (w) =>
+                stripHtmlPlain(
+                  w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
+                ).length > 0
+            ) ||
+            stuWorks[0];
 
-            if (!stuWork) {
-              slotAudit.missingUploadStudents.push(stu.fullName);
-              totalMissingUploads++;
-              continue;
-            }
+          if (!spckMediaFieldsUnavailable && !doesWorkHaveImageOrLink(bestWork)) {
+            clusterSlot.missingImageOrLinkStudents.push(stu.fullName);
+            totalMissingMediaOrLinks++;
+          }
 
-            slotAudit.uploadedCount++;
-            const latest = stuWork?.latestData || {};
-            if (!doesWorkHaveImageOrLink(stuWork)) {
-              slotAudit.missingImageOrLinkStudents.push(stu.fullName);
-              totalMissingMediaOrLinks++;
-            }
-
-            const spckComment = stripHtmlPlain(
-              latest?.comment || latest?.teacherComment || stuWork?.comment || ""
-            );
-            if (spckComment.length > 0) {
-              slotAudit.commentedCount++;
-            } else {
-              slotAudit.missingTeacherCommentStudents.push(stu.fullName);
-              totalMissingTeacherComments++;
-            }
+          const spckComment = stripHtmlPlain(
+            bestWork?.latestData?.comment ||
+              bestWork?.latestData?.teacherComment ||
+              bestWork?.comment ||
+              ""
+          );
+          if (spckComment.length > 0) {
+            clusterSlot.commentedCount++;
+          } else {
+            clusterSlot.missingTeacherCommentStudents.push(stu.fullName);
+            totalMissingTeacherComments++;
           }
         }
 
-        spckSlots[String(sn) as "12" | "13" | "14"] = slotAudit;
+        spckSlots[String(clusterTargetSn) as "13" | "14"] = clusterSlot;
+      } else {
+        for (const sn of [12, 13, 14] as const) {
+          const slotObj = resolveSlotBySessionNumber(slots, sn);
+          const slotWorks = worksBySpckSession[sn];
+
+          const occurred =
+            currentSessionNumber >= sn || isFinishedClass || slotWorks.length > 0;
+          const slotAudit = buildEmptySpckSlot(sn);
+          slotAudit.sessionOccurred = occurred;
+
+          if (occurred) {
+            const attById = new Map<string, string>();
+            const attByNorm = new Map<string, string>();
+            for (const att of slotObj?.studentAttendance || []) {
+              const sid = String(att?.student?.id || att?.studentId || "").trim();
+              const sName = String(att?.student?.fullName || "").trim();
+              const tag = normalizeAttendanceTag(att?.status);
+              if (sid) attById.set(sid, tag);
+              if (sName) attByNorm.set(normalizeVietnameseName(sName), tag);
+            }
+
+            for (const stu of activeLmsStudents) {
+              const attTag =
+                attById.get(stu.id) ||
+                attByNorm.get(normalizeVietnameseName(stu.fullName)) ||
+                "UNMARKED";
+              // On sessions 12 & 13, ABSENT students are exempt from SPCK upload audit; session 14 requires everyone.
+              if ((sn === 12 || sn === 13) && attTag === "ABSENT") {
+                continue;
+              }
+
+              slotAudit.requiredCount++;
+              const stuWorks = slotWorks.filter(
+                (w) => String(w?.studentId || "").trim() === stu.id
+              );
+              const stuWork =
+                stuWorks.find(
+                  (w) =>
+                    (spckMediaFieldsUnavailable || doesWorkHaveImageOrLink(w)) &&
+                    stripHtmlPlain(
+                      w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
+                    ).length > 0
+                ) ||
+                stuWorks.find((w) => !spckMediaFieldsUnavailable && doesWorkHaveImageOrLink(w)) ||
+                stuWorks.find(
+                  (w) =>
+                    stripHtmlPlain(
+                      w?.latestData?.comment || w?.latestData?.teacherComment || w?.comment || ""
+                    ).length > 0
+                ) ||
+                stuWorks[0];
+
+              if (!stuWork) {
+                slotAudit.missingUploadStudents.push(stu.fullName);
+                totalMissingUploads++;
+                continue;
+              }
+
+              slotAudit.uploadedCount++;
+              const latest = stuWork?.latestData || {};
+              if (!spckMediaFieldsUnavailable && !doesWorkHaveImageOrLink(stuWork)) {
+                slotAudit.missingImageOrLinkStudents.push(stu.fullName);
+                totalMissingMediaOrLinks++;
+              }
+
+              const spckComment = stripHtmlPlain(
+                latest?.comment || latest?.teacherComment || stuWork?.comment || ""
+              );
+              if (spckComment.length > 0) {
+                slotAudit.commentedCount++;
+              } else {
+                slotAudit.missingTeacherCommentStudents.push(stu.fullName);
+                totalMissingTeacherComments++;
+              }
+            }
+          }
+
+          spckSlots[String(sn) as "12" | "13" | "14"] = slotAudit;
+        }
       }
     }
 
     // Session 14 final evaluation & 3-part MindX comment check
-    const slot14 = slots[13];
+    const slot14 = resolveSlotBySessionNumber(slots, 14);
     if (!spckExemptCourse && (currentSessionNumber >= 14 || isFinishedClass || Boolean(slot14))) {
       session14FinalEval.applicable = currentSessionNumber >= 14 || isFinishedClass;
       if (session14FinalEval.applicable) {
@@ -2356,6 +2477,13 @@ export function computeAdminClassAudits(
 
   const spckAudit: AdminSpckAuditSummary = {
     applicable: spckApplicable,
+    ...(spckDataUnavailable
+      ? {
+          dataUnavailable: true,
+          dataUnavailableReason: cleanWorksError,
+        }
+      : { dataUnavailable: false }),
+    ...(spckMediaFieldsUnavailable ? { mediaFieldsUnavailable: true } : {}),
     slots: spckSlots,
     session14FinalEval,
     totalMissingUploads,
@@ -2428,7 +2556,13 @@ export function computeAdminClassAudits(
   // ========================================================
   const earlyWarnings: AdminEarlyWarningItem[] = [];
   const occurredSlots =
-    latestOccurredIdx >= 0 ? slots.slice(0, latestOccurredIdx + 1) : [];
+    latestOccurredSessionNumber > 0
+      ? slots
+          .map((s, i) => ({ s, sn: resolveSlotSessionNumber(s, i, isOneBasedSlots) }))
+          .filter((x) => x.sn <= latestOccurredSessionNumber)
+          .sort((a, b) => a.sn - b.sn)
+          .map((x) => x.s)
+      : [];
 
   // 5a. Consecutive absences >= 2
   if (occurredSlots.length >= 2) {
@@ -2691,6 +2825,8 @@ export function mapAdminClassRecordToDto(
   });
   const defaultSpck: AdminSpckAuditSummary = {
     applicable: false,
+    dataUnavailable: false,
+    mediaFieldsUnavailable: false,
     slots: { "12": emptySlot(12), "13": emptySlot(13), "14": emptySlot(14) },
     session14FinalEval: {
       applicable: false,
@@ -2752,10 +2888,19 @@ export function mapAdminClassRecordToDto(
       ...defaultBtvn,
       ...safeJsonParse<Partial<AdminBtvnCodingSummary>>(row.btvnSummaryJson, {}),
     },
-    spckAudit: {
-      ...defaultSpck,
-      ...safeJsonParse<Partial<AdminSpckAuditSummary>>(row.spckAuditJson, {}),
-    },
+    spckAudit: (() => {
+      const parsedSpck = safeJsonParse<Partial<AdminSpckAuditSummary>>(
+        row.spckAuditJson,
+        {}
+      );
+      return {
+        ...defaultSpck,
+        ...parsedSpck,
+        ...(parsedSpck.dataUnavailableReason
+          ? { dataUnavailableReason: redactSecrets(parsedSpck.dataUnavailableReason) }
+          : {}),
+      };
+    })(),
     spckTasks: {
       ...defaultTasks,
       ...safeJsonParse<Partial<AdminSpckTeachingTasksSummary>>(row.spckTasksJson, {}),
@@ -2859,6 +3004,7 @@ export function buildAdminOverviewResponse(options?: {
 
     if (
       c.spckAudit.applicable &&
+      !c.spckAudit.dataUnavailable &&
       (c.spckAudit.totalMissingUploads > 0 ||
         c.spckAudit.totalMissingMediaOrLinks > 0 ||
         c.spckAudit.totalMissingTeacherComments > 0)
@@ -3456,38 +3602,30 @@ const FIND_ALL_STUDENT_WORKS_QUERY = LMS_FIND_ALL_STUDENT_WORKS_QUERY;
 const FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY = LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY;
 
 /**
- * Extracts SPCK session slot IDs (Sessions 12/13/14) and all class student IDs from a fetched
- * LMS class payload so `findAllStudentWorks` can bypass MindX LMS's 20-item hard cap.
+ * Extracts SPCK session slot IDs (Sessions 12/13/14), all class student IDs, and whether any
+ * expected SPCK slot ID (12/13/14) is missing from the fetched LMS class payload so
+ * `findAllStudentWorks` can bypass MindX LMS's 20-item hard cap without dropping missing slots.
  */
-function extractSpckScopeFromClassPayload(clsPayload: any): {
+export function extractSpckScopeFromClassPayload(clsPayload: any): {
   classSessionIds: string[];
   studentIds: string[];
+  sessionScopeIncomplete: boolean;
 } {
   const slots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
-  const hasZeroBasedIndex = slots.some(
-    (s) => s && s.index !== undefined && s.index !== null && Number(s.index) === 0
-  );
-  const hasOneBasedSession14 =
-    !hasZeroBasedIndex &&
-    slots.some((s) => s && s.index !== undefined && s.index !== null && Number(s.index) === 14);
-
   const sessionIdSet = new Set<string>();
-  const addSlotId = (slotObj: any) => {
-    const sid = String(slotObj?._id || slotObj?.id || "").trim();
-    if (sid) sessionIdSet.add(sid);
-  };
+  let missingAnySpckSlot = false;
 
-  for (const sn of [12, 13, 14]) {
-    const targetIdx = hasOneBasedSession14 ? sn : sn - 1;
-    const byIdx = slots.find(
-      (s) => s && s.index !== undefined && s.index !== null && Number(s.index) === targetIdx
-    );
-    if (byIdx) addSlotId(byIdx);
-    if (slots[sn - 1]) addSlotId(slots[sn - 1]);
+  for (const sn of [12, 13, 14] as const) {
+    const slotObj = resolveSlotBySessionNumber(slots, sn);
+    const sid = String(slotObj?._id || slotObj?.id || "").trim();
+    if (sid) {
+      sessionIdSet.add(sid);
+    } else {
+      missingAnySpckSlot = true;
+    }
   }
-  if (sessionIdSet.size === 0 && slots.length > 0) {
-    for (const s of slots) addSlotId(s);
-  }
+
+  const sessionScopeIncomplete = missingAnySpckSlot || sessionIdSet.size < 3;
 
   const studentIdSet = new Set<string>();
   const roster: any[] = Array.isArray(clsPayload?.students) ? clsPayload.students : [];
@@ -3506,6 +3644,7 @@ function extractSpckScopeFromClassPayload(clsPayload: any): {
   return {
     classSessionIds: Array.from(sessionIdSet),
     studentIds: Array.from(studentIdSet),
+    sessionScopeIncomplete,
   };
 }
 
@@ -3751,6 +3890,7 @@ export interface AdminLmsFetchedBundle {
       error?: string;
       subError?: string;
       worksError?: string;
+      worksUsedMinimalSchema?: boolean;
     }
   >;
   stoppedEarly: boolean;
@@ -3768,6 +3908,7 @@ export async function fetchSingleLmsClassGqlInAdminSession(
   classByIdData: any | null;
   submissionGqlData: any | null;
   studentWorks: any[];
+  worksUsedMinimalSchema?: boolean;
 }> {
   const adminCfg = getDynamicAdminConfig();
   const knownLmsClassId = String(options?.lmsClassId || "").trim();
@@ -4096,7 +4237,11 @@ export async function fetchSingleLmsClassGqlInAdminSession(
 
         let studentWorks: any[] = [];
         let worksErr = "";
+        let worksUsedMinimalSchema = false;
         {
+          const HARD_CAP = 20;
+          const TRUNCATED_ERR =
+            `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${HARD_CAP} bản ghi (không thể xác minh đầy đủ).`;
           let fullWorksSchemaConfirmed = false;
           let useMinimalWorksOnly = false;
           const runWorksOnce = async (scopeVars: Record<string, string>) => {
@@ -4149,35 +4294,73 @@ export async function fetchSingleLmsClassGqlInAdminSession(
           const firstWorks = await runWorksOnce({ classId: lmsId });
           if (firstWorks.err || !firstWorks.raw) {
             worksErr = firstWorks.err;
-          } else if (firstWorks.raw.length < 20) {
+          } else if (firstWorks.raw.length < HARD_CAP) {
             studentWorks = mergeDedupeWorks([firstWorks.raw]);
           } else {
-            // Bypass MindX LMS 20-item hard cap via SPCK slot IDs (12/13/14) + student IDs
+            // Bypass MindX LMS 20-item hard cap via official slot.index (12/13/14) + student IDs
             const clsSlots: any[] = Array.isArray(resolvedClsPayload?.slots)
               ? resolvedClsPayload.slots
               : [];
-            const hasZeroIdx = clsSlots.some(
-              (s: any) => s && s.index !== undefined && s.index !== null && Number(s.index) === 0
-            );
-            const hasOneBased14 =
-              !hasZeroIdx &&
-              clsSlots.some(
-                (s: any) =>
-                  s && s.index !== undefined && s.index !== null && Number(s.index) === 14
-              );
+            const parseSlotIdx = (sl: any): number | null => {
+              if (!sl || sl.index === null || sl.index === undefined || sl.index === "") {
+                return null;
+              }
+              const n = Number(sl.index);
+              return Number.isInteger(n) && n >= 0 ? n : null;
+            };
+            const slotIndices: number[] = [];
+            for (const s of clsSlots) {
+              const idx = parseSlotIdx(s);
+              if (idx !== null) slotIndices.push(idx);
+            }
+            const hasZeroIdx = slotIndices.includes(0);
+            const maxSlotIdx = slotIndices.length > 0 ? Math.max(...slotIndices) : -1;
+            const minSlotIdx = slotIndices.length > 0 ? Math.min(...slotIndices) : -1;
+            let isOneBasedIdx = false;
+            if (slotIndices.length > 0 && !hasZeroIdx) {
+              if (maxSlotIdx === 14) {
+                isOneBasedIdx = true;
+              } else if (minSlotIdx === 1) {
+                if (maxSlotIdx === clsSlots.length) {
+                  isOneBasedIdx = true;
+                } else {
+                  let zeroPosMatches = 0;
+                  let onePosMatches = 0;
+                  for (let i = 0; i < clsSlots.length; i++) {
+                    const idx = parseSlotIdx(clsSlots[i]);
+                    if (idx === i) zeroPosMatches++;
+                    if (idx === i + 1) onePosMatches++;
+                  }
+                  if (onePosMatches > zeroPosMatches) isOneBasedIdx = true;
+                }
+              }
+            }
+            const resolveSpckSlot = (sn: number): any | null => {
+              const targetIdx = isOneBasedIdx ? sn : sn - 1;
+              const byIdx = clsSlots.find((s: any) => parseSlotIdx(s) === targetIdx);
+              if (byIdx) return byIdx;
+              const pos = sn - 1;
+              if (pos >= 0 && pos < clsSlots.length) {
+                const cand = clsSlots[pos];
+                const candIdx = parseSlotIdx(cand);
+                if (candIdx === null || candIdx === targetIdx) return cand;
+              }
+              return null;
+            };
+
             const spckSlotSet = new Set<string>();
+            let missingAnySpckSlot = false;
             for (const sn of [12, 13, 14]) {
-              const targetIdx = hasOneBased14 ? sn : sn - 1;
-              const byIdx = clsSlots.find(
-                (s: any) =>
-                  s && s.index !== undefined && s.index !== null && Number(s.index) === targetIdx
-              );
-              const byIdxId = String(byIdx?._id || byIdx?.id || "").trim();
-              if (byIdxId) spckSlotSet.add(byIdxId);
-              const byPosId = String(clsSlots[sn - 1]?._id || clsSlots[sn - 1]?.id || "").trim();
-              if (byPosId) spckSlotSet.add(byPosId);
+              const slotObj = resolveSpckSlot(sn);
+              const sid = String(slotObj?._id || slotObj?.id || "").trim();
+              if (sid) {
+                spckSlotSet.add(sid);
+              } else {
+                missingAnySpckSlot = true;
+              }
             }
             const spckSlotIds = Array.from(spckSlotSet);
+            const sessionScopeIncomplete = missingAnySpckSlot || spckSlotIds.length < 3;
 
             const stuIdSet = new Set<string>();
             for (const entry of resolvedClsPayload?.students || []) {
@@ -4193,37 +4376,67 @@ export async function fetchSingleLmsClassGqlInAdminSession(
             const allStuIds = Array.from(stuIdSet);
 
             const collectedChunks: any[][] = [firstWorks.raw];
-            if (spckSlotIds.length > 0) {
-              const overflowSlots: string[] = [];
-              for (const slotId of spckSlotIds) {
-                const slotRes = await runWorksOnce({
-                  classId: lmsId,
-                  classSessionId: slotId,
-                });
-                if (slotRes.err || !slotRes.raw) {
-                  worksErr = slotRes.err;
-                  break;
+            if (spckSlotIds.length === 0 && allStuIds.length === 0) {
+              worksErr = TRUNCATED_ERR;
+            } else if (spckSlotIds.length > 0) {
+              if (sessionScopeIncomplete && allStuIds.length === 0) {
+                worksErr = TRUNCATED_ERR;
+              } else {
+                const overflowSlots: string[] = [];
+                for (const slotId of spckSlotIds) {
+                  const slotRes = await runWorksOnce({
+                    classId: lmsId,
+                    classSessionId: slotId,
+                  });
+                  if (slotRes.err || !slotRes.raw) {
+                    worksErr = slotRes.err;
+                    break;
+                  }
+                  collectedChunks.push(slotRes.raw);
+                  if (slotRes.raw.length >= HARD_CAP) {
+                    overflowSlots.push(slotId);
+                  }
                 }
-                collectedChunks.push(slotRes.raw);
-                if (slotRes.raw.length >= 20) {
-                  overflowSlots.push(slotId);
-                }
-              }
-              if (!worksErr && overflowSlots.length > 0 && allStuIds.length > 0) {
-                for (const slotId of overflowSlots) {
+                if (!worksErr && sessionScopeIncomplete) {
                   for (const stuId of allStuIds) {
                     const stuRes = await runWorksOnce({
                       classId: lmsId,
-                      classSessionId: slotId,
                       studentId: stuId,
                     });
                     if (stuRes.err || !stuRes.raw) {
                       worksErr = stuRes.err;
                       break;
                     }
+                    if (stuRes.raw.length >= HARD_CAP) {
+                      worksErr = TRUNCATED_ERR;
+                      break;
+                    }
                     collectedChunks.push(stuRes.raw);
                   }
-                  if (worksErr) break;
+                } else if (!worksErr && overflowSlots.length > 0) {
+                  if (allStuIds.length === 0) {
+                    worksErr = TRUNCATED_ERR;
+                  } else {
+                    for (const slotId of overflowSlots) {
+                      for (const stuId of allStuIds) {
+                        const stuRes = await runWorksOnce({
+                          classId: lmsId,
+                          classSessionId: slotId,
+                          studentId: stuId,
+                        });
+                        if (stuRes.err || !stuRes.raw) {
+                          worksErr = stuRes.err;
+                          break;
+                        }
+                        if (stuRes.raw.length >= HARD_CAP) {
+                          worksErr = TRUNCATED_ERR;
+                          break;
+                        }
+                        collectedChunks.push(stuRes.raw);
+                      }
+                      if (worksErr) break;
+                    }
+                  }
                 }
               }
             } else if (allStuIds.length > 0) {
@@ -4236,11 +4449,16 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                   worksErr = stuRes.err;
                   break;
                 }
+                if (stuRes.raw.length >= HARD_CAP) {
+                  worksErr = TRUNCATED_ERR;
+                  break;
+                }
                 collectedChunks.push(stuRes.raw);
               }
             }
             studentWorks = worksErr ? [] : mergeDedupeWorks(collectedChunks);
           }
+          worksUsedMinimalSchema = useMinimalWorksOnly;
         }
 
         return {
@@ -4248,6 +4466,7 @@ export async function fetchSingleLmsClassGqlInAdminSession(
           classByIdData: resolvedClsPayload,
           submissionGqlData,
           studentWorks,
+          worksUsedMinimalSchema,
           err: subErr || worksErr || "",
         };
       },
@@ -4284,6 +4503,7 @@ export async function fetchSingleLmsClassGqlInAdminSession(
       classByIdData: res.classByIdData,
       submissionGqlData: res.submissionGqlData,
       studentWorks: res.studentWorks,
+      worksUsedMinimalSchema: Boolean(res.worksUsedMinimalSchema),
     };
   } finally {
     page.off("request", reqListener);
@@ -4408,6 +4628,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   classByIdData: any | null;
   submissionGqlData: any | null;
   studentWorks: any[];
+  worksUsedMinimalSchema?: boolean;
 }> {
   ensureQueueNotStopped();
   const normCode = String(classCode || "").trim().toUpperCase();
@@ -4481,6 +4702,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", lmsId, {
     classSessionIds: spckScope.classSessionIds,
     studentIds: spckScope.studentIds,
+    sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
   });
   if (worksRes.error || !Array.isArray(worksRes.works)) {
     throw new Error(
@@ -4496,6 +4718,7 @@ export async function fetchSingleLmsClassViaAdminApi(
     classByIdData: resolvedClsPayload,
     submissionGqlData,
     studentWorks: worksRes.works,
+    worksUsedMinimalSchema: Boolean(worksRes.usedMinimalSchema),
   };
 }
 
@@ -4869,6 +5092,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       error?: string;
       subError?: string;
       worksError?: string;
+      worksUsedMinimalSchema?: boolean;
     }
   >();
   const skippedHistoricalClasses = new Set<string>();
@@ -4964,22 +5188,32 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
 
       const slotsArr: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
       const stUp = String(clsPayload?.status || "").toUpperCase();
-      const needsWorks = stUp.includes("FINISH") || slotsArr.length >= 12;
+      const isOneBasedForWorks = detectOneBasedSlotIndex(slotsArr);
+      const maxSlotSn = slotsArr.reduce(
+        (mx: number, s: any, sIdx: number) =>
+          Math.max(mx, resolveSlotSessionNumber(s, sIdx, isOneBasedForWorks)),
+        0
+      );
+      const needsWorks =
+        stUp.includes("FINISH") || slotsArr.length >= 12 || maxSlotSn >= 12;
 
       let studentWorks: any[] = [];
       let studentLetters: any[] = [];
       let worksError = "";
+      let worksUsedMinimalSchema = false;
       if (needsWorks) {
         const spckScope = extractSpckScopeFromClassPayload(clsPayload);
         const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", item.lmsClassId, {
           classSessionIds: spckScope.classSessionIds,
           studentIds: spckScope.studentIds,
+          sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
         });
         if (worksRes.error || !Array.isArray(worksRes.works)) {
           worksError =
             worksRes.error || "Không đọc được danh sách sản phẩm SPCK (findAllStudentWorks) từ LMS GraphQL.";
         } else {
           studentWorks = worksRes.works;
+          worksUsedMinimalSchema = Boolean(worksRes.usedMinimalSchema);
         }
         const lettersRes = await lmsHttpClient.findStudentLettersByClass("ADMIN", item.lmsClassId);
         studentLetters = lettersRes.letters || [];
@@ -4992,6 +5226,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         studentLetters,
         ...(subError ? { subError: sanitizeErrorMessage(subError) } : {}),
         ...(worksError ? { worksError: sanitizeErrorMessage(worksError) } : {}),
+        ...(worksUsedMinimalSchema ? { worksUsedMinimalSchema: true } : {}),
       });
     } catch (clsErr: any) {
       if (isQueueStoppedError(clsErr)) {
@@ -6099,6 +6334,7 @@ export async function scanAdminCenterClasses(options?: {
                   error?: string;
                   subError?: string;
                   worksError?: string;
+                  worksUsedMinimalSchema?: boolean;
                 }
               >();
               const skippedHistoricalClasses = new Set<string>();
@@ -6356,14 +6592,71 @@ export async function scanAdminCenterClasses(options?: {
                         ? clsPayload.slots
                         : [];
                       const stUp = String(clsPayload?.status || "").toUpperCase();
+                      const parseSlotIdx = (sl: any): number | null => {
+                        if (
+                          !sl ||
+                          sl.index === null ||
+                          sl.index === undefined ||
+                          sl.index === ""
+                        ) {
+                          return null;
+                        }
+                        const n = Number(sl.index);
+                        return Number.isInteger(n) && n >= 0 ? n : null;
+                      };
+                      const slotIndices: number[] = [];
+                      for (const s of slotsArr) {
+                        const idx = parseSlotIdx(s);
+                        if (idx !== null) slotIndices.push(idx);
+                      }
+                      const hasZeroIdx = slotIndices.includes(0);
+                      const maxSlotIdx =
+                        slotIndices.length > 0 ? Math.max(...slotIndices) : -1;
+                      const minSlotIdx =
+                        slotIndices.length > 0 ? Math.min(...slotIndices) : -1;
+                      let isOneBasedIdx = false;
+                      if (slotIndices.length > 0 && !hasZeroIdx) {
+                        if (maxSlotIdx === 14) {
+                          isOneBasedIdx = true;
+                        } else if (minSlotIdx === 1) {
+                          if (maxSlotIdx === slotsArr.length) {
+                            isOneBasedIdx = true;
+                          } else {
+                            let zeroPosMatches = 0;
+                            let onePosMatches = 0;
+                            for (let i = 0; i < slotsArr.length; i++) {
+                              const idx = parseSlotIdx(slotsArr[i]);
+                              if (idx === i) zeroPosMatches++;
+                              if (idx === i + 1) onePosMatches++;
+                            }
+                            if (onePosMatches > zeroPosMatches) isOneBasedIdx = true;
+                          }
+                        }
+                      }
+                      const maxSlotSn = slotsArr.reduce((mx: number, s: any, sIdx: number) => {
+                        const idx = parseSlotIdx(s);
+                        const sn =
+                          idx !== null
+                            ? isOneBasedIdx
+                              ? idx
+                              : idx + 1
+                            : sIdx + 1;
+                        return Math.max(mx, sn >= 1 ? sn : sIdx + 1);
+                      }, 0);
                       const needsWorks =
-                        stUp.includes("FINISH") || slotsArr.length >= 12;
+                        stUp.includes("FINISH") ||
+                        slotsArr.length >= 12 ||
+                        maxSlotSn >= 12;
 
                       let studentWorks: any[] = [];
                       let studentLetters: any[] = [];
                       let worksError = "";
+                      let worksUsedMinimalSchema = false;
                       if (needsWorks) {
                         {
+                          const HARD_CAP = 20;
+                          const TRUNCATED_ERR =
+                            `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${HARD_CAP} bản ghi (không thể xác minh đầy đủ).`;
                           let fullWorksSchemaConfirmed = false;
                           let useMinimalWorksOnly = false;
                           const runWorksOnce = async (scopeVars: Record<string, string>) => {
@@ -6416,43 +6709,40 @@ export async function scanAdminCenterClasses(options?: {
                           const firstWorks = await runWorksOnce({ classId: lmsId });
                           if (firstWorks.err || !firstWorks.raw) {
                             worksError = firstWorks.err;
-                          } else if (firstWorks.raw.length < 20) {
+                          } else if (firstWorks.raw.length < HARD_CAP) {
                             studentWorks = mergeDedupeWorks([firstWorks.raw]);
                           } else {
-                            const hasZeroIdx = slotsArr.some(
-                              (s: any) =>
-                                s &&
-                                s.index !== undefined &&
-                                s.index !== null &&
-                                Number(s.index) === 0
-                            );
-                            const hasOneBased14 =
-                              !hasZeroIdx &&
-                              slotsArr.some(
-                                (s: any) =>
-                                  s &&
-                                  s.index !== undefined &&
-                                  s.index !== null &&
-                                  Number(s.index) === 14
-                              );
-                            const spckSlotSet = new Set<string>();
-                            for (const sn of [12, 13, 14]) {
-                              const targetIdx = hasOneBased14 ? sn : sn - 1;
+                            const resolveSpckSlot = (sn: number): any | null => {
+                              const targetIdx = isOneBasedIdx ? sn : sn - 1;
                               const byIdx = slotsArr.find(
-                                (s: any) =>
-                                  s &&
-                                  s.index !== undefined &&
-                                  s.index !== null &&
-                                  Number(s.index) === targetIdx
+                                (s: any) => parseSlotIdx(s) === targetIdx
                               );
-                              const byIdxId = String(byIdx?._id || byIdx?.id || "").trim();
-                              if (byIdxId) spckSlotSet.add(byIdxId);
-                              const byPosId = String(
-                                slotsArr[sn - 1]?._id || slotsArr[sn - 1]?.id || ""
-                              ).trim();
-                              if (byPosId) spckSlotSet.add(byPosId);
+                              if (byIdx) return byIdx;
+                              const pos = sn - 1;
+                              if (pos >= 0 && pos < slotsArr.length) {
+                                const cand = slotsArr[pos];
+                                const candIdx = parseSlotIdx(cand);
+                                if (candIdx === null || candIdx === targetIdx) {
+                                  return cand;
+                                }
+                              }
+                              return null;
+                            };
+
+                            const spckSlotSet = new Set<string>();
+                            let missingAnySpckSlot = false;
+                            for (const sn of [12, 13, 14]) {
+                              const slotObj = resolveSpckSlot(sn);
+                              const sid = String(slotObj?._id || slotObj?.id || "").trim();
+                              if (sid) {
+                                spckSlotSet.add(sid);
+                              } else {
+                                missingAnySpckSlot = true;
+                              }
                             }
                             const spckSlotIds = Array.from(spckSlotSet);
+                            const sessionScopeIncomplete =
+                              missingAnySpckSlot || spckSlotIds.length < 3;
 
                             const stuIdSet = new Set<string>();
                             for (const entry of clsPayload?.students || []) {
@@ -6470,37 +6760,67 @@ export async function scanAdminCenterClasses(options?: {
                             const allStuIds = Array.from(stuIdSet);
 
                             const collectedChunks: any[][] = [firstWorks.raw];
-                            if (spckSlotIds.length > 0) {
-                              const overflowSlots: string[] = [];
-                              for (const slotId of spckSlotIds) {
-                                const slotRes = await runWorksOnce({
-                                  classId: lmsId,
-                                  classSessionId: slotId,
-                                });
-                                if (slotRes.err || !slotRes.raw) {
-                                  worksError = slotRes.err;
-                                  break;
+                            if (spckSlotIds.length === 0 && allStuIds.length === 0) {
+                              worksError = TRUNCATED_ERR;
+                            } else if (spckSlotIds.length > 0) {
+                              if (sessionScopeIncomplete && allStuIds.length === 0) {
+                                worksError = TRUNCATED_ERR;
+                              } else {
+                                const overflowSlots: string[] = [];
+                                for (const slotId of spckSlotIds) {
+                                  const slotRes = await runWorksOnce({
+                                    classId: lmsId,
+                                    classSessionId: slotId,
+                                  });
+                                  if (slotRes.err || !slotRes.raw) {
+                                    worksError = slotRes.err;
+                                    break;
+                                  }
+                                  collectedChunks.push(slotRes.raw);
+                                  if (slotRes.raw.length >= HARD_CAP) {
+                                    overflowSlots.push(slotId);
+                                  }
                                 }
-                                collectedChunks.push(slotRes.raw);
-                                if (slotRes.raw.length >= 20) {
-                                  overflowSlots.push(slotId);
-                                }
-                              }
-                              if (!worksError && overflowSlots.length > 0 && allStuIds.length > 0) {
-                                for (const slotId of overflowSlots) {
+                                if (!worksError && sessionScopeIncomplete) {
                                   for (const stuId of allStuIds) {
                                     const stuRes = await runWorksOnce({
                                       classId: lmsId,
-                                      classSessionId: slotId,
                                       studentId: stuId,
                                     });
                                     if (stuRes.err || !stuRes.raw) {
                                       worksError = stuRes.err;
                                       break;
                                     }
+                                    if (stuRes.raw.length >= HARD_CAP) {
+                                      worksError = TRUNCATED_ERR;
+                                      break;
+                                    }
                                     collectedChunks.push(stuRes.raw);
                                   }
-                                  if (worksError) break;
+                                } else if (!worksError && overflowSlots.length > 0) {
+                                  if (allStuIds.length === 0) {
+                                    worksError = TRUNCATED_ERR;
+                                  } else {
+                                    for (const slotId of overflowSlots) {
+                                      for (const stuId of allStuIds) {
+                                        const stuRes = await runWorksOnce({
+                                          classId: lmsId,
+                                          classSessionId: slotId,
+                                          studentId: stuId,
+                                        });
+                                        if (stuRes.err || !stuRes.raw) {
+                                          worksError = stuRes.err;
+                                          break;
+                                        }
+                                        if (stuRes.raw.length >= HARD_CAP) {
+                                          worksError = TRUNCATED_ERR;
+                                          break;
+                                        }
+                                        collectedChunks.push(stuRes.raw);
+                                      }
+                                      if (worksError) break;
+                                    }
+                                  }
                                 }
                               }
                             } else if (allStuIds.length > 0) {
@@ -6513,11 +6833,16 @@ export async function scanAdminCenterClasses(options?: {
                                   worksError = stuRes.err;
                                   break;
                                 }
+                                if (stuRes.raw.length >= HARD_CAP) {
+                                  worksError = TRUNCATED_ERR;
+                                  break;
+                                }
                                 collectedChunks.push(stuRes.raw);
                               }
                             }
                             studentWorks = worksError ? [] : mergeDedupeWorks(collectedChunks);
                           }
+                          worksUsedMinimalSchema = useMinimalWorksOnly;
                         }
                         if (lettersQ) {
                           try {
@@ -6543,6 +6868,7 @@ export async function scanAdminCenterClasses(options?: {
                         submissionGqlData,
                         studentWorks,
                         studentLetters,
+                        worksUsedMinimalSchema,
                         err: "",
                         subError,
                         worksError,
@@ -6642,6 +6968,7 @@ export async function scanAdminCenterClasses(options?: {
                     studentLetters: fetched.studentLetters || [],
                     ...(fetched.subError ? { subError: sanitizeErrorMessage(fetched.subError) } : {}),
                     ...(fetched.worksError ? { worksError: sanitizeErrorMessage(fetched.worksError) } : {}),
+                    ...(fetched.worksUsedMinimalSchema ? { worksUsedMinimalSchema: true } : {}),
                   });
                 } catch (clsErr: any) {
                   if (String(clsErr?.message || "").includes("QUEUE_STOPPED")) {
@@ -6834,6 +7161,8 @@ export async function scanAdminCenterClasses(options?: {
             submissionGqlData: per.submissionGqlData || null,
             studentWorks: per.studentWorks || [],
             studentLetters: per.studentLetters || [],
+            worksError: per.worksError,
+            spckMediaFieldsUnavailable: Boolean(per.worksUsedMinimalSchema),
             teachingScheduleEntry: teachingOverview.scheduleByClass.get(meta.classCode) || null,
             teachingCheckRows: teachingOverview.checkRowsByClass.get(meta.classCode) || [],
             teachingDetail: tDetail,
@@ -6974,7 +7303,17 @@ export async function scanAdminCenterClasses(options?: {
           if (per?.worksError) {
             lmsSideErrors.push(redactSecrets(per.worksError));
             if (prevRecord) {
-              auditRecord.spckAuditJson = prevRecord.spckAuditJson;
+              const prevSpckAudit = safeJsonParse<Partial<AdminSpckAuditSummary>>(
+                prevRecord.spckAuditJson,
+                {}
+              );
+              if (
+                prevSpckAudit &&
+                prevSpckAudit.applicable === true &&
+                prevSpckAudit.dataUnavailable !== true
+              ) {
+                auditRecord.spckAuditJson = prevRecord.spckAuditJson;
+              }
             }
           }
 

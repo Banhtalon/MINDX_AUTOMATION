@@ -1,4 +1,5 @@
 import type {
+  GenerateSpckAiOptions,
   RelatedLinkItem,
   ScannedFolderUIItem,
   Session14CompetencyScoresUI,
@@ -10,6 +11,632 @@ import type {
   SpckSlotDisplayUI,
   StudentOption,
 } from "../../components/final-project/types";
+
+export const SPCK_SYNC_VERSION_CONFLICT_MESSAGE =
+  "Dữ liệu học viên này vừa được cập nhật từ Cổng thu bài / Google Drive (phiên bản mới hơn). Hãy chép nháp đang gõ hoặc tải bản mới từ máy chủ để tránh ghi đè.";
+
+export type SpckRowIdentityTarget = Pick<
+  ScannedFolderUIItem,
+  "folderPath" | "assignedStudentId" | "folderName"
+>;
+
+export function getSpckRowIdentityKey(row: SpckRowIdentityTarget): string {
+  const folder = String(row?.folderPath || "").trim();
+  if (folder) return `folder:${folder}`;
+  const sid = String(row?.assignedStudentId || "").trim();
+  if (sid) return `student:${sid}`;
+  return `name:${String(row?.folderName || "").trim()}`;
+}
+
+export function getSpckRowCacheKey(
+  classId: string,
+  sessionNumber: number,
+  row: SpckRowIdentityTarget
+): string {
+  const folder = String(row?.folderPath || "").trim();
+  const token =
+    folder ||
+    String(row?.assignedStudentId || "").trim() ||
+    `name:${String(row?.folderName || "").trim()}`;
+  return `${String(classId || "").trim().toUpperCase()}::S${sessionNumber}::${token}`;
+}
+
+export function isSameSpckRow(
+  a: SpckRowIdentityTarget,
+  b: SpckRowIdentityTarget
+): boolean {
+  if (a === b) return true;
+  const folderA = String(a?.folderPath || "").trim();
+  const folderB = String(b?.folderPath || "").trim();
+  if (folderA || folderB) {
+    return Boolean(folderA && folderB && folderA === folderB);
+  }
+  const keyA = getSpckRowIdentityKey(a);
+  const keyB = getSpckRowIdentityKey(b);
+  if (keyA === "name:" || keyB === "name:") return false;
+  return keyA === keyB;
+}
+
+export function updateSpckRowInList(
+  rows: ScannedFolderUIItem[],
+  targetRow: SpckRowIdentityTarget,
+  updater: (row: ScannedFolderUIItem) => ScannedFolderUIItem,
+  fallbackTargetRow?: SpckRowIdentityTarget
+): ScannedFolderUIItem[] {
+  const hasDirectMatch = rows.some((r) => isSameSpckRow(r, targetRow));
+  const matchTarget =
+    hasDirectMatch || !fallbackTargetRow ? targetRow : fallbackTargetRow;
+  let changed = false;
+  const next = rows.map((r) => {
+    if (!isSameSpckRow(r, matchTarget)) return r;
+    const updated = updater(r);
+    if (updated !== r) changed = true;
+    return updated;
+  });
+  return changed ? next : rows;
+}
+
+export function selectSpckRowsForAiGeneration(
+  rows: ScannedFolderUIItem[],
+  targetFolderPaths?: string[],
+  options?: Pick<GenerateSpckAiOptions, "targetStudentIds" | "targetRowKeys">
+): ScannedFolderUIItem[] {
+  const assignable = rows.filter((r) => Boolean(String(r?.assignedStudentId || "").trim()));
+  const rowKeys = Array.isArray(options?.targetRowKeys)
+    ? options!.targetRowKeys.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+  const studentIds = Array.isArray(options?.targetStudentIds)
+    ? options!.targetStudentIds.map((id) => String(id || "").trim()).filter(Boolean)
+    : [];
+  const hasFolderArg = Array.isArray(targetFolderPaths);
+
+  if (rowKeys.length === 0 && studentIds.length === 0 && !hasFolderArg) {
+    return assignable;
+  }
+
+  if (rowKeys.length > 0) {
+    const keySet = new Set(rowKeys);
+    return assignable.filter((r) => keySet.has(getSpckRowIdentityKey(r)));
+  }
+
+  if (studentIds.length > 0) {
+    const sidSet = new Set(studentIds);
+    return assignable.filter((r) =>
+      sidSet.has(String(r.assignedStudentId || "").trim())
+    );
+  }
+
+  // Legacy/non-empty targetFolderPaths (also supports canonical identity keys like "student:STU_A" or "folder:...")
+  // CRITICAL G2 GUARD: Empty string "" in targetFolderPaths MUST NEVER match empty-folder rows!
+  const canonicalKeys = new Set<string>();
+  const nonEmptyFolderPaths = new Set<string>();
+  for (const raw of targetFolderPaths || []) {
+    const token = String(raw || "").trim();
+    if (!token) continue;
+    if (
+      token.startsWith("folder:") ||
+      token.startsWith("student:") ||
+      token.startsWith("name:")
+    ) {
+      canonicalKeys.add(token);
+    } else {
+      nonEmptyFolderPaths.add(token);
+    }
+  }
+  if (canonicalKeys.size === 0 && nonEmptyFolderPaths.size === 0) {
+    return [];
+  }
+  return assignable.filter((r) => {
+    if (canonicalKeys.size > 0 && canonicalKeys.has(getSpckRowIdentityKey(r))) {
+      return true;
+    }
+    const folder = String(r.folderPath || "").trim();
+    return Boolean(folder && nonEmptyFolderPaths.has(folder));
+  });
+}
+
+export interface MergeSpckServerRecordOptions {
+  mode?: "portal" | "tool";
+  conflictMessage?: string;
+  clearMissingImageWarning?: boolean;
+  clearFolderContentChanged?: boolean;
+  setIncludePresentationTrue?: boolean;
+  sameVersionResourceScope?:
+    | "all"
+    | "relatedLinks"
+    | "media"
+    | "youtubeMedia"
+    | "quickTags";
+}
+
+export function mergeSpckServerRecordSafely(
+  row: ScannedFolderUIItem,
+  rec: SpckRecordRow,
+  options?: MergeSpckServerRecordOptions
+): ScannedFolderUIItem {
+  const mode = options?.mode || "tool";
+  const hasRecField = <K extends keyof SpckRecordRow>(k: K): boolean =>
+    Object.prototype.hasOwnProperty.call(rec, k) && rec[k] !== undefined;
+
+  const relatedLinks = hasRecField("relatedLinksJson")
+    ? parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, [])
+    : null;
+  const screenshots = hasRecField("screenshotsJson")
+    ? parseJsonSafe<string[]>(rec.screenshotsJson, [])
+    : null;
+  const attachments = hasRecField("attachmentsJson")
+    ? parseJsonSafe<string[]>(rec.attachmentsJson, [])
+    : null;
+  const youtubeUrls = hasRecField("youtubeUrlsJson")
+    ? parseJsonSafe<string[]>(rec.youtubeUrlsJson, [])
+    : null;
+  const recQuickTags = hasRecField("quickTagsJson")
+    ? parseJsonSafe<string[]>(rec.quickTagsJson, [])
+    : null;
+
+  const prevDraftVersion =
+    typeof row.draftVersion === "number" ? row.draftVersion : 0;
+  const serverDraftVersion =
+    typeof rec.draftVersion === "number" ? rec.draftVersion : undefined;
+  const isNewerDraft =
+    typeof serverDraftVersion === "number" && serverDraftVersion > prevDraftVersion;
+  const isOlderDraft =
+    typeof serverDraftVersion === "number" &&
+    prevDraftVersion > 0 &&
+    serverDraftVersion < prevDraftVersion;
+
+  const isLocallyDirty = Boolean(row.isDirty);
+  const isAlreadyConflicted = Boolean(row.hasVersionConflict);
+  const isProtectedLocalState = isLocallyDirty || isAlreadyConflicted;
+
+  // Security invariant (v3.4.1 F05): If server demoted isConfirmedByTeacher to 0,
+  // NEVER carry over stale confirmation or approved status/hash.
+  const serverUnconfirmed =
+    hasRecField("isConfirmedByTeacher") && Number(rec.isConfirmedByTeacher) === 0;
+
+  const hasCompleteDraftContent =
+    hasRecField("projectTitle") && hasRecField("teacherComment");
+
+  const conflictMsg =
+    options?.conflictMessage || SPCK_SYNC_VERSION_CONFLICT_MESSAGE;
+
+  const nextSessionResults = hasRecField("sessionResultsJson")
+    ? parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults
+    : row.sessionResults;
+  const nextSessionHistory = rec.sessionHistory || row.sessionHistory;
+  const nextHasPortalBackup = Boolean(rec.hasPortalBackup ?? row.hasPortalBackup);
+  const nextHasNewerSharedResources = hasRecField("hasNewerSharedResources")
+    ? Boolean(rec.hasNewerSharedResources)
+    : Boolean(row.hasNewerSharedResources);
+  const nextThumbInspection = rec.thumbnailInspection || row.thumbnailInspection;
+
+  const computeWarningReasons = (nextShots: string[]): string[] => {
+    if (!options?.clearMissingImageWarning) return row.warningReasons;
+    const hasRealProductImage =
+      Boolean(nextThumbInspection && !nextThumbInspection.isDefaultMindxLogo) ||
+      nextShots.length > 0;
+    return hasRealProductImage
+      ? (row.warningReasons || []).filter(
+          (w) => !w.includes("Chưa có ảnh sản phẩm trong thư mục")
+        )
+      : row.warningReasons;
+  };
+
+  // CASE 1: Locally dirty or already conflicted -> NEVER advance draftVersion, NEVER clear isDirty,
+  // preserve 100% of teacher's unsaved text/tags, and raise explicit conflict if server version advanced.
+  if (isProtectedLocalState) {
+    const allowPortalResourcePreview = mode === "portal" && !isOlderDraft;
+    const nextFolderPath = allowPortalResourcePreview
+      ? rec.localFolderPath || row.folderPath
+      : row.folderPath;
+    const nextThumbnailPath = allowPortalResourcePreview
+      ? rec.thumbnailPath || row.thumbnailPath
+      : row.thumbnailPath;
+    const nextScreenshots =
+      allowPortalResourcePreview && screenshots && screenshots.length > 0
+        ? screenshots
+        : row.screenshots;
+    const nextAttachments =
+      allowPortalResourcePreview && attachments && attachments.length > 0
+        ? attachments
+        : row.attachments;
+
+    let nextRelatedLinksText = row.relatedLinksText;
+    if (mode === "portal" && !isOlderDraft && relatedLinks && relatedLinks.length > 0) {
+      // Preserve 100% of teacher's in-progress link edits; only additively append a newly created Drive folder link if missing
+      const newDriveLinks = relatedLinks.filter(
+        (l) =>
+          l &&
+          typeof l.url === "string" &&
+          /drive\.google\.com\/drive\/folders\//i.test(l.url) &&
+          !row.relatedLinksText.includes(l.url)
+      );
+      if (newDriveLinks.length > 0) {
+        const appended = serializeRelatedLinksToText(newDriveLinks);
+        nextRelatedLinksText = row.relatedLinksText.trim()
+          ? `${row.relatedLinksText.replace(/\s+$/, "")}\n${appended}`
+          : appended;
+      }
+    }
+
+    const nextConfirmed = serverUnconfirmed ? false : row.isConfirmedByTeacher;
+    const nextStatus = serverUnconfirmed ? "WAITING_APPROVAL" : row.status;
+    const nextContentHash = serverUnconfirmed ? "" : row.contentHash;
+    const nextVerifiedAt = serverUnconfirmed ? null : row.verifiedAt;
+    const nextHasVersionConflict = isNewerDraft ? true : Boolean(row.hasVersionConflict);
+    const nextConflictServerVersion = isNewerDraft
+      ? serverDraftVersion ?? null
+      : row.conflictServerVersion ?? null;
+    const nextConflictMessage = isNewerDraft
+      ? conflictMsg
+      : row.conflictMessage ?? null;
+
+    const changed =
+      nextFolderPath !== row.folderPath ||
+      nextThumbnailPath !== row.thumbnailPath ||
+      nextRelatedLinksText !== row.relatedLinksText ||
+      nextConfirmed !== row.isConfirmedByTeacher ||
+      nextStatus !== row.status ||
+      nextContentHash !== row.contentHash ||
+      nextVerifiedAt !== row.verifiedAt ||
+      nextHasVersionConflict !== Boolean(row.hasVersionConflict) ||
+      nextConflictServerVersion !== (row.conflictServerVersion ?? null) ||
+      nextConflictMessage !== (row.conflictMessage ?? null) ||
+      nextHasPortalBackup !== Boolean(row.hasPortalBackup) ||
+      nextHasNewerSharedResources !== Boolean(row.hasNewerSharedResources) ||
+      JSON.stringify(nextScreenshots) !== JSON.stringify(row.screenshots) ||
+      JSON.stringify(nextAttachments) !== JSON.stringify(row.attachments) ||
+      JSON.stringify(nextSessionResults) !== JSON.stringify(row.sessionResults);
+
+    if (!changed) return row;
+
+    return {
+      ...row,
+      folderPath: nextFolderPath,
+      thumbnailPath: nextThumbnailPath,
+      screenshots: nextScreenshots,
+      attachments: nextAttachments,
+      relatedLinksText: nextRelatedLinksText,
+      isConfirmedByTeacher: nextConfirmed,
+      requiresManualConfirmation: !nextConfirmed,
+      status: nextStatus,
+      contentHash: nextContentHash,
+      verifiedAt: nextVerifiedAt,
+      draftVersion: row.draftVersion,
+      isDirty: Boolean(row.isDirty),
+      hasVersionConflict: nextHasVersionConflict,
+      conflictServerVersion: nextConflictServerVersion,
+      conflictMessage: nextConflictMessage,
+      thumbnailInspection: !isOlderDraft ? nextThumbInspection : row.thumbnailInspection,
+      sessionResults: !isOlderDraft ? nextSessionResults : row.sessionResults,
+      sessionHistory: !isOlderDraft ? nextSessionHistory : row.sessionHistory,
+      hasNewerSharedResources: !isOlderDraft
+        ? nextHasNewerSharedResources
+        : row.hasNewerSharedResources,
+      hasPortalBackup: !isOlderDraft ? nextHasPortalBackup : row.hasPortalBackup,
+    };
+  }
+
+  // CASE 2: Clean row (!isDirty && !hasVersionConflict) receiving a NEWER server draftVersion
+  if (isNewerDraft) {
+    // Defensive guard: NEVER advance draftVersion unless complete draft text fields are present to hydrate
+    if (!hasCompleteDraftContent) {
+      return {
+        ...row,
+        isConfirmedByTeacher: serverUnconfirmed ? false : row.isConfirmedByTeacher,
+        requiresManualConfirmation: serverUnconfirmed
+          ? true
+          : !row.isConfirmedByTeacher,
+        status: serverUnconfirmed ? "WAITING_APPROVAL" : row.status,
+        contentHash: serverUnconfirmed ? "" : row.contentHash,
+        verifiedAt: serverUnconfirmed ? null : row.verifiedAt,
+        draftVersion: row.draftVersion,
+        hasVersionConflict: true,
+        conflictServerVersion: serverDraftVersion ?? null,
+        conflictMessage: conflictMsg,
+      };
+    }
+
+    const nextFolderPath = rec.localFolderPath || row.folderPath;
+    const nextProjectTitle =
+      typeof rec.projectTitle === "string" && rec.projectTitle.trim()
+        ? rec.projectTitle
+        : row.projectTitle;
+    const nextBaseProjectTitle =
+      (typeof rec.baseProjectTitle === "string" && rec.baseProjectTitle.trim()) ||
+      stripUiSessionSuffix(nextProjectTitle);
+    const nextTeacherComment = String(rec.teacherComment ?? "");
+    const nextTeacherNote = hasRecField("teacherNote")
+      ? String(rec.teacherNote ?? "")
+      : row.teacherNote;
+    const nextQuickTags = recQuickTags !== null ? recQuickTags : row.quickTags;
+    const nextYoutubeText =
+      youtubeUrls !== null ? youtubeUrls.join("\n") : row.youtubeUrlsText;
+    const nextRelatedLinksText =
+      relatedLinks !== null
+        ? serializeRelatedLinksToText(relatedLinks)
+        : row.relatedLinksText;
+    const nextThumbnailPath = hasRecField("thumbnailPath")
+      ? rec.thumbnailPath || row.thumbnailPath
+      : row.thumbnailPath;
+    const nextScreenshots = screenshots !== null ? screenshots : row.screenshots;
+    const nextAttachments = attachments !== null ? attachments : row.attachments;
+    const nextConfirmed = serverUnconfirmed
+      ? false
+      : hasRecField("isConfirmedByTeacher")
+      ? Number(rec.isConfirmedByTeacher) === 1
+      : row.isConfirmedByTeacher;
+    const nextStatus = serverUnconfirmed
+      ? "WAITING_APPROVAL"
+      : rec.status || row.status;
+    const nextContentHash = serverUnconfirmed
+      ? ""
+      : hasRecField("contentHash")
+      ? rec.contentHash || ""
+      : row.contentHash;
+    const nextVerifiedAt = serverUnconfirmed
+      ? null
+      : hasRecField("verifiedAt")
+      ? rec.verifiedAt
+      : row.verifiedAt;
+    const nextErrorMessage = hasRecField("errorMessage")
+      ? rec.errorMessage
+      : row.errorMessage;
+    const nextWarningReasons = computeWarningReasons(nextScreenshots);
+    const nextIsDefaultTitle = hasRecField("isDefaultProductTitle")
+      ? Boolean(rec.isDefaultProductTitle)
+      : isDefaultUiProductTitle(nextProjectTitle);
+
+    return {
+      ...row,
+      folderPath: nextFolderPath,
+      projectTitle: nextProjectTitle,
+      baseProjectTitle: nextBaseProjectTitle,
+      isDefaultProductTitle: nextIsDefaultTitle,
+      thumbnailPath: nextThumbnailPath,
+      screenshots: nextScreenshots,
+      attachments: nextAttachments,
+      youtubeUrlsText: nextYoutubeText,
+      relatedLinksText: nextRelatedLinksText,
+      quickTags: nextQuickTags,
+      teacherNote: nextTeacherNote,
+      teacherComment: nextTeacherComment,
+      includePresentation: options?.setIncludePresentationTrue
+        ? true
+        : row.includePresentation,
+      isConfirmedByTeacher: nextConfirmed,
+      requiresManualConfirmation: !nextConfirmed,
+      warningReasons: nextWarningReasons,
+      status: nextStatus,
+      contentHash: nextContentHash,
+      verifiedAt: nextVerifiedAt,
+      errorMessage: nextErrorMessage,
+      draftVersion: serverDraftVersion,
+      hasNewerSharedResources: nextHasNewerSharedResources,
+      thumbnailInspection: nextThumbInspection,
+      sessionResults: nextSessionResults,
+      sessionHistory: nextSessionHistory,
+      hasPortalBackup: nextHasPortalBackup,
+      ...(options?.clearFolderContentChanged ? { folderContentChanged: false } : {}),
+      isDirty: false,
+      hasVersionConflict: false,
+      conflictServerVersion: null,
+      conflictMessage: null,
+    };
+  }
+
+  // CASE 3: Older server version -> NEVER downgrade draftVersion or clobber newer state
+  if (isOlderDraft) {
+    if (!serverUnconfirmed) return row;
+    return {
+      ...row,
+      isConfirmedByTeacher: false,
+      requiresManualConfirmation: true,
+      status: "WAITING_APPROVAL",
+      contentHash: "",
+      verifiedAt: null,
+    };
+  }
+
+  // CASE 4: Clean row at SAME draftVersion (or rec.draftVersion omitted)
+  const nextFolderPath = rec.localFolderPath || row.folderPath;
+  const scope = options?.sameVersionResourceScope || "all";
+  let nextThumbnailPath = row.thumbnailPath;
+  let nextScreenshots = row.screenshots;
+  let nextAttachments = row.attachments;
+  let nextYoutubeText = row.youtubeUrlsText;
+  let nextRelatedLinksText = row.relatedLinksText;
+  let nextQuickTags = row.quickTags;
+
+  if (mode === "portal") {
+    nextThumbnailPath = rec.thumbnailPath || row.thumbnailPath;
+    nextScreenshots =
+      screenshots && screenshots.length > 0 ? screenshots : row.screenshots;
+    nextAttachments =
+      attachments && attachments.length > 0 ? attachments : row.attachments;
+    const resourcesChangedFromPortal =
+      (Boolean(rec.localFolderPath) && rec.localFolderPath !== row.folderPath) ||
+      JSON.stringify(nextScreenshots) !== JSON.stringify(row.screenshots) ||
+      JSON.stringify(nextAttachments) !== JSON.stringify(row.attachments);
+
+    if (resourcesChangedFromPortal) {
+      if (youtubeUrls && youtubeUrls.length > 0) {
+        nextYoutubeText = youtubeUrls.join("\n");
+      }
+      if (relatedLinks && relatedLinks.length > 0) {
+        nextRelatedLinksText = serializeRelatedLinksToText(relatedLinks);
+      }
+    } else if (relatedLinks && relatedLinks.length > 0) {
+      const newDriveLinks = relatedLinks.filter(
+        (l) =>
+          l &&
+          typeof l.url === "string" &&
+          /drive\.google\.com\/drive\/folders\//i.test(l.url) &&
+          !row.relatedLinksText.includes(l.url)
+      );
+      if (newDriveLinks.length > 0) {
+        const appended = serializeRelatedLinksToText(newDriveLinks);
+        nextRelatedLinksText = row.relatedLinksText.trim()
+          ? `${row.relatedLinksText.replace(/\s+$/, "")}\n${appended}`
+          : appended;
+      }
+    }
+
+    const nextConfirmed = serverUnconfirmed
+      ? false
+      : resourcesChangedFromPortal && hasRecField("isConfirmedByTeacher")
+      ? Number(rec.isConfirmedByTeacher) === 1
+      : row.isConfirmedByTeacher;
+    const nextStatus = serverUnconfirmed
+      ? "WAITING_APPROVAL"
+      : resourcesChangedFromPortal
+      ? rec.status || row.status
+      : row.status;
+    const nextContentHash = serverUnconfirmed
+      ? ""
+      : resourcesChangedFromPortal
+      ? rec.contentHash ?? row.contentHash
+      : row.contentHash;
+    const nextVerifiedAt = serverUnconfirmed
+      ? null
+      : resourcesChangedFromPortal && hasRecField("verifiedAt")
+      ? rec.verifiedAt
+      : row.verifiedAt;
+
+    const rowChanged =
+      nextFolderPath !== row.folderPath ||
+      nextThumbnailPath !== row.thumbnailPath ||
+      nextYoutubeText !== row.youtubeUrlsText ||
+      nextRelatedLinksText !== row.relatedLinksText ||
+      nextConfirmed !== row.isConfirmedByTeacher ||
+      nextStatus !== row.status ||
+      nextContentHash !== row.contentHash ||
+      nextVerifiedAt !== row.verifiedAt ||
+      nextHasPortalBackup !== Boolean(row.hasPortalBackup) ||
+      nextHasNewerSharedResources !== Boolean(row.hasNewerSharedResources) ||
+      JSON.stringify(nextScreenshots) !== JSON.stringify(row.screenshots) ||
+      JSON.stringify(nextAttachments) !== JSON.stringify(row.attachments) ||
+      JSON.stringify(nextSessionResults) !== JSON.stringify(row.sessionResults);
+
+    if (!rowChanged) return row;
+
+    return {
+      ...row,
+      folderPath: nextFolderPath,
+      thumbnailPath: nextThumbnailPath,
+      screenshots: nextScreenshots,
+      attachments: nextAttachments,
+      youtubeUrlsText: nextYoutubeText,
+      relatedLinksText: nextRelatedLinksText,
+      isConfirmedByTeacher: nextConfirmed,
+      requiresManualConfirmation: !nextConfirmed,
+      thumbnailInspection: nextThumbInspection,
+      sessionResults: nextSessionResults,
+      sessionHistory: nextSessionHistory,
+      hasNewerSharedResources: nextHasNewerSharedResources,
+      hasPortalBackup: nextHasPortalBackup,
+      status: nextStatus,
+      contentHash: nextContentHash,
+      verifiedAt: nextVerifiedAt,
+      draftVersion: row.draftVersion,
+    };
+  }
+
+  // Tool mode at same draftVersion
+  if (scope === "relatedLinks" || scope === "all") {
+    if (relatedLinks !== null) {
+      nextRelatedLinksText = serializeRelatedLinksToText(relatedLinks);
+    }
+  }
+  if (scope === "media" || scope === "all") {
+    if (hasRecField("thumbnailPath") && rec.thumbnailPath) {
+      nextThumbnailPath = rec.thumbnailPath;
+    }
+    if (screenshots !== null) {
+      nextScreenshots = screenshots;
+    }
+  }
+  if (scope === "youtubeMedia") {
+    if (hasRecField("thumbnailPath") && rec.thumbnailPath) {
+      nextThumbnailPath = rec.thumbnailPath;
+    }
+    if (screenshots !== null) {
+      nextScreenshots = screenshots;
+    }
+    if (youtubeUrls !== null) {
+      nextYoutubeText = youtubeUrls.join("\n");
+    }
+  }
+  if (scope === "all") {
+    if (attachments !== null) {
+      nextAttachments = attachments;
+    }
+    if (youtubeUrls !== null) {
+      nextYoutubeText = youtubeUrls.join("\n");
+    }
+  }
+  if (scope === "quickTags") {
+    if (recQuickTags !== null && recQuickTags.length > 0) {
+      nextQuickTags = recQuickTags;
+    }
+  }
+
+  const nextConfirmed = serverUnconfirmed ? false : row.isConfirmedByTeacher;
+  const nextStatus = serverUnconfirmed
+    ? "WAITING_APPROVAL"
+    : scope === "quickTags" || scope === "youtubeMedia"
+    ? row.status
+    : rec.status || row.status;
+  const nextContentHash = serverUnconfirmed
+    ? ""
+    : scope === "quickTags" || scope === "youtubeMedia"
+    ? row.contentHash
+    : hasRecField("contentHash")
+    ? rec.contentHash || ""
+    : row.contentHash;
+  const nextVerifiedAt = serverUnconfirmed
+    ? null
+    : scope === "quickTags" || scope === "youtubeMedia"
+    ? row.verifiedAt
+    : hasRecField("verifiedAt")
+    ? rec.verifiedAt
+    : row.verifiedAt;
+  const nextWarningReasons = computeWarningReasons(nextScreenshots);
+
+  return {
+    ...row,
+    folderPath: nextFolderPath,
+    thumbnailPath: nextThumbnailPath,
+    screenshots: nextScreenshots,
+    attachments: nextAttachments,
+    youtubeUrlsText: nextYoutubeText,
+    relatedLinksText: nextRelatedLinksText,
+    quickTags: nextQuickTags,
+    includePresentation: options?.setIncludePresentationTrue
+      ? true
+      : row.includePresentation,
+    isConfirmedByTeacher: nextConfirmed,
+    requiresManualConfirmation: !nextConfirmed,
+    warningReasons: nextWarningReasons,
+    status: nextStatus,
+    contentHash: nextContentHash,
+    verifiedAt: nextVerifiedAt,
+    errorMessage:
+      scope === "quickTags" || scope === "youtubeMedia"
+        ? row.errorMessage
+        : hasRecField("errorMessage")
+        ? rec.errorMessage
+        : row.errorMessage,
+    draftVersion: row.draftVersion,
+    hasNewerSharedResources: nextHasNewerSharedResources,
+    thumbnailInspection: nextThumbInspection,
+    sessionResults: nextSessionResults,
+    sessionHistory: nextSessionHistory,
+    hasPortalBackup: nextHasPortalBackup,
+    ...(options?.clearFolderContentChanged ? { folderContentChanged: false } : {}),
+    isDirty: false,
+  };
+}
 
 export const DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI =
   "https://drive.google.com/drive/folders/1FmMyv6YkfeJ6mCgSs1_gDxZGyUI3pXvs";
@@ -1205,6 +1832,13 @@ export function buildDefaultSession14ClassSummaryText(
 }
 
 const spckUiHelpersBundle = {
+  SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
+  getSpckRowIdentityKey,
+  getSpckRowCacheKey,
+  isSameSpckRow,
+  updateSpckRowInList,
+  selectSpckRowsForAiGeneration,
+  mergeSpckServerRecordSafely,
   DEFAULT_SPCK_TAGS,
   SESSION14_SPCK_TAGS,
   COMPETENCY_ITEMS_UI,

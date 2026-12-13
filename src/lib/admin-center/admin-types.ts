@@ -91,6 +91,9 @@ export interface AdminSpckSession14EvalAudit {
 
 export interface AdminSpckAuditSummary {
   applicable: boolean;
+  dataUnavailable?: boolean;
+  dataUnavailableReason?: string;
+  mediaFieldsUnavailable?: boolean;
   slots: {
     "12": AdminSpckSlotAuditItem;
     "13": AdminSpckSlotAuditItem;

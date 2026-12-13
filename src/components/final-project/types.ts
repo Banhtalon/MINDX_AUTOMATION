@@ -453,6 +453,8 @@ export interface Session14ComboStatusUI {
 export interface GenerateSpckAiOptions {
   allowOverwriteVerified?: boolean;
   allowedOverwriteStudentIds?: string[];
+  targetStudentIds?: string[];
+  targetRowKeys?: string[];
   skipConfirm?: boolean;
   silentBanner?: boolean;
 }

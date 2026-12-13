@@ -36,6 +36,13 @@ import type {
 import * as spckUiHelpersModule from "@/lib/spck/spck-ui-helpers";
 
 const {
+  SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
+  getSpckRowIdentityKey,
+  getSpckRowCacheKey,
+  isSameSpckRow,
+  updateSpckRowInList,
+  selectSpckRowsForAiGeneration,
+  mergeSpckServerRecordSafely,
   DEFAULT_SPCK_TAGS,
   SESSION14_SPCK_TAGS,
   COMPETENCY_ITEMS_UI,
@@ -225,9 +232,11 @@ export default function FinalProjectPage() {
       );
       for (const item of mapped) {
         if (item.assignedStudentId && typeof item.draftVersion === "number") {
-          const rKey = `${(dbRecords[0]?.classId || activeUiClassId || "").toUpperCase()}::S${targetSess}::${
-            item.folderPath || item.assignedStudentId
-          }`;
+          const rKey = getSpckRowCacheKey(
+            dbRecords[0]?.classId || activeUiClassId || "",
+            targetSess,
+            item
+          );
           latestKnownDraftVersionByRow.set(rKey, item.draftVersion);
         }
       }
@@ -772,12 +781,29 @@ export default function FinalProjectPage() {
             ? parseJsonSafe<string[]>(dbRec.attachmentsJson, [])
             : [];
           const dbQuickTags = parseJsonSafe<string[]>(dbRec?.quickTagsJson, []);
+          const prevVersion =
+            typeof prevRow?.draftVersion === "number" ? prevRow.draftVersion : 0;
+          const dbVersion =
+            typeof dbRec?.draftVersion === "number" ? dbRec.draftVersion : undefined;
+          const hasDirtyOrConflictedPrev = Boolean(
+            prevRow && (prevRow.isDirty || prevRow.hasVersionConflict)
+          );
+          const scanVersionDiverged = Boolean(
+            hasDirtyOrConflictedPrev &&
+              typeof dbVersion === "number" &&
+              prevVersion > 0 &&
+              dbVersion > prevVersion
+          );
           // V272-F04: values kept from the screen (not yet in DB) must stay marked as unsaved
           const keptUnsavedFromScreen = Boolean(
-            prevRow &&
-              ((dbQuickTags.length === 0 && (prevRow.quickTags || []).length > 0) ||
-                (!dbRec?.teacherNote && (prevRow.teacherNote || "").trim()) ||
-                (!dbRec?.teacherComment && (prevRow.teacherComment || "").trim()))
+            hasDirtyOrConflictedPrev ||
+              (prevRow &&
+                ((dbQuickTags.length === 0 && (prevRow.quickTags || []).length > 0) ||
+                  (!dbRec?.teacherNote && (prevRow.teacherNote || "").trim()) ||
+                  (!dbRec?.teacherComment && (prevRow.teacherComment || "").trim())))
+          );
+          const serverUnconfirmedOnScan = Boolean(
+            dbRec && Number(dbRec.isConfirmedByTeacher) === 0
           );
           const rawTitle =
             dbRec?.projectTitle || pkg.projectTitle || `SPCK ${item.folderName}`;
@@ -786,6 +812,58 @@ export default function FinalProjectPage() {
             selectedSessionNumber,
             item.folderName
           );
+
+          if (hasDirtyOrConflictedPrev && prevRow) {
+            const nextConfirmed = serverUnconfirmedOnScan
+              ? false
+              : prevRow.isConfirmedByTeacher;
+            return {
+              ...prevRow,
+              folderName: item.folderName,
+              folderPath: item.folderPath,
+              assignedStudentId: suggestedId || prevRow.assignedStudentId,
+              matchScore: item.match?.matchScore ?? prevRow.matchScore,
+              requiresManualConfirmation: !nextConfirmed,
+              isConfirmedByTeacher: nextConfirmed,
+              warningReasons: warningList,
+              status: serverUnconfirmedOnScan ? "WAITING_APPROVAL" : prevRow.status,
+              contentHash: serverUnconfirmedOnScan ? "" : prevRow.contentHash,
+              verifiedAt: serverUnconfirmedOnScan ? null : prevRow.verifiedAt,
+              sessionResults:
+                parseSessionResultsMap(dbRec?.sessionResultsJson) ||
+                prevRow.sessionResults,
+              sessionHistory: dbRec?.sessionHistory || prevRow.sessionHistory,
+              draftVersion: prevRow.draftVersion,
+              hasNewerSharedResources: Boolean(dbRec?.hasNewerSharedResources),
+              thumbnailInspection:
+                dbRec?.thumbnailInspection || prevRow.thumbnailInspection,
+              folderContentDigest:
+                typeof item.folderContentDigest === "string"
+                  ? item.folderContentDigest
+                  : prevRow.folderContentDigest,
+              folderContentChanged:
+                item.folderContentChanged !== undefined
+                  ? Boolean(item.folderContentChanged)
+                  : prevRow.folderContentChanged,
+              hasHtmlFiles:
+                item.hasHtmlFiles !== undefined
+                  ? Boolean(item.hasHtmlFiles)
+                  : prevRow.hasHtmlFiles,
+              hasPortalBackup: Boolean(
+                dbRec?.hasPortalBackup ?? prevRow.hasPortalBackup
+              ),
+              isDirty: Boolean(prevRow.isDirty),
+              hasVersionConflict: scanVersionDiverged
+                ? true
+                : Boolean(prevRow.hasVersionConflict),
+              conflictServerVersion: scanVersionDiverged
+                ? dbVersion ?? null
+                : prevRow.conflictServerVersion ?? null,
+              conflictMessage: scanVersionDiverged
+                ? SPCK_SYNC_VERSION_CONFLICT_MESSAGE
+                : prevRow.conflictMessage ?? null,
+            };
+          }
 
           return {
             folderName: item.folderName,
@@ -845,10 +923,17 @@ export default function FinalProjectPage() {
 
       setRows(scannedItems);
       for (const item of scannedItems) {
-        if (item.assignedStudentId && typeof item.draftVersion === "number") {
-          const rKey = `${requestClassId}::S${selectedSessionNumber}::${
-            item.folderPath || item.assignedStudentId
-          }`;
+        if (
+          item.assignedStudentId &&
+          typeof item.draftVersion === "number" &&
+          !item.isDirty &&
+          !item.hasVersionConflict
+        ) {
+          const rKey = getSpckRowCacheKey(
+            requestClassId,
+            selectedSessionNumber,
+            item
+          );
           latestKnownDraftVersionByRow.set(rKey, item.draftVersion);
         }
       }
@@ -917,12 +1002,51 @@ export default function FinalProjectPage() {
   ): Promise<boolean> => {
     const merged = { ...row, ...overrides };
     if (!selectedClassId || !merged.assignedStudentId) return false;
+    const rowIdentityKeyLocal = (r: {
+      folderPath?: string;
+      assignedStudentId?: string;
+      folderName?: string;
+    }) => {
+      if (typeof getSpckRowIdentityKey === "function") {
+        return getSpckRowIdentityKey(r as ScannedFolderUIItem);
+      }
+      const f = String(r?.folderPath || "").trim();
+      if (f) return `folder:${f}`;
+      const s = String(r?.assignedStudentId || "").trim();
+      if (s) return `student:${s}`;
+      return `name:${String(r?.folderName || "").trim()}`;
+    };
+    const isSameRowLocal = (
+      a: { folderPath?: string; assignedStudentId?: string; folderName?: string },
+      b: { folderPath?: string; assignedStudentId?: string; folderName?: string }
+    ) => {
+      if (typeof isSameSpckRow === "function") {
+        return isSameSpckRow(a as ScannedFolderUIItem, b as ScannedFolderUIItem);
+      }
+      if (a === b) return true;
+      const fA = String(a?.folderPath || "").trim();
+      const fB = String(b?.folderPath || "").trim();
+      if (fA || fB) return Boolean(fA && fB && fA === fB);
+      const kA = rowIdentityKeyLocal(a);
+      const kB = rowIdentityKeyLocal(b);
+      if (kA === "name:" || kB === "name:") return false;
+      return kA === kB;
+    };
+    const updateTargetRowLocal = (
+      prevList: ScannedFolderUIItem[],
+      updater: (r: ScannedFolderUIItem) => ScannedFolderUIItem
+    ) => {
+      if (typeof updateSpckRowInList === "function") {
+        return updateSpckRowInList(prevList, merged, updater, row);
+      }
+      const hasDirect = prevList.some((r) => isSameRowLocal(r, merged));
+      const target = hasDirect ? merged : row;
+      return prevList.map((r) => (isSameRowLocal(r, target) ? updater(r) : r));
+    };
     // P1-07: Lock auto-save on conflicted rows so unsaved local edits are preserved without overwriting server state
     if (row.hasVersionConflict && options?.isAutoSave) {
       if (overrides && Object.keys(overrides).length > 0) {
-        setRows((prev) =>
-          prev.map((r) => (r.folderPath === merged.folderPath ? { ...merged } : r))
-        );
+        setRows((prev) => updateTargetRowLocal(prev, () => ({ ...merged })));
       }
       return false;
     }
@@ -932,14 +1056,14 @@ export default function FinalProjectPage() {
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
-    const rowKey = `${requestClassId}::S${targetSessionNum}::${merged.folderPath || merged.assignedStudentId}`;
+    const rowKey = `${requestClassId}::S${targetSessionNum}::${
+      String(merged.folderPath || "").trim() || merged.assignedStudentId
+    }`;
     const seq = ++clientDraftSequence;
     latestRowSaveSequence.set(rowKey, seq);
 
     if (overrides && Object.keys(overrides).length > 0) {
-      setRows((prev) =>
-        prev.map((r) => (r.folderPath === merged.folderPath ? { ...merged } : r))
-      );
+      setRows((prev) => updateTargetRowLocal(prev, () => ({ ...merged })));
     }
 
     let youtubeUrls = parseYoutubeUrlsFromText(merged.youtubeUrlsText);
@@ -974,7 +1098,7 @@ export default function FinalProjectPage() {
           rows.find(
             (r) =>
               r.assignedStudentId === merged.assignedStudentId &&
-              r.folderPath !== merged.folderPath
+              !isSameRowLocal(r, row)
           )?.draftVersion
         : typeof knownVer === "number" &&
           typeof merged.draftVersion === "number" &&
@@ -1116,8 +1240,7 @@ export default function FinalProjectPage() {
           };
           if (data.record && !data.staleIgnored) {
             setRows((prev) =>
-              prev.map((r) => {
-                if (r.folderPath !== merged.folderPath) return r;
+              updateTargetRowLocal(prev, (r) => {
                 const nextDraftVersion =
                   typeof resolvedNextDraftVersion === "number" &&
                   typeof r.draftVersion === "number"
@@ -1207,8 +1330,7 @@ export default function FinalProjectPage() {
           const srvDraft = data?.currentSessionDraft;
           const srvRecord = data?.currentRecord;
           setRows((prev) =>
-            prev.map((r) => {
-              if (r.folderPath !== merged.folderPath) return r;
+            updateTargetRowLocal(prev, (r) => {
               const nextVer = Math.max(r.draftVersion || 0, data.currentDraftVersion);
               // P1-07: ONLY advance draftVersion & _knownVerMap when clean (!isDirty, !hasVersionConflict) AND full srvDraft content is applied!
               if (!r.isDirty && !r.hasVersionConflict && !merged.isDirty && srvDraft) {
@@ -1334,23 +1456,14 @@ export default function FinalProjectPage() {
           ? latestKnownDraftVersionByRow
           : ((globalThis as any).__spckLatestKnownDraftVersionByRow ||= new Map());
       if (typeof rebuiltRow.draftVersion === "number") {
-        const oldKey = `${reqClassId}::S${reqSessionNum}::${
-          targetRow.folderPath || targetStudentId
-        }`;
-        const newKey = `${reqClassId}::S${reqSessionNum}::${
-          rebuiltRow.folderPath || targetStudentId
-        }`;
+        const oldKey = getSpckRowCacheKey(reqClassId, reqSessionNum, targetRow);
+        const newKey = getSpckRowCacheKey(reqClassId, reqSessionNum, rebuiltRow);
         _knownVerMap.set(oldKey, rebuiltRow.draftVersion);
         _knownVerMap.set(newKey, rebuiltRow.draftVersion);
       }
 
       setRows((prev) =>
-        prev.map((r) =>
-          r.assignedStudentId === targetStudentId &&
-          (r.folderPath === targetRow.folderPath || !targetRow.folderPath)
-            ? rebuiltRow
-            : r
-        )
+        updateSpckRowInList(prev, targetRow, () => rebuiltRow)
       );
       setBannerMessage({
         type: "success",
@@ -1415,11 +1528,60 @@ export default function FinalProjectPage() {
     targetFolderPaths?: string[],
     options?: GenerateSpckAiOptions
   ): Promise<GenerateSpckAiSummary | void> => {
-    const allTargetRows = rows.filter(
-      (r) =>
-        r.assignedStudentId &&
-        (!targetFolderPaths || targetFolderPaths.includes(r.folderPath))
-    );
+    const getRowKeyAiLocal = (r: {
+      folderPath?: string;
+      assignedStudentId?: string;
+      folderName?: string;
+    }) => {
+      if (typeof getSpckRowIdentityKey === "function") {
+        return getSpckRowIdentityKey(r as ScannedFolderUIItem);
+      }
+      const f = String(r?.folderPath || "").trim();
+      if (f) return `folder:${f}`;
+      const s = String(r?.assignedStudentId || "").trim();
+      if (s) return `student:${s}`;
+      return `name:${String(r?.folderName || "").trim()}`;
+    };
+    const allTargetRows =
+      typeof selectSpckRowsForAiGeneration === "function"
+        ? selectSpckRowsForAiGeneration(rows, targetFolderPaths, options)
+        : (() => {
+            const assignable = rows.filter((r) => Boolean(String(r?.assignedStudentId || "").trim()));
+            const rKeys = Array.isArray(options?.targetRowKeys)
+              ? options!.targetRowKeys.map((k) => String(k || "").trim()).filter(Boolean)
+              : [];
+            const sIds = Array.isArray(options?.targetStudentIds)
+              ? options!.targetStudentIds.map((id) => String(id || "").trim()).filter(Boolean)
+              : [];
+            if (rKeys.length === 0 && sIds.length === 0 && !Array.isArray(targetFolderPaths)) {
+              return assignable;
+            }
+            if (rKeys.length > 0) {
+              const keySet = new Set(rKeys);
+              return assignable.filter((r) => keySet.has(getRowKeyAiLocal(r)));
+            }
+            if (sIds.length > 0) {
+              const sidSet = new Set(sIds);
+              return assignable.filter((r) => sidSet.has(String(r.assignedStudentId || "").trim()));
+            }
+            const canonicalSet = new Set<string>();
+            const folderSet = new Set<string>();
+            for (const raw of targetFolderPaths || []) {
+              const tok = String(raw || "").trim();
+              if (!tok) continue;
+              if (tok.startsWith("folder:") || tok.startsWith("student:") || tok.startsWith("name:")) {
+                canonicalSet.add(tok);
+              } else {
+                folderSet.add(tok);
+              }
+            }
+            if (canonicalSet.size === 0 && folderSet.size === 0) return [];
+            return assignable.filter((r) => {
+              if (canonicalSet.size > 0 && canonicalSet.has(getRowKeyAiLocal(r))) return true;
+              const f = String(r.folderPath || "").trim();
+              return Boolean(f && folderSet.has(f));
+            });
+          })();
 
     if (allTargetRows.length === 0) {
       const bannerText =
@@ -1548,6 +1710,9 @@ export default function FinalProjectPage() {
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
+    const targetedRowKeySet = new Set<string>(
+      targetRows.map((r) => getRowKeyAiLocal(r))
+    );
     const initialRowSnapshots = new Map<
       string,
       {
@@ -1565,7 +1730,7 @@ export default function FinalProjectPage() {
       }
     >(
       targetRows.map((r) => [
-        r.assignedStudentId,
+        getRowKeyAiLocal(r),
         {
           teacherComment: r.teacherComment,
           projectTitle: r.projectTitle,
@@ -1616,7 +1781,9 @@ export default function FinalProjectPage() {
       }
 
       const payloadStudents = targetRows.map((r) => {
-        const rKey = `${requestClassId}::S${requestSessionNum}::${r.folderPath || r.assignedStudentId}`;
+        const rKey = `${requestClassId}::S${requestSessionNum}::${
+          String(r.folderPath || "").trim() || r.assignedStudentId
+        }`;
         const settledRow = settledSavedRowByKey.get(rKey);
         const knownVer = hadInFlightSaves ? _knownVerMap.get(rKey) : undefined;
         const effectiveRowVersion =
@@ -1696,7 +1863,10 @@ export default function FinalProjectPage() {
 
       setRows((prev) =>
         prev.map((row) => {
-          const gen = resultByStudent.get(row.assignedStudentId);
+          const rowIdentityKey = getRowKeyAiLocal(row);
+          const gen = targetedRowKeySet.has(rowIdentityKey)
+            ? resultByStudent.get(row.assignedStudentId)
+            : undefined;
           // P1-07: Other students not in this AI request MUST remain completely untouched (NEVER bump draftVersion or _knownVerMap!)
           if (!gen) {
             return row;
@@ -1727,7 +1897,7 @@ export default function FinalProjectPage() {
             return row;
           }
 
-          const snap = initialRowSnapshots.get(row.assignedStudentId);
+          const snap = initialRowSnapshots.get(rowIdentityKey);
           if (
             snap &&
             (row.teacherComment !== snap.teacherComment ||
@@ -1770,7 +1940,9 @@ export default function FinalProjectPage() {
             typeof nextDraftVersion === "number" &&
             row.assignedStudentId
           ) {
-            const rKey = `${requestClassId}::S${requestSessionNum}::${row.folderPath || row.assignedStudentId}`;
+            const rKey = `${requestClassId}::S${requestSessionNum}::${
+              String(row.folderPath || "").trim() || row.assignedStudentId
+            }`;
             const prevKnown = _knownVerMap.get(rKey) ?? 0;
             if (nextDraftVersion >= prevKnown) {
               _knownVerMap.set(rKey, nextDraftVersion);
@@ -2158,7 +2330,7 @@ export default function FinalProjectPage() {
               if (!rec) return row;
               const nextVer = rec.draftVersion ?? row.draftVersion;
               if (typeof nextVer === "number" && row.assignedStudentId) {
-                const rKey = `${requestClassId}::S${targetSessionNum}::${row.folderPath || row.assignedStudentId}`;
+                const rKey = getSpckRowCacheKey(requestClassId, targetSessionNum, row);
                 const prevKnown = _knownVerMapApproveErr.get(rKey) ?? 0;
                 if (nextVer >= prevKnown) {
                   _knownVerMapApproveErr.set(rKey, nextVer);
@@ -2283,7 +2455,7 @@ export default function FinalProjectPage() {
           if (!rec) return row;
           const nextVer = rec.draftVersion ?? row.draftVersion;
           if (typeof nextVer === "number" && row.assignedStudentId) {
-            const rKey = `${requestClassId}::S${targetSessionNum}::${row.folderPath || row.assignedStudentId}`;
+            const rKey = getSpckRowCacheKey(requestClassId, targetSessionNum, row);
             const prevKnown = _knownVerMapApprove.get(rKey) ?? 0;
             if (nextVer >= prevKnown) {
               _knownVerMapApprove.set(rKey, nextVer);
@@ -2468,7 +2640,7 @@ export default function FinalProjectPage() {
             ? rec.draftVersion ?? row.draftVersion
             : row.draftVersion;
           if (didVerifyOk && typeof nextVer === "number" && row.assignedStudentId) {
-            const rKey = `${requestClassId}::S${targetSessionNum}::${row.folderPath || row.assignedStudentId}`;
+            const rKey = getSpckRowCacheKey(requestClassId, targetSessionNum, row);
             const prevKnown = _knownVerMapUpload.get(rKey) ?? 0;
             if (nextVer >= prevKnown) {
               _knownVerMapUpload.set(rKey, nextVer);
@@ -2821,8 +2993,8 @@ export default function FinalProjectPage() {
           const current = prevByStudent.get(rec.studentId);
           if (!current) return fresh;
           if (!appliedIds.has(rec.studentId)) return current;
-          // V272-R2-01: never apply an out-of-order import response whose draftVersion is older
-          // than the row already on screen; keep the newer version and flag resource sync if needed.
+          // V272-R2-01 + G4: never apply an out-of-order import response whose draftVersion is older
+          // AND never advance draftVersion on a dirty/conflicted row (preserve teacher's unsaved edits & flag conflict)
           const currentVersion = typeof current.draftVersion === "number" ? current.draftVersion : 0;
           const freshVersion = typeof fresh.draftVersion === "number" ? fresh.draftVersion : 0;
           if (currentVersion > 0 && freshVersion < currentVersion) {
@@ -2830,26 +3002,27 @@ export default function FinalProjectPage() {
               current.thumbnailPath !== fresh.thumbnailPath ||
               current.youtubeUrlsText !== fresh.youtubeUrlsText ||
               JSON.stringify(current.screenshots) !== JSON.stringify(fresh.screenshots);
+            const serverUnconfirmedYt =
+              rec.isConfirmedByTeacher !== undefined && Number(rec.isConfirmedByTeacher) === 0;
             return {
               ...current,
               folderPath: current.folderPath || fresh.folderPath,
-              isConfirmedByTeacher: current.isConfirmedByTeacher || fresh.isConfirmedByTeacher,
+              isConfirmedByTeacher: serverUnconfirmedYt
+                ? false
+                : current.isConfirmedByTeacher || fresh.isConfirmedByTeacher,
+              requiresManualConfirmation: serverUnconfirmedYt
+                ? true
+                : !(current.isConfirmedByTeacher || fresh.isConfirmedByTeacher),
+              status: serverUnconfirmedYt ? "WAITING_APPROVAL" : current.status,
+              contentHash: serverUnconfirmedYt ? "" : current.contentHash,
               draftVersion: currentVersion,
               hasNewerSharedResources: Boolean(current.hasNewerSharedResources || resourcesDiffer),
             };
           }
-          return {
-            ...current,
-            folderPath: current.folderPath || fresh.folderPath,
-            isConfirmedByTeacher: current.isConfirmedByTeacher || fresh.isConfirmedByTeacher,
-            thumbnailPath: fresh.thumbnailPath,
-            screenshots: fresh.screenshots,
-            youtubeUrlsText: fresh.youtubeUrlsText,
-            draftVersion: Math.max(currentVersion, freshVersion),
-            hasNewerSharedResources: fresh.hasNewerSharedResources,
-            thumbnailInspection: fresh.thumbnailInspection,
-            sessionHistory: fresh.sessionHistory,
-          };
+          return mergeSpckServerRecordSafely(current, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "youtubeMedia",
+          });
         });
         // Keep rows that are not part of the class records (e.g. unassigned scanned folders)
         const untouched = prev.filter(

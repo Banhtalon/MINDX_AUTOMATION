@@ -198,6 +198,183 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+export interface SaveToLmsGuardSubmission {
+  submissionId: string;
+  fullName: string;
+  parseStatus: "PENDING" | "PARSED" | "PARSE_ERROR";
+  status:
+    | "PENDING"
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "SAVING"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED";
+  teacherOverrideScore: number | null;
+  feedbackHtml: string;
+  decision: "GRADE" | "REDO";
+}
+
+export interface SaveToLmsGuardInput {
+  submissions: SaveToLmsGuardSubmission[];
+  singleSubmissionId?: string;
+  isCheckpointTarget: boolean;
+  overrideEdits: Record<string, string>;
+  noteEdits: Record<string, string>;
+  decisionEdits: Record<string, "GRADE" | "REDO">;
+  dirtySubIds: Record<string, boolean>;
+  pendingDraftSubIds: Record<string, unknown>;
+}
+
+export type SaveToLmsGuardResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "INVALID_SCORE" | "DRAFT_SAVE_IN_FLIGHT" | "UNSAVED_LOCAL_EDITS";
+      submissionId: string;
+      fullName: string;
+      message: string;
+    };
+
+export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGuardResult {
+  const {
+    submissions,
+    singleSubmissionId,
+    isCheckpointTarget,
+    overrideEdits,
+    noteEdits,
+    decisionEdits,
+    dirtySubIds,
+    pendingDraftSubIds,
+  } = input;
+
+  const targetRows = singleSubmissionId
+    ? submissions.filter((s) => s.submissionId === singleSubmissionId)
+    : submissions;
+
+  if (singleSubmissionId && targetRows.length === 0) {
+    const rawOverride = (overrideEdits[singleSubmissionId] ?? "").trim();
+    if (rawOverride !== "") {
+      const n = Number(rawOverride);
+      if (
+        !Number.isFinite(n) ||
+        n < 0 ||
+        n > 100 ||
+        (isCheckpointTarget && !Number.isInteger(n))
+      ) {
+        return {
+          ok: false,
+          reason: "INVALID_SCORE",
+          submissionId: singleSubmissionId,
+          fullName: singleSubmissionId,
+          message: isCheckpointTarget
+            ? `Điểm chốt của '${singleSubmissionId}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`
+            : `Điểm chốt của '${singleSubmissionId}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
+        };
+      }
+    }
+    if (Boolean(pendingDraftSubIds[singleSubmissionId])) {
+      return {
+        ok: false,
+        reason: "DRAFT_SAVE_IN_FLIGHT",
+        submissionId: singleSubmissionId,
+        fullName: singleSubmissionId,
+        message: `Đang lưu bản chỉnh sửa cho '${singleSubmissionId}'. Vui lòng chờ lưu xong và duyệt lại trước khi đẩy lên LMS.`,
+      };
+    }
+    if (Boolean(dirtySubIds[singleSubmissionId])) {
+      return {
+        ok: false,
+        reason: "UNSAVED_LOCAL_EDITS",
+        submissionId: singleSubmissionId,
+        fullName: singleSubmissionId,
+        message: `Học viên '${singleSubmissionId}' có chỉnh sửa chưa lưu/chưa duyệt lại. Vui lòng lưu và bấm Duyệt lại trước khi đẩy lên LMS.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Pass 1: Invalid score input blocks immediately (even if also dirty or saving).
+  for (const s of targetRows) {
+    const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId);
+    if (!hasOverrideKey) continue;
+    const curOverride = String(overrideEdits[s.submissionId] ?? "").trim();
+    if (curOverride === "") continue;
+    const n = Number(curOverride);
+    const requiresInteger = isCheckpointTarget || s.parseStatus === "PARSE_ERROR";
+    if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
+      return {
+        ok: false,
+        reason: "INVALID_SCORE",
+        submissionId: s.submissionId,
+        fullName: s.fullName,
+        message: requiresInteger
+          ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`
+          : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
+      };
+    }
+  }
+
+  // Pass 2: In-flight draft save blocks pushing stale approved score.
+  for (const s of targetRows) {
+    if (Boolean(pendingDraftSubIds[s.submissionId])) {
+      return {
+        ok: false,
+        reason: "DRAFT_SAVE_IN_FLIGHT",
+        submissionId: s.submissionId,
+        fullName: s.fullName,
+        message: `Đang lưu bản chỉnh sửa cho '${s.fullName}'. Vui lòng chờ lưu xong và duyệt lại trước khi đẩy lên LMS.`,
+      };
+    }
+  }
+
+  // Pass 3: Unsaved local edits (dirty flag OR local edit differing from saved/approved snapshot).
+  for (const s of targetRows) {
+    const savedOverride =
+      typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+        ? String(
+            isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
+          )
+        : "";
+    const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId);
+    const curOverride = (
+      hasOverrideKey ? String(overrideEdits[s.submissionId] ?? "") : savedOverride
+    ).trim();
+
+    const savedNote = htmlToEditableText(s.feedbackHtml).trim();
+    const hasNoteKey = Object.prototype.hasOwnProperty.call(noteEdits, s.submissionId);
+    const curNote = (hasNoteKey ? String(noteEdits[s.submissionId] ?? "") : savedNote).trim();
+
+    const savedDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : s.decision === "REDO"
+        ? "REDO"
+        : "GRADE";
+    const curDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : decisionEdits[s.submissionId] ?? savedDecision;
+
+    if (
+      Boolean(dirtySubIds[s.submissionId]) ||
+      curOverride !== savedOverride ||
+      curNote !== savedNote ||
+      curDecision !== savedDecision
+    ) {
+      return {
+        ok: false,
+        reason: "UNSAVED_LOCAL_EDITS",
+        submissionId: s.submissionId,
+        fullName: s.fullName,
+        message: `Học viên '${s.fullName}' có chỉnh sửa chưa lưu/chưa duyệt lại. Vui lòng lưu và bấm Duyệt lại trước khi đẩy lên LMS.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 export default function CheckpointGraderPanel({
   classId,
   classCode,
@@ -246,6 +423,7 @@ export default function CheckpointGraderPanel({
   const [overrideEdits, setOverrideEdits] = useState<Record<string, string>>({});
   const [decisionEdits, setDecisionEdits] = useState<Record<string, "GRADE" | "REDO">>({});
   const [dirtySubIds, setDirtySubIds] = useState<Record<string, boolean>>({});
+  const [savingDraftSubIds, setSavingDraftSubIds] = useState<Record<string, boolean>>({});
 
   // Busy & Banner state
   const [isLoadingData, setIsLoadingData] = useState(false);
@@ -527,6 +705,7 @@ export default function CheckpointGraderPanel({
     setExpandedSubIds({});
     setDecisionEdits({});
     setDirtySubIds({});
+    setSavingDraftSubIds({});
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
     latestSubDraftSeqRef.current = {};
@@ -858,11 +1037,20 @@ export default function CheckpointGraderPanel({
 
     const p = runSave();
     pendingDraftPromisesRef.current[sub.submissionId] = p;
+    setSavingDraftSubIds((prev) =>
+      prev[sub.submissionId] ? prev : { ...prev, [sub.submissionId]: true }
+    );
     try {
       return await p;
     } finally {
       if (pendingDraftPromisesRef.current[sub.submissionId] === p) {
         delete pendingDraftPromisesRef.current[sub.submissionId];
+        setSavingDraftSubIds((prev) => {
+          if (!prev[sub.submissionId]) return prev;
+          const next = { ...prev };
+          delete next[sub.submissionId];
+          return next;
+        });
       }
     }
   };
@@ -1566,6 +1754,23 @@ export default function CheckpointGraderPanel({
   };
 
   const handleSaveToLms = async (singleSubmissionId?: string) => {
+    const saveGuard = validateBeforeSaveToLms({
+      submissions,
+      singleSubmissionId,
+      isCheckpointTarget,
+      overrideEdits,
+      noteEdits,
+      decisionEdits,
+      dirtySubIds,
+      pendingDraftSubIds: pendingDraftPromisesRef.current,
+    });
+    if (!saveGuard.ok) {
+      setBanner({
+        type: "error",
+        text: saveGuard.message,
+      });
+      return;
+    }
     const scopeAtStart = currentScopeKey;
     if (singleSubmissionId) {
       setBusySubId(singleSubmissionId);
@@ -1781,6 +1986,19 @@ export default function CheckpointGraderPanel({
   const waitingCount = submissions.filter(
     (s) => s.parseStatus === "PARSED" && s.status === "WAITING_APPROVAL" && !isSubRedoLockedForGrade(s)
   ).length;
+  const activePendingDraftSubIds = {
+    ...savingDraftSubIds,
+    ...pendingDraftPromisesRef.current,
+  };
+  const batchSaveToLmsGuard = validateBeforeSaveToLms({
+    submissions,
+    isCheckpointTarget,
+    overrideEdits,
+    noteEdits,
+    decisionEdits,
+    dirtySubIds,
+    pendingDraftSubIds: activePendingDraftSubIds,
+  });
 
   const homeworkColumns: AvailableColumnDto[] = availableColumns.filter((c) => !c.isCheckpoint);
   const fallbackHomeworkOptions: AvailableColumnDto[] =
@@ -2350,7 +2568,8 @@ export default function CheckpointGraderPanel({
                   <button
                     type="button"
                     data-testid="cp-save-lms-btn"
-                    disabled={anyBusy || pushableLmsCount === 0}
+                    disabled={anyBusy || pushableLmsCount === 0 || !batchSaveToLmsGuard.ok}
+                    title={!batchSaveToLmsGuard.ok ? batchSaveToLmsGuard.message : undefined}
                     onClick={() => void handleSaveToLms()}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white shadow cursor-pointer mindx-dark-keep"
                   >
@@ -2421,6 +2640,18 @@ export default function CheckpointGraderPanel({
                             sub.status !== "FAILED" &&
                             sub.calculatedScore > 0);
                         const isRedoLockedGrade = isSubRedoLockedForGrade(sub);
+                        const rowSaveToLmsGuard = canPushToLms
+                          ? validateBeforeSaveToLms({
+                              submissions,
+                              singleSubmissionId: sub.submissionId,
+                              isCheckpointTarget,
+                              overrideEdits,
+                              noteEdits,
+                              decisionEdits,
+                              dirtySubIds,
+                              pendingDraftSubIds: activePendingDraftSubIds,
+                            })
+                          : { ok: true as const };
                         const showRowErrorNote =
                           Boolean(sub.errorMessage) &&
                           (sub.status === "FAILED" || sub.status === "PENDING") &&
@@ -2814,7 +3045,12 @@ export default function CheckpointGraderPanel({
                                     <button
                                       type="button"
                                       data-testid={`cp-save-single-lms-btn-${sub.studentId}`}
-                                      disabled={anyBusy}
+                                      disabled={anyBusy || !rowSaveToLmsGuard.ok}
+                                      title={
+                                        !rowSaveToLmsGuard.ok
+                                          ? rowSaveToLmsGuard.message
+                                          : undefined
+                                      }
                                       onClick={() => void handleSaveToLms(sub.submissionId)}
                                       className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer mindx-dark-keep whitespace-nowrap"
                                     >

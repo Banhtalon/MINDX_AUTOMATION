@@ -23,7 +23,10 @@ import {
   formatUiSessionTitle,
   getRowReadinessSummary,
   getSessionSlotDisplay,
+  getSpckRowCacheKey,
+  getSpckRowIdentityKey,
   getStageMeta,
+  isSameSpckRow,
   resolveStudentAwardLabel,
   SpckWorkflowController,
 } from "./useSpckWorkflow";
@@ -87,7 +90,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     skippedUnreadyByStudent,
   } = workflow;
 
-  const rowKey = row.folderPath || row.assignedStudentId || String(idx);
+  const rowKey =
+    String(row.folderPath || "").trim() || row.assignedStudentId || String(idx);
+  const isCurrentRow = (candidate: ScannedFolderUIItem, candidateIdx: number) =>
+    String(row.folderPath || "").trim() || String(row.assignedStudentId || "").trim()
+      ? isSameSpckRow(candidate, row)
+      : candidateIdx === idx;
   const isExpanded = Boolean(expandedRowKeys[rowKey]);
   const activeTab: "spck" | "eval14" =
     selectedSessionNumber === 14
@@ -431,7 +439,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     contentHash: "",
                   };
                   setRows((prev) =>
-                    prev.map((r, i) => (i === idx ? { ...r, ...overrides } : r))
+                    prev.map((r, i) =>
+                      isCurrentRow(r, i) ? { ...r, ...overrides } : r
+                    )
                   );
                   persistRowDraft(row, overrides);
                 }}
@@ -467,7 +477,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     };
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx ? { ...r, ...overrides } : r
+                        isCurrentRow(r, i) ? { ...r, ...overrides } : r
                       )
                     );
                     persistRowDraft(row, overrides);
@@ -490,7 +500,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     };
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx ? { ...r, ...overrides } : r
+                        isCurrentRow(r, i) ? { ...r, ...overrides } : r
                       )
                     );
                     persistRowDraft(row, overrides);
@@ -927,7 +937,19 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 row.status === "FAILED") && (
                 <button
                   type="button"
-                  onClick={() => handleGenerateAiComments([row.folderPath])}
+                  onClick={() =>
+                    handleGenerateAiComments(
+                      row.folderPath && row.folderPath.trim()
+                        ? [row.folderPath.trim()]
+                        : undefined,
+                      {
+                        targetRowKeys: [getSpckRowIdentityKey(row)],
+                        ...(row.assignedStudentId
+                          ? { targetStudentIds: [row.assignedStudentId] }
+                          : {}),
+                      }
+                    )
+                  }
                   disabled={isAnyOperationBusy || !row.assignedStudentId}
                   className="spck-pill-warning px-2.5 py-1 rounded disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
@@ -1018,11 +1040,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   onChange={(e) => {
                     const val = e.target.value;
                     bumpRowDraftSeq(
-                      `${selectedClassId}::S${selectedSessionNumber}::${row.folderPath || row.assignedStudentId}`
+                      getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
                     );
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx
+                        isCurrentRow(r, i)
                           ? {
                               ...r,
                               projectTitle: val,
@@ -1050,7 +1072,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     if (overrides) {
                       setRows((prev) =>
                         prev.map((r, i) =>
-                          i === idx ? { ...r, ...overrides } : r
+                          isCurrentRow(r, i) ? { ...r, ...overrides } : r
                         )
                       );
                     }
@@ -1192,11 +1214,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   onChange={(e) => {
                     const val = e.target.value;
                     bumpRowDraftSeq(
-                      `${selectedClassId}::S${selectedSessionNumber}::${row.folderPath || row.assignedStudentId}`
+                      getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
                     );
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx
+                        isCurrentRow(r, i)
                           ? {
                               ...r,
                               youtubeUrlsText: val,
@@ -1230,11 +1252,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   onChange={(e) => {
                     const val = e.target.value;
                     bumpRowDraftSeq(
-                      `${selectedClassId}::S${selectedSessionNumber}::${row.folderPath || row.assignedStudentId}`
+                      getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
                     );
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx
+                        isCurrentRow(r, i)
                           ? {
                               ...r,
                               relatedLinksText: val,
@@ -1315,7 +1337,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       isDirty: true,
                     };
                     setRows((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, ...overrides } : r))
+                      prev.map((r, i) =>
+                        isCurrentRow(r, i) ? { ...r, ...overrides } : r
+                      )
                     );
                     persistRowDraft(row, overrides);
                   };
@@ -1339,7 +1363,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               const checked = e.target.checked;
                               setRows((prev) =>
                                 prev.map((r, i) =>
-                                  i === idx
+                                  isCurrentRow(r, i)
                                     ? { ...r, includePresentation: checked }
                                     : r
                                 )
@@ -1439,11 +1463,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   onChange={(e) => {
                     const val = e.target.value;
                     bumpRowDraftSeq(
-                      `${selectedClassId}::S${selectedSessionNumber}::${row.folderPath || row.assignedStudentId}`
+                      getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
                     );
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx
+                        isCurrentRow(r, i)
                           ? { ...r, teacherNote: val, isDirty: true }
                           : r
                       )
@@ -1477,11 +1501,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   onChange={(e) => {
                     const val = e.target.value;
                     bumpRowDraftSeq(
-                      `${selectedClassId}::S${selectedSessionNumber}::${row.folderPath || row.assignedStudentId}`
+                      getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
                     );
                     setRows((prev) =>
                       prev.map((r, i) =>
-                        i === idx
+                        isCurrentRow(r, i)
                           ? {
                               ...r,
                               teacherComment: val,

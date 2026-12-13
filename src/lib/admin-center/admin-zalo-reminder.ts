@@ -58,7 +58,7 @@ function formatClassOwnerMissingItems(cls: AdminClassRowDto): string[] {
     }
   }
 
-  if (cls.spckAudit.applicable) {
+  if (cls.spckAudit.applicable && !cls.spckAudit.dataUnavailable) {
     if (cls.spckAudit.totalMissingUploads > 0) {
       const isLegoCluster = Boolean(
         cls.spckAudit.slots?.["13"]?.isLegoCluster1314 ||
@@ -261,9 +261,11 @@ export function buildInstructorSummariesAndCampusText(
         if (cls.blockType === "CODING") {
           ungradedBtvnTotal += Number(cls.btvnSummary.ungradedCellsCount || 0);
         }
-        missingSpckCommentsTotal += Number(
-          cls.spckAudit.totalMissingTeacherComments || 0
-        );
+        if (!cls.spckAudit.dataUnavailable) {
+          missingSpckCommentsTotal += Number(
+            cls.spckAudit.totalMissingTeacherComments || 0
+          );
+        }
         if (
           cls.spckTasks.eligibleGt9 &&
           cls.spckTasks.taskStatus !== "READY" &&

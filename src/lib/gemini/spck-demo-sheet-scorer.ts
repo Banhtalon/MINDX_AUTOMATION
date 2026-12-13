@@ -608,6 +608,138 @@ function resolveValidatedLocalDirectory(
 }
 
 /**
+ * Collects normalized directory keys claimed by >= 2 teacher-confirmed DB rows (`isConfirmedByTeacher === 1`).
+ * Such contested directories MUST NEVER be assigned or leak stale attachments/screenshots/links into any student.
+ */
+export function collectContestedConfirmedDbFolderKeys(
+  dbRecords?: Array<{
+    studentId: string;
+    localFolderPath?: string | null;
+    isConfirmedByTeacher?: number | boolean | null;
+  }>
+): Set<string> {
+  const uniqueByStudent = new Map<
+    string,
+    { localFolderPath?: string | null; isConfirmedByTeacher?: number | boolean | null }
+  >();
+  for (const rec of dbRecords || []) {
+    if (rec?.studentId) {
+      uniqueByStudent.set(rec.studentId, rec);
+    }
+  }
+  const claimCountByKey = new Map<string, number>();
+  for (const rec of uniqueByStudent.values()) {
+    if (Number(rec.isConfirmedByTeacher) !== 1) continue;
+    const validated = resolveValidatedLocalDirectory(rec.localFolderPath);
+    if (!validated) continue;
+    claimCountByKey.set(validated.key, (claimCountByKey.get(validated.key) || 0) + 1);
+  }
+  const contested = new Set<string>();
+  for (const [key, count] of claimCountByKey.entries()) {
+    if (count >= 2) {
+      contested.add(key);
+    }
+  }
+  return contested;
+}
+
+export function isFileInsideAnyDirectoryKey(rawFilePath: string, dirKeys: Set<string>): boolean {
+  if (!rawFilePath || dirKeys.size === 0) return false;
+  const trimmed = String(rawFilePath || "").trim();
+  if (!trimmed) return false;
+  const candidatePaths = new Set<string>();
+  try {
+    const resolved = path.resolve(trimmed);
+    candidatePaths.add(resolved);
+    if (fs.existsSync(resolved)) {
+      candidatePaths.add(fs.realpathSync(resolved));
+    }
+  } catch {
+    try {
+      candidatePaths.add(path.resolve(trimmed));
+    } catch {
+      return false;
+    }
+  }
+  for (const candidate of candidatePaths) {
+    const normCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+    for (const dirKey of dirKeys) {
+      if (
+        normCandidate === dirKey ||
+        normCandidate.startsWith(dirKey + path.sep) ||
+        normCandidate.startsWith(dirKey + "/") ||
+        normCandidate.startsWith(dirKey + "\\")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface TrustedDemoStudentDbContext<TRec> {
+  trustedDbRec: TRec | undefined;
+  isContestedDbFolder: boolean;
+  isMismatchedDbFolder: boolean;
+}
+
+/**
+ * Resolves whether a student's SQLite SPCK record may contribute attachments, screenshots, thumbnail,
+ * links, or title to Demo AI pre-scoring:
+ *   - If `dbRec.localFolderPath` is non-empty, `dbRec` is ONLY trusted when:
+ *       1) `validatedDbDir` exists & is NOT in `contestedFolderKeys`, AND
+ *       2) `validatedAssignedDir` exists AND `validatedDbDir.key === validatedAssignedDir.key`.
+ *     This blocks BOTH unconfirmed DB guesses AND confirmed-but-contested DB rows even when Pass 2
+ *     later finds a fresh personal folder on disk for one of the students.
+ */
+export function resolveTrustedDemoStudentDbContext<
+  TRec extends {
+    localFolderPath?: string | null;
+    isConfirmedByTeacher?: number | boolean | null;
+  }
+>(params: {
+  dbRec?: TRec;
+  assignedFolderPath: string | null;
+  contestedFolderKeys: Set<string>;
+}): TrustedDemoStudentDbContext<TRec> {
+  const { dbRec, assignedFolderPath, contestedFolderKeys } = params;
+  if (!dbRec) {
+    return {
+      trustedDbRec: undefined,
+      isContestedDbFolder: false,
+      isMismatchedDbFolder: false,
+    };
+  }
+  const rawDbFolder = String(dbRec.localFolderPath || "").trim();
+  if (!rawDbFolder) {
+    return {
+      trustedDbRec: dbRec,
+      isContestedDbFolder: false,
+      isMismatchedDbFolder: false,
+    };
+  }
+  const validatedDbDir = resolveValidatedLocalDirectory(rawDbFolder);
+  const validatedAssignedDir = assignedFolderPath
+    ? resolveValidatedLocalDirectory(assignedFolderPath)
+    : null;
+  const isContestedDbFolder = Boolean(validatedDbDir && contestedFolderKeys.has(validatedDbDir.key));
+  const isMismatchedDbFolder =
+    !validatedDbDir || !validatedAssignedDir || validatedDbDir.key !== validatedAssignedDir.key;
+  if (isContestedDbFolder || isMismatchedDbFolder) {
+    return {
+      trustedDbRec: undefined,
+      isContestedDbFolder,
+      isMismatchedDbFolder,
+    };
+  }
+  return {
+    trustedDbRec: dbRec,
+    isContestedDbFolder: false,
+    isMismatchedDbFolder: false,
+  };
+}
+
+/**
  * Builds a strictly 1-to-1 injective mapping from `studentId` -> local SPCK folder path (or `null`)
  * for the whole class before AI pre-scoring:
  *   - Pass 1: Accepts ONLY teacher-confirmed DB bindings (`isConfirmedByTeacher === 1` with an existing
@@ -1252,6 +1384,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
+  const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(dbRows);
   const studentFolderMap = buildClassDemoStudentFolderMap({
     studentTabs: params.studentTabs,
     allClassStudents: allClassDbStudents,
@@ -1270,23 +1403,13 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     const dbRec = dbByStudentId.get(stu.studentId);
     const folderPath = studentFolderMap.get(stu.studentId) ?? null;
 
-    // Never leak file paths/links from an unconfirmed local-folder DB guess or an anomalous
-    // multi-student contested DB folder binding.
-    const validatedDbDir = dbRec?.localFolderPath
-      ? resolveValidatedLocalDirectory(dbRec.localFolderPath)
-      : null;
-    const validatedAssignedDir = folderPath ? resolveValidatedLocalDirectory(folderPath) : null;
-    const hasUnconfirmedLocalFolderBinding =
-      Boolean(dbRec && String(dbRec.localFolderPath || "").trim()) &&
-      Number(dbRec!.isConfirmedByTeacher) !== 1 &&
-      (!validatedDbDir || !validatedAssignedDir || validatedDbDir.key !== validatedAssignedDir.key);
-    const hasContestedConfirmedDbFolder =
-      Boolean(dbRec && Number(dbRec.isConfirmedByTeacher) === 1 && validatedDbDir) &&
-      folderPath === null;
-    const trustedDbRec =
-      dbRec && !hasUnconfirmedLocalFolderBinding && !hasContestedConfirmedDbFolder
-        ? dbRec
-        : undefined;
+    // Never leak file paths/links from an unconfirmed local-folder DB guess, a folder-identity mismatch,
+    // or a multi-student contested confirmed DB folder binding (even if Pass 2 later finds a fresh personal folder).
+    const { trustedDbRec } = resolveTrustedDemoStudentDbContext({
+      dbRec,
+      assignedFolderPath: folderPath,
+      contestedFolderKeys,
+    });
 
     let relatedLinks: Array<{ name: string; url: string }> = [];
     let dbAttachments: string[] = [];
@@ -1312,13 +1435,23 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       }
       try {
         const parsedAtt = JSON.parse(trustedDbRec.attachmentsJson || "[]");
-        dbAttachments = Array.isArray(parsedAtt) ? parsedAtt : [];
+        dbAttachments = Array.isArray(parsedAtt)
+          ? parsedAtt.filter(
+              (p): p is string =>
+                typeof p === "string" && !isFileInsideAnyDirectoryKey(p, contestedFolderKeys)
+            )
+          : [];
       } catch {
         dbAttachments = [];
       }
       try {
         const parsedShots = JSON.parse(trustedDbRec.screenshotsJson || "[]");
-        dbScreenshots = Array.isArray(parsedShots) ? parsedShots : [];
+        dbScreenshots = Array.isArray(parsedShots)
+          ? parsedShots.filter(
+              (p): p is string =>
+                typeof p === "string" && !isFileInsideAnyDirectoryKey(p, contestedFolderKeys)
+            )
+          : [];
       } catch {
         dbScreenshots = [];
       }
@@ -1334,6 +1467,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       }
     }
 
+    const trustedThumbnailPath =
+      trustedDbRec?.thumbnailPath?.trim() &&
+      !isFileInsideAnyDirectoryKey(trustedDbRec.thumbnailPath, contestedFolderKeys)
+        ? trustedDbRec.thumbnailPath.trim()
+        : "";
+
     const folderScan = folderPath
       ? walkStudentFilesSafe(folderPath, 3)
       : { codeAndDocFiles: [], imageFiles: [], videoFiles: [] };
@@ -1346,9 +1485,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       (p) => !/default-spck-thumbnail\.png$/i.test(p) && isExistingNonSymlinkFileSafe(p)
     );
     const hasCustomThumbnail =
-      Boolean(trustedDbRec?.thumbnailPath?.trim()) &&
-      !/default-spck-thumbnail\.png$/i.test(trustedDbRec!.thumbnailPath!) &&
-      isExistingNonSymlinkFileSafe(trustedDbRec!.thumbnailPath!);
+      Boolean(trustedThumbnailPath) &&
+      !/default-spck-thumbnail\.png$/i.test(trustedThumbnailPath) &&
+      isExistingNonSymlinkFileSafe(trustedThumbnailPath);
     // Local .mp4/.mov video files are never sent to Gemini without extracted frames,
     // so they MUST NOT count as usable AI evidence by themselves.
     const hasLinksOrMedia =
@@ -1480,7 +1619,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     }
 
     const imageParts = buildMultimodalImageParts(
-      trustedDbRec?.thumbnailPath || undefined,
+      trustedThumbnailPath || undefined,
       candidateScreenshots
     );
     const hasUsablePass1ImageEvidence = estimateImagePartsDecodedBytes(imageParts) > 0;

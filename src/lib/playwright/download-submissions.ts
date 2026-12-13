@@ -8,6 +8,7 @@ import { SELECTORS } from "./selectors";
 import { createNetworkInterceptor } from "./network-interceptor";
 import { ScoreScraper, type ClassScoreMatrixResult, type StudentScoreCell } from "./scrape-scores";
 import {
+  getDb,
   homeworkSubmissionRepo,
   scoreMatrixRepo,
   studentRepo,
@@ -63,6 +64,63 @@ function isPreservableAuthorizedManualParseError(
   );
 }
 
+function runImmediateDbTx<T>(fn: () => T): T {
+  const db = getDb();
+  if (typeof (db as any)?.transaction !== "function") {
+    return fn();
+  }
+  const tx = db.transaction(fn);
+  return db.inTransaction ? tx() : tx.immediate();
+}
+
+function evaluateExistingSubmissionVersionState(
+  latestExisting: HomeworkSubmissionRecord | undefined,
+  cand: {
+    lmsSubmittedCount: number | null;
+    lmsSubmittedAt: string | null;
+    lmsAttachmentsFingerprint: string | null;
+    lmsSubmissionStatus: string | null;
+    taskStatus?: string;
+  }
+) {
+  // Shared LMS version drift evaluation for both empty-attachment and file-attached re-downloads.
+  // NEVER treat normal post-write status transition (`SUBMITTED -> MARKED`) on the same submission as drift!
+  const existingCountNorm = normalizeLmsSubmittedCount(latestExisting?.lmsSubmittedCount);
+  const existingAtNorm = normalizeLmsSubmittedAt(latestExisting?.lmsSubmittedAt);
+  const existingFpNorm = normalizeLmsAttachmentsFingerprint(
+    latestExisting?.lmsAttachmentsFingerprint
+  );
+  const existingLmsStatusNorm = normalizeLmsSubmissionStatus(
+    latestExisting?.lmsSubmissionStatus
+  );
+  const hasExistingVersionMeta = hasVerifiableLmsVersionMeta(latestExisting);
+  const lmsVersionChanged =
+    Boolean(latestExisting) &&
+    ((existingCountNorm !== null &&
+      cand.lmsSubmittedCount !== null &&
+      existingCountNorm !== cand.lmsSubmittedCount) ||
+      (existingAtNorm !== null &&
+        cand.lmsSubmittedAt !== null &&
+        existingAtNorm !== cand.lmsSubmittedAt) ||
+      (existingFpNorm !== null &&
+        cand.lmsAttachmentsFingerprint !== null &&
+        existingFpNorm !== cand.lmsAttachmentsFingerprint) ||
+      isResubmissionStatusTransition(existingLmsStatusNorm, cand.lmsSubmissionStatus));
+  const wasRedoNowResubmitted =
+    latestExisting?.status === "VERIFIED" &&
+    latestExisting?.decision === "REDO" &&
+    cand.taskStatus === "SUBMITTED_UNGRADED";
+  return {
+    existingCountNorm,
+    existingAtNorm,
+    existingFpNorm,
+    existingLmsStatusNorm,
+    hasExistingVersionMeta,
+    lmsVersionChanged,
+    wasRedoNowResubmitted,
+  };
+}
+
 export interface DownloadSubmissionsOptions {
   classId: string;
   classCode: string;
@@ -116,6 +174,12 @@ export function sanitizePathSegment(raw: string, fallback = "unknown"): string {
   return cleaned || fallback;
 }
 
+function getTempSubmissionsRoot(): string {
+  const override = process.env.MINDX_TEMP_SUBMISSIONS_DIR?.trim();
+  const root = override ? path.resolve(override) : path.join(process.cwd(), "temp_submissions");
+  return assertPathAllowed(root);
+}
+
 /**
  * Builds the canonical allowlisted local file path for a downloaded homework submission:
  * `./temp_submissions/{classId}/{lessonId}/{submissionId}_{fileName}`
@@ -131,8 +195,7 @@ export function buildSubmissionFilePath(params: {
   const safeSubId = sanitizePathSegment(params.submissionId, "SUB");
   const safeFile = sanitizePathSegment(params.fileName, "submission.bin");
 
-  const tempRoot = path.join(process.cwd(), "temp_submissions");
-  assertPathAllowed(tempRoot);
+  const tempRoot = getTempSubmissionsRoot();
   const lessonDir = assertPathAllowed(
     path.join(/*turbopackIgnore: true*/ tempRoot, safeClass, safeLesson)
   );
@@ -155,8 +218,7 @@ export function buildSubmissionExtractedDir(params: {
   const safeLesson = sanitizePathSegment(params.lessonId, "LESSON");
   const safeSubId = sanitizePathSegment(params.submissionId, "SUB");
 
-  const tempRoot = path.join(process.cwd(), "temp_submissions");
-  assertPathAllowed(tempRoot);
+  const tempRoot = getTempSubmissionsRoot();
   const extractedDir = assertPathAllowed(
     path.join(/*turbopackIgnore: true*/ tempRoot, safeClass, safeLesson, `${safeSubId}_files`)
   );
@@ -606,16 +668,19 @@ export class SubmissionDownloader {
         });
 
         try {
-          // Verify pre-existing submission ownership in SQLite before touching files
-          const existingSub = homeworkSubmissionRepo.findBySubmissionId(cand.submissionId);
+          // Fast pre-download ownership check in SQLite before touching files (early abort only;
+          // final merge/preservation ALWAYS re-reads latest SQLite state inside an immediate transaction).
+          const preDownloadExistingSub = homeworkSubmissionRepo.findBySubmissionId(
+            cand.submissionId
+          );
           if (
-            existingSub &&
-            (existingSub.studentId !== cand.studentId ||
-              existingSub.classId !== classId ||
-              existingSub.sessionId !== sessionId)
+            preDownloadExistingSub &&
+            (preDownloadExistingSub.studentId !== cand.studentId ||
+              preDownloadExistingSub.classId !== classId ||
+              preDownloadExistingSub.sessionId !== sessionId)
           ) {
             throw new Error(
-              `[Integrity Violation] submissionId '${cand.submissionId}' đã thuộc về (${existingSub.classId}, ${existingSub.sessionId}, ${existingSub.studentId}), không thể gán cho '${cand.studentId}'.`
+              `[Integrity Violation] submissionId '${cand.submissionId}' đã thuộc về (${preDownloadExistingSub.classId}, ${preDownloadExistingSub.sessionId}, ${preDownloadExistingSub.studentId}), không thể gán cho '${cand.studentId}'.`
             );
           }
 
@@ -624,79 +689,99 @@ export class SubmissionDownloader {
             fs.mkdirSync(targetDir, { recursive: true });
           }
 
-          // Shared LMS version drift evaluation for both empty-attachment and file-attached re-downloads.
-          // NEVER treat normal post-write status transition (`SUBMITTED -> MARKED`) on the same submission as drift!
-          const existingCountNorm = normalizeLmsSubmittedCount(existingSub?.lmsSubmittedCount);
-          const existingAtNorm = normalizeLmsSubmittedAt(existingSub?.lmsSubmittedAt);
-          const existingFpNorm = normalizeLmsAttachmentsFingerprint(
-            existingSub?.lmsAttachmentsFingerprint
-          );
-          const existingLmsStatusNorm = normalizeLmsSubmissionStatus(
-            existingSub?.lmsSubmissionStatus
-          );
-          const hasExistingVersionMeta = hasVerifiableLmsVersionMeta(existingSub);
-          const lmsVersionChanged =
-            Boolean(existingSub) &&
-            ((existingCountNorm !== null &&
-              cand.lmsSubmittedCount !== null &&
-              existingCountNorm !== cand.lmsSubmittedCount) ||
-              (existingAtNorm !== null &&
-                cand.lmsSubmittedAt !== null &&
-                existingAtNorm !== cand.lmsSubmittedAt) ||
-              (existingFpNorm !== null &&
-                cand.lmsAttachmentsFingerprint !== null &&
-                existingFpNorm !== cand.lmsAttachmentsFingerprint) ||
-              isResubmissionStatusTransition(existingLmsStatusNorm, cand.lmsSubmissionStatus));
-          const wasRedoNowResubmitted =
-            existingSub?.status === "VERIFIED" &&
-            existingSub?.decision === "REDO" &&
-            cand.taskStatus === "SUBMITTED_UNGRADED";
-
           let fileReady = false;
           if (cand.attachments.length === 0) {
             // Submitted status without file attachments -> flag PARSE_ERROR so teacher inspects manually.
-            // Preserve intact authorized manual PARSE_ERROR grading (PENDING_VERIFICATION/APPROVED/VERIFIED)
-            // when re-downloading the exact same unattached version (e.g. post-write SUBMITTED -> MARKED).
+            // Re-read latest SQLite state inside an immediate transaction right before upsert so concurrent
+            // teacher edits/approvals are never overwritten by a stale pre-download snapshot.
             const emptyReason = `[MISSING_CODE_FILE] Học viên bấm nộp bài trên LMS nhưng không có tệp đính kèm nào (${cand.submissionId}). Vui lòng kiểm tra thủ công.`;
-            const preserveManualParseError =
-              Boolean(existingSub) &&
-              hasExistingVersionMeta &&
-              !wasRedoNowResubmitted &&
-              !lmsVersionChanged &&
-              (existingFpNorm === null || existingFpNorm === cand.lmsAttachmentsFingerprint) &&
-              String(existingSub!.fileHash || "") === "" &&
-              isPreservableAuthorizedManualParseError(existingSub);
-            homeworkSubmissionRepo.upsert({
-              classId,
-              sessionId,
-              studentId: cand.studentId,
-              submissionId: cand.submissionId,
-              originalFileName: preserveManualParseError ? existingSub!.originalFileName : "",
-              localFilePath: preserveManualParseError ? existingSub!.localFilePath : "",
-              fileHash: preserveManualParseError ? existingSub!.fileHash : "",
-              parseStatus: "PARSE_ERROR",
-              parseErrorReason: preserveManualParseError
-                ? existingSub!.parseErrorReason ?? emptyReason
-                : emptyReason,
-              criteriaGradesJson: preserveManualParseError
-                ? existingSub!.criteriaGradesJson
-                : "[]",
-              calculatedScore: preserveManualParseError ? existingSub!.calculatedScore : 0,
-              teacherOverrideScore: preserveManualParseError
-                ? existingSub!.teacherOverrideScore
-                : null,
-              decision: preserveManualParseError ? existingSub!.decision : "GRADE",
-              feedbackHtml: preserveManualParseError ? existingSub!.feedbackHtml : "",
-              contentHash: preserveManualParseError ? existingSub!.contentHash : "",
-              status: preserveManualParseError ? existingSub!.status : "PENDING",
-              verifiedAt: preserveManualParseError ? existingSub!.verifiedAt : null,
-              errorMessage: preserveManualParseError
-                ? existingSub!.errorMessage ?? null
-                : emptyReason,
-              lmsSubmittedCount: cand.lmsSubmittedCount,
-              lmsSubmittedAt: cand.lmsSubmittedAt,
-              lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
-              lmsSubmissionStatus: cand.lmsSubmissionStatus,
+            const persistedEmpty = runImmediateDbTx(() => {
+              const latestExisting = homeworkSubmissionRepo.findBySubmissionId(cand.submissionId);
+              if (
+                latestExisting &&
+                (latestExisting.studentId !== cand.studentId ||
+                  latestExisting.classId !== classId ||
+                  latestExisting.sessionId !== sessionId)
+              ) {
+                throw new Error(
+                  `[Integrity Violation] submissionId '${cand.submissionId}' đã thuộc về (${latestExisting.classId}, ${latestExisting.sessionId}, ${latestExisting.studentId}), không thể gán cho '${cand.studentId}'.`
+                );
+              }
+              const {
+                existingFpNorm,
+                hasExistingVersionMeta,
+                lmsVersionChanged,
+                wasRedoNowResubmitted,
+              } = evaluateExistingSubmissionVersionState(latestExisting, cand);
+              const sameEmptyDraftVersion =
+                Boolean(latestExisting) &&
+                !wasRedoNowResubmitted &&
+                !lmsVersionChanged &&
+                (existingFpNorm === null || existingFpNorm === cand.lmsAttachmentsFingerprint) &&
+                String(latestExisting!.fileHash || "") === "";
+              const preserveManualParseError =
+                sameEmptyDraftVersion &&
+                hasExistingVersionMeta &&
+                isPreservableAuthorizedManualParseError(latestExisting);
+              const preserveEmptyManualDraft =
+                sameEmptyDraftVersion &&
+                (latestExisting!.status === "WAITING_APPROVAL" ||
+                  latestExisting!.status === "APPROVED" ||
+                  latestExisting!.teacherOverrideScore !== null ||
+                  Boolean(String(latestExisting!.feedbackHtml || "").trim()));
+              const preserveEmptyFields = preserveManualParseError || preserveEmptyManualDraft;
+              const nextOriginalFileName = preserveManualParseError
+                ? latestExisting!.originalFileName || ""
+                : "";
+              const nextLocalFilePath = preserveManualParseError
+                ? latestExisting!.localFilePath || ""
+                : "";
+              const nextFileHash = preserveManualParseError ? latestExisting!.fileHash || "" : "";
+              const nextParseErrorReason = preserveEmptyFields
+                ? latestExisting!.parseErrorReason ?? emptyReason
+                : emptyReason;
+              homeworkSubmissionRepo.upsert({
+                classId,
+                sessionId,
+                studentId: cand.studentId,
+                submissionId: cand.submissionId,
+                originalFileName: nextOriginalFileName,
+                localFilePath: nextLocalFilePath,
+                fileHash: nextFileHash,
+                parseStatus: "PARSE_ERROR",
+                parseErrorReason: nextParseErrorReason,
+                criteriaGradesJson: preserveEmptyFields
+                  ? latestExisting!.criteriaGradesJson || "[]"
+                  : "[]",
+                calculatedScore: preserveEmptyFields ? latestExisting!.calculatedScore ?? 0 : 0,
+                teacherOverrideScore: preserveEmptyFields
+                  ? latestExisting!.teacherOverrideScore ?? null
+                  : null,
+                decision: preserveEmptyFields ? latestExisting!.decision || "GRADE" : "GRADE",
+                feedbackHtml: preserveEmptyFields ? latestExisting!.feedbackHtml || "" : "",
+                contentHash: preserveManualParseError ? latestExisting!.contentHash : "",
+                status: preserveManualParseError
+                  ? latestExisting!.status
+                  : sameEmptyDraftVersion &&
+                    (latestExisting!.status === "WAITING_APPROVAL" ||
+                      latestExisting!.status === "APPROVED")
+                  ? "WAITING_APPROVAL"
+                  : "PENDING",
+                verifiedAt: preserveManualParseError ? latestExisting!.verifiedAt : null,
+                errorMessage: preserveManualParseError
+                  ? latestExisting!.errorMessage ?? null
+                  : emptyReason,
+                lmsSubmittedCount: cand.lmsSubmittedCount,
+                lmsSubmittedAt: cand.lmsSubmittedAt,
+                lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
+                lmsSubmissionStatus: cand.lmsSubmissionStatus,
+              });
+              return {
+                originalFileName: nextOriginalFileName,
+                localFilePath: nextLocalFilePath,
+                fileHash: nextFileHash,
+                parseErrorReason: nextParseErrorReason,
+              };
             });
             parseErrorCount++;
             items.push({
@@ -705,13 +790,11 @@ export class SubmissionDownloader {
               fullName: cand.fullName,
               lessonId,
               sessionId,
-              originalFileName: preserveManualParseError ? existingSub!.originalFileName || "" : "",
-              localFilePath: preserveManualParseError ? existingSub!.localFilePath || "" : "",
-              fileHash: preserveManualParseError ? existingSub!.fileHash || "" : "",
+              originalFileName: persistedEmpty.originalFileName,
+              localFilePath: persistedEmpty.localFilePath,
+              fileHash: persistedEmpty.fileHash,
               parseStatus: "PARSE_ERROR",
-              parseErrorReason: preserveManualParseError
-                ? existingSub!.parseErrorReason ?? emptyReason
-                : emptyReason,
+              parseErrorReason: persistedEmpty.parseErrorReason,
               success: true,
             });
             continue;
@@ -858,81 +941,99 @@ export class SubmissionDownloader {
             parsedContent = parseSubmissionFile(safeFilePath);
           }
 
-          // Preserve existing grading state if already APPROVED/VERIFIED/PENDING_VERIFICATION with identical fileHash
-          // AND unchanged LMS version metadata (requiring verifiable LMS version metadata so legacy unversioned
-          // approvals are populated with fresh version fields and require re-approval), unless the student was
-          // previously marked REDO (VERIFIED) and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
-          // Also preserves intact authorized manual PARSE_ERROR grades (`MANUAL_PARSE_ERROR_GRADE`) across same-version
-          // re-downloads (e.g. post-write `SUBMITTED -> MARKED`) so `PENDING_VERIFICATION` locks are never wiped.
-          const isAuthorizedManualParseError =
-            isPreservableAuthorizedManualParseError(existingSub);
-          const preserveApproved =
-            Boolean(existingSub) &&
-            hasExistingVersionMeta &&
-            !wasRedoNowResubmitted &&
-            !lmsVersionChanged &&
-            (existingSub!.status === "APPROVED" ||
-              existingSub!.status === "VERIFIED" ||
-              existingSub!.status === "PENDING_VERIFICATION") &&
-            existingSub!.fileHash === fileHash &&
-            ((parsedContent.parseStatus === "PARSED" && existingSub!.parseStatus === "PARSED") ||
-              (parsedContent.parseStatus === "PARSE_ERROR" && isAuthorizedManualParseError));
-          const sameDraftVersion =
-            !wasRedoNowResubmitted && !lmsVersionChanged && existingSub?.fileHash === fileHash;
+          // Atomically re-read the latest SQLite row + evaluate preservation/drift + upsert inside an
+          // immediate transaction so concurrent teacher edits saved while attachments were downloading
+          // are NEVER overwritten by a stale pre-download snapshot.
+          runImmediateDbTx(() => {
+            const latestExisting = homeworkSubmissionRepo.findBySubmissionId(cand.submissionId);
+            if (
+              latestExisting &&
+              (latestExisting.studentId !== cand.studentId ||
+                latestExisting.classId !== classId ||
+                latestExisting.sessionId !== sessionId)
+            ) {
+              throw new Error(
+                `[Integrity Violation] submissionId '${cand.submissionId}' đã thuộc về (${latestExisting.classId}, ${latestExisting.sessionId}, ${latestExisting.studentId}), không thể gán cho '${cand.studentId}'.`
+              );
+            }
+            const {
+              hasExistingVersionMeta,
+              lmsVersionChanged,
+              wasRedoNowResubmitted,
+            } = evaluateExistingSubmissionVersionState(latestExisting, cand);
+            const isAuthorizedManualParseError =
+              isPreservableAuthorizedManualParseError(latestExisting);
+            const preserveApproved =
+              Boolean(latestExisting) &&
+              hasExistingVersionMeta &&
+              !wasRedoNowResubmitted &&
+              !lmsVersionChanged &&
+              (latestExisting!.status === "APPROVED" ||
+                latestExisting!.status === "VERIFIED" ||
+                latestExisting!.status === "PENDING_VERIFICATION") &&
+              latestExisting!.fileHash === fileHash &&
+              ((parsedContent.parseStatus === "PARSED" && latestExisting!.parseStatus === "PARSED") ||
+                (parsedContent.parseStatus === "PARSE_ERROR" && isAuthorizedManualParseError));
+            const sameDraftVersion =
+              !wasRedoNowResubmitted && !lmsVersionChanged && latestExisting?.fileHash === fileHash;
 
-          homeworkSubmissionRepo.upsert({
-            classId,
-            sessionId,
-            studentId: cand.studentId,
-            submissionId: cand.submissionId,
-            originalFileName: cand.displayOriginalFileName,
-            localFilePath: safeFilePath,
-            fileHash,
-            parseStatus: parsedContent.parseStatus,
-            parseErrorReason: parsedContent.parseErrorReason,
-            criteriaGradesJson: preserveApproved
-              ? existingSub!.criteriaGradesJson
-              : sameDraftVersion
-              ? existingSub?.criteriaGradesJson || "[]"
-              : "[]",
-            calculatedScore: preserveApproved
-              ? existingSub!.calculatedScore
-              : sameDraftVersion
-              ? existingSub?.calculatedScore ?? 0
-              : 0,
-            teacherOverrideScore: preserveApproved
-              ? existingSub!.teacherOverrideScore
-              : sameDraftVersion
-              ? existingSub?.teacherOverrideScore ?? null
-              : null,
-            decision: preserveApproved
-              ? existingSub!.decision
-              : sameDraftVersion
-              ? existingSub?.decision || "GRADE"
-              : "GRADE",
-            feedbackHtml: preserveApproved
-              ? existingSub!.feedbackHtml
-              : sameDraftVersion
-              ? existingSub?.feedbackHtml || ""
-              : "",
-            contentHash: preserveApproved ? existingSub!.contentHash : "",
-            status: preserveApproved
-              ? existingSub!.status
-              : parsedContent.parseStatus === "PARSE_ERROR"
-              ? "PENDING"
-              : sameDraftVersion &&
-                (existingSub?.status === "WAITING_APPROVAL" ||
-                  existingSub?.status === "APPROVED")
-              ? "WAITING_APPROVAL"
-              : "PENDING",
-            verifiedAt: preserveApproved ? existingSub!.verifiedAt : null,
-            errorMessage: preserveApproved
-              ? existingSub!.errorMessage ?? null
-              : parsedContent.parseErrorReason,
-            lmsSubmittedCount: cand.lmsSubmittedCount,
-            lmsSubmittedAt: cand.lmsSubmittedAt,
-            lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
-            lmsSubmissionStatus: cand.lmsSubmissionStatus,
+            homeworkSubmissionRepo.upsert({
+              classId,
+              sessionId,
+              studentId: cand.studentId,
+              submissionId: cand.submissionId,
+              originalFileName: cand.displayOriginalFileName,
+              localFilePath: safeFilePath,
+              fileHash,
+              parseStatus: parsedContent.parseStatus,
+              parseErrorReason: parsedContent.parseErrorReason,
+              criteriaGradesJson: preserveApproved
+                ? latestExisting!.criteriaGradesJson
+                : sameDraftVersion
+                ? latestExisting?.criteriaGradesJson || "[]"
+                : "[]",
+              calculatedScore: preserveApproved
+                ? latestExisting!.calculatedScore
+                : sameDraftVersion
+                ? latestExisting?.calculatedScore ?? 0
+                : 0,
+              teacherOverrideScore: preserveApproved
+                ? latestExisting!.teacherOverrideScore
+                : sameDraftVersion
+                ? latestExisting?.teacherOverrideScore ?? null
+                : null,
+              decision: preserveApproved
+                ? latestExisting!.decision
+                : sameDraftVersion
+                ? latestExisting?.decision || "GRADE"
+                : "GRADE",
+              feedbackHtml: preserveApproved
+                ? latestExisting!.feedbackHtml
+                : sameDraftVersion
+                ? latestExisting?.feedbackHtml || ""
+                : "",
+              contentHash: preserveApproved ? latestExisting!.contentHash : "",
+              status: preserveApproved
+                ? latestExisting!.status
+                : sameDraftVersion &&
+                  (latestExisting?.status === "WAITING_APPROVAL" ||
+                    latestExisting?.status === "APPROVED") &&
+                  (parsedContent.parseStatus === "PARSED" ||
+                    (parsedContent.parseStatus === "PARSE_ERROR" &&
+                      latestExisting?.parseStatus === "PARSE_ERROR" &&
+                      (latestExisting.teacherOverrideScore !== null ||
+                        Boolean(String(latestExisting.feedbackHtml || "").trim()))))
+                ? "WAITING_APPROVAL"
+                : "PENDING",
+              verifiedAt: preserveApproved ? latestExisting!.verifiedAt : null,
+              errorMessage: preserveApproved
+                ? latestExisting!.errorMessage ?? null
+                : parsedContent.parseErrorReason,
+              lmsSubmittedCount: cand.lmsSubmittedCount,
+              lmsSubmittedAt: cand.lmsSubmittedAt,
+              lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
+              lmsSubmissionStatus: cand.lmsSubmissionStatus,
+            });
           });
 
           downloadedCount++;

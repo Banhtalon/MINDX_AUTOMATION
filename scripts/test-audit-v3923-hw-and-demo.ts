@@ -1,0 +1,1535 @@
+/**
+ * MINDX AUTOMATION BOT — ISOLATED AUDIT VERIFICATION SUITE v3.9.23 (G1, G3, G5)
+ * 100% hermetically isolated in `os.tmpdir()` — zero mutation of real `data/`, `temp_submissions/`, or `next-env.d.ts`.
+ *
+ * Covers:
+ *  - [G1] Concurrent submission download vs newer teacher draft/approval in `src/lib/playwright/download-submissions.ts`:
+ *         * G1-A: Teacher edits 77 APPROVED -> 90 WAITING_APPROVAL DURING async attachment download -> SQLite keeps 90 WAITING_APPROVAL (0 rollback!).
+ *         * G1-B: Teacher edits & approves 80 WAITING_APPROVAL -> 92 APPROVED DURING async download -> SQLite keeps 92 APPROVED.
+ *         * G1-C: Unaltered APPROVED row stays APPROVED on same-version re-download.
+ *         * G1-D: Student resubmission (`submittedCount` 1 -> 2) resets cleanly to PENDING.
+ *         * G1-E: Empty-attachment branch atomically preserves authorized manual PARSE_ERROR grade on same version.
+ *  - [G3] Save-to-LMS guard in `src/components/checkpoint-grader-panel.tsx`:
+ *         * G3-A: Pure `validateBeforeSaveToLms` unit coverage (in-flight save, dirty/unsaved score/note/decision, invalid score 101/-1/NaN/decimal CP, clean APPROVED pass).
+ *         * G3-B: Real `CheckpointGraderPanel` VM harness calling `handleSaveToLms` for (a) score 90 in-flight,
+ *                 (b) score 90 unsaved/dirty, (c) invalid score 101 -> 0 `save-lms` fetches; (d) clean APPROVED -> 1 `save-lms` fetch.
+ *  - [G5] Contested confirmed DB folder isolation in `src/lib/gemini/spck-demo-sheet-scorer.ts`:
+ *         * G5-A: Students A & B both have `isConfirmedByTeacher=1` on `SharedDir` (`old_contested.py` + images + links),
+ *                 and Pass 2 finds exact personal folder `Nguyen Van A` (`clean_a.py`) -> Student A receives ONLY `clean_a.py`
+ *                 (0 contested files/images/links/title), Student B gets `NO_PROJECT_EVIDENCE` (0 AI calls).
+ *         * G5-B: Defense-in-depth — links-only student (`localFolderPath=""`) referencing stale attachment/screenshot/thumbnail
+ *                 inside contested `SharedDir` receives 0 files/images from `SharedDir`.
+ */
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import * as esbuild from "esbuild";
+
+const ROOT = process.cwd();
+
+function sha256FileIfExists(p: string): string | null {
+  return fs.existsSync(p)
+    ? crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex")
+    : null;
+}
+
+const PROTECTED_REAL_FILES = [
+  path.join(ROOT, "data", "mindx_bot.db"),
+  path.join(ROOT, "data", "running_classes.json"),
+  path.join(ROOT, "data", "config", "lms_class_ids.json"),
+  path.join(ROOT, "next-env.d.ts"),
+];
+const PROTECTED_SHA_BEFORE = new Map<string, string | null>(
+  PROTECTED_REAL_FILES.map((p) => [p, sha256FileIfExists(p)])
+);
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-audit-v3923-hw-demo-"));
+const tempConfigDir = path.join(tempRoot, "config");
+const tempSpckRoot = path.join(tempRoot, "spck_root");
+const tempSubsRoot = path.join(tempRoot, "temp_submissions");
+const tempRoleDir = path.join(tempRoot, "role-state");
+const tempShotDir = path.join(tempRoot, "shots");
+
+fs.mkdirSync(path.join(tempConfigDir, "demo-sheet-templates"), { recursive: true });
+fs.mkdirSync(tempSpckRoot, { recursive: true });
+fs.mkdirSync(tempSubsRoot, { recursive: true });
+fs.mkdirSync(tempRoleDir, { recursive: true });
+fs.mkdirSync(tempShotDir, { recursive: true });
+
+const MINIMAL_1X1_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+  "base64"
+);
+
+// Copy read-only config templates into temp config dir
+const liveConfigDir = path.join(ROOT, "data", "config");
+for (const file of [
+  "courses_syllabus.json",
+  "quick_tags.json",
+  "zalo_templates.json",
+  "default-spck-thumbnail.png",
+  "default-demo-sheet-template.xlsx",
+]) {
+  const src = path.join(liveConfigDir, file);
+  if (fs.existsSync(src)) {
+    fs.copyFileSync(src, path.join(tempConfigDir, file));
+  }
+}
+if (!fs.existsSync(path.join(tempConfigDir, "default-spck-thumbnail.png"))) {
+  fs.writeFileSync(path.join(tempConfigDir, "default-spck-thumbnail.png"), MINIMAL_1X1_PNG);
+}
+const liveTplDir = path.join(liveConfigDir, "demo-sheet-templates");
+if (fs.existsSync(liveTplDir)) {
+  for (const tpl of ["GI.xlsx", "GA.xlsx", "GB.xlsx", "CSI.xlsx", "PTA.xlsx"]) {
+    const src = path.join(liveTplDir, tpl);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(tempConfigDir, "demo-sheet-templates", tpl));
+    }
+  }
+}
+fs.writeFileSync(path.join(tempRoot, "running_classes.json"), "[]\n", "utf8");
+fs.writeFileSync(path.join(tempConfigDir, "lms_class_ids.json"), "{}\n", "utf8");
+
+// MUST be set BEFORE importing any ../src/** module!
+process.env.MINDX_DB_PATH = path.join(tempRoot, "audit_v3923.db");
+process.env.MINDX_CONFIG_DIR = tempConfigDir;
+process.env.MINDX_RUNNING_CLASSES_PATH = path.join(tempRoot, "running_classes.json");
+process.env.MINDX_LMS_CLASS_IDS_PATH = path.join(tempConfigDir, "lms_class_ids.json");
+process.env.MINDX_ROLE_STATE_DIR = tempRoleDir;
+process.env.MINDX_DEBUG_SCREENSHOT_DIR = tempShotDir;
+process.env.MINDX_TEMP_SUBMISSIONS_DIR = tempSubsRoot;
+process.env.ALLOWED_LOCAL_DIRS = tempRoot;
+process.env.MINDX_ALLOWED_EXTRA_PATHS = tempRoot;
+process.env.MINDX_DISABLE_PORTAL_TUNNEL = "1";
+process.env.MINDX_DEMO_LAUNCH_DRY_RUN = "1";
+process.env.GEMINI_API_KEY = "AIzaDummyTestKeyV3923_NeverLive";
+
+function localReq(url: string, body?: unknown, method = "POST"): Request {
+  return new Request(url, {
+    method,
+    headers: {
+      Host: "127.0.0.1:3000",
+      Origin: "http://127.0.0.1:3000",
+      "Content-Type": "application/json",
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
+function stripImportsAndExportsForVm(src: string): string {
+  return src
+    .replace(/^\s*["']use client["'];?\s*$/gm, "")
+    .replace(/^\s*import\s+type\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s*\{[\s\S]*?\};?\s*$/gm, "")
+    .replace(/\bexport\s+default\s+/g, "")
+    .replace(
+      /\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b|interface\b|type\b)/g,
+      ""
+    );
+}
+
+function createMiniReactHooksRuntime() {
+  const hookSlots: any[] = [];
+  let cursor = 0;
+
+  return {
+    resetCursor() {
+      cursor = 0;
+    },
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const idx = cursor++;
+      if (!(idx in hookSlots)) {
+        hookSlots[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+      }
+      const setter = (next: T | ((prev: T) => T)) => {
+        hookSlots[idx] =
+          typeof next === "function" ? (next as (prev: T) => T)(hookSlots[idx]) : next;
+      };
+      return [hookSlots[idx], setter];
+    },
+    useRef<T>(initial: T): { current: T } {
+      const idx = cursor++;
+      if (!(idx in hookSlots)) {
+        hookSlots[idx] = { current: initial };
+      }
+      return hookSlots[idx];
+    },
+    useCallback<T extends Function>(fn: T): T {
+      const idx = cursor++;
+      hookSlots[idx] = fn;
+      return fn;
+    },
+    useMemo<T>(fn: () => T): T {
+      const idx = cursor++;
+      const val = fn();
+      hookSlots[idx] = val;
+      return val;
+    },
+    useEffect() {
+      // Deterministic handler harness: no-op
+    },
+  };
+}
+
+async function main() {
+  const unhandledRejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  const {
+    calculateSha256,
+    closeDb,
+    computeHomeworkContentHash,
+    computeLmsAttachmentsFingerprint,
+    homeworkSubmissionRepo,
+    scoreMatrixRepo,
+    spckUploadRepo,
+    studentRepo,
+    verifyHomeworkContentIntegrity,
+  } = await import("../src/lib/db/sqlite");
+  const { SubmissionDownloader } = await import("../src/lib/playwright/download-submissions");
+  const { POST: hwSubmissionsPost, GET: hwSubmissionsGet } = await import(
+    "../src/app/api/homework-grader/submissions/route"
+  );
+  const { POST: hwApprovePost } = await import("../src/app/api/homework-grader/approve/route");
+  const { isRoboticsClassCodePure } = await import("../src/lib/checkpoint/checkpoint-competency");
+  const {
+    collectContestedConfirmedDbFolderKeys,
+    generateDemoSheetAiPreScoresForClass,
+    resolveTrustedDemoStudentDbContext,
+  } = await import("../src/lib/gemini/spck-demo-sheet-scorer");
+  const { getSavedCourseTemplatePath } = await import("../src/lib/playwright/spck-demo-sheet");
+
+  const origDownloadViaPresignedUrl = (SubmissionDownloader as any).downloadViaPresignedUrl;
+
+  try {
+    console.log("🚀 BẮT ĐẦU KIỂM THỬ CÔ LẬP v3.9.23 (G1, G3, G5)");
+    console.log("   Thư mục cô lập:", tempRoot);
+
+    // =========================================================================
+    // [G1] Concurrent Submission Download vs Newer Teacher Draft / Approval
+    // =========================================================================
+    console.log("\n[G1] Kiểm tra chống ghi đè bản nháp mới khi tải bài nộp đồng thời...");
+    {
+      const cid = "VT-C4K-G1RACE";
+      const sessId = `${cid}_SESS_01`;
+      const lessonId = "LESSON_G1_HW1";
+      const stuRace = "STU_G1_RACE";
+      const stuAppRace = "STU_G1_APPROVE";
+      const stuUnchanged = "STU_G1_UNCHANGED";
+      const stuEmpty = "STU_G1_EMPTY";
+      const subRace = "SUB_G1_RACE_01";
+      const subAppRace = "SUB_G1_APPROVE_02";
+      const subUnchanged = "SUB_G1_UNCHANGED_03";
+      const subEmpty = "SUB_G1_EMPTY_04";
+
+      for (const s of [
+        { id: stuRace, name: "Nguyễn Bảo An" },
+        { id: stuAppRace, name: "Trần Quốc Bảo" },
+        { id: stuUnchanged, name: "Lê Minh Châu" },
+        { id: stuEmpty, name: "Phạm Gia Huy" },
+      ]) {
+        studentRepo.upsert({ classId: cid, studentId: s.id, fullName: s.name, isActive: 1 });
+      }
+
+      const codeBufRace = Buffer.from("def solve():\n    return 42\nprint(solve())\n", "utf8");
+      const hashRace = calculateSha256(codeBufRace);
+      const fpRace = computeLmsAttachmentsFingerprint(["uploads/1700000000_race.py"])!;
+      const submittedAt = "2026-12-12T10:00:00.000Z";
+
+      const codeBufApp = Buffer.from("x = 10\nprint(x * 2)\n", "utf8");
+      const hashApp = calculateSha256(codeBufApp);
+      const fpApp = computeLmsAttachmentsFingerprint(["uploads/1700000001_app.py"])!;
+
+      const codeBufUnch = Buffer.from("for i in range(5):\n    print(i)\n", "utf8");
+      const hashUnch = calculateSha256(codeBufUnch);
+      const fpUnch = computeLmsAttachmentsFingerprint(["uploads/1700000002_unch.py"])!;
+
+      const crit77 = [
+        {
+          criterionId: "C1",
+          criterionName: "Logic",
+          maxPoints: 100,
+          earnedPoints: 77,
+          evidenceSnippet: "return 42",
+          deductionReason: "Khá tốt",
+        },
+      ];
+      const crit90 = [
+        {
+          criterionId: "C1",
+          criterionName: "Logic",
+          maxPoints: 100,
+          earnedPoints: 90,
+          evidenceSnippet: "return 42",
+          deductionReason: "Giáo viên chấm lại 90đ",
+        },
+      ];
+      const crit84 = [
+        {
+          criterionId: "C1",
+          criterionName: "Logic",
+          maxPoints: 100,
+          earnedPoints: 84,
+          evidenceSnippet: "range(5)",
+          deductionReason: "Ổn định",
+        },
+      ];
+      const critManual88 = [
+        {
+          criterionId: "MANUAL_PARSE_ERROR_GRADE",
+          criterionName: "Chấm tay",
+          maxPoints: 100,
+          earnedPoints: 88,
+          evidenceSnippet: "Kiểm tra trực tiếp",
+          deductionReason: "",
+        },
+      ];
+
+      const saveMatrix = (opts?: {
+        unchSubmittedCount?: number;
+        emptyRawStatus?: string;
+        emptySubmittedCount?: number;
+      }) => {
+        scoreMatrixRepo.save(cid, {
+          success: true,
+          classId: cid,
+          classCode: cid,
+          scrapedAt: new Date().toISOString(),
+          columns: [
+            {
+              colIndex: 0,
+              columnId: lessonId,
+              lessonId,
+              title: "Homework 1",
+              sessionNumber: 1,
+              lessonType: "REVIEW_AND_PRACTICE",
+            },
+          ],
+          rows: [
+            {
+              studentId: stuRace,
+              fullName: "Nguyễn Bảo An",
+              isActive: true,
+              cells: {
+                [lessonId]: {
+                  columnId: lessonId,
+                  lessonId,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  maxScore: 100,
+                  submissionId: subRace,
+                  attachments: ["uploads/1700000000_race.py"],
+                  submittedAt,
+                  submittedCount: 1,
+                  rawLmsStatus: "SUBMITTED",
+                  rawText: "Submitted",
+                },
+              },
+            },
+            {
+              studentId: stuAppRace,
+              fullName: "Trần Quốc Bảo",
+              isActive: true,
+              cells: {
+                [lessonId]: {
+                  columnId: lessonId,
+                  lessonId,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  maxScore: 100,
+                  submissionId: subAppRace,
+                  attachments: ["uploads/1700000001_app.py"],
+                  submittedAt,
+                  submittedCount: 1,
+                  rawLmsStatus: "SUBMITTED",
+                  rawText: "Submitted",
+                },
+              },
+            },
+            {
+              studentId: stuUnchanged,
+              fullName: "Lê Minh Châu",
+              isActive: true,
+              cells: {
+                [lessonId]: {
+                  columnId: lessonId,
+                  lessonId,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  maxScore: 100,
+                  submissionId: subUnchanged,
+                  attachments: ["uploads/1700000002_unch.py"],
+                  submittedAt,
+                  submittedCount: opts?.unchSubmittedCount ?? 1,
+                  rawLmsStatus: "SUBMITTED",
+                  rawText: "Submitted",
+                },
+              },
+            },
+            {
+              studentId: stuEmpty,
+              fullName: "Phạm Gia Huy",
+              isActive: true,
+              cells: {
+                [lessonId]: {
+                  columnId: lessonId,
+                  lessonId,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED",
+                  score: null,
+                  maxScore: 100,
+                  submissionId: subEmpty,
+                  attachments: [],
+                  submittedAt,
+                  submittedCount: opts?.emptySubmittedCount ?? 1,
+                  rawLmsStatus: opts?.emptyRawStatus ?? "SUBMITTED",
+                  rawText: "Submitted",
+                },
+              },
+            },
+          ],
+        } as any);
+      };
+
+      saveMatrix();
+
+      // Seed SUB_G1_RACE as 77 APPROVED before download
+      const raceApprovedRec = {
+        submissionId: subRace,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuRace,
+        originalFileName: "race.py",
+        localFilePath: "",
+        fileHash: hashRace,
+        parseStatus: "PARSED" as const,
+        decision: "GRADE" as const,
+        calculatedScore: 77,
+        teacherOverrideScore: 77,
+        criteriaGradesJson: JSON.stringify(crit77),
+        feedbackHtml: "<p>Đã duyệt điểm cũ 77đ.</p>",
+        status: "APPROVED" as const,
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: fpRace,
+        lmsSubmissionStatus: "SUBMITTED",
+      };
+      homeworkSubmissionRepo.upsert({
+        ...raceApprovedRec,
+        contentHash: computeHomeworkContentHash(raceApprovedRec),
+      });
+
+      // Seed SUB_G1_APPROVE as 80 WAITING_APPROVAL before download
+      homeworkSubmissionRepo.upsert({
+        submissionId: subAppRace,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuAppRace,
+        originalFileName: "app.py",
+        localFilePath: "",
+        fileHash: hashApp,
+        parseStatus: "PARSED",
+        decision: "GRADE",
+        calculatedScore: 80,
+        teacherOverrideScore: 80,
+        criteriaGradesJson: JSON.stringify(crit77),
+        feedbackHtml: "<p>Nháp 80đ trước khi duyệt.</p>",
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: fpApp,
+        lmsSubmissionStatus: "SUBMITTED",
+      });
+
+      // Seed SUB_G1_UNCHANGED as 84 APPROVED before download
+      const unchApprovedRec = {
+        submissionId: subUnchanged,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuUnchanged,
+        originalFileName: "unch.py",
+        localFilePath: "",
+        fileHash: hashUnch,
+        parseStatus: "PARSED" as const,
+        decision: "GRADE" as const,
+        calculatedScore: 84,
+        teacherOverrideScore: 84,
+        criteriaGradesJson: JSON.stringify(crit84),
+        feedbackHtml: "<p>Đã duyệt 84đ giữ nguyên.</p>",
+        status: "APPROVED" as const,
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: fpUnch,
+        lmsSubmissionStatus: "SUBMITTED",
+      };
+      homeworkSubmissionRepo.upsert({
+        ...unchApprovedRec,
+        contentHash: computeHomeworkContentHash(unchApprovedRec),
+      });
+
+      // Seed SUB_G1_EMPTY as authorized manual PARSE_ERROR APPROVED (88)
+      const emptyManualRec = {
+        submissionId: subEmpty,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuEmpty,
+        originalFileName: "",
+        localFilePath: "",
+        fileHash: "",
+        parseStatus: "PARSE_ERROR" as const,
+        parseErrorReason: "[MISSING_CODE_FILE] Không có tệp đính kèm.",
+        decision: "GRADE" as const,
+        calculatedScore: 88,
+        teacherOverrideScore: 88,
+        criteriaGradesJson: JSON.stringify(critManual88),
+        feedbackHtml: "<p>Giáo viên kiểm tra trực tiếp đạt 88đ đầy đủ yêu cầu.</p>",
+        status: "APPROVED" as const,
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([]),
+        lmsSubmissionStatus: "SUBMITTED",
+      };
+      homeworkSubmissionRepo.upsert({
+        ...emptyManualRec,
+        contentHash: computeHomeworkContentHash(emptyManualRec),
+      });
+
+      // Fetch current draftVersions + tokens via real GET API for teacher edits during download
+      const initGetRes = await hwSubmissionsGet(
+        localReq(
+          `http://127.0.0.1:3000/api/homework-grader/submissions?classId=${cid}&sessionId=${sessId}&lessonId=${lessonId}&lessonKind=HOMEWORK`,
+          undefined,
+          "GET"
+        )
+      );
+      assert.equal(initGetRes.status, 200);
+      const initGetJson = await initGetRes.json();
+      const raceDto = initGetJson.data.submissions.find((x: any) => x.submissionId === subRace);
+      const appDto = initGetJson.data.submissions.find((x: any) => x.submissionId === subAppRace);
+      assert.ok(raceDto && appDto);
+
+      // G1-A: Mock slow download — DURING the download callback, teacher edits 77 APPROVED -> 90 WAITING_APPROVAL!
+      let teacherEditedDuringDownload = false;
+      (SubmissionDownloader as any).downloadViaPresignedUrl = async (_page: any, attRef: string) => {
+        if (attRef.includes("race.py")) {
+          // Simulate slow network + concurrent teacher edit saved to SQLite mid-download
+          await new Promise((r) => setTimeout(r, 25));
+          const editRes = await hwSubmissionsPost(
+            localReq("http://127.0.0.1:3000/api/homework-grader/submissions", {
+              classId: cid,
+              sessionId: sessId,
+              lessonId,
+              lessonKind: "HOMEWORK",
+              studentId: stuRace,
+              submissionId: subRace,
+              fileHash: hashRace,
+              submissionVersionToken: raceDto.submissionVersionToken,
+              clientSessionId: "TEACHER_TAB_CONCURRENT",
+              expectedDraftVersion: raceDto.draftVersion,
+              draftSeq: 1,
+              teacherOverrideScore: 90,
+              decision: "GRADE",
+              feedbackHtml: "<p>Giáo viên sửa lên 90đ trong lúc đang tải bài.</p>",
+              criteriaGrades: crit90,
+            })
+          );
+          assert.equal(editRes.status, 200, "[G1-A] Lưu nháp 90đ giữa lúc tải phải HTTP 200");
+          teacherEditedDuringDownload = true;
+          return codeBufRace;
+        }
+        if (attRef.includes("app.py")) {
+          // G1-B: During download, teacher edits to 92 AND clicks Approve -> APPROVED 92!
+          await new Promise((r) => setTimeout(r, 20));
+          const editRes2 = await hwSubmissionsPost(
+            localReq("http://127.0.0.1:3000/api/homework-grader/submissions", {
+              classId: cid,
+              sessionId: sessId,
+              lessonId,
+              lessonKind: "HOMEWORK",
+              studentId: stuAppRace,
+              submissionId: subAppRace,
+              fileHash: hashApp,
+              submissionVersionToken: appDto.submissionVersionToken,
+              clientSessionId: "TEACHER_TAB_CONCURRENT",
+              expectedDraftVersion: appDto.draftVersion,
+              draftSeq: 1,
+              teacherOverrideScore: 92,
+              decision: "GRADE",
+              feedbackHtml: "<p>Giáo viên duyệt 92đ giữa lúc đang tải.</p>",
+              criteriaGrades: crit90,
+            })
+          );
+          assert.equal(editRes2.status, 200);
+          const edit2Json = await editRes2.json();
+          const approveRes2 = await hwApprovePost(
+            localReq("http://127.0.0.1:3000/api/homework-grader/approve", {
+              classId: cid,
+              sessionId: sessId,
+              lessonId,
+              lessonKind: "HOMEWORK",
+              studentId: stuAppRace,
+              submissionId: subAppRace,
+              fileHash: hashApp,
+              submissionVersionToken: appDto.submissionVersionToken,
+              expectedDraftVersion: edit2Json.data.draftVersion,
+              teacherOverrideScore: 92,
+              decision: "GRADE",
+              feedbackHtml: "<p>Giáo viên duyệt 92đ giữa lúc đang tải.</p>",
+              criteriaGrades: crit90,
+            })
+          );
+          assert.equal(approveRes2.status, 200, "[G1-B] Duyệt 92đ giữa lúc tải phải HTTP 200");
+          return codeBufApp;
+        }
+        if (attRef.includes("unch.py")) {
+          return codeBufUnch;
+        }
+        throw new Error(`Unexpected attRef: ${attRef}`);
+      };
+
+      const dlRaceRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subRace,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlRaceRes.success, true);
+      assert.equal(teacherEditedDuringDownload, true);
+      const afterRace = homeworkSubmissionRepo.findBySubmissionId(subRace)!;
+      assert.equal(
+        afterRace.teacherOverrideScore,
+        90,
+        `[G1-A] SQLite PHẢI giữ điểm mới 90đ (không rollback về 77đ!), thực tế: ${afterRace.teacherOverrideScore}`
+      );
+      assert.equal(
+        afterRace.status,
+        "WAITING_APPROVAL",
+        `[G1-A] SQLite PHẢI giữ WAITING_APPROVAL (không rollback về APPROVED!), thực tế: ${afterRace.status}`
+      );
+      assert.equal(
+        afterRace.feedbackHtml,
+        "<p>Giáo viên sửa lên 90đ trong lúc đang tải bài.</p>",
+        "[G1-A] Nhận xét mới của giáo viên phải được bảo toàn 100%!"
+      );
+      assert.equal(afterRace.contentHash, "", "[G1-A] contentHash phải rỗng vì đang ở WAITING_APPROVAL");
+
+      // G1-B check: concurrent approval during download
+      const dlAppRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subAppRace,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlAppRes.success, true);
+      const afterAppRace = homeworkSubmissionRepo.findBySubmissionId(subAppRace)!;
+      assert.equal(afterAppRace.status, "APPROVED", "[G1-B] Trạng thái APPROVED mới tạo giữa lúc tải phải được bảo toàn!");
+      assert.equal(afterAppRace.teacherOverrideScore, 92);
+      assert.equal(verifyHomeworkContentIntegrity(afterAppRace), true);
+
+      // G1-C check: unaltered APPROVED stays APPROVED
+      const dlUnchRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subUnchanged,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlUnchRes.success, true);
+      const afterUnch = homeworkSubmissionRepo.findBySubmissionId(subUnchanged)!;
+      assert.equal(afterUnch.status, "APPROVED", "[G1-C] Dòng APPROVED không sửa phải giữ nguyên APPROVED!");
+      assert.equal(afterUnch.teacherOverrideScore, 84);
+      assert.equal(verifyHomeworkContentIntegrity(afterUnch), true);
+
+      // G1-D check: resubmission (`submittedCount` 1 -> 2) resets cleanly
+      saveMatrix({ unchSubmittedCount: 2, emptyRawStatus: "MARKED" });
+      const dlResubRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subUnchanged,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlResubRes.success, true);
+      const afterResub = homeworkSubmissionRepo.findBySubmissionId(subUnchanged)!;
+      assert.equal(afterResub.status, "PENDING", "[G1-D] Học viên nộp lại (submittedCount 1->2) phải reset về PENDING!");
+      assert.equal(afterResub.teacherOverrideScore, null);
+      assert.equal(afterResub.calculatedScore, 0);
+      assert.equal(afterResub.feedbackHtml, "");
+      assert.equal(afterResub.contentHash, "");
+      assert.equal(afterResub.lmsSubmittedCount, 2);
+
+      // G1-E check: empty-attachment branch preserves authorized manual PARSE_ERROR APPROVED on SUBMITTED -> MARKED
+      const dlEmptyRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subEmpty,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlEmptyRes.success, true);
+      const afterEmpty = homeworkSubmissionRepo.findBySubmissionId(subEmpty)!;
+      assert.equal(afterEmpty.status, "APPROVED", "[G1-E] Bài chấm tay PARSE_ERROR không tệp phải giữ nguyên APPROVED!");
+      assert.equal(afterEmpty.teacherOverrideScore, 88);
+      assert.equal(afterEmpty.lmsSubmissionStatus, "MARKED");
+      assert.equal(verifyHomeworkContentIntegrity(afterEmpty), true);
+
+      // G1-F (Round 1 P2-B): 0-attachment PARSE_ERROR saved WAITING_APPROVAL manual draft MUST be preserved
+      // on same unchanged LMS version (and MUST reset to PENDING if student resubmits)!
+      homeworkSubmissionRepo.upsert({
+        submissionId: subEmpty,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuEmpty,
+        originalFileName: "",
+        localFilePath: "",
+        fileHash: "",
+        parseStatus: "PARSE_ERROR",
+        parseErrorReason: "[MISSING_CODE_FILE] Không có tệp đính kèm.",
+        decision: "GRADE",
+        calculatedScore: 85,
+        teacherOverrideScore: 85,
+        criteriaGradesJson: JSON.stringify([
+          {
+            criterionId: "MANUAL_PARSE_ERROR_GRADE",
+            criterionName: "Chấm tay",
+            maxPoints: 100,
+            earnedPoints: 85,
+            evidenceSnippet: "Nháp giáo viên 85đ",
+            deductionReason: "",
+          },
+        ]),
+        feedbackHtml: "<p>Nháp chấm tay 85đ cho bài không có tệp đính kèm.</p>",
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([]),
+        lmsSubmissionStatus: "SUBMITTED",
+      });
+      saveMatrix({ unchSubmittedCount: 2, emptyRawStatus: "SUBMITTED", emptySubmittedCount: 1 });
+      const dlEmptyDraftRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subEmpty,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlEmptyDraftRes.success, true);
+      const afterEmptyDraft = homeworkSubmissionRepo.findBySubmissionId(subEmpty)!;
+      assert.equal(
+        afterEmptyDraft.status,
+        "WAITING_APPROVAL",
+        `[G1-F P2-B] Bản nháp WAITING_APPROVAL không tệp phải được giữ nguyên, thực tế: ${afterEmptyDraft.status}`
+      );
+      assert.equal(afterEmptyDraft.teacherOverrideScore, 85);
+      assert.equal(
+        afterEmptyDraft.feedbackHtml,
+        "<p>Nháp chấm tay 85đ cho bài không có tệp đính kèm.</p>"
+      );
+      assert.equal(afterEmptyDraft.calculatedScore, 85);
+      assert.equal(afterEmptyDraft.contentHash, "");
+
+      // Resubmission on 0-attachment row (`submittedCount` 1 -> 2) MUST still reset cleanly!
+      saveMatrix({ unchSubmittedCount: 2, emptyRawStatus: "RE_SUBMITTED", emptySubmittedCount: 2 });
+      const dlEmptyResubRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subEmpty,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlEmptyResubRes.success, true);
+      const afterEmptyResub = homeworkSubmissionRepo.findBySubmissionId(subEmpty)!;
+      assert.equal(afterEmptyResub.status, "PENDING", "[G1-F] Nộp lại (submittedCount 1->2) trên bài không tệp phải reset về PENDING!");
+      assert.equal(afterEmptyResub.teacherOverrideScore, null);
+      assert.equal(afterEmptyResub.feedbackHtml, "");
+      assert.equal(afterEmptyResub.lmsSubmittedCount, 2);
+
+      // G1-G: File-attached PARSE_ERROR (corrupt .docx) WAITING_APPROVAL manual draft saved DURING download
+      // MUST ALSO survive concurrent re-download of the exact same corrupt file!
+      const stuCorrupt = "STU_G1_CORRUPT";
+      const subCorrupt = "SUB_G1_CORRUPT_05";
+      studentRepo.upsert({ classId: cid, studentId: stuCorrupt, fullName: "Đỗ Hải Đăng", isActive: 1 });
+      const corruptBuf = Buffer.from("CORRUPT_DOCX_BYTES_NOT_A_ZIP", "utf8");
+      const hashCorrupt = calculateSha256(corruptBuf);
+      const fpCorrupt = computeLmsAttachmentsFingerprint(["uploads/1700000005_corrupt.docx"])!;
+      scoreMatrixRepo.save(cid, {
+        success: true,
+        classId: cid,
+        classCode: cid,
+        scrapedAt: new Date().toISOString(),
+        columns: [
+          {
+            colIndex: 0,
+            columnId: lessonId,
+            lessonId,
+            title: "Homework 1",
+            sessionNumber: 1,
+            lessonType: "REVIEW_AND_PRACTICE",
+          },
+        ],
+        rows: [
+          {
+            studentId: stuCorrupt,
+            fullName: "Đỗ Hải Đăng",
+            isActive: true,
+            cells: {
+              [lessonId]: {
+                columnId: lessonId,
+                lessonId,
+                sessionNumber: 1,
+                status: "SUBMITTED_UNGRADED",
+                score: null,
+                maxScore: 100,
+                submissionId: subCorrupt,
+                attachments: ["uploads/1700000005_corrupt.docx"],
+                submittedAt,
+                submittedCount: 1,
+                rawLmsStatus: "SUBMITTED",
+                rawText: "Submitted",
+              },
+            },
+          },
+        ],
+      } as any);
+      homeworkSubmissionRepo.upsert({
+        submissionId: subCorrupt,
+        classId: cid,
+        sessionId: sessId,
+        studentId: stuCorrupt,
+        originalFileName: "corrupt.docx",
+        localFilePath: "",
+        fileHash: hashCorrupt,
+        parseStatus: "PARSE_ERROR",
+        parseErrorReason: "Corrupt docx",
+        decision: "GRADE",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        criteriaGradesJson: "[]",
+        feedbackHtml: "",
+        contentHash: "",
+        status: "PENDING",
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: submittedAt,
+        lmsAttachmentsFingerprint: fpCorrupt,
+        lmsSubmissionStatus: "SUBMITTED",
+      });
+      (SubmissionDownloader as any).downloadViaPresignedUrl = async (_p: any, attRef: string) => {
+        if (attRef.includes("corrupt.docx")) {
+          homeworkSubmissionRepo.upsert({
+            submissionId: subCorrupt,
+            classId: cid,
+            sessionId: sessId,
+            studentId: stuCorrupt,
+            originalFileName: "corrupt.docx",
+            localFilePath: "",
+            fileHash: hashCorrupt,
+            parseStatus: "PARSE_ERROR",
+            parseErrorReason: "Corrupt docx",
+            decision: "GRADE",
+            calculatedScore: 86,
+            teacherOverrideScore: 86,
+            criteriaGradesJson: JSON.stringify([
+              {
+                criterionId: "MANUAL_PARSE_ERROR_GRADE",
+                criterionName: "Chấm tay",
+                maxPoints: 100,
+                earnedPoints: 86,
+                evidenceSnippet: "Nháp file lỗi 86đ",
+                deductionReason: "",
+              },
+            ]),
+            feedbackHtml: "<p>Nháp chấm tay 86đ cho tệp lỗi định dạng.</p>",
+            contentHash: "",
+            status: "WAITING_APPROVAL",
+            lmsSubmittedCount: 1,
+            lmsSubmittedAt: submittedAt,
+            lmsAttachmentsFingerprint: fpCorrupt,
+            lmsSubmissionStatus: "SUBMITTED",
+          });
+          return corruptBuf;
+        }
+        throw new Error(`Unexpected attRef: ${attRef}`);
+      };
+      const dlCorruptRes = await SubmissionDownloader.downloadLessonSubmissions({
+        classId: cid,
+        classCode: cid,
+        sessionId: sessId,
+        lessonId,
+        lessonKind: "HOMEWORK",
+        sessionNumber: 1,
+        submissionId: subCorrupt,
+        forceScrapeMatrix: false,
+      });
+      assert.equal(dlCorruptRes.success, true);
+      const afterCorrupt = homeworkSubmissionRepo.findBySubmissionId(subCorrupt)!;
+      assert.equal(afterCorrupt.status, "WAITING_APPROVAL", "[G1-G] Nháp WAITING_APPROVAL trên tệp PARSE_ERROR phải được bảo toàn!");
+      assert.equal(afterCorrupt.teacherOverrideScore, 86);
+      assert.equal(afterCorrupt.feedbackHtml, "<p>Nháp chấm tay 86đ cho tệp lỗi định dạng.</p>");
+    }
+    console.log("  -> PASS [G1] (G1-A..G).");
+
+    // =========================================================================
+    // [G3] Save-to-LMS Guard in `checkpoint-grader-panel.tsx`
+    // =========================================================================
+    console.log("\n[G3] Kiểm tra chốt chặn đẩy LMS khi đang lưu nháp / có sửa chưa lưu / điểm lỗi 101...");
+    {
+      const panelSrc = fs.readFileSync(
+        path.join(ROOT, "src", "components", "checkpoint-grader-panel.tsx"),
+        "utf8"
+      );
+      const panelCutMatch = /\r?\n  return \(\r?\n/.exec(panelSrc);
+      assert.ok(panelCutMatch && panelCutMatch.index > 0, "[G3] Phải tìm thấy return JSX của CheckpointGraderPanel");
+
+      const panelBodyTs =
+        stripImportsAndExportsForVm(panelSrc.slice(0, panelCutMatch.index)) +
+        `\n  return {\n` +
+        `    loadPanelData,\n` +
+        `    saveDraftForSubmission,\n` +
+        `    handleSaveToLms,\n` +
+        `    submissions,\n` +
+        `    overrideEdits,\n` +
+        `    setOverrideEdits,\n` +
+        `    noteEdits,\n` +
+        `    setNoteEdits,\n` +
+        `    decisionEdits,\n` +
+        `    setDecisionEdits,\n` +
+        `    dirtySubIds,\n` +
+        `    setDirtySubIds,\n` +
+        `    banner,\n` +
+        `    setLessonKind,\n` +
+        `    setStage,\n` +
+        `    setHomeworkSessionNumber,\n` +
+        `    setHomeworkLessonId,\n` +
+        `    batchSaveToLmsGuard,\n` +
+        `  };\n` +
+        `}\n` +
+        `globalThis.__validateBeforeSaveToLms = validateBeforeSaveToLms;\n` +
+        `globalThis.__renderPanel = (props) => CheckpointGraderPanel(props);\n`;
+
+      const panelJs = esbuild.transformSync(panelBodyTs, { loader: "tsx", target: "es2022" }).code;
+
+      const panelHooks = createMiniReactHooksRuntime();
+      const saveLmsCalls: any[] = [];
+      let deferDraftResolve: ((res: Response) => void) | null = null;
+      let markDraftEntered: (() => void) | null = null;
+      let draftMode: "defer" | "ok" = "ok";
+
+      const subId1 = "SUB_G3_01";
+      const subId2 = "SUB_G3_02";
+      const approvedRows = [
+        {
+          submissionId: subId1,
+          studentId: "STU_G3_01",
+          fullName: "Nguyễn Minh Khôi",
+          isActive: true,
+          originalFileName: "khoi.py",
+          localFilePath: "",
+          fileHash: "hash_g3_01",
+          submissionVersionToken: "tok_g3_01",
+          parseStatus: "PARSED",
+          parseErrorReason: null,
+          decision: "GRADE",
+          calculatedScore: 77,
+          teacherOverrideScore: 77,
+          criteriaGrades: [
+            {
+              criterionId: "C1",
+              earnedPoints: 77,
+              maxPoints: 100,
+              evidenceSnippet: "ok",
+              deductionReason: "",
+            },
+          ],
+          feedbackHtml: "<p>Đã duyệt điểm 77đ.</p>",
+          contentHash: "valid_hash_77",
+          status: "APPROVED",
+          errorMessage: null,
+          quizScore: null,
+          lmsCellStatus: null,
+          draftVersion: 3,
+          draftSeq: 1,
+        },
+        {
+          submissionId: subId2,
+          studentId: "STU_G3_02",
+          fullName: "Trần Ngọc Ánh",
+          isActive: true,
+          originalFileName: "anh.py",
+          localFilePath: "",
+          fileHash: "hash_g3_02",
+          submissionVersionToken: "tok_g3_02",
+          parseStatus: "PARSED",
+          parseErrorReason: null,
+          decision: "GRADE",
+          calculatedScore: 88,
+          teacherOverrideScore: 88,
+          criteriaGrades: [
+            {
+              criterionId: "C1",
+              earnedPoints: 88,
+              maxPoints: 100,
+              evidenceSnippet: "ok",
+              deductionReason: "",
+            },
+          ],
+          feedbackHtml: "<p>Đã duyệt điểm 88đ.</p>",
+          contentHash: "valid_hash_88",
+          status: "APPROVED",
+          errorMessage: null,
+          quizScore: null,
+          lmsCellStatus: null,
+          draftVersion: 2,
+          draftSeq: 1,
+        },
+      ];
+
+      const panelFetch = async (url: string, init?: any) => {
+        const u = String(url);
+        if (u.includes("/api/homework-grader/rubric-ai")) {
+          return Response.json({ success: true, data: { rubric: null, datasetFiles: [] } });
+        }
+        if (u.includes("/api/homework-grader/submissions") && (!init?.method || init.method === "GET")) {
+          return Response.json({
+            success: true,
+            data: {
+              submissions: approvedRows,
+              absentOrUnsubmittedStudents: [],
+              columnInfo: { columnId: "L_G3", lessonId: "L_G3", title: "HW1", isCheckpoint: false },
+              availableColumns: [],
+            },
+          });
+        }
+        if (u.includes("/api/homework-grader/submissions") && init?.method === "POST") {
+          const reqBody = JSON.parse(init?.body || "{}");
+          if (draftMode === "defer") {
+            markDraftEntered?.();
+            return await new Promise<Response>((resolve) => {
+              deferDraftResolve = resolve;
+            });
+          }
+          return Response.json({
+            success: true,
+            data: {
+              ...approvedRows[0],
+              teacherOverrideScore: reqBody.teacherOverrideScore,
+              status: "WAITING_APPROVAL",
+              contentHash: "",
+              draftVersion: 4,
+              criteriaGradesJson: JSON.stringify(approvedRows[0].criteriaGrades),
+            },
+          });
+        }
+        if (u.includes("/api/homework-grader/save-lms")) {
+          saveLmsCalls.push(JSON.parse(init?.body || "{}"));
+          return Response.json({
+            success: true,
+            data: { verifiedCount: 1, totalCandidates: 1, results: [{ success: true }] },
+          });
+        }
+        return Response.json({ success: true, data: {} });
+      };
+
+      const panelCtx = vm.createContext({
+        console,
+        fetch: panelFetch,
+        Response,
+        Request,
+        URL,
+        URLSearchParams,
+        CustomEvent: class CustomEvent {
+          type: string;
+          detail: any;
+          constructor(type: string, opts?: any) {
+            this.type = type;
+            this.detail = opts?.detail;
+          }
+        },
+        setTimeout,
+        clearTimeout,
+        window: {
+          localStorage: { getItem: () => null, setItem: () => {} },
+          dispatchEvent: () => true,
+        },
+        React: {},
+        useState: panelHooks.useState,
+        useEffect: panelHooks.useEffect,
+        useRef: panelHooks.useRef,
+        useCallback: panelHooks.useCallback,
+        useMemo: panelHooks.useMemo,
+        isRoboticsClassCodePure,
+      });
+      vm.runInContext(panelJs, panelCtx);
+
+      // G3-A: Direct unit tests on exported pure helper `validateBeforeSaveToLms`
+      const validateBeforeSaveToLms = (panelCtx as any).__validateBeforeSaveToLms as Function;
+      assert.equal(typeof validateBeforeSaveToLms, "function", "[G3-A] validateBeforeSaveToLms phải được xuất");
+
+      const baseSub = {
+        submissionId: subId1,
+        fullName: "Nguyễn Minh Khôi",
+        parseStatus: "PARSED",
+        status: "APPROVED",
+        teacherOverrideScore: 77,
+        feedbackHtml: "<p>Đã duyệt điểm 77đ.</p>",
+        decision: "GRADE",
+      };
+
+      // (a) In-flight draft save
+      const gInFlight = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: false,
+        overrideEdits: { [subId1]: "90" },
+        noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+        decisionEdits: { [subId1]: "GRADE" },
+        dirtySubIds: { [subId1]: true },
+        pendingDraftSubIds: { [subId1]: Promise.resolve(null) },
+      });
+      assert.equal(gInFlight.ok, false);
+      assert.equal(gInFlight.reason, "DRAFT_SAVE_IN_FLIGHT");
+
+      // (b) Dirty / unsaved score 90
+      const gDirty = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: false,
+        overrideEdits: { [subId1]: "90" },
+        noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+        decisionEdits: { [subId1]: "GRADE" },
+        dirtySubIds: {},
+        pendingDraftSubIds: {},
+      });
+      assert.equal(gDirty.ok, false);
+      assert.equal(gDirty.reason, "UNSAVED_LOCAL_EDITS");
+
+      // (c) Unsaved note & decision edits
+      const gNoteDiff = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: false,
+        overrideEdits: { [subId1]: "77" },
+        noteEdits: { [subId1]: "Nhận xét mới chưa lưu" },
+        decisionEdits: { [subId1]: "GRADE" },
+        dirtySubIds: {},
+        pendingDraftSubIds: {},
+      });
+      assert.equal(gNoteDiff.ok, false);
+      assert.equal(gNoteDiff.reason, "UNSAVED_LOCAL_EDITS");
+
+      const gDecDiff = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: false,
+        overrideEdits: { [subId1]: "77" },
+        noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+        decisionEdits: { [subId1]: "REDO" },
+        dirtySubIds: {},
+        pendingDraftSubIds: {},
+      });
+      assert.equal(gDecDiff.ok, false);
+      assert.equal(gDecDiff.reason, "UNSAVED_LOCAL_EDITS");
+
+      // (d) Invalid scores: 101, -1, NaN, and decimal 85.5 in Checkpoint mode
+      for (const bad of ["101", "-1", "NaN", "abc"]) {
+        const resBad = validateBeforeSaveToLms({
+          submissions: [baseSub],
+          singleSubmissionId: subId1,
+          isCheckpointTarget: false,
+          overrideEdits: { [subId1]: bad },
+          noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+          decisionEdits: { [subId1]: "GRADE" },
+          dirtySubIds: {},
+          pendingDraftSubIds: {},
+        });
+        assert.equal(resBad.ok, false, `[G3-A] Điểm '${bad}' phải bị chặn!`);
+        assert.equal(resBad.reason, "INVALID_SCORE");
+      }
+      const resDecimalCp = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: true,
+        overrideEdits: { [subId1]: "85.5" },
+        noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+        decisionEdits: { [subId1]: "GRADE" },
+        dirtySubIds: {},
+        pendingDraftSubIds: {},
+      });
+      assert.equal(resDecimalCp.ok, false, "[G3-A] Điểm thập phân 85.5 ở Checkpoint phải bị chặn!");
+      assert.equal(resDecimalCp.reason, "INVALID_SCORE");
+
+      // (e) Clean APPROVED passes
+      const gClean = validateBeforeSaveToLms({
+        submissions: [baseSub],
+        singleSubmissionId: subId1,
+        isCheckpointTarget: false,
+        overrideEdits: { [subId1]: "77" },
+        noteEdits: { [subId1]: "Đã duyệt điểm 77đ." },
+        decisionEdits: { [subId1]: "GRADE" },
+        dirtySubIds: {},
+        pendingDraftSubIds: {},
+      });
+      assert.equal(gClean.ok, true);
+
+      // G3-B: Real component VM harness testing handleSaveToLms directly!
+      const renderPanel = () => {
+        panelHooks.resetCursor();
+        return (panelCtx as any).__renderPanel({ classId: "VT-C4K-G3", classCode: "VT-C4K-G3" });
+      };
+
+      let pApi = renderPanel();
+      pApi.setLessonKind("HOMEWORK");
+      pApi.setHomeworkSessionNumber(1);
+      pApi.setHomeworkLessonId("L_G3");
+      pApi = renderPanel();
+      await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3");
+      pApi = renderPanel();
+      assert.equal(pApi.submissions.length, 2);
+      assert.equal(pApi.batchSaveToLmsGuard.ok, true);
+
+      // Case 1: Score 90 saving in-flight -> handleSaveToLms (single & batch) MUST make 0 save-lms fetches!
+      draftMode = "defer";
+      const enteredP = new Promise<void>((r) => (markDraftEntered = r));
+      pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "90" }));
+      pApi.setDirtySubIds((prev: any) => ({ ...prev, [subId1]: true }));
+      pApi = renderPanel();
+      const inFlightDraftPromise = pApi.saveDraftForSubmission(pApi.submissions[0], "90");
+      await enteredP;
+      pApi = renderPanel();
+      assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+      assert.equal(pApi.batchSaveToLmsGuard.reason, "DRAFT_SAVE_IN_FLIGHT");
+
+      await pApi.handleSaveToLms(subId1);
+      await pApi.handleSaveToLms();
+      pApi = renderPanel();
+      assert.equal(saveLmsCalls.length, 0, "[G3-B Case 1] Đang lưu nháp 90đ -> TUYỆT ĐỐI 0 lệnh POST /save-lms!");
+      assert.equal(pApi.banner?.type, "error");
+      assert.match(String(pApi.banner?.text || ""), /Đang lưu bản chỉnh sửa/i);
+
+      // Finish the in-flight promise cleanly
+      deferDraftResolve!(
+        Response.json({
+          success: true,
+          data: {
+            ...approvedRows[0],
+            teacherOverrideScore: 90,
+            status: "WAITING_APPROVAL",
+            contentHash: "",
+            draftVersion: 4,
+            criteriaGradesJson: JSON.stringify(approvedRows[0].criteriaGrades),
+          },
+        })
+      );
+      await inFlightDraftPromise;
+      draftMode = "ok";
+
+      // Reload clean APPROVED state
+      await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3");
+      pApi = renderPanel();
+
+      // Case 2: Score 90 dirty/unsaved local edit (no blur yet) -> 0 save-lms fetches!
+      pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "90" }));
+      pApi.setDirtySubIds((prev: any) => ({ ...prev, [subId1]: true }));
+      pApi = renderPanel();
+      assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+      assert.equal(pApi.batchSaveToLmsGuard.reason, "UNSAVED_LOCAL_EDITS");
+
+      await pApi.handleSaveToLms(subId1);
+      await pApi.handleSaveToLms();
+      pApi = renderPanel();
+      assert.equal(saveLmsCalls.length, 0, "[G3-B Case 2] Chỉnh sửa chưa lưu 90đ -> TUYỆT ĐỐI 0 lệnh POST /save-lms!");
+      assert.equal(pApi.banner?.type, "error");
+      assert.match(String(pApi.banner?.text || ""), /chỉnh sửa chưa lưu/i);
+
+      // Case 3: Invalid score `101` -> 0 save-lms fetches (even after saveDraftForSubmission rejects 101)!
+      pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "101" }));
+      pApi = renderPanel();
+      const rejected101 = await pApi.saveDraftForSubmission(pApi.submissions[0], "101");
+      assert.equal(rejected101, null, "[G3-B Case 3] saveDraftForSubmission phải từ chối điểm 101");
+      pApi = renderPanel();
+      assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+      assert.equal(pApi.batchSaveToLmsGuard.reason, "INVALID_SCORE");
+
+      await pApi.handleSaveToLms(subId1);
+      await pApi.handleSaveToLms();
+      pApi = renderPanel();
+      assert.equal(saveLmsCalls.length, 0, "[G3-B Case 3] Điểm lỗi 101 -> TUYỆT ĐỐI 0 lệnh POST /save-lms!");
+      assert.equal(pApi.banner?.type, "error");
+      assert.match(String(pApi.banner?.text || ""), /0 đến 100/i);
+
+      // Case 4: Single push of clean row 2 still succeeds even if row 1 had invalid score,
+      // and reloading clean state lets both single & batch push proceed cleanly!
+      await pApi.handleSaveToLms(subId2);
+      assert.equal(saveLmsCalls.length, 1, "[G3-B Case 4a] Đẩy riêng dòng 2 sạch (APPROVED) phải gọi /save-lms 1 lần!");
+      assert.equal(saveLmsCalls[0].submissionId, subId2);
+
+      // After loadPanelData inside handleSaveToLms, both rows are clean APPROVED again -> batch push succeeds!
+      pApi = renderPanel();
+      assert.equal(pApi.batchSaveToLmsGuard.ok, true);
+      await pApi.handleSaveToLms();
+      assert.equal(saveLmsCalls.length, 2, "[G3-B Case 4b] Khi toàn bảng sạch APPROVED, đẩy hàng loạt phải gọi /save-lms!");
+      assert.equal(saveLmsCalls[1].submissionId, undefined);
+    }
+    console.log("  -> PASS [G3] (G3-A..B).");
+
+    // =========================================================================
+    // [G5] Contested Confirmed DB Folder Leak Isolation in Demo Sheet AI Scorer
+    // =========================================================================
+    console.log("\n[G5] Kiểm tra chặn rò rỉ tệp từ thư mục DB bị tranh chấp khi Pass 2 tìm thấy thư mục riêng...");
+    {
+      const cidG5 = "VT-C4K-CSI95";
+      const csiTplPath = getSavedCourseTemplatePath(cidG5)!;
+      assert.ok(csiTplPath && fs.existsSync(csiTplPath), "[G5] Template CSI.xlsx phải tồn tại trong tempConfigDir");
+      const csiTplBuf = fs.readFileSync(csiTplPath);
+
+      const classDirG5 = path.join(tempSpckRoot, "CSI95_CONTESTED");
+      const sharedDir = path.join(classDirG5, "SharedDir");
+      const personalDirA = path.join(classDirG5, "Nguyen Van A");
+      fs.mkdirSync(sharedDir, { recursive: true });
+      fs.mkdirSync(personalDirA, { recursive: true });
+
+      const contestedFile = path.join(sharedDir, "old_contested.py");
+      const contestedShot = path.join(sharedDir, "contested_shot.png");
+      const contestedThumb = path.join(sharedDir, "contested_thumb.png");
+      const cleanFileA = path.join(personalDirA, "clean_a.py");
+
+      fs.writeFileSync(
+        contestedFile,
+        "# MARKER_CONTESTED_OLD_FILE\ndef leaked_shared_fn():\n    return 'LEAK_FROM_SHARED_DIR'\n",
+        "utf8"
+      );
+      fs.writeFileSync(contestedShot, MINIMAL_1X1_PNG);
+      fs.writeFileSync(contestedThumb, MINIMAL_1X1_PNG);
+      fs.writeFileSync(
+        cleanFileA,
+        "# MARKER_CLEAN_PERSONAL_A\ndef personal_student_a_fn():\n    return 'CLEAN_A_ONLY'\n",
+        "utf8"
+      );
+
+      const stuA = { studentId: "STU_G5_A", fullName: "Nguyễn Văn A", tabName: "Nguyễn Văn A" };
+      const stuB = { studentId: "STU_G5_B", fullName: "Trần Thị B", tabName: "Trần Thị B" };
+      const stuC = { studentId: "STU_G5_C", fullName: "Lê Văn C", tabName: "Lê Văn C" };
+
+      for (const s of [stuA, stuB, stuC]) {
+        studentRepo.upsert({ classId: cidG5, studentId: s.studentId, fullName: s.fullName, isActive: 1 });
+      }
+
+      // BOTH Student A and Student B have `isConfirmedByTeacher = 1` pointing to `SharedDir`
+      spckUploadRepo.upsert({
+        classId: cidG5,
+        studentId: stuA.studentId,
+        isConfirmedByTeacher: 1,
+        projectTitle: "OLD_CONTESTED_TITLE_LEAK",
+        localFolderPath: sharedDir,
+        attachmentsJson: JSON.stringify([contestedFile]),
+        screenshotsJson: JSON.stringify([contestedShot]),
+        thumbnailPath: contestedThumb,
+        youtubeUrlsJson: JSON.stringify(["https://youtu.be/contestedLeakA"]),
+        relatedLinksJson: JSON.stringify([
+          { name: "Contested Link A", url: "https://contested.example.com/leak-a" },
+        ]),
+        status: "VERIFIED",
+      });
+      spckUploadRepo.upsert({
+        classId: cidG5,
+        studentId: stuB.studentId,
+        isConfirmedByTeacher: 1,
+        projectTitle: "OLD_CONTESTED_TITLE_B",
+        localFolderPath: sharedDir,
+        attachmentsJson: JSON.stringify([contestedFile]),
+        screenshotsJson: JSON.stringify([contestedShot]),
+        thumbnailPath: contestedThumb,
+        youtubeUrlsJson: JSON.stringify(["https://youtu.be/contestedLeakB"]),
+        relatedLinksJson: JSON.stringify([
+          { name: "Contested Link B", url: "https://contested.example.com/leak-b" },
+        ]),
+        status: "VERIFIED",
+      });
+
+      // G5-B defense-in-depth: Student C has empty localFolderPath (links-only) but stale file paths inside SharedDir
+      spckUploadRepo.upsert({
+        classId: cidG5,
+        studentId: stuC.studentId,
+        isConfirmedByTeacher: 0,
+        projectTitle: "Personal Web App C",
+        localFolderPath: "",
+        attachmentsJson: JSON.stringify([contestedFile]),
+        screenshotsJson: JSON.stringify([contestedShot]),
+        thumbnailPath: contestedThumb,
+        youtubeUrlsJson: "[]",
+        relatedLinksJson: JSON.stringify([
+          { name: "Live Demo App", url: "https://weather-tracker-demo.vercel.app/" },
+        ]),
+        status: "WAITING_APPROVAL",
+      });
+
+      // Direct unit assertions on exported helpers
+      const dbRowsG5 = spckUploadRepo.findByClass(cidG5);
+      const contestedKeys = collectContestedConfirmedDbFolderKeys(dbRowsG5);
+      assert.equal(contestedKeys.size, 1, "[G5] Phải phát hiện đúng 1 thư mục bị tranh chấp (SharedDir)");
+
+      const ctxA = resolveTrustedDemoStudentDbContext({
+        dbRec: dbRowsG5.find((r) => r.studentId === stuA.studentId),
+        assignedFolderPath: personalDirA,
+        contestedFolderKeys: contestedKeys,
+      });
+      assert.equal(ctxA.trustedDbRec, undefined, "[G5] DB record của A trên SharedDir phải bị loại dù Pass 2 gán Nguyen Van A!");
+      assert.equal(ctxA.isContestedDbFolder, true);
+      assert.equal(ctxA.isMismatchedDbFolder, true);
+
+      const ctxB = resolveTrustedDemoStudentDbContext({
+        dbRec: dbRowsG5.find((r) => r.studentId === stuB.studentId),
+        assignedFolderPath: null,
+        contestedFolderKeys: contestedKeys,
+      });
+      assert.equal(ctxB.trustedDbRec, undefined, "[G5] DB record của B trên SharedDir phải bị loại!");
+      assert.equal(ctxB.isContestedDbFolder, true);
+
+      // End-to-end check on generateDemoSheetAiPreScoresForClass
+      const capturedG5: Array<{ token: string; promptText: string; imagePartsCount: number }> = [];
+      const resG5 = await generateDemoSheetAiPreScoresForClass({
+        classId: cidG5,
+        studentTabs: [stuA, stuB, stuC],
+        templateBuffer: csiTplBuf,
+        localClassFolderPath: classDirG5,
+        _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({
+          anonymousToken,
+          promptText,
+          imagePartsCount,
+          scorableCriteria,
+        }) => {
+          capturedG5.push({ token: anonymousToken, promptText, imagePartsCount });
+          return {
+            criteria: scorableCriteria.map((c) => ({
+              rowNumber: c.rowNumber,
+              rating: "Tốt" as const,
+              evidenceNote: "Đã đối chiếu mã nguồn hợp lệ.",
+            })),
+            bgkQuestions: ["Hỏi: Giải thích hàm chính? -> Đáp án: Trình bày luồng xử lý."],
+          };
+        },
+      });
+
+      // Student A (STUDENT_01) MUST be scored ONLY from personalDirA/clean_a.py
+      const capA = capturedG5.find((c) => c.token === "STUDENT_01");
+      assert.ok(capA, "[G5-A] Student A phải được chấm từ thư mục cá nhân Nguyen Van A!");
+      assert.ok(
+        capA.promptText.includes("clean_a.py") && capA.promptText.includes("MARKER_CLEAN_PERSONAL_A"),
+        `[G5-A] Prompt của A phải chứa clean_a.py & MARKER_CLEAN_PERSONAL_A!`
+      );
+      for (const forbidden of [
+        "old_contested.py",
+        "MARKER_CONTESTED_OLD_FILE",
+        "LEAK_FROM_SHARED_DIR",
+        "OLD_CONTESTED_TITLE_LEAK",
+        "contested.example.com",
+        "contestedLeakA",
+      ]) {
+        assert.equal(
+          capA.promptText.includes(forbidden),
+          false,
+          `[G5-A] TUYỆT ĐỐI không được rò rỉ '${forbidden}' từ SharedDir vào prompt của Student A!`
+        );
+      }
+      assert.equal(
+        capA.imagePartsCount,
+        0,
+        `[G5-A] TUYỆT ĐỐI không được rò rỉ ảnh/thumbnail từ SharedDir vào Student A (thực tế: ${capA.imagePartsCount})!`
+      );
+
+      // Student B (STUDENT_02) MUST have 0 AI calls & NO_PROJECT_EVIDENCE
+      assert.equal(
+        capturedG5.find((c) => c.token === "STUDENT_02"),
+        undefined,
+        "[G5-A] Student B tuyệt đối không được gọi AI từ SharedDir!"
+      );
+      const skipB = resG5.skippedStudents.find((s) => s.studentId === stuB.studentId);
+      assert.equal(skipB?.reason, "NO_PROJECT_EVIDENCE", "[G5-A] Student B phải bị bỏ qua với NO_PROJECT_EVIDENCE!");
+
+      // Student C (STUDENT_03): links-only defense-in-depth strips contested SharedDir files & images
+      const capC = capturedG5.find((c) => c.token === "STUDENT_03");
+      assert.ok(capC, "[G5-B] Student C có link hợp lệ vẫn được chấm bình thường");
+      assert.ok(capC.promptText.includes("weather-tracker-demo.vercel.app"));
+      assert.equal(
+        capC.promptText.includes("old_contested.py"),
+        false,
+        "[G5-B] Defense-in-depth phải lọc sạch old_contested.py trong SharedDir khỏi Student C!"
+      );
+      assert.equal(
+        capC.promptText.includes("MARKER_CONTESTED_OLD_FILE"),
+        false,
+        "[G5-B] Defense-in-depth phải lọc sạch nội dung từ SharedDir khỏi Student C!"
+      );
+      assert.equal(
+        capC.imagePartsCount,
+        0,
+        "[G5-B] Defense-in-depth phải lọc sạch ảnh/thumbnail trong SharedDir khỏi Student C!"
+      );
+    }
+    console.log("  -> PASS [G5] (G5-A..B).");
+
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      `Phát hiện ${unhandledRejections.length} unhandledRejection!`
+    );
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.23 (G1, G3, G5)!");
+  } finally {
+    (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
+    process.off("unhandledRejection", onUnhandled);
+    try {
+      closeDb();
+    } catch {}
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {}
+    for (const p of PROTECTED_REAL_FILES) {
+      const before = PROTECTED_SHA_BEFORE.get(p) ?? null;
+      const after = sha256FileIfExists(p);
+      assert.equal(
+        after,
+        before,
+        `CRITICAL: Real protected file modified during isolated test: ${p}`
+      );
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error("❌ TEST v3.9.23 (G1, G3, G5) FAILED:", err);
+  process.exit(1);
+});

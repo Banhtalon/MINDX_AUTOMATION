@@ -1,0 +1,1581 @@
+/**
+ * KIỂM THỬ TỰ ĐỘNG (`v3.9.23`) — ADMIN CENTER AUDIT FIXES (P2.1, P2.2, P2.3, P2.4 + LEAF 20-CAP FAIL-CLOSED)
+ *
+ * Chạy 100% cô lập trong `os.tmpdir()` — KHÔNG chạm `data/` thật hay gọi mạng MindX thật.
+ * Xác minh nhất quán cả 3 đường đọc của Admin Center:
+ *   1) Pure-Node HTTP API (`lmsHttpClient` / `fetchSingleLmsClassViaAdminApi` / `scanAdminCenterClasses`)
+ *   2) Single-class Playwright `page.evaluate` (`fetchSingleLmsClassGqlInAdminSession` qua `vm` mock)
+ *   3) Multi-class Playwright `page.evaluate` (`scanAdminCenterClasses` nhánh Playwright qua `vm` mock)
+ *
+ * Các kịch bản kiểm thử:
+ * - [P2.1] Lần quét đầu lỗi `findAllStudentWorks` (không có `prevRecord`) -> `spckAudit.dataUnavailable === true`,
+ *          `totalMissingUploads === 0`, ẩn khỏi `spckAuditIssuesCount`, redact secret; khi có `prevRecord` hợp lệ -> giữ số cũ + ghi `lastError`.
+ * - [P2.2] Thiếu ID slot Buổi 14 trong `clsPayload.slots` (chỉ có slot 12 & 13) trên lớp 21 bài (trần cứng 20 của LMS) ->
+ *          vẫn đọc đủ 21/21 qua fan-out theo `studentIds` trên cả 3 đường đọc; fail-closed nếu `studentIds` rỗng; fast-path 1 query nếu < 20.
+ * - [P2.3] Truy vấn đầy đủ lỗi schema, tự lùi sang Minimal query trên cả 3 đường đọc -> đọc đủ 21/21,
+ *          `spckAudit.mediaFieldsUnavailable === true`, `totalMissingMediaOrLinks === 0` (0 cảnh báo giả thiếu ảnh/link),
+ *          vẫn kiểm tra đúng nộp bài & nhận xét GV.
+ * - [P2.4] Tráo vị trí slot 13 & 14 trong mảng `clsPayload.slots` (cả 0-based lẫn 1-based `slot.index`) ->
+ *          đếm đúng 0 cho B13 và 7 cho B14; bài mâu thuẫn (`classSessionId` B14, `classSessionNumber: 13`) chỉ thuộc đúng 1 buổi (B14).
+ * - [CAP20-LEAF] 1 học viên có 20 bản ghi soft-deleted + 1 bài hoạt động trong 1 buổi -> fail-closed `[Truncated]` trên cả 3 đường đọc.
+ * - [UI-SSR] Xác minh `AdminTabsContent` Tab 3 hiển thị `"Chưa đủ dữ liệu"` và `"Ảnh/link: Chưa đọc được"` sạch sẽ, không hiện `"Xem chi tiết đủ 100%"` giả.
+ */
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-audit-v3923-admin-"));
+const configDir = path.join(tmpRoot, "config");
+const tokenDir = path.join(tmpRoot, "tokens");
+const roleDir = path.join(tmpRoot, "role-state");
+fs.mkdirSync(configDir, { recursive: true });
+fs.mkdirSync(tokenDir, { recursive: true });
+fs.mkdirSync(roleDir, { recursive: true });
+
+(process.env as Record<string, string | undefined>).NODE_ENV = "test";
+process.env.MINDX_DB_PATH = path.join(tmpRoot, "mindx_v3923_admin.db");
+process.env.MINDX_CONFIG_DIR = configDir;
+process.env.MINDX_RUNNING_CLASSES_PATH = path.join(tmpRoot, "running_classes.json");
+process.env.MINDX_LMS_CLASS_IDS_PATH = path.join(configDir, "lms_class_ids.json");
+process.env.MINDX_ROLE_STATE_DIR = roleDir;
+process.env.MINDX_LMS_TOKEN_DIR = tokenDir;
+process.env.ALLOWED_LOCAL_DIRS = tmpRoot;
+process.env.MINDX_LMS_API_READ = "true";
+process.env.ADMIN_CENTER_CODE = "205ALHP";
+process.env.ADMIN_LMS_USERNAME = "admin.v3923@mindx.com.vn";
+process.env.ADMIN_LMS_PASSWORD = "AdminDummySecret#3923";
+process.env.LMS_USERNAME = "teacher.v3923@mindx.net.vn";
+process.env.LMS_PASSWORD = "TeacherDummySecret#3923";
+process.env.ADMIN_TEACHING_USERNAME = "teaching.v3923";
+process.env.ADMIN_TEACHING_PASSWORD = "TeachingDummySecret#3923";
+process.env.TEACHING_USERNAME = "teaching.v3923";
+process.env.TEACHING_PASSWORD = "TeachingDummySecret#3923";
+
+const HARD_WORKS_CAP = 20;
+
+function makeJwt(email: string): string {
+  const h = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  const p = Buffer.from(
+    JSON.stringify({ email, exp: Math.floor(Date.now() / 1000) + 7200, user_id: "uid_admin_3923" })
+  ).toString("base64url");
+  return `${h}.${p}.${crypto.randomBytes(8).toString("base64url")}`;
+}
+
+interface MockStudent {
+  id: string;
+  fullName: string;
+}
+
+interface MockWork {
+  id: string;
+  status: string;
+  studentId: string;
+  classSessionId: string;
+  classSessionNumber: number;
+  classId: string;
+  isDeleted: boolean | "true" | "false";
+  latestData: {
+    title: string;
+    comment: string;
+    thumbnail?: string;
+    imageUrl?: string[];
+    attachmentUrls?: string[];
+    videoUrls?: string[];
+  };
+}
+
+function makeStudents(prefix: string, count: number): MockStudent[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `${prefix}_stu_${idx + 1}`,
+    fullName: `Học Viên ${prefix} ${idx + 1}`,
+  }));
+}
+
+function buildClassPayload(params: {
+  lmsClassId: string;
+  classCode: string;
+  courseName?: string;
+  status?: string;
+  students: MockStudent[];
+  occurredCount?: number;
+  totalSlots?: number;
+  oneBasedIndex?: boolean;
+  omitSlot14?: boolean;
+  blankSlot14Id?: boolean;
+  swapSlots13And14?: boolean;
+  emptyRosterAndAttendance?: boolean;
+  s14CompleteEval?: boolean;
+}) {
+  const totalSlots = params.totalSlots ?? 14;
+  const occurredCount = params.occurredCount ?? 14;
+  const basePast = Date.now() - 14 * 7 * 86_400_000 - 3 * 86_400_000;
+  const slots: any[] = [];
+
+  for (let sn = 1; sn <= totalSlots; sn++) {
+    if (params.omitSlot14 && sn === 14) continue;
+    const occurred = sn <= occurredCount;
+    const ts = occurred
+      ? basePast + (sn - 1) * 7 * 86_400_000
+      : Date.now() + (sn - occurredCount) * 7 * 86_400_000;
+    const dateIso = new Date(ts).toISOString();
+
+    const studentAttendance = params.emptyRosterAndAttendance
+      ? []
+      : params.students.map((stu) => {
+          const commentByAreas: any[] = [];
+          if (occurred && sn === 14 && params.s14CompleteEval !== false) {
+            for (let k = 0; k < 9; k++) {
+              commentByAreas.push({ type: "RATE", grade: 4 });
+            }
+            commentByAreas.push(
+              { type: "DEMO", grade: 4.5 },
+              {
+                type: "CONTENT",
+                content:
+                  "- **Học được:** Hoàn thành dự án tốt.\n- **Điểm cần cải thiện:** Luyện thuyết trình.\n- **Gợi ý định hướng:** Tiếp tục lộ trình MindX.",
+              }
+            );
+          }
+          return {
+            _id: `${params.lmsClassId}_att_${sn}_${stu.id}`,
+            student: { id: stu.id, fullName: stu.fullName },
+            status: occurred ? "ATTENDED" : "",
+            comment: occurred
+              ? sn === 14 && params.s14CompleteEval !== false
+                ? "- **Học được:** Tốt.\n- **Điểm cần cải thiện:** Cẩn thận hơn.\n- **Gợi ý định hướng:** Lên khóa mới."
+                : "Tốt"
+              : "",
+            sendCommentStatus: occurred ? "SENT" : "",
+            commentByAreas,
+          };
+        });
+
+    const slotId =
+      params.blankSlot14Id && sn === 14 ? "" : `${params.lmsClassId}_slot_${sn}`;
+    slots.push({
+      _id: slotId,
+      index: params.oneBasedIndex ? sn : sn - 1,
+      date: dateIso,
+      startTime: "18:00",
+      endTime: "20:00",
+      summary: occurred ? `<p>Tổng kết buổi ${sn}</p>` : "",
+      homework: occurred ? `<p>BTVN buổi ${sn}</p>` : "",
+      teachers: [
+        {
+          isActive: true,
+          role: { name: "Teacher", shortName: "Teacher" },
+          teacher: { id: "t_1", fullName: "GV Kiểm Thử", username: "gvtest" },
+        },
+      ],
+      teacherAttendance: occurred
+        ? [
+            {
+              status: "ATTENDED",
+              teacher: { id: "t_1", fullName: "GV Kiểm Thử", username: "gvtest" },
+            },
+          ]
+        : [],
+      studentAttendance,
+    });
+  }
+
+  if (params.swapSlots13And14 && slots.length >= 14) {
+    const tmp = slots[12];
+    slots[12] = slots[13];
+    slots[13] = tmp;
+  }
+
+  return {
+    id: params.lmsClassId,
+    name: params.classCode,
+    status: params.status || "RUNNING",
+    startDate: new Date(basePast).toISOString(),
+    endDate: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+    centre: { id: "644346f794300678908f79bc", shortName: "205ALHP", code: "205ALHP" },
+    course: { id: `course_${params.classCode}`, name: params.courseName || "Game Creator Intensive" },
+    teachers: [
+      {
+        isActive: true,
+        role: { name: "Teacher" },
+        teacher: { id: "t_1", fullName: "GV Kiểm Thử", username: "gvtest" },
+      },
+    ],
+    students: params.emptyRosterAndAttendance
+      ? []
+      : params.students.map((s) => ({
+          activeInClass: true,
+          student: { id: s.id, fullName: s.fullName },
+        })),
+    slots,
+  };
+}
+
+function buildWorksForSessions(params: {
+  lmsClassId: string;
+  students: MockStudent[];
+  sessions: Array<12 | 13 | 14>;
+  missingUploadKey?: string; // `${sn}:${studentId}`
+  missingCommentKey?: string; // `${sn}:${studentId}`
+}): MockWork[] {
+  const out: MockWork[] = [];
+  for (const sn of params.sessions) {
+    for (const stu of params.students) {
+      const key = `${sn}:${stu.id}`;
+      if (params.missingUploadKey === key) continue;
+      out.push({
+        id: `work_${params.lmsClassId}_${sn}_${stu.id}`,
+        status: "SUBMITTED",
+        studentId: stu.id,
+        classSessionId: `${params.lmsClassId}_slot_${sn}`,
+        classSessionNumber: sn,
+        classId: params.lmsClassId,
+        isDeleted: "false",
+        latestData: {
+          title: `SPCK B${sn} ${stu.fullName}`,
+          comment: params.missingCommentKey === key ? "" : "Sản phẩm hoàn thiện rất tốt!",
+          thumbnail: "https://resources.mindx.edu.vn/thumb.png",
+          imageUrl: ["https://resources.mindx.edu.vn/img1.png"],
+          attachmentUrls: [],
+          videoUrls: [],
+        },
+      });
+    }
+  }
+  return out;
+}
+
+function stripMediaFieldsForMinimal(works: MockWork[]): any[] {
+  return works.map((w) => ({
+    id: w.id,
+    status: w.status,
+    studentId: w.studentId,
+    classSessionId: w.classSessionId,
+    classSessionNumber: w.classSessionNumber,
+    classId: w.classId,
+    isDeleted: w.isDeleted,
+    latestData: {
+      title: w.latestData.title,
+      comment: w.latestData.comment,
+    },
+  }));
+}
+
+function buildEmptyTeachingDeps() {
+  return {
+    httpClient: {
+      getHtmlPage: async () => "<table><thead><tr><th>STT</th></tr></thead><tbody></tbody></table>",
+    },
+    reportCardTransport: {
+      getStudents: async () => [],
+      getExercises: async () => [],
+      getScores: async () => [],
+    },
+    projectTransport: {
+      getProject: async () => null,
+      getTasks: async () => [],
+      getTaskProgress: async () => ({}),
+    },
+  };
+}
+
+interface MockGqlState {
+  classesById: Map<string, any>;
+  worksByClassId: Map<string, MockWork[]>;
+  worksModeByClassId: Map<
+    string,
+    "ok" | "http500" | "gqlError" | "minimalOnly"
+  >;
+  worksQueryLog: Array<{
+    op: string;
+    minimal: boolean;
+    classId?: string;
+    classSessionId?: string;
+    studentId?: string;
+    returned: number;
+  }>;
+}
+
+function handleMockGraphql(
+  state: MockGqlState,
+  rawBody: string
+): { status: number; json: any } {
+  const parsed = JSON.parse(rawBody || "{}");
+  const op = String(parsed.operationName || "");
+  const query = String(parsed.query || "");
+  const vars = parsed.variables || {};
+
+  if (
+    op === "LmsGetClasses" ||
+    op === "LmsGetClassesMinimal" ||
+    op === "AdminSearchClasses" ||
+    op === "AdminSearchClassesMinimal" ||
+    query.includes("classes(")
+  ) {
+    const searchText = String(vars.text || vars.payload?.filter_textSearch || "")
+      .trim()
+      .toUpperCase();
+    const all = Array.from(state.classesById.values()).filter((c) =>
+      searchText ? String(c.name || "").toUpperCase().includes(searchText) : true
+    );
+    return {
+      status: 200,
+      json: { data: { classes: { data: all, pagination: { total: all.length } } } },
+    };
+  }
+
+  if (op === "classesMissAttendOrComment" || op === "classesMissAttendOrCommentMinimal") {
+    return {
+      status: 200,
+      json: { data: { classesMissAttendOrComment: { data: [] } } },
+    };
+  }
+
+  if (
+    op === "GetClassById" ||
+    op === "GetClassByIdSafe" ||
+    op === "GetClassByIdMinimal" ||
+    query.includes("classesById(")
+  ) {
+    const cls = state.classesById.get(String(vars.id || ""));
+    return {
+      status: 200,
+      json: { data: { classesById: cls || null } },
+    };
+  }
+
+  if (op === "FindStudentSubmissionByClass" || query.includes("findStudentSubmissionByClass")) {
+    return {
+      status: 200,
+      json: {
+        data: {
+          findStudentSubmissionByClass: {
+            lessons: [],
+            students: [],
+            submissions: [],
+          },
+        },
+      },
+    };
+  }
+
+  if (op === "FindStudentLettersByClass" || query.includes("findStudentLettersPagination")) {
+    return {
+      status: 200,
+      json: { data: { findStudentLettersPagination: { data: [] } } },
+    };
+  }
+
+  if (
+    op === "AdminFindWorks" ||
+    op === "AdminFindWorksMinimal" ||
+    op === "FindAllStudentWorks" ||
+    query.includes("findAllStudentWorks")
+  ) {
+    const classId = String(vars.classId || "").trim();
+    const classSessionId = vars.classSessionId ? String(vars.classSessionId).trim() : undefined;
+    const studentId = vars.studentId ? String(vars.studentId).trim() : undefined;
+    const isMinimal =
+      op === "AdminFindWorksMinimal" ||
+      (!query.includes("thumbnail") && !query.includes("videoUrls"));
+    const mode = state.worksModeByClassId.get(classId) || "ok";
+
+    if (mode === "http500") {
+      return {
+        status: 500,
+        json: {
+          errors: [
+            {
+              message: `Upstream LMS 500 leakCheck=${process.env.ADMIN_LMS_PASSWORD}`,
+            },
+          ],
+        },
+      };
+    }
+
+    if (mode === "gqlError") {
+      return {
+        status: 200,
+        json: {
+          data: null,
+          errors: [{ message: "GraphQL findAllStudentWorks timeout" }],
+        },
+      };
+    }
+
+    if (mode === "minimalOnly" && !isMinimal) {
+      state.worksQueryLog.push({
+        op: op || "full",
+        minimal: false,
+        classId,
+        classSessionId,
+        studentId,
+        returned: -1,
+      });
+      return {
+        status: 200,
+        json: {
+          data: null,
+          errors: [{ message: 'Cannot query field "videoUrls" on type "StudentWorkData".' }],
+        },
+      };
+    }
+
+    const allWorks = state.worksByClassId.get(classId) || [];
+    const matched = allWorks.filter((w) => {
+      if (classId && w.classId !== classId) return false;
+      if (classSessionId && w.classSessionId !== classSessionId) return false;
+      if (studentId && w.studentId !== studentId) return false;
+      return true;
+    });
+    // Enforce exact MindX LMS 20-item hard cap (INCLUDING soft-deleted rows!)
+    const sliced = matched.slice(0, HARD_WORKS_CAP);
+    const payload = isMinimal ? stripMediaFieldsForMinimal(sliced) : sliced;
+
+    state.worksQueryLog.push({
+      op: op || (isMinimal ? "minimal" : "full"),
+      minimal: isMinimal,
+      classId,
+      classSessionId,
+      studentId,
+      returned: payload.length,
+    });
+
+    return {
+      status: 200,
+      json: { data: { findAllStudentWorks: { data: payload } } },
+    };
+  }
+
+  return { status: 200, json: { data: {} } };
+}
+
+function createMockVmPlaywrightPage(state: MockGqlState): any {
+  const jwt = makeJwt(process.env.ADMIN_LMS_USERNAME!);
+  return {
+    on: () => {},
+    off: () => {},
+    goto: async () => {},
+    reload: async () => {},
+    waitForTimeout: async () => {},
+    locator: () => ({
+      first: () => ({
+        isVisible: async () => false,
+        count: async () => 0,
+        getAttribute: async () => "false",
+        click: async () => {},
+      }),
+    }),
+    context: () => ({
+      cookies: async () => [
+        {
+          name: "access_token",
+          value: jwt,
+          domain: ".lms.mindx.edu.vn",
+          path: "/",
+        },
+      ],
+    }),
+    evaluate: async (fnOrStr: any, arg?: any) => {
+      if (typeof fnOrStr === "string") return undefined;
+      const sandbox: Record<string, any> = {
+        __name: (f: any) => f,
+        fetch: async (_url: string, init?: any) => {
+          const res = handleMockGraphql(state, String(init?.body || "{}"));
+          return {
+            ok: res.status >= 200 && res.status < 300,
+            status: res.status,
+            json: async () => res.json,
+          };
+        },
+        console,
+        Date,
+        Map,
+        Set,
+        Array,
+        Object,
+        Number,
+        String,
+        Boolean,
+        Math,
+        JSON,
+        Promise,
+        RegExp,
+        Error,
+      };
+      const src = `(${fnOrStr.toString()})(__arg__)`;
+      sandbox.__arg__ = arg;
+      return await vm.runInNewContext(src, sandbox);
+    },
+  };
+}
+
+async function main() {
+  console.log("=== [v3.9.23] TEST ADMIN CENTER AUDIT FIXES (P2.1..P2.4 + LEAF 20-CAP) ===");
+
+  for (const [role, file, email] of [
+    ["ADMIN", "lms_token_admin.json", process.env.ADMIN_LMS_USERNAME!],
+    ["TEACHER", "lms_token_teacher.json", process.env.LMS_USERNAME!],
+  ] as const) {
+    fs.writeFileSync(
+      path.join(tokenDir, file),
+      JSON.stringify({
+        role,
+        username: email,
+        email,
+        userId: `uid_${role.toLowerCase()}_3923`,
+        firebaseApiKey: "AIzaDummyKey3923",
+        idToken: makeJwt(email),
+        refreshToken: `refresh_${role.toLowerCase()}_3923`,
+        expiresAtMs: Date.now() + 3600_000,
+        updatedAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+  }
+
+  const adminScannerMod = await import("../src/lib/admin-center/admin-lms-scanner");
+  const lmsHttpMod = await import("../src/lib/lms/lms-http-client");
+  const sqliteMod = await import("../src/lib/db/sqlite");
+  const authMod = await import("../src/lib/playwright/auth");
+  const lmsHelpersMod = await import("../src/lib/playwright/lms-helpers");
+  const browserMod = await import("../src/lib/playwright/browser-manager");
+  const uiHelpersMod = await import("../src/components/admin-center/admin-ui-helpers");
+  const zaloMod = await import("../src/lib/admin-center/admin-zalo-reminder");
+  const React = await import("react");
+  const ReactDOMServer = await import("react-dom/server");
+  const tabsMod = await import("../src/components/admin-center/AdminTabsContent");
+
+  const {
+    computeAdminClassAudits,
+    extractSpckScopeFromClassPayload,
+    resolveSlotBySessionNumber,
+    resolveSingleSpckWorkSession,
+    fetchSingleLmsClassViaAdminApi,
+    fetchSingleLmsClassGqlInAdminSession,
+    scanAdminCenterClasses,
+    buildAdminOverviewResponse,
+    resetAdminScanProgressForTest,
+  } = adminScannerMod;
+  const { setLmsHttpTransportForTest } = lmsHttpMod;
+  const { adminCenterRepo, closeDb } = sqliteMod;
+  const { authService } = authMod;
+  const { LmsHelpers } = lmsHelpersMod;
+  const { browserManager } = browserMod;
+  const { hasSpckAuditIssue } = uiHelpersMod;
+  const { buildInstructorSummariesAndCampusText } = zaloMod;
+  const { AdminTabsContent } = tabsMod;
+
+  // Hard guard: NEVER touch real Chromium or Playwright profile
+  (browserManager as any).getPage = async () => {
+    throw new Error("[Test Isolation Guard] Live browserManager.getPage() blocked");
+  };
+  (browserManager as any).getContext = async () => {
+    throw new Error("[Test Isolation Guard] Live browserManager.getContext() blocked");
+  };
+
+  const state: MockGqlState = {
+    classesById: new Map(),
+    worksByClassId: new Map(),
+    worksModeByClassId: new Map(),
+    worksQueryLog: [],
+  };
+
+  setLmsHttpTransportForTest(async ({ body }) => {
+    const res = handleMockGraphql(state, String(body || "{}"));
+    return {
+      status: res.status,
+      headers: { "content-type": "application/json" },
+      body: Buffer.from(JSON.stringify(res.json)),
+    };
+  });
+
+  const mockVmPage = createMockVmPlaywrightPage(state);
+  const origWithAdminSession = authService.withAdminLmsSession;
+  const origOpenDrawer = LmsHelpers.openClassDrawer;
+  const origSwitchTab = LmsHelpers.switchDrawerTab;
+  const teachingDeps = buildEmptyTeachingDeps();
+
+  const runViaPlaywrightMulti = async <T>(fn: () => Promise<T>): Promise<T> => {
+    LmsHelpers.openClassDrawer = async () => {};
+    LmsHelpers.switchDrawerTab = async () => {};
+    authService.withAdminLmsSession = async (cb: any) => cb(mockVmPage);
+    try {
+      return await fn();
+    } finally {
+      authService.withAdminLmsSession = origWithAdminSession;
+      LmsHelpers.openClassDrawer = origOpenDrawer;
+      LmsHelpers.switchDrawerTab = origSwitchTab;
+    }
+  };
+
+  try {
+    // =========================================================================
+    // [P2.1] First scan fails to read SPCK (NO prevRecord) vs WITH valid prevRecord
+    // =========================================================================
+    console.log("\n[P2.1] Kiểm tra lỗi đọc SPCK ở lần quét đầu (!prevRecord) & bảo toàn prevRecord...");
+    {
+      const studentsA = makeStudents("P21A", 7);
+      const clsA = buildClassPayload({
+        lmsClassId: "lms_p21a",
+        classCode: "VT-C4K-P21A",
+        students: studentsA,
+        occurredCount: 14,
+      });
+      state.classesById.set(clsA.id, clsA);
+      state.worksModeByClassId.set(clsA.id, "http500");
+
+      // Path 1 (Pure-Node): first scan, NO prevRecord
+      resetAdminScanProgressForTest();
+      const scanA = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P21A",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(scanA.success, false, "[P2.1a] Scan with worksError must not report success=true");
+      assert.strictEqual(scanA.status, "PARTIAL", "[P2.1a] Scan with worksError must report PARTIAL");
+
+      const overviewA = buildAdminOverviewResponse({ includeMakeup: false });
+      const rowA = overviewA.classes.find((c) => c.classCode === "VT-C4K-P21A")!;
+      assert.ok(rowA, "[P2.1a] VT-C4K-P21A must be saved");
+      assert.strictEqual(rowA.spckAudit.applicable, true);
+      assert.strictEqual(
+        rowA.spckAudit.dataUnavailable,
+        true,
+        "[P2.1a] First scan worksError MUST set spckAudit.dataUnavailable === true"
+      );
+      assert.ok(
+        rowA.spckAudit.dataUnavailableReason && rowA.spckAudit.dataUnavailableReason.length > 0,
+        "[P2.1a] dataUnavailableReason must be populated"
+      );
+      assert.strictEqual(
+        rowA.spckAudit.dataUnavailableReason!.includes(process.env.ADMIN_LMS_PASSWORD!),
+        false,
+        "[P2.1a] dataUnavailableReason MUST redact secrets!"
+      );
+      assert.strictEqual(rowA.spckAudit.totalMissingUploads, 0, "[P2.1a] Must NOT fabricate 21 missing uploads");
+      assert.strictEqual(rowA.spckAudit.totalMissingMediaOrLinks, 0);
+      assert.strictEqual(rowA.spckAudit.totalMissingTeacherComments, 0);
+      for (const sn of ["12", "13", "14"] as const) {
+        assert.strictEqual(rowA.spckAudit.slots[sn].requiredCount, 0);
+        assert.strictEqual(rowA.spckAudit.slots[sn].uploadedCount, 0);
+        assert.strictEqual(rowA.spckAudit.slots[sn].commentedCount, 0);
+        assert.deepStrictEqual(rowA.spckAudit.slots[sn].missingUploadStudents, []);
+        assert.deepStrictEqual(rowA.spckAudit.slots[sn].missingImageOrLinkStudents, []);
+        assert.deepStrictEqual(rowA.spckAudit.slots[sn].missingTeacherCommentStudents, []);
+      }
+      assert.strictEqual(
+        overviewA.kpis.spckAuditIssuesCount,
+        0,
+        "[P2.1a] Class with spckAudit.dataUnavailable=true MUST be excluded from spckAuditIssuesCount!"
+      );
+      assert.strictEqual(
+        hasSpckAuditIssue(rowA),
+        false,
+        "[P2.1a] hasSpckAuditIssue must return false when dataUnavailable=true and B14 eval is complete"
+      );
+      const zaloA = buildInstructorSummariesAndCampusText([rowA], "205ALHP");
+      assert.strictEqual(
+        zaloA.campusZaloSummaryText.includes("SPCK còn thiếu"),
+        false,
+        "[P2.1a] Zalo reminder must NOT fabricate missing SPCK uploads when dataUnavailable=true"
+      );
+
+      // Path 3 (Multi-class Playwright VM): first scan, NO prevRecord
+      const studentsB = makeStudents("P21B", 7);
+      const clsB = buildClassPayload({
+        lmsClassId: "lms_p21b",
+        classCode: "VT-C4K-P21B",
+        students: studentsB,
+        occurredCount: 14,
+      });
+      state.classesById.set(clsB.id, clsB);
+      state.worksModeByClassId.set(clsB.id, "gqlError");
+
+      resetAdminScanProgressForTest();
+      await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-P21B",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      const overviewB = buildAdminOverviewResponse({ includeMakeup: false });
+      const rowB = overviewB.classes.find((c) => c.classCode === "VT-C4K-P21B")!;
+      assert.strictEqual(rowB.spckAudit.dataUnavailable, true, "[P2.1b] Playwright path must mark dataUnavailable=true");
+      assert.strictEqual(rowB.spckAudit.totalMissingUploads, 0);
+      assert.strictEqual(overviewB.kpis.spckAuditIssuesCount, 0);
+
+      // P2.1c: WITH valid prevRecord (1 genuine missing upload) -> subsequent worksError preserves last known good metrics!
+      const studentsC = makeStudents("P21C", 7);
+      const clsC = buildClassPayload({
+        lmsClassId: "lms_p21c",
+        classCode: "VT-C4K-P21C",
+        students: studentsC,
+        occurredCount: 14,
+      });
+      state.classesById.set(clsC.id, clsC);
+      state.worksByClassId.set(
+        clsC.id,
+        buildWorksForSessions({
+          lmsClassId: clsC.id,
+          students: studentsC,
+          sessions: [12, 13, 14],
+          missingUploadKey: `14:${studentsC[6].id}`,
+        })
+      );
+      state.worksModeByClassId.set(clsC.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const firstGoodC = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P21C",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(firstGoodC.success, true);
+      const rowC1 = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P21C"
+      )!;
+      assert.strictEqual(rowC1.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowC1.spckAudit.totalMissingUploads, 1);
+
+      // Now inject worksError on 2nd scan -> MUST keep prevRecord's valid 1 missing upload AND record lastError!
+      state.worksModeByClassId.set(clsC.id, "gqlError");
+      resetAdminScanProgressForTest();
+      const secondFailC = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P21C",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(secondFailC.success, false);
+      const overviewC2 = buildAdminOverviewResponse({ includeMakeup: false });
+      const rowC2 = overviewC2.classes.find((c) => c.classCode === "VT-C4K-P21C")!;
+      assert.strictEqual(rowC2.spckAudit.dataUnavailable, false, "[P2.1c] Must preserve last known good spckAuditJson");
+      assert.strictEqual(rowC2.spckAudit.totalMissingUploads, 1);
+      assert.ok(rowC2.lastError && rowC2.lastError.includes("timeout"), "[P2.1c] Must still record lastError");
+      assert.strictEqual(overviewC2.kpis.spckAuditIssuesCount, 1, "[P2.1c] Only P21C (valid prevRecord) counts toward KPI");
+
+      // P2.1d: Recovery on VT-C4K-P21A (previously dataUnavailable=true) -> once works succeed, clears dataUnavailable!
+      state.worksByClassId.set(
+        clsA.id,
+        buildWorksForSessions({
+          lmsClassId: clsA.id,
+          students: studentsA,
+          sessions: [12, 13, 14],
+        })
+      );
+      state.worksModeByClassId.set(clsA.id, "ok");
+      resetAdminScanProgressForTest();
+      const recoverA = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P21A",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(recoverA.success, true);
+      const rowARecovered = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P21A"
+      )!;
+      assert.strictEqual(rowARecovered.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowARecovered.spckAudit.slots["14"].uploadedCount, 7);
+      assert.strictEqual(rowARecovered.spckAudit.totalMissingUploads, 0);
+
+      // P2.1e: LEGO ROB4 class with worksError directly in computeAdminClassAudits
+      const legoCls = buildClassPayload({
+        lmsClassId: "lms_lego_p21",
+        classCode: "VT-KIND-ROB4B99",
+        courseName: "Robotics LEGO ROB4",
+        students: makeStudents("LEGO", 5),
+        occurredCount: 14,
+      });
+      const legoAudit = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-KIND-ROB4B99", lmsClassId: legoCls.id },
+        classByIdData: legoCls,
+        submissionGqlData: null,
+        studentWorks: [],
+        worksError: "Simulated LEGO works error",
+      });
+      const legoSpck = JSON.parse(legoAudit.spckAuditJson);
+      assert.strictEqual(legoSpck.dataUnavailable, true);
+      assert.strictEqual(legoSpck.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [P2.1]");
+
+    // =========================================================================
+    // [P2.2] Missing Session 14 slot ID in clsPayload.slots (while 12 & 13 exist)
+    //        tested across ALL 3 read paths!
+    // =========================================================================
+    console.log("\n[P2.2] Kiểm tra thiếu ID slot Buổi 14 trên lớp 21 bài qua cả 3 đường đọc...");
+    {
+      const students22 = makeStudents("P22", 7);
+      const clsMissingS14 = buildClassPayload({
+        lmsClassId: "lms_p22_missing14",
+        classCode: "VT-C4K-P22A",
+        students: students22,
+        occurredCount: 13,
+        omitSlot14: true, // ONLY slots 1..13 present -> slot 14 missing!
+      });
+      const scope22 = extractSpckScopeFromClassPayload(clsMissingS14);
+      assert.strictEqual(scope22.classSessionIds.length, 2, "[P2.2] Should extract slots 12 & 13");
+      assert.strictEqual(scope22.studentIds.length, 7);
+      assert.strictEqual(
+        scope22.sessionScopeIncomplete,
+        true,
+        "[P2.2] Missing slot 14 MUST set sessionScopeIncomplete === true"
+      );
+
+      // Also check blank slot 14 _id
+      const clsBlankS14 = buildClassPayload({
+        lmsClassId: "lms_p22_blank14",
+        classCode: "VT-C4K-P22BLANK",
+        students: students22,
+        occurredCount: 14,
+        blankSlot14Id: true,
+      });
+      const scopeBlank = extractSpckScopeFromClassPayload(clsBlankS14);
+      assert.strictEqual(scopeBlank.classSessionIds.length, 2);
+      assert.strictEqual(scopeBlank.sessionScopeIncomplete, true);
+
+      // Seed 21 works (7×B12 + 7×B13 + 7×B14 where item #21 is in Session 14!)
+      const works21 = buildWorksForSessions({
+        lmsClassId: clsMissingS14.id,
+        students: students22,
+        sessions: [12, 13, 14],
+      });
+      assert.strictEqual(works21.length, 21);
+      state.classesById.set(clsMissingS14.id, clsMissingS14);
+      state.worksByClassId.set(clsMissingS14.id, works21);
+      state.worksModeByClassId.set(clsMissingS14.id, "ok");
+
+      // Path 1a: Pure-Node fetchSingleLmsClassViaAdminApi -> MUST find all 21/21!
+      const nodeSingle22 = await fetchSingleLmsClassViaAdminApi("VT-C4K-P22A", {
+        lmsClassId: clsMissingS14.id,
+      });
+      assert.strictEqual(
+        nodeSingle22.studentWorks.length,
+        21,
+        `[P2.2 Path 1a] Expected 21/21 works, got ${nodeSingle22.studentWorks.length}`
+      );
+      assert.ok(
+        nodeSingle22.studentWorks.some((w) => w.id === works21[20].id),
+        "[P2.2 Path 1a] Must include item #21 in Session 14"
+      );
+
+      // Path 1b: Pure-Node scanAdminCenterClasses -> 21/21 audited, 0 missing uploads!
+      resetAdminScanProgressForTest();
+      const nodeScan22 = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P22A",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(nodeScan22.success, true);
+      const row22Node = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P22A"
+      )!;
+      assert.strictEqual(row22Node.spckAudit.slots["12"].uploadedCount, 7);
+      assert.strictEqual(row22Node.spckAudit.slots["13"].uploadedCount, 7);
+      assert.strictEqual(row22Node.spckAudit.slots["14"].uploadedCount, 7);
+      assert.strictEqual(row22Node.spckAudit.totalMissingUploads, 0);
+
+      // Path 2: Single-class Playwright fetchSingleLmsClassGqlInAdminSession -> MUST find 21/21!
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const pwSingle22 = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-P22A",
+          { lmsClassId: clsMissingS14.id }
+        );
+        assert.strictEqual(
+          pwSingle22.studentWorks.length,
+          21,
+          `[P2.2 Path 2] Single-class Playwright expected 21/21, got ${pwSingle22.studentWorks.length}`
+        );
+        assert.ok(pwSingle22.studentWorks.some((w) => w.id === works21[20].id));
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3: Multi-class Playwright scanAdminCenterClasses -> MUST find 21/21!
+      resetAdminScanProgressForTest();
+      const pwMultiScan22 = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-P22A",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwMultiScan22.success, true);
+      const row22Pw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P22A"
+      )!;
+      assert.strictEqual(row22Pw.spckAudit.slots["14"].uploadedCount, 7);
+      assert.strictEqual(row22Pw.spckAudit.totalMissingUploads, 0);
+
+      // P2.2d: Fail-closed when sessionScopeIncomplete === true AND studentIds === [] AND raw >= 20 across ALL 3 paths!
+      const clsNoStudents = buildClassPayload({
+        lmsClassId: "lms_p22_nostu",
+        classCode: "VT-C4K-P22NO",
+        students: students22,
+        occurredCount: 13,
+        omitSlot14: true,
+        emptyRosterAndAttendance: true,
+      });
+      state.classesById.set(clsNoStudents.id, clsNoStudents);
+      state.worksByClassId.set(
+        clsNoStudents.id,
+        buildWorksForSessions({
+          lmsClassId: clsNoStudents.id,
+          students: students22,
+          sessions: [12, 13, 14],
+        })
+      );
+      state.worksModeByClassId.set(clsNoStudents.id, "ok");
+
+      // Path 1: rejects with [Truncated]
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-P22NO", { lmsClassId: clsNoStudents.id }),
+        /Truncated/i,
+        "[P2.2d Path 1] Must fail closed when sessionScopeIncomplete && studentIds is empty"
+      );
+      // Path 2: rejects with [Truncated]
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-P22NO", {
+            lmsClassId: clsNoStudents.id,
+          }),
+          /Truncated/i,
+          "[P2.2d Path 2] Single-class Playwright must fail closed when sessionScopeIncomplete && studentIds is empty"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      // Path 3: scan fails closed -> dataUnavailable === true
+      resetAdminScanProgressForTest();
+      const pwNoStuScan = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-P22NO",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwNoStuScan.success, false);
+      const rowNoStu = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P22NO"
+      )!;
+      assert.strictEqual(rowNoStu.spckAudit.dataUnavailable, true);
+      assert.match(rowNoStu.spckAudit.dataUnavailableReason || "", /Truncated/i);
+
+      // P2.2e: Fast-path (< 20 works) with sessionScopeIncomplete === true completes in 1 call!
+      const clsFast = buildClassPayload({
+        lmsClassId: "lms_p22_fast",
+        classCode: "VT-C4K-P22FAST",
+        students: students22.slice(0, 4),
+        occurredCount: 13,
+        omitSlot14: true,
+      });
+      state.classesById.set(clsFast.id, clsFast);
+      state.worksByClassId.set(
+        clsFast.id,
+        buildWorksForSessions({
+          lmsClassId: clsFast.id,
+          students: students22.slice(0, 4),
+          sessions: [12, 13],
+        })
+      );
+      state.worksModeByClassId.set(clsFast.id, "ok");
+      state.worksQueryLog.length = 0;
+      const fastRes = await fetchSingleLmsClassViaAdminApi("VT-C4K-P22FAST", {
+        lmsClassId: clsFast.id,
+      });
+      assert.strictEqual(fastRes.studentWorks.length, 8);
+      assert.strictEqual(
+        state.worksQueryLog.length,
+        1,
+        `[P2.2e] Fast-path (< 20 works) must execute in 1 call even when sessionScopeIncomplete=true, got ${state.worksQueryLog.length}`
+      );
+
+      // P2.2f (Round 1 P2-A regression): Sparse 1-based slots (1..9, 11..13; missing Slot 10 & Slot 14) on 21 works
+      // MUST detect 1-based via onePosMatches > zeroPosMatches and fetch all 21/21 across ALL 3 read paths!
+      const clsSparse1Based = buildClassPayload({
+        lmsClassId: "lms_p22_sparse1",
+        classCode: "VT-C4K-P22SP1",
+        students: students22,
+        occurredCount: 13,
+        oneBasedIndex: true,
+        omitSlot14: true,
+      });
+      // Remove Slot 10 (index === 10) -> slots have 1-based indices [1..9, 11, 12, 13] (length 12, maxIdx 13 != length)
+      clsSparse1Based.slots = clsSparse1Based.slots.filter((s: any) => Number(s.index) !== 10);
+      assert.strictEqual(clsSparse1Based.slots.length, 12);
+      const sparseScope = extractSpckScopeFromClassPayload(clsSparse1Based);
+      assert.strictEqual(sparseScope.sessionScopeIncomplete, true, "[P2.2f] Sparse 1-based missing S10 & S14 must set sessionScopeIncomplete=true");
+      assert.deepStrictEqual(
+        sparseScope.classSessionIds.sort(),
+        [`${clsSparse1Based.id}_slot_12`, `${clsSparse1Based.id}_slot_13`].sort(),
+        "[P2.2f] Must resolve real slots 12 & 13 (never mis-map 11/12/13 -> B12/B13/B14)"
+      );
+
+      const worksSparse21 = buildWorksForSessions({
+        lmsClassId: clsSparse1Based.id,
+        students: students22,
+        sessions: [12, 13, 14],
+      });
+      state.classesById.set(clsSparse1Based.id, clsSparse1Based);
+      state.worksByClassId.set(clsSparse1Based.id, worksSparse21);
+      state.worksModeByClassId.set(clsSparse1Based.id, "ok");
+
+      // Path 1 (Node):
+      const sparseNode = await fetchSingleLmsClassViaAdminApi("VT-C4K-P22SP1", {
+        lmsClassId: clsSparse1Based.id,
+      });
+      assert.strictEqual(sparseNode.studentWorks.length, 21, "[P2.2f Path 1] Expected 21/21 on sparse 1-based slots");
+
+      // Path 2 (Single-class Playwright VM):
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const sparsePwSingle = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-P22SP1",
+          { lmsClassId: clsSparse1Based.id }
+        );
+        assert.strictEqual(
+          sparsePwSingle.studentWorks.length,
+          21,
+          `[P2.2f Path 2] Single-class Playwright expected 21/21 on sparse 1-based slots, got ${sparsePwSingle.studentWorks.length}`
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3 (Multi-class Playwright VM):
+      resetAdminScanProgressForTest();
+      const sparsePwMulti = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-P22SP1",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(sparsePwMulti.success, true);
+      const rowSparse = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P22SP1"
+      )!;
+      assert.strictEqual(rowSparse.spckAudit.slots["12"].uploadedCount, 7, "[P2.2f Path 3] B12 must be 7/7");
+      assert.strictEqual(rowSparse.spckAudit.slots["13"].uploadedCount, 7, "[P2.2f Path 3] B13 must be 7/7");
+      assert.strictEqual(rowSparse.spckAudit.slots["14"].uploadedCount, 7, "[P2.2f Path 3] B14 must be 7/7");
+      assert.strictEqual(rowSparse.spckAudit.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [P2.2]");
+
+    // =========================================================================
+    // [P2.3] Full query fails, Minimal query succeeds -> 0 false missing-image alerts across ALL 3 paths!
+    // =========================================================================
+    console.log("\n[P2.3] Kiểm tra fallback Minimal query không báo thiếu ảnh/link giả qua cả 3 đường đọc...");
+    {
+      const students23 = makeStudents("P23", 7);
+      const cls23 = buildClassPayload({
+        lmsClassId: "lms_p23_min",
+        classCode: "VT-C4K-P23MIN",
+        students: students23,
+        occurredCount: 14,
+      });
+      const works23 = buildWorksForSessions({
+        lmsClassId: cls23.id,
+        students: students23,
+        sessions: [12, 13, 14],
+        missingCommentKey: `14:${students23[0].id}`, // 1 genuine missing comment!
+      });
+      state.classesById.set(cls23.id, cls23);
+      state.worksByClassId.set(cls23.id, works23);
+      state.worksModeByClassId.set(cls23.id, "minimalOnly");
+
+      // Path 1a: fetchSingleLmsClassViaAdminApi
+      const nodeSingle23 = await fetchSingleLmsClassViaAdminApi("VT-C4K-P23MIN", {
+        lmsClassId: cls23.id,
+      });
+      assert.strictEqual(nodeSingle23.studentWorks.length, 21);
+      assert.strictEqual(nodeSingle23.worksUsedMinimalSchema, true);
+
+      // Path 1b: Pure-Node scanAdminCenterClasses
+      resetAdminScanProgressForTest();
+      const nodeScan23 = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-P23MIN",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(nodeScan23.success, true);
+      const row23Node = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P23MIN"
+      )!;
+      assert.strictEqual(row23Node.spckAudit.mediaFieldsUnavailable, true, "[P2.3 Path 1] mediaFieldsUnavailable must be true");
+      assert.strictEqual(row23Node.spckAudit.dataUnavailable, false);
+      assert.strictEqual(row23Node.spckAudit.totalMissingUploads, 0);
+      assert.strictEqual(
+        row23Node.spckAudit.totalMissingMediaOrLinks,
+        0,
+        "[P2.3 Path 1] MUST report 0 false missing-media alerts on Minimal schema!"
+      );
+      assert.strictEqual(
+        row23Node.spckAudit.totalMissingTeacherComments,
+        1,
+        "[P2.3 Path 1] Must STILL detect the 1 genuine missing teacher comment!"
+      );
+
+      // Path 2: Single-class Playwright fetchSingleLmsClassGqlInAdminSession
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const pwSingle23 = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-P23MIN",
+          { lmsClassId: cls23.id }
+        );
+        assert.strictEqual(pwSingle23.studentWorks.length, 21);
+        assert.strictEqual(
+          pwSingle23.worksUsedMinimalSchema,
+          true,
+          "[P2.3 Path 2] Single-class Playwright must report worksUsedMinimalSchema=true"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3: Multi-class Playwright scanAdminCenterClasses
+      const cls23Pw = buildClassPayload({
+        lmsClassId: "lms_p23_pw",
+        classCode: "VT-C4K-P23PW",
+        students: students23,
+        occurredCount: 14,
+      });
+      state.classesById.set(cls23Pw.id, cls23Pw);
+      state.worksByClassId.set(
+        cls23Pw.id,
+        buildWorksForSessions({
+          lmsClassId: cls23Pw.id,
+          students: students23,
+          sessions: [12, 13, 14],
+          missingCommentKey: `14:${students23[1].id}`,
+        })
+      );
+      state.worksModeByClassId.set(cls23Pw.id, "minimalOnly");
+
+      resetAdminScanProgressForTest();
+      const pwMultiScan23 = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-P23PW",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwMultiScan23.success, true);
+      const row23Pw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-P23PW"
+      )!;
+      assert.strictEqual(row23Pw.spckAudit.mediaFieldsUnavailable, true, "[P2.3 Path 3] mediaFieldsUnavailable must be true");
+      assert.strictEqual(row23Pw.spckAudit.totalMissingUploads, 0);
+      assert.strictEqual(row23Pw.spckAudit.totalMissingMediaOrLinks, 0);
+      assert.strictEqual(row23Pw.spckAudit.totalMissingTeacherComments, 1);
+
+      // P2.3d: LEGO class with spckMediaFieldsUnavailable: true
+      const legoStudents = makeStudents("LEGO23", 4);
+      const legoCls23 = buildClassPayload({
+        lmsClassId: "lms_lego_p23",
+        classCode: "VT-KIND-ROB4B23",
+        courseName: "Robotics LEGO ROB4",
+        students: legoStudents,
+        occurredCount: 14,
+      });
+      const legoMinWorks = stripMediaFieldsForMinimal(
+        buildWorksForSessions({
+          lmsClassId: legoCls23.id,
+          students: legoStudents,
+          sessions: [14],
+        })
+      );
+      const legoMinAudit = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-KIND-ROB4B23", lmsClassId: legoCls23.id },
+        classByIdData: legoCls23,
+        submissionGqlData: null,
+        studentWorks: legoMinWorks,
+        spckMediaFieldsUnavailable: true,
+      });
+      const legoMinSpck = JSON.parse(legoMinAudit.spckAuditJson);
+      assert.strictEqual(legoMinSpck.mediaFieldsUnavailable, true);
+      assert.strictEqual(legoMinSpck.totalMissingUploads, 0);
+      assert.strictEqual(legoMinSpck.totalMissingMediaOrLinks, 0);
+      assert.strictEqual(legoMinSpck.totalMissingTeacherComments, 0);
+    }
+    console.log("  -> PASS [P2.3]");
+
+    // =========================================================================
+    // [P2.4] Swapped Slots 13 & 14 (0-based & 1-based) + Single-Session Work Assignment
+    // =========================================================================
+    console.log("\n[P2.4] Kiểm tra tráo thứ tự slot 13 & 14 và phân bổ đơn buổi chống đếm trùng...");
+    {
+      const students24 = makeStudents("P24", 7);
+
+      // P2.4a: 0-based slot.index, slots 13 & 14 swapped in array; 0 works for B13, 7 works for B14
+      const clsSwapped0 = buildClassPayload({
+        lmsClassId: "lms_p24_swap0",
+        classCode: "VT-C4K-P24A",
+        students: students24,
+        occurredCount: 14,
+        swapSlots13And14: true,
+      });
+      assert.strictEqual(clsSwapped0.slots[12]._id, "lms_p24_swap0_slot_14");
+      assert.strictEqual(clsSwapped0.slots[13]._id, "lms_p24_swap0_slot_13");
+      assert.strictEqual(resolveSlotBySessionNumber(clsSwapped0.slots, 13)?._id, "lms_p24_swap0_slot_13");
+      assert.strictEqual(resolveSlotBySessionNumber(clsSwapped0.slots, 14)?._id, "lms_p24_swap0_slot_14");
+
+      const worksOnly12And14 = buildWorksForSessions({
+        lmsClassId: clsSwapped0.id,
+        students: students24,
+        sessions: [12, 14], // 7 for B12, 0 for B13, 7 for B14!
+      });
+      const auditSwap0 = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-P24A", lmsClassId: clsSwapped0.id },
+        classByIdData: clsSwapped0,
+        submissionGqlData: null,
+        studentWorks: worksOnly12And14,
+      });
+      const spckSwap0 = JSON.parse(auditSwap0.spckAuditJson);
+      assert.strictEqual(spckSwap0.slots["12"].uploadedCount, 7);
+      assert.strictEqual(
+        spckSwap0.slots["13"].uploadedCount,
+        0,
+        `[P2.4a] Swapped slots 13/14 MUST count 0 for B13 (got ${spckSwap0.slots["13"].uploadedCount})`
+      );
+      assert.strictEqual(spckSwap0.slots["13"].missingUploadStudents.length, 7);
+      assert.strictEqual(
+        spckSwap0.slots["14"].uploadedCount,
+        7,
+        `[P2.4a] Swapped slots 13/14 MUST count 7 for B14 (got ${spckSwap0.slots["14"].uploadedCount})`
+      );
+      assert.strictEqual(spckSwap0.slots["14"].missingUploadStudents.length, 0);
+      assert.strictEqual(
+        spckSwap0.session14FinalEval.demoScoredCount,
+        7,
+        "[P2.4a] Session 14 final eval must resolve slot 14 by official slot.index, not slots[13]!"
+      );
+
+      // P2.4b: 1-based slot.index (1..14), slots 13 & 14 swapped in array
+      const clsSwapped1 = buildClassPayload({
+        lmsClassId: "lms_p24_swap1",
+        classCode: "VT-C4K-P24B",
+        students: students24,
+        occurredCount: 14,
+        oneBasedIndex: true,
+        swapSlots13And14: true,
+      });
+      assert.strictEqual(resolveSlotBySessionNumber(clsSwapped1.slots, 13)?._id, "lms_p24_swap1_slot_13");
+      assert.strictEqual(resolveSlotBySessionNumber(clsSwapped1.slots, 14)?._id, "lms_p24_swap1_slot_14");
+      const auditSwap1 = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-P24B", lmsClassId: clsSwapped1.id },
+        classByIdData: clsSwapped1,
+        submissionGqlData: null,
+        studentWorks: buildWorksForSessions({
+          lmsClassId: clsSwapped1.id,
+          students: students24,
+          sessions: [12, 14],
+        }),
+      });
+      const spckSwap1 = JSON.parse(auditSwap1.spckAuditJson);
+      assert.strictEqual(spckSwap1.slots["13"].uploadedCount, 0, "[P2.4b] 1-based swapped slots must count 0 for B13");
+      assert.strictEqual(spckSwap1.slots["14"].uploadedCount, 7, "[P2.4b] 1-based swapped slots must count 7 for B14");
+
+      // P2.4c: Conflicting work (classSessionId points to B14, classSessionNumber says 13) -> ONLY 1 session (B14)!
+      const slotMap = new Map<string, 12 | 13 | 14>([
+        ["lms_p24_swap0_slot_12", 12],
+        ["lms_p24_swap0_slot_13", 13],
+        ["lms_p24_swap0_slot_14", 14],
+      ]);
+      const conflictingWork: MockWork = {
+        id: "work_conflict_1",
+        status: "SUBMITTED",
+        studentId: students24[0].id,
+        classSessionId: "lms_p24_swap0_slot_14",
+        classSessionNumber: 13, // contradicts classSessionId!
+        classId: clsSwapped0.id,
+        isDeleted: "false",
+        latestData: {
+          title: "Conflicting Work",
+          comment: "OK",
+          thumbnail: "https://resources.mindx.edu.vn/t.png",
+        },
+      };
+      assert.strictEqual(
+        resolveSingleSpckWorkSession(conflictingWork, slotMap),
+        14,
+        "[P2.4c] Official slotIdToSession MUST win over conflicting classSessionNumber"
+      );
+      const auditConflict = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-P24A", lmsClassId: clsSwapped0.id },
+        classByIdData: clsSwapped0,
+        submissionGqlData: null,
+        studentWorks: [conflictingWork],
+      });
+      const spckConflict = JSON.parse(auditConflict.spckAuditJson);
+      assert.strictEqual(
+        spckConflict.slots["13"].uploadedCount,
+        0,
+        "[P2.4c] Conflicting work MUST NOT double-count into Session 13!"
+      );
+      assert.strictEqual(
+        spckConflict.slots["14"].uploadedCount,
+        1,
+        "[P2.4c] Conflicting work MUST count strictly once in Session 14!"
+      );
+
+      // P2.4d: Swapped slots where ONLY sessions 1..13 occurred (B14 is future) -> currentSessionNumber MUST stay 13!
+      const clsSwappedS13 = buildClassPayload({
+        lmsClassId: "lms_p24_s13",
+        classCode: "VT-C4K-P24S13",
+        students: students24,
+        occurredCount: 13,
+        swapSlots13And14: true,
+      });
+      const auditSwapS13 = computeAdminClassAudits({
+        centerCode: "205ALHP",
+        rawClassMeta: { classCode: "VT-C4K-P24S13", lmsClassId: clsSwappedS13.id },
+        classByIdData: clsSwappedS13,
+        submissionGqlData: null,
+        studentWorks: [],
+      });
+      assert.strictEqual(
+        auditSwapS13.currentSessionNumber,
+        13,
+        `[P2.4d] Swapped future slot 14 must NOT inflate currentSessionNumber to 14 (got ${auditSwapS13.currentSessionNumber})`
+      );
+    }
+    console.log("  -> PASS [P2.4]");
+
+    // =========================================================================
+    // [CAP20-LEAF] Single student with 20 soft-deleted items + 1 active work in 1 session ->
+    //              Fail-closed across ALL 3 Admin Center read paths!
+    // =========================================================================
+    console.log("\n[CAP20-LEAF] Kiểm tra 1 học viên có 20 soft-deleted + 1 active -> fail-closed trên cả 3 đường đọc...");
+    {
+      const studentsLeaf = makeStudents("LEAF", 3);
+      const clsLeaf = buildClassPayload({
+        lmsClassId: "lms_leaf_20",
+        classCode: "VT-C4K-LEAF20",
+        students: studentsLeaf,
+        occurredCount: 14,
+      });
+      const softDeleted20: MockWork[] = Array.from({ length: 20 }, (_, i) => ({
+        id: `work_leaf_del_${i + 1}`,
+        status: "DELETED",
+        studentId: studentsLeaf[0].id,
+        classSessionId: `${clsLeaf.id}_slot_14`,
+        classSessionNumber: 14,
+        classId: clsLeaf.id,
+        isDeleted: "true",
+        latestData: {
+          title: `Deleted ${i + 1}`,
+          comment: "",
+        },
+      }));
+      const activeHiddenWork: MockWork = {
+        id: "work_leaf_active_21",
+        status: "SUBMITTED",
+        studentId: studentsLeaf[0].id,
+        classSessionId: `${clsLeaf.id}_slot_14`,
+        classSessionNumber: 14,
+        classId: clsLeaf.id,
+        isDeleted: "false",
+        latestData: {
+          title: "Hidden Active #21",
+          comment: "Tốt",
+          thumbnail: "https://resources.mindx.edu.vn/t.png",
+        },
+      };
+
+      state.classesById.set(clsLeaf.id, clsLeaf);
+      state.worksByClassId.set(clsLeaf.id, [...softDeleted20, activeHiddenWork]);
+      state.worksModeByClassId.set(clsLeaf.id, "ok");
+
+      // Path 1a: Pure-Node fetchSingleLmsClassViaAdminApi -> MUST reject with [Truncated]
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-LEAF20", { lmsClassId: clsLeaf.id }),
+        /Truncated/i,
+        "[CAP20-LEAF Path 1a] Pure-Node single fetch must fail closed on 20 soft-deleted items for 1 student"
+      );
+
+      // Path 1b: Pure-Node scanAdminCenterClasses (no prevRecord) -> dataUnavailable=true, 0 fake missing uploads
+      resetAdminScanProgressForTest();
+      const leafNodeScan = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-LEAF20",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(leafNodeScan.success, false);
+      const rowLeafNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-LEAF20"
+      )!;
+      assert.strictEqual(rowLeafNode.spckAudit.dataUnavailable, true);
+      assert.match(rowLeafNode.spckAudit.dataUnavailableReason || "", /Truncated/i);
+      assert.strictEqual(rowLeafNode.spckAudit.totalMissingUploads, 0);
+
+      // Path 2: Single-class Playwright fetchSingleLmsClassGqlInAdminSession -> MUST reject with [Truncated]
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-LEAF20", {
+            lmsClassId: clsLeaf.id,
+          }),
+          /Truncated/i,
+          "[CAP20-LEAF Path 2] Single-class Playwright must fail closed on 20 soft-deleted items for 1 student"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3: Multi-class Playwright scanAdminCenterClasses (fresh class, no prevRecord) -> dataUnavailable=true
+      const clsLeafPw = buildClassPayload({
+        lmsClassId: "lms_leaf_pw20",
+        classCode: "VT-C4K-LEAFPW",
+        students: studentsLeaf,
+        occurredCount: 14,
+      });
+      state.classesById.set(clsLeafPw.id, clsLeafPw);
+      state.worksByClassId.set(
+        clsLeafPw.id,
+        [...softDeleted20, activeHiddenWork].map((w) => ({
+          ...w,
+          classId: clsLeafPw.id,
+          classSessionId: `${clsLeafPw.id}_slot_14`,
+        }))
+      );
+      state.worksModeByClassId.set(clsLeafPw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const leafPwScan = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-LEAFPW",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(leafPwScan.success, false);
+      const rowLeafPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-LEAFPW"
+      )!;
+      assert.strictEqual(rowLeafPw.spckAudit.dataUnavailable, true);
+      assert.match(rowLeafPw.spckAudit.dataUnavailableReason || "", /Truncated/i);
+      assert.strictEqual(rowLeafPw.spckAudit.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [CAP20-LEAF]");
+
+    // =========================================================================
+    // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"
+    // =========================================================================
+    console.log("\n[UI-SSR] Kiểm tra hiển thị UI Tab 3 cho trạng thái dataUnavailable & mediaFieldsUnavailable...");
+    {
+      const overviewFinal = buildAdminOverviewResponse({ includeMakeup: false });
+      const unavailableRow = overviewFinal.classes.find((c) => c.classCode === "VT-C4K-LEAFPW")!;
+      const minimalRow = overviewFinal.classes.find((c) => c.classCode === "VT-C4K-P23MIN")!;
+      assert.ok(unavailableRow && minimalRow);
+
+      const html = ReactDOMServer.renderToStaticMarkup(
+        React.createElement(AdminTabsContent, {
+          activeTab: "spck",
+          classes: [unavailableRow, minimalRow],
+          instructors: [],
+          campusZaloSummaryText: "",
+          teachingBaseOrigin: "https://teachingmindx.top",
+          syncProgressBySession: true,
+          onToggleSyncProgressBySession: () => {},
+          busyClassCode: null,
+          isBatchActionRunning: false,
+          onRescanSingleClass: () => {},
+          onSyncSingleBtvn: () => {},
+          onSyncBatchBtvn: () => {},
+          onProvisionSingleSpckTasks: () => {},
+          onProvisionBatchSpckTasks: () => {},
+          onCopyText: () => {},
+          copiedKey: null,
+        })
+      );
+
+      assert.ok(
+        html.includes('data-testid="admin-spck-unavailable-VT-C4K-LEAFPW"'),
+        "[UI-SSR] Must render dataUnavailable badge for VT-C4K-LEAFPW"
+      );
+      assert.ok(
+        html.includes("Chưa đủ dữ liệu"),
+        '[UI-SSR] Must render "Chưa đủ dữ liệu" text'
+      );
+      assert.ok(
+        html.includes('data-testid="admin-spck-media-unavailable-VT-C4K-P23MIN"'),
+        "[UI-SSR] Must render mediaFieldsUnavailable pill for VT-C4K-P23MIN"
+      );
+      assert.ok(
+        html.includes("Ảnh/link: Chưa đọc được"),
+        '[UI-SSR] Must render "Ảnh/link: Chưa đọc được" text'
+      );
+      // Verify the unavailable card does NOT falsely say "Xem chi tiết đủ 100%"
+      const leafSectionStart = html.indexOf("VT-C4K-LEAFPW");
+      const minimalSectionStart = html.indexOf("VT-C4K-P23MIN");
+      const leafSectionHtml = html.slice(leafSectionStart, minimalSectionStart);
+      assert.strictEqual(
+        leafSectionHtml.includes("Xem chi tiết đủ 100%"),
+        false,
+        '[UI-SSR] Unavailable card must NEVER show "Xem chi tiết đủ 100%"!'
+      );
+      assert.strictEqual(
+        leafSectionHtml.includes("Nộp 0/"),
+        false,
+        "[UI-SSR] Unavailable card must NEVER show fake Nộp 0/N!"
+      );
+
+      // Verify clean separation from existing SQLite repo (only our isolated tmpRoot DB was touched)
+      assert.ok(adminCenterRepo.listClasses({ centerCode: "205ALHP", includeMakeup: true }).length > 0);
+    }
+    console.log("  -> PASS [UI-SSR]");
+
+    console.log("\n✅ ALL v3.9.23 ADMIN CENTER AUDIT TESTS PASSED (P2.1, P2.2, P2.3, P2.4, CAP20-LEAF, UI-SSR)!");
+  } finally {
+    setLmsHttpTransportForTest(null);
+    try {
+      closeDb();
+    } catch {}
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+main().catch((err) => {
+  console.error("❌ TEST FAILED:", err);
+  process.exit(1);
+});

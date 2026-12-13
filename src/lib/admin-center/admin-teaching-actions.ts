@@ -112,6 +112,7 @@ export type SingleLmsGqlHook = (classCode: string) => Promise<{
   classByIdData: any | null;
   submissionGqlData: any | null;
   studentWorks: any[];
+  worksUsedMinimalSchema?: boolean;
 }>;
 
 export interface AdminBtvnSyncOptions {
@@ -264,6 +265,7 @@ async function refreshSingleClassSnapshotInsideQueue(
     classByIdData: lmsFetched.classByIdData,
     submissionGqlData: lmsFetched.submissionGqlData,
     studentWorks: lmsFetched.studentWorks || [],
+    spckMediaFieldsUnavailable: Boolean(lmsFetched.worksUsedMinimalSchema),
     teachingDetail,
   });
 

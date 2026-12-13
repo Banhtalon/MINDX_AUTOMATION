@@ -34,6 +34,7 @@ import {
 
 import {
   DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI,
+  SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
   buildDefaultSession14ClassSummaryText,
   buildRowFromDbRecord,
   classifyUiLinkCategory,
@@ -44,22 +45,29 @@ import {
   getDemoScoreItemsForClassUi,
   getRowReadinessSummary,
   getSessionSlotDisplay,
+  getSpckRowCacheKey,
+  getSpckRowIdentityKey,
   getStageMeta,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
   isGameMakerGxClassUi,
+  isSameSpckRow,
+  mergeSpckServerRecordSafely,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
   parseYoutubeUrlsFromText,
   plainTextSummaryToHtml,
   resolveStudentAwardLabel,
+  selectSpckRowsForAiGeneration,
   serializeRelatedLinksToText,
   stripUiSessionSuffix,
+  updateSpckRowInList,
 } from "@/lib/spck/spck-ui-helpers";
 
 export {
   DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI,
+  SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
   buildDefaultSession14ClassSummaryText,
   buildRowFromDbRecord,
   classifyUiLinkCategory,
@@ -70,154 +78,70 @@ export {
   getDemoScoreItemsForClassUi,
   getRowReadinessSummary,
   getSessionSlotDisplay,
+  getSpckRowCacheKey,
+  getSpckRowIdentityKey,
   getStageMeta,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
   isGameMakerGxClassUi,
+  isSameSpckRow,
+  mergeSpckServerRecordSafely,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
   parseYoutubeUrlsFromText,
   plainTextSummaryToHtml,
   resolveStudentAwardLabel,
+  selectSpckRowsForAiGeneration,
   serializeRelatedLinksToText,
   stripUiSessionSuffix,
+  updateSpckRowInList,
 };
 
 export function mergePortalRecordIntoUiRow(
   row: ScannedFolderUIItem,
   rec: SpckRecordRow
 ): ScannedFolderUIItem {
-  const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, []);
-  const screenshots = parseJsonSafe<string[]>(rec.screenshotsJson, []);
-  const attachments = parseJsonSafe<string[]>(rec.attachmentsJson, []);
-  const youtubeUrls = parseJsonSafe<string[]>(rec.youtubeUrlsJson, []);
+  return mergeSpckServerRecordSafely(row, rec, {
+    mode: "portal",
+  });
+}
 
-  const nextFolderPath = rec.localFolderPath || row.folderPath;
-  const nextThumbnailPath = rec.thumbnailPath || row.thumbnailPath;
-  const nextScreenshots = screenshots.length > 0 ? screenshots : row.screenshots;
-  const nextAttachments = attachments.length > 0 ? attachments : row.attachments;
-  const nextSessionResults =
-    parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults;
-
-  const isNewerDraft =
-    typeof rec.draftVersion === "number" &&
-    rec.draftVersion > (row.draftVersion || 0);
-  const resourcesChangedFromPortal =
-    (Boolean(rec.localFolderPath) && rec.localFolderPath !== row.folderPath) ||
-    JSON.stringify(nextScreenshots) !== JSON.stringify(row.screenshots) ||
-    JSON.stringify(nextAttachments) !== JSON.stringify(row.attachments);
-
-  const isLocallyDirty = Boolean(row.isDirty);
-
-  let nextYoutubeText = row.youtubeUrlsText;
-  let nextRelatedLinksText = row.relatedLinksText;
-
-  if (isLocallyDirty) {
-    // Preserve 100% of teacher's in-progress link/text edits; only append a newly created Google Drive link if missing
-    const newDriveLinks = relatedLinks.filter(
-      (l) =>
-        l &&
-        typeof l.url === "string" &&
-        /drive\.google\.com\/drive\/folders\//i.test(l.url) &&
-        !row.relatedLinksText.includes(l.url)
+export function mergeDriveThumbRecords(
+  baseList: ScannedFolderUIItem[],
+  dbByStu: Map<string, SpckRecordRow>,
+  stuMetaMap: Map<string, StudentOption>,
+  requestSessionNum: 12 | 13 | 14,
+  options?: { targetStudentIds?: Iterable<string> }
+): ScannedFolderUIItem[] {
+  const targetSet = options?.targetStudentIds
+    ? new Set(Array.from(options.targetStudentIds).filter(Boolean))
+    : null;
+  const mapped = baseList.map((row) => {
+    if (targetSet && !targetSet.has(row.assignedStudentId)) return row;
+    const rec = dbByStu.get(row.assignedStudentId);
+    if (!rec) return row;
+    return mergeSpckServerRecordSafely(row, rec, {
+      mode: "tool",
+      sameVersionResourceScope: "media",
+      clearMissingImageWarning: true,
+    });
+  });
+  const existingIds = new Set(
+    mapped.map((r) => r.assignedStudentId).filter(Boolean)
+  );
+  for (const rec of dbByStu.values()) {
+    if (!rec.studentId || existingIds.has(rec.studentId)) continue;
+    if (targetSet && !targetSet.has(rec.studentId)) continue;
+    mapped.push(
+      buildRowFromDbRecord(
+        rec,
+        stuMetaMap.get(rec.studentId),
+        requestSessionNum
+      )
     );
-    if (newDriveLinks.length > 0) {
-      const appended = serializeRelatedLinksToText(newDriveLinks);
-      nextRelatedLinksText = row.relatedLinksText.trim()
-        ? `${row.relatedLinksText.replace(/\s+$/, "")}\n${appended}`
-        : appended;
-    }
-  } else if (isNewerDraft || resourcesChangedFromPortal) {
-    if (youtubeUrls.length > 0) {
-      nextYoutubeText = youtubeUrls.join("\n");
-    }
-    if (relatedLinks.length > 0) {
-      nextRelatedLinksText = serializeRelatedLinksToText(relatedLinks);
-    }
-  } else {
-    const newDriveLinks = relatedLinks.filter(
-      (l) =>
-        l &&
-        typeof l.url === "string" &&
-        /drive\.google\.com\/drive\/folders\//i.test(l.url) &&
-        !row.relatedLinksText.includes(l.url)
-    );
-    if (newDriveLinks.length > 0) {
-      const appended = serializeRelatedLinksToText(newDriveLinks);
-      nextRelatedLinksText = row.relatedLinksText.trim()
-        ? `${row.relatedLinksText.replace(/\s+$/, "")}\n${appended}`
-        : appended;
-    }
   }
-
-  // Security invariant (v3.4.1 F05): If the server demoted `isConfirmedByTeacher` to 0
-  // (e.g. a new unauthenticated Student Portal upload arrived), NEVER carry over a stale
-  // `true` confirmation or approved status/hash from the dirty UI row, while still preserving
-  // 100% of the teacher's in-progress text/tag edits.
-  const serverUnconfirmed =
-    rec.isConfirmedByTeacher !== undefined && Number(rec.isConfirmedByTeacher) === 0;
-
-  const nextConfirmed = serverUnconfirmed
-    ? false
-    : !isLocallyDirty &&
-      (isNewerDraft || resourcesChangedFromPortal) &&
-      rec.isConfirmedByTeacher !== undefined
-    ? Number(rec.isConfirmedByTeacher) === 1
-    : row.isConfirmedByTeacher;
-
-  const nextStatus = serverUnconfirmed
-    ? "WAITING_APPROVAL"
-    : !isLocallyDirty && (isNewerDraft || resourcesChangedFromPortal)
-    ? rec.status || row.status
-    : row.status;
-  const nextContentHash = serverUnconfirmed
-    ? ""
-    : !isLocallyDirty && (isNewerDraft || resourcesChangedFromPortal)
-    ? rec.contentHash ?? row.contentHash
-    : row.contentHash;
-  const nextDraftVersion = isNewerDraft ? rec.draftVersion : row.draftVersion;
-
-  const nextHasPortalBackup = Boolean(rec.hasPortalBackup ?? row.hasPortalBackup);
-
-  const rowChanged =
-    nextFolderPath !== row.folderPath ||
-    nextThumbnailPath !== row.thumbnailPath ||
-    nextYoutubeText !== row.youtubeUrlsText ||
-    nextRelatedLinksText !== row.relatedLinksText ||
-    nextConfirmed !== row.isConfirmedByTeacher ||
-    nextStatus !== row.status ||
-    nextContentHash !== row.contentHash ||
-    nextDraftVersion !== row.draftVersion ||
-    nextHasPortalBackup !== Boolean(row.hasPortalBackup) ||
-    Boolean(rec.hasNewerSharedResources) !== Boolean(row.hasNewerSharedResources) ||
-    JSON.stringify(nextScreenshots) !== JSON.stringify(row.screenshots) ||
-    JSON.stringify(nextAttachments) !== JSON.stringify(row.attachments) ||
-    JSON.stringify(nextSessionResults) !== JSON.stringify(row.sessionResults);
-
-  if (!rowChanged) {
-    return row;
-  }
-
-  return {
-    ...row,
-    folderPath: nextFolderPath,
-    thumbnailPath: nextThumbnailPath,
-    screenshots: nextScreenshots,
-    attachments: nextAttachments,
-    youtubeUrlsText: nextYoutubeText,
-    relatedLinksText: nextRelatedLinksText,
-    isConfirmedByTeacher: nextConfirmed,
-    requiresManualConfirmation: !nextConfirmed,
-    thumbnailInspection: rec.thumbnailInspection || row.thumbnailInspection,
-    sessionResults: nextSessionResults,
-    sessionHistory: rec.sessionHistory || row.sessionHistory,
-    hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-    hasPortalBackup: nextHasPortalBackup,
-    status: nextStatus,
-    contentHash: nextContentHash,
-    draftVersion: nextDraftVersion,
-  };
+  return mapped;
 }
 
 export interface SpckWorkflowHookParams {
@@ -1258,33 +1182,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
       const rec: SpckRecordRow | undefined = data.record;
       if (rec) {
-        const screenshots = parseJsonSafe<string[]>(rec.screenshotsJson, []);
-        const attachments = parseJsonSafe<string[]>(rec.attachmentsJson, []);
-        const youtubeUrls = parseJsonSafe<string[]>(rec.youtubeUrlsJson, []);
-        const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(
-          rec.relatedLinksJson,
-          []
-        );
+        const mergedRec: SpckRecordRow = {
+          ...rec,
+          draftVersion: data.sessionDraft?.draftVersion ?? rec.draftVersion,
+          hasNewerSharedResources: false,
+        };
         setRows((prev) =>
-          prev.map((r) =>
-            r.assignedStudentId === row.assignedStudentId
-              ? {
-                  ...r,
-                  thumbnailPath: rec.thumbnailPath || r.thumbnailPath,
-                  screenshots,
-                  attachments,
-                  youtubeUrlsText: youtubeUrls.join("\n"),
-                  relatedLinksText: serializeRelatedLinksToText(relatedLinks),
-                  status: rec.status || "WAITING_APPROVAL",
-                  contentHash: rec.contentHash || "",
-                  draftVersion:
-                    data.sessionDraft?.draftVersion ?? rec.draftVersion ?? r.draftVersion,
-                  hasNewerSharedResources: false,
-                  thumbnailInspection: rec.thumbnailInspection || r.thumbnailInspection,
-                  sessionHistory: rec.sessionHistory || r.sessionHistory,
-                  isDirty: false,
-                }
-              : r
+          updateSpckRowInList(prev, row, (r) =>
+            mergeSpckServerRecordSafely(r, mergedRec, {
+              mode: "tool",
+              sameVersionResourceScope: "all",
+            })
           )
         );
       }
@@ -1470,28 +1378,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           .map((r: SpckRecordRow) => [r.studentId, r])
       );
 
+      const effectiveUploadIdSet = new Set(effectiveIdsToUpload);
       const mergeDriveRecords = (baseList: ScannedFolderUIItem[]): ScannedFolderUIItem[] =>
         baseList.map((row) => {
+          if (!effectiveUploadIdSet.has(row.assignedStudentId)) return row;
           const rec = dbByStu.get(row.assignedStudentId);
           if (!rec) return row;
-          const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, []);
-          return {
-            ...row,
-            relatedLinksText: serializeRelatedLinksToText(relatedLinks),
-            status: rec.status || "WAITING_APPROVAL",
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: rec.thumbnailInspection || row.thumbnailInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            folderContentChanged: false,
-            isDirty: false,
-          };
+          return mergeSpckServerRecordSafely(row, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "relatedLinks",
+            clearFolderContentChanged: true,
+          });
         });
 
       const nextRows = mergeDriveRecords(flushedRows);
@@ -1737,28 +1634,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           .map((r: SpckRecordRow) => [r.studentId, r])
       );
 
+      const effectiveWebIdSet = new Set(effectiveIdsToDeploy);
       const mergeWebRecords = (baseList: ScannedFolderUIItem[]): ScannedFolderUIItem[] =>
         baseList.map((row) => {
+          if (!effectiveWebIdSet.has(row.assignedStudentId)) return row;
           const rec = dbByStu.get(row.assignedStudentId);
           if (!rec) return row;
-          const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, []);
-          return {
-            ...row,
-            relatedLinksText: serializeRelatedLinksToText(relatedLinks),
-            status: rec.status || "WAITING_APPROVAL",
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: rec.thumbnailInspection || row.thumbnailInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            folderContentChanged: false,
-            isDirty: false,
-          };
+          return mergeSpckServerRecordSafely(row, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "relatedLinks",
+            clearFolderContentChanged: true,
+          });
         });
 
       const nextRows = mergeWebRecords(flushedRows);
@@ -2198,28 +2084,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           .map((r: SpckRecordRow) => [r.studentId, r])
       );
 
+      const effectiveGxIdSet = new Set(effectiveIdsToDeploy);
       const mergeGxRecords = (baseList: ScannedFolderUIItem[]): ScannedFolderUIItem[] =>
         baseList.map((row) => {
+          if (!effectiveGxIdSet.has(row.assignedStudentId)) return row;
           const rec = dbByStu.get(row.assignedStudentId);
           if (!rec) return row;
-          const relatedLinks = parseJsonSafe<RelatedLinkItem[]>(rec.relatedLinksJson, []);
-          return {
-            ...row,
-            relatedLinksText: serializeRelatedLinksToText(relatedLinks),
-            status: rec.status || "WAITING_APPROVAL",
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: rec.thumbnailInspection || row.thumbnailInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            folderContentChanged: false,
-            isDirty: false,
-          };
+          return mergeSpckServerRecordSafely(row, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "relatedLinks",
+            clearFolderContentChanged: true,
+          });
         });
 
       const nextRows = mergeGxRecords(flushedRows);
@@ -2552,43 +2427,20 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       }
 
+      const captureIdSet = new Set(idsToCapture);
       const mergeScreenshotRecords = (
         baseList: ScannedFolderUIItem[]
       ): ScannedFolderUIItem[] =>
         baseList.map((row) => {
+          if (!captureIdSet.has(row.assignedStudentId)) return row;
           const rec = dbByStu.get(row.assignedStudentId);
           if (!rec) return row;
-          const screenshots = parseJsonSafe<string[]>(rec.screenshotsJson, []);
-          const nextThumbInspection = rec.thumbnailInspection || row.thumbnailInspection;
-          const hasRealProductImage =
-            Boolean(nextThumbInspection && !nextThumbInspection.isDefaultMindxLogo) ||
-            screenshots.length > 0;
-          const nextWarningReasons = hasRealProductImage
-            ? (row.warningReasons || []).filter(
-                (w) => !w.includes("Chưa có ảnh sản phẩm trong thư mục")
-              )
-            : row.warningReasons;
-          return {
-            ...row,
-            thumbnailPath: rec.thumbnailPath || row.thumbnailPath,
-            screenshots,
-            warningReasons: nextWarningReasons,
-            status: rec.status || "WAITING_APPROVAL",
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: nextThumbInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            folderContentChanged: failedByStudentId.has(row.assignedStudentId)
-              ? row.folderContentChanged
-              : false,
-            isDirty: false,
-          };
+          return mergeSpckServerRecordSafely(row, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "media",
+            clearMissingImageWarning: true,
+            clearFolderContentChanged: !failedByStudentId.has(row.assignedStudentId),
+          });
         });
 
       const nextRows = mergeScreenshotRecords(activeRows);
@@ -2825,65 +2677,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       }
 
-      const mergeDriveThumbRecords = (
-        baseList: ScannedFolderUIItem[]
-      ): ScannedFolderUIItem[] => {
-        const stuMetaMap = new Map(
-          (latestStudentsRef.current || []).map((s) => [s.studentId, s])
-        );
-        const mapped = baseList.map((row) => {
-          const rec = dbByStu.get(row.assignedStudentId);
-          if (!rec) return row;
-          const screenshots = parseJsonSafe<string[]>(rec.screenshotsJson, []);
-          const nextThumbInspection =
-            rec.thumbnailInspection || row.thumbnailInspection;
-          const hasRealProductImage =
-            Boolean(
-              nextThumbInspection && !nextThumbInspection.isDefaultMindxLogo
-            ) || screenshots.length > 0;
-          const nextWarningReasons = hasRealProductImage
-            ? (row.warningReasons || []).filter(
-                (w) => !w.includes("Chưa có ảnh sản phẩm trong thư mục")
-              )
-            : row.warningReasons;
-          return {
-            ...row,
-            folderPath: rec.localFolderPath || row.folderPath,
-            thumbnailPath: rec.thumbnailPath || row.thumbnailPath,
-            screenshots,
-            warningReasons: nextWarningReasons,
-            status: rec.status || row.status,
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: nextThumbInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-            hasPortalBackup: Boolean(rec.hasPortalBackup ?? row.hasPortalBackup),
-            isDirty: false,
-          };
-        });
-        const existingIds = new Set(
-          mapped.map((r) => r.assignedStudentId).filter(Boolean)
-        );
-        for (const rec of dbByStu.values()) {
-          if (!rec.studentId || existingIds.has(rec.studentId)) continue;
-          mapped.push(
-            buildRowFromDbRecord(
-              rec,
-              stuMetaMap.get(rec.studentId),
-              requestSessionNum
-            )
-          );
-        }
-        return mapped;
-      };
-
-      const nextRows = mergeDriveThumbRecords(activeRows);
-      setRows((prev) => mergeDriveThumbRecords(prev));
+      const stuMetaMap = new Map(
+        (latestStudentsRef.current || []).map((s) => [s.studentId, s])
+      );
+      const nextRows = mergeDriveThumbRecords(
+        activeRows,
+        dbByStu,
+        stuMetaMap,
+        requestSessionNum,
+        { targetStudentIds: idsToSync }
+      );
+      setRows((prev) =>
+        mergeDriveThumbRecords(
+          prev,
+          dbByStu,
+          stuMetaMap,
+          requestSessionNum,
+          { targetStudentIds: idsToSync }
+        )
+      );
 
       const seenIds = new Set<string>();
       if (Array.isArray(sRes?.results)) {
@@ -3036,34 +2848,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
       setRows((prev) =>
         prev.map((row) => {
+          if (row.assignedStudentId !== studentId) return row;
           const rec = dbByStu.get(row.assignedStudentId);
           if (!rec) return row;
-          const screenshots = parseJsonSafe<string[]>(rec.screenshotsJson, []);
-          const nextThumbInspection = rec.thumbnailInspection || row.thumbnailInspection;
-          const hasRealProductImage =
-            Boolean(nextThumbInspection && !nextThumbInspection.isDefaultMindxLogo) ||
-            screenshots.length > 0;
-          const nextWarningReasons = hasRealProductImage
-            ? (row.warningReasons || []).filter(
-                (w) => !w.includes("Chưa có ảnh sản phẩm trong thư mục")
-              )
-            : row.warningReasons;
-          return {
-            ...row,
-            thumbnailPath: rec.thumbnailPath || row.thumbnailPath,
-            screenshots,
-            warningReasons: nextWarningReasons,
-            status: rec.status || "WAITING_APPROVAL",
-            contentHash: rec.contentHash || "",
-            verifiedAt: rec.verifiedAt,
-            errorMessage: rec.errorMessage,
-            draftVersion: rec.draftVersion ?? row.draftVersion,
-            hasNewerSharedResources: Boolean(rec.hasNewerSharedResources),
-            thumbnailInspection: nextThumbInspection,
-            sessionResults:
-              parseSessionResultsMap(rec.sessionResultsJson) || row.sessionResults,
-            sessionHistory: rec.sessionHistory || row.sessionHistory,
-          };
+          return mergeSpckServerRecordSafely(row, rec, {
+            mode: "tool",
+            sameVersionResourceScope: "media",
+            clearMissingImageWarning: true,
+          });
         })
       );
 
@@ -4052,17 +3844,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         );
         setRows((prev) =>
           prev.map((row) => {
-            if (row.isDirty) return row;
             const srvRec = spckByStu.get(row.assignedStudentId);
             if (!srvRec) return row;
             const nextTags = parseJsonSafe<string[]>(srvRec.quickTagsJson, []);
             if (nextTags.length === 0) return row;
-            return {
-              ...row,
-              quickTags: nextTags,
-              includePresentation: true,
-              draftVersion: srvRec.draftVersion ?? row.draftVersion,
-            };
+            return mergeSpckServerRecordSafely(row, srvRec, {
+              mode: "tool",
+              sameVersionResourceScope: "quickTags",
+              setIncludePresentationTrue: true,
+            });
           })
         );
       }
@@ -5956,9 +5746,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               targetStudentIds.includes(r.assignedStudentId))
         )
       : [];
-    const targetFolders =
+    const targetRowKeys =
       targetStudentIds && targetStudentIds.length > 0
-        ? targetedSpckRows.map((r) => r.folderPath).filter(Boolean)
+        ? targetedSpckRows.map((r) => getSpckRowIdentityKey(r))
         : undefined;
 
     const targetedEvals =
@@ -6049,11 +5839,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       ? lockedEvals.map((e) => e.studentId).filter(Boolean)
       : [];
 
-    const shouldRunSpck =
-      targetedSpckRows.length > 0 &&
-      (!targetStudentIds ||
-        targetStudentIds.length === 0 ||
-        (targetFolders && targetFolders.length > 0));
+    const shouldRunSpck = targetedSpckRows.length > 0;
     const shouldRunEval = targetedEvals.length > 0;
     const combineBanners = shouldRunSpck && shouldRunEval;
 
@@ -6063,15 +5849,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
     let spckSummary: GenerateSpckAiSummary | void = undefined;
     if (shouldRunSpck) {
-      spckSummary = await handleGenerateAiComments(
-        targetFolders && targetFolders.length > 0 ? targetFolders : undefined,
-        {
-          allowOverwriteVerified,
-          allowedOverwriteStudentIds: allowedSpckOverwriteIds,
-          skipConfirm: true,
-          silentBanner: combineBanners,
-        }
-      );
+      spckSummary = await handleGenerateAiComments(undefined, {
+        allowOverwriteVerified,
+        allowedOverwriteStudentIds: allowedSpckOverwriteIds,
+        ...(targetRowKeys && targetRowKeys.length > 0
+          ? { targetRowKeys, targetStudentIds }
+          : {}),
+        skipConfirm: true,
+        silentBanner: combineBanners,
+      });
     }
 
     if (isStaleClassNow()) return;
@@ -7378,7 +7164,35 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
 
       if (Array.isArray(data.records) && data.records.length > 0) {
-        hydrateRowsFromDb(data.records, latestStudentsRef.current, reqSessionNum);
+        const stuMap = new Map(
+          (latestStudentsRef.current || []).map((s) => [s.studentId, s])
+        );
+        const recByStu = new Map<string, SpckRecordRow>(
+          data.records
+            .filter((r: SpckRecordRow) => !r.classId || r.classId === reqClassId)
+            .map((r: SpckRecordRow) => [r.studentId, r])
+        );
+        setRows((prev) => {
+          if (prev.length === 0) {
+            return data.records.map((rec: SpckRecordRow) =>
+              buildRowFromDbRecord(rec, stuMap.get(rec.studentId), reqSessionNum)
+            );
+          }
+          return prev.map((r) => {
+            const rec = recByStu.get(r.assignedStudentId);
+            if (!rec) return r;
+            if (r.assignedStudentId === studentId) {
+              return {
+                ...buildRowFromDbRecord(rec, stuMap.get(studentId), reqSessionNum),
+                isDirty: false,
+                hasVersionConflict: false,
+                conflictServerVersion: null,
+                conflictMessage: null,
+              };
+            }
+            return mergePortalRecordIntoUiRow(r, rec);
+          });
+        });
       }
 
       setBannerMessage({

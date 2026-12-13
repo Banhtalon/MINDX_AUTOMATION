@@ -649,17 +649,25 @@ export function AdminTabsContent({
           <div className="space-y-2.5">
             {spckClasses.map((cls) => {
               const s = cls.spckAudit;
+              const isDataUnavailable = Boolean(s.dataUnavailable);
+              const isMediaUnavailable =
+                Boolean(s.mediaFieldsUnavailable) && !isDataUnavailable;
               const isExpanded = Boolean(expandedSpckClasses[cls.classCode]);
-              const hasGap =
-                s.totalMissingUploads > 0 ||
-                s.totalMissingMediaOrLinks > 0 ||
-                s.totalMissingTeacherComments > 0 ||
-                s.session14FinalEval.missingEvalStudents.length > 0;
+              const hasGap = isDataUnavailable
+                ? s.session14FinalEval.missingEvalStudents.length > 0
+                : s.totalMissingUploads > 0 ||
+                  s.totalMissingMediaOrLinks > 0 ||
+                  s.totalMissingTeacherComments > 0 ||
+                  s.session14FinalEval.missingEvalStudents.length > 0;
               return (
                 <div
                   key={cls.classCode}
                   className={`mindx-card rounded-xl p-4 space-y-3 ${
-                    hasGap ? "mindx-card-amber" : "mindx-card-emerald"
+                    isDataUnavailable
+                      ? "mindx-card-blue"
+                      : hasGap
+                      ? "mindx-card-amber"
+                      : "mindx-card-emerald"
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -676,26 +684,53 @@ export function AdminTabsContent({
                         </span>
                       </div>
                       <div className="flex flex-wrap gap-2 text-xs">
-                        {(["12", "13", "14"] as const).map((sn) => {
-                          const slot = s.slots[sn];
-                          if (!slot.sessionOccurred) return null;
-                          const slotLabel = slot.isLegoCluster1314 ? "B13–14" : `B${sn}`;
-                          return (
-                            <span
-                              key={sn}
-                              className="px-2 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--border-card)]"
-                            >
-                              {slotLabel}: Nộp{" "}
-                              <strong>
-                                {slot.uploadedCount}/{slot.requiredCount}
-                              </strong>{" "}
-                              • NX GV:{" "}
-                              <strong>
-                                {slot.commentedCount}/{slot.uploadedCount}
-                              </strong>
-                            </span>
-                          );
-                        })}
+                        {isDataUnavailable ? (
+                          <span
+                            data-testid={`admin-spck-unavailable-${cls.classCode}`}
+                            title={
+                              s.dataUnavailableReason ||
+                              "Không đọc được danh sách sản phẩm SPCK từ LMS; chưa đánh lỗi thiếu bài."
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded font-bold bg-slate-200 text-slate-900 border-2 border-slate-900 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-400"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            Chưa đủ dữ liệu
+                          </span>
+                        ) : (
+                          <>
+                            {(["12", "13", "14"] as const).map((sn) => {
+                              const slot = s.slots[sn];
+                              if (!slot.sessionOccurred) return null;
+                              const slotLabel = slot.isLegoCluster1314
+                                ? "B13–14"
+                                : `B${sn}`;
+                              return (
+                                <span
+                                  key={sn}
+                                  className="px-2 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--border-card)]"
+                                >
+                                  {slotLabel}: Nộp{" "}
+                                  <strong>
+                                    {slot.uploadedCount}/{slot.requiredCount}
+                                  </strong>{" "}
+                                  • NX GV:{" "}
+                                  <strong>
+                                    {slot.commentedCount}/{slot.uploadedCount}
+                                  </strong>
+                                </span>
+                              );
+                            })}
+                            {isMediaUnavailable && (
+                              <span
+                                data-testid={`admin-spck-media-unavailable-${cls.classCode}`}
+                                title="LMS trả về dữ liệu rút gọn nên tạm bỏ qua kiểm tra ảnh/link; số lượt nộp và nhận xét GV vẫn chính xác."
+                                className="px-2 py-0.5 rounded font-bold bg-sky-100 text-sky-950 border border-sky-700 dark:bg-sky-950 dark:text-sky-100 dark:border-sky-400"
+                              >
+                                Ảnh/link: Chưa đọc được
+                              </span>
+                            )}
+                          </>
+                        )}
                         {s.session14FinalEval.applicable && (
                           <span className="px-2 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--border-card)]">
                             B14 Đánh giá: Demo{" "}
@@ -727,6 +762,8 @@ export function AdminTabsContent({
                         <Users className="w-3.5 h-3.5" />
                         {isExpanded
                           ? "Thu gọn chi tiết HV"
+                          : isDataUnavailable
+                          ? "Chưa đủ dữ liệu"
                           : hasGap
                           ? `Xem danh sách thiếu (${s.totalMissingUploads} nộp / ${s.totalMissingTeacherComments} NX)`
                           : "Xem chi tiết đủ 100%"}
@@ -762,66 +799,88 @@ export function AdminTabsContent({
 
                   {isExpanded && (
                     <div className="border-t border-[var(--border-card)] pt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                      {(["12", "13", "14"] as const)
-                        .filter((sn) => {
-                          const hasCluster = (["12", "13", "14"] as const).some(
-                            (k) => Boolean(s.slots[k]?.isLegoCluster1314)
-                          );
-                          return !hasCluster || Boolean(s.slots[sn]?.sessionOccurred);
-                        })
-                        .map((sn) => {
-                        const slot = s.slots[sn];
-                        const heading = slot.isLegoCluster1314
-                          ? "Cụm Buổi 13–14"
-                          : `Buổi ${sn}`;
-                        return (
-                          <div
-                            key={sn}
-                            className="p-2.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)] space-y-1.5"
-                          >
-                            <div className="font-bold">
-                              {heading}{" "}
-                              {slot.sessionOccurred
-                                ? `(${slot.uploadedCount}/${slot.requiredCount})`
-                                : "(Chưa học)"}
-                            </div>
-                            {slot.sessionOccurred && (
-                              <>
-                                <div>
-                                  <span className="text-[var(--text-secondary)]">
-                                    Thiếu nộp:
-                                  </span>{" "}
-                                  <strong className="text-rose-700 dark:text-rose-300">
-                                    {slot.missingUploadStudents.length > 0
-                                      ? slot.missingUploadStudents.join(", ")
-                                      : "Đủ"}
-                                  </strong>
-                                </div>
-                                <div>
-                                  <span className="text-[var(--text-secondary)]">
-                                    Thiếu ảnh/link:
-                                  </span>{" "}
-                                  <strong className="text-amber-700 dark:text-amber-300">
-                                    {slot.missingImageOrLinkStudents.length > 0
-                                      ? slot.missingImageOrLinkStudents.join(", ")
-                                      : "Đủ"}
-                                  </strong>
-                                </div>
-                                <div>
-                                  <span className="text-[var(--text-secondary)]">
-                                    Thiếu nhận xét GV:
-                                  </span>{" "}
-                                  <strong className="text-rose-700 dark:text-rose-300">
-                                    {slot.missingTeacherCommentStudents.length > 0
-                                      ? slot.missingTeacherCommentStudents.join(", ")
-                                      : "Đủ"}
-                                  </strong>
-                                </div>
-                              </>
-                            )}
+                      {isDataUnavailable ? (
+                        <div
+                          data-testid={`admin-spck-unavailable-detail-${cls.classCode}`}
+                          className="md:col-span-3 p-2.5 rounded-lg bg-slate-100 text-slate-900 border-2 border-slate-900 dark:bg-slate-900 dark:text-slate-100 dark:border-slate-500 space-y-1"
+                        >
+                          <div className="font-bold">
+                            Chưa đủ dữ liệu sản phẩm SPCK (B12–14)
                           </div>
-                        );
-                      })}
+                          {s.dataUnavailableReason && (
+                            <div className="text-slate-700 dark:text-slate-300">
+                              {s.dataUnavailableReason}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        (["12", "13", "14"] as const)
+                          .filter((sn) => {
+                            const hasCluster = (["12", "13", "14"] as const).some(
+                              (k) => Boolean(s.slots[k]?.isLegoCluster1314)
+                            );
+                            return !hasCluster || Boolean(s.slots[sn]?.sessionOccurred);
+                          })
+                          .map((sn) => {
+                            const slot = s.slots[sn];
+                            const heading = slot.isLegoCluster1314
+                              ? "Cụm Buổi 13–14"
+                              : `Buổi ${sn}`;
+                            return (
+                              <div
+                                key={sn}
+                                className="p-2.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)] space-y-1.5"
+                              >
+                                <div className="font-bold">
+                                  {heading}{" "}
+                                  {slot.sessionOccurred
+                                    ? `(${slot.uploadedCount}/${slot.requiredCount})`
+                                    : "(Chưa học)"}
+                                </div>
+                                {slot.sessionOccurred && (
+                                  <>
+                                    <div>
+                                      <span className="text-[var(--text-secondary)]">
+                                        Thiếu nộp:
+                                      </span>{" "}
+                                      <strong className="text-rose-700 dark:text-rose-300">
+                                        {slot.missingUploadStudents.length > 0
+                                          ? slot.missingUploadStudents.join(", ")
+                                          : "Đủ"}
+                                      </strong>
+                                    </div>
+                                    <div>
+                                      <span className="text-[var(--text-secondary)]">
+                                        Thiếu ảnh/link:
+                                      </span>{" "}
+                                      {isMediaUnavailable ? (
+                                        <strong className="text-slate-700 dark:text-slate-200">
+                                          Chưa đọc được
+                                        </strong>
+                                      ) : (
+                                        <strong className="text-amber-700 dark:text-amber-300">
+                                          {slot.missingImageOrLinkStudents.length > 0
+                                            ? slot.missingImageOrLinkStudents.join(", ")
+                                            : "Đủ"}
+                                        </strong>
+                                      )}
+                                    </div>
+                                    <div>
+                                      <span className="text-[var(--text-secondary)]">
+                                        Thiếu nhận xét GV:
+                                      </span>{" "}
+                                      <strong className="text-rose-700 dark:text-rose-300">
+                                        {slot.missingTeacherCommentStudents.length > 0
+                                          ? slot.missingTeacherCommentStudents.join(", ")
+                                          : "Đủ"}
+                                      </strong>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })
+                      )}
                       {s.session14FinalEval.applicable && (
                         <div className="md:col-span-3 p-2.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)]">
                           <span className="font-bold">
