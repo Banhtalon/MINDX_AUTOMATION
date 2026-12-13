@@ -201,7 +201,7 @@ export function estimateImagePartsDecodedBytes(
  * - If total decoded image size <= threshold (default 1.5 MB), preserves images unchanged.
  * - If > threshold and code/project/link text evidence exists, drops all images to run lightweight text-only scoring.
  * - If > threshold and NO code/link evidence exists (e.g. visual-only Robotics), keeps at most 1 light image (<= threshold),
- *   or drops to text-only if all images exceed the threshold.
+ *   or drops to `parts: []` with `hasRemainingEvidence: false` if all images exceed the threshold (caller must skip Gemini).
  */
 export function selectRecoveryImageParts(params: {
   imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
@@ -211,6 +211,7 @@ export function selectRecoveryImageParts(params: {
   parts: Array<{ inlineData: { data: string; mimeType: string } }>;
   droppedHeavyImages: boolean;
   originalBytes: number;
+  hasRemainingEvidence: boolean;
 } {
   const threshold =
     typeof params.thresholdBytes === "number" &&
@@ -224,6 +225,7 @@ export function selectRecoveryImageParts(params: {
       parts: params.imageParts,
       droppedHeavyImages: false,
       originalBytes,
+      hasRemainingEvidence: params.hasCodeOrLinkEvidence || originalBytes > 0,
     };
   }
 
@@ -232,6 +234,7 @@ export function selectRecoveryImageParts(params: {
       parts: [],
       droppedHeavyImages: true,
       originalBytes,
+      hasRemainingEvidence: true,
     };
   }
 
@@ -240,10 +243,12 @@ export function selectRecoveryImageParts(params: {
     .filter((item) => item.bytes > 0 && item.bytes <= threshold)
     .sort((a, b) => a.bytes - b.bytes);
 
+  const selectedParts = lightCandidates.length > 0 ? [lightCandidates[0].part] : [];
   return {
-    parts: lightCandidates.length > 0 ? [lightCandidates[0].part] : [],
+    parts: selectedParts,
     droppedHeavyImages: true,
     originalBytes,
+    hasRemainingEvidence: selectedParts.length > 0,
   };
 }
 
@@ -723,11 +728,34 @@ function redactPathStudentName(
   return normalized.length > 160 ? `...${normalized.slice(-150)}` : normalized;
 }
 
-function normalizeGeminiRating(raw: unknown): DemoCriterionGradeValue {
-  const norm = normalizeVietnameseName(String(raw || ""));
-  if (norm === "chua dat") return "Chưa đạt";
+function parseStrictRubricRowNumber(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseValidGeminiRating(raw: unknown): DemoCriterionGradeValue | null {
+  const norm = normalizeVietnameseName(String(raw ?? ""));
+  if (norm === "tot") return "Tốt";
   if (norm === "hoan thanh") return "Hoàn thành";
-  return "Tốt";
+  if (norm === "chua dat") return "Chưa đạt";
+  return null;
+}
+
+class DemoSheetAiUnscoredError extends Error {
+  readonly safeSummary: string;
+  constructor(safeSummary: string) {
+    super(`Demo sheet AI returned 0 valid scorable criteria (${safeSummary}).`);
+    this.name = "DemoSheetAiUnscoredError";
+    this.safeSummary = safeSummary;
+  }
 }
 
 export function stripLeadingAiSuggestionLabel(rawNote: string): string {
@@ -854,6 +882,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     hasVideoOrExperienceLink: boolean;
     imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
     hasCodeOrLinkEvidence: boolean;
+    pass1ErrorSummary: string;
   }
   const transientRetryQueue: QueuedTransientStudent[] = [];
 
@@ -921,14 +950,16 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     }
 
     const scorableMap = new Map(input.scorableCriteria.map((c) => [c.rowNumber, c]));
+    const rawCriteriaList = Array.isArray(parsedOutput?.criteria) ? parsedOutput.criteria : [];
     const aiCriterionMap = new Map<
       number,
       { rating: DemoCriterionGradeValue; evidenceNote: string }
     >();
-    for (const item of Array.isArray(parsedOutput?.criteria) ? parsedOutput.criteria : []) {
-      const rowNum = Number(item?.rowNumber);
-      if (!scorableMap.has(rowNum)) continue;
-      const rating = normalizeGeminiRating(item?.rating);
+    for (const item of rawCriteriaList) {
+      const rowNum = parseStrictRubricRowNumber(item?.rowNumber);
+      if (rowNum === null || !scorableMap.has(rowNum)) continue;
+      const rating = parseValidGeminiRating(item?.rating);
+      if (!rating) continue;
       const noteRaw = deAnonymizeSpckText(
         String(item?.evidenceNote || "").trim(),
         input.anonymousToken,
@@ -942,6 +973,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     }
 
     const criteriaByRow: Record<number, StudentDemoAiCriterionAnnotation> = {};
+    let aiScoredCriteriaCount = 0;
     for (const row of structure.criteriaRows) {
       if (row.scorability === "LIVE_JUDGE_ONLY") {
         criteriaByRow[row.rowNumber] = {
@@ -976,6 +1008,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
 
       const aiPick = aiCriterionMap.get(row.rowNumber);
       if (aiPick) {
+        aiScoredCriteriaCount += 1;
         criteriaByRow[row.rowNumber] = {
           rowNumber: row.rowNumber,
           rating: aiPick.rating,
@@ -990,6 +1023,14 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
           columnGNote: `[Mặc định '${row.defaultRating}'] GK xem thêm trực tiếp khi demo.`,
         };
       }
+    }
+
+    if (aiScoredCriteriaCount === 0) {
+      const safeReason =
+        rawCriteriaList.length === 0
+          ? "no_valid_ai_criteria (empty_criteria)"
+          : "no_valid_ai_criteria (invalid_criteria_rows)";
+      throw new DemoSheetAiUnscoredError(safeReason);
     }
 
     const cleanQuestions = (
@@ -1031,22 +1072,33 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
 
     if (dbRec) {
       try {
-        relatedLinks = JSON.parse(dbRec.relatedLinksJson || "[]");
+        const parsedLinks = JSON.parse(dbRec.relatedLinksJson || "[]");
+        relatedLinks = Array.isArray(parsedLinks)
+          ? parsedLinks.filter(
+              (l): l is { name: string; url: string } =>
+                Boolean(l && typeof l.url === "string" && l.url.trim().length > 0)
+            )
+          : [];
       } catch {
         relatedLinks = [];
       }
       try {
-        dbAttachments = JSON.parse(dbRec.attachmentsJson || "[]");
+        const parsedAtt = JSON.parse(dbRec.attachmentsJson || "[]");
+        dbAttachments = Array.isArray(parsedAtt) ? parsedAtt : [];
       } catch {
         dbAttachments = [];
       }
       try {
-        dbScreenshots = JSON.parse(dbRec.screenshotsJson || "[]");
+        const parsedShots = JSON.parse(dbRec.screenshotsJson || "[]");
+        dbScreenshots = Array.isArray(parsedShots) ? parsedShots : [];
       } catch {
         dbScreenshots = [];
       }
       try {
-        dbYoutubeUrls = JSON.parse(dbRec.youtubeUrlsJson || "[]");
+        const parsedYt = JSON.parse(dbRec.youtubeUrlsJson || "[]");
+        dbYoutubeUrls = Array.isArray(parsedYt)
+          ? parsedYt.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+          : [];
       } catch {
         dbYoutubeUrls = [];
       }
@@ -1067,12 +1119,17 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       folderScan.codeAndDocFiles,
       dbAttachments
     );
+    const hasCustomThumbnail =
+      Boolean(dbRec?.thumbnailPath?.trim()) &&
+      !/default-spck-thumbnail\.png$/i.test(dbRec!.thumbnailPath!) &&
+      isExistingNonSymlinkFileSafe(dbRec!.thumbnailPath!);
     const hasLinksOrMedia =
       relatedLinks.length > 0 ||
       dbYoutubeUrls.length > 0 ||
       folderScan.videoFiles.length > 0 ||
       folderScan.imageFiles.length > 0 ||
-      dbScreenshots.length > 0;
+      dbScreenshots.length > 0 ||
+      hasCustomThumbnail;
 
     if (allCandidateFiles.length === 0 && !hasLinksOrMedia) {
       skippedCount += 1;
@@ -1169,7 +1226,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       new Set([...folderScan.imageFiles, ...dbScreenshots])
     ).filter((p) => !/default-spck-thumbnail\.png$/i.test(p));
 
-    if (parseSuccessCount === 0 && parseErrorCount > 0 && candidateScreenshots.length === 0) {
+    if (
+      parseSuccessCount === 0 &&
+      parseErrorCount > 0 &&
+      candidateScreenshots.length === 0 &&
+      !hasCustomThumbnail
+    ) {
       skippedCount += 1;
       skipReasons.parseErrorCount += 1;
       skippedStudents.push({
@@ -1291,6 +1353,35 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       relatedLinks.length > 0 ||
       dbYoutubeUrls.length > 0 ||
       folderScan.videoFiles.length > 0;
+    const hasUsablePass1ImageEvidence = estimateImagePartsDecodedBytes(imageParts) > 0;
+
+    if ((!hasCodeOrLinkEvidence && !hasUsablePass1ImageEvidence) || scorableCriteria.length === 0) {
+      const skipReason: "PARSE_ERROR" | "NO_PROJECT_EVIDENCE" =
+        !hasCodeOrLinkEvidence && !hasUsablePass1ImageEvidence && parseErrorCount > 0
+          ? "PARSE_ERROR"
+          : "NO_PROJECT_EVIDENCE";
+      skippedCount += 1;
+      if (skipReason === "PARSE_ERROR") {
+        skipReasons.parseErrorCount += 1;
+      } else {
+        skipReasons.noEvidenceCount += 1;
+      }
+      skippedStudents.push({
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        tabName: stu.tabName,
+        reason: skipReason,
+      });
+      byTabName[stu.tabName] = buildDefaultAnnotationsResult(
+        stu.studentId,
+        structure,
+        skipReason,
+        skipReason === "PARSE_ERROR"
+          ? "PARSE_ERROR: Tệp dự án không đọc được tự động và không có ảnh hợp lệ — giữ mặc định 'Tốt' để GK kiểm tra trực tiếp."
+          : "Chưa có mã nguồn, đường dẫn hoặc ảnh hợp lệ để chấm tự động — GK tự chấm trực tiếp."
+      );
+      continue;
+    }
 
     try {
       if (liveGeminiCallCount > 0 && interStudentDelayMs > 0) {
@@ -1325,8 +1416,11 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       ) {
         throw err;
       }
-      const safeErrSummary = summarizeSafeGeminiErrorForLog(err);
-      const isTransient = isTransientGeminiError(err);
+      const isUnscoredError = err instanceof DemoSheetAiUnscoredError;
+      const safeErrSummary = isUnscoredError
+        ? err.safeSummary
+        : summarizeSafeGeminiErrorForLog(err);
+      const isTransient = !isUnscoredError && isTransientGeminiError(err);
       if (isTransient && recoveryPassEnabled) {
         console.warn(
           `[spck-demo-sheet-scorer] AI pre-score pass-1 transient failure (queued for recovery) for ${normalizedClassId}/${anonymousToken}: ${safeErrSummary}`
@@ -1341,6 +1435,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
           hasVideoOrExperienceLink,
           imageParts,
           hasCodeOrLinkEvidence,
+          pass1ErrorSummary: safeErrSummary,
         });
       } else {
         console.warn(
@@ -1359,14 +1454,17 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
           stu.studentId,
           structure,
           "AI_ERROR",
-          "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+          isUnscoredError
+            ? "Chưa có tiêu chí hợp lệ được chấm tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+            : "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
         );
       }
     }
   }
 
   // Pass 2 Recovery: after the full class pass, retry students who hit transient 503/429/network errors,
-  // automatically dropping heavy images (> 1.5 MB) to lightweight text-only/light fallback.
+  // automatically dropping heavy images (> 1.5 MB) to lightweight text-only/light fallback — and skipping
+  // Gemini cleanly whenever dropping heavy images leaves zero usable evidence.
   if (transientRetryQueue.length > 0 && recoveryPassEnabled) {
     if (checkAborted()) {
       throw new Error(
@@ -1374,11 +1472,26 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       );
     }
 
-    const recoveryCooldownMs =
-      params._testRetryOptions?.recoveryCooldownMs ??
-      (params._testAiScorerOverride ? 0 : 5000);
-    if (recoveryCooldownMs > 0) {
-      await sleepAbortable(recoveryCooldownMs, params._testRetryOptions?.shouldAbort);
+    const preparedRecoveryQueue = transientRetryQueue.map((item) => ({
+      item,
+      recoveryImg: selectRecoveryImageParts({
+        imageParts: item.imageParts,
+        hasCodeOrLinkEvidence: item.hasCodeOrLinkEvidence,
+        thresholdBytes: params._testRetryOptions?.heavyImageFallbackThresholdBytes,
+      }),
+    }));
+
+    const hasAnyRetryableInPass2 = preparedRecoveryQueue.some(
+      (entry) => entry.recoveryImg.hasRemainingEvidence
+    );
+
+    if (hasAnyRetryableInPass2) {
+      const recoveryCooldownMs =
+        params._testRetryOptions?.recoveryCooldownMs ??
+        (params._testAiScorerOverride ? 0 : 5000);
+      if (recoveryCooldownMs > 0) {
+        await sleepAbortable(recoveryCooldownMs, params._testRetryOptions?.shouldAbort);
+      }
     }
 
     const pass1ConfiguredMaxRetries =
@@ -1392,22 +1505,44 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         ? Math.max(0, Math.floor(params._testRetryOptions.recoveryMaxRetries))
         : Math.min(2, Math.max(0, Math.floor(pass1ConfiguredMaxRetries)));
 
-    for (let qIdx = 0; qIdx < transientRetryQueue.length; qIdx++) {
+    let pass2GeminiCallCount = 0;
+    for (let qIdx = 0; qIdx < preparedRecoveryQueue.length; qIdx++) {
       if (checkAborted()) {
         throw new Error(
           "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
         );
       }
-      if (qIdx > 0 && interStudentDelayMs > 0) {
-        await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
+
+      const { item, recoveryImg } = preparedRecoveryQueue[qIdx];
+      if (!recoveryImg.hasRemainingEvidence) {
+        const safeNoEvidenceSummary = item.pass1ErrorSummary
+          ? `${item.pass1ErrorSummary}; heavy_image_no_fallback_evidence`
+          : "heavy_image_no_fallback_evidence";
+        console.warn(
+          `[spck-demo-sheet-scorer] AI pre-score pass-2 skipped (no evidence left after heavy-image drop) for ${normalizedClassId}/${item.anonymousToken}: ${safeNoEvidenceSummary}`
+        );
+        skippedCount += 1;
+        skipReasons.aiErrorCount += 1;
+        skippedStudents.push({
+          studentId: item.stu.studentId,
+          fullName: item.stu.fullName,
+          tabName: item.stu.tabName,
+          reason: "AI_ERROR",
+          errorSummary: safeNoEvidenceSummary,
+        });
+        byTabName[item.stu.tabName] = buildDefaultAnnotationsResult(
+          item.stu.studentId,
+          structure,
+          "AI_ERROR",
+          "Chưa chấm nháp tự động (ảnh > 1,5 MB và không có mã nguồn để chấm bù) — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+        );
+        continue;
       }
 
-      const item = transientRetryQueue[qIdx];
-      const recoveryImg = selectRecoveryImageParts({
-        imageParts: item.imageParts,
-        hasCodeOrLinkEvidence: item.hasCodeOrLinkEvidence,
-        thresholdBytes: params._testRetryOptions?.heavyImageFallbackThresholdBytes,
-      });
+      if (pass2GeminiCallCount > 0 && interStudentDelayMs > 0) {
+        await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
+      }
+      pass2GeminiCallCount += 1;
 
       const pass2RetryConfig: GeminiRetryOptions = {
         maxRetries: recoveryMaxRetries,
@@ -1432,7 +1567,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         });
         preScoredCount += 1;
         recoveredInSecondPassCount += 1;
-        if (recoveryImg.droppedHeavyImages) {
+        if (recoveryImg.droppedHeavyImages && recoveryImg.parts.length === 0) {
           textOnlyFallbackCount += 1;
         }
       } catch (err2) {
@@ -1442,7 +1577,10 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         ) {
           throw err2;
         }
-        const safeErr2 = summarizeSafeGeminiErrorForLog(err2);
+        const isUnscoredError2 = err2 instanceof DemoSheetAiUnscoredError;
+        const safeErr2 = isUnscoredError2
+          ? err2.safeSummary
+          : summarizeSafeGeminiErrorForLog(err2);
         console.warn(
           `[spck-demo-sheet-scorer] AI pre-score fallback (after recovery pass) for ${normalizedClassId}/${item.anonymousToken}: ${safeErr2}`
         );
@@ -1459,7 +1597,9 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
           item.stu.studentId,
           structure,
           "AI_ERROR",
-          "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+          isUnscoredError2
+            ? "Chưa có tiêu chí hợp lệ được chấm tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
+            : "Chưa chấm nháp tự động — giữ mặc định 'Tốt' để GK chấm trực tiếp."
         );
       }
     }

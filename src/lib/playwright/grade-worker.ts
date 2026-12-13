@@ -315,7 +315,15 @@ export class HomeworkGradeWorker {
       });
     }
 
+    const hasPendingVerification = candidates.some(
+      (r) => r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash)
+    );
+
     if (actionable.length === 0) {
+      // Read-only re-verification for PENDING_VERIFICATION submissions via API only (never Playwright fallback)
+      if (hasPendingVerification && isLmsApiWriteEnabled(options)) {
+        return await uploadHomeworkGradesViaApi(options);
+      }
       jobLogRepo.add({
         jobId,
         jobType: "SAVE_HOMEWORK_GRADES",

@@ -12,6 +12,9 @@
  * - [D503-06] End-to-end `createAndUploadClassDemoSheetToDrive` with mock Drive/Sheets server + Playwright:
  *             verifies `job_logs` INFO/WARN entries, zero secret leaks, `resolveDefaultDemoSheetUrlForClass` SUCCESS URL intact,
  *             and `aiSkippedStudents` / `aiRecoveredInSecondPassCount` returned in `CreateDemoSheetResult`.
+ * - [D503-07] P2-06 regression guards: image-only 2 MiB + Pass-1 503 never calls Gemini with 0 evidence or reports false recovery;
+ *             empty `criteria: []` and invalid/mismatched row numbers (Pass 1 & Pass 2) never increment `preScoredCount`/
+ *             `recoveredInSecondPassCount`, keep defaults un-overwritten (`isAiScored: false`), and populate `skippedStudents`.
  */
 
 import assert from "node:assert/strict";
@@ -104,6 +107,7 @@ async function main() {
     dedupeDemoCandidateFiles,
     estimateImagePartDecodedBytes,
     estimateImagePartsDecodedBytes,
+    extractDemoTemplateRubricStructure,
     generateDemoSheetAiPreScoresForClass,
     selectRecoveryImageParts,
   } = await import("../src/lib/gemini/spck-demo-sheet-scorer");
@@ -185,6 +189,7 @@ async function main() {
     });
     assert.equal(lightRes.droppedHeavyImages, false);
     assert.equal(lightRes.parts.length, 2);
+    assert.equal(lightRes.hasRemainingEvidence, true);
 
     // 2b. Total > 1.5 MB + code evidence -> drop all images (text-only)
     const heavyCodeRes = selectRecoveryImageParts({
@@ -193,6 +198,7 @@ async function main() {
     });
     assert.equal(heavyCodeRes.droppedHeavyImages, true);
     assert.equal(heavyCodeRes.parts.length, 0);
+    assert.equal(heavyCodeRes.hasRemainingEvidence, true);
 
     // 2c. Total > 1.5 MB + NO code evidence (visual-only Robotics) -> keep 1 lightest <= 1.5 MB image
     const heavyVisualRes = selectRecoveryImageParts({
@@ -201,18 +207,20 @@ async function main() {
     });
     assert.equal(heavyVisualRes.droppedHeavyImages, true);
     assert.equal(heavyVisualRes.parts.length, 1);
+    assert.equal(heavyVisualRes.hasRemainingEvidence, true);
     assert.equal(
       estimateImagePartDecodedBytes(heavyVisualRes.parts[0].inlineData.data),
       300 * 1024
     );
 
-    // 2d. Total > 1.5 MB + NO code evidence + all images > 1.5 MB -> drop to []
+    // 2d. Total > 1.5 MB + NO code evidence + all images > 1.5 MB -> drop to [] with hasRemainingEvidence: false
     const allHeavyVisualRes = selectRecoveryImageParts({
       imageParts: [img2m],
       hasCodeOrLinkEvidence: false,
     });
     assert.equal(allHeavyVisualRes.droppedHeavyImages, true);
     assert.equal(allHeavyVisualRes.parts.length, 0);
+    assert.equal(allHeavyVisualRes.hasRemainingEvidence, false);
     console.log("  -> PASS [D503-02].");
 
     // =========================================================================
@@ -879,7 +887,405 @@ async function main() {
     assert.equal(unhandledRejections.length, 0, "Không được phát sinh unhandledRejection!");
     console.log("  -> PASS [D503-06].");
 
-    console.log("\n🎉 TẤT CẢ KIỂM THỬ v3.9.12 (D503-01 -> D503-06) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [D503-07] P2-06 Regression: Zero-Evidence Pass-2 Guard & Valid Criteria Gate
+    // =========================================================================
+    console.log(
+      "\n[D503-07] Kiểm tra P2-06: chặn gọi AI rỗng bằng chứng (ảnh đơn 2 MiB + 503) & cổng tiêu chí AI hợp lệ (Pass 1 & Pass 2)..."
+    );
+    const p206ClassId = "VT-C4K-GI88";
+    const p206Dir = path.join(tempSpckRoot, "GI88_P206");
+    const imgOnlyDir = path.join(p206Dir, "Nguyễn Ảnh Nặng");
+    const imgMixedDir = path.join(p206Dir, "Lê Ảnh Kèm Nhẹ");
+    const codeCritDir = path.join(p206Dir, "Trần Mã Nguồn");
+    for (const d of [imgOnlyDir, imgMixedDir, codeCritDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const solo2MbImg = path.join(imgOnlyDir, "robot_model_2mb.png");
+    fs.writeFileSync(solo2MbImg, makeSizedPngBuffer(2 * 1024 * 1024));
+
+    const mixed2MbImg = path.join(imgMixedDir, "robot_heavy_2mb.png");
+    const mixedLightImg = path.join(imgMixedDir, "robot_light_250k.png");
+    fs.writeFileSync(mixed2MbImg, makeSizedPngBuffer(2 * 1024 * 1024));
+    fs.writeFileSync(mixedLightImg, makeSizedPngBuffer(250 * 1024));
+
+    const codeYyz = path.join(codeCritDir, "game_valid.yyz");
+    fs.writeFileSync(codeYyz, makeYyzBuffer("P206_VALID_CODE"));
+
+    const imgOnlyTab = {
+      studentId: "P206_IMG_ONLY",
+      fullName: "Nguyễn Ảnh Nặng",
+      tabName: "Nguyễn Ảnh Nặng",
+    };
+    const imgMixedTab = {
+      studentId: "P206_IMG_MIXED",
+      fullName: "Lê Ảnh Kèm Nhẹ",
+      tabName: "Lê Ảnh Kèm Nhẹ",
+    };
+    const codeCritTab = {
+      studentId: "P206_CODE_CRIT",
+      fullName: "Trần Mã Nguồn",
+      tabName: "Trần Mã Nguồn",
+    };
+    for (const s of [imgOnlyTab, imgMixedTab, codeCritTab]) {
+      studentRepo.upsert({ classId: p206ClassId, ...s, isActive: 1 });
+    }
+    spckUploadRepo.upsert({
+      classId: p206ClassId,
+      studentId: imgOnlyTab.studentId,
+      localFolderPath: imgOnlyDir,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Robot Tự Hành",
+      thumbnailPath: solo2MbImg,
+      screenshotsJson: JSON.stringify([solo2MbImg]),
+      attachmentsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: p206ClassId,
+      studentId: imgMixedTab.studentId,
+      localFolderPath: imgMixedDir,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Robot Hai Ảnh",
+      thumbnailPath: mixed2MbImg,
+      screenshotsJson: JSON.stringify([mixedLightImg]),
+      attachmentsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: p206ClassId,
+      studentId: codeCritTab.studentId,
+      localFolderPath: codeCritDir,
+      isConfirmedByTeacher: 1,
+      projectTitle: "Game Tiêu Chí",
+      attachmentsJson: JSON.stringify([codeYyz]),
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+
+    const giRubricStruct = extractDemoTemplateRubricStructure(giTplBuf);
+    const liveJudgeRow = giRubricStruct.criteriaRows.find(
+      (r) => r.scorability === "LIVE_JUDGE_ONLY"
+    );
+    assert.ok(liveJudgeRow, "GI template must have a LIVE_JUDGE_ONLY row");
+
+    const origWarn7 = console.warn;
+    const warns7: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warns7.push(args.map((a) => String(a)).join(" "));
+    };
+    try {
+      // 7a. Image-only student with a single 2 MiB image + Pass-1 503:
+      //     Pass 2 MUST NOT call Gemini with 0 evidence; cleanly hand off in skippedStudents without false recovery.
+      const imgOnlyCalls: number[] = [];
+      const res7a = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [imgOnlyTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 1,
+          recoveryMaxRetries: 1,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async ({ imagePartsCount }) => {
+          imgOnlyCalls.push(imagePartsCount);
+          if (imagePartsCount > 0) {
+            throw new Error(
+              "[503 ] experiencing high demand SECRET_CANARY_IMG_ONLY_503"
+            );
+          }
+          // Even if called blindly with 0 images, return empty criteria to prove we NEVER reach here
+          return { criteria: [], bgkQuestions: [] };
+        },
+      });
+
+      assert.deepEqual(
+        imgOnlyCalls,
+        [1, 1],
+        `HV chỉ có 1 ảnh 2 MiB chỉ được gọi ở Pass 1 (1+1 lần với 1 ảnh), cấm gọi Pass 2 với 0 bằng chứng! Got: ${JSON.stringify(imgOnlyCalls)}`
+      );
+      assert.equal(res7a.preScoredCount, 0);
+      assert.equal(res7a.recoveredInSecondPassCount, 0);
+      assert.equal(res7a.textOnlyFallbackCount, 0);
+      assert.equal(res7a.skippedCount, 1);
+      assert.equal(res7a.skipReasons.aiErrorCount, 1);
+      assert.equal(res7a.skippedStudents.length, 1);
+      assert.equal(res7a.skippedStudents[0].studentId, imgOnlyTab.studentId);
+      assert.equal(res7a.skippedStudents[0].reason, "AI_ERROR");
+      assert.ok(
+        String(res7a.skippedStudents[0].errorSummary || "").includes("HTTP 503 (high_demand)") &&
+          String(res7a.skippedStudents[0].errorSummary || "").includes(
+            "heavy_image_no_fallback_evidence"
+          ),
+        `errorSummary phải nêu rõ 503 + thiếu bằng chứng sau khi bỏ ảnh nặng: ${res7a.skippedStudents[0].errorSummary}`
+      );
+      const tab7a = res7a.byTabName[imgOnlyTab.tabName];
+      assert.equal(tab7a.skippedReason, "AI_ERROR");
+      assert.deepEqual(tab7a.bgkQuestions, []);
+      for (const ann of Object.values(tab7a.criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+      assert.equal(
+        JSON.stringify({ warns7, skipped: res7a.skippedStudents, tab7a }).includes(
+          "SECRET_CANARY_IMG_ONLY_503"
+        ),
+        false,
+        "Không được rò rỉ bí mật trong log/skippedStudents ở nhánh ảnh đơn 2 MiB!"
+      );
+      assert.equal(
+        /Nguyễn Ảnh Nặng/i.test(warns7.join("\n")),
+        false,
+        "console.warn không được lộ tên học viên!"
+      );
+
+      // 7b. Mock AI returning empty `criteria: []` — Pass 1 AND Pass 2 (after Pass-1 503)
+      let emptyP1Calls = 0;
+      const res7bPass1 = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [codeCritTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 1,
+          recoveryMaxRetries: 1,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async () => {
+          emptyP1Calls += 1;
+          return {
+            criteria: [],
+            bgkQuestions: ["Hỏi: Câu hỏi giả lập? -> Gợi ý đáp án mong đợi: Không được tính đã chấm."],
+          };
+        },
+      });
+      assert.equal(emptyP1Calls, 1, "Pass 1 trả criteria: [] chỉ gọi 1 lần (không xếp vào Lượt 2)!");
+      assert.equal(res7bPass1.preScoredCount, 0);
+      assert.equal(res7bPass1.recoveredInSecondPassCount, 0);
+      assert.equal(res7bPass1.skippedCount, 1);
+      assert.equal(res7bPass1.skipReasons.aiErrorCount, 1);
+      assert.equal(res7bPass1.skippedStudents.length, 1);
+      assert.equal(res7bPass1.skippedStudents[0].studentId, codeCritTab.studentId);
+      assert.equal(res7bPass1.skippedStudents[0].reason, "AI_ERROR");
+      assert.equal(
+        res7bPass1.skippedStudents[0].errorSummary,
+        "no_valid_ai_criteria (empty_criteria)"
+      );
+      const tab7bP1 = res7bPass1.byTabName[codeCritTab.tabName];
+      assert.equal(tab7bP1.skippedReason, "AI_ERROR");
+      assert.deepEqual(tab7bP1.bgkQuestions, []);
+      for (const ann of Object.values(tab7bP1.criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+
+      let emptyP2Calls = 0;
+      const res7bPass2 = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [codeCritTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 0,
+          recoveryMaxRetries: 1,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async () => {
+          emptyP2Calls += 1;
+          if (emptyP2Calls === 1) {
+            throw new Error("[503 ] experiencing high demand");
+          }
+          return { criteria: [], bgkQuestions: [] };
+        },
+      });
+      assert.equal(emptyP2Calls, 2, "Pass 1 (503) + Pass 2 (criteria: []) = đúng 2 lần gọi!");
+      assert.equal(res7bPass2.preScoredCount, 0);
+      assert.equal(res7bPass2.recoveredInSecondPassCount, 0);
+      assert.equal(res7bPass2.textOnlyFallbackCount, 0);
+      assert.equal(res7bPass2.skippedCount, 1);
+      assert.equal(res7bPass2.skipReasons.aiErrorCount, 1);
+      assert.equal(res7bPass2.skippedStudents.length, 1);
+      assert.equal(res7bPass2.skippedStudents[0].studentId, codeCritTab.studentId);
+      assert.equal(res7bPass2.skippedStudents[0].reason, "AI_ERROR");
+      assert.equal(
+        res7bPass2.skippedStudents[0].errorSummary,
+        "no_valid_ai_criteria (empty_criteria)"
+      );
+      for (const ann of Object.values(res7bPass2.byTabName[codeCritTab.tabName].criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+
+      // 7c. Mock AI returning invalid/mismatched row numbers & invalid rating — Pass 1 AND Pass 2
+      let badRowsP1Calls = 0;
+      const res7cPass1 = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [codeCritTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 0,
+          recoveryMaxRetries: 0,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async ({ scorableCriteria }) => {
+          badRowsP1Calls += 1;
+          return {
+            criteria: [
+              { rowNumber: 999, rating: "Hoàn thành", evidenceNote: "Dòng không tồn tại." },
+              {
+                rowNumber: liveJudgeRow.rowNumber,
+                rating: "Chưa đạt",
+                evidenceNote: "Không được phép chấm dòng LIVE_JUDGE_ONLY.",
+              },
+              {
+                rowNumber: scorableCriteria[0].rowNumber,
+                rating: "INVALID_RATING_VALUE" as any,
+                evidenceNote: "Mức điểm không hợp lệ.",
+              },
+            ],
+            bgkQuestions: ["Hỏi: Không được lưu khi 0 tiêu chí hợp lệ? -> Đáp án: Đúng."],
+          };
+        },
+      });
+      assert.equal(badRowsP1Calls, 1);
+      assert.equal(res7cPass1.preScoredCount, 0);
+      assert.equal(res7cPass1.recoveredInSecondPassCount, 0);
+      assert.equal(res7cPass1.skippedCount, 1);
+      assert.equal(res7cPass1.skipReasons.aiErrorCount, 1);
+      assert.equal(res7cPass1.skippedStudents.length, 1);
+      assert.equal(
+        res7cPass1.skippedStudents[0].errorSummary,
+        "no_valid_ai_criteria (invalid_criteria_rows)"
+      );
+      const tab7cP1 = res7cPass1.byTabName[codeCritTab.tabName];
+      assert.equal(tab7cP1.skippedReason, "AI_ERROR");
+      assert.deepEqual(tab7cP1.bgkQuestions, []);
+      assert.equal(tab7cP1.criteriaByRow[liveJudgeRow.rowNumber].rating, "Tốt");
+      for (const ann of Object.values(tab7cP1.criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+
+      let badRowsP2Calls = 0;
+      const res7cPass2 = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [codeCritTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 0,
+          recoveryMaxRetries: 0,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async () => {
+          badRowsP2Calls += 1;
+          if (badRowsP2Calls === 1) {
+            throw new Error("[503 ] experiencing high demand");
+          }
+          return {
+            criteria: [
+              { rowNumber: 888, rating: "Chưa đạt", evidenceNote: "Lệch số dòng." },
+              { rowNumber: -1, rating: "Hoàn thành", evidenceNote: "Số dòng âm." },
+            ],
+            bgkQuestions: [],
+          };
+        },
+      });
+      assert.equal(badRowsP2Calls, 2);
+      assert.equal(res7cPass2.preScoredCount, 0);
+      assert.equal(res7cPass2.recoveredInSecondPassCount, 0);
+      assert.equal(res7cPass2.textOnlyFallbackCount, 0);
+      assert.equal(res7cPass2.skippedCount, 1);
+      assert.equal(res7cPass2.skipReasons.aiErrorCount, 1);
+      assert.equal(res7cPass2.skippedStudents.length, 1);
+      assert.equal(res7cPass2.skippedStudents[0].studentId, codeCritTab.studentId);
+      assert.equal(res7cPass2.skippedStudents[0].reason, "AI_ERROR");
+      assert.equal(
+        res7cPass2.skippedStudents[0].errorSummary,
+        "no_valid_ai_criteria (invalid_criteria_rows)"
+      );
+      for (const ann of Object.values(res7cPass2.byTabName[codeCritTab.tabName].criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+
+      // 7d. Positive check: visual-only student with 1 heavy (2 MiB) + 1 light (250 KB) image + Pass-1 503
+      //     keeps the 1 light image in Pass 2 and validly recovers when real criteria are scored.
+      const mixedImageCounts: number[] = [];
+      const res7d = await generateDemoSheetAiPreScoresForClass({
+        classId: p206ClassId,
+        studentTabs: [imgMixedTab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: p206Dir,
+        _testRetryOptions: {
+          maxRetries: 0,
+          recoveryMaxRetries: 0,
+          baseDelayMs: 5,
+          maxDelayMs: 10,
+          interStudentDelayMs: 0,
+          recoveryCooldownMs: 0,
+        },
+        _testAiScorerOverride: async ({ imagePartsCount, scorableCriteria }) => {
+          mixedImageCounts.push(imagePartsCount);
+          if (mixedImageCounts.length === 1) {
+            throw new Error("[503 ] experiencing high demand");
+          }
+          return {
+            criteria: [
+              {
+                rowNumber: scorableCriteria[0].rowNumber,
+                rating: "Hoàn thành",
+                evidenceNote: "Quan sát rõ kết cấu robot trong ảnh nhẹ.",
+              },
+            ],
+            bgkQuestions: [
+              "Hỏi: Cơ cấu di chuyển hoạt động ra sao? -> Gợi ý đáp án mong đợi: Truyền động bánh răng.",
+            ],
+          };
+        },
+      });
+      assert.deepEqual(mixedImageCounts, [2, 1]);
+      assert.equal(res7d.preScoredCount, 1);
+      assert.equal(res7d.recoveredInSecondPassCount, 1);
+      assert.equal(res7d.textOnlyFallbackCount, 0);
+      assert.equal(res7d.skippedCount, 0);
+      assert.deepEqual(res7d.skippedStudents, []);
+      assert.equal(
+        Object.values(res7d.byTabName[imgMixedTab.tabName].criteriaByRow).filter(
+          (a) => a.isAiScored
+        ).length,
+        1
+      );
+    } finally {
+      console.warn = origWarn7;
+    }
+    console.log("  -> PASS [D503-07].");
+
+    console.log("\n🎉 TẤT CẢ KIỂM THỬ v3.9.12 (D503-01 -> D503-07) ĐỀU PASS 100%!");
   } finally {
     process.off("unhandledRejection", onUnhandled);
     if (context) await context.close().catch(() => {});

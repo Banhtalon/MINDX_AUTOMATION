@@ -125,10 +125,25 @@ export default function DemoDayPage() {
 
   const loadSeqRef = useRef(0);
   const codeReqSeqRef = useRef(0);
+  const codeToolSeqRef = useRef(0);
+  const quickRefreshSeqRef = useRef(0);
+  const preflightSeqRef = useRef(0);
+  const prepGmSeqRef = useRef(0);
+  const portalSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const launchSeqRef = useRef(0);
   const activeClassIdRef = useRef<string>("");
   const lastPortalSubSigRef = useRef<string>("");
   const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearStatusPill = useCallback(() => {
+    if (pillTimerRef.current) {
+      clearTimeout(pillTimerRef.current);
+      pillTimerRef.current = null;
+    }
+    setStatusPill(null);
+  }, []);
 
   const showPill = useCallback(
     (text: string, tone: DemoStatusPill["tone"] = "success") => {
@@ -137,6 +152,7 @@ export default function DemoDayPage() {
         clearTimeout(pillTimerRef.current);
       }
       pillTimerRef.current = setTimeout(() => {
+        pillTimerRef.current = null;
         setStatusPill(null);
       }, 2800);
     },
@@ -168,10 +184,17 @@ export default function DemoDayPage() {
           querySuffix ? `/api/demo-day/state?${querySuffix}` : "/api/demo-day/state"
         );
         const json = await res.json();
-        if (reqId !== loadSeqRef.current) return;
         const normalizedReq = String(requestedClassId || "")
           .trim()
           .toUpperCase();
+        if (
+          reqId !== loadSeqRef.current ||
+          (normalizedReq &&
+            activeClassIdRef.current &&
+            activeClassIdRef.current !== normalizedReq)
+        ) {
+          return;
+        }
         if (
           res.status === 404 &&
           allowSyncOnNotFound &&
@@ -253,7 +276,9 @@ export default function DemoDayPage() {
               if (!syncJson.alreadySynced || (syncJson.studentsCount ?? 0) > 0) {
                 setIsAutoSyncing(false);
                 await loadState(resolvedCode, false, false);
-                showPill("✓ Đã đồng bộ lớp", "success");
+                if (activeClassIdRef.current === resolvedCode) {
+                  showPill("✓ Đã đồng bộ lớp", "success");
+                }
                 return;
               }
             } else if (syncJson?.error) {
@@ -316,7 +341,16 @@ export default function DemoDayPage() {
       successPillText?: string,
       successTone: DemoStatusPill["tone"] = "success"
     ): Promise<boolean> => {
-      if (!data?.classId) return false;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId) return false;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return false;
+      }
+      activeClassIdRef.current = targetClassId;
+      const reqSeq = ++saveSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === saveSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setIsSaving(true);
       setErrorBanner(null);
       try {
@@ -324,12 +358,13 @@ export default function DemoDayPage() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            classId: data.classId,
-            ...(data.rowVer > 0 ? { expectedRowVer: data.rowVer } : {}),
+            classId: targetClassId,
+            ...(data && data.rowVer > 0 ? { expectedRowVer: data.rowVer } : {}),
             ...payload,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return false;
         if (json?.data) {
           setData(json.data as DemoDayClassStateResponse);
         }
@@ -347,12 +382,15 @@ export default function DemoDayPage() {
         }
         return true;
       } catch (err: unknown) {
+        if (!isStillCurrent()) return false;
         setErrorBanner(
           err instanceof Error ? err.message : "Lỗi kết nối khi lưu."
         );
         return false;
       } finally {
-        setIsSaving(false);
+        if (isStillCurrent()) {
+          setIsSaving(false);
+        }
       }
     },
     [data, showPill]
@@ -391,21 +429,48 @@ export default function DemoDayPage() {
 
   const handleClassChange = useCallback(
     async (nextClassId: string) => {
-      if (!nextClassId) return;
+      const normalizedNext = String(nextClassId || "").trim().toUpperCase();
+      if (!normalizedNext) return;
+
+      // Immediately invalidate all in-flight class-scoped async requests
+      loadSeqRef.current += 1;
+      quickRefreshSeqRef.current += 1;
+      preflightSeqRef.current += 1;
+      prepGmSeqRef.current += 1;
+      portalSeqRef.current += 1;
+      saveSeqRef.current += 1;
+      launchSeqRef.current += 1;
+      codeReqSeqRef.current += 1;
+      codeToolSeqRef.current += 1;
+
+      activeClassIdRef.current = normalizedNext;
+      lastPortalSubSigRef.current = "";
+
       setWheelOpen(false);
       setPptxModal((prev) => ({ ...prev, isOpen: false }));
       setGalleryModal((prev) => ({ ...prev, isOpen: false }));
       setCodeModal((prev) => ({ ...prev, isOpen: false }));
       setPreflightReport(null);
       setPreflightOpen(false);
-      activeClassIdRef.current = nextClassId.trim().toUpperCase();
-      lastPortalSubSigRef.current = "";
+      setPreflightBusy(null);
+      setPreppingGm(false);
+      setRefreshingStudentId(null);
+      setPortalStatus(null);
+      setPortalBusy(false);
+      setIsAutoSyncing(false);
+      setIsSaving(false);
+      setLaunchingAction(null);
+      setOpeningCodeTool(null);
+      setErrorBanner(null);
+      clearStatusPill();
+
       if ((data?.activeProcessCount || 0) > 0) {
         await callStopProcesses();
+        if (activeClassIdRef.current !== normalizedNext) return;
       }
-      await loadState(nextClassId, false, true);
+      await loadState(normalizedNext, false, true);
     },
-    [callStopProcesses, data?.activeProcessCount, loadState]
+    [callStopProcesses, clearStatusPill, data?.activeProcessCount, loadState]
   );
 
   const handleClassesRefreshed = useCallback(
@@ -546,7 +611,12 @@ export default function DemoDayPage() {
 
   const handleOpenSlide = useCallback(
     async (student: DemoDayStudentItem) => {
-      if (!data?.classId || student.slide.kind === "MISSING") return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || student.slide.kind === "MISSING") return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
       setErrorBanner(null);
 
       // Direct local PDF preview URL when already staged
@@ -564,6 +634,10 @@ export default function DemoDayPage() {
         return;
       }
 
+      const reqSeq = ++launchSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === launchSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setLaunchingAction("SLIDE");
       try {
         const res = await fetch("/api/demo-day/launch", {
@@ -571,12 +645,13 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "OPEN_SLIDE",
-            classId: data.classId,
+            classId: targetClassId,
             studentId: student.studentId,
             relPath: student.slide.relPath,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success) {
           setErrorBanner(json?.error || "Không thể mở Slide.");
           showPill("✕ Lỗi mở Slide", "error");
@@ -612,12 +687,13 @@ export default function DemoDayPage() {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 action: "GET_PPTX_SLIDES",
-                classId: data.classId,
+                classId: targetClassId,
                 studentId: student.studentId,
                 relPath: student.slide.relPath,
               }),
             });
-            const slideJson = await slideRes.json();
+            const slideJson = await slideRes.json().catch(() => null);
+            if (!isStillCurrent()) return;
             if (!slideRes.ok || !slideJson?.success || !slideJson?.payload) {
               setPptxModal((prev) => ({
                 ...prev,
@@ -633,6 +709,7 @@ export default function DemoDayPage() {
               error: null,
             }));
           } catch (slideErr: unknown) {
+            if (!isStillCurrent()) return;
             setPptxModal((prev) => ({
               ...prev,
               loading: false,
@@ -650,11 +727,14 @@ export default function DemoDayPage() {
         }
         showPill(json.message || "✓ Đã mở Slide", "success");
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error ? err.message : "Lỗi kết nối khi mở Slide."
         );
       } finally {
-        setLaunchingAction(null);
+        if (isStillCurrent()) {
+          setLaunchingAction(null);
+        }
       }
     },
     [data?.classId, openExternalTab, showPill]
@@ -679,8 +759,16 @@ export default function DemoDayPage() {
 
   const handleOpenCode = useCallback(
     async (student: DemoDayStudentItem) => {
-      if (!data?.classId) return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId) return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
       const reqSeq = ++codeReqSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === codeReqSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setErrorBanner(null);
       setLaunchingAction("CODE");
       setCodeModal({
@@ -698,12 +786,12 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "GET_PROJECT_CODE",
-            classId: data.classId,
+            classId: targetClassId,
             studentId: student.studentId,
           }),
         });
-        const json = await res.json();
-        if (reqSeq !== codeReqSeqRef.current) return;
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success || !json?.payload) {
           setCodeModal((prev) => ({
             ...prev,
@@ -719,7 +807,7 @@ export default function DemoDayPage() {
           payload: json.payload as DemoProjectCodePayload,
         }));
       } catch (err: unknown) {
-        if (reqSeq !== codeReqSeqRef.current) return;
+        if (!isStillCurrent()) return;
         setCodeModal((prev) => ({
           ...prev,
           loading: false,
@@ -727,7 +815,7 @@ export default function DemoDayPage() {
             err instanceof Error ? err.message : "Lỗi kết nối khi đọc mã nguồn.",
         }));
       } finally {
-        if (reqSeq === codeReqSeqRef.current) {
+        if (isStillCurrent()) {
           setLaunchingAction(null);
         }
       }
@@ -740,7 +828,16 @@ export default function DemoDayPage() {
       toolKey: "VSCODE" | "GM_IDE" | "FOLDER",
       action: "OPEN_CODE_VSCODE" | "LAUNCH_GAMEMAKER_IDE" | "OPEN_STUDENT_FOLDER"
     ) => {
-      if (!data?.classId || !codeModal.studentId) return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || !codeModal.studentId) return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
+      const reqSeq = ++codeToolSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === codeToolSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setOpeningCodeTool(toolKey);
       setErrorBanner(null);
       try {
@@ -749,11 +846,12 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action,
-            classId: data.classId,
+            classId: targetClassId,
             studentId: codeModal.studentId,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success) {
           setErrorBanner(json?.error || "Không thể mở công cụ xem code.");
           showPill("✕ Lỗi mở công cụ", "error");
@@ -761,11 +859,14 @@ export default function DemoDayPage() {
         }
         showPill(json.message || "✓ Đã mở", "success");
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error ? err.message : "Lỗi kết nối khi mở công cụ xem code."
         );
       } finally {
-        setOpeningCodeTool(null);
+        if (isStillCurrent()) {
+          setOpeningCodeTool(null);
+        }
       }
     },
     [codeModal.studentId, data?.classId, showPill]
@@ -793,6 +894,14 @@ export default function DemoDayPage() {
     async (targetClassId: string, knownVersion?: number) => {
       const normTarget = String(targetClassId || "").trim().toUpperCase();
       if (!normTarget) return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== normTarget) {
+        return;
+      }
+      const reqSeq = ++portalSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === portalSeqRef.current &&
+        (!activeClassIdRef.current || activeClassIdRef.current === normTarget);
+
       try {
         const qs = new URLSearchParams({
           classId: normTarget,
@@ -802,8 +911,8 @@ export default function DemoDayPage() {
           qs.set("knownStateVersion", String(knownVersion));
         }
         const res = await fetch(`/api/spck/student-portal?${qs.toString()}`);
-        const json = await res.json();
-        if (activeClassIdRef.current && activeClassIdRef.current !== normTarget) {
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) {
           return;
         }
         if (!res.ok || !json?.success || !json?.portalStatus) return;
@@ -839,9 +948,11 @@ export default function DemoDayPage() {
           subSig !== lastPortalSubSigRef.current
         ) {
           lastPortalSubSigRef.current = subSig;
-          if (!activeClassIdRef.current || activeClassIdRef.current === normTarget) {
+          if (isStillCurrent()) {
             await loadState(normTarget, false, false);
-            showPill("📥 Đã nhận bài nộp mới!", "success");
+            if (isStillCurrent()) {
+              showPill("📥 Đã nhận bài nộp mới!", "success");
+            }
           }
         } else if (knownVersion === undefined) {
           lastPortalSubSigRef.current = subSig;
@@ -854,11 +965,20 @@ export default function DemoDayPage() {
   );
 
   const handleTogglePortal = useCallback(async () => {
-    if (!data?.classId) return;
+    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+    if (!targetClassId) return;
+    if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+      return;
+    }
+    activeClassIdRef.current = targetClassId;
+    const reqSeq = ++portalSeqRef.current;
+    const isStillCurrent = () =>
+      reqSeq === portalSeqRef.current && activeClassIdRef.current === targetClassId;
+
     const isRunningForClass = Boolean(
       portalStatus?.isRunning &&
         (!portalStatus.classId ||
-          portalStatus.classId.toUpperCase() === data.classId.toUpperCase())
+          portalStatus.classId.toUpperCase() === targetClassId)
     );
     setPortalBusy(true);
     setErrorBanner(null);
@@ -868,17 +988,18 @@ export default function DemoDayPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           isRunningForClass
-            ? { action: "stop", classId: data.classId, sessionNumber: 14 }
+            ? { action: "stop", classId: targetClassId, sessionNumber: 14 }
             : {
                 action: "start",
-                classId: data.classId,
+                classId: targetClassId,
                 sessionNumber: 14,
                 autoUploadDrive: false,
                 requireTeacherConfirmation: false,
               }
         ),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
+      if (!isStillCurrent()) return;
       if (!res.ok || !json?.success || !json?.portalStatus) {
         setErrorBanner(json?.error || "Không thể bật/tắt Cổng Thu Bài Học Sinh.");
         showPill("✕ Lỗi cổng thu bài", "error");
@@ -903,17 +1024,30 @@ export default function DemoDayPage() {
         isRunningForClass ? "warning" : "success"
       );
     } catch (err: unknown) {
+      if (!isStillCurrent()) return;
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi mở Cổng Thu Bài."
       );
     } finally {
-      setPortalBusy(false);
+      if (isStillCurrent()) {
+        setPortalBusy(false);
+      }
     }
   }, [computePortalSubmissionsSig, data?.classId, portalStatus, showPill]);
 
   const handleQuickRefreshStudent = useCallback(
     async (studentId: string) => {
-      if (!data?.classId || !studentId) return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || !studentId) return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
+      const reqSeq = ++quickRefreshSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === quickRefreshSeqRef.current &&
+        activeClassIdRef.current === targetClassId;
+
       setRefreshingStudentId(studentId);
       setErrorBanner(null);
       try {
@@ -922,14 +1056,21 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "QUICK_REFRESH_STUDENT",
-            classId: data.classId,
+            classId: targetClassId,
             studentId,
             syncGxGames: true,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return;
+
         if (json?.updatedState) {
-          setData(json.updatedState as DemoDayClassStateResponse);
+          const returnedClassId = String(json.updatedState.classId || "")
+            .trim()
+            .toUpperCase();
+          if (!returnedClassId || returnedClassId === targetClassId) {
+            setData(json.updatedState as DemoDayClassStateResponse);
+          }
         }
         if (!res.ok || !json?.success) {
           setErrorBanner(
@@ -944,13 +1085,16 @@ export default function DemoDayPage() {
           showPill(json.message || "✓ Đã cập nhật xong", "success");
         }
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error
             ? err.message
             : "Lỗi kết nối khi cập nhật bài học sinh."
         );
       } finally {
-        setRefreshingStudentId(null);
+        if (isStillCurrent()) {
+          setRefreshingStudentId(null);
+        }
       }
     },
     [data?.classId, showPill]
@@ -987,7 +1131,12 @@ export default function DemoDayPage() {
 
   const handleRunProduct = useCallback(
     async (student: DemoDayStudentItem, isTest = false) => {
-      if (!data?.classId || student.product.kind === "MISSING") return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || student.product.kind === "MISSING") return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
       setErrorBanner(null);
 
       if (student.product.kind === "ROBOTICS_GALLERY") {
@@ -1002,6 +1151,10 @@ export default function DemoDayPage() {
         return;
       }
 
+      const reqSeq = ++launchSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === launchSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setLaunchingAction("PRODUCT");
       try {
         const res = await fetch("/api/demo-day/launch", {
@@ -1009,12 +1162,12 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: isTest ? "TEST_PRODUCT" : "LAUNCH_PRODUCT",
-            classId: data.classId,
+            classId: targetClassId,
             studentId: student.studentId,
             relPath: student.product.relPath,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
         if (typeof json?.activeProcessCount === "number") {
           setData((prev) =>
             prev
@@ -1022,6 +1175,7 @@ export default function DemoDayPage() {
               : prev
           );
         }
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success) {
           setErrorBanner(json?.error || "Không thể chạy sản phẩm.");
           showPill("✕ Lỗi chạy SP", "error");
@@ -1037,11 +1191,14 @@ export default function DemoDayPage() {
           "primary"
         );
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error ? err.message : "Lỗi kết nối khi chạy sản phẩm."
         );
       } finally {
-        setLaunchingAction(null);
+        if (isStillCurrent()) {
+          setLaunchingAction(null);
+        }
       }
     },
     [data?.classId, handleOpenGallery, openExternalTab, showPill]
@@ -1050,7 +1207,12 @@ export default function DemoDayPage() {
   const handleRunLocalProduct = useCallback(
     async (student: DemoDayStudentItem, isTest = false) => {
       const localProd = student.localFallbackProduct;
-      if (!data?.classId || !localProd || localProd.kind === "MISSING") return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || !localProd || localProd.kind === "MISSING") return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
       setErrorBanner(null);
 
       const directUrl = localProd.previewUrl || localProd.url;
@@ -1060,6 +1222,10 @@ export default function DemoDayPage() {
         return;
       }
 
+      const reqSeq = ++launchSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === launchSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setLaunchingAction("LOCAL");
       try {
         const res = await fetch("/api/demo-day/launch", {
@@ -1067,12 +1233,12 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "LAUNCH_LOCAL_PRODUCT",
-            classId: data.classId,
+            classId: targetClassId,
             studentId: student.studentId,
             ...(localProd.relPath ? { relPath: localProd.relPath } : {}),
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
         if (typeof json?.activeProcessCount === "number") {
           setData((prev) =>
             prev
@@ -1080,6 +1246,7 @@ export default function DemoDayPage() {
               : prev
           );
         }
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success) {
           setErrorBanner(json?.error || "Không thể chạy bản từ máy.");
           showPill("✕ Lỗi chạy máy", "error");
@@ -1094,13 +1261,16 @@ export default function DemoDayPage() {
           "primary"
         );
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error
             ? err.message
             : "Lỗi kết nối khi chạy bản từ máy."
         );
       } finally {
-        setLaunchingAction(null);
+        if (isStillCurrent()) {
+          setLaunchingAction(null);
+        }
       }
     },
     [data?.classId, openExternalTab, showPill]
@@ -1178,7 +1348,16 @@ export default function DemoDayPage() {
   );
 
   const handlePrepGameMakerAll = useCallback(async () => {
-    if (!data?.classId) return;
+    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+    if (!targetClassId) return;
+    if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+      return;
+    }
+    activeClassIdRef.current = targetClassId;
+    const reqSeq = ++prepGmSeqRef.current;
+    const isStillCurrent = () =>
+      reqSeq === prepGmSeqRef.current && activeClassIdRef.current === targetClassId;
+
     setPreppingGm(true);
     setErrorBanner(null);
     try {
@@ -1187,10 +1366,11 @@ export default function DemoDayPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "PREP_GAMEMAKER_CLASS",
-          classId: data.classId,
+          classId: targetClassId,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
+      if (!isStillCurrent()) return;
       if (!res.ok) {
         setErrorBanner(json?.error || "Không giải nén được dự án GameMaker.");
         showPill("✕ Lỗi giải nén", "error");
@@ -1200,7 +1380,8 @@ export default function DemoDayPage() {
       const hasErrors = formattedErrors.length > 0;
       const isPartialFailure = !json?.success || hasErrors;
       if (Number(json?.stagedCount || 0) > 0) {
-        await loadState(data.classId, false, false);
+        await loadState(targetClassId, false, false);
+        if (!isStillCurrent()) return;
       }
       if (hasErrors) {
         setErrorBanner(formattedErrors.join(" | "));
@@ -1214,16 +1395,28 @@ export default function DemoDayPage() {
         isPartialFailure ? "warning" : "success"
       );
     } catch (err: unknown) {
+      if (!isStillCurrent()) return;
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi giải nén GameMaker."
       );
     } finally {
-      setPreppingGm(false);
+      if (isStillCurrent()) {
+        setPreppingGm(false);
+      }
     }
   }, [data?.classId, loadState, showPill]);
 
   const handlePreflightCheck = useCallback(async () => {
-    if (!data?.classId) return;
+    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+    if (!targetClassId) return;
+    if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+      return;
+    }
+    activeClassIdRef.current = targetClassId;
+    const reqSeq = ++preflightSeqRef.current;
+    const isStillCurrent = () =>
+      reqSeq === preflightSeqRef.current && activeClassIdRef.current === targetClassId;
+
     setPreflightBusy("check");
     setErrorBanner(null);
     try {
@@ -1232,10 +1425,11 @@ export default function DemoDayPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "CHECK_CLASS",
-          classId: data.classId,
+          classId: targetClassId,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
+      if (!isStillCurrent()) return;
       if (!res.ok || !json?.success) {
         setErrorBanner(json?.error || "Không thể kiểm tra lớp.");
         showPill("✕ Lỗi kiểm tra", "error");
@@ -1260,16 +1454,28 @@ export default function DemoDayPage() {
         report.students.some((s) => !s.ready || s.syntaxErrorsCount > 0);
       showPill(report.message, hasIssues ? "warning" : "success");
     } catch (err: unknown) {
+      if (!isStillCurrent()) return;
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi kiểm tra lớp."
       );
     } finally {
-      setPreflightBusy(null);
+      if (isStillCurrent()) {
+        setPreflightBusy(null);
+      }
     }
   }, [data?.classId, showPill]);
 
   const handlePreflightPrep = useCallback(async () => {
-    if (!data?.classId) return;
+    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+    if (!targetClassId) return;
+    if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+      return;
+    }
+    activeClassIdRef.current = targetClassId;
+    const reqSeq = ++preflightSeqRef.current;
+    const isStillCurrent = () =>
+      reqSeq === preflightSeqRef.current && activeClassIdRef.current === targetClassId;
+
     setPreflightBusy("prep");
     setErrorBanner(null);
     try {
@@ -1278,10 +1484,11 @@ export default function DemoDayPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "PREP_CLASS_ALL",
-          classId: data.classId,
+          classId: targetClassId,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
+      if (!isStillCurrent()) return;
       if (!res.ok) {
         setErrorBanner(json?.error || "Không thể chuẩn bị dữ liệu cả lớp.");
         showPill("✕ Lỗi chuẩn bị", "error");
@@ -1290,7 +1497,8 @@ export default function DemoDayPage() {
       const formattedErrors = formatBatchErrorItems(json?.errors);
       const hasErrors = formattedErrors.length > 0;
       const isPartialOrStopped = !json?.success || hasErrors;
-      await loadState(data.classId, false, false);
+      await loadState(targetClassId, false, false);
+      if (!isStillCurrent()) return;
       if (hasErrors) {
         setErrorBanner(formattedErrors.join(" | "));
       } else if (!json?.success) {
@@ -1304,17 +1512,29 @@ export default function DemoDayPage() {
         isPartialOrStopped ? "warning" : "success"
       );
     } catch (err: unknown) {
+      if (!isStillCurrent()) return;
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi chuẩn bị lớp."
       );
     } finally {
-      setPreflightBusy(null);
+      if (isStillCurrent()) {
+        setPreflightBusy(null);
+      }
     }
   }, [data?.classId, loadState, showPill]);
 
   const handleInstallPythonDeps = useCallback(
     async (packages: string[]) => {
-      if (!data?.classId || packages.length === 0) return;
+      const targetClassId = String(data?.classId || "").trim().toUpperCase();
+      if (!targetClassId || packages.length === 0) return;
+      if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
+        return;
+      }
+      activeClassIdRef.current = targetClassId;
+      const reqSeq = ++preflightSeqRef.current;
+      const isStillCurrent = () =>
+        reqSeq === preflightSeqRef.current && activeClassIdRef.current === targetClassId;
+
       setPreflightBusy("install");
       setErrorBanner(null);
       try {
@@ -1323,11 +1543,12 @@ export default function DemoDayPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "INSTALL_PYTHON_DEPS",
-            classId: data.classId,
+            classId: targetClassId,
             packages,
           }),
         });
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!isStillCurrent()) return;
         if (!res.ok || !json?.success) {
           setErrorBanner(json?.error || "Không thể cài thư viện Python.");
           showPill("✕ Lỗi cài gói", "error");
@@ -1335,6 +1556,7 @@ export default function DemoDayPage() {
         }
         showPill(json.message || "✓ Đã cài thư viện", "success");
       } catch (err: unknown) {
+        if (!isStillCurrent()) return;
         setErrorBanner(
           err instanceof Error
             ? err.message
@@ -1342,10 +1564,14 @@ export default function DemoDayPage() {
         );
         return;
       } finally {
-        setPreflightBusy(null);
+        if (isStillCurrent()) {
+          setPreflightBusy(null);
+        }
       }
       // Re-run class check so missing package list refreshes cleanly
-      await handlePreflightCheck();
+      if (isStillCurrent()) {
+        await handlePreflightCheck();
+      }
     },
     [data?.classId, handlePreflightCheck, showPill]
   );

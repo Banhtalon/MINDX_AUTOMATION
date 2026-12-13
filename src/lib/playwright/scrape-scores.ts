@@ -73,6 +73,8 @@ export interface PracticeTaskSubmissionSummary {
   attachments: string[];
   teacherNote: string;
   submittedAt: string;
+  submittedCount?: number | null;
+  rawLmsStatus?: string;
 }
 
 export interface StudentScoreCell {
@@ -90,6 +92,8 @@ export interface StudentScoreCell {
   practiceTasks?: PracticeTaskSubmissionSummary[];
   teacherNote?: string;
   submittedAt?: string;
+  submittedCount?: number | null;
+  rawLmsStatus?: string;
   gradedCountText?: string; // e.g., "1/1", "1/2", "2/2" or "0/1"
   rawText: string;
 }
@@ -1641,6 +1645,12 @@ export class ScoreScraper {
                 const catStr = String(pSub.category || "").trim().toUpperCase() || `PRACTICE_TASK${pIdx + 1}`;
                 const catNumMatch = catStr.match(/(\d+)$/);
                 const taskIndex = catNumMatch ? parseInt(catNumMatch[1], 10) : pIdx + 1;
+                const rawSubmittedCount =
+                  typeof pSub.submittedCount === "number" &&
+                  Number.isInteger(pSub.submittedCount) &&
+                  pSub.submittedCount >= 0
+                    ? pSub.submittedCount
+                    : null;
                 practiceTasks.push({
                   submissionId: String(pSub.id),
                   category: catStr,
@@ -1650,9 +1660,21 @@ export class ScoreScraper {
                   attachments: taskAttachments,
                   teacherNote: taskNote,
                   submittedAt: String(pSub.submittedAt || ""),
+                  ...(rawSubmittedCount !== null ? { submittedCount: rawSubmittedCount } : {}),
+                  ...(pStatus ? { rawLmsStatus: pStatus } : {}),
                 });
               }
             }
+
+            const primarySubmittedCount =
+              typeof practiceSub?.submittedCount === "number" &&
+              Number.isInteger(practiceSub.submittedCount) &&
+              practiceSub.submittedCount >= 0
+                ? practiceSub.submittedCount
+                : null;
+            const primaryRawLmsStatus = practiceSub?.status
+              ? String(practiceSub.status).trim().toUpperCase()
+              : "";
 
             const cell: StudentScoreCell = {
               columnId: col.columnId,
@@ -1669,6 +1691,8 @@ export class ScoreScraper {
               ...(practiceTasks.length > 0 ? { practiceTasks } : {}),
               teacherNote: mergedNotes.join("\n"),
               submittedAt: practiceSub?.submittedAt || "",
+              ...(primarySubmittedCount !== null ? { submittedCount: primarySubmittedCount } : {}),
+              ...(primaryRawLmsStatus ? { rawLmsStatus: primaryRawLmsStatus } : {}),
               gradedCountText,
               rawText,
             };

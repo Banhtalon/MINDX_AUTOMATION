@@ -559,7 +559,10 @@ async function main() {
     "../src/lib/demo-day/demo-day-launcher"
   );
   const {
+    GM_WASM_CACHE_ROOT,
     buildOrGetGameMakerLocalWasm,
+    computeGameMakerSourceFingerprint,
+    computeGameMakerWasmCacheKey,
     getCachedGameMakerWasmDir,
   } = await import("../src/lib/demo-day/demo-gm-local-runner");
   const {
@@ -1040,6 +1043,298 @@ async function main() {
       );
       assert.equal(sha256File(gmStu1YyzPath), origYyzHash);
       console.log("   ✅ [SD-01] PASSED (chế độ không có Igor.exe)!");
+    }
+
+    // =========================================================================
+    // [SD-01b] P2-02: `.yyp` Project-Tree Fingerprinting & Cache Invalidation
+    // (Editing ONLY Step_0.gml with same byte length & same mtime, OR editing
+    //  ONLY a sprite PNG invalidates WASM cache; temp/cache dirs & symlinks skipped)
+    // =========================================================================
+    console.log(
+      "\n[SD-01b] Kiểm tra P2-02: sửa Step_0.gml (cùng dung lượng/mtime) hoặc sprite trong dự án .yyp phải hủy cache WASM..."
+    );
+    {
+      const yypStuDir = path.join(gmClassDir, "YypCacheTestStudent");
+      const yypProjDir = path.join(yypStuDir, "MyYypGame");
+      fs.mkdirSync(yypProjDir, { recursive: true });
+
+      if (toolchain.installed && scaffoldRes.isRealScaffold) {
+        new AdmZip(gmStu1YyzPath).extractAllTo(yypProjDir, true);
+      } else {
+        fs.writeFileSync(
+          path.join(yypProjDir, "ShowdownGmTest.yyp"),
+          JSON.stringify({ name: "ShowdownGmTest", resources: [] }),
+          "utf8"
+        );
+      }
+
+      const yypName = fs
+        .readdirSync(yypProjDir)
+        .find((f) => f.toLowerCase().endsWith(".yyp"));
+      assert.ok(yypName, "[SD-01b] Phải có tệp .yyp trong thư mục dự án thử nghiệm");
+      const yypFilePath = path.join(yypProjDir, yypName);
+      const yypRelPath = `MyYypGame/${yypName}`;
+
+      // Add a GML script + sprite PNG + ignored non-source temp/cache directories
+      const stepGmlPath = path.join(yypProjDir, "objects", "Obj_player", "Step_0.gml");
+      const spritePngPath = path.join(yypProjDir, "sprites", "spr_hero", "hero.png");
+      fs.mkdirSync(path.dirname(stepGmlPath), { recursive: true });
+      fs.mkdirSync(path.dirname(spritePngPath), { recursive: true });
+      fs.writeFileSync(stepGmlPath, "x += 4;\n", "utf8");
+      fs.writeFileSync(spritePngPath, VALID_1X1_PNG);
+
+      // Non-source temp/cache/VCS directories that MUST be skipped by fingerprinting
+      for (const [relIgnored, body] of [
+        [".git/HEAD", "ref: refs/heads/main\n"],
+        ["node_modules/fake-pkg/index.js", "module.exports = 1;\n"],
+        ["__MACOSX/._ShowdownGmTest.yyp", "apple-junk"],
+        ["cache/igor_temp.bin", "cache-v1"],
+      ] as const) {
+        const p = path.join(yypProjDir, ...relIgnored.split("/"));
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, body, "utf8");
+      }
+
+      const seedCacheForCurrentYyp = (studentId: string) => {
+        const realYyp = fs.realpathSync(yypFilePath);
+        const st = fs.statSync(realYyp);
+        const fp = computeGameMakerSourceFingerprint(realYyp);
+        const key = computeGameMakerWasmCacheKey(gmClassId, studentId, realYyp, fp.fingerprint);
+        const dir = path.join(GM_WASM_CACHE_ROOT, key);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "index.html"), "<html><body>wasm</body></html>", "utf8");
+        fs.writeFileSync(
+          path.join(dir, ".ready.json"),
+          JSON.stringify({
+            sourcePath: realYyp,
+            sourceKind: fp.kind,
+            sourceFingerprint: fp.fingerprint,
+            fileCount: fp.fileCount,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            patchedSoundsCount: 0,
+            compiledAt: new Date().toISOString(),
+          }),
+          "utf8"
+        );
+        createdTempArtifactDirs.push(dir);
+        return { fp, dir: fs.realpathSync(dir), readyPath: path.join(dir, ".ready.json") };
+      };
+
+      const yypStudentId = "STU_GM_YYP_CACHE";
+      const seeded1 = seedCacheForCurrentYyp(yypStudentId);
+      assert.equal(seeded1.fp.kind, "yyp");
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        seeded1.dir,
+        "[SD-01b] Cache .yyp ban đầu phải HIT"
+      );
+
+      // Modifying non-source temp/cache/VCS dirs AND symlink/junction target MUST NOT invalidate cache
+      fs.writeFileSync(path.join(yypProjDir, "cache", "igor_temp.bin"), "cache-v2-changed", "utf8");
+      fs.writeFileSync(path.join(yypProjDir, ".git", "HEAD"), "ref: refs/heads/dev\n", "utf8");
+      fs.writeFileSync(
+        path.join(yypProjDir, "node_modules", "fake-pkg", "index.js"),
+        "module.exports = 999;\n",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(yypProjDir, "__MACOSX", "._ShowdownGmTest.yyp"),
+        "apple-junk-v2",
+        "utf8"
+      );
+      const outsideProbeFile = path.join(outsideSecretDir, "outside_secret.txt");
+      fs.writeFileSync(outsideProbeFile, "SECRET_V1", "utf8");
+      const junctionPath = path.join(yypProjDir, "evil_junction");
+      let createdJunction = false;
+      try {
+        fs.symlinkSync(outsideSecretDir, junctionPath, "junction");
+        createdJunction = true;
+      } catch {
+        // Skip junction check only if OS forbids symlinks/junctions
+      }
+      try {
+        if (createdJunction) {
+          fs.writeFileSync(outsideProbeFile, "SECRET_V2_MUTATED", "utf8");
+        }
+        assert.equal(
+          getCachedGameMakerWasmDir({
+            classId: gmClassId,
+            studentId: yypStudentId,
+            studentRootDir: yypStuDir,
+            relPath: yypRelPath,
+          }),
+          seeded1.dir,
+          "[SD-01b] Sửa cache/.git/node_modules/__MACOSX hoặc đích junction tuyệt đối không được làm thay đổi fingerprint"
+        );
+      } finally {
+        if (createdJunction) {
+          fs.rmSync(junctionPath, { recursive: true, force: true });
+        }
+      }
+
+      // Edit ONLY Step_0.gml with EXACT SAME byte size ("x += 4;\n" -> "x += 9;\n")
+      // AND restore exact mtime on BOTH Step_0.gml and the .yyp file!
+      const origYypStat = fs.statSync(yypFilePath);
+      const origStepStat = fs.statSync(stepGmlPath);
+      fs.writeFileSync(stepGmlPath, "x += 9;\n", "utf8");
+      fs.utimesSync(stepGmlPath, origStepStat.atime, origStepStat.mtime);
+      fs.utimesSync(yypFilePath, origYypStat.atime, origYypStat.mtime);
+
+      assert.equal(fs.statSync(stepGmlPath).size, origStepStat.size, "[SD-01b] Step_0.gml phải giữ nguyên đúng byte size");
+      assert.equal(fs.statSync(yypFilePath).size, origYypStat.size, "[SD-01b] .yyp phải giữ nguyên size");
+      assert.equal(fs.statSync(yypFilePath).mtimeMs, origYypStat.mtimeMs, "[SD-01b] .yyp phải giữ nguyên mtimeMs");
+
+      const fpAfterGmlEdit = computeGameMakerSourceFingerprint(yypFilePath);
+      assert.notEqual(
+        fpAfterGmlEdit.fingerprint,
+        seeded1.fp.fingerprint,
+        "[SD-01b] Sửa Step_0.gml (dù cùng độ dài & cùng mtime) phải đổi project-tree fingerprint"
+      );
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        null,
+        "[SD-01b] Cache cũ PHẢI bị hủy ngay sau khi sửa Step_0.gml"
+      );
+
+      // Re-seed cache after GML edit -> verify HIT -> then edit ONLY sprite PNG (exact same byte size & mtime)
+      const seeded2 = seedCacheForCurrentYyp(yypStudentId);
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        seeded2.dir,
+        "[SD-01b] Cache sau khi cập nhật GML phải HIT"
+      );
+
+      const origSpriteStat = fs.statSync(spritePngPath);
+      const mutatedSpriteBuf = Buffer.from(VALID_1X1_PNG);
+      mutatedSpriteBuf[mutatedSpriteBuf.length - 1] ^= 0xff;
+      fs.writeFileSync(spritePngPath, mutatedSpriteBuf);
+      fs.utimesSync(spritePngPath, origSpriteStat.atime, origSpriteStat.mtime);
+      fs.utimesSync(yypFilePath, origYypStat.atime, origYypStat.mtime);
+
+      assert.equal(fs.statSync(spritePngPath).size, origSpriteStat.size, "[SD-01b] Sprite PNG phải giữ nguyên byte size");
+      assert.equal(fs.statSync(yypFilePath).mtimeMs, origYypStat.mtimeMs, "[SD-01b] .yyp phải giữ nguyên mtimeMs");
+
+      const fpAfterSpriteEdit = computeGameMakerSourceFingerprint(yypFilePath);
+      assert.notEqual(
+        fpAfterSpriteEdit.fingerprint,
+        seeded2.fp.fingerprint,
+        "[SD-01b] Sửa sprite PNG trong dự án .yyp phải đổi project-tree fingerprint"
+      );
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        null,
+        "[SD-01b] Cache cũ PHẢI bị hủy ngay sau khi sửa tệp sprite"
+      );
+
+      // Legacy .ready.json missing sourceFingerprint MUST be treated as invalid cache miss
+      fs.writeFileSync(spritePngPath, VALID_1X1_PNG);
+      fs.writeFileSync(
+        seeded2.readyPath,
+        JSON.stringify({
+          sourcePath: fs.realpathSync(yypFilePath),
+          size: origYypStat.size,
+          mtimeMs: origYypStat.mtimeMs,
+          patchedSoundsCount: 0,
+        }),
+        "utf8"
+      );
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        null,
+        "[SD-01b] .ready.json cũ thiếu sourceFingerprint phải bị loại bỏ an toàn"
+      );
+
+      // Real Igor.exe compile on .yyp -> cache HIT -> edit Step_0.gml -> cache MISS & recompile
+      if (toolchain.installed && scaffoldRes.isRealScaffold) {
+        const yypRealId = "STU_GM_YYP_REAL";
+        const yypBuild1 = await buildOrGetGameMakerLocalWasm({
+          classId: gmClassId,
+          studentId: yypRealId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+          timeoutMs: 120_000,
+        });
+        createdTempArtifactDirs.push(yypBuild1.wasmDir);
+        assert.equal(yypBuild1.reusedCache, false);
+
+        const yypBuild2 = await buildOrGetGameMakerLocalWasm({
+          classId: gmClassId,
+          studentId: yypRealId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        });
+        assert.equal(yypBuild2.reusedCache, true);
+        assert.equal(yypBuild2.wasmDir, yypBuild1.wasmDir);
+
+        // Edit ONLY Step_0.gml (same length & mtime) -> must invalidate cache and recompile
+        const stBefore = fs.statSync(stepGmlPath);
+        const yypBefore = fs.statSync(yypFilePath);
+        fs.writeFileSync(stepGmlPath, "x += 7;\n", "utf8");
+        fs.utimesSync(stepGmlPath, stBefore.atime, stBefore.mtime);
+        fs.utimesSync(yypFilePath, yypBefore.atime, yypBefore.mtime);
+
+        assert.equal(
+          getCachedGameMakerWasmDir({
+            classId: gmClassId,
+            studentId: yypRealId,
+            studentRootDir: yypStuDir,
+            relPath: yypRelPath,
+          }),
+          null,
+          "[SD-01b] Sau khi sửa Step_0.gml, bản build Igor.exe thật trước đó phải bị hủy cache"
+        );
+
+        const yypBuild3 = await buildOrGetGameMakerLocalWasm({
+          classId: gmClassId,
+          studentId: yypRealId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+          timeoutMs: 120_000,
+        });
+        createdTempArtifactDirs.push(yypBuild3.wasmDir);
+        assert.equal(yypBuild3.reusedCache, false, "[SD-01b] Phải biên dịch lại bản WASM mới");
+        assert.notEqual(
+          yypBuild3.wasmDir,
+          yypBuild1.wasmDir,
+          "[SD-01b] Cache key mới phải khác cache key cũ sau khi sửa Step_0.gml"
+        );
+        const readyMeta3 = JSON.parse(
+          fs.readFileSync(path.join(yypBuild3.wasmDir, ".ready.json"), "utf8")
+        ) as { sourceFingerprint?: string };
+        assert.equal(
+          readyMeta3.sourceFingerprint,
+          computeGameMakerSourceFingerprint(yypFilePath).fingerprint,
+          "[SD-01b] .ready.json phải lưu đúng sourceFingerprint mới"
+        );
+      }
+
+      console.log("   ✅ [SD-01b] PASSED!");
     }
 
     // =========================================================================

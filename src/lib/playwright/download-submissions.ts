@@ -13,6 +13,10 @@ import {
   studentRepo,
   jobLogRepo,
   calculateSha256,
+  computeLmsAttachmentsFingerprint,
+  normalizeLmsSubmissionStatus,
+  normalizeLmsSubmittedAt,
+  normalizeLmsSubmittedCount,
   isRoboticsClassCode,
 } from "../db/sqlite";
 import { assertPathAllowed } from "../security/path-allowlist";
@@ -228,6 +232,30 @@ export class SubmissionDownloader {
     try {
       // 1. Obtain fresh score matrix from LMS before filtering candidates so newly submitted work is always discovered
       let matrix: ClassScoreMatrixResult | null = null;
+      const liveVersionBySubId = new Map<
+        string,
+        {
+          submittedCount: number | null;
+          submittedAt: string | null;
+          attachmentsFingerprint: string | null;
+          status: string | null;
+        }
+      >();
+      const recordLiveSubmissionVersions = (submissionsList: any[] | undefined) => {
+        if (!Array.isArray(submissionsList)) return;
+        for (const sub of submissionsList) {
+          if (!sub || typeof sub !== "object") continue;
+          const sid = String(sub.id ?? "").trim();
+          if (!sid) continue;
+          liveVersionBySubId.set(sid, {
+            submittedCount: normalizeLmsSubmittedCount(sub.submittedCount),
+            submittedAt: normalizeLmsSubmittedAt(sub.submittedAt),
+            attachmentsFingerprint: computeLmsAttachmentsFingerprint(sub.content?.attachments),
+            status: normalizeLmsSubmissionStatus(sub.status),
+          });
+        }
+      };
+
       if (
         options.forceScrapeMatrix !== false &&
         typeof ScoreScraper?.scrapeClassScores === "function"
@@ -298,6 +326,7 @@ export class SubmissionDownloader {
                   );
                 }
               }
+              recordLiveSubmissionVersions(gqlPayload.submissions);
               if (typeof (ScoreScraper as any)?.buildQuickMatrixFromSubmissionGql === "function") {
                 matrix = await (ScoreScraper as any).buildQuickMatrixFromSubmissionGql({
                   classId,
@@ -357,6 +386,10 @@ export class SubmissionDownloader {
         isDatasetOnlyMistake: boolean;
         taskIndex?: number;
         taskStatus?: string;
+        lmsSubmittedCount: number | null;
+        lmsSubmittedAt: string | null;
+        lmsAttachmentsFingerprint: string | null;
+        lmsSubmissionStatus: string | null;
       }> = [];
 
       const dbRoster =
@@ -396,6 +429,8 @@ export class SubmissionDownloader {
                   attachments: Array.isArray(cell.attachments) ? cell.attachments : [],
                   teacherNote: cell.teacherNote || "",
                   submittedAt: cell.submittedAt || "",
+                  submittedCount: cell.submittedCount ?? null,
+                  rawLmsStatus: cell.rawLmsStatus,
                 },
               ]
             : [];
@@ -438,6 +473,34 @@ export class SubmissionDownloader {
               ? cleanDisplayList.join(", ")
               : cleanDisplayList[0] || primaryRawName;
 
+          const candAttachmentsFp = computeLmsAttachmentsFingerprint(classified.cleanAttachments);
+          const liveMeta = liveVersionBySubId.get(submissionId);
+          const canMergeLiveMeta = Boolean(
+            liveMeta &&
+              (liveMeta.attachmentsFingerprint === null ||
+                candAttachmentsFp === null ||
+                liveMeta.attachmentsFingerprint === candAttachmentsFp)
+          );
+          const lmsSubmittedCount =
+            normalizeLmsSubmittedCount(
+              (task as any).submittedCount ?? (cell as any).submittedCount
+            ) ?? (canMergeLiveMeta ? liveMeta!.submittedCount : null);
+          const lmsSubmittedAt =
+            normalizeLmsSubmittedAt(task.submittedAt || cell.submittedAt) ??
+            (canMergeLiveMeta ? liveMeta!.submittedAt : null);
+          const fallbackRawStatus =
+            task.status === "GRADED"
+              ? "MARKED"
+              : task.status === "REDO_REQUESTED"
+              ? "REDO"
+              : null;
+          const lmsSubmissionStatus =
+            normalizeLmsSubmissionStatus(
+              (task as any).rawLmsStatus ?? (cell as any).rawLmsStatus
+            ) ??
+            (canMergeLiveMeta ? liveMeta!.status : null) ??
+            fallbackRawStatus;
+
           candidates.push({
             studentId: row.studentId,
             fullName: row.fullName,
@@ -449,6 +512,11 @@ export class SubmissionDownloader {
             isDatasetOnlyMistake: classified.isDatasetOnlyMistake,
             taskIndex: typeof task.taskIndex === "number" ? task.taskIndex : undefined,
             taskStatus: task.status,
+            lmsSubmittedCount,
+            lmsSubmittedAt,
+            lmsAttachmentsFingerprint:
+              candAttachmentsFp ?? (canMergeLiveMeta ? liveMeta!.attachmentsFingerprint : null),
+            lmsSubmissionStatus,
           });
         }
       }
@@ -557,6 +625,10 @@ export class SubmissionDownloader {
               status: "PENDING",
               verifiedAt: null,
               errorMessage: emptyReason,
+              lmsSubmittedCount: cand.lmsSubmittedCount,
+              lmsSubmittedAt: cand.lmsSubmittedAt,
+              lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
+              lmsSubmissionStatus: cand.lmsSubmissionStatus,
             });
             parseErrorCount++;
             items.push({
@@ -716,8 +788,36 @@ export class SubmissionDownloader {
             parsedContent = parseSubmissionFile(safeFilePath);
           }
 
-          // Preserve existing grading state if already APPROVED or VERIFIED with identical fileHash,
-          // unless the student was previously marked REDO (VERIFIED) and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
+          // Preserve existing grading state if already APPROVED/VERIFIED/PENDING_VERIFICATION with identical fileHash
+          // AND unchanged LMS version metadata, unless the student was previously marked REDO (VERIFIED)
+          // and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
+          const existingCountNorm = normalizeLmsSubmittedCount(existingSub?.lmsSubmittedCount);
+          const existingAtNorm = normalizeLmsSubmittedAt(existingSub?.lmsSubmittedAt);
+          const existingFpNorm = existingSub?.lmsAttachmentsFingerprint
+            ? String(existingSub.lmsAttachmentsFingerprint).trim()
+            : null;
+          const existingLmsStatusNorm = normalizeLmsSubmissionStatus(existingSub?.lmsSubmissionStatus);
+          const hasExistingVersionMeta =
+            existingCountNorm !== null ||
+            existingAtNorm !== null ||
+            existingFpNorm !== null ||
+            existingLmsStatusNorm !== null;
+          const lmsVersionChanged =
+            Boolean(existingSub) &&
+            ((existingCountNorm !== null &&
+              cand.lmsSubmittedCount !== null &&
+              existingCountNorm !== cand.lmsSubmittedCount) ||
+              (existingAtNorm !== null &&
+                cand.lmsSubmittedAt !== null &&
+                existingAtNorm !== cand.lmsSubmittedAt) ||
+              (existingFpNorm !== null &&
+                cand.lmsAttachmentsFingerprint !== null &&
+                existingFpNorm !== cand.lmsAttachmentsFingerprint) ||
+              (existingLmsStatusNorm !== null &&
+                cand.lmsSubmissionStatus !== null &&
+                existingLmsStatusNorm !== "RE_SUBMITTED" &&
+                cand.lmsSubmissionStatus === "RE_SUBMITTED"));
+
           const wasRedoNowResubmitted =
             existingSub?.status === "VERIFIED" &&
             existingSub?.decision === "REDO" &&
@@ -725,9 +825,15 @@ export class SubmissionDownloader {
           const preserveApproved =
             Boolean(existingSub) &&
             !wasRedoNowResubmitted &&
-            (existingSub!.status === "APPROVED" || existingSub!.status === "VERIFIED") &&
+            !lmsVersionChanged &&
+            (existingSub!.status === "APPROVED" ||
+              existingSub!.status === "VERIFIED" ||
+              existingSub!.status === "PENDING_VERIFICATION") &&
             existingSub!.fileHash === fileHash &&
             parsedContent.parseStatus === "PARSED";
+          const keepLegacyNullVersionOnPreserve = preserveApproved && !hasExistingVersionMeta;
+          const sameDraftVersion =
+            !wasRedoNowResubmitted && !lmsVersionChanged && existingSub?.fileHash === fileHash;
 
           homeworkSubmissionRepo.upsert({
             classId,
@@ -741,27 +847,27 @@ export class SubmissionDownloader {
             parseErrorReason: parsedContent.parseErrorReason,
             criteriaGradesJson: preserveApproved
               ? existingSub!.criteriaGradesJson
-              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              : sameDraftVersion
               ? existingSub?.criteriaGradesJson || "[]"
               : "[]",
             calculatedScore: preserveApproved
               ? existingSub!.calculatedScore
-              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              : sameDraftVersion
               ? existingSub?.calculatedScore ?? 0
               : 0,
             teacherOverrideScore: preserveApproved
               ? existingSub!.teacherOverrideScore
-              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              : sameDraftVersion
               ? existingSub?.teacherOverrideScore ?? null
               : null,
             decision: preserveApproved
               ? existingSub!.decision
-              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              : sameDraftVersion
               ? existingSub?.decision || "GRADE"
               : "GRADE",
             feedbackHtml: preserveApproved
               ? existingSub!.feedbackHtml
-              : !wasRedoNowResubmitted && existingSub?.fileHash === fileHash
+              : sameDraftVersion
               ? existingSub?.feedbackHtml || ""
               : "",
             contentHash: preserveApproved ? existingSub!.contentHash : "",
@@ -770,13 +876,21 @@ export class SubmissionDownloader {
                 ? "PENDING"
                 : preserveApproved
                 ? existingSub!.status
-                : !wasRedoNowResubmitted &&
-                  existingSub?.status === "WAITING_APPROVAL" &&
-                  existingSub.fileHash === fileHash
+                : sameDraftVersion && existingSub?.status === "WAITING_APPROVAL"
                 ? "WAITING_APPROVAL"
                 : "PENDING",
             verifiedAt: preserveApproved ? existingSub!.verifiedAt : null,
-            errorMessage: parsedContent.parseErrorReason,
+            errorMessage: preserveApproved
+              ? existingSub!.errorMessage ?? null
+              : parsedContent.parseErrorReason,
+            lmsSubmittedCount: keepLegacyNullVersionOnPreserve ? null : cand.lmsSubmittedCount,
+            lmsSubmittedAt: keepLegacyNullVersionOnPreserve ? null : cand.lmsSubmittedAt,
+            lmsAttachmentsFingerprint: keepLegacyNullVersionOnPreserve
+              ? null
+              : cand.lmsAttachmentsFingerprint,
+            lmsSubmissionStatus: keepLegacyNullVersionOnPreserve
+              ? null
+              : cand.lmsSubmissionStatus,
           });
 
           downloadedCount++;

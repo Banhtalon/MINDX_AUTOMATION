@@ -610,8 +610,8 @@ function scanCodeFilesFromDirectory(
 
 function findGameMakerSourceRelPath(item: DemoDayStudentItem): string | null {
   const candidates: Array<string | undefined> = [
-    item.localFallbackProduct?.relPath,
     item.product.relPath,
+    item.localFallbackProduct?.relPath,
   ];
   for (const opt of item.entryOptions) {
     if (

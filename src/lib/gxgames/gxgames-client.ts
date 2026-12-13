@@ -35,7 +35,18 @@ export interface GxGamesGameDetails {
   platforms?: string[];
   version?: string;
   studioId?: string;
+  published?: boolean;
+  status?: string;
 }
+
+export interface GxRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+const DEFAULT_GX_REQUEST_TIMEOUT_MS = 30_000;
+const UPLOAD_MEDIA_TIMEOUT_MS = 60_000;
+const UPLOAD_BUNDLE_TIMEOUT_MS = 180_000;
 
 export interface GxGamesUpdateMetadataPayload {
   title?: string;
@@ -110,6 +121,34 @@ function formatApiErrors(codes: string[], status: number, fallbackText: string):
   return `Yêu cầu GX.games thất bại (HTTP ${status})${fallbackText ? `: ${fallbackText}` : "."}`;
 }
 
+function createCallerAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  return new Error("Đã hủy yêu cầu GX.games theo lệnh Dừng khẩn cấp (Stop Bot).");
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    throw createCallerAbortError(signal);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createCallerAbortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function gxRequest<T>(options: {
   method: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
@@ -117,10 +156,24 @@ async function gxRequest<T>(options: {
   jsonBody?: unknown;
   buildFormData?: () => FormData;
   retriedAfter401?: boolean;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<T> {
-  const token = await getValidGxGamesAccessToken({
-    forceRefresh: options.retriedAfter401 === true,
-  });
+  if (options.signal?.aborted) {
+    throw createCallerAbortError(options.signal);
+  }
+
+  const token = await awaitWithAbort(
+    getValidGxGamesAccessToken({
+      forceRefresh: options.retriedAfter401 === true,
+    }),
+    options.signal
+  );
+
+  if (options.signal?.aborted) {
+    throw createCallerAbortError(options.signal);
+  }
+
   const baseUrl = getGxGamesApiBaseUrl();
   const url = new URL(options.path, baseUrl);
 
@@ -148,13 +201,59 @@ async function gxRequest<T>(options: {
     body = JSON.stringify(options.jsonBody);
   }
 
-  const res = await fetch(url.toString(), {
-    method: options.method,
-    headers,
-    body,
-  });
+  const reqController = new AbortController();
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_GX_REQUEST_TIMEOUT_MS;
+  let timedOut = false;
+  const timeoutError = new Error(
+    `Yêu cầu GX.games quá thời gian chờ (${Math.round(timeoutMs / 1000)}s).`
+  );
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    reqController.abort(timeoutError);
+  }, timeoutMs);
+  timeoutHandle.unref?.();
 
-  const rawText = await res.text();
+  const onCallerAbort = () => {
+    reqController.abort(createCallerAbortError(options.signal));
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timeoutHandle);
+      throw createCallerAbortError(options.signal);
+    }
+    options.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  let res: Response;
+  let rawText: string;
+  try {
+    res = await fetch(url.toString(), {
+      method: options.method,
+      headers,
+      body,
+      signal: reqController.signal,
+    });
+    rawText = await res.text();
+  } catch (err) {
+    if (options.signal?.aborted) {
+      throw createCallerAbortError(options.signal);
+    }
+    if (timedOut) {
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutHandle);
+    options.signal?.removeEventListener("abort", onCallerAbort);
+  }
+
+  if (options.signal?.aborted) {
+    throw createCallerAbortError(options.signal);
+  }
+
   let parsed: {
     data?: T;
     errors?: Array<{ code?: string; message?: string }>;
@@ -175,6 +274,9 @@ async function gxRequest<T>(options: {
     (res.status === 401 || codes.includes("sign_in_required")) &&
     !options.retriedAfter401
   ) {
+    if (options.signal?.aborted) {
+      throw createCallerAbortError(options.signal);
+    }
     return gxRequest<T>({ ...options, retriedAfter401: true });
   }
 
@@ -191,18 +293,22 @@ async function gxRequest<T>(options: {
 }
 
 export class GxGamesApiClient {
-  public async getProfile(): Promise<GxGamesProfileData> {
+  public async getProfile(reqOpts?: GxRequestOptions): Promise<GxGamesProfileData> {
     return gxRequest<GxGamesProfileData>({
       method: "GET",
       path: "/gamedev/profile",
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
   }
 
-  public async getUserStudios(): Promise<GxGamesStudioOption[]> {
+  public async getUserStudios(reqOpts?: GxRequestOptions): Promise<GxGamesStudioOption[]> {
     const data = await gxRequest<{ studios?: Array<{ studioId?: string; name?: string }> }>({
       method: "GET",
       path: "/gamedev/studios",
       query: { pageSize: 999 },
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
     const list = Array.isArray(data?.studios) ? data.studios : [];
     return list
@@ -213,7 +319,10 @@ export class GxGamesApiClient {
       }));
   }
 
-  public async getUserGames(studioId: string): Promise<GxGamesGameSummary[]> {
+  public async getUserGames(
+    studioId: string,
+    reqOpts?: GxRequestOptions
+  ): Promise<GxGamesGameSummary[]> {
     const data = await gxRequest<{ games?: GxGamesGameSummary[] }>({
       method: "GET",
       path: "/gamedev/games",
@@ -222,21 +331,31 @@ export class GxGamesApiClient {
         pageSize: 999,
         gameEngine: ["game-maker"],
       },
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
     return Array.isArray(data?.games) ? data.games : [];
   }
 
-  public async getGameDetails(gameId: string): Promise<GxGamesGameDetails> {
+  public async getGameDetails(
+    gameId: string,
+    reqOpts?: GxRequestOptions
+  ): Promise<GxGamesGameDetails> {
     return gxRequest<GxGamesGameDetails>({
       method: "GET",
       path: `/gamedev/games/${encodeURIComponent(gameId)}`,
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
   }
 
-  public async createGame(params: {
-    name: string;
-    studioId: string;
-  }): Promise<{ gameId: string }> {
+  public async createGame(
+    params: {
+      name: string;
+      studioId: string;
+    },
+    reqOpts?: GxRequestOptions
+  ): Promise<{ gameId: string }> {
     const data = await gxRequest<{ gameId?: string }>({
       method: "POST",
       path: "/gamedev/games",
@@ -245,6 +364,8 @@ export class GxGamesApiClient {
         studioId: params.studioId,
         gameEngine: "game-maker",
       },
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
     if (!data?.gameId) {
       throw new GxGamesApiError("GX.games không trả về mã gameId sau khi tạo game mới.", 500);
@@ -254,13 +375,16 @@ export class GxGamesApiClient {
 
   public async updateGame(
     gameId: string,
-    payload: GxGamesUpdateMetadataPayload
+    payload: GxGamesUpdateMetadataPayload,
+    reqOpts?: GxRequestOptions
   ): Promise<{ unchanged: boolean }> {
     try {
       await gxRequest<unknown>({
         method: "PATCH",
         path: `/gamedev/games/${encodeURIComponent(gameId)}`,
         jsonBody: payload,
+        signal: reqOpts?.signal,
+        timeoutMs: reqOpts?.timeoutMs,
       });
       return { unchanged: false };
     } catch (err) {
@@ -275,7 +399,8 @@ export class GxGamesApiClient {
     gameId: string,
     version: string,
     zipBuffer: Buffer,
-    fileName: string
+    fileName: string,
+    reqOpts?: GxRequestOptions
   ): Promise<void> {
     await gxRequest<unknown>({
       method: "POST",
@@ -287,13 +412,16 @@ export class GxGamesApiClient {
         fd.append("file", blob, fileName || "game.zip");
         return fd;
       },
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs ?? UPLOAD_BUNDLE_TIMEOUT_MS,
     });
   }
 
   public async uploadCover(
     gameId: string,
     pngBuffer: Buffer,
-    fileName = "cover_16x9.png"
+    fileName = "cover_16x9.png",
+    reqOpts?: GxRequestOptions
   ): Promise<void> {
     await gxRequest<unknown>({
       method: "POST",
@@ -305,13 +433,16 @@ export class GxGamesApiClient {
         fd.append("file", blob, fileName);
         return fd;
       },
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs ?? UPLOAD_MEDIA_TIMEOUT_MS,
     });
   }
 
   public async uploadGraphic(
     gameId: string,
     pngBuffer: Buffer,
-    fileName = "screenshot_16x9.png"
+    fileName = "screenshot_16x9.png",
+    reqOpts?: GxRequestOptions
   ): Promise<{ skippedMaxLimit: boolean }> {
     try {
       await gxRequest<unknown>({
@@ -323,6 +454,8 @@ export class GxGamesApiClient {
           fd.append("file", blob, fileName);
           return fd;
         },
+        signal: reqOpts?.signal,
+        timeoutMs: reqOpts?.timeoutMs ?? UPLOAD_MEDIA_TIMEOUT_MS,
       });
       return { skippedMaxLimit: false };
     } catch (err) {
@@ -333,10 +466,15 @@ export class GxGamesApiClient {
     }
   }
 
-  public async publishGame(gameId: string): Promise<{ liveUrl: string }> {
+  public async publishGame(
+    gameId: string,
+    reqOpts?: GxRequestOptions
+  ): Promise<{ liveUrl: string }> {
     await gxRequest<unknown>({
       method: "POST",
       path: `/gamedev/games/${encodeURIComponent(gameId)}/publish`,
+      signal: reqOpts?.signal,
+      timeoutMs: reqOpts?.timeoutMs,
     });
     return { liveUrl: `https://gx.games/games/${encodeURIComponent(gameId)}` };
   }

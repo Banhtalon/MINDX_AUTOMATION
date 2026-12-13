@@ -1023,6 +1023,223 @@ async function main() {
     const gmActivePath = await page.locator(`[data-testid="dd-code-active-path"]`).innerText();
     assert.ok(gmActivePath.includes("player_movement.gml"), `Expected GML Script first, got ${gmActivePath}`);
     await page.waitForSelector(`[data-testid="dd-code-open-gm-ide-btn"]`, { timeout: 10_000 });
+    await page.click(`[data-testid="dd-code-close-btn"]`);
+    await page.waitForSelector(`[data-testid="dd-code-modal"]`, { state: "detached", timeout: 10_000 });
+
+    // 3c. P2-05 Regression: Late QUICK_REFRESH_STUDENT response from GI98 arriving after
+    //     switching to CS98 MUST NOT overwrite CS98 data, status pill, error banner, or busy state.
+    console.log("   -> Kiểm tra P2-05: chuyển lớp giữa chừng khi QUICK_REFRESH_STUDENT đang chạy...");
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
+    await page.click(`[data-testid="dd-tab-prep"]`);
+    await page.waitForSelector(`[data-testid="dd-prep-name-STU_GM_KHANG"]`, { timeout: 15_000 });
+    await page.waitForSelector(`[data-testid="dd-quick-refresh-STU_GM_KHANG"]`, { timeout: 15_000 });
+
+    const staleGmStateRes = await fetch(`${baseUrl}/api/demo-day/state?classId=${gmClassId}`);
+    const staleGmStateJson = await staleGmStateRes.json();
+    assert.equal(staleGmStateJson.success, true);
+    const freshCsStateRes = await fetch(`${baseUrl}/api/demo-day/state?classId=${csClassId}`);
+    const freshCsStateJson = await freshCsStateRes.json();
+    assert.equal(freshCsStateJson.success, true);
+
+    const pendingGates: Array<{
+      classId: string;
+      studentId: string;
+      hit: Promise<void>;
+      resolveHit: () => void;
+      waitRelease: Promise<Record<string, unknown>>;
+      release: (payload: Record<string, unknown>) => void;
+    }> = [];
+    const queueGate = (targetCid: string, targetSid: string) => {
+      let resolveHit!: () => void;
+      const hit = new Promise<void>((r) => {
+        resolveHit = r;
+      });
+      let release!: (payload: Record<string, unknown>) => void;
+      const waitRelease = new Promise<Record<string, unknown>>((r) => {
+        release = r;
+      });
+      const gate = {
+        classId: targetCid.toUpperCase(),
+        studentId: targetSid,
+        hit,
+        resolveHit,
+        waitRelease,
+        release,
+      };
+      pendingGates.push(gate);
+      return gate;
+    };
+
+    const gate1GmLateSuccess = queueGate(gmClassId, "STU_GM_KHANG");
+    const gate2GmLateError = queueGate(gmClassId, "STU_GM_KHANG");
+    const gate3CsActive = queueGate(csClassId, "STU_CS_QUAN");
+
+    await page.route("**/api/demo-day/preflight", async (route) => {
+      let body: { action?: string; classId?: string; studentId?: string } | null = null;
+      try {
+        body = route.request().postDataJSON();
+      } catch {
+        body = null;
+      }
+      if (body?.action === "QUICK_REFRESH_STUDENT") {
+        const cid = String(body.classId || "").trim().toUpperCase();
+        const sid = String(body.studentId || "");
+        const idx = pendingGates.findIndex((g) => g.classId === cid && g.studentId === sid);
+        if (idx >= 0) {
+          const [gate] = pendingGates.splice(idx, 1);
+          gate.resolveHit();
+          const reply = await gate.waitRelease;
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify(reply),
+          });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    try {
+      const classSelect = page.locator(`select:has(option[value="${csClassId}"])`).first();
+      assert.equal(await classSelect.inputValue(), gmClassId);
+
+      // Step 1: Start QUICK_REFRESH_STUDENT on GI98 and hold it in flight
+      await page.click(`[data-testid="dd-quick-refresh-STU_GM_KHANG"]`);
+      await gate1GmLateSuccess.hit;
+      await page.waitForFunction(() =>
+        document
+          .querySelector(`[data-testid="dd-quick-refresh-STU_GM_KHANG"]`)
+          ?.textContent?.includes("Đang cập nhật")
+      );
+
+      // Step 2: Switch to CS98 while GI98 refresh is still pending
+      await classSelect.selectOption(csClassId);
+      await page.waitForSelector(`[data-testid="dd-prep-name-STU_CS_QUAN"]`, { timeout: 15_000 });
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_GM_KHANG"]`).count(),
+        0,
+        "[P2-05] Sau khi chuyển lớp sang CS98, học sinh lớp GI98 không được còn trên màn hình"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`).isDisabled(),
+        false,
+        "[P2-05] Nút Cập nhật lớp CS98 phải sẵn sàng (đã reset refreshingStudentId khi đổi lớp)"
+      );
+
+      // Step 3: Late 200 OK response from GI98 arrives -> MUST be completely ignored
+      gate1GmLateSuccess.release({
+        success: true,
+        message: "✓ STALE_GI98_REFRESH_SHOULD_BE_IGNORED",
+        updatedState: staleGmStateJson.data,
+      });
+      await sleep(350);
+
+      assert.equal(
+        await classSelect.inputValue(),
+        csClassId,
+        "[P2-05] Phản hồi trễ từ GI98 tuyệt đối không được đổi ngược lớp đang chọn về GI98"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_CS_QUAN"]`).isVisible(),
+        true,
+        "[P2-05] Dữ liệu lớp CS98 phải giữ nguyên 100% sau khi phản hồi trễ GI98 về"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_GM_KHANG"]`).count(),
+        0,
+        "[P2-05] Phản hồi trễ GI98 không được ghi đè danh sách học sinh CS98"
+      );
+      const pillAfterLateOk = await page.locator(`[data-testid="dd-status-pill"]`).count();
+      if (pillAfterLateOk > 0) {
+        const pillTxt = await page.locator(`[data-testid="dd-status-pill"]`).innerText();
+        assert.ok(
+          !pillTxt.includes("STALE_GI98_REFRESH"),
+          `[P2-05] Status pill từ GI98 không được rò sang CS98 (got: ${pillTxt})`
+        );
+      }
+      assert.equal(
+        await page.locator(`[data-testid="dd-error-banner"]`).count(),
+        0,
+        "[P2-05] Không được xuất hiện errorBanner khi phản hồi trễ GI98 bị loại bỏ"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`).isDisabled(),
+        false,
+        "[P2-05] Trạng thái busy của CS98 phải nguyên vẹn"
+      );
+
+      // Step 4: Switch back to GI98, start a failing refresh, switch to CS98 and start CS98's OWN refresh,
+      // then let GI98's stale error return -> MUST NOT show error banner/pill OR clear CS98's busy state!
+      await classSelect.selectOption(gmClassId);
+      await page.waitForSelector(`[data-testid="dd-prep-name-STU_GM_KHANG"]`, { timeout: 15_000 });
+      await page.click(`[data-testid="dd-quick-refresh-STU_GM_KHANG"]`);
+      await gate2GmLateError.hit;
+
+      await classSelect.selectOption(csClassId);
+      await page.waitForSelector(`[data-testid="dd-prep-name-STU_CS_QUAN"]`, { timeout: 15_000 });
+      await page.click(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`);
+      await gate3CsActive.hit;
+      await page.waitForFunction(() =>
+        document
+          .querySelector(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`)
+          ?.textContent?.includes("Đang cập nhật")
+      );
+
+      gate2GmLateError.release({
+        success: false,
+        error: "STALE_GI98_ERROR_MUST_NOT_LEAK",
+        updatedState: staleGmStateJson.data,
+      });
+      await sleep(300);
+
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_CS_QUAN"]`).isVisible(),
+        true,
+        "[P2-05] Phản hồi lỗi trễ của GI98 không được ghi đè dữ liệu CS98"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-error-banner"]`).count(),
+        0,
+        "[P2-05] Lỗi trễ từ GI98 tuyệt đối không được hiện errorBanner trên CS98"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-status-pill"]`).count(),
+        0,
+        "[P2-05] Status pill lỗi từ GI98 tuyệt đối không được hiện trên CS98"
+      );
+      const csBusyText = await page
+        .locator(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`)
+        .innerText();
+      assert.ok(
+        csBusyText.includes("Đang cập nhật"),
+        `[P2-05] finally của GI98 tuyệt đối không được xóa trạng thái đang cập nhật của CS98 (got: ${csBusyText})`
+      );
+
+      // Finish CS98's own refresh cleanly
+      gate3CsActive.release({
+        success: true,
+        message: "✓ CS98_REFRESH_DONE",
+        updatedState: freshCsStateJson.data,
+      });
+      await page.waitForFunction(() =>
+        document
+          .querySelector(`[data-testid="dd-status-pill"]`)
+          ?.textContent?.includes("CS98_REFRESH_DONE")
+      );
+      await page.waitForFunction(() => {
+        const txt =
+          document.querySelector(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`)?.textContent ||
+          "";
+        return txt.includes("Cập nhật") && !txt.includes("Đang cập nhật");
+      });
+      assert.equal(
+        await page.locator(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`).isDisabled(),
+        false
+      );
+    } finally {
+      await page.unroute("**/api/demo-day/preflight");
+    }
 
     assert.deepEqual(pageErrors, [], `[CR-03] Unexpected page errors: ${pageErrors.join("; ")}`);
     assert.deepEqual(

@@ -6,6 +6,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -45,7 +46,15 @@ const SKIP_STAGE_DIRS = new Set([
   "_portal_backups",
 ]);
 
-const DRAFT_DIR_REGEX = /^(draf|draft|drafts|backup|backups|old|temp|tmp|archive)$/i;
+const DRAFT_TOKEN_REGEX =
+  /(?:^|[\s._\-()])(draf|draft|drafts|backup|backups|bak|old|temp|tmp|archive|archives|copy|autosave|auto[-_]?save)(?:$|[\s._\-()\d])/i;
+
+export function isDraftOrBackupGameMakerName(name: string, isFile = false): boolean {
+  const raw = String(name || "").trim();
+  if (!raw) return false;
+  const target = isFile ? path.parse(raw).name : raw;
+  return DRAFT_TOKEN_REGEX.test(target);
+}
 
 export interface GameMakerToolchainInfo {
   installed: boolean;
@@ -67,11 +76,20 @@ export interface StudentGameMakerSource {
   sizeBytes: number;
 }
 
+export interface StudentGameMakerSourceSelection {
+  selected: StudentGameMakerSource | null;
+  candidates: StudentGameMakerSource[];
+  nonDraftCandidates: StudentGameMakerSource[];
+  hasMultipleNonDraftSources: boolean;
+  ambiguousReason?: string;
+}
+
 export interface PackagedGameMakerBundle {
   zipBuffer: Buffer;
   zipFileName: string;
   zipSizeBytes: number;
   sourceRelPath: string;
+  sourceDigest?: string;
   patchedSoundsCount: number;
   patchedSoundNames: string[];
   compileMs: number;
@@ -372,9 +390,13 @@ function extractReadableIgorFailure(stdout: string, stderr: string, exitCode: nu
 async function runProcessWithAbort(
   exePath: string,
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   assertNotEmergencyStopped();
+  if (signal?.aborted) {
+    throw new Error("Đã dừng đóng gói GameMaker theo lệnh Dừng khẩn cấp (Stop Bot).");
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(exePath, args, {
       stdio: ["ignore", "pipe", "pipe"],
@@ -385,10 +407,28 @@ async function runProcessWithAbort(
     let stderr = "";
     let settled = false;
 
+    const onSignalAbort = () => {
+      if (!settled) {
+        settled = true;
+        cleanupTimers();
+        killProcessTree(child.pid);
+        reject(new Error("Đã dừng đóng gói GameMaker theo lệnh Dừng khẩn cấp (Stop Bot)."));
+      }
+    };
+
     const cleanupTimers = () => {
       clearInterval(abortInterval);
       clearTimeout(timeoutHandle);
+      signal?.removeEventListener("abort", onSignalAbort);
     };
+
+    if (signal) {
+      if (signal.aborted) {
+        onSignalAbort();
+        return;
+      }
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
       stdout += String(chunk);
@@ -404,13 +444,13 @@ async function runProcessWithAbort(
     });
 
     const abortInterval = setInterval(() => {
-      if (isEmergencyStopped() && !settled) {
+      if ((isEmergencyStopped() || signal?.aborted) && !settled) {
         settled = true;
         cleanupTimers();
         killProcessTree(child.pid);
         reject(new Error("Đã dừng đóng gói GameMaker theo lệnh Dừng khẩn cấp (Stop Bot)."));
       }
-    }, 500);
+    }, 100);
     abortInterval.unref?.();
 
     const timeoutHandle = setTimeout(() => {
@@ -457,7 +497,10 @@ function isGuestLicenseStillFresh(licenseXml: string): boolean {
  * Ensures a free YoYoGames guest license plist exists inside `resolveConfigDir()`
  * (isolated automatically when `MINDX_CONFIG_DIR` / `MINDX_DATA_DIR` is set).
  */
-export async function ensureGuestLicenseFile(igorPath: string): Promise<string> {
+export async function ensureGuestLicenseFile(
+  igorPath: string,
+  signal?: AbortSignal
+): Promise<string> {
   const configDir = assertPathAllowed(resolveConfigDir());
   if (!fs.existsSync(configDir)) {
     fs.mkdirSync(configDir, { recursive: true });
@@ -478,7 +521,8 @@ export async function ensureGuestLicenseFile(igorPath: string): Promise<string> 
   const res = await runProcessWithAbort(
     igorPath,
     ["Runtime", "FetchLicense", `-ak=${GM_GUEST_ACCESS_KEY}`, `-of=${licensePath}`],
-    DEFAULT_LICENSE_TIMEOUT_MS
+    DEFAULT_LICENSE_TIMEOUT_MS,
+    signal
   );
 
   if (res.exitCode !== 0 || !fs.existsSync(licensePath)) {
@@ -494,23 +538,50 @@ export async function ensureGuestLicenseFile(igorPath: string): Promise<string> 
   return licensePath;
 }
 
+function compareGameMakerSources(a: StudentGameMakerSource, b: StudentGameMakerSource): number {
+  const draftDiff = Number(a.inDraft) - Number(b.inDraft);
+  if (draftDiff !== 0) return draftDiff;
+  const kindRank = (k: "yyz" | "yyp") => (k === "yyz" ? 0 : 1);
+  return (
+    kindRank(a.kind) - kindRank(b.kind) ||
+    a.depth - b.depth ||
+    b.mtimeMs - a.mtimeMs ||
+    a.relPath.localeCompare(b.relPath, "en", { numeric: true })
+  );
+}
+
 /**
- * Selects the primary GameMaker source (`.yyz` preferred over `.yyp`) inside a student's local SPCK folder.
- * Excludes bot-generated `*_gamemaker.yyz` bundles and ignores symlinks.
+ * Discovers and ranks ALL GameMaker sources (`.yyz` and `.yyp`) inside a student's local SPCK folder.
+ * Filters out backup/draft/old/copy/autosave candidates across BOTH `.yyz` and `.yyp` FIRST,
+ * preferring `.yyz` over `.yyp` ONLY within the same tier (falling back to draft/backup only
+ * when ZERO non-draft `.yyz` or `.yyp` exist).
  */
-export function selectStudentGameMakerSource(
+export function inspectStudentGameMakerSources(
   studentLocalFolder: string
-): StudentGameMakerSource | null {
+): StudentGameMakerSourceSelection {
   const safeRoot = assertPathAllowed(studentLocalFolder);
-  if (!fs.existsSync(safeRoot) || !fs.statSync(safeRoot).isDirectory()) {
-    return null;
+  if (!fs.existsSync(safeRoot)) {
+    return {
+      selected: null,
+      candidates: [],
+      nonDraftCandidates: [],
+      hasMultipleNonDraftSources: false,
+    };
+  }
+  const rootStat = fs.lstatSync(safeRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return {
+      selected: null,
+      candidates: [],
+      nonDraftCandidates: [],
+      hasMultipleNonDraftSources: false,
+    };
   }
 
-  const yyzList: StudentGameMakerSource[] = [];
-  const yypList: StudentGameMakerSource[] = [];
+  const allSources: StudentGameMakerSource[] = [];
 
   const walk = (currentDir: string, depth: number, inDraft: boolean) => {
-    if (depth > 2) return;
+    if (depth > 3) return;
     let entries: fs.Dirent[] = [];
     try {
       entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -540,26 +611,27 @@ export function selectStudentGameMakerSource(
       if (lst.isSymbolicLink()) continue;
 
       if (lst.isDirectory()) {
-        walk(fullPath, depth + 1, inDraft || DRAFT_DIR_REGEX.test(entry.name));
+        walk(fullPath, depth + 1, inDraft || isDraftOrBackupGameMakerName(entry.name, false));
       } else if (lst.isFile()) {
-        const relPath = path.relative(safeRoot, fullPath);
+        const relPath = path.relative(safeRoot, fullPath).replace(/\\/g, "/");
+        const itemInDraft = inDraft || isDraftOrBackupGameMakerName(entry.name, true);
         if (lowerName.endsWith(".yyz") && !lowerName.endsWith("_gamemaker.yyz")) {
-          yyzList.push({
+          allSources.push({
             kind: "yyz",
             fullPath,
             relPath,
             depth,
-            inDraft,
+            inDraft: itemInDraft,
             mtimeMs: lst.mtimeMs || 0,
             sizeBytes: lst.size || 0,
           });
         } else if (lowerName.endsWith(".yyp")) {
-          yypList.push({
+          allSources.push({
             kind: "yyp",
             fullPath,
             relPath,
             depth,
-            inDraft,
+            inDraft: itemInDraft,
             mtimeMs: lst.mtimeMs || 0,
             sizeBytes: lst.size || 0,
           });
@@ -569,21 +641,243 @@ export function selectStudentGameMakerSource(
   };
 
   walk(safeRoot, 0, false);
+  allSources.sort(compareGameMakerSources);
 
-  const pickBest = (list: StudentGameMakerSource[]): StudentGameMakerSource | null => {
-    if (list.length === 0) return null;
-    const nonDraft = list.filter((item) => !item.inDraft);
-    const pool = nonDraft.length > 0 ? nonDraft : list;
-    pool.sort(
-      (a, b) =>
-        a.depth - b.depth ||
-        b.mtimeMs - a.mtimeMs ||
-        a.relPath.localeCompare(b.relPath, "en", { numeric: true })
+  const nonDraftCandidates = allSources.filter((item) => !item.inDraft);
+  const selected = allSources[0] || null;
+  const hasMultipleNonDraftSources = nonDraftCandidates.length > 1;
+  const ambiguousReason =
+    hasMultipleNonDraftSources && selected
+      ? `Phát hiện ${nonDraftCandidates.length} tệp dự án GameMaker hợp lệ (${nonDraftCandidates
+          .map((c) => c.relPath)
+          .join(", ")}). Đang chọn '${selected.relPath}'.`
+      : undefined;
+
+  return {
+    selected,
+    candidates: allSources,
+    nonDraftCandidates,
+    hasMultipleNonDraftSources,
+    ...(ambiguousReason ? { ambiguousReason } : {}),
+  };
+}
+
+/**
+ * Selects the primary GameMaker source (non-draft across BOTH `.yyz` and `.yyp` first;
+ * `.yyz` preferred over `.yyp` only within the same tier).
+ * Excludes bot-generated `*_gamemaker.yyz` bundles and ignores symlinks.
+ */
+export function selectStudentGameMakerSource(
+  studentLocalFolder: string
+): StudentGameMakerSource | null {
+  return inspectStudentGameMakerSources(studentLocalFolder).selected;
+}
+
+/**
+ * Strictly validates an explicit relative `.yyz`/`.yyp` override path inside `studentLocalFolder`,
+ * enforcing Path Allowlist, non-traversal, no absolute/drive paths, and zero symlinks/junctions.
+ */
+export function resolveStudentGameMakerSourceOverride(
+  studentLocalFolder: string,
+  sourceRelPathOverride: string
+): StudentGameMakerSource {
+  const safeRoot = assertPathAllowed(studentLocalFolder);
+  if (!fs.existsSync(safeRoot)) {
+    throw new Error("Thư mục học viên không tồn tại trên máy.");
+  }
+  const rootStat = fs.lstatSync(safeRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error("[Security Exception] Thư mục học viên không hợp lệ hoặc là symlink.");
+  }
+  const realRoot = assertPathAllowed(fs.realpathSync(safeRoot));
+
+  const rawRel = String(sourceRelPathOverride || "").trim();
+  if (
+    !rawRel ||
+    rawRel.includes("\0") ||
+    path.isAbsolute(rawRel) ||
+    rawRel.startsWith("/") ||
+    rawRel.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(rawRel)
+  ) {
+    throw new Error(
+      `[Security Exception] Đường dẫn tệp GameMaker override '${rawRel}' không hợp lệ (chỉ chấp nhận đường dẫn tương đối trong thư mục học viên).`
     );
-    return pool[0] || null;
+  }
+
+  const normalizedPosix = rawRel.replace(/\\/g, "/");
+  const segments = normalizedPosix.split("/");
+  if (
+    segments.length === 0 ||
+    segments.some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":"))
+  ) {
+    throw new Error(
+      `[Security Exception] Phát hiện đường dẫn vượt cấp hoặc không hợp lệ trong GameMaker override: '${rawRel}'.`
+    );
+  }
+
+  // Walk every path segment with lstatSync to reject symlinks/junctions at any depth
+  let curPath = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    curPath = assertPathAllowed(path.join(curPath, segments[i]));
+    if (!fs.existsSync(curPath)) {
+      throw new Error(`Không tìm thấy tệp dự án GameMaker '${normalizedPosix}' trong thư mục học viên.`);
+    }
+    const st = fs.lstatSync(curPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `[Security Exception] Từ chối symlink/junction trong đường dẫn GameMaker override: '${normalizedPosix}'.`
+      );
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      throw new Error(`Đường dẫn GameMaker override '${normalizedPosix}' không hợp lệ.`);
+    }
+  }
+
+  const finalStat = fs.lstatSync(curPath);
+  if (!finalStat.isFile()) {
+    throw new Error(`Đường dẫn GameMaker override '${normalizedPosix}' không phải là tệp hợp lệ.`);
+  }
+
+  const realTarget = assertPathAllowed(fs.realpathSync(curPath));
+  const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  const sep = process.platform === "win32" ? path.sep.toLowerCase() : path.sep;
+  if (!normTarget.startsWith(normRoot + sep)) {
+    throw new Error(
+      `[Security Exception] Tệp GameMaker override '${normalizedPosix}' thoát khỏi thư mục học viên.`
+    );
+  }
+
+  const baseName = path.basename(realTarget);
+  const lowerName = baseName.toLowerCase();
+  if (
+    !(
+      (lowerName.endsWith(".yyz") && !lowerName.endsWith("_gamemaker.yyz")) ||
+      lowerName.endsWith(".yyp")
+    )
+  ) {
+    throw new Error(
+      `[Security Exception] Tệp override '${normalizedPosix}' phải có đuôi .yyz hoặc .yyp hợp lệ.`
+    );
+  }
+
+  const relPosix = path.relative(realRoot, realTarget).replace(/\\/g, "/");
+  const relSegs = relPosix.split("/").filter(Boolean);
+  const inDraft =
+    relSegs.slice(0, -1).some((seg) => isDraftOrBackupGameMakerName(seg, false)) ||
+    isDraftOrBackupGameMakerName(baseName, true);
+
+  return {
+    kind: lowerName.endsWith(".yyz") ? "yyz" : "yyp",
+    fullPath: realTarget,
+    relPath: relPosix,
+    depth: Math.max(0, relSegs.length - 1),
+    inDraft,
+    mtimeMs: finalStat.mtimeMs || 0,
+    sizeBytes: finalStat.size || 0,
+  };
+}
+
+function sha256FileChunked(filePath: string): { sizeBytes: number; sha256Hex: string } {
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(filePath, "r");
+  let totalSize = 0;
+  try {
+    const chunkBuf = Buffer.allocUnsafe(1024 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
+      hash.update(chunkBuf.subarray(0, bytesRead));
+      totalSize += bytesRead;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { sizeBytes: totalSize, sha256Hex: hash.digest("hex") };
+}
+
+function computeYyzBufferDigest(relPath: string, yyzBuffer: Buffer): string {
+  const relPosix = String(relPath || "").replace(/\\/g, "/");
+  const bodyHex = crypto.createHash("sha256").update(yyzBuffer).digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(`GM_YYZ_V1|${relPosix}|${yyzBuffer.length}|${bodyHex}`)
+    .digest("hex");
+}
+
+function hashGameMakerProjectDir(projectDir: string, relPath: string): string {
+  const relPosixRoot = String(relPath || "").replace(/\\/g, "/");
+  const fileEntries: string[] = [];
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 16) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs
+        .readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name, "en"));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const lower = entry.name.toLowerCase();
+      if (
+        !entry.name ||
+        entry.name.startsWith(".") ||
+        lower.startsWith("_spck_") ||
+        lower.startsWith("_portal_") ||
+        SKIP_STAGE_DIRS.has(lower)
+      ) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (st.isFile()) {
+        const entryRel = path.relative(projectDir, fullPath).replace(/\\/g, "/");
+        const { sizeBytes, sha256Hex } = sha256FileChunked(fullPath);
+        fileEntries.push(`${entryRel}|${sizeBytes}|${sha256Hex}`);
+      }
+    }
   };
 
-  return pickBest(yyzList) || pickBest(yypList);
+  walk(projectDir, 0);
+  fileEntries.sort((a, b) => a.localeCompare(b, "en"));
+  return crypto
+    .createHash("sha256")
+    .update(`GM_YYP_V1|${relPosixRoot}\n${fileEntries.join("\n")}`)
+    .digest("hex");
+}
+
+/**
+ * Computes a deterministic byte-level SHA-256 digest of a GameMaker source (`.yyz` or `.yyp` tree),
+ * matching the exact digest produced from the staged snapshot inside `extractOrStageGameMakerProject`.
+ */
+export function computeGameMakerSourceDigest(
+  source: Pick<StudentGameMakerSource, "kind" | "fullPath" | "relPath">
+): string {
+  const safeSourcePath = assertPathAllowed(source.fullPath);
+  const srcStat = fs.lstatSync(safeSourcePath);
+  if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    throw new Error("[Security Exception] Nguồn GameMaker không hợp lệ hoặc là symlink.");
+  }
+  const relPosix = String(source.relPath || "").replace(/\\/g, "/");
+  if (source.kind === "yyz") {
+    const { sizeBytes, sha256Hex } = sha256FileChunked(safeSourcePath);
+    return crypto
+      .createHash("sha256")
+      .update(`GM_YYZ_V1|${relPosix}|${sizeBytes}|${sha256Hex}`)
+      .digest("hex");
+  }
+  const projectParent = assertPathAllowed(path.dirname(safeSourcePath));
+  return hashGameMakerProjectDir(projectParent, relPosix);
 }
 
 /**
@@ -718,7 +1012,7 @@ function findFirstYypInDir(dir: string, depth = 0): string | null {
 export function extractOrStageGameMakerProject(
   source: StudentGameMakerSource,
   tempSrcDir: string
-): { yypPath: string; projectRootDir: string } {
+): { yypPath: string; projectRootDir: string; sourceDigest: string } {
   const safeSourcePath = assertPathAllowed(source.fullPath);
   const srcStat = fs.lstatSync(safeSourcePath);
   if (srcStat.isSymbolicLink()) {
@@ -726,9 +1020,12 @@ export function extractOrStageGameMakerProject(
   }
 
   fs.mkdirSync(tempSrcDir, { recursive: true });
+  let sourceDigest = "";
 
   if (source.kind === "yyz") {
-    const zip = new AdmZip(safeSourcePath);
+    const yyzBuffer = fs.readFileSync(safeSourcePath);
+    sourceDigest = computeYyzBufferDigest(source.relPath, yyzBuffer);
+    const zip = new AdmZip(yyzBuffer);
     const entries = zip.getEntries();
     if (entries.length > MAX_STAGE_ENTRIES) {
       throw new Error(
@@ -834,16 +1131,29 @@ export function extractOrStageGameMakerProject(
     };
 
     copyRecursive(projectParent, tempSrcDir, 0);
+    sourceDigest = hashGameMakerProjectDir(tempSrcDir, source.relPath);
   }
 
-  const yypPath = findFirstYypInDir(tempSrcDir);
+  let yypPath: string | null = null;
+  if (source.kind === "yyp") {
+    const expectedYyp = assertInsideTempDir(
+      tempSrcDir,
+      path.join(tempSrcDir, path.basename(safeSourcePath))
+    );
+    if (fs.existsSync(expectedYyp) && fs.statSync(expectedYyp).isFile()) {
+      yypPath = expectedYyp;
+    }
+  }
+  if (!yypPath) {
+    yypPath = findFirstYypInDir(tempSrcDir);
+  }
   if (!yypPath) {
     throw new Error(
       `Không tìm thấy tệp dự án .yyp hợp lệ bên trong '${source.relPath}'.`
     );
   }
 
-  return { yypPath, projectRootDir: path.dirname(yypPath) };
+  return { yypPath, projectRootDir: path.dirname(yypPath), sourceDigest };
 }
 
 /**
@@ -852,11 +1162,18 @@ export function extractOrStageGameMakerProject(
  */
 export async function packageGameMakerToOperaGxZip(options: {
   studentFolderPath: string;
+  sourceRelPathOverride?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<PackagedGameMakerBundle> {
   assertNotEmergencyStopped();
+  if (options.signal?.aborted) {
+    throw new Error("Đã dừng đóng gói GameMaker theo lệnh Dừng khẩn cấp (Stop Bot).");
+  }
   const safeStudentFolder = assertPathAllowed(options.studentFolderPath);
-  const source = selectStudentGameMakerSource(safeStudentFolder);
+  const source = options.sourceRelPathOverride
+    ? resolveStudentGameMakerSourceOverride(safeStudentFolder, options.sourceRelPathOverride)
+    : selectStudentGameMakerSource(safeStudentFolder);
   if (!source) {
     throw new Error(
       "Thư mục học viên không có tệp GameMaker (.yyz hoặc .yyp) để đóng gói lên GX.games."
@@ -871,7 +1188,7 @@ export async function packageGameMakerToOperaGxZip(options: {
     );
   }
 
-  const licensePath = await ensureGuestLicenseFile(toolchain.igorPath);
+  const licensePath = await ensureGuestLicenseFile(toolchain.igorPath, options.signal);
   const tempWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-gx-build-"));
   const startedAt = Date.now();
 
@@ -883,7 +1200,10 @@ export async function packageGameMakerToOperaGxZip(options: {
     fs.mkdirSync(path.join(tempCacheDir, "output"), { recursive: true });
     fs.mkdirSync(tempOutDir, { recursive: true });
 
-    const { yypPath, projectRootDir } = extractOrStageGameMakerProject(source, tempSrcDir);
+    const { yypPath, projectRootDir, sourceDigest } = extractOrStageGameMakerProject(
+      source,
+      tempSrcDir
+    );
     const soundRepair = repairMissingSoundFilesInTempProject(projectRootDir);
 
     const safeStem = path
@@ -921,7 +1241,8 @@ export async function packageGameMakerToOperaGxZip(options: {
     const res = await runProcessWithAbort(
       toolchain.igorPath,
       igorArgs,
-      options.timeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS
+      options.timeoutMs ?? DEFAULT_COMPILE_TIMEOUT_MS,
+      options.signal
     );
 
     if (res.exitCode !== 0 || !fs.existsSync(outZipPath)) {
@@ -954,6 +1275,7 @@ export async function packageGameMakerToOperaGxZip(options: {
       zipFileName: `${safeStem}.zip`,
       zipSizeBytes: zipBuffer.length,
       sourceRelPath: source.relPath,
+      sourceDigest,
       patchedSoundsCount: soundRepair.patchedCount,
       patchedSoundNames: soundRepair.patchedNames,
       compileMs: Date.now() - startedAt,

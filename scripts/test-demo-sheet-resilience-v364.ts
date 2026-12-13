@@ -1030,7 +1030,7 @@ async function main() {
           response: {
             text: () =>
               JSON.stringify({
-                criteria: [{ rowNumber: 8, rating: "Tốt", evidenceNote: "OK sau sửa JSON." }],
+                criteria: [{ rowNumber: 9, rating: "Tốt", evidenceNote: "OK sau sửa JSON." }],
                 bgkQuestions: ["Hỏi: Demo? -> Gợi ý đáp án mong đợi: Chạy tốt."],
               }),
           },

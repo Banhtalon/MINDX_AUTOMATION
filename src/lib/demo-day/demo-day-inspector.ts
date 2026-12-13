@@ -18,6 +18,7 @@ import {
   spckUploadRepo,
   type DemoDayStudentOverride,
 } from "../db/sqlite";
+import { isDraftOrBackupGameMakerName } from "../gxgames/gamemaker-packager";
 import {
   classifySpckRelatedLink,
   DEFAULT_SPCK_THUMBNAIL_PATH,
@@ -94,8 +95,8 @@ interface ScannedStudentFiles {
   }>;
   htmlFiles: Array<{ relPath: string; depth: number; inDraft: boolean; rank: number }>;
   exeFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
-  yypFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
-  yyzFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
+  yypFiles: Array<{ relPath: string; depth: number; inDraft: boolean; mtimeMs: number }>;
+  yyzFiles: Array<{ relPath: string; depth: number; inDraft: boolean; mtimeMs: number }>;
   sb3Files: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   zipFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
   videoFiles: Array<{ relPath: string; depth: number; inDraft: boolean }>;
@@ -546,9 +547,19 @@ function scanStudentFilesForDemo(
       } else if (ext === ".exe" && !IGNORED_EXE_REGEX.test(name)) {
         result.exeFiles.push({ relPath, depth, inDraft });
       } else if (ext === ".yyp") {
-        result.yypFiles.push({ relPath, depth, inDraft });
+        const relSegments = relPath.split("/");
+        const gmInDraft =
+          inDraft ||
+          relSegments.slice(0, -1).some((seg) => isDraftOrBackupGameMakerName(seg, false)) ||
+          isDraftOrBackupGameMakerName(name, true);
+        result.yypFiles.push({ relPath, depth, inDraft: gmInDraft, mtimeMs: st.mtimeMs || 0 });
       } else if (ext === ".yyz" && !lower.endsWith("_gamemaker.yyz")) {
-        result.yyzFiles.push({ relPath, depth, inDraft });
+        const relSegments = relPath.split("/");
+        const gmInDraft =
+          inDraft ||
+          relSegments.slice(0, -1).some((seg) => isDraftOrBackupGameMakerName(seg, false)) ||
+          isDraftOrBackupGameMakerName(name, true);
+        result.yyzFiles.push({ relPath, depth, inDraft: gmInDraft, mtimeMs: st.mtimeMs || 0 });
       } else if (ext === ".sb3") {
         result.sb3Files.push({ relPath, depth, inDraft });
       } else if (
@@ -592,9 +603,17 @@ function scanStudentFilesForDemo(
     Number(a.inDraft) - Number(b.inDraft) ||
     a.depth - b.depth ||
     a.relPath.localeCompare(b.relPath, "en", { numeric: true });
+  const sortGm = (
+    a: { depth: number; inDraft: boolean; relPath: string; mtimeMs: number },
+    b: { depth: number; inDraft: boolean; relPath: string; mtimeMs: number }
+  ) =>
+    Number(a.inDraft) - Number(b.inDraft) ||
+    a.depth - b.depth ||
+    b.mtimeMs - a.mtimeMs ||
+    a.relPath.localeCompare(b.relPath, "en", { numeric: true });
   result.exeFiles.sort(sortSimple);
-  result.yypFiles.sort(sortSimple);
-  result.yyzFiles.sort(sortSimple);
+  result.yypFiles.sort(sortGm);
+  result.yyzFiles.sort(sortGm);
   result.sb3Files.sort(sortSimple);
   result.zipFiles.sort(sortSimple);
   result.videoFiles.sort(sortSimple);
@@ -716,10 +735,30 @@ async function resolveProductsForStudent(params: {
     options.push(opt);
   };
 
+  // Canonical GameMaker candidate ordering matching `inspectStudentGameMakerSources`:
+  // non-draft across BOTH `.yyz` and `.yyp` first; `.yyz` preferred over `.yyp` ONLY within the same tier.
+  const allGmFiles: Array<{
+    kind: "yyz" | "yyp";
+    relPath: string;
+    depth: number;
+    inDraft: boolean;
+    mtimeMs: number;
+  }> = [
+    ...scanned.yyzFiles.map((f) => ({ ...f, kind: "yyz" as const })),
+    ...scanned.yypFiles.map((f) => ({ ...f, kind: "yyp" as const })),
+  ].sort(
+    (a, b) =>
+      Number(a.inDraft) - Number(b.inDraft) ||
+      (a.kind === "yyz" ? 0 : 1) - (b.kind === "yyz" ? 0 : 1) ||
+      a.depth - b.depth ||
+      b.mtimeMs - a.mtimeMs ||
+      a.relPath.localeCompare(b.relPath, "en", { numeric: true })
+  );
+
   // Pre-check cached local GameMaker WASM builds (fast sync <2ms per file)
   const cachedWasmPreviewByRelPath = new Map<string, string>();
   if (studentRootDir) {
-    for (const gmFile of [...scanned.yypFiles, ...scanned.yyzFiles]) {
+    for (const gmFile of allGmFiles) {
       const cachedDir = getCachedGameMakerWasmDir({
         classId,
         studentId,
@@ -900,7 +939,7 @@ async function resolveProductsForStudent(params: {
         kind: "GAMEMAKER_GX",
       });
     }
-    // Tier 2: Local executable / Offline WASM cache / .yyp / .yyz
+    // Tier 2: Local executable / Offline WASM cache / unified non-draft-first GameMaker sources
     for (const f of scanned.exeFiles) {
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
@@ -908,20 +947,16 @@ async function resolveProductsForStudent(params: {
         kind: "GAMEMAKER_EXE",
       });
     }
-    for (const f of scanned.yypFiles) {
+    for (const f of allGmFiles) {
       const hasWasm = cachedWasmPreviewByRelPath.has(f.relPath);
       pushOption({
         value: encodeDemoEntryOption("file", f.relPath),
         label: hasWasm ? `${f.relPath} (Offline WASM)` : f.relPath,
-        kind: hasWasm ? "GAMEMAKER_LOCAL_WASM" : "GAMEMAKER_YYP",
-      });
-    }
-    for (const f of scanned.yyzFiles) {
-      const hasWasm = cachedWasmPreviewByRelPath.has(f.relPath);
-      pushOption({
-        value: encodeDemoEntryOption("file", f.relPath),
-        label: hasWasm ? `${f.relPath} (Offline WASM)` : f.relPath,
-        kind: hasWasm ? "GAMEMAKER_LOCAL_WASM" : "GAMEMAKER_YYZ",
+        kind: hasWasm
+          ? "GAMEMAKER_LOCAL_WASM"
+          : f.kind === "yyz"
+            ? "GAMEMAKER_YYZ"
+            : "GAMEMAKER_YYP",
       });
     }
   };
@@ -1076,7 +1111,7 @@ async function resolveProductsForStudent(params: {
         relPath: f.relPath,
       };
     } else {
-      const cachedGmFile = [...scanned.yypFiles, ...scanned.yyzFiles].find((f) =>
+      const cachedGmFile = allGmFiles.find((f) =>
         cachedWasmPreviewByRelPath.has(f.relPath)
       );
       if (cachedGmFile) {
@@ -1086,17 +1121,10 @@ async function resolveProductsForStudent(params: {
           relPath: cachedGmFile.relPath,
           previewUrl: cachedWasmPreviewByRelPath.get(cachedGmFile.relPath),
         };
-      } else if (scanned.yypFiles.length > 0) {
-        const f = scanned.yypFiles[0];
+      } else if (allGmFiles.length > 0) {
+        const f = allGmFiles[0];
         localFallbackProduct = {
-          kind: "GAMEMAKER_YYP",
-          label: f.relPath,
-          relPath: f.relPath,
-        };
-      } else if (scanned.yyzFiles.length > 0) {
-        const f = scanned.yyzFiles[0];
-        localFallbackProduct = {
-          kind: "GAMEMAKER_YYZ",
+          kind: f.kind === "yyz" ? "GAMEMAKER_YYZ" : "GAMEMAKER_YYP",
           label: f.relPath,
           relPath: f.relPath,
         };

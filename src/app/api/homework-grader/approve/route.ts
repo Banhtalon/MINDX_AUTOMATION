@@ -7,6 +7,12 @@ import {
   homeworkSubmissionRepo,
   scoreMatrixRepo,
   computeHomeworkContentHash,
+  computeLmsAttachmentsFingerprint,
+  normalizeLmsAttachmentsFingerprint,
+  normalizeLmsSubmissionStatus,
+  normalizeLmsSubmittedAt,
+  normalizeLmsSubmittedCount,
+  verifyHomeworkContentIntegrity,
   type HomeworkSubmissionRecord,
 } from "@/lib/db/sqlite";
 import {
@@ -90,6 +96,93 @@ function buildLockedRubric(existingCriteria: any[], fallbackRubric?: any) {
   };
 }
 
+interface MatrixVersionMeta {
+  submittedCount: number | null;
+  submittedAt: string | null;
+  attachmentsFingerprint: string | null;
+  rawLmsStatus: string | null;
+}
+
+function checkApprovalLmsVersionConflict(
+  rec: HomeworkSubmissionRecord,
+  reviewedPayload: Record<string, any> | null,
+  matrixMeta: MatrixVersionMeta | undefined
+): string | null {
+  const recCount = normalizeLmsSubmittedCount(rec.lmsSubmittedCount);
+  const recAt = normalizeLmsSubmittedAt(rec.lmsSubmittedAt);
+  const recFp = normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint);
+  const recLmsStatus = normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus);
+
+  if (reviewedPayload && typeof reviewedPayload === "object") {
+    if (
+      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmittedCount") &&
+      reviewedPayload.lmsSubmittedCount !== undefined
+    ) {
+      const revCount = normalizeLmsSubmittedCount(reviewedPayload.lmsSubmittedCount);
+      if (revCount !== recCount) {
+        return "[Stale Conflict] Số lần nộp bài trên LMS (lmsSubmittedCount) đã thay đổi so với bản hiển thị trên giao diện.";
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmittedAt") &&
+      reviewedPayload.lmsSubmittedAt !== undefined
+    ) {
+      const revAt = normalizeLmsSubmittedAt(reviewedPayload.lmsSubmittedAt);
+      if (revAt !== recAt) {
+        return "[Stale Conflict] Thời điểm nộp bài trên LMS (lmsSubmittedAt) đã thay đổi so với bản hiển thị trên giao diện.";
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsAttachmentsFingerprint") &&
+      reviewedPayload.lmsAttachmentsFingerprint !== undefined
+    ) {
+      const revFp = normalizeLmsAttachmentsFingerprint(reviewedPayload.lmsAttachmentsFingerprint);
+      if (revFp !== recFp) {
+        return "[Stale Conflict] Danh sách tệp đính kèm trên LMS (lmsAttachmentsFingerprint) đã thay đổi so với bản hiển thị trên giao diện.";
+      }
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmissionStatus") &&
+      reviewedPayload.lmsSubmissionStatus !== undefined
+    ) {
+      const revSt = normalizeLmsSubmissionStatus(reviewedPayload.lmsSubmissionStatus);
+      if (revSt !== recLmsStatus) {
+        return "[Stale Conflict] Trạng thái bài nộp trên LMS (lmsSubmissionStatus) đã thay đổi so với bản hiển thị trên giao diện.";
+      }
+    }
+  }
+
+  if (matrixMeta) {
+    if (
+      recCount !== null &&
+      matrixMeta.submittedCount !== null &&
+      recCount !== matrixMeta.submittedCount
+    ) {
+      return `[Stale Conflict] Học viên đã nộp phiên bản mới trên LMS (submittedCount ${recCount} -> ${matrixMeta.submittedCount}). Vui lòng tải lại bài nộp trước khi duyệt.`;
+    }
+    if (recAt !== null && matrixMeta.submittedAt !== null && recAt !== matrixMeta.submittedAt) {
+      return "[Stale Conflict] Thời điểm nộp bài trên LMS đã thay đổi kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
+    }
+    if (
+      recFp !== null &&
+      matrixMeta.attachmentsFingerprint !== null &&
+      recFp !== matrixMeta.attachmentsFingerprint
+    ) {
+      return "[Stale Conflict] Tệp đính kèm bài nộp trên LMS đã thay đổi kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
+    }
+    if (
+      recLmsStatus !== null &&
+      matrixMeta.rawLmsStatus !== null &&
+      recLmsStatus !== "RE_SUBMITTED" &&
+      matrixMeta.rawLmsStatus === "RE_SUBMITTED"
+    ) {
+      return "[Stale Conflict] Bài nộp trên LMS đã chuyển sang trạng thái nộp lại (RE_SUBMITTED) kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
+    }
+  }
+
+  return null;
+}
+
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
   if (guard) return guard;
@@ -126,6 +219,7 @@ export async function POST(req: Request) {
           getCheckpointStageFromSessionNumber(classId, parsedSessionNumber) !== null;
     const otherColSubIds = new Set<string>();
     const redoLockedSubIds = new Set<string>();
+    const matrixVersionBySubId = new Map<string, MatrixVersionMeta>();
     try {
       const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
       if (cachedMatrix && Array.isArray(cachedMatrix.columns)) {
@@ -173,12 +267,30 @@ export async function POST(req: Request) {
             if (!targetCell) continue;
             if (Array.isArray(targetCell.practiceTasks) && targetCell.practiceTasks.length > 0) {
               for (const pt of targetCell.practiceTasks) {
-                if (pt?.submissionId && pt.status === "REDO_REQUESTED") {
-                  redoLockedSubIds.add(String(pt.submissionId));
+                if (pt?.submissionId) {
+                  const sid = String(pt.submissionId).trim();
+                  if (pt.status === "REDO_REQUESTED") {
+                    redoLockedSubIds.add(sid);
+                  }
+                  matrixVersionBySubId.set(sid, {
+                    submittedCount: normalizeLmsSubmittedCount(pt.submittedCount),
+                    submittedAt: normalizeLmsSubmittedAt(pt.submittedAt),
+                    attachmentsFingerprint: computeLmsAttachmentsFingerprint(pt.attachments),
+                    rawLmsStatus: normalizeLmsSubmissionStatus(pt.rawLmsStatus),
+                  });
                 }
               }
-            } else if (targetCell.submissionId && targetCell.status === "REDO_REQUESTED") {
-              redoLockedSubIds.add(String(targetCell.submissionId));
+            } else if (targetCell.submissionId) {
+              const sid = String(targetCell.submissionId).trim();
+              if (targetCell.status === "REDO_REQUESTED") {
+                redoLockedSubIds.add(sid);
+              }
+              matrixVersionBySubId.set(sid, {
+                submittedCount: normalizeLmsSubmittedCount(targetCell.submittedCount),
+                submittedAt: normalizeLmsSubmittedAt(targetCell.submittedAt),
+                attachmentsFingerprint: computeLmsAttachmentsFingerprint(targetCell.attachments),
+                rawLmsStatus: normalizeLmsSubmissionStatus(targetCell.rawLmsStatus),
+              });
             }
           }
           if (lessonId || lessonKind) {
@@ -257,7 +369,24 @@ export async function POST(req: Request) {
           });
           continue;
         }
-        if (rec.status === "APPROVED" || rec.status === "VERIFIED") {
+        const recMatrixMeta = matrixVersionBySubId.get(rec.submissionId);
+        if (
+          rec.status === "PENDING_VERIFICATION" &&
+          verifyHomeworkContentIntegrity(rec) &&
+          !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
+        ) {
+          skippedIds.push({
+            submissionId: rec.submissionId,
+            reason:
+              "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION) — giữ nguyên để tránh gửi trùng lệnh chấm điểm.",
+          });
+          continue;
+        }
+        if (
+          (rec.status === "APPROVED" || rec.status === "VERIFIED") &&
+          verifyHomeworkContentIntegrity(rec) &&
+          !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
+        ) {
           approvedIds.push(rec.submissionId);
           continue;
         }
@@ -327,6 +456,15 @@ export async function POST(req: Request) {
           });
           continue;
         }
+        const versionConflict = checkApprovalLmsVersionConflict(rec, rev, recMatrixMeta);
+        if (versionConflict) {
+          skippedIds.push({
+            submissionId: rec.submissionId,
+            reason: versionConflict,
+          });
+          continue;
+        }
+
         if (
           typeof rev.feedbackHtml !== "string" ||
           sanitizeFeedbackHtml(rev.feedbackHtml) !==
@@ -471,6 +609,10 @@ export async function POST(req: Request) {
           calculatedScore: finalCalculatedScore,
           teacherOverrideScore: finalTeacherOverrideScore,
           feedbackHtml: cleanFeedback,
+          lmsSubmittedCount: normalizeLmsSubmittedCount(rec.lmsSubmittedCount),
+          lmsSubmittedAt: normalizeLmsSubmittedAt(rec.lmsSubmittedAt),
+          lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint),
+          lmsSubmissionStatus: normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus),
           status: "APPROVED",
           verifiedAt: null,
           errorMessage: null,
@@ -549,6 +691,31 @@ export async function POST(req: Request) {
           error: `[Integrity Violation] submissionId '${submissionId}' thuộc học viên '${existing.studentId}', không phải '${body.studentId}'.`,
         },
         { status: 400 }
+      );
+    }
+
+    if (
+      existing.status === "PENDING_VERIFICATION" &&
+      verifyHomeworkContentIntegrity(existing)
+    ) {
+      const pendingVersionConflict = checkApprovalLmsVersionConflict(
+        existing,
+        body,
+        matrixVersionBySubId.get(existing.submissionId)
+      );
+      if (pendingVersionConflict) {
+        return NextResponse.json(
+          { success: false, error: pendingVersionConflict },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION). Không thể duyệt lại bản chưa chỉnh sửa để tránh gửi trùng lệnh chấm điểm — hãy chạy đối chiếu chỉ-đọc hoặc sửa bản nháp trước nếu cần cập nhật.",
+        },
+        { status: 409 }
       );
     }
 
@@ -681,6 +848,18 @@ export async function POST(req: Request) {
         );
       }
 
+      const manualVersionConflict = checkApprovalLmsVersionConflict(
+        existing,
+        body,
+        matrixVersionBySubId.get(existing.submissionId)
+      );
+      if (manualVersionConflict) {
+        return NextResponse.json(
+          { success: false, error: manualVersionConflict },
+          { status: 409 }
+        );
+      }
+
       const auditReason =
         typeof body.manualReason === "string" && body.manualReason.trim()
           ? body.manualReason.trim().slice(0, 300)
@@ -713,6 +892,10 @@ export async function POST(req: Request) {
         teacherOverrideScore: manualScore,
         decision: "GRADE",
         feedbackHtml: cleanManualFeedback,
+        lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
+        lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
+        lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
+        lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
         status: "APPROVED",
         verifiedAt: null,
         errorMessage: null,
@@ -815,6 +998,18 @@ export async function POST(req: Request) {
           error:
             "[Stale Conflict] Phiên bản file bài nộp (fileHash) trong yêu cầu duyệt đã cũ so với file hiện tại trong DB. Vui lòng kiểm tra lại bài nộp trước khi duyệt.",
         },
+        { status: 409 }
+      );
+    }
+
+    const singleVersionConflict = checkApprovalLmsVersionConflict(
+      existing,
+      body,
+      matrixVersionBySubId.get(existing.submissionId)
+    );
+    if (singleVersionConflict) {
+      return NextResponse.json(
+        { success: false, error: singleVersionConflict },
         { status: 409 }
       );
     }
@@ -958,6 +1153,10 @@ export async function POST(req: Request) {
       teacherOverrideScore: finalTeacherOverrideScore,
       decision,
       feedbackHtml,
+      lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
+      lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
+      lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
+      lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
       status: "APPROVED",
       verifiedAt: null,
       errorMessage: null,

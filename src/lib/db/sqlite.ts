@@ -149,6 +149,10 @@ function initSchema(db: Database.Database) {
       status TEXT NOT NULL DEFAULT 'PENDING',
       verifiedAt TEXT DEFAULT NULL,
       errorMessage TEXT DEFAULT NULL,
+      lmsSubmittedCount INTEGER DEFAULT NULL,
+      lmsSubmittedAt TEXT DEFAULT NULL,
+      lmsAttachmentsFingerprint TEXT DEFAULT NULL,
+      lmsSubmissionStatus TEXT DEFAULT NULL,
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
@@ -546,6 +550,22 @@ function initSchema(db: Database.Database) {
     }
     if (s14Cols.length > 0 && !s14Cols.some((c) => c.name === "awardRankGrade")) {
       db.exec(`ALTER TABLE spck_session14_evaluations ADD COLUMN awardRankGrade INTEGER DEFAULT NULL`);
+    }
+  } catch {}
+
+  try {
+    const hwCols = db.prepare(`PRAGMA table_info(homework_submissions)`).all() as Array<{ name: string }>;
+    if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsSubmittedCount")) {
+      db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmittedCount INTEGER DEFAULT NULL`);
+    }
+    if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsSubmittedAt")) {
+      db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmittedAt TEXT DEFAULT NULL`);
+    }
+    if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsAttachmentsFingerprint")) {
+      db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsAttachmentsFingerprint TEXT DEFAULT NULL`);
+    }
+    if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsSubmissionStatus")) {
+      db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmissionStatus TEXT DEFAULT NULL`);
     }
   } catch {}
 }
@@ -1233,6 +1253,153 @@ export const sessionFeedbackRepo = {
   },
 };
 
+const EPHEMERAL_ATTACHMENT_QUERY_PARAMS = new Set([
+  "signature",
+  "expires",
+  "awsaccesskeyid",
+  "googleaccessid",
+  "token",
+  "sig",
+  "key-pair-id",
+  "policy",
+  "amz-signature",
+  "amz-credential",
+  "amz-date",
+  "amz-expires",
+  "amz-signedheaders",
+  "amz-security-token",
+]);
+
+function normalizeAttachmentRefToken(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const keptParams: Array<[string, string]> = [];
+      u.searchParams.forEach((val, key) => {
+        const lowerKey = key.toLowerCase();
+        if (
+          lowerKey.startsWith("x-amz-") ||
+          lowerKey.startsWith("x-goog-") ||
+          EPHEMERAL_ATTACHMENT_QUERY_PARAMS.has(lowerKey)
+        ) {
+          return;
+        }
+        keptParams.push([key, val]);
+      });
+      keptParams.sort((a, b) =>
+        a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1) : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0
+      );
+      const qs =
+        keptParams.length > 0
+          ? `?${keptParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}`
+          : "";
+      return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname}${qs}`;
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+export function normalizeLmsSubmittedCount(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") {
+    return null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+    return null;
+  }
+  return n;
+}
+
+export function normalizeLmsSubmittedAt(raw: unknown): string | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean") {
+    return null;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const ms = raw < 1e11 ? raw * 1000 : raw;
+    return new Date(ms).toISOString();
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n > 0) {
+      const ms = trimmed.length <= 10 ? n * 1000 : n;
+      return new Date(ms).toISOString();
+    }
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedMs)) {
+    return new Date(parsedMs).toISOString();
+  }
+  return trimmed;
+}
+
+export function normalizeLmsSubmissionStatus(raw: unknown): string | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean") {
+    return null;
+  }
+  const upper = String(raw).trim().toUpperCase();
+  if (!upper) return null;
+  if (upper === "RESUBMITTED" || upper === "RE-SUBMITTED") {
+    return "RE_SUBMITTED";
+  }
+  return upper;
+}
+
+export function normalizeLmsAttachmentsFingerprint(raw: unknown): string | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean") {
+    return null;
+  }
+  const trimmed = String(raw).trim();
+  return trimmed || null;
+}
+
+/**
+ * Computes a deterministic SHA-256 digest of a submission's attachment descriptors
+ * (order-independent, strips volatile presigned query tokens, keeps MindX upload
+ * timestamp prefixes so re-uploading a same-named file produces a new digest).
+ * Returns `null` when `attachments` is null/undefined (not present in payload).
+ */
+export function computeLmsAttachmentsFingerprint(attachments: unknown): string | null {
+  if (attachments === null || attachments === undefined || !Array.isArray(attachments)) {
+    return null;
+  }
+  const canonicalItems: string[] = [];
+  for (const entry of attachments) {
+    if (typeof entry === "string") {
+      const norm = normalizeAttachmentRefToken(entry);
+      if (norm) canonicalItems.push(`str:${norm}`);
+      continue;
+    }
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const obj = entry as Record<string, unknown>;
+      const stable: Record<string, string | number> = {};
+      const strKeys = ["id", "_id", "key", "url", "path", "fileName", "filename", "name", "etag", "sha256", "hash"];
+      for (const k of strKeys) {
+        const val = obj[k];
+        if (typeof val === "string" && val.trim()) {
+          stable[k] = k === "url" || k === "path" || k === "key" ? normalizeAttachmentRefToken(val) : val.trim();
+        }
+      }
+      if (typeof obj.size === "number" && Number.isFinite(obj.size)) {
+        stable.size = obj.size;
+      }
+      if (Object.keys(stable).length > 0) {
+        canonicalItems.push(`obj:${JSON.stringify(stable)}`);
+      }
+    }
+  }
+  const uniqueSorted = Array.from(new Set(canonicalItems)).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  return calculateSha256(JSON.stringify(uniqueSorted));
+}
+
 export interface HomeworkSubmissionRecord {
   id?: number;
   classId: string;
@@ -1250,9 +1417,21 @@ export interface HomeworkSubmissionRecord {
   decision: "GRADE" | "REDO";
   feedbackHtml?: string;
   contentHash?: string;
-  status: "PENDING" | "ANALYZING" | "WAITING_APPROVAL" | "APPROVED" | "SAVING" | "VERIFIED" | "FAILED";
+  status:
+    | "PENDING"
+    | "ANALYZING"
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "SAVING"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED";
   verifiedAt?: string | null;
   errorMessage?: string | null;
+  lmsSubmittedCount?: number | null;
+  lmsSubmittedAt?: string | null;
+  lmsAttachmentsFingerprint?: string | null;
+  lmsSubmissionStatus?: string | null;
 }
 
 export function computeHomeworkContentHash(record: {
@@ -1266,11 +1445,22 @@ export function computeHomeworkContentHash(record: {
   teacherOverrideScore?: number | null;
   criteriaGradesJson?: string | null;
   feedbackHtml?: string | null;
+  lmsSubmittedCount?: number | null;
+  lmsSubmittedAt?: string | null;
+  lmsAttachmentsFingerprint?: string | null;
+  lmsSubmissionStatus?: string | null;
 }): string {
   const effectiveScore =
     typeof record.teacherOverrideScore === "number" && Number.isFinite(record.teacherOverrideScore)
       ? record.teacherOverrideScore
       : Number(record.calculatedScore ?? 0);
+  const normCount = normalizeLmsSubmittedCount(record.lmsSubmittedCount);
+  const normAt = normalizeLmsSubmittedAt(record.lmsSubmittedAt);
+  const normFp = normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint);
+  const normLmsStatus = normalizeLmsSubmissionStatus(record.lmsSubmissionStatus);
+  const hasLmsVersion =
+    normCount !== null || normAt !== null || normFp !== null || normLmsStatus !== null;
+
   const canonical = JSON.stringify({
     submissionId: String(record.submissionId || "").trim(),
     studentId: String(record.studentId || "").trim(),
@@ -1281,6 +1471,14 @@ export function computeHomeworkContentHash(record: {
     effectiveScore,
     criteriaGradesJson: String(record.criteriaGradesJson ?? "[]"),
     feedbackHtml: String(record.feedbackHtml ?? ""),
+    ...(hasLmsVersion
+      ? {
+          lmsSubmittedCount: normCount,
+          lmsSubmittedAt: normAt ?? "",
+          lmsAttachmentsFingerprint: normFp ?? "",
+          lmsSubmissionStatus: normLmsStatus ?? "",
+        }
+      : {}),
   });
   return calculateSha256(canonical);
 }
@@ -1334,7 +1532,7 @@ export const homeworkSubmissionRepo = {
     // Strict ID integrity check: prevent reassigning submissionId to a different student, class, or session
     const existing = db
       .prepare(
-        `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus FROM homework_submissions WHERE submissionId = ?`
+        `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus, lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus FROM homework_submissions WHERE submissionId = ?`
       )
       .get(record.submissionId) as
       | {
@@ -1350,6 +1548,10 @@ export const homeworkSubmissionRepo = {
           criteriaGradesJson: string;
           fileHash: string;
           parseStatus: string;
+          lmsSubmittedCount: number | null;
+          lmsSubmittedAt: string | null;
+          lmsAttachmentsFingerprint: string | null;
+          lmsSubmissionStatus: string | null;
         }
       | undefined;
 
@@ -1365,11 +1567,42 @@ export const homeworkSubmissionRepo = {
       }
     }
 
+    // Preserve existing LMS version snapshot when callers omit these fields (e.g. AI grading / draft edits)
+    const nextLmsSubmittedCount =
+      record.lmsSubmittedCount !== undefined
+        ? normalizeLmsSubmittedCount(record.lmsSubmittedCount)
+        : existing?.lmsSubmittedCount ?? null;
+    const nextLmsSubmittedAt =
+      record.lmsSubmittedAt !== undefined
+        ? normalizeLmsSubmittedAt(record.lmsSubmittedAt)
+        : existing?.lmsSubmittedAt ?? null;
+    const nextLmsAttachmentsFingerprint =
+      record.lmsAttachmentsFingerprint !== undefined
+        ? normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint)
+        : existing?.lmsAttachmentsFingerprint ?? null;
+    const nextLmsSubmissionStatus =
+      record.lmsSubmissionStatus !== undefined
+        ? normalizeLmsSubmissionStatus(record.lmsSubmissionStatus)
+        : existing?.lmsSubmissionStatus ?? null;
+
+    const effectiveRecordForHash = {
+      ...record,
+      lmsSubmittedCount: nextLmsSubmittedCount,
+      lmsSubmittedAt: nextLmsSubmittedAt,
+      lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
+      lmsSubmissionStatus: nextLmsSubmissionStatus,
+    };
+
     let targetStatus = record.status || "PENDING";
     let targetHash = record.contentHash ?? "";
     let targetVerifiedAt = record.verifiedAt ?? null;
 
-    if (existing && (existing.status === "APPROVED" || existing.status === "VERIFIED")) {
+    if (
+      existing &&
+      (existing.status === "APPROVED" ||
+        existing.status === "VERIFIED" ||
+        existing.status === "PENDING_VERIFICATION")
+    ) {
       const feedbackChanged = (record.feedbackHtml ?? "") !== (existing.feedbackHtml ?? "");
       const scoreChanged = (record.calculatedScore ?? 0) !== (existing.calculatedScore ?? 0);
       const overrideChanged =
@@ -1379,6 +1612,12 @@ export const homeworkSubmissionRepo = {
         (record.criteriaGradesJson ?? "[]") !== (existing.criteriaGradesJson ?? "[]");
       const fileChanged = (record.fileHash ?? "") !== (existing.fileHash ?? "");
       const parseChanged = (record.parseStatus || "PENDING") !== (existing.parseStatus || "PENDING");
+      const lmsCountChanged = nextLmsSubmittedCount !== (existing.lmsSubmittedCount ?? null);
+      const lmsAtChanged = (nextLmsSubmittedAt ?? null) !== (existing.lmsSubmittedAt ?? null);
+      const lmsFpChanged =
+        (nextLmsAttachmentsFingerprint ?? null) !== (existing.lmsAttachmentsFingerprint ?? null);
+      const lmsStatusChanged =
+        (nextLmsSubmissionStatus ?? null) !== (existing.lmsSubmissionStatus ?? null);
 
       const anyContentChanged =
         feedbackChanged ||
@@ -1387,18 +1626,33 @@ export const homeworkSubmissionRepo = {
         decisionChanged ||
         criteriaChanged ||
         fileChanged ||
-        parseChanged;
+        parseChanged ||
+        lmsCountChanged ||
+        lmsAtChanged ||
+        lmsFpChanged ||
+        lmsStatusChanged;
 
-      const compositeHash = computeHomeworkContentHash(record);
+      const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
       if (anyContentChanged && (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)) {
         targetStatus = record.status === "PENDING" ? "PENDING" : "WAITING_APPROVAL";
         targetHash = "";
         targetVerifiedAt = null;
+      } else if (
+        existing.status === "PENDING_VERIFICATION" &&
+        !anyContentChanged &&
+        targetStatus === "APPROVED" &&
+        existing.contentHash === compositeHash
+      ) {
+        targetStatus = "PENDING_VERIFICATION";
       }
     }
 
-    if (targetStatus === "APPROVED" || targetStatus === "VERIFIED") {
-      const compositeHash = computeHomeworkContentHash(record);
+    if (
+      targetStatus === "APPROVED" ||
+      targetStatus === "VERIFIED" ||
+      targetStatus === "PENDING_VERIFICATION"
+    ) {
+      const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
       if (targetHash !== compositeHash) {
         targetStatus = "WAITING_APPROVAL";
         targetHash = "";
@@ -1421,7 +1675,8 @@ export const homeworkSubmissionRepo = {
       (record as any)._freshlyGraded ||
       (record as any)._freshlyReviewed ||
       targetStatus === "APPROVED" ||
-      targetStatus === "VERIFIED"
+      targetStatus === "VERIFIED" ||
+      targetStatus === "PENDING_VERIFICATION"
     ) {
       nextGradedFileHash = String(record.fileHash ?? "");
     } else if (!existingMeta) {
@@ -1442,13 +1697,17 @@ export const homeworkSubmissionRepo = {
         classId, sessionId, studentId, submissionId, originalFileName,
         localFilePath, fileHash, parseStatus, parseErrorReason,
         criteriaGradesJson, calculatedScore, teacherOverrideScore,
-        decision, feedbackHtml, contentHash, status, verifiedAt, errorMessage, updatedAt
+        decision, feedbackHtml, contentHash, status, verifiedAt, errorMessage,
+        lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus,
+        updatedAt
       )
       VALUES (
         @classId, @sessionId, @studentId, @submissionId, @originalFileName,
         @localFilePath, @fileHash, @parseStatus, @parseErrorReason,
         @criteriaGradesJson, @calculatedScore, @teacherOverrideScore,
-        @decision, @feedbackHtml, @contentHash, @status, @verifiedAt, @errorMessage, datetime('now', 'localtime')
+        @decision, @feedbackHtml, @contentHash, @status, @verifiedAt, @errorMessage,
+        @lmsSubmittedCount, @lmsSubmittedAt, @lmsAttachmentsFingerprint, @lmsSubmissionStatus,
+        datetime('now', 'localtime')
       )
       ON CONFLICT(submissionId) DO UPDATE SET
         originalFileName = excluded.originalFileName,
@@ -1465,6 +1724,10 @@ export const homeworkSubmissionRepo = {
         status = excluded.status,
         verifiedAt = excluded.verifiedAt,
         errorMessage = excluded.errorMessage,
+        lmsSubmittedCount = excluded.lmsSubmittedCount,
+        lmsSubmittedAt = excluded.lmsSubmittedAt,
+        lmsAttachmentsFingerprint = excluded.lmsAttachmentsFingerprint,
+        lmsSubmissionStatus = excluded.lmsSubmissionStatus,
         updatedAt = datetime('now', 'localtime')
     `);
     const metaStmt = db.prepare(`
@@ -1495,6 +1758,10 @@ export const homeworkSubmissionRepo = {
         status: targetStatus,
         verifiedAt: targetVerifiedAt,
         errorMessage: record.errorMessage ?? null,
+        lmsSubmittedCount: nextLmsSubmittedCount,
+        lmsSubmittedAt: nextLmsSubmittedAt,
+        lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
+        lmsSubmissionStatus: nextLmsSubmissionStatus,
       });
       metaStmt.run(record.submissionId, nextGradedFileHash, nextDraftSeq, nextFieldSeqJson);
       return res;
@@ -1526,7 +1793,9 @@ export const homeworkSubmissionRepo = {
 
     if (
       !current ||
-      (current.status !== "APPROVED" && current.status !== "FAILED") ||
+      (current.status !== "APPROVED" &&
+        current.status !== "FAILED" &&
+        current.status !== "PENDING_VERIFICATION") ||
       !verifyHomeworkContentIntegrity(current) ||
       (expectedContentHash !== undefined && current.contentHash !== expectedContentHash)
     ) {
@@ -1537,7 +1806,7 @@ export const homeworkSubmissionRepo = {
       .prepare(`
         UPDATE homework_submissions
         SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime'), errorMessage = NULL, updatedAt = datetime('now', 'localtime')
-        WHERE submissionId = ? AND (status = 'APPROVED' OR status = 'FAILED') AND contentHash = ?
+        WHERE submissionId = ? AND (status = 'APPROVED' OR status = 'FAILED' OR status = 'PENDING_VERIFICATION') AND contentHash = ?
       `)
       .run(submissionId, current.contentHash);
   },

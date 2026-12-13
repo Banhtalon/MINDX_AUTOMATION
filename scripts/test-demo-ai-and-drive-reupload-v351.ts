@@ -686,11 +686,17 @@ async function run() {
         { studentId: "SB_S2", fullName: "Hoàng Gia Bảo", tabName: "Hoàng Gia Bảo" },
       ],
       templateBuffer: sbTpl,
-      _testAiScorerOverride: async ({ promptText, anonymousToken }) => {
+      _testAiScorerOverride: async ({ promptText, anonymousToken, scorableCriteria }) => {
         assert(anonymousToken === "STUDENT_01", `PARSE_ERROR SB_S2 must never call AI scorer, got ${anonymousToken}`);
         assert(promptText.includes("SpaceHero") || promptText.includes("hero_adventure"), "Scratch sb3 details missing");
         return {
-          criteria: [],
+          criteria: [
+            {
+              rowNumber: scorableCriteria[0].rowNumber,
+              rating: "Tốt",
+              evidenceNote: "Nhân vật SpaceHero dùng vòng lặp và broadcast game_over rõ ràng.",
+            },
+          ],
           bgkQuestions: [
             "Hỏi: Nhân vật SpaceHero dùng vòng lặp mãi mãi để làm gì? -> Gợi ý đáp án mong đợi: Di chuyển liên tục.",
             "Hỏi: Khi hết mạng lives=0 thì phát tín hiệu game_over ở đâu? -> Gợi ý đáp án mong đợi: Broadcast message.",

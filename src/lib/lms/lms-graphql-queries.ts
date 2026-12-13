@@ -562,6 +562,39 @@ export const LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_QUERY = `
   }
 `;
 
+export const LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_WITH_NOTE_QUERY = `
+  query FindStudentSubmissionByClassLegacyWithNote($classId: ID!) {
+    findStudentSubmissionByClass(classId: $classId) {
+      lessons {
+        id
+        name
+        type
+        displayOrder
+      }
+      students {
+        id
+        studentUid
+        displayName
+      }
+      submissions {
+        id
+        lessonId
+        studentId
+        studentUid
+        category
+        status
+        score
+        note
+        submittedCount
+        submittedAt
+        content {
+          attachments
+        }
+      }
+    }
+  }
+`;
+
 export const LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_QUERY = `
   query FindStudentSubmissionByClassLegacy($classId: ID!) {
     findStudentSubmissionByClass(classId: $classId) {

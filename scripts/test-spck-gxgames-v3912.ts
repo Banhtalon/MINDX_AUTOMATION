@@ -105,6 +105,12 @@ function startMockGxBackend() {
   let forceSignupIncomplete = false;
   let gameSeq = 0;
 
+  let onBundleUploadHook: ((gid: string) => Promise<void> | void) | null = null;
+  let onCoverUploadHook: ((gid: string) => Promise<void> | void) | null = null;
+  let onGraphicUploadHook: ((gid: string) => Promise<void> | void) | null = null;
+  let onMetadataUpdateHook: ((gid: string) => Promise<void> | void) | null = null;
+  let onPublishHook: ((gid: string) => Promise<void> | void) | null = null;
+
   const games = new Map<
     string,
     {
@@ -288,6 +294,9 @@ function startMockGxBackend() {
         return sendJson(200, { data: g });
       }
       if (method === "PATCH") {
+        if (onMetadataUpdateHook) {
+          await onMetadataUpdateHook(gid);
+        }
         const patch = JSON.parse(bodyText || "{}") as Partial<typeof g>;
         if (patch.title !== undefined) g.title = patch.title;
         if (patch.shortDescription !== undefined) g.shortDescription = patch.shortDescription;
@@ -314,6 +323,9 @@ function startMockGxBackend() {
         g.version = "1.0.5.0";
         return sendJson(400, { errors: [{ code: "version_number_too_low" }] });
       }
+      if (onBundleUploadHook) {
+        await onBundleUploadHook(gid);
+      }
       const ver = reqUrl.searchParams.get("version") || "1.0.0.0";
       g.version = ver;
       return sendJson(200, { data: { version: ver } });
@@ -324,6 +336,9 @@ function startMockGxBackend() {
       const gid = decodeURIComponent(coverMatch[1]);
       const g = games.get(gid);
       if (!g) return sendJson(404, { errors: [{ code: "game_not_found" }] });
+      if (onCoverUploadHook) {
+        await onCoverUploadHook(gid);
+      }
       // Extract PNG IHDR width & height from multipart payload to verify exact 16:9 (960x540)
       const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
       const sigIdx = rawBody.indexOf(pngSig);
@@ -348,6 +363,9 @@ function startMockGxBackend() {
       const gid = decodeURIComponent(graphicMatch[1]);
       const g = games.get(gid);
       if (!g) return sendJson(404, { errors: [{ code: "game_not_found" }] });
+      if (onGraphicUploadHook) {
+        await onGraphicUploadHook(gid);
+      }
       g.graphics++;
       return sendJson(200, { data: { ok: true } });
     }
@@ -357,6 +375,9 @@ function startMockGxBackend() {
       const gid = decodeURIComponent(publishMatch[1]);
       const g = games.get(gid);
       if (!g) return sendJson(404, { errors: [{ code: "game_not_found" }] });
+      if (onPublishHook) {
+        await onPublishHook(gid);
+      }
       if (forceSignupIncomplete) {
         forceSignupIncomplete = false;
         return sendJson(400, { errors: [{ code: "sign_up_not_completed" }] });
@@ -417,6 +438,21 @@ function startMockGxBackend() {
     setForceSignupIncomplete: (v: boolean) => {
       forceSignupIncomplete = v;
     },
+    setOnBundleUpload: (fn: ((gid: string) => Promise<void> | void) | null) => {
+      onBundleUploadHook = fn;
+    },
+    setOnCoverUpload: (fn: ((gid: string) => Promise<void> | void) | null) => {
+      onCoverUploadHook = fn;
+    },
+    setOnGraphicUpload: (fn: ((gid: string) => Promise<void> | void) | null) => {
+      onGraphicUploadHook = fn;
+    },
+    setOnMetadataUpdate: (fn: ((gid: string) => Promise<void> | void) | null) => {
+      onMetadataUpdateHook = fn;
+    },
+    setOnPublish: (fn: ((gid: string) => Promise<void> | void) | null) => {
+      onPublishHook = fn;
+    },
   };
 }
 
@@ -444,18 +480,27 @@ async function main() {
     writeStoredGxGamesAuth,
   } = await import("../src/lib/gxgames/gxgames-auth");
   const {
+    computeGameMakerSourceDigest,
     detectLocalGameMakerToolchain,
     extractOrStageGameMakerProject,
+    inspectStudentGameMakerSources,
     packageGameMakerToOperaGxZip,
     repairMissingSoundFilesInTempProject,
+    resolveStudentGameMakerSourceOverride,
     selectStudentGameMakerSource,
   } = await import("../src/lib/gxgames/gamemaker-packager");
   const {
+    buildGxDeployCompositeDigest,
     buildGxGamesUniqueTitle,
     GX_GAMES_MAX_TITLE_LENGTH,
     incrementGxGamesVersion,
     SpckGxGamesDeployer,
   } = await import("../src/lib/gxgames/spck-gxgames-deployer");
+  const { GxGamesApiClient } = await import("../src/lib/gxgames/gxgames-client");
+  const { computeStudentFolderContentDigest } = await import("../src/lib/local-files/spck-scanner");
+  const { taskQueue } = await import("../src/lib/queue/task-queue");
+  const { inspectStudentProjectCode } = await import("../src/lib/demo-day/demo-code-inspector");
+  const { POST: demoPreflightPost } = await import("../src/app/api/demo-day/preflight/route");
   const { computeDriveUploadTimeoutMs } = await import("../src/lib/playwright/spck-drive-uploader");
   const {
     closeDb,
@@ -1414,6 +1459,721 @@ async function main() {
       }
 
       console.log("  [PASS] [GX-04] Deployer E2E, fast-skip, version reuse, 401 refresh, Rule 4 & Demo Day auto-unpin verified.");
+
+      // -----------------------------------------------------------------------
+      // [GX-04B] P1-02 Emergency Stop Bot during Cover / Graphics / Metadata -> 0 publishGame calls
+      // -----------------------------------------------------------------------
+      console.log("\n[GX-04B] Verifying P1-02 Emergency Stop Bot abort & remote reconciliation...");
+      {
+        const stopClassId = "VT-C4K-GB12";
+        const stuStop1Dir = path.join(tmpRoot, "GB12", "Stop_Test_1");
+        const stuStop2Dir = path.join(tmpRoot, "GB12", "Stop_Test_2");
+        fs.mkdirSync(stuStop1Dir, { recursive: true });
+        fs.mkdirSync(stuStop2Dir, { recursive: true });
+        dummyYyz.writeZip(path.join(stuStop1Dir, "hero_stop1.yyz"));
+        dummyYyz.writeZip(path.join(stuStop2Dir, "hero_stop2.yyz"));
+
+        studentRepo.upsert({
+          studentId: "stu-stop-1",
+          classId: stopClassId,
+          fullName: "Nguyễn Minh Stop",
+          isActive: 1,
+        });
+        studentRepo.upsert({
+          studentId: "stu-stop-2",
+          classId: stopClassId,
+          fullName: "Lê Hoàng Không Chạy",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: stopClassId,
+          studentId: "stu-stop-1",
+          localFolderPath: stuStop1Dir,
+          projectTitle: "Stop Test Game 1",
+          baseProjectTitle: "Stop Test Game 1",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: stopClassId,
+          studentId: "stu-stop-2",
+          localFolderPath: stuStop2Dir,
+          projectTitle: "Stop Test Game 2",
+          baseProjectTitle: "Stop Test Game 2",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+
+        const clearEmergencyStop = () => {
+          (process as unknown as { __mindxQueueStopped?: boolean }).__mindxQueueStopped = false;
+          taskQueue.resumeQueue();
+          mockBackend.setOnCoverUpload(null);
+          mockBackend.setOnGraphicUpload(null);
+          mockBackend.setOnMetadataUpdate(null);
+          mockBackend.setOnBundleUpload(null);
+          mockBackend.setOnPublish(null);
+        };
+
+        // Direct GxGamesApiClient AbortSignal check
+        {
+          const directClient = new GxGamesApiClient();
+          const ac = new AbortController();
+          mockBackend.setOnCoverUpload(async () => {
+            await new Promise((r) => setTimeout(r, 400));
+          });
+          try {
+            const tmpGame = await directClient.createGame({
+              name: "DirectAbortSignalCheck",
+              studioId: "studio-mindx-1",
+            });
+            setTimeout(() => ac.abort(new Error("Manual abort test")), 30);
+            await assert.rejects(
+              () =>
+                directClient.uploadCover(
+                  tmpGame.gameId,
+                  Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+                  "cover.png",
+                  { signal: ac.signal }
+                ),
+              /Manual abort test|Dừng khẩn cấp|abort/i,
+              "GxGamesApiClient must abort in-flight request via AbortSignal"
+            );
+          } finally {
+            clearEmergencyStop();
+          }
+        }
+
+        const stages: Array<{
+          label: string;
+          hookSetter: (fn: ((gid: string) => Promise<void> | void) | null) => void;
+          useTaskQueueStop?: boolean;
+        }> = [
+          {
+            label: "cover upload",
+            hookSetter: mockBackend.setOnCoverUpload,
+            useTaskQueueStop: true,
+          },
+          {
+            label: "graphics upload",
+            hookSetter: mockBackend.setOnGraphicUpload,
+            useTaskQueueStop: false,
+          },
+          {
+            label: "metadata updateGame",
+            hookSetter: mockBackend.setOnMetadataUpdate,
+            useTaskQueueStop: true,
+          },
+        ];
+
+        for (const stage of stages) {
+          let publishCallsInStage = 0;
+          let stu2PackagerCalls = 0;
+          mockBackend.setOnPublish(() => {
+            publishCallsInStage++;
+          });
+          stage.hookSetter(async () => {
+            if (stage.useTaskQueueStop) {
+              taskQueue.stopQueue();
+            } else {
+              (process as unknown as { __mindxQueueStopped?: boolean }).__mindxQueueStopped = true;
+            }
+            // Hold response open long enough for AbortSignal to fire cleanly in-flight
+            await new Promise((r) => setTimeout(r, 150));
+          });
+
+          try {
+            const stopRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+              classId: stopClassId,
+              studioId: "studio-mindx-1",
+              studentIds: ["stu-stop-1", "stu-stop-2"],
+              packagerFn: async (opts) => {
+                if (opts.studentFolderPath === stuStop2Dir) {
+                  stu2PackagerCalls++;
+                }
+                return {
+                  zipBuffer: fakeBundle,
+                  zipFileName: "game.zip",
+                  zipSizeBytes: fakeBundle.length,
+                  sourceRelPath: path.basename(
+                    selectStudentGameMakerSource(opts.studentFolderPath)?.relPath || "game.yyz"
+                  ),
+                  patchedSoundsCount: 0,
+                  patchedSoundNames: [],
+                  compileMs: 20,
+                };
+              },
+            });
+
+            assert.equal(
+              publishCallsInStage,
+              0,
+              `[P1-02] Stop Bot during ${stage.label} MUST make 0 publishGame calls`
+            );
+            assert.equal(
+              stopRun.abortedByEmergencyStop,
+              true,
+              `[P1-02] Batch result must report abortedByEmergencyStop during ${stage.label}`
+            );
+            assert.equal(
+              stopRun.deployedStudentsCount,
+              0,
+              `[P1-02] No student may be marked deployed when stopped during ${stage.label}`
+            );
+            assert.equal(
+              stu2PackagerCalls,
+              0,
+              `[P1-02] Remaining student 2 must NOT start after Stop Bot during ${stage.label}`
+            );
+            const r1 = stopRun.results.find((r) => r.studentId === "stu-stop-1");
+            assert.equal(r1?.status, "FAILED");
+            assert.equal(r1?.stoppedByEmergencyStop, true);
+            assert.equal(
+              r1?.reconciledRemoteState?.checked,
+              true,
+              `[P1-02] Remote state must be reconciled after stop during ${stage.label}`
+            );
+            assert.equal(
+              r1?.reconciledRemoteState?.published,
+              false,
+              `[P1-02] Reconciled remote state must confirm unpublished during ${stage.label}`
+            );
+            const dbStop1 = spckUploadRepo.findOne(stopClassId, "stu-stop-1");
+            assert.equal(
+              dbStop1?.lastGxGamesDeployedDigest || "",
+              "",
+              `[P1-02] Unpublished stopped deploy must NOT persist deployed digest (${stage.label})`
+            );
+            assert.equal(
+              (dbStop1?.relatedLinksJson || "").includes("gx.games/games/"),
+              false,
+              `[P1-02] Unpublished stopped deploy must NOT attach fake live gx.games link (${stage.label})`
+            );
+          } finally {
+            clearEmergencyStop();
+          }
+        }
+        console.log("  [PASS] [GX-04B] P1-02 Stop Bot (cover/graphics/metadata -> 0 publish calls + remote reconciliation) verified.");
+      }
+
+      // -----------------------------------------------------------------------
+      // [GX-04C] P1-03 Backup .yyz vs root .yyp selection, candidate exposure,
+      //          sourceRelPathOverride validation, and QUICK_REFRESH_STUDENT wiring
+      // -----------------------------------------------------------------------
+      console.log("\n[GX-04C] Verifying P1-03 GameMaker source selection, sourceRelPathOverride & QUICK_REFRESH_STUDENT...");
+      {
+        const p103ClassId = "VT-C4K-GI39";
+        const stuP103Dir = path.join(tmpRoot, "GI39", "Root_Yyp_Vs_Backup_Yyz");
+        fs.mkdirSync(path.join(stuP103Dir, "backup"), { recursive: true });
+        fs.mkdirSync(path.join(stuP103Dir, "draft"), { recursive: true });
+        fs.mkdirSync(path.join(stuP103Dir, "autosave"), { recursive: true });
+        fs.mkdirSync(path.join(stuP103Dir, "objects", "obj_player"), { recursive: true });
+
+        fs.writeFileSync(path.join(stuP103Dir, "game.yyp"), '{"name":"RootYypGame"}', "utf8");
+        fs.writeFileSync(
+          path.join(stuP103Dir, "objects", "obj_player", "Step_0.gml"),
+          "x += 5; // ROOT_YYP_CODE_MARKER\n",
+          "utf8"
+        );
+
+        const backupYyz = new AdmZip();
+        backupYyz.addFile("old.yyp", Buffer.from('{"name":"OldBackupGame"}', "utf8"));
+        backupYyz.addFile(
+          "objects/obj_player/Step_0.gml",
+          Buffer.from("x += 1; // BACKUP_YYZ_CODE_MARKER\n", "utf8")
+        );
+        backupYyz.writeZip(path.join(stuP103Dir, "backup", "old.yyz"));
+        backupYyz.writeZip(path.join(stuP103Dir, "game_copy.yyz"));
+        backupYyz.writeZip(path.join(stuP103Dir, "draft", "v0.yyz"));
+        backupYyz.writeZip(path.join(stuP103Dir, "autosave", "auto.yyz"));
+
+        const sel1 = inspectStudentGameMakerSources(stuP103Dir);
+        assert.equal(
+          sel1.selected?.relPath,
+          "game.yyp",
+          "[P1-03] Root game.yyp MUST beat backup/old.yyz, game_copy.yyz, draft/v0.yyz, autosave/auto.yyz"
+        );
+        assert.equal(sel1.selected?.kind, "yyp");
+        assert.equal(sel1.nonDraftCandidates.length, 1);
+        assert.equal(sel1.candidates.length, 5);
+        assert.equal(sel1.hasMultipleNonDraftSources, false);
+        assert.equal(selectStudentGameMakerSource(stuP103Dir)?.relPath, "game.yyp");
+
+        // Demo Day inspector & Code Viewer MUST agree with `selectStudentGameMakerSource` -> `game.yyp`!
+        studentRepo.upsert({
+          studentId: "stu-p103-1",
+          classId: p103ClassId,
+          fullName: "Phạm Gia Bảo",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: p103ClassId,
+          studentId: "stu-p103-1",
+          localFolderPath: stuP103Dir,
+          projectTitle: "Root YYP Adventure",
+          baseProjectTitle: "Root YYP Adventure",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+        const demoP103State = await inspectClassDemoDayState(p103ClassId);
+        const demoStuP103 = demoP103State.students.find((s) => s.studentId === "stu-p103-1");
+        assert.equal(
+          demoStuP103?.product.relPath,
+          "game.yyp",
+          "[P1-03] Demo Day inspector must also pick root game.yyp over backup/old.yyz"
+        );
+        const codeP103 = await inspectStudentProjectCode({
+          classId: p103ClassId,
+          studentId: "stu-p103-1",
+          studentRootDir: stuP103Dir,
+          trackCategory: "GAMEMAKER",
+          scannedZipRelPaths: [],
+          item: demoStuP103!,
+        });
+        assert.ok(
+          codeP103.files.some((f) => f.content.includes("ROOT_YYP_CODE_MARKER")),
+          "[P1-03] Code viewer must read GML from root game.yyp, NOT backup/old.yyz"
+        );
+        assert.equal(
+          codeP103.files.some((f) => f.content.includes("BACKUP_YYZ_CODE_MARKER")),
+          false,
+          "[P1-03] Code viewer must NOT read GML from backup/old.yyz"
+        );
+
+        // When ZERO non-draft exist, fallback to draft tier cleanly (prefer .yyz over .yyp)
+        const onlyDraftDir = path.join(tmpRoot, "GI39", "Only_Drafts");
+        fs.mkdirSync(path.join(onlyDraftDir, "backup"), { recursive: true });
+        fs.mkdirSync(path.join(onlyDraftDir, "draft"), { recursive: true });
+        backupYyz.writeZip(path.join(onlyDraftDir, "backup", "only_backup.yyz"));
+        fs.writeFileSync(path.join(onlyDraftDir, "draft", "only_draft.yyp"), "{}", "utf8");
+        assert.equal(
+          selectStudentGameMakerSource(onlyDraftDir)?.relPath,
+          "backup/only_backup.yyz",
+          "[P1-03] Must fall back to backup/draft only when zero non-draft sources exist"
+        );
+
+        // Multiple valid non-draft sources -> expose ambiguity + honor explicit `sourceRelPathOverride`
+        fs.mkdirSync(path.join(stuP103Dir, "release"), { recursive: true });
+        const releaseYyz = new AdmZip();
+        releaseYyz.addFile("release.yyp", Buffer.from('{"name":"ReleaseYyz"}', "utf8"));
+        releaseYyz.writeZip(path.join(stuP103Dir, "release", "final_build.yyz"));
+
+        const sel2 = inspectStudentGameMakerSources(stuP103Dir);
+        assert.equal(
+          sel2.selected?.relPath,
+          "release/final_build.yyz",
+          "[P1-03] Within non-draft tier, .yyz is preferred over .yyp"
+        );
+        assert.equal(sel2.hasMultipleNonDraftSources, true);
+        assert.deepEqual(
+          sel2.nonDraftCandidates.map((c) => c.relPath).sort(),
+          ["game.yyp", "release/final_build.yyz"]
+        );
+        assert.ok(sel2.ambiguousReason && sel2.ambiguousReason.includes("game.yyp"));
+
+        // Reject traversal, absolute path, non-GM extension & symlink on `sourceRelPathOverride`
+        const outsideYyz = path.join(tmpRoot, "outside_escape.yyz");
+        releaseYyz.writeZip(outsideYyz);
+        for (const badOverride of [
+          "../outside_escape.yyz",
+          "..\\outside_escape.yyz",
+          outsideYyz,
+          "/etc/passwd.yyz",
+          "objects/obj_player/Step_0.gml",
+        ]) {
+          assert.throws(
+            () => resolveStudentGameMakerSourceOverride(stuP103Dir, badOverride),
+            /Security Exception/i,
+            `resolveStudentGameMakerSourceOverride must reject '${badOverride}'`
+          );
+          await assert.rejects(
+            () =>
+              SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+                classId: p103ClassId,
+                studioId: "studio-mindx-1",
+                studentIds: ["stu-p103-1"],
+                sourceRelPathOverride: badOverride,
+                packagerFn: mockPackager,
+              }),
+            /Security Exception/i,
+            `Deployer must reject traversal/unsafe sourceRelPathOverride '${badOverride}'`
+          );
+        }
+
+        // Symlink override inside student folder (when OS permits creating symlink)
+        const symlinkPath = path.join(stuP103Dir, "link_escape.yyz");
+        let createdSymlink = false;
+        try {
+          fs.symlinkSync(outsideYyz, symlinkPath, "file");
+          createdSymlink = true;
+        } catch {
+          // Windows without Developer Mode may disallow file symlinks; junction check below
+        }
+        if (createdSymlink) {
+          try {
+            assert.throws(
+              () => resolveStudentGameMakerSourceOverride(stuP103Dir, "link_escape.yyz"),
+              /Security Exception/i,
+              "Symlink file override must be rejected"
+            );
+          } finally {
+            fs.unlinkSync(symlinkPath);
+          }
+        }
+        const junctionTargetDir = path.join(tmpRoot, "outside_gm_dir");
+        fs.mkdirSync(junctionTargetDir, { recursive: true });
+        releaseYyz.writeZip(path.join(junctionTargetDir, "escaped.yyz"));
+        const junctionDir = path.join(stuP103Dir, "junction_sub");
+        let createdJunction = false;
+        try {
+          fs.symlinkSync(junctionTargetDir, junctionDir, "junction");
+          createdJunction = true;
+        } catch {
+          // ignore if OS blocks junction
+        }
+        if (createdJunction) {
+          try {
+            assert.throws(
+              () => resolveStudentGameMakerSourceOverride(stuP103Dir, "junction_sub/escaped.yyz"),
+              /Security Exception/i,
+              "Directory junction override must be rejected"
+            );
+          } finally {
+            fs.rmSync(junctionDir, { recursive: true, force: true });
+          }
+        }
+
+        // Valid `sourceRelPathOverride: "game.yyp"` overrides `release/final_build.yyz` cleanly
+        let receivedOverride = "";
+        const overrideRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId: p103ClassId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-p103-1"],
+          sourceRelPathOverride: "game.yyp",
+          packagerFn: async (opts) => {
+            receivedOverride = opts.sourceRelPathOverride || "";
+            const resolved = resolveStudentGameMakerSourceOverride(
+              opts.studentFolderPath,
+              receivedOverride
+            );
+            return {
+              zipBuffer: fakeBundle,
+              zipFileName: "game.zip",
+              zipSizeBytes: fakeBundle.length,
+              sourceRelPath: resolved.relPath,
+              sourceDigest: computeGameMakerSourceDigest(resolved),
+              patchedSoundsCount: 0,
+              patchedSoundNames: [],
+              compileMs: 15,
+            };
+          },
+        });
+        assert.equal(overrideRun.deployedStudentsCount, 1);
+        assert.equal(receivedOverride, "game.yyp", "Deployer must pass sourceRelPathOverride to packager");
+        assert.equal(overrideRun.results[0].sourceRelPath, "game.yyp");
+        assert.equal(overrideRun.results[0].multipleValidSources, true);
+        assert.deepEqual(
+          [...(overrideRun.results[0].availableSourceRelPaths || [])].sort(),
+          ["game.yyp", "release/final_build.yyz"]
+        );
+
+        // Verify QUICK_REFRESH_STUDENT passes exact resolved Demo Day GameMaker source to SpckGxGamesDeployer
+        demoDayRepo.upsert({
+          classId: p103ClassId,
+          order: ["stu-p103-1"],
+          currentStudentId: "stu-p103-1",
+          overrides: {
+            "stu-p103-1": {
+              productRelPath: "game.yyp",
+            },
+          },
+        });
+        const origDeployFn = SpckGxGamesDeployer.deployClassGameMakerToGxGames;
+        let capturedQuickRefreshOverride = "";
+        try {
+          SpckGxGamesDeployer.deployClassGameMakerToGxGames = async (opts) => {
+            capturedQuickRefreshOverride = opts.sourceRelPathOverride || "";
+            return {
+              classId: opts.classId,
+              studioId: opts.studioId || "studio-mindx-1",
+              totalRequested: 1,
+              successCount: 1,
+              deployedStudentsCount: 1,
+              skippedUnchangedCount: 0,
+              skippedNoGameMakerCount: 0,
+              failedStudentsCount: 0,
+              totalPatchedSoundsCount: 0,
+              results: [
+                {
+                  studentId: "stu-p103-1",
+                  fullName: "Phạm Gia Bảo",
+                  status: "SUCCESS",
+                  version: "1.0.2.0",
+                  sourceRelPath: opts.sourceRelPathOverride || "",
+                },
+              ],
+            };
+          };
+          const req = new Request("http://127.0.0.1:3000/api/demo-day/preflight", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              host: "127.0.0.1:3000",
+            },
+            body: JSON.stringify({
+              action: "QUICK_REFRESH_STUDENT",
+              classId: p103ClassId,
+              studentId: "stu-p103-1",
+              syncGxGames: true,
+            }),
+          });
+          const preflightRes = await demoPreflightPost(req);
+          assert.equal(preflightRes.status, 200);
+          assert.equal(
+            capturedQuickRefreshOverride,
+            "game.yyp",
+            "[P1-03] QUICK_REFRESH_STUDENT must pass exact resolved Demo Day sourceRelPathOverride to SpckGxGamesDeployer"
+          );
+        } finally {
+          SpckGxGamesDeployer.deployClassGameMakerToGxGames = origDeployFn;
+        }
+        console.log("  [PASS] [GX-04C] P1-03 root .yyp > backup .yyz, ambiguity list, override security & QUICK_REFRESH_STUDENT verified.");
+      }
+
+      // -----------------------------------------------------------------------
+      // [GX-04D] P2-01 (#04) Mid-upload edit A -> B records A's digest, next run uploads B
+      // -----------------------------------------------------------------------
+      console.log("\n[GX-04D] Verifying P2-01 mid-upload source edit A -> B is never skipped...");
+      {
+        const p201ClassId = "VT-C4K-GA41";
+        const stuP201Dir = path.join(tmpRoot, "GA41", "Mid_Upload_Mutate");
+        fs.mkdirSync(path.join(stuP201Dir, "objects", "obj_hero"), { recursive: true });
+        fs.writeFileSync(path.join(stuP201Dir, "hero.yyp"), '{"name":"HeroA"}', "utf8");
+        const gmlPath = path.join(stuP201Dir, "objects", "obj_hero", "Step_0.gml");
+        fs.writeFileSync(gmlPath, "x += 4;\n", "utf8"); // Version A
+
+        studentRepo.upsert({
+          studentId: "stu-p201-1",
+          classId: p201ClassId,
+          fullName: "Trần Hải Đăng",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: p201ClassId,
+          studentId: "stu-p201-1",
+          localFolderPath: stuP201Dir,
+          projectTitle: "Mid Upload Game",
+          baseProjectTitle: "Mid Upload Game",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+
+        const srcA = selectStudentGameMakerSource(stuP201Dir)!;
+        const digestA = buildGxDeployCompositeDigest({
+          sourceRelPath: srcA.relPath,
+          sourceDigest: computeGameMakerSourceDigest(srcA),
+          folderDigest: computeStudentFolderContentDigest(stuP201Dir).digest,
+        });
+
+        // Mutate A -> B (same byte length `x += 4;` -> `x += 9;`) WHILE upload of A is in progress!
+        let mutatedMidUpload = false;
+        const packagedGmlSnapshots: string[] = [];
+        mockBackend.setOnBundleUpload(() => {
+          if (!mutatedMidUpload) {
+            mutatedMidUpload = true;
+            fs.writeFileSync(gmlPath, "x += 9;\n", "utf8"); // Version B
+          }
+        });
+
+        const snapshotPackager = async (opts: {
+          studentFolderPath: string;
+          sourceRelPathOverride?: string;
+        }) => {
+          const src = opts.sourceRelPathOverride
+            ? resolveStudentGameMakerSourceOverride(opts.studentFolderPath, opts.sourceRelPathOverride)
+            : selectStudentGameMakerSource(opts.studentFolderPath)!;
+          const stageDir = fs.mkdtempSync(path.join(tmpRoot, "p201-stage-"));
+          try {
+            const staged = extractOrStageGameMakerProject(src, stageDir);
+            packagedGmlSnapshots.push(
+              fs.readFileSync(path.join(staged.projectRootDir, "objects", "obj_hero", "Step_0.gml"), "utf8").trim()
+            );
+            return {
+              zipBuffer: fakeBundle,
+              zipFileName: "hero.zip",
+              zipSizeBytes: fakeBundle.length,
+              sourceRelPath: src.relPath,
+              sourceDigest: staged.sourceDigest,
+              patchedSoundsCount: 0,
+              patchedSoundNames: [],
+              compileMs: 12,
+            };
+          } finally {
+            fs.rmSync(stageDir, { recursive: true, force: true });
+          }
+        };
+
+        try {
+          const deployA = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: p201ClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-p201-1"],
+            packagerFn: snapshotPackager,
+          });
+          assert.equal(deployA.deployedStudentsCount, 1);
+          assert.equal(mutatedMidUpload, true, "Hook must have mutated A -> B mid-upload");
+          assert.equal(packagedGmlSnapshots[0], "x += 4;", "Deploy 1 must have packaged A");
+          assert.equal(
+            deployA.results[0].hasPendingLocalChanges,
+            true,
+            "[P2-01] Deploy 1 must report pending local changes detected after mid-upload edit"
+          );
+
+          const srcB = selectStudentGameMakerSource(stuP201Dir)!;
+          const digestB = buildGxDeployCompositeDigest({
+            sourceRelPath: srcB.relPath,
+            sourceDigest: computeGameMakerSourceDigest(srcB),
+            folderDigest: computeStudentFolderContentDigest(stuP201Dir).digest,
+          });
+          assert.notEqual(digestA, digestB);
+
+          const dbAfterA = spckUploadRepo.findOne(p201ClassId, "stu-p201-1");
+          assert.equal(
+            dbAfterA?.lastGxGamesDeployedDigest,
+            digestA,
+            "[P2-01] DB MUST store A's packagedDigest, NEVER B's post-upload digest"
+          );
+
+          // Subsequent deploy MUST detect B as changed and upload B!
+          const deployB = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: p201ClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-p201-1"],
+            packagerFn: snapshotPackager,
+          });
+          assert.equal(deployB.skippedUnchangedCount, 0, "[P2-01] Next deploy MUST NOT skip B");
+          assert.equal(deployB.deployedStudentsCount, 1, "[P2-01] Next deploy must upload B");
+          assert.equal(packagedGmlSnapshots[1], "x += 9;", "Deploy 2 must have packaged B");
+          assert.equal(deployB.results[0].version, "1.0.1.0");
+          assert.equal(deployB.results[0].hasPendingLocalChanges, undefined);
+          assert.equal(
+            spckUploadRepo.findOne(p201ClassId, "stu-p201-1")?.lastGxGamesDeployedDigest,
+            digestB,
+            "[P2-01] DB must now record B's packagedDigest"
+          );
+
+          // Third deploy with no more edits -> fast-skips cleanly
+          const deploySkip = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: p201ClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-p201-1"],
+            packagerFn: snapshotPackager,
+          });
+          assert.equal(deploySkip.skippedUnchangedCount, 1);
+          assert.equal(packagedGmlSnapshots.length, 2, "Fast-skip must not re-package");
+        } finally {
+          mockBackend.setOnBundleUpload(null);
+        }
+        console.log("  [PASS] [GX-04D] P2-01 mid-upload edit A -> B persistence & re-deploy verified.");
+      }
+
+      // -----------------------------------------------------------------------
+      // [GX-04E] P2-03 (#06) Switching GX.games Studio with identical source MUST NOT skip
+      // -----------------------------------------------------------------------
+      console.log("\n[GX-04E] Verifying P2-03 Studio switch (Studio 1 -> Studio 2) never fast-skips...");
+      {
+        const p203ClassId = "VT-C4K-GI42";
+        const stuP203Dir = path.join(tmpRoot, "GI42", "Studio_Switch");
+        fs.mkdirSync(stuP203Dir, { recursive: true });
+        dummyYyz.writeZip(path.join(stuP203Dir, "studio_game.yyz"));
+
+        studentRepo.upsert({
+          studentId: "stu-p203-1",
+          classId: p203ClassId,
+          fullName: "Lê Minh Quân",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: p203ClassId,
+          studentId: "stu-p203-1",
+          localFolderPath: stuP203Dir,
+          projectTitle: "Studio Switch Quest",
+          baseProjectTitle: "Studio Switch Quest",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+
+        // Deploy 1 -> Studio 1
+        const studio1Run = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId: p203ClassId,
+          studioId: "studio-mindx-1",
+          studentIds: ["stu-p203-1"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(studio1Run.deployedStudentsCount, 1);
+        const gameIdStudio1 = studio1Run.results[0].gameId!;
+        assert.equal(mockBackend.games.get(gameIdStudio1)?.studioId, "studio-mindx-1");
+        assert.equal(spckUploadRepo.findOne(p203ClassId, "stu-p203-1")?.gxGamesStudioId, "studio-mindx-1");
+
+        // Switch to Studio 2 with IDENTICAL source (0 edits, forceRedeploy = false) -> MUST NOT skip!
+        const studio2Run = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId: p203ClassId,
+          studioId: "studio-mindx-2",
+          studentIds: ["stu-p203-1"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(
+          studio2Run.skippedUnchangedCount,
+          0,
+          "[P2-03] Switching Studio 1 -> Studio 2 with identical source MUST NOT fast-skip"
+        );
+        assert.equal(studio2Run.deployedStudentsCount, 1);
+        const gameIdStudio2 = studio2Run.results[0].gameId!;
+        assert.notEqual(
+          gameIdStudio2,
+          gameIdStudio1,
+          "[P2-03] Must NOT reuse old Studio 1 gameId when switching to Studio 2"
+        );
+        assert.equal(studio2Run.results[0].studioChangedFrom, "studio-mindx-1");
+        assert.equal(mockBackend.games.get(gameIdStudio2)?.studioId, "studio-mindx-2");
+        assert.equal(mockBackend.games.get(gameIdStudio2)?.published, true);
+
+        const dbStudio2 = spckUploadRepo.findOne(p203ClassId, "stu-p203-1");
+        assert.equal(dbStudio2?.gxGamesStudioId, "studio-mindx-2");
+        assert.equal(dbStudio2?.gxGamesGameId, gameIdStudio2);
+        const studio2Links = JSON.parse(dbStudio2?.relatedLinksJson || "[]") as Array<{ url: string }>;
+        assert.equal(studio2Links[0]?.url, `https://gx.games/games/${gameIdStudio2}`);
+
+        // Repeat on Studio 2 with identical source -> NOW fast-skips cleanly
+        const studio2Skip = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+          classId: p203ClassId,
+          studioId: "studio-mindx-2",
+          studentIds: ["stu-p203-1"],
+          packagerFn: mockPackager,
+        });
+        assert.equal(studio2Skip.skippedUnchangedCount, 1);
+        assert.equal(studio2Skip.deployedStudentsCount, 0);
+        console.log("  [PASS] [GX-04E] P2-03 Studio switch deploy & fast-skip guard verified.");
+      }
     }
 
     // -------------------------------------------------------------------------

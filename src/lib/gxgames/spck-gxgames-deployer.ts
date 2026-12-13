@@ -40,10 +40,14 @@ import {
   stripVietnameseDiacritics,
 } from "../utils/vietnamese-match";
 import {
+  computeGameMakerSourceDigest,
   detectLocalGameMakerToolchain,
+  inspectStudentGameMakerSources,
   packageGameMakerToOperaGxZip,
+  resolveStudentGameMakerSourceOverride,
   selectStudentGameMakerSource,
   type PackagedGameMakerBundle,
+  type StudentGameMakerSource,
 } from "./gamemaker-packager";
 import {
   getActiveGxGamesSecretValues,
@@ -64,6 +68,19 @@ export interface SpckGxGamesDeployStudentResult {
   gameId?: string;
   version?: string;
   sourceRelPath?: string;
+  availableSourceRelPaths?: string[];
+  multipleValidSources?: boolean;
+  hasPendingLocalChanges?: boolean;
+  studioChangedFrom?: string;
+  stoppedByEmergencyStop?: boolean;
+  reconciledRemoteState?: {
+    checked: boolean;
+    gameId?: string;
+    studioId?: string;
+    version?: string;
+    published?: boolean;
+    note: string;
+  };
   patchedSoundsCount?: number;
   compileMs?: number;
   errorMessage?: string;
@@ -79,6 +96,7 @@ export interface SpckGxGamesDeployBatchResult {
   skippedNoGameMakerCount: number;
   failedStudentsCount: number;
   totalPatchedSoundsCount: number;
+  abortedByEmergencyStop?: boolean;
   results: SpckGxGamesDeployStudentResult[];
 }
 
@@ -89,10 +107,16 @@ export interface SpckGxGamesDeployOptions {
   sessionNumber?: SpckSessionNumber;
   syncAllUnverifiedSessions?: boolean;
   forceRedeploy?: boolean;
+  /** Optional explicit GameMaker `.yyz`/`.yyp` relative path override (validated inside student folder) */
+  sourceRelPathOverride?: string;
+  /** Optional per-student relative `.yyz`/`.yyp` overrides keyed by studentId */
+  sourceRelPathOverridesByStudentId?: Record<string, string>;
   /** Optional dependency injection for isolated tests */
   packagerFn?: (opts: {
     studentFolderPath: string;
+    sourceRelPathOverride?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }) => Promise<PackagedGameMakerBundle>;
   /** Optional dependency injection for isolated tests */
   apiClient?: GxGamesApiClient;
@@ -105,10 +129,108 @@ function isEmergencyStopped(): boolean {
   );
 }
 
-function assertEmergencyNotStopped(): void {
-  if (isEmergencyStopped()) {
+function assertEmergencyNotStopped(signal?: AbortSignal): void {
+  if (isEmergencyStopped() || signal?.aborted) {
     throw new Error("Đã dừng tác vụ đẩy game lên GX.games theo lệnh Dừng khẩn cấp (Stop Bot).");
   }
+}
+
+function createEmergencyStopAbortBridge(): {
+  controller: AbortController;
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const triggerAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(
+        new Error("Đã dừng tác vụ đẩy game lên GX.games theo lệnh Dừng khẩn cấp (Stop Bot).")
+      );
+    }
+  };
+  if (isEmergencyStopped()) {
+    triggerAbort();
+  }
+  const unsubscribe = taskQueue.subscribeStatus((status) => {
+    if (status.isStopped || isEmergencyStopped()) {
+      triggerAbort();
+    }
+  });
+  const pollTimer = setInterval(() => {
+    if (isEmergencyStopped()) {
+      triggerAbort();
+    }
+  }, 25);
+  pollTimer.unref?.();
+
+  return {
+    controller,
+    signal: controller.signal,
+    cleanup: () => {
+      clearInterval(pollTimer);
+      try {
+        unsubscribe();
+      } catch {
+        // ignore cleanup errors
+      }
+    },
+  };
+}
+
+function assertSafeOverrideSyntax(rawOverride: string): string {
+  const rawRel = String(rawOverride || "").trim();
+  if (
+    !rawRel ||
+    rawRel.includes("\0") ||
+    path.isAbsolute(rawRel) ||
+    rawRel.startsWith("/") ||
+    rawRel.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(rawRel)
+  ) {
+    throw new Error(
+      `[Security Exception] Đường dẫn tệp GameMaker override '${rawRel}' không hợp lệ.`
+    );
+  }
+  const segments = rawRel.replace(/\\/g, "/").split("/");
+  if (
+    segments.length === 0 ||
+    segments.some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":"))
+  ) {
+    throw new Error(
+      `[Security Exception] Phát hiện đường dẫn vượt cấp hoặc không hợp lệ trong GameMaker override: '${rawRel}'.`
+    );
+  }
+  const lower = segments[segments.length - 1].toLowerCase();
+  if (!((lower.endsWith(".yyz") && !lower.endsWith("_gamemaker.yyz")) || lower.endsWith(".yyp"))) {
+    throw new Error(
+      `[Security Exception] Tệp override '${rawRel}' phải có đuôi .yyz hoặc .yyp hợp lệ.`
+    );
+  }
+  return rawRel;
+}
+
+export function buildGxDeployCompositeDigest(params: {
+  sourceRelPath: string;
+  sourceDigest: string;
+  folderDigest: string;
+}): string {
+  const normRel = String(params.sourceRelPath || "").replace(/\\/g, "/");
+  return crypto
+    .createHash("sha256")
+    .update(`GX_DEPLOY_V2|${normRel}|${params.sourceDigest}|${params.folderDigest}`)
+    .digest("hex");
+}
+
+function doesGxLinkMatchGameId(rawUrl: string | undefined, gameId: string | undefined): boolean {
+  const url = String(rawUrl || "").trim().toLowerCase();
+  const gid = String(gameId || "").trim();
+  if (!url || !gid) return false;
+  const encoded = encodeURIComponent(gid).toLowerCase();
+  const rawLower = gid.toLowerCase();
+  return (
+    url.includes(`/games/${encoded}`) ||
+    url.includes(`/games/${rawLower}`)
+  );
 }
 
 function parseJsonArraySafe<T>(raw?: string | null): T[] {
@@ -410,6 +532,19 @@ export class SpckGxGamesDeployer {
       );
     }
 
+    if (options.sourceRelPathOverride !== undefined && String(options.sourceRelPathOverride).trim()) {
+      assertSafeOverrideSyntax(options.sourceRelPathOverride);
+    }
+    if (options.sourceRelPathOverridesByStudentId) {
+      for (const overrideVal of Object.values(options.sourceRelPathOverridesByStudentId)) {
+        if (overrideVal !== undefined && String(overrideVal).trim()) {
+          assertSafeOverrideSyntax(overrideVal);
+        }
+      }
+    }
+
+    assertEmergencyNotStopped();
+
     const storedAuth = readStoredGxGamesAuth();
     const studioId = String(options.studioId || storedAuth?.selectedStudioId || "").trim();
     if (!studioId) {
@@ -420,6 +555,7 @@ export class SpckGxGamesDeployer {
 
     // Verify valid OAuth session up front (fails fast before compiling anything)
     await getValidGxGamesAccessToken();
+    assertEmergencyNotStopped();
 
     // Verify local GameMaker runtime unless a test packager is injected
     if (!options.packagerFn) {
@@ -461,12 +597,13 @@ export class SpckGxGamesDeployer {
     const studentMap = new Map(studentsInClass.map((s) => [s.studentId, s]));
     const forceRedeploy = options.forceRedeploy === true;
 
-    const syncGxLinkSessionsIfNeeded = (studentId: string) => {
+    const syncGxLinkSessionsIfNeeded = (studentId: string, expectedLiveUrl?: string) => {
       const slotsToCheck: SpckSessionNumber[] = options.syncAllUnverifiedSessions
         ? [12, 13, 14]
         : options.sessionNumber
         ? [options.sessionNumber]
         : [];
+      const normExpected = String(expectedLiveUrl || "").trim().replace(/\/+$/, "").toLowerCase();
       for (const slot of slotsToCheck) {
         try {
           const sessRow = spckSessionRepo.findOne(normalizedClassId, studentId, slot);
@@ -480,9 +617,12 @@ export class SpckGxGamesDeployer {
             continue;
           }
           const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-          const hasGxInSess = sessLinks.some((l) =>
-            String(l.url || "").toLowerCase().includes("gx.games/games/")
-          );
+          const hasGxInSess = sessLinks.some((l) => {
+            const normUrl = String(l.url || "").trim().replace(/\/+$/, "").toLowerCase();
+            return normExpected
+              ? normUrl === normExpected
+              : normUrl.includes("gx.games/games/");
+          });
           if (!hasGxInSess) {
             spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
               normalizedClassId,
@@ -501,321 +641,201 @@ export class SpckGxGamesDeployer {
     let skippedUnchangedCount = 0;
     let failedStudentsCount = 0;
     let totalPatchedSoundsCount = 0;
+    let abortedByEmergencyStop = false;
 
     const readyTargets: Array<{
       record: SpckUploadRecord;
       fullName: string;
-      sourceRelPath: string;
+      gmSource: StudentGameMakerSource;
+      explicitOverride?: string;
+      availableSourceRelPaths: string[];
+      multipleValidSources: boolean;
+      studioChangedFrom?: string;
     }> = [];
 
-    for (const record of targetRecords) {
-      assertEmergencyNotStopped();
-      const stu = studentMap.get(record.studentId);
-      const fullName = stu?.fullName || record.studentId;
-      try {
-        if (!record.localFolderPath) {
-          throw new Error(`Học viên '${fullName}' chưa có đường dẫn thư mục SPCK trên máy.`);
-        }
-        if (Number(record.isConfirmedByTeacher) !== 1) {
-          throw new Error(
-            `Học viên '${fullName}' chưa được giáo viên xác nhận ghép thư mục SPCK.`
-          );
-        }
-        const gmSource = selectStudentGameMakerSource(record.localFolderPath);
-        if (!gmSource) {
-          skippedNoGameMakerCount++;
-          results.push({
-            studentId: record.studentId,
-            fullName,
-            status: "SKIPPED_NO_GAMEMAKER",
-            errorMessage: "Thư mục dự án không có tệp GameMaker (.yyz hoặc .yyp).",
-          });
-          continue;
-        }
+    const stopBridge = createEmergencyStopAbortBridge();
 
-        const existingLinks = parseJsonArraySafe<SpckRelatedLink>(record.relatedLinksJson);
-        const existingGxLink = existingLinks.find((l) =>
-          String(l.url || "").toLowerCase().includes("gx.games/games/")
-        );
-
-        if (!forceRedeploy) {
-          if (existingGxLink?.url && record.lastGxGamesDeployedDigest) {
-            const digestInfo = computeStudentFolderContentDigest(record.localFolderPath);
-            if (
-              digestInfo.readableDirectory &&
-              digestInfo.filesCount > 0 &&
-              digestInfo.digest &&
-              digestInfo.digest === record.lastGxGamesDeployedDigest
-            ) {
-              syncGxLinkSessionsIfNeeded(record.studentId);
-              if (Array.isArray(options.studentIds) && options.studentIds.length === 1) {
-                try {
-                  demoDayRepo.clearStaleGameMakerFileOverride(
-                    normalizedClassId,
-                    record.studentId,
-                    existingGxLink.url
-                  );
-                } catch {
-                  // Non-fatal: Demo Day override cleanup must never block GX.games deploy
-                }
-              }
-              skippedUnchangedCount++;
-              results.push({
-                studentId: record.studentId,
-                fullName,
-                status: "SUCCESS",
-                skippedUnchanged: true,
-                liveGameUrl: existingGxLink.url,
-                gameId: record.gxGamesGameId || undefined,
-                version: record.gxGamesLastVersion || undefined,
-                sourceRelPath: gmSource.relPath,
-              });
-              continue;
-            }
+    try {
+      for (const record of targetRecords) {
+        assertEmergencyNotStopped(stopBridge.signal);
+        const stu = studentMap.get(record.studentId);
+        const fullName = stu?.fullName || record.studentId;
+        try {
+          if (!record.localFolderPath) {
+            throw new Error(`Học viên '${fullName}' chưa có đường dẫn thư mục SPCK trên máy.`);
           }
-        }
-
-        // Pre-check MAX_SPCK_RELATED_LINKS BEFORE compiling / creating an orphan remote game on GX.games
-        const nonGxExistingLinks = existingLinks.filter(
-          (l) => !String(l.url || "").toLowerCase().includes("gx.games/games/")
-        );
-        if (nonGxExistingLinks.length >= MAX_SPCK_RELATED_LINKS) {
-          throw new Error(
-            `Không thể tự động thêm Link Chơi Game GX.games cho '${fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
-          );
-        }
-
-        readyTargets.push({ record, fullName, sourceRelPath: gmSource.relPath });
-      } catch (err) {
-        failedStudentsCount++;
-        results.push({
-          studentId: record.studentId,
-          fullName,
-          status: "FAILED",
-          errorMessage: redactSecrets(err, getActiveGxGamesSecretValues()),
-        });
-      }
-    }
-
-    for (const item of readyTargets) {
-      assertEmergencyNotStopped();
-      const { record, fullName } = item;
-
-      try {
-        // 1. Compile / package .yyz or .yyp locally to OperaGXPackage_Zip
-        const packaged = await packager({
-          studentFolderPath: record.localFolderPath || "",
-        });
-        assertEmergencyNotStopped();
-        totalPatchedSoundsCount += packaged.patchedSoundsCount || 0;
-
-        // 2. Reuse existing GX.games gameId or create a new unique game slot
-        let gameId = "";
-        let effectiveTitle = buildGxGamesUniqueTitle({
-          classId: normalizedClassId,
-          projectTitle: record.baseProjectTitle || record.projectTitle,
-          fullName,
-          studentId: record.studentId,
-          attempt: 0,
-        });
-        let nextVersion = "1.0.0.0";
-        let isReusedExistingGame = false;
-
-        if (
-          record.gxGamesGameId &&
-          (!record.gxGamesStudioId || record.gxGamesStudioId === studioId)
-        ) {
-          try {
-            const existingDetails = await client.getGameDetails(record.gxGamesGameId);
-            gameId = record.gxGamesGameId;
-            isReusedExistingGame = true;
-            if (existingDetails?.title) {
-              effectiveTitle = existingDetails.title;
-            }
-            nextVersion = incrementGxGamesVersion(
-              existingDetails?.version || record.gxGamesLastVersion
+          if (Number(record.isConfirmedByTeacher) !== 1) {
+            throw new Error(
+              `Học viên '${fullName}' chưa được giáo viên xác nhận ghép thư mục SPCK.`
             );
-          } catch (detailErr) {
-            if (detailErr instanceof GxGamesApiError && detailErr.hasCode("game_not_found")) {
-              gameId = "";
-            } else {
-              throw detailErr;
-            }
           }
-        }
 
-        if (!gameId) {
-          const charModes: GxGamesTitleCharMode[] = ["unicode_dash", "ascii_dash", "ascii_alnum"];
-          const maxLengths = [GX_GAMES_MAX_TITLE_LENGTH, 40, 32];
-          let modeIdx = 0;
-          let lenIdx = 0;
-          let nameTakenAttempt = 0;
-          let createdId = "";
+          const rawExplicitOverride =
+            options.sourceRelPathOverridesByStudentId?.[record.studentId] ??
+            options.sourceRelPathOverride;
+          const explicitOverride =
+            rawExplicitOverride !== undefined && String(rawExplicitOverride).trim()
+              ? String(rawExplicitOverride).trim()
+              : undefined;
 
-          for (let call = 0; call < 10; call++) {
-            const candidateTitle = buildGxGamesUniqueTitle({
-              classId: normalizedClassId,
-              projectTitle: record.baseProjectTitle || record.projectTitle,
-              fullName,
+          const gmSelection = inspectStudentGameMakerSources(record.localFolderPath);
+          const availableSourceRelPaths = (
+            gmSelection.nonDraftCandidates.length > 0
+              ? gmSelection.nonDraftCandidates
+              : gmSelection.candidates
+          ).map((c) => c.relPath);
+          const multipleValidSources = gmSelection.hasMultipleNonDraftSources;
+
+          let gmSource: StudentGameMakerSource | null = null;
+          if (explicitOverride) {
+            gmSource = resolveStudentGameMakerSourceOverride(
+              record.localFolderPath,
+              explicitOverride
+            );
+          } else {
+            gmSource = gmSelection.selected;
+          }
+
+          if (!gmSource) {
+            skippedNoGameMakerCount++;
+            results.push({
               studentId: record.studentId,
-              attempt: nameTakenAttempt,
-              charMode: charModes[modeIdx],
-              maxLength: maxLengths[lenIdx],
+              fullName,
+              status: "SKIPPED_NO_GAMEMAKER",
+              errorMessage: "Thư mục dự án không có tệp GameMaker (.yyz hoặc .yyp).",
             });
-            try {
-              const created = await client.createGame({
-                name: candidateTitle,
-                studioId,
-              });
-              createdId = created.gameId;
-              effectiveTitle = candidateTitle;
-              break;
-            } catch (createErr) {
-              if (createErr instanceof GxGamesApiError) {
-                let shouldRetry = false;
-                if (
-                  createErr.hasCode("invalid_characters_in_name") &&
-                  modeIdx < charModes.length - 1
-                ) {
-                  modeIdx++;
-                  shouldRetry = true;
-                }
-                if (
-                  createErr.hasCode("game_name_too_long") &&
-                  lenIdx < maxLengths.length - 1
-                ) {
-                  lenIdx++;
-                  shouldRetry = true;
-                }
-                if (createErr.hasCode("game_name_taken") && nameTakenAttempt < 3) {
-                  nameTakenAttempt++;
-                  shouldRetry = true;
-                }
-                if (shouldRetry) {
+            continue;
+          }
+
+          if (multipleValidSources && !explicitOverride && gmSelection.ambiguousReason) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              studentId: record.studentId,
+              level: "INFO",
+              message: `[GameMaker] '${fullName}': ${gmSelection.ambiguousReason}`,
+              detailsJson: JSON.stringify({
+                selectedSourceRelPath: gmSource.relPath,
+                availableSourceRelPaths,
+              }),
+            });
+          }
+
+          const existingLinks = parseJsonArraySafe<SpckRelatedLink>(record.relatedLinksJson);
+          const existingGxLink = existingLinks.find((l) =>
+            String(l.url || "").toLowerCase().includes("gx.games/games/")
+          );
+          const prevStudioId = String(record.gxGamesStudioId || "").trim();
+          const prevGameId = String(record.gxGamesGameId || "").trim();
+          const studioChanged = Boolean(prevStudioId && prevStudioId !== studioId);
+
+          if (!forceRedeploy) {
+            if (
+              existingGxLink?.url &&
+              prevGameId &&
+              prevStudioId === studioId &&
+              doesGxLinkMatchGameId(existingGxLink.url, prevGameId) &&
+              record.lastGxGamesDeployedDigest
+            ) {
+              const digestInfo = computeStudentFolderContentDigest(record.localFolderPath);
+              if (
+                digestInfo.readableDirectory &&
+                digestInfo.filesCount > 0 &&
+                digestInfo.digest
+              ) {
+                const currentSourceDigest = computeGameMakerSourceDigest(gmSource);
+                const currentCompositeDigest = buildGxDeployCompositeDigest({
+                  sourceRelPath: gmSource.relPath,
+                  sourceDigest: currentSourceDigest,
+                  folderDigest: digestInfo.digest,
+                });
+                if (currentCompositeDigest === record.lastGxGamesDeployedDigest) {
+                  syncGxLinkSessionsIfNeeded(record.studentId, existingGxLink.url);
+                  if (Array.isArray(options.studentIds) && options.studentIds.length === 1) {
+                    try {
+                      demoDayRepo.clearStaleGameMakerFileOverride(
+                        normalizedClassId,
+                        record.studentId,
+                        existingGxLink.url
+                      );
+                    } catch {
+                      // Non-fatal: Demo Day override cleanup must never block GX.games deploy
+                    }
+                  }
+                  skippedUnchangedCount++;
+                  results.push({
+                    studentId: record.studentId,
+                    fullName,
+                    status: "SUCCESS",
+                    skippedUnchanged: true,
+                    liveGameUrl: existingGxLink.url,
+                    gameId: prevGameId,
+                    version: record.gxGamesLastVersion || undefined,
+                    sourceRelPath: gmSource.relPath,
+                    availableSourceRelPaths,
+                    multipleValidSources,
+                  });
                   continue;
                 }
               }
-              throw createErr;
             }
           }
-          if (!createdId) {
+
+          // Pre-check MAX_SPCK_RELATED_LINKS BEFORE compiling / creating an orphan remote game on GX.games
+          const nonGxExistingLinks = existingLinks.filter(
+            (l) => !String(l.url || "").toLowerCase().includes("gx.games/games/")
+          );
+          if (nonGxExistingLinks.length >= MAX_SPCK_RELATED_LINKS) {
             throw new Error(
-              `Không thể tạo game mới cho '${fullName}' vì tên game bị trùng hoặc không hợp lệ nhiều lần trên GX.games.`
+              `Không thể tự động thêm Link Chơi Game GX.games cho '${fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
             );
           }
-          gameId = createdId;
-          nextVersion = "1.0.0.0";
-        }
 
-        // 3. Upload compiled zip bundle (auto-recover once on version_number_too_low)
-        let uploadedVersion = nextVersion;
-        try {
-          await client.uploadGameBundle(
-            gameId,
-            uploadedVersion,
-            packaged.zipBuffer,
-            packaged.zipFileName
-          );
-        } catch (bundleErr) {
-          if (
-            bundleErr instanceof GxGamesApiError &&
-            bundleErr.hasCode("version_number_too_low")
-          ) {
-            let serverVer = uploadedVersion;
-            try {
-              const studioGames = await client.getUserGames(studioId);
-              const found = studioGames.find((g) => g.gameId === gameId);
-              if (found?.version) {
-                serverVer = found.version;
-              }
-            } catch {
-              // fallback to incrementing uploadedVersion
-            }
-            uploadedVersion = incrementGxGamesVersion(serverVer);
-            await client.uploadGameBundle(
-              gameId,
-              uploadedVersion,
-              packaged.zipBuffer,
-              packaged.zipFileName
-            );
-          } else {
-            throw bundleErr;
-          }
-        }
-
-        assertEmergencyNotStopped();
-
-        // 4. Upload exact 16:9 cover (960x540 PNG) + 1..3 screenshots
-        const screenshots = parseJsonArraySafe<string>(record.screenshotsJson);
-        const coverPng = await loadAndNormalize16x9Png(
-          [record.thumbnailPath || "", ...screenshots],
-          `${normalizedClassId}|${record.studentId}|${effectiveTitle}`
-        );
-        await client.uploadCover(gameId, coverPng, "cover_16x9.png");
-
-        const graphicsPngs = await prepareGraphics16x9Pngs(screenshots, coverPng);
-        for (let gi = 0; gi < graphicsPngs.length; gi++) {
-          const gRes = await client.uploadGraphic(
-            gameId,
-            graphicsPngs[gi],
-            `screenshot_${gi + 1}_16x9.png`
-          );
-          if (gRes.skippedMaxLimit) break;
-        }
-
-        // 5. Update metadata (title, shortDescription, ageRating, platforms)
-        const shortDescription = sanitizeGxGamesShortDescription({
-          classId: normalizedClassId,
-          projectTitle: record.baseProjectTitle || record.projectTitle,
-          teacherComment: record.teacherComment,
-        });
-        try {
-          await client.updateGame(gameId, {
-            title: effectiveTitle,
-            shortDescription,
-            ageRating: "EVERYONE",
-            platforms: ["DESKTOP"],
+          readyTargets.push({
+            record,
+            fullName,
+            gmSource,
+            explicitOverride,
+            availableSourceRelPaths,
+            multipleValidSources,
+            ...(studioChanged ? { studioChangedFrom: prevStudioId } : {}),
           });
-        } catch (metaErr) {
-          if (metaErr instanceof GxGamesApiError) {
-            const isTitleIssue =
-              metaErr.hasCode("game_name_taken") ||
-              metaErr.hasCode("invalid_characters_in_name") ||
-              metaErr.hasCode("game_name_too_long");
-            const isDescIssue =
-              metaErr.hasCode("short_description_too_long") ||
-              metaErr.hasCode("invalid_characters_in_name");
-
-            if ((isReusedExistingGame && isTitleIssue) || isDescIssue) {
-              const safeShortCode = cleanGxNameChars(
-                extractSpckClassFolderCode(normalizedClassId).shortCode || normalizedClassId,
-                "ascii_alnum"
-              );
-              const fallbackDesc = isDescIssue
-                ? `MindX ${safeShortCode || "GameMaker"} final project.`
-                : shortDescription;
-              await client.updateGame(gameId, {
-                ...(isReusedExistingGame && isTitleIssue ? {} : { title: effectiveTitle }),
-                shortDescription: fallbackDesc,
-                ageRating: "EVERYONE",
-                platforms: ["DESKTOP"],
-              });
-            } else {
-              throw metaErr;
-            }
-          } else {
-            throw metaErr;
+        } catch (err) {
+          if (
+            err instanceof Error &&
+            /\[Security Exception\]/i.test(err.message)
+          ) {
+            throw err;
           }
+          failedStudentsCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "FAILED",
+            errorMessage: redactSecrets(err, getActiveGxGamesSecretValues()),
+          });
         }
+      }
 
-        // 6. Publish publicly -> returns playable URL https://gx.games/games/<gameId>
-        const { liveUrl } = await client.publishGame(gameId);
-
-        // 7. Re-verify student folder binding & persist into SQLite shared resource pool (Rule 4)
-        const latestDbRecord = spckUploadRepo.findOne(normalizedClassId, record.studentId);
+      const persistPublishedStudentDeploy = (params: {
+        record: SpckUploadRecord;
+        fullName: string;
+        gameId: string;
+        uploadedVersion: string;
+        liveUrl: string;
+        packagedDigest: string;
+        gmSource: StudentGameMakerSource;
+        explicitOverride?: string;
+        packagedSourceRelPath: string;
+        patchedSoundsCount: number;
+        compileMs: number;
+        studioChangedFrom?: string;
+      }): { hasPendingLocalChanges: boolean } => {
+        const latestDbRecord = spckUploadRepo.findOne(normalizedClassId, params.record.studentId);
         if (
           !latestDbRecord ||
-          latestDbRecord.localFolderPath !== record.localFolderPath
+          latestDbRecord.localFolderPath !== params.record.localFolderPath
         ) {
           throw new Error(
             "Bản ghi SPCK của học viên đã thay đổi thư mục trong lúc đẩy GX.games. Đã bỏ qua cập nhật link."
@@ -830,98 +850,693 @@ export class SpckGxGamesDeployer {
         );
         const updatedLinks: SpckRelatedLink[] = [
           {
-            name: `Link Chơi Game GX.games (${fullName})`.slice(0, 80),
-            url: liveUrl,
+            name: `Link Chơi Game GX.games (${params.fullName})`.slice(0, 80),
+            url: params.liveUrl,
           },
           ...nonGxLinks,
         ];
 
         if (updatedLinks.length > MAX_SPCK_RELATED_LINKS) {
           throw new Error(
-            `Không thể tự động thêm Link Chơi Game GX.games cho '${fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
+            `Không thể tự động thêm Link Chơi Game GX.games cho '${params.fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
           );
         }
 
-        const postDeployDigest = computeStudentFolderContentDigest(
-          record.localFolderPath || ""
-        );
-
         spckUploadRepo.updateSharedResources(
           normalizedClassId,
-          record.studentId,
+          params.record.studentId,
           {
             relatedLinksJson: JSON.stringify(updatedLinks),
-            lastGxGamesDeployedDigest:
-              postDeployDigest.readableDirectory && postDeployDigest.filesCount > 0
-                ? postDeployDigest.digest
-                : "",
-            gxGamesGameId: gameId,
+            lastGxGamesDeployedDigest: params.packagedDigest,
+            gxGamesGameId: params.gameId,
             gxGamesStudioId: studioId,
-            gxGamesLastVersion: uploadedVersion,
+            gxGamesLastVersion: params.uploadedVersion,
             syncSessionNumber: options.sessionNumber,
             syncAllUnverifiedSessions: options.syncAllUnverifiedSessions,
           },
-          record.localFolderPath
+          params.record.localFolderPath
         );
 
         try {
           demoDayRepo.clearStaleGameMakerFileOverride(
             normalizedClassId,
-            record.studentId,
-            liveUrl
+            params.record.studentId,
+            params.liveUrl
           );
         } catch {
           // Non-fatal: Demo Day override cleanup must never fail an already-published GX.games deploy
+        }
+
+        let hasPendingLocalChanges = false;
+        if (params.packagedDigest && params.record.localFolderPath) {
+          try {
+            const currentSource = params.explicitOverride
+              ? resolveStudentGameMakerSourceOverride(
+                  params.record.localFolderPath,
+                  params.explicitOverride
+                )
+              : selectStudentGameMakerSource(params.record.localFolderPath);
+            const postFolder = computeStudentFolderContentDigest(params.record.localFolderPath);
+            if (
+              !currentSource ||
+              !postFolder.readableDirectory ||
+              postFolder.filesCount <= 0 ||
+              !postFolder.digest
+            ) {
+              hasPendingLocalChanges = true;
+            } else {
+              const postSourceDigest = computeGameMakerSourceDigest(currentSource);
+              const postCompositeDigest = buildGxDeployCompositeDigest({
+                sourceRelPath: currentSource.relPath,
+                sourceDigest: postSourceDigest,
+                folderDigest: postFolder.digest,
+              });
+              hasPendingLocalChanges = postCompositeDigest !== params.packagedDigest;
+            }
+          } catch {
+            hasPendingLocalChanges = true;
+          }
+        }
+
+        if (hasPendingLocalChanges) {
+          jobLogRepo.add({
+            jobId,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            studentId: params.record.studentId,
+            level: "WARN",
+            message: `Phát hiện học viên '${params.fullName}' có chỉnh sửa tệp mới trong lúc đang đẩy GX.games (${params.liveUrl}, v${params.uploadedVersion}). Đã giữ nguyên dấu vân tay bản đã đóng gói để lần đẩy kế tiếp tự động cập nhật bản mới.`,
+            detailsJson: JSON.stringify({
+              liveGameUrl: params.liveUrl,
+              gameId: params.gameId,
+              studioId,
+              version: params.uploadedVersion,
+              sourceRelPath: params.packagedSourceRelPath,
+              hasPendingLocalChanges: true,
+            }),
+          });
         }
 
         jobLogRepo.add({
           jobId,
           jobType: "UPLOAD_SPCK",
           classId: normalizedClassId,
-          studentId: record.studentId,
+          studentId: params.record.studentId,
           level: "SUCCESS",
-          message: `Đã đẩy GameMaker SPCK của '${fullName}' lên GX.games (${liveUrl}, v${uploadedVersion}) và gắn vào Đường dẫn liên quan.`,
+          message: `Đã đẩy GameMaker SPCK của '${params.fullName}' lên GX.games (${params.liveUrl}, v${params.uploadedVersion}) và gắn vào Đường dẫn liên quan.${
+            params.studioChangedFrom
+              ? ` (Đổi Studio: ${params.studioChangedFrom} → ${studioId})`
+              : ""
+          }`,
           detailsJson: JSON.stringify({
-            liveGameUrl: liveUrl,
-            gameId,
+            liveGameUrl: params.liveUrl,
+            gameId: params.gameId,
             studioId,
-            version: uploadedVersion,
-            sourceRelPath: packaged.sourceRelPath,
-            patchedSoundsCount: packaged.patchedSoundsCount,
-            compileMs: packaged.compileMs,
+            ...(params.studioChangedFrom ? { studioChangedFrom: params.studioChangedFrom } : {}),
+            version: params.uploadedVersion,
+            sourceRelPath: params.packagedSourceRelPath,
+            patchedSoundsCount: params.patchedSoundsCount,
+            compileMs: params.compileMs,
+            hasPendingLocalChanges,
           }),
         });
 
-        results.push({
-          studentId: record.studentId,
-          fullName,
-          status: "SUCCESS",
-          liveGameUrl: liveUrl,
-          gameId,
-          version: uploadedVersion,
-          sourceRelPath: packaged.sourceRelPath,
-          patchedSoundsCount: packaged.patchedSoundsCount,
-          compileMs: packaged.compileMs,
-        });
-      } catch (err) {
-        failedStudentsCount++;
-        const safeErr = redactSecrets(err, getActiveGxGamesSecretValues());
-        jobLogRepo.add({
-          jobId,
-          jobType: "UPLOAD_SPCK",
-          classId: normalizedClassId,
-          studentId: record.studentId,
-          level: "ERROR",
-          message: `Đẩy GameMaker SPCK của '${fullName}' lên GX.games thất bại: ${safeErr}`,
-        });
-        results.push({
-          studentId: record.studentId,
-          fullName,
-          status: "FAILED",
-          sourceRelPath: item.sourceRelPath,
-          errorMessage: safeErr,
-        });
+        return { hasPendingLocalChanges };
+      };
+
+      const reconcileRemoteStateAfterStop = async (params: {
+        gameId: string;
+        createdCandidateTitle: string;
+        studioId: string;
+      }): Promise<{
+        checked: boolean;
+        gameId?: string;
+        studioId?: string;
+        version?: string;
+        published?: boolean;
+        note: string;
+      }> => {
+        let resolvedGameId = params.gameId;
+        try {
+          if (!resolvedGameId && params.createdCandidateTitle) {
+            const studioGames = await client.getUserGames(params.studioId, { timeoutMs: 8_000 });
+            const matched = studioGames.find(
+              (g) =>
+                g.title === params.createdCandidateTitle ||
+                g.name === params.createdCandidateTitle
+            );
+            if (matched?.gameId) {
+              resolvedGameId = matched.gameId;
+            }
+          }
+          if (!resolvedGameId) {
+            return {
+              checked: true,
+              studioId: params.studioId,
+              published: false,
+              note: "Đối chiếu từ xa: chưa phát hiện game mới được tạo trên GX.games.",
+            };
+          }
+          const details = await client.getGameDetails(resolvedGameId, { timeoutMs: 8_000 });
+          const isPub =
+            typeof details?.published === "boolean"
+              ? details.published
+              : typeof details?.status === "string"
+              ? details.status.toUpperCase() === "PUBLISHED"
+              : undefined;
+          return {
+            checked: true,
+            gameId: resolvedGameId,
+            studioId: details?.studioId || params.studioId,
+            version: details?.version,
+            published: isPub,
+            note: `Đối chiếu từ xa GX.games: gameId=${resolvedGameId}, version=${
+              details?.version || "chưa có"
+            }, published=${isPub === undefined ? "không rõ" : String(isPub)}.`,
+          };
+        } catch (recErr) {
+          if (recErr instanceof GxGamesApiError && recErr.hasCode("game_not_found")) {
+            return {
+              checked: true,
+              gameId: resolvedGameId || undefined,
+              studioId: params.studioId,
+              published: false,
+              note: "Đối chiếu từ xa: game chưa tồn tại trên GX.games.",
+            };
+          }
+          return {
+            checked: false,
+            gameId: resolvedGameId || undefined,
+            studioId: params.studioId,
+            note: `Không thể đối chiếu trạng thái từ xa trên GX.games (${redactSecrets(
+              recErr,
+              getActiveGxGamesSecretValues()
+            )}). Trạng thái từ xa chưa được xác minh.`,
+          };
+        }
+      };
+
+      for (const item of readyTargets) {
+        if (isEmergencyStopped() || stopBridge.signal.aborted) {
+          abortedByEmergencyStop = true;
+          break;
+        }
+        const { record, fullName } = item;
+        const reqOpts = { signal: stopBridge.signal };
+
+        let gameId = "";
+        let isReusedExistingGame = false;
+        let createdCandidateTitle = "";
+        let remoteMutationStarted = false;
+        let publishDispatched = false;
+        let publishCompleted = false;
+        let uploadedVersion = "1.0.0.0";
+        let packagedDigest = "";
+        let packagedSourceRelPath = item.gmSource.relPath;
+        let packagedPatchedSounds = 0;
+        let packagedCompileMs = 0;
+        let activeStage = "PRE_PACKAGE";
+        let studioChangedFrom = item.studioChangedFrom;
+
+        try {
+          if (studioChangedFrom) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              studentId: record.studentId,
+              level: "INFO",
+              message: `Phát hiện đổi Studio GX.games cho '${fullName}' (${studioChangedFrom} → ${studioId}). Không dùng lại mã game cũ (${
+                record.gxGamesGameId || "trống"
+              }) mà đẩy mới sang Studio '${studioId}'.`,
+            });
+          }
+
+          // Snapshot pre-package folder & source digest BEFORE compiling
+          const prePackageFolder = computeStudentFolderContentDigest(record.localFolderPath || "");
+          const prePackageSourceDigest = computeGameMakerSourceDigest(item.gmSource);
+
+          // 1. Compile / package .yyz or .yyp locally to OperaGXPackage_Zip
+          activeStage = "PACKAGING";
+          assertEmergencyNotStopped(stopBridge.signal);
+          const packaged = await packager({
+            studentFolderPath: record.localFolderPath || "",
+            ...(item.explicitOverride ? { sourceRelPathOverride: item.explicitOverride } : {}),
+            signal: stopBridge.signal,
+          });
+          assertEmergencyNotStopped(stopBridge.signal);
+
+          packagedSourceRelPath = packaged.sourceRelPath || item.gmSource.relPath;
+          packagedPatchedSounds = packaged.patchedSoundsCount || 0;
+          packagedCompileMs = packaged.compileMs || 0;
+          totalPatchedSoundsCount += packagedPatchedSounds;
+
+          const effectivePackagedSourceDigest = packaged.sourceDigest || prePackageSourceDigest;
+          packagedDigest =
+            prePackageFolder.readableDirectory &&
+            prePackageFolder.filesCount > 0 &&
+            prePackageFolder.digest
+              ? buildGxDeployCompositeDigest({
+                  sourceRelPath: item.gmSource.relPath,
+                  sourceDigest: effectivePackagedSourceDigest,
+                  folderDigest: prePackageFolder.digest,
+                })
+              : "";
+
+          // 2. Reuse existing GX.games gameId (ONLY when Studio matches) or create a new unique game slot
+          let effectiveTitle = buildGxGamesUniqueTitle({
+            classId: normalizedClassId,
+            projectTitle: record.baseProjectTitle || record.projectTitle,
+            fullName,
+            studentId: record.studentId,
+            attempt: 0,
+          });
+          let nextVersion = "1.0.0.0";
+
+          if (
+            record.gxGamesGameId &&
+            (!record.gxGamesStudioId || record.gxGamesStudioId === studioId)
+          ) {
+            activeStage = "GET_EXISTING_GAME";
+            assertEmergencyNotStopped(stopBridge.signal);
+            try {
+              const existingDetails = await client.getGameDetails(record.gxGamesGameId, reqOpts);
+              assertEmergencyNotStopped(stopBridge.signal);
+              if (existingDetails?.studioId && existingDetails.studioId !== studioId) {
+                studioChangedFrom = studioChangedFrom || existingDetails.studioId;
+                jobLogRepo.add({
+                  jobId,
+                  jobType: "UPLOAD_SPCK",
+                  classId: normalizedClassId,
+                  studentId: record.studentId,
+                  level: "INFO",
+                  message: `Mã game cũ '${record.gxGamesGameId}' của '${fullName}' thuộc Studio '${existingDetails.studioId}', khác Studio đích '${studioId}'. Bot sẽ tạo game mới trên Studio '${studioId}'.`,
+                });
+                gameId = "";
+              } else {
+                gameId = record.gxGamesGameId;
+                isReusedExistingGame = true;
+                if (existingDetails?.title) {
+                  effectiveTitle = existingDetails.title;
+                }
+                nextVersion = incrementGxGamesVersion(
+                  existingDetails?.version || record.gxGamesLastVersion
+                );
+              }
+            } catch (detailErr) {
+              if (detailErr instanceof GxGamesApiError && detailErr.hasCode("game_not_found")) {
+                gameId = "";
+              } else {
+                throw detailErr;
+              }
+            }
+          }
+
+          if (!gameId) {
+            activeStage = "CREATE_GAME";
+            const charModes: GxGamesTitleCharMode[] = ["unicode_dash", "ascii_dash", "ascii_alnum"];
+            const maxLengths = [GX_GAMES_MAX_TITLE_LENGTH, 40, 32];
+            let modeIdx = 0;
+            let lenIdx = 0;
+            let nameTakenAttempt = 0;
+            let createdId = "";
+
+            for (let call = 0; call < 10; call++) {
+              assertEmergencyNotStopped(stopBridge.signal);
+              const candidateTitle = buildGxGamesUniqueTitle({
+                classId: normalizedClassId,
+                projectTitle: record.baseProjectTitle || record.projectTitle,
+                fullName,
+                studentId: record.studentId,
+                attempt: nameTakenAttempt,
+                charMode: charModes[modeIdx],
+                maxLength: maxLengths[lenIdx],
+              });
+              createdCandidateTitle = candidateTitle;
+              remoteMutationStarted = true;
+              try {
+                const created = await client.createGame(
+                  {
+                    name: candidateTitle,
+                    studioId,
+                  },
+                  reqOpts
+                );
+                createdId = created.gameId;
+                gameId = createdId;
+                effectiveTitle = candidateTitle;
+                assertEmergencyNotStopped(stopBridge.signal);
+                break;
+              } catch (createErr) {
+                assertEmergencyNotStopped(stopBridge.signal);
+                if (createErr instanceof GxGamesApiError) {
+                  let shouldRetry = false;
+                  if (
+                    createErr.hasCode("invalid_characters_in_name") &&
+                    modeIdx < charModes.length - 1
+                  ) {
+                    modeIdx++;
+                    shouldRetry = true;
+                  }
+                  if (
+                    createErr.hasCode("game_name_too_long") &&
+                    lenIdx < maxLengths.length - 1
+                  ) {
+                    lenIdx++;
+                    shouldRetry = true;
+                  }
+                  if (createErr.hasCode("game_name_taken") && nameTakenAttempt < 3) {
+                    nameTakenAttempt++;
+                    shouldRetry = true;
+                  }
+                  if (shouldRetry) {
+                    continue;
+                  }
+                }
+                throw createErr;
+              }
+            }
+            if (!createdId) {
+              throw new Error(
+                `Không thể tạo game mới cho '${fullName}' vì tên game bị trùng hoặc không hợp lệ nhiều lần trên GX.games.`
+              );
+            }
+            gameId = createdId;
+            nextVersion = "1.0.0.0";
+          }
+
+          // 3. Upload compiled zip bundle (auto-recover once on version_number_too_low)
+          activeStage = "UPLOAD_BUNDLE";
+          assertEmergencyNotStopped(stopBridge.signal);
+          uploadedVersion = nextVersion;
+          remoteMutationStarted = true;
+          try {
+            await client.uploadGameBundle(
+              gameId,
+              uploadedVersion,
+              packaged.zipBuffer,
+              packaged.zipFileName,
+              reqOpts
+            );
+            assertEmergencyNotStopped(stopBridge.signal);
+          } catch (bundleErr) {
+            assertEmergencyNotStopped(stopBridge.signal);
+            if (
+              bundleErr instanceof GxGamesApiError &&
+              bundleErr.hasCode("version_number_too_low")
+            ) {
+              let serverVer = uploadedVersion;
+              try {
+                const studioGames = await client.getUserGames(studioId, reqOpts);
+                assertEmergencyNotStopped(stopBridge.signal);
+                const found = studioGames.find((g) => g.gameId === gameId);
+                if (found?.version) {
+                  serverVer = found.version;
+                }
+              } catch (listErr) {
+                assertEmergencyNotStopped(stopBridge.signal);
+                void listErr;
+                // fallback to incrementing uploadedVersion
+              }
+              uploadedVersion = incrementGxGamesVersion(serverVer);
+              assertEmergencyNotStopped(stopBridge.signal);
+              await client.uploadGameBundle(
+                gameId,
+                uploadedVersion,
+                packaged.zipBuffer,
+                packaged.zipFileName,
+                reqOpts
+              );
+              assertEmergencyNotStopped(stopBridge.signal);
+            } else {
+              throw bundleErr;
+            }
+          }
+
+          // 4. Upload exact 16:9 cover (960x540 PNG) + 1..3 screenshots
+          activeStage = "UPLOAD_COVER";
+          assertEmergencyNotStopped(stopBridge.signal);
+          const screenshots = parseJsonArraySafe<string>(record.screenshotsJson);
+          const coverPng = await loadAndNormalize16x9Png(
+            [record.thumbnailPath || "", ...screenshots],
+            `${normalizedClassId}|${record.studentId}|${effectiveTitle}`
+          );
+          assertEmergencyNotStopped(stopBridge.signal);
+          remoteMutationStarted = true;
+          await client.uploadCover(gameId, coverPng, "cover_16x9.png", reqOpts);
+          assertEmergencyNotStopped(stopBridge.signal);
+
+          activeStage = "UPLOAD_GRAPHICS";
+          const graphicsPngs = await prepareGraphics16x9Pngs(screenshots, coverPng);
+          assertEmergencyNotStopped(stopBridge.signal);
+          for (let gi = 0; gi < graphicsPngs.length; gi++) {
+            assertEmergencyNotStopped(stopBridge.signal);
+            remoteMutationStarted = true;
+            const gRes = await client.uploadGraphic(
+              gameId,
+              graphicsPngs[gi],
+              `screenshot_${gi + 1}_16x9.png`,
+              reqOpts
+            );
+            assertEmergencyNotStopped(stopBridge.signal);
+            if (gRes.skippedMaxLimit) break;
+          }
+
+          // 5. Update metadata (title, shortDescription, ageRating, platforms)
+          activeStage = "UPDATE_METADATA";
+          assertEmergencyNotStopped(stopBridge.signal);
+          const shortDescription = sanitizeGxGamesShortDescription({
+            classId: normalizedClassId,
+            projectTitle: record.baseProjectTitle || record.projectTitle,
+            teacherComment: record.teacherComment,
+          });
+          remoteMutationStarted = true;
+          try {
+            await client.updateGame(
+              gameId,
+              {
+                title: effectiveTitle,
+                shortDescription,
+                ageRating: "EVERYONE",
+                platforms: ["DESKTOP"],
+              },
+              reqOpts
+            );
+            assertEmergencyNotStopped(stopBridge.signal);
+          } catch (metaErr) {
+            assertEmergencyNotStopped(stopBridge.signal);
+            if (metaErr instanceof GxGamesApiError) {
+              const isTitleIssue =
+                metaErr.hasCode("game_name_taken") ||
+                metaErr.hasCode("invalid_characters_in_name") ||
+                metaErr.hasCode("game_name_too_long");
+              const isDescIssue =
+                metaErr.hasCode("short_description_too_long") ||
+                metaErr.hasCode("invalid_characters_in_name");
+
+              if ((isReusedExistingGame && isTitleIssue) || isDescIssue) {
+                const safeShortCode = cleanGxNameChars(
+                  extractSpckClassFolderCode(normalizedClassId).shortCode || normalizedClassId,
+                  "ascii_alnum"
+                );
+                const fallbackDesc = isDescIssue
+                  ? `MindX ${safeShortCode || "GameMaker"} final project.`
+                  : shortDescription;
+                assertEmergencyNotStopped(stopBridge.signal);
+                await client.updateGame(
+                  gameId,
+                  {
+                    ...(isReusedExistingGame && isTitleIssue ? {} : { title: effectiveTitle }),
+                    shortDescription: fallbackDesc,
+                    ageRating: "EVERYONE",
+                    platforms: ["DESKTOP"],
+                  },
+                  reqOpts
+                );
+                assertEmergencyNotStopped(stopBridge.signal);
+              } else {
+                throw metaErr;
+              }
+            } else {
+              throw metaErr;
+            }
+          }
+
+          // 6. STRICT emergency stop gate immediately before public publishGame
+          activeStage = "PUBLISH";
+          assertEmergencyNotStopped(stopBridge.signal);
+          remoteMutationStarted = true;
+          publishDispatched = true;
+          const { liveUrl } = await client.publishGame(gameId, reqOpts);
+          publishCompleted = true;
+
+          // 7. Re-verify student folder binding & persist into SQLite shared resource pool (Rule 4)
+          activeStage = "PERSIST_SQLITE";
+          const { hasPendingLocalChanges } = persistPublishedStudentDeploy({
+            record,
+            fullName,
+            gameId,
+            uploadedVersion,
+            liveUrl,
+            packagedDigest,
+            gmSource: item.gmSource,
+            explicitOverride: item.explicitOverride,
+            packagedSourceRelPath,
+            patchedSoundsCount: packagedPatchedSounds,
+            compileMs: packagedCompileMs,
+            studioChangedFrom,
+          });
+
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "SUCCESS",
+            liveGameUrl: liveUrl,
+            gameId,
+            version: uploadedVersion,
+            sourceRelPath: packagedSourceRelPath,
+            availableSourceRelPaths: item.availableSourceRelPaths,
+            multipleValidSources: item.multipleValidSources,
+            ...(hasPendingLocalChanges ? { hasPendingLocalChanges: true } : {}),
+            ...(studioChangedFrom ? { studioChangedFrom } : {}),
+            patchedSoundsCount: packagedPatchedSounds,
+            compileMs: packagedCompileMs,
+          });
+
+          if (isEmergencyStopped() || stopBridge.signal.aborted) {
+            abortedByEmergencyStop = true;
+            break;
+          }
+        } catch (err) {
+          const stoppedNow = isEmergencyStopped() || stopBridge.signal.aborted;
+          if (stoppedNow) {
+            abortedByEmergencyStop = true;
+            const reconciled = remoteMutationStarted
+              ? await reconcileRemoteStateAfterStop({
+                  gameId,
+                  createdCandidateTitle,
+                  studioId,
+                })
+              : {
+                  checked: true,
+                  studioId,
+                  published: false,
+                  note: "Đã dừng trước khi gửi thay đổi lên GX.games.",
+                };
+
+            // Only for a newly-created game (`!isReusedExistingGame`) does `published === true`
+            // prove that the in-flight `publishGame` request transitioned the game to published.
+            // For an already-published reused game, `published` was already true before this run,
+            // so we cannot assert the new update was published and must leave it unverified/failed.
+            if (
+              !isReusedExistingGame &&
+              publishDispatched &&
+              !publishCompleted &&
+              reconciled.checked &&
+              reconciled.gameId &&
+              reconciled.published === true &&
+              (!reconciled.version || reconciled.version === uploadedVersion)
+            ) {
+              const reconciledUrl = `https://gx.games/games/${encodeURIComponent(
+                reconciled.gameId
+              )}`;
+              const finalVer = reconciled.version || uploadedVersion;
+              const { hasPendingLocalChanges } = persistPublishedStudentDeploy({
+                record,
+                fullName,
+                gameId: reconciled.gameId,
+                uploadedVersion: finalVer,
+                liveUrl: reconciledUrl,
+                packagedDigest,
+                gmSource: item.gmSource,
+                explicitOverride: item.explicitOverride,
+                packagedSourceRelPath,
+                patchedSoundsCount: packagedPatchedSounds,
+                compileMs: packagedCompileMs,
+                studioChangedFrom,
+              });
+              jobLogRepo.add({
+                jobId,
+                jobType: "UPLOAD_SPCK",
+                classId: normalizedClassId,
+                studentId: record.studentId,
+                level: "WARN",
+                message: `Stop Bot kích hoạt khi lệnh xuất bản của '${fullName}' đã gửi đi; đối chiếu từ xa xác nhận game (${reconciledUrl}) đã xuất bản công khai và đã đồng bộ vào SQLite.`,
+              });
+              results.push({
+                studentId: record.studentId,
+                fullName,
+                status: "SUCCESS",
+                liveGameUrl: reconciledUrl,
+                gameId: reconciled.gameId,
+                version: finalVer,
+                sourceRelPath: packagedSourceRelPath,
+                availableSourceRelPaths: item.availableSourceRelPaths,
+                multipleValidSources: item.multipleValidSources,
+                ...(hasPendingLocalChanges ? { hasPendingLocalChanges: true } : {}),
+                ...(studioChangedFrom ? { studioChangedFrom } : {}),
+                stoppedByEmergencyStop: true,
+                reconciledRemoteState: reconciled,
+                patchedSoundsCount: packagedPatchedSounds,
+                compileMs: packagedCompileMs,
+              });
+              break;
+            }
+
+            failedStudentsCount++;
+            const stopMsg = `Đã dừng tác vụ đẩy GX.games của '${fullName}' tại bước ${activeStage} theo lệnh Dừng khẩn cấp (Stop Bot). ${reconciled.note}`;
+            jobLogRepo.add({
+              jobId,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              studentId: record.studentId,
+              level: "WARN",
+              message: stopMsg,
+              detailsJson: JSON.stringify({
+                stage: activeStage,
+                publishDispatched,
+                reconciledRemoteState: reconciled,
+              }),
+            });
+            results.push({
+              studentId: record.studentId,
+              fullName,
+              status: "FAILED",
+              sourceRelPath: packagedSourceRelPath,
+              availableSourceRelPaths: item.availableSourceRelPaths,
+              multipleValidSources: item.multipleValidSources,
+              ...(studioChangedFrom ? { studioChangedFrom } : {}),
+              stoppedByEmergencyStop: true,
+              reconciledRemoteState: reconciled,
+              errorMessage: stopMsg,
+            });
+            break;
+          }
+
+          failedStudentsCount++;
+          const safeErr = redactSecrets(err, getActiveGxGamesSecretValues());
+          jobLogRepo.add({
+            jobId,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            level: "ERROR",
+            message: `Đẩy GameMaker SPCK của '${fullName}' lên GX.games thất bại: ${safeErr}`,
+          });
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "FAILED",
+            sourceRelPath: packagedSourceRelPath,
+            availableSourceRelPaths: item.availableSourceRelPaths,
+            multipleValidSources: item.multipleValidSources,
+            ...(studioChangedFrom ? { studioChangedFrom } : {}),
+            errorMessage: safeErr,
+          });
+        }
       }
+    } finally {
+      stopBridge.cleanup();
     }
 
     const successCount = results.filter((r) => r.status === "SUCCESS").length;
@@ -939,6 +1554,7 @@ export class SpckGxGamesDeployer {
       skippedNoGameMakerCount,
       failedStudentsCount,
       totalPatchedSoundsCount,
+      ...(abortedByEmergencyStop ? { abortedByEmergencyStop: true } : {}),
       results,
     };
   }

@@ -42,11 +42,14 @@ function isEmergencyStopped(): boolean {
 
 function findGameMakerArchiveRelPath(
   entryOptions: Array<{ value: string; label: string; kind: string }>,
+  primaryProductRelPath?: string,
   localFallbackRelPath?: string
 ): string | null {
-  if (localFallbackRelPath) {
-    const ext = path.extname(localFallbackRelPath).toLowerCase();
-    if (ext === ".yyp" || ext === ".yyz") return localFallbackRelPath;
+  for (const cand of [primaryProductRelPath, localFallbackRelPath]) {
+    if (cand) {
+      const ext = path.extname(cand).toLowerCase();
+      if (ext === ".yyp" || ext === ".yyz") return cand;
+    }
   }
   const opt = entryOptions.find(
     (o) =>
@@ -209,6 +212,7 @@ export async function POST(req: Request) {
         if (gmToolchain.installed && t.item.hasGameMakerArchive) {
           const gmRel = findGameMakerArchiveRelPath(
             t.item.entryOptions,
+            t.item.product.relPath,
             t.item.localFallbackProduct?.relPath
           );
           if (gmRel) {
@@ -393,6 +397,7 @@ export async function POST(req: Request) {
       if (target.studentRootDir && target.item.hasGameMakerArchive) {
         const gmRel = findGameMakerArchiveRelPath(
           target.item.entryOptions,
+          target.item.product.relPath,
           target.item.localFallbackProduct?.relPath
         );
         const storedGxAuth = isGameMakerGxTrack(classId) ? readStoredGxGamesAuth() : null;
@@ -411,6 +416,7 @@ export async function POST(req: Request) {
               studioId: storedGxAuth.selectedStudioId,
               studentIds: [studentId],
               syncAllUnverifiedSessions: true,
+              ...(gmRel ? { sourceRelPathOverride: gmRel } : {}),
             });
             const stuRes = batch.results.find((r) => r.studentId === studentId);
             if (stuRes?.status === "SUCCESS") {
