@@ -20,7 +20,7 @@ import { resolveValidAppShotResources } from "@/lib/local-files/spck-app-screens
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 const latestSessionDraftByStudent = new Map<
   string,

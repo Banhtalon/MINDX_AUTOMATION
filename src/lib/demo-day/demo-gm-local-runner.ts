@@ -57,10 +57,7 @@ const SKIP_YYP_FINGERPRINT_DIRS = new Set([
   "node_modules",
   "__pycache__",
   "__macosx",
-  "cache",
   ".gmcache",
-  "dist",
-  "build",
   "_spck_app_shots",
   "_spck_owner_uploads",
   "_spck_youtube_frames",
@@ -69,13 +66,39 @@ const SKIP_YYP_FINGERPRINT_DIRS = new Set([
   "_portal_backups",
 ]);
 
-const ROOT_ONLY_SKIP_YYP_DIRS = new Set(["temp", "tmp"]);
+// Root-only build/temp/cache directories skipped ONLY at project root (`depth === 0`)
+// so nested GameMaker asset directories (e.g. `sprites/cache/frame.png`, `objects/build/`,
+// `datafiles/temp/`) are consistently fingerprinted and staged across packager, WASM, and IDE.
+const ROOT_ONLY_SKIP_YYP_DIRS = new Set([
+  "cache",
+  "dist",
+  "build",
+  "temp",
+  "tmp",
+]);
 
 const SKIP_YYP_FINGERPRINT_FILES = new Set([
   ".ds_store",
   "thumbs.db",
   "desktop.ini",
 ]);
+
+export function shouldSkipGameMakerProjectDir(name: string, depth: number): boolean {
+  if (!name || name.startsWith(".")) return true;
+  const lower = name.toLowerCase();
+  return (
+    lower.startsWith("_spck_") ||
+    lower.startsWith("_portal_") ||
+    SKIP_YYP_FINGERPRINT_DIRS.has(lower) ||
+    (depth === 0 && ROOT_ONLY_SKIP_YYP_DIRS.has(lower))
+  );
+}
+
+export function shouldSkipGameMakerProjectFile(name: string): boolean {
+  if (!name || name.startsWith(".")) return true;
+  const lower = name.toLowerCase();
+  return SKIP_YYP_FINGERPRINT_FILES.has(lower) || isSensitiveSecretFile(lower);
+}
 
 export interface GameMakerSourceFingerprint {
   kind: "yyz" | "yyp";
@@ -255,7 +278,6 @@ export function computeGameMakerSourceFingerprint(
     for (const entry of entries) {
       const name = entry.name;
       if (!name || name.startsWith(".")) continue;
-      const lower = name.toLowerCase();
       const fullPath = path.join(currentDir, name);
 
       let lst: fs.Stats;
@@ -267,18 +289,13 @@ export function computeGameMakerSourceFingerprint(
       if (lst.isSymbolicLink()) continue;
 
       if (lst.isDirectory()) {
-        if (
-          lower.startsWith("_spck_") ||
-          lower.startsWith("_portal_") ||
-          SKIP_YYP_FINGERPRINT_DIRS.has(lower) ||
-          (depth === 0 && ROOT_ONLY_SKIP_YYP_DIRS.has(lower))
-        ) {
+        if (shouldSkipGameMakerProjectDir(name, depth)) {
           continue;
         }
         const nextPrefix = relPrefix ? `${relPrefix}/${name}` : name;
         walk(fullPath, nextPrefix, depth + 1);
       } else if (lst.isFile()) {
-        if (SKIP_YYP_FINGERPRINT_FILES.has(lower) || isSensitiveSecretFile(lower)) continue;
+        if (shouldSkipGameMakerProjectFile(name)) continue;
         if (collected.length >= MAX_YYP_FINGERPRINT_FILES) {
           throw new Error(
             `Thư mục dự án GameMaker vượt quá giới hạn ${MAX_YYP_FINGERPRINT_FILES} tệp.`

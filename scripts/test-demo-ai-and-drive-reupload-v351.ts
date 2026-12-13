@@ -203,7 +203,7 @@ async function run() {
       "../src/app/api/spck/create-demo-sheet/route"
     );
     const { buildEnrichedClassSpckRecords } = await import(
-      "../src/app/api/spck/list/route"
+      "../src/lib/spck/spck-list-helpers"
     );
     const { POST: scanPost } = await import("../src/app/api/spck/scan/route");
     const { POST: saveDraftPost } = await import("../src/app/api/spck/save-draft/route");

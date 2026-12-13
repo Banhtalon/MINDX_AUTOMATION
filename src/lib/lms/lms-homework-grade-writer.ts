@@ -4,6 +4,8 @@ import {
   scoreMatrixRepo,
   jobLogRepo,
   computeLmsAttachmentsFingerprint,
+  hasVerifiableLmsVersionMeta,
+  isResubmissionStatusTransition,
   normalizeLmsAttachmentsFingerprint,
   normalizeLmsSubmissionStatus,
   normalizeLmsSubmittedAt,
@@ -82,7 +84,7 @@ function isNoteReadableOnSnapshot(snap: LiveSubmissionsSnapshot, sub: any): bool
   return Object.prototype.hasOwnProperty.call(sub, "note") && sub.note !== undefined;
 }
 
-function detectLiveSubmissionVersionDrift(params: {
+export function detectLiveSubmissionVersionDrift(params: {
   approvedRecord: HomeworkSubmissionRecord;
   liveSub: any;
   preFlightSub?: any | null;
@@ -110,23 +112,11 @@ function detectLiveSubmissionVersionDrift(params: {
   if (approvedFp !== null && (liveFp === null || liveFp !== approvedFp)) {
     reasons.push("tệp đính kèm trên LMS đã thay đổi");
   }
-  if (approvedStatus !== null) {
-    if (approvedStatus !== "RE_SUBMITTED" && liveStatus === "RE_SUBMITTED") {
-      reasons.push(`trạng thái bài nộp đổi từ ${approvedStatus} sang RE_SUBMITTED`);
-    } else if (
-      approvedStatus === "REDO" &&
-      (liveStatus === "SUBMITTED" || liveStatus === "RE_SUBMITTED")
-    ) {
-      reasons.push(`học viên đã nộp bài mới sau yêu cầu làm lại (${liveStatus})`);
-    } else if (
-      approvedStatus === "MARKED" &&
-      (liveStatus === "SUBMITTED" || liveStatus === "RE_SUBMITTED")
-    ) {
-      reasons.push(`trạng thái bài nộp đổi từ MARKED sang ${liveStatus}`);
-    }
+  if (isResubmissionStatusTransition(approvedStatus, liveStatus)) {
+    reasons.push(`trạng thái bài nộp đổi từ ${approvedStatus} sang ${liveStatus}`);
   }
 
-  // Catch mid-batch resubmissions even on legacy rows that lack stored version metadata
+  // Catch mid-batch resubmissions against earlier pre-flight snapshot
   if (checkMidBatchAgainstPreFlight && preFlightSub && typeof preFlightSub === "object") {
     const preCount = normalizeLmsSubmittedCount(preFlightSub.submittedCount);
     const preAt = normalizeLmsSubmittedAt(preFlightSub.submittedAt);
@@ -142,11 +132,7 @@ function detectLiveSubmissionVersionDrift(params: {
     if (preFp !== null && liveFp !== preFp) {
       reasons.push("tệp đính kèm thay đổi giữa chừng trên LMS");
     }
-    if (
-      preStatus !== null &&
-      liveStatus !== preStatus &&
-      (liveStatus === "RE_SUBMITTED" || preStatus === "REDO" || preStatus === "MARKED")
-    ) {
+    if (isResubmissionStatusTransition(preStatus, liveStatus)) {
       reasons.push(`trạng thái thay đổi giữa chừng (${preStatus} -> ${liveStatus ?? "không rõ"})`);
     }
   }
@@ -186,7 +172,7 @@ function detectReadbackVersionDrift(params: {
   };
 }
 
-function invalidateStaleApprovedSubmission(subId: string, expectedHash: string, reason: string) {
+export function invalidateStaleApprovedSubmission(subId: string, expectedHash: string, reason: string) {
   const cur = homeworkSubmissionRepo.findBySubmissionId(subId);
   if (
     cur &&
@@ -351,6 +337,153 @@ async function fetchLiveSubmissionsForGrading(params: {
   };
 }
 
+export interface VerifyLiveSubmissionVersionParams {
+  classId: string;
+  classCode: string;
+  sessionId: string;
+  expectedLessonId?: string;
+  lmsClassIdOverride?: string;
+  graphqlEndpoint?: string;
+  authTokenOverride?: string;
+  approvedRecord: HomeworkSubmissionRecord;
+  approvedHash: string;
+  fullName: string;
+  expectedStudentUid?: string;
+  timeoutMs?: number;
+}
+
+export interface VerifyLiveSubmissionVersionResult {
+  ok: boolean;
+  reason?: string;
+  invalidated?: boolean;
+  liveSub?: any;
+}
+
+/**
+ * Shared fail-closed live LMS submission version verifier used by BOTH the GraphQL write
+ * engine AND Playwright fallback branches immediately before clicking Save (P1-01 #2 & #3).
+ *
+ * Enforces:
+ * 1. Approved row MUST carry verifiable LMS version metadata (`lmsSubmittedCount` / `At` / `Fp`).
+ *    Legacy unversioned rows fail closed (invalidated to PENDING, 0 saves/mutations).
+ * 2. Fresh live `FindStudentSubmissionByClass` fetch MUST succeed and locate unique matching submission.
+ * 3. Live submission identity & version fields MUST match the approved snapshot without drift.
+ */
+export async function verifyLiveSubmissionVersionBeforeWrite(
+  params: VerifyLiveSubmissionVersionParams
+): Promise<VerifyLiveSubmissionVersionResult> {
+  const classId = String(params.classId || "").trim().toUpperCase();
+  const classCode = String(params.classCode || classId).trim().toUpperCase();
+  const subId = params.approvedRecord.submissionId;
+  const stuId = params.approvedRecord.studentId;
+  const extraSecrets: string[] = [];
+  if (params.authTokenOverride?.trim()) {
+    extraSecrets.push(params.authTokenOverride.trim());
+  }
+  if (config?.lmsPassword) {
+    extraSecrets.push(config.lmsPassword);
+  }
+
+  if (!hasVerifiableLmsVersionMeta(params.approvedRecord)) {
+    const legacyMsg = `[LMS Version Required] Bài nộp '${subId}' của '${params.fullName}' thiếu thông tin phiên bản bài nộp LMS (bản duyệt cũ trước khi bật khóa phiên bản). Đã chặn lưu điểm để tránh ghi đè lên bài nộp mới — vui lòng tải lại bài nộp và duyệt lại.`;
+    invalidateStaleApprovedSubmission(subId, params.approvedHash, legacyMsg);
+    return { ok: false, invalidated: true, reason: legacyMsg };
+  }
+
+  let resolvedLmsClassId = "";
+  let liveSnap: LiveSubmissionsSnapshot;
+  try {
+    resolvedLmsClassId = await resolveTargetLmsClassId({
+      classId,
+      lmsClassIdOverride: params.lmsClassIdOverride?.trim() || undefined,
+      graphqlEndpoint: params.graphqlEndpoint,
+      authTokenOverride: params.authTokenOverride,
+    });
+    liveSnap = await fetchLiveSubmissionsForGrading({
+      lmsClassId: resolvedLmsClassId,
+      graphqlEndpoint: params.graphqlEndpoint,
+      authTokenOverride: params.authTokenOverride,
+      timeoutMs: params.timeoutMs ?? 12000,
+    });
+  } catch (err) {
+    if (isQueueStoppedError(err)) throw err;
+    const cleanMsg = sanitizeErrorMessage(err, extraSecrets);
+    return {
+      ok: false,
+      invalidated: false,
+      reason: `[LMS Version Check Failed] Không thể đối chiếu phiên bản bài nộp trực tiếp trên MindX LMS trước khi lưu cho '${params.fullName}' (${subId}): ${cleanMsg}. Đã hủy bấm Lưu an toàn để tránh chấm nhầm phiên bản cũ.`,
+    };
+  }
+
+  const liveMatches = liveSnap.submissionsById.get(subId) || [];
+  if (liveMatches.length !== 1) {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: `[Identity Guard] Không tìm thấy duy nhất 1 bài nộp khớp submissionId='${subId}' trên MindX LMS cho '${params.fullName}' (tìm thấy ${liveMatches.length}).`,
+    };
+  }
+  const liveSub = liveMatches[0];
+  const expectedStudentUid =
+    params.expectedStudentUid?.trim() ||
+    liveSnap.studentUidByStudentId.get(stuId) ||
+    "";
+
+  if (liveSub.classId && resolvedLmsClassId) {
+    const liveCid = String(liveSub.classId).trim();
+    if (liveCid !== resolvedLmsClassId && liveCid.toUpperCase() !== classId) {
+      return {
+        ok: false,
+        invalidated: false,
+        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc classId='${liveCid}', không khớp lớp '${classCode}'.`,
+      };
+    }
+  }
+  if (liveSub.lessonId && params.expectedLessonId) {
+    const liveLid = String(liveSub.lessonId).trim();
+    if (liveLid !== params.expectedLessonId) {
+      return {
+        ok: false,
+        invalidated: false,
+        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc cột lessonId='${liveLid}', không khớp cột '${params.expectedLessonId}'.`,
+      };
+    }
+  }
+  if (liveSub.studentUid && expectedStudentUid) {
+    const liveUid = String(liveSub.studentUid).trim();
+    if (liveUid !== expectedStudentUid && liveUid !== stuId) {
+      return {
+        ok: false,
+        invalidated: false,
+        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${params.fullName}'.`,
+      };
+    }
+  }
+
+  const liveStatus = String(liveSub.status || "").trim().toUpperCase();
+  if (!liveStatus || liveStatus === "NOT_SUBMITTED") {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: `[Identity Guard] Bài nộp '${subId}' của '${params.fullName}' đang có trạng thái '${liveStatus || "TRỐNG"}' trên LMS — đã hủy lưu điểm.`,
+    };
+  }
+
+  const versionDrift = detectLiveSubmissionVersionDrift({
+    approvedRecord: params.approvedRecord,
+    liveSub,
+  });
+  if (versionDrift.drifted) {
+    const staleVersionMsg = `[LMS Version Changed] Bài nộp '${subId}' của '${params.fullName}' đã thay đổi phiên bản trên MindX LMS (${versionDrift.reasons.join(
+      "; "
+    )}). Đã chặn lưu điểm bản cũ — vui lòng tải lại bài nộp mới, chấm lại và duyệt lại.`;
+    invalidateStaleApprovedSubmission(subId, params.approvedHash, staleVersionMsg);
+    return { ok: false, invalidated: true, reason: staleVersionMsg };
+  }
+
+  return { ok: true, liveSub };
+}
+
 /**
  * Pure-Node MindX LMS GraphQL Write Engine for Homework & Checkpoint Grading
  * (`MarkStudentSubmission` & `RequestRedoSubmission`), with:
@@ -417,7 +550,9 @@ export async function uploadHomeworkGradesViaApi(
     throw new LmsWriteStrictError(msg);
   }
 
-  if (!isLmsApiWriteEnabled(options)) {
+  const isVerifyOnly = Boolean(options.verifyOnly);
+
+  if (!isVerifyOnly && !isLmsApiWriteEnabled(options)) {
     throw new Error("LMS Write API đang tắt — sử dụng Playwright fallback.");
   }
 
@@ -426,6 +561,11 @@ export async function uploadHomeworkGradesViaApi(
       .trim()
       .toLowerCase() === "false";
   if (isApiReadDisabled && !options.graphqlEndpoint?.trim()) {
+    if (isVerifyOnly) {
+      throw new LmsWriteStrictError(
+        "[Read-after-Write] Không thể đối chiếu chỉ-đọc (verifyOnly) khi MINDX_LMS_API_READ=false."
+      );
+    }
     throw new Error(
       "LMS API Read đang tắt (MINDX_LMS_API_READ=false) — sử dụng Playwright fallback để đối chiếu Read-after-Write DOM."
     );
@@ -551,12 +691,16 @@ export async function uploadHomeworkGradesViaApi(
       .filter((r) => !otherColSubIds.has(r.submissionId));
   }
 
-  const rawActionable = candidates.filter(
-    (r) =>
-      r.status === "APPROVED" ||
-      (r.status === "FAILED" && Boolean(r.contentHash)) ||
-      (r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash))
-  );
+  const rawActionable = isVerifyOnly
+    ? candidates.filter(
+        (r) => r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash)
+      )
+    : candidates.filter(
+        (r) =>
+          r.status === "APPROVED" ||
+          (r.status === "FAILED" && Boolean(r.contentHash)) ||
+          (r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash))
+      );
 
   // Batch mode skips cached REDO-locked GRADE submissions up front; live pre-flight also checks fresh LMS status.
   // PENDING_VERIFICATION items are never skipped here because they only perform read-only re-verification.
@@ -611,6 +755,7 @@ export async function uploadHomeworkGradesViaApi(
       savedCount: 0,
       verifiedCount: 0,
       failedCount: 0,
+      pendingVerificationCount: 0,
       skippedRedoLockedCount,
       results: [],
     };
@@ -651,9 +796,8 @@ export async function uploadHomeworkGradesViaApi(
   } catch (setupErr) {
     if (isQueueStoppedError(setupErr)) throw setupErr;
     const cleanMsg = sanitizeErrorMessage(setupErr, extraSecrets);
-    const hasOnlyPendingVerification = actionable.every(
-      (r) => r.status === "PENDING_VERIFICATION"
-    );
+    const hasOnlyPendingVerification =
+      isVerifyOnly || actionable.every((r) => r.status === "PENDING_VERIFICATION");
     if (hasOnlyPendingVerification) {
       throw new LmsWriteStrictError(
         `[Read-after-Write] Không đọc lại được LMS để xác thực các bài đang chờ đối chiếu (PENDING_VERIFICATION): ${cleanMsg}`
@@ -666,6 +810,7 @@ export async function uploadHomeworkGradesViaApi(
   let savedCount = 0;
   let verifiedCount = 0;
   let failedCount = 0;
+  let pendingVerificationCount = 0;
   let anyMutationAttempted = false;
 
   for (let itemIdx = 0; itemIdx < actionable.length; itemIdx++) {
@@ -701,7 +846,10 @@ export async function uploadHomeworkGradesViaApi(
 
       // Guardrail A: Reject PARSE_ERROR unless explicitly authorized manual teacher grade
       if (freshRecord.parseStatus === "PARSE_ERROR") {
-        if (!isAuthorizedManualParseErrorRecord(freshRecord, decision)) {
+        const manualCheckRecord = isReadOnlyReverify
+          ? { ...freshRecord, status: "APPROVED" as const }
+          : freshRecord;
+        if (!isAuthorizedManualParseErrorRecord(manualCheckRecord, decision)) {
           throw new Error(
             `Bài nộp '${subId}' đang ở trạng thái PARSE_ERROR, cấm tự động ghi điểm hoặc yêu cầu làm lại lên LMS.`
           );
@@ -760,6 +908,35 @@ export async function uploadHomeworkGradesViaApi(
         throw new Error(
           `Nhận xét đã duyệt của '${fullName}' đang trống hoặc không hợp lệ — không thể lưu lên LMS.`
         );
+      }
+
+      // Guardrail D0 (P1-01 #2): Fail closed on legacy unversioned APPROVED rows lacking
+      // verifiable LMS version metadata (`lmsSubmittedCount`/`At`/`Fp`) before sending any mutation!
+      if (!isReadOnlyReverify && !hasVerifiableLmsVersionMeta(freshRecord)) {
+        const missingVersionMsg = `[LMS Version Required] Bài nộp '${subId}' của '${fullName}' thiếu thông tin phiên bản bài nộp LMS (bản duyệt cũ trước khi bật khóa phiên bản). Đã chặn gửi điểm (0 mutation) để tránh ghi đè lên bài nộp mới — vui lòng tải lại bài nộp và duyệt lại trước khi đẩy lên LMS.`;
+        invalidateStaleApprovedSubmission(subId, approvedHash, missingVersionMsg);
+        failedCount++;
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          studentId: stuId,
+          submissionId: subId,
+          level: "WARN",
+          message: `[LMS API Write] ${missingVersionMsg}`,
+        });
+        results.push({
+          submissionId: subId,
+          studentId: stuId,
+          fullName,
+          decision,
+          effectiveScore: intScore,
+          success: false,
+          verified: false,
+          error: missingVersionMsg,
+        });
+        continue;
       }
 
       // Per-item fresh live query immediately before writing each submission (prevents mid-batch stale grading)
@@ -930,7 +1107,7 @@ export async function uploadHomeworkGradesViaApi(
               errorMessage: stillUnreadableMsg,
             });
           }
-          failedCount++;
+          pendingVerificationCount++;
           jobLogRepo.add({
             jobId,
             jobType: "SAVE_HOMEWORK_GRADES",
@@ -949,6 +1126,7 @@ export async function uploadHomeworkGradesViaApi(
             effectiveScore: intScore,
             success: false,
             verified: false,
+            pendingVerification: true,
             error: stillUnreadableMsg,
           });
           continue;
@@ -1114,6 +1292,11 @@ export async function uploadHomeworkGradesViaApi(
       }
 
       // 4. Execute Direct MindX LMS GraphQL Mutation
+      if (isVerifyOnly) {
+        throw new Error(
+          `[Read-Only Guard] Không thể gửi mutation chấm điểm cho '${subId}' khi đang ở chế độ đối chiếu chỉ-đọc (verifyOnly).`
+        );
+      }
       const isFirstMutationAttempt = !anyMutationAttempted && savedCount === 0;
       anyMutationAttempted = true;
 
@@ -1331,7 +1514,7 @@ export async function uploadHomeworkGradesViaApi(
             errorMessage: rbErrMsg,
           });
         }
-        failedCount++;
+        pendingVerificationCount++;
         jobLogRepo.add({
           jobId,
           jobType: "SAVE_HOMEWORK_GRADES",
@@ -1350,6 +1533,7 @@ export async function uploadHomeworkGradesViaApi(
           effectiveScore: intScore,
           success: false,
           verified: false,
+          pendingVerification: true,
           error: rbErrMsg,
         });
         continue;
@@ -1484,7 +1668,7 @@ export async function uploadHomeworkGradesViaApi(
           verifiedAt: null,
           errorMessage: pendingVerifyMsg,
         });
-        failedCount++;
+        pendingVerificationCount++;
         jobLogRepo.add({
           jobId,
           jobType: "SAVE_HOMEWORK_GRADES",
@@ -1503,6 +1687,7 @@ export async function uploadHomeworkGradesViaApi(
           effectiveScore: intScore,
           success: false,
           verified: false,
+          pendingVerification: true,
           error: pendingVerifyMsg,
         });
         continue;
@@ -1633,6 +1818,7 @@ export async function uploadHomeworkGradesViaApi(
     savedCount,
     verifiedCount,
     failedCount,
+    pendingVerificationCount,
     skippedRedoLockedCount,
     results,
   };

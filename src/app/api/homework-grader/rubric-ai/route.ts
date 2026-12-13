@@ -4,7 +4,6 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import {
-  doesClassCodeMatchCourseCode,
   getGradingRubrics,
   saveGradingRubrics,
   type GradingRubric,
@@ -18,6 +17,7 @@ import {
 } from "@/lib/file-parsers/python-notebook-verifier";
 import {
   buildCanonicalRubricId,
+  extractCourseCodeFromClassCode,
   isHomeworkRubricId,
   resolveRubricForTarget,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
@@ -27,46 +27,6 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 1024;
 const MAX_DATASET_BYTES = 5 * 1024 * 1024;
 const MAX_DATASET_B64_CHARS = Math.ceil((MAX_DATASET_BYTES * 4) / 3) + 1024;
-
-export function extractCourseCodeFromClassCode(classCode: string): string {
-  const upper = String(classCode || "").trim().toUpperCase();
-  const known = [
-    "SEMIA",
-    "SEMIB",
-    "SEMII",
-    "ARMI",
-    "ARMA",
-    "ARMB",
-    "PTB",
-    "PTA",
-    "PTI",
-    "CSB",
-    "CSA",
-    "CSI",
-    "JSB",
-    "JSA",
-    "JSI",
-    "GMB",
-    "GMA",
-    "GMI",
-    "GB",
-    "GA",
-    "GI",
-    "SB",
-    "SA",
-    "SI",
-  ];
-  for (const code of known) {
-    if (doesClassCodeMatchCourseCode(upper, code)) {
-      return code;
-    }
-  }
-  const segs = upper.split(/[^A-Z0-9]+/).filter(Boolean);
-  const candidate =
-    segs.find((s) => !/^VT$|^HN$|^HCM$|^C4K$|^ROB$|^HB$/i.test(s)) || segs[0] || "CODING";
-  const cleaned = (candidate.replace(/\d+$/, "") || candidate).replace(/[^A-Z0-9]/g, "");
-  return cleaned || "CODING";
-}
 
 function getCheckpointDatasetDir(rubricId: string): string {
   if (!isValidSafeRubricId(rubricId)) {

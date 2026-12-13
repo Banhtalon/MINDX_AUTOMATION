@@ -21,6 +21,7 @@ async function main() {
     scoreMatrixRepo,
     homeworkSubmissionRepo,
     computeHomeworkContentHash,
+    computeSubmissionVersionToken,
   } = await import("../src/lib/db/sqlite");
   const {
     ScoreScraper,
@@ -44,6 +45,10 @@ async function main() {
   } = await import("../src/lib/gemini/homework-grader");
   const geminiClientMod = await import("../src/lib/gemini/client");
   const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
+  const {
+    setLmsBootstrapHandlerForTest,
+    setLmsHttpTransportForTest,
+  } = await import("../src/lib/lms/lms-http-client");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
   const { authService } = await import("../src/lib/playwright/auth");
   const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
@@ -813,6 +818,7 @@ async function main() {
             {
               submissionId: longDbRec.submissionId,
               fileHash: longDbRec.fileHash,
+              submissionVersionToken: computeSubmissionVersionToken(longDbRec),
               feedbackHtml: feedbackLong,
               decision: "GRADE",
               teacherOverrideScore: null,
@@ -821,6 +827,7 @@ async function main() {
             {
               submissionId: tinDbRec.submissionId,
               fileHash: tinDbRec.fileHash,
+              submissionVersionToken: computeSubmissionVersionToken(tinDbRec),
               feedbackHtml: feedbackTin,
               decision: "GRADE",
               teacherOverrideScore: null,
@@ -864,6 +871,7 @@ async function main() {
             {
               submissionId: tinDbRec.submissionId,
               fileHash: tinDbRec.fileHash,
+              submissionVersionToken: computeSubmissionVersionToken(tinDbRec),
               feedbackHtml: feedbackTinRedo,
               decision: "REDO",
               teacherOverrideScore: null,
@@ -1082,6 +1090,70 @@ async function main() {
     LmsHelpers.openClassDrawer = async () => ({} as any);
     LmsHelpers.switchDrawerTab = async () => {};
 
+    // Provide isolated live LMS FindStudentSubmissionByClass mock for Playwright pre-Save live version check (P1-01 #3)
+    setLmsBootstrapHandlerForTest(async () => ({
+      role: "TEACHER",
+      username: "teacher@mindx.edu.vn",
+      email: "teacher@mindx.edu.vn",
+      userId: "teacher-uid-resub",
+      firebaseApiKey: "test-key",
+      idToken: "mock-id-token-resub",
+      refreshToken: "mock-refresh-resub",
+      expiresAtMs: Date.now() + 3600 * 1000,
+      updatedAt: new Date().toISOString(),
+    }));
+    setLmsHttpTransportForTest(async ({ body }) => {
+      const parsed = body ? JSON.parse(String(body)) : {};
+      if (parsed.operationName === "FindStudentSubmissionByClass") {
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              data: {
+                findStudentSubmissionByClass: {
+                  lessons: submissionGqlData.lessons,
+                  students: submissionGqlData.students,
+                  submissions: [
+                    {
+                      id: "6b0b10117d9e9774ce45b896",
+                      type: "UPLOAD_FILE",
+                      category: "PRACTICE_TASK1",
+                      status: "RE_SUBMITTED",
+                      score: 0,
+                      note: "<p>Chưa đủ yêu cầu</p>",
+                      submittedCount: 2,
+                      classId: lmsClassId,
+                      lessonId: lesson1Id,
+                      studentUid: "uid_long",
+                      submittedAt: "Sun Dec 06 2026 10:10:02 GMT+0000",
+                      content: { attachments: ["uploads/1796556104684-long.py"] },
+                    },
+                    {
+                      id: "6b0b10127d9e9774ce45b8cd",
+                      type: "UPLOAD_FILE",
+                      category: "PRACTICE_TASK1",
+                      status: "REDO",
+                      score: 0,
+                      note: "<p>Chưa đủ yêu cầu</p>",
+                      submittedCount: 1,
+                      classId: lmsClassId,
+                      lessonId: lesson1Id,
+                      studentUid: "uid_tin",
+                      submittedAt: "Sun Dec 06 2026 11:03:24 GMT+0000",
+                      content: { attachments: ["uploads/1796554982580-tin.py"] },
+                    },
+                  ],
+                },
+              },
+            }),
+            "utf8"
+          ),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+
     try {
       // Seed Hoàng Long = APPROVED GRADE, Ngô Trung Tín = FAILED GRADE (with valid contentHash, simulating prior error)
       const curLong = homeworkSubmissionRepo.findBySubmissionId("6b0b10117d9e9774ce45b896")!;
@@ -1127,6 +1199,7 @@ async function main() {
         sessionId: `${testClassId}_SESS_01`,
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
+        forcePlaywright: true,
       });
       assert.equal(batchPushRes.failedCount, 0, `Batch push phải 0 lỗi: ${JSON.stringify(batchPushRes.results)}`);
       assert.equal(batchPushRes.verifiedCount, 1, "Batch push phải VERIFIED đúng 1 bài (Hoàng Long)");
@@ -1149,6 +1222,7 @@ async function main() {
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
         submissionId: "6b0b10127d9e9774ce45b8cd",
+        forcePlaywright: true,
       });
       assert.equal(singleTinGradeRes.verifiedCount, 0);
       assert.equal(singleTinGradeRes.failedCount, 1);
@@ -1227,6 +1301,7 @@ async function main() {
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
         submissionId: "6b0b10127d9e9774ce45b8cd",
+        forcePlaywright: true,
       });
       assert.equal(singleTinRedoRes.failedCount, 0, `Push REDO (Chưa nộp lại) phải 0 lỗi: ${JSON.stringify(singleTinRedoRes.results)}`);
       assert.equal(singleTinRedoRes.verifiedCount, 1);
@@ -1318,6 +1393,7 @@ async function main() {
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
         submissionId: "6b0b10117d9e9774ce45b896",
+        forcePlaywright: true,
       });
       assert.equal(f02Res.failedCount, 0, `F02 (hidden sibling table) phải 0 lỗi: ${JSON.stringify(f02Res.results)}`);
       assert.equal(f02Res.verifiedCount, 1);
@@ -1334,6 +1410,7 @@ async function main() {
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
         submissionId: "6b0b10117d9e9774ce45b896",
+        forcePlaywright: true,
       });
       const elapsedF01 = Date.now() - tStartF01;
       assert.equal(f01Res.failedCount, 1);
@@ -1358,12 +1435,15 @@ async function main() {
         sessionId: `${testClassId}_SESS_01`,
         lessonId: lesson1Id,
         lessonKind: "HOMEWORK",
+        forcePlaywright: true,
       });
       assert.equal(f05Res.verifiedCount, 0);
       assert.equal(f05Res.failedCount, 0);
       assert.equal(f05Res.skippedRedoLockedCount, 1, "F05: practiceTasks=[] + REDO_REQUESTED phải bỏ qua ở batch mode");
       scoreMatrixRepo.save(testClassId, matrix);
     } finally {
+      setLmsBootstrapHandlerForTest(null);
+      setLmsHttpTransportForTest(null);
       bm.getPage = origGetPage;
       authService.ensureAuthenticated = origAuth;
       LmsHelpers.openClassDrawer = origOpenDrawer;

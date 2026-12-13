@@ -43,7 +43,7 @@ import {
 } from "@/lib/spck/spck-quick-tags";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
 import { stripVietnameseDiacritics } from "@/lib/utils/vietnamese-match";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);

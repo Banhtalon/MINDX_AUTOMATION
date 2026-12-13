@@ -555,9 +555,10 @@ async function main() {
   const { inspectClassDemoDayState } = await import(
     "../src/lib/demo-day/demo-day-inspector"
   );
-  const { stopActiveDemoProcesses } = await import(
-    "../src/lib/demo-day/demo-day-launcher"
-  );
+  const {
+    stageGameMakerProjectToTemp,
+    stopActiveDemoProcesses,
+  } = await import("../src/lib/demo-day/demo-day-launcher");
   const {
     GM_WASM_CACHE_ROOT,
     buildOrGetGameMakerLocalWasm,
@@ -1075,15 +1076,37 @@ async function main() {
       const yypFilePath = path.join(yypProjDir, yypName);
       const yypRelPath = `MyYypGame/${yypName}`;
 
-      // Add a GML script + sprite PNG + ignored non-source temp/cache directories
+      // Add a GML script + root main.gml + sprite PNG + nested `sprites/cache/frame.png`
+      // + ignored root-only cache & VCS directories
       const stepGmlPath = path.join(yypProjDir, "objects", "Obj_player", "Step_0.gml");
+      const mainGmlPath = path.join(yypProjDir, "main.gml");
       const spritePngPath = path.join(yypProjDir, "sprites", "spr_hero", "hero.png");
+      const nestedCacheFramePath = path.join(yypProjDir, "sprites", "cache", "frame.png");
       fs.mkdirSync(path.dirname(stepGmlPath), { recursive: true });
       fs.mkdirSync(path.dirname(spritePngPath), { recursive: true });
+      fs.mkdirSync(path.dirname(nestedCacheFramePath), { recursive: true });
       fs.writeFileSync(stepGmlPath, "x += 4;\n", "utf8");
+      fs.writeFileSync(mainGmlPath, "old", "utf8");
       fs.writeFileSync(spritePngPath, VALID_1X1_PNG);
+      fs.writeFileSync(nestedCacheFramePath, VALID_1X1_PNG);
 
-      // Non-source temp/cache/VCS directories that MUST be skipped by fingerprinting
+      // Whole-second timestamp helper so `utimesSync` + `mtimeMs` checks are 100% deterministic
+      // across both Windows NTFS and Linux ext4/tmpfs filesystems.
+      const fixedWholeSecDate = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+      const pinWholeSecondMtime = (...files: string[]) => {
+        for (const f of files) {
+          fs.utimesSync(f, fixedWholeSecDate, fixedWholeSecDate);
+        }
+      };
+      pinWholeSecondMtime(
+        yypFilePath,
+        stepGmlPath,
+        mainGmlPath,
+        spritePngPath,
+        nestedCacheFramePath
+      );
+
+      // Non-source root temp/cache/VCS directories that MUST be skipped by fingerprinting & IDE staging
       for (const [relIgnored, body] of [
         [".git/HEAD", "ref: refs/heads/main\n"],
         ["node_modules/fake-pkg/index.js", "module.exports = 1;\n"],
@@ -1179,12 +1202,12 @@ async function main() {
       }
 
       // Edit ONLY Step_0.gml with EXACT SAME byte size ("x += 4;\n" -> "x += 9;\n")
-      // AND restore exact mtime on BOTH Step_0.gml and the .yyp file!
+      // AND restore exact whole-second mtime on BOTH Step_0.gml and the .yyp file!
+      pinWholeSecondMtime(yypFilePath, stepGmlPath);
       const origYypStat = fs.statSync(yypFilePath);
       const origStepStat = fs.statSync(stepGmlPath);
       fs.writeFileSync(stepGmlPath, "x += 9;\n", "utf8");
-      fs.utimesSync(stepGmlPath, origStepStat.atime, origStepStat.mtime);
-      fs.utimesSync(yypFilePath, origYypStat.atime, origYypStat.mtime);
+      pinWholeSecondMtime(stepGmlPath, yypFilePath);
 
       assert.equal(fs.statSync(stepGmlPath).size, origStepStat.size, "[SD-01b] Step_0.gml phải giữ nguyên đúng byte size");
       assert.equal(fs.statSync(yypFilePath).size, origYypStat.size, "[SD-01b] .yyp phải giữ nguyên size");
@@ -1207,7 +1230,7 @@ async function main() {
         "[SD-01b] Cache cũ PHẢI bị hủy ngay sau khi sửa Step_0.gml"
       );
 
-      // Re-seed cache after GML edit -> verify HIT -> then edit ONLY sprite PNG (exact same byte size & mtime)
+      // Re-seed cache after GML edit -> verify HIT -> then edit ONLY sprite PNG (exact same byte size & whole-second mtime)
       const seeded2 = seedCacheForCurrentYyp(yypStudentId);
       assert.equal(
         getCachedGameMakerWasmDir({
@@ -1220,12 +1243,12 @@ async function main() {
         "[SD-01b] Cache sau khi cập nhật GML phải HIT"
       );
 
+      pinWholeSecondMtime(spritePngPath, yypFilePath);
       const origSpriteStat = fs.statSync(spritePngPath);
       const mutatedSpriteBuf = Buffer.from(VALID_1X1_PNG);
       mutatedSpriteBuf[mutatedSpriteBuf.length - 1] ^= 0xff;
       fs.writeFileSync(spritePngPath, mutatedSpriteBuf);
-      fs.utimesSync(spritePngPath, origSpriteStat.atime, origSpriteStat.mtime);
-      fs.utimesSync(yypFilePath, origYypStat.atime, origYypStat.mtime);
+      pinWholeSecondMtime(spritePngPath, yypFilePath);
 
       assert.equal(fs.statSync(spritePngPath).size, origSpriteStat.size, "[SD-01b] Sprite PNG phải giữ nguyên byte size");
       assert.equal(fs.statSync(yypFilePath).mtimeMs, origYypStat.mtimeMs, "[SD-01b] .yyp phải giữ nguyên mtimeMs");
@@ -1249,6 +1272,7 @@ async function main() {
 
       // Legacy .ready.json missing sourceFingerprint MUST be treated as invalid cache miss
       fs.writeFileSync(spritePngPath, VALID_1X1_PNG);
+      pinWholeSecondMtime(spritePngPath, yypFilePath);
       fs.writeFileSync(
         seeded2.readyPath,
         JSON.stringify({
@@ -1268,6 +1292,182 @@ async function main() {
         }),
         null,
         "[SD-01b] .ready.json cũ thiếu sourceFingerprint phải bị loại bỏ an toàn"
+      );
+
+      // (a) GameMaker IDE staging (`stageGameMakerProjectToTemp`): editing ONLY main.gml ("old" -> "new",
+      //     exact same byte length & whole-second mtime) MUST invalidate cache and stage "new"!
+      pinWholeSecondMtime(yypFilePath, mainGmlPath, nestedCacheFramePath);
+      const ideStage1 = stageGameMakerProjectToTemp({
+        classId: gmClassId,
+        studentId: yypStudentId,
+        studentRootDir: yypStuDir,
+        relPath: yypRelPath,
+      });
+      const ideStageDir = path.dirname(ideStage1.stagedYypPath);
+      createdTempArtifactDirs.push(ideStageDir);
+      assert.equal(ideStage1.reusedCache, false, "[SD-01b] IDE stage lần 1 phải tạo bản tạm mới");
+      assert.equal(
+        fs.readFileSync(path.join(ideStageDir, "main.gml"), "utf8"),
+        "old",
+        "[SD-01b] Bản tạm IDE lần 1 phải chứa main.gml = 'old'"
+      );
+      assert.equal(
+        fs.existsSync(path.join(ideStageDir, "cache")),
+        false,
+        "[SD-01b] Thư mục cache/ ở root phải được bỏ qua khi stage IDE"
+      );
+      assert.ok(
+        fs.existsSync(path.join(ideStageDir, "sprites", "cache", "frame.png")),
+        "[SD-01b] Tệp asset lồng nhau sprites/cache/frame.png PHẢI được sao chép vào bản tạm IDE"
+      );
+
+      const ideStage2 = stageGameMakerProjectToTemp({
+        classId: gmClassId,
+        studentId: yypStudentId,
+        studentRootDir: yypStuDir,
+        relPath: yypRelPath,
+      });
+      assert.equal(ideStage2.reusedCache, true, "[SD-01b] IDE stage lần 2 khi không đổi phải HIT cache");
+      assert.equal(ideStage2.stagedYypPath, ideStage1.stagedYypPath);
+
+      const origMainStat = fs.statSync(mainGmlPath);
+      const origYypForIdeStat = fs.statSync(yypFilePath);
+      fs.writeFileSync(mainGmlPath, "new", "utf8");
+      pinWholeSecondMtime(mainGmlPath, yypFilePath);
+      assert.equal(fs.statSync(mainGmlPath).size, origMainStat.size, "[SD-01b] main.gml phải giữ nguyên 3 byte");
+      assert.equal(fs.statSync(mainGmlPath).mtimeMs, origMainStat.mtimeMs, "[SD-01b] main.gml phải giữ nguyên mtimeMs");
+      assert.equal(fs.statSync(yypFilePath).mtimeMs, origYypForIdeStat.mtimeMs, "[SD-01b] .yyp phải giữ nguyên mtimeMs");
+
+      const ideStage3 = stageGameMakerProjectToTemp({
+        classId: gmClassId,
+        studentId: yypStudentId,
+        studentRootDir: yypStuDir,
+        relPath: yypRelPath,
+      });
+      assert.equal(
+        ideStage3.reusedCache,
+        false,
+        "[SD-01b] Sửa main.gml ('old' -> 'new', cùng độ dài & cùng mtime) PHẢI hủy cache stage IDE"
+      );
+      assert.equal(
+        fs.readFileSync(path.join(path.dirname(ideStage3.stagedYypPath), "main.gml"), "utf8"),
+        "new",
+        "[SD-01b] Bản tạm IDE sau khi sửa main.gml PHẢI chứa nội dung 'new'"
+      );
+
+      // Legacy IDE `.ready.json` lacking sourceFingerprint MUST be rejected and rebuilt
+      const ideReadyPath = path.join(path.dirname(ideStage3.stagedYypPath), ".ready.json");
+      fs.writeFileSync(
+        ideReadyPath,
+        JSON.stringify({
+          sourcePath: fs.realpathSync(yypFilePath),
+          size: origYypForIdeStat.size,
+          mtimeMs: origYypForIdeStat.mtimeMs,
+          stagedYypPath: ideStage3.stagedYypPath,
+        }),
+        "utf8"
+      );
+      const ideStageAfterLegacy = stageGameMakerProjectToTemp({
+        classId: gmClassId,
+        studentId: yypStudentId,
+        studentRootDir: yypStuDir,
+        relPath: yypRelPath,
+      });
+      assert.equal(
+        ideStageAfterLegacy.reusedCache,
+        false,
+        "[SD-01b] IDE .ready.json legacy thiếu sourceFingerprint phải bị loại bỏ & dựng lại"
+      );
+      const ideReadyMeta = JSON.parse(fs.readFileSync(ideReadyPath, "utf8")) as {
+        sourceKind?: string;
+        sourceFingerprint?: string;
+      };
+      assert.equal(ideReadyMeta.sourceKind, "yyp");
+      assert.equal(
+        ideReadyMeta.sourceFingerprint,
+        computeGameMakerSourceFingerprint(yypFilePath).fingerprint
+      );
+
+      // (b) Editing ONLY `sprites/cache/frame.png` (nested `cache` folder at depth > 0, same length & mtime)
+      //     MUST invalidate BOTH WASM fingerprint/cache AND IDE staging cache!
+      const seededBeforeNestedCache = seedCacheForCurrentYyp(yypStudentId);
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        seededBeforeNestedCache.dir,
+        "[SD-01b] WASM cache phải HIT trước khi sửa sprites/cache/frame.png"
+      );
+      assert.equal(
+        stageGameMakerProjectToTemp({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }).reusedCache,
+        true,
+        "[SD-01b] IDE stage cache phải HIT trước khi sửa sprites/cache/frame.png"
+      );
+
+      pinWholeSecondMtime(nestedCacheFramePath, yypFilePath);
+      const origNestedFrameStat = fs.statSync(nestedCacheFramePath);
+      const mutatedNestedFrameBuf = Buffer.from(VALID_1X1_PNG);
+      mutatedNestedFrameBuf[mutatedNestedFrameBuf.length - 1] ^= 0x55;
+      fs.writeFileSync(nestedCacheFramePath, mutatedNestedFrameBuf);
+      pinWholeSecondMtime(nestedCacheFramePath, yypFilePath);
+
+      assert.equal(
+        fs.statSync(nestedCacheFramePath).size,
+        origNestedFrameStat.size,
+        "[SD-01b] sprites/cache/frame.png phải giữ nguyên byte size"
+      );
+      assert.equal(
+        fs.statSync(nestedCacheFramePath).mtimeMs,
+        origNestedFrameStat.mtimeMs,
+        "[SD-01b] sprites/cache/frame.png phải giữ nguyên mtimeMs"
+      );
+      assert.equal(
+        fs.statSync(yypFilePath).mtimeMs,
+        origYypForIdeStat.mtimeMs,
+        "[SD-01b] .yyp phải giữ nguyên mtimeMs"
+      );
+
+      const fpAfterNestedCacheEdit = computeGameMakerSourceFingerprint(yypFilePath);
+      assert.notEqual(
+        fpAfterNestedCacheEdit.fingerprint,
+        seededBeforeNestedCache.fp.fingerprint,
+        "[SD-01b] Sửa sprites/cache/frame.png PHẢI làm đổi sourceFingerprint (không bỏ qua thư mục cache lồng nhau)"
+      );
+      assert.equal(
+        getCachedGameMakerWasmDir({
+          classId: gmClassId,
+          studentId: yypStudentId,
+          studentRootDir: yypStuDir,
+          relPath: yypRelPath,
+        }),
+        null,
+        "[SD-01b] Sửa sprites/cache/frame.png PHẢI hủy cache WASM"
+      );
+      const ideStageAfterNestedCache = stageGameMakerProjectToTemp({
+        classId: gmClassId,
+        studentId: yypStudentId,
+        studentRootDir: yypStuDir,
+        relPath: yypRelPath,
+      });
+      assert.equal(
+        ideStageAfterNestedCache.reusedCache,
+        false,
+        "[SD-01b] Sửa sprites/cache/frame.png PHẢI hủy cache stage IDE"
+      );
+      assert.deepEqual(
+        fs.readFileSync(
+          path.join(path.dirname(ideStageAfterNestedCache.stagedYypPath), "sprites", "cache", "frame.png")
+        ),
+        mutatedNestedFrameBuf,
+        "[SD-01b] Bản tạm IDE sau khi sửa sprites/cache/frame.png phải chứa đúng dữ liệu ảnh mới"
       );
 
       // Real Igor.exe compile on .yyp -> cache HIT -> edit Step_0.gml -> cache MISS & recompile
@@ -1292,12 +1492,14 @@ async function main() {
         assert.equal(yypBuild2.reusedCache, true);
         assert.equal(yypBuild2.wasmDir, yypBuild1.wasmDir);
 
-        // Edit ONLY Step_0.gml (same length & mtime) -> must invalidate cache and recompile
+        // Edit ONLY Step_0.gml (same length & whole-second mtime) -> must invalidate cache and recompile
+        pinWholeSecondMtime(stepGmlPath, yypFilePath);
         const stBefore = fs.statSync(stepGmlPath);
         const yypBefore = fs.statSync(yypFilePath);
         fs.writeFileSync(stepGmlPath, "x += 7;\n", "utf8");
-        fs.utimesSync(stepGmlPath, stBefore.atime, stBefore.mtime);
-        fs.utimesSync(yypFilePath, yypBefore.atime, yypBefore.mtime);
+        pinWholeSecondMtime(stepGmlPath, yypFilePath);
+        assert.equal(fs.statSync(stepGmlPath).size, stBefore.size);
+        assert.equal(fs.statSync(yypFilePath).mtimeMs, yypBefore.mtimeMs);
 
         assert.equal(
           getCachedGameMakerWasmDir({

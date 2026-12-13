@@ -25,7 +25,7 @@ import {
   hasClassUpdatedTeachingProgressForSession,
 } from "../src/lib/dashboard/today-tasks";
 import { getDb, classSessionRepo, spckSessionRepo } from "../src/lib/db/sqlite";
-import { buildEnrichedClassSpckRecords } from "../src/app/api/spck/list/route";
+import { buildEnrichedClassSpckRecords } from "../src/lib/spck/spck-list-helpers";
 import { queryClassDirectory } from "../src/lib/classes/class-directory";
 import { enrichClassSessionsWithScheduleDates } from "../src/lib/playwright/sync-class";
 import {

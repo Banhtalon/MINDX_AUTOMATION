@@ -33,19 +33,23 @@ import {
 } from "@/lib/security/local-guard";
 import { redactSecrets } from "@/lib/security/secret-redactor";
 
-function isEmergencyStopped(): boolean {
+function isEmergencyStopped(startStopEpoch?: number): boolean {
   return (
     taskQueue.getStatus().isStopped ||
+    (startStopEpoch !== undefined && taskQueue.getStopEpoch() !== startStopEpoch) ||
     (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
   );
 }
 
 function findGameMakerArchiveRelPath(
   entryOptions: Array<{ value: string; label: string; kind: string }>,
+  primaryGameMakerRelPath?: string,
   primaryProductRelPath?: string,
   localFallbackRelPath?: string
 ): string | null {
-  for (const cand of [primaryProductRelPath, localFallbackRelPath]) {
+  // Always prioritize the canonical primary GameMaker source (which already respects
+  // any explicit teacher `.yyp`/`.yyz` override and never degrades to a cached backup).
+  for (const cand of [primaryProductRelPath, primaryGameMakerRelPath, localFallbackRelPath]) {
     if (cand) {
       const ext = path.extname(cand).toLowerCase();
       if (ext === ".yyp" || ext === ".yyz") return cand;
@@ -190,6 +194,7 @@ export async function POST(req: Request) {
     }
 
     if (action === "PREP_CLASS_ALL") {
+      const startStopEpoch = taskQueue.getStopEpoch();
       const targets = await resolveStudentDemoLaunchTargets(classId);
       const gmToolchain = getLocalGameMakerWasmToolchainInfo();
       const officeTools = detectLocalSlideOfficeTools();
@@ -202,7 +207,7 @@ export async function POST(req: Request) {
       const errors: Array<{ studentId: string; fullName: string; error: string }> = [];
 
       for (const t of targets) {
-        if (isEmergencyStopped()) {
+        if (isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
         }
@@ -212,6 +217,7 @@ export async function POST(req: Request) {
         if (gmToolchain.installed && t.item.hasGameMakerArchive) {
           const gmRel = findGameMakerArchiveRelPath(
             t.item.entryOptions,
+            t.primaryGameMakerRelPath,
             t.item.product.relPath,
             t.item.localFallbackProduct?.relPath
           );
@@ -238,7 +244,7 @@ export async function POST(req: Request) {
           }
         }
 
-        if (isEmergencyStopped()) {
+        if (isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
         }
@@ -263,7 +269,7 @@ export async function POST(req: Request) {
           }
         }
 
-        if (isEmergencyStopped()) {
+        if (isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
         }
@@ -357,7 +363,8 @@ export async function POST(req: Request) {
     }
 
     if (action === "QUICK_REFRESH_STUDENT") {
-      if (isEmergencyStopped()) {
+      const startStopEpoch = taskQueue.getStopEpoch();
+      if (isEmergencyStopped(startStopEpoch)) {
         return NextResponse.json(
           {
             success: false,
@@ -397,6 +404,7 @@ export async function POST(req: Request) {
       if (target.studentRootDir && target.item.hasGameMakerArchive) {
         const gmRel = findGameMakerArchiveRelPath(
           target.item.entryOptions,
+          target.primaryGameMakerRelPath,
           target.item.product.relPath,
           target.item.localFallbackProduct?.relPath
         );
@@ -442,7 +450,7 @@ export async function POST(req: Request) {
           }
         }
 
-        if (isEmergencyStopped()) {
+        if (isEmergencyStopped(startStopEpoch)) {
           return NextResponse.json(
             {
               success: false,
@@ -473,7 +481,7 @@ export async function POST(req: Request) {
         }
       }
 
-      if (isEmergencyStopped()) {
+      if (isEmergencyStopped(startStopEpoch)) {
         return NextResponse.json(
           {
             success: false,
@@ -501,7 +509,7 @@ export async function POST(req: Request) {
         }
       }
 
-      if (isEmergencyStopped()) {
+      if (isEmergencyStopped(startStopEpoch)) {
         return NextResponse.json(
           {
             success: false,

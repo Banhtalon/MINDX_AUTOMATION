@@ -908,8 +908,15 @@ async function main() {
 
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
+    let allowMockedState500ConsoleError = false;
     page.on("console", (msg) => {
-      if (msg.type() === "error") consoleErrors.push(msg.text());
+      if (msg.type() === "error") {
+        const txt = msg.text();
+        if (allowMockedState500ConsoleError && /status of 500/i.test(txt)) {
+          return;
+        }
+        consoleErrors.push(txt);
+      }
     });
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -1238,6 +1245,118 @@ async function main() {
         false
       );
     } finally {
+      await page.unroute("**/api/demo-day/preflight");
+    }
+
+    // 3d. P2-05 Regression: Switching from VT-CSI98 to another class whose `/api/demo-day/state`
+    //     returns HTTP 500 MUST show the error banner, keep VT-CSI98 displayed, AND restore
+    //     activeClassIdRef so clicking `🔄 Cập nhật` on VT-CSI98 fires POST /api/demo-day/preflight
+    //     (> 0 requests) and updates normally without deadlocking.
+    console.log("   -> Kiểm tra P2-05 (HTTP 500): đổi lớp gặp lỗi 500 không khóa chết nút trên lớp cũ...");
+    const post500PreflightBodies: Array<{
+      action?: string;
+      classId?: string;
+      studentId?: string;
+    }> = [];
+    allowMockedState500ConsoleError = true;
+    await page.route("**/api/demo-day/state*", async (route) => {
+      const url = new URL(route.request().url());
+      const reqClassId = String(url.searchParams.get("classId") || "")
+        .trim()
+        .toUpperCase();
+      if (reqClassId === gmClassId) {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({
+            success: false,
+            error: "Simulated HTTP 500 class load error",
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route("**/api/demo-day/preflight", async (route) => {
+      let body: { action?: string; classId?: string; studentId?: string } | null = null;
+      try {
+        body = route.request().postDataJSON();
+      } catch {
+        body = null;
+      }
+      if (body?.action === "QUICK_REFRESH_STUDENT") {
+        post500PreflightBodies.push(body);
+      }
+      await route.continue();
+    });
+
+    try {
+      const classSelect = page.locator(`select:has(option[value="${gmClassId}"])`).first();
+      assert.equal(await classSelect.inputValue(), csClassId);
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_CS_QUAN"]`).isVisible(),
+        true
+      );
+
+      // Attempt to switch from VT-CSI98 -> VT-C4K-GI98 (mocked HTTP 500)
+      await classSelect.selectOption(gmClassId);
+      await page.waitForSelector(`[data-testid="dd-error-banner"]`, { timeout: 15_000 });
+      const errBannerText = await page.locator(`[data-testid="dd-error-banner"]`).innerText();
+      assert.ok(
+        errBannerText.includes("Simulated HTTP 500") || errBannerText.includes(gmClassId),
+        `[P2-05] Error banner phải báo rõ lỗi chuyển lớp 500 (got: ${errBannerText})`
+      );
+
+      // Wait until loading settles and VT-CSI98 buttons are interactive again
+      await page.waitForFunction(() => {
+        const btn = document.querySelector(
+          `[data-testid="dd-quick-refresh-STU_CS_QUAN"]`
+        ) as HTMLButtonElement | null;
+        return Boolean(btn && !btn.disabled);
+      });
+      assert.equal(
+        await classSelect.inputValue(),
+        csClassId,
+        "[P2-05] Sau khi chuyển lớp gặp HTTP 500, lớp hiển thị vẫn phải là VT-CSI98"
+      );
+      assert.equal(
+        await page.locator(`[data-testid="dd-prep-name-STU_CS_QUAN"]`).isVisible(),
+        true,
+        "[P2-05] Danh sách học sinh VT-CSI98 vẫn phải hiển thị nguyên vẹn sau lỗi HTTP 500"
+      );
+
+      // Clicking `🔄 Cập nhật` on VT-CSI98 MUST NOT deadlock (must fire POST /api/demo-day/preflight)
+      const [preflightRes] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.url().includes("/api/demo-day/preflight") &&
+            res.request().method() === "POST",
+          { timeout: 15_000 }
+        ),
+        page.click(`[data-testid="dd-quick-refresh-STU_CS_QUAN"]`),
+      ]);
+      assert.equal(
+        preflightRes.status(),
+        200,
+        "[P2-05] Sau lỗi HTTP 500, bấm Cập nhật trên VT-CSI98 phải gửi POST /api/demo-day/preflight trả 200"
+      );
+      assert.ok(
+        post500PreflightBodies.length > 0,
+        "[P2-05] Phải ghi nhận > 0 yêu cầu POST /api/demo-day/preflight sau lỗi chuyển lớp HTTP 500"
+      );
+      assert.equal(post500PreflightBodies[0].classId, csClassId);
+      assert.equal(post500PreflightBodies[0].studentId, "STU_CS_QUAN");
+
+      await page.waitForSelector(`[data-testid="dd-status-pill"]`, { timeout: 15_000 });
+      await page.waitForFunction(() => {
+        const btn = document.querySelector(
+          `[data-testid="dd-quick-refresh-STU_CS_QUAN"]`
+        ) as HTMLButtonElement | null;
+        return Boolean(btn && !btn.disabled && !btn.textContent?.includes("Đang cập nhật"));
+      });
+    } finally {
+      allowMockedState500ConsoleError = false;
+      await page.unroute("**/api/demo-day/state*");
       await page.unroute("**/api/demo-day/preflight");
     }
 

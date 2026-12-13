@@ -92,6 +92,8 @@ async function main() {
   const {
     closeDb,
     computeHomeworkContentHash,
+    computeLmsAttachmentsFingerprint,
+    computeSubmissionVersionToken,
     homeworkSubmissionRepo,
     jobLogRepo,
     resolveRestoredLmsCheckpointScores2dp,
@@ -491,6 +493,7 @@ async function main() {
     );
 
     // Verify REDO is ALLOWED on Homework 5 and BLOCKED on CP1!
+    const hw5DownloadedRec = homeworkSubmissionRepo.findBySubmissionId("SUB_HW5_PA")!;
     const draftRedoHw5 = await submissionsRoute.POST(
       new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
         method: "POST",
@@ -502,6 +505,8 @@ async function main() {
           lessonKind: "HOMEWORK",
           studentId: "STU_PA",
           submissionId: "SUB_HW5_PA",
+          fileHash: hw5DownloadedRec.fileHash,
+          submissionVersionToken: computeSubmissionVersionToken(hw5DownloadedRec),
           decision: "REDO",
           feedbackHtml: "<p>Con nộp nhầm file, làm lại bài tập Buổi 5 nhé!</p>",
           criteriaGrades: [
@@ -872,6 +877,11 @@ async function main() {
         status: "APPROVED",
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([
+          "uploads/1795613534707-index.html",
+        ]),
+        lmsSubmissionStatus: "SUBMITTED",
       };
       recT1.contentHash = computeHomeworkContentHash(recT1);
       homeworkSubmissionRepo.upsert(recT1);
@@ -896,9 +906,72 @@ async function main() {
         status: "APPROVED",
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([
+          "uploads/1795613617041-index.html",
+        ]),
+        lmsSubmissionStatus: "SUBMITTED",
       };
       recT2.contentHash = computeHomeworkContentHash(recT2);
       homeworkSubmissionRepo.upsert(recT2);
+
+      const gwTeacherCreds = resolveLmsCredentialsForRole("TEACHER");
+      setLmsBootstrapHandlerForTest(async () => ({
+        role: "TEACHER",
+        username: gwTeacherCreds.username || "teacher@mindx.edu.vn",
+        email: gwTeacherCreds.username || "teacher@mindx.edu.vn",
+        userId: "teacher-uid-hw394-04",
+        firebaseApiKey: "test-key",
+        idToken: "mock-id-token-hw394-04",
+        refreshToken: "mock-refresh-hw394-04",
+        expiresAtMs: Date.now() + 3600 * 1000,
+        updatedAt: new Date().toISOString(),
+      }));
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = body ? JSON.parse(String(body)) : {};
+        if (parsed.operationName === "FindStudentSubmissionByClass") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [{ id: "COL_GW_HW3", name: "Homework 3", type: "REVIEW_AND_PRACTICE", isActive: true, displayOrder: 3 }],
+                    students: [{ id: "STU_GW_1", studentUid: "uid-gw-1", displayName: "Nguyễn Trần Phương Anh" }],
+                    submissions: [
+                      {
+                        id: "SUB_GW_T1",
+                        classId: "lms-cls-gw",
+                        lessonId: "COL_GW_HW3",
+                        studentUid: "uid-gw-1",
+                        status: "SUBMITTED",
+                        score: null,
+                        note: "",
+                        submittedCount: 1,
+                        content: { attachments: ["uploads/1795613534707-index.html"] },
+                      },
+                      {
+                        id: "SUB_GW_T2",
+                        classId: "lms-cls-gw",
+                        lessonId: "COL_GW_HW3",
+                        studentUid: "uid-gw-1",
+                        status: "SUBMITTED",
+                        score: null,
+                        note: "",
+                        submittedCount: 1,
+                        content: { attachments: ["uploads/1795613617041-index.html"] },
+                      },
+                    ],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return { status: 404, headers: {}, body: Buffer.alloc(0) };
+      });
 
       await page.goto("https://lms.mindx.edu.vn/admin/classes");
       await page.setContent(`
@@ -991,6 +1064,8 @@ async function main() {
         sessionId: gwSess,
         lessonId: "COL_GW_HW3",
         lessonKind: "HOMEWORK",
+        lmsClassIdOverride: "lms-cls-gw",
+        forcePlaywright: true,
       });
       assert.equal(gwRes.failedCount, 0, `Đẩy điểm & REDO phải 0 lỗi: ${JSON.stringify(gwRes.results)}`);
       assert.equal(gwRes.verifiedCount, 2, "Cả Task 1 (GRADE + tricky HTML) và Task 2 (REDO) phải VERIFIED");
@@ -1125,6 +1200,8 @@ async function main() {
       );
       console.log("  -> [HW394-04] PASS");
     } finally {
+      setLmsBootstrapHandlerForTest(null);
+      setLmsHttpTransportForTest(null);
       bm.getPage = origGetPage;
       authService.ensureAuthenticated = origAuth;
       LmsHelpers.openClassDrawer = origOpenDrawer;
@@ -2070,6 +2147,11 @@ async function main() {
         status: "APPROVED",
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([
+          "uploads/1796389903752-CP1.py",
+        ]),
+        lmsSubmissionStatus: "SUBMITTED",
       };
       rec.contentHash = computeHomeworkContentHash(rec);
       homeworkSubmissionRepo.upsert(rec);
@@ -2078,6 +2160,8 @@ async function main() {
 
     const s6Ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const s6Page = await s6Ctx.newPage();
+    let s6CurrentSubId = "SUB_S6_1";
+    let s6MutationSent = false;
     await s6Page.route("https://lms.mindx.edu.vn/**", async (route: any) => {
       await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><html><body></body></html>" });
     });
@@ -2085,6 +2169,7 @@ async function main() {
       const body = route.request().postDataJSON?.() || {};
       const p = body.variables?.payload || {};
       if (body.operationName === "MarkStudentSubmission") {
+        s6MutationSent = true;
         await route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -2250,35 +2335,7 @@ async function main() {
     LmsHelpers.switchDrawerTab = async () => {};
 
     try {
-      // --- Regression Test 1: Step 6 modal-reopen flake on attempt 1 + bottom-row scroll + toast + post-Save collapse -> retry attempt 2 VERIFIED ---
-      seedS6Submission("SUB_S6_1", 63, s6FeedbackHtml);
-      await renderS6Board({
-        subId: "SUB_S6_1",
-        failReopenAttempts: 1,
-        collapseAfterSave: true,
-        showSnackbar: true,
-      });
-      const resFlake = await HomeworkGradeWorker.saveApprovedGrades({
-        classId: s6Class,
-        classCode: s6Class,
-        sessionId: s6Sess5,
-        lessonId: s6LessonId,
-        lessonKind: "CHECKPOINT",
-        submissionId: "SUB_S6_1",
-      });
-      assert.equal(resFlake.failedCount, 0, `Test 1 (flake attempt 1 -> retry 2) phải 0 lỗi: ${JSON.stringify(resFlake.results)}`);
-      assert.equal(resFlake.verifiedCount, 1, "Test 1 phải VERIFIED sau khi retry mở lại modal");
-      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_1")?.status, "VERIFIED");
-      const t1Metrics = await s6Page.evaluate(() => ({
-        reopenClicks: (window as any).__reopenClicks,
-        scrollCenterCalls: (window as any).__scrollCenterCalls,
-        snackbarsLeft: document.querySelectorAll(".MuiSnackbar-root").length,
-      }));
-      assert.equal(t1Metrics.reopenClicks, 2, "Phải thực hiện click lần 1 (flake) và mở thành công ở lần 2");
-      assert.ok(t1Metrics.scrollCenterCalls > 0, "Phải gọi scrollIntoView({ block: 'center' }) cho hàng cuối bảng");
-      assert.equal(t1Metrics.snackbarsLeft, 0, "Phải đóng sạch MUI Snackbar toast trước khi click nút");
-
-      // Configure isolated GraphQL test transport for Regression Test 2
+      // Configure isolated GraphQL test transport for S6 Playwright pre-Save live version check & post-Save GraphQL fallback
       const teacherCreds = resolveLmsCredentialsForRole("TEACHER");
       setLmsBootstrapHandlerForTest(async () => ({
         role: "TEACHER",
@@ -2297,7 +2354,26 @@ async function main() {
       setLmsHttpTransportForTest(async ({ body }) => {
         const parsed = body ? JSON.parse(String(body)) : {};
         if (parsed.operationName === "FindStudentSubmissionByClass") {
-          gqlCallCount += 1;
+          const subForResponse = !s6MutationSent
+            ? {
+                id: s6CurrentSubId,
+                classId: s6LmsClassId,
+                lessonId: s6LessonId,
+                studentUid: s6StudentUid,
+                status: "SUBMITTED",
+                score: null,
+                note: "",
+                submittedCount: 1,
+                content: { attachments: ["uploads/1796389903752-CP1.py"] },
+              }
+            : {
+                submittedCount: 1,
+                content: { attachments: ["uploads/1796389903752-CP1.py"] },
+                ...gqlSubPayload,
+              };
+          if (s6MutationSent) {
+            gqlCallCount += 1;
+          }
           return {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -2307,7 +2383,7 @@ async function main() {
                   findStudentSubmissionByClass: {
                     lessons: [{ id: s6LessonId, name: "CP1", type: "CHECKPOINT", isActive: true, displayOrder: 5 }],
                     students: [{ id: "STU_S6_VTD", studentUid: s6StudentUid, displayName: "Võ Trí Dũng", lessonIds: [s6LessonId] }],
-                    submissions: [gqlSubPayload],
+                    submissions: [subForResponse],
                   },
                 },
               }),
@@ -2317,9 +2393,43 @@ async function main() {
         }
         return { status: 404, headers: {}, body: Buffer.alloc(0) };
       });
+
+      // --- Regression Test 1: Step 6 modal-reopen flake on attempt 1 + bottom-row scroll + toast + post-Save collapse -> retry attempt 2 VERIFIED ---
+      s6CurrentSubId = "SUB_S6_1";
+      s6MutationSent = false;
+      seedS6Submission("SUB_S6_1", 63, s6FeedbackHtml);
+      await renderS6Board({
+        subId: "SUB_S6_1",
+        failReopenAttempts: 1,
+        collapseAfterSave: true,
+        showSnackbar: true,
+      });
+      const resFlake = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: s6Class,
+        classCode: s6Class,
+        sessionId: s6Sess5,
+        lessonId: s6LessonId,
+        lessonKind: "CHECKPOINT",
+        submissionId: "SUB_S6_1",
+        forcePlaywright: true,
+      });
+      assert.equal(resFlake.failedCount, 0, `Test 1 (flake attempt 1 -> retry 2) phải 0 lỗi: ${JSON.stringify(resFlake.results)}`);
+      assert.equal(resFlake.verifiedCount, 1, "Test 1 phải VERIFIED sau khi retry mở lại modal");
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_1")?.status, "VERIFIED");
+      const t1Metrics = await s6Page.evaluate(() => ({
+        reopenClicks: (window as any).__reopenClicks,
+        scrollCenterCalls: (window as any).__scrollCenterCalls,
+        snackbarsLeft: document.querySelectorAll(".MuiSnackbar-root").length,
+      }));
+      assert.equal(t1Metrics.reopenClicks, 2, "Phải thực hiện click lần 1 (flake) và mở thành công ở lần 2");
+      assert.ok(t1Metrics.scrollCenterCalls > 0, "Phải gọi scrollIntoView({ block: 'center' }) cho hàng cuối bảng");
+      assert.equal(t1Metrics.snackbarsLeft, 0, "Phải đóng sạch MUI Snackbar toast trước khi click nút");
+
       process.env.MINDX_LMS_API_READ = "true";
 
       // --- Regression Test 2a: All 3 modal-reopen attempts fail, live GraphQL matches (score 63, MARKED, note) -> VERIFIED ---
+      s6CurrentSubId = "SUB_S6_2A";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_2A", 63, s6FeedbackHtml);
       gqlCallCount = 0;
       gqlSubPayload = {
@@ -2339,6 +2449,7 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_2A",
+        forcePlaywright: true,
       });
       assert.equal(resGqlOk.failedCount, 0, `Test 2a (GraphQL fallback matching) phải 0 lỗi: ${JSON.stringify(resGqlOk.results)}`);
       assert.equal(resGqlOk.verifiedCount, 1, "Test 2a phải VERIFIED khi GraphQL khớp đủ score/status/note/id");
@@ -2361,6 +2472,8 @@ async function main() {
       );
 
       // --- Regression Test 2b: All 3 modal-reopen attempts fail, GraphQL returns mismatched score (50 !== 63) -> FAIL CLOSED ---
+      s6CurrentSubId = "SUB_S6_2B";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_2B", 63, s6FeedbackHtml);
       gqlCallCount = 0;
       gqlSubPayload = {
@@ -2380,6 +2493,7 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_2B",
+        forcePlaywright: true,
       });
       assert.equal(resGqlBadScore.verifiedCount, 0, "Test 2b: score 50 !== 63 tuyệt đối KHÔNG được VERIFIED");
       assert.equal(resGqlBadScore.failedCount, 1, "Test 2b phải fail-closed (failedCount=1)");
@@ -2392,6 +2506,8 @@ async function main() {
       );
 
       // --- Regression Test 2c: All 3 modal-reopen attempts fail, GraphQL returns mismatched note -> FAIL CLOSED ---
+      s6CurrentSubId = "SUB_S6_2C";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_2C", 63, s6FeedbackHtml);
       gqlCallCount = 0;
       gqlSubPayload = {
@@ -2411,12 +2527,15 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_2C",
+        forcePlaywright: true,
       });
       assert.equal(resGqlBadNote.verifiedCount, 0, "Test 2c: lệch nhận xét tuyệt đối KHÔNG được VERIFIED");
       assert.equal(resGqlBadNote.failedCount, 1);
       assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2C")?.status, "FAILED");
 
       // --- Regression Test 2d: All 3 modal-reopen attempts fail, GraphQL returns wrong lessonId -> FAIL CLOSED ---
+      s6CurrentSubId = "SUB_S6_2D";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_2D", 63, s6FeedbackHtml);
       gqlCallCount = 0;
       gqlSubPayload = {
@@ -2436,12 +2555,15 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_2D",
+        forcePlaywright: true,
       });
       assert.equal(resGqlBadLesson.verifiedCount, 0, "Test 2d: lệch lessonId tuyệt đối KHÔNG được VERIFIED");
       assert.equal(resGqlBadLesson.failedCount, 1);
       assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_S6_2D")?.status, "FAILED");
 
       // --- Regression Test 2e: #tabpanel-3 cell text did NOT update (--/100) -> MUST FAIL BEFORE GraphQL fallback ---
+      s6CurrentSubId = "SUB_S6_2E";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_2E", 63, s6FeedbackHtml);
       gqlCallCount = 0;
       gqlSubPayload = {
@@ -2461,6 +2583,7 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_2E",
+        forcePlaywright: true,
       });
       assert.equal(resCellMismatch.verifiedCount, 0, "Test 2e: ô #tabpanel-3 chưa khớp 63/100 tuyệt đối không được VERIFIED");
       assert.equal(resCellMismatch.failedCount, 1);
@@ -2469,6 +2592,8 @@ async function main() {
 
       // --- Regression Test 3: ANSI escape codes (\x1b[2m...\x1b[22m) stripped cleanly from result.error, SQLite errorMessage & job_logs ---
       process.env.MINDX_LMS_API_READ = "false";
+      s6CurrentSubId = "SUB_S6_3A";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_3A", 63, s6FeedbackHtml);
       await renderS6Board({ subId: "SUB_S6_3A", failReopenAttempts: 99 });
       const resRealTimeoutAnsi = await HomeworkGradeWorker.saveApprovedGrades({
@@ -2478,6 +2603,7 @@ async function main() {
         lessonId: s6LessonId,
         lessonKind: "CHECKPOINT",
         submissionId: "SUB_S6_3A",
+        forcePlaywright: true,
       });
       assert.equal(resRealTimeoutAnsi.failedCount, 1);
       const realTimeoutErr = String(resRealTimeoutAnsi.results[0]?.error || "");
@@ -2488,6 +2614,8 @@ async function main() {
       assert.equal(realTimeoutErr.includes("[2m") || realTimeoutErr.includes("[22m"), false);
 
       // Also inject an explicit Playwright error containing \x1b[2m...\x1b[22m to guarantee stripping even when TTY color is off
+      s6CurrentSubId = "SUB_S6_3B";
+      s6MutationSent = false;
       seedS6Submission("SUB_S6_3B", 63, s6FeedbackHtml);
       const origEnsureClean = LmsHelpers.ensureCleanDialogAndToast;
       LmsHelpers.ensureCleanDialogAndToast = async () => {
@@ -2503,6 +2631,7 @@ async function main() {
           lessonId: s6LessonId,
           lessonKind: "CHECKPOINT",
           submissionId: "SUB_S6_3B",
+          forcePlaywright: true,
         });
         assert.equal(resInjectedAnsi.failedCount, 1);
         const injErr = String(resInjectedAnsi.results[0]?.error || "");

@@ -105,11 +105,18 @@ function startMockGxBackend() {
   let forceSignupIncomplete = false;
   let gameSeq = 0;
 
+  let onTokenRefreshHook: (() => Promise<void> | void) | null = null;
   let onBundleUploadHook: ((gid: string) => Promise<void> | void) | null = null;
   let onCoverUploadHook: ((gid: string) => Promise<void> | void) | null = null;
   let onGraphicUploadHook: ((gid: string) => Promise<void> | void) | null = null;
   let onMetadataUpdateHook: ((gid: string) => Promise<void> | void) | null = null;
   let onPublishHook: ((gid: string) => Promise<void> | void) | null = null;
+  let publishResponseMode:
+    | "normal"
+    | "html_200"
+    | "published_false"
+    | "empty_200_unpublished"
+    | "empty_200_published" = "normal";
 
   const games = new Map<
     string,
@@ -186,6 +193,9 @@ function startMockGxBackend() {
             error: "invalid_request",
             error_description: "code_verifier must not be sent on refresh_token grant.",
           });
+        }
+        if (onTokenRefreshHook) {
+          await onTokenRefreshHook();
         }
         refreshCount++;
         return sendJson(200, {
@@ -392,6 +402,27 @@ function startMockGxBackend() {
       if (!g.platforms || g.platforms.length === 0) {
         return sendJson(400, { errors: [{ code: "no_platforms_added" }] });
       }
+      if (publishResponseMode === "html_200") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!DOCTYPE html><html><body><h1>502 Bad Gateway</h1></body></html>");
+        return;
+      }
+      if (publishResponseMode === "published_false") {
+        g.published = false;
+        return sendJson(200, { data: { published: false, status: "DRAFT" } });
+      }
+      if (publishResponseMode === "empty_200_unpublished") {
+        g.published = false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("");
+        return;
+      }
+      if (publishResponseMode === "empty_200_published") {
+        g.published = true;
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       g.published = true;
       return sendJson(200, { data: { published: true } });
     }
@@ -437,6 +468,19 @@ function startMockGxBackend() {
     },
     setForceSignupIncomplete: (v: boolean) => {
       forceSignupIncomplete = v;
+    },
+    setOnTokenRefresh: (fn: (() => Promise<void> | void) | null) => {
+      onTokenRefreshHook = fn;
+    },
+    setPublishResponseMode: (
+      mode:
+        | "normal"
+        | "html_200"
+        | "published_false"
+        | "empty_200_unpublished"
+        | "empty_200_published"
+    ) => {
+      publishResponseMode = mode;
     },
     setOnBundleUpload: (fn: ((gid: string) => Promise<void> | void) | null) => {
       onBundleUploadHook = fn;
@@ -496,7 +540,12 @@ async function main() {
     incrementGxGamesVersion,
     SpckGxGamesDeployer,
   } = await import("../src/lib/gxgames/spck-gxgames-deployer");
-  const { GxGamesApiClient } = await import("../src/lib/gxgames/gxgames-client");
+  const { GxGamesApiClient, GxGamesApiError } = await import("../src/lib/gxgames/gxgames-client");
+  const {
+    computeGameMakerSourceFingerprint,
+    computeGameMakerWasmCacheKey,
+    GM_WASM_CACHE_ROOT,
+  } = await import("../src/lib/demo-day/demo-gm-local-runner");
   const { computeStudentFolderContentDigest } = await import("../src/lib/local-files/spck-scanner");
   const { taskQueue } = await import("../src/lib/queue/task-queue");
   const { inspectStudentProjectCode } = await import("../src/lib/demo-day/demo-code-inspector");
@@ -512,6 +561,9 @@ async function main() {
     studentRepo,
   } = await import("../src/lib/db/sqlite");
   const { inspectClassDemoDayState } = await import("../src/lib/demo-day/demo-day-inspector");
+  const { closeDemoWebPreviewServer } = await import(
+    "../src/lib/demo-day/demo-web-preview-server"
+  );
 
   // ---------------------------------------------------------------------------
   // [GX-01] Track Scope (GB/GA/GI ONLY) & gx.games Link Classification
@@ -1515,12 +1567,190 @@ async function main() {
         const clearEmergencyStop = () => {
           (process as unknown as { __mindxQueueStopped?: boolean }).__mindxQueueStopped = false;
           taskQueue.resumeQueue();
+          mockBackend.setOnTokenRefresh(null);
           mockBackend.setOnCoverUpload(null);
           mockBackend.setOnGraphicUpload(null);
           mockBackend.setOnMetadataUpdate(null);
           mockBackend.setOnBundleUpload(null);
           mockBackend.setOnPublish(null);
         };
+
+        // 0. Verify monotonic stopEpoch + Stop -> Resume while OAuth token refresh is pending
+        {
+          const epoch0 = taskQueue.getStopEpoch();
+          assert.equal(taskQueue.getStatus().stopEpoch, epoch0);
+
+          // Shared single-flight refresh per-caller abort isolation:
+          // Aborting Caller A rejects Caller A immediately while Caller B still resolves cleanly!
+          const savedAuth = readStoredGxGamesAuth()!;
+          writeStoredGxGamesAuth({
+            ...savedAuth,
+            expiresAt: Date.now() - 60_000,
+          });
+          let releaseSharedRefresh!: () => void;
+          const sharedGate = new Promise<void>((r) => {
+            releaseSharedRefresh = r;
+          });
+          let notifySharedStarted!: () => void;
+          const sharedStarted = new Promise<void>((r) => {
+            notifySharedStarted = r;
+          });
+          mockBackend.setOnTokenRefresh(async () => {
+            notifySharedStarted();
+            await sharedGate;
+          });
+          try {
+            const acA = new AbortController();
+            const acB = new AbortController();
+            const pA = getValidGxGamesAccessToken({ forceRefresh: true, signal: acA.signal });
+            const pB = getValidGxGamesAccessToken({ forceRefresh: true, signal: acB.signal });
+            await sharedStarted;
+            acA.abort(new Error("Caller A cancelled"));
+            await assert.rejects(() => pA, /Caller A cancelled/i, "Aborted caller A must reject immediately");
+            releaseSharedRefresh();
+            const tokB = await pB;
+            assert.ok(tokB.includes("mock_gx_refreshed_tok_"), "Non-aborted caller B must still receive refreshed token");
+          } finally {
+            mockBackend.setOnTokenRefresh(null);
+          }
+
+          // Repro P1-02: Hold auth refresh pending -> Stop Bot -> Resume Bot -> resolve refresh:
+          // Old cancelled deploy task MUST abort with 0 createGame / 0 uploadGameBundle / 0 publishGame!
+          const expiredAuth = readStoredGxGamesAuth()!;
+          writeStoredGxGamesAuth({
+            ...expiredAuth,
+            expiresAt: Date.now() - 60_000,
+          });
+
+          let releaseAuthRefresh!: () => void;
+          let authRefreshGate = new Promise<void>((r) => {
+            releaseAuthRefresh = r;
+          });
+          let notifyAuthRefreshStarted!: () => void;
+          const authRefreshStarted = new Promise<void>((r) => {
+            notifyAuthRefreshStarted = r;
+          });
+          let authRefreshCalls = 0;
+          mockBackend.setOnTokenRefresh(async () => {
+            authRefreshCalls++;
+            if (authRefreshCalls === 1) {
+              notifyAuthRefreshStarted();
+              await authRefreshGate;
+            }
+          });
+
+          let oldTaskPackagerCalls = 0;
+          const callLogStart = mockBackend.callLog.length;
+          try {
+            const oldTaskPromise = SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+              classId: stopClassId,
+              studioId: "studio-mindx-1",
+              studentIds: ["stu-stop-1"],
+              packagerFn: async (opts) => {
+                oldTaskPackagerCalls++;
+                return {
+                  zipBuffer: fakeBundle,
+                  zipFileName: "game.zip",
+                  zipSizeBytes: fakeBundle.length,
+                  sourceRelPath: path.basename(
+                    selectStudentGameMakerSource(opts.studentFolderPath)?.relPath || "game.yyz"
+                  ),
+                  patchedSoundsCount: 0,
+                  patchedSoundNames: [],
+                  compileMs: 15,
+                };
+              },
+            });
+
+            await authRefreshStarted;
+
+            // Stop Bot -> stopEpoch increments; Resume Bot -> stopEpoch MUST NOT reset!
+            const epochBeforeStop = taskQueue.getStopEpoch();
+            taskQueue.stopQueue();
+            const epochAfterStop = taskQueue.getStopEpoch();
+            assert.ok(epochAfterStop > epochBeforeStop, "stopQueue() must monotonically increment stopEpoch");
+            assert.equal(taskQueue.getStatus().stopEpoch, epochAfterStop);
+
+            taskQueue.resumeQueue();
+            assert.equal(
+              taskQueue.getStopEpoch(),
+              epochAfterStop,
+              "resumeQueue() must NEVER reset stopEpoch"
+            );
+            assert.equal(taskQueue.getStatus().isStopped, false);
+
+            // Now resolve the pending OAuth refresh after Resume
+            releaseAuthRefresh();
+
+            await assert.rejects(
+              () => oldTaskPromise,
+              /Dừng khẩn cấp|Stop Bot/i,
+              "[P1-02] Old task stopped during auth refresh MUST stay aborted even after Resume"
+            );
+
+            const callsDuringOldTask = mockBackend.callLog.slice(callLogStart);
+            assert.equal(oldTaskPackagerCalls, 0, "[P1-02] Old task must make 0 packager calls");
+            assert.equal(
+              callsDuringOldTask.filter((c) => /^POST \/gamedev\/games(?:\?|$)/.test(c)).length,
+              0,
+              "[P1-02] Old task must make 0 createGame calls"
+            );
+            assert.equal(
+              callsDuringOldTask.filter((c) => /\/bundles/.test(c)).length,
+              0,
+              "[P1-02] Old task must make 0 uploadGameBundle calls"
+            );
+            assert.equal(
+              callsDuringOldTask.filter((c) => /\/publish/.test(c)).length,
+              0,
+              "[P1-02] Old task must make 0 publishGame calls"
+            );
+            const dbAfterOldTask = spckUploadRepo.findOne(stopClassId, "stu-stop-1");
+            assert.equal(dbAfterOldTask?.lastGxGamesDeployedDigest || "", "");
+            assert.equal((dbAfterOldTask?.relatedLinksJson || "").includes("gx.games/games/"), false);
+
+            // Fresh task started AFTER Resume MUST succeed normally!
+            const freshRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+              classId: stopClassId,
+              studioId: "studio-mindx-1",
+              studentIds: ["stu-stop-2"],
+              packagerFn: async (opts) => ({
+                zipBuffer: fakeBundle,
+                zipFileName: "game.zip",
+                zipSizeBytes: fakeBundle.length,
+                sourceRelPath: path.basename(
+                  selectStudentGameMakerSource(opts.studentFolderPath)?.relPath || "game.yyz"
+                ),
+                patchedSoundsCount: 0,
+                patchedSoundNames: [],
+                compileMs: 15,
+              }),
+            });
+            assert.equal(
+              freshRun.deployedStudentsCount,
+              1,
+              "[P1-02] Fresh deploy task started AFTER Resume must succeed normally"
+            );
+            assert.equal(freshRun.results[0]?.status, "SUCCESS");
+            assert.equal(mockBackend.games.get(freshRun.results[0]!.gameId!)?.published, true);
+            // Reset stu-stop-2 back to clean state for the stage tests below
+            spckUploadRepo.upsert({
+              ...baseRec1,
+              classId: stopClassId,
+              studentId: "stu-stop-2",
+              localFolderPath: stuStop2Dir,
+              projectTitle: "Stop Test Game 2",
+              baseProjectTitle: "Stop Test Game 2",
+              relatedLinksJson: "[]",
+              gxGamesGameId: "",
+              gxGamesStudioId: "",
+              gxGamesLastVersion: "",
+              lastGxGamesDeployedDigest: "",
+            });
+          } finally {
+            clearEmergencyStop();
+          }
+        }
 
         // Direct GxGamesApiClient AbortSignal check
         {
@@ -1582,6 +1812,10 @@ async function main() {
           stage.hookSetter(async () => {
             if (stage.useTaskQueueStop) {
               taskQueue.stopQueue();
+              // Also immediately resume on cover upload stage to verify latched stopEpoch survives Resume mid-API!
+              if (stage.label === "cover upload") {
+                taskQueue.resumeQueue();
+              }
             } else {
               (process as unknown as { __mindxQueueStopped?: boolean }).__mindxQueueStopped = true;
             }
@@ -1948,7 +2182,211 @@ async function main() {
         } finally {
           SpckGxGamesDeployer.deployClassGameMakerToGxGames = origDeployFn;
         }
-        console.log("  [PASS] [GX-04C] P1-03 root .yyp > backup .yyz, ambiguity list, override security & QUICK_REFRESH_STUDENT verified.");
+
+        // P1-03 Regression: Existing GX link + NO .exe + uncached Main.yyp + warm cached backup/old.yyz
+        // Inspector (localFallbackProduct), Code Viewer, AND QUICK_REFRESH_STUDENT / GX deploy MUST ALL choose Main.yyp!
+        {
+          const cachedBackupStuDir = path.join(tmpRoot, "GI39", "ExistingGx_UncachedMain_CachedBackup");
+          fs.mkdirSync(path.join(cachedBackupStuDir, "backup"), { recursive: true });
+          fs.mkdirSync(path.join(cachedBackupStuDir, "objects", "obj_main"), { recursive: true });
+
+          const mainYypPath = path.join(cachedBackupStuDir, "Main.yyp");
+          fs.writeFileSync(mainYypPath, '{"name":"MainGameFresh"}', "utf8");
+          fs.writeFileSync(
+            path.join(cachedBackupStuDir, "objects", "obj_main", "Step_0.gml"),
+            "score += 10; // MAIN_YYP_UNCACHED_MARKER\n",
+            "utf8"
+          );
+
+          const oldBackupZip = new AdmZip();
+          oldBackupZip.addFile("old.yyp", Buffer.from('{"name":"OldBackupCached"}', "utf8"));
+          oldBackupZip.addFile(
+            "objects/obj_old/Step_0.gml",
+            Buffer.from("score += 1; // OLD_BACKUP_CACHED_MARKER\n", "utf8")
+          );
+          const oldBackupAbs = path.join(cachedBackupStuDir, "backup", "old.yyz");
+          oldBackupZip.writeZip(oldBackupAbs);
+
+          studentRepo.upsert({
+            studentId: "stu-p103-gx-cached",
+            classId: p103ClassId,
+            fullName: "Nguyễn Bảo Nam",
+            isActive: 1,
+          });
+          spckUploadRepo.upsert({
+            ...baseRec1,
+            classId: p103ClassId,
+            studentId: "stu-p103-gx-cached",
+            localFolderPath: cachedBackupStuDir,
+            projectTitle: "Main Fresh Game",
+            baseProjectTitle: "Main Fresh Game",
+            relatedLinksJson: JSON.stringify([
+              {
+                name: "Link Chơi Game GX.games (Bảo Nam)",
+                url: "https://gx.games/games/gxm-existing-p103",
+              },
+            ]),
+            gxGamesGameId: "gxm-existing-p103",
+            gxGamesStudioId: "studio-mindx-1",
+            gxGamesLastVersion: "1.0.0.0",
+            lastGxGamesDeployedDigest: "",
+          });
+
+          // Populate a genuine warm WASM cache ONLY for `backup/old.yyz` (leaving `Main.yyp` uncached)
+          const realOldBackup = fs.realpathSync(oldBackupAbs);
+          const oldBackupStat = fs.statSync(realOldBackup);
+          const oldBackupFp = computeGameMakerSourceFingerprint(realOldBackup);
+          const oldBackupCacheKey = computeGameMakerWasmCacheKey(
+            p103ClassId,
+            "stu-p103-gx-cached",
+            realOldBackup,
+            oldBackupFp.fingerprint
+          );
+          const fakeWarmCacheDir = path.join(GM_WASM_CACHE_ROOT, oldBackupCacheKey);
+          fs.mkdirSync(fakeWarmCacheDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(fakeWarmCacheDir, "index.html"),
+            "<html><body>Warm Backup Cache</body></html>",
+            "utf8"
+          );
+          fs.writeFileSync(
+            path.join(fakeWarmCacheDir, ".ready.json"),
+            JSON.stringify({
+              sourcePath: realOldBackup,
+              sourceKind: oldBackupFp.kind,
+              sourceFingerprint: oldBackupFp.fingerprint,
+              fileCount: oldBackupFp.fileCount,
+              size: oldBackupStat.size,
+              mtimeMs: oldBackupStat.mtimeMs,
+              patchedSoundsCount: 0,
+              compiledAt: new Date().toISOString(),
+            }),
+            "utf8"
+          );
+
+          const origDeployFn2 = SpckGxGamesDeployer.deployClassGameMakerToGxGames;
+          try {
+            const inspectedGxCached = await inspectClassDemoDayState(p103ClassId);
+            const stuItem = inspectedGxCached.students.find(
+              (s) => s.studentId === "stu-p103-gx-cached"
+            );
+            assert.ok(stuItem, "Student stu-p103-gx-cached must appear in Demo Day inspector");
+            assert.equal(stuItem!.product.kind, "GAMEMAKER_GX");
+            assert.equal(
+              stuItem!.localFallbackProduct?.relPath,
+              "Main.yyp",
+              "[P1-03] localFallbackProduct MUST choose primary uncached Main.yyp, NEVER cached backup/old.yyz"
+            );
+            assert.equal(
+              stuItem!.localFallbackProduct?.kind,
+              "GAMEMAKER_YYP",
+              "[P1-03] Uncached Main.yyp localFallbackProduct must have kind GAMEMAKER_YYP (not backup WASM)"
+            );
+            assert.equal(
+              stuItem!.hasLocalGameMakerWasmCache,
+              false,
+              "[P1-03] Warm cache on backup/old.yyz must NOT mark primary Main.yyp as cached"
+            );
+
+            // Code viewer must read Main.yyp, NEVER backup/old.yyz
+            const codeGxCached = await inspectStudentProjectCode({
+              classId: p103ClassId,
+              studentId: "stu-p103-gx-cached",
+              studentRootDir: cachedBackupStuDir,
+              trackCategory: "GAMEMAKER",
+              scannedZipRelPaths: [],
+              item: stuItem!,
+            });
+            assert.ok(
+              codeGxCached.files.some((f) => f.content.includes("MAIN_YYP_UNCACHED_MARKER")),
+              "[P1-03] Code viewer must read GML from Main.yyp"
+            );
+            assert.equal(
+              codeGxCached.files.some((f) => f.content.includes("OLD_BACKUP_CACHED_MARKER")),
+              false,
+              "[P1-03] Code viewer must NEVER read GML from cached backup/old.yyz"
+            );
+
+            // QUICK_REFRESH_STUDENT must pass `Main.yyp` (NEVER `backup/old.yyz`) to SpckGxGamesDeployer
+            let quickRefreshRel = "";
+            SpckGxGamesDeployer.deployClassGameMakerToGxGames = async (opts) => {
+              quickRefreshRel = opts.sourceRelPathOverride || "";
+              return {
+                classId: opts.classId,
+                studioId: opts.studioId || "studio-mindx-1",
+                totalRequested: 1,
+                successCount: 1,
+                deployedStudentsCount: 1,
+                skippedUnchangedCount: 0,
+                skippedNoGameMakerCount: 0,
+                failedStudentsCount: 0,
+                totalPatchedSoundsCount: 0,
+                results: [
+                  {
+                    studentId: "stu-p103-gx-cached",
+                    fullName: "Nguyễn Bảo Nam",
+                    status: "SUCCESS",
+                    version: "1.0.1.0",
+                    sourceRelPath: quickRefreshRel,
+                  },
+                ],
+              };
+            };
+
+            const qReq = new Request("http://127.0.0.1:3000/api/demo-day/preflight", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                host: "127.0.0.1:3000",
+              },
+              body: JSON.stringify({
+                action: "QUICK_REFRESH_STUDENT",
+                classId: p103ClassId,
+                studentId: "stu-p103-gx-cached",
+                syncGxGames: true,
+              }),
+            });
+            const qRes = await demoPreflightPost(qReq);
+            assert.equal(qRes.status, 200);
+            assert.equal(
+              quickRefreshRel,
+              "Main.yyp",
+              "[P1-03] QUICK_REFRESH_STUDENT MUST deploy Main.yyp, NEVER cached backup/old.yyz"
+            );
+
+            // Restore real deployer and verify full deployClassGameMakerToGxGames also packages Main.yyp
+            SpckGxGamesDeployer.deployClassGameMakerToGxGames = origDeployFn2;
+            let deployedRel = "";
+            const fullDeployRes = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+              classId: p103ClassId,
+              studioId: "studio-mindx-1",
+              studentIds: ["stu-p103-gx-cached"],
+              sourceRelPathOverride: quickRefreshRel,
+              packagerFn: async (opts) => {
+                deployedRel =
+                  opts.sourceRelPathOverride ||
+                  selectStudentGameMakerSource(opts.studentFolderPath)?.relPath ||
+                  "";
+                return {
+                  zipBuffer: fakeBundle,
+                  zipFileName: "main.zip",
+                  zipSizeBytes: fakeBundle.length,
+                  sourceRelPath: deployedRel,
+                  patchedSoundsCount: 0,
+                  patchedSoundNames: [],
+                  compileMs: 10,
+                };
+              },
+            });
+            assert.equal(fullDeployRes.deployedStudentsCount, 1);
+            assert.equal(deployedRel, "Main.yyp");
+            assert.equal(fullDeployRes.results[0]?.sourceRelPath, "Main.yyp");
+          } finally {
+            SpckGxGamesDeployer.deployClassGameMakerToGxGames = origDeployFn2;
+            fs.rmSync(fakeWarmCacheDir, { recursive: true, force: true });
+          }
+        }
+        console.log("  [PASS] [GX-04C] P1-03 root .yyp > backup .yyz, cached backup guard, ambiguity list, override security & QUICK_REFRESH_STUDENT verified.");
       }
 
       // -----------------------------------------------------------------------
@@ -2173,6 +2611,157 @@ async function main() {
         assert.equal(studio2Skip.skippedUnchangedCount, 1);
         assert.equal(studio2Skip.deployedStudentsCount, 0);
         console.log("  [PASS] [GX-04E] P2-03 Studio switch deploy & fast-skip guard verified.");
+      }
+
+      // -----------------------------------------------------------------------
+      // [GX-04F] Bonus: Reject HTTP 200 HTML error page & published=false on publishGame
+      // -----------------------------------------------------------------------
+      console.log("\n[GX-04F] Verifying GX.games publish confirmation (reject HTTP 200 HTML & published=false)...");
+      {
+        const pubClassId = "VT-C4K-GB19";
+        const stuPubDir = path.join(tmpRoot, "GB19", "Publish_Confirm");
+        fs.mkdirSync(stuPubDir, { recursive: true });
+        dummyYyz.writeZip(path.join(stuPubDir, "confirm_game.yyz"));
+
+        studentRepo.upsert({
+          studentId: "stu-pub-1",
+          classId: pubClassId,
+          fullName: "Đặng Minh Khôi",
+          isActive: 1,
+        });
+        spckUploadRepo.upsert({
+          ...baseRec1,
+          classId: pubClassId,
+          studentId: "stu-pub-1",
+          localFolderPath: stuPubDir,
+          projectTitle: "Confirm Publish Quest",
+          baseProjectTitle: "Confirm Publish Quest",
+          relatedLinksJson: "[]",
+          gxGamesGameId: "",
+          gxGamesStudioId: "",
+          gxGamesLastVersion: "",
+          lastGxGamesDeployedDigest: "",
+        });
+
+        try {
+          // (a) HTTP 200 HTML error page on /publish -> MUST throw/fail, NEVER save link or digest
+          mockBackend.setPublishResponseMode("html_200");
+          const htmlRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: pubClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-pub-1"],
+            packagerFn: mockPackager,
+          });
+          assert.equal(htmlRun.failedStudentsCount, 1, "HTTP 200 HTML on publishGame must fail");
+          assert.equal(htmlRun.deployedStudentsCount, 0);
+          assert.match(
+            htmlRun.results[0]?.errorMessage || "",
+            /JSON|HTML|không hợp lệ/i,
+            "Error message must explain non-JSON/HTML response"
+          );
+          const dbAfterHtml = spckUploadRepo.findOne(pubClassId, "stu-pub-1");
+          assert.equal(
+            dbAfterHtml?.lastGxGamesDeployedDigest || "",
+            "",
+            "HTTP 200 HTML publish failure must NOT persist lastGxGamesDeployedDigest"
+          );
+          assert.equal(
+            (dbAfterHtml?.relatedLinksJson || "").includes("gx.games/games/"),
+            false,
+            "HTTP 200 HTML publish failure must NOT save live gx.games link"
+          );
+
+          // Direct GxGamesApiClient check for HTTP 200 HTML
+          const directClient = new GxGamesApiClient();
+          const probeGame = await directClient.createGame({
+            name: "ProbeHtmlPublish",
+            studioId: "studio-mindx-1",
+          });
+          await directClient.uploadGameBundle(probeGame.gameId, "1.0.0.0", fakeBundle, "g.zip");
+          const defaultLogoBuf = fs.readFileSync(
+            path.join(root, "data", "config", "default-spck-thumbnail.png")
+          );
+          const { normalizeImagesToLms16x9 } = await import(
+            "../src/lib/local-files/spck-image-normalizer"
+          );
+          const [norm16x9] = await normalizeImagesToLms16x9([{ buffer: defaultLogoBuf, fit: "contain" }]);
+          assert.ok(norm16x9, "Normalized 16:9 cover PNG must not be null");
+          await directClient.uploadCover(probeGame.gameId, norm16x9);
+          await directClient.uploadGraphic(probeGame.gameId, norm16x9);
+          await directClient.updateGame(probeGame.gameId, {
+            title: "ProbeHtmlPublish",
+            shortDescription: "Probe desc",
+            ageRating: "EVERYONE",
+            platforms: ["DESKTOP"],
+          });
+          await assert.rejects(
+            () => directClient.publishGame(probeGame.gameId),
+            (err: unknown) =>
+              err instanceof GxGamesApiError && err.hasCode("invalid_response_format"),
+            "GxGamesApiClient.publishGame must reject HTTP 200 HTML with GxGamesApiError"
+          );
+
+          // (b) HTTP 200 `{ data: { published: false, status: "DRAFT" } }` -> MUST fail, NEVER save link or digest
+          mockBackend.setPublishResponseMode("published_false");
+          const falseRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: pubClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-pub-1"],
+            packagerFn: mockPackager,
+          });
+          assert.equal(falseRun.failedStudentsCount, 1, "published=false must fail deploy");
+          assert.equal(falseRun.deployedStudentsCount, 0);
+          assert.match(
+            falseRun.results[0]?.errorMessage || "",
+            /xuất bản|DRAFT|published=false/i
+          );
+          const dbAfterFalse = spckUploadRepo.findOne(pubClassId, "stu-pub-1");
+          assert.equal(
+            dbAfterFalse?.lastGxGamesDeployedDigest || "",
+            "",
+            "published=false failure must NOT persist lastGxGamesDeployedDigest"
+          );
+          assert.equal(
+            (dbAfterFalse?.relatedLinksJson || "").includes("gx.games/games/"),
+            false,
+            "published=false failure must NOT save live gx.games link"
+          );
+
+          // (c) HTTP 200 empty body on /publish + getGameDetails still unpublished -> MUST fail!
+          mockBackend.setPublishResponseMode("empty_200_unpublished");
+          const emptyUnpubRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: pubClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-pub-1"],
+            packagerFn: mockPackager,
+          });
+          assert.equal(
+            emptyUnpubRun.failedStudentsCount,
+            1,
+            "Empty 200 /publish where getGameDetails reports published=false must fail"
+          );
+          const dbAfterEmptyUnpub = spckUploadRepo.findOne(pubClassId, "stu-pub-1");
+          assert.equal(dbAfterEmptyUnpub?.lastGxGamesDeployedDigest || "", "");
+          assert.equal((dbAfterEmptyUnpub?.relatedLinksJson || "").includes("gx.games/games/"), false);
+
+          // (d) HTTP 204 empty body on /publish + getGameDetails confirms published=true -> MUST succeed (and NOT skip!)
+          mockBackend.setPublishResponseMode("empty_200_published");
+          const emptyPubRun = await SpckGxGamesDeployer.deployClassGameMakerToGxGames({
+            classId: pubClassId,
+            studioId: "studio-mindx-1",
+            studentIds: ["stu-pub-1"],
+            packagerFn: mockPackager,
+          });
+          assert.equal(emptyPubRun.skippedUnchangedCount, 0, "Retry after failed publish must NOT skip");
+          assert.equal(emptyPubRun.deployedStudentsCount, 1, "Confirmed empty-body 204 publish via getGameDetails must succeed");
+          assert.equal(emptyPubRun.results[0]?.status, "SUCCESS");
+          const dbAfterConfirmed = spckUploadRepo.findOne(pubClassId, "stu-pub-1");
+          assert.ok(Boolean(dbAfterConfirmed?.lastGxGamesDeployedDigest));
+          assert.ok((dbAfterConfirmed?.relatedLinksJson || "").includes("gx.games/games/"));
+        } finally {
+          mockBackend.setPublishResponseMode("normal");
+        }
+        console.log("  [PASS] [GX-04F] GX.games publish confirmation (HTTP 200 HTML, published=false, empty-body verification) verified.");
       }
     }
 
@@ -2559,6 +3148,8 @@ async function main() {
     }
   } finally {
     cancelPendingOAuthLoginServer();
+    await closeDemoWebPreviewServer().catch(() => {});
+    mockBackend.server.closeAllConnections?.();
     await new Promise<void>((resolve) => mockBackend.server.close(() => resolve()));
     try {
       closeDb();

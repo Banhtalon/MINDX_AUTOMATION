@@ -26,7 +26,7 @@ import {
   suggestSession14PresentationTagFromDemoScore,
   suggestSpckQuickTagsFromProject,
 } from "@/lib/spck/spck-quick-tags";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);

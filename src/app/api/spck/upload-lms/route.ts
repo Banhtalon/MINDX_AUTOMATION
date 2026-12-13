@@ -5,7 +5,7 @@ import {
 } from "@/lib/db/sqlite";
 import { SpckUploader } from "@/lib/playwright/spck-uploader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);

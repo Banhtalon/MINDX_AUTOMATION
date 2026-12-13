@@ -247,6 +247,46 @@ function matchesCourseTokenPure(classCode: string, courseCode: string): boolean 
   return segments.some((seg) => tokenRegex.test(seg));
 }
 
+export function extractCourseCodeFromClassCode(classCode: string): string {
+  const upper = String(classCode || "").trim().toUpperCase();
+  const known = [
+    "SEMIA",
+    "SEMIB",
+    "SEMII",
+    "ARMI",
+    "ARMA",
+    "ARMB",
+    "PTB",
+    "PTA",
+    "PTI",
+    "CSB",
+    "CSA",
+    "CSI",
+    "JSB",
+    "JSA",
+    "JSI",
+    "GMB",
+    "GMA",
+    "GMI",
+    "GB",
+    "GA",
+    "GI",
+    "SB",
+    "SA",
+    "SI",
+  ];
+  for (const code of known) {
+    if (matchesCourseTokenPure(upper, code)) {
+      return code;
+    }
+  }
+  const segs = upper.split(/[^A-Z0-9]+/).filter(Boolean);
+  const candidate =
+    segs.find((s) => !/^VT$|^HN$|^HCM$|^C4K$|^ROB$|^HB$/i.test(s)) || segs[0] || "CODING";
+  const cleaned = (candidate.replace(/\d+$/, "") || candidate).replace(/[^A-Z0-9]/g, "");
+  return cleaned || "CODING";
+}
+
 export interface RubricLike {
   rubricId: string;
   courseCode: string;

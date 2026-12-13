@@ -8,6 +8,7 @@ import {
   studentRepo,
   scoreMatrixRepo,
   jobLogRepo,
+  hasVerifiableLmsVersionMeta,
   verifyHomeworkContentIntegrity,
   isRoboticsClassCode,
   type HomeworkSubmissionRecord,
@@ -34,7 +35,11 @@ import {
   stripAnsiCodes,
   type SafeNoteRun,
 } from "../lms/lms-homework-grade-helpers";
-import { uploadHomeworkGradesViaApi } from "../lms/lms-homework-grade-writer";
+import {
+  invalidateStaleApprovedSubmission,
+  uploadHomeworkGradesViaApi,
+  verifyLiveSubmissionVersionBeforeWrite,
+} from "../lms/lms-homework-grade-writer";
 
 export { stripAnsiCodes };
 
@@ -45,6 +50,7 @@ export interface GradeWorkerOptions {
   lessonId?: string;
   lessonKind?: "CHECKPOINT" | "HOMEWORK";
   submissionId?: string; // Optional: save only 1 specific submission
+  verifyOnly?: boolean; // Strictly read-only re-verification for PENDING_VERIFICATION (0 write mutations, 0 Playwright fallback)
   preferApiWrite?: boolean;
   forcePlaywright?: boolean;
   graphqlEndpoint?: string;
@@ -61,6 +67,7 @@ export interface GradeWorkerItemResult {
   effectiveScore: number;
   success: boolean;
   verified: boolean;
+  pendingVerification?: boolean;
   error?: string;
 }
 
@@ -72,6 +79,7 @@ export interface GradeWorkerBatchResult {
   savedCount: number;
   verifiedCount: number;
   failedCount: number;
+  pendingVerificationCount?: number;
   skippedRedoLockedCount?: number;
   results: GradeWorkerItemResult[];
 }
@@ -319,6 +327,30 @@ export class HomeworkGradeWorker {
       (r) => r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash)
     );
 
+    // Strictly read-only re-verification mode (P2-04): NEVER sends write mutations and NEVER launches Playwright!
+    if (options.verifyOnly) {
+      if (!hasPendingVerification) {
+        return {
+          classId,
+          classCode,
+          sessionId,
+          totalCandidates: candidates.length,
+          savedCount: 0,
+          verifiedCount: 0,
+          failedCount: 0,
+          pendingVerificationCount: 0,
+          skippedRedoLockedCount: 0,
+          results: [],
+        };
+      }
+      return await uploadHomeworkGradesViaApi({
+        ...options,
+        verifyOnly: true,
+        preferApiWrite: true,
+        forcePlaywright: false,
+      });
+    }
+
     if (actionable.length === 0) {
       // Read-only re-verification for PENDING_VERIFICATION submissions via API only (never Playwright fallback)
       if (hasPendingVerification && isLmsApiWriteEnabled(options)) {
@@ -343,6 +375,7 @@ export class HomeworkGradeWorker {
         savedCount: 0,
         verifiedCount: 0,
         failedCount: 0,
+        pendingVerificationCount: 0,
         skippedRedoLockedCount: skippedRedoLockedInBatch.length,
         results: [],
       };
@@ -599,6 +632,13 @@ export class HomeworkGradeWorker {
             throw new Error(
               `Nội dung chấm bài '${subId}' của '${fullName}' đã bị chỉnh sửa sau khi duyệt (Hash Drift). Đã hạ về WAITING_APPROVAL.`
             );
+          }
+
+          // Guardrail C2 (P1-01 #2 & #3): Require verifiable LMS version metadata before opening modal
+          if (!hasVerifiableLmsVersionMeta(freshRecord)) {
+            const legacyMsg = `[LMS Version Required] Bài nộp '${subId}' của '${fullName}' thiếu thông tin phiên bản bài nộp LMS (bản duyệt cũ trước khi bật khóa phiên bản). Đã chặn bấm Lưu trên Playwright (0 thao tác ghi) — vui lòng tải lại bài nộp và duyệt lại.`;
+            invalidateStaleApprovedSubmission(subId, approvedHash, legacyMsg);
+            throw new Error(legacyMsg);
           }
 
           if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
@@ -1304,6 +1344,28 @@ export class HomeworkGradeWorker {
               );
             }
 
+            // 4b. Pre-Save Live LMS Submission Version Verification immediately before clicking Save (P1-01 #3)
+            const liveVersionCheckTab3 = await verifyLiveSubmissionVersionBeforeWrite({
+              classId,
+              classCode,
+              sessionId,
+              expectedLessonId,
+              lmsClassIdOverride: options.lmsClassIdOverride?.trim() || expectedLmsClassId || undefined,
+              graphqlEndpoint: options.graphqlEndpoint,
+              authTokenOverride: options.authTokenOverride,
+              approvedRecord: preClickRecord,
+              approvedHash,
+              fullName,
+              expectedStudentUid: matrixStudentUidById.get(stuId) || "",
+            });
+            if (!liveVersionCheckTab3.ok) {
+              await page.keyboard?.press?.("Escape").catch(() => {});
+              throw new Error(
+                liveVersionCheckTab3.reason ||
+                  `[LMS Version Changed] Không thể xác minh phiên bản bài nộp '${subId}' trên MindX LMS trước khi bấm Save. Đã hủy bấm Lưu an toàn.`
+              );
+            }
+
             const lmsSaveBtn = lmsDialog.locator(SELECTORS.grading.lmsTabPanel3.saveButton).first();
             if ((await lmsSaveBtn.count().catch(() => 0)) === 0) {
               await page.keyboard?.press?.("Escape").catch(() => {});
@@ -1994,6 +2056,28 @@ export class HomeworkGradeWorker {
             }
             throw new Error(
               `Dữ liệu chấm bài '${subId}' đã bị thay đổi ngay trước khi bấm Lưu trên LMS. Đã hủy thao tác Lưu và hạ về WAITING_APPROVAL.`
+            );
+          }
+
+          // Pre-Save Live LMS Submission Version Verification immediately before clicking Save (P1-01 #3)
+          const liveVersionCheckLegacy = await verifyLiveSubmissionVersionBeforeWrite({
+            classId,
+            classCode,
+            sessionId,
+            expectedLessonId,
+            lmsClassIdOverride: options.lmsClassIdOverride?.trim() || expectedLmsClassId || undefined,
+            graphqlEndpoint: options.graphqlEndpoint,
+            authTokenOverride: options.authTokenOverride,
+            approvedRecord: preClickRecord,
+            approvedHash,
+            fullName,
+            expectedStudentUid: matrixStudentUidById.get(stuId) || "",
+          });
+          if (!liveVersionCheckLegacy.ok) {
+            await page.keyboard?.press?.("Escape").catch(() => {});
+            throw new Error(
+              liveVersionCheckLegacy.reason ||
+                `[LMS Version Changed] Không thể xác minh phiên bản bài nộp '${subId}' trên MindX LMS trước khi bấm Lưu. Đã hủy bấm Lưu an toàn.`
             );
           }
 
@@ -3090,6 +3174,7 @@ export class HomeworkGradeWorker {
           if (
             latestAfterErr &&
             latestAfterErr.status !== "WAITING_APPROVAL" &&
+            latestAfterErr.status !== "PENDING_VERIFICATION" &&
             verifyHomeworkContentIntegrity(latestAfterErr)
           ) {
             homeworkSubmissionRepo.upsert({
@@ -3131,6 +3216,7 @@ export class HomeworkGradeWorker {
         savedCount,
         verifiedCount,
         failedCount,
+        pendingVerificationCount: 0,
         skippedRedoLockedCount: skippedRedoLockedInBatch.length,
         results,
       };

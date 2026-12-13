@@ -28,6 +28,10 @@ import {
 import { authService, isLoginHostOrPath, parseUrlParts } from "../src/lib/playwright/auth";
 import { BrowserManager } from "../src/lib/playwright/browser-manager";
 import { HomeworkGradeWorker } from "../src/lib/playwright/grade-worker";
+import {
+  setLmsBootstrapHandlerForTest,
+  setLmsHttpTransportForTest,
+} from "../src/lib/lms/lms-http-client";
 import { LmsHelpers } from "../src/lib/playwright/lms-helpers";
 import { createNetworkInterceptor } from "../src/lib/playwright/network-interceptor";
 import { CommentSaver } from "../src/lib/playwright/save-comments";
@@ -1263,6 +1267,8 @@ async function runReliabilityTestsV280() {
       status: "APPROVED" as const,
       verifiedAt: null,
       errorMessage: null,
+      lmsSubmittedCount: 1,
+      lmsSubmissionStatus: "SUBMITTED",
     };
     hwDraft.contentHash = computeHomeworkContentHash({
       classId: hwDraft.classId,
@@ -1275,8 +1281,53 @@ async function runReliabilityTestsV280() {
       teacherOverrideScore: null,
       criteriaGradesJson: hwDraft.criteriaGradesJson,
       feedbackHtml: hwDraft.feedbackHtml,
+      lmsSubmittedCount: hwDraft.lmsSubmittedCount,
     });
     homeworkSubmissionRepo.upsert(hwDraft);
+
+    setLmsBootstrapHandlerForTest(async () => ({
+      role: "TEACHER",
+      username: "teacher@mindx.edu.vn",
+      email: "teacher@mindx.edu.vn",
+      userId: "teacher-uid-v280",
+      firebaseApiKey: "test-key",
+      idToken: "mock-id-token-v280",
+      refreshToken: "mock-refresh-v280",
+      expiresAtMs: Date.now() + 3600 * 1000,
+      updatedAt: new Date().toISOString(),
+    }));
+    setLmsHttpTransportForTest(async ({ body }) => {
+      const parsed = body ? JSON.parse(String(body)) : {};
+      if (parsed.operationName === "FindStudentSubmissionByClass") {
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              data: {
+                findStudentSubmissionByClass: {
+                  lessons: [],
+                  students: [{ id: hwStuId, studentUid: hwStuId, displayName: "Vũ Hoàng Quân" }],
+                  submissions: [
+                    {
+                      id: hwSubId,
+                      classId: hwClassId,
+                      studentUid: hwStuId,
+                      status: "SUBMITTED",
+                      score: null,
+                      note: "",
+                      submittedCount: 1,
+                    },
+                  ],
+                },
+              },
+            }),
+            "utf8"
+          ),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
 
     await page.setContent(`
       <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
@@ -1349,12 +1400,20 @@ async function runReliabilityTestsV280() {
       </script>
     `);
 
-    const hwRes = await HomeworkGradeWorker.saveApprovedGrades({
-      classId: hwClassId,
-      classCode: hwClassId,
-      sessionId: hwSessionId,
-      submissionId: hwSubId,
-    });
+    let hwRes: Awaited<ReturnType<typeof HomeworkGradeWorker.saveApprovedGrades>>;
+    try {
+      hwRes = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: hwClassId,
+        classCode: hwClassId,
+        sessionId: hwSessionId,
+        submissionId: hwSubId,
+        lmsClassIdOverride: hwClassId,
+        forcePlaywright: true,
+      });
+    } finally {
+      setLmsBootstrapHandlerForTest(null);
+      setLmsHttpTransportForTest(null);
+    }
     assert.equal(hwRes.verifiedCount, 1);
     assert.equal(hwRes.failedCount, 0);
     cleanupClassDb(hwClassId);

@@ -18,7 +18,12 @@ import { detectCoursePrefixFromClassId } from "../playwright/spck-drive-uploader
 import { assertPathAllowed } from "../security/path-allowlist";
 import { stageZipArchiveToTemp } from "./demo-archive-stager";
 import type { PptxViewerPayload } from "./demo-day-helpers";
-import { buildOrGetGameMakerLocalWasm } from "./demo-gm-local-runner";
+import {
+  buildOrGetGameMakerLocalWasm,
+  computeGameMakerSourceFingerprint,
+  shouldSkipGameMakerProjectDir,
+  shouldSkipGameMakerProjectFile,
+} from "./demo-gm-local-runner";
 import {
   convertPptxToCachedPdfIfPossible,
   detectLocalSlideOfficeTools,
@@ -591,26 +596,17 @@ export function openStudentFolderInExplorer(params: {
   };
 }
 
-function copyProjectTreeSafe(srcDir: string, destDir: string): void {
+const MAX_COPY_PROJECT_DEPTH = 16;
+
+function copyProjectTreeSafe(srcDir: string, destDir: string, depth = 0): void {
+  if (depth > MAX_COPY_PROJECT_DEPTH) return;
   fs.mkdirSync(destDir, { recursive: true });
   const entries = fs.readdirSync(srcDir, { withFileTypes: true });
-  const skippedDirs = new Set([
-    "node_modules",
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "_spck_app_shots",
-    "_spck_owner_uploads",
-    "_spck_youtube_frames",
-    "_spck_prev_backup",
-    "_portal_backups",
-  ]);
   for (const entry of entries) {
-    const lower = entry.name.toLowerCase();
-    if (entry.name.startsWith(".") || skippedDirs.has(lower)) continue;
-    const srcChild = path.join(srcDir, entry.name);
-    const destChild = path.join(destDir, entry.name);
+    const name = entry.name;
+    if (!name || name.startsWith(".")) continue;
+    const srcChild = path.join(srcDir, name);
+    const destChild = path.join(destDir, name);
     let st: fs.Stats;
     try {
       st = fs.lstatSync(srcChild);
@@ -619,8 +615,10 @@ function copyProjectTreeSafe(srcDir: string, destDir: string): void {
     }
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
-      copyProjectTreeSafe(srcChild, destChild);
+      if (shouldSkipGameMakerProjectDir(name, depth)) continue;
+      copyProjectTreeSafe(srcChild, destChild, depth + 1);
     } else if (st.isFile()) {
+      if (shouldSkipGameMakerProjectFile(name)) continue;
       fs.copyFileSync(srcChild, destChild);
     }
   }
@@ -668,6 +666,10 @@ export function stageGameMakerProjectToTemp(params: {
   }
 
   const stat = fs.statSync(safeFile);
+  if (ext === ".yyz" && stat.size > MAX_GAMEMAKER_COMPRESSED_BYTES) {
+    throw new Error("Dung lượng tệp nén .yyz vượt quá giới hạn an toàn (250 MB).");
+  }
+  const sourceFp = computeGameMakerSourceFingerprint(safeFile);
   const stageKey = crypto
     .createHash("sha256")
     .update(`${params.classId.toUpperCase()}|${params.studentId}|${safeFile}`)
@@ -680,20 +682,47 @@ export function stageGameMakerProjectToTemp(params: {
 
   if (fs.existsSync(readyMarkerPath)) {
     try {
-      const meta = JSON.parse(fs.readFileSync(readyMarkerPath, "utf8")) as {
-        sourcePath?: string;
-        size?: number;
-        mtimeMs?: number;
-        stagedYypPath?: string;
-      };
+      const dirStat = fs.lstatSync(stageDir);
+      const readyStat = fs.lstatSync(readyMarkerPath);
       if (
-        meta.sourcePath === safeFile &&
-        meta.size === stat.size &&
-        meta.mtimeMs === stat.mtimeMs &&
-        meta.stagedYypPath &&
-        fs.existsSync(meta.stagedYypPath)
+        !dirStat.isSymbolicLink() &&
+        dirStat.isDirectory() &&
+        !readyStat.isSymbolicLink() &&
+        readyStat.isFile()
       ) {
-        return { stagedYypPath: meta.stagedYypPath, reusedCache: true };
+        const meta = JSON.parse(fs.readFileSync(readyMarkerPath, "utf8")) as {
+          sourcePath?: string;
+          sourceKind?: "yyz" | "yyp";
+          sourceFingerprint?: string;
+          fileCount?: number;
+          size?: number;
+          mtimeMs?: number;
+          stagedYypPath?: string;
+        };
+        if (
+          meta.sourcePath === safeFile &&
+          meta.sourceKind === sourceFp.kind &&
+          typeof meta.sourceFingerprint === "string" &&
+          meta.sourceFingerprint.length > 0 &&
+          meta.sourceFingerprint === sourceFp.fingerprint &&
+          (sourceFp.kind !== "yyz" || meta.size === stat.size) &&
+          typeof meta.stagedYypPath === "string" &&
+          meta.stagedYypPath.length > 0 &&
+          fs.existsSync(meta.stagedYypPath)
+        ) {
+          const yypStat = fs.lstatSync(meta.stagedYypPath);
+          const realStageDir = fs.realpathSync(stageDir);
+          const realStagedYyp = fs.realpathSync(meta.stagedYypPath);
+          const normStage = normalizePathKey(realStageDir);
+          const stagePrefix = normStage.endsWith(path.sep) ? normStage : normStage + path.sep;
+          if (
+            !yypStat.isSymbolicLink() &&
+            yypStat.isFile() &&
+            normalizePathKey(realStagedYyp).startsWith(stagePrefix)
+          ) {
+            return { stagedYypPath: realStagedYyp, reusedCache: true };
+          }
+        }
       }
     } catch {
       // Rebuild stage below
@@ -792,7 +821,7 @@ export function stageGameMakerProjectToTemp(params: {
           throw new Error("Dung lượng giải nén .yyz vượt quá 600 MB.");
         }
 
-        const destPath = path.resolve(stageDir, ...segs);
+        const destPath = path.resolve(realStageDir, ...segs);
         const normDest = normalizePathKey(destPath);
         if (!normDest.startsWith(normStagePrefix)) {
           throw new Error("Đường dẫn giải nén thoát khỏi vùng tạm cho phép.");
@@ -806,7 +835,7 @@ export function stageGameMakerProjectToTemp(params: {
       }
     } else {
       const projectDir = path.dirname(safeFile);
-      copyProjectTreeSafe(projectDir, stageDir);
+      copyProjectTreeSafe(projectDir, stageDir, 0);
       stagedYypPath = path.join(stageDir, path.basename(safeFile));
       if (!fs.existsSync(stagedYypPath)) {
         stagedYypPath = findShallowestYypInsideDir(stageDir) || "";
@@ -816,18 +845,22 @@ export function stageGameMakerProjectToTemp(params: {
       }
     }
 
+    const resolvedStagedYypPath = fs.realpathSync(stagedYypPath);
     fs.writeFileSync(
       readyMarkerPath,
       JSON.stringify({
         sourcePath: safeFile,
+        sourceKind: sourceFp.kind,
+        sourceFingerprint: sourceFp.fingerprint,
+        fileCount: sourceFp.fileCount,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
-        stagedYypPath,
+        stagedYypPath: resolvedStagedYypPath,
       }),
       "utf8"
     );
 
-    return { stagedYypPath, reusedCache: false };
+    return { stagedYypPath: resolvedStagedYypPath, reusedCache: false };
   } catch (err) {
     fs.rmSync(stageDir, { recursive: true, force: true });
     throw err;

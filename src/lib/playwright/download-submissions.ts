@@ -14,11 +14,16 @@ import {
   jobLogRepo,
   calculateSha256,
   computeLmsAttachmentsFingerprint,
+  hasVerifiableLmsVersionMeta,
+  isResubmissionStatusTransition,
+  normalizeLmsAttachmentsFingerprint,
   normalizeLmsSubmissionStatus,
   normalizeLmsSubmittedAt,
   normalizeLmsSubmittedCount,
   isRoboticsClassCode,
+  type HomeworkSubmissionRecord,
 } from "../db/sqlite";
+import { isAuthorizedManualParseErrorRecord } from "../lms/lms-homework-grade-helpers";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { parseSubmissionFile, type ParsedSubmissionContent } from "../file-parsers";
 import { config } from "../config";
@@ -40,6 +45,23 @@ import {
 } from "../checkpoint/checkpoint-column-resolver";
 
 const MAX_SINGLE_ATTACHMENT_DOWNLOAD_BYTES = 25 * 1024 * 1024; // 25 MB safety cap
+
+function isPreservableAuthorizedManualParseError(
+  rec: HomeworkSubmissionRecord | null | undefined
+): boolean {
+  if (!rec || rec.parseStatus !== "PARSE_ERROR") return false;
+  if (
+    rec.status !== "APPROVED" &&
+    rec.status !== "VERIFIED" &&
+    rec.status !== "PENDING_VERIFICATION"
+  ) {
+    return false;
+  }
+  return isAuthorizedManualParseErrorRecord(
+    { ...rec, status: "APPROVED" },
+    rec.decision === "REDO" ? "REDO" : "GRADE"
+  );
+}
 
 export interface DownloadSubmissionsOptions {
   classId: string;
@@ -602,29 +624,75 @@ export class SubmissionDownloader {
             fs.mkdirSync(targetDir, { recursive: true });
           }
 
+          // Shared LMS version drift evaluation for both empty-attachment and file-attached re-downloads.
+          // NEVER treat normal post-write status transition (`SUBMITTED -> MARKED`) on the same submission as drift!
+          const existingCountNorm = normalizeLmsSubmittedCount(existingSub?.lmsSubmittedCount);
+          const existingAtNorm = normalizeLmsSubmittedAt(existingSub?.lmsSubmittedAt);
+          const existingFpNorm = normalizeLmsAttachmentsFingerprint(
+            existingSub?.lmsAttachmentsFingerprint
+          );
+          const existingLmsStatusNorm = normalizeLmsSubmissionStatus(
+            existingSub?.lmsSubmissionStatus
+          );
+          const hasExistingVersionMeta = hasVerifiableLmsVersionMeta(existingSub);
+          const lmsVersionChanged =
+            Boolean(existingSub) &&
+            ((existingCountNorm !== null &&
+              cand.lmsSubmittedCount !== null &&
+              existingCountNorm !== cand.lmsSubmittedCount) ||
+              (existingAtNorm !== null &&
+                cand.lmsSubmittedAt !== null &&
+                existingAtNorm !== cand.lmsSubmittedAt) ||
+              (existingFpNorm !== null &&
+                cand.lmsAttachmentsFingerprint !== null &&
+                existingFpNorm !== cand.lmsAttachmentsFingerprint) ||
+              isResubmissionStatusTransition(existingLmsStatusNorm, cand.lmsSubmissionStatus));
+          const wasRedoNowResubmitted =
+            existingSub?.status === "VERIFIED" &&
+            existingSub?.decision === "REDO" &&
+            cand.taskStatus === "SUBMITTED_UNGRADED";
+
           let fileReady = false;
           if (cand.attachments.length === 0) {
-            // Submitted status without file attachments -> flag PARSE_ERROR so teacher inspects manually
+            // Submitted status without file attachments -> flag PARSE_ERROR so teacher inspects manually.
+            // Preserve intact authorized manual PARSE_ERROR grading (PENDING_VERIFICATION/APPROVED/VERIFIED)
+            // when re-downloading the exact same unattached version (e.g. post-write SUBMITTED -> MARKED).
             const emptyReason = `[MISSING_CODE_FILE] Học viên bấm nộp bài trên LMS nhưng không có tệp đính kèm nào (${cand.submissionId}). Vui lòng kiểm tra thủ công.`;
+            const preserveManualParseError =
+              Boolean(existingSub) &&
+              hasExistingVersionMeta &&
+              !wasRedoNowResubmitted &&
+              !lmsVersionChanged &&
+              (existingFpNorm === null || existingFpNorm === cand.lmsAttachmentsFingerprint) &&
+              String(existingSub!.fileHash || "") === "" &&
+              isPreservableAuthorizedManualParseError(existingSub);
             homeworkSubmissionRepo.upsert({
               classId,
               sessionId,
               studentId: cand.studentId,
               submissionId: cand.submissionId,
-              originalFileName: "",
-              localFilePath: "",
-              fileHash: existingSub?.fileHash || "",
+              originalFileName: preserveManualParseError ? existingSub!.originalFileName : "",
+              localFilePath: preserveManualParseError ? existingSub!.localFilePath : "",
+              fileHash: preserveManualParseError ? existingSub!.fileHash : "",
               parseStatus: "PARSE_ERROR",
-              parseErrorReason: emptyReason,
-              criteriaGradesJson: "[]",
-              calculatedScore: 0,
-              teacherOverrideScore: null,
-              decision: "GRADE",
-              feedbackHtml: "",
-              contentHash: "",
-              status: "PENDING",
-              verifiedAt: null,
-              errorMessage: emptyReason,
+              parseErrorReason: preserveManualParseError
+                ? existingSub!.parseErrorReason ?? emptyReason
+                : emptyReason,
+              criteriaGradesJson: preserveManualParseError
+                ? existingSub!.criteriaGradesJson
+                : "[]",
+              calculatedScore: preserveManualParseError ? existingSub!.calculatedScore : 0,
+              teacherOverrideScore: preserveManualParseError
+                ? existingSub!.teacherOverrideScore
+                : null,
+              decision: preserveManualParseError ? existingSub!.decision : "GRADE",
+              feedbackHtml: preserveManualParseError ? existingSub!.feedbackHtml : "",
+              contentHash: preserveManualParseError ? existingSub!.contentHash : "",
+              status: preserveManualParseError ? existingSub!.status : "PENDING",
+              verifiedAt: preserveManualParseError ? existingSub!.verifiedAt : null,
+              errorMessage: preserveManualParseError
+                ? existingSub!.errorMessage ?? null
+                : emptyReason,
               lmsSubmittedCount: cand.lmsSubmittedCount,
               lmsSubmittedAt: cand.lmsSubmittedAt,
               lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
@@ -637,11 +705,13 @@ export class SubmissionDownloader {
               fullName: cand.fullName,
               lessonId,
               sessionId,
-              originalFileName: "",
-              localFilePath: "",
-              fileHash: existingSub?.fileHash || "",
+              originalFileName: preserveManualParseError ? existingSub!.originalFileName || "" : "",
+              localFilePath: preserveManualParseError ? existingSub!.localFilePath || "" : "",
+              fileHash: preserveManualParseError ? existingSub!.fileHash || "" : "",
               parseStatus: "PARSE_ERROR",
-              parseErrorReason: emptyReason,
+              parseErrorReason: preserveManualParseError
+                ? existingSub!.parseErrorReason ?? emptyReason
+                : emptyReason,
               success: true,
             });
             continue;
@@ -789,49 +859,24 @@ export class SubmissionDownloader {
           }
 
           // Preserve existing grading state if already APPROVED/VERIFIED/PENDING_VERIFICATION with identical fileHash
-          // AND unchanged LMS version metadata, unless the student was previously marked REDO (VERIFIED)
-          // and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
-          const existingCountNorm = normalizeLmsSubmittedCount(existingSub?.lmsSubmittedCount);
-          const existingAtNorm = normalizeLmsSubmittedAt(existingSub?.lmsSubmittedAt);
-          const existingFpNorm = existingSub?.lmsAttachmentsFingerprint
-            ? String(existingSub.lmsAttachmentsFingerprint).trim()
-            : null;
-          const existingLmsStatusNorm = normalizeLmsSubmissionStatus(existingSub?.lmsSubmissionStatus);
-          const hasExistingVersionMeta =
-            existingCountNorm !== null ||
-            existingAtNorm !== null ||
-            existingFpNorm !== null ||
-            existingLmsStatusNorm !== null;
-          const lmsVersionChanged =
-            Boolean(existingSub) &&
-            ((existingCountNorm !== null &&
-              cand.lmsSubmittedCount !== null &&
-              existingCountNorm !== cand.lmsSubmittedCount) ||
-              (existingAtNorm !== null &&
-                cand.lmsSubmittedAt !== null &&
-                existingAtNorm !== cand.lmsSubmittedAt) ||
-              (existingFpNorm !== null &&
-                cand.lmsAttachmentsFingerprint !== null &&
-                existingFpNorm !== cand.lmsAttachmentsFingerprint) ||
-              (existingLmsStatusNorm !== null &&
-                cand.lmsSubmissionStatus !== null &&
-                existingLmsStatusNorm !== "RE_SUBMITTED" &&
-                cand.lmsSubmissionStatus === "RE_SUBMITTED"));
-
-          const wasRedoNowResubmitted =
-            existingSub?.status === "VERIFIED" &&
-            existingSub?.decision === "REDO" &&
-            cand.taskStatus === "SUBMITTED_UNGRADED";
+          // AND unchanged LMS version metadata (requiring verifiable LMS version metadata so legacy unversioned
+          // approvals are populated with fresh version fields and require re-approval), unless the student was
+          // previously marked REDO (VERIFIED) and has now resubmitted on LMS (RE_SUBMITTED -> SUBMITTED_UNGRADED).
+          // Also preserves intact authorized manual PARSE_ERROR grades (`MANUAL_PARSE_ERROR_GRADE`) across same-version
+          // re-downloads (e.g. post-write `SUBMITTED -> MARKED`) so `PENDING_VERIFICATION` locks are never wiped.
+          const isAuthorizedManualParseError =
+            isPreservableAuthorizedManualParseError(existingSub);
           const preserveApproved =
             Boolean(existingSub) &&
+            hasExistingVersionMeta &&
             !wasRedoNowResubmitted &&
             !lmsVersionChanged &&
             (existingSub!.status === "APPROVED" ||
               existingSub!.status === "VERIFIED" ||
               existingSub!.status === "PENDING_VERIFICATION") &&
             existingSub!.fileHash === fileHash &&
-            parsedContent.parseStatus === "PARSED";
-          const keepLegacyNullVersionOnPreserve = preserveApproved && !hasExistingVersionMeta;
+            ((parsedContent.parseStatus === "PARSED" && existingSub!.parseStatus === "PARSED") ||
+              (parsedContent.parseStatus === "PARSE_ERROR" && isAuthorizedManualParseError));
           const sameDraftVersion =
             !wasRedoNowResubmitted && !lmsVersionChanged && existingSub?.fileHash === fileHash;
 
@@ -871,26 +916,23 @@ export class SubmissionDownloader {
               ? existingSub?.feedbackHtml || ""
               : "",
             contentHash: preserveApproved ? existingSub!.contentHash : "",
-            status:
-              parsedContent.parseStatus === "PARSE_ERROR"
-                ? "PENDING"
-                : preserveApproved
-                ? existingSub!.status
-                : sameDraftVersion && existingSub?.status === "WAITING_APPROVAL"
-                ? "WAITING_APPROVAL"
-                : "PENDING",
+            status: preserveApproved
+              ? existingSub!.status
+              : parsedContent.parseStatus === "PARSE_ERROR"
+              ? "PENDING"
+              : sameDraftVersion &&
+                (existingSub?.status === "WAITING_APPROVAL" ||
+                  existingSub?.status === "APPROVED")
+              ? "WAITING_APPROVAL"
+              : "PENDING",
             verifiedAt: preserveApproved ? existingSub!.verifiedAt : null,
             errorMessage: preserveApproved
               ? existingSub!.errorMessage ?? null
               : parsedContent.parseErrorReason,
-            lmsSubmittedCount: keepLegacyNullVersionOnPreserve ? null : cand.lmsSubmittedCount,
-            lmsSubmittedAt: keepLegacyNullVersionOnPreserve ? null : cand.lmsSubmittedAt,
-            lmsAttachmentsFingerprint: keepLegacyNullVersionOnPreserve
-              ? null
-              : cand.lmsAttachmentsFingerprint,
-            lmsSubmissionStatus: keepLegacyNullVersionOnPreserve
-              ? null
-              : cand.lmsSubmissionStatus,
+            lmsSubmittedCount: cand.lmsSubmittedCount,
+            lmsSubmittedAt: cand.lmsSubmittedAt,
+            lmsAttachmentsFingerprint: cand.lmsAttachmentsFingerprint,
+            lmsSubmissionStatus: cand.lmsSubmissionStatus,
           });
 
           downloadedCount++;

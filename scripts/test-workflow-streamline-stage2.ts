@@ -171,6 +171,8 @@ async function main() {
     classSessionRepo,
     closeDb,
     computeHomeworkContentHash,
+    computeLmsAttachmentsFingerprint,
+    computeSubmissionVersionToken,
     homeworkSubmissionRepo,
     isLegoRoboticsClassCode,
     isRoboticsClassCode,
@@ -205,6 +207,10 @@ async function main() {
     "../src/app/api/homework-grader/approve/route"
   );
   const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
+  const {
+    setLmsBootstrapHandlerForTest,
+    setLmsHttpTransportForTest,
+  } = await import("../src/lib/lms/lms-http-client");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
   const { authService } = await import("../src/lib/playwright/auth");
   const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
@@ -1372,6 +1378,9 @@ async function main() {
         status: "PENDING",
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(["lms/corrupted.docx"]),
+        lmsSubmissionStatus: "SUBMITTED",
       });
 
       // Forged APPROVED PARSE_ERROR without MANUAL_PARSE_ERROR_GRADE marker
@@ -1496,6 +1505,9 @@ async function main() {
               sessionId: pSess,
               studentId: "STU_PE_1",
               submissionId: "SUB_PE_1",
+              submissionVersionToken: computeSubmissionVersionToken(
+                homeworkSubmissionRepo.findBySubmissionId("SUB_PE_1")!
+              ),
               manualTeacherGradeOnParseError: true,
               ...bad,
             }),
@@ -1514,6 +1526,10 @@ async function main() {
             sessionId: pSess,
             studentId: "STU_PE_1",
             submissionId: "SUB_PE_1",
+            fileHash: "pe-hash-1",
+            submissionVersionToken: computeSubmissionVersionToken(
+              homeworkSubmissionRepo.findBySubmissionId("SUB_PE_1")!
+            ),
             manualTeacherGradeOnParseError: true,
             teacherOverrideScore: 82,
             feedbackHtml: "<p>Đã mở xem tệp gốc và chấm tay đầy đủ tiêu chí bài làm.</p>",
@@ -1576,6 +1592,52 @@ async function main() {
       authService.ensureAuthenticated = async () => true as any;
       LmsHelpers.openClassDrawer = async () => ({} as any);
       LmsHelpers.switchDrawerTab = async () => {};
+
+      setLmsBootstrapHandlerForTest(async () => ({
+        role: "TEACHER",
+        username: "teacher.stage2@mindx.net.vn",
+        email: "teacher.stage2@mindx.net.vn",
+        userId: "teacher-uid-stage2",
+        firebaseApiKey: "test-key",
+        idToken: "mock-id-token-stage2",
+        refreshToken: "mock-refresh-stage2",
+        expiresAtMs: Date.now() + 3600 * 1000,
+        updatedAt: new Date().toISOString(),
+      }));
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = body ? JSON.parse(String(body)) : {};
+        if (parsed.operationName === "FindStudentSubmissionByClass") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [{ id: pLesson, name: "CP1", type: "CHECKPOINT", isActive: true, displayOrder: 5 }],
+                    students: [{ id: "STU_PE_1", studentUid: "UID_PE_1", displayName: "Phạm Minh Đức" }],
+                    submissions: [
+                      {
+                        id: "SUB_PE_1",
+                        classId: "683e88a68cc94584eaee6b55",
+                        lessonId: pLesson,
+                        studentUid: "UID_PE_1",
+                        status: "SUBMITTED",
+                        score: null,
+                        note: "",
+                        submittedCount: 1,
+                        content: { attachments: ["lms/corrupted.docx"] },
+                      },
+                    ],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return { status: 404, headers: {}, body: Buffer.alloc(0) };
+      });
 
       try {
         await page.goto("https://lms.mindx.edu.vn/admin/classes");
@@ -1660,6 +1722,7 @@ async function main() {
           sessionId: pSess,
           lessonId: pLesson,
           submissionId: "SUB_PE_2",
+          forcePlaywright: true,
         });
         assert.equal(forgedWorkerRes.verifiedCount, 0);
         assert.equal(forgedWorkerRes.failedCount, 1);
@@ -1703,6 +1766,7 @@ async function main() {
           sessionId: pSess,
           lessonId: pLesson,
           submissionId: "SUB_PE_FLOAT",
+          forcePlaywright: true,
         });
         assert.equal(floatWorkerRes.verifiedCount, 0);
         assert.equal(floatWorkerRes.failedCount, 1);
@@ -1715,6 +1779,7 @@ async function main() {
           sessionId: pSess,
           lessonId: pLesson,
           submissionId: "SUB_PE_1",
+          forcePlaywright: true,
         });
         assert.equal(validWorkerRes.failedCount, 0, JSON.stringify(validWorkerRes.results));
         assert.equal(validWorkerRes.verifiedCount, 1);
@@ -1733,6 +1798,10 @@ async function main() {
               sessionId: pSess,
               studentId: "STU_PE_1",
               submissionId: "SUB_PE_1",
+              fileHash: "pe-hash-1",
+              submissionVersionToken: computeSubmissionVersionToken(
+                homeworkSubmissionRepo.findBySubmissionId("SUB_PE_1")!
+              ),
               manualTeacherGradeOnParseError: true,
               teacherOverrideScore: 86,
               feedbackHtml: "<p>Cập nhật chấm tay và thử lại sau khi rớt mạng LMS.</p>",
@@ -1756,6 +1825,7 @@ async function main() {
           sessionId: pSess,
           lessonId: pLesson,
           submissionId: "SUB_PE_1",
+          forcePlaywright: true,
         });
         assert.equal(retryWorkerRes.failedCount, 0, JSON.stringify(retryWorkerRes.results));
         assert.equal(retryWorkerRes.verifiedCount, 1);
@@ -1765,6 +1835,8 @@ async function main() {
 
         await ctx.close();
       } finally {
+        setLmsBootstrapHandlerForTest(null);
+        setLmsHttpTransportForTest(null);
         bm.getPage = origGetPage;
         authService.ensureAuthenticated = origEnsureAuth;
         LmsHelpers.openClassDrawer = origOpenDrawer;
@@ -1920,6 +1992,9 @@ async function main() {
         status: "PENDING",
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(["lms/anh.docx"]),
+        lmsSubmissionStatus: "SUBMITTED",
       });
       homeworkSubmissionRepo.upsert({
         classId: uiClass,

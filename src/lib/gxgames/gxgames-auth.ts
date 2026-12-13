@@ -231,11 +231,20 @@ interface ClosingOAuthServerState {
   promise: Promise<void>;
 }
 
+interface ActiveRefreshFlight {
+  promise: Promise<string>;
+  controller: AbortController;
+  activeWaiters: number;
+  canceledByWaiters: boolean;
+}
+
+const OAUTH_TOKEN_REQUEST_TIMEOUT_MS = 30_000;
+
 const globalAuthSlot = globalThis as unknown as {
   __mindxGxOAuthPending?: PendingOAuthServerState | null;
   __mindxGxOAuthClosing?: ClosingOAuthServerState | null;
   __mindxGxOAuthStartChain?: Promise<void> | null;
-  __mindxGxRefreshPromise?: Promise<string> | null;
+  __mindxGxRefreshFlight?: ActiveRefreshFlight | null;
 };
 
 function closeHttpServerSafely(
@@ -395,9 +404,58 @@ function renderOAuthResultHtml(success: boolean, detail?: string): string {
 </html>`;
 }
 
+function createGxAuthAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) {
+    return signal.reason;
+  }
+  return new Error(
+    "Đã hủy yêu cầu làm mới phiên GX.games theo lệnh Dừng khẩn cấp (Stop Bot)."
+  );
+}
+
+function awaitWithCallerAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  onAbortCallback?: () => void
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbortCallback?.();
+    return Promise.reject(createGxAuthAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      onAbortCallback?.();
+      reject(createGxAuthAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function exchangeOperaToken(
-  params: Record<string, string>
+  params: Record<string, string>,
+  signal?: AbortSignal
 ): Promise<{ accessToken: string; expiresAt: number; refreshToken?: string }> {
+  if (signal?.aborted) {
+    throw createGxAuthAbortError(signal);
+  }
   const tokenUrl = new URL("/oauth2/v1/token/", getOperaOAuthBaseUrl());
   const bodyStr =
     new URLSearchParams({
@@ -405,18 +463,74 @@ async function exchangeOperaToken(
       client_id: GXGAMES_OAUTH_CLIENT_ID,
     }).toString() + `&scope=${GXGAMES_OAUTH_SCOPES}`;
 
-  const res = await fetch(tokenUrl.toString(), {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: bodyStr,
-  });
+  const reqController = new AbortController();
+  let timedOut = false;
+  const timeoutError = new Error(
+    `Yêu cầu đổi token Opera OAuth2 quá thời gian chờ (${Math.round(
+      OAUTH_TOKEN_REQUEST_TIMEOUT_MS / 1000
+    )}s).`
+  );
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    reqController.abort(timeoutError);
+  }, OAUTH_TOKEN_REQUEST_TIMEOUT_MS);
+  timeoutHandle.unref?.();
+
+  const onSignalAbort = () => {
+    reqController.abort(createGxAuthAbortError(signal));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timeoutHandle);
+      throw createGxAuthAbortError(signal);
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
+
+  let res: Response;
+  let rawText: string;
+  try {
+    res = await fetch(tokenUrl.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: bodyStr,
+      signal: reqController.signal,
+    });
+    rawText = await res.text();
+  } catch (err) {
+    if (signal?.aborted) {
+      throw createGxAuthAbortError(signal);
+    }
+    if (timedOut) {
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutHandle);
+    signal?.removeEventListener("abort", onSignalAbort);
+  }
+
+  if (signal?.aborted) {
+    throw createGxAuthAbortError(signal);
+  }
+
+  let parsedBody: Record<string, unknown> | null = null;
+  if (rawText.trim()) {
+    try {
+      const candidate = JSON.parse(rawText);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsedBody = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsedBody = null;
+    }
+  }
 
   if (!res.ok) {
-    const errJson = (await res.json().catch(() => null)) as {
-      error?: string;
-      error_description?: string;
-    } | null;
-    const rawDetail = errJson?.error_description || errJson?.error || res.statusText;
+    const rawDetail =
+      (typeof parsedBody?.error_description === "string" && parsedBody.error_description) ||
+      (typeof parsedBody?.error === "string" && parsedBody.error) ||
+      res.statusText;
     const extraSecrets = [
       params.code_verifier || "",
       params.refresh_token || "",
@@ -430,11 +544,11 @@ async function exchangeOperaToken(
     );
   }
 
-  const data = (await res.json()) as {
+  const data = parsedBody as {
     access_token?: string;
     expires_in?: number;
     refresh_token?: string;
-  };
+  } | null;
   if (!data?.access_token) {
     throw new Error("Phản hồi đăng nhập Opera OAuth2 không có access_token.");
   }
@@ -697,12 +811,112 @@ async function startInteractiveOAuthLoginSerialized(): Promise<{
 }
 
 /**
+ * Refreshes the GX.games access token via single-flight lock with per-caller
+ * AbortSignal isolation: aborting one cancelled waiter rejects ONLY that caller
+ * immediately, while aborting the underlying fetch only if ALL waiters abort.
+ */
+export function refreshAccessToken(
+  stored: StoredGxGamesAuth,
+  options?: { signal?: AbortSignal }
+): Promise<string> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(createGxAuthAbortError(signal));
+  }
+  if (!stored.refreshToken) {
+    return Promise.reject(
+      new Error(
+        "Phiên đăng nhập GX.games đã hết hạn. Vui lòng mở 'Tùy chọn nâng cao' và bấm '🔐 Đăng nhập GX.games' lại."
+      )
+    );
+  }
+
+  let flight = globalAuthSlot.__mindxGxRefreshFlight;
+  if (!flight || flight.canceledByWaiters) {
+    const controller = new AbortController();
+    const newFlight: ActiveRefreshFlight = {
+      promise: Promise.resolve(""),
+      controller,
+      activeWaiters: 0,
+      canceledByWaiters: false,
+    };
+    const refreshTask = (async () => {
+      try {
+        const refreshed = await exchangeOperaToken(
+          {
+            grant_type: "refresh_token",
+            refresh_token: stored.refreshToken!,
+          },
+          controller.signal
+        );
+        const latest = readStoredGxGamesAuth() || stored;
+        writeStoredGxGamesAuth({
+          ...latest,
+          accessToken: refreshed.accessToken,
+          expiresAt: refreshed.expiresAt,
+          refreshToken: refreshed.refreshToken || latest.refreshToken,
+          updatedAt: new Date().toISOString(),
+        });
+        return refreshed.accessToken;
+      } catch (err) {
+        if (controller.signal.aborted) {
+          throw createGxAuthAbortError(controller.signal);
+        }
+        const detail = redactSecrets(err, [stored.accessToken, stored.refreshToken || ""]);
+        throw new Error(
+          `Phiên đăng nhập GX.games đã hết hạn và không thể tự gia hạn (${detail}). Vui lòng bấm '🔐 Đăng nhập GX.games' lại.`
+        );
+      } finally {
+        if (globalAuthSlot.__mindxGxRefreshFlight === newFlight) {
+          globalAuthSlot.__mindxGxRefreshFlight = null;
+        }
+      }
+    })();
+    // Prevent unhandled rejection when all waiters abort before refreshTask settles
+    refreshTask.catch(() => {});
+    newFlight.promise = refreshTask;
+    globalAuthSlot.__mindxGxRefreshFlight = newFlight;
+    flight = newFlight;
+  }
+
+  const currentFlight = flight;
+  currentFlight.activeWaiters += 1;
+  let released = false;
+  const releaseWaiter = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    currentFlight.activeWaiters = Math.max(0, currentFlight.activeWaiters - 1);
+    if (aborted && currentFlight.activeWaiters === 0) {
+      currentFlight.canceledByWaiters = true;
+      if (globalAuthSlot.__mindxGxRefreshFlight === currentFlight) {
+        globalAuthSlot.__mindxGxRefreshFlight = null;
+      }
+      if (!currentFlight.controller.signal.aborted) {
+        currentFlight.controller.abort(createGxAuthAbortError(signal));
+      }
+    }
+  };
+
+  const trackedPromise = currentFlight.promise.finally(() => releaseWaiter(false));
+  if (!signal) {
+    return trackedPromise;
+  }
+
+  return awaitWithCallerAbort(trackedPromise, signal, () => releaseWaiter(true));
+}
+
+/**
  * Returns a valid Bearer access token, automatically refreshing via `refreshToken`
  * under a single-flight lock when expired or when `forceRefresh` is requested.
  */
 export async function getValidGxGamesAccessToken(options?: {
   forceRefresh?: boolean;
+  signal?: AbortSignal;
 }): Promise<string> {
+  if (options?.signal?.aborted) {
+    throw createGxAuthAbortError(options.signal);
+  }
+
   const stored = readStoredGxGamesAuth();
   if (!stored) {
     throw new Error(
@@ -720,35 +934,5 @@ export async function getValidGxGamesAccessToken(options?: {
     );
   }
 
-  if (globalAuthSlot.__mindxGxRefreshPromise) {
-    return globalAuthSlot.__mindxGxRefreshPromise;
-  }
-
-  const refreshTask = (async () => {
-    try {
-      const refreshed = await exchangeOperaToken({
-        grant_type: "refresh_token",
-        refresh_token: stored.refreshToken!,
-      });
-      const latest = readStoredGxGamesAuth() || stored;
-      writeStoredGxGamesAuth({
-        ...latest,
-        accessToken: refreshed.accessToken,
-        expiresAt: refreshed.expiresAt,
-        refreshToken: refreshed.refreshToken || latest.refreshToken,
-        updatedAt: new Date().toISOString(),
-      });
-      return refreshed.accessToken;
-    } catch (err) {
-      const detail = redactSecrets(err, [stored.accessToken, stored.refreshToken || ""]);
-      throw new Error(
-        `Phiên đăng nhập GX.games đã hết hạn và không thể tự gia hạn (${detail}). Vui lòng bấm '🔐 Đăng nhập GX.games' lại.`
-      );
-    } finally {
-      globalAuthSlot.__mindxGxRefreshPromise = null;
-    }
-  })();
-
-  globalAuthSlot.__mindxGxRefreshPromise = refreshTask;
-  return refreshTask;
+  return refreshAccessToken(stored, { signal: options?.signal });
 }

@@ -36,7 +36,80 @@ export interface GxGamesGameDetails {
   version?: string;
   studioId?: string;
   published?: boolean;
+  isPublished?: boolean;
   status?: string;
+  state?: string;
+  publishStatus?: string;
+  gameUrl?: string;
+  liveUrl?: string;
+  url?: string;
+}
+
+export interface GxGamesPublishResult {
+  liveUrl: string;
+  confirmedPublished: boolean;
+  rawStatus?: string;
+}
+
+export interface GxPublishStateEvaluation {
+  confirmedPublished: boolean;
+  explicitlyUnpublished: boolean;
+  rawStatus?: string;
+}
+
+const GX_UNPUBLISHED_STATUSES = new Set([
+  "DRAFT",
+  "UNPUBLISHED",
+  "NOT_PUBLISHED",
+  "FAILED",
+  "FAIL",
+  "ERROR",
+  "REJECTED",
+  "BLOCKED",
+  "PENDING",
+  "IN_REVIEW",
+  "PRIVATE",
+]);
+
+const GX_PUBLISHED_STATUSES = new Set(["PUBLISHED", "LIVE", "PUBLIC", "ACTIVE"]);
+
+export function evaluateGxPublishState(payload?: {
+  published?: unknown;
+  isPublished?: unknown;
+  status?: unknown;
+  state?: unknown;
+  publishStatus?: unknown;
+} | null): GxPublishStateEvaluation {
+  const pubFlag =
+    typeof payload?.published === "boolean"
+      ? payload.published
+      : typeof payload?.isPublished === "boolean"
+      ? payload.isPublished
+      : undefined;
+  const rawStatus = [payload?.status, payload?.state, payload?.publishStatus]
+    .find((v): v is string => typeof v === "string" && v.trim().length > 0)
+    ?.trim();
+  const upperStatus = rawStatus ? rawStatus.toUpperCase() : "";
+
+  if (pubFlag === false || (upperStatus && GX_UNPUBLISHED_STATUSES.has(upperStatus))) {
+    return {
+      confirmedPublished: false,
+      explicitlyUnpublished: true,
+      ...(rawStatus ? { rawStatus } : {}),
+    };
+  }
+  if (pubFlag === true || (upperStatus && GX_PUBLISHED_STATUSES.has(upperStatus))) {
+    return {
+      confirmedPublished: true,
+      explicitlyUnpublished: false,
+      ...(rawStatus ? { rawStatus } : {}),
+    };
+  }
+  return {
+    confirmedPublished: false,
+    explicitlyUnpublished: false,
+    ...(rawStatus ? { rawStatus } : {}),
+  };
 }
 
 export interface GxRequestOptions {
@@ -166,6 +239,7 @@ async function gxRequest<T>(options: {
   const token = await awaitWithAbort(
     getValidGxGamesAccessToken({
       forceRefresh: options.retriedAfter401 === true,
+      signal: options.signal,
     }),
     options.signal
   );
@@ -254,15 +328,31 @@ async function gxRequest<T>(options: {
     throw createCallerAbortError(options.signal);
   }
 
+  const contentType = String(res.headers.get("content-type") || "").toLowerCase();
+  const trimmedRaw = rawText.trim();
+  const isHtmlContentType =
+    contentType.includes("text/html") || contentType.includes("application/xhtml");
+  const looksLikeHtml = /^<!doctype\s+html\b|^<html\b/i.test(trimmedRaw);
+
   let parsed: {
     data?: T;
     errors?: Array<{ code?: string; message?: string }>;
   } | null = null;
-  if (rawText) {
+  let jsonParseFailed = false;
+  if (trimmedRaw) {
     try {
-      parsed = JSON.parse(rawText);
+      const candidate = JSON.parse(trimmedRaw);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as {
+          data?: T;
+          errors?: Array<{ code?: string; message?: string }>;
+        };
+      } else {
+        jsonParseFailed = true;
+      }
     } catch {
       parsed = null;
+      jsonParseFailed = true;
     }
   }
 
@@ -282,14 +372,34 @@ async function gxRequest<T>(options: {
 
   if (!res.ok || codes.length > 0) {
     const safeTail = redactSecrets(
-      rawText.slice(0, 220),
+      trimmedRaw.slice(0, 220),
       [token, ...getActiveGxGamesSecretValues()]
     );
     const msg = formatApiErrors(codes, res.status, safeTail);
     throw new GxGamesApiError(msg, res.status, codes);
   }
 
-  return (parsed?.data as T) ?? ({} as T);
+  if (isHtmlContentType || looksLikeHtml || (trimmedRaw.length > 0 && jsonParseFailed)) {
+    const safeTail = redactSecrets(
+      trimmedRaw.slice(0, 220),
+      [token, ...getActiveGxGamesSecretValues()]
+    );
+    throw new GxGamesApiError(
+      `Máy chủ GX.games trả về phản hồi không phải JSON hợp lệ (HTTP ${res.status}${
+        contentType ? `, ${contentType}` : ""
+      })${safeTail ? `: ${safeTail}` : "."}`,
+      res.status,
+      ["invalid_response_format"]
+    );
+  }
+
+  if (parsed && Object.prototype.hasOwnProperty.call(parsed, "data")) {
+    return (parsed.data as T) ?? ({} as T);
+  }
+  if (parsed && !Object.prototype.hasOwnProperty.call(parsed, "errors")) {
+    return parsed as unknown as T;
+  }
+  return {} as T;
 }
 
 export class GxGamesApiClient {
@@ -469,14 +579,37 @@ export class GxGamesApiClient {
   public async publishGame(
     gameId: string,
     reqOpts?: GxRequestOptions
-  ): Promise<{ liveUrl: string }> {
-    await gxRequest<unknown>({
+  ): Promise<GxGamesPublishResult> {
+    const data = await gxRequest<Partial<GxGamesGameDetails>>({
       method: "POST",
       path: `/gamedev/games/${encodeURIComponent(gameId)}/publish`,
       signal: reqOpts?.signal,
       timeoutMs: reqOpts?.timeoutMs,
     });
-    return { liveUrl: `https://gx.games/games/${encodeURIComponent(gameId)}` };
+
+    const evalState = evaluateGxPublishState(data);
+    if (evalState.explicitlyUnpublished) {
+      throw new GxGamesApiError(
+        `GX.games từ chối hoặc chưa xác nhận xuất bản công khai game '${gameId}'${
+          evalState.rawStatus ? ` (trạng thái: ${evalState.rawStatus})` : " (published=false)"
+        }.`,
+        422,
+        ["publish_not_confirmed"]
+      );
+    }
+
+    const candidateUrl = [data?.liveUrl, data?.gameUrl, data?.url].find(
+      (v): v is string =>
+        typeof v === "string" &&
+        /^https?:\/\/(?:www\.)?gx\.games\/games\/[^/\s]+/i.test(v.trim())
+    );
+    return {
+      liveUrl: candidateUrl
+        ? candidateUrl.trim()
+        : `https://gx.games/games/${encodeURIComponent(gameId)}`,
+      confirmedPublished: evalState.confirmedPublished,
+      ...(evalState.rawStatus ? { rawStatus: evalState.rawStatus } : {}),
+    };
   }
 }
 

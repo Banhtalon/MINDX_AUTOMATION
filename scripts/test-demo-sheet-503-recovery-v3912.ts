@@ -15,6 +15,9 @@
  * - [D503-07] P2-06 regression guards: image-only 2 MiB + Pass-1 503 never calls Gemini with 0 evidence or reports false recovery;
  *             empty `criteria: []` and invalid/mismatched row numbers (Pass 1 & Pass 2) never increment `preScoredCount`/
  *             `recoveredInSecondPassCount`, keep defaults un-overwritten (`isAiScored: false`), and populate `skippedStudents`.
+ * - [D503-08] P2-06 video/zero-evidence closure: 0-byte `empty.mp4` only and non-empty local `.mp4` only (0 frames/code/links)
+ *             trigger 0 Gemini calls (`NO_PROJECT_EVIDENCE`), never emit fake YouTube count or unlock `CONDITIONAL_VIDEO_OR_LINK`,
+ *             never bypass Pass-2 heavy-image guard, while real YouTube URL / parsed code / valid non-zero image score normally.
  */
 
 import assert from "node:assert/strict";
@@ -35,9 +38,9 @@ fs.mkdirSync(path.join(tempConfigDir, "demo-sheet-templates"), { recursive: true
 fs.mkdirSync(tempSpckRoot, { recursive: true });
 fs.mkdirSync(tempSubDir, { recursive: true });
 
-// Copy GI.xlsx & default logo read-only into isolated temp config dir
+// Copy GI.xlsx, CSI.xlsx, PTA.xlsx & default logo read-only into isolated temp config dir
 const liveTemplatesDir = path.join(ROOT, "data", "config", "demo-sheet-templates");
-for (const tplName of ["GI.xlsx", "CSI.xlsx"]) {
+for (const tplName of ["GI.xlsx", "CSI.xlsx", "PTA.xlsx"]) {
   const src = path.join(liveTemplatesDir, tplName);
   if (fs.existsSync(src)) {
     fs.copyFileSync(src, path.join(tempConfigDir, "demo-sheet-templates", tplName));
@@ -139,12 +142,18 @@ async function main() {
     fs.writeFileSync(slidePath, "dummy-slide", "utf8");
     fs.writeFileSync(trimZipPath, makeYyzBuffer("TRIM_ZIP_DUPLICATE"));
 
-    // 1a. Real .yyz in folderFiles + trim zip in dbAttachments + case-differing duplicate
+    // 1a. Real .yyz in folderFiles + trim zip in dbAttachments + exact & case-differing duplicates
+    const dedupedExact = dedupeDemoCandidateFiles([yyzPath, slidePath], [yyzPath, trimZipPath]);
+    assert.deepEqual(dedupedExact, [yyzPath, slidePath]);
     const dedupedWithYyz = dedupeDemoCandidateFiles(
       [yyzPath, slidePath],
       [yyzPath.toUpperCase(), trimZipPath]
     );
-    assert.deepEqual(dedupedWithYyz, [yyzPath, slidePath]);
+    if (process.platform === "win32") {
+      assert.deepEqual(dedupedWithYyz, [yyzPath, slidePath]);
+    } else {
+      assert.deepEqual(dedupedWithYyz, [yyzPath, slidePath, yyzPath.toUpperCase()]);
+    }
     assert.equal(
       dedupedWithYyz.some((p) => /spck_lms_trim_/i.test(p)),
       false,
@@ -161,6 +170,24 @@ async function main() {
       dedupedMissingOrig.includes(trimZipPath),
       true,
       "Phải giữ spck_lms_trim_*.zip khi tệp .yyz trong dbAttachments không còn tồn tại trên đĩa!"
+    );
+
+    // 1d. Folder empty + dbAttachments has 0-byte .yyz or local .mp4 + existing trim zip -> MUST keep trim zip
+    const zeroYyzPath = path.join(dedupeDir, "empty_broken.yyz");
+    const localMp4Path = path.join(dedupeDir, "raw_demo.mp4");
+    fs.writeFileSync(zeroYyzPath, Buffer.alloc(0));
+    fs.writeFileSync(localMp4Path, Buffer.alloc(1024, 0x11));
+    const dedupedZeroYyz = dedupeDemoCandidateFiles([], [zeroYyzPath, trimZipPath]);
+    assert.equal(
+      dedupedZeroYyz.includes(trimZipPath),
+      true,
+      "Phải giữ spck_lms_trim_*.zip khi tệp .yyz trong dbAttachments rỗng 0 byte!"
+    );
+    const dedupedMp4Only = dedupeDemoCandidateFiles([], [localMp4Path, trimZipPath]);
+    assert.equal(
+      dedupedMp4Only.includes(trimZipPath),
+      true,
+      "Phải giữ spck_lms_trim_*.zip khi dbAttachments chỉ có tệp video .mp4!"
     );
     console.log("  -> PASS [D503-01].");
 
@@ -221,6 +248,15 @@ async function main() {
     assert.equal(allHeavyVisualRes.droppedHeavyImages, true);
     assert.equal(allHeavyVisualRes.parts.length, 0);
     assert.equal(allHeavyVisualRes.hasRemainingEvidence, false);
+
+    // 2e. 0-byte empty image part + NO code evidence -> filtered out with hasRemainingEvidence: false
+    const zeroByteImgRes = selectRecoveryImageParts({
+      imageParts: [{ inlineData: { data: "", mimeType: "image/png" } }],
+      hasCodeOrLinkEvidence: false,
+    });
+    assert.equal(zeroByteImgRes.parts.length, 0);
+    assert.equal(zeroByteImgRes.originalBytes, 0);
+    assert.equal(zeroByteImgRes.hasRemainingEvidence, false);
     console.log("  -> PASS [D503-02].");
 
     // =========================================================================
@@ -1285,7 +1321,400 @@ async function main() {
     }
     console.log("  -> PASS [D503-07].");
 
-    console.log("\n🎉 TẤT CẢ KIỂM THỬ v3.9.12 (D503-01 -> D503-07) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [D503-08] P2-06 Closure: 0-byte empty.mp4 & unsent local .mp4 zero-evidence guard
+    // =========================================================================
+    console.log(
+      "\n[D503-08] Kiểm tra P2-06: chặn 0-byte empty.mp4 & .mp4 cục bộ không gửi AI (0 lần gọi AI, 0 fake YouTube, không mở khóa video criteria)..."
+    );
+    const vidClassId = "VT-C4K-GI87";
+    const vidPtaClassId = "VT-C4K-PTA87";
+    const vidRootDir = path.join(tempSpckRoot, "P206_VIDEO_GUARD");
+    const emptyMp4Dir = path.join(vidRootDir, "NguyenBaoLong");
+    const nonEmptyMp4Dir = path.join(vidRootDir, "LeDucManh");
+    const heavyImgPlusMp4Dir = path.join(vidRootDir, "PhamMinhKhoi");
+    const codePlusEmptyMp4Dir = path.join(vidRootDir, "TranQuocHuy");
+    const codePlusRealMp4Dir = path.join(vidRootDir, "VuNgocHan");
+    const ytOnlyDir = path.join(vidRootDir, "DangMinhQuan");
+    const codeOnlyDir = path.join(vidRootDir, "HoangGiaKhanh");
+    const imgOnlyValidDir = path.join(vidRootDir, "BuiThanhTruc");
+    for (const d of [
+      emptyMp4Dir,
+      nonEmptyMp4Dir,
+      heavyImgPlusMp4Dir,
+      codePlusEmptyMp4Dir,
+      codePlusRealMp4Dir,
+      ytOnlyDir,
+      codeOnlyDir,
+      imgOnlyValidDir,
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    // 0-byte empty.mp4 ONLY
+    fs.writeFileSync(path.join(emptyMp4Dir, "empty.mp4"), Buffer.alloc(0));
+    // Non-empty local .mp4 ONLY (64 KB, no frames, no code, no links)
+    fs.writeFileSync(path.join(nonEmptyMp4Dir, "demo_gameplay.mp4"), Buffer.alloc(64 * 1024, 0x22));
+    // 2 MiB heavy image + non-empty local .mp4 (no code, no links)
+    const heavyImgWithMp4Path = path.join(heavyImgPlusMp4Dir, "cover_2mb.png");
+    fs.writeFileSync(heavyImgWithMp4Path, makeSizedPngBuffer(2 * 1024 * 1024));
+    fs.writeFileSync(path.join(heavyImgPlusMp4Dir, "demo.mp4"), Buffer.alloc(32 * 1024, 0x33));
+    // Real code + 0-byte empty.mp4
+    const codeEmptyMp4Py = path.join(codePlusEmptyMp4Dir, "main.py");
+    fs.writeFileSync(codeEmptyMp4Py, "def play():\n    return 'ok'\n", "utf8");
+    fs.writeFileSync(path.join(codePlusEmptyMp4Dir, "empty.mp4"), Buffer.alloc(0));
+    // Real code + non-empty local .mp4
+    const codeRealMp4Py = path.join(codePlusRealMp4Dir, "main.py");
+    fs.writeFileSync(codeRealMp4Py, "def calculate_score(x):\n    return x * 2\n", "utf8");
+    fs.writeFileSync(path.join(codePlusRealMp4Dir, "local_demo.mp4"), Buffer.alloc(48 * 1024, 0x44));
+    // Real code only
+    const codeOnlyPy = path.join(codeOnlyDir, "app.py");
+    fs.writeFileSync(codeOnlyPy, "def greet():\n    print('Hello MindX')\n", "utf8");
+    // Valid non-zero image only
+    const validImgPath = path.join(imgOnlyValidDir, "preview.png");
+    fs.writeFileSync(validImgPath, makeSizedPngBuffer(180 * 1024));
+
+    const emptyMp4Tab = {
+      studentId: "VID_EMPTY_MP4",
+      fullName: "Nguyễn Bảo Long",
+      tabName: "Nguyễn Bảo Long",
+    };
+    const nonEmptyMp4Tab = {
+      studentId: "VID_LOCAL_MP4",
+      fullName: "Lê Đức Mạnh",
+      tabName: "Lê Đức Mạnh",
+    };
+    const heavyImgPlusMp4Tab = {
+      studentId: "VID_HEAVY_IMG_MP4",
+      fullName: "Phạm Minh Khôi",
+      tabName: "Phạm Minh Khôi",
+    };
+    for (const s of [emptyMp4Tab, nonEmptyMp4Tab, heavyImgPlusMp4Tab]) {
+      studentRepo.upsert({ classId: vidClassId, ...s, isActive: 1 });
+    }
+    spckUploadRepo.upsert({
+      classId: vidClassId,
+      studentId: emptyMp4Tab.studentId,
+      localFolderPath: emptyMp4Dir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: "[]",
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidClassId,
+      studentId: nonEmptyMp4Tab.studentId,
+      localFolderPath: nonEmptyMp4Dir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: "[]",
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidClassId,
+      studentId: heavyImgPlusMp4Tab.studentId,
+      localFolderPath: heavyImgPlusMp4Dir,
+      isConfirmedByTeacher: 1,
+      thumbnailPath: heavyImgWithMp4Path,
+      screenshotsJson: JSON.stringify([heavyImgWithMp4Path]),
+      attachmentsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+
+    const ptaTplPath = getSavedCourseTemplatePath(vidPtaClassId);
+    if (!ptaTplPath || !fs.existsSync(ptaTplPath)) {
+      throw new Error("PTA.xlsx template must exist");
+    }
+    const ptaTplBuf = fs.readFileSync(ptaTplPath);
+    const ptaRubricStruct = extractDemoTemplateRubricStructure(ptaTplBuf);
+    const ptaVideoRow = ptaRubricStruct.criteriaRows.find(
+      (r) => r.scorability === "CONDITIONAL_VIDEO_OR_LINK"
+    );
+    if (!ptaVideoRow) {
+      throw new Error("PTA template must contain a CONDITIONAL_VIDEO_OR_LINK row");
+    }
+    const ptaVideoRowNumber: number = ptaVideoRow.rowNumber;
+
+    const codePlusEmptyMp4Tab = {
+      studentId: "PTA_CODE_EMPTY_MP4",
+      fullName: "Trần Quốc Huy",
+      tabName: "Trần Quốc Huy",
+    };
+    const codePlusRealMp4Tab = {
+      studentId: "PTA_CODE_REAL_MP4",
+      fullName: "Vũ Ngọc Hân",
+      tabName: "Vũ Ngọc Hân",
+    };
+    const ytOnlyTab = {
+      studentId: "PTA_YT_ONLY",
+      fullName: "Đặng Minh Quân",
+      tabName: "Đặng Minh Quân",
+    };
+    const codeOnlyTab = {
+      studentId: "PTA_CODE_ONLY",
+      fullName: "Hoàng Gia Khánh",
+      tabName: "Hoàng Gia Khánh",
+    };
+    const imgOnlyValidTab = {
+      studentId: "PTA_IMG_ONLY",
+      fullName: "Bùi Thanh Trúc",
+      tabName: "Bùi Thanh Trúc",
+    };
+    for (const s of [
+      codePlusEmptyMp4Tab,
+      codePlusRealMp4Tab,
+      ytOnlyTab,
+      codeOnlyTab,
+      imgOnlyValidTab,
+    ]) {
+      studentRepo.upsert({ classId: vidPtaClassId, ...s, isActive: 1 });
+    }
+    spckUploadRepo.upsert({
+      classId: vidPtaClassId,
+      studentId: codePlusEmptyMp4Tab.studentId,
+      localFolderPath: codePlusEmptyMp4Dir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: JSON.stringify([codeEmptyMp4Py]),
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidPtaClassId,
+      studentId: codePlusRealMp4Tab.studentId,
+      localFolderPath: codePlusRealMp4Dir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: JSON.stringify([codeRealMp4Py]),
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidPtaClassId,
+      studentId: ytOnlyTab.studentId,
+      localFolderPath: ytOnlyDir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: "[]",
+      screenshotsJson: "[]",
+      youtubeUrlsJson: JSON.stringify(["https://www.youtube.com/watch?v=realDemo01"]),
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidPtaClassId,
+      studentId: codeOnlyTab.studentId,
+      localFolderPath: codeOnlyDir,
+      isConfirmedByTeacher: 1,
+      attachmentsJson: JSON.stringify([codeOnlyPy]),
+      screenshotsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+    spckUploadRepo.upsert({
+      classId: vidPtaClassId,
+      studentId: imgOnlyValidTab.studentId,
+      localFolderPath: imgOnlyValidDir,
+      isConfirmedByTeacher: 1,
+      thumbnailPath: validImgPath,
+      screenshotsJson: JSON.stringify([validImgPath]),
+      attachmentsJson: "[]",
+      youtubeUrlsJson: "[]",
+      relatedLinksJson: "[]",
+      status: "DRAFT",
+    });
+
+    const origWarn8 = console.warn;
+    console.warn = () => {};
+    try {
+      // 8a. Folder with ONLY 0-byte empty.mp4 + mock AI returning valid row 8 -> 0 Gemini calls, NO_PROJECT_EVIDENCE
+      let emptyMp4AiCalls = 0;
+      const res8a = await generateDemoSheetAiPreScoresForClass({
+        classId: vidClassId,
+        studentTabs: [emptyMp4Tab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: vidRootDir,
+        _testRetryOptions: { maxRetries: 0, recoveryMaxRetries: 0, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async () => {
+          emptyMp4AiCalls += 1;
+          return {
+            criteria: [{ rowNumber: 8, rating: "Hoàn thành", evidenceNote: "Không bao giờ được phép gọi." }],
+            bgkQuestions: ["Hỏi: Không hợp lệ -> Đáp án: Không hợp lệ."],
+          };
+        },
+      });
+      assert.equal(emptyMp4AiCalls, 0, "0-byte empty.mp4 tuyệt đối không được gọi Gemini!");
+      assert.equal(res8a.preScoredCount, 0);
+      assert.equal(res8a.skippedCount, 1);
+      assert.equal(res8a.skipReasons.noEvidenceCount, 1);
+      assert.equal(res8a.skippedStudents.length, 1);
+      assert.equal(res8a.skippedStudents[0].reason, "NO_PROJECT_EVIDENCE");
+      assert.equal(res8a.byTabName[emptyMp4Tab.tabName].skippedReason, "NO_PROJECT_EVIDENCE");
+      for (const ann of Object.values(res8a.byTabName[emptyMp4Tab.tabName].criteriaByRow)) {
+        assert.equal(ann.isAiScored, false);
+        assert.equal(ann.rating, "Tốt");
+      }
+
+      // 8b. Folder with ONLY non-empty local .mp4 (no frames, no code, no links) + mock AI returning valid row 8 -> 0 Gemini calls
+      let localMp4AiCalls = 0;
+      const res8b = await generateDemoSheetAiPreScoresForClass({
+        classId: vidClassId,
+        studentTabs: [nonEmptyMp4Tab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: vidRootDir,
+        _testRetryOptions: { maxRetries: 0, recoveryMaxRetries: 0, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async () => {
+          localMp4AiCalls += 1;
+          return {
+            criteria: [{ rowNumber: 8, rating: "Hoàn thành", evidenceNote: "Không bao giờ được phép gọi." }],
+            bgkQuestions: ["Hỏi: Không hợp lệ -> Đáp án: Không hợp lệ."],
+          };
+        },
+      });
+      assert.equal(localMp4AiCalls, 0, "Thư mục chỉ có .mp4 cục bộ không trích khung hình tuyệt đối không được gọi Gemini!");
+      assert.equal(res8b.preScoredCount, 0);
+      assert.equal(res8b.skippedCount, 1);
+      assert.equal(res8b.skipReasons.noEvidenceCount, 1);
+      assert.equal(res8b.skippedStudents.length, 1);
+      assert.equal(res8b.skippedStudents[0].reason, "NO_PROJECT_EVIDENCE");
+      assert.equal(res8b.byTabName[nonEmptyMp4Tab.tabName].skippedReason, "NO_PROJECT_EVIDENCE");
+
+      // 8c. 2 MiB heavy image + local non-empty .mp4 + Pass-1 503 -> Pass 2 MUST skip (local .mp4 is NOT code/link fallback!)
+      const heavyImgMp4Calls: number[] = [];
+      const res8c = await generateDemoSheetAiPreScoresForClass({
+        classId: vidClassId,
+        studentTabs: [heavyImgPlusMp4Tab],
+        templateBuffer: giTplBuf,
+        localClassFolderPath: vidRootDir,
+        _testRetryOptions: { maxRetries: 0, recoveryMaxRetries: 0, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({ imagePartsCount }) => {
+          heavyImgMp4Calls.push(imagePartsCount);
+          if (imagePartsCount > 0) {
+            throw new Error("[503 ] experiencing high demand");
+          }
+          return {
+            criteria: [{ rowNumber: 8, rating: "Hoàn thành", evidenceNote: "Không được chạy Pass 2 với 0 ảnh." }],
+            bgkQuestions: [],
+          };
+        },
+      });
+      assert.deepEqual(
+        heavyImgMp4Calls,
+        [1],
+        `Ảnh 2 MiB + .mp4 cục bộ chỉ được gọi Pass 1 (1 ảnh), cấm chạy Pass 2 với 0 ảnh! Got: ${JSON.stringify(heavyImgMp4Calls)}`
+      );
+      assert.equal(res8c.preScoredCount, 0);
+      assert.equal(res8c.recoveredInSecondPassCount, 0);
+      assert.equal(res8c.skippedCount, 1);
+      assert.ok(
+        String(res8c.skippedStudents[0]?.errorSummary || "").includes("heavy_image_no_fallback_evidence")
+      );
+
+      // 8d. Real code + 0-byte empty.mp4 AND Real code + non-empty local .mp4 on PTA template:
+      //     0 fake YouTube count in prompt AND CONDITIONAL_VIDEO_OR_LINK stays locked at default "Tốt"!
+      const ptaLocalVideoPrompts: Array<{ token: string; promptText: string; scorableRows: number[] }> = [];
+      const res8d = await generateDemoSheetAiPreScoresForClass({
+        classId: vidPtaClassId,
+        studentTabs: [codePlusEmptyMp4Tab, codePlusRealMp4Tab],
+        templateBuffer: ptaTplBuf,
+        localClassFolderPath: vidRootDir,
+        _testRetryOptions: { maxRetries: 0, recoveryMaxRetries: 0, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({ anonymousToken, promptText, scorableCriteria }) => {
+          ptaLocalVideoPrompts.push({
+            token: anonymousToken,
+            promptText,
+            scorableRows: scorableCriteria.map((c) => c.rowNumber),
+          });
+          return {
+            criteria: [
+              {
+                rowNumber: scorableCriteria[0].rowNumber,
+                rating: "Hoàn thành",
+                evidenceNote: "Đã có hàm chính rõ ràng trong main.py.",
+              },
+            ],
+            bgkQuestions: ["Hỏi: Luồng hàm chính? -> Gợi ý đáp án mong đợi: Trả về kết quả tính toán."],
+          };
+        },
+      });
+      assert.equal(res8d.preScoredCount, 2);
+      assert.equal(res8d.skippedCount, 0);
+      assert.equal(ptaLocalVideoPrompts.length, 2);
+      for (const rec of ptaLocalVideoPrompts) {
+        assert.equal(
+          /video demo YouTube/i.test(rec.promptText),
+          false,
+          `Không được báo giả 'video demo YouTube' cho .mp4 cục bộ (${rec.token}):\n${rec.promptText}`
+        );
+        assert.ok(
+          rec.promptText.includes("Video/Link trải nghiệm=CHƯA CÓ"),
+          `Trạng thái tư liệu không được bật Video/Link trải nghiệm cho .mp4 cục bộ (${rec.token})`
+        );
+        assert.equal(
+          rec.scorableRows.includes(ptaVideoRowNumber),
+          false,
+          `Row ${ptaVideoRowNumber} (CONDITIONAL_VIDEO_OR_LINK) không được mở khóa bởi .mp4 cục bộ (${rec.token})`
+        );
+      }
+      for (const tab of [codePlusEmptyMp4Tab, codePlusRealMp4Tab]) {
+        const videoAnn = res8d.byTabName[tab.tabName].criteriaByRow[ptaVideoRowNumber];
+        assert.equal(videoAnn.isAiScored, false);
+        assert.equal(videoAnn.rating, "Tốt");
+      }
+
+      // 8e. Sanity checks: real YouTube URL, parsed code only, and valid non-zero image only ALL score normally
+      const sanityCalls: Array<{ token: string; promptText: string; imagePartsCount: number; scorableRows: number[] }> = [];
+      const res8e = await generateDemoSheetAiPreScoresForClass({
+        classId: vidPtaClassId,
+        studentTabs: [ytOnlyTab, codeOnlyTab, imgOnlyValidTab],
+        templateBuffer: ptaTplBuf,
+        localClassFolderPath: vidRootDir,
+        _testRetryOptions: { maxRetries: 0, recoveryMaxRetries: 0, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({ anonymousToken, promptText, imagePartsCount, scorableCriteria }) => {
+          sanityCalls.push({
+            token: anonymousToken,
+            promptText,
+            imagePartsCount,
+            scorableRows: scorableCriteria.map((c) => c.rowNumber),
+          });
+          return {
+            criteria: [
+              {
+                rowNumber: scorableCriteria[0].rowNumber,
+                rating: "Tốt",
+                evidenceNote: "Bằng chứng sản phẩm đầy đủ, rõ ràng.",
+              },
+            ],
+            bgkQuestions: ["Hỏi: Tính năng chính hoạt động thế nào? -> Gợi ý đáp án mong đợi: Theo kịch bản thiết kế."],
+          };
+        },
+      });
+      assert.equal(res8e.preScoredCount, 3, "Cả YouTube thật, code hợp lệ và ảnh hợp lệ đều phải chấm bình thường!");
+      assert.equal(res8e.skippedCount, 0);
+      assert.equal(sanityCalls.length, 3);
+      // STUDENT_01 = ytOnlyTab
+      assert.ok(sanityCalls[0].promptText.includes("1 video demo YouTube"));
+      assert.ok(sanityCalls[0].promptText.includes("https://www.youtube.com/watch?v=realDemo01"));
+      assert.ok(sanityCalls[0].scorableRows.includes(ptaVideoRowNumber));
+      // STUDENT_02 = codeOnlyTab
+      assert.ok(sanityCalls[1].promptText.includes("Hello MindX"));
+      assert.equal(sanityCalls[1].imagePartsCount, 0);
+      // STUDENT_03 = imgOnlyValidTab
+      assert.equal(sanityCalls[2].imagePartsCount, 1);
+    } finally {
+      console.warn = origWarn8;
+    }
+    console.log("  -> PASS [D503-08].");
+
+    console.log("\n🎉 TẤT CẢ KIỂM THỬ v3.9.12 (D503-01 -> D503-08) ĐỀU PASS 100%!");
   } finally {
     process.off("unhandledRejection", onUnhandled);
     if (context) await context.close().catch(() => {});

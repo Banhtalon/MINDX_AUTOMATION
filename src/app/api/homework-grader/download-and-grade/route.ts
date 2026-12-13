@@ -271,7 +271,13 @@ export async function POST(req: Request) {
       if (otherColSubIds.has(r.submissionId)) return false;
       if (submissionId && r.submissionId !== submissionId) return false;
       if (studentId && r.studentId !== studentId) return false;
-      if (!studentId && !submissionId && (r.status === "APPROVED" || r.status === "VERIFIED")) {
+      if (
+        !studentId &&
+        !submissionId &&
+        (r.status === "APPROVED" ||
+          r.status === "VERIFIED" ||
+          r.status === "PENDING_VERIFICATION")
+      ) {
         return false;
       }
       if (downloadedSubIds && !downloadedSubIds.has(r.submissionId)) return false;

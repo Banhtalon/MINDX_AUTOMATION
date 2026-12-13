@@ -43,6 +43,7 @@ export interface QueuedTaskItem {
 export interface QueueStatus {
   isRunning: boolean;
   isStopped: boolean;
+  stopEpoch: number;
   currentTask: QueuedTaskItem | null;
   pendingCount: number;
   completedCount: number;
@@ -60,6 +61,7 @@ export class SequentialTaskQueue {
   private taskHistory: QueuedTaskItem[] = [];
   private isProcessing = false;
   private isStopped = false;
+  private stopEpoch = 0;
   private currentRunningTask: QueuedTaskItem | null = null;
   private emitter = new EventEmitter();
 
@@ -202,7 +204,9 @@ export class SequentialTaskQueue {
    */
   public stopQueue(): void {
     this.isStopped = true;
+    this.stopEpoch += 1;
     (process as any).__mindxQueueStopped = true;
+    (process as any).__mindxQueueStopEpoch = this.stopEpoch;
     const cancelError = new Error(
       "TASK_CANCELLED: Hàng đợi đã bị tạm dừng bởi giáo viên (Stop Bot)."
     );
@@ -309,10 +313,15 @@ export class SequentialTaskQueue {
     this.emitter.emit("status", this.getStatus());
   }
 
+  public getStopEpoch(): number {
+    return this.stopEpoch;
+  }
+
   public getStatus(): QueueStatus {
     return {
       isRunning: this.isProcessing,
       isStopped: this.isStopped,
+      stopEpoch: this.stopEpoch,
       currentTask: this.currentRunningTask,
       pendingCount: this.queue.length,
       completedCount: this.completedCount,

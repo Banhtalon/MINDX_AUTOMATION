@@ -2,10 +2,19 @@ import fs from "node:fs";
 import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import {
+  checkClientSubmissionVersionConflict,
+  computeLmsAttachmentsFingerprint,
+  computeSubmissionVersionToken,
+  getDb,
   homeworkSubmissionRepo,
   studentRepo,
   scoreMatrixRepo,
   isRoboticsClassCode,
+  normalizeLmsAttachmentsFingerprint,
+  normalizeLmsSubmissionStatus,
+  normalizeLmsSubmittedAt,
+  normalizeLmsSubmittedCount,
+  verifyHomeworkContentIntegrity,
   type HomeworkSubmissionRecord,
 } from "@/lib/db/sqlite";
 import { parseSubmissionFile } from "@/lib/file-parsers";
@@ -366,6 +375,16 @@ export async function GET(req: Request) {
                 status: task.status === "GRADED" ? "VERIFIED" : "PENDING",
                 verifiedAt: null,
                 errorMessage: null,
+                lmsSubmittedCount: normalizeLmsSubmittedCount(
+                  (task as any).submittedCount ?? (cell as any).submittedCount
+                ),
+                lmsSubmittedAt: normalizeLmsSubmittedAt(
+                  (task as any).submittedAt ?? (cell as any).submittedAt
+                ),
+                lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(task.attachments),
+                lmsSubmissionStatus: normalizeLmsSubmissionStatus(
+                  (task as any).rawLmsStatus ?? (cell as any).rawLmsStatus
+                ),
               });
             }
           }
@@ -394,8 +413,22 @@ export async function GET(req: Request) {
       }
 
       const taskMeta = taskMetaBySubId.get(rec.submissionId);
+      const normCount = normalizeLmsSubmittedCount(rec.lmsSubmittedCount);
+      const normAt = normalizeLmsSubmittedAt(rec.lmsSubmittedAt);
+      const normFp = normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint);
+      const normLmsStatus = normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus);
       return {
         ...rec,
+        lmsSubmittedCount: normCount,
+        lmsSubmittedAt: normAt,
+        lmsAttachmentsFingerprint: normFp,
+        lmsSubmissionStatus: normLmsStatus,
+        submissionVersionToken: computeSubmissionVersionToken({
+          fileHash: rec.fileHash,
+          lmsSubmittedCount: normCount,
+          lmsSubmittedAt: normAt,
+          lmsAttachmentsFingerprint: normFp,
+        }),
         fullName: st?.fullName || rec.studentId,
         isActive: st ? Boolean(st.isActive) : true,
         quizScore: quizScoreByStudentId.get(rec.studentId) ?? null,
@@ -495,311 +528,410 @@ export async function POST(req: Request) {
       );
     }
 
-    if (body.status === "APPROVED" || body.status === "VERIFIED") {
+    if (
+      body.status === "APPROVED" ||
+      body.status === "VERIFIED" ||
+      body.status === "PENDING_VERIFICATION"
+    ) {
       return NextResponse.json(
         {
           success: false,
-          error: "Không thể đặt trạng thái APPROVED/VERIFIED qua API lưu nháp. Vui lòng gọi API /approve.",
+          error:
+            "Không thể đặt trạng thái APPROVED/VERIFIED/PENDING_VERIFICATION qua API lưu nháp. Vui lòng gọi API /approve.",
         },
         { status: 400 }
       );
     }
 
-    const existing = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-    if (existing) {
-      if (
-        existing.classId !== classId ||
-        existing.sessionId !== sessionId ||
-        existing.studentId !== studentId
-      ) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: `[Integrity Violation] submissionId '${submissionId}' không khớp bộ định danh (${classId}, ${sessionId}, ${studentId}).`,
-          },
-          { status: 400 }
-        );
-      }
-      if (existing.parseStatus === "PARSE_ERROR" && body.decision === "REDO") {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Bài nộp đang ở trạng thái lỗi đọc tệp (PARSE_ERROR) — cấm tự chọn Yêu cầu làm lại (REDO). Vui lòng mở tệp kiểm tra thủ công.",
-          },
-          { status: 400 }
-        );
-      }
-    }
+    const txResult = getDb()
+      .transaction(() => {
+        const existing = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+        if (existing) {
+          if (
+            existing.classId !== classId ||
+            existing.sessionId !== sessionId ||
+            existing.studentId !== studentId
+          ) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error: `[Integrity Violation] submissionId '${submissionId}' không khớp bộ định danh (${classId}, ${sessionId}, ${studentId}).`,
+              },
+            };
+          }
+          if (existing.parseStatus === "PARSE_ERROR" && body.decision === "REDO") {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Bài nộp đang ở trạng thái lỗi đọc tệp (PARSE_ERROR) — cấm tự chọn Yêu cầu làm lại (REDO). Vui lòng mở tệp kiểm tra thủ công.",
+              },
+            };
+          }
 
-    let teacherOverrideScore: number | null =
-      existing?.teacherOverrideScore !== undefined ? existing.teacherOverrideScore : null;
-    if ("teacherOverrideScore" in body) {
-      if (body.teacherOverrideScore === null || body.teacherOverrideScore === "") {
-        teacherOverrideScore = null;
-      } else {
-        const num =
-          typeof body.teacherOverrideScore === "boolean"
-            ? Number.NaN
-            : Number(body.teacherOverrideScore);
-        if (!Number.isFinite(num) || num < 0 || num > 100) {
-          return NextResponse.json(
-            { success: false, error: "Điểm chỉnh sửa phải nằm trong khoảng 0 - 100." },
-            { status: 400 }
-          );
+          // P1-01 #1: Atomically reject stale tab draft saves against a newer/different submission version
+          const versionConflict = checkClientSubmissionVersionConflict(existing, body);
+          if (versionConflict) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                error: versionConflict,
+              },
+            };
+          }
         }
-        if (isCheckpointSession && !Number.isInteger(num)) {
-          return NextResponse.json(
-            {
+
+        let teacherOverrideScore: number | null =
+          existing?.teacherOverrideScore !== undefined ? existing.teacherOverrideScore : null;
+        if ("teacherOverrideScore" in body) {
+          if (body.teacherOverrideScore === null || body.teacherOverrideScore === "") {
+            teacherOverrideScore = null;
+          } else {
+            const num =
+              typeof body.teacherOverrideScore === "boolean"
+                ? Number.NaN
+                : Number(body.teacherOverrideScore);
+            if (!Number.isFinite(num) || num < 0 || num > 100) {
+              return {
+                httpStatus: 400,
+                payload: { success: false, error: "Điểm chỉnh sửa phải nằm trong khoảng 0 - 100." },
+              };
+            }
+            if (isCheckpointSession && !Number.isInteger(num)) {
+              return {
+                httpStatus: 400,
+                payload: {
+                  success: false,
+                  error: "Điểm chốt Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+                },
+              };
+            }
+            teacherOverrideScore = Math.round(num * 100) / 100;
+          }
+        }
+
+        let existingCriteria: any[] = [];
+        try {
+          const parsed = JSON.parse(existing?.criteriaGradesJson || "[]");
+          existingCriteria = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          existingCriteria = [];
+        }
+
+        let criteriaGradesJson = existing?.criteriaGradesJson || "[]";
+        let calculatedScore = existing?.calculatedScore ?? 0;
+
+        if (Array.isArray(body.criteriaGrades)) {
+          const isBodyEmpty = body.criteriaGrades.length === 0;
+          const isExistingEmpty = existingCriteria.length === 0;
+          const isExistingManual = isManualTeacherCriteriaArray(existingCriteria);
+          const isBodyManual = isManualTeacherCriteriaArray(body.criteriaGrades);
+
+          if (isBodyEmpty && (isExistingEmpty || isExistingManual)) {
+            // Case A: Allow saving direct manual draft without failing ScoreAuditor
+            criteriaGradesJson = isExistingEmpty ? "[]" : existing?.criteriaGradesJson || "[]";
+            calculatedScore = existing?.calculatedScore ?? 0;
+          } else if (isBodyManual && isExistingManual) {
+            // Case B: Keep/update manual teacher marker cleanly (sync earnedPoints to teacherOverrideScore if provided)
+            const existingMarker = existingCriteria[0];
+            const syncedEarned =
+              typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
+                ? teacherOverrideScore
+                : Number.isFinite(Number(existingMarker?.earnedPoints))
+                ? Number(existingMarker.earnedPoints)
+                : existing?.calculatedScore ?? 0;
+            const updatedMarker = {
+              ...existingMarker,
+              earnedPoints: syncedEarned,
+            };
+            criteriaGradesJson = JSON.stringify([updatedMarker]);
+            calculatedScore = syncedEarned;
+          } else {
+            // Case C: Non-empty rubric criteria, or attempt to wipe existing rubric criteria -> strict ScoreAuditor
+            const rubricSource =
+              Array.isArray(body.rubric?.criteria) && body.rubric.criteria.length > 0
+                ? body.rubric.criteria
+                : isExistingManual
+                ? []
+                : existingCriteria;
+            if (rubricSource.length === 0) {
+              return {
+                httpStatus: 400,
+                payload: {
+                  success: false,
+                  error:
+                    "Không thể cập nhật điểm tiêu chí khi bài nộp chưa có Barem khóa trong cơ sở dữ liệu.",
+                },
+              };
+            }
+            const lockedCriteria = rubricSource.map((c: any) => ({
+              criterionId: String(c?.criterionId || "").trim(),
+              name: String(c?.criterionName || c?.name || c?.criterionId || "").trim(),
+              maxPoints: Number(c?.maxPoints),
+              description: String(c?.description || ""),
+              expectedSnippetOrConcept: String(c?.expectedSnippetOrConcept || ""),
+            }));
+            const maxSum = lockedCriteria.reduce(
+              (s: number, c: any) => s + (Number.isFinite(c.maxPoints) ? c.maxPoints : 0),
+              0
+            );
+            const auditRes = auditCriterionGrades(body.criteriaGrades, {
+              criteria: lockedCriteria,
+              maxTotalScore: maxSum > 0 ? maxSum : 100,
+            });
+            if (!auditRes.valid) {
+              return {
+                httpStatus: 400,
+                payload: { success: false, error: auditRes.errors.join(" | ") },
+              };
+            }
+            criteriaGradesJson = JSON.stringify(auditRes.auditedCriteria);
+            calculatedScore = auditRes.calculatedScore;
+          }
+        } else if (
+          isManualTeacherCriteriaArray(existingCriteria) &&
+          typeof teacherOverrideScore === "number" &&
+          Number.isFinite(teacherOverrideScore)
+        ) {
+          const existingMarker = existingCriteria[0];
+          const updatedMarker = {
+            ...existingMarker,
+            earnedPoints: teacherOverrideScore,
+          };
+          criteriaGradesJson = JSON.stringify([updatedMarker]);
+          calculatedScore = teacherOverrideScore;
+        } else if (typeof body.calculatedScore === "number" && Number.isFinite(body.calculatedScore)) {
+          if (body.calculatedScore < 0 || body.calculatedScore > 100) {
+            return {
+              httpStatus: 400,
+              payload: { success: false, error: "Điểm số phải nằm trong khoảng 0 - 100." },
+            };
+          }
+          if (isCheckpointSession && !Number.isInteger(body.calculatedScore)) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error: "Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+              },
+            };
+          }
+          calculatedScore = body.calculatedScore;
+        }
+
+        const decision: "GRADE" | "REDO" =
+          body.decision === "REDO"
+            ? "REDO"
+            : body.decision === "GRADE"
+            ? "GRADE"
+            : existing?.decision || "GRADE";
+
+        const feedbackHtml =
+          typeof body.feedbackHtml === "string"
+            ? sanitizeFeedbackHtml(body.feedbackHtml)
+            : existing?.feedbackHtml ?? "";
+
+        // P2-04 #1: Protect intact PENDING_VERIFICATION lock against no-op edits (space add/delete)
+        // AND block mutating locked PENDING_VERIFICATION rows until read-only re-verification completes!
+        if (
+          existing &&
+          existing.status === "PENDING_VERIFICATION" &&
+          verifyHomeworkContentIntegrity(existing)
+        ) {
+          const normPlainText = (raw: string) =>
+            String(raw || "")
+              .replace(/<\s*br\s*\/?>/gi, "\n")
+              .replace(/<\/\s*(p|div|li|h[1-6])\s*>/gi, "\n")
+              .replace(/<[^>]+>/g, " ")
+              .replace(/&nbsp;/gi, " ")
+              .replace(/\s+/g, " ")
+              .trim();
+          const existingCleanFb = sanitizeFeedbackHtml(existing.feedbackHtml || "");
+          const incomingCleanFb = sanitizeFeedbackHtml(feedbackHtml || "");
+          const sameEffectiveFeedback =
+            incomingCleanFb === existingCleanFb ||
+            normPlainText(incomingCleanFb) === normPlainText(existingCleanFb);
+          const sameEffectiveScore =
+            (teacherOverrideScore ?? null) === (existing.teacherOverrideScore ?? null) &&
+            calculatedScore === (existing.calculatedScore ?? 0);
+          const sameEffectiveDecision = decision === (existing.decision || "GRADE");
+          const sameEffectiveCriteria =
+            criteriaGradesJson === (existing.criteriaGradesJson ?? "[]");
+
+          if (
+            sameEffectiveFeedback &&
+            sameEffectiveScore &&
+            sameEffectiveDecision &&
+            sameEffectiveCriteria
+          ) {
+            return {
+              httpStatus: 200,
+              payload: {
+                success: true,
+                preservedPendingVerification: true,
+                data: {
+                  ...existing,
+                  submissionVersionToken: computeSubmissionVersionToken(existing),
+                },
+              },
+            };
+          }
+
+          return {
+            httpStatus: 409,
+            payload: {
               success: false,
-              error: "Điểm chốt Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+              error:
+                "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc (PENDING_VERIFICATION). Vui lòng chạy '🔍 Đối chiếu LMS' trước khi chỉnh sửa để tránh gửi trùng lệnh chấm điểm.",
             },
-            { status: 400 }
-          );
+          };
         }
-        teacherOverrideScore = Math.round(num * 100) / 100;
-      }
-    }
 
-    let existingCriteria: any[] = [];
-    try {
-      const parsed = JSON.parse(existing?.criteriaGradesJson || "[]");
-      existingCriteria = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      existingCriteria = [];
-    }
+        // Per-field sequence check persisted in SQLite metadata (survives route reload & prevents cross-field loss)
+        let nextDraftSeq = (existing as any)?._draftSeq ?? 0;
+        let fieldSeqMap: Record<string, number> = {};
+        try {
+          fieldSeqMap = JSON.parse((existing as any)?._fieldSeqJson || "{}");
+        } catch {
+          fieldSeqMap = {};
+        }
 
-    let criteriaGradesJson = existing?.criteriaGradesJson || "[]";
-    let calculatedScore = existing?.calculatedScore ?? 0;
+        if (typeof body.draftSeq === "number" && Number.isFinite(body.draftSeq)) {
+          const touchedFields: string[] = [];
+          if (Array.isArray(body.criteriaGrades) || typeof body.calculatedScore === "number") {
+            touchedFields.push("criteriaGrades");
+          }
+          if ("teacherOverrideScore" in body) {
+            touchedFields.push("teacherOverrideScore");
+          }
+          if ("decision" in body) {
+            touchedFields.push("decision");
+          }
+          if (typeof body.feedbackHtml === "string") {
+            touchedFields.push("feedbackHtml");
+          }
+          if (touchedFields.length === 0) {
+            touchedFields.push("_default");
+          }
 
-    if (Array.isArray(body.criteriaGrades)) {
-      const isBodyEmpty = body.criteriaGrades.length === 0;
-      const isExistingEmpty = existingCriteria.length === 0;
-      const isExistingManual = isManualTeacherCriteriaArray(existingCriteria);
-      const isBodyManual = isManualTeacherCriteriaArray(body.criteriaGrades);
+          for (const f of touchedFields) {
+            const prevFieldSeq = fieldSeqMap[f] ?? 0;
+            if (body.draftSeq <= prevFieldSeq) {
+              return {
+                httpStatus: 409,
+                payload: {
+                  success: false,
+                  staleIgnored: true,
+                  error:
+                    "[Stale Conflict] Yêu cầu lưu nháp cũ đến sau bản mới hơn đã bị bỏ qua để tránh ghi đè.",
+                },
+              };
+            }
+          }
 
-      if (isBodyEmpty && (isExistingEmpty || isExistingManual)) {
-        // Case A: Allow saving direct manual draft without failing ScoreAuditor
-        criteriaGradesJson = isExistingEmpty ? "[]" : existing?.criteriaGradesJson || "[]";
-        calculatedScore = existing?.calculatedScore ?? 0;
-      } else if (isBodyManual && isExistingManual) {
-        // Case B: Keep/update manual teacher marker cleanly (sync earnedPoints to teacherOverrideScore if provided)
-        const existingMarker = existingCriteria[0];
-        const syncedEarned =
-          typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
-            ? teacherOverrideScore
-            : Number.isFinite(Number(existingMarker?.earnedPoints))
-            ? Number(existingMarker.earnedPoints)
-            : existing?.calculatedScore ?? 0;
-        const updatedMarker = {
-          ...existingMarker,
-          earnedPoints: syncedEarned,
+          for (const f of touchedFields) {
+            fieldSeqMap[f] = body.draftSeq;
+          }
+          nextDraftSeq = Math.max(nextDraftSeq, body.draftSeq);
+        }
+
+        const hasVerifiedFile = Boolean(
+          existing && existing.parseStatus === "PARSED" && String(existing.fileHash || "").trim()
+        );
+        const parseStatus =
+          existing?.parseStatus === "PARSE_ERROR"
+            ? "PARSE_ERROR"
+            : hasVerifiedFile
+            ? "PARSED"
+            : "PENDING";
+
+        let parsedFinalCriteria: any[] = [];
+        try {
+          const p = JSON.parse(criteriaGradesJson || "[]");
+          parsedFinalCriteria = Array.isArray(p) ? p : [];
+        } catch {
+          parsedFinalCriteria = [];
+        }
+        const hasRealAiCriteria =
+          parsedFinalCriteria.length > 0 && !isManualTeacherCriteriaArray(parsedFinalCriteria);
+        const feedbackPlainText = feedbackHtml
+          .replace(/<[^>]+>/g, " ")
+          .replace(/&nbsp;/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const hasCompleteManualDraft =
+          typeof teacherOverrideScore === "number" &&
+          Number.isFinite(teacherOverrideScore) &&
+          feedbackPlainText.length > 0;
+        const wasApprovedOrVerified =
+          existing?.status === "APPROVED" || existing?.status === "VERIFIED";
+
+        const nextStatus: HomeworkSubmissionRecord["status"] = !hasVerifiedFile
+          ? "PENDING"
+          : hasRealAiCriteria || hasCompleteManualDraft || wasApprovedOrVerified
+          ? "WAITING_APPROVAL"
+          : "PENDING";
+
+        const updatedRecord: HomeworkSubmissionRecord = {
+          classId,
+          sessionId,
+          studentId,
+          submissionId,
+          originalFileName: existing?.originalFileName ?? body.originalFileName ?? "",
+          localFilePath: existing?.localFilePath ?? "",
+          fileHash: existing?.fileHash ?? "",
+          parseStatus,
+          parseErrorReason: existing?.parseErrorReason ?? null,
+          criteriaGradesJson,
+          calculatedScore,
+          teacherOverrideScore,
+          decision,
+          feedbackHtml,
+          contentHash: "",
+          status: nextStatus,
+          verifiedAt: null,
+          errorMessage: null,
+          lmsSubmittedCount: existing
+            ? normalizeLmsSubmittedCount(existing.lmsSubmittedCount)
+            : normalizeLmsSubmittedCount(body.lmsSubmittedCount),
+          lmsSubmittedAt: existing
+            ? normalizeLmsSubmittedAt(existing.lmsSubmittedAt)
+            : normalizeLmsSubmittedAt(body.lmsSubmittedAt),
+          lmsAttachmentsFingerprint: existing
+            ? normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint)
+            : normalizeLmsAttachmentsFingerprint(body.lmsAttachmentsFingerprint),
+          lmsSubmissionStatus: existing
+            ? normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus)
+            : normalizeLmsSubmissionStatus(body.lmsSubmissionStatus),
         };
-        criteriaGradesJson = JSON.stringify([updatedMarker]);
-        calculatedScore = syncedEarned;
-      } else {
-        // Case C: Non-empty rubric criteria, or attempt to wipe existing rubric criteria -> strict ScoreAuditor
-        const rubricSource =
-          Array.isArray(body.rubric?.criteria) && body.rubric.criteria.length > 0
-            ? body.rubric.criteria
-            : isExistingManual
-            ? []
-            : existingCriteria;
-        if (rubricSource.length === 0) {
-          return NextResponse.json(
-            {
-              success: false,
-              error:
-                "Không thể cập nhật điểm tiêu chí khi bài nộp chưa có Barem khóa trong cơ sở dữ liệu.",
-            },
-            { status: 400 }
-          );
-        }
-        const lockedCriteria = rubricSource.map((c: any) => ({
-          criterionId: String(c?.criterionId || "").trim(),
-          name: String(c?.criterionName || c?.name || c?.criterionId || "").trim(),
-          maxPoints: Number(c?.maxPoints),
-          description: String(c?.description || ""),
-          expectedSnippetOrConcept: String(c?.expectedSnippetOrConcept || ""),
-        }));
-        const maxSum = lockedCriteria.reduce(
-          (s: number, c: any) => s + (Number.isFinite(c.maxPoints) ? c.maxPoints : 0),
-          0
-        );
-        const auditRes = auditCriterionGrades(body.criteriaGrades, {
-          criteria: lockedCriteria,
-          maxTotalScore: maxSum > 0 ? maxSum : 100,
-        });
-        if (!auditRes.valid) {
-          return NextResponse.json(
-            { success: false, error: auditRes.errors.join(" | ") },
-            { status: 400 }
-          );
-        }
-        criteriaGradesJson = JSON.stringify(auditRes.auditedCriteria);
-        calculatedScore = auditRes.calculatedScore;
-      }
-    } else if (
-      isManualTeacherCriteriaArray(existingCriteria) &&
-      typeof teacherOverrideScore === "number" &&
-      Number.isFinite(teacherOverrideScore)
-    ) {
-      const existingMarker = existingCriteria[0];
-      const updatedMarker = {
-        ...existingMarker,
-        earnedPoints: teacherOverrideScore,
-      };
-      criteriaGradesJson = JSON.stringify([updatedMarker]);
-      calculatedScore = teacherOverrideScore;
-    } else if (typeof body.calculatedScore === "number" && Number.isFinite(body.calculatedScore)) {
-      if (body.calculatedScore < 0 || body.calculatedScore > 100) {
-        return NextResponse.json(
-          { success: false, error: "Điểm số phải nằm trong khoảng 0 - 100." },
-          { status: 400 }
-        );
-      }
-      if (isCheckpointSession && !Number.isInteger(body.calculatedScore)) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: "Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+
+        homeworkSubmissionRepo.upsert({
+          ...updatedRecord,
+          _freshlyReviewed: true,
+          _draftSeq: nextDraftSeq,
+          _fieldSeqJson: JSON.stringify(fieldSeqMap),
+        } as any);
+        const saved = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+
+        return {
+          httpStatus: 200,
+          payload: {
+            success: true,
+            data: saved
+              ? {
+                  ...saved,
+                  submissionVersionToken: computeSubmissionVersionToken(saved),
+                }
+              : saved,
           },
-          { status: 400 }
-        );
-      }
-      calculatedScore = body.calculatedScore;
-    }
+        };
+      })
+      .immediate();
 
-    // Per-field sequence check persisted in SQLite metadata (survives route reload & prevents cross-field loss)
-    let nextDraftSeq = (existing as any)?._draftSeq ?? 0;
-    let fieldSeqMap: Record<string, number> = {};
-    try {
-      fieldSeqMap = JSON.parse((existing as any)?._fieldSeqJson || "{}");
-    } catch {
-      fieldSeqMap = {};
-    }
-
-    if (typeof body.draftSeq === "number" && Number.isFinite(body.draftSeq)) {
-      const touchedFields: string[] = [];
-      if (Array.isArray(body.criteriaGrades) || typeof body.calculatedScore === "number") {
-        touchedFields.push("criteriaGrades");
-      }
-      if ("teacherOverrideScore" in body) {
-        touchedFields.push("teacherOverrideScore");
-      }
-      if ("decision" in body) {
-        touchedFields.push("decision");
-      }
-      if (typeof body.feedbackHtml === "string") {
-        touchedFields.push("feedbackHtml");
-      }
-      if (touchedFields.length === 0) {
-        touchedFields.push("_default");
-      }
-
-      for (const f of touchedFields) {
-        const prevFieldSeq = fieldSeqMap[f] ?? 0;
-        if (body.draftSeq <= prevFieldSeq) {
-          return NextResponse.json(
-            {
-              success: false,
-              staleIgnored: true,
-              error:
-                "[Stale Conflict] Yêu cầu lưu nháp cũ đến sau bản mới hơn đã bị bỏ qua để tránh ghi đè.",
-            },
-            { status: 409 }
-          );
-        }
-      }
-
-      for (const f of touchedFields) {
-        fieldSeqMap[f] = body.draftSeq;
-      }
-      nextDraftSeq = Math.max(nextDraftSeq, body.draftSeq);
-    }
-
-    const decision: "GRADE" | "REDO" =
-      body.decision === "REDO"
-        ? "REDO"
-        : body.decision === "GRADE"
-        ? "GRADE"
-        : existing?.decision || "GRADE";
-
-    const feedbackHtml =
-      typeof body.feedbackHtml === "string"
-        ? sanitizeFeedbackHtml(body.feedbackHtml)
-        : existing?.feedbackHtml ?? "";
-
-    const hasVerifiedFile = Boolean(
-      existing && existing.parseStatus === "PARSED" && String(existing.fileHash || "").trim()
-    );
-    const parseStatus =
-      existing?.parseStatus === "PARSE_ERROR"
-        ? "PARSE_ERROR"
-        : hasVerifiedFile
-        ? "PARSED"
-        : "PENDING";
-
-    let parsedFinalCriteria: any[] = [];
-    try {
-      const p = JSON.parse(criteriaGradesJson || "[]");
-      parsedFinalCriteria = Array.isArray(p) ? p : [];
-    } catch {
-      parsedFinalCriteria = [];
-    }
-    const hasRealAiCriteria =
-      parsedFinalCriteria.length > 0 && !isManualTeacherCriteriaArray(parsedFinalCriteria);
-    const feedbackPlainText = feedbackHtml
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    const hasCompleteManualDraft =
-      typeof teacherOverrideScore === "number" &&
-      Number.isFinite(teacherOverrideScore) &&
-      feedbackPlainText.length > 0;
-    const wasApprovedOrVerified =
-      existing?.status === "APPROVED" || existing?.status === "VERIFIED";
-
-    const nextStatus: HomeworkSubmissionRecord["status"] = !hasVerifiedFile
-      ? "PENDING"
-      : hasRealAiCriteria || hasCompleteManualDraft || wasApprovedOrVerified
-      ? "WAITING_APPROVAL"
-      : "PENDING";
-
-    const updatedRecord: HomeworkSubmissionRecord = {
-      classId,
-      sessionId,
-      studentId,
-      submissionId,
-      originalFileName: existing?.originalFileName ?? body.originalFileName ?? "",
-      localFilePath: existing?.localFilePath ?? "",
-      fileHash: existing?.fileHash ?? "",
-      parseStatus,
-      parseErrorReason: existing?.parseErrorReason ?? null,
-      criteriaGradesJson,
-      calculatedScore,
-      teacherOverrideScore,
-      decision,
-      feedbackHtml,
-      contentHash: "",
-      status: nextStatus,
-      verifiedAt: null,
-      errorMessage: null,
-    };
-
-    homeworkSubmissionRepo.upsert({
-      ...updatedRecord,
-      _freshlyReviewed: true,
-      _draftSeq: nextDraftSeq,
-      _fieldSeqJson: JSON.stringify(fieldSeqMap),
-    } as any);
-    const saved = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-
-    return NextResponse.json({
-      success: true,
-      data: saved,
-    });
+    return NextResponse.json(txResult.payload, { status: txResult.httpStatus });
   } catch (err: any) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },

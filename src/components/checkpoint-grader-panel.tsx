@@ -68,10 +68,22 @@ interface SubmissionItemDto {
   decision: "GRADE" | "REDO";
   feedbackHtml: string;
   contentHash: string;
-  status: "PENDING" | "WAITING_APPROVAL" | "APPROVED" | "SAVING" | "VERIFIED" | "FAILED";
+  status:
+    | "PENDING"
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "SAVING"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED";
   errorMessage: string | null;
   quizScore: number | null;
   lmsCellStatus: string | null;
+  lmsSubmittedCount?: number | null;
+  lmsSubmittedAt?: string | null;
+  lmsAttachmentsFingerprint?: string | null;
+  lmsSubmissionStatus?: string | null;
+  submissionVersionToken?: string;
   taskIndex?: number;
   taskLabel?: string;
   codePreview?: string;
@@ -240,6 +252,7 @@ export default function CheckpointGraderPanel({
   const [isDownloadingAndGrading, setIsDownloadingAndGrading] = useState(false);
   const [isApprovingAll, setIsApprovingAll] = useState(false);
   const [isSavingLms, setIsSavingLms] = useState(false);
+  const [isReverifyingLms, setIsReverifyingLms] = useState(false);
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [singleGradingSubId, setSingleGradingSubId] = useState<string | null>(null);
   const [openingFileSubId, setOpeningFileSubId] = useState<string | null>(null);
@@ -655,6 +668,20 @@ export default function CheckpointGraderPanel({
     }
   };
 
+  const buildSubmissionVersionPayload = (sub: SubmissionItemDto) => ({
+    fileHash: sub.fileHash,
+    ...(sub.submissionVersionToken
+      ? { submissionVersionToken: sub.submissionVersionToken }
+      : {}),
+    ...(sub.lmsSubmittedCount !== undefined
+      ? { lmsSubmittedCount: sub.lmsSubmittedCount }
+      : {}),
+    ...(sub.lmsSubmittedAt !== undefined ? { lmsSubmittedAt: sub.lmsSubmittedAt } : {}),
+    ...(sub.lmsAttachmentsFingerprint !== undefined
+      ? { lmsAttachmentsFingerprint: sub.lmsAttachmentsFingerprint }
+      : {}),
+  });
+
   const saveDraftForSubmission = async (
     sub: SubmissionItemDto,
     nextOverrideRaw?: string,
@@ -662,6 +689,15 @@ export default function CheckpointGraderPanel({
     nextCriteria?: CriterionGradeDto[],
     nextDecisionOverride?: "GRADE" | "REDO"
   ): Promise<SubmissionItemDto | null> => {
+    if (sub.status === "PENDING_VERIFICATION") {
+      setDirtySubIds((prev) => {
+        if (!prev[sub.submissionId]) return prev;
+        const next = { ...prev };
+        delete next[sub.submissionId];
+        return next;
+      });
+      return sub;
+    }
     const existingPending = pendingDraftPromisesRef.current[sub.submissionId];
     const runSave = async (): Promise<SubmissionItemDto | null> => {
       if (existingPending) {
@@ -715,6 +751,7 @@ export default function CheckpointGraderPanel({
         studentId: sub.studentId,
         submissionId: sub.submissionId,
         originalFileName: sub.originalFileName,
+        ...buildSubmissionVersionPayload(sub),
         rubric: rubric || undefined,
         teacherOverrideScore: parsedOverride,
         decision: effectiveDecision,
@@ -836,7 +873,11 @@ export default function CheckpointGraderPanel({
       );
       const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
       const okCount = gradedList.filter(
-        (g) => g.status === "WAITING_APPROVAL" || g.status === "APPROVED" || g.status === "VERIFIED"
+        (g) =>
+          g.status === "WAITING_APPROVAL" ||
+          g.status === "APPROVED" ||
+          g.status === "PENDING_VERIFICATION" ||
+          g.status === "VERIFIED"
       ).length;
       const parseErrCount = gradedList.filter((g) => g.parseStatus === "PARSE_ERROR").length;
       const failedItems = gradedList.filter(
@@ -875,6 +916,13 @@ export default function CheckpointGraderPanel({
   };
 
   const handleApproveSingle = async (sub: SubmissionItemDto) => {
+    if (sub.status === "PENDING_VERIFICATION") {
+      setBanner({
+        type: "info",
+        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+      });
+      return;
+    }
     const scopeAtStart = currentScopeKey;
     const isManualNoAiCriteria =
       sub.criteriaGrades.length === 0 || isManualTeacherCriteria(sub.criteriaGrades);
@@ -963,7 +1011,7 @@ export default function CheckpointGraderPanel({
           lessonKind,
           studentId: latest.studentId,
           submissionId: latest.submissionId,
-          fileHash: latest.fileHash,
+          ...buildSubmissionVersionPayload(latest),
           feedbackHtml: latest.feedbackHtml,
           decision: isCheckpointTarget ? "GRADE" : latest.decision || "GRADE",
           teacherOverrideScore: latest.teacherOverrideScore ?? null,
@@ -1277,6 +1325,7 @@ export default function CheckpointGraderPanel({
           lessonKind,
           submissionId: sub.submissionId,
           studentId: sub.studentId,
+          ...buildSubmissionVersionPayload(sub),
           manualTeacherGradeOnParseError: true,
           teacherOverrideScore: parsedScore,
           feedbackHtml,
@@ -1348,7 +1397,7 @@ export default function CheckpointGraderPanel({
       // Flush any dirty drafts first so reviewed snapshot matches SQLite 100%
       const nextMap = new Map(submissions.map((s) => [s.submissionId, s]));
       for (const s of submissions) {
-        if (s.parseStatus !== "PARSED") continue;
+        if (s.parseStatus !== "PARSED" || s.status === "PENDING_VERIFICATION") continue;
         const curOverride = (overrideEdits[s.submissionId] ?? "").trim();
         const savedOverride =
           typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
@@ -1383,11 +1432,12 @@ export default function CheckpointGraderPanel({
             s.parseStatus === "PARSED" &&
             Boolean(s.fileHash) &&
             s.status !== "APPROVED" &&
-            s.status !== "VERIFIED"
+            s.status !== "VERIFIED" &&
+            s.status !== "PENDING_VERIFICATION"
         )
         .map((s) => ({
           submissionId: s.submissionId,
-          fileHash: s.fileHash,
+          ...buildSubmissionVersionPayload(s),
           feedbackHtml: s.feedbackHtml,
           decision: isCheckpointTarget ? "GRADE" : s.decision || "GRADE",
           teacherOverrideScore: s.teacherOverrideScore ?? null,
@@ -1476,21 +1526,34 @@ export default function CheckpointGraderPanel({
       }
 
       const data = json?.data;
+      const pendingVerifyNum = Number(data?.pendingVerificationCount || 0);
+      const skippedRedoCount = Number(data?.skippedRedoLockedCount || 0);
+      const verifiedNum = Number(data?.verifiedCount || 0);
       if (!res.ok || !json?.success) {
         const firstErr =
+          data?.results?.find((r: any) => !r.success && !r.pendingVerification)?.error ||
           data?.results?.find((r: any) => !r.success)?.error ||
           json?.error ||
           "Một số bài chưa lưu được lên LMS.";
         setBanner({
           type: "error",
-          text: `Đã xác thực VERIFIED ${data?.verifiedCount || 0}/${
+          text: `Đã xác thực VERIFIED ${verifiedNum}/${
             data?.totalCandidates || 0
-          } bài. Chi tiết: ${firstErr}`,
+          } bài${
+            pendingVerifyNum > 0 ? ` (${pendingVerifyNum} bài đang chờ đối chiếu LMS)` : ""
+          }. Chi tiết: ${firstErr}`,
         });
         return;
       }
-      const skippedRedoCount = Number(data?.skippedRedoLockedCount || 0);
-      const verifiedNum = Number(data?.verifiedCount || 0);
+      if (pendingVerifyNum > 0) {
+        setBanner({
+          type: "info",
+          text: `Đã gửi điểm lên LMS${
+            verifiedNum > 0 ? ` (${verifiedNum} bài đã xác thực VERIFIED)` : ""
+          }, còn ${pendingVerifyNum} bài đang chờ đối chiếu nhận xét (⏳ Chờ đối chiếu LMS — đã khóa không gửi trùng). Bấm "🔍 Đối chiếu LMS" để kiểm tra lại chỉ-đọc!`,
+        });
+        return;
+      }
       if (verifiedNum === 0 && skippedRedoCount > 0) {
         setBanner({
           type: "info",
@@ -1520,6 +1583,89 @@ export default function CheckpointGraderPanel({
     }
   };
 
+  const handleReverifyLms = async (singleSubmissionId?: string) => {
+    const scopeAtStart = currentScopeKey;
+    if (singleSubmissionId) {
+      setBusySubId(singleSubmissionId);
+    } else {
+      setIsReverifyingLms(true);
+    }
+    setBanner({
+      type: "info",
+      text: "Đang đối chiếu chỉ-đọc (read-only) trạng thái, điểm và nhận xét trên MindX LMS (0 lệnh ghi trùng)...",
+    });
+    try {
+      const res = await fetch("/api/homework-grader/save-lms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          classId: normalizedClass,
+          classCode: normalizedClass,
+          sessionId,
+          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+          lessonKind,
+          submissionId: singleSubmissionId,
+          verifyOnly: true,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (activeScopeRef.current !== scopeAtStart) return;
+      await loadPanelData(
+        normalizedClass,
+        lessonKind,
+        stage,
+        homeworkSessionNumber,
+        homeworkLessonId
+      );
+      onGradesSaved?.();
+      if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(
+          new CustomEvent("mindx:report-card-refresh", { detail: { classId: normalizedClass } })
+        );
+      }
+
+      const data = json?.data;
+      const verifiedNum = Number(data?.verifiedCount || 0);
+      const pendingVerifyNum = Number(data?.pendingVerificationCount || 0);
+      if (!res.ok || !json?.success) {
+        const firstErr =
+          data?.results?.find((r: any) => !r.success && !r.pendingVerification)?.error ||
+          json?.error ||
+          "Đối chiếu chỉ-đọc trên LMS phát hiện sai lệch hoặc lỗi kết nối.";
+        setBanner({
+          type: "error",
+          text: `Đối chiếu LMS: xác nhận ${verifiedNum} bài. Chi tiết: ${firstErr}`,
+        });
+        return;
+      }
+      if (pendingVerifyNum > 0) {
+        setBanner({
+          type: "info",
+          text: `Đối chiếu chỉ-đọc hoàn tất${
+            verifiedNum > 0 ? ` (xác nhận ${verifiedNum} bài VERIFIED)` : ""
+          }, còn ${pendingVerifyNum} bài chưa đọc lại được nhận xét từ LMS — vẫn giữ khóa an toàn không gửi trùng.`,
+        });
+        return;
+      }
+      setBanner({
+        type: "success",
+        text: `Đã đối chiếu chỉ-đọc thành công ${verifiedNum} bài trên MindX LMS (✓ Đã lưu LMS, 0 lệnh ghi trùng)!`,
+      });
+    } catch (err: any) {
+      if (activeScopeRef.current === scopeAtStart) {
+        setBanner({
+          type: "error",
+          text: err?.message || "Lỗi kết nối khi đối chiếu chỉ-đọc trên LMS.",
+        });
+      }
+    } finally {
+      if (activeScopeRef.current === scopeAtStart) {
+        setBusySubId(null);
+        setIsReverifyingLms(false);
+      }
+    }
+  };
+
   const anyBusy =
     isLoadingData ||
     isGeneratingRubric ||
@@ -1527,6 +1673,7 @@ export default function CheckpointGraderPanel({
     isDownloadingAndGrading ||
     isApprovingAll ||
     isSavingLms ||
+    isReverifyingLms ||
     Boolean(busySubId) ||
     Boolean(singleGradingSubId) ||
     Boolean(openingFileSubId) ||
@@ -1545,6 +1692,9 @@ export default function CheckpointGraderPanel({
   ).length;
   const retryableFailedCount = submissions.filter(
     (s) => s.status === "FAILED" && Boolean(s.contentHash) && !isSubRedoLockedForGrade(s)
+  ).length;
+  const pendingVerificationCount = submissions.filter(
+    (s) => s.status === "PENDING_VERIFICATION"
   ).length;
   const pushableLmsCount = approvedCount + retryableFailedCount;
   const verifiedCount = submissions.filter((s) => s.status === "VERIFIED").length;
@@ -2016,6 +2166,14 @@ export default function CheckpointGraderPanel({
                   <span className="px-2.5 py-1 rounded-lg mindx-badge-blue">
                     Chờ duyệt: {waitingCount} • Đã duyệt: {approvedCount}
                   </span>
+                  {pendingVerificationCount > 0 && (
+                    <span
+                      data-testid="cp-pending-verification-count"
+                      className="px-2.5 py-1 rounded-lg mindx-badge-amber"
+                    >
+                      ⏳ Chờ đối chiếu LMS: {pendingVerificationCount}
+                    </span>
+                  )}
                   <span className="px-2.5 py-1 rounded-lg mindx-badge-emerald">
                     Đã lưu LMS: {verifiedCount}
                   </span>
@@ -2091,6 +2249,24 @@ export default function CheckpointGraderPanel({
                     <span>2. Duyệt tất cả hợp lệ</span>
                   </button>
 
+                  {pendingVerificationCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="cp-reverify-lms-btn"
+                      disabled={anyBusy}
+                      onClick={() => void handleReverifyLms()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white shadow cursor-pointer mindx-dark-keep"
+                      title="Đối chiếu chỉ-đọc lại điểm & nhận xét trên LMS (tuyệt đối không gửi lại lệnh chấm điểm)"
+                    >
+                      {isReverifyingLms ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>🔍 Đối chiếu LMS ({pendingVerificationCount})</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     data-testid="cp-save-lms-btn"
@@ -2127,18 +2303,22 @@ export default function CheckpointGraderPanel({
                       {submissions.map((sub) => {
                         const isExpanded = Boolean(expandedSubIds[sub.submissionId]);
                         const isParseErr = sub.parseStatus === "PARSE_ERROR";
+                        const isPendingVerification = sub.status === "PENDING_VERIFICATION";
                         const isManualParseErrApproved =
                           isParseErr &&
                           (sub.status === "APPROVED" ||
+                            sub.status === "PENDING_VERIFICATION" ||
                             sub.status === "VERIFIED" ||
                             (sub.status === "FAILED" && Boolean(sub.contentHash)));
                         const canPushToLms =
                           sub.status === "APPROVED" ||
                           (sub.status === "FAILED" && Boolean(sub.contentHash));
-                        const canGradeSingle = !(
-                          isParseErr &&
-                          (sub.status === "APPROVED" || sub.status === "VERIFIED")
-                        );
+                        const canGradeSingle =
+                          !isPendingVerification &&
+                          !(
+                            isParseErr &&
+                            (sub.status === "APPROVED" || sub.status === "VERIFIED")
+                          );
                         const isRowBusy = busySubId === sub.submissionId;
                         const isRowSingleGrading = singleGradingSubId === sub.submissionId;
                         const isRowOpeningFile = openingFileSubId === sub.submissionId;
@@ -2271,6 +2451,7 @@ export default function CheckpointGraderPanel({
                                       max={100}
                                       step={1}
                                       data-testid={`cp-score-input-${sub.submissionId}`}
+                                      disabled={anyBusy || isPendingVerification}
                                       placeholder={
                                         hasAiCriteria
                                           ? `AI: ${Math.round(sub.calculatedScore || 0)}`
@@ -2278,6 +2459,7 @@ export default function CheckpointGraderPanel({
                                       }
                                       value={overrideEdits[sub.submissionId] ?? ""}
                                       onChange={(e) => {
+                                        if (isPendingVerification) return;
                                         const val = e.target.value;
                                         setOverrideEdits((prev) => ({
                                           ...prev,
@@ -2290,6 +2472,7 @@ export default function CheckpointGraderPanel({
                                       }}
                                       onBlur={() => {
                                         if (
+                                          !isPendingVerification &&
                                           dirtySubIds[sub.submissionId] &&
                                           sub.parseStatus === "PARSED" &&
                                           !suppressBlurSaveRef.current[sub.submissionId] &&
@@ -2298,9 +2481,11 @@ export default function CheckpointGraderPanel({
                                           void saveDraftForSubmission(sub);
                                         }
                                       }}
-                                      className="w-24 px-2 py-1 rounded text-center text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                                      className="w-24 px-2 py-1 rounded text-center text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                                       title={
-                                        hasAiCriteria
+                                        isPendingVerification
+                                          ? "Đang khóa để chờ đối chiếu chỉ-đọc trên LMS — bấm '🔍 Đối chiếu LMS' để hoàn tất xác thực."
+                                          : hasAiCriteria
                                           ? "Nhập số nguyên 0..100 nếu muốn chốt điểm khác AI (để trống = lấy tổng điểm tiêu chí)"
                                           : "Nhập điểm nguyên 0..100 để chấm tay trực tiếp rồi bấm Duyệt"
                                       }
@@ -2309,9 +2494,10 @@ export default function CheckpointGraderPanel({
                                       <select
                                         aria-label={`Quyết định chấm của ${sub.fullName}`}
                                         data-testid={`hw-decision-select-${sub.submissionId}`}
-                                        disabled={anyBusy}
+                                        disabled={anyBusy || isPendingVerification}
                                         value={decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE"}
                                         onChange={(e) => {
+                                          if (isPendingVerification) return;
                                           const nextDec =
                                             e.target.value === "REDO" ? "REDO" : "GRADE";
                                           setDecisionEdits((prev) => ({
@@ -2326,7 +2512,7 @@ export default function CheckpointGraderPanel({
                                             nextDec
                                           );
                                         }}
-                                        className="w-28 px-1.5 py-0.5 rounded text-[11px] font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 cursor-pointer"
+                                        className="w-28 px-1.5 py-0.5 rounded text-[11px] font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 cursor-pointer disabled:opacity-60"
                                       >
                                         <option value="GRADE">Chấm điểm</option>
                                         <option value="REDO">Làm lại</option>
@@ -2353,8 +2539,10 @@ export default function CheckpointGraderPanel({
                                     <textarea
                                       rows={2}
                                       data-testid={`cp-feedback-input-${sub.submissionId}`}
+                                      disabled={anyBusy || isPendingVerification}
                                       value={noteEdits[sub.submissionId] ?? ""}
                                       onChange={(e) => {
+                                        if (isPendingVerification) return;
                                         const val = e.target.value;
                                         setNoteEdits((prev) => ({
                                           ...prev,
@@ -2367,6 +2555,7 @@ export default function CheckpointGraderPanel({
                                       }}
                                       onBlur={() => {
                                         if (
+                                          !isPendingVerification &&
                                           dirtySubIds[sub.submissionId] &&
                                           sub.parseStatus === "PARSED" &&
                                           !suppressBlurSaveRef.current[sub.submissionId] &&
@@ -2380,8 +2569,25 @@ export default function CheckpointGraderPanel({
                                           ? "Nhập nhận xét Checkpoint..."
                                           : "Nhập nhận xét BTVN..."
                                       }
-                                      className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                                      title={
+                                        isPendingVerification
+                                          ? "Đang khóa nhận xét để chờ đối chiếu chỉ-đọc trên LMS — bấm '🔍 Đối chiếu LMS' để hoàn tất xác thực."
+                                          : undefined
+                                      }
+                                      className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                                     />
+                                    {isPendingVerification && (
+                                      <div
+                                        data-testid={`cp-row-pending-verify-note-${sub.submissionId}`}
+                                        className="mt-1 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 mindx-badge-amber"
+                                        title={sub.errorMessage || undefined}
+                                      >
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        <span>
+                                          Đã gửi điểm lên LMS, đang khóa chống gửi trùng — bấm &quot;🔍 Đối chiếu LMS&quot; để xác thực chỉ-đọc.
+                                        </span>
+                                      </div>
+                                    )}
                                     {isRedoLockedGrade && (
                                       <div
                                         data-testid={`cp-row-redo-lock-note-${sub.submissionId}`}
@@ -2413,6 +2619,17 @@ export default function CheckpointGraderPanel({
                                   {sub.status === "VERIFIED" ? (
                                     <span className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-emerald">
                                       ✓ Đã lưu LMS
+                                    </span>
+                                  ) : isPendingVerification ? (
+                                    <span
+                                      data-testid={`cp-row-pending-verify-badge-${sub.submissionId}`}
+                                      className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-amber"
+                                      title={
+                                        sub.errorMessage ||
+                                        "Đã gửi điểm lên LMS, đang chờ xác thực chỉ-đọc (0 lệnh ghi trùng)."
+                                      }
+                                    >
+                                      ⏳ Chờ đối chiếu LMS
                                     </span>
                                   ) : isRedoLockedGrade ? (
                                     <span
@@ -2482,21 +2699,35 @@ export default function CheckpointGraderPanel({
                                       {isRowSingleGrading ? "Đang chấm..." : "⚡ Chấm riêng"}
                                     </button>
                                   )}
-                                  {!isParseErr && sub.parseStatus === "PARSED" && (
+                                  {!isParseErr &&
+                                    sub.parseStatus === "PARSED" &&
+                                    !isPendingVerification && (
+                                      <button
+                                        type="button"
+                                        data-testid={`cp-approve-single-btn-${sub.submissionId}`}
+                                        disabled={anyBusy}
+                                        onMouseDown={() => {
+                                          suppressBlurSaveRef.current[sub.submissionId] = true;
+                                          setTimeout(() => {
+                                            delete suppressBlurSaveRef.current[sub.submissionId];
+                                          }, 600);
+                                        }}
+                                        onClick={() => void handleApproveSingle(sub)}
+                                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 cursor-pointer"
+                                      >
+                                        {isRowBusy && !isRowSingleGrading ? "..." : "Duyệt"}
+                                      </button>
+                                    )}
+                                  {isPendingVerification && (
                                     <button
                                       type="button"
-                                      data-testid={`cp-approve-single-btn-${sub.submissionId}`}
+                                      data-testid={`cp-reverify-single-lms-btn-${sub.studentId}`}
                                       disabled={anyBusy}
-                                      onMouseDown={() => {
-                                        suppressBlurSaveRef.current[sub.submissionId] = true;
-                                        setTimeout(() => {
-                                          delete suppressBlurSaveRef.current[sub.submissionId];
-                                        }, 600);
-                                      }}
-                                      onClick={() => void handleApproveSingle(sub)}
-                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 cursor-pointer"
+                                      onClick={() => void handleReverifyLms(sub.submissionId)}
+                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white cursor-pointer mindx-dark-keep whitespace-nowrap"
+                                      title="Kiểm tra chỉ-đọc trên MindX LMS để xác nhận VERIFIED (không gửi lại điểm)"
                                     >
-                                      {isRowBusy && !isRowSingleGrading ? "..." : "Duyệt"}
+                                      {isRowBusy ? "..." : "🔍 Đối chiếu LMS"}
                                     </button>
                                   )}
                                   {canPushToLms && (
@@ -2567,6 +2798,7 @@ export default function CheckpointGraderPanel({
                                           max={100}
                                           step={1}
                                           data-testid={`cp-manual-score-input-${sub.studentId}`}
+                                          disabled={anyBusy || isPendingVerification}
                                           value={overrideEdits[sub.submissionId] ?? ""}
                                           onChange={(e) => {
                                             const val = e.target.value;
@@ -2591,6 +2823,7 @@ export default function CheckpointGraderPanel({
                                           id={`cp-manual-feedback-${sub.studentId}`}
                                           rows={2}
                                           data-testid={`cp-manual-feedback-input-${sub.studentId}`}
+                                          disabled={anyBusy || isPendingVerification}
                                           value={noteEdits[sub.submissionId] ?? ""}
                                           onChange={(e) => {
                                             const val = e.target.value;
@@ -2608,7 +2841,7 @@ export default function CheckpointGraderPanel({
                                         <button
                                           type="button"
                                           data-testid={`cp-approve-manual-parse-err-btn-${sub.studentId}`}
-                                          disabled={anyBusy}
+                                          disabled={anyBusy || isPendingVerification}
                                           onClick={() => void handleApproveManualParseError(sub)}
                                           className="neo-btn-yellow w-full md:w-auto px-3 py-2 rounded-xl text-xs font-black disabled:opacity-45 cursor-pointer whitespace-nowrap"
                                         >

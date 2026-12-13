@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { type SpckSessionSlotNumber } from "@/lib/db/sqlite";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 function resolveSessionSlot(raw: unknown): SpckSessionSlotNumber {
   const num = Number(raw);

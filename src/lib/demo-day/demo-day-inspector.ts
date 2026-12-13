@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getClassDemoSheetMeta } from "@/app/api/spck/list/route";
+import { getClassDemoSheetMeta } from "@/lib/spck/spck-list-helpers";
 import { isSyntheticClassCode, listStudents, queryClassDirectory } from "../classes/class-directory";
 import { getSubstituteClassMeta } from "../classes/substitute-classes";
 import {
@@ -120,6 +120,7 @@ export interface InternalStudentDemoTarget {
   hasPyFiles: boolean;
   scannedZipRelPaths: string[];
   needsZipUnpack: boolean;
+  primaryGameMakerRelPath?: string;
   item: DemoDayStudentItem;
 }
 
@@ -706,6 +707,7 @@ async function resolveProductsForStudent(params: {
 }): Promise<{
   product: DemoProductSource;
   localFallbackProduct?: DemoProductSource;
+  primaryGameMakerRelPath?: string;
   hasLocalGameMakerWasmCache: boolean;
   needsZipUnpack: boolean;
   entryOptions: DemoEntryOption[];
@@ -755,6 +757,17 @@ async function resolveProductsForStudent(params: {
       a.relPath.localeCompare(b.relPath, "en", { numeric: true })
   );
 
+  // Lock the canonical primary GameMaker source FIRST (honoring an explicit teacher
+  // `.yyp`/`.yyz` override if present, otherwise `allGmFiles[0]`). NEVER let a warm WASM
+  // cache on a backup/lower-priority file hijack the primary source or local fallback.
+  const normOverrideProductRel = override?.productRelPath
+    ? override.productRelPath.replace(/\\/g, "/")
+    : "";
+  const explicitOverrideGmFile = normOverrideProductRel
+    ? allGmFiles.find((f) => f.relPath === normOverrideProductRel)
+    : undefined;
+  const primaryGmFile = explicitOverrideGmFile || allGmFiles[0];
+
   // Pre-check cached local GameMaker WASM builds (fast sync <2ms per file)
   const cachedWasmPreviewByRelPath = new Map<string, string>();
   if (studentRootDir) {
@@ -776,7 +789,9 @@ async function resolveProductsForStudent(params: {
       }
     }
   }
-  const hasLocalGameMakerWasmCache = cachedWasmPreviewByRelPath.size > 0;
+  const hasLocalGameMakerWasmCache = Boolean(
+    primaryGmFile && cachedWasmPreviewByRelPath.has(primaryGmFile.relPath)
+  );
 
   // Collect GX.games live URLs (from upload.gxGamesGameId + mergedLinks)
   const gxUrls: string[] = [];
@@ -1064,6 +1079,7 @@ async function resolveProductsForStudent(params: {
   if (!selectedOpt) {
     return {
       product: { kind: "MISSING", label: "Chưa có sản phẩm" },
+      ...(primaryGmFile ? { primaryGameMakerRelPath: primaryGmFile.relPath } : {}),
       hasLocalGameMakerWasmCache,
       needsZipUnpack,
       entryOptions: options,
@@ -1110,23 +1126,22 @@ async function resolveProductsForStudent(params: {
         label: f.relPath,
         relPath: f.relPath,
       };
-    } else {
-      const cachedGmFile = allGmFiles.find((f) =>
-        cachedWasmPreviewByRelPath.has(f.relPath)
-      );
-      if (cachedGmFile) {
+    } else if (primaryGmFile) {
+      // ONLY use WASM cache if it belongs to the locked `primaryGmFile`;
+      // NEVER fall back to a cached backup/draft or lower-priority archive.
+      const primaryWasmPreview = cachedWasmPreviewByRelPath.get(primaryGmFile.relPath);
+      if (primaryWasmPreview) {
         localFallbackProduct = {
           kind: "GAMEMAKER_LOCAL_WASM",
-          label: cachedGmFile.relPath,
-          relPath: cachedGmFile.relPath,
-          previewUrl: cachedWasmPreviewByRelPath.get(cachedGmFile.relPath),
+          label: primaryGmFile.relPath,
+          relPath: primaryGmFile.relPath,
+          previewUrl: primaryWasmPreview,
         };
-      } else if (allGmFiles.length > 0) {
-        const f = allGmFiles[0];
+      } else {
         localFallbackProduct = {
-          kind: f.kind === "yyz" ? "GAMEMAKER_YYZ" : "GAMEMAKER_YYP",
-          label: f.relPath,
-          relPath: f.relPath,
+          kind: primaryGmFile.kind === "yyz" ? "GAMEMAKER_YYZ" : "GAMEMAKER_YYP",
+          label: primaryGmFile.relPath,
+          relPath: primaryGmFile.relPath,
         };
       }
     }
@@ -1164,6 +1179,7 @@ async function resolveProductsForStudent(params: {
   return {
     product,
     ...(localFallbackProduct ? { localFallbackProduct } : {}),
+    ...(primaryGmFile ? { primaryGameMakerRelPath: primaryGmFile.relPath } : {}),
     hasLocalGameMakerWasmCache,
     needsZipUnpack,
     entryOptions: options,
@@ -1342,6 +1358,7 @@ async function buildInspectedStudentsForClass(
     const {
       product,
       localFallbackProduct,
+      primaryGameMakerRelPath,
       hasLocalGameMakerWasmCache,
       needsZipUnpack,
       entryOptions,
@@ -1397,6 +1414,7 @@ async function buildInspectedStudentsForClass(
       hasPyFiles: scanned.pyFiles.length > 0,
       scannedZipRelPaths: scanned.zipFiles.map((z) => z.relPath),
       needsZipUnpack,
+      ...(primaryGameMakerRelPath ? { primaryGameMakerRelPath } : {}),
       item: {
         studentId: stu.studentId,
         fullName: stu.fullName,

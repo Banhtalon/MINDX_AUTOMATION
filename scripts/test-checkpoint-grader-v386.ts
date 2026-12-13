@@ -56,6 +56,7 @@ async function main() {
     scoreMatrixRepo,
     homeworkSubmissionRepo,
     computeHomeworkContentHash,
+    computeLmsAttachmentsFingerprint,
   } = await import("../src/lib/db/sqlite");
   const {
     isDedicatedCheckpointColumn,
@@ -91,6 +92,10 @@ async function main() {
     "../src/app/api/homework-grader/save-lms/route"
   );
   const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
+  const {
+    setLmsBootstrapHandlerForTest,
+    setLmsHttpTransportForTest,
+  } = await import("../src/lib/lms/lms-http-client");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
   const { authService } = await import("../src/lib/playwright/auth");
   const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
@@ -842,9 +847,64 @@ async function main() {
         status: "APPROVED" as const,
         verifiedAt: null,
         errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([
+          "lms/1795323429624-CSA04_thien_Checkpoint1.ipynb",
+        ]),
+        lmsSubmissionStatus: "SUBMITTED",
       };
       draftRec.contentHash = computeHomeworkContentHash(draftRec);
       homeworkSubmissionRepo.upsert(draftRec);
+
+      setLmsBootstrapHandlerForTest(async () => ({
+        role: "TEACHER",
+        username: "teacher@mindx.edu.vn",
+        email: "teacher@mindx.edu.vn",
+        userId: "teacher-uid-cpg05",
+        firebaseApiKey: "test-key",
+        idToken: "mock-id-token-cpg05",
+        refreshToken: "mock-refresh-cpg05",
+        expiresAtMs: Date.now() + 3600 * 1000,
+        updatedAt: new Date().toISOString(),
+      }));
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = body ? JSON.parse(String(body)) : {};
+        if (parsed.operationName === "FindStudentSubmissionByClass") {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [{ id: simLessonId, name: "CP1", type: "CHECKPOINT", isActive: true, displayOrder: 5 }],
+                    students: [{ id: simStuId, studentUid: simUid, displayName: "Trần Hoàng Thiên" }],
+                    submissions: [
+                      {
+                        id: simSubId,
+                        classId: "a50974d277215cf5af3499fc",
+                        lessonId: simLessonId,
+                        studentUid: simUid,
+                        status: "SUBMITTED",
+                        score: null,
+                        note: "",
+                        submittedCount: 1,
+                        submittedAt: "2026-12-08T08:00:00.000Z",
+                        content: {
+                          attachments: ["lms/1795323429624-CSA04_thien_Checkpoint1.ipynb"],
+                        },
+                      },
+                    ],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return { status: 404, headers: {}, body: Buffer.alloc(0) };
+      });
 
       await page.goto("https://lms.mindx.edu.vn/admin/classes");
       await page.setContent(`
@@ -981,6 +1041,7 @@ async function main() {
         classCode: simClass,
         sessionId: simSession,
         lessonId: simLessonId,
+        forcePlaywright: true,
       });
 
       assert.equal(gradeRes.failedCount, 0, `Lỗi không mong đợi: ${JSON.stringify(gradeRes.results)}`);
@@ -998,6 +1059,8 @@ async function main() {
       await ctx.close();
       console.log("  -> PASS [CPG-05].");
     } finally {
+      setLmsBootstrapHandlerForTest(null);
+      setLmsHttpTransportForTest(null);
       bm.getPage = origGetPage;
       authService.ensureAuthenticated = origEnsureAuth;
       LmsHelpers.openClassDrawer = origOpenDrawer;

@@ -163,7 +163,13 @@ export interface HomeworkGradeItemResult {
   fullName: string;
   parseStatus: "PARSED" | "PARSE_ERROR";
   parseErrorReason?: string | null;
-  status: "WAITING_APPROVAL" | "APPROVED" | "VERIFIED" | "FAILED" | "PENDING";
+  status:
+    | "WAITING_APPROVAL"
+    | "APPROVED"
+    | "PENDING_VERIFICATION"
+    | "VERIFIED"
+    | "FAILED"
+    | "PENDING";
   decision: "GRADE" | "REDO";
   calculatedScore: number;
   maxTotalScore: number;
@@ -562,8 +568,12 @@ export class HomeworkAiGrader {
         );
       }
 
-      // Protect already APPROVED or VERIFIED records from being overwritten by AI re-runs
-      if (existingDb.status === "APPROVED" || existingDb.status === "VERIFIED") {
+      // Protect already APPROVED, VERIFIED, or PENDING_VERIFICATION records from being overwritten by AI re-runs
+      if (
+        existingDb.status === "APPROVED" ||
+        existingDb.status === "VERIFIED" ||
+        existingDb.status === "PENDING_VERIFICATION"
+      ) {
         let existingCriteria: CriterionGradeItem[] = [];
         try {
           existingCriteria = JSON.parse(existingDb.criteriaGradesJson || "[]");
@@ -943,6 +953,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
         ? !latestDb ||
           latestDb.status === "APPROVED" ||
           latestDb.status === "VERIFIED" ||
+          latestDb.status === "PENDING_VERIFICATION" ||
           (latestDb.status ?? "") !== preSnapshot.status ||
           (latestDb.contentHash ?? "") !== preSnapshot.contentHash ||
           (latestDb.feedbackHtml ?? "") !== preSnapshot.feedbackHtml ||
@@ -991,6 +1002,7 @@ Trả về duy nhất 1 JSON object theo đúng cấu trúc sau (BẮT BUỘC c�
       if (
         existingDb.status === "APPROVED" ||
         existingDb.status === "VERIFIED" ||
+        existingDb.status === "PENDING_VERIFICATION" ||
         existingDb.status === "WAITING_APPROVAL"
       ) {
         return;

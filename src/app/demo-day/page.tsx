@@ -133,9 +133,20 @@ export default function DemoDayPage() {
   const saveSeqRef = useRef(0);
   const launchSeqRef = useRef(0);
   const activeClassIdRef = useRef<string>("");
+  const dataRef = useRef<DemoDayClassStateResponse | null>(null);
   const lastPortalSubSigRef = useRef<string>("");
   const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+
+  const restoreDisplayedClassRef = useCallback(() => {
+    activeClassIdRef.current = String(dataRef.current?.classId || "")
+      .trim()
+      .toUpperCase();
+  }, []);
 
   const clearStatusPill = useCallback(() => {
     if (pillTimerRef.current) {
@@ -174,6 +185,9 @@ export default function DemoDayPage() {
       allowSyncOnNotFound = false
     ) => {
       const reqId = ++loadSeqRef.current;
+      const normalizedReq = String(requestedClassId || "")
+        .trim()
+        .toUpperCase();
       setIsLoading(true);
       setErrorBanner(null);
       try {
@@ -183,10 +197,7 @@ export default function DemoDayPage() {
         const res = await fetch(
           querySuffix ? `/api/demo-day/state?${querySuffix}` : "/api/demo-day/state"
         );
-        const json = await res.json();
-        const normalizedReq = String(requestedClassId || "")
-          .trim()
-          .toUpperCase();
+        const json = await res.json().catch(() => null);
         if (
           reqId !== loadSeqRef.current ||
           (normalizedReq &&
@@ -220,6 +231,7 @@ export default function DemoDayPage() {
               await loadState(normalizedReq, false, false);
               return;
             }
+            restoreDisplayedClassRef();
             setErrorBanner(
               syncJson?.error ||
                 json?.error ||
@@ -241,10 +253,22 @@ export default function DemoDayPage() {
           return;
         }
         if (!res.ok || !json?.success || !json?.data) {
-          setErrorBanner(json?.error || "Không thể tải dữ liệu lớp Thi Demo.");
+          restoreDisplayedClassRef();
+          const rawErr =
+            json?.error ||
+            (res.status >= 500
+              ? `Máy chủ lỗi (HTTP ${res.status}) khi tải dữ liệu lớp Thi Demo.`
+              : "Không thể tải dữ liệu lớp Thi Demo.");
+          const errStr = String(rawErr);
+          setErrorBanner(
+            normalizedReq && !errStr.toUpperCase().includes(normalizedReq)
+              ? `Không thể chuyển sang lớp ${normalizedReq}: ${errStr}`
+              : errStr
+          );
           return;
         }
         const loadedData = json.data as DemoDayClassStateResponse;
+        dataRef.current = loadedData;
         setData(loadedData);
         const resolvedCode = String(loadedData.classId || "")
           .trim()
@@ -302,8 +326,13 @@ export default function DemoDayPage() {
         }
       } catch (err: unknown) {
         if (reqId !== loadSeqRef.current) return;
+        restoreDisplayedClassRef();
+        const errMsg =
+          err instanceof Error ? err.message : "Lỗi kết nối máy chủ.";
         setErrorBanner(
-          err instanceof Error ? err.message : "Lỗi kết nối máy chủ."
+          normalizedReq && !errMsg.toUpperCase().includes(normalizedReq)
+            ? `Không thể chuyển sang lớp ${normalizedReq}: ${errMsg}`
+            : errMsg
         );
       } finally {
         if (reqId === loadSeqRef.current) {
@@ -311,7 +340,7 @@ export default function DemoDayPage() {
         }
       }
     },
-    [showPill]
+    [restoreDisplayedClassRef, showPill]
   );
 
   useEffect(() => {
@@ -366,7 +395,9 @@ export default function DemoDayPage() {
         const json = await res.json().catch(() => null);
         if (!isStillCurrent()) return false;
         if (json?.data) {
-          setData(json.data as DemoDayClassStateResponse);
+          const savedData = json.data as DemoDayClassStateResponse;
+          dataRef.current = savedData;
+          setData(savedData);
         }
         if (res.status === 409 || json?.staleIgnored) {
           showPill("⚠️ Đã tải lại thứ tự mới", "warning");
@@ -1069,7 +1100,9 @@ export default function DemoDayPage() {
             .trim()
             .toUpperCase();
           if (!returnedClassId || returnedClassId === targetClassId) {
-            setData(json.updatedState as DemoDayClassStateResponse);
+            const nextState = json.updatedState as DemoDayClassStateResponse;
+            dataRef.current = nextState;
+            setData(nextState);
           }
         }
         if (!res.ok || !json?.success) {

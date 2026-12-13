@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { assertClassHasSpckSession } from "@/lib/db/sqlite";
 import { importYoutubeProductsForClass } from "@/lib/local-files/spck-youtube-import";
 import { validateLocalRequest } from "@/lib/security/local-guard";
-import { buildEnrichedClassSpckRecords } from "../list/route";
+import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
 
 /**
  * POST /api/spck/import-youtube

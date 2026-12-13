@@ -1434,6 +1434,171 @@ export interface HomeworkSubmissionRecord {
   lmsSubmissionStatus?: string | null;
 }
 
+export function hasVerifiableLmsVersionMeta(
+  record:
+    | {
+        lmsSubmittedCount?: number | null;
+        lmsSubmittedAt?: string | null;
+        lmsAttachmentsFingerprint?: string | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!record) return false;
+  return (
+    normalizeLmsSubmittedCount(record.lmsSubmittedCount) !== null ||
+    normalizeLmsSubmittedAt(record.lmsSubmittedAt) !== null ||
+    normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint) !== null
+  );
+}
+
+/**
+ * Canonical deterministic version token for a downloaded/persisted homework submission.
+ * Deliberately excludes mutable post-write `lmsSubmissionStatus` (`SUBMITTED -> MARKED`)
+ * so grading the exact same submission does not invalidate its version token.
+ */
+export function computeSubmissionVersionToken(record: {
+  fileHash?: string | null;
+  lmsSubmittedCount?: number | null;
+  lmsSubmittedAt?: string | null;
+  lmsAttachmentsFingerprint?: string | null;
+}): string {
+  const canonical = JSON.stringify({
+    fileHash: String(record.fileHash ?? "").trim(),
+    lmsSubmittedCount: normalizeLmsSubmittedCount(record.lmsSubmittedCount),
+    lmsSubmittedAt: normalizeLmsSubmittedAt(record.lmsSubmittedAt) ?? "",
+    lmsAttachmentsFingerprint:
+      normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint) ?? "",
+  });
+  return calculateSha256(canonical);
+}
+
+/**
+ * Returns true ONLY for status transitions that indicate a student resubmission
+ * (e.g. SUBMITTED -> RE_SUBMITTED, MARKED/REDO -> SUBMITTED/RE_SUBMITTED).
+ * NEVER treats normal post-write grading transitions (SUBMITTED -> MARKED, RE_SUBMITTED -> MARKED)
+ * as a resubmission.
+ */
+export function isResubmissionStatusTransition(prevRaw: unknown, nextRaw: unknown): boolean {
+  const prev = normalizeLmsSubmissionStatus(prevRaw);
+  const next = normalizeLmsSubmissionStatus(nextRaw);
+  if (!prev || !next || prev === next) return false;
+  if (prev !== "RE_SUBMITTED" && next === "RE_SUBMITTED") return true;
+  if (
+    (prev === "REDO" || prev === "MARKED") &&
+    (next === "SUBMITTED" || next === "RE_SUBMITTED")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates that a client payload (from Save Draft or Approve) matches the current
+ * SQLite submission version (`fileHash`, `lmsSubmittedCount`, `lmsSubmittedAt`,
+ * `lmsAttachmentsFingerprint`, and canonical `submissionVersionToken`).
+ * Fails closed (`[Stale Conflict]`) if any field mismatches OR if the DB row is versioned
+ * and the client omitted version verification fields (stale tab / versionless write).
+ */
+export function checkClientSubmissionVersionConflict(
+  existing: Pick<
+    HomeworkSubmissionRecord,
+    | "fileHash"
+    | "lmsSubmittedCount"
+    | "lmsSubmittedAt"
+    | "lmsAttachmentsFingerprint"
+    | "lmsSubmissionStatus"
+  >,
+  clientPayload: Record<string, any> | null | undefined
+): string | null {
+  const dbFileHash = String(existing.fileHash ?? "").trim();
+  const dbCount = normalizeLmsSubmittedCount(existing.lmsSubmittedCount);
+  const dbAt = normalizeLmsSubmittedAt(existing.lmsSubmittedAt);
+  const dbFp = normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint);
+  const dbHasLmsVersion = dbCount !== null || dbAt !== null || dbFp !== null;
+  const dbToken = computeSubmissionVersionToken(existing);
+
+  const payload =
+    clientPayload && typeof clientPayload === "object" ? clientPayload : null;
+
+  const rawToken =
+    typeof payload?.submissionVersionToken === "string"
+      ? payload.submissionVersionToken.trim()
+      : "";
+  const hasToken = rawToken.length > 0;
+
+  if (hasToken && rawToken !== dbToken) {
+    return "[Stale Conflict] Phiên bản bài nộp (submissionVersionToken) trên cơ sở dữ liệu đã thay đổi sang bản mới hơn so với bản hiển thị trên giao diện. Vui lòng tải lại dữ liệu trước khi lưu hoặc duyệt.";
+  }
+
+  const hasFileHashProp =
+    Boolean(payload) &&
+    Object.prototype.hasOwnProperty.call(payload, "fileHash") &&
+    typeof payload!.fileHash === "string" &&
+    payload!.fileHash.trim().length > 0;
+  if (hasFileHashProp && dbFileHash && payload!.fileHash.trim() !== dbFileHash) {
+    return "[Stale Conflict] Phiên bản file bài nộp (fileHash) đã thay đổi so với bản hiển thị trên giao diện.";
+  }
+
+  const hasCountProp =
+    Boolean(payload) &&
+    Object.prototype.hasOwnProperty.call(payload, "lmsSubmittedCount") &&
+    payload!.lmsSubmittedCount !== undefined;
+  if (hasCountProp) {
+    const revCount = normalizeLmsSubmittedCount(payload!.lmsSubmittedCount);
+    if (revCount !== dbCount) {
+      return "[Stale Conflict] Số lần nộp bài trên LMS (lmsSubmittedCount) đã thay đổi so với bản hiển thị trên giao diện.";
+    }
+  }
+
+  const hasAtProp =
+    Boolean(payload) &&
+    Object.prototype.hasOwnProperty.call(payload, "lmsSubmittedAt") &&
+    payload!.lmsSubmittedAt !== undefined;
+  if (hasAtProp) {
+    const revAt = normalizeLmsSubmittedAt(payload!.lmsSubmittedAt);
+    if (revAt !== dbAt) {
+      return "[Stale Conflict] Thời điểm nộp bài trên LMS (lmsSubmittedAt) đã thay đổi so với bản hiển thị trên giao diện.";
+    }
+  }
+
+  const hasFpProp =
+    Boolean(payload) &&
+    Object.prototype.hasOwnProperty.call(payload, "lmsAttachmentsFingerprint") &&
+    payload!.lmsAttachmentsFingerprint !== undefined;
+  if (hasFpProp) {
+    const revFp = normalizeLmsAttachmentsFingerprint(payload!.lmsAttachmentsFingerprint);
+    if (revFp !== dbFp) {
+      return "[Stale Conflict] Danh sách tệp đính kèm trên LMS (lmsAttachmentsFingerprint) đã thay đổi so với bản hiển thị trên giao diện.";
+    }
+  }
+
+  if (
+    payload &&
+    Object.prototype.hasOwnProperty.call(payload, "lmsSubmissionStatus") &&
+    payload.lmsSubmissionStatus !== undefined
+  ) {
+    if (isResubmissionStatusTransition(payload.lmsSubmissionStatus, existing.lmsSubmissionStatus)) {
+      return "[Stale Conflict] Bài nộp trên LMS đã chuyển sang bản nộp lại mới hơn so với bản hiển thị trên giao diện.";
+    }
+  }
+
+  // If the persisted DB row carries LMS version metadata, reject versionless writes (e.g. stale Tab 1
+  // omitting token/version fields after Tab 2 downloaded a resubmission)
+  if (dbHasLmsVersion && !hasToken) {
+    const allDbVersionFieldsExplicitlyMatched =
+      (!dbFileHash || hasFileHashProp) &&
+      (dbCount === null || hasCountProp) &&
+      (dbAt === null || hasAtProp) &&
+      (dbFp === null || hasFpProp);
+    if (!allDbVersionFieldsExplicitlyMatched) {
+      return "[Stale Conflict] Thiếu mã phiên bản bài nộp (submissionVersionToken hoặc thông tin phiên bản LMS) khớp với bản hiện tại trong cơ sở dữ liệu. Vui lòng tải lại dữ liệu trước khi lưu hoặc duyệt.";
+    }
+  }
+
+  return null;
+}
+
 export function computeHomeworkContentHash(record: {
   submissionId: string;
   studentId: string;
@@ -1457,9 +1622,10 @@ export function computeHomeworkContentHash(record: {
   const normCount = normalizeLmsSubmittedCount(record.lmsSubmittedCount);
   const normAt = normalizeLmsSubmittedAt(record.lmsSubmittedAt);
   const normFp = normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint);
-  const normLmsStatus = normalizeLmsSubmissionStatus(record.lmsSubmissionStatus);
+  // Deliberately exclude mutable post-write `lmsSubmissionStatus` (`SUBMITTED -> MARKED`)
+  // so grading the same submission never invalidates its approved/pending-verification hash.
   const hasLmsVersion =
-    normCount !== null || normAt !== null || normFp !== null || normLmsStatus !== null;
+    normCount !== null || normAt !== null || normFp !== null;
 
   const canonical = JSON.stringify({
     submissionId: String(record.submissionId || "").trim(),
@@ -1476,7 +1642,6 @@ export function computeHomeworkContentHash(record: {
           lmsSubmittedCount: normCount,
           lmsSubmittedAt: normAt ?? "",
           lmsAttachmentsFingerprint: normFp ?? "",
-          lmsSubmissionStatus: normLmsStatus ?? "",
         }
       : {}),
   });
@@ -1529,216 +1694,220 @@ export const homeworkSubmissionRepo = {
   upsert(record: HomeworkSubmissionRecord) {
     const db = getDb();
 
-    // Strict ID integrity check: prevent reassigning submissionId to a different student, class, or session
-    const existing = db
-      .prepare(
-        `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus, lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus FROM homework_submissions WHERE submissionId = ?`
-      )
-      .get(record.submissionId) as
-      | {
-          studentId: string;
-          classId: string;
-          sessionId: string;
-          status: string;
-          contentHash: string;
-          feedbackHtml: string;
-          decision: string;
-          calculatedScore: number;
-          teacherOverrideScore: number | null;
-          criteriaGradesJson: string;
-          fileHash: string;
-          parseStatus: string;
-          lmsSubmittedCount: number | null;
-          lmsSubmittedAt: string | null;
-          lmsAttachmentsFingerprint: string | null;
-          lmsSubmissionStatus: string | null;
-        }
-      | undefined;
-
-    if (existing) {
-      if (
-        existing.studentId !== record.studentId ||
-        existing.classId !== record.classId ||
-        existing.sessionId !== record.sessionId
-      ) {
-        throw new Error(
-          `[Integrity Violation] Không thể thay đổi liên kết submissionId '${record.submissionId}' (thuộc student='${existing.studentId}', class='${existing.classId}', session='${existing.sessionId}') sang (student='${record.studentId}', class='${record.classId}', session='${record.sessionId}').`
-        );
-      }
-    }
-
-    // Preserve existing LMS version snapshot when callers omit these fields (e.g. AI grading / draft edits)
-    const nextLmsSubmittedCount =
-      record.lmsSubmittedCount !== undefined
-        ? normalizeLmsSubmittedCount(record.lmsSubmittedCount)
-        : existing?.lmsSubmittedCount ?? null;
-    const nextLmsSubmittedAt =
-      record.lmsSubmittedAt !== undefined
-        ? normalizeLmsSubmittedAt(record.lmsSubmittedAt)
-        : existing?.lmsSubmittedAt ?? null;
-    const nextLmsAttachmentsFingerprint =
-      record.lmsAttachmentsFingerprint !== undefined
-        ? normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint)
-        : existing?.lmsAttachmentsFingerprint ?? null;
-    const nextLmsSubmissionStatus =
-      record.lmsSubmissionStatus !== undefined
-        ? normalizeLmsSubmissionStatus(record.lmsSubmissionStatus)
-        : existing?.lmsSubmissionStatus ?? null;
-
-    const effectiveRecordForHash = {
-      ...record,
-      lmsSubmittedCount: nextLmsSubmittedCount,
-      lmsSubmittedAt: nextLmsSubmittedAt,
-      lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
-      lmsSubmissionStatus: nextLmsSubmissionStatus,
-    };
-
-    let targetStatus = record.status || "PENDING";
-    let targetHash = record.contentHash ?? "";
-    let targetVerifiedAt = record.verifiedAt ?? null;
-
-    if (
-      existing &&
-      (existing.status === "APPROVED" ||
-        existing.status === "VERIFIED" ||
-        existing.status === "PENDING_VERIFICATION")
-    ) {
-      const feedbackChanged = (record.feedbackHtml ?? "") !== (existing.feedbackHtml ?? "");
-      const scoreChanged = (record.calculatedScore ?? 0) !== (existing.calculatedScore ?? 0);
-      const overrideChanged =
-        (record.teacherOverrideScore ?? null) !== (existing.teacherOverrideScore ?? null);
-      const decisionChanged = (record.decision || "GRADE") !== (existing.decision || "GRADE");
-      const criteriaChanged =
-        (record.criteriaGradesJson ?? "[]") !== (existing.criteriaGradesJson ?? "[]");
-      const fileChanged = (record.fileHash ?? "") !== (existing.fileHash ?? "");
-      const parseChanged = (record.parseStatus || "PENDING") !== (existing.parseStatus || "PENDING");
-      const lmsCountChanged = nextLmsSubmittedCount !== (existing.lmsSubmittedCount ?? null);
-      const lmsAtChanged = (nextLmsSubmittedAt ?? null) !== (existing.lmsSubmittedAt ?? null);
-      const lmsFpChanged =
-        (nextLmsAttachmentsFingerprint ?? null) !== (existing.lmsAttachmentsFingerprint ?? null);
-      const lmsStatusChanged =
-        (nextLmsSubmissionStatus ?? null) !== (existing.lmsSubmissionStatus ?? null);
-
-      const anyContentChanged =
-        feedbackChanged ||
-        scoreChanged ||
-        overrideChanged ||
-        decisionChanged ||
-        criteriaChanged ||
-        fileChanged ||
-        parseChanged ||
-        lmsCountChanged ||
-        lmsAtChanged ||
-        lmsFpChanged ||
-        lmsStatusChanged;
-
-      const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
-      if (anyContentChanged && (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)) {
-        targetStatus = record.status === "PENDING" ? "PENDING" : "WAITING_APPROVAL";
-        targetHash = "";
-        targetVerifiedAt = null;
-      } else if (
-        existing.status === "PENDING_VERIFICATION" &&
-        !anyContentChanged &&
-        targetStatus === "APPROVED" &&
-        existing.contentHash === compositeHash
-      ) {
-        targetStatus = "PENDING_VERIFICATION";
-      }
-    }
-
-    if (
-      targetStatus === "APPROVED" ||
-      targetStatus === "VERIFIED" ||
-      targetStatus === "PENDING_VERIFICATION"
-    ) {
-      const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
-      if (targetHash !== compositeHash) {
-        targetStatus = "WAITING_APPROVAL";
-        targetHash = "";
-        targetVerifiedAt = null;
-      }
-    }
-
-    const existingMeta = db
-      .prepare(
-        `SELECT gradedFileHash, draftSeq, fieldSeqJson FROM homework_submission_meta WHERE submissionId = ?`
-      )
-      .get(record.submissionId) as
-      | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string }
-      | undefined;
-
-    let nextGradedFileHash = existingMeta?.gradedFileHash ?? "";
-    if (!existing) {
-      nextGradedFileHash = String(record.fileHash ?? "");
-    } else if (
-      (record as any)._freshlyGraded ||
-      (record as any)._freshlyReviewed ||
-      targetStatus === "APPROVED" ||
-      targetStatus === "VERIFIED" ||
-      targetStatus === "PENDING_VERIFICATION"
-    ) {
-      nextGradedFileHash = String(record.fileHash ?? "");
-    } else if (!existingMeta) {
-      nextGradedFileHash = String(existing.fileHash ?? "");
-    }
-
-    const nextDraftSeq =
-      typeof (record as any)._draftSeq === "number"
-        ? (record as any)._draftSeq
-        : existingMeta?.draftSeq ?? 0;
-    const nextFieldSeqJson =
-      typeof (record as any)._fieldSeqJson === "string"
-        ? (record as any)._fieldSeqJson
-        : existingMeta?.fieldSeqJson ?? "{}";
-
-    const stmt = db.prepare(`
-      INSERT INTO homework_submissions (
-        classId, sessionId, studentId, submissionId, originalFileName,
-        localFilePath, fileHash, parseStatus, parseErrorReason,
-        criteriaGradesJson, calculatedScore, teacherOverrideScore,
-        decision, feedbackHtml, contentHash, status, verifiedAt, errorMessage,
-        lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus,
-        updatedAt
-      )
-      VALUES (
-        @classId, @sessionId, @studentId, @submissionId, @originalFileName,
-        @localFilePath, @fileHash, @parseStatus, @parseErrorReason,
-        @criteriaGradesJson, @calculatedScore, @teacherOverrideScore,
-        @decision, @feedbackHtml, @contentHash, @status, @verifiedAt, @errorMessage,
-        @lmsSubmittedCount, @lmsSubmittedAt, @lmsAttachmentsFingerprint, @lmsSubmissionStatus,
-        datetime('now', 'localtime')
-      )
-      ON CONFLICT(submissionId) DO UPDATE SET
-        originalFileName = excluded.originalFileName,
-        localFilePath = excluded.localFilePath,
-        fileHash = excluded.fileHash,
-        parseStatus = excluded.parseStatus,
-        parseErrorReason = excluded.parseErrorReason,
-        criteriaGradesJson = excluded.criteriaGradesJson,
-        calculatedScore = excluded.calculatedScore,
-        teacherOverrideScore = excluded.teacherOverrideScore,
-        decision = excluded.decision,
-        feedbackHtml = excluded.feedbackHtml,
-        contentHash = excluded.contentHash,
-        status = excluded.status,
-        verifiedAt = excluded.verifiedAt,
-        errorMessage = excluded.errorMessage,
-        lmsSubmittedCount = excluded.lmsSubmittedCount,
-        lmsSubmittedAt = excluded.lmsSubmittedAt,
-        lmsAttachmentsFingerprint = excluded.lmsAttachmentsFingerprint,
-        lmsSubmissionStatus = excluded.lmsSubmissionStatus,
-        updatedAt = datetime('now', 'localtime')
-    `);
-    const metaStmt = db.prepare(`
-      INSERT INTO homework_submission_meta (submissionId, gradedFileHash, draftSeq, fieldSeqJson)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(submissionId) DO UPDATE SET
-        gradedFileHash = excluded.gradedFileHash,
-        draftSeq = excluded.draftSeq,
-        fieldSeqJson = excluded.fieldSeqJson
-    `);
     const runAtomicUpsert = db.transaction(() => {
+      // Strict ID integrity check: prevent reassigning submissionId to a different student, class, or session
+      const existing = db
+        .prepare(
+          `SELECT studentId, classId, sessionId, status, contentHash, feedbackHtml, decision, calculatedScore, teacherOverrideScore, criteriaGradesJson, fileHash, parseStatus, lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus FROM homework_submissions WHERE submissionId = ?`
+        )
+        .get(record.submissionId) as
+        | {
+            studentId: string;
+            classId: string;
+            sessionId: string;
+            status: string;
+            contentHash: string;
+            feedbackHtml: string;
+            decision: string;
+            calculatedScore: number;
+            teacherOverrideScore: number | null;
+            criteriaGradesJson: string;
+            fileHash: string;
+            parseStatus: string;
+            lmsSubmittedCount: number | null;
+            lmsSubmittedAt: string | null;
+            lmsAttachmentsFingerprint: string | null;
+            lmsSubmissionStatus: string | null;
+          }
+        | undefined;
+
+      if (existing) {
+        if (
+          existing.studentId !== record.studentId ||
+          existing.classId !== record.classId ||
+          existing.sessionId !== record.sessionId
+        ) {
+          throw new Error(
+            `[Integrity Violation] Không thể thay đổi liên kết submissionId '${record.submissionId}' (thuộc student='${existing.studentId}', class='${existing.classId}', session='${existing.sessionId}') sang (student='${record.studentId}', class='${record.classId}', session='${record.sessionId}').`
+          );
+        }
+      }
+
+      // Preserve existing LMS version snapshot when callers omit these fields (e.g. AI grading / draft edits)
+      const nextLmsSubmittedCount =
+        record.lmsSubmittedCount !== undefined
+          ? normalizeLmsSubmittedCount(record.lmsSubmittedCount)
+          : existing?.lmsSubmittedCount ?? null;
+      const nextLmsSubmittedAt =
+        record.lmsSubmittedAt !== undefined
+          ? normalizeLmsSubmittedAt(record.lmsSubmittedAt)
+          : existing?.lmsSubmittedAt ?? null;
+      const nextLmsAttachmentsFingerprint =
+        record.lmsAttachmentsFingerprint !== undefined
+          ? normalizeLmsAttachmentsFingerprint(record.lmsAttachmentsFingerprint)
+          : existing?.lmsAttachmentsFingerprint ?? null;
+      const nextLmsSubmissionStatus =
+        record.lmsSubmissionStatus !== undefined
+          ? normalizeLmsSubmissionStatus(record.lmsSubmissionStatus)
+          : existing?.lmsSubmissionStatus ?? null;
+
+      const effectiveRecordForHash = {
+        ...record,
+        lmsSubmittedCount: nextLmsSubmittedCount,
+        lmsSubmittedAt: nextLmsSubmittedAt,
+        lmsAttachmentsFingerprint: nextLmsAttachmentsFingerprint,
+        lmsSubmissionStatus: nextLmsSubmissionStatus,
+      };
+
+      let targetStatus = record.status || "PENDING";
+      let targetHash = record.contentHash ?? "";
+      let targetVerifiedAt = record.verifiedAt ?? null;
+
+      if (
+        existing &&
+        (existing.status === "APPROVED" ||
+          existing.status === "VERIFIED" ||
+          existing.status === "PENDING_VERIFICATION")
+      ) {
+        const feedbackChanged = (record.feedbackHtml ?? "") !== (existing.feedbackHtml ?? "");
+        const scoreChanged = (record.calculatedScore ?? 0) !== (existing.calculatedScore ?? 0);
+        const overrideChanged =
+          (record.teacherOverrideScore ?? null) !== (existing.teacherOverrideScore ?? null);
+        const decisionChanged = (record.decision || "GRADE") !== (existing.decision || "GRADE");
+        const criteriaChanged =
+          (record.criteriaGradesJson ?? "[]") !== (existing.criteriaGradesJson ?? "[]");
+        const fileChanged = (record.fileHash ?? "") !== (existing.fileHash ?? "");
+        const parseChanged = (record.parseStatus || "PENDING") !== (existing.parseStatus || "PENDING");
+        const lmsCountChanged = nextLmsSubmittedCount !== (existing.lmsSubmittedCount ?? null);
+        const lmsAtChanged = (nextLmsSubmittedAt ?? null) !== (existing.lmsSubmittedAt ?? null);
+        const lmsFpChanged =
+          (nextLmsAttachmentsFingerprint ?? null) !== (existing.lmsAttachmentsFingerprint ?? null);
+        // Only treat true resubmission transitions (e.g. RE_SUBMITTED, MARKED/REDO -> SUBMITTED) as change;
+        // NEVER treat post-write SUBMITTED -> MARKED on the same submission as content drift!
+        const lmsResubmitted = isResubmissionStatusTransition(
+          existing.lmsSubmissionStatus,
+          nextLmsSubmissionStatus
+        );
+
+        const anyContentChanged =
+          feedbackChanged ||
+          scoreChanged ||
+          overrideChanged ||
+          decisionChanged ||
+          criteriaChanged ||
+          fileChanged ||
+          parseChanged ||
+          lmsCountChanged ||
+          lmsAtChanged ||
+          lmsFpChanged ||
+          lmsResubmitted;
+
+        const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
+        if (anyContentChanged && (record.contentHash !== compositeHash || record.contentHash === existing.contentHash)) {
+          targetStatus = record.status === "PENDING" ? "PENDING" : "WAITING_APPROVAL";
+          targetHash = "";
+          targetVerifiedAt = null;
+        } else if (
+          existing.status === "PENDING_VERIFICATION" &&
+          !anyContentChanged &&
+          targetStatus === "APPROVED" &&
+          existing.contentHash === compositeHash
+        ) {
+          targetStatus = "PENDING_VERIFICATION";
+        }
+      }
+
+      if (
+        targetStatus === "APPROVED" ||
+        targetStatus === "VERIFIED" ||
+        targetStatus === "PENDING_VERIFICATION"
+      ) {
+        const compositeHash = computeHomeworkContentHash(effectiveRecordForHash);
+        if (targetHash !== compositeHash) {
+          targetStatus = "WAITING_APPROVAL";
+          targetHash = "";
+          targetVerifiedAt = null;
+        }
+      }
+
+      const existingMeta = db
+        .prepare(
+          `SELECT gradedFileHash, draftSeq, fieldSeqJson FROM homework_submission_meta WHERE submissionId = ?`
+        )
+        .get(record.submissionId) as
+        | { gradedFileHash: string; draftSeq: number; fieldSeqJson: string }
+        | undefined;
+
+      let nextGradedFileHash = existingMeta?.gradedFileHash ?? "";
+      if (!existing) {
+        nextGradedFileHash = String(record.fileHash ?? "");
+      } else if (
+        (record as any)._freshlyGraded ||
+        (record as any)._freshlyReviewed ||
+        targetStatus === "APPROVED" ||
+        targetStatus === "VERIFIED" ||
+        targetStatus === "PENDING_VERIFICATION"
+      ) {
+        nextGradedFileHash = String(record.fileHash ?? "");
+      } else if (!existingMeta) {
+        nextGradedFileHash = String(existing.fileHash ?? "");
+      }
+
+      const nextDraftSeq =
+        typeof (record as any)._draftSeq === "number"
+          ? (record as any)._draftSeq
+          : existingMeta?.draftSeq ?? 0;
+      const nextFieldSeqJson =
+        typeof (record as any)._fieldSeqJson === "string"
+          ? (record as any)._fieldSeqJson
+          : existingMeta?.fieldSeqJson ?? "{}";
+
+      const stmt = db.prepare(`
+        INSERT INTO homework_submissions (
+          classId, sessionId, studentId, submissionId, originalFileName,
+          localFilePath, fileHash, parseStatus, parseErrorReason,
+          criteriaGradesJson, calculatedScore, teacherOverrideScore,
+          decision, feedbackHtml, contentHash, status, verifiedAt, errorMessage,
+          lmsSubmittedCount, lmsSubmittedAt, lmsAttachmentsFingerprint, lmsSubmissionStatus,
+          updatedAt
+        )
+        VALUES (
+          @classId, @sessionId, @studentId, @submissionId, @originalFileName,
+          @localFilePath, @fileHash, @parseStatus, @parseErrorReason,
+          @criteriaGradesJson, @calculatedScore, @teacherOverrideScore,
+          @decision, @feedbackHtml, @contentHash, @status, @verifiedAt, @errorMessage,
+          @lmsSubmittedCount, @lmsSubmittedAt, @lmsAttachmentsFingerprint, @lmsSubmissionStatus,
+          datetime('now', 'localtime')
+        )
+        ON CONFLICT(submissionId) DO UPDATE SET
+          originalFileName = excluded.originalFileName,
+          localFilePath = excluded.localFilePath,
+          fileHash = excluded.fileHash,
+          parseStatus = excluded.parseStatus,
+          parseErrorReason = excluded.parseErrorReason,
+          criteriaGradesJson = excluded.criteriaGradesJson,
+          calculatedScore = excluded.calculatedScore,
+          teacherOverrideScore = excluded.teacherOverrideScore,
+          decision = excluded.decision,
+          feedbackHtml = excluded.feedbackHtml,
+          contentHash = excluded.contentHash,
+          status = excluded.status,
+          verifiedAt = excluded.verifiedAt,
+          errorMessage = excluded.errorMessage,
+          lmsSubmittedCount = excluded.lmsSubmittedCount,
+          lmsSubmittedAt = excluded.lmsSubmittedAt,
+          lmsAttachmentsFingerprint = excluded.lmsAttachmentsFingerprint,
+          lmsSubmissionStatus = excluded.lmsSubmissionStatus,
+          updatedAt = datetime('now', 'localtime')
+      `);
+      const metaStmt = db.prepare(`
+        INSERT INTO homework_submission_meta (submissionId, gradedFileHash, draftSeq, fieldSeqJson)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(submissionId) DO UPDATE SET
+          gradedFileHash = excluded.gradedFileHash,
+          draftSeq = excluded.draftSeq,
+          fieldSeqJson = excluded.fieldSeqJson
+      `);
       const res = stmt.run({
         classId: record.classId,
         sessionId: record.sessionId,

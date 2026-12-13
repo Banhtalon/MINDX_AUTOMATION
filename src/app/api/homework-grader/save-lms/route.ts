@@ -19,6 +19,7 @@ export async function POST(req: Request) {
     const lessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
       rawKind === "CHECKPOINT" || rawKind === "HOMEWORK" ? rawKind : undefined;
     const submissionId = body.submissionId ? String(body.submissionId).trim() : undefined;
+    const verifyOnly = Boolean(body.verifyOnly);
 
     if (!classId || !classCode || classId !== classCode || !sessionId) {
       return NextResponse.json(
@@ -44,7 +45,11 @@ export async function POST(req: Request) {
     const result = await taskQueue.enqueue({
       id: `save_homework_grades_${classCode}_${sessionId}_${Date.now()}`,
       jobType: "GRADE_HOMEWORK",
-      description: submissionId
+      description: verifyOnly
+        ? submissionId
+          ? `Đối chiếu chỉ-đọc bài nộp ${submissionId} (${classCode}) trên LMS`
+          : `Đối chiếu chỉ-đọc các bài chờ xác thực lớp ${classCode} (${sessionId}) trên LMS`
+        : submissionId
         ? `Lưu điểm & nhận xét bài nộp ${submissionId} (${classCode}) lên LMS`
         : `Lưu hàng loạt điểm & nhận xét bài nộp lớp ${classCode} (${sessionId}) lên LMS`,
       classId,
@@ -57,6 +62,7 @@ export async function POST(req: Request) {
           lessonId,
           lessonKind,
           submissionId,
+          verifyOnly,
         });
         if (gradeRes.verifiedCount > 0 && body.refreshScores !== false) {
           await ScoreScraper.scrapeClassScores(classCode).catch(() => null);

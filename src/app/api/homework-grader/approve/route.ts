@@ -4,7 +4,11 @@ import {
   validateLocalRequest,
 } from "@/lib/security/local-guard";
 import {
+  checkClientSubmissionVersionConflict,
+  computeSubmissionVersionToken,
+  getDb,
   homeworkSubmissionRepo,
+  isResubmissionStatusTransition,
   scoreMatrixRepo,
   computeHomeworkContentHash,
   computeLmsAttachmentsFingerprint,
@@ -108,49 +112,17 @@ function checkApprovalLmsVersionConflict(
   reviewedPayload: Record<string, any> | null,
   matrixMeta: MatrixVersionMeta | undefined
 ): string | null {
+  if (reviewedPayload && typeof reviewedPayload === "object") {
+    const clientConflict = checkClientSubmissionVersionConflict(rec, reviewedPayload);
+    if (clientConflict) {
+      return clientConflict;
+    }
+  }
+
   const recCount = normalizeLmsSubmittedCount(rec.lmsSubmittedCount);
   const recAt = normalizeLmsSubmittedAt(rec.lmsSubmittedAt);
   const recFp = normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint);
   const recLmsStatus = normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus);
-
-  if (reviewedPayload && typeof reviewedPayload === "object") {
-    if (
-      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmittedCount") &&
-      reviewedPayload.lmsSubmittedCount !== undefined
-    ) {
-      const revCount = normalizeLmsSubmittedCount(reviewedPayload.lmsSubmittedCount);
-      if (revCount !== recCount) {
-        return "[Stale Conflict] Số lần nộp bài trên LMS (lmsSubmittedCount) đã thay đổi so với bản hiển thị trên giao diện.";
-      }
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmittedAt") &&
-      reviewedPayload.lmsSubmittedAt !== undefined
-    ) {
-      const revAt = normalizeLmsSubmittedAt(reviewedPayload.lmsSubmittedAt);
-      if (revAt !== recAt) {
-        return "[Stale Conflict] Thời điểm nộp bài trên LMS (lmsSubmittedAt) đã thay đổi so với bản hiển thị trên giao diện.";
-      }
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsAttachmentsFingerprint") &&
-      reviewedPayload.lmsAttachmentsFingerprint !== undefined
-    ) {
-      const revFp = normalizeLmsAttachmentsFingerprint(reviewedPayload.lmsAttachmentsFingerprint);
-      if (revFp !== recFp) {
-        return "[Stale Conflict] Danh sách tệp đính kèm trên LMS (lmsAttachmentsFingerprint) đã thay đổi so với bản hiển thị trên giao diện.";
-      }
-    }
-    if (
-      Object.prototype.hasOwnProperty.call(reviewedPayload, "lmsSubmissionStatus") &&
-      reviewedPayload.lmsSubmissionStatus !== undefined
-    ) {
-      const revSt = normalizeLmsSubmissionStatus(reviewedPayload.lmsSubmissionStatus);
-      if (revSt !== recLmsStatus) {
-        return "[Stale Conflict] Trạng thái bài nộp trên LMS (lmsSubmissionStatus) đã thay đổi so với bản hiển thị trên giao diện.";
-      }
-    }
-  }
 
   if (matrixMeta) {
     if (
@@ -170,13 +142,8 @@ function checkApprovalLmsVersionConflict(
     ) {
       return "[Stale Conflict] Tệp đính kèm bài nộp trên LMS đã thay đổi kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
     }
-    if (
-      recLmsStatus !== null &&
-      matrixMeta.rawLmsStatus !== null &&
-      recLmsStatus !== "RE_SUBMITTED" &&
-      matrixMeta.rawLmsStatus === "RE_SUBMITTED"
-    ) {
-      return "[Stale Conflict] Bài nộp trên LMS đã chuyển sang trạng thái nộp lại (RE_SUBMITTED) kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
+    if (isResubmissionStatusTransition(recLmsStatus, matrixMeta.rawLmsStatus)) {
+      return "[Stale Conflict] Bài nộp trên LMS đã chuyển sang phiên bản nộp lại mới hơn kể từ lúc tải về. Vui lòng tải lại bài nộp trước khi duyệt.";
     }
   }
 
@@ -348,291 +315,297 @@ export async function POST(req: Request) {
       }
     } catch {}
 
-    // Mode 1: Approve all eligible WAITING_APPROVAL submissions in the session
+    // Mode 1: Approve all eligible WAITING_APPROVAL submissions in the session (atomic SQLite transaction)
     if (approveAllInSession && !submissionId) {
-      const records = homeworkSubmissionRepo
-        .findBySession(classId, sessionId)
-        .filter((r) => !otherColSubIds.has(r.submissionId));
-      const approvedIds: string[] = [];
-      const skippedIds: Array<{ submissionId: string; reason: string }> = [];
+      const batchTxResult = getDb()
+        .transaction(() => {
+          const records = homeworkSubmissionRepo
+            .findBySession(classId, sessionId)
+            .filter((r) => !otherColSubIds.has(r.submissionId));
+          const approvedIds: string[] = [];
+          const skippedIds: Array<{ submissionId: string; reason: string }> = [];
 
-      for (const rec of records) {
-        if (
-          rec.parseStatus === "PARSE_ERROR" ||
-          rec.parseStatus !== "PARSED" ||
-          !String(rec.fileHash || "").trim()
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "Bài nộp chưa tải/chưa phân tích thành công hoặc đang ở trạng thái PARSE_ERROR, không thể duyệt.",
-          });
-          continue;
-        }
-        const recMatrixMeta = matrixVersionBySubId.get(rec.submissionId);
-        if (
-          rec.status === "PENDING_VERIFICATION" &&
-          verifyHomeworkContentIntegrity(rec) &&
-          !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION) — giữ nguyên để tránh gửi trùng lệnh chấm điểm.",
-          });
-          continue;
-        }
-        if (
-          (rec.status === "APPROVED" || rec.status === "VERIFIED") &&
-          verifyHomeworkContentIntegrity(rec) &&
-          !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
-        ) {
-          approvedIds.push(rec.submissionId);
-          continue;
-        }
+          for (const rec of records) {
+            if (
+              rec.parseStatus === "PARSE_ERROR" ||
+              rec.parseStatus !== "PARSED" ||
+              !String(rec.fileHash || "").trim()
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "Bài nộp chưa tải/chưa phân tích thành công hoặc đang ở trạng thái PARSE_ERROR, không thể duyệt.",
+              });
+              continue;
+            }
+            const recMatrixMeta = matrixVersionBySubId.get(rec.submissionId);
+            if (
+              rec.status === "PENDING_VERIFICATION" &&
+              verifyHomeworkContentIntegrity(rec) &&
+              !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION) — giữ nguyên để tránh gửi trùng lệnh chấm điểm.",
+              });
+              continue;
+            }
+            if (
+              (rec.status === "APPROVED" || rec.status === "VERIFIED") &&
+              verifyHomeworkContentIntegrity(rec) &&
+              !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
+            ) {
+              approvedIds.push(rec.submissionId);
+              continue;
+            }
 
-        const recGradedFileHash = (rec as any)._gradedFileHash ?? rec.fileHash ?? "";
-        if (recGradedFileHash !== (rec.fileHash ?? "")) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] File bài nộp đã thay đổi sang phiên bản mới nhưng chưa được chấm/xem lại.",
-          });
-          continue;
-        }
+            const recGradedFileHash = (rec as any)._gradedFileHash ?? rec.fileHash ?? "";
+            if (recGradedFileHash !== (rec.fileHash ?? "")) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] File bài nộp đã thay đổi sang phiên bản mới nhưng chưa được chấm/xem lại.",
+              });
+              continue;
+            }
 
-        let recCriteria: any[] = [];
-        try {
-          const parsed = JSON.parse(rec.criteriaGradesJson || "[]");
-          recCriteria = Array.isArray(parsed) ? parsed : [];
-        } catch {
-          recCriteria = [];
-        }
+            let recCriteria: any[] = [];
+            try {
+              const parsed = JSON.parse(rec.criteriaGradesJson || "[]");
+              recCriteria = Array.isArray(parsed) ? parsed : [];
+            } catch {
+              recCriteria = [];
+            }
 
-        const isManualParsedRec =
-          (recCriteria.length === 0 || isManualTeacherCriteriaArray(recCriteria)) &&
-          typeof rec.teacherOverrideScore === "number" &&
-          Number.isFinite(rec.teacherOverrideScore);
+            const isManualParsedRec =
+              (recCriteria.length === 0 || isManualTeacherCriteriaArray(recCriteria)) &&
+              typeof rec.teacherOverrideScore === "number" &&
+              Number.isFinite(rec.teacherOverrideScore);
 
-        let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
-        let auditRes: ReturnType<typeof auditCriterionGrades> | null = null;
-        if (!isManualParsedRec) {
-          lockedRubric = buildLockedRubric(recCriteria, body.rubric);
-          auditRes = auditCriterionGrades(recCriteria, lockedRubric);
-          if (!auditRes.valid) {
-            skippedIds.push({
-              submissionId: rec.submissionId,
-              reason: auditRes.errors.join(" | "),
-            });
-            continue;
+            let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
+            let auditRes: ReturnType<typeof auditCriterionGrades> | null = null;
+            if (!isManualParsedRec) {
+              lockedRubric = buildLockedRubric(recCriteria, body.rubric);
+              auditRes = auditCriterionGrades(recCriteria, lockedRubric);
+              if (!auditRes.valid) {
+                skippedIds.push({
+                  submissionId: rec.submissionId,
+                  reason: auditRes.errors.join(" | "),
+                });
+                continue;
+              }
+            }
+
+            const reviewedList = Array.isArray(body.reviewedSubmissions)
+              ? body.reviewedSubmissions
+              : null;
+            const rev = reviewedList
+              ? reviewedList.find(
+                  (x: any) => String(x?.submissionId || "").trim() === rec.submissionId
+                )
+              : null;
+            if (!rev) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] Thiếu thông tin phiên bản bài nộp đã xem trên giao diện (reviewedSubmissions).",
+              });
+              continue;
+            }
+            if (
+              typeof rev.fileHash !== "string" ||
+              !rev.fileHash.trim() ||
+              rev.fileHash.trim() !== String(rec.fileHash || "").trim()
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] Phiên bản file bài nộp (fileHash) đã thay đổi so với bản hiển thị trên giao diện.",
+              });
+              continue;
+            }
+            const versionConflict = checkApprovalLmsVersionConflict(rec, rev, recMatrixMeta);
+            if (versionConflict) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: versionConflict,
+              });
+              continue;
+            }
+
+            if (
+              typeof rev.feedbackHtml !== "string" ||
+              sanitizeFeedbackHtml(rev.feedbackHtml) !==
+                sanitizeFeedbackHtml(rec.feedbackHtml || "")
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] Nội dung nhận xét (feedbackHtml) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
+              });
+              continue;
+            }
+            if (
+              typeof rev.decision !== "string" ||
+              (rev.decision !== "GRADE" && rev.decision !== "REDO") ||
+              rev.decision !== (rec.decision || "GRADE")
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] Quyết định chấm (GRADE/REDO) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
+              });
+              continue;
+            }
+            if (
+              !Object.prototype.hasOwnProperty.call(rev, "teacherOverrideScore") ||
+              (rev.teacherOverrideScore !== null &&
+                (typeof rev.teacherOverrideScore !== "number" ||
+                  !Number.isFinite(rev.teacherOverrideScore))) ||
+              (rev.teacherOverrideScore ?? null) !== (rec.teacherOverrideScore ?? null)
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Stale Conflict] Điểm chỉnh sửa (teacherOverrideScore) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
+              });
+              continue;
+            }
+
+            if (isManualParsedRec) {
+              const revCritMatchesManual =
+                rev.criteriaGrades === undefined ||
+                (Array.isArray(rev.criteriaGrades) &&
+                  (rev.criteriaGrades.length === 0 ||
+                    (isManualTeacherCriteriaArray(rev.criteriaGrades) &&
+                      isManualTeacherCriteriaArray(recCriteria))));
+              if (!revCritMatchesManual) {
+                skippedIds.push({
+                  submissionId: rec.submissionId,
+                  reason:
+                    "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
+                });
+                continue;
+              }
+            } else {
+              if (!Array.isArray(rev.criteriaGrades)) {
+                skippedIds.push({
+                  submissionId: rec.submissionId,
+                  reason:
+                    "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trên giao diện.",
+                });
+                continue;
+              }
+              const revAudit = auditCriterionGrades(rev.criteriaGrades, lockedRubric!);
+              if (
+                !revAudit.valid ||
+                JSON.stringify(revAudit.auditedCriteria) !==
+                  JSON.stringify(auditRes!.auditedCriteria)
+              ) {
+                skippedIds.push({
+                  submissionId: rec.submissionId,
+                  reason:
+                    "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
+                });
+                continue;
+              }
+            }
+
+            const cleanFeedback = sanitizeFeedbackHtml(rec.feedbackHtml || "");
+            if (!cleanFeedback || !stripHtmlToPlainText(cleanFeedback)) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: "Thiếu nội dung nhận xét (feedbackHtml trống).",
+              });
+              continue;
+            }
+
+            const effectiveScore = isManualParsedRec
+              ? (rec.teacherOverrideScore as number)
+              : typeof rec.teacherOverrideScore === "number" &&
+                Number.isFinite(rec.teacherOverrideScore)
+              ? rec.teacherOverrideScore
+              : auditRes!.calculatedScore;
+
+            if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: `Điểm số không hợp lệ (${effectiveScore}).`,
+              });
+              continue;
+            }
+            if (isCheckpointSession && (rec.decision || "GRADE") === "REDO") {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "Bài kiểm tra Checkpoint trên MindX LMS không hỗ trợ chọn Yêu cầu làm lại (REDO).",
+              });
+              continue;
+            }
+            if (
+              redoLockedSubIds.has(rec.submissionId) &&
+              (rec.decision || "GRADE") === "GRADE"
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "Bài đang ở trạng thái Yêu cầu làm lại (REDO) trên LMS và học viên chưa nộp lại — LMS khóa chức năng Chấm điểm cho đến khi học viên nộp bài mới.",
+              });
+              continue;
+            }
+            if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: `Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`,
+              });
+              continue;
+            }
+
+            const finalCriteriaJson = isManualParsedRec
+              ? JSON.stringify(buildManualTeacherCriteria(rec, effectiveScore))
+              : JSON.stringify(auditRes!.auditedCriteria);
+            const finalCalculatedScore = isManualParsedRec
+              ? effectiveScore
+              : auditRes!.calculatedScore;
+            const finalTeacherOverrideScore = isManualParsedRec
+              ? effectiveScore
+              : rec.teacherOverrideScore ?? null;
+
+            const updated: HomeworkSubmissionRecord = {
+              ...rec,
+              criteriaGradesJson: finalCriteriaJson,
+              calculatedScore: finalCalculatedScore,
+              teacherOverrideScore: finalTeacherOverrideScore,
+              feedbackHtml: cleanFeedback,
+              lmsSubmittedCount: normalizeLmsSubmittedCount(rec.lmsSubmittedCount),
+              lmsSubmittedAt: normalizeLmsSubmittedAt(rec.lmsSubmittedAt),
+              lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint),
+              lmsSubmissionStatus: normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus),
+              status: "APPROVED",
+              verifiedAt: null,
+              errorMessage: null,
+            };
+            updated.contentHash = computeHomeworkContentHash(updated);
+            homeworkSubmissionRepo.upsert(updated);
+            approvedIds.push(rec.submissionId);
           }
-        }
 
-        const reviewedList = Array.isArray(body.reviewedSubmissions)
-          ? body.reviewedSubmissions
-          : null;
-        const rev = reviewedList
-          ? reviewedList.find(
-              (x: any) => String(x?.submissionId || "").trim() === rec.submissionId
-            )
-          : null;
-        if (!rev) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Thiếu thông tin phiên bản bài nộp đã xem trên giao diện (reviewedSubmissions).",
-          });
-          continue;
-        }
-        if (
-          typeof rev.fileHash !== "string" ||
-          !rev.fileHash.trim() ||
-          rev.fileHash.trim() !== String(rec.fileHash || "").trim()
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Phiên bản file bài nộp (fileHash) đã thay đổi so với bản hiển thị trên giao diện.",
-          });
-          continue;
-        }
-        const versionConflict = checkApprovalLmsVersionConflict(rec, rev, recMatrixMeta);
-        if (versionConflict) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason: versionConflict,
-          });
-          continue;
-        }
-
-        if (
-          typeof rev.feedbackHtml !== "string" ||
-          sanitizeFeedbackHtml(rev.feedbackHtml) !==
-            sanitizeFeedbackHtml(rec.feedbackHtml || "")
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Nội dung nhận xét (feedbackHtml) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
-          });
-          continue;
-        }
-        if (
-          typeof rev.decision !== "string" ||
-          (rev.decision !== "GRADE" && rev.decision !== "REDO") ||
-          rev.decision !== (rec.decision || "GRADE")
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Quyết định chấm (GRADE/REDO) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
-          });
-          continue;
-        }
-        if (
-          !Object.prototype.hasOwnProperty.call(rev, "teacherOverrideScore") ||
-          (rev.teacherOverrideScore !== null &&
-            (typeof rev.teacherOverrideScore !== "number" ||
-              !Number.isFinite(rev.teacherOverrideScore))) ||
-          (rev.teacherOverrideScore ?? null) !== (rec.teacherOverrideScore ?? null)
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "[Stale Conflict] Điểm chỉnh sửa (teacherOverrideScore) thiếu hoặc đã thay đổi so với bản hiển thị trên giao diện.",
-          });
-          continue;
-        }
-
-        if (isManualParsedRec) {
-          const revCritMatchesManual =
-            rev.criteriaGrades === undefined ||
-            (Array.isArray(rev.criteriaGrades) &&
-              (rev.criteriaGrades.length === 0 ||
-                (isManualTeacherCriteriaArray(rev.criteriaGrades) &&
-                  isManualTeacherCriteriaArray(recCriteria))));
-          if (!revCritMatchesManual) {
-            skippedIds.push({
-              submissionId: rec.submissionId,
-              reason:
-                "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
-            });
-            continue;
-          }
-        } else {
-          if (!Array.isArray(rev.criteriaGrades)) {
-            skippedIds.push({
-              submissionId: rec.submissionId,
-              reason:
-                "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trên giao diện.",
-            });
-            continue;
-          }
-          const revAudit = auditCriterionGrades(rev.criteriaGrades, lockedRubric!);
-          if (
-            !revAudit.valid ||
-            JSON.stringify(revAudit.auditedCriteria) !==
-              JSON.stringify(auditRes!.auditedCriteria)
-          ) {
-            skippedIds.push({
-              submissionId: rec.submissionId,
-              reason:
-                "[Stale Conflict] Điểm tiêu chí (criteriaGrades) đã thay đổi so với bản hiển thị trên giao diện.",
-            });
-            continue;
-          }
-        }
-
-        const cleanFeedback = sanitizeFeedbackHtml(rec.feedbackHtml || "");
-        if (!cleanFeedback || !stripHtmlToPlainText(cleanFeedback)) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason: "Thiếu nội dung nhận xét (feedbackHtml trống).",
-          });
-          continue;
-        }
-
-        const effectiveScore = isManualParsedRec
-          ? (rec.teacherOverrideScore as number)
-          : typeof rec.teacherOverrideScore === "number" &&
-            Number.isFinite(rec.teacherOverrideScore)
-          ? rec.teacherOverrideScore
-          : auditRes!.calculatedScore;
-
-        if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason: `Điểm số không hợp lệ (${effectiveScore}).`,
-          });
-          continue;
-        }
-        if (isCheckpointSession && (rec.decision || "GRADE") === "REDO") {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "Bài kiểm tra Checkpoint trên MindX LMS không hỗ trợ chọn Yêu cầu làm lại (REDO).",
-          });
-          continue;
-        }
-        if (
-          redoLockedSubIds.has(rec.submissionId) &&
-          (rec.decision || "GRADE") === "GRADE"
-        ) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason:
-              "Bài đang ở trạng thái Yêu cầu làm lại (REDO) trên LMS và học viên chưa nộp lại — LMS khóa chức năng Chấm điểm cho đến khi học viên nộp bài mới.",
-          });
-          continue;
-        }
-        if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
-          skippedIds.push({
-            submissionId: rec.submissionId,
-            reason: `Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`,
-          });
-          continue;
-        }
-
-        const finalCriteriaJson = isManualParsedRec
-          ? JSON.stringify(buildManualTeacherCriteria(rec, effectiveScore))
-          : JSON.stringify(auditRes!.auditedCriteria);
-        const finalCalculatedScore = isManualParsedRec
-          ? effectiveScore
-          : auditRes!.calculatedScore;
-        const finalTeacherOverrideScore = isManualParsedRec
-          ? effectiveScore
-          : rec.teacherOverrideScore ?? null;
-
-        const updated: HomeworkSubmissionRecord = {
-          ...rec,
-          criteriaGradesJson: finalCriteriaJson,
-          calculatedScore: finalCalculatedScore,
-          teacherOverrideScore: finalTeacherOverrideScore,
-          feedbackHtml: cleanFeedback,
-          lmsSubmittedCount: normalizeLmsSubmittedCount(rec.lmsSubmittedCount),
-          lmsSubmittedAt: normalizeLmsSubmittedAt(rec.lmsSubmittedAt),
-          lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(rec.lmsAttachmentsFingerprint),
-          lmsSubmissionStatus: normalizeLmsSubmissionStatus(rec.lmsSubmissionStatus),
-          status: "APPROVED",
-          verifiedAt: null,
-          errorMessage: null,
-        };
-        updated.contentHash = computeHomeworkContentHash(updated);
-        homeworkSubmissionRepo.upsert(updated);
-        approvedIds.push(rec.submissionId);
-      }
+          return {
+            approvedCount: approvedIds.length,
+            approvedIds,
+            skippedIds,
+          };
+        })
+        .immediate();
 
       return NextResponse.json({
         success: true,
-        data: {
-          approvedCount: approvedIds.length,
-          approvedIds,
-          skippedIds,
-        },
+        data: batchTxResult,
       });
     }
 
-    // Mode 2: Approve a single submission
+    // Mode 2: Approve a single submission (atomic SQLite transaction)
     if (approveAllInSession) {
       return NextResponse.json(
         {
@@ -650,526 +623,535 @@ export async function POST(req: Request) {
       );
     }
 
-    const existing = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-    if (!existing) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Không tìm thấy bài nộp submissionId '${submissionId}' trong cơ sở dữ liệu.`,
-        },
-        { status: 404 }
-      );
-    }
+    const singleTxResult = getDb()
+      .transaction(() => {
+        const existing = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+        if (!existing) {
+          return {
+            httpStatus: 404,
+            payload: {
+              success: false,
+              error: `Không tìm thấy bài nộp submissionId '${submissionId}' trong cơ sở dữ liệu.`,
+            },
+          };
+        }
 
-    if (existing.classId !== classId || existing.sessionId !== sessionId) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `[Integrity Violation] submissionId '${submissionId}' không thuộc (${classId}, ${sessionId}).`,
-        },
-        { status: 400 }
-      );
-    }
+        if (existing.classId !== classId || existing.sessionId !== sessionId) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `[Integrity Violation] submissionId '${submissionId}' không thuộc (${classId}, ${sessionId}).`,
+            },
+          };
+        }
 
-    if (otherColSubIds.has(submissionId)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `[Integrity Violation] submissionId '${submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn.`,
-        },
-        { status: 400 }
-      );
-    }
+        if (otherColSubIds.has(submissionId)) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `[Integrity Violation] submissionId '${submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn.`,
+            },
+          };
+        }
 
-    if (
-      body.studentId &&
-      String(body.studentId).trim() !== existing.studentId
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `[Integrity Violation] submissionId '${submissionId}' thuộc học viên '${existing.studentId}', không phải '${body.studentId}'.`,
-        },
-        { status: 400 }
-      );
-    }
+        if (
+          body.studentId &&
+          String(body.studentId).trim() !== existing.studentId
+        ) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `[Integrity Violation] submissionId '${submissionId}' thuộc học viên '${existing.studentId}', không phải '${body.studentId}'.`,
+            },
+          };
+        }
 
-    if (
-      existing.status === "PENDING_VERIFICATION" &&
-      verifyHomeworkContentIntegrity(existing)
-    ) {
-      const pendingVersionConflict = checkApprovalLmsVersionConflict(
-        existing,
-        body,
-        matrixVersionBySubId.get(existing.submissionId)
-      );
-      if (pendingVersionConflict) {
-        return NextResponse.json(
-          { success: false, error: pendingVersionConflict },
-          { status: 409 }
-        );
-      }
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION). Không thể duyệt lại bản chưa chỉnh sửa để tránh gửi trùng lệnh chấm điểm — hãy chạy đối chiếu chỉ-đọc hoặc sửa bản nháp trước nếu cần cập nhật.",
-        },
-        { status: 409 }
-      );
-    }
+        if (
+          existing.status === "PENDING_VERIFICATION" &&
+          verifyHomeworkContentIntegrity(existing)
+        ) {
+          const pendingVersionConflict = checkApprovalLmsVersionConflict(
+            existing,
+            body,
+            matrixVersionBySubId.get(existing.submissionId)
+          );
+          if (pendingVersionConflict) {
+            return {
+              httpStatus: 409,
+              payload: { success: false, error: pendingVersionConflict },
+            };
+          }
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION). Không thể duyệt lại bản chưa chỉnh sửa để tránh gửi trùng lệnh chấm điểm — hãy chạy đối chiếu chỉ-đọc hoặc sửa bản nháp trước nếu cần cập nhật.",
+            },
+          };
+        }
 
-    if (existing.parseStatus === "PARSE_ERROR") {
-      if (body.manualTeacherGradeOnParseError !== true) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Bài nộp đang bị lỗi đọc file (PARSE_ERROR). Cấm tự động duyệt chấm điểm 0 hoặc yêu cầu làm lại khi chưa đọc được file.",
-          },
-          { status: 400 }
-        );
-      }
+        if (existing.parseStatus === "PARSE_ERROR") {
+          if (body.manualTeacherGradeOnParseError !== true) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Bài nộp đang bị lỗi đọc file (PARSE_ERROR). Cấm tự động duyệt chấm điểm 0 hoặc yêu cầu làm lại khi chưa đọc được file.",
+              },
+            };
+          }
 
-      const reqStudentId =
-        typeof body.studentId === "string" ? body.studentId.trim() : "";
-      if (!reqStudentId || reqStudentId !== existing.studentId) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Thiếu hoặc sai studentId khi duyệt chấm tay cho bài nộp lỗi đọc (PARSE_ERROR).",
-          },
-          { status: 400 }
-        );
-      }
+          const reqStudentId =
+            typeof body.studentId === "string" ? body.studentId.trim() : "";
+          if (!reqStudentId || reqStudentId !== existing.studentId) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Thiếu hoặc sai studentId khi duyệt chấm tay cho bài nộp lỗi đọc (PARSE_ERROR).",
+              },
+            };
+          }
 
-      if (body.decision !== "GRADE") {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Chấm tay bài nộp PARSE_ERROR bắt buộc chọn decision === 'GRADE' (không hỗ trợ REDO).",
-          },
-          { status: 400 }
-        );
-      }
+          if (body.decision !== "GRADE") {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Chấm tay bài nộp PARSE_ERROR bắt buộc chọn decision === 'GRADE' (không hỗ trợ REDO).",
+              },
+            };
+          }
 
-      let effectiveMaxScore = 100;
-      if (!isCheckpointSession) {
-        try {
-          const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
-          if (cachedMatrix?.columns && parsedSessionNumber > 0) {
-            const colRes = resolveTargetMatrixColumn(
-              cachedMatrix.columns,
-              classId,
-              parsedSessionNumber
-            );
-            if (colRes.column && Array.isArray(cachedMatrix.rows)) {
-              for (const row of cachedMatrix.rows) {
-                const cell = row?.cells?.[colRes.column.columnId];
-                if (
-                  cell &&
-                  typeof cell.maxScore === "number" &&
-                  Number.isFinite(cell.maxScore) &&
-                  cell.maxScore > 0 &&
-                  cell.maxScore <= 100
-                ) {
-                  effectiveMaxScore = Math.round(cell.maxScore);
-                  break;
+          let effectiveMaxScore = 100;
+          if (!isCheckpointSession) {
+            try {
+              const cachedMatrix = scoreMatrixRepo.findByClass(classId)?.matrix;
+              if (cachedMatrix?.columns && parsedSessionNumber > 0) {
+                const colRes = resolveTargetMatrixColumn(
+                  cachedMatrix.columns,
+                  classId,
+                  parsedSessionNumber
+                );
+                if (colRes.column && Array.isArray(cachedMatrix.rows)) {
+                  for (const row of cachedMatrix.rows) {
+                    const cell = row?.cells?.[colRes.column.columnId];
+                    if (
+                      cell &&
+                      typeof cell.maxScore === "number" &&
+                      Number.isFinite(cell.maxScore) &&
+                      cell.maxScore > 0 &&
+                      cell.maxScore <= 100
+                    ) {
+                      effectiveMaxScore = Math.round(cell.maxScore);
+                      break;
+                    }
+                  }
                 }
               }
+            } catch {}
+            if (
+              typeof body.rubric?.maxTotalScore === "number" &&
+              Number.isFinite(body.rubric.maxTotalScore) &&
+              body.rubric.maxTotalScore > 0 &&
+              body.rubric.maxTotalScore <= 100
+            ) {
+              effectiveMaxScore = Math.round(body.rubric.maxTotalScore);
             }
           }
-        } catch {}
-        if (
-          typeof body.rubric?.maxTotalScore === "number" &&
-          Number.isFinite(body.rubric.maxTotalScore) &&
-          body.rubric.maxTotalScore > 0 &&
-          body.rubric.maxTotalScore <= 100
-        ) {
-          effectiveMaxScore = Math.round(body.rubric.maxTotalScore);
+
+          const manualScore = body.teacherOverrideScore;
+          if (
+            typeof manualScore !== "number" ||
+            !Number.isFinite(manualScore) ||
+            !Number.isInteger(manualScore) ||
+            manualScore < 0 ||
+            manualScore > effectiveMaxScore
+          ) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error: `Điểm chấm tay bài PARSE_ERROR phải là số nguyên từ 0 đến ${effectiveMaxScore}.`,
+              },
+            };
+          }
+
+          if (typeof body.feedbackHtml !== "string") {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Thiếu nội dung nhận xét (feedbackHtml) khi duyệt chấm tay bài PARSE_ERROR.",
+              },
+            };
+          }
+          const cleanManualFeedback = sanitizeFeedbackHtml(body.feedbackHtml);
+          const plainManualFeedback = stripHtmlToPlainText(cleanManualFeedback);
+          if (plainManualFeedback.length < 10) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error:
+                  "Nhận xét chấm tay cho bài PARSE_ERROR bắt buộc có tối thiểu 10 ký tự văn bản thực tế.",
+              },
+            };
+          }
+
+          const manualVersionConflict = checkApprovalLmsVersionConflict(
+            existing,
+            body,
+            matrixVersionBySubId.get(existing.submissionId)
+          );
+          if (manualVersionConflict) {
+            return {
+              httpStatus: 409,
+              payload: { success: false, error: manualVersionConflict },
+            };
+          }
+
+          const auditReason =
+            typeof body.manualReason === "string" && body.manualReason.trim()
+              ? body.manualReason.trim().slice(0, 300)
+              : `Giáo viên kiểm tra file gốc và chấm tay bài lỗi đọc tự động (${
+                  existing.parseErrorReason || "PARSE_ERROR"
+                }).`;
+
+          const manualCriteria = [
+            {
+              criterionId: "MANUAL_PARSE_ERROR_GRADE",
+              criterionName: "Chấm tay bởi giáo viên (tệp lỗi đọc tự động)",
+              title: "Chấm tay bởi giáo viên (tệp lỗi đọc tự động)",
+              maxPoints: effectiveMaxScore,
+              earnedPoints: manualScore,
+              evidenceSnippet:
+                existing.originalFileName ||
+                existing.localFilePath ||
+                existing.submissionId,
+              deductionReason: auditReason,
+              reason: auditReason,
+              manualTeacherGradeOnParseError: true,
+              approvedAt: new Date().toISOString(),
+            },
+          ];
+
+          const manualRecord: HomeworkSubmissionRecord = {
+            ...existing,
+            criteriaGradesJson: JSON.stringify(manualCriteria),
+            calculatedScore: manualScore,
+            teacherOverrideScore: manualScore,
+            decision: "GRADE",
+            feedbackHtml: cleanManualFeedback,
+            lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
+            lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
+            lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
+            lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
+            status: "APPROVED",
+            verifiedAt: null,
+            errorMessage: null,
+          };
+          manualRecord.contentHash = computeHomeworkContentHash(manualRecord);
+
+          homeworkSubmissionRepo.upsert({
+            ...manualRecord,
+            _freshlyReviewed: true,
+          } as any);
+          const savedManual = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+
+          return {
+            httpStatus: 200,
+            payload: {
+              success: true,
+              data: savedManual
+                ? {
+                    ...savedManual,
+                    submissionVersionToken: computeSubmissionVersionToken(savedManual),
+                  }
+                : savedManual,
+            },
+          };
         }
-      }
 
-      const manualScore = body.teacherOverrideScore;
-      if (
-        typeof manualScore !== "number" ||
-        !Number.isFinite(manualScore) ||
-        !Number.isInteger(manualScore) ||
-        manualScore < 0 ||
-        manualScore > effectiveMaxScore
-      ) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: `Điểm chấm tay bài PARSE_ERROR phải là số nguyên từ 0 đến ${effectiveMaxScore}.`,
+        if (existing.parseStatus !== "PARSED" || !String(existing.fileHash || "").trim()) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error:
+                "Bài nộp chưa được tải hoặc chưa có bằng chứng đọc file hợp lệ (thiếu fileHash / parseStatus !== PARSED), không thể duyệt.",
+            },
+          };
+        }
+
+        let existingCriteria: any[] = [];
+        try {
+          const parsed = JSON.parse(existing.criteriaGradesJson || "[]");
+          existingCriteria = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          existingCriteria = [];
+        }
+
+        const isManualParsedGrade =
+          (existingCriteria.length === 0 || isManualTeacherCriteriaArray(existingCriteria)) &&
+          (body.criteriaGrades === undefined ||
+            (Array.isArray(body.criteriaGrades) &&
+              (body.criteriaGrades.length === 0 ||
+                isManualTeacherCriteriaArray(body.criteriaGrades)))) &&
+          typeof existing.teacherOverrideScore === "number" &&
+          Number.isFinite(existing.teacherOverrideScore);
+
+        let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
+        let auditResult: ReturnType<typeof auditCriterionGrades> | null = null;
+
+        if (!isManualParsedGrade) {
+          lockedRubric = buildLockedRubric(existingCriteria, body.rubric);
+          const candidateCriteria = Array.isArray(body.criteriaGrades)
+            ? body.criteriaGrades
+            : existingCriteria;
+
+          auditResult = auditCriterionGrades(candidateCriteria, lockedRubric);
+          if (!auditResult.valid) {
+            return {
+              httpStatus: 400,
+              payload: {
+                success: false,
+                error: auditResult.errors.join(" | "),
+              },
+            };
+          }
+        }
+
+        // Stale approval & version check: reject if request payload diverges from latest saved draft in SQLite
+        const existingGradedFileHash =
+          (existing as any)._gradedFileHash ?? existing.fileHash ?? "";
+        if (existingGradedFileHash !== (existing.fileHash ?? "")) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] File bài nộp đã thay đổi sang phiên bản mới nhưng chưa được chấm hoặc giáo viên chưa xem lại.",
+            },
+          };
+        }
+
+        if (typeof body.fileHash !== "string" || !body.fileHash.trim()) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] Thiếu mã phiên bản file (fileHash) đã xem trong yêu cầu duyệt.",
+            },
+          };
+        }
+
+        if (
+          typeof body.fileHash === "string" &&
+          body.fileHash.trim() !== String(existing.fileHash || "").trim()
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] Phiên bản file bài nộp (fileHash) trong yêu cầu duyệt đã cũ so với file hiện tại trong DB. Vui lòng kiểm tra lại bài nộp trước khi duyệt.",
+            },
+          };
+        }
+
+        const singleVersionConflict = checkApprovalLmsVersionConflict(
+          existing,
+          body,
+          matrixVersionBySubId.get(existing.submissionId)
+        );
+        if (singleVersionConflict) {
+          return {
+            httpStatus: 409,
+            payload: { success: false, error: singleVersionConflict },
+          };
+        }
+
+        const existingCleanFeedback = sanitizeFeedbackHtml(existing.feedbackHtml || "");
+        if (
+          typeof body.feedbackHtml !== "string" ||
+          sanitizeFeedbackHtml(body.feedbackHtml) !== existingCleanFeedback
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] Nội dung nhận xét trong yêu cầu duyệt thiếu hoặc đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
+            },
+          };
+        }
+
+        if (!isManualParsedGrade) {
+          if (!Array.isArray(body.criteriaGrades)) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                error:
+                  "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trong yêu cầu duyệt.",
+              },
+            };
+          }
+          const existingAudit = auditCriterionGrades(existingCriteria, lockedRubric!);
+          if (
+            existingAudit.valid &&
+            JSON.stringify(auditResult!.auditedCriteria) !==
+              JSON.stringify(existingAudit.auditedCriteria)
+          ) {
+            return {
+              httpStatus: 409,
+              payload: {
+                success: false,
+                error:
+                  "[Stale Conflict] Điểm tiêu chí trong yêu cầu duyệt đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
+              },
+            };
+          }
+        }
+
+        if (
+          !Object.prototype.hasOwnProperty.call(body, "teacherOverrideScore") ||
+          (body.teacherOverrideScore !== null &&
+            (typeof body.teacherOverrideScore !== "number" ||
+              !Number.isFinite(body.teacherOverrideScore))) ||
+          (body.teacherOverrideScore ?? null) !== (existing.teacherOverrideScore ?? null)
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] Điểm chỉnh sửa trong yêu cầu duyệt thiếu hoặc không khớp với bản mới nhất trong DB.",
+            },
+          };
+        }
+
+        if (
+          typeof body.decision !== "string" ||
+          (body.decision !== "GRADE" && body.decision !== "REDO") ||
+          body.decision !== (existing.decision || "GRADE")
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Stale Conflict] Quyết định chấm (GRADE/REDO) trong yêu cầu duyệt thiếu hoặc không khớp với bản mới nhất trong DB.",
+            },
+          };
+        }
+
+        const teacherOverrideScore = existing.teacherOverrideScore ?? null;
+        const calculatedScore = isManualParsedGrade
+          ? (existing.teacherOverrideScore as number)
+          : calculateTotalScoreFromCriteria(auditResult!.auditedCriteria);
+
+        const effectiveScore =
+          typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
+            ? teacherOverrideScore
+            : calculatedScore;
+
+        if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `Tổng điểm duyệt (${effectiveScore}) phải nằm trong [0, 100].`,
+            },
+          };
+        }
+
+        const decision: "GRADE" | "REDO" =
+          existing.decision === "REDO" ? "REDO" : "GRADE";
+        if (isCheckpointSession && decision === "REDO") {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error:
+                "Bài kiểm tra Checkpoint trên MindX LMS khóa nút Yêu cầu làm lại (REDO). Vui lòng chọn Chấm điểm (GRADE).",
+            },
+          };
+        }
+        if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `Điểm chấm trên MindX LMS bắt buộc là số nguyên từ 0 đến 100 (hiện tại: ${effectiveScore}).`,
+            },
+          };
+        }
+        const feedbackHtml = existingCleanFeedback;
+
+        if (!feedbackHtml || !stripHtmlToPlainText(feedbackHtml)) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: "Không thể duyệt bài chấm khi nội dung Nhận xét (feedbackHtml) đang trống.",
+            },
+          };
+        }
+
+        const criteriaGradesJson = isManualParsedGrade
+          ? JSON.stringify(buildManualTeacherCriteria(existing, effectiveScore))
+          : JSON.stringify(auditResult!.auditedCriteria);
+        const finalTeacherOverrideScore = isManualParsedGrade
+          ? effectiveScore
+          : teacherOverrideScore;
+
+        const recordToApprove: HomeworkSubmissionRecord = {
+          ...existing,
+          criteriaGradesJson,
+          calculatedScore,
+          teacherOverrideScore: finalTeacherOverrideScore,
+          decision,
+          feedbackHtml,
+          lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
+          lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
+          lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
+          lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
+          status: "APPROVED",
+          verifiedAt: null,
+          errorMessage: null,
+        };
+        recordToApprove.contentHash = computeHomeworkContentHash(recordToApprove);
+
+        homeworkSubmissionRepo.upsert(recordToApprove);
+        const saved = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+
+        return {
+          httpStatus: 200,
+          payload: {
+            success: true,
+            data: saved
+              ? {
+                  ...saved,
+                  submissionVersionToken: computeSubmissionVersionToken(saved),
+                }
+              : saved,
           },
-          { status: 400 }
-        );
-      }
+        };
+      })
+      .immediate();
 
-      if (typeof body.feedbackHtml !== "string") {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Thiếu nội dung nhận xét (feedbackHtml) khi duyệt chấm tay bài PARSE_ERROR.",
-          },
-          { status: 400 }
-        );
-      }
-      const cleanManualFeedback = sanitizeFeedbackHtml(body.feedbackHtml);
-      const plainManualFeedback = stripHtmlToPlainText(cleanManualFeedback);
-      if (plainManualFeedback.length < 10) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "Nhận xét chấm tay cho bài PARSE_ERROR bắt buộc có tối thiểu 10 ký tự văn bản thực tế.",
-          },
-          { status: 400 }
-        );
-      }
-
-      if (
-        typeof body.fileHash === "string" &&
-        body.fileHash.trim() &&
-        String(existing.fileHash || "").trim() &&
-        body.fileHash.trim() !== String(existing.fileHash || "").trim()
-      ) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "[Stale Conflict] Phiên bản file bài nộp (fileHash) đã thay đổi so với DB.",
-          },
-          { status: 409 }
-        );
-      }
-
-      const manualVersionConflict = checkApprovalLmsVersionConflict(
-        existing,
-        body,
-        matrixVersionBySubId.get(existing.submissionId)
-      );
-      if (manualVersionConflict) {
-        return NextResponse.json(
-          { success: false, error: manualVersionConflict },
-          { status: 409 }
-        );
-      }
-
-      const auditReason =
-        typeof body.manualReason === "string" && body.manualReason.trim()
-          ? body.manualReason.trim().slice(0, 300)
-          : `Giáo viên kiểm tra file gốc và chấm tay bài lỗi đọc tự động (${
-              existing.parseErrorReason || "PARSE_ERROR"
-            }).`;
-
-      const manualCriteria = [
-        {
-          criterionId: "MANUAL_PARSE_ERROR_GRADE",
-          criterionName: "Chấm tay bởi giáo viên (tệp lỗi đọc tự động)",
-          title: "Chấm tay bởi giáo viên (tệp lỗi đọc tự động)",
-          maxPoints: effectiveMaxScore,
-          earnedPoints: manualScore,
-          evidenceSnippet:
-            existing.originalFileName ||
-            existing.localFilePath ||
-            existing.submissionId,
-          deductionReason: auditReason,
-          reason: auditReason,
-          manualTeacherGradeOnParseError: true,
-          approvedAt: new Date().toISOString(),
-        },
-      ];
-
-      const manualRecord: HomeworkSubmissionRecord = {
-        ...existing,
-        criteriaGradesJson: JSON.stringify(manualCriteria),
-        calculatedScore: manualScore,
-        teacherOverrideScore: manualScore,
-        decision: "GRADE",
-        feedbackHtml: cleanManualFeedback,
-        lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
-        lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
-        lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
-        lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
-        status: "APPROVED",
-        verifiedAt: null,
-        errorMessage: null,
-      };
-      manualRecord.contentHash = computeHomeworkContentHash(manualRecord);
-
-      homeworkSubmissionRepo.upsert({
-        ...manualRecord,
-        _freshlyReviewed: true,
-      } as any);
-      const savedManual = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-
-      return NextResponse.json({
-        success: true,
-        data: savedManual,
-      });
-    }
-
-    if (existing.parseStatus !== "PARSED" || !String(existing.fileHash || "").trim()) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "Bài nộp chưa được tải hoặc chưa có bằng chứng đọc file hợp lệ (thiếu fileHash / parseStatus !== PARSED), không thể duyệt.",
-        },
-        { status: 400 }
-      );
-    }
-
-    let existingCriteria: any[] = [];
-    try {
-      const parsed = JSON.parse(existing.criteriaGradesJson || "[]");
-      existingCriteria = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      existingCriteria = [];
-    }
-
-    const isManualParsedGrade =
-      (existingCriteria.length === 0 || isManualTeacherCriteriaArray(existingCriteria)) &&
-      (body.criteriaGrades === undefined ||
-        (Array.isArray(body.criteriaGrades) &&
-          (body.criteriaGrades.length === 0 ||
-            isManualTeacherCriteriaArray(body.criteriaGrades)))) &&
-      typeof existing.teacherOverrideScore === "number" &&
-      Number.isFinite(existing.teacherOverrideScore);
-
-    let lockedRubric: ReturnType<typeof buildLockedRubric> | null = null;
-    let auditResult: ReturnType<typeof auditCriterionGrades> | null = null;
-
-    if (!isManualParsedGrade) {
-      lockedRubric = buildLockedRubric(existingCriteria, body.rubric);
-      const candidateCriteria = Array.isArray(body.criteriaGrades)
-        ? body.criteriaGrades
-        : existingCriteria;
-
-      auditResult = auditCriterionGrades(candidateCriteria, lockedRubric);
-      if (!auditResult.valid) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: auditResult.errors.join(" | "),
-          },
-          { status: 400 }
-        );
-      }
-    }
-
-    // Stale approval & version check: reject if request payload diverges from latest saved draft in SQLite
-    const existingGradedFileHash =
-      (existing as any)._gradedFileHash ?? existing.fileHash ?? "";
-    if (existingGradedFileHash !== (existing.fileHash ?? "")) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] File bài nộp đã thay đổi sang phiên bản mới nhưng chưa được chấm hoặc giáo viên chưa xem lại.",
-        },
-        { status: 409 }
-      );
-    }
-
-    if (typeof body.fileHash !== "string" || !body.fileHash.trim()) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Thiếu mã phiên bản file (fileHash) đã xem trong yêu cầu duyệt.",
-        },
-        { status: 409 }
-      );
-    }
-
-    if (
-      typeof body.fileHash === "string" &&
-      body.fileHash.trim() !== String(existing.fileHash || "").trim()
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Phiên bản file bài nộp (fileHash) trong yêu cầu duyệt đã cũ so với file hiện tại trong DB. Vui lòng kiểm tra lại bài nộp trước khi duyệt.",
-        },
-        { status: 409 }
-      );
-    }
-
-    const singleVersionConflict = checkApprovalLmsVersionConflict(
-      existing,
-      body,
-      matrixVersionBySubId.get(existing.submissionId)
-    );
-    if (singleVersionConflict) {
-      return NextResponse.json(
-        { success: false, error: singleVersionConflict },
-        { status: 409 }
-      );
-    }
-
-    const existingCleanFeedback = sanitizeFeedbackHtml(existing.feedbackHtml || "");
-    if (
-      typeof body.feedbackHtml !== "string" ||
-      sanitizeFeedbackHtml(body.feedbackHtml) !== existingCleanFeedback
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Nội dung nhận xét trong yêu cầu duyệt thiếu hoặc đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
-        },
-        { status: 409 }
-      );
-    }
-
-    if (!isManualParsedGrade) {
-      if (!Array.isArray(body.criteriaGrades)) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "[Stale Conflict] Thiếu danh sách điểm tiêu chí (criteriaGrades) đã xem trong yêu cầu duyệt.",
-          },
-          { status: 409 }
-        );
-      }
-      const existingAudit = auditCriterionGrades(existingCriteria, lockedRubric!);
-      if (
-        existingAudit.valid &&
-        JSON.stringify(auditResult!.auditedCriteria) !==
-          JSON.stringify(existingAudit.auditedCriteria)
-      ) {
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              "[Stale Conflict] Điểm tiêu chí trong yêu cầu duyệt đã cũ so với bản mới nhất trong DB. Vui lòng kiểm tra lại trước khi duyệt.",
-          },
-          { status: 409 }
-        );
-      }
-    }
-
-    if (
-      !Object.prototype.hasOwnProperty.call(body, "teacherOverrideScore") ||
-      (body.teacherOverrideScore !== null &&
-        (typeof body.teacherOverrideScore !== "number" ||
-          !Number.isFinite(body.teacherOverrideScore))) ||
-      (body.teacherOverrideScore ?? null) !== (existing.teacherOverrideScore ?? null)
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Điểm chỉnh sửa trong yêu cầu duyệt thiếu hoặc không khớp với bản mới nhất trong DB.",
-        },
-        { status: 409 }
-      );
-    }
-
-    if (
-      typeof body.decision !== "string" ||
-      (body.decision !== "GRADE" && body.decision !== "REDO") ||
-      body.decision !== (existing.decision || "GRADE")
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "[Stale Conflict] Quyết định chấm (GRADE/REDO) trong yêu cầu duyệt thiếu hoặc không khớp với bản mới nhất trong DB.",
-        },
-        { status: 409 }
-      );
-    }
-
-    const teacherOverrideScore = existing.teacherOverrideScore ?? null;
-    const calculatedScore = isManualParsedGrade
-      ? (existing.teacherOverrideScore as number)
-      : calculateTotalScoreFromCriteria(auditResult!.auditedCriteria);
-
-    const effectiveScore =
-      typeof teacherOverrideScore === "number" && Number.isFinite(teacherOverrideScore)
-        ? teacherOverrideScore
-        : calculatedScore;
-
-    if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
-      return NextResponse.json(
-        { success: false, error: `Tổng điểm duyệt (${effectiveScore}) phải nằm trong [0, 100].` },
-        { status: 400 }
-      );
-    }
-
-    const decision: "GRADE" | "REDO" =
-      existing.decision === "REDO" ? "REDO" : "GRADE";
-    if (isCheckpointSession && decision === "REDO") {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "Bài kiểm tra Checkpoint trên MindX LMS khóa nút Yêu cầu làm lại (REDO). Vui lòng chọn Chấm điểm (GRADE).",
-        },
-        { status: 400 }
-      );
-    }
-    if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Điểm chấm trên MindX LMS bắt buộc là số nguyên từ 0 đến 100 (hiện tại: ${effectiveScore}).`,
-        },
-        { status: 400 }
-      );
-    }
-    const feedbackHtml = existingCleanFeedback;
-
-    if (!feedbackHtml || !stripHtmlToPlainText(feedbackHtml)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: "Không thể duyệt bài chấm khi nội dung Nhận xét (feedbackHtml) đang trống.",
-        },
-        { status: 400 }
-      );
-    }
-
-    const criteriaGradesJson = isManualParsedGrade
-      ? JSON.stringify(buildManualTeacherCriteria(existing, effectiveScore))
-      : JSON.stringify(auditResult!.auditedCriteria);
-    const finalTeacherOverrideScore = isManualParsedGrade
-      ? effectiveScore
-      : teacherOverrideScore;
-
-    const recordToApprove: HomeworkSubmissionRecord = {
-      ...existing,
-      criteriaGradesJson,
-      calculatedScore,
-      teacherOverrideScore: finalTeacherOverrideScore,
-      decision,
-      feedbackHtml,
-      lmsSubmittedCount: normalizeLmsSubmittedCount(existing.lmsSubmittedCount),
-      lmsSubmittedAt: normalizeLmsSubmittedAt(existing.lmsSubmittedAt),
-      lmsAttachmentsFingerprint: normalizeLmsAttachmentsFingerprint(existing.lmsAttachmentsFingerprint),
-      lmsSubmissionStatus: normalizeLmsSubmissionStatus(existing.lmsSubmissionStatus),
-      status: "APPROVED",
-      verifiedAt: null,
-      errorMessage: null,
-    };
-    recordToApprove.contentHash = computeHomeworkContentHash(recordToApprove);
-
-    homeworkSubmissionRepo.upsert(recordToApprove);
-    const saved = homeworkSubmissionRepo.findBySubmissionId(submissionId);
-
-    return NextResponse.json({
-      success: true,
-      data: saved,
-    });
+    return NextResponse.json(singleTxResult.payload, { status: singleTxResult.httpStatus });
   } catch (err: any) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },

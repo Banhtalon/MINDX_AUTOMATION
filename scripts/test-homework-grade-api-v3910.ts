@@ -69,6 +69,7 @@ async function main() {
     closeDb,
     computeHomeworkContentHash,
     computeLmsAttachmentsFingerprint,
+    computeSubmissionVersionToken,
     getDb,
     homeworkSubmissionRepo,
     jobLogRepo,
@@ -77,9 +78,17 @@ async function main() {
     verifyHomeworkContentIntegrity,
   } = await import("../src/lib/db/sqlite");
   const { SubmissionDownloader } = await import("../src/lib/playwright/download-submissions");
+  const {
+    GET: getSubmissionsRoute,
+    POST: postSubmissionDraftRoute,
+  } = await import("../src/app/api/homework-grader/submissions/route");
   const { POST: approveSubmissionsRoute } = await import(
     "../src/app/api/homework-grader/approve/route"
   );
+  const { POST: downloadAndGradeRoute } = await import(
+    "../src/app/api/homework-grader/download-and-grade/route"
+  );
+  const { HomeworkAiGrader } = await import("../src/lib/gemini/homework-grader");
   const {
     doesNormalizedNoteMatch,
     renderSafeFeedbackHtmlForLms,
@@ -87,6 +96,9 @@ async function main() {
   } = await import("../src/lib/lms/lms-homework-grade-helpers");
   const { HomeworkGradeWorker } = await import("../src/lib/playwright/grade-worker");
   const { BrowserManager } = await import("../src/lib/playwright/browser-manager");
+  const { authService } = await import("../src/lib/playwright/auth");
+  const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
+  const { chromium } = await import("playwright");
 
   // ---------------------------------------------------------------------------
   // [GAPI-01] Pure helpers (XSS-safe Quill HTML, bare '<', ANSI strip, note match)
@@ -545,6 +557,7 @@ async function main() {
     criteriaGrades?: any[];
     status?: "APPROVED" | "FAILED" | "PENDING" | "WAITING_APPROVAL" | "PENDING_VERIFICATION";
     overrideHash?: string | undefined;
+    legacyUnversioned?: boolean;
     lmsSubmittedCount?: number | null;
     lmsSubmittedAt?: string | null;
     lmsAttachmentsFingerprint?: string | null;
@@ -554,6 +567,30 @@ async function main() {
     const criteria = params.criteriaGrades ?? [
       { criterionId: "CRIT_1", earnedPoints: params.score, maxPoints: 100, comment: "OK" },
     ];
+    const matchedMock = mockSubmissions.find((s) => s.id === params.submissionId);
+    const defaultCount = params.legacyUnversioned
+      ? null
+      : params.lmsSubmittedCount !== undefined
+      ? params.lmsSubmittedCount
+      : matchedMock?.submittedCount ?? 1;
+    const defaultAt = params.legacyUnversioned
+      ? null
+      : params.lmsSubmittedAt !== undefined
+      ? params.lmsSubmittedAt
+      : matchedMock?.submittedAt ?? null;
+    const defaultFp = params.legacyUnversioned
+      ? null
+      : params.lmsAttachmentsFingerprint !== undefined
+      ? params.lmsAttachmentsFingerprint
+      : matchedMock?.content?.attachments
+      ? computeLmsAttachmentsFingerprint(matchedMock.content.attachments)
+      : null;
+    const defaultLmsStatus = params.legacyUnversioned
+      ? null
+      : params.lmsSubmissionStatus !== undefined
+      ? params.lmsSubmissionStatus
+      : matchedMock?.status ?? null;
+
     const recBase: any = {
       submissionId: params.submissionId,
       classId: CLASS_ID,
@@ -570,10 +607,10 @@ async function main() {
       status: params.status || "APPROVED",
       verifiedAt: null,
       errorMessage: null,
-      lmsSubmittedCount: params.lmsSubmittedCount ?? null,
-      lmsSubmittedAt: params.lmsSubmittedAt ?? null,
-      lmsAttachmentsFingerprint: params.lmsAttachmentsFingerprint ?? null,
-      lmsSubmissionStatus: params.lmsSubmissionStatus ?? null,
+      lmsSubmittedCount: defaultCount,
+      lmsSubmittedAt: defaultAt,
+      lmsAttachmentsFingerprint: defaultFp,
+      lmsSubmissionStatus: defaultLmsStatus,
     };
     const hash =
       params.overrideHash !== undefined
@@ -1549,6 +1586,7 @@ async function main() {
         );
 
         // Approve via /api/homework-grader/approve -> locks version fields into contentHash
+        const afterDraftToken = computeSubmissionVersionToken(afterDraft);
         const appReq = new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
           method: "POST",
           headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
@@ -1560,6 +1598,10 @@ async function main() {
             submissionId: "SUB_HW1_S1",
             studentId: "STU_01",
             fileHash: afterDraft.fileHash,
+            submissionVersionToken: afterDraftToken,
+            lmsSubmittedCount: afterDraft.lmsSubmittedCount,
+            lmsSubmittedAt: afterDraft.lmsSubmittedAt,
+            lmsAttachmentsFingerprint: afterDraft.lmsAttachmentsFingerprint,
             feedbackHtml: draftFeedback,
             decision: "GRADE",
             teacherOverrideScore: null,
@@ -1773,60 +1815,186 @@ async function main() {
         "Mid-batch resubmitted S2 MUST receive ZERO write mutations"
       );
 
-      // 11d. Mid-batch resubmission ALSO caught on legacy rows (without DB lms* columns) via per-item vs pre-flight diff
+      // 11d. P1-01 #2: Legacy APPROVED rows missing LMS version fields MUST FAIL CLOSED (0 write mutations!)
+      //      even if student resubmitted B before the write run, and re-download populates fresh version fields
+      //      without blindly preserving unversioned legacy approval!
       resetMockServer();
       findSubCallsAfterMutation = 0;
       browserGetPageCalls = 0;
       const mS1Leg = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
-      const mS2Leg = mockSubmissions.find((s) => s.id === "SUB_HW1_S2")!;
-      mS1Leg.status = "SUBMITTED";
-      mS1Leg.submittedCount = 1;
-      mS2Leg.status = "SUBMITTED";
-      mS2Leg.submittedCount = 1;
-      mS2Leg.submittedAt = "2026-12-08T08:00:00.000Z";
-      mS2Leg.content = { attachments: ["uploads/1020-Legacy_A.py"] };
+      mS1Leg.status = "RE_SUBMITTED";
+      mS1Leg.submittedCount = 2;
+      mS1Leg.submittedAt = "2026-12-08T10:30:00.000Z";
+      mS1Leg.content = { attachments: ["uploads/2020-Legacy_B.py"] };
+
       seedApprovedSub({
         submissionId: "SUB_HW1_S1",
         studentId: "STU_01",
         sessionId: `${CLASS_ID}_SESS_01`,
-        score: 90,
-        feedbackHtml: "<p>Legacy S1 90đ.</p>",
+        score: 42,
+        feedbackHtml: "<p>Bản duyệt legacy (chưa có cột version) chấm 42đ.</p>",
+        legacyUnversioned: true,
       });
-      seedApprovedSub({
-        submissionId: "SUB_HW1_S2",
-        studentId: "STU_02",
-        sessionId: `${CLASS_ID}_SESS_01`,
-        score: 55,
-        feedbackHtml: "<p>Legacy S2 55đ.</p>",
-      });
-      serverBehavior.onAfterMutationBeforeReadback = (_op, mutatedSubId) => {
-        if (mutatedSubId === "SUB_HW1_S1") {
-          mS2Leg.status = "RE_SUBMITTED";
-          mS2Leg.submittedCount = 2;
-          mS2Leg.content = { attachments: ["uploads/2020-Legacy_B.py"] };
-        }
-      };
-      const resMidBatchLegacy = await HomeworkGradeWorker.saveApprovedGrades({
+      const seededLegacyRec = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+      assert.equal(seededLegacyRec.lmsSubmittedCount, null);
+      assert.equal(seededLegacyRec.lmsSubmittedAt, null);
+      assert.equal(seededLegacyRec.lmsAttachmentsFingerprint, null);
+
+      const resLegacyFailClosed = await HomeworkGradeWorker.saveApprovedGrades({
         classId: CLASS_ID,
         classCode: CLASS_ID,
         sessionId: `${CLASS_ID}_SESS_01`,
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
+        submissionId: "SUB_HW1_S1",
         preferApiWrite: true,
         graphqlEndpoint: mockGraphqlUrl,
         authTokenOverride: MOCK_TOKEN,
       });
-      assert.equal(resMidBatchLegacy.verifiedCount, 1);
-      assert.equal(resMidBatchLegacy.failedCount, 1);
+      assert.equal(browserGetPageCalls, 0, "Legacy unversioned row must NOT fall back to Playwright");
       assert.equal(
-        capturedCalls.some(
+        capturedCalls.filter(
           (c) =>
-            (c.operationName === "MarkStudentSubmission" || c.operationName === "RequestRedoSubmission") &&
-            c.variables?.payload?.id === "SUB_HW1_S2"
-        ),
-        false,
-        "Legacy mid-batch resubmitted S2 MUST receive ZERO write mutations"
+            c.operationName === "MarkStudentSubmission" ||
+            c.operationName === "RequestRedoSubmission"
+        ).length,
+        0,
+        "Legacy unversioned APPROVED row MUST send STRICTLY 0 write mutations!"
       );
+      assert.equal(resLegacyFailClosed.savedCount, 0);
+      assert.equal(resLegacyFailClosed.verifiedCount, 0);
+      assert.equal(resLegacyFailClosed.failedCount, 1);
+      assert.ok(
+        resLegacyFailClosed.results[0].error?.includes("[LMS Version Required]"),
+        `Error must clearly require re-download & re-approval: ${resLegacyFailClosed.results[0].error}`
+      );
+      const dbAfterLegacyBlock = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+      assert.equal(dbAfterLegacyBlock.status, "PENDING", "Legacy approval must be invalidated");
+      assert.equal(dbAfterLegacyBlock.contentHash, "", "Legacy contentHash must be cleared");
+      assert.equal(mS1Leg.status, "RE_SUBMITTED", "Live LMS resubmission B must remain untouched");
+
+      // Re-downloading a legacy unversioned APPROVED row (even with identical fileHash!) MUST populate
+      // fresh version fields and NOT blindly preserve legacy APPROVED without re-approval!
+      const origDlLegacy = (SubmissionDownloader as any).downloadViaPresignedUrl;
+      const legacyBuf = Buffer.from("print('legacy same bytes')\n", "utf8");
+      const legacyHash = (await import("node:crypto")).createHash("sha256").update(legacyBuf).digest("hex");
+      (SubmissionDownloader as any).downloadViaPresignedUrl = async () => legacyBuf;
+      try {
+        const legacyReDlRec: any = {
+          classId: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          studentId: "STU_01",
+          submissionId: "SUB_HW1_S1",
+          originalFileName: "legacy.py",
+          localFilePath: "",
+          fileHash: legacyHash,
+          parseStatus: "PARSED",
+          parseErrorReason: null,
+          criteriaGradesJson: JSON.stringify([
+            { criterionId: "C1", earnedPoints: 80, maxPoints: 100, evidenceSnippet: "ok", deductionReason: "ok" },
+          ]),
+          calculatedScore: 80,
+          teacherOverrideScore: 80,
+          decision: "GRADE",
+          feedbackHtml: "<p>Legacy approved feedback.</p>",
+          contentHash: "",
+          status: "APPROVED",
+          verifiedAt: null,
+          errorMessage: null,
+          lmsSubmittedCount: null,
+          lmsSubmittedAt: null,
+          lmsAttachmentsFingerprint: null,
+          lmsSubmissionStatus: null,
+        };
+        legacyReDlRec.contentHash = computeHomeworkContentHash(legacyReDlRec);
+        homeworkSubmissionRepo.upsert(legacyReDlRec);
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "APPROVED");
+
+        const legacyMatrix = {
+          success: true,
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          lmsClassId: LMS_CLASS_ID,
+          scrapedAt: "2026-12-08T10:35:00.000Z",
+          columns: [
+            {
+              columnId: LESSON_HW1,
+              lessonId: LESSON_HW1,
+              title: "Homework 1 - Cơ bản",
+              sessionNumber: 1,
+              colIndex: 0,
+              lessonType: "REVIEW_AND_PRACTICE",
+            },
+          ],
+          rows: [
+            {
+              studentId: "STU_01",
+              studentUid: "UID_01",
+              fullName: "Nguyễn Minh Anh",
+              isActive: true,
+              cells: {
+                [LESSON_HW1]: {
+                  columnId: LESSON_HW1,
+                  lessonId: LESSON_HW1,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED" as const,
+                  score: null,
+                  maxScore: 100,
+                  submissionId: "SUB_HW1_S1",
+                  attachments: ["uploads/3001-legacy.py"],
+                  submittedAt: "2026-12-08T10:30:00.000Z",
+                  submittedCount: 2,
+                  rawLmsStatus: "RE_SUBMITTED",
+                  rawText: "Chưa chấm",
+                  practiceTasks: [
+                    {
+                      submissionId: "SUB_HW1_S1",
+                      category: "PRACTICE_TASK1",
+                      taskIndex: 1,
+                      status: "SUBMITTED_UNGRADED" as const,
+                      score: null,
+                      attachments: ["uploads/3001-legacy.py"],
+                      teacherNote: "",
+                      submittedAt: "2026-12-08T10:30:00.000Z",
+                      submittedCount: 2,
+                      rawLmsStatus: "RE_SUBMITTED",
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        };
+        scoreMatrixRepo.save(CLASS_ID, legacyMatrix as any);
+        const dlLegRes = await SubmissionDownloader.downloadLessonSubmissions({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          sessionNumber: 1,
+          studentId: "STU_01",
+          forceScrapeMatrix: false,
+        });
+        assert.equal(dlLegRes.success, true);
+        const afterLegDl = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+        assert.equal(afterLegDl.lmsSubmittedCount, 2, "Must populate fresh lmsSubmittedCount (NOT strip to null!)");
+        assert.equal(afterLegDl.lmsSubmittedAt, "2026-12-08T10:30:00.000Z", "Must populate fresh lmsSubmittedAt");
+        assert.equal(
+          afterLegDl.lmsAttachmentsFingerprint,
+          computeLmsAttachmentsFingerprint(["uploads/3001-legacy.py"]),
+          "Must populate fresh lmsAttachmentsFingerprint"
+        );
+        assert.notEqual(
+          afterLegDl.status,
+          "APPROVED",
+          "Must NOT blindly preserve unversioned legacy APPROVED without re-approval!"
+        );
+        assert.equal(afterLegDl.contentHash, "", "Must clear legacy contentHash to require re-approval");
+      } finally {
+        (SubmissionDownloader as any).downloadViaPresignedUrl = origDlLegacy;
+        seedBaseDb();
+      }
 
       // 11e. Readback version drift (resubmitted in-flight between mutation & Layer 2 readback) -> NOT VERIFIED
       resetMockServer();
@@ -1908,7 +2076,9 @@ async function main() {
       assert.equal(browserGetPageCalls, 0, "Post-write legacy readback must NEVER launch Playwright");
       assert.equal(resP24Run1.savedCount, 1, "Mutation DID save on LMS");
       assert.equal(resP24Run1.verifiedCount, 0, "Must NOT mark VERIFIED when note was unreadable");
-      assert.equal(resP24Run1.failedCount, 1);
+      assert.equal(resP24Run1.pendingVerificationCount, 1, "Must report pendingVerificationCount=1 cleanly");
+      assert.equal(resP24Run1.failedCount, 0, "PENDING_VERIFICATION must NOT be confused with a hard write failure");
+      assert.equal(resP24Run1.results[0]?.pendingVerification, true);
       assert.equal(
         capturedCalls.filter((c) => c.operationName === "MarkStudentSubmission").length,
         1,
@@ -1977,6 +2147,10 @@ async function main() {
             {
               submissionId: "SUB_HW1_S1",
               fileHash: dbAfterRun1.fileHash,
+              submissionVersionToken: computeSubmissionVersionToken(dbAfterRun1),
+              lmsSubmittedCount: dbAfterRun1.lmsSubmittedCount,
+              lmsSubmittedAt: dbAfterRun1.lmsSubmittedAt,
+              lmsAttachmentsFingerprint: dbAfterRun1.lmsAttachmentsFingerprint,
               feedbackHtml: dbAfterRun1.feedbackHtml,
               decision: dbAfterRun1.decision,
               teacherOverrideScore: dbAfterRun1.teacherOverrideScore,
@@ -1985,6 +2159,9 @@ async function main() {
             {
               submissionId: "SUB_HW1_S2",
               fileHash: "fh_SUB_HW1_S2_pending_test",
+              submissionVersionToken: computeSubmissionVersionToken(
+                homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S2")!
+              ),
               feedbackHtml: s2DraftFeedback,
               decision: "GRADE",
               teacherOverrideScore: null,
@@ -2027,6 +2204,10 @@ async function main() {
           submissionId: "SUB_HW1_S1",
           studentId: "STU_01",
           fileHash: dbAfterRun1.fileHash,
+          submissionVersionToken: computeSubmissionVersionToken(dbAfterRun1),
+          lmsSubmittedCount: dbAfterRun1.lmsSubmittedCount,
+          lmsSubmittedAt: dbAfterRun1.lmsSubmittedAt,
+          lmsAttachmentsFingerprint: dbAfterRun1.lmsAttachmentsFingerprint,
           feedbackHtml: dbAfterRun1.feedbackHtml,
           decision: dbAfterRun1.decision,
           teacherOverrideScore: dbAfterRun1.teacherOverrideScore,
@@ -2077,6 +2258,8 @@ async function main() {
       );
       assert.equal(resP24Run2.savedCount, 0);
       assert.equal(resP24Run2.verifiedCount, 0);
+      assert.equal(resP24Run2.pendingVerificationCount, 1);
+      assert.equal(resP24Run2.failedCount, 0);
       assert.equal(
         homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status,
         "PENDING_VERIFICATION",
@@ -2094,6 +2277,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        verifyOnly: true,
         preferApiWrite: true,
         graphqlEndpoint: mockGraphqlUrl,
         authTokenOverride: MOCK_TOKEN,
@@ -2106,6 +2290,7 @@ async function main() {
       );
       assert.equal(resP24Run3.savedCount, 0);
       assert.equal(resP24Run3.verifiedCount, 1, "Read-only re-verification must promote to VERIFIED once note is readable");
+      assert.equal(resP24Run3.pendingVerificationCount, 0);
       assert.equal(resP24Run3.failedCount, 0);
       assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "VERIFIED");
 
@@ -2179,7 +2364,1358 @@ async function main() {
     }
     console.log("  -> [GAPI-12] PASS");
 
-    console.log("\n✅ ALL v3.9.10+ DIRECT LMS HOMEWORK GRADING API TESTS [GAPI-01..12] PASSED 100%!");
+    // -------------------------------------------------------------------------
+    // [GAPI-13] P1-01 #1: Stale Tab 1 save draft / approve (single, manual PARSE_ERROR,
+    //           approveAll) after Tab 2 downloads resubmission B -> strictly HTTP 409 / skipped!
+    // -------------------------------------------------------------------------
+    console.log("\n[GAPI-13] Testing P1-01 #1 stale-tab draft save & approve rejection (409)...");
+    {
+      resetMockServer();
+      seedBaseDb();
+      const fpA = computeLmsAttachmentsFingerprint(["uploads/1001-vA.py"])!;
+      const fpB = computeLmsAttachmentsFingerprint(["uploads/2002-vB.py"])!;
+      const critA = [
+        {
+          criterionId: "CRIT_1",
+          criterionName: "Chức năng",
+          earnedPoints: 83,
+          maxPoints: 100,
+          evidenceSnippet: "print('vA')",
+          deductionReason: "Tốt",
+        },
+      ];
+      // Step 1: Version A downloaded & stored in DB
+      homeworkSubmissionRepo.upsert({
+        classId: CLASS_ID,
+        sessionId: `${CLASS_ID}_SESS_01`,
+        studentId: "STU_01",
+        submissionId: "SUB_HW1_S1",
+        originalFileName: "vA.py",
+        localFilePath: "",
+        fileHash: "hash_version_A",
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: JSON.stringify(critA),
+        calculatedScore: 83,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: "<p>Nhận xét bản A (83đ).</p>",
+        contentHash: "",
+        status: "WAITING_APPROVAL",
+        verifiedAt: null,
+        errorMessage: null,
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+        lmsAttachmentsFingerprint: fpA,
+        lmsSubmissionStatus: "SUBMITTED",
+        _freshlyGraded: true,
+      } as any);
+
+      // Step 2: Tab 1 opens GET /api/homework-grader/submissions and caches version A token
+      const getTab1Res = await getSubmissionsRoute(
+        new Request(
+          `http://127.0.0.1:3000/api/homework-grader/submissions?classId=${CLASS_ID}&sessionId=${CLASS_ID}_SESS_01&lessonId=${LESSON_HW1}&lessonKind=HOMEWORK`,
+          { headers: { host: "127.0.0.1:3000" } }
+        )
+      );
+      assert.equal(getTab1Res.status, 200);
+      const tab1Json = await getTab1Res.json();
+      const tab1SubA = tab1Json.data.submissions.find((s: any) => s.submissionId === "SUB_HW1_S1");
+      assert.ok(tab1SubA?.submissionVersionToken, "GET /submissions must return submissionVersionToken");
+      assert.equal(tab1SubA.lmsSubmittedCount, 1);
+      assert.equal(tab1SubA.lmsAttachmentsFingerprint, fpA);
+
+      // Step 3: Tab 2 downloads resubmission B (same submissionId, submittedCount=2, even SAME fileHash!)
+      homeworkSubmissionRepo.upsert({
+        classId: CLASS_ID,
+        sessionId: `${CLASS_ID}_SESS_01`,
+        studentId: "STU_01",
+        submissionId: "SUB_HW1_S1",
+        originalFileName: "vB.py",
+        localFilePath: "",
+        fileHash: "hash_version_A", // even identical file bytes, only LMS count/at/fp changed!
+        parseStatus: "PARSED",
+        parseErrorReason: null,
+        criteriaGradesJson: "[]",
+        calculatedScore: 0,
+        teacherOverrideScore: null,
+        decision: "GRADE",
+        feedbackHtml: "",
+        contentHash: "",
+        status: "PENDING",
+        verifiedAt: null,
+        errorMessage: null,
+        lmsSubmittedCount: 2,
+        lmsSubmittedAt: "2026-12-08T09:00:00.000Z",
+        lmsAttachmentsFingerprint: fpB,
+        lmsSubmissionStatus: "RE_SUBMITTED",
+      });
+
+      // Step 4a: Stale Tab 1 saves draft with token A -> MUST return 409 [Stale Conflict] & NOT overwrite B!
+      const staleDraftWithTokenA = await postSubmissionDraftRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            fileHash: tab1SubA.fileHash,
+            submissionVersionToken: tab1SubA.submissionVersionToken,
+            lmsSubmittedCount: tab1SubA.lmsSubmittedCount,
+            lmsSubmittedAt: tab1SubA.lmsSubmittedAt,
+            lmsAttachmentsFingerprint: tab1SubA.lmsAttachmentsFingerprint,
+            teacherOverrideScore: 83,
+            decision: "GRADE",
+            feedbackHtml: "<p>Điểm 83 bản A từ Tab 1 cũ.</p>",
+          }),
+        })
+      );
+      assert.equal(staleDraftWithTokenA.status, 409, "Stale Tab 1 draft save with old token A MUST return 409");
+
+      // Step 4b: Stale Tab 1 saves draft OMITTING version token/lms* against versioned DB row B -> MUST return 409!
+      const staleDraftVersionless = await postSubmissionDraftRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            teacherOverrideScore: 83,
+            decision: "GRADE",
+            feedbackHtml: "<p>Điểm 83 không gửi token từ Tab 1 cũ.</p>",
+          }),
+        })
+      );
+      assert.equal(staleDraftVersionless.status, 409, "Versionless draft save against versioned DB row B MUST return 409");
+      const dbStillB = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+      assert.equal(dbStillB.lmsSubmittedCount, 2);
+      assert.equal(dbStillB.teacherOverrideScore, null, "DB row B must NOT receive stale Tab 1 score 83!");
+      assert.equal(dbStillB.feedbackHtml, "", "DB row B must NOT receive stale Tab 1 feedback!");
+
+      // Step 4c: Stale Tab 1 calls single approve (with old token A AND versionless) -> MUST return 409!
+      // Put a draft on B first so feedback/score match, testing pure version-token rejection on approve
+      const tokenB = computeSubmissionVersionToken(dbStillB);
+      const validDraftB = await postSubmissionDraftRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            fileHash: dbStillB.fileHash,
+            submissionVersionToken: tokenB,
+            lmsSubmittedCount: 2,
+            lmsSubmittedAt: "2026-12-08T09:00:00.000Z",
+            lmsAttachmentsFingerprint: fpB,
+            teacherOverrideScore: 95,
+            decision: "GRADE",
+            feedbackHtml: "<p>Nhận xét bản B (95đ).</p>",
+          }),
+        })
+      );
+      assert.equal(validDraftB.status, 200);
+      const validDraftBJson = await validDraftB.json();
+      assert.equal(validDraftBJson.data.submissionVersionToken, tokenB);
+
+      const staleSingleApp = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            fileHash: tab1SubA.fileHash,
+            submissionVersionToken: tab1SubA.submissionVersionToken,
+            lmsSubmittedCount: 1,
+            feedbackHtml: "<p>Nhận xét bản B (95đ).</p>",
+            decision: "GRADE",
+            teacherOverrideScore: 95,
+            criteriaGrades: [],
+          }),
+        })
+      );
+      assert.equal(staleSingleApp.status, 409, "Single approve with stale version token A MUST return 409");
+
+      const versionlessSingleApp = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            fileHash: dbStillB.fileHash,
+            feedbackHtml: "<p>Nhận xét bản B (95đ).</p>",
+            decision: "GRADE",
+            teacherOverrideScore: 95,
+            criteriaGrades: [],
+          }),
+        })
+      );
+      assert.equal(versionlessSingleApp.status, 409, "Versionless single approve against versioned row B MUST return 409");
+
+      // Step 4d: Stale approveAll (old token A or versionless) MUST skip with [Stale Conflict]
+      const staleApproveAll = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            approveAll: true,
+            reviewedSubmissions: [
+              {
+                submissionId: "SUB_HW1_S1",
+                fileHash: tab1SubA.fileHash,
+                submissionVersionToken: tab1SubA.submissionVersionToken,
+                feedbackHtml: "<p>Nhận xét bản B (95đ).</p>",
+                decision: "GRADE",
+                teacherOverrideScore: 95,
+                criteriaGrades: [],
+              },
+            ],
+          }),
+        })
+      );
+      assert.equal(staleApproveAll.status, 200);
+      const staleAllJson = await staleApproveAll.json();
+      assert.equal(staleAllJson.data.approvedIds.includes("SUB_HW1_S1"), false);
+      assert.ok(
+        staleAllJson.data.skippedIds.some(
+          (x: any) => x.submissionId === "SUB_HW1_S1" && String(x.reason).includes("[Stale Conflict]")
+        ),
+        "approveAll with stale token A must skip with [Stale Conflict]"
+      );
+      assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "WAITING_APPROVAL");
+
+      // Step 4e: Manual PARSE_ERROR approve with stale token A OR versionless against versioned B MUST return 409!
+      homeworkSubmissionRepo.upsert({
+        ...homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!,
+        parseStatus: "PARSE_ERROR",
+        parseErrorReason: "Corrupt docx B",
+        status: "PENDING",
+        contentHash: "",
+      });
+      const staleManualPe = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            submissionVersionToken: tab1SubA.submissionVersionToken,
+            manualTeacherGradeOnParseError: true,
+            teacherOverrideScore: 83,
+            feedbackHtml: "<p>Chấm tay bản A cũ trên bài PARSE_ERROR.</p>",
+            decision: "GRADE",
+          }),
+        })
+      );
+      assert.equal(staleManualPe.status, 409, "Manual PARSE_ERROR approve with stale token A MUST return 409");
+
+      const versionlessManualPe = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            manualTeacherGradeOnParseError: true,
+            teacherOverrideScore: 83,
+            feedbackHtml: "<p>Chấm tay thiếu version token trên bài PARSE_ERROR.</p>",
+            decision: "GRADE",
+          }),
+        })
+      );
+      assert.equal(versionlessManualPe.status, 409, "Versionless manual PARSE_ERROR approve against versioned row B MUST return 409");
+
+      // Matching token B succeeds cleanly!
+      const freshManualPe = await approveSubmissionsRoute(
+        new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_01",
+            submissionId: "SUB_HW1_S1",
+            fileHash: dbStillB.fileHash,
+            submissionVersionToken: tokenB,
+            manualTeacherGradeOnParseError: true,
+            teacherOverrideScore: 95,
+            feedbackHtml: "<p>Chấm tay bản B mới nhất đầy đủ tiêu chí.</p>",
+            decision: "GRADE",
+          }),
+        })
+      );
+      assert.equal(freshManualPe.status, 200, "Manual PARSE_ERROR approve with matching token B must succeed");
+    }
+    console.log("  -> [GAPI-13] PASS");
+
+    // -------------------------------------------------------------------------
+    // [GAPI-14] P1-01 #3: Playwright fallback branch MUST verify live LMS submission
+    //           version immediately before clicking Save (0 Save clicks on missing/drifted/unreadable!)
+    // -------------------------------------------------------------------------
+    console.log("\n[GAPI-14] Testing P1-01 #3 Playwright fallback live LMS version check before Save...");
+    {
+      resetMockServer();
+      seedBaseDb();
+      const pwBrowser = await chromium.launch({ headless: true });
+      const origAuthPw = authService.ensureAuthenticated;
+      const origOpenDrawerPw = LmsHelpers.openClassDrawer;
+      const origSwitchTabPw = LmsHelpers.switchDrawerTab;
+      const savedGetPageSpy = (bm as any).getPage;
+      try {
+        const pwCtx = await pwBrowser.newContext();
+        const pwPage = await pwCtx.newPage();
+        await pwPage.route("https://lms.mindx.edu.vn/**", async (route: any) => {
+          await route.fulfill({ status: 200, contentType: "text/html", body: "<html><body></body></html>" });
+        });
+        await pwPage.route("https://lms-api.mindx.edu.vn/**", async (route: any) => {
+          const body = route.request().postDataJSON?.() || {};
+          if (body.operationName === "MarkStudentSubmission") {
+            const p = body.variables?.payload || {};
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                data: {
+                  studentHomework: {
+                    markStudentSubmission: {
+                      id: p.id,
+                      score: Number(p.score),
+                      status: "MARKED",
+                      note: p.note,
+                      classId: LMS_CLASS_ID,
+                      lessonId: LESSON_HW1,
+                      studentUid: "UID_01",
+                    },
+                  },
+                },
+              }),
+            });
+            return;
+          }
+          await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+        });
+
+        const renderPwBoard = async () => {
+          await pwPage.goto("https://lms.mindx.edu.vn/admin/classes");
+          await pwPage.setContent(`
+            <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
+              <div id="tabpanel-3">
+                <div class="lms-row">
+                  <div><div>Nguyễn Minh Anh</div><svg data-testid="ExpandMoreIcon"></svg></div>
+                  <div id="cell-pw">Submitted(1/1)</div>
+                  <div>Not submitted</div>
+                  <div>Not submitted</div>
+                </div>
+              </div>
+            </div>
+            <div id="mui-dialog-host"></div>
+            <script>
+              (() => {
+                window.__saveClicks = 0;
+                window.__pwState = { expanded: false, status: 'SUBMITTED', score: 0, noteHtml: '' };
+                function closeModal() { document.getElementById('mui-dialog-host').innerHTML = ''; }
+                function renderCell() {
+                  const c = document.getElementById('cell-pw');
+                  if (!window.__pwState.expanded) {
+                    c.textContent = window.__pwState.status === 'MARKED' ? (window.__pwState.score + '/100') : 'Submitted(1/1)';
+                    c.onclick = () => { window.__pwState.expanded = true; renderCell(); };
+                  } else {
+                    const lbl = window.__pwState.status === 'MARKED' ? (window.__pwState.score + '/100') : '--/100';
+                    const btn = window.__pwState.status === 'MARKED' ? 'Update' : 'Mark';
+                    c.innerHTML = '<div><h6>Practice task (No 1)</h6><h5>' + lbl + '</h5><button type="button" id="pw-open-btn">' + btn + '</button></div>';
+                    c.onclick = null;
+                    c.querySelector('button').onclick = (ev) => { ev.stopPropagation(); openModal(); };
+                  }
+                }
+                function openModal() {
+                  const host = document.getElementById('mui-dialog-host');
+                  host.innerHTML =
+                    '<div role="dialog" aria-labelledby="alert-dialog-title" class="MuiDialog-paper">' +
+                    '  <div id="alert-dialog-title">${CLASS_ID}-Lesson 1-Nguyễn Minh Anh-Practice task 1</div>' +
+                    '  <div>Submission</div>' +
+                    '  <div><a href="https://mindx-learning-materials.hn.ss.bfcplatform.vn/uploads/1001-main.py">1001-main.py</a></div>' +
+                    '  <label><input type="radio" name="act" value="MARK" checked /> Mark Submission</label>' +
+                    '  <input type="text" placeholder="Input score" id="pw-sc" />' +
+                    '  <div class="ql-editor" contenteditable="true" id="pw-q"></div>' +
+                    '  <button type="button" id="pw-ex">Exit</button>' +
+                    '  <button type="button" id="pw-sv">Save</button>' +
+                    '</div>';
+                  document.getElementById('pw-sc').value = String(window.__pwState.score || 0);
+                  document.getElementById('pw-q').innerHTML = window.__pwState.noteHtml || '';
+                  document.getElementById('pw-ex').onclick = closeModal;
+                  document.getElementById('pw-sv').onclick = async () => {
+                    window.__saveClicks++;
+                    const sc = document.getElementById('pw-sc').value;
+                    const noteHtml = document.getElementById('pw-q').innerHTML;
+                    const res = await fetch('https://lms-api.mindx.edu.vn/', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        operationName: 'MarkStudentSubmission',
+                        query: 'mutation MarkStudentSubmission',
+                        variables: { payload: { id: 'SUB_HW1_S1', score: String(sc), note: noteHtml } },
+                      }),
+                    });
+                    if (res.ok) {
+                      window.__pwState.status = 'MARKED';
+                      window.__pwState.score = Number(sc);
+                      window.__pwState.noteHtml = noteHtml;
+                      closeModal();
+                      renderCell();
+                    }
+                  };
+                }
+                document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+                renderCell();
+              })();
+            </script>
+          `);
+        };
+
+        (bm as any).getPage = async () => pwPage;
+        authService.ensureAuthenticated = async () => true as any;
+        LmsHelpers.openClassDrawer = async () => ({} as any);
+        LmsHelpers.switchDrawerTab = async () => {};
+
+        // Temporarily mark duplicate-named STU_02 inactive so Playwright row matcher finds unique active Nguyễn Minh Anh
+        studentRepo.upsert({ studentId: "STU_02", classId: CLASS_ID, fullName: "Nguyễn Minh Anh", isActive: 0 });
+        const pwMatrix = scoreMatrixRepo.findByClass(CLASS_ID)!.matrix;
+        const st2Row = pwMatrix.rows.find((r: any) => r.studentId === "STU_02");
+        if (st2Row) st2Row.isActive = false;
+        scoreMatrixRepo.save(CLASS_ID, pwMatrix);
+
+        // 14a. Legacy unversioned APPROVED row in Playwright fallback -> 0 Save clicks!
+        await renderPwBoard();
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S1",
+          studentId: "STU_01",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 70,
+          feedbackHtml: "<p>Legacy Playwright row.</p>",
+          legacyUnversioned: true,
+        });
+        const pwLegacyRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          forcePlaywright: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(pwLegacyRes.failedCount, 1);
+        assert.equal(pwLegacyRes.verifiedCount, 0);
+        assert.equal(await pwPage.evaluate(() => (window as any).__saveClicks), 0, "Legacy row in Playwright MUST click Save 0 times!");
+        assert.ok(pwLegacyRes.results[0].error?.includes("[LMS Version Required]"));
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "PENDING");
+
+        // 14b. Drifted live LMS version (submittedCount 1 -> 2) in Playwright fallback -> 0 Save clicks!
+        await renderPwBoard();
+        const mPw = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+        mPw.status = "RE_SUBMITTED";
+        mPw.submittedCount = 2;
+        mPw.submittedAt = "2026-12-08T11:00:00.000Z";
+        mPw.content = { attachments: ["uploads/2002-new.py"] };
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S1",
+          studentId: "STU_01",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 65,
+          feedbackHtml: "<p>Bản cũ 65đ trước khi HV nộp lại.</p>",
+          lmsSubmittedCount: 1,
+          lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+          lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(["uploads/1001-main.py"])!,
+          lmsSubmissionStatus: "SUBMITTED",
+        });
+        const pwDriftRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          forcePlaywright: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(pwDriftRes.failedCount, 1);
+        assert.equal(pwDriftRes.verifiedCount, 0);
+        assert.equal(await pwPage.evaluate(() => (window as any).__saveClicks), 0, "Drifted live LMS version in Playwright MUST click Save 0 times!");
+        assert.ok(pwDriftRes.results[0].error?.includes("[LMS Version Changed]"));
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "PENDING");
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.contentHash, "");
+
+        // 14c. Unreachable live LMS version check (HTTP 503) in Playwright fallback -> 0 Save clicks!
+        await renderPwBoard();
+        resetMockServer();
+        serverBehavior.preflightHttpStatus = 503;
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S1",
+          studentId: "STU_01",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 88,
+          feedbackHtml: "<p>Kiểm tra lỗi không đọc được live version.</p>",
+          lmsSubmittedCount: 1,
+          lmsSubmissionStatus: "SUBMITTED",
+        });
+        const pwUnreachRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          forcePlaywright: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(pwUnreachRes.failedCount, 1);
+        assert.equal(pwUnreachRes.verifiedCount, 0);
+        assert.equal(await pwPage.evaluate(() => (window as any).__saveClicks), 0, "Unreadable live LMS version in Playwright MUST click Save 0 times!");
+        assert.ok(pwUnreachRes.results[0].error?.includes("[LMS Version Check Failed]"));
+
+        // 14d. Matching live LMS version in Playwright fallback -> Save clicks === 1 & VERIFIED!
+        await renderPwBoard();
+        resetMockServer();
+        const mPwOk = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+        mPwOk.status = "SUBMITTED";
+        mPwOk.submittedCount = 1;
+        mPwOk.submittedAt = "2026-12-08T08:00:00.000Z";
+        mPwOk.content = { attachments: ["uploads/1001-main.py"] };
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S1",
+          studentId: "STU_01",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 88,
+          feedbackHtml: "<p>Bản khớp phiên bản sống trên Playwright (88đ).</p>",
+          lmsSubmittedCount: 1,
+          lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+          lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(["uploads/1001-main.py"])!,
+          lmsSubmissionStatus: "SUBMITTED",
+        });
+        const pwOkRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          forcePlaywright: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(pwOkRes.failedCount, 0, `Playwright with matching version must succeed: ${JSON.stringify(pwOkRes.results)}`);
+        assert.equal(pwOkRes.verifiedCount, 1);
+        assert.equal(await pwPage.evaluate(() => (window as any).__saveClicks), 1);
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "VERIFIED");
+
+        // 14e. Legacy modal branch (no #tabpanel-3) with drifted live LMS version -> 0 Save clicks!
+        resetMockServer();
+        const mPwLeg = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+        mPwLeg.status = "RE_SUBMITTED";
+        mPwLeg.submittedCount = 2;
+        mPwLeg.submittedAt = "2026-12-08T12:00:00.000Z";
+        mPwLeg.content = { attachments: ["uploads/9002-new.py"] };
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S1",
+          studentId: "STU_01",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 77,
+          feedbackHtml: "<p>Legacy modal drifted version check 77đ.</p>",
+          lmsSubmittedCount: 1,
+          lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+          lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(["uploads/1001-main.py"])!,
+          lmsSubmissionStatus: "SUBMITTED",
+        });
+        await pwPage.goto("https://lms.mindx.edu.vn/admin/classes");
+        await pwPage.setContent(`
+          <div aria-labelledby="class-detail" class="MuiDrawer-paperAnchorRight">
+            <table><tbody><tr>
+              <td>Nguyễn Minh Anh (STU_01)</td>
+              <td id="legacy-cell-0">Submitted</td>
+            </tr></tbody></table>
+          </div>
+          <div id="legacy-modal-root"></div>
+          <script>
+            window.__legacySaveClicks = 0;
+            document.getElementById('legacy-cell-0').onclick = () => {
+              document.getElementById('legacy-modal-root').innerHTML =
+                '<div role="dialog" class="grade-modal">' +
+                '<div>Học viên: Nguyễn Minh Anh (STU_01) - Mã bài nộp: SUB_HW1_S1</div>' +
+                '<label><span>Chấm điểm</span><input type="radio" name="dec" checked /></label>' +
+                '<input type="number" id="leg-score" value="77" />' +
+                '<div class="ql-editor" contenteditable="true" id="leg-fb"></div>' +
+                '<button type="button" id="leg-save-btn">Lưu</button>' +
+                '</div>';
+              document.getElementById('leg-save-btn').onclick = () => {
+                window.__legacySaveClicks++;
+              };
+            };
+          </script>
+        `);
+        const pwLegDriftRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          forcePlaywright: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(pwLegDriftRes.failedCount, 1);
+        assert.equal(pwLegDriftRes.verifiedCount, 0);
+        assert.equal(
+          await pwPage.evaluate(() => (window as any).__legacySaveClicks),
+          0,
+          "Legacy modal branch with drifted live LMS version MUST click Save 0 times!"
+        );
+        assert.ok(pwLegDriftRes.results[0].error?.includes("[LMS Version Changed]"));
+
+        await pwCtx.close();
+      } finally {
+        (bm as any).getPage = savedGetPageSpy;
+        authService.ensureAuthenticated = origAuthPw;
+        LmsHelpers.openClassDrawer = origOpenDrawerPw;
+        LmsHelpers.switchDrawerTab = origSwitchTabPw;
+        await pwBrowser.close();
+        seedBaseDb();
+      }
+    }
+    console.log("  -> [GAPI-14] PASS");
+
+    // -------------------------------------------------------------------------
+    // [GAPI-15] P2-04 End-to-End: No-op space edit + Approve All keeps lock (0 duplicate writes);
+    //           re-download with SUBMITTED -> MARKED keeps lock; AI batch skips PENDING_VERIFICATION;
+    //           verifyOnly promotes S1 while leaving S2 untouched (total write mutations === 1);
+    //           UI contract checks!
+    // -------------------------------------------------------------------------
+    console.log("\n[GAPI-15] Testing P2-04 full lifecycle (no-op edit, SUBMITTED->MARKED, AI batch skip, verifyOnly, UI)...");
+    {
+      resetMockServer();
+      seedBaseDb();
+      findSubCallsAfterMutation = 0;
+      browserGetPageCalls = 0;
+      const fpP24 = computeLmsAttachmentsFingerprint(["uploads/1001-p24.py"])!;
+      const mS1P = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+      mS1P.status = "SUBMITTED";
+      mS1P.submittedCount = 1;
+      mS1P.submittedAt = "2026-12-08T08:00:00.000Z";
+      mS1P.content = { attachments: ["uploads/1001-p24.py"] };
+
+      // Verify hash & version token are decoupled from post-write lmsSubmissionStatus (SUBMITTED -> MARKED)
+      const hashSubmitted = computeHomeworkContentHash({
+        submissionId: "SUB_HW1_S1",
+        studentId: "STU_01",
+        classId: CLASS_ID,
+        sessionId: `${CLASS_ID}_SESS_01`,
+        fileHash: "fh_p24",
+        decision: "GRADE",
+        calculatedScore: 90,
+        teacherOverrideScore: 90,
+        criteriaGradesJson: "[]",
+        feedbackHtml: "<p>Rất tốt!</p>",
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+        lmsAttachmentsFingerprint: fpP24,
+        lmsSubmissionStatus: "SUBMITTED",
+      });
+      const hashMarked = computeHomeworkContentHash({
+        submissionId: "SUB_HW1_S1",
+        studentId: "STU_01",
+        classId: CLASS_ID,
+        sessionId: `${CLASS_ID}_SESS_01`,
+        fileHash: "fh_p24",
+        decision: "GRADE",
+        calculatedScore: 90,
+        teacherOverrideScore: 90,
+        criteriaGradesJson: "[]",
+        feedbackHtml: "<p>Rất tốt!</p>",
+        lmsSubmittedCount: 1,
+        lmsSubmittedAt: "2026-12-08T08:00:00.000Z",
+        lmsAttachmentsFingerprint: fpP24,
+        lmsSubmissionStatus: "MARKED",
+      });
+      assert.equal(hashSubmitted, hashMarked, "computeHomeworkContentHash must NOT change on SUBMITTED -> MARKED");
+
+      // Step 1: Download S1 file and put S1 into PENDING_VERIFICATION via Run 1 (1 write mutation!)
+      const p24CodeBuf = Buffer.from("print('p24 test')\n", "utf8");
+      const origDlP24 = (SubmissionDownloader as any).downloadViaPresignedUrl;
+      (SubmissionDownloader as any).downloadViaPresignedUrl = async () => p24CodeBuf;
+      try {
+        const p24Matrix = {
+          success: true,
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          lmsClassId: LMS_CLASS_ID,
+          scrapedAt: "2026-12-08T08:05:00.000Z",
+          columns: [
+            {
+              columnId: LESSON_HW1,
+              lessonId: LESSON_HW1,
+              title: "Homework 1 - Cơ bản",
+              sessionNumber: 1,
+              colIndex: 0,
+              lessonType: "REVIEW_AND_PRACTICE",
+            },
+          ],
+          rows: [
+            {
+              studentId: "STU_01",
+              studentUid: "UID_01",
+              fullName: "Nguyễn Minh Anh",
+              isActive: true,
+              cells: {
+                [LESSON_HW1]: {
+                  columnId: LESSON_HW1,
+                  lessonId: LESSON_HW1,
+                  sessionNumber: 1,
+                  status: "SUBMITTED_UNGRADED" as const,
+                  score: null,
+                  maxScore: 100,
+                  submissionId: "SUB_HW1_S1",
+                  attachments: ["uploads/1001-p24.py"],
+                  submittedAt: "2026-12-08T08:00:00.000Z",
+                  submittedCount: 1,
+                  rawLmsStatus: "SUBMITTED",
+                  rawText: "Chưa chấm",
+                  practiceTasks: [
+                    {
+                      submissionId: "SUB_HW1_S1",
+                      category: "PRACTICE_TASK1",
+                      taskIndex: 1,
+                      status: "SUBMITTED_UNGRADED" as const,
+                      score: null,
+                      attachments: ["uploads/1001-p24.py"],
+                      teacherNote: "",
+                      submittedAt: "2026-12-08T08:00:00.000Z",
+                      submittedCount: 1,
+                      rawLmsStatus: "SUBMITTED",
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        };
+        scoreMatrixRepo.save(CLASS_ID, p24Matrix as any);
+        await SubmissionDownloader.downloadLessonSubmissions({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          sessionNumber: 1,
+          studentId: "STU_01",
+          forceScrapeMatrix: false,
+        });
+        const dlS1 = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+        const s1Crit = [
+          { criterionId: "C1", criterionName: "Logic", earnedPoints: 90, maxPoints: 100, evidenceSnippet: "print('p24 test')", deductionReason: "Tốt" },
+        ];
+        const s1Fb = "<p>Con làm tốt lắm 90đ!</p>";
+        const s1AppRec: any = {
+          ...dlS1,
+          criteriaGradesJson: JSON.stringify(s1Crit),
+          calculatedScore: 90,
+          teacherOverrideScore: 90,
+          decision: "GRADE",
+          feedbackHtml: s1Fb,
+          status: "APPROVED",
+          verifiedAt: null,
+          errorMessage: null,
+        };
+        s1AppRec.contentHash = computeHomeworkContentHash(s1AppRec);
+        homeworkSubmissionRepo.upsert(s1AppRec);
+
+        serverBehavior.failPrimaryQueryAfterMutation = true;
+        serverBehavior.failLegacyWithNoteQuery = true;
+        const r1 = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_HW1_S1",
+          preferApiWrite: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(r1.savedCount, 1);
+        assert.equal(r1.pendingVerificationCount, 1);
+        assert.equal(r1.failedCount, 0);
+        const pvBefore = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+        assert.equal(pvBefore.status, "PENDING_VERIFICATION");
+        const pvHash = pvBefore.contentHash;
+        const pvToken = computeSubmissionVersionToken(pvBefore);
+
+        // Step 2: No-op edit (adding & deleting a space) via POST /submissions -> MUST preserve PENDING_VERIFICATION lock!
+        const noopDraftRes = await postSubmissionDraftRoute(
+          new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+            method: "POST",
+            headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+            body: JSON.stringify({
+              classId: CLASS_ID,
+              sessionId: `${CLASS_ID}_SESS_01`,
+              lessonId: LESSON_HW1,
+              lessonKind: "HOMEWORK",
+              studentId: "STU_01",
+              submissionId: "SUB_HW1_S1",
+              fileHash: pvBefore.fileHash,
+              submissionVersionToken: pvToken,
+              teacherOverrideScore: 90,
+              decision: "GRADE",
+              feedbackHtml: "<p>  Con làm tốt lắm 90đ!  </p>",
+              criteriaGrades: s1Crit,
+            }),
+          })
+        );
+        assert.equal(noopDraftRes.status, 200);
+        const afterNoop = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+        assert.equal(afterNoop.status, "PENDING_VERIFICATION", "No-op space edit must preserve PENDING_VERIFICATION");
+        assert.equal(afterNoop.contentHash, pvHash, "No-op space edit must preserve contentHash");
+
+        // Attempting to change content on intact PENDING_VERIFICATION via POST /submissions -> MUST return 409!
+        const mutateDraftRes = await postSubmissionDraftRoute(
+          new Request("http://127.0.0.1:3000/api/homework-grader/submissions", {
+            method: "POST",
+            headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+            body: JSON.stringify({
+              classId: CLASS_ID,
+              sessionId: `${CLASS_ID}_SESS_01`,
+              lessonId: LESSON_HW1,
+              lessonKind: "HOMEWORK",
+              studentId: "STU_01",
+              submissionId: "SUB_HW1_S1",
+              fileHash: pvBefore.fileHash,
+              submissionVersionToken: pvToken,
+              teacherOverrideScore: 70,
+              decision: "GRADE",
+              feedbackHtml: "<p>Sửa nội dung khác lúc đang khóa.</p>",
+              criteriaGrades: s1Crit,
+            }),
+          })
+        );
+        assert.equal(mutateDraftRes.status, 409, "Mutating locked PENDING_VERIFICATION via draft save MUST return 409");
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "PENDING_VERIFICATION");
+
+        // Step 3: Re-download via SubmissionDownloader after LMS transitioned SUBMITTED -> MARKED -> MUST preserve PENDING_VERIFICATION!
+        const markedMatrix = structuredClone(p24Matrix);
+        markedMatrix.rows[0].cells[LESSON_HW1].status = "GRADED" as any;
+        markedMatrix.rows[0].cells[LESSON_HW1].score = 90 as any;
+        markedMatrix.rows[0].cells[LESSON_HW1].rawLmsStatus = "MARKED";
+        markedMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].status = "GRADED" as any;
+        markedMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].score = 90 as any;
+        markedMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "MARKED";
+        scoreMatrixRepo.save(CLASS_ID, markedMatrix as any);
+        const reDlMarked = await SubmissionDownloader.downloadLessonSubmissions({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          sessionNumber: 1,
+          studentId: "STU_01",
+          forceScrapeMatrix: false,
+        });
+        assert.equal(reDlMarked.success, true);
+        const afterReDlMarked = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+        assert.equal(
+          afterReDlMarked.status,
+          "PENDING_VERIFICATION",
+          "Re-downloading after LMS SUBMITTED -> MARKED must preserve PENDING_VERIFICATION!"
+        );
+        assert.equal(afterReDlMarked.contentHash, pvHash, "contentHash must remain identical after SUBMITTED -> MARKED");
+        assert.equal(verifyHomeworkContentIntegrity(afterReDlMarked), true);
+
+        // Step 4: AI batch grading (`download-and-grade` skipDownload + `gradeSingleSubmission`) MUST skip PENDING_VERIFICATION!
+        const p24Rubric = {
+          rubricId: "GAPI_HW_01",
+          courseCode: "GAPI",
+          sessionNumber: 1,
+          assignmentTitle: "HW1",
+          assignmentPrompt: "Test",
+          maxTotalScore: 100,
+          criteria: [{ criterionId: "C1", name: "Logic", maxPoints: 100, description: "ok", expectedSnippetOrConcept: "print" }],
+        };
+        const aiSingleRes = await HomeworkAiGrader.gradeSingleSubmission(
+          {
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            studentId: "STU_01",
+            fullName: "Nguyễn Minh Anh",
+            submissionId: "SUB_HW1_S1",
+            originalFileName: afterReDlMarked.originalFileName,
+            localFilePath: afterReDlMarked.localFilePath,
+          },
+          p24Rubric
+        );
+        assert.equal(aiSingleRes.staleIgnored, true, "gradeSingleSubmission must skip PENDING_VERIFICATION");
+        assert.equal(aiSingleRes.status, "PENDING_VERIFICATION");
+
+        // Clear leftover SESS_01 rows from earlier tests so batch download-and-grade sees ONLY S1 (PENDING_VERIFICATION)
+        getDb()
+          .prepare(`DELETE FROM homework_submissions WHERE classId = ? AND sessionId = ? AND submissionId != ?`)
+          .run(CLASS_ID, `${CLASS_ID}_SESS_01`, "SUB_HW1_S1");
+
+        const aiBatchRes = await downloadAndGradeRoute(
+          new Request("http://127.0.0.1:3000/api/homework-grader/download-and-grade", {
+            method: "POST",
+            headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+            body: JSON.stringify({
+              classId: CLASS_ID,
+              classCode: CLASS_ID,
+              sessionId: `${CLASS_ID}_SESS_01`,
+              lessonId: LESSON_HW1,
+              lessonKind: "HOMEWORK",
+              skipDownload: true,
+              rubric: p24Rubric,
+            }),
+          })
+        );
+        assert.equal(aiBatchRes.status, 200);
+        const aiBatchJson = await aiBatchRes.json();
+        assert.equal(aiBatchJson.data.gradeResults.length, 0, "Batch download-and-grade must skip PENDING_VERIFICATION");
+        assert.equal(
+          aiBatchJson.data.gradeResults.some((g: any) => g.submissionId === "SUB_HW1_S1"),
+          false
+        );
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "PENDING_VERIFICATION");
+
+        // Step 5: Seed S2 as APPROVED alongside S1 (PENDING_VERIFICATION), run `verifyOnly: true` ->
+        //         promotes ONLY S1 to VERIFIED with 0 new write mutations, leaves S2 untouched as APPROVED!
+        seedBaseDb();
+        seedApprovedSub({
+          submissionId: "SUB_HW1_S2",
+          studentId: "STU_02",
+          sessionId: `${CLASS_ID}_SESS_01`,
+          score: 85,
+          feedbackHtml: "<p>S2 đang APPROVED chưa đẩy.</p>",
+        });
+        serverBehavior.failPrimaryQuery = false;
+        serverBehavior.failPrimaryQueryAfterMutation = false;
+        const verifyOnlyBatchRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: CLASS_ID,
+          classCode: CLASS_ID,
+          sessionId: `${CLASS_ID}_SESS_01`,
+          lessonId: LESSON_HW1,
+          lessonKind: "HOMEWORK",
+          verifyOnly: true,
+          preferApiWrite: true,
+          graphqlEndpoint: mockGraphqlUrl,
+          authTokenOverride: MOCK_TOKEN,
+        });
+        assert.equal(verifyOnlyBatchRes.verifiedCount, 1, "verifyOnly must promote S1 to VERIFIED");
+        assert.equal(verifyOnlyBatchRes.savedCount, 0, "verifyOnly must send 0 write mutations");
+        assert.equal(verifyOnlyBatchRes.pendingVerificationCount, 0);
+        assert.equal(verifyOnlyBatchRes.failedCount, 0);
+        assert.equal(
+          capturedCalls.filter((c) => c.operationName === "MarkStudentSubmission").length,
+          1,
+          "Total MarkStudentSubmission count across entire P2-04 lifecycle MUST remain === 1!"
+        );
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "VERIFIED");
+        assert.equal(
+          homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S2")?.status,
+          "APPROVED",
+          "verifyOnly MUST NOT push coexisting APPROVED student S2!"
+        );
+
+        // Step 5b (P2-04 PARSE_ERROR with file attachment):
+        // Manually graded & approved PARSE_ERROR (corrupt .docx) -> pushed -> PENDING_VERIFICATION
+        // -> re-download after LMS SUBMITTED -> MARKED MUST preserve PENDING_VERIFICATION & contentHash
+        // -> verifyOnly: true MUST promote to VERIFIED with 0 extra mutations!
+        // -> resubmission (submittedCount: 2 / RE_SUBMITTED) MUST reset to PENDING & clear contentHash!
+        {
+          const corruptBuf = Buffer.from("NOT_A_VALID_ZIP_DOCX_BYTES", "utf8");
+          (SubmissionDownloader as any).downloadViaPresignedUrl = async () => corruptBuf;
+          const mPe1 = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+          mPe1.status = "SUBMITTED";
+          mPe1.score = null;
+          mPe1.note = "";
+          mPe1.submittedCount = 1;
+          mPe1.submittedAt = "2026-12-08T08:10:00.000Z";
+          mPe1.content = { attachments: ["uploads/1001-corrupt.docx"] };
+
+          const peFileMatrix = structuredClone(p24Matrix);
+          peFileMatrix.rows[0].cells[LESSON_HW1].status = "SUBMITTED_UNGRADED" as any;
+          peFileMatrix.rows[0].cells[LESSON_HW1].score = null as any;
+          peFileMatrix.rows[0].cells[LESSON_HW1].attachments = ["uploads/1001-corrupt.docx"];
+          peFileMatrix.rows[0].cells[LESSON_HW1].submittedAt = "2026-12-08T08:10:00.000Z";
+          peFileMatrix.rows[0].cells[LESSON_HW1].submittedCount = 1;
+          peFileMatrix.rows[0].cells[LESSON_HW1].rawLmsStatus = "SUBMITTED";
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].status = "SUBMITTED_UNGRADED" as any;
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].score = null as any;
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].attachments = ["uploads/1001-corrupt.docx"];
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedAt = "2026-12-08T08:10:00.000Z";
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedCount = 1;
+          peFileMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "SUBMITTED";
+          scoreMatrixRepo.save(CLASS_ID, peFileMatrix as any);
+
+          getDb().prepare(`DELETE FROM homework_submissions WHERE submissionId = ?`).run("SUB_HW1_S1");
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const dlPe1 = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(dlPe1.parseStatus, "PARSE_ERROR");
+          const pe1ApproveRes = await approveSubmissionsRoute(
+            new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+              method: "POST",
+              headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+              body: JSON.stringify({
+                classId: CLASS_ID,
+                sessionId: `${CLASS_ID}_SESS_01`,
+                lessonId: LESSON_HW1,
+                lessonKind: "HOMEWORK",
+                studentId: "STU_01",
+                submissionId: "SUB_HW1_S1",
+                fileHash: dlPe1.fileHash,
+                submissionVersionToken: computeSubmissionVersionToken(dlPe1),
+                manualTeacherGradeOnParseError: true,
+                teacherOverrideScore: 84,
+                feedbackHtml: "<p>Đã mở xem tệp gốc bị lỗi định dạng và chấm tay 84đ.</p>",
+                decision: "GRADE",
+              }),
+            })
+          );
+          assert.equal(pe1ApproveRes.status, 200);
+          const pe1BeforeMutCount = capturedCalls.filter(
+            (c) => c.operationName === "MarkStudentSubmission"
+          ).length;
+
+          findSubCallsAfterMutation = 0;
+          serverBehavior.failPrimaryQueryAfterMutation = true;
+          serverBehavior.failLegacyWithNoteQuery = true;
+          const pe1PushRes = await HomeworkGradeWorker.saveApprovedGrades({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_HW1_S1",
+            preferApiWrite: true,
+            graphqlEndpoint: mockGraphqlUrl,
+            authTokenOverride: MOCK_TOKEN,
+          });
+          assert.equal(pe1PushRes.savedCount, 1);
+          assert.equal(pe1PushRes.pendingVerificationCount, 1);
+          assert.equal(pe1PushRes.failedCount, 0);
+          const pe1Pv = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(pe1Pv.status, "PENDING_VERIFICATION");
+          const pe1PvHash = pe1Pv.contentHash;
+
+          // Re-download same corrupt .docx after LMS transitioned SUBMITTED -> MARKED
+          const peFileMarked = structuredClone(peFileMatrix);
+          peFileMarked.rows[0].cells[LESSON_HW1].status = "GRADED" as any;
+          peFileMarked.rows[0].cells[LESSON_HW1].score = 84 as any;
+          peFileMarked.rows[0].cells[LESSON_HW1].rawLmsStatus = "MARKED";
+          peFileMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].status = "GRADED" as any;
+          peFileMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].score = 84 as any;
+          peFileMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "MARKED";
+          scoreMatrixRepo.save(CLASS_ID, peFileMarked as any);
+
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const pe1AfterReDl = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(
+            pe1AfterReDl.status,
+            "PENDING_VERIFICATION",
+            "File-attached manual PARSE_ERROR PENDING_VERIFICATION MUST survive SUBMITTED -> MARKED re-download!"
+          );
+          assert.equal(pe1AfterReDl.contentHash, pe1PvHash);
+          assert.equal(pe1AfterReDl.teacherOverrideScore, 84);
+          assert.equal(pe1AfterReDl.lmsSubmissionStatus, "MARKED");
+          assert.equal(verifyHomeworkContentIntegrity(pe1AfterReDl), true);
+
+          // Read-only verifyOnly MUST promote manual PARSE_ERROR PENDING_VERIFICATION -> VERIFIED with 0 extra writes!
+          serverBehavior.failPrimaryQuery = false;
+          serverBehavior.failPrimaryQueryAfterMutation = false;
+          const pe1VerifyRes = await HomeworkGradeWorker.saveApprovedGrades({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_HW1_S1",
+            verifyOnly: true,
+            preferApiWrite: true,
+            graphqlEndpoint: mockGraphqlUrl,
+            authTokenOverride: MOCK_TOKEN,
+          });
+          assert.equal(pe1VerifyRes.verifiedCount, 1);
+          assert.equal(pe1VerifyRes.savedCount, 0);
+          assert.equal(pe1VerifyRes.failedCount, 0);
+          assert.equal(
+            capturedCalls.filter((c) => c.operationName === "MarkStudentSubmission").length,
+            pe1BeforeMutCount + 1,
+            "File-attached manual PARSE_ERROR re-verify MUST send 0 extra MarkStudentSubmission mutations"
+          );
+          assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "VERIFIED");
+
+          // If student resubmits (submittedCount: 2, RE_SUBMITTED), re-download MUST reset to PENDING & clear hash!
+          const peFileResub = structuredClone(peFileMatrix);
+          peFileResub.rows[0].cells[LESSON_HW1].submittedCount = 2;
+          peFileResub.rows[0].cells[LESSON_HW1].rawLmsStatus = "RE_SUBMITTED";
+          peFileResub.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedCount = 2;
+          peFileResub.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "RE_SUBMITTED";
+          scoreMatrixRepo.save(CLASS_ID, peFileResub as any);
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const pe1AfterResub = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(pe1AfterResub.status, "PENDING", "Resubmitted PARSE_ERROR must reset to PENDING");
+          assert.equal(pe1AfterResub.contentHash, "");
+        }
+
+        // Step 5c (P2-04 PARSE_ERROR with 0 attachments — [MISSING_CODE_FILE]):
+        // Manually graded & approved empty-attachment PARSE_ERROR -> pushed -> PENDING_VERIFICATION
+        // -> re-download after LMS SUBMITTED -> MARKED MUST preserve PENDING_VERIFICATION & contentHash
+        // -> verifyOnly: true MUST promote to VERIFIED with 0 extra mutations!
+        // -> resubmission (submittedCount: 2) MUST reset to PENDING & clear contentHash!
+        {
+          const mPeEmpty = mockSubmissions.find((s) => s.id === "SUB_HW1_S1")!;
+          mPeEmpty.status = "SUBMITTED";
+          mPeEmpty.score = null;
+          mPeEmpty.note = "";
+          mPeEmpty.submittedCount = 1;
+          mPeEmpty.submittedAt = "2026-12-08T08:20:00.000Z";
+          mPeEmpty.content = { attachments: [] };
+
+          const peEmptyMatrix = structuredClone(p24Matrix);
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].status = "SUBMITTED_UNGRADED" as any;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].score = null as any;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].attachments = [];
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].submittedAt = "2026-12-08T08:20:00.000Z";
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].submittedCount = 1;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].rawLmsStatus = "SUBMITTED";
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].status = "SUBMITTED_UNGRADED" as any;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].score = null as any;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].attachments = [];
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedAt = "2026-12-08T08:20:00.000Z";
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedCount = 1;
+          peEmptyMatrix.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "SUBMITTED";
+          scoreMatrixRepo.save(CLASS_ID, peEmptyMatrix as any);
+
+          getDb().prepare(`DELETE FROM homework_submissions WHERE submissionId = ?`).run("SUB_HW1_S1");
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const dlPeEmpty = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(dlPeEmpty.parseStatus, "PARSE_ERROR");
+          assert.equal(dlPeEmpty.fileHash, "");
+          const peEmptyApproveRes = await approveSubmissionsRoute(
+            new Request("http://127.0.0.1:3000/api/homework-grader/approve", {
+              method: "POST",
+              headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+              body: JSON.stringify({
+                classId: CLASS_ID,
+                sessionId: `${CLASS_ID}_SESS_01`,
+                lessonId: LESSON_HW1,
+                lessonKind: "HOMEWORK",
+                studentId: "STU_01",
+                submissionId: "SUB_HW1_S1",
+                fileHash: dlPeEmpty.fileHash,
+                submissionVersionToken: computeSubmissionVersionToken(dlPeEmpty),
+                manualTeacherGradeOnParseError: true,
+                teacherOverrideScore: 76,
+                feedbackHtml: "<p>Học viên nộp trực tiếp tại lớp, chấm tay 76đ.</p>",
+                decision: "GRADE",
+              }),
+            })
+          );
+          assert.equal(peEmptyApproveRes.status, 200);
+          const peEmptyBeforeMutCount = capturedCalls.filter(
+            (c) => c.operationName === "MarkStudentSubmission"
+          ).length;
+
+          findSubCallsAfterMutation = 0;
+          serverBehavior.failPrimaryQueryAfterMutation = true;
+          serverBehavior.failLegacyWithNoteQuery = true;
+          const peEmptyPushRes = await HomeworkGradeWorker.saveApprovedGrades({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_HW1_S1",
+            preferApiWrite: true,
+            graphqlEndpoint: mockGraphqlUrl,
+            authTokenOverride: MOCK_TOKEN,
+          });
+          assert.equal(peEmptyPushRes.savedCount, 1);
+          assert.equal(peEmptyPushRes.pendingVerificationCount, 1);
+          assert.equal(peEmptyPushRes.failedCount, 0);
+          const peEmptyPv = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(peEmptyPv.status, "PENDING_VERIFICATION");
+          const peEmptyPvHash = peEmptyPv.contentHash;
+
+          // Re-download same 0-attachment submission after LMS transitioned SUBMITTED -> MARKED
+          const peEmptyMarked = structuredClone(peEmptyMatrix);
+          peEmptyMarked.rows[0].cells[LESSON_HW1].status = "GRADED" as any;
+          peEmptyMarked.rows[0].cells[LESSON_HW1].score = 76 as any;
+          peEmptyMarked.rows[0].cells[LESSON_HW1].rawLmsStatus = "MARKED";
+          peEmptyMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].status = "GRADED" as any;
+          peEmptyMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].score = 76 as any;
+          peEmptyMarked.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "MARKED";
+          scoreMatrixRepo.save(CLASS_ID, peEmptyMarked as any);
+
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const peEmptyAfterReDl = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(
+            peEmptyAfterReDl.status,
+            "PENDING_VERIFICATION",
+            "Zero-attachment manual PARSE_ERROR PENDING_VERIFICATION MUST survive SUBMITTED -> MARKED re-download!"
+          );
+          assert.equal(peEmptyAfterReDl.contentHash, peEmptyPvHash);
+          assert.equal(peEmptyAfterReDl.teacherOverrideScore, 76);
+          assert.equal(peEmptyAfterReDl.lmsSubmissionStatus, "MARKED");
+          assert.equal(verifyHomeworkContentIntegrity(peEmptyAfterReDl), true);
+
+          // Read-only verifyOnly MUST promote to VERIFIED with 0 extra writes!
+          serverBehavior.failPrimaryQuery = false;
+          serverBehavior.failPrimaryQueryAfterMutation = false;
+          const peEmptyVerifyRes = await HomeworkGradeWorker.saveApprovedGrades({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_HW1_S1",
+            verifyOnly: true,
+            preferApiWrite: true,
+            graphqlEndpoint: mockGraphqlUrl,
+            authTokenOverride: MOCK_TOKEN,
+          });
+          assert.equal(peEmptyVerifyRes.verifiedCount, 1);
+          assert.equal(peEmptyVerifyRes.savedCount, 0);
+          assert.equal(peEmptyVerifyRes.failedCount, 0);
+          assert.equal(
+            capturedCalls.filter((c) => c.operationName === "MarkStudentSubmission").length,
+            peEmptyBeforeMutCount + 1,
+            "Zero-attachment manual PARSE_ERROR re-verify MUST send 0 extra MarkStudentSubmission mutations"
+          );
+          assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status, "VERIFIED");
+
+          // Resubmission (submittedCount: 2) on 0-attachment PARSE_ERROR MUST reset to PENDING & clear hash!
+          const peEmptyResub = structuredClone(peEmptyMatrix);
+          peEmptyResub.rows[0].cells[LESSON_HW1].submittedCount = 2;
+          peEmptyResub.rows[0].cells[LESSON_HW1].rawLmsStatus = "RE_SUBMITTED";
+          peEmptyResub.rows[0].cells[LESSON_HW1].practiceTasks[0].submittedCount = 2;
+          peEmptyResub.rows[0].cells[LESSON_HW1].practiceTasks[0].rawLmsStatus = "RE_SUBMITTED";
+          scoreMatrixRepo.save(CLASS_ID, peEmptyResub as any);
+          await SubmissionDownloader.downloadLessonSubmissions({
+            classId: CLASS_ID,
+            classCode: CLASS_ID,
+            sessionId: `${CLASS_ID}_SESS_01`,
+            lessonId: LESSON_HW1,
+            lessonKind: "HOMEWORK",
+            sessionNumber: 1,
+            studentId: "STU_01",
+            forceScrapeMatrix: false,
+          });
+          const peEmptyAfterResub = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
+          assert.equal(peEmptyAfterResub.status, "PENDING", "Resubmitted 0-attachment PARSE_ERROR must reset to PENDING");
+          assert.equal(peEmptyAfterResub.contentHash, "");
+        }
+
+        // Step 6: UI contract checks on checkpoint-grader-panel.tsx
+        const panelSrc = fs.readFileSync(
+          path.join(process.cwd(), "src", "components", "checkpoint-grader-panel.tsx"),
+          "utf8"
+        );
+        assert.ok(panelSrc.includes('"PENDING_VERIFICATION"'), "SubmissionItemDto must include PENDING_VERIFICATION");
+        assert.ok(panelSrc.includes("pendingVerificationCount"), "UI must track pendingVerificationCount separately");
+        assert.ok(panelSrc.includes("⏳ Chờ đối chiếu LMS"), "UI must show amber pending-verification badge");
+        assert.ok(panelSrc.includes("cp-reverify-lms-btn"), "UI must provide top-bar read-only re-verify button");
+        assert.ok(panelSrc.includes("cp-reverify-single-lms-btn-"), "UI must provide per-row read-only re-verify button");
+        assert.ok(panelSrc.includes("verifyOnly: true"), "Re-verify action must invoke verifyOnly: true");
+        assert.ok(panelSrc.includes("submissionVersionToken"), "UI must send submissionVersionToken on writes");
+        assert.ok(panelSrc.includes("disabled={anyBusy || isPendingVerification}"), "UI must lock draft inputs on PENDING_VERIFICATION");
+      } finally {
+        (SubmissionDownloader as any).downloadViaPresignedUrl = origDlP24;
+        seedBaseDb();
+      }
+    }
+    console.log("  -> [GAPI-15] PASS");
+
+    console.log("\n✅ ALL v3.9.18 DIRECT LMS HOMEWORK GRADING API TESTS [GAPI-01..15] PASSED 100%!");
   } finally {
     (bm as any).getPage = origGetPage;
     await new Promise<void>((resolve) => server.close(() => resolve()));

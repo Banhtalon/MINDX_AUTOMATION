@@ -738,7 +738,7 @@ async function runTests() {
     const { createAndUploadClassDemoSheetToDrive } = await import(
       "../src/lib/playwright/spck-demo-sheet"
     );
-    const { getClassDemoSheetMeta } = await import("../src/app/api/spck/list/route");
+    const { getClassDemoSheetMeta } = await import("../src/lib/spck/spck-list-helpers");
 
     const expectedRoboticsClassMap: Array<[string, string, string]> = [
       ["VT-ROB-PREB20", "PREB", "1Ao85URmrFagoP9rjCkyKzAbNzM3h3BNv"],

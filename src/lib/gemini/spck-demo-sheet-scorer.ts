@@ -117,6 +117,8 @@ export const DEMO_SHEET_HEAVY_IMAGE_FALLBACK_BYTES = Math.round(1.5 * 1024 * 102
 
 const TRIMMED_LMS_ARCHIVE_RE = /[\\/]spck_lms_trim_[^\\/]+\.zip$/i;
 const SLIDE_ONLY_EXTS = new Set([".pptx", ".ppt", ".pdf"]);
+const PROJECT_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const PROJECT_VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi"]);
 
 function isExistingNonSymlinkFileSafe(rawPath: string): boolean {
   try {
@@ -125,7 +127,7 @@ function isExistingNonSymlinkFileSafe(rawPath: string): boolean {
     if (!fs.existsSync(safePath)) return false;
     const lstat = fs.lstatSync(safePath);
     if (lstat.isSymbolicLink() || !lstat.isFile()) return false;
-    return true;
+    return lstat.size > 0;
   } catch {
     return false;
   }
@@ -162,7 +164,13 @@ export function dedupeDemoCandidateFiles(
   const hasNonTrimmedCodeOrProjectFile = uniqueEntries.some(({ rawPath, fromFolder }) => {
     if (TRIMMED_LMS_ARCHIVE_RE.test(rawPath)) return false;
     const ext = path.extname(rawPath).toLowerCase();
-    if (SLIDE_ONLY_EXTS.has(ext)) return false;
+    if (
+      SLIDE_ONLY_EXTS.has(ext) ||
+      PROJECT_VIDEO_EXTS.has(ext) ||
+      PROJECT_IMAGE_EXTS.has(ext)
+    ) {
+      return false;
+    }
     if (fromFolder) return true;
     return verifyDbExists ? isExistingNonSymlinkFileSafe(rawPath) : true;
   });
@@ -219,10 +227,13 @@ export function selectRecoveryImageParts(params: {
     params.thresholdBytes >= 0
       ? params.thresholdBytes
       : DEMO_SHEET_HEAVY_IMAGE_FALLBACK_BYTES;
-  const originalBytes = estimateImagePartsDecodedBytes(params.imageParts);
-  if (params.imageParts.length === 0 || originalBytes <= threshold) {
+  const nonEmptyParts = (params.imageParts || []).filter(
+    (part) => estimateImagePartDecodedBytes(part?.inlineData?.data || "") > 0
+  );
+  const originalBytes = estimateImagePartsDecodedBytes(nonEmptyParts);
+  if (nonEmptyParts.length === 0 || originalBytes <= threshold) {
     return {
-      parts: params.imageParts,
+      parts: nonEmptyParts,
       droppedHeavyImages: false,
       originalBytes,
       hasRemainingEvidence: params.hasCodeOrLinkEvidence || originalBytes > 0,
@@ -238,7 +249,7 @@ export function selectRecoveryImageParts(params: {
     };
   }
 
-  const lightCandidates = params.imageParts
+  const lightCandidates = nonEmptyParts
     .map((part) => ({ part, bytes: estimateImagePartDecodedBytes(part.inlineData.data) }))
     .filter((item) => item.bytes > 0 && item.bytes <= threshold)
     .sort((a, b) => a.bytes - b.bytes);
@@ -304,9 +315,6 @@ const PROJECT_CODE_AND_DOC_EXTS = new Set([
   ".ppt",
   ".pdf",
 ]);
-
-const PROJECT_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
-const PROJECT_VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi"]);
 
 /**
  * Classifies whether a Demo rubric row can be pre-graded by AI from static code/assets,
@@ -497,6 +505,17 @@ function walkStudentFilesSafe(
   const imageFiles: string[] = [];
   const videoFiles: string[] = [];
 
+  let realSafeRoot: string;
+  try {
+    const rootLstat = fs.lstatSync(safeRoot);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      return { codeAndDocFiles, imageFiles, videoFiles };
+    }
+    realSafeRoot = fs.realpathSync(safeRoot);
+  } catch {
+    return { codeAndDocFiles, imageFiles, videoFiles };
+  }
+
   const visit = (dir: string, depth: number) => {
     if (depth > maxDepth) return;
     let entries: fs.Dirent[];
@@ -509,11 +528,25 @@ function walkStudentFilesSafe(
 
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
+      if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
+      let lstat: fs.Stats;
+      try {
+        assertPathAllowed(fullPath);
+        lstat = fs.lstatSync(fullPath);
+        if (lstat.isSymbolicLink()) continue;
+        const realChild = fs.realpathSync(fullPath);
+        const rel = path.relative(realSafeRoot, realChild);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      } catch {
+        continue;
+      }
+      if (lstat.isDirectory()) {
         if (IGNORED_PROJECT_DIRS.has(entry.name.toLowerCase())) continue;
         visit(fullPath, depth + 1);
-      } else if (entry.isFile()) {
+      } else if (lstat.isFile()) {
+        // Never treat 0-byte video/image/code files (e.g. 0-byte empty.mp4) as usable evidence
+        if (lstat.size <= 0) continue;
         const ext = path.extname(entry.name).toLowerCase();
         if (PROJECT_CODE_AND_DOC_EXTS.has(ext)) {
           codeAndDocFiles.push(fullPath);
@@ -543,7 +576,11 @@ function resolveStudentLocalFolder(params: {
   if (dbFolder) {
     try {
       const safe = assertPathAllowed(path.resolve(dbFolder));
-      if (fs.existsSync(safe) && fs.statSync(safe).isDirectory()) {
+      if (
+        fs.existsSync(safe) &&
+        !fs.lstatSync(safe).isSymbolicLink() &&
+        fs.statSync(safe).isDirectory()
+      ) {
         return safe;
       }
     } catch {
@@ -555,7 +592,11 @@ function resolveStudentLocalFolder(params: {
   if (!classRootRaw) return null;
   try {
     const safeRoot = assertPathAllowed(path.resolve(classRootRaw));
-    if (!fs.existsSync(safeRoot) || !fs.statSync(safeRoot).isDirectory()) {
+    if (
+      !fs.existsSync(safeRoot) ||
+      fs.lstatSync(safeRoot).isSymbolicLink() ||
+      !fs.statSync(safeRoot).isDirectory()
+    ) {
       return null;
     }
     const targetNorm = normalizeVietnameseName(params.fullName);
@@ -564,7 +605,13 @@ function resolveStudentLocalFolder(params: {
 
     const subdirs = fs
       .readdirSync(safeRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith(".") && !d.name.startsWith("_"));
+      .filter(
+        (d) =>
+          !d.isSymbolicLink() &&
+          d.isDirectory() &&
+          !d.name.startsWith(".") &&
+          !d.name.startsWith("_")
+      );
 
     let bestPath: string | null = null;
     let bestScore = 0;
@@ -1074,10 +1121,15 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       try {
         const parsedLinks = JSON.parse(dbRec.relatedLinksJson || "[]");
         relatedLinks = Array.isArray(parsedLinks)
-          ? parsedLinks.filter(
-              (l): l is { name: string; url: string } =>
-                Boolean(l && typeof l.url === "string" && l.url.trim().length > 0)
-            )
+          ? parsedLinks
+              .filter(
+                (l): l is { name: string; url: string } =>
+                  Boolean(l && typeof l.url === "string" && l.url.trim().length > 0)
+              )
+              .map((l) => ({
+                name: String(l.name || "").trim(),
+                url: l.url.trim(),
+              }))
           : [];
       } catch {
         relatedLinks = [];
@@ -1097,7 +1149,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       try {
         const parsedYt = JSON.parse(dbRec.youtubeUrlsJson || "[]");
         dbYoutubeUrls = Array.isArray(parsedYt)
-          ? parsedYt.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+          ? parsedYt
+              .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+              .map((u) => u.trim())
           : [];
       } catch {
         dbYoutubeUrls = [];
@@ -1119,16 +1173,20 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       folderScan.codeAndDocFiles,
       dbAttachments
     );
+    const validDbScreenshots = dbScreenshots.filter(
+      (p) => !/default-spck-thumbnail\.png$/i.test(p) && isExistingNonSymlinkFileSafe(p)
+    );
     const hasCustomThumbnail =
       Boolean(dbRec?.thumbnailPath?.trim()) &&
       !/default-spck-thumbnail\.png$/i.test(dbRec!.thumbnailPath!) &&
       isExistingNonSymlinkFileSafe(dbRec!.thumbnailPath!);
+    // Local .mp4/.mov video files are never sent to Gemini without extracted frames,
+    // so they MUST NOT count as usable AI evidence by themselves.
     const hasLinksOrMedia =
       relatedLinks.length > 0 ||
       dbYoutubeUrls.length > 0 ||
-      folderScan.videoFiles.length > 0 ||
       folderScan.imageFiles.length > 0 ||
-      dbScreenshots.length > 0 ||
+      validDbScreenshots.length > 0 ||
       hasCustomThumbnail;
 
     if (allCandidateFiles.length === 0 && !hasLinksOrMedia) {
@@ -1158,9 +1216,10 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         `${l.name} ${l.url}`
       )
     );
-    let hasVideoOrExperienceLink =
+    // Only real YouTube links or live/experience URLs unlock CONDITIONAL_VIDEO_OR_LINK.
+    // Raw local video files (0-byte or unsent .mp4) are never watched by Gemini and stay for live judges.
+    const hasVideoOrExperienceLink =
       dbYoutubeUrls.length > 0 ||
-      folderScan.videoFiles.length > 0 ||
       relatedLinks.some((l) =>
         /youtu\.?be|github\.io|drive\.google\.com|itch\.io|vercel\.app|netlify\.app|http/i.test(
           l.url
@@ -1169,7 +1228,10 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
 
     for (const filePath of allCandidateFiles.slice(0, 14)) {
       const ext = path.extname(filePath).toLowerCase();
-      if (ext === ".pptx" || ext === ".ppt" || ext === ".pdf") {
+      if (
+        (ext === ".pptx" || ext === ".ppt" || ext === ".pdf") &&
+        isExistingNonSymlinkFileSafe(filePath)
+      ) {
         hasSlideFileOrLink = true;
       }
       if (ext === ".json" && path.basename(filePath).toLowerCase() === "package.json") {
@@ -1178,6 +1240,10 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       if (ext === ".yyp") {
         try {
           const safeYyp = assertPathAllowed(path.resolve(filePath));
+          if (fs.lstatSync(safeYyp).isSymbolicLink()) {
+            parseErrorCount += 1;
+            continue;
+          }
           const rawYyp = fs.readFileSync(safeYyp, "utf8").slice(0, 3000);
           if (rawYyp.trim().length > 0) {
             parseSuccessCount += 1;
@@ -1190,6 +1256,8 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
                 peerNames
               )}`
             );
+          } else {
+            parseErrorCount += 1;
           }
         } catch {
           parseErrorCount += 1;
@@ -1198,13 +1266,18 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       }
 
       try {
+        const safeFile = assertPathAllowed(path.resolve(filePath));
+        if (fs.existsSync(safeFile) && fs.lstatSync(safeFile).isSymbolicLink()) {
+          parseErrorCount += 1;
+          continue;
+        }
         const parsed = parseSubmissionFile(filePath);
         if (parsed.parseStatus === "PARSE_ERROR") {
           parseErrorCount += 1;
         } else {
-          parseSuccessCount += 1;
           const textBody = (parsed.extractedText || "").trim().slice(0, 1400);
           if (textBody) {
+            parseSuccessCount += 1;
             const anonName = redactPathStudentName(filePath, stu.fullName, anonymousToken, peerNames);
             parsedOkSnippets.push(
               `[Tệp ${anonName} (${parsed.subjectType})]\n${anonymizeSpckText(
@@ -1214,6 +1287,8 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
                 peerNames
               )}`
             );
+          } else {
+            parseErrorCount += 1;
           }
         }
       } catch {
@@ -1221,16 +1296,36 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       }
     }
 
-    // Rule 5 PARSE_ERROR Guard: if project files failed to parse and no valid parsed summary or screenshots exist, keep all default "Tốt"
-    const candidateScreenshots = Array.from(
-      new Set([...folderScan.imageFiles, ...dbScreenshots])
-    ).filter((p) => !/default-spck-thumbnail\.png$/i.test(p));
+    // Build real multimodal image evidence BEFORE summary & PARSE_ERROR guards so
+    // prompt counts and zero-evidence checks reflect ONLY actual usable evidence sent to Gemini.
+    const seenShotKeys = new Set<string>();
+    const candidateScreenshots: string[] = [];
+    for (const rawShot of [...folderScan.imageFiles, ...validDbScreenshots]) {
+      const trimmed = String(rawShot || "").trim();
+      if (!trimmed || /default-spck-thumbnail\.png$/i.test(trimmed)) continue;
+      const resolved = path.resolve(trimmed);
+      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      if (seenShotKeys.has(key)) continue;
+      seenShotKeys.add(key);
+      candidateScreenshots.push(trimmed);
+    }
 
+    const imageParts = buildMultimodalImageParts(
+      dbRec?.thumbnailPath || undefined,
+      candidateScreenshots
+    );
+    const hasUsablePass1ImageEvidence = estimateImagePartsDecodedBytes(imageParts) > 0;
+    const hasCodeOrLinkEvidence =
+      (parseSuccessCount > 0 && parsedOkSnippets.length > 0) ||
+      relatedLinks.length > 0 ||
+      dbYoutubeUrls.length > 0;
+
+    // Rule 5 PARSE_ERROR Guard: if project files failed to parse and no valid parsed summary, links, or usable images exist, keep all default "Tốt"
     if (
       parseSuccessCount === 0 &&
       parseErrorCount > 0 &&
-      candidateScreenshots.length === 0 &&
-      !hasCustomThumbnail
+      !hasCodeOrLinkEvidence &&
+      !hasUsablePass1ImageEvidence
     ) {
       skippedCount += 1;
       skipReasons.parseErrorCount += 1;
@@ -1249,6 +1344,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       continue;
     }
 
+    const effectiveScreenshotCount = hasUsablePass1ImageEvidence
+      ? Math.max(candidateScreenshots.length, imageParts.length)
+      : 0;
     const prelim = buildPreliminaryProjectSummary(
       allCandidateFiles,
       stu.fullName,
@@ -1256,8 +1354,8 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       peerNames,
       folderPath || undefined,
       {
-        youtubeCount: dbYoutubeUrls.length + folderScan.videoFiles.length,
-        screenshotCount: candidateScreenshots.length,
+        youtubeCount: dbYoutubeUrls.length,
+        screenshotCount: effectiveScreenshotCount,
       }
     );
 
@@ -1292,6 +1390,18 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
       )
       .join("\n");
 
+    const youtubeLinksSummary = dbYoutubeUrls
+      .map(
+        (u) =>
+          `- YouTube Demo: ${sanitizeRelatedLinkUrlForPrompt(
+            u,
+            stu.fullName,
+            anonymousToken,
+            peerNames
+          )}`
+      )
+      .join("\n");
+
     const promptSections = [
       `MÃ HỌC VIÊN ẨN DANH: ${anonymousToken}`,
       `MÃ LỚP / CHỦ ĐỀ KHÓA HỌC: ${normalizedClassId} (${courseProfile})`,
@@ -1305,8 +1415,9 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         : "",
       `TRẠNG THÁI TƯ LIỆU: Slide=${hasSlideFileOrLink ? "CÓ" : "CHƯA CÓ"}; Video/Link trải nghiệm=${
         hasVideoOrExperienceLink ? "CÓ" : "CHƯA CÓ"
-      }; Ảnh giao diện=${candidateScreenshots.length}`,
+      }; Ảnh giao diện=${effectiveScreenshotCount}`,
       linksSummary ? `CÁC ĐƯỜNG DẪN LIÊN QUAN:\n${linksSummary}` : "",
+      youtubeLinksSummary ? `VIDEO DEMO YOUTUBE:\n${youtubeLinksSummary}` : "",
       `TÓM TẮT CẤU TRÚC DỰ ÁN:\n${prelim.summaryText}`,
       parsedOkSnippets.length > 0
         ? `TRÍCH ĐOẠN MÃ NGUỒN / TÀI NGUYÊN (ĐÃ ẨN DANH):\n${parsedOkSnippets
@@ -1343,17 +1454,6 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
     "Hỏi: ... -> Gợi ý đáp án mong đợi: ..."
   ]
 }`;
-
-    const imageParts = buildMultimodalImageParts(
-      dbRec?.thumbnailPath || undefined,
-      candidateScreenshots
-    );
-    const hasCodeOrLinkEvidence =
-      parseSuccessCount > 0 ||
-      relatedLinks.length > 0 ||
-      dbYoutubeUrls.length > 0 ||
-      folderScan.videoFiles.length > 0;
-    const hasUsablePass1ImageEvidence = estimateImagePartsDecodedBytes(imageParts) > 0;
 
     if ((!hasCodeOrLinkEvidence && !hasUsablePass1ImageEvidence) || scorableCriteria.length === 0) {
       const skipReason: "PARSE_ERROR" | "NO_PROJECT_EVIDENCE" =
