@@ -4,6 +4,8 @@ import React, { useMemo } from "react";
 import { StudentRow } from "./StudentRow";
 import {
   formatAwardBadgeMeta,
+  getSpckRowIdentityKey,
+  getSpckRowRenderKeys,
   resolveStudentAwardLabel,
   SpckWorkflowController,
 } from "./useSpckWorkflow";
@@ -49,6 +51,8 @@ export function StudentTable({ workflow }: StudentTableProps) {
     () => new Map((session14Evals || []).map((ev) => [ev.studentId, ev])),
     [session14Evals]
   );
+
+  const rowRenderKeys = useMemo(() => getSpckRowRenderKeys(rows), [rows]);
 
   // Trường hợp chưa có thư mục SPCK nhưng đang ở Buổi 14 đã có session14Evals (VD: lớp PTB/CSB miễn SPCK)
   if (
@@ -218,7 +222,8 @@ export function StudentTable({ workflow }: StudentTableProps) {
       {/* Compact Student Rows with Expandable "Chi tiết" */}
       <div className="space-y-2">
         {rows.map((row, idx) => {
-          const rowKey = row.folderPath || row.assignedStudentId || String(idx);
+          const rowKey =
+            rowRenderKeys[idx] ?? `${getSpckRowIdentityKey(row)}::${idx}`;
           return (
             <StudentRow
               key={rowKey}

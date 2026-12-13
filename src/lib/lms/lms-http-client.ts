@@ -469,6 +469,7 @@ export async function mindxNodeHttpRequest(params: {
   timeoutMs?: number;
   maxBytes?: number;
   signal?: AbortSignal;
+  beforeDispatch?: () => void;
 }): Promise<LmsHttpTransportResponse> {
   ensureQueueNotStopped();
 
@@ -477,6 +478,9 @@ export async function mindxNodeHttpRequest(params: {
   const timeoutMs = params.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
 
   if (globalForLmsHttp.__mindxLmsHttpTransportForTest) {
+    if (params.beforeDispatch) {
+      params.beforeDispatch();
+    }
     const testResp = await globalForLmsHttp.__mindxLmsHttpTransportForTest({
       url: params.url,
       method,
@@ -522,6 +526,9 @@ export async function mindxNodeHttpRequest(params: {
     ? await resolveMindxAuthoritativeIps()
     : { lmsIp: DEFAULT_MINDX_LMS_IP, resourcesIp: DEFAULT_MINDX_RESOURCES_IP };
   ensureQueueNotStopped();
+  if (params.beforeDispatch) {
+    params.beforeDispatch();
+  }
 
   return await new Promise<LmsHttpTransportResponse>((resolve, reject) => {
     let settled = false;
@@ -1565,6 +1572,7 @@ export class LmsHttpClient {
     variables?: Record<string, unknown>;
     operationName?: string;
     timeoutMs?: number;
+    beforeDispatch?: () => void;
   }): Promise<{ status: number; data: T | null; errors?: any[]; rawJson: any }> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(params.role);
@@ -1589,6 +1597,9 @@ export class LmsHttpClient {
       let resp!: LmsHttpTransportResponse;
       for (let attemptIdx = 0; attemptIdx < maxTransportAttempts; attemptIdx++) {
         try {
+          if (params.beforeDispatch) {
+            params.beforeDispatch();
+          }
           resp = await mindxNodeHttpRequest({
             url: this.lmsApiUrl,
             method: "POST",
@@ -1600,10 +1611,12 @@ export class LmsHttpClient {
             },
             body: bodyStr,
             timeoutMs: params.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+            beforeDispatch: params.beforeDispatch,
           });
           break;
         } catch (netErr) {
           if (
+            (netErr as any)?.isStrictWriteError === true ||
             attemptIdx + 1 >= maxTransportAttempts ||
             !isTransientLmsNetworkError(netErr)
           ) {
@@ -1705,7 +1718,7 @@ export class LmsHttpClient {
         rawJson: safeRawJson,
       };
     } catch (err) {
-      if (isQueueStoppedError(err)) throw err;
+      if (isQueueStoppedError(err) || (err as any)?.isStrictWriteError === true) throw err;
       throw new Error(redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets));
     }
   }
@@ -2021,25 +2034,8 @@ export class LmsHttpClient {
       return makeOkResult([single.rawWorks]);
     }
 
-    // Case 2: Single student (optional session list; fail-closed if any leaf >= 20)
+    // Case 2: Single student (always query without classSessionId so works missing classSessionId are never hidden; fail-closed if >= 20)
     if (singleStudentId) {
-      if (sessionIdList.length > 0 && !sessionScopeIncomplete) {
-        const chunks: any[][] = [];
-        for (const sid of sessionIdList) {
-          const sub = await queryOnce({
-            classSessionId: sid,
-            studentId: singleStudentId,
-          });
-          if (sub.error || !sub.rawWorks) {
-            return makeErrResult(sub.error);
-          }
-          if (sub.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {
-            return makeTruncatedResult();
-          }
-          chunks.push(sub.rawWorks);
-        }
-        return makeOkResult(chunks);
-      }
       const single = await queryOnce({ studentId: singleStudentId });
       if (single.error || !single.rawWorks) {
         return makeErrResult(single.error);
@@ -2088,16 +2084,16 @@ export class LmsHttpClient {
       return makeOkResult([initial.rawWorks]);
     }
 
-    // Hit 20-item hard cap (checked on raw data BEFORE filtering soft-deleted rows)
-    const collectedLists: any[][] = [initial.rawWorks];
-    if (sessionIdList.length === 0 && studentIdList.length === 0) {
+    // Hit 20-item hard cap (checked on raw data BEFORE filtering soft-deleted rows).
+    // A8: Never stop after querying only `classSessionIds`, because works missing `classSessionId`
+    // (e.g. `classSessionId: ""`, `classSessionNumber: 14`) would be invisible to session-scoped queries!
+    // Require `studentIdList` to fan out WITHOUT `classSessionId` (fail-closed if empty or any student >= 20).
+    if (studentIdList.length === 0) {
       return makeTruncatedResult();
     }
 
-    if (sessionIdList.length > 0) {
-      if (sessionScopeIncomplete && studentIdList.length === 0) {
-        return makeTruncatedResult();
-      }
+    const collectedLists: any[][] = [initial.rawWorks];
+    if (sessionIdList.length > 0 && !sessionScopeIncomplete) {
       const overflowSessionIds: string[] = [];
       for (const slotId of sessionIdList) {
         const slotRes = await queryOnce({ classSessionId: slotId });
@@ -2109,11 +2105,12 @@ export class LmsHttpClient {
           overflowSessionIds.push(slotId);
         }
       }
-      if (sessionScopeIncomplete) {
-        // Session scope is missing at least one expected slot ID (e.g. Session 14) -> also fan out
-        // across all students WITHOUT classSessionId so works in the missing slot are never dropped.
+      for (const slotId of overflowSessionIds) {
         for (const stuId of studentIdList) {
-          const stuRes = await queryOnce({ studentId: stuId });
+          const stuRes = await queryOnce({
+            classSessionId: slotId,
+            studentId: stuId,
+          });
           if (stuRes.error || !stuRes.rawWorks) {
             return makeErrResult(stuRes.error);
           }
@@ -2122,31 +2119,11 @@ export class LmsHttpClient {
           }
           collectedLists.push(stuRes.rawWorks);
         }
-        return makeOkResult(collectedLists);
       }
-      if (overflowSessionIds.length > 0) {
-        if (studentIdList.length === 0) {
-          return makeTruncatedResult();
-        }
-        for (const slotId of overflowSessionIds) {
-          for (const stuId of studentIdList) {
-            const stuRes = await queryOnce({
-              classSessionId: slotId,
-              studentId: stuId,
-            });
-            if (stuRes.error || !stuRes.rawWorks) {
-              return makeErrResult(stuRes.error);
-            }
-            if (stuRes.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {
-              return makeTruncatedResult();
-            }
-            collectedLists.push(stuRes.rawWorks);
-          }
-        }
-      }
-      return makeOkResult(collectedLists);
     }
 
+    // Always fan out across all `studentIdList` WITHOUT `classSessionId` so works with missing
+    // `classSessionId` (or belonging to a missing slot) are ALWAYS retrieved, failing closed if any student >= 20.
     for (const stuId of studentIdList) {
       const stuRes = await queryOnce({ studentId: stuId });
       if (stuRes.error || !stuRes.rawWorks) {

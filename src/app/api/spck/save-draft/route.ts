@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { NextResponse } from "next/server";
 import {
   assertClassHasSpckSession,
@@ -26,6 +27,28 @@ const latestSessionDraftByStudent = new Map<
   string,
   { clientSessionId: string; seq: number; lastSavedVersion?: number }
 >();
+
+function isPathInsideDirectory(rawFilePath: string, rawDirPath: string): boolean {
+  const fileTrimmed = String(rawFilePath || "").trim();
+  const dirTrimmed = String(rawDirPath || "").trim();
+  if (!fileTrimmed || !dirTrimmed) return false;
+  try {
+    const resolvedDir = path.resolve(dirTrimmed);
+    const resolvedFile = path.resolve(fileTrimmed);
+    const realDir = fs.existsSync(resolvedDir) ? fs.realpathSync(resolvedDir) : resolvedDir;
+    const realFile = fs.existsSync(resolvedFile) ? fs.realpathSync(resolvedFile) : resolvedFile;
+    const normDir = process.platform === "win32" ? realDir.toLowerCase() : realDir;
+    const normFile = process.platform === "win32" ? realFile.toLowerCase() : realFile;
+    return (
+      normFile === normDir ||
+      normFile.startsWith(normDir + path.sep) ||
+      normFile.startsWith(normDir + "/") ||
+      normFile.startsWith(normDir + "\\")
+    );
+  } catch {
+    return false;
+  }
+}
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -174,12 +197,28 @@ export async function POST(req: Request) {
       });
     }
 
+    const prevRawFolderPath = String(
+      existing?.localFolderPath || existingSessionDraft.localFolderPath || ""
+    ).trim();
+    const prevCanonicalFolderPath = prevRawFolderPath
+      ? canonicalizeSpckFolderPath(prevRawFolderPath)
+      : "";
+    const prevFolderKey = normalizeSpckFolderKey(prevCanonicalFolderPath);
+
     const rawFolderPath =
       body.localFolderPath !== undefined
         ? String(body.localFolderPath || "").trim()
         : existingSessionDraft.localFolderPath || existing?.localFolderPath || "";
     const localFolderPath = rawFolderPath ? canonicalizeSpckFolderPath(rawFolderPath) : "";
     const folderKey = normalizeSpckFolderKey(localFolderPath);
+    const folderChanged = Boolean(
+      body.localFolderPath !== undefined && prevFolderKey && folderKey !== prevFolderKey
+    );
+    const shouldStripOldFolderFiles = Boolean(
+      folderChanged &&
+        prevCanonicalFolderPath &&
+        (!localFolderPath || !isPathInsideDirectory(localFolderPath, prevCanonicalFolderPath))
+    );
 
     let duplicateBindingToReassign: string | null = null;
 
@@ -263,64 +302,90 @@ export async function POST(req: Request) {
       );
     }
 
-    const rawFallbackThumb =
-      existingSessionDraft.thumbnailPath || existing?.thumbnailPath || "";
-    const candidateThumbnailPath =
+    const rawFallbackThumb = folderChanged
+      ? ""
+      : existingSessionDraft.thumbnailPath || existing?.thumbnailPath || "";
+    const rawCandidateThumbnailPath =
       body.thumbnailPath !== undefined
         ? String(body.thumbnailPath || "").trim()
         : rawFallbackThumb && fs.existsSync(rawFallbackThumb)
         ? rawFallbackThumb
         : "";
+    const candidateThumbnailPath =
+      shouldStripOldFolderFiles &&
+      rawCandidateThumbnailPath &&
+      isPathInsideDirectory(rawCandidateThumbnailPath, prevCanonicalFolderPath)
+        ? ""
+        : rawCandidateThumbnailPath;
     if (candidateThumbnailPath) {
       assertPathAllowed(candidateThumbnailPath);
     }
 
-    const candidateScreenshots: string[] = Array.isArray(body.screenshots)
-      ? body.screenshots.map((p: string) => assertPathAllowed(String(p)))
-      : (
-          existingSessionDraft.screenshotsJson
-            ? JSON.parse(existingSessionDraft.screenshotsJson)
-            : existing?.screenshotsJson
-            ? JSON.parse(existing.screenshotsJson)
-            : []
-        ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p));
+    const candidateScreenshots: string[] = (
+      Array.isArray(body.screenshots)
+        ? body.screenshots.map((p: string) => assertPathAllowed(String(p)))
+        : folderChanged
+        ? []
+        : (
+            existingSessionDraft.screenshotsJson
+              ? JSON.parse(existingSessionDraft.screenshotsJson)
+              : existing?.screenshotsJson
+              ? JSON.parse(existing.screenshotsJson)
+              : []
+          ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
+    ).filter(
+      (p: string) =>
+        !shouldStripOldFolderFiles || !isPathInsideDirectory(p, prevCanonicalFolderPath)
+    );
 
-    const existingDbScreens: string[] = (() => {
-      try {
-        const p = existing?.screenshotsJson ? JSON.parse(existing.screenshotsJson) : [];
-        return Array.isArray(p) ? p : [];
-      } catch {
-        return [];
-      }
-    })();
+    const existingDbScreens: string[] = folderChanged
+      ? []
+      : (() => {
+          try {
+            const p = existing?.screenshotsJson ? JSON.parse(existing.screenshotsJson) : [];
+            return Array.isArray(p) ? p : [];
+          } catch {
+            return [];
+          }
+        })();
 
     const healedAppShots = resolveValidAppShotResources({
-      localFolderPath:
-        localFolderPath ||
-        existingSessionDraft.localFolderPath ||
-        existing?.localFolderPath,
+      localFolderPath: folderChanged
+        ? localFolderPath
+        : localFolderPath || existingSessionDraft.localFolderPath || existing?.localFolderPath,
       thumbnailPath: candidateThumbnailPath,
       screenshots: candidateScreenshots,
-      fallbackThumbnailPath: existing?.thumbnailPath || existingSessionDraft.thumbnailPath,
+      fallbackThumbnailPath: folderChanged
+        ? ""
+        : existing?.thumbnailPath || existingSessionDraft.thumbnailPath,
       fallbackScreenshots: existingDbScreens,
     });
     const thumbnailPath = healedAppShots.thumbnailPath;
     const rawScreenshots = healedAppShots.screenshots;
 
-    const rawAttachments: string[] = Array.isArray(body.attachments)
-      ? body.attachments.map((p: string) => assertPathAllowed(String(p)))
-      : (
-          existingSessionDraft.attachmentsJson
-            ? JSON.parse(existingSessionDraft.attachmentsJson)
-            : existing?.attachmentsJson
-            ? JSON.parse(existing.attachmentsJson)
-            : []
-        ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p));
+    const rawAttachments: string[] = (
+      Array.isArray(body.attachments)
+        ? body.attachments.map((p: string) => assertPathAllowed(String(p)))
+        : folderChanged
+        ? []
+        : (
+            existingSessionDraft.attachmentsJson
+              ? JSON.parse(existingSessionDraft.attachmentsJson)
+              : existing?.attachmentsJson
+              ? JSON.parse(existing.attachmentsJson)
+              : []
+          ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
+    ).filter(
+      (p: string) =>
+        !shouldStripOldFolderFiles || !isPathInsideDirectory(p, prevCanonicalFolderPath)
+    );
 
     const rawYoutubeUrls: string[] = Array.isArray(body.youtubeUrls)
       ? body.youtubeUrls
           .map((u: string) => String(u || "").trim())
           .filter(Boolean)
+      : folderChanged
+      ? []
       : existingSessionDraft.youtubeUrlsJson
       ? JSON.parse(existingSessionDraft.youtubeUrlsJson)
       : existing?.youtubeUrlsJson
@@ -335,6 +400,8 @@ export async function POST(req: Request) {
               url: String(l?.url || "").trim(),
             }))
             .filter((l: { name: string; url: string }) => Boolean(l.url))
+        : folderChanged
+        ? []
         : existingSessionDraft.relatedLinksJson
         ? JSON.parse(existingSessionDraft.relatedLinksJson)
         : existing?.relatedLinksJson
@@ -414,10 +481,16 @@ export async function POST(req: Request) {
       }
 
       if (duplicateBindingToReassign) {
-        // T16: Detach folder from previous student WITHOUT deleting their submission history
+        // T16 + A7: Detach folder & scrub ALL stale folder-bound resources (files + links) from previous student
+        // across both spck_uploads & spck_session_submissions WITHOUT deleting their verified submission history.
         db.prepare(
           `UPDATE spck_uploads
            SET localFolderPath = '',
+               thumbnailPath = '',
+               screenshotsJson = '[]',
+               attachmentsJson = '[]',
+               youtubeUrlsJson = '[]',
+               relatedLinksJson = '[]',
                matchScore = 0,
                isConfirmedByTeacher = 0,
                status = 'WAITING_APPROVAL',
@@ -431,6 +504,11 @@ export async function POST(req: Request) {
         db.prepare(
           `UPDATE spck_session_submissions
            SET localFolderPath = '',
+               thumbnailPath = '',
+               screenshotsJson = '[]',
+               attachmentsJson = '[]',
+               youtubeUrlsJson = '[]',
+               relatedLinksJson = '[]',
                isConfirmedByTeacher = 0,
                draftVersion = COALESCE(draftVersion, 1) + 1,
                draftStatus = CASE WHEN draftStatus = 'APPROVED' THEN 'WAITING_APPROVAL' ELSE draftStatus END,
@@ -465,21 +543,25 @@ export async function POST(req: Request) {
           : projectTitle,
         baseProjectTitle,
         thumbnailPath:
-          body.thumbnailPath !== undefined
+          body.thumbnailPath !== undefined || folderChanged
             ? thumbnailPath
             : existing?.thumbnailPath || thumbnailPath,
-        screenshotsJson: Array.isArray(body.screenshots)
-          ? JSON.stringify(rawScreenshots)
-          : existing?.screenshotsJson || JSON.stringify(rawScreenshots),
-        attachmentsJson: Array.isArray(body.attachments)
-          ? JSON.stringify(rawAttachments)
-          : existing?.attachmentsJson || JSON.stringify(rawAttachments),
-        youtubeUrlsJson: Array.isArray(body.youtubeUrls)
-          ? JSON.stringify(rawYoutubeUrls)
-          : existing?.youtubeUrlsJson || JSON.stringify(rawYoutubeUrls),
-        relatedLinksJson: Array.isArray(body.relatedLinks)
-          ? JSON.stringify(rawRelatedLinks)
-          : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
+        screenshotsJson:
+          Array.isArray(body.screenshots) || folderChanged
+            ? JSON.stringify(rawScreenshots)
+            : existing?.screenshotsJson || JSON.stringify(rawScreenshots),
+        attachmentsJson:
+          Array.isArray(body.attachments) || folderChanged
+            ? JSON.stringify(rawAttachments)
+            : existing?.attachmentsJson || JSON.stringify(rawAttachments),
+        youtubeUrlsJson:
+          Array.isArray(body.youtubeUrls) || folderChanged
+            ? JSON.stringify(rawYoutubeUrls)
+            : existing?.youtubeUrlsJson || JSON.stringify(rawYoutubeUrls),
+        relatedLinksJson:
+          Array.isArray(body.relatedLinks) || folderChanged
+            ? JSON.stringify(rawRelatedLinks)
+            : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
         teacherComment: preserveOtherApprovedSession
           ? existing!.teacherComment
           : teacherComment,

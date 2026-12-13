@@ -677,6 +677,60 @@ export function isFileInsideAnyDirectoryKey(rawFilePath: string, dirKeys: Set<st
   return false;
 }
 
+export function collectClassSubdirectoryKeys(localClassFolderPath?: string | null): Set<string> {
+  const keys = new Set<string>();
+  const validatedClassRoot = resolveValidatedLocalDirectory(localClassFolderPath);
+  if (!validatedClassRoot) return keys;
+  try {
+    const realClassRoot = fs.realpathSync(validatedClassRoot.safePath);
+    const entries = fs.readdirSync(validatedClassRoot.safePath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name.startsWith("_")) continue;
+      if (entry.isSymbolicLink()) continue;
+      const validatedChild = resolveValidatedLocalDirectory(
+        path.join(validatedClassRoot.safePath, entry.name)
+      );
+      if (!validatedChild) continue;
+      const realChild = fs.realpathSync(validatedChild.safePath);
+      const rel = path.relative(realClassRoot, realChild);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      keys.add(validatedChild.key);
+    }
+  } catch {
+    // Ignore unreadable class directory
+  }
+  return keys;
+}
+
+/**
+ * Defense-in-depth file-ownership guard for Demo AI pre-scoring:
+ *   - NEVER allows any DB attachment/screenshot/thumbnail inside `forbiddenDirKeys`
+ *     (contested folders, other students' folders, or unassigned subdirectories of `localClassFolderPath`).
+ *   - When the student has a validated assigned folder, ONLY allows files residing inside that folder
+ *     (plus valid non-forbidden per-student `spck_lms_trim_*.zip` archives).
+ */
+export function isDemoDbFileAllowedForStudent(params: {
+  filePath: string;
+  validatedAssignedDir: { safePath: string; key: string } | null;
+  forbiddenDirKeys: Set<string>;
+}): boolean {
+  const trimmed = String(params.filePath || "").trim();
+  if (!trimmed) return false;
+  if (isFileInsideAnyDirectoryKey(trimmed, params.forbiddenDirKeys)) {
+    return false;
+  }
+  if (params.validatedAssignedDir) {
+    if (isFileInsideAnyDirectoryKey(trimmed, new Set([params.validatedAssignedDir.key]))) {
+      return true;
+    }
+    if (TRIMMED_LMS_ARCHIVE_RE.test(trimmed)) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 export interface TrustedDemoStudentDbContext<TRec> {
   trustedDbRec: TRec | undefined;
   isContestedDbFolder: boolean;
@@ -1391,6 +1445,14 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     dbRecords: dbRows,
     localClassFolderPath: params.localClassFolderPath,
   });
+  const allClassSubdirKeys = collectClassSubdirectoryKeys(params.localClassFolderPath);
+  const validatedAssignedDirByStudent = new Map<string, { safePath: string; key: string } | null>();
+  for (const [stuId, assignedPath] of studentFolderMap.entries()) {
+    validatedAssignedDirByStudent.set(
+      stuId,
+      assignedPath ? resolveValidatedLocalDirectory(assignedPath) : null
+    );
+  }
 
   for (let idx = 0; idx < params.studentTabs.length; idx++) {
     if (checkAborted()) {
@@ -1402,6 +1464,33 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     const anonymousToken = `STUDENT_${String(idx + 1).padStart(2, "0")}`;
     const dbRec = dbByStudentId.get(stu.studentId);
     const folderPath = studentFolderMap.get(stu.studentId) ?? null;
+    const validatedAssignedDir =
+      validatedAssignedDirByStudent.get(stu.studentId) ??
+      (folderPath ? resolveValidatedLocalDirectory(folderPath) : null);
+
+    // Build strict per-student forbidden directory set:
+    //   1) contested confirmed folders
+    //   2) any other student's assigned or DB-recorded folder
+    //   3) any subdirectory of localClassFolderPath that is NOT this student's exclusively assigned folder
+    const forbiddenDirKeys = new Set<string>(contestedFolderKeys);
+    for (const [otherStuId, otherDir] of validatedAssignedDirByStudent.entries()) {
+      if (otherStuId !== stu.studentId && otherDir) {
+        forbiddenDirKeys.add(otherDir.key);
+      }
+    }
+    for (const otherDbRow of dbRows) {
+      if (!otherDbRow || otherDbRow.studentId === stu.studentId) continue;
+      const otherValidated = resolveValidatedLocalDirectory(otherDbRow.localFolderPath);
+      if (otherValidated) {
+        forbiddenDirKeys.add(otherValidated.key);
+      }
+    }
+    for (const subdirKey of allClassSubdirKeys) {
+      forbiddenDirKeys.add(subdirKey);
+    }
+    if (validatedAssignedDir && !contestedFolderKeys.has(validatedAssignedDir.key)) {
+      forbiddenDirKeys.delete(validatedAssignedDir.key);
+    }
 
     // Never leak file paths/links from an unconfirmed local-folder DB guess, a folder-identity mismatch,
     // or a multi-student contested confirmed DB folder binding (even if Pass 2 later finds a fresh personal folder).
@@ -1438,7 +1527,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         dbAttachments = Array.isArray(parsedAtt)
           ? parsedAtt.filter(
               (p): p is string =>
-                typeof p === "string" && !isFileInsideAnyDirectoryKey(p, contestedFolderKeys)
+                typeof p === "string" &&
+                isDemoDbFileAllowedForStudent({
+                  filePath: p,
+                  validatedAssignedDir,
+                  forbiddenDirKeys,
+                })
             )
           : [];
       } catch {
@@ -1449,7 +1543,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         dbScreenshots = Array.isArray(parsedShots)
           ? parsedShots.filter(
               (p): p is string =>
-                typeof p === "string" && !isFileInsideAnyDirectoryKey(p, contestedFolderKeys)
+                typeof p === "string" &&
+                isDemoDbFileAllowedForStudent({
+                  filePath: p,
+                  validatedAssignedDir,
+                  forbiddenDirKeys,
+                })
             )
           : [];
       } catch {
@@ -1469,7 +1568,11 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
 
     const trustedThumbnailPath =
       trustedDbRec?.thumbnailPath?.trim() &&
-      !isFileInsideAnyDirectoryKey(trustedDbRec.thumbnailPath, contestedFolderKeys)
+      isDemoDbFileAllowedForStudent({
+        filePath: trustedDbRec.thumbnailPath,
+        validatedAssignedDir,
+        forbiddenDirKeys,
+      })
         ? trustedDbRec.thumbnailPath.trim()
         : "";
 

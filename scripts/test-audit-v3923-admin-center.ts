@@ -560,7 +560,7 @@ async function main() {
     buildAdminOverviewResponse,
     resetAdminScanProgressForTest,
   } = adminScannerMod;
-  const { setLmsHttpTransportForTest } = lmsHttpMod;
+  const { setLmsHttpTransportForTest, lmsHttpClient } = lmsHttpMod;
   const { adminCenterRepo, closeDb } = sqliteMod;
   const { authService } = authMod;
   const { LmsHelpers } = lmsHelpersMod;
@@ -1495,6 +1495,282 @@ async function main() {
       assert.strictEqual(rowLeafPw.spckAudit.totalMissingUploads, 0);
     }
     console.log("  -> PASS [CAP20-LEAF]");
+
+    // =========================================================================
+    // [A8] Work #21 in Session 14 missing `classSessionId` (`""`) while ALL 3 slot IDs
+    //      (12/13/14) exist (`sessionScopeIncomplete === false`) -> MUST read 21/21 (7/7 B14)
+    //      across ALL 3 Admin Center read paths; fail-closed on empty roster or >=20 student!
+    // =========================================================================
+    console.log("\n[A8] Kiểm tra bài #21 thiếu classSessionId (\"\") khi đủ cả 3 slot 12/13/14 trên cả 3 đường đọc...");
+    {
+      const studentsA8 = makeStudents("A8", 7);
+      const clsA8 = buildClassPayload({
+        lmsClassId: "lms_a8_missing_sid",
+        classCode: "VT-C4K-A8S14",
+        students: studentsA8,
+        occurredCount: 14,
+      });
+      const scopeA8 = extractSpckScopeFromClassPayload(clsA8);
+      assert.strictEqual(scopeA8.classSessionIds.length, 3, "[A8] Class must have all 3 valid slot IDs 12/13/14");
+      assert.strictEqual(scopeA8.sessionScopeIncomplete, false, "[A8] sessionScopeIncomplete must be false");
+      assert.strictEqual(scopeA8.studentIds.length, 7);
+
+      const worksA8 = buildWorksForSessions({
+        lmsClassId: clsA8.id,
+        students: studentsA8,
+        sessions: [12, 13, 14],
+      });
+      assert.strictEqual(worksA8.length, 21);
+      // Clear classSessionId on work #21 (B14) while keeping classSessionNumber: 14 — exact A8 repro!
+      const work21 = worksA8[worksA8.length - 1];
+      work21.classSessionId = "";
+      assert.strictEqual(work21.classSessionNumber, 14);
+
+      state.classesById.set(clsA8.id, clsA8);
+      state.worksByClassId.set(clsA8.id, worksA8);
+      state.worksModeByClassId.set(clsA8.id, "ok");
+
+      // Direct lmsHttpClient contract check (exact PROBE admin)
+      const directA8 = await lmsHttpClient.findAllStudentWorks("ADMIN", clsA8.id, {
+        classSessionIds: scopeA8.classSessionIds,
+        studentIds: scopeA8.studentIds,
+        sessionScopeIncomplete: false,
+      });
+      assert.strictEqual(directA8.truncated, false, "[A8 direct] truncated must be false");
+      assert.strictEqual(directA8.works?.length, 21, `[A8 direct] Expected 21/21 works, got ${directA8.works?.length}`);
+      assert.strictEqual(
+        directA8.works?.some((w) => w.id === work21.id),
+        true,
+        "[A8 direct] Work #21 (classSessionId='') MUST be seen!"
+      );
+      assert.strictEqual(
+        directA8.works?.filter((w) => w.classSessionNumber === 14).length,
+        7,
+        "[A8 direct] Must see all 7 Session 14 works!"
+      );
+
+      // Path 1a: Pure-Node fetchSingleLmsClassViaAdminApi
+      const nodeSingleA8 = await fetchSingleLmsClassViaAdminApi("VT-C4K-A8S14", {
+        lmsClassId: clsA8.id,
+      });
+      assert.strictEqual(nodeSingleA8.studentWorks.length, 21, "[A8 Path 1a] Expected 21/21 works");
+      assert.ok(nodeSingleA8.studentWorks.some((w) => w.id === work21.id));
+
+      // Path 1b: Pure-Node scanAdminCenterClasses -> 7/7 B14, 0 missing uploads!
+      resetAdminScanProgressForTest();
+      const nodeScanA8 = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-A8S14",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(nodeScanA8.success, true);
+      const rowA8Node = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8S14"
+      )!;
+      assert.strictEqual(rowA8Node.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowA8Node.spckAudit.slots["12"].uploadedCount, 7);
+      assert.strictEqual(rowA8Node.spckAudit.slots["13"].uploadedCount, 7);
+      assert.strictEqual(rowA8Node.spckAudit.slots["14"].uploadedCount, 7, "[A8 Path 1b] B14 must be 7/7");
+      assert.strictEqual(rowA8Node.spckAudit.totalMissingUploads, 0);
+
+      // Path 2: Single-class Playwright VM fetchSingleLmsClassGqlInAdminSession
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const pwSingleA8 = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-A8S14",
+          { lmsClassId: clsA8.id }
+        );
+        assert.strictEqual(
+          pwSingleA8.studentWorks.length,
+          21,
+          `[A8 Path 2] Single-class Playwright expected 21/21, got ${pwSingleA8.studentWorks.length}`
+        );
+        assert.ok(pwSingleA8.studentWorks.some((w) => w.id === work21.id));
+        assert.strictEqual(
+          pwSingleA8.studentWorks.filter((w) => w.classSessionNumber === 14).length,
+          7
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      // Path 3: Multi-class Playwright VM scanAdminCenterClasses
+      const clsA8Pw = buildClassPayload({
+        lmsClassId: "lms_a8_pw_missing_sid",
+        classCode: "VT-C4K-A8PW14",
+        students: studentsA8,
+        occurredCount: 14,
+      });
+      const worksA8Pw = buildWorksForSessions({
+        lmsClassId: clsA8Pw.id,
+        students: studentsA8,
+        sessions: [12, 13, 14],
+      });
+      worksA8Pw[worksA8Pw.length - 1].classSessionId = "";
+      state.classesById.set(clsA8Pw.id, clsA8Pw);
+      state.worksByClassId.set(clsA8Pw.id, worksA8Pw);
+      state.worksModeByClassId.set(clsA8Pw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const pwScanA8 = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8PW14",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwScanA8.success, true);
+      const rowA8Pw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8PW14"
+      )!;
+      assert.strictEqual(rowA8Pw.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowA8Pw.spckAudit.slots["12"].uploadedCount, 7);
+      assert.strictEqual(rowA8Pw.spckAudit.slots["13"].uploadedCount, 7);
+      assert.strictEqual(rowA8Pw.spckAudit.slots["14"].uploadedCount, 7, "[A8 Path 3] B14 must be 7/7");
+      assert.strictEqual(rowA8Pw.spckAudit.totalMissingUploads, 0);
+
+      // A8 Fail-Closed #1: ALL 3 slot IDs present (sessionScopeIncomplete=false) BUT studentIds=[] when raw >= 20 ->
+      // MUST fail closed across ALL 3 paths (never silently hide missing-classSessionId works via slot-only queries)!
+      const clsA8NoStu = buildClassPayload({
+        lmsClassId: "lms_a8_nostu_fullslots",
+        classCode: "VT-C4K-A8NO",
+        students: studentsA8,
+        occurredCount: 14,
+        emptyRosterAndAttendance: true,
+      });
+      const worksA8NoStu = buildWorksForSessions({
+        lmsClassId: clsA8NoStu.id,
+        students: studentsA8,
+        sessions: [12, 13, 14],
+      });
+      worksA8NoStu[worksA8NoStu.length - 1].classSessionId = "";
+      state.classesById.set(clsA8NoStu.id, clsA8NoStu);
+      state.worksByClassId.set(clsA8NoStu.id, worksA8NoStu);
+      state.worksModeByClassId.set(clsA8NoStu.id, "ok");
+
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-A8NO", { lmsClassId: clsA8NoStu.id }),
+        /Truncated/i,
+        "[A8 Fail-Closed #1 Path 1] Empty studentIds with full 3 slots must still fail closed on >=20"
+      );
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-A8NO", {
+            lmsClassId: clsA8NoStu.id,
+          }),
+          /Truncated/i,
+          "[A8 Fail-Closed #1 Path 2] Single-class Playwright must fail closed on empty studentIds with >=20"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      resetAdminScanProgressForTest();
+      const pwA8NoStu = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8NO",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwA8NoStu.success, false);
+      const rowA8NoStu = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8NO"
+      )!;
+      assert.strictEqual(rowA8NoStu.spckAudit.dataUnavailable, true);
+      assert.match(rowA8NoStu.spckAudit.dataUnavailableReason || "", /Truncated/i);
+      assert.strictEqual(rowA8NoStu.spckAudit.totalMissingUploads, 0);
+
+      // A8 Fail-Closed #2: Single student hits >=20 across sessions (19 soft-deleted in B13 + 1 active B14 + 1 missing-slotId B14) ->
+      // MUST fail closed across ALL 3 paths (never silently narrow by classSessionId and drop missing-slotId work)!
+      const studentsA8Cap = makeStudents("A8C", 2);
+      const clsA8Cap = buildClassPayload({
+        lmsClassId: "lms_a8_stu20cap",
+        classCode: "VT-C4K-A8CAP",
+        students: studentsA8Cap,
+        occurredCount: 14,
+      });
+      const capWorks: MockWork[] = [
+        ...Array.from({ length: 19 }, (_, idx) => ({
+          id: `a8cap_del_${idx + 1}`,
+          status: "DELETED",
+          studentId: studentsA8Cap[0].id,
+          classSessionId: `${clsA8Cap.id}_slot_13`,
+          classSessionNumber: 13,
+          classId: clsA8Cap.id,
+          isDeleted: "true" as const,
+          latestData: { title: `Del ${idx + 1}`, comment: "" },
+        })),
+        {
+          id: "a8cap_visible_14",
+          status: "SUBMITTED",
+          studentId: studentsA8Cap[0].id,
+          classSessionId: `${clsA8Cap.id}_slot_14`,
+          classSessionNumber: 14,
+          classId: clsA8Cap.id,
+          isDeleted: "false",
+          latestData: { title: "Visible 14", comment: "OK", thumbnail: "https://resources.mindx.edu.vn/t.png" },
+        },
+        {
+          id: "a8cap_hidden_14",
+          status: "SUBMITTED",
+          studentId: studentsA8Cap[0].id,
+          classSessionId: "",
+          classSessionNumber: 14,
+          classId: clsA8Cap.id,
+          isDeleted: "false",
+          latestData: { title: "Hidden 14", comment: "OK", thumbnail: "https://resources.mindx.edu.vn/t.png" },
+        },
+      ];
+      state.classesById.set(clsA8Cap.id, clsA8Cap);
+      state.worksByClassId.set(clsA8Cap.id, capWorks);
+      state.worksModeByClassId.set(clsA8Cap.id, "ok");
+
+      await assert.rejects(
+        fetchSingleLmsClassViaAdminApi("VT-C4K-A8CAP", { lmsClassId: clsA8Cap.id }),
+        /Truncated/i,
+        "[A8 Fail-Closed #2 Path 1] Unscoped per-student >=20 must fail closed"
+      );
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        await assert.rejects(
+          fetchSingleLmsClassGqlInAdminSession(mockVmPage, "VT-C4K-A8CAP", {
+            lmsClassId: clsA8Cap.id,
+          }),
+          /Truncated/i,
+          "[A8 Fail-Closed #2 Path 2] Single-class Playwright unscoped per-student >=20 must fail closed"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+      resetAdminScanProgressForTest();
+      const pwA8Cap = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-A8CAP",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(pwA8Cap.success, false);
+      const rowA8Cap = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-A8CAP"
+      )!;
+      assert.strictEqual(rowA8Cap.spckAudit.dataUnavailable, true);
+      assert.match(rowA8Cap.spckAudit.dataUnavailableReason || "", /Truncated/i);
+      assert.strictEqual(rowA8Cap.spckAudit.totalMissingUploads, 0);
+    }
+    console.log("  -> PASS [A8]");
 
     // =========================================================================
     // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"

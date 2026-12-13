@@ -20,12 +20,34 @@ export type SpckRowIdentityTarget = Pick<
   "folderPath" | "assignedStudentId" | "folderName"
 >;
 
+export function normalizeSpckFolderPath(rawPath?: string | null): string {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[\\/]+/g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
 export function getSpckRowIdentityKey(row: SpckRowIdentityTarget): string {
-  const folder = String(row?.folderPath || "").trim();
-  if (folder) return `folder:${folder}`;
   const sid = String(row?.assignedStudentId || "").trim();
   if (sid) return `student:${sid}`;
+  const folder = String(row?.folderPath || "").trim();
+  if (folder) return `folder:${folder}`;
   return `name:${String(row?.folderName || "").trim()}`;
+}
+
+/**
+ * Computes guaranteed-unique React render keys for SPCK rows using student-first identity.
+ * When duplicate base keys occur (e.g. duplicate assignedStudentId across two folders or blank rows),
+ * disambiguates with `::${idx}` so React reconciliation never collides two StudentRow instances.
+ */
+export function getSpckRowRenderKeys(rows: SpckRowIdentityTarget[]): string[] {
+  const baseKeys = (rows || []).map((row) => getSpckRowIdentityKey(row));
+  const counts = new Map<string, number>();
+  for (const k of baseKeys) {
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return baseKeys.map((k, idx) =>
+    k === "name:" || (counts.get(k) || 0) > 1 ? `${k}::${idx}` : k
+  );
 }
 
 export function getSpckRowCacheKey(
@@ -33,12 +55,7 @@ export function getSpckRowCacheKey(
   sessionNumber: number,
   row: SpckRowIdentityTarget
 ): string {
-  const folder = String(row?.folderPath || "").trim();
-  const token =
-    folder ||
-    String(row?.assignedStudentId || "").trim() ||
-    `name:${String(row?.folderName || "").trim()}`;
-  return `${String(classId || "").trim().toUpperCase()}::S${sessionNumber}::${token}`;
+  return `${String(classId || "").trim().toUpperCase()}::S${sessionNumber}::${getSpckRowIdentityKey(row)}`;
 }
 
 export function isSameSpckRow(
@@ -46,15 +63,58 @@ export function isSameSpckRow(
   b: SpckRowIdentityTarget
 ): boolean {
   if (a === b) return true;
-  const folderA = String(a?.folderPath || "").trim();
-  const folderB = String(b?.folderPath || "").trim();
+  const sidA = String(a?.assignedStudentId || "").trim();
+  const sidB = String(b?.assignedStudentId || "").trim();
+  const folderA = normalizeSpckFolderPath(a?.folderPath);
+  const folderB = normalizeSpckFolderPath(b?.folderPath);
+  if (sidA || sidB) {
+    if (!sidA || !sidB || sidA !== sidB) return false;
+    return folderA === folderB;
+  }
   if (folderA || folderB) {
     return Boolean(folderA && folderB && folderA === folderB);
   }
-  const keyA = getSpckRowIdentityKey(a);
-  const keyB = getSpckRowIdentityKey(b);
-  if (keyA === "name:" || keyB === "name:") return false;
-  return keyA === keyB;
+  const nameA = String(a?.folderName || "").trim();
+  const nameB = String(b?.folderName || "").trim();
+  return Boolean(nameA && nameB && nameA === nameB);
+}
+
+/**
+ * Returns a map of normalized non-empty folderPath -> distinct assignedStudentIds
+ * for every folder currently shared by >= 2 distinct assigned students.
+ */
+export function findDuplicateAssignedFolderPaths(
+  rows: SpckRowIdentityTarget[]
+): Map<string, string[]> {
+  const folderToStudents = new Map<string, Set<string>>();
+  for (const r of rows || []) {
+    const normFolder = normalizeSpckFolderPath(r?.folderPath);
+    const sid = String(r?.assignedStudentId || "").trim();
+    if (!normFolder || !sid) continue;
+    let set = folderToStudents.get(normFolder);
+    if (!set) {
+      set = new Set<string>();
+      folderToStudents.set(normFolder, set);
+    }
+    set.add(sid);
+  }
+  const duplicates = new Map<string, string[]>();
+  for (const [normFolder, sidSet] of folderToStudents.entries()) {
+    if (sidSet.size >= 2) {
+      duplicates.set(normFolder, Array.from(sidSet));
+    }
+  }
+  return duplicates;
+}
+
+export function hasUnresolvedFolderConflict(
+  row: SpckRowIdentityTarget,
+  rows: SpckRowIdentityTarget[]
+): boolean {
+  const normFolder = normalizeSpckFolderPath(row?.folderPath);
+  const sid = String(row?.assignedStudentId || "").trim();
+  if (!normFolder || !sid) return false;
+  return findDuplicateAssignedFolderPaths(rows).has(normFolder);
 }
 
 export function updateSpckRowInList(
@@ -94,16 +154,39 @@ export function selectSpckRowsForAiGeneration(
     return assignable;
   }
 
+  let candidates = assignable;
+
+  // Always enforce targetStudentIds first when supplied so duplicate-folder rows never leak across students
+  if (studentIds.length > 0) {
+    const sidSet = new Set(studentIds);
+    candidates = candidates.filter((r) =>
+      sidSet.has(String(r.assignedStudentId || "").trim())
+    );
+  }
+
   if (rowKeys.length > 0) {
     const keySet = new Set(rowKeys);
-    return assignable.filter((r) => keySet.has(getSpckRowIdentityKey(r)));
+    const normalizedFolderKeys = new Set(
+      rowKeys
+        .filter((k) => k.startsWith("folder:"))
+        .map((k) => normalizeSpckFolderPath(k.slice("folder:".length)))
+        .filter(Boolean)
+    );
+    return candidates.filter((r) => {
+      if (keySet.has(getSpckRowIdentityKey(r))) return true;
+      // Only honor legacy `folder:<path>` rowKey when studentIds already disambiguated or row is unassigned
+      if (normalizedFolderKeys.size > 0) {
+        const nf = normalizeSpckFolderPath(r.folderPath);
+        if (nf && normalizedFolderKeys.has(nf)) {
+          return studentIds.length > 0 || !String(r.assignedStudentId || "").trim();
+        }
+      }
+      return false;
+    });
   }
 
   if (studentIds.length > 0) {
-    const sidSet = new Set(studentIds);
-    return assignable.filter((r) =>
-      sidSet.has(String(r.assignedStudentId || "").trim())
-    );
+    return candidates;
   }
 
   // Legacy/non-empty targetFolderPaths (also supports canonical identity keys like "student:STU_A" or "folder:...")
@@ -119,19 +202,24 @@ export function selectSpckRowsForAiGeneration(
       token.startsWith("name:")
     ) {
       canonicalKeys.add(token);
+      if (token.startsWith("folder:")) {
+        const nf = normalizeSpckFolderPath(token.slice("folder:".length));
+        if (nf) nonEmptyFolderPaths.add(nf);
+      }
     } else {
-      nonEmptyFolderPaths.add(token);
+      const nf = normalizeSpckFolderPath(token);
+      if (nf) nonEmptyFolderPaths.add(nf);
     }
   }
   if (canonicalKeys.size === 0 && nonEmptyFolderPaths.size === 0) {
     return [];
   }
-  return assignable.filter((r) => {
+  return candidates.filter((r) => {
     if (canonicalKeys.size > 0 && canonicalKeys.has(getSpckRowIdentityKey(r))) {
       return true;
     }
-    const folder = String(r.folderPath || "").trim();
-    return Boolean(folder && nonEmptyFolderPaths.has(folder));
+    const nf = normalizeSpckFolderPath(r.folderPath);
+    return Boolean(nf && nonEmptyFolderPaths.has(nf));
   });
 }
 
@@ -1222,7 +1310,8 @@ export function parseYoutubeUrlsFromText(text: string): string[] {
 export function getRowReadinessSummary(
   row: ScannedFolderUIItem,
   duplicateStudentIds: Set<string>,
-  classId?: string | null
+  classId?: string | null,
+  duplicateFolderPaths?: Set<string> | Map<string, string[]>
 ): SpckRowReadinessSummaryUI {
   const missingReasons: string[] = [];
   if (!row.assignedStudentId) {
@@ -1231,6 +1320,12 @@ export function getRowReadinessSummary(
     missingReasons.push("Bị trùng học viên");
   } else if (!row.isConfirmedByTeacher) {
     missingReasons.push("Chưa xác nhận đúng học viên");
+  }
+  if (row.assignedStudentId && duplicateFolderPaths) {
+    const normFolder = normalizeSpckFolderPath(row.folderPath);
+    if (normFolder && duplicateFolderPaths.has(normFolder)) {
+      missingReasons.push("Trùng thư mục SPCK với học viên khác");
+    }
   }
   const cleanTitle = (row.projectTitle || "").trim();
   const baseTitle = stripUiSessionSuffix(cleanTitle);
@@ -1833,9 +1928,13 @@ export function buildDefaultSession14ClassSummaryText(
 
 const spckUiHelpersBundle = {
   SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
+  normalizeSpckFolderPath,
   getSpckRowIdentityKey,
+  getSpckRowRenderKeys,
   getSpckRowCacheKey,
   isSameSpckRow,
+  findDuplicateAssignedFolderPaths,
+  hasUnresolvedFolderConflict,
   updateSpckRowInList,
   selectSpckRowsForAiGeneration,
   mergeSpckServerRecordSafely,

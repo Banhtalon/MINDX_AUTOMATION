@@ -27,6 +27,7 @@ import {
   getSpckRowIdentityKey,
   getStageMeta,
   isSameSpckRow,
+  normalizeSpckFolderPath,
   resolveStudentAwardLabel,
   SpckWorkflowController,
 } from "./useSpckWorkflow";
@@ -43,6 +44,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     setExpandedRowKeys,
     effectiveSelectedStudentIds,
     duplicateStudentIds,
+    duplicateFolderPaths,
     selectedSessionNumber,
     students,
     setSnapshotModalData,
@@ -90,13 +92,16 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     skippedUnreadyByStudent,
   } = workflow;
 
-  const rowKey =
+  const rowKey = getSpckRowIdentityKey(row);
+  const legacyExpandedKey =
     String(row.folderPath || "").trim() || row.assignedStudentId || String(idx);
   const isCurrentRow = (candidate: ScannedFolderUIItem, candidateIdx: number) =>
     String(row.folderPath || "").trim() || String(row.assignedStudentId || "").trim()
       ? isSameSpckRow(candidate, row)
       : candidateIdx === idx;
-  const isExpanded = Boolean(expandedRowKeys[rowKey]);
+  const isExpanded = Boolean(
+    expandedRowKeys[rowKey] ?? expandedRowKeys[legacyExpandedKey]
+  );
   const activeTab: "spck" | "eval14" =
     selectedSessionNumber === 14
       ? expandedRowTabByStudent[row.assignedStudentId] || "spck"
@@ -128,7 +133,18 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
   const isDupeStudent =
     Boolean(row.assignedStudentId) &&
     duplicateStudentIds.has(row.assignedStudentId);
-  const readiness = getRowReadinessSummary(row, duplicateStudentIds, selectedClassId);
+  const normalizedRowFolder = normalizeSpckFolderPath(row.folderPath);
+  const isDupeFolder = Boolean(
+    row.assignedStudentId &&
+      normalizedRowFolder &&
+      duplicateFolderPaths?.has(normalizedRowFolder)
+  );
+  const readiness = getRowReadinessSummary(
+    row,
+    duplicateStudentIds,
+    selectedClassId,
+    duplicateFolderPaths
+  );
   const activeCompetencyItems = getCompetencyItemsForClassUi(selectedClassId);
   const slot12 = getSessionSlotDisplay(row, 12);
   const slot13 = getSessionSlotDisplay(row, 13);
@@ -310,6 +326,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
 
   const rowContainerClass =
     hasRowSubmissionError ||
+    isDupeFolder ||
     Boolean(skippedUnreadyReason) ||
     Boolean(row.hasVersionConflict) ||
     Boolean(selectedSessionNumber === 14 && studentEval14?.hasVersionConflict)
@@ -356,7 +373,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
 
           {/* Ảnh bìa thật 16:9 (80x45px) */}
           <div
-            onClick={() => toggleExpandRow(rowKey)}
+            onClick={() => toggleExpandRow(rowKey, legacyExpandedKey)}
             title={readiness.thumbBadgeLabel}
             className={`relative w-20 h-[45px] rounded-lg border overflow-hidden shrink-0 flex flex-col items-center justify-center text-[9px] font-bold leading-none select-none cursor-pointer ${
               !hasValidThumbnail
@@ -666,7 +683,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
 
           {/* 2 dòng xem trước nhận xét — tách padding ra thẻ ngoài để line-clamp-2 không bao giờ cắt lửng dòng 3 */}
           <div
-            onClick={() => toggleExpandRow(rowKey)}
+            onClick={() => toggleExpandRow(rowKey, legacyExpandedKey)}
             title={
               commentPreviewText
                 ? `${commentPreviewText} (Bấm để mở Chi tiết chỉnh sửa)`
@@ -707,7 +724,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   )
                 }
                 disabled={
-                  isAnyOperationBusy || !row.assignedStudentId || isDupeStudent
+                  isAnyOperationBusy ||
+                  !row.assignedStudentId ||
+                  isDupeStudent ||
+                  isDupeFolder
                 }
                 title={`Thử lại nộp học viên này cho Buổi ${selectedSessionNumber}`}
                 className="spck-pill-error px-2.5 py-1.5 rounded-lg disabled:opacity-40 text-xs font-bold cursor-pointer whitespace-nowrap"
@@ -718,7 +738,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
 
             <button
               type="button"
-              onClick={() => toggleExpandRow(rowKey)}
+              onClick={() => toggleExpandRow(rowKey, legacyExpandedKey)}
               className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                 isExpanded ? "spck-pill-primary" : "spck-pill-neutral"
               }`}
@@ -786,6 +806,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
         if (
           visibleWarnings.length === 0 &&
           !isDupeStudent &&
+          !isDupeFolder &&
           !row.errorMessage
         ) {
           return null;
@@ -798,6 +819,18 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <span>
                   Cảnh báo trùng studentId: Học viên này đang được gán cho
                   nhiều thư mục khác nhau!
+                </span>
+              </div>
+            )}
+            {isDupeFolder && (
+              <div
+                data-testid={`spck-dupe-folder-warning-${row.assignedStudentId || idx}`}
+                className="flex items-center space-x-1.5 font-semibold text-rose-300"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Cảnh báo trùng thư mục SPCK: Nhiều học viên đang trỏ cùng một
+                  thư mục! Hãy tách thư mục riêng trước khi chạy AI hoặc duyệt/nộp.
                 </span>
               </div>
             )}
@@ -950,7 +983,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       }
                     )
                   }
-                  disabled={isAnyOperationBusy || !row.assignedStudentId}
+                  disabled={
+                    isAnyOperationBusy || !row.assignedStudentId || isDupeFolder
+                  }
                   className="spck-pill-warning px-2.5 py-1 rounded disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
                   🔄 Thử lại AI Nhận xét (B.{selectedSessionNumber})

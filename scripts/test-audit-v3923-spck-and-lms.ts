@@ -210,12 +210,14 @@ async function main() {
 
   const studentWorksDb: MockStudentWork[] = [];
   const mockClassesDb = new Map<string, any>();
+  const includePaginationTotalClassIds = new Set<string>();
 
   function seedMockClass(params: {
     lmsClassId: string;
     classCode: string;
     students: Array<{ id: string; fullName: string }>;
     attendanceStudents?: Array<{ id: string; fullName: string }>;
+    numberOfStudents?: number;
   }) {
     const attList = params.attendanceStudents ?? params.students;
     const slots: any[] = [];
@@ -247,6 +249,9 @@ async function main() {
         finalSession: { id: "fs_01", demoScore: null, finalEvaluations: [] },
       },
       students: params.students.map((s) => ({ activeInClass: true, student: s })),
+      ...(typeof params.numberOfStudents === "number"
+        ? { numberOfStudents: params.numberOfStudents }
+        : {}),
       slots,
     });
     return mockClassesDb.get(params.lmsClassId)!;
@@ -390,8 +395,12 @@ async function main() {
             : w
         );
 
+        const worksConn: Record<string, any> = { data: sliced };
+        if (classId && includePaginationTotalClassIds.has(classId)) {
+          worksConn.pagination = { total: matched.length };
+        }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: { findAllStudentWorks: { data: sliced } } }));
+        res.end(JSON.stringify({ data: { findAllStudentWorks: worksConn } }));
         return;
       }
 
@@ -736,6 +745,36 @@ async function main() {
       }
     }
 
+    // A8: 21 works (7 B12 + 7 B13 + 7 B14) where work #21 has `classSessionId: ""` & `classSessionNumber: 14`,
+    // while ALL 3 slot IDs (12/13/14) are present (`sessionScopeIncomplete: false`) -> MUST still fetch all 21/21 (7/7 B14)!
+    {
+      const lastCtrWork = studentWorksDb[studentWorksDb.length - 1];
+      const savedSid = lastCtrWork.classSessionId;
+      lastCtrWork.classSessionId = "";
+      try {
+        const a8Res = await lmsHttpClient.findAllStudentWorks("ADMIN", contractLmsId, {
+          classSessionIds: [ctrSlot12, ctrSlot13, ctrSlot14],
+          studentIds: contractStudents.map((s) => s.id),
+          sessionScopeIncomplete: false,
+        });
+        assert.strictEqual(a8Res.error, undefined, `A8: không được lỗi, thực tế=${a8Res.error}`);
+        assert.strictEqual(a8Res.truncated, false, "A8: truncated phải === false");
+        assert.strictEqual(a8Res.works?.length, 21, `A8: phải đọc đủ 21/21 bài kể cả bài #21 thiếu classSessionId, thực tế=${a8Res.works?.length}`);
+        assert.strictEqual(
+          a8Res.works?.some((w: any) => w.id === lastCtrWork.id),
+          true,
+          "A8: bắt buộc phải thấy bài #21 thiếu classSessionId!"
+        );
+        assert.strictEqual(
+          a8Res.works?.filter((w: any) => w.classSessionNumber === 14).length,
+          7,
+          "A8: phải đọc đủ 7/7 bài Buổi 14!"
+        );
+      } finally {
+        lastCtrWork.classSessionId = savedSid;
+      }
+    }
+
     // Incomplete session scope (missing slot 14!) WITH studentIds -> MUST get all 21/21!
     const p22Ok = await lmsHttpClient.findAllStudentWorks("ADMIN", contractLmsId, {
       classSessionIds: [ctrSlot12, ctrSlot13],
@@ -931,6 +970,125 @@ async function main() {
     assert.strictEqual(deleteWorkCalls, 1);
     assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId ?? null, null);
 
+    // A1: Work with `classSessionNumber: 14` and `classSessionId: ""` ->
+    // (1) clearSessionSpckViaApi MUST find & delete it (never leave active work while wiping SQLite history!)
+    // (2) upsertClassSpckViaApi directly against active missing-sessionId work MUST reuse/update it in place (0 duplicate CreateStudentWork!)
+    // (3) missing locally verified `lastVerifiedLmsWorkId` on early-return (<20) path MUST fail-closed before wiping SQLite!
+    {
+      clearWorksForClass(p11LmsId);
+      const missingSidWorkId = "6b110100000000000000b012";
+      studentWorksDb.push(
+        makeMockWork({
+          id: missingSidWorkId,
+          classId: p11LmsId,
+          sessionNumber: 14,
+          classSessionId: "",
+          studentId: p11StuId,
+          title: "Old Missing SessionId (Buổi 14)",
+          isDeleted: "false",
+        })
+      );
+      const activeS14Ids = () =>
+        studentWorksDb
+          .filter((w) => w.classId === p11LmsId && w.classSessionNumber === 14 && !isLmsStudentWorkDeleted(w))
+          .map((w) => w.id);
+
+      // (A1-direct-upsert) Reuse/update active missing-classSessionId work in place (0 duplicates!)
+      prepareAndApproveSpck({
+        classId: p11ClassCode,
+        studentId: p11StuId,
+        sessionNumber: 14,
+        title: "Cập Nhật Bài Thiếu SessionId (Buổi 14)",
+        comment: newComment18,
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      createWorkCalls = 0;
+      updateWorkCalls = 0;
+      const a1Upd = await upsertClassSpckViaApi({
+        classId: p11ClassCode,
+        sessionNumber: 14,
+        studentIds: [p11StuId],
+        lmsClassIdOverride: p11LmsId,
+        graphqlEndpoint: gqlUrl,
+        uploadEndpoint: uploadUrl,
+      });
+      assert.strictEqual(a1Upd.verifiedCount, 1, "A1: phải VERIFIED 1/1 khi cập nhật bài thiếu classSessionId");
+      assert.strictEqual(createWorkCalls, 0, "A1: TUYỆT ĐỐI 0 CreateStudentWork trùng lặp!");
+      assert.strictEqual(updateWorkCalls, 1, "A1: phải tái sử dụng & UpdateStudentWork đúng bài cũ!");
+      assert.deepStrictEqual(activeS14Ids(), [missingSidWorkId], "A1: chỉ được có đúng 1 bài hoạt động!");
+
+      // (A1-clear) Clear MUST find & delete the missing-classSessionId work cleanly before clearing SQLite history
+      deleteWorkCalls = 0;
+      const a1Clr = await clearSessionSpckViaApi({
+        classId: p11ClassCode,
+        sessionNumber: 14,
+        studentIds: [p11StuId],
+        lmsClassIdOverride: p11LmsId,
+        graphqlEndpoint: gqlUrl,
+      });
+      assert.strictEqual(a1Clr.deletedCount, 1, "A1: clearSessionSpckViaApi phải tìm & xóa bài thiếu classSessionId!");
+      assert.strictEqual(deleteWorkCalls, 1);
+      assert.deepStrictEqual(activeS14Ids(), [], "A1: không được để sót bài active sau khi xóa!");
+      assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId ?? null, null);
+
+      // (A1-send-after-clear) Sending after clean clear creates exactly 1 active work
+      prepareAndApproveSpck({
+        classId: p11ClassCode,
+        studentId: p11StuId,
+        sessionNumber: 14,
+        title: newTitle18,
+        comment: newComment18,
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      createWorkCalls = 0;
+      const a1Send = await upsertClassSpckViaApi({
+        classId: p11ClassCode,
+        sessionNumber: 14,
+        studentIds: [p11StuId],
+        lmsClassIdOverride: p11LmsId,
+        graphqlEndpoint: gqlUrl,
+        uploadEndpoint: uploadUrl,
+      });
+      assert.strictEqual(a1Send.verifiedCount, 1);
+      assert.strictEqual(createWorkCalls, 1);
+      assert.strictEqual(activeS14Ids().length, 1, "A1: một học viên một buổi chỉ có đúng 1 bài hoạt động!");
+
+      // (A1-missing-verified-id-guard) If locally verified lmsWorkId is absent on early-return (<20) path -> MUST fail-closed!
+      clearWorksForClass(p11LmsId);
+      seedVerifiedHistoryInSqlite({
+        classId: p11ClassCode,
+        studentId: p11StuId,
+        sessionNumber: 14,
+        lmsWorkId: "6b1101000000000000009999",
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: p11ClassCode,
+            sessionNumber: 14,
+            studentIds: [p11StuId],
+            lmsClassIdOverride: p11LmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /mã bài SPCK đã từng xác minh|Read-after-Write/i,
+        "A1: thiếu lastVerifiedLmsWorkId trên nhánh trả sớm (<20) phải fail-closed, không được xóa lịch sử!"
+      );
+      assert.strictEqual(
+        spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId,
+        "6b1101000000000000009999"
+      );
+    }
+
     // Boundaries 19, 20, and 21 soft-deleted ahead of 1 active (= 20, 21, 22 raw total >= 20):
     // ALL MUST fail-closed on BOTH upsertClassSpckViaApi AND clearSessionSpckViaApi!
     for (const softDelCount of [19, 20, 21]) {
@@ -1051,12 +1209,18 @@ async function main() {
       fullName: `Học Viên Whole ${String(i + 1).padStart(2, "0")}`,
     }));
 
-    // 3A: Full 22 students on classDoc -> deletes all 22/22
+    // 3A: Full 22 students on classDoc (with authoritative numberOfStudents=22) -> deletes all 22/22
     const wholeACode = "VT-C4K-W22A";
     const wholeALmsId = "69c40000000000000000220a";
-    seedMockClass({ lmsClassId: wholeALmsId, classCode: wholeACode, students: wholeStudents22 });
+    seedMockClass({
+      lmsClassId: wholeALmsId,
+      classCode: wholeACode,
+      students: wholeStudents22,
+      numberOfStudents: 22,
+    });
     const wholeASlot14 = slotIdOf(wholeALmsId, 14);
     for (const s of wholeStudents22) {
+      studentRepo.upsert({ classId: wholeACode, studentId: s.id, fullName: s.fullName, isActive: 1 });
       studentWorksDb.push(makeMockWork({ classId: wholeALmsId, sessionNumber: 14, studentId: s.id, title: `W22A ${s.fullName}` }));
     }
     deleteWorkCalls = 0;
@@ -1072,7 +1236,7 @@ async function main() {
       0
     );
 
-    // 3B: classDoc.students & attendance only have 21 students, while local SQLite has 22nd -> merges & deletes all 22/22!
+    // 3B: classDoc.students & attendance only have 21 students (authoritative numberOfStudents=22), while local SQLite has 22nd -> merges & deletes all 22/22!
     const wholeBCode = "VT-C4K-W22B";
     const wholeBLmsId = "69c40000000000000000220b";
     seedMockClass({
@@ -1080,6 +1244,7 @@ async function main() {
       classCode: wholeBCode,
       students: wholeStudents22.slice(0, 21),
       attendanceStudents: wholeStudents22.slice(0, 21),
+      numberOfStudents: 22,
     });
     const wholeBSlot14 = slotIdOf(wholeBLmsId, 14);
     for (const s of wholeStudents22) {
@@ -1150,10 +1315,12 @@ async function main() {
       classCode: wholeDCode,
       students: wholeStudents22.slice(0, 21),
       attendanceStudents: wholeStudents22.slice(0, 21),
+      numberOfStudents: 21,
     });
     // Put student #22 FIRST so initialRaw[0] reveals the unlisted student
     studentWorksDb.push(makeMockWork({ classId: wholeDLmsId, sessionNumber: 14, studentId: wholeStudents22[21].id, title: "Unlisted #22" }));
     for (const s of wholeStudents22.slice(0, 21)) {
+      studentRepo.upsert({ classId: wholeDCode, studentId: s.id, fullName: s.fullName, isActive: 1 });
       studentWorksDb.push(makeMockWork({ classId: wholeDLmsId, sessionNumber: 14, studentId: s.id, title: `W22D ${s.fullName}` }));
     }
     const w3dWork0Id = studentWorksDb.find((w) => w.classId === wholeDLmsId && w.studentId === wholeStudents22[0].id)!.id;
@@ -1193,8 +1360,10 @@ async function main() {
       classCode: wholeECode,
       students: wholeStudents22.slice(0, 21),
       attendanceStudents: wholeStudents22.slice(0, 21),
+      numberOfStudents: 21,
     });
     for (const s of wholeStudents22.slice(0, 21)) {
+      studentRepo.upsert({ classId: wholeECode, studentId: s.id, fullName: s.fullName, isActive: 1 });
       studentWorksDb.push(makeMockWork({ classId: wholeELmsId, sessionNumber: 14, studentId: s.id, title: `W22E ${s.fullName}` }));
     }
     const hiddenWork22 = makeMockWork({
@@ -1233,6 +1402,229 @@ async function main() {
       spckSessionRepo.findOne(wholeECode, "LOCAL_SLUG_STU_22", 14)?.lastVerifiedLmsWorkId,
       hiddenWork22.id
     );
+
+    // 3F (A2 - PROBE roster): 22 active works on LMS, classDoc.students returns only 20, local SQLite has 0 (no independent completeness proof!)
+    // MUST fail-closed BEFORE first DeleteStudentWork (0 deleted, all 22 remain active)!
+    {
+      const w22zCode = "VT-C4K-W22Z";
+      const w22zLmsId = "69c400000000000000002210";
+      seedMockClass({
+        lmsClassId: w22zLmsId,
+        classCode: w22zCode,
+        students: wholeStudents22.slice(0, 20),
+        attendanceStudents: wholeStudents22.slice(0, 20),
+      });
+      for (const s of wholeStudents22) {
+        studentWorksDb.push(
+          makeMockWork({ classId: w22zLmsId, sessionNumber: 14, studentId: s.id, title: `W22Z ${s.fullName}` })
+        );
+      }
+      deleteWorkCalls = 0;
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: w22zCode,
+            sessionNumber: 14,
+            lmsClassIdOverride: w22zLmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /chưa có đủ căn cứ xác minh danh sách lớp|Read-after-Write/i,
+        "3F (A2): khi chạm trần 20 và chưa có chứng cứ danh sách đầy đủ (classDoc chỉ có 20, SQLite có 0), phải dừng trước lệnh xóa đầu tiên!"
+      );
+      assert.strictEqual(deleteWorkCalls, 0, "3F (A2): TUYỆT ĐỐI 0 lệnh DeleteStudentWork!");
+      assert.strictEqual(
+        studentWorksDb.filter((w) => w.classId === w22zLmsId && !isLmsStudentWorkDeleted(w)).length,
+        22,
+        "3F (A2): cả 22 bài phải còn nguyên vẹn!"
+      );
+    }
+
+    // 3G (A1 - PROBE conflict): Work has `classSessionId = slot14` BUT `classSessionNumber = 13` ->
+    // clearSessionSpckViaApi(14) MUST fail-closed BEFORE any delete (0 deleted, work stays active)!
+    {
+      const cfCode = "VT-C4K-CF";
+      const cfLmsId = "69c40000000000000000220f";
+      seedMockClass({ lmsClassId: cfLmsId, classCode: cfCode, students: wholeStudents22 });
+      const conflictWork = makeMockWork({
+        classId: cfLmsId,
+        sessionNumber: 13,
+        classSessionId: slotIdOf(cfLmsId, 14),
+        studentId: wholeStudents22[0].id,
+        title: "Conflicting SessionNumber 13 on Slot 14",
+      });
+      studentWorksDb.push(conflictWork);
+      deleteWorkCalls = 0;
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: cfCode,
+            sessionNumber: 14,
+            lmsClassIdOverride: cfLmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /xung đột định danh buổi học/i,
+        "3G (A1 conflict): bài mang classSessionId=slot14 nhưng classSessionNumber=13 phải dừng fail-closed!"
+      );
+      assert.strictEqual(deleteWorkCalls, 0, "3G (A1 conflict): 0 DeleteStudentWork!");
+      assert.strictEqual(conflictWork.isDeleted, "false", "3G (A1 conflict): bài Buổi 13 không được bị xóa!");
+    }
+
+    // 3H (A2 strict — ADV-A2-BOTH20): BOTH classDoc.students AND SQLite have the SAME 20/22 students,
+    // 22 active works on LMS, NO authoritative total/numberOfStudents -> MUST fail-closed BEFORE first delete!
+    {
+      const both20Code = "VT-C4K-BOTH20";
+      const both20LmsId = "69c400000000000000002211";
+      seedMockClass({
+        lmsClassId: both20LmsId,
+        classCode: both20Code,
+        students: wholeStudents22.slice(0, 20),
+        attendanceStudents: wholeStudents22.slice(0, 20),
+      });
+      for (const s of wholeStudents22.slice(0, 20)) {
+        studentRepo.upsert({ classId: both20Code, studentId: s.id, fullName: s.fullName, isActive: 1 });
+      }
+      for (const s of wholeStudents22) {
+        studentWorksDb.push(
+          makeMockWork({ classId: both20LmsId, sessionNumber: 14, studentId: s.id, title: `BOTH20 ${s.fullName}` })
+        );
+      }
+      const wBoth0 = studentWorksDb.find((w) => w.classId === both20LmsId && w.studentId === wholeStudents22[0].id)!;
+      seedVerifiedHistoryInSqlite({
+        classId: both20Code,
+        studentId: wholeStudents22[0].id,
+        sessionNumber: 14,
+        lmsWorkId: wBoth0.id,
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      deleteWorkCalls = 0;
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: both20Code,
+            sessionNumber: 14,
+            lmsClassIdOverride: both20LmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /không cung cấp tổng số bản ghi độc lập|Read-after-Write/i,
+        "3H (ADV-A2-BOTH20): SQLite 20 == remote 20 nhưng thiếu total/numberOfStudents phải fail-closed trước lệnh xóa đầu tiên!"
+      );
+      assert.strictEqual(deleteWorkCalls, 0, "3H (ADV-A2-BOTH20): TUYỆT ĐỐI 0 DeleteStudentWork!");
+      assert.strictEqual(
+        studentWorksDb.filter((w) => w.classId === both20LmsId && !isLmsStudentWorkDeleted(w)).length,
+        22,
+        "3H (ADV-A2-BOTH20): cả 22 bài phải còn nguyên vẹn!"
+      );
+      assert.strictEqual(
+        spckSessionRepo.findOne(both20Code, wholeStudents22[0].id, 14)?.lastVerifiedLmsWorkId,
+        wBoth0.id,
+        "3H (ADV-A2-BOTH20): bảo toàn 100% lịch sử SQLite!"
+      );
+    }
+
+    // 3I (A2 authoritative pagination.total):
+    // 3I-1: pagination.total = 22 while roster only has 20/22 -> merged.length (20) !== total (22) -> FAIL-CLOSED (0 deletes)!
+    // 3I-2: pagination.total = 22 and roster has all 22/22 (NO numberOfStudents) -> merged.length (22) === total (22) -> deletes 22/22!
+    {
+      const totFailCode = "VT-C4K-TOTFAIL";
+      const totFailLmsId = "69c400000000000000002212";
+      includePaginationTotalClassIds.add(totFailLmsId);
+      seedMockClass({
+        lmsClassId: totFailLmsId,
+        classCode: totFailCode,
+        students: wholeStudents22.slice(0, 20),
+        attendanceStudents: wholeStudents22.slice(0, 20),
+      });
+      for (const s of wholeStudents22) {
+        studentWorksDb.push(
+          makeMockWork({ classId: totFailLmsId, sessionNumber: 14, studentId: s.id, title: `TOTFAIL ${s.fullName}` })
+        );
+      }
+      deleteWorkCalls = 0;
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: totFailCode,
+            sessionNumber: 14,
+            lmsClassIdOverride: totFailLmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /20\/22|không khớp tổng số bản ghi độc lập/i,
+        "3I-1: khi pagination.total=22 nhưng fan-out chỉ thu được 20 bản ghi, phải fail-closed trước lệnh xóa đầu tiên!"
+      );
+      assert.strictEqual(deleteWorkCalls, 0, "3I-1: TUYỆT ĐỐI 0 DeleteStudentWork!");
+      assert.strictEqual(
+        studentWorksDb.filter((w) => w.classId === totFailLmsId && !isLmsStudentWorkDeleted(w)).length,
+        22
+      );
+
+      const totOkCode = "VT-C4K-TOTOK";
+      const totOkLmsId = "69c400000000000000002213";
+      includePaginationTotalClassIds.add(totOkLmsId);
+      seedMockClass({
+        lmsClassId: totOkLmsId,
+        classCode: totOkCode,
+        students: wholeStudents22,
+      });
+      for (const s of wholeStudents22) {
+        studentWorksDb.push(
+          makeMockWork({ classId: totOkLmsId, sessionNumber: 14, studentId: s.id, title: `TOTOK ${s.fullName}` })
+        );
+      }
+      deleteWorkCalls = 0;
+      const totOkRes = await clearSessionSpckViaApi({
+        classId: totOkCode,
+        sessionNumber: 14,
+        lmsClassIdOverride: totOkLmsId,
+        graphqlEndpoint: gqlUrl,
+      });
+      assert.strictEqual(totOkRes.deletedCount, 22, "3I-2: pagination.total=22 khớp merged.length=22 phải xóa đủ 22/22!");
+      assert.strictEqual(deleteWorkCalls, 22);
+      assert.strictEqual(
+        studentWorksDb.filter((w) => w.classId === totOkLmsId && !isLmsStudentWorkDeleted(w)).length,
+        0
+      );
+    }
+
+    // 3J (A2 non-hex24 slug padding defense): classDoc has 20 hex24 students + numberOfStudents=22,
+    // SQLite adds 2 bogus LOCAL_SLUG_* IDs -> MUST NOT falsely pad countable roster to 22!
+    {
+      const slugPadCode = "VT-C4K-SLUGPAD";
+      const slugPadLmsId = "69c400000000000000002214";
+      seedMockClass({
+        lmsClassId: slugPadLmsId,
+        classCode: slugPadCode,
+        students: wholeStudents22.slice(0, 20),
+        attendanceStudents: wholeStudents22.slice(0, 20),
+        numberOfStudents: 22,
+      });
+      studentRepo.upsert({ classId: slugPadCode, studentId: "LOCAL_SLUG_FAKE_1", fullName: "Fake 1", isActive: 1 });
+      studentRepo.upsert({ classId: slugPadCode, studentId: "LOCAL_SLUG_FAKE_2", fullName: "Fake 2", isActive: 1 });
+      for (const s of wholeStudents22) {
+        studentWorksDb.push(
+          makeMockWork({ classId: slugPadLmsId, sessionNumber: 14, studentId: s.id, title: `SLUGPAD ${s.fullName}` })
+        );
+      }
+      deleteWorkCalls = 0;
+      await assert.rejects(
+        () =>
+          clearSessionSpckViaApi({
+            classId: slugPadCode,
+            sessionNumber: 14,
+            lmsClassIdOverride: slugPadLmsId,
+            graphqlEndpoint: gqlUrl,
+          }),
+        /ít hơn sĩ số lớp trên LMS \(22\)/i,
+        "3J: mã LOCAL_SLUG không được độn số lượng học viên LMS để vượt qua numberOfStudents=22!"
+      );
+      assert.strictEqual(deleteWorkCalls, 0);
+      assert.strictEqual(
+        studentWorksDb.filter((w) => w.classId === slugPadLmsId && !isLmsStudentWorkDeleted(w)).length,
+        22
+      );
+    }
     console.log("  -> PASS [V3923-P1.1-WHOLE].");
 
     // =========================================================================
@@ -1486,6 +1878,88 @@ async function main() {
     assert.strictEqual(sessAfter4d.draftVersion, v3DraftVersion);
     assert.strictEqual(uploadAfter4d.status, "APPROVED", "4D: spck_uploads phải giữ nguyên APPROVED v3!");
     assert.ok(Boolean(uploadAfter4d.contentHash), "4D: spck_uploads.contentHash không được bị xóa rỗng!");
+
+    // 4E (A4 - PROBE late): Re-approve "Version Two" INSIDE `lmsHttpClient.getValidTokenRecord(...)`
+    // (AFTER post-fetch CAS check, BEFORE HTTP UpdateStudentWork leaves the process on default lmsHttpClient.gql path!)
+    // MUST abort synchronously via `beforeDispatch` with 0 HTTP writes dispatched and preserve "Version Two"!
+    {
+      clearWorksForClass(raceLmsId);
+      delete process.env.MINDX_LMS_API_URL;
+      setLmsHttpTransportForTest(async ({ method, headers, body, timeoutMs }) =>
+        forwardHttpToLocalServer({ port: addr.port, pathName: "/graphql", method, headers, body, timeoutMs })
+      );
+      const originalWork = makeMockWork({
+        id: "6b9a0100000000000000f001",
+        classId: raceLmsId,
+        sessionNumber: 14,
+        studentId: raceStuId,
+        title: "Original (Buổi 14)",
+      });
+      studentWorksDb.push(originalWork);
+      const approveLabel = (label: string) =>
+        prepareAndApproveSpck({
+          classId: raceClassCode,
+          studentId: raceStuId,
+          sessionNumber: 14,
+          title: `${label} (Buổi 14)`,
+          comment: `Nhận xét SPCK của bản ${label}`,
+          folderPath: p11Dir,
+          thumbPath: p11Thumb,
+          shotPath: p11Shot,
+          attachPath: p11Attach,
+        });
+      approveLabel("Version One");
+
+      const origGetValidToken = lmsHttpClient.getValidTokenRecord;
+      let pendingLateRace = false;
+      let lateChanged = false;
+      let writesBefore = -1;
+      createWorkCalls = 0;
+      updateWorkCalls = 0;
+      deleteWorkCalls = 0;
+      onFindAllWorksHook = () => {
+        if (!lateChanged) pendingLateRace = true;
+      };
+      (lmsHttpClient as any).getValidTokenRecord = async function (...args: any[]) {
+        if (pendingLateRace && !lateChanged) {
+          pendingLateRace = false;
+          await new Promise((r) => setTimeout(r, 5));
+          writesBefore = updateWorkCalls;
+          approveLabel("Version Two");
+          lateChanged = true;
+        }
+        return origGetValidToken.apply(this, args as any);
+      };
+      try {
+        const lateRes = await upsertClassSpckViaApi({
+          classId: raceClassCode,
+          sessionNumber: 14,
+          studentIds: [raceStuId],
+          lmsClassIdOverride: raceLmsId,
+          uploadEndpoint: uploadUrl,
+        });
+        const dbAfterLate = spckSessionRepo.findOne(raceClassCode, raceStuId, 14)!;
+        assert.strictEqual(lateChanged, true, "4E (A4): hook getValidTokenRecord phải kích hoạt!");
+        assert.strictEqual(writesBefore, 0);
+        assert.strictEqual(updateWorkCalls, 0, "4E (A4): TUYỆT ĐỐI 0 lệnh HTTP UpdateStudentWork được phát ra!");
+        assert.strictEqual(createWorkCalls, 0, "4E (A4): 0 CreateStudentWork!");
+        assert.strictEqual(deleteWorkCalls, 0, "4E (A4): 0 DeleteStudentWork!");
+        assert.strictEqual(
+          studentWorksDb.find((w) => w.id === originalWork.id)?.latestData.title,
+          "Original (Buổi 14)",
+          "4E (A4): LMS không được nhận Version One cũ!"
+        );
+        assert.strictEqual(dbAfterLate.draftStatus, "APPROVED");
+        assert.strictEqual(dbAfterLate.projectTitle, "Version Two (Buổi 14)");
+        assert.strictEqual(lateRes.verifiedCount, 0);
+        assert.strictEqual(lateRes.failedCount, 1);
+      } finally {
+        setLmsHttpTransportForTest(null);
+        process.env.MINDX_LMS_API_URL = gqlUrl;
+        lmsHttpClient.getValidTokenRecord = origGetValidToken;
+        onFindAllWorksHook = null;
+      }
+    }
     console.log("  -> PASS [V3923-P1.2-RACE].");
 
     // =========================================================================
@@ -1547,6 +2021,8 @@ async function main() {
       works: any[];
       liveSlots?: Array<{ _id: string; index?: number }> | null;
       remoteStudents?: Array<{ id: string }>;
+      numberOfStudents?: number;
+      includePaginationTotal?: boolean;
       networkFailOnWorks?: boolean;
       deletedIdsOut: string[];
     }) {
@@ -1578,10 +2054,17 @@ async function main() {
         }
         if (query.includes("GetClassStudents")) {
           const stus = (opts.remoteStudents || [{ id: p13StuId }]).map((s) => ({ student: { id: s.id } }));
+          const clsObj: Record<string, any> = {
+            students: stus,
+            slots: [],
+            ...(typeof opts.numberOfStudents === "number"
+              ? { numberOfStudents: opts.numberOfStudents }
+              : {}),
+          };
           if (query.includes("classesById")) {
-            return new Response(JSON.stringify({ data: { classesById: { students: stus, slots: [] } } }), { status: 200 });
+            return new Response(JSON.stringify({ data: { classesById: clsObj } }), { status: 200 });
           }
-          return new Response(JSON.stringify({ data: { class: { students: stus, slots: [] } } }), { status: 200 });
+          return new Response(JSON.stringify({ data: { class: clsObj } }), { status: 200 });
         }
         if (query.includes("FindWorks") || query.includes("VerifyWorks")) {
           if (opts.networkFailOnWorks) {
@@ -1593,8 +2076,12 @@ async function main() {
             if (variables.studentId && w.studentId !== variables.studentId) return false;
             return true;
           });
+          const conn: Record<string, any> = { data: matched.slice(0, MINDX_HARD_CAP) };
+          if (opts.includePaginationTotal) {
+            conn.pagination = { total: matched.length };
+          }
           return new Response(
-            JSON.stringify({ data: { findAllStudentWorks: { data: matched.slice(0, MINDX_HARD_CAP) } } }),
+            JSON.stringify({ data: { findAllStudentWorks: conn } }),
             { status: 200 }
           );
         }
@@ -1945,6 +2432,241 @@ async function main() {
       assert.deepStrictEqual(deleted, [], "5.9: 0 xóa trên LMS!");
       assert.strictEqual(works.filter((w) => w.isDeleted === "false").length, 22, "5.9: giữ nguyên cả 22 bài!");
       assert.strictEqual(spckSessionRepo.findOne(cls, stus22[0], 14)?.lastVerifiedLmsWorkId, "w_p13_9_0", "5.9: bảo toàn 100% lịch sử SQLite!");
+    }
+
+    // Scenario 5.10 (A3 - PROBE browser): Single student has 19 soft-deleted (S13) + `visible` (S14, liveSlot14Hex) + `hidden` (S14, classSessionId: "") = 21 total!
+    // Unscoped student query truncates at 20 -> MUST fail-closed immediately (NEVER narrow to classSessionId and hide `hidden`, 0 deletes, preserve SQLite history)!
+    {
+      const cls = "VT-C4K-P13-21";
+      const lmsId = "69c400000000000000001321";
+      setupP13ClassState(cls, liveSlot14Hex, "visible");
+      const deleted: string[] = [];
+      const base = { classId: lmsId, studentId: p13StuId, latestData: { title: "work" } };
+      const works: any[] = Array.from({ length: 19 }, (_, i) => ({
+        ...base,
+        id: `del_${i}`,
+        classSessionId: staleSlot14Hex,
+        classSessionNumber: 13,
+        isDeleted: "true",
+      }));
+      works.push(
+        { ...base, id: "visible", classSessionId: liveSlot14Hex, classSessionNumber: 14, isDeleted: "false" },
+        { ...base, id: "hidden", classSessionId: "", classSessionNumber: 14, isDeleted: "false" }
+      );
+      const page = createFakeBrowserClearPage(buildP13MockFetch({ classCode: cls, lmsClassId: lmsId, works, deletedIdsOut: deleted }));
+      await assert.rejects(
+        () => SpckUploader.clearSessionSpck({ classId: cls, sessionNumber: 14, studentIds: [p13StuId], customPage: page, forcePlaywright: true }),
+        /Truncated|chạm trần 20/i,
+        "5.10 (A3): 19 xóa mềm S13 + visible + hidden (thiếu classSessionId) chạm trần 20 phải fail-closed ngay!"
+      );
+      assert.deepStrictEqual(deleted, [], "5.10 (A3): TUYỆT ĐỐI 0 lệnh xóa!");
+      assert.deepStrictEqual(
+        works.filter((w) => w.isDeleted === "false").map((w) => w.id),
+        ["visible", "hidden"],
+        "5.10 (A3): cả visible và hidden còn nguyên vẹn!"
+      );
+      assert.strictEqual(
+        spckSessionRepo.findOne(cls, p13StuId, 14)?.lastVerifiedLmsWorkId,
+        "visible",
+        "5.10 (A3): bảo toàn 100% lịch sử cục bộ!"
+      );
+    }
+
+    // Scenario 5.11 (P1-F1 + P1-F2 — ADV-A2-BROWSER):
+    // Both W22Z (20 remote, 0 local) AND BOTH20 (20 remote, 20 local SQLite) on browser fallback
+    // with 22 active works and NO authoritative pagination.total / numberOfStudents ->
+    // MUST fail-closed BEFORE first DeleteWork (0 deletes, 22 active intact, SQLite verified history preserved)!
+    for (const seedLocal20 of [false, true]) {
+      const cls = seedLocal20 ? "VT-C4K-P13-B20" : "VT-C4K-P13-W22Z";
+      const lmsId = seedLocal20 ? "69c4000000000000000013b2" : "69c4000000000000000013b1";
+      const stus22 = Array.from({ length: 22 }, (_, i) => makeHexId("6b13b0000000000000", i + 1));
+      classSessionRepo.upsert({
+        classId: cls,
+        className: cls,
+        sessionId: liveSlot14Hex,
+        sessionNumber: 14,
+        date: "2026-12-13",
+      });
+      if (seedLocal20) {
+        for (let i = 0; i < 20; i++) {
+          studentRepo.upsert({ classId: cls, studentId: stus22[i], fullName: `HS B20 #${i + 1}`, isActive: 1 });
+        }
+      }
+      seedVerifiedHistoryInSqlite({
+        classId: cls,
+        studentId: stus22[0],
+        sessionNumber: 14,
+        lmsWorkId: `w_b20_${seedLocal20 ? "1" : "0"}_0`,
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      const deleted: string[] = [];
+      const works = stus22.map((sid, idx) => ({
+        id: `w_b20_${seedLocal20 ? "1" : "0"}_${idx}`,
+        classId: lmsId,
+        studentId: sid,
+        classSessionId: liveSlot14Hex,
+        classSessionNumber: 14,
+        isDeleted: "false",
+        latestData: { title: `Work #${idx}` },
+      }));
+      const page = createFakeBrowserClearPage(
+        buildP13MockFetch({
+          classCode: cls,
+          lmsClassId: lmsId,
+          works,
+          remoteStudents: stus22.slice(0, 20).map((id) => ({ id })),
+          deletedIdsOut: deleted,
+        })
+      );
+      await assert.rejects(
+        () => SpckUploader.clearSessionSpck({ classId: cls, sessionNumber: 14, customPage: page, forcePlaywright: true }),
+        /không cung cấp tổng số bản ghi độc lập|Truncated/i,
+        `5.11 (${seedLocal20 ? "BOTH20" : "W22Z"} browser): thiếu total/numberOfStudents ở ngưỡng 20 phải fail-closed trước lệnh xóa đầu tiên!`
+      );
+      assert.deepStrictEqual(deleted, [], `5.11 (${seedLocal20 ? "BOTH20" : "W22Z"} browser): TUYỆT ĐỐI 0 DeleteWork!`);
+      assert.strictEqual(works.filter((w) => w.isDeleted === "false").length, 22);
+      assert.strictEqual(
+        spckSessionRepo.findOne(cls, stus22[0], 14)?.lastVerifiedLmsWorkId,
+        `w_b20_${seedLocal20 ? "1" : "0"}_0`,
+        `5.11 (${seedLocal20 ? "BOTH20" : "W22Z"} browser): bảo toàn 100% lịch sử SQLite!`
+      );
+    }
+
+    // Scenario 5.12 (P1-F1 browser fallback parity):
+    // 5.12A: pagination.total = 22 mismatch with 20 remote students -> fail-closed (0 deletes, history preserved)
+    // 5.12B: pagination.total = 22 with all 22 remote students -> deletes 22/22, Read-after-Write passes, clears history
+    // 5.12C: locally verified lastVerifiedLmsWorkId missing from FindWorks -> fail-closed (0 deletes, history preserved)
+    {
+      const stus22 = Array.from({ length: 22 }, (_, i) => makeHexId("6b13c0000000000000", i + 1));
+
+      // 5.12A: pagination.total mismatch (20/22)
+      const clsA = "VT-C4K-P13-12A";
+      const lmsIdA = "69c4000000000000000013ca";
+      classSessionRepo.upsert({ classId: clsA, className: clsA, sessionId: liveSlot14Hex, sessionNumber: 14, date: "2026-12-13" });
+      seedVerifiedHistoryInSqlite({
+        classId: clsA,
+        studentId: stus22[0],
+        sessionNumber: 14,
+        lmsWorkId: "w_12a_0",
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      const delA: string[] = [];
+      const worksA = stus22.map((sid, idx) => ({
+        id: `w_12a_${idx}`,
+        classId: lmsIdA,
+        studentId: sid,
+        classSessionId: liveSlot14Hex,
+        classSessionNumber: 14,
+        isDeleted: "false",
+        latestData: { title: `12A #${idx}` },
+      }));
+      const pageA = createFakeBrowserClearPage(
+        buildP13MockFetch({
+          classCode: clsA,
+          lmsClassId: lmsIdA,
+          works: worksA,
+          remoteStudents: stus22.slice(0, 20).map((id) => ({ id })),
+          includePaginationTotal: true,
+          deletedIdsOut: delA,
+        })
+      );
+      await assert.rejects(
+        () => SpckUploader.clearSessionSpck({ classId: clsA, sessionNumber: 14, customPage: pageA, forcePlaywright: true }),
+        /20\/22|không khớp tổng số bản ghi độc lập/i,
+        "5.12A (browser): pagination.total=22 nhưng chỉ gom được 20 phải fail-closed!"
+      );
+      assert.deepStrictEqual(delA, []);
+      assert.strictEqual(worksA.filter((w) => w.isDeleted === "false").length, 22);
+      assert.strictEqual(spckSessionRepo.findOne(clsA, stus22[0], 14)?.lastVerifiedLmsWorkId, "w_12a_0");
+
+      // 5.12B: pagination.total = 22 with full 22 students -> deletes 22/22 cleanly!
+      const clsB = "VT-C4K-P13-12B";
+      const lmsIdB = "69c4000000000000000013cb";
+      classSessionRepo.upsert({ classId: clsB, className: clsB, sessionId: liveSlot14Hex, sessionNumber: 14, date: "2026-12-13" });
+      seedVerifiedHistoryInSqlite({
+        classId: clsB,
+        studentId: stus22[0],
+        sessionNumber: 14,
+        lmsWorkId: "w_12b_0",
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      const delB: string[] = [];
+      const worksB = stus22.map((sid, idx) => ({
+        id: `w_12b_${idx}`,
+        classId: lmsIdB,
+        studentId: sid,
+        classSessionId: liveSlot14Hex,
+        classSessionNumber: 14,
+        isDeleted: "false",
+        latestData: { title: `12B #${idx}` },
+      }));
+      const pageB = createFakeBrowserClearPage(
+        buildP13MockFetch({
+          classCode: clsB,
+          lmsClassId: lmsIdB,
+          works: worksB,
+          remoteStudents: stus22.map((id) => ({ id })),
+          includePaginationTotal: true,
+          deletedIdsOut: delB,
+        })
+      );
+      const resB = await SpckUploader.clearSessionSpck({ classId: clsB, sessionNumber: 14, customPage: pageB, forcePlaywright: true });
+      assert.strictEqual(resB.deletedCount, 22, "5.12B (browser): pagination.total=22 khớp 22/22 phải xóa sạch 22 bài!");
+      assert.strictEqual(delB.length, 22);
+      assert.strictEqual(worksB.filter((w) => w.isDeleted === "false").length, 0);
+      assert.strictEqual(spckSessionRepo.findOne(clsB, stus22[0], 14)?.lastVerifiedLmsWorkId ?? null, null);
+
+      // 5.12C: locally verified lastVerifiedLmsWorkId hidden past 20-cap under numberOfStudents=21 -> fail-closed!
+      const clsC = "VT-C4K-P13-12C";
+      const lmsIdC = "69c4000000000000000013cc";
+      classSessionRepo.upsert({ classId: clsC, className: clsC, sessionId: liveSlot14Hex, sessionNumber: 14, date: "2026-12-13" });
+      seedVerifiedHistoryInSqlite({
+        classId: clsC,
+        studentId: "LOCAL_SLUG_BROWSER_22",
+        sessionNumber: 14,
+        lmsWorkId: "w_12c_21",
+        folderPath: p11Dir,
+        thumbPath: p11Thumb,
+        shotPath: p11Shot,
+        attachPath: p11Attach,
+      });
+      const delC: string[] = [];
+      const worksC = stus22.map((sid, idx) => ({
+        id: `w_12c_${idx}`,
+        classId: lmsIdC,
+        studentId: sid,
+        classSessionId: liveSlot14Hex,
+        classSessionNumber: 14,
+        isDeleted: "false",
+        latestData: { title: `12C #${idx}` },
+      }));
+      const pageC = createFakeBrowserClearPage(
+        buildP13MockFetch({
+          classCode: clsC,
+          lmsClassId: lmsIdC,
+          works: worksC,
+          remoteStudents: stus22.slice(0, 21).map((id) => ({ id })),
+          numberOfStudents: 21,
+          deletedIdsOut: delC,
+        })
+      );
+      await assert.rejects(
+        () => SpckUploader.clearSessionSpck({ classId: clsC, sessionNumber: 14, customPage: pageC, forcePlaywright: true }),
+        /mã bài SPCK đã từng xác minh/i,
+        "5.12C (browser): thiếu knownVerifiedWorkId trong kết quả FindWorks phải fail-closed trước lệnh xóa!"
+      );
+      assert.deepStrictEqual(delC, []);
+      assert.strictEqual(worksC.filter((w) => w.isDeleted === "false").length, 22);
+      assert.strictEqual(spckSessionRepo.findOne(clsC, "LOCAL_SLUG_BROWSER_22", 14)?.lastVerifiedLmsWorkId, "w_12c_21");
     }
 
     process.env.MINDX_LMS_API_WRITE = prevApiWriteEnv;

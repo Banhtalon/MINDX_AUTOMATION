@@ -236,6 +236,59 @@ export type SaveToLmsGuardResult =
       message: string;
     };
 
+export function hasUnsavedLocalEditsForRow(params: {
+  row: Pick<
+    SaveToLmsGuardSubmission,
+    "submissionId" | "parseStatus" | "teacherOverrideScore" | "feedbackHtml" | "decision"
+  >;
+  isCheckpointTarget: boolean;
+  overrideEdits: Record<string, string>;
+  noteEdits: Record<string, string>;
+  decisionEdits: Record<string, "GRADE" | "REDO">;
+  dirtySubIds: Record<string, boolean>;
+  pendingDraftSubIds?: Record<string, unknown>;
+}): boolean {
+  const {
+    row,
+    isCheckpointTarget,
+    overrideEdits,
+    noteEdits,
+    decisionEdits,
+    dirtySubIds,
+    pendingDraftSubIds,
+  } = params;
+  if (Boolean(dirtySubIds[row.submissionId]) || Boolean(pendingDraftSubIds?.[row.submissionId])) {
+    return true;
+  }
+  const savedOverride =
+    typeof row.teacherOverrideScore === "number" && Number.isFinite(row.teacherOverrideScore)
+      ? String(
+          isCheckpointTarget ? Math.round(row.teacherOverrideScore) : row.teacherOverrideScore
+        )
+      : "";
+  const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, row.submissionId);
+  const curOverride = (
+    hasOverrideKey ? String(overrideEdits[row.submissionId] ?? "") : savedOverride
+  ).trim();
+
+  const savedNote = htmlToEditableText(row.feedbackHtml).trim();
+  const hasNoteKey = Object.prototype.hasOwnProperty.call(noteEdits, row.submissionId);
+  const curNote = (hasNoteKey ? String(noteEdits[row.submissionId] ?? "") : savedNote).trim();
+
+  const savedDecision: "GRADE" | "REDO" =
+    isCheckpointTarget || row.parseStatus === "PARSE_ERROR"
+      ? "GRADE"
+      : row.decision === "REDO"
+      ? "REDO"
+      : "GRADE";
+  const curDecision: "GRADE" | "REDO" =
+    isCheckpointTarget || row.parseStatus === "PARSE_ERROR"
+      ? "GRADE"
+      : decisionEdits[row.submissionId] ?? savedDecision;
+
+  return curOverride !== savedOverride || curNote !== savedNote || curDecision !== savedDecision;
+}
+
 export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGuardResult {
   const {
     submissions,
@@ -330,37 +383,15 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
 
   // Pass 3: Unsaved local edits (dirty flag OR local edit differing from saved/approved snapshot).
   for (const s of targetRows) {
-    const savedOverride =
-      typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
-        ? String(
-            isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
-          )
-        : "";
-    const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId);
-    const curOverride = (
-      hasOverrideKey ? String(overrideEdits[s.submissionId] ?? "") : savedOverride
-    ).trim();
-
-    const savedNote = htmlToEditableText(s.feedbackHtml).trim();
-    const hasNoteKey = Object.prototype.hasOwnProperty.call(noteEdits, s.submissionId);
-    const curNote = (hasNoteKey ? String(noteEdits[s.submissionId] ?? "") : savedNote).trim();
-
-    const savedDecision: "GRADE" | "REDO" =
-      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
-        ? "GRADE"
-        : s.decision === "REDO"
-        ? "REDO"
-        : "GRADE";
-    const curDecision: "GRADE" | "REDO" =
-      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
-        ? "GRADE"
-        : decisionEdits[s.submissionId] ?? savedDecision;
-
     if (
-      Boolean(dirtySubIds[s.submissionId]) ||
-      curOverride !== savedOverride ||
-      curNote !== savedNote ||
-      curDecision !== savedDecision
+      hasUnsavedLocalEditsForRow({
+        row: s,
+        isCheckpointTarget,
+        overrideEdits,
+        noteEdits,
+        decisionEdits,
+        dirtySubIds,
+      })
     ) {
       return {
         ok: false,
@@ -443,6 +474,18 @@ export default function CheckpointGraderPanel({
   } | null>(null);
 
   const activeScopeRef = useRef("");
+  const lastLoadedScopeRef = useRef("");
+  const submissionsRef = useRef<SubmissionItemDto[]>([]);
+  const noteEditsRef = useRef<Record<string, string>>({});
+  const overrideEditsRef = useRef<Record<string, string>>({});
+  const decisionEditsRef = useRef<Record<string, "GRADE" | "REDO">>({});
+  const dirtySubIdsRef = useRef<Record<string, boolean>>({});
+  submissionsRef.current = submissions;
+  noteEditsRef.current = noteEdits;
+  overrideEditsRef.current = overrideEdits;
+  decisionEditsRef.current = decisionEdits;
+  dirtySubIdsRef.current = dirtySubIds;
+
   const loadSeqRef = useRef(0);
   const draftSeqRef = useRef(1);
   const clientSessionIdRef = useRef<string>(
@@ -453,15 +496,21 @@ export default function CheckpointGraderPanel({
   const pendingDraftPromisesRef = useRef<Record<string, Promise<SubmissionItemDto | null>>>({});
   const suppressBlurSaveRef = useRef<Record<string, boolean>>({});
 
-  const syncLoadedDraftMeta = (rows: SubmissionItemDto[]) => {
+  const syncLoadedDraftMeta = (rows: SubmissionItemDto[], preservedSubIds?: Set<string>) => {
     let maxServerDraftSeq = 0;
     for (const r of rows) {
-      latestKnownDraftVersionRef.current[r.submissionId] =
-        typeof r.draftVersion === "number" &&
-        Number.isFinite(r.draftVersion) &&
-        r.draftVersion >= 1
-          ? Math.floor(r.draftVersion)
-          : 1;
+      const keepLocalKnownVersion =
+        Boolean(preservedSubIds?.has(r.submissionId)) &&
+        typeof latestKnownDraftVersionRef.current[r.submissionId] === "number" &&
+        latestKnownDraftVersionRef.current[r.submissionId] >= 1;
+      if (!keepLocalKnownVersion) {
+        latestKnownDraftVersionRef.current[r.submissionId] =
+          typeof r.draftVersion === "number" &&
+          Number.isFinite(r.draftVersion) &&
+          r.draftVersion >= 1
+            ? Math.floor(r.draftVersion)
+            : 1;
+      }
       if (
         typeof r.draftSeq === "number" &&
         Number.isFinite(r.draftSeq) &&
@@ -541,7 +590,11 @@ export default function CheckpointGraderPanel({
     targetKind: "CHECKPOINT" | "HOMEWORK" = lessonKind,
     targetStage: 1 | 2 = stage,
     targetSessNumOverride?: number,
-    targetLessonIdOverride?: string
+    targetLessonIdOverride?: string,
+    refreshOptions?: {
+      preserveUnsavedEdits?: boolean;
+      resetSubIds?: string[];
+    }
   ) => {
     if (!targetClass || isRoboticsClassCodePure(targetClass)) return;
     const targetSessNum =
@@ -597,7 +650,71 @@ export default function CheckpointGraderPanel({
         const rows: SubmissionItemDto[] = Array.isArray(subJson.data.submissions)
           ? subJson.data.submissions
           : [];
-        syncLoadedDraftMeta(rows);
+        const canPreserveSameScope =
+          Boolean(refreshOptions?.preserveUnsavedEdits) &&
+          lastLoadedScopeRef.current === expectedScope;
+        const resetSubIdSet = new Set(refreshOptions?.resetSubIds || []);
+        const prevSubById = new Map(submissionsRef.current.map((s) => [s.submissionId, s]));
+        const preservedSubIds = new Set<string>();
+
+        const nextNotes: Record<string, string> = {};
+        const nextOverrides: Record<string, string> = {};
+        const nextDecisions: Record<string, "GRADE" | "REDO"> = {};
+        const nextDirty: Record<string, boolean> = {};
+        for (const r of rows) {
+          const serverNote = htmlToEditableText(r.feedbackHtml);
+          const serverOverride =
+            typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
+              ? String(
+                  targetKind === "CHECKPOINT"
+                    ? Math.round(r.teacherOverrideScore)
+                    : r.teacherOverrideScore
+                )
+              : "";
+          const serverDecision: "GRADE" | "REDO" =
+            targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
+
+          const prevRow = prevSubById.get(r.submissionId);
+          const shouldPreserveRow =
+            canPreserveSameScope &&
+            !resetSubIdSet.has(r.submissionId) &&
+            Boolean(prevRow) &&
+            hasUnsavedLocalEditsForRow({
+              row: prevRow!,
+              isCheckpointTarget: targetKind === "CHECKPOINT",
+              overrideEdits: overrideEditsRef.current,
+              noteEdits: noteEditsRef.current,
+              decisionEdits: decisionEditsRef.current,
+              dirtySubIds: dirtySubIdsRef.current,
+              pendingDraftSubIds: pendingDraftPromisesRef.current,
+            });
+
+          if (shouldPreserveRow) {
+            preservedSubIds.add(r.submissionId);
+            nextNotes[r.submissionId] = Object.prototype.hasOwnProperty.call(
+              noteEditsRef.current,
+              r.submissionId
+            )
+              ? noteEditsRef.current[r.submissionId]
+              : serverNote;
+            nextOverrides[r.submissionId] = Object.prototype.hasOwnProperty.call(
+              overrideEditsRef.current,
+              r.submissionId
+            )
+              ? overrideEditsRef.current[r.submissionId]
+              : serverOverride;
+            nextDecisions[r.submissionId] =
+              decisionEditsRef.current[r.submissionId] ?? serverDecision;
+            nextDirty[r.submissionId] = true;
+          } else {
+            nextNotes[r.submissionId] = serverNote;
+            nextOverrides[r.submissionId] = serverOverride;
+            nextDecisions[r.submissionId] = serverDecision;
+          }
+        }
+
+        syncLoadedDraftMeta(rows, preservedSubIds);
+        lastLoadedScopeRef.current = expectedScope;
         setSubmissions(rows);
         setAbsentStudents(
           Array.isArray(subJson.data.absentOrUnsubmittedStudents)
@@ -608,27 +725,10 @@ export default function CheckpointGraderPanel({
         if (Array.isArray(subJson.data.availableColumns)) {
           setAvailableColumns(subJson.data.availableColumns);
         }
-
-        const nextNotes: Record<string, string> = {};
-        const nextOverrides: Record<string, string> = {};
-        const nextDecisions: Record<string, "GRADE" | "REDO"> = {};
-        for (const r of rows) {
-          nextNotes[r.submissionId] = htmlToEditableText(r.feedbackHtml);
-          nextOverrides[r.submissionId] =
-            typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
-              ? String(
-                  targetKind === "CHECKPOINT"
-                    ? Math.round(r.teacherOverrideScore)
-                    : r.teacherOverrideScore
-                )
-              : "";
-          nextDecisions[r.submissionId] =
-            targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
-        }
         setNoteEdits(nextNotes);
         setOverrideEdits(nextOverrides);
         setDecisionEdits(nextDecisions);
-        setDirtySubIds({});
+        setDirtySubIds(nextDirty);
       } else if (subJson?.error) {
         setBanner({ type: "error", text: subJson.error });
       }
@@ -706,6 +806,7 @@ export default function CheckpointGraderPanel({
     setDecisionEdits({});
     setDirtySubIds({});
     setSavingDraftSubIds({});
+    lastLoadedScopeRef.current = "";
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
     latestSubDraftSeqRef.current = {};
@@ -1100,19 +1201,36 @@ export default function CheckpointGraderPanel({
           lessonKind,
           stage,
           homeworkSessionNumber,
-          homeworkLessonId
+          homeworkLessonId,
+          { preserveUnsavedEdits: true }
         );
         return;
       }
 
+      const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
+      const gradedSubIds = gradedList
+        .filter(
+          (g) =>
+            Boolean(g?.submissionId) &&
+            !g?.staleIgnored &&
+            g?.parseStatus !== "PARSE_ERROR" &&
+            (g?.status === "WAITING_APPROVAL" ||
+              g?.status === "APPROVED" ||
+              g?.status === "VERIFIED")
+        )
+        .map((g) => String(g.submissionId).trim())
+        .filter(Boolean);
       await loadPanelData(
         normalizedClass,
         lessonKind,
         stage,
         homeworkSessionNumber,
-        homeworkLessonId
+        homeworkLessonId,
+        {
+          preserveUnsavedEdits: true,
+          resetSubIds: gradedSubIds,
+        }
       );
-      const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
       const okCount = gradedList.filter(
         (g) =>
           g.status === "WAITING_APPROVAL" ||
@@ -1731,14 +1849,33 @@ export default function CheckpointGraderPanel({
         setBanner({ type: "error", text: json?.error || "Duyệt hàng loạt thất bại." });
         return;
       }
+      const approvedIds: string[] = Array.isArray(json.data?.approvedIds)
+        ? json.data.approvedIds
+            .map((id: unknown) => String(id || "").trim())
+            .filter(Boolean)
+        : [];
+      const skippedIdSet = new Set<string>(
+        Array.isArray(json.data?.skippedIds)
+          ? json.data.skippedIds
+              .map((item: any) =>
+                typeof item === "string" ? item.trim() : String(item?.submissionId || "").trim()
+              )
+              .filter(Boolean)
+          : []
+      );
+      const resetApprovedSubIds = approvedIds.filter((id) => !skippedIdSet.has(id));
       await loadPanelData(
         normalizedClass,
         lessonKind,
         stage,
         homeworkSessionNumber,
-        homeworkLessonId
+        homeworkLessonId,
+        {
+          preserveUnsavedEdits: true,
+          resetSubIds: resetApprovedSubIds,
+        }
       );
-      const approvedCount = Number(json.data?.approvedCount || 0);
+      const approvedCount = Number(json.data?.approvedCount || approvedIds.length || 0);
       const skippedCount = Array.isArray(json.data?.skippedIds) ? json.data.skippedIds.length : 0;
       setBanner({
         type: "success",
@@ -1801,7 +1938,11 @@ export default function CheckpointGraderPanel({
         lessonKind,
         stage,
         homeworkSessionNumber,
-        homeworkLessonId
+        homeworkLessonId,
+        {
+          preserveUnsavedEdits: true,
+          resetSubIds: singleSubmissionId ? [singleSubmissionId] : undefined,
+        }
       );
       onGradesSaved?.();
       if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
@@ -1900,7 +2041,11 @@ export default function CheckpointGraderPanel({
         lessonKind,
         stage,
         homeworkSessionNumber,
-        homeworkLessonId
+        homeworkLessonId,
+        {
+          preserveUnsavedEdits: true,
+          resetSubIds: singleSubmissionId ? [singleSubmissionId] : undefined,
+        }
       );
       onGradesSaved?.();
       if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
@@ -3117,10 +3262,15 @@ export default function CheckpointGraderPanel({
                                           disabled={anyBusy || isPendingVerification}
                                           value={overrideEdits[sub.submissionId] ?? ""}
                                           onChange={(e) => {
+                                            if (isPendingVerification) return;
                                             const val = e.target.value;
                                             setOverrideEdits((prev) => ({
                                               ...prev,
                                               [sub.submissionId]: val,
+                                            }));
+                                            setDirtySubIds((prev) => ({
+                                              ...prev,
+                                              [sub.submissionId]: true,
                                             }));
                                           }}
                                           placeholder="0 - 100"
@@ -3142,10 +3292,15 @@ export default function CheckpointGraderPanel({
                                           disabled={anyBusy || isPendingVerification}
                                           value={noteEdits[sub.submissionId] ?? ""}
                                           onChange={(e) => {
+                                            if (isPendingVerification) return;
                                             const val = e.target.value;
                                             setNoteEdits((prev) => ({
                                               ...prev,
                                               [sub.submissionId]: val,
+                                            }));
+                                            setDirtySubIds((prev) => ({
+                                              ...prev,
+                                              [sub.submissionId]: true,
                                             }));
                                           }}
                                           placeholder="Nhập nhận xét sau khi xem bài làm gốc (tối thiểu 10 ký tự)..."

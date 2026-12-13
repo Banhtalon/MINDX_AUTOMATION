@@ -232,6 +232,7 @@ async function main() {
     lmsClassId: string;
     classCode: string;
     students: Array<{ id: string; fullName: string }>;
+    numberOfStudents?: number;
   }) {
     const slots: any[] = [];
     for (let sn = 1; sn <= 14; sn++) {
@@ -267,6 +268,9 @@ async function main() {
         },
       },
       students: params.students.map((s) => ({ activeInClass: true, student: s })),
+      ...(typeof params.numberOfStudents === "number"
+        ? { numberOfStudents: params.numberOfStudents }
+        : {}),
       slots,
     });
     return mockClassesDb.get(params.lmsClassId)!;
@@ -628,7 +632,12 @@ async function main() {
       id: makeHexId("6b2200000000000000", i + 1),
       fullName: `Học Viên Del ${String(i + 1).padStart(2, "0")}`,
     }));
-    seedMockClass({ lmsClassId: del22LmsId, classCode: del22ClassCode, students: del22Students });
+    seedMockClass({
+      lmsClassId: del22LmsId,
+      classCode: del22ClassCode,
+      students: del22Students,
+      numberOfStudents: del22Students.length,
+    });
 
     fs.writeFileSync(
       process.env.MINDX_LMS_CLASS_IDS_PATH!,

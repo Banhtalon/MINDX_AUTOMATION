@@ -37,9 +37,12 @@ import * as spckUiHelpersModule from "@/lib/spck/spck-ui-helpers";
 
 const {
   SPCK_SYNC_VERSION_CONFLICT_MESSAGE,
+  normalizeSpckFolderPath,
   getSpckRowIdentityKey,
   getSpckRowCacheKey,
   isSameSpckRow,
+  findDuplicateAssignedFolderPaths,
+  hasUnresolvedFolderConflict,
   updateSpckRowInList,
   selectSpckRowsForAiGeneration,
   mergeSpckServerRecordSafely,
@@ -695,6 +698,12 @@ export default function FinalProjectPage() {
     return dupes;
   }, [rows]);
 
+  // A6: Detect duplicate non-empty folderPath assigned to >= 2 distinct students
+  const duplicateFolderPaths = useMemo(
+    () => findDuplicateAssignedFolderPaths(rows),
+    [rows]
+  );
+
   const handleScanFolder = async (
     overrideFolderPath?: string | React.MouseEvent,
     options?: { action?: "init_student_folders" }
@@ -1010,12 +1019,16 @@ export default function FinalProjectPage() {
       if (typeof getSpckRowIdentityKey === "function") {
         return getSpckRowIdentityKey(r as ScannedFolderUIItem);
       }
-      const f = String(r?.folderPath || "").trim();
-      if (f) return `folder:${f}`;
       const s = String(r?.assignedStudentId || "").trim();
       if (s) return `student:${s}`;
+      const f = String(r?.folderPath || "").trim();
+      if (f) return `folder:${f}`;
       return `name:${String(r?.folderName || "").trim()}`;
     };
+    const normFolderLocal = (raw?: string | null) =>
+      typeof normalizeSpckFolderPath === "function"
+        ? normalizeSpckFolderPath(raw)
+        : String(raw || "").trim().replace(/[\\/]+/g, "\\").replace(/\\+$/, "").toLowerCase();
     const isSameRowLocal = (
       a: { folderPath?: string; assignedStudentId?: string; folderName?: string },
       b: { folderPath?: string; assignedStudentId?: string; folderName?: string }
@@ -1024,13 +1037,18 @@ export default function FinalProjectPage() {
         return isSameSpckRow(a as ScannedFolderUIItem, b as ScannedFolderUIItem);
       }
       if (a === b) return true;
-      const fA = String(a?.folderPath || "").trim();
-      const fB = String(b?.folderPath || "").trim();
+      const sA = String(a?.assignedStudentId || "").trim();
+      const sB = String(b?.assignedStudentId || "").trim();
+      const fA = normFolderLocal(a?.folderPath);
+      const fB = normFolderLocal(b?.folderPath);
+      if (sA || sB) {
+        if (!sA || !sB || sA !== sB) return false;
+        return fA === fB;
+      }
       if (fA || fB) return Boolean(fA && fB && fA === fB);
-      const kA = rowIdentityKeyLocal(a);
-      const kB = rowIdentityKeyLocal(b);
-      if (kA === "name:" || kB === "name:") return false;
-      return kA === kB;
+      const nA = String(a?.folderName || "").trim();
+      const nB = String(b?.folderName || "").trim();
+      return Boolean(nA && nB && nA === nB);
     };
     const updateTargetRowLocal = (
       prevList: ScannedFolderUIItem[],
@@ -1056,9 +1074,7 @@ export default function FinalProjectPage() {
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
-    const rowKey = `${requestClassId}::S${targetSessionNum}::${
-      String(merged.folderPath || "").trim() || merged.assignedStudentId
-    }`;
+    const rowKey = `${requestClassId}::S${targetSessionNum}::${rowIdentityKeyLocal(merged)}`;
     const seq = ++clientDraftSequence;
     latestRowSaveSequence.set(rowKey, seq);
 
@@ -1536,12 +1552,16 @@ export default function FinalProjectPage() {
       if (typeof getSpckRowIdentityKey === "function") {
         return getSpckRowIdentityKey(r as ScannedFolderUIItem);
       }
-      const f = String(r?.folderPath || "").trim();
-      if (f) return `folder:${f}`;
       const s = String(r?.assignedStudentId || "").trim();
       if (s) return `student:${s}`;
+      const f = String(r?.folderPath || "").trim();
+      if (f) return `folder:${f}`;
       return `name:${String(r?.folderName || "").trim()}`;
     };
+    const normFolderAiLocal = (raw?: string | null) =>
+      typeof normalizeSpckFolderPath === "function"
+        ? normalizeSpckFolderPath(raw)
+        : String(raw || "").trim().replace(/[\\/]+/g, "\\").replace(/\\+$/, "").toLowerCase();
     const allTargetRows =
       typeof selectSpckRowsForAiGeneration === "function"
         ? selectSpckRowsForAiGeneration(rows, targetFolderPaths, options)
@@ -1556,13 +1576,17 @@ export default function FinalProjectPage() {
             if (rKeys.length === 0 && sIds.length === 0 && !Array.isArray(targetFolderPaths)) {
               return assignable;
             }
-            if (rKeys.length > 0) {
-              const keySet = new Set(rKeys);
-              return assignable.filter((r) => keySet.has(getRowKeyAiLocal(r)));
-            }
+            let candidates = assignable;
             if (sIds.length > 0) {
               const sidSet = new Set(sIds);
-              return assignable.filter((r) => sidSet.has(String(r.assignedStudentId || "").trim()));
+              candidates = candidates.filter((r) => sidSet.has(String(r.assignedStudentId || "").trim()));
+            }
+            if (rKeys.length > 0) {
+              const keySet = new Set(rKeys);
+              return candidates.filter((r) => keySet.has(getRowKeyAiLocal(r)));
+            }
+            if (sIds.length > 0) {
+              return candidates;
             }
             const canonicalSet = new Set<string>();
             const folderSet = new Set<string>();
@@ -1572,14 +1596,15 @@ export default function FinalProjectPage() {
               if (tok.startsWith("folder:") || tok.startsWith("student:") || tok.startsWith("name:")) {
                 canonicalSet.add(tok);
               } else {
-                folderSet.add(tok);
+                const nf = normFolderAiLocal(tok);
+                if (nf) folderSet.add(nf);
               }
             }
             if (canonicalSet.size === 0 && folderSet.size === 0) return [];
-            return assignable.filter((r) => {
+            return candidates.filter((r) => {
               if (canonicalSet.size > 0 && canonicalSet.has(getRowKeyAiLocal(r))) return true;
-              const f = String(r.folderPath || "").trim();
-              return Boolean(f && folderSet.has(f));
+              const nf = normFolderAiLocal(r.folderPath);
+              return Boolean(nf && folderSet.has(nf));
             });
           })();
 
@@ -1610,6 +1635,48 @@ export default function FinalProjectPage() {
     );
     const getRowDisplayName = (r: ScannedFolderUIItem) =>
       studentNameById.get(r.assignedStudentId) || r.folderName || r.assignedStudentId;
+
+    // A6 Guard: Block AI generation when any targeted student shares the exact same non-empty folderPath with another student
+    const dupFolderMapAi: Map<string, string[]> =
+      typeof findDuplicateAssignedFolderPaths === "function"
+        ? findDuplicateAssignedFolderPaths(rows)
+        : (() => {
+            const seen = new Map<string, Set<string>>();
+            for (const item of rows) {
+              const nf = normFolderAiLocal(item.folderPath);
+              const sid = String(item.assignedStudentId || "").trim();
+              if (!nf || !sid) continue;
+              const st = seen.get(nf) || new Set<string>();
+              st.add(sid);
+              seen.set(nf, st);
+            }
+            const out = new Map<string, string[]>();
+            for (const [nf, st] of seen.entries()) {
+              if (st.size >= 2) out.set(nf, Array.from(st));
+            }
+            return out;
+          })();
+    const conflictingFolderAiRows = allTargetRows.filter((r) => {
+      const nf = normFolderAiLocal(r.folderPath);
+      return Boolean(nf && dupFolderMapAi.has(nf));
+    });
+    if (conflictingFolderAiRows.length > 0) {
+      const conflictNames = conflictingFolderAiRows.map(getRowDisplayName).join(", ");
+      const bannerText = `Không thể chạy AI nhận xét vì phát hiện nhiều học viên đang trỏ cùng 1 thư mục SPCK (${conflictNames}). Vui lòng tách riêng thư mục cho từng học viên trước khi tiếp tục.`;
+      if (!options?.silentBanner) {
+        setBannerMessage({ type: "error", text: bannerText });
+      }
+      return {
+        totalTargeted: allTargetRows.length,
+        successCount: 0,
+        skippedVerifiedCount: 0,
+        staleConflictCount: 0,
+        insufficientCount: 0,
+        failedCount: conflictingFolderAiRows.length,
+        bannerType: "error",
+        bannerText,
+      };
+    }
 
     const isRowLockedVerified = (r: ScannedFolderUIItem) =>
       r.status === "APPROVED" || r.status === "VERIFIED";
@@ -1781,9 +1848,7 @@ export default function FinalProjectPage() {
       }
 
       const payloadStudents = targetRows.map((r) => {
-        const rKey = `${requestClassId}::S${requestSessionNum}::${
-          String(r.folderPath || "").trim() || r.assignedStudentId
-        }`;
+        const rKey = `${requestClassId}::S${requestSessionNum}::${getRowKeyAiLocal(r)}`;
         const settledRow = settledSavedRowByKey.get(rKey);
         const knownVer = hadInFlightSaves ? _knownVerMap.get(rKey) : undefined;
         const effectiveRowVersion =
@@ -1940,9 +2005,7 @@ export default function FinalProjectPage() {
             typeof nextDraftVersion === "number" &&
             row.assignedStudentId
           ) {
-            const rKey = `${requestClassId}::S${requestSessionNum}::${
-              String(row.folderPath || "").trim() || row.assignedStudentId
-            }`;
+            const rKey = `${requestClassId}::S${requestSessionNum}::${getRowKeyAiLocal(row)}`;
             const prevKnown = _knownVerMap.get(rKey) ?? 0;
             if (nextDraftVersion >= prevKnown) {
               _knownVerMap.set(rKey, nextDraftVersion);
@@ -2156,6 +2219,60 @@ export default function FinalProjectPage() {
       };
       setLastSubmissionSummary(dupSummary);
       return dupSummary;
+    }
+
+    // A6 Guard: Block approval/upload if any targeted student shares a non-empty folderPath with another student
+    const normFolderApprove = (raw?: string | null) =>
+      typeof normalizeSpckFolderPath === "function"
+        ? normalizeSpckFolderPath(raw)
+        : String(raw || "").trim().replace(/[\\/]+/g, "\\").replace(/\\+$/, "").toLowerCase();
+    const dupFolderMapApprove: Map<string, string[]> =
+      typeof duplicateFolderPaths !== "undefined"
+        ? duplicateFolderPaths
+        : typeof findDuplicateAssignedFolderPaths === "function"
+        ? findDuplicateAssignedFolderPaths(rows)
+        : (() => {
+            const seen = new Map<string, Set<string>>();
+            for (const item of rows) {
+              const nf = normFolderApprove(item.folderPath);
+              const sid = String(item.assignedStudentId || "").trim();
+              if (!nf || !sid) continue;
+              const st = seen.get(nf) || new Set<string>();
+              st.add(sid);
+              seen.set(nf, st);
+            }
+            const out = new Map<string, string[]>();
+            for (const [nf, st] of seen.entries()) {
+              if (st.size >= 2) out.set(nf, Array.from(st));
+            }
+            return out;
+          })();
+    const conflictingApproveIds = normalizedTargetIds.filter((sid) => {
+      const r = rows.find((item) => item.assignedStudentId === sid);
+      const nf = r ? normFolderApprove(r.folderPath) : "";
+      return Boolean(nf && dupFolderMapApprove.has(nf));
+    });
+    if (conflictingApproveIds.length > 0) {
+      const dupFolderErr = `Phát hiện nhiều học viên đang trỏ cùng 1 thư mục SPCK (${conflictingApproveIds.join(", ")}). Vui lòng tách riêng thư mục cho từng học viên trước khi duyệt/nộp.`;
+      setBannerMessage({
+        type: "error",
+        text: dupFolderErr,
+      });
+      const dupFolderSummary: SpckBatchSubmissionSummaryUI = {
+        sessionNumber: targetSessionNum,
+        totalSelected: normalizedTargetIds.length,
+        verifiedItems: [],
+        failedItems: conflictingApproveIds.map((id) => ({
+          studentId: id,
+          studentName: id,
+          reason: dupFolderErr,
+        })),
+        skippedItems: [],
+        retryStudentIds: normalizedTargetIds,
+        completedAt: new Date().toLocaleTimeString("vi-VN"),
+      };
+      setLastSubmissionSummary(dupFolderSummary);
+      return dupFolderSummary;
     }
 
     const requestClassId = selectedClassId;
@@ -3097,9 +3214,17 @@ export default function FinalProjectPage() {
   const confirmedReadyStudentIds = useMemo(
     () =>
       rows
-        .filter((r) => getRowReadinessSummary(r, duplicateStudentIds, selectedClassId).ready)
+        .filter(
+          (r) =>
+            getRowReadinessSummary(
+              r,
+              duplicateStudentIds,
+              selectedClassId,
+              duplicateFolderPaths
+            ).ready
+        )
         .map((r) => r.assignedStudentId),
-    [rows, duplicateStudentIds, selectedClassId]
+    [rows, duplicateStudentIds, duplicateFolderPaths, selectedClassId]
   );
 
   const assignableStudentIds = useMemo(
@@ -3405,6 +3530,7 @@ export default function FinalProjectPage() {
           setExpandedS14EvalIds,
           session14TagLabels,
           duplicateStudentIds,
+          duplicateFolderPaths,
           confirmedReadyStudentIds,
           assignableStudentIds,
           effectiveSelectedStudentIds,

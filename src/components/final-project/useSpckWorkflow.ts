@@ -40,6 +40,7 @@ import {
   classifyUiLinkCategory,
   computeClientFallbackAwardMap,
   extractSession14TagLabelsFromConfig,
+  findDuplicateAssignedFolderPaths,
   formatAwardBadgeMeta,
   formatUiSessionTitle,
   getDemoScoreItemsForClassUi,
@@ -47,12 +48,15 @@ import {
   getSessionSlotDisplay,
   getSpckRowCacheKey,
   getSpckRowIdentityKey,
+  getSpckRowRenderKeys,
   getStageMeta,
+  hasUnresolvedFolderConflict,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
   isGameMakerGxClassUi,
   isSameSpckRow,
   mergeSpckServerRecordSafely,
+  normalizeSpckFolderPath,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
@@ -73,6 +77,7 @@ export {
   classifyUiLinkCategory,
   computeClientFallbackAwardMap,
   extractSession14TagLabelsFromConfig,
+  findDuplicateAssignedFolderPaths,
   formatAwardBadgeMeta,
   formatUiSessionTitle,
   getDemoScoreItemsForClassUi,
@@ -80,12 +85,15 @@ export {
   getSessionSlotDisplay,
   getSpckRowCacheKey,
   getSpckRowIdentityKey,
+  getSpckRowRenderKeys,
   getStageMeta,
+  hasUnresolvedFolderConflict,
   htmlSummaryToPlainText,
   isDefaultUiProductTitle,
   isGameMakerGxClassUi,
   isSameSpckRow,
   mergeSpckServerRecordSafely,
+  normalizeSpckFolderPath,
   parseJsonSafe,
   parseRelatedLinksFromText,
   parseSessionResultsMap,
@@ -267,6 +275,7 @@ export interface SpckWorkflowHookParams {
   setExpandedS14EvalIds: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   session14TagLabels: string[];
   duplicateStudentIds: Set<string>;
+  duplicateFolderPaths?: Map<string, string[]>;
   confirmedReadyStudentIds: string[];
   assignableStudentIds: string[];
   effectiveSelectedStudentIds: string[];
@@ -434,6 +443,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     uploadingS14EvalLms,
     setUploadingS14EvalLms,
     duplicateStudentIds,
+    duplicateFolderPaths: paramDuplicateFolderPaths,
     effectiveSelectedStudentIds,
     isAnyOperationBusy: baseIsAnyOperationBusy,
     hydrateRowsFromDb,
@@ -451,6 +461,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   } = params;
 
   const [autoRunToolsAfterScan, setAutoRunToolsAfterScan] = useState<boolean>(true);
+  const duplicateFolderPaths = useMemo(
+    () => paramDuplicateFolderPaths ?? findDuplicateAssignedFolderPaths(rows),
+    [paramDuplicateFolderPaths, rows]
+  );
   const [autoPrepStepProgress, setAutoPrepStepProgress] = useState<string | null>(
     null
   );
@@ -6383,7 +6397,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           continue;
         }
 
-        const readiness = getRowReadinessSummary(row, duplicateStudentIds, selectedClassId);
+        const readiness = getRowReadinessSummary(
+          row,
+          duplicateStudentIds,
+          selectedClassId,
+          duplicateFolderPaths
+        );
         if (readiness.ready) {
           readySpckIds.push(sid);
         } else {
@@ -6532,7 +6551,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           if (slot.state === "VERIFIED_CURRENT" && !explicitSet) {
             alreadyVerifiedSpckCount += 1;
           } else {
-            const readiness = getRowReadinessSummary(row, duplicateStudentIds, selectedClassId);
+            const readiness = getRowReadinessSummary(
+              row,
+              duplicateStudentIds,
+              selectedClassId,
+              duplicateFolderPaths
+            );
             if (readiness.ready) {
               readySpckIds.push(sid);
             } else {
@@ -7251,15 +7275,21 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     });
   };
 
-  const toggleExpandRow = (rowKey: string) => {
-    setExpandedRowKeys((prev) => ({
-      ...prev,
-      [rowKey]: !prev[rowKey],
-    }));
+  const toggleExpandRow = (rowKey: string, legacyKey?: string) => {
+    setExpandedRowKeys((prev) => {
+      const currentlyExpanded = Boolean(
+        prev[rowKey] ?? (legacyKey ? prev[legacyKey] : false)
+      );
+      return {
+        ...prev,
+        [rowKey]: !currentlyExpanded,
+      };
+    });
   };
 
   return {
     ...params,
+    duplicateFolderPaths,
     isAnyOperationBusy,
     autoRunToolsAfterScan,
     handleToggleAutoRunToolsAfterScan,

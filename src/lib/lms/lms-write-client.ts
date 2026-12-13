@@ -485,6 +485,7 @@ export async function runLmsWriteGql<T = any>(params: {
   graphqlEndpoint?: string;
   authTokenOverride?: string;
   timeoutMs?: number;
+  beforeDispatch?: () => void;
 }): Promise<T> {
   ensureQueueNotStopped();
   const customEndpoint = params.graphqlEndpoint?.trim() || process.env.MINDX_LMS_API_URL?.trim();
@@ -500,6 +501,7 @@ export async function runLmsWriteGql<T = any>(params: {
       variables: params.variables,
       operationName: params.operationName,
       timeoutMs: params.timeoutMs,
+      beforeDispatch: params.beforeDispatch,
     });
     if (Array.isArray(res.errors) && res.errors.length > 0) {
       throw new Error(
@@ -514,8 +516,11 @@ export async function runLmsWriteGql<T = any>(params: {
     return res.data;
   }
 
-  const executeDirectGql = async (tokenStr: string) =>
-    await mindxNodeHttpRequest({
+  const executeDirectGql = async (tokenStr: string) => {
+    if (params.beforeDispatch) {
+      params.beforeDispatch();
+    }
+    return await mindxNodeHttpRequest({
       url: endpoint,
       method: "POST",
       headers: {
@@ -530,7 +535,9 @@ export async function runLmsWriteGql<T = any>(params: {
         operationName: params.operationName,
       }),
       timeoutMs: params.timeoutMs ?? 25000,
+      beforeDispatch: params.beforeDispatch,
     });
+  };
 
   let token =
     params.authTokenOverride?.trim() ||
@@ -1234,15 +1241,124 @@ function collectClassDocLmsStudentIds(classDoc: any, slot?: any): string[] {
   return Array.from(idSet);
 }
 
+function parseExplicitWorkSessionNumber(w: any): number | null {
+  const rawNum = w?.classSessionNumber;
+  if (rawNum === undefined || rawNum === null) return null;
+  if (typeof rawNum === "number") {
+    return Number.isInteger(rawNum) && rawNum >= 1 ? rawNum : null;
+  }
+  if (typeof rawNum === "string") {
+    const trimmed = rawNum.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+  }
+  return null;
+}
+
+function hasInvalidWorkSessionNumber(w: any): boolean {
+  const rawNum = w?.classSessionNumber;
+  const isMissing =
+    rawNum === undefined ||
+    rawNum === null ||
+    (typeof rawNum === "string" && rawNum.trim() === "");
+  return !isMissing && parseExplicitWorkSessionNumber(w) === null;
+}
+
+function assertNoSpckSessionWorkConflicts(params: {
+  works: any[];
+  targetSessionNumber: SpckSessionSlotNumber;
+  slotId: string;
+  targetStudentIds?: Set<string> | null;
+}): void {
+  const cleanSlotId = String(params.slotId || "").trim();
+  const targetSn = Number(params.targetSessionNumber);
+  const relevant = params.works.filter((w: any) => {
+    if (!w || typeof w !== "object") return false;
+    if (params.targetStudentIds && params.targetStudentIds.size > 0) {
+      return params.targetStudentIds.has(String(w.studentId || "").trim());
+    }
+    return true;
+  });
+
+  const distinctTargetSessionIds = new Set<string>();
+  for (const w of relevant) {
+    const workSid = String(w?.classSessionId || "").trim();
+    const explicitSn = parseExplicitWorkSessionNumber(w);
+
+    if (hasInvalidWorkSessionNumber(w) && !isLmsStudentWorkDeleted(w)) {
+      throw new LmsWriteStrictError(
+        `[Read-after-Write] Sản phẩm '${String(w?.id || "")}' có classSessionNumber không hợp lệ ('${String(
+          w?.classSessionNumber
+        )}'). Đã dừng thao tác để bảo vệ dữ liệu.`
+      );
+    }
+
+    if (explicitSn !== null) {
+      if (cleanSlotId && workSid === cleanSlotId && explicitSn !== targetSn) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Phát hiện xung đột định danh buổi học trên sản phẩm '${String(
+            w?.id || ""
+          )}': classSessionId='${workSid}' thuộc Buổi ${targetSn} nhưng classSessionNumber=${explicitSn}. Đã dừng để bảo vệ dữ liệu.`
+        );
+      }
+      if (explicitSn === targetSn && cleanSlotId && workSid && workSid !== cleanSlotId) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Phát hiện xung đột định danh buổi học trên sản phẩm '${String(
+            w?.id || ""
+          )}': classSessionNumber=${targetSn} nhưng classSessionId='${workSid}' khác mã buổi '${cleanSlotId}'. Đã dừng để bảo vệ dữ liệu.`
+        );
+      }
+      if (explicitSn === targetSn && workSid) {
+        distinctTargetSessionIds.add(workSid);
+      }
+    } else if (!workSid && !isLmsStudentWorkDeleted(w)) {
+      throw new LmsWriteStrictError(
+        `[Read-after-Write] Sản phẩm '${String(
+          w?.id || ""
+        )}' thiếu cả classSessionNumber lẫn classSessionId cho Buổi ${targetSn}. Đã dừng để bảo vệ dữ liệu.`
+      );
+    }
+  }
+
+  if (distinctTargetSessionIds.size > 1) {
+    throw new LmsWriteStrictError(
+      `[Read-after-Write] Phát hiện ${distinctTargetSessionIds.size} mã classSessionId khác nhau cùng gắn với Buổi ${targetSn}. Đã dừng để bảo vệ dữ liệu.`
+    );
+  }
+}
+
+function doesWorkMatchTargetSpckSession(
+  w: any,
+  targetSessionNumber: SpckSessionSlotNumber,
+  slotId: string
+): boolean {
+  if (!w || typeof w !== "object") return false;
+  if (hasInvalidWorkSessionNumber(w)) return false;
+  const cleanSlotId = String(slotId || "").trim();
+  const targetSn = Number(targetSessionNumber);
+  const workSid = String(w?.classSessionId || "").trim();
+  const explicitSn = parseExplicitWorkSessionNumber(w);
+
+  if (explicitSn !== null) {
+    if (explicitSn !== targetSn) return false;
+    if (cleanSlotId && workSid && workSid !== cleanSlotId) return false;
+    return true;
+  }
+  return Boolean(cleanSlotId && workSid === cleanSlotId);
+}
+
 function collectClearSessionStudentContext(params: {
   normalizedClassId: string;
   targetSessionNumber: SpckSessionSlotNumber;
   classDoc: any;
   slot?: any;
+  filterStudentIds?: string[];
 }): {
   remoteRosterIds: string[];
   mergedFallbackStudentIds: string[];
   hasRemoteRoster: boolean;
+  localSyncedStudentCount: number;
   expectedMinStudentCount?: number;
   knownVerifiedWorkIds: string[];
 } {
@@ -1256,11 +1372,19 @@ function collectClearSessionStudentContext(params: {
   }
 
   const mergedSet = new Set<string>(collectClassDocLmsStudentIds(params.classDoc, params.slot));
+  const localSyncedSet = new Set<string>();
+  const filterSet =
+    Array.isArray(params.filterStudentIds) && params.filterStudentIds.length > 0
+      ? new Set(params.filterStudentIds.map((s) => String(s || "").trim()).filter(Boolean))
+      : null;
 
   try {
     for (const s of studentRepo.findByClass(params.normalizedClassId, false)) {
       const sid = String(s.studentId || "").trim();
-      if (sid) mergedSet.add(sid);
+      if (sid) {
+        mergedSet.add(sid);
+        localSyncedSet.add(sid);
+      }
     }
   } catch {}
 
@@ -1269,6 +1393,7 @@ function collectClearSessionStudentContext(params: {
     for (const r of spckUploadRepo.findByClass(params.normalizedClassId)) {
       const sid = String(r.studentId || "").trim();
       if (sid) mergedSet.add(sid);
+      if (filterSet && (!sid || !filterSet.has(sid))) continue;
       if (r.sessionResultsJson) {
         try {
           const parsed = JSON.parse(r.sessionResultsJson);
@@ -1297,6 +1422,7 @@ function collectClearSessionStudentContext(params: {
       const sid = String(row?.studentId || "").trim();
       if (sid) mergedSet.add(sid);
       if (Number(row?.sessionNumber) === Number(params.targetSessionNumber)) {
+        if (filterSet && (!sid || !filterSet.has(sid))) continue;
         const wid = String(row?.lastVerifiedLmsWorkId || "").trim();
         if (wid) verifiedWorkIdSet.add(wid);
       }
@@ -1319,25 +1445,16 @@ function collectClearSessionStudentContext(params: {
     remoteRosterIds: Array.from(remoteRosterSet),
     mergedFallbackStudentIds: Array.from(mergedSet),
     hasRemoteRoster: remoteRosterSet.size > 0,
+    localSyncedStudentCount: localSyncedSet.size,
     expectedMinStudentCount,
     knownVerifiedWorkIds: Array.from(verifiedWorkIdSet),
   };
 }
 
 /**
- * Fetches `StudentWork` rows via `LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY` scoped tightly
- * so MindX LMS's hard 20-item server cap on `findAllStudentWorks` NEVER hides item #21+.
- * - When `studentId` (and optional `slotId`) is provided: queries that exact student directly;
- *   fails closed (`LmsWriteStrictError`) if raw items `>= 20` (leaf cannot be subdivided further).
- * - When `studentIds` (explicit non-empty target list) is provided: queries per `(slotId, studentId)`;
- *   fails closed if ANY leaf returns `>= 20` raw items.
- * - When only `slotId` (whole-session scope) is provided: queries `{ classId, classSessionId: slotId }`;
- *   if raw response has `>= 20` items (BEFORE filtering soft-deleted rows):
- *   * fails closed if `fallbackClassStudentIds` is empty, remote roster is missing when required,
- *     declared student count exceeds collected IDs, or `initialRaw` reveals an unlisted studentId;
- *   * fans out per student (failing closed if ANY student leaf hits `>= 20`);
- *   * cross-checks `knownVerifiedWorkIds` when supplied so hidden verified works fail closed.
- * Fail-closed: throws immediately if any sub-query fails, returns non-array `data`, or hits leaf 20-cap.
+ * Fetches `StudentWork` rows via `LMS_FIND_ALL_STUDENT_WORKS_FULL_QUERY` without hiding
+ * works missing `classSessionId` or conflicting `classSessionNumber` vs `classSessionId`,
+ * while bypassing MindX LMS's hard 20-item server cap and failing closed on truncation or unverified rosters.
  */
 export async function fetchStudentWorksScoped(params: {
   lmsClassId: string;
@@ -1347,6 +1464,9 @@ export async function fetchStudentWorksScoped(params: {
   fallbackClassStudentIds?: string[];
   requireTrustedRosterOnCap?: boolean;
   hasRemoteRoster?: boolean;
+  remoteRosterIds?: string[];
+  remoteRosterCount?: number;
+  localSyncedStudentCount?: number;
   expectedMinStudentCount?: number;
   knownVerifiedWorkIds?: string[];
   graphqlEndpoint?: string;
@@ -1364,10 +1484,26 @@ export async function fetchStudentWorksScoped(params: {
     }
   };
 
+  const assertKnownVerifiedWorkIdsPresent = (merged: any[]): void => {
+    const verifiedIdsToCheck = Array.from(
+      new Set((params.knownVerifiedWorkIds || []).map((id) => String(id || "").trim()).filter(Boolean))
+    );
+    if (verifiedIdsToCheck.length === 0) return;
+    const seenWorkIds = new Set(
+      merged.map((w: any) => String(w?.id ?? w?._id ?? "").trim()).filter(Boolean)
+    );
+    const missingVerified = verifiedIdsToCheck.filter((id) => !seenWorkIds.has(id));
+    if (missingVerified.length > 0) {
+      throw new LmsWriteStrictError(
+        `[Read-after-Write] Không tìm thấy ${missingVerified.length} mã bài SPCK đã từng xác minh trong kết quả đọc từ LMS. Đã dừng thao tác để tránh bỏ sót hoặc xóa nhầm lịch sử cục bộ.`
+      );
+    }
+  };
+
   const runScopedQuery = async (scope: {
     classSessionId?: string;
     studentId?: string;
-  }): Promise<any[]> => {
+  }): Promise<{ list: any[]; total?: number }> => {
     ensureQueueNotStopped();
     const variables: Record<string, string> = { classId: cleanClassId };
     if (scope.classSessionId) variables.classSessionId = scope.classSessionId;
@@ -1380,22 +1516,41 @@ export async function fetchStudentWorksScoped(params: {
       graphqlEndpoint: params.graphqlEndpoint,
       authTokenOverride: params.authTokenOverride,
     });
-    const list = data?.findAllStudentWorks?.data;
+    const conn = data?.findAllStudentWorks;
+    const list = conn?.data;
     if (!Array.isArray(list)) {
       throw new Error(
         "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ (không phải mảng)."
       );
     }
-    return list;
+    const rawTotal = conn?.pagination?.total ?? conn?.total;
+    const parsedTotal =
+      typeof rawTotal === "number" && Number.isInteger(rawTotal) && rawTotal >= 0
+        ? rawTotal
+        : undefined;
+    return { list, total: parsedTotal };
+  };
+
+  const fetchSingleStudentComplete = async (sid: string): Promise<any[][]> => {
+    // A1: Always query WITHOUT classSessionId first so works missing classSessionId
+    // (or having conflicting classSessionId/classSessionNumber) are NEVER hidden by the server!
+    // Never narrow to classSessionId when unscoped hits >= 20 because missing-classSessionId works could sit past #20.
+    const unscopedRes = await runScopedQuery({ studentId: sid });
+    assertLeafNotTruncated(unscopedRes.list, `studentId=${sid}`);
+    const out: any[][] = [unscopedRes.list];
+    if (cleanSlotId) {
+      const slotRes = await runScopedQuery({ classSessionId: cleanSlotId, studentId: sid });
+      assertLeafNotTruncated(slotRes.list, `slotId=${cleanSlotId},studentId=${sid}`);
+      out.push(slotRes.list);
+    }
+    return out;
   };
 
   if (cleanStudentId) {
-    const raw = await runScopedQuery({
-      ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
-      studentId: cleanStudentId,
-    });
-    assertLeafNotTruncated(raw, `studentId=${cleanStudentId}`);
-    return mergeDedupeStudentWorksById([raw]);
+    const chunks = await fetchSingleStudentComplete(cleanStudentId);
+    const merged = mergeDedupeStudentWorksById(chunks);
+    assertKnownVerifiedWorkIdsPresent(merged);
+    return merged;
   }
 
   const explicitTargets = Array.from(
@@ -1404,21 +1559,22 @@ export async function fetchStudentWorksScoped(params: {
   if (explicitTargets.length > 0) {
     const chunks: any[][] = [];
     for (const sid of explicitTargets) {
-      const raw = await runScopedQuery({
-        ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
-        studentId: sid,
-      });
-      assertLeafNotTruncated(raw, `studentId=${sid}`);
-      chunks.push(raw);
+      const stuChunks = await fetchSingleStudentComplete(sid);
+      chunks.push(...stuChunks);
     }
-    return mergeDedupeStudentWorksById(chunks);
+    const merged = mergeDedupeStudentWorksById(chunks);
+    assertKnownVerifiedWorkIdsPresent(merged);
+    return merged;
   }
 
-  const initialRaw = await runScopedQuery({
-    ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
-  });
+  // Whole-session mode: query class-wide WITHOUT classSessionId first (A1) so missing-classSessionId
+  // works and session conflicts are ALWAYS visible when total class works < 20!
+  const initialRes = await runScopedQuery({});
+  const initialRaw = initialRes.list;
   if (initialRaw.length < LMS_STUDENT_WORKS_HARD_CAP) {
-    return mergeDedupeStudentWorksById([initialRaw]);
+    const merged = mergeDedupeStudentWorksById([initialRaw]);
+    assertKnownVerifiedWorkIdsPresent(merged);
+    return merged;
   }
 
   const fallbackStudents = Array.from(
@@ -1438,13 +1594,28 @@ export async function fetchStudentWorksScoped(params: {
   }
 
   const fallbackStudentSet = new Set(fallbackStudents);
-  if (
+  const remoteRosterIds = Array.from(
+    new Set((params.remoteRosterIds || []).map((s) => String(s || "").trim()).filter(Boolean))
+  );
+  const allRemoteAreHex24 =
+    remoteRosterIds.length > 0 &&
+    remoteRosterIds.every((id) => /^[a-f0-9]{24}$/i.test(id));
+  const countableFallbackStudentCount = allRemoteAreHex24
+    ? fallbackStudents.filter((id) => /^[a-f0-9]{24}$/i.test(id)).length
+    : fallbackStudentSet.size;
+  const expectedMinStudentCount =
     typeof params.expectedMinStudentCount === "number" &&
-    Number.isFinite(params.expectedMinStudentCount) &&
-    params.expectedMinStudentCount > fallbackStudentSet.size
+    Number.isInteger(params.expectedMinStudentCount) &&
+    params.expectedMinStudentCount > 0
+      ? params.expectedMinStudentCount
+      : undefined;
+
+  if (
+    expectedMinStudentCount !== undefined &&
+    expectedMinStudentCount > countableFallbackStudentCount
   ) {
     throw new LmsWriteStrictError(
-      `[Read-after-Write] Danh sách học viên thu thập được (${fallbackStudentSet.size}) ít hơn sĩ số lớp trên LMS (${params.expectedMinStudentCount}) khi phản hồi chạm trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi. Đã dừng để tránh xóa sót.`
+      `[Read-after-Write] Danh sách học viên thu thập được (${countableFallbackStudentCount}) ít hơn sĩ số lớp trên LMS (${expectedMinStudentCount}) khi phản hồi chạm trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi. Đã dừng để tránh xóa sót.`
     );
   }
 
@@ -1460,32 +1631,42 @@ export async function fetchStudentWorksScoped(params: {
     );
   }
 
+  const serverWorksTotal = initialRes.total;
+  if (serverWorksTotal !== undefined && serverWorksTotal < initialRaw.length) {
+    throw new LmsWriteStrictError(
+      `[Read-after-Write] Tổng số bản ghi SPCK từ LMS (${serverWorksTotal}) nhỏ hơn số bản ghi đã nhận (${initialRaw.length}). Phản hồi không nhất quán nên đã dừng để bảo vệ dữ liệu.`
+    );
+  }
+
+  // A2 Strict Fail-Closed Policy: When whole-session delete hits the 20-item hard cap,
+  // NEVER infer roster completeness from local SQLite counts alone. Proceed ONLY when LMS
+  // supplies an authoritative independent completeness count (`pagination.total`/`total` OR
+  // class `numberOfStudents`/`totalStudents`/`studentsCount`).
+  if (
+    params.requireTrustedRosterOnCap &&
+    serverWorksTotal === undefined &&
+    expectedMinStudentCount === undefined
+  ) {
+    throw new LmsWriteStrictError(
+      `[Read-after-Write] Danh sách SPCK trên LMS chạm trần cứng ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi nhưng LMS không cung cấp tổng số bản ghi độc lập (pagination.total/total) hay sĩ số lớp (numberOfStudents), nên không thể chứng minh danh sách lớp đầy đủ cho thao tác xóa cả buổi. Đã dừng trước lệnh xóa đầu tiên — vui lòng chọn xóa đích danh từng học viên.`
+    );
+  }
+
   const chunks: any[][] = [initialRaw];
   for (const sid of fallbackStudents) {
-    const raw = await runScopedQuery({
-      ...(cleanSlotId ? { classSessionId: cleanSlotId } : {}),
-      studentId: sid,
-    });
-    assertLeafNotTruncated(raw, `studentId=${sid}`);
-    chunks.push(raw);
+    const rawRes = await runScopedQuery({ studentId: sid });
+    assertLeafNotTruncated(rawRes.list, `studentId=${sid}`);
+    chunks.push(rawRes.list);
   }
   const merged = mergeDedupeStudentWorksById(chunks);
 
-  const verifiedIdsToCheck = Array.from(
-    new Set((params.knownVerifiedWorkIds || []).map((id) => String(id || "").trim()).filter(Boolean))
-  );
-  if (verifiedIdsToCheck.length > 0) {
-    const seenWorkIds = new Set(
-      merged.map((w: any) => String(w?.id ?? w?._id ?? "").trim()).filter(Boolean)
+  if (serverWorksTotal !== undefined && merged.length !== serverWorksTotal) {
+    throw new LmsWriteStrictError(
+      `[Read-after-Write] Thu thập được ${merged.length}/${serverWorksTotal} bản ghi SPCK từ LMS khi vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (không khớp tổng số bản ghi độc lập từ LMS). Đã dừng để tránh xóa sót.`
     );
-    const missingVerified = verifiedIdsToCheck.filter((id) => !seenWorkIds.has(id));
-    if (missingVerified.length > 0) {
-      throw new LmsWriteStrictError(
-        `[Read-after-Write] Không tìm thấy ${missingVerified.length} mã bài SPCK đã từng xác minh trong kết quả quét vượt trần ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi. Danh sách lớp có thể thiếu học viên nên đã dừng để tránh xóa sót.`
-      );
-    }
   }
 
+  assertKnownVerifiedWorkIdsPresent(merged);
   return merged;
 }
 
@@ -2199,11 +2380,18 @@ export async function upsertClassSpckViaApi(options: {
       // Mandatory post-fetch CAS check immediately after awaiting fetchStudentWorksScoped (closes P1.2 race window)
       assertStillApprovedForWrite("trong lúc chờ đọc danh sách bài trên LMS");
 
+      assertNoSpckSessionWorkConflicts({
+        works: scopedInitialWorks,
+        targetSessionNumber,
+        slotId,
+        targetStudentIds: new Set([lmsStudentId]),
+      });
+
       const activeForStudentSession = scopedInitialWorks
         .filter(
           (w: any) =>
             String(w?.studentId || "").trim() === lmsStudentId &&
-            String(w?.classSessionId || "").trim() === slotId &&
+            doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
             !isLmsStudentWorkDeleted(w)
         )
         .sort((a: any, b: any) => Number(a?.displayOrder ?? 0) - Number(b?.displayOrder ?? 0));
@@ -2213,6 +2401,7 @@ export async function upsertClassSpckViaApi(options: {
       const alreadyMatchesSingleWork =
         Boolean(primaryWork) &&
         duplicateWorks.length === 0 &&
+        String(primaryWork?.classSessionId || "").trim() === slotId &&
         isLatestDataEquivalent(normalizeLatestDataForCompare(primaryWork?.latestData), expectedNorm);
 
       if (alreadyMatchesSingleWork) {
@@ -2239,6 +2428,8 @@ export async function upsertClassSpckViaApi(options: {
           operationName: "UpdateStudentWork",
           graphqlEndpoint: options.graphqlEndpoint,
           authTokenOverride: options.authTokenOverride,
+          beforeDispatch: () =>
+            assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (UpdateStudentWork)"),
         });
         anyMutationDispatched = true;
         for (const dup of duplicateWorks) {
@@ -2250,6 +2441,10 @@ export async function upsertClassSpckViaApi(options: {
               operationName: "DeleteStudentWork",
               graphqlEndpoint: options.graphqlEndpoint,
               authTokenOverride: options.authTokenOverride,
+              beforeDispatch: () =>
+                assertStillApprovedForWrite(
+                  "ngay trước khi phát yêu cầu HTTP (DeleteStudentWork)"
+                ),
             });
           }
         }
@@ -2272,11 +2467,13 @@ export async function upsertClassSpckViaApi(options: {
           operationName: "CreateStudentWork",
           graphqlEndpoint: options.graphqlEndpoint,
           authTokenOverride: options.authTokenOverride,
+          beforeDispatch: () =>
+            assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (CreateStudentWork)"),
         });
         anyMutationDispatched = true;
       }
 
-      // Mandatory Read-after-Write GraphQL Verification (scoped to exact student + session)
+      // Mandatory Read-after-Write GraphQL Verification (includes unscoped student check + conflict detection)
       const scopedVerifyWorks = await fetchStudentWorksScoped({
         lmsClassId,
         slotId,
@@ -2284,10 +2481,16 @@ export async function upsertClassSpckViaApi(options: {
         graphqlEndpoint: options.graphqlEndpoint,
         authTokenOverride: options.authTokenOverride,
       });
+      assertNoSpckSessionWorkConflicts({
+        works: scopedVerifyWorks,
+        targetSessionNumber,
+        slotId,
+        targetStudentIds: new Set([lmsStudentId]),
+      });
       const verifiedWorks = scopedVerifyWorks.filter(
         (w: any) =>
           String(w?.studentId || "").trim() === lmsStudentId &&
-          String(w?.classSessionId || "").trim() === slotId &&
+          doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
           !isLmsStudentWorkDeleted(w)
       );
 
@@ -2345,7 +2548,8 @@ export async function upsertClassSpckViaApi(options: {
       }
       const errMsg = err instanceof Error ? err.message : String(err);
       const isIntegrityDriftError =
-        err instanceof LmsWriteStrictError && /\[Integrity Guard\]/i.test(err.message);
+        (err instanceof LmsWriteStrictError || (err as any)?.isStrictWriteError === true) &&
+        /\[Integrity Guard\]/i.test(errMsg);
       if (
         !isIntegrityDriftError &&
         resolveCurrentVerifiedRecord(
@@ -2451,6 +2655,7 @@ export async function clearSessionSpckViaApi(options: {
     targetSessionNumber,
     classDoc,
     slot,
+    filterStudentIds: requestedStudentIds.length > 0 ? requestedStudentIds : undefined,
   });
   const fallbackClassStudentIds = clearStudentContext.mergedFallbackStudentIds;
   const explicitTargetStudentIds = targetLmsStudentSet ? Array.from(targetLmsStudentSet) : undefined;
@@ -2462,16 +2667,24 @@ export async function clearSessionSpckViaApi(options: {
     fallbackClassStudentIds,
     requireTrustedRosterOnCap: !explicitTargetStudentIds,
     hasRemoteRoster: clearStudentContext.hasRemoteRoster,
+    remoteRosterIds: clearStudentContext.remoteRosterIds,
+    remoteRosterCount: clearStudentContext.remoteRosterIds.length,
+    localSyncedStudentCount: clearStudentContext.localSyncedStudentCount,
     expectedMinStudentCount: clearStudentContext.expectedMinStudentCount,
-    knownVerifiedWorkIds: !explicitTargetStudentIds
-      ? clearStudentContext.knownVerifiedWorkIds
-      : undefined,
+    knownVerifiedWorkIds: clearStudentContext.knownVerifiedWorkIds,
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
 
+  assertNoSpckSessionWorkConflicts({
+    works: scopedWorksBeforeDelete,
+    targetSessionNumber,
+    slotId,
+    targetStudentIds: targetLmsStudentSet,
+  });
+
   const toDelete = scopedWorksBeforeDelete.filter((w: any) => {
-    if (String(w?.classSessionId || "").trim() !== slotId) return false;
+    if (!doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId)) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
       return false;
@@ -2489,8 +2702,7 @@ export async function clearSessionSpckViaApi(options: {
     });
   }
 
-  // Read-after-Write GraphQL check: 0 active works remaining on slotId for target scope
-  // (scoped by studentId or adaptive >=20 fan-out so soft-deleted rows never push active works past item #20)
+  // Read-after-Write GraphQL check: 0 active works remaining on target session for target scope
   const scopedWorksAfterDelete = await fetchStudentWorksScoped({
     lmsClassId,
     slotId,
@@ -2498,12 +2710,21 @@ export async function clearSessionSpckViaApi(options: {
     fallbackClassStudentIds,
     requireTrustedRosterOnCap: !explicitTargetStudentIds,
     hasRemoteRoster: clearStudentContext.hasRemoteRoster,
+    remoteRosterIds: clearStudentContext.remoteRosterIds,
+    remoteRosterCount: clearStudentContext.remoteRosterIds.length,
+    localSyncedStudentCount: clearStudentContext.localSyncedStudentCount,
     expectedMinStudentCount: clearStudentContext.expectedMinStudentCount,
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
+  assertNoSpckSessionWorkConflicts({
+    works: scopedWorksAfterDelete,
+    targetSessionNumber,
+    slotId,
+    targetStudentIds: targetLmsStudentSet,
+  });
   const remaining = scopedWorksAfterDelete.filter((w: any) => {
-    if (String(w?.classSessionId || "").trim() !== slotId) return false;
+    if (!doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId)) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
       return false;

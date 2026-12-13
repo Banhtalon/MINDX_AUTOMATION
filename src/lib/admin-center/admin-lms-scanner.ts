@@ -4297,71 +4297,12 @@ export async function fetchSingleLmsClassGqlInAdminSession(
           } else if (firstWorks.raw.length < HARD_CAP) {
             studentWorks = mergeDedupeWorks([firstWorks.raw]);
           } else {
-            // Bypass MindX LMS 20-item hard cap via official slot.index (12/13/14) + student IDs
+            // A8: Always fan out across allStuIds WITHOUT classSessionId when class-wide query
+            // hits the 20-item hard cap so works missing classSessionId (e.g. classSessionId: ""
+            // with classSessionNumber: 14) are NEVER hidden even when all 3 slot IDs exist.
             const clsSlots: any[] = Array.isArray(resolvedClsPayload?.slots)
               ? resolvedClsPayload.slots
               : [];
-            const parseSlotIdx = (sl: any): number | null => {
-              if (!sl || sl.index === null || sl.index === undefined || sl.index === "") {
-                return null;
-              }
-              const n = Number(sl.index);
-              return Number.isInteger(n) && n >= 0 ? n : null;
-            };
-            const slotIndices: number[] = [];
-            for (const s of clsSlots) {
-              const idx = parseSlotIdx(s);
-              if (idx !== null) slotIndices.push(idx);
-            }
-            const hasZeroIdx = slotIndices.includes(0);
-            const maxSlotIdx = slotIndices.length > 0 ? Math.max(...slotIndices) : -1;
-            const minSlotIdx = slotIndices.length > 0 ? Math.min(...slotIndices) : -1;
-            let isOneBasedIdx = false;
-            if (slotIndices.length > 0 && !hasZeroIdx) {
-              if (maxSlotIdx === 14) {
-                isOneBasedIdx = true;
-              } else if (minSlotIdx === 1) {
-                if (maxSlotIdx === clsSlots.length) {
-                  isOneBasedIdx = true;
-                } else {
-                  let zeroPosMatches = 0;
-                  let onePosMatches = 0;
-                  for (let i = 0; i < clsSlots.length; i++) {
-                    const idx = parseSlotIdx(clsSlots[i]);
-                    if (idx === i) zeroPosMatches++;
-                    if (idx === i + 1) onePosMatches++;
-                  }
-                  if (onePosMatches > zeroPosMatches) isOneBasedIdx = true;
-                }
-              }
-            }
-            const resolveSpckSlot = (sn: number): any | null => {
-              const targetIdx = isOneBasedIdx ? sn : sn - 1;
-              const byIdx = clsSlots.find((s: any) => parseSlotIdx(s) === targetIdx);
-              if (byIdx) return byIdx;
-              const pos = sn - 1;
-              if (pos >= 0 && pos < clsSlots.length) {
-                const cand = clsSlots[pos];
-                const candIdx = parseSlotIdx(cand);
-                if (candIdx === null || candIdx === targetIdx) return cand;
-              }
-              return null;
-            };
-
-            const spckSlotSet = new Set<string>();
-            let missingAnySpckSlot = false;
-            for (const sn of [12, 13, 14]) {
-              const slotObj = resolveSpckSlot(sn);
-              const sid = String(slotObj?._id || slotObj?.id || "").trim();
-              if (sid) {
-                spckSlotSet.add(sid);
-              } else {
-                missingAnySpckSlot = true;
-              }
-            }
-            const spckSlotIds = Array.from(spckSlotSet);
-            const sessionScopeIncomplete = missingAnySpckSlot || spckSlotIds.length < 3;
-
             const stuIdSet = new Set<string>();
             for (const entry of resolvedClsPayload?.students || []) {
               const sid = String(entry?.student?.id || entry?.studentId || entry?.id || "").trim();
@@ -4376,70 +4317,9 @@ export async function fetchSingleLmsClassGqlInAdminSession(
             const allStuIds = Array.from(stuIdSet);
 
             const collectedChunks: any[][] = [firstWorks.raw];
-            if (spckSlotIds.length === 0 && allStuIds.length === 0) {
+            if (allStuIds.length === 0) {
               worksErr = TRUNCATED_ERR;
-            } else if (spckSlotIds.length > 0) {
-              if (sessionScopeIncomplete && allStuIds.length === 0) {
-                worksErr = TRUNCATED_ERR;
-              } else {
-                const overflowSlots: string[] = [];
-                for (const slotId of spckSlotIds) {
-                  const slotRes = await runWorksOnce({
-                    classId: lmsId,
-                    classSessionId: slotId,
-                  });
-                  if (slotRes.err || !slotRes.raw) {
-                    worksErr = slotRes.err;
-                    break;
-                  }
-                  collectedChunks.push(slotRes.raw);
-                  if (slotRes.raw.length >= HARD_CAP) {
-                    overflowSlots.push(slotId);
-                  }
-                }
-                if (!worksErr && sessionScopeIncomplete) {
-                  for (const stuId of allStuIds) {
-                    const stuRes = await runWorksOnce({
-                      classId: lmsId,
-                      studentId: stuId,
-                    });
-                    if (stuRes.err || !stuRes.raw) {
-                      worksErr = stuRes.err;
-                      break;
-                    }
-                    if (stuRes.raw.length >= HARD_CAP) {
-                      worksErr = TRUNCATED_ERR;
-                      break;
-                    }
-                    collectedChunks.push(stuRes.raw);
-                  }
-                } else if (!worksErr && overflowSlots.length > 0) {
-                  if (allStuIds.length === 0) {
-                    worksErr = TRUNCATED_ERR;
-                  } else {
-                    for (const slotId of overflowSlots) {
-                      for (const stuId of allStuIds) {
-                        const stuRes = await runWorksOnce({
-                          classId: lmsId,
-                          classSessionId: slotId,
-                          studentId: stuId,
-                        });
-                        if (stuRes.err || !stuRes.raw) {
-                          worksErr = stuRes.err;
-                          break;
-                        }
-                        if (stuRes.raw.length >= HARD_CAP) {
-                          worksErr = TRUNCATED_ERR;
-                          break;
-                        }
-                        collectedChunks.push(stuRes.raw);
-                      }
-                      if (worksErr) break;
-                    }
-                  }
-                }
-              }
-            } else if (allStuIds.length > 0) {
+            } else {
               for (const stuId of allStuIds) {
                 const stuRes = await runWorksOnce({
                   classId: lmsId,
@@ -6712,38 +6592,9 @@ export async function scanAdminCenterClasses(options?: {
                           } else if (firstWorks.raw.length < HARD_CAP) {
                             studentWorks = mergeDedupeWorks([firstWorks.raw]);
                           } else {
-                            const resolveSpckSlot = (sn: number): any | null => {
-                              const targetIdx = isOneBasedIdx ? sn : sn - 1;
-                              const byIdx = slotsArr.find(
-                                (s: any) => parseSlotIdx(s) === targetIdx
-                              );
-                              if (byIdx) return byIdx;
-                              const pos = sn - 1;
-                              if (pos >= 0 && pos < slotsArr.length) {
-                                const cand = slotsArr[pos];
-                                const candIdx = parseSlotIdx(cand);
-                                if (candIdx === null || candIdx === targetIdx) {
-                                  return cand;
-                                }
-                              }
-                              return null;
-                            };
-
-                            const spckSlotSet = new Set<string>();
-                            let missingAnySpckSlot = false;
-                            for (const sn of [12, 13, 14]) {
-                              const slotObj = resolveSpckSlot(sn);
-                              const sid = String(slotObj?._id || slotObj?.id || "").trim();
-                              if (sid) {
-                                spckSlotSet.add(sid);
-                              } else {
-                                missingAnySpckSlot = true;
-                              }
-                            }
-                            const spckSlotIds = Array.from(spckSlotSet);
-                            const sessionScopeIncomplete =
-                              missingAnySpckSlot || spckSlotIds.length < 3;
-
+                            // A8: Always fan out across allStuIds WITHOUT classSessionId when class-wide query
+                            // hits the 20-item hard cap so works missing classSessionId (e.g. classSessionId: ""
+                            // with classSessionNumber: 14) are NEVER hidden even when all 3 slot IDs exist.
                             const stuIdSet = new Set<string>();
                             for (const entry of clsPayload?.students || []) {
                               const sid = String(
@@ -6760,70 +6611,9 @@ export async function scanAdminCenterClasses(options?: {
                             const allStuIds = Array.from(stuIdSet);
 
                             const collectedChunks: any[][] = [firstWorks.raw];
-                            if (spckSlotIds.length === 0 && allStuIds.length === 0) {
+                            if (allStuIds.length === 0) {
                               worksError = TRUNCATED_ERR;
-                            } else if (spckSlotIds.length > 0) {
-                              if (sessionScopeIncomplete && allStuIds.length === 0) {
-                                worksError = TRUNCATED_ERR;
-                              } else {
-                                const overflowSlots: string[] = [];
-                                for (const slotId of spckSlotIds) {
-                                  const slotRes = await runWorksOnce({
-                                    classId: lmsId,
-                                    classSessionId: slotId,
-                                  });
-                                  if (slotRes.err || !slotRes.raw) {
-                                    worksError = slotRes.err;
-                                    break;
-                                  }
-                                  collectedChunks.push(slotRes.raw);
-                                  if (slotRes.raw.length >= HARD_CAP) {
-                                    overflowSlots.push(slotId);
-                                  }
-                                }
-                                if (!worksError && sessionScopeIncomplete) {
-                                  for (const stuId of allStuIds) {
-                                    const stuRes = await runWorksOnce({
-                                      classId: lmsId,
-                                      studentId: stuId,
-                                    });
-                                    if (stuRes.err || !stuRes.raw) {
-                                      worksError = stuRes.err;
-                                      break;
-                                    }
-                                    if (stuRes.raw.length >= HARD_CAP) {
-                                      worksError = TRUNCATED_ERR;
-                                      break;
-                                    }
-                                    collectedChunks.push(stuRes.raw);
-                                  }
-                                } else if (!worksError && overflowSlots.length > 0) {
-                                  if (allStuIds.length === 0) {
-                                    worksError = TRUNCATED_ERR;
-                                  } else {
-                                    for (const slotId of overflowSlots) {
-                                      for (const stuId of allStuIds) {
-                                        const stuRes = await runWorksOnce({
-                                          classId: lmsId,
-                                          classSessionId: slotId,
-                                          studentId: stuId,
-                                        });
-                                        if (stuRes.err || !stuRes.raw) {
-                                          worksError = stuRes.err;
-                                          break;
-                                        }
-                                        if (stuRes.raw.length >= HARD_CAP) {
-                                          worksError = TRUNCATED_ERR;
-                                          break;
-                                        }
-                                        collectedChunks.push(stuRes.raw);
-                                      }
-                                      if (worksError) break;
-                                    }
-                                  }
-                                }
-                              }
-                            } else if (allStuIds.length > 0) {
+                            } else {
                               for (const stuId of allStuIds) {
                                 const stuRes = await runWorksOnce({
                                   classId: lmsId,

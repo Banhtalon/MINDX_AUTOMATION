@@ -133,9 +133,14 @@ async function main() {
     const { GoogleGenerativeAI } = await import("@google/generative-ai");
 
     const {
+      normalizeSpckFolderPath,
       getSpckRowIdentityKey,
+      getSpckRowRenderKeys,
       getSpckRowCacheKey,
       isSameSpckRow,
+      findDuplicateAssignedFolderPaths,
+      hasUnresolvedFolderConflict,
+      getRowReadinessSummary,
       updateSpckRowInList,
       selectSpckRowsForAiGeneration,
       mergeSpckServerRecordSafely,
@@ -227,7 +232,20 @@ async function main() {
 
       assert.equal(getSpckRowIdentityKey(rowA), "student:STU_A");
       assert.equal(getSpckRowIdentityKey(rowB), "student:STU_B");
-      assert.equal(getSpckRowIdentityKey(rowC), `folder:${folderCPath}`);
+      assert.equal(
+        getSpckRowIdentityKey(rowC),
+        "student:STU_C",
+        "[A6] Dòng đã gán học viên phải định danh ưu tiên theo student:<id> (không bao giờ theo folderPath)!"
+      );
+      assert.equal(
+        getSpckRowIdentityKey({
+          folderPath: folderCPath,
+          assignedStudentId: "",
+          folderName: "Folder_C",
+        }),
+        `folder:${folderCPath}`,
+        "[A6] Chỉ dòng chưa gán học viên mới định danh theo folder:<path>!"
+      );
       assert.equal(
         getSpckRowIdentityKey({
           folderPath: "   ",
@@ -235,7 +253,7 @@ async function main() {
           folderName: "WS",
         }),
         "student:STU_WS",
-        "[G2] folderPath chỉ có khoảng trắng phải fallback sang student:<id>!"
+        "[G2] folderPath chỉ có khoảng trắng phải dùng student:<id>!"
       );
       assert.equal(
         getSpckRowIdentityKey({ folderPath: "", assignedStudentId: "", folderName: "Unnamed" }),
@@ -243,15 +261,15 @@ async function main() {
       );
       assert.equal(
         getSpckRowCacheKey("vt-c4k-v3923", 14, rowA),
-        "VT-C4K-V3923::S14::STU_A"
+        "VT-C4K-V3923::S14::student:STU_A"
       );
       assert.equal(
         getSpckRowCacheKey("vt-c4k-v3923", 14, rowB),
-        "VT-C4K-V3923::S14::STU_B"
+        "VT-C4K-V3923::S14::student:STU_B"
       );
       assert.equal(
         getSpckRowCacheKey("vt-c4k-v3923", 14, rowC),
-        `VT-C4K-V3923::S14::${folderCPath}`
+        "VT-C4K-V3923::S14::student:STU_C"
       );
 
       assert.equal(isSameSpckRow(rowA, rowB), false, "[G2] Hai HV không có thư mục không bao giờ được trùng!");
@@ -263,8 +281,8 @@ async function main() {
       );
       assert.equal(
         isSameSpckRow(rowC, { ...rowC, assignedStudentId: "STU_REASSIGNED" }),
-        true,
-        "[G2] Dòng có thư mục thật vẫn phải khớp chính nó sau khi đổi assignedStudentId!"
+        false,
+        "[A6] Hai học viên khác nhau cùng trỏ 1 folderPath tuyệt đối không được coi là cùng 1 dòng!"
       );
       assert.equal(
         isSameSpckRow(
@@ -273,6 +291,84 @@ async function main() {
         ),
         false,
         "[G2] Hai dòng trống hoàn toàn (khác tham chiếu) không được tự khớp nhau!"
+      );
+
+      // [A6-PURE] Duplicate non-empty folderPath between STU_A and STU_B:
+      // Editing A MUST mutate ONLY A; AI targeting A MUST select ONLY A!
+      const bothSharedFolder = [
+        { ...rowA, folderPath: folderCPath },
+        { ...rowB, folderPath: folderCPath },
+      ];
+      assert.equal(
+        isSameSpckRow(bothSharedFolder[0], bothSharedFolder[1]),
+        false,
+        "[A6] STU_A và STU_B cùng trỏ folderCPath phải là 2 dòng tách biệt!"
+      );
+      const editedOnlyA = updateSpckRowInList(
+        bothSharedFolder,
+        bothSharedFolder[0],
+        (r) => ({ ...r, teacherComment: "Only A" })
+      );
+      assert.deepEqual(
+        editedOnlyA.map((r) => [r.assignedStudentId, r.teacherComment]),
+        [
+          ["STU_A", "Only A"],
+          ["STU_B", "Nhận xét của B"],
+        ],
+        "[A6 PROBE edit] Sửa A khi A và B trùng thư mục chỉ được thay đổi A, giữ nguyên B!"
+      );
+      assert.deepEqual(
+        selectSpckRowsForAiGeneration(bothSharedFolder, [folderCPath], {
+          targetRowKeys: [getSpckRowIdentityKey(bothSharedFolder[0])],
+          targetStudentIds: ["STU_A"],
+        }).map((r) => r.assignedStudentId),
+        ["STU_A"],
+        "[A6 PROBE ai] Chọn AI cho A khi A và B trùng thư mục chỉ được chọn đúng ['STU_A']!"
+      );
+      assert.deepEqual(
+        selectSpckRowsForAiGeneration(bothSharedFolder, [folderCPath], {
+          targetRowKeys: [`folder:${folderCPath}`],
+          targetStudentIds: ["STU_A"],
+        }).map((r) => r.assignedStudentId),
+        ["STU_A"],
+        "[A6] Ngay cả khi targetRowKeys truyền folder:<path>, targetStudentIds=['STU_A'] vẫn khóa chặt chỉ chọn ['STU_A']!"
+      );
+      assert.deepEqual(
+        selectSpckRowsForAiGeneration(bothSharedFolder, [folderCPath], {
+          targetStudentIds: ["STU_A"],
+        }).map((r) => r.assignedStudentId),
+        ["STU_A"],
+        "[A6] targetStudentIds luôn chặn rò rỉ dòng trùng thư mục từ legacy targetFolderPaths!"
+      );
+
+      // [A6-PURE] Duplicate-folder conflict detection (including case + trailing slash normalization)
+      const sharedMixedSlash = [
+        { ...rowA, folderPath: folderCPath },
+        { ...rowB, folderPath: `${folderCPath.toUpperCase()}\\` },
+      ];
+      const dupMapA6 = findDuplicateAssignedFolderPaths(sharedMixedSlash);
+      assert.equal(dupMapA6.size, 1, "[A6] Phải phát hiện trùng thư mục bất kể hoa/thường và dấu gạch chéo cuối!");
+      assert.deepEqual(
+        dupMapA6.get(normalizeSpckFolderPath(folderCPath)),
+        ["STU_A", "STU_B"]
+      );
+      assert.equal(hasUnresolvedFolderConflict(sharedMixedSlash[0], sharedMixedSlash), true);
+      assert.equal(hasUnresolvedFolderConflict(sharedMixedSlash[1], sharedMixedSlash), true);
+      assert.equal(
+        hasUnresolvedFolderConflict(rowA, [rowA, rowB]),
+        false,
+        "[A6] Hai học viên có folderPath rỗng không bị gắn nhầm lỗi trùng thư mục!"
+      );
+      const readinessDup = getRowReadinessSummary(
+        bothSharedFolder[0],
+        new Set(),
+        "VT-C4K-V3923",
+        findDuplicateAssignedFolderPaths(bothSharedFolder)
+      );
+      assert.equal(readinessDup.ready, false, "[A6] Dòng trùng thư mục không được tính là sẵn sàng nộp!");
+      assert.ok(
+        readinessDup.missingItems.some((m) => /trùng thư mục/i.test(m)),
+        "[A6] Phải ghi rõ lý do thiếu là trùng thư mục SPCK!"
       );
 
       // Canonical row updater: toggle tag on A leaves B 100% intact ([A, B] -> [A, B], NEVER [A, A])
@@ -291,16 +387,29 @@ async function main() {
       assert.equal(updatedRows[1].teacherComment, "Nhận xét của B");
       assert.equal(updatedRows[1].isDirty, false);
 
-      // Reassigning student on non-empty folder row updates ONLY rowC
+      // Reassigning student on non-empty folder row updates ONLY rowC (even if STU_D already exists on another folder!)
+      const folderDPath = path.join(tempSpckRoot, "Folder_D");
+      const rowDExisting = makeRow({
+        folderName: "Folder_D",
+        folderPath: folderDPath,
+        assignedStudentId: "STU_D",
+        projectTitle: "Game gốc của D",
+      });
       const reassignedList = updateSpckRowInList(
-        [rowA, rowB, rowC],
+        [rowA, rowB, rowC, rowDExisting],
         { ...rowC, assignedStudentId: "STU_D" },
-        (r) => ({ ...r, assignedStudentId: "STU_D" }),
+        (r) => ({ ...r, assignedStudentId: "STU_D", projectTitle: "Reassigned C->D" }),
         rowC
       );
       assert.deepEqual(
-        reassignedList.map((r) => r.assignedStudentId),
-        ["STU_A", "STU_B", "STU_D"]
+        reassignedList.map((r) => [r.assignedStudentId, r.projectTitle]),
+        [
+          ["STU_A", "Game của A"],
+          ["STU_B", "Game của B"],
+          ["STU_D", "Reassigned C->D"],
+          ["STU_D", "Game gốc của D"],
+        ],
+        "[A6] Gán lại STU_C -> STU_D trên folderC chỉ cập nhật đúng rowC qua fallbackTargetRow, không đụng rowDExisting!"
       );
 
       // AI targeting selector tests
@@ -359,6 +468,52 @@ async function main() {
       assert.ok(
         studentRowSrc.includes("targetRowKeys: [getSpckRowIdentityKey(row)]"),
         "[G2] StudentRow.tsx phải truyền targetRowKeys: [getSpckRowIdentityKey(row)] khi Thử lại AI!"
+      );
+      assert.ok(
+        studentRowSrc.includes("spck-dupe-folder-warning-") &&
+          studentRowSrc.includes("isDupeFolder"),
+        "[A6] StudentRow.tsx phải cảnh báo trùng thư mục SPCK và khóa nút AI/duyệt khi isDupeFolder=true!"
+      );
+
+      // [P1-F3] StudentTable React key uniqueness & static audit
+      const sharedRenderKeys = getSpckRowRenderKeys(bothSharedFolder);
+      assert.deepEqual(
+        sharedRenderKeys,
+        ["student:STU_A", "student:STU_B"],
+        "[P1-F3] Hai HV STU_A & STU_B dùng chung folderCPath phải có React key khác nhau (student:STU_A vs student:STU_B)!"
+      );
+      const dupStudentRenderKeys = getSpckRowRenderKeys([
+        makeRow({ folderPath: folderCPath, assignedStudentId: "STU_A" }),
+        makeRow({ folderPath: folderDPath, assignedStudentId: "STU_A" }),
+      ]);
+      assert.deepEqual(
+        dupStudentRenderKeys,
+        ["student:STU_A::0", "student:STU_A::1"],
+        "[P1-F3] Khi trùng assignedStudentId trên 2 thư mục, React key phải tách đuôi ::idx để không bao giờ trùng!"
+      );
+      const blankRenderKeys = getSpckRowRenderKeys([
+        { folderPath: "", assignedStudentId: "", folderName: "" },
+        { folderPath: "", assignedStudentId: "", folderName: "" },
+      ]);
+      assert.equal(
+        new Set(blankRenderKeys).size,
+        2,
+        "[P1-F3] Hai dòng rỗng hoàn toàn vẫn phải có React key duy nhất!"
+      );
+      const studentTableSrc = fs.readFileSync(
+        path.join(ROOT, "src/components/final-project/StudentTable.tsx"),
+        "utf8"
+      );
+      assert.equal(
+        /const\s+rowKey\s*=\s*row\.folderPath\s*\|\|\s*row\.assignedStudentId/.test(
+          studentTableSrc
+        ),
+        false,
+        "[P1-F3] StudentTable.tsx không được dùng `row.folderPath || row.assignedStudentId` làm React key nữa!"
+      );
+      assert.ok(
+        studentTableSrc.includes("getSpckRowRenderKeys(rows)"),
+        "[P1-F3] StudentTable.tsx phải dùng getSpckRowRenderKeys(rows) cho React key của <StudentRow>!"
       );
 
       console.log("   [PASS] [G2-PURE] đạt 100%.");
@@ -719,6 +874,8 @@ async function main() {
         `    rows, setRows,\n` +
         `    persistRowDraft,\n` +
         `    handleGenerateAiComments,\n` +
+        `    handleApproveAndUpload,\n` +
+        `    duplicateFolderPaths,\n` +
         `    workflow,\n` +
         `    latestKnownDraftVersionByRow,\n` +
         `  };\n` +
@@ -936,7 +1093,100 @@ async function main() {
           "[G2-VM] Gán lại HV C -> D trên dòng thư mục vẫn giữ nguyên HV A và HV B!"
         );
 
-        console.log("   [PASS] [G2-VM] đạt 100%.");
+        // 3f. [A6-VM] Two distinct students sharing the SAME non-empty folderPath on real page.tsx:
+        //  - persistRowDraft on A leaves B 100% intact
+        //  - duplicateFolderPaths detects the conflict
+        //  - handleGenerateAiComments blocks conflicting rows (0 API calls) while non-conflicting row D still runs!
+        //  - handleApproveAndUpload blocks conflicting rows (0 API calls)!
+        const sharedDirAB = path.join(tempSpckRoot, "V3923", "Shared_AB");
+        fs.mkdirSync(sharedDirAB, { recursive: true });
+        fs.writeFileSync(path.join(sharedDirAB, "app.py"), "print('shared')\n", "utf8");
+        p.setRows((prev: any[]) =>
+          prev.map((r) =>
+            r.assignedStudentId === sA || r.assignedStudentId === sB
+              ? { ...r, folderPath: sharedDirAB }
+              : r
+          )
+        );
+        p = renderSpck();
+        assert.equal(
+          p.duplicateFolderPaths.size,
+          1,
+          "[A6-VM] page.tsx duplicateFolderPaths phải phát hiện 1 thư mục bị dùng chung!"
+        );
+        const sharedRowA = p.rows.find((r: any) => r.assignedStudentId === sA);
+        const sharedRowBBefore = p.rows.find((r: any) => r.assignedStudentId === sB);
+        const saveSharedA = await p.persistRowDraft(sharedRowA, {
+          teacherComment: "Only A VM Comment",
+          isDirty: true,
+        });
+        assert.ok(saveSharedA && saveSharedA.ok);
+        p = renderSpck();
+        assert.equal(
+          p.rows.find((r: any) => r.assignedStudentId === sA).teacherComment,
+          "Only A VM Comment"
+        );
+        assert.equal(
+          p.rows.find((r: any) => r.assignedStudentId === sB).teacherComment,
+          sharedRowBBefore.teacherComment,
+          "[A6-VM] Sửa HV A khi A & B trùng folderPath tuyệt đối không được ghi đè HV B!"
+        );
+
+        networkLog.length = 0;
+        const blockedAiBatch = await p.handleGenerateAiComments(undefined, {
+          skipConfirm: true,
+        });
+        assert.equal(
+          blockedAiBatch?.bannerType,
+          "error",
+          "[A6-VM] Batch AI phải báo lỗi khi còn dòng trùng thư mục SPCK!"
+        );
+        assert.equal(
+          networkLog.filter((n) => n.path === "/api/spck/generate-ai").length,
+          0,
+          "[A6-VM] Batch AI trên dòng trùng thư mục phải bị chặn (0 request /api/spck/generate-ai)!"
+        );
+
+        // Single-row AI on non-conflicting student sD (own unique dirC) still succeeds cleanly!
+        networkLog.length = 0;
+        await p.handleGenerateAiComments(undefined, {
+          targetStudentIds: [sD],
+          allowOverwriteVerified: false,
+          skipConfirm: true,
+        });
+        const aiCallsD = networkLog.filter((n) => n.path === "/api/spck/generate-ai");
+        assert.equal(aiCallsD.length, 1);
+        assert.deepEqual(
+          aiCallsD[0].body.students.map((st: any) => st.studentId),
+          [sD],
+          "[A6-VM] Học viên không bị trùng thư mục (sD) vẫn chạy AI độc lập bình thường!"
+        );
+
+        // Approve & upload on conflicting students sA/sB MUST block with 0 API calls!
+        networkLog.length = 0;
+        const blockedApprove = await p.handleApproveAndUpload([sA, sB], true, 14);
+        assert.equal(
+          blockedApprove?.failedItems?.length,
+          2,
+          "[A6-VM] handleApproveAndUpload phải chặn cả sA và sB đang trùng thư mục!"
+        );
+        assert.equal(
+          networkLog.filter((n) => n.path === "/api/spck/save-draft" || n.path === "/api/spck/approve").length,
+          0,
+          "[A6-VM] handleApproveAndUpload bị chặn tuyệt đối không được bắn request save-draft/approve!"
+        );
+
+        // Restore sA/sB folderPath to "" before G4-E2E test below
+        p.setRows((prev: any[]) =>
+          prev.map((r) =>
+            r.assignedStudentId === sA || r.assignedStudentId === sB
+              ? { ...r, folderPath: "" }
+              : r
+          )
+        );
+        p = renderSpck();
+
+        console.log("   [PASS] [G2-VM + A6-VM] đạt 100%.");
 
         // =====================================================================
         // [4/4] [G4-E2E] Real HTTP 409 Conflict Preserved After Portal Poll & Drive Thumb Sync

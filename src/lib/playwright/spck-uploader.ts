@@ -797,6 +797,9 @@ export class SpckUploader {
 
         const knownStudentIdSet = new Set<string>();
         const locallyVerifiedStudentIdSet = new Set<string>();
+        const locallyVerifiedWorkIdSet = new Set<string>();
+        const requestedStudentFilterSet =
+          requestedStudentIds.length > 0 ? new Set(requestedStudentIds) : null;
         try {
           for (const s of studentRepo.findByClass(normalizedClassId, false)) {
             const sid = String(s.studentId || "").trim();
@@ -819,6 +822,13 @@ export class SpckUploader {
             ) {
               locallyVerifiedStudentIdSet.add(sid);
             }
+            if (
+              sessEntry?.lmsWorkId &&
+              (!requestedStudentFilterSet || (sid && requestedStudentFilterSet.has(sid)))
+            ) {
+              const wid = String(sessEntry.lmsWorkId).trim();
+              if (wid) locallyVerifiedWorkIdSet.add(wid);
+            }
           }
         } catch {}
         try {
@@ -840,18 +850,24 @@ export class SpckUploader {
             const sid = String(row?.studentId || "").trim();
             if (!sid) continue;
             knownStudentIdSet.add(sid);
-            if (
-              Number(row?.sessionNumber) === Number(targetSessionNumber) &&
-              (row.draftStatus === "VERIFIED" ||
+            if (Number(row?.sessionNumber) === Number(targetSessionNumber)) {
+              if (
+                row.draftStatus === "VERIFIED" ||
                 Boolean(row.lastVerifiedAt) ||
-                Boolean(row.lastVerifiedLmsWorkId))
-            ) {
-              locallyVerifiedStudentIdSet.add(sid);
+                Boolean(row.lastVerifiedLmsWorkId)
+              ) {
+                locallyVerifiedStudentIdSet.add(sid);
+              }
+              if (!requestedStudentFilterSet || requestedStudentFilterSet.has(sid)) {
+                const wid = String(row?.lastVerifiedLmsWorkId || "").trim();
+                if (wid) locallyVerifiedWorkIdSet.add(wid);
+              }
             }
           }
         } catch {}
         const knownClassStudentIds = Array.from(knownStudentIdSet);
         const locallyVerifiedStudentIds = Array.from(locallyVerifiedStudentIdSet);
+        const locallyVerifiedWorkIds = Array.from(locallyVerifiedWorkIdSet);
 
         const clearSummary = await page.evaluate(
           async ({
@@ -862,6 +878,7 @@ export class SpckUploader {
             requestedStudentList,
             knownStudentIds,
             locallyVerifiedStudentIds: verifiedStuIds,
+            locallyVerifiedWorkIds: knownVerifiedWorkIds,
             isCustomPage,
           }) => {
             const headers: Record<string, string> = {
@@ -1135,6 +1152,7 @@ export class SpckUploader {
 
             let cachedFallbackRoster: {
               studentIds: string[];
+              remoteRosterIds: string[];
               hasRemoteRoster: boolean;
               remoteRosterErrored: boolean;
               expectedMinStudentCount?: number;
@@ -1142,6 +1160,7 @@ export class SpckUploader {
             } | null = null;
             const resolveFallbackStudentIds = async (): Promise<{
               studentIds: string[];
+              remoteRosterIds: string[];
               hasRemoteRoster: boolean;
               remoteRosterErrored: boolean;
               expectedMinStudentCount?: number;
@@ -1163,11 +1182,12 @@ export class SpckUploader {
                 { id: lmsClassId }
               );
               const byIdHasErr = Array.isArray(byIdRes?.errors) && byIdRes.errors.length > 0;
-              let remoteClassObj: any = byIdRes?.data?.classesById || null;
+              const remoteClassObj: any = !byIdHasErr ? byIdRes?.data?.classesById || null : null;
               let remoteStudents: any = !byIdHasErr ? remoteClassObj?.students : undefined;
               let remoteSlots: any = !byIdHasErr ? remoteClassObj?.slots : undefined;
               let clsStuRes: any = null;
               let clsStuHasErr = false;
+              let altClassObj: any = null;
 
               if (!Array.isArray(remoteStudents) || remoteStudents.length === 0) {
                 clsStuRes = await gql(
@@ -1180,23 +1200,22 @@ export class SpckUploader {
                   { id: lmsClassId }
                 );
                 clsStuHasErr = Array.isArray(clsStuRes?.errors) && clsStuRes.errors.length > 0;
-                const altClassObj = clsStuRes?.data?.class || null;
+                altClassObj = !clsStuHasErr ? clsStuRes?.data?.class || null : null;
                 if (!clsStuHasErr && Array.isArray(altClassObj?.students)) {
                   remoteStudents = altClassObj.students;
-                  if (!remoteClassObj) remoteClassObj = altClassObj;
                 }
                 if (!Array.isArray(remoteSlots) && !clsStuHasErr && Array.isArray(altClassObj?.slots)) {
                   remoteSlots = altClassObj.slots;
                 }
               }
 
-              let remoteRosterCount = 0;
+              const remoteRosterIdSet = new Set<string>();
               if (Array.isArray(remoteStudents)) {
                 for (const entry of remoteStudents) {
                   const sid = String(entry?.student?.id || entry?.studentId || "").trim();
                   if (sid) {
                     idSet.add(sid);
-                    remoteRosterCount++;
+                    remoteRosterIdSet.add(sid);
                   }
                 }
               }
@@ -1215,6 +1234,9 @@ export class SpckUploader {
                 remoteClassObj?.numberOfStudents,
                 remoteClassObj?.totalStudents,
                 remoteClassObj?.studentsCount,
+                altClassObj?.numberOfStudents,
+                altClassObj?.totalStudents,
+                altClassObj?.studentsCount,
               ]) {
                 const n = Number(rawCount);
                 if (Number.isInteger(n) && n > 0) {
@@ -1222,13 +1244,15 @@ export class SpckUploader {
                 }
               }
 
-              const hasRemoteRoster = remoteRosterCount > 0;
+              const remoteRosterIds = Array.from(remoteRosterIdSet);
+              const hasRemoteRoster = remoteRosterIds.length > 0;
               const remoteRosterErrored = !Array.isArray(remoteStudents) || (byIdHasErr && clsStuHasErr);
               const errorMessage =
                 clsStuRes?.errors?.[0]?.message || byIdRes?.errors?.[0]?.message || undefined;
 
               cachedFallbackRoster = {
                 studentIds: Array.from(idSet),
+                remoteRosterIds,
                 hasRemoteRoster,
                 remoteRosterErrored,
                 expectedMinStudentCount,
@@ -1237,13 +1261,41 @@ export class SpckUploader {
               return cachedFallbackRoster;
             };
 
-            // Step B (P1.3): Query WITHOUT classSessionId_equals first so works missing classSessionId,
+            // Step B (P1.3 + A2/A3): Query WITHOUT classSessionId_equals first so works missing classSessionId,
             // stale local session IDs, and dual-classSessionId conflicts are NEVER hidden by the server!
             const fetchWorksScoped = async (
               queryText: string,
               mode: "find" | "verify"
             ): Promise<{ data?: any[]; hitHardCap?: boolean; error?: string }> => {
-              const runSingle = async (vars: Record<string, string>) => {
+              const assertKnownVerifiedWorkIdsPresent = (merged: any[]): string | null => {
+                if (mode !== "find") return null;
+                const verifiedIdsToCheck = Array.isArray(knownVerifiedWorkIds)
+                  ? Array.from(
+                      new Set(
+                        knownVerifiedWorkIds
+                          .map((id: any) => String(id || "").trim())
+                          .filter(Boolean)
+                      )
+                    )
+                  : [];
+                if (verifiedIdsToCheck.length === 0) return null;
+                const seenWorkIds = new Set(
+                  merged
+                    .map((w: any) => String(w?.id ?? w?._id ?? "").trim())
+                    .filter(Boolean)
+                );
+                const missingVerified = verifiedIdsToCheck.filter(
+                  (id: string) => !seenWorkIds.has(id)
+                );
+                if (missingVerified.length > 0) {
+                  return `[Read-after-Write] Không tìm thấy ${missingVerified.length} mã bài SPCK đã từng xác minh trong kết quả đọc từ LMS. Đã dừng thao tác để tránh bỏ sót hoặc xóa nhầm lịch sử cục bộ.`;
+                }
+                return null;
+              };
+
+              const runSingle = async (
+                vars: Record<string, string>
+              ): Promise<{ data?: any[]; total?: number; error?: string }> => {
                 const res = await gql(queryText, vars);
                 if (Array.isArray(res?.errors) && res.errors.length > 0) {
                   return {
@@ -1257,7 +1309,8 @@ export class SpckUploader {
                           }`,
                   };
                 }
-                const arr = res?.data?.findAllStudentWorks?.data;
+                const conn = res?.data?.findAllStudentWorks;
+                const arr = conn?.data;
                 if (!Array.isArray(arr)) {
                   return {
                     error:
@@ -1266,7 +1319,12 @@ export class SpckUploader {
                         : "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ (null hoặc thiếu mảng data).",
                   };
                 }
-                return { data: arr };
+                const rawTotal = conn?.pagination?.total ?? conn?.total;
+                const parsedTotal =
+                  typeof rawTotal === "number" && Number.isInteger(rawTotal) && rawTotal >= 0
+                    ? rawTotal
+                    : undefined;
+                return { data: arr, total: parsedTotal };
               };
 
               const fetchForSingleStudent = async (
@@ -1277,23 +1335,13 @@ export class SpckUploader {
                 if (sub.data.length < 20) {
                   return { chunks: [sub.data], hitCap: false };
                 }
-                if (!effectiveSessionId) {
-                  return {
-                    error: `[Truncated] Danh sách SPCK của học viên '${stuId}' chạm trần 20 bản ghi và thiếu mã buổi học để khoanh vùng xác minh đầy đủ.`,
-                  };
-                }
-                const narrowed = await runSingle({
-                  classId: lmsClassId,
-                  classSessionId: effectiveSessionId,
-                  studentId: stuId,
-                });
-                if (narrowed.error || !narrowed.data) return { error: narrowed.error };
-                if (narrowed.data.length >= 20) {
-                  return {
-                    error: `[Truncated] Danh sách SPCK của học viên '${stuId}' tại Buổi ${targetSession} chạm trần 20 bản ghi (tính cả bản ghi đã xóa mềm), không thể xác minh đầy đủ.`,
-                  };
-                }
-                return { chunks: [sub.data, narrowed.data], hitCap: true };
+                // A3: NEVER narrow silently with classSessionId_equals when the unscoped student query
+                // hits the 20-item hard cap! A work for targetSession missing `classSessionId` (`""`)
+                // sitting past item #20 would be permanently invisible to the narrowed query, causing
+                // fake-clean deletion and wiping local verified SQLite history. Fail closed immediately.
+                return {
+                  error: `[Truncated] Danh sách SPCK của học viên '${stuId}' chạm trần 20 bản ghi (tính cả bản ghi đã xóa mềm ở các buổi khác), không thể xác minh đầy đủ bài thiếu classSessionId cho Buổi ${targetSession}. Đã dừng để bảo vệ dữ liệu.`,
+                };
               };
 
               const explicitStudents = Array.isArray(requestedStudentList)
@@ -1312,16 +1360,23 @@ export class SpckUploader {
                   if (stuRes.hitCap) anyHitCap = true;
                   chunks.push(...stuRes.chunks);
                 }
-                return { data: mergeDedupeWorks(chunks), hitHardCap: anyHitCap };
+                const merged = mergeDedupeWorks(chunks);
+                const missingVerifiedErr = assertKnownVerifiedWorkIdsPresent(merged);
+                if (missingVerifiedErr) return { error: missingVerifiedErr };
+                return { data: merged, hitHardCap: anyHitCap };
               }
 
               const first = await runSingle({ classId: lmsClassId });
               if (first.error || !first.data) return { error: first.error };
               if (first.data.length < 20) {
-                return { data: mergeDedupeWorks([first.data]), hitHardCap: false };
+                const merged = mergeDedupeWorks([first.data]);
+                const missingVerifiedErr = assertKnownVerifiedWorkIdsPresent(merged);
+                if (missingVerifiedErr) return { error: missingVerifiedErr };
+                return { data: merged, hitHardCap: false };
               }
 
-              // Raw class-wide response hit 20-item cap -> fan out by studentId WITHOUT classSessionId_equals
+              // Raw class-wide response hit 20-item cap -> apply A2 strict fail-closed completeness check
+              // identical to `lms-write-client.ts` before dispatching ANY DeleteWork!
               const rosterInfo = await resolveFallbackStudentIds();
               if (rosterInfo.remoteRosterErrored || !rosterInfo.hasRemoteRoster) {
                 return {
@@ -1336,15 +1391,28 @@ export class SpckUploader {
                   error: `[Truncated] Danh sách SPCK trên LMS chạm trần 20 bản ghi nhưng không có danh sách học viên để quét tách từng học sinh. Đã dừng để bảo vệ dữ liệu.`,
                 };
               }
-              if (
+              const fallbackStudentSet = new Set(fallbackStudents);
+              const allRemoteAreHex24 =
+                rosterInfo.remoteRosterIds.length > 0 &&
+                rosterInfo.remoteRosterIds.every((id: string) => /^[a-f0-9]{24}$/i.test(id));
+              const countableFallbackStudentCount = allRemoteAreHex24
+                ? fallbackStudents.filter((id: string) => /^[a-f0-9]{24}$/i.test(id)).length
+                : fallbackStudentSet.size;
+              const expectedMinStudentCount =
                 typeof rosterInfo.expectedMinStudentCount === "number" &&
-                rosterInfo.expectedMinStudentCount > fallbackStudents.length
+                Number.isInteger(rosterInfo.expectedMinStudentCount) &&
+                rosterInfo.expectedMinStudentCount > 0
+                  ? rosterInfo.expectedMinStudentCount
+                  : undefined;
+
+              if (
+                expectedMinStudentCount !== undefined &&
+                expectedMinStudentCount > countableFallbackStudentCount
               ) {
                 return {
-                  error: `[Truncated] Danh sách học viên thu thập được (${fallbackStudents.length}) ít hơn sĩ số lớp trên LMS (${rosterInfo.expectedMinStudentCount}) khi phản hồi chạm trần 20 bản ghi. Đã dừng để tránh xóa sót.`,
+                  error: `[Truncated] Danh sách học viên thu thập được (${countableFallbackStudentCount}) ít hơn sĩ số lớp trên LMS (${expectedMinStudentCount}) khi phản hồi chạm trần 20 bản ghi. Đã dừng để tránh xóa sót.`,
                 };
               }
-              const fallbackStudentSet = new Set(fallbackStudents);
               const unlistedInFirst = first.data.find((w: any) => {
                 const sid = String(w?.studentId || "").trim();
                 return Boolean(sid) && !fallbackStudentSet.has(sid);
@@ -1356,13 +1424,35 @@ export class SpckUploader {
                   ).trim()}' không thuộc danh sách lớp khi phản hồi chạm trần 20 bản ghi. Đã dừng để tránh xóa sót.`,
                 };
               }
+
+              const serverWorksTotal = first.total;
+              if (serverWorksTotal !== undefined && serverWorksTotal < first.data.length) {
+                return {
+                  error: `[Truncated] Tổng số bản ghi SPCK từ LMS (${serverWorksTotal}) nhỏ hơn số bản ghi đã nhận (${first.data.length}). Phản hồi không nhất quán nên đã dừng để bảo vệ dữ liệu.`,
+                };
+              }
+
+              if (serverWorksTotal === undefined && expectedMinStudentCount === undefined) {
+                return {
+                  error: `[Truncated] Danh sách SPCK trên LMS chạm trần cứng 20 bản ghi nhưng LMS không cung cấp tổng số bản ghi độc lập (pagination.total/total) hay sĩ số lớp (numberOfStudents), nên không thể chứng minh danh sách lớp đầy đủ cho thao tác xóa cả buổi. Đã dừng trước lệnh xóa đầu tiên — vui lòng chọn xóa đích danh từng học viên.`,
+                };
+              }
+
               const chunks: any[][] = [first.data];
               for (const stuId of fallbackStudents) {
                 const stuRes = await fetchForSingleStudent(stuId);
                 if (stuRes.error || !stuRes.chunks) return { error: stuRes.error };
                 chunks.push(...stuRes.chunks);
               }
-              return { data: mergeDedupeWorks(chunks), hitHardCap: true };
+              const merged = mergeDedupeWorks(chunks);
+              if (serverWorksTotal !== undefined && merged.length !== serverWorksTotal) {
+                return {
+                  error: `[Truncated] Thu thập được ${merged.length}/${serverWorksTotal} bản ghi SPCK từ LMS khi vượt trần 20 bản ghi (không khớp tổng số bản ghi độc lập từ LMS). Đã dừng để tránh xóa sót.`,
+                };
+              }
+              const missingVerifiedErr = assertKnownVerifiedWorkIdsPresent(merged);
+              if (missingVerifiedErr) return { error: missingVerifiedErr };
+              return { data: merged, hitHardCap: true };
             };
 
             // 2. Find StudentWorks without hiding missing/conflicting classSessionId works (anti-20-cap + fail-closed)
@@ -1644,6 +1734,7 @@ export class SpckUploader {
             requestedStudentList: requestedStudentIds,
             knownStudentIds: knownClassStudentIds,
             locallyVerifiedStudentIds,
+            locallyVerifiedWorkIds,
             isCustomPage: Boolean(options.customPage),
           }
         );

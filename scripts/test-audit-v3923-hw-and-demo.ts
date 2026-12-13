@@ -188,6 +188,7 @@ async function main() {
     computeLmsAttachmentsFingerprint,
     homeworkSubmissionRepo,
     scoreMatrixRepo,
+    spckSessionRepo,
     spckUploadRepo,
     studentRepo,
     verifyHomeworkContentIntegrity,
@@ -920,6 +921,10 @@ async function main() {
         `    loadPanelData,\n` +
         `    saveDraftForSubmission,\n` +
         `    handleSaveToLms,\n` +
+        `    handleReverifyLms,\n` +
+        `    handleApproveAllEligible,\n` +
+        `    handleDownloadAndGradeAi,\n` +
+        `    setRubric,\n` +
         `    submissions,\n` +
         `    overrideEdits,\n` +
         `    setOverrideEdits,\n` +
@@ -947,6 +952,11 @@ async function main() {
       let deferDraftResolve: ((res: Response) => void) | null = null;
       let markDraftEntered: (() => void) | null = null;
       let draftMode: "defer" | "ok" = "ok";
+      let mockApproveAllResponse: Record<string, unknown> = {
+        success: true,
+        data: { approvedCount: 1, approvedIds: ["SUB_G3_02"], skippedIds: [{ submissionId: "SUB_G3_01", reason: "Skipped" }] },
+      };
+      let mockDownloadAndGradeMode: "error" | "partial" = "error";
 
       const subId1 = "SUB_G3_01";
       const subId2 = "SUB_G3_02";
@@ -1050,6 +1060,31 @@ async function main() {
               contentHash: "",
               draftVersion: 4,
               criteriaGradesJson: JSON.stringify(approvedRows[0].criteriaGrades),
+            },
+          });
+        }
+        if (u.includes("/api/homework-grader/approve")) {
+          return Response.json(mockApproveAllResponse);
+        }
+        if (u.includes("/api/homework-grader/download-and-grade")) {
+          if (mockDownloadAndGradeMode === "error") {
+            return Response.json(
+              { success: false, error: "Mô phỏng lỗi tải bài giữa chừng" },
+              { status: 502 }
+            );
+          }
+          return Response.json({
+            success: true,
+            data: {
+              gradeResults: [
+                {
+                  submissionId: subId2,
+                  studentId: "STU_G3_02",
+                  parseStatus: "PARSED",
+                  status: "WAITING_APPROVAL",
+                  calculatedScore: 88,
+                },
+              ],
             },
           });
         }
@@ -1290,20 +1325,198 @@ async function main() {
       assert.equal(pApi.banner?.type, "error");
       assert.match(String(pApi.banner?.text || ""), /0 đến 100/i);
 
-      // Case 4: Single push of clean row 2 still succeeds even if row 1 had invalid score,
-      // and reloading clean state lets both single & batch push proceed cleanly!
+      // Case 4 (updated for A5): Single push of clean row 2 succeeds while PRESERVING row 1's unsaved invalid edit ("101"),
+      // keeping batch push BLOCKED until clean state is explicitly reloaded!
       await pApi.handleSaveToLms(subId2);
       assert.equal(saveLmsCalls.length, 1, "[G3-B Case 4a] Đẩy riêng dòng 2 sạch (APPROVED) phải gọi /save-lms 1 lần!");
       assert.equal(saveLmsCalls[0].submissionId, subId2);
 
-      // After loadPanelData inside handleSaveToLms, both rows are clean APPROVED again -> batch push succeeds!
+      pApi = renderPanel();
+      assert.equal(
+        pApi.overrideEdits[subId1],
+        "101",
+        "[G3-B Case 4b / A5] Đẩy riêng dòng 2 không được làm mất giá trị đang sửa trên dòng 1!"
+      );
+      assert.equal(
+        pApi.batchSaveToLmsGuard.ok,
+        false,
+        "[G3-B Case 4b / A5] Nút đẩy cả bảng phải vẫn bị khóa sau khi đẩy riêng dòng 2!"
+      );
+      await pApi.handleSaveToLms();
+      assert.equal(
+        saveLmsCalls.length,
+        1,
+        "[G3-B Case 4b / A5] Đẩy hàng loạt khi dòng 1 vẫn còn điểm lỗi 101 -> 0 lệnh POST /save-lms mới!"
+      );
+
+      // Explicit clean reload restores clean APPROVED state -> batch push proceeds cleanly!
+      await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3");
       pApi = renderPanel();
       assert.equal(pApi.batchSaveToLmsGuard.ok, true);
       await pApi.handleSaveToLms();
-      assert.equal(saveLmsCalls.length, 2, "[G3-B Case 4b] Khi toàn bảng sạch APPROVED, đẩy hàng loạt phải gọi /save-lms!");
+      assert.equal(saveLmsCalls.length, 2, "[G3-B Case 4c] Khi toàn bảng sạch APPROVED, đẩy hàng loạt phải gọi /save-lms!");
       assert.equal(saveLmsCalls[1].submissionId, undefined);
+
+      // [A5] Exact repro: Row 1 is PARSE_ERROR (APPROVED 77) with unsaved manual edits ("75" + new note, even with dirtySubIds={}).
+      // Pushing clean Row 2 (`handleSaveToLms(subId2)`) OR reverifying Row 2 (`handleReverifyLms(subId2)`)
+      // MUST preserve Row 1's "75" + new note AND keep batchSaveToLmsGuard.ok === false!
+      const origParseStatus0 = approvedRows[0].parseStatus;
+      approvedRows[0].parseStatus = "PARSE_ERROR";
+      try {
+        await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3");
+        pApi = renderPanel();
+        pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "75" }));
+        pApi.setNoteEdits((prev: any) => ({
+          ...prev,
+          [subId1]: "Bài chấm tay vừa sửa, chưa duyệt.",
+        }));
+        pApi.setDirtySubIds({});
+        pApi = renderPanel();
+        assert.equal(pApi.overrideEdits[subId1], "75");
+        assert.equal(pApi.noteEdits[subId1], "Bài chấm tay vừa sửa, chưa duyệt.");
+        assert.equal(pApi.batchSaveToLmsGuard.ok, false, "[A5] Trước khi đẩy dòng 2, nút đẩy cả bảng phải bị khóa!");
+
+        const callsBeforeA5 = saveLmsCalls.length;
+        await pApi.handleSaveToLms(subId2);
+        assert.equal(saveLmsCalls.length, callsBeforeA5 + 1);
+        assert.equal(saveLmsCalls[callsBeforeA5].submissionId, subId2);
+
+        pApi = renderPanel();
+        assert.equal(
+          pApi.overrideEdits[subId1],
+          "75",
+          "[A5] Sau khi đẩy riêng dòng 2, điểm chấm tay '75' chưa lưu của dòng 1 PHẢI được giữ nguyên!"
+        );
+        assert.equal(
+          pApi.noteEdits[subId1],
+          "Bài chấm tay vừa sửa, chưa duyệt.",
+          "[A5] Sau khi đẩy riêng dòng 2, nhận xét chấm tay mới của dòng 1 PHẢI được giữ nguyên!"
+        );
+        assert.equal(
+          Boolean(pApi.dirtySubIds[subId1]),
+          true,
+          "[A5] Sau khi làm mới cùng phạm vi, dòng 1 phải giữ cờ dirtySubIds!"
+        );
+        assert.equal(
+          pApi.batchSaveToLmsGuard.ok,
+          false,
+          "[A5] Sau khi đẩy riêng dòng 2, nút đẩy cả bảng PHẢI vẫn bị khóa tới khi dòng 1 lưu và duyệt lại!"
+        );
+
+        // Batch push MUST remain blocked (0 extra save-lms calls)
+        await pApi.handleSaveToLms();
+        assert.equal(
+          saveLmsCalls.length,
+          callsBeforeA5 + 1,
+          "[A5] Đẩy cả bảng khi dòng 1 chưa duyệt lại bản chấm tay 75đ PHẢI bị chặn (0 lệnh gọi mới)!"
+        );
+
+        // Single-row read-only reverify on Row 2 MUST ALSO preserve Row 1's unsaved edits!
+        await pApi.handleReverifyLms(subId2);
+        pApi = renderPanel();
+        assert.equal(pApi.overrideEdits[subId1], "75", "[A5] handleReverifyLms(subId2) không được xóa điểm '75' của dòng 1!");
+        assert.equal(
+          pApi.noteEdits[subId1],
+          "Bài chấm tay vừa sửa, chưa duyệt.",
+          "[A5] handleReverifyLms(subId2) không được xóa nhận xét mới của dòng 1!"
+        );
+        assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+
+        // [P2-F5b] handleDownloadAndGradeAi (both error path & partial-grade success path)
+        // MUST preserve Row 1's unsaved manual PARSE_ERROR edits ("75" + new note)!
+        pApi.setRubric({
+          rubricId: "RUB_A5",
+          courseCode: "G3",
+          sessionNumber: 1,
+          assignmentTitle: "HW1",
+          assignmentPrompt: "Prompt",
+          maxTotalScore: 100,
+          criteria: [
+            {
+              criterionId: "C1",
+              name: "Logic",
+              maxPoints: 100,
+              description: "Logic",
+              expectedSnippetOrConcept: "",
+            },
+          ],
+        });
+        pApi = renderPanel();
+
+        mockDownloadAndGradeMode = "error";
+        await pApi.handleDownloadAndGradeAi();
+        pApi = renderPanel();
+        assert.equal(
+          pApi.overrideEdits[subId1],
+          "75",
+          "[P2-F5b] handleDownloadAndGradeAi lỗi (HTTP 502) KHÔNG được xóa điểm chấm tay '75' của dòng 1!"
+        );
+        assert.equal(
+          pApi.noteEdits[subId1],
+          "Bài chấm tay vừa sửa, chưa duyệt.",
+          "[P2-F5b] handleDownloadAndGradeAi lỗi (HTTP 502) KHÔNG được xóa nhận xét mới của dòng 1!"
+        );
+
+        mockDownloadAndGradeMode = "partial";
+        await pApi.handleDownloadAndGradeAi();
+        pApi = renderPanel();
+        assert.equal(
+          pApi.overrideEdits[subId1],
+          "75",
+          "[P2-F5b] handleDownloadAndGradeAi chấm 1 phần (chỉ dòng 2) KHÔNG được xóa điểm chấm tay '75' của dòng 1!"
+        );
+        assert.equal(
+          pApi.noteEdits[subId1],
+          "Bài chấm tay vừa sửa, chưa duyệt.",
+          "[P2-F5b] handleDownloadAndGradeAi chấm 1 phần KHÔNG được xóa nhận xét mới của dòng 1!"
+        );
+      } finally {
+        approvedRows[0].parseStatus = origParseStatus0;
+      }
+
+      // [P2-F5a] handleApproveAllEligible: if Row 1 is PARSED & skipped by server (not in approvedIds / in skippedIds),
+      // Row 1's unsaved local edit ("88") MUST be preserved (ONLY approvedIds are reset)!
+      {
+        const origStatus0 = approvedRows[0].status;
+        approvedRows[0].status = "PENDING_VERIFICATION";
+        try {
+          await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3");
+          pApi = renderPanel();
+          pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "88" }));
+          pApi.setDirtySubIds((prev: any) => ({ ...prev, [subId1]: true }));
+          pApi = renderPanel();
+          mockApproveAllResponse = {
+            success: true,
+            data: {
+              approvedCount: 1,
+              approvedIds: [subId2],
+              skippedIds: [{ submissionId: subId1, reason: "PENDING_VERIFICATION skipped" }],
+            },
+          };
+          await pApi.handleApproveAllEligible();
+          pApi = renderPanel();
+          assert.equal(
+            pApi.overrideEdits[subId1],
+            "88",
+            "[P2-F5a] handleApproveAllEligible KHÔNG được xóa chỉnh sửa '88' của dòng bị bỏ qua (skippedIds)!"
+          );
+          assert.equal(pApi.batchSaveToLmsGuard.ok, false);
+        } finally {
+          approvedRows[0].status = origStatus0;
+        }
+      }
+
+      // Verify JSX manual PARSE_ERROR inputs mark dirtySubIds on onChange
+      const manualScoreBlock = panelSrc.slice(
+        panelSrc.indexOf('data-testid={`cp-manual-score-input-${sub.studentId}`}'),
+        panelSrc.indexOf('data-testid={`cp-approve-manual-parse-err-btn-${sub.studentId}`}')
+      );
+      assert.ok(
+        (manualScoreBlock.match(/setDirtySubIds\(/g) || []).length >= 2,
+        "[A5] Cả 2 ô nhập điểm & nhận xét chấm tay PARSE_ERROR phải đánh dấu setDirtySubIds khi thay đổi!"
+      );
     }
-    console.log("  -> PASS [G3] (G3-A..B).");
+    console.log("  -> PASS [G3 + A5] (G3-A..B, A5).");
 
     // =========================================================================
     // [G5] Contested Confirmed DB Folder Leak Isolation in Demo Sheet AI Scorer
@@ -1499,15 +1712,281 @@ async function main() {
         0,
         "[G5-B] Defense-in-depth phải lọc sạch ảnh/thumbnail trong SharedDir khỏi Student C!"
       );
+
+      // [A7] Exact repro: Student A moves from contested `SharedDir` -> `personalDirA` via `POST /api/spck/save-draft`
+      // (omitting attachments/screenshots/thumbnail/relatedLinks/youtubeUrls).
+      // MUST clear stale SharedDir files & links on Student A's DB row, AND Demo AI MUST give:
+      //   - Student A (`STUDENT_01`): newFile=true, oldFile=false, oldLink=false, images=0
+      //   - Student C (`STUDENT_03`, links-only with stale SharedDir paths, even though contested===0 now!): oldFile=false, images=0
+      const { POST: saveSpckDraftPost } = await import("../src/app/api/spck/save-draft/route");
+      const moveResp = await saveSpckDraftPost(
+        localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+          classId: cidG5,
+          studentId: stuA.studentId,
+          sessionNumber: 14,
+          localFolderPath: personalDirA,
+          isConfirmedByTeacher: true,
+          projectTitle: "Project A",
+        })
+      );
+      assert.equal(moveResp.status, 200, "[A7] Đổi thư mục sang personalDirA qua save-draft phải HTTP 200!");
+      const moveJson = await moveResp.json();
+      assert.equal(moveJson.success, true);
+
+      const stuAAfterMove = spckUploadRepo.findOne(cidG5, stuA.studentId)!;
+      assert.equal(stuAAfterMove.localFolderPath, personalDirA, "[A7] Student A phải trỏ sang personalDirA!");
+      assert.equal(
+        String(stuAAfterMove.attachmentsJson || "").includes("old_contested.py"),
+        false,
+        "[A7] save-draft đổi thư mục KHÔNG được giữ lại old_contested.py từ SharedDir!"
+      );
+      assert.equal(
+        String(stuAAfterMove.relatedLinksJson || "").includes("contested.example.com"),
+        false,
+        "[A7] save-draft đổi thư mục KHÔNG được giữ lại relatedLinks từ SharedDir!"
+      );
+      assert.equal(
+        String(stuAAfterMove.youtubeUrlsJson || "").includes("contestedLeakA"),
+        false,
+        "[A7] save-draft đổi thư mục KHÔNG được giữ lại youtubeUrls từ SharedDir!"
+      );
+      assert.equal(
+        String(stuAAfterMove.screenshotsJson || "").includes("contested_shot.png"),
+        false,
+        "[A7] save-draft đổi thư mục KHÔNG được giữ lại screenshots từ SharedDir!"
+      );
+      assert.equal(
+        String(stuAAfterMove.thumbnailPath || "").includes("contested_thumb.png"),
+        false,
+        "[A7] save-draft đổi thư mục KHÔNG được giữ lại thumbnail từ SharedDir!"
+      );
+      assert.equal(
+        collectContestedConfirmedDbFolderKeys(spckUploadRepo.findByClass(cidG5)).size,
+        0,
+        "[A7] Sau khi A đổi sang personalDirA, không còn thư mục nào bị tranh chấp (contested === 0)"
+      );
+
+      capturedG5.length = 0;
+      await generateDemoSheetAiPreScoresForClass({
+        classId: cidG5,
+        studentTabs: [stuA, stuB, stuC],
+        templateBuffer: csiTplBuf,
+        localClassFolderPath: classDirG5,
+        _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({
+          anonymousToken,
+          promptText,
+          imagePartsCount,
+          scorableCriteria,
+        }) => {
+          capturedG5.push({ token: anonymousToken, promptText, imagePartsCount });
+          return {
+            criteria: scorableCriteria.map((c) => ({
+              rowNumber: c.rowNumber,
+              rating: "Tốt" as const,
+              evidenceNote: "Đã đối chiếu mã nguồn hợp lệ sau khi đổi thư mục.",
+            })),
+            bgkQuestions: ["Hỏi: Giải thích hàm chính? -> Đáp án: Trình bày luồng xử lý."],
+          };
+        },
+      });
+
+      const capAAfterMove = capturedG5.find((c) => c.token === "STUDENT_01")!;
+      assert.ok(capAAfterMove, "[A7] Student A phải được AI chấm từ personalDirA!");
+      assert.equal(capAAfterMove.promptText.includes("MARKER_CLEAN_PERSONAL_A"), true, "[A7] Student A phải có newFile!");
+      assert.equal(capAAfterMove.promptText.includes("MARKER_CONTESTED_OLD_FILE"), false, "[A7] Student A KHÔNG được có oldFile!");
+      assert.equal(capAAfterMove.promptText.includes("contested.example.com"), false, "[A7] Student A KHÔNG được có oldLink!");
+      assert.equal(capAAfterMove.promptText.includes("contestedLeakA"), false, "[A7] Student A KHÔNG được có old YouTube link!");
+      assert.equal(capAAfterMove.imagePartsCount, 0, "[A7] Student A KHÔNG được dính ảnh từ SharedDir!");
+
+      const capCAfterMove = capturedG5.find((c) => c.token === "STUDENT_03")!;
+      assert.ok(capCAfterMove, "[A7] Student C (links-only) vẫn được AI chấm từ link riêng!");
+      assert.equal(capCAfterMove.promptText.includes("weather-tracker-demo.vercel.app"), true);
+      assert.equal(
+        capCAfterMove.promptText.includes("MARKER_CONTESTED_OLD_FILE"),
+        false,
+        "[A7] Ngay cả khi contested===0 (B giữ SharedDir), Student C TUYỆT ĐỐI không được nhận tệp của SharedDir!"
+      );
+      assert.equal(
+        capCAfterMove.promptText.includes("old_contested.py"),
+        false,
+        "[A7] Student C TUYỆT ĐỐI không được nhận old_contested.py từ SharedDir!"
+      );
+      assert.equal(capCAfterMove.imagePartsCount, 0, "[A7] Student C TUYỆT ĐỐI không được dính ảnh từ SharedDir!");
+
+      // [A7-B] Defense-in-depth in BOTH save-draft (stale client payload passing old SharedDir files)
+      // AND spck-demo-sheet-scorer (even if SQLite somehow still carried stale SharedDir paths on A)
+      spckUploadRepo.upsert({
+        classId: cidG5,
+        studentId: stuA.studentId,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Project A",
+        localFolderPath: personalDirA,
+        attachmentsJson: JSON.stringify([contestedFile]),
+        screenshotsJson: JSON.stringify([contestedShot]),
+        thumbnailPath: contestedThumb,
+        youtubeUrlsJson: "[]",
+        relatedLinksJson: "[]",
+        status: "WAITING_APPROVAL",
+      });
+      capturedG5.length = 0;
+      await generateDemoSheetAiPreScoresForClass({
+        classId: cidG5,
+        studentTabs: [stuA, stuB, stuC],
+        templateBuffer: csiTplBuf,
+        localClassFolderPath: classDirG5,
+        _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+        _testAiScorerOverride: async ({
+          anonymousToken,
+          promptText,
+          imagePartsCount,
+          scorableCriteria,
+        }) => {
+          capturedG5.push({ token: anonymousToken, promptText, imagePartsCount });
+          return {
+            criteria: scorableCriteria.map((c) => ({
+              rowNumber: c.rowNumber,
+              rating: "Tốt" as const,
+              evidenceNote: "Đã đối chiếu defense-in-depth.",
+            })),
+            bgkQuestions: ["Hỏi: Giải thích hàm chính? -> Đáp án: Trình bày luồng xử lý."],
+          };
+        },
+      });
+      const capADefense = capturedG5.find((c) => c.token === "STUDENT_01")!;
+      assert.ok(capADefense);
+      assert.equal(capADefense.promptText.includes("MARKER_CLEAN_PERSONAL_A"), true);
+      assert.equal(
+        capADefense.promptText.includes("MARKER_CONTESTED_OLD_FILE"),
+        false,
+        "[A7-B] Scorer defense-in-depth phải lọc sạch tệp ngoài personalDirA dù SQLite bị bẩn!"
+      );
+      assert.equal(
+        capADefense.imagePartsCount,
+        0,
+        "[A7-B] Scorer defense-in-depth phải lọc sạch ảnh/thumbnail ngoài personalDirA dù SQLite bị bẩn!"
+      );
+
+      // [A7-C] Even if a stale client body explicitly sends old SharedDir files while switching folders
+      // (SharedDir -> personalDirA), save-draft MUST strip files residing inside the old folder!
+      const personalDirA2 = path.join(classDirG5, "Nguyen Van A V2");
+      fs.mkdirSync(personalDirA2, { recursive: true });
+      const moveWithStaleBodyResp = await saveSpckDraftPost(
+        localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+          classId: cidG5,
+          studentId: stuA.studentId,
+          sessionNumber: 14,
+          localFolderPath: personalDirA2,
+          isConfirmedByTeacher: true,
+          projectTitle: "Project A V2",
+          attachments: [cleanFileA], // belongs to old personalDirA -> must be stripped on folder change!
+          thumbnailPath: contestedThumb,
+        })
+      );
+      assert.equal(moveWithStaleBodyResp.status, 200);
+      const stuAAfterMove2 = spckUploadRepo.findOne(cidG5, stuA.studentId)!;
+      assert.equal(
+        String(stuAAfterMove2.attachmentsJson || "").includes("clean_a.py"),
+        false,
+        "[A7-C] Khi đổi thư mục personalDirA -> personalDirA2, tệp thuộc thư mục cũ trong body phải bị lọc bỏ!"
+      );
+
+      // [P1-F4] Reassigning a folder (`reassignFolder: true`) away from Student X to Student Y MUST scrub
+      // ALL 5 stale fields (thumbnailPath, screenshotsJson, attachmentsJson, youtubeUrlsJson, relatedLinksJson)
+      // on BOTH `spck_uploads` AND `spck_session_submissions` for the detached Student X,
+      // while preserving Student X's verified submission history (`lastVerifiedAt`)!
+      const takeoverDir = path.join(classDirG5, "TakeoverDir");
+      fs.mkdirSync(takeoverDir, { recursive: true });
+      const takeoverCode = path.join(takeoverDir, "takeover_game.py");
+      const takeoverShot = path.join(takeoverDir, "takeover_shot.png");
+      fs.writeFileSync(takeoverCode, "print('TAKEOVER_MARKER')\n", "utf8");
+      fs.writeFileSync(takeoverShot, MINIMAL_1X1_PNG);
+
+      const stuX = "STU_G5_DETACH_X";
+      const stuY = "STU_G5_CLAIM_Y";
+      studentRepo.upsert({ classId: cidG5, studentId: stuX, fullName: "Phạm Văn X", isActive: 1 });
+      studentRepo.upsert({ classId: cidG5, studentId: stuY, fullName: "Hoàng Thị Y", isActive: 1 });
+      spckUploadRepo.upsert({
+        classId: cidG5,
+        studentId: stuX,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Dự án X trước khi tách",
+        localFolderPath: takeoverDir,
+        thumbnailPath: takeoverShot,
+        screenshotsJson: JSON.stringify([takeoverShot]),
+        attachmentsJson: JSON.stringify([takeoverCode]),
+        youtubeUrlsJson: JSON.stringify(["https://youtu.be/takeoverOldX"]),
+        relatedLinksJson: JSON.stringify([{ name: "Old Link X", url: "https://takeover-old.example.com" }]),
+        status: "VERIFIED",
+        verifiedAt: "2026-12-10 10:00:00",
+      });
+      spckSessionRepo.saveSessionDraft({
+        classId: cidG5,
+        studentId: stuX,
+        sessionNumber: 14,
+        localFolderPath: takeoverDir,
+        isConfirmedByTeacher: 1,
+        projectTitle: "Dự án X (Buổi 14)",
+        thumbnailPath: takeoverShot,
+        screenshotsJson: JSON.stringify([takeoverShot]),
+        attachmentsJson: JSON.stringify([takeoverCode]),
+        youtubeUrlsJson: JSON.stringify(["https://youtu.be/takeoverOldX"]),
+        relatedLinksJson: JSON.stringify([{ name: "Old Link X", url: "https://takeover-old.example.com" }]),
+        teacherComment: "Nhận xét X",
+        updateSharedPool: false,
+      });
+      // Seed verified history timestamp on Session 14 for Student X (T16 invariant)
+      const { getDb } = await import("../src/lib/db/sqlite");
+      getDb()
+        .prepare(
+          `UPDATE spck_session_submissions SET lastVerifiedAt = '2026-12-10 10:00:00', lastVerifiedLmsWorkId = 'work_x_hist' WHERE classId = ? AND studentId = ? AND sessionNumber = 14`
+        )
+        .run(cidG5, stuX);
+
+      const reassignResp = await saveSpckDraftPost(
+        localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+          classId: cidG5,
+          studentId: stuY,
+          sessionNumber: 14,
+          localFolderPath: takeoverDir,
+          isConfirmedByTeacher: true,
+          reassignFromStudentId: stuX,
+          reassignFolder: true,
+          projectTitle: "Dự án Y tiếp quản",
+          attachments: [takeoverCode],
+        })
+      );
+      assert.equal(reassignResp.status, 200, "[P1-F4] Reassign thư mục sang Y phải thành công HTTP 200!");
+
+      const detachedUpload = spckUploadRepo.findOne(cidG5, stuX)!;
+      assert.equal(detachedUpload.localFolderPath, "", "[P1-F4] spck_uploads.localFolderPath của X phải rỗng!");
+      assert.equal(detachedUpload.thumbnailPath || "", "", "[P1-F4] spck_uploads.thumbnailPath của X phải rỗng!");
+      assert.equal(detachedUpload.screenshotsJson, "[]", "[P1-F4] spck_uploads.screenshotsJson của X phải rỗng!");
+      assert.equal(detachedUpload.attachmentsJson, "[]", "[P1-F4] spck_uploads.attachmentsJson của X phải rỗng!");
+      assert.equal(detachedUpload.youtubeUrlsJson, "[]", "[P1-F4] spck_uploads.youtubeUrlsJson của X phải rỗng!");
+      assert.equal(detachedUpload.relatedLinksJson, "[]", "[P1-F4] spck_uploads.relatedLinksJson của X phải rỗng!");
+
+      const detachedSess = spckSessionRepo.findOne(cidG5, stuX, 14)!;
+      assert.equal(detachedSess.localFolderPath, "", "[P1-F4] spck_session_submissions.localFolderPath của X phải rỗng!");
+      assert.equal(detachedSess.thumbnailPath || "", "", "[P1-F4] spck_session_submissions.thumbnailPath của X phải rỗng!");
+      assert.equal(detachedSess.screenshotsJson, "[]", "[P1-F4] spck_session_submissions.screenshotsJson của X phải rỗng!");
+      assert.equal(detachedSess.attachmentsJson, "[]", "[P1-F4] spck_session_submissions.attachmentsJson của X phải rỗng!");
+      assert.equal(detachedSess.youtubeUrlsJson, "[]", "[P1-F4] spck_session_submissions.youtubeUrlsJson của X phải rỗng!");
+      assert.equal(detachedSess.relatedLinksJson, "[]", "[P1-F4] spck_session_submissions.relatedLinksJson của X phải rỗng!");
+      assert.equal(
+        detachedSess.lastVerifiedAt,
+        "2026-12-10 10:00:00",
+        "[P1-F4 / T16] Lịch sử lastVerifiedAt của X phải được bảo toàn!"
+      );
     }
-    console.log("  -> PASS [G5] (G5-A..B).");
+    console.log("  -> PASS [G5 + A7] (G5-A..B, A7-A..C, P1-F4).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.23 (G1, G3, G5)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.24 (G1, G3, G5, A5, A7)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);
