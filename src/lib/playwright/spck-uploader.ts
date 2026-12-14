@@ -2738,6 +2738,11 @@ export class SpckUploader {
               `Không tìm thấy khung SPCK được khóa theo đúng studentId '${record.studentId}' trên LMS.`
             );
           }
+          const pinnedExpectedDraftVersion =
+            targetSessionNumber && isValidSpckSessionSlot(targetSessionNumber)
+              ? (spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+                  ?.draftVersion ?? null)
+              : null;
           const runRealModalUpload = () =>
             SpckUploader.uploadSingleStudentViaRealLmsModal({
               page,
@@ -2748,6 +2753,7 @@ export class SpckUploader {
               fullName,
               studentsInClass,
               expectedHash,
+              expectedDraftVersion: pinnedExpectedDraftVersion,
               screenshots,
               attachments,
               youtubeUrls,
@@ -2843,13 +2849,52 @@ export class SpckUploader {
           attachmentsUploadedCount = modalStats.attachmentsUploadedCount;
 
           const modalSavedWorkId = String(modalStats.savedWorkId || "").trim();
-          const markRes = spckUploadRepo.markVerified(
-            normalizedClassId,
-            record.studentId,
-            expectedHash,
-            targetSessionNumber,
-            modalSavedWorkId || undefined
-          );
+          // [A01 v3.9.32] If Stop Bot fired AFTER saveBtn.click() dispatched the request, NEVER mark
+          // VERIFIED — keep UNVERIFIED receipt and park in PENDING_VERIFICATION!
+          if (taskQueue.getStatus().isStopped || (process as any)?.__mindxQueueStopped === true) {
+            const postStopMsg = `[Pending Verification - Stopped After Modal Save] Đã nhận lệnh Dừng khẩn cấp (Stop Bot) sau khi bấm Lưu SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${modalSavedWorkId || "(in-flight)"}). Giữ nguyên biên nhận UNVERIFIED và dừng đối chiếu.`;
+            if (
+              targetSessionNumber &&
+              isValidSpckSessionSlot(targetSessionNumber) &&
+              (modalSavedWorkId || modalStats.inFlightReceiptRecorded)
+            ) {
+              spckLmsReceiptRepo.updateErrorReason(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber,
+                postStopMsg
+              );
+              jobLogRepo.add({
+                jobId: `SPCK_${normalizedClassId}`,
+                jobType: "UPLOAD_SPCK",
+                classId: normalizedClassId,
+                sessionId: `SESSION_${targetSessionNumber}`,
+                studentId: record.studentId,
+                level: "WARN",
+                message: `[Playwright Modal Write Receipt] ${postStopMsg}`,
+              });
+            }
+            const stopAfterErr: any = new Error(postStopMsg);
+            stopAfterErr.markPendingVerification = true;
+            if (modalSavedWorkId) stopAfterErr.savedWorkId = modalSavedWorkId;
+            throw stopAfterErr;
+          }
+          const liveSessBeforeMark =
+            targetSessionNumber && isValidSpckSessionSlot(targetSessionNumber)
+              ? spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+              : undefined;
+          const versionDriftedBeforeMark =
+            pinnedExpectedDraftVersion !== null &&
+            Number(liveSessBeforeMark?.draftVersion ?? NaN) !== pinnedExpectedDraftVersion;
+          const markRes = versionDriftedBeforeMark
+            ? { changes: 0 }
+            : spckUploadRepo.markVerified(
+                normalizedClassId,
+                record.studentId,
+                expectedHash,
+                targetSessionNumber,
+                modalSavedWorkId || undefined
+              );
           if (markRes.changes === 0) {
             const driftMsg = `[Integrity Guard] Bản ghi SPCK của '${record.studentId}' đã bị chỉnh sửa trong lúc upload nên không đánh dấu VERIFIED.`;
             if (
@@ -2878,6 +2923,7 @@ export class SpckUploader {
             throw driftErr;
           }
           if (targetSessionNumber && isValidSpckSessionSlot(targetSessionNumber)) {
+            // [A05 v3.9.32] NEVER mark an empty-ID receipt VERIFIED!
             if (modalSavedWorkId) {
               spckLmsReceiptRepo.markVerified(
                 normalizedClassId,
@@ -2894,15 +2940,16 @@ export class SpckUploader {
               );
               if (
                 prevUnverified &&
-                (!prevUnverified.lmsWorkId ||
-                  (modalStats.modalReceiptOp === "UPDATE" && prevUnverified.operation === "UPDATE"))
+                prevUnverified.lmsWorkId &&
+                modalStats.modalReceiptOp === "UPDATE" &&
+                prevUnverified.operation === "UPDATE"
               ) {
                 spckLmsReceiptRepo.markVerified(
                   normalizedClassId,
                   record.studentId,
                   targetSessionNumber,
                   prevUnverified.lmsWorkId,
-                  { expectedWorkId: prevUnverified.lmsWorkId || undefined }
+                  { expectedWorkId: prevUnverified.lmsWorkId }
                 );
               }
             }
@@ -3556,6 +3603,7 @@ export class SpckUploader {
     fullName: string;
     studentsInClass: Array<{ studentId: string; fullName: string }>;
     expectedHash: string;
+    expectedDraftVersion?: number | null;
     screenshots: string[];
     attachments: string[];
     youtubeUrls: string[];
@@ -3601,6 +3649,66 @@ export class SpckUploader {
     let saveMutationDispatched = false;
     let savedWorkId = "";
     let inFlightModalReceiptRecorded = false;
+    // [A02 v3.9.32] Pin approved session draftVersion ONCE synchronously at entry (before any awaits)
+    // so every pre-click check & receipt write (in-flight, mismatch, unverified) always records the
+    // exact version actually submitted — NEVER a newer teacher edit saved concurrently!
+    const pinnedApprovedDraftVersion: number | null =
+      typeof params.expectedDraftVersion === "number" && Number.isFinite(params.expectedDraftVersion)
+        ? Math.floor(params.expectedDraftVersion)
+        : isValidSpckSessionSlot(targetSessionNumber)
+        ? (spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+            ?.draftVersion ?? null)
+        : null;
+    const isQueueStoppedNow = () =>
+      taskQueue.getStatus().isStopped || (process as any)?.__mindxQueueStopped === true;
+    const isStillPinnedApproved = () => {
+      if (
+        !SpckUploader.verifyRecordStillApproved(
+          normalizedClassId,
+          record.studentId,
+          expectedHash,
+          targetSessionNumber
+        )
+      ) {
+        return false;
+      }
+      if (pinnedApprovedDraftVersion !== null && isValidSpckSessionSlot(targetSessionNumber)) {
+        const liveRow = spckSessionRepo.findOne(
+          normalizedClassId,
+          record.studentId,
+          targetSessionNumber
+        );
+        if (Number(liveRow?.draftVersion ?? NaN) !== pinnedApprovedDraftVersion) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const handlePreSaveDriftWithoutClobberingNewerEdit = (reason: string) => {
+      const liveRow = isValidSpckSessionSlot(targetSessionNumber)
+        ? spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+        : undefined;
+      // Only demote when the DB row still points at our exact expectedHash (e.g. disk file drift);
+      // NEVER overwrite a newer teacher edit / WAITING_APPROVAL / re-approved version!
+      if (liveRow && liveRow.approvedContentHash === expectedHash) {
+        SpckUploader.demoteRecordToWaitingApproval(
+          normalizedClassId,
+          record.studentId,
+          targetSessionNumber,
+          reason
+        );
+      }
+      return {
+        demotedToWaitingApproval: true as const,
+        errorMessage: "Đã hủy Lưu do dữ liệu SPCK thay đổi trước khi bấm Lưu.",
+        reusedExistingItem01,
+        clickedAddSpckButton,
+        youtubeAddedCount,
+        relatedLinksAddedCount,
+        screenshotsUploadedCount,
+        attachmentsUploadedCount,
+      };
+    };
     const hadPreExistingUnverifiedReceipt = isValidSpckSessionSlot(targetSessionNumber)
       ? Boolean(
           spckLmsReceiptRepo.findUnverified(
@@ -5236,36 +5344,17 @@ export class SpckUploader {
 
       // 8. Pre-Save Drift Interlock & Emergency Stop Check
       await page.waitForTimeout(50);
-      if (taskQueue.getStatus().isStopped || (process as any)?.__mindxQueueStopped === true) {
+      if (isQueueStoppedNow()) {
         await page.keyboard.press("Escape").catch(() => {});
         throw new Error("Đã hủy thao tác Lưu SPCK theo lệnh Dừng khẩn cấp (Stop Bot).");
       }
 
-      if (
-        !SpckUploader.verifyRecordStillApproved(
-          normalizedClassId,
-          record.studentId,
-          expectedHash,
-          targetSessionNumber
-        )
-      ) {
-        SpckUploader.demoteRecordToWaitingApproval(
-          normalizedClassId,
-          record.studentId,
-          targetSessionNumber,
+      if (!isStillPinnedApproved()) {
+        const driftResult = handlePreSaveDriftWithoutClobberingNewerEdit(
           "Phát hiện dữ liệu SPCK đã bị chỉnh sửa trong lúc điền form. Đã hủy thao tác Lưu."
         );
         await page.keyboard.press("Escape").catch(() => {});
-        return {
-          demotedToWaitingApproval: true,
-          errorMessage: "Đã hủy Lưu do dữ liệu SPCK thay đổi trước khi bấm Lưu.",
-          reusedExistingItem01,
-          clickedAddSpckButton,
-          youtubeAddedCount,
-          relatedLinksAddedCount,
-          screenshotsUploadedCount,
-          attachmentsUploadedCount,
-        };
+        return driftResult;
       }
 
       // Verify pre-save DOM values match (including Related Links, YouTube URLs, and Attachments)
@@ -5349,7 +5438,20 @@ export class SpckUploader {
 
       let matchedReqPositivelyProvedStudentId = false;
       let matchedReqIsUpdateOp = false;
+      let matchedReqIsUpsertOp = false;
       let matchedReqUpdateWorkId = "";
+      let matchedReqWasJsonGraphql = false;
+
+      // [A01 + A02 v3.9.32] FINAL synchronous Stop Bot & Pinned-Approval interlocks right BEFORE
+      // waitForResponse + recordInFlight + saveBtn.click() with ZERO awaits in between!
+      if (isQueueStoppedNow()) {
+        throw new Error("Đã hủy thao tác Lưu SPCK theo lệnh Dừng khẩn cấp (Stop Bot).");
+      }
+      if (!isStillPinnedApproved()) {
+        return handlePreSaveDriftWithoutClobberingNewerEdit(
+          "Phát hiện dữ liệu SPCK đã bị chỉnh sửa ngay trước khi bấm Lưu. Đã hủy thao tác Lưu."
+        );
+      }
 
       // [Modal-1 + P1-3] Strictly match ONLY StudentWork create/update/upsert mutations that
       // POSITIVELY PROVE target student/class/session (or exact bound work ID for UpdateStudentWork)!
@@ -5404,6 +5506,9 @@ export class SpckUploader {
               const isUpdateOp =
                 /^UpdateStudentWork$/i.test(opName) ||
                 (!opName && /\bstudentWorks\b[\s\S]*\bupdate\b/i.test(queryStr));
+              const isUpsertOp =
+                /^UpsertStudentWork$/i.test(opName) ||
+                (!opName && /\bstudentWorks\b[\s\S]*\bupsert\b/i.test(queryStr));
               const outerPayload =
                 parsedBody.variables?.payload && typeof parsedBody.variables.payload === "object"
                   ? parsedBody.variables.payload
@@ -5495,13 +5600,22 @@ export class SpckUploader {
                 ) {
                   return false;
                 }
+                if (isUpsertOp && expectedBoundWorkId) {
+                  const reqUpsertId = String(outerPayload?.id || "").trim();
+                  if (reqUpsertId && reqUpsertId !== expectedBoundWorkId) {
+                    return false;
+                  }
+                }
               }
 
               if (hasPositiveStudentProof) {
                 matchedReqPositivelyProvedStudentId = true;
               }
               matchedReqIsUpdateOp = isUpdateOp;
-              matchedReqUpdateWorkId = isUpdateOp ? String(outerPayload?.id || "").trim() : "";
+              matchedReqIsUpsertOp = isUpsertOp;
+              matchedReqUpdateWorkId =
+                isUpdateOp || isUpsertOp ? String(outerPayload?.id || "").trim() : "";
+              matchedReqWasJsonGraphql = true;
               return true;
             }
 
@@ -5515,19 +5629,15 @@ export class SpckUploader {
         { timeout: 30000 }
       );
 
-      // [P1-2] Persist durable in-flight UNVERIFIED receipt (lmsWorkId = '') IMMEDIATELY BEFORE
-      // clicking Save so response loss, timeout, or 5xx NEVER allows blind duplicate retries!
-      const preClickSessVer = isValidSpckSessionSlot(targetSessionNumber)
-        ? (spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
-            ?.draftVersion ?? null)
-        : null;
+      // [P1-2 + A02] Persist durable in-flight UNVERIFIED receipt (lmsWorkId = '') IMMEDIATELY BEFORE
+      // clicking Save using the PINNED approved draftVersion (NEVER re-reading live DB draftVersion!).
       if (isValidSpckSessionSlot(targetSessionNumber)) {
         spckLmsReceiptRepo.recordInFlight({
           classId: normalizedClassId,
           studentId: record.studentId,
           sessionNumber: targetSessionNumber,
           operation: reusedExistingItem01 ? "UPDATE" : "CREATE",
-          submittedDraftVersion: preClickSessVer,
+          submittedDraftVersion: pinnedApprovedDraftVersion,
           submittedContentHash: expectedHash,
           errorReason:
             "Đang gửi lưu SPCK qua hộp thoại trình duyệt LMS (chưa nhận phản hồi xác nhận).",
@@ -5598,37 +5708,40 @@ export class SpckUploader {
         : matchedReqIsUpdateOp || reusedExistingItem01
         ? "UPDATE"
         : "CREATE";
-      const isUpdateMutation =
+      const isUpdateOrUpsertMutation =
         matchedReqIsUpdateOp ||
+        matchedReqIsUpsertOp ||
         modalReceiptOp === "UPDATE" ||
-        Boolean(responseBody?.data?.studentWorks?.update);
-      const expectedUpdateWorkId = isUpdateMutation
+        Boolean(responseBody?.data?.studentWorks?.update) ||
+        Boolean(responseBody?.data?.studentWorks?.upsert);
+      const expectedUpdateWorkId = isUpdateOrUpsertMutation
         ? (matchedReqUpdateWorkId || expectedBoundWorkId)
         : "";
 
       if (savedWork && typeof savedWork === "object") {
-        // [F02 v3.9.31] For UpdateStudentWork, the returned `id` MUST match the exact requested/bound
-        // work ID `A`. If LMS returns a different ID `B` (or omits `id` after a real UpdateStudentWork
-        // carrying `payload.id = A`), REFUSE to bind `B` or mark VERIFIED; preserve UNVERIFIED receipt
-        // for `A`, log BOTH `A` and `B`, and park in PENDING_VERIFICATION!
+        // [F02 v3.9.31 + A03/upsert_mismatch v3.9.32] For UpdateStudentWork / UpsertStudentWork,
+        // the returned `id` MUST match the exact requested/bound work ID `A`. If LMS returns a
+        // different ID `B` (or omits `id` after a real request carrying `payload.id = A`), REFUSE
+        // to bind `B` or mark VERIFIED; preserve UNVERIFIED receipt pinned to `A` with the PINNED
+        // `submittedDraftVersion`, log BOTH `A` and `B`, and park in PENDING_VERIFICATION!
         const isUpdateIdMismatch =
           Boolean(expectedUpdateWorkId) &&
           ((Boolean(rawReturnedWorkId) && rawReturnedWorkId !== expectedUpdateWorkId) ||
             (Boolean(matchedReqUpdateWorkId) && !rawReturnedWorkId));
         if (isUpdateIdMismatch) {
-          const updateIdMismatchMsg = `[Identity Guard - Modal Update ID Mismatch] Yêu cầu UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' gửi mã bài '${expectedUpdateWorkId}', nhưng phản hồi LMS trả về mã bài khác ('${rawReturnedWorkId || "(trống)"}'). Đã từ chối gắn mã bài '${rawReturnedWorkId || "(trống)"}' và giữ nguyên biên nhận UNVERIFIED cho '${expectedUpdateWorkId}'.`;
+          const opNameLabel = matchedReqIsUpsertOp || responseBody?.data?.studentWorks?.upsert
+            ? "UpsertStudentWork"
+            : "UpdateStudentWork";
+          const updateIdMismatchMsg = `[Identity Guard - Modal Update ID Mismatch] Yêu cầu ${opNameLabel} SPCK Buổi ${targetSessionNumber} cho '${fullName}' gửi mã bài '${expectedUpdateWorkId}', nhưng phản hồi LMS trả về mã bài khác ('${rawReturnedWorkId || "(trống)"}'). Đã từ chối gắn mã bài '${rawReturnedWorkId || "(trống)"}' và giữ nguyên biên nhận UNVERIFIED cho '${expectedUpdateWorkId}'.`;
           savedWorkId = expectedUpdateWorkId;
           if (isValidSpckSessionSlot(targetSessionNumber)) {
-            const currentSessVer =
-              spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
-                ?.draftVersion ?? null;
             spckLmsReceiptRepo.recordUnverified({
               classId: normalizedClassId,
               studentId: record.studentId,
               sessionNumber: targetSessionNumber,
               lmsWorkId: expectedUpdateWorkId,
               operation: "UPDATE",
-              submittedDraftVersion: currentSessVer,
+              submittedDraftVersion: pinnedApprovedDraftVersion,
               submittedContentHash: expectedHash,
               errorReason: updateIdMismatchMsg,
             });
@@ -5727,16 +5840,13 @@ export class SpckUploader {
 
       savedWorkId = rawReturnedWorkId || expectedUpdateWorkId;
       if (savedWorkId && isValidSpckSessionSlot(targetSessionNumber)) {
-        const currentSessVer =
-          spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
-            ?.draftVersion ?? null;
         spckLmsReceiptRepo.recordUnverified({
           classId: normalizedClassId,
           studentId: record.studentId,
           sessionNumber: targetSessionNumber,
           lmsWorkId: savedWorkId,
           operation: modalReceiptOp,
-          submittedDraftVersion: currentSessVer,
+          submittedDraftVersion: pinnedApprovedDraftVersion,
           submittedContentHash: expectedHash,
         });
         jobLogRepo.add({
@@ -5746,7 +5856,7 @@ export class SpckUploader {
           sessionId: `SESSION_${targetSessionNumber}`,
           studentId: record.studentId,
           level: "INFO",
-          message: `[Playwright Modal Write Receipt] Đã ghi nhận biên nhận ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${savedWorkId}, draftVersion=${currentSessVer ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
+          message: `[Playwright Modal Write Receipt] Đã ghi nhận biên nhận ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${savedWorkId}, draftVersion=${pinnedApprovedDraftVersion ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
         });
       }
 
@@ -5772,6 +5882,33 @@ export class SpckUploader {
         const missingDataErr: any = new Error(errMsg);
         missingDataErr.markPendingVerification = true;
         throw missingDataErr;
+      }
+
+      // [A05 v3.9.32] For Create/Update/Upsert GraphQL responses, NEVER mark VERIFIED if the
+      // returned StudentWork ID is empty/null — keep the in-flight UNVERIFIED receipt and park
+      // in PENDING_VERIFICATION!
+      const requiresNonEmptyWorkId =
+        matchedReqWasJsonGraphql ||
+        Boolean(params.deferReceiptVerificationToCaller) ||
+        Boolean(responseBody?.data?.studentWorks?.create) ||
+        Boolean(responseBody?.data?.studentWorks?.upsert) ||
+        Object.prototype.hasOwnProperty.call(savedWork, "id");
+      if (requiresNonEmptyWorkId && !savedWorkId) {
+        const missingIdMsg = `[Pending Verification - Missing Modal Work ID] Phản hồi ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho '${fullName}' không trả về mã bài LMS (id trống/null). Đã giữ nguyên biên nhận in-flight UNVERIFIED và từ chối đánh dấu VERIFIED.`;
+        const missingIdErr: any = new Error(missingIdMsg);
+        missingIdErr.markPendingVerification = true;
+        throw missingIdErr;
+      }
+
+      // [A01 v3.9.32] If Stop Bot fired AFTER saveBtn.click() already dispatched the request,
+      // keep the UNVERIFIED receipt and park in PENDING_VERIFICATION (NEVER mark VERIFIED!).
+      if (isQueueStoppedNow()) {
+        const stopAfterClickErr: any = new Error(
+          `[Pending Verification - Stopped After Modal Save] Đã nhận lệnh Dừng khẩn cấp (Stop Bot) sau khi bấm Lưu SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(in-flight)"}). Giữ nguyên biên nhận UNVERIFIED và dừng đối chiếu.`
+        );
+        stopAfterClickErr.markPendingVerification = true;
+        if (savedWorkId) stopAfterClickErr.savedWorkId = savedWorkId;
+        throw stopAfterClickErr;
       }
 
       const resolveDigestFromUrlString = (rawUrl: string, fallbackStemLower?: string): string => {
@@ -6062,19 +6199,35 @@ export class SpckUploader {
             "hình ảnh sản phẩm"
           );
         }
-        const serverRelRaw = Array.isArray(savedWork.latestData.relativeUrls)
+        // [A05 v3.9.32] Normalize related link field across `relatedUrls` (live MindX LMS GraphQL
+        // schema), `relativeUrls`, and `relatedLinks`. When `relatedLinks.length > 0`, a missing,
+        // empty, or incomplete returned list MUST FAIL verification (NEVER silently skip)!
+        const serverRelRaw = Array.isArray(savedWork.latestData.relatedUrls)
+          ? savedWork.latestData.relatedUrls
+          : Array.isArray(savedWork.latestData.relativeUrls)
           ? savedWork.latestData.relativeUrls
           : Array.isArray(savedWork.latestData.relatedLinks)
           ? savedWork.latestData.relatedLinks
           : null;
-        if (serverRelRaw && relatedLinks.length > 0) {
+        if (relatedLinks.length > 0) {
+          if (!serverRelRaw) {
+            const errMsg = `[Read-after-Write] Phản hồi API sau lưu thiếu danh sách đường dẫn liên quan (relatedUrls/relativeUrls/relatedLinks).`;
+            spckUploadRepo.recordSessionFailure(
+              normalizedClassId,
+              record.studentId,
+              targetSessionNumber,
+              expectedHash,
+              errMsg
+            );
+            throw new Error(errMsg);
+          }
           const serverRelUrls = new Set(
             serverRelRaw
               .map((item: any) =>
                 String(
                   typeof item === "string"
                     ? item
-                    : item?.url || item?.relativeUrl || ""
+                    : item?.url || item?.relativeUrl || item?.relatedUrl || ""
                 )
                   .trim()
                   .replace(/\/+$/, "")
@@ -6152,6 +6305,17 @@ export class SpckUploader {
         await page.waitForTimeout(400);
       }
 
+      // [A01 v3.9.32] Final check right before VERIFIED reconciliation: if Stop Bot fired during
+      // DOM Read-after-Write, keep UNVERIFIED receipt and park in PENDING_VERIFICATION!
+      if (isQueueStoppedNow()) {
+        const stopAfterDomErr: any = new Error(
+          `[Pending Verification - Stopped After Modal Save] Đã nhận lệnh Dừng khẩn cấp (Stop Bot) trong lúc đối chiếu sau lưu SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(in-flight)"}). Giữ nguyên biên nhận UNVERIFIED.`
+        );
+        stopAfterDomErr.markPendingVerification = true;
+        if (savedWorkId) stopAfterDomErr.savedWorkId = savedWorkId;
+        throw stopAfterDomErr;
+      }
+
       // Only after ALL API + byte/SHA-256 + DOM Read-after-Write checks succeed AND the approved
       // snapshot has not drifted concurrently, reconcile a matching receipt to VERIFIED.
       // When called from runUploadInternal (`deferReceiptVerificationToCaller: true`), receipt
@@ -6160,12 +6324,7 @@ export class SpckUploader {
       if (
         !params.deferReceiptVerificationToCaller &&
         isValidSpckSessionSlot(targetSessionNumber) &&
-        SpckUploader.verifyRecordStillApproved(
-          normalizedClassId,
-          record.studentId,
-          expectedHash,
-          targetSessionNumber
-        )
+        isStillPinnedApproved()
       ) {
         if (savedWorkId) {
           spckLmsReceiptRepo.markVerified(
@@ -6183,15 +6342,16 @@ export class SpckUploader {
           );
           if (
             prevUnverified &&
-            (!prevUnverified.lmsWorkId ||
-              (modalReceiptOp === "UPDATE" && prevUnverified.operation === "UPDATE"))
+            prevUnverified.lmsWorkId &&
+            modalReceiptOp === "UPDATE" &&
+            prevUnverified.operation === "UPDATE"
           ) {
             spckLmsReceiptRepo.markVerified(
               normalizedClassId,
               record.studentId,
               targetSessionNumber,
               prevUnverified.lmsWorkId,
-              { expectedWorkId: prevUnverified.lmsWorkId || undefined }
+              { expectedWorkId: prevUnverified.lmsWorkId }
             );
           }
         }

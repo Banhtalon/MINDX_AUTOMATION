@@ -4256,6 +4256,47 @@ async function main() {
           assert.deepEqual(JSON.parse(s14AfterF08.youtubeUrlsJson || "[]"), [s14YtF08]);
         }
         console.log("   [PASS] [V3931: F08] đạt 100%.");
+
+        // =========================================================================
+        // 12. [V3932: A05 Receipt Defense-in-Depth] spckLmsReceiptRepo.markVerified
+        //     MUST refuse empty/whitespace lmsWorkId so VERIFIED receipts ALWAYS have a real work ID!
+        // =========================================================================
+        console.log("\n[12/12] Kiểm thử v3.9.32 (A05 defense-in-depth: spckLmsReceiptRepo.markVerified chặn mã bài rỗng)...");
+        {
+          const { spckLmsReceiptRepo } = await import("../src/lib/db/sqlite");
+          const a05StuId = "STU_V3932_A05_RCPT";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: a05StuId,
+            fullName: "Lê V3932 Biên Nhận Rỗng",
+            isActive: 1,
+          });
+          spckLmsReceiptRepo.recordInFlight({
+            classId: cidV25,
+            studentId: a05StuId,
+            sessionNumber: 14,
+            operation: "CREATE",
+            submittedDraftVersion: 1,
+            submittedContentHash: "hash_a05_empty",
+          });
+          assert.equal(spckLmsReceiptRepo.markVerified(cidV25, a05StuId, 14, "").changes, 0);
+          assert.equal(spckLmsReceiptRepo.markVerified(cidV25, a05StuId, 14, "   ").changes, 0);
+          assert.equal(spckLmsReceiptRepo.markVerified(cidV25, a05StuId, 14, null).changes, 0);
+          assert.equal(spckLmsReceiptRepo.markVerified(cidV25, a05StuId, 14, undefined).changes, 0);
+          const stillUnverified = spckLmsReceiptRepo.findUnverified(cidV25, a05StuId, 14);
+          assert.ok(stillUnverified, "[A05] Biên nhận lmsWorkId='' phải giữ trạng thái UNVERIFIED khi markVerified nhận mã rỗng!");
+          assert.equal(stillUnverified.status, "UNVERIFIED");
+          assert.equal(stillUnverified.lmsWorkId, "");
+          // Reconciling with a real non-empty work ID succeeds cleanly
+          assert.equal(
+            spckLmsReceiptRepo.markVerified(cidV25, a05StuId, 14, "WORK_A05_REAL_01").changes,
+            1
+          );
+          const reconciled = spckLmsReceiptRepo.findOne(cidV25, a05StuId, 14)!;
+          assert.equal(reconciled.status, "VERIFIED");
+          assert.equal(reconciled.lmsWorkId, "WORK_A05_REAL_01");
+        }
+        console.log("   [PASS] [V3932: A05 Receipt Defense-in-Depth] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

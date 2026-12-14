@@ -1798,13 +1798,18 @@ export class LmsHttpClient {
       // if a mutation ALREADY committed an ID in `data`, NEVER retry auth/bootstrap and NEVER discard `data`!
       const isCommittedMutationAttempt = (att: { status: number; parsed: any }) =>
         isMutationRequest && hasCommittedMutationPayload(att.parsed);
-      const isNestedMutationExecutionAttempt = (att: { status: number; parsed: any }) =>
-        isMutationRequest && hasNestedMutationExecutionError(att.parsed);
-      const canRetryAuthOnAttempt = (att: { status: number; parsed: any }) =>
-        !isCommittedMutationAttempt(att) &&
-        !isNestedMutationExecutionAttempt(att) &&
-        !(isMutationRequest && att.status >= 500) &&
-        isLmsAuthErrorStatusOrMessage(att.status, att.parsed);
+      // [A04 v3.9.32] For GraphQL mutations, ONLY retry auth refresh / Playwright bootstrap when the
+      // server response is BOTH an auth/token error AND a DEFINITE pre-execution rejection
+      // (`isDefinitePreExecAuthRejection === true`: no committed payload, no non-null data leaves,
+      // no nested child-field path, and not 5xx). Ambiguous partial-data responses (e.g. `create: { id: null,
+      // latestData: {...} }` + `UNAUTHENTICATED` on HTTP 200/401/403) MUST NEVER retry a second create!
+      const canRetryAuthOnAttempt = (att: { status: number; parsed: any }) => {
+        if (!isLmsAuthErrorStatusOrMessage(att.status, att.parsed)) return false;
+        if (isMutationRequest) {
+          return isDefinitePreExecAuthRejection(att.status, att.parsed);
+        }
+        return true;
+      };
 
       let lastAttemptWasPreExecAuthRejected = false;
       const runAttempt = async (rec: CachedLmsFirebaseToken) => {
@@ -1844,10 +1849,12 @@ export class LmsHttpClient {
 
         // Retry 2: If refresh failed or still returned auth error, bootstrap via Playwright once
         if (
-          !isCommittedMutationAttempt(attempt) &&
-          !isNestedMutationExecutionAttempt(attempt) &&
-          !(isMutationRequest && attempt.status >= 500) &&
-          (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
+          isMutationRequest
+            ? (!refreshedOk
+                ? lastAttemptWasPreExecAuthRejected
+                : isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed) &&
+                  isDefinitePreExecAuthRejection(attempt.status, attempt.parsed))
+            : (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
         ) {
           invalidateCachedLmsToken(params.role);
           try {

@@ -1105,6 +1105,8 @@ async function run() {
     const oldModalThumbUrl = "https://resources.mindx.edu.vn/old-thumb-s12.png";
     const uploadedNewThumbUrl = `https://resources.mindx.edu.vn/${path.parse(savedForLms.thumbnailPath).name}-uploaded.png`;
     let lastSavedVars: any = null;
+    let lmsGraphqlPostCount = 0;
+    let lmsReturnEmptyRelatedUrls = false;
 
     lmsServer = http.createServer((req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -1246,6 +1248,7 @@ async function run() {
           const outerPayload = parsed.variables?.payload || {};
           const innerPayload = outerPayload.payload || {};
           const ld = innerPayload.latestData || {};
+          lmsGraphqlPostCount += 1;
           lastSavedVars = {
             ...ld,
             payload: outerPayload,
@@ -1269,7 +1272,9 @@ async function run() {
                       },
                       attachments: [],
                       screenshots: [],
-                      relativeUrls: ld.relativeUrls,
+                      ...(lmsReturnEmptyRelatedUrls
+                        ? { relatedUrls: [] }
+                        : { relativeUrls: ld.relativeUrls }),
                     },
                   },
                 },
@@ -1367,7 +1372,183 @@ async function run() {
     assert.ok(computeSpckContentHash(approvedLms.record).length === 64);
     console.log("  -> PASS R353-04.");
 
-    console.log("\n=== TẤT CẢ 4 KỊCH BẢN KIỂM THỬ v3.5.3 (R353-01 → R353-04) ĐÃ ĐẠT 100% ===");
+    // =========================================================================
+    // R353-05 [V3932 A01 / A02 / A05]: Real Chromium pre-click Stop Bot (0 HTTP, 0 receipt),
+    // pre-click teacher edit (0 HTTP, 0 receipt, newer WAITING_APPROVAL preserved),
+    // and empty `relatedUrls: []` rejection!
+    // =========================================================================
+    console.log("4. [R353-05] Kiểm tra Chromium E2E A01 (Stop Bot), A02 (Sửa trước Lưu), A05 (relatedUrls rỗng)...");
+    {
+      const { spckLmsReceiptRepo } = await import("../src/lib/db/sqlite");
+      const { POST: queueCtrlPost } = await import("../src/app/api/queue/control/route");
+      const { taskQueue: liveQueue } = await import("../src/lib/queue/task-queue");
+      const { NextRequest } = await import("next/server");
+
+      // (5a) A05 Chromium: server returns `relatedUrls: []` for 2 submitted links -> MUST reject!
+      spckLmsReceiptRepo.clearSession(classId, "JSB_TUAN", 13);
+      lmsReturnEmptyRelatedUrls = true;
+      lmsGraphqlPostCount = 0;
+      const pageA05 = await lmsContext.newPage();
+      await pageA05.goto(`http://127.0.0.1:${lmsPort}/mock-lms`, { waitUntil: "domcontentloaded" });
+      await assert.rejects(
+        () =>
+          (SpckUploader as any).uploadSingleStudentViaRealLmsModal({
+            page: pageA05,
+            interceptor: { dismissForbiddenToast: async () => {} },
+            normalizedClassId: classId,
+            targetSessionNumber: 13,
+            record: {
+              ...baseTuanRec,
+              projectTitle: approvedLms.record.projectTitle,
+              thumbnailPath: approvedLms.record.thumbnailPath,
+              teacherComment: approvedLms.record.teacherComment,
+              contentHash: approvedLms.record.approvedContentHash,
+            },
+            fullName: "Nguyễn Minh Tuấn",
+            studentsInClass: [{ studentId: "JSB_TUAN", fullName: "Nguyễn Minh Tuấn" }],
+            expectedHash: approvedLms.record.approvedContentHash,
+            screenshots: [],
+            attachments: [],
+            youtubeUrls: [keepYtUrl],
+            relatedLinks: [
+              { name: "Link Google Drive SPCK (Nguyễn Minh Tuấn)", url: keepDriveUrl },
+              { name: "Link Web Chạy Thử (Nguyễn Minh Tuấn)", url: newPagesUrl },
+            ],
+          }),
+        /thiếu đường dẫn liên quan/i,
+        "A05 Chromium: phản hồi relatedUrls: [] khi có 2 link bắt buộc phải bị từ chối!"
+      );
+      lmsReturnEmptyRelatedUrls = false;
+      await pageA05.close();
+
+      // Re-approve cleanly after A05 failure demotion
+      const reAppForStop = spckSessionRepo.approveSessionDraft(classId, "JSB_TUAN", 13);
+      assert.strictEqual(reAppForStop.success, true);
+
+      // (5b) A01 Chromium: Stop Bot confirmed during dismissForbiddenToast -> 0 HTTP requests, 0 new receipts!
+      spckLmsReceiptRepo.clearSession(classId, "JSB_TUAN", 13);
+      lmsGraphqlPostCount = 0;
+      let stopFired = false;
+      const pageA01 = await lmsContext.newPage();
+      await pageA01.goto(`http://127.0.0.1:${lmsPort}/mock-lms`, { waitUntil: "domcontentloaded" });
+      try {
+        await assert.rejects(
+          () =>
+            (SpckUploader as any).uploadSingleStudentViaRealLmsModal({
+              page: pageA01,
+              interceptor: {
+                dismissForbiddenToast: async () => {
+                  const curComment = (await pageA01.locator("#comment").inputValue().catch(() => "")).trim();
+                  if (stopFired || curComment !== reAppForStop.record.teacherComment.trim()) return;
+                  stopFired = true;
+                  const r = await queueCtrlPost(
+                    new NextRequest("http://127.0.0.1:3000/api/queue/control", {
+                      method: "POST",
+                      headers: { "content-type": "application/json", origin: "http://127.0.0.1:3000", host: "127.0.0.1:3000" },
+                      body: JSON.stringify({ action: "stop" }),
+                    })
+                  );
+                  assert.strictEqual(r.status, 200);
+                },
+              },
+              normalizedClassId: classId,
+              targetSessionNumber: 13,
+              record: {
+                ...baseTuanRec,
+                projectTitle: reAppForStop.record.projectTitle,
+                thumbnailPath: reAppForStop.record.thumbnailPath,
+                teacherComment: reAppForStop.record.teacherComment,
+                contentHash: reAppForStop.record.approvedContentHash,
+              },
+              fullName: "Nguyễn Minh Tuấn",
+              studentsInClass: [{ studentId: "JSB_TUAN", fullName: "Nguyễn Minh Tuấn" }],
+              expectedHash: reAppForStop.record.approvedContentHash,
+              screenshots: [],
+              attachments: [],
+              youtubeUrls: [keepYtUrl],
+              relatedLinks: [
+                { name: "Link Google Drive SPCK (Nguyễn Minh Tuấn)", url: keepDriveUrl },
+                { name: "Link Web Chạy Thử (Nguyễn Minh Tuấn)", url: newPagesUrl },
+              ],
+            }),
+          /Dừng khẩn cấp|Stop Bot/i,
+          "A01 Chromium: phải hủy thao tác ngay trước khi bấm Lưu sau khi Stop Bot đã xác nhận!"
+        );
+        assert.strictEqual(stopFired, true);
+        assert.strictEqual(lmsGraphqlPostCount, 0, "A01 Chromium: số yêu cầu gửi lên LMS sau lệnh Dừng phải bằng 0!");
+        assert.strictEqual(
+          spckLmsReceiptRepo.findOne(classId, "JSB_TUAN", 13)?.status,
+          "CLEARED",
+          "A01 Chromium: không được tạo biên nhận mới sau khi hủy trước bấm Lưu!"
+        );
+      } finally {
+        liveQueue.resumeQueue();
+        await pageA01.close();
+      }
+
+      // (5c) A02 Chromium: Teacher edits draft during dismissForbiddenToast -> 0 HTTP requests, 0 new receipts, newer edit preserved!
+      spckLmsReceiptRepo.clearSession(classId, "JSB_TUAN", 13);
+      lmsGraphqlPostCount = 0;
+      let editFired = false;
+      const versionBeforeA02 = reAppForStop.record.draftVersion;
+      const pageA02 = await lmsContext.newPage();
+      await pageA02.goto(`http://127.0.0.1:${lmsPort}/mock-lms`, { waitUntil: "domcontentloaded" });
+      const resA02 = await (SpckUploader as any).uploadSingleStudentViaRealLmsModal({
+        page: pageA02,
+        interceptor: {
+          dismissForbiddenToast: async () => {
+            const curComment = (await pageA02.locator("#comment").inputValue().catch(() => "")).trim();
+            if (editFired || curComment !== reAppForStop.record.teacherComment.trim()) return;
+            editFired = true;
+            const r = await saveDraftPost(
+              makeLocalRequest("http://127.0.0.1:3000/api/spck/save-draft", "POST", {
+                classId,
+                studentId: "JSB_TUAN",
+                sessionNumber: 13,
+                expectedVersion: versionBeforeA02,
+                teacherComment: "Edited in separate tab before click",
+              })
+            );
+            assert.strictEqual(r.status, 200);
+          },
+        },
+        normalizedClassId: classId,
+        targetSessionNumber: 13,
+        record: {
+          ...baseTuanRec,
+          projectTitle: reAppForStop.record.projectTitle,
+          thumbnailPath: reAppForStop.record.thumbnailPath,
+          teacherComment: reAppForStop.record.teacherComment,
+          contentHash: reAppForStop.record.approvedContentHash,
+        },
+        fullName: "Nguyễn Minh Tuấn",
+        studentsInClass: [{ studentId: "JSB_TUAN", fullName: "Nguyễn Minh Tuấn" }],
+        expectedHash: reAppForStop.record.approvedContentHash,
+        screenshots: [],
+        attachments: [],
+        youtubeUrls: [keepYtUrl],
+        relatedLinks: [
+          { name: "Link Google Drive SPCK (Nguyễn Minh Tuấn)", url: keepDriveUrl },
+          { name: "Link Web Chạy Thử (Nguyễn Minh Tuấn)", url: newPagesUrl },
+        ],
+      });
+      assert.strictEqual(editFired, true);
+      assert.strictEqual(resA02.demotedToWaitingApproval, true);
+      assert.strictEqual(lmsGraphqlPostCount, 0, "A02 Chromium: cấm gửi bản cũ lên LMS sau khi giáo viên sửa trước click!");
+      assert.strictEqual(
+        spckLmsReceiptRepo.findOne(classId, "JSB_TUAN", 13)?.status,
+        "CLEARED",
+        "A02 Chromium: không được ghi biên nhận khi đã hủy trước bấm Lưu!"
+      );
+      const tuanAfterA02 = spckSessionRepo.findOne(classId, "JSB_TUAN", 13)!;
+      assert.strictEqual(tuanAfterA02.draftStatus, "WAITING_APPROVAL");
+      assert.strictEqual(tuanAfterA02.draftVersion, versionBeforeA02 + 1);
+      assert.strictEqual(tuanAfterA02.teacherComment, "Edited in separate tab before click");
+      await pageA02.close();
+      console.log("  -> PASS R353-05 (Chromium A01 + A02 + A05).");
+    }
+
+    console.log("\n=== TẤT CẢ 5 KỊCH BẢN KIỂM THỬ v3.5.3 + v3.9.32 (R353-01 → R353-05) ĐÃ ĐẠT 100% ===");
   } finally {
     BrowserManager.prototype.getPage = origGetPage;
     if (browser) {

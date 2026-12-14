@@ -91,6 +91,7 @@ function buildHarnessHtml(bundleCode: string, initialPortalRunning: boolean): st
 <body>
   <div id="root"></div>
   <script>
+    window.process = { env: { NODE_ENV: "production" } };
     window.__portalCalls = [];
     window.__portalState = {
       isRunning: ${initialPortalRunning ? "true" : "false"},
@@ -452,6 +453,7 @@ async function run() {
       const buildAdvHtml = (initialRunning: boolean) => `<!DOCTYPE html>
 <html lang="vi"><body><div id="root"></div><script>
   window.__held = [];
+  window.process = { env: { NODE_ENV: "production" } };
   window.__portalCalls = [];
   window.__postMode = "normal";
   window.__getMode = "normal";
@@ -710,7 +712,14 @@ async function run() {
         useEffect() {},
         useMemo: (f: any) => f(),
       });
-      vm.runInContext(stripTypeScriptTypes(clean(partial), { mode: "transform" } as any), ctx);
+      const tsSource = clean(partial);
+      let jsSource: string;
+      try {
+        jsSource = stripTypeScriptTypes(tsSource, { mode: "strip" });
+      } catch {
+        jsSource = esbuild.transformSync(tsSource, { loader: "ts" }).code;
+      }
+      vm.runInContext(jsSource, ctx);
       assert.equal(typeof ctx.api.loadClassData, "function");
       assert.equal(typeof ctx.api.handleApproveAndUpload, "function");
       console.log("  [PASS] PT-09 (F05): Tương thích 100% node:vm pre-JSX harness (S5a-T3).");

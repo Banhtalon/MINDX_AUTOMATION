@@ -2628,7 +2628,11 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     await sheetPage.waitForTimeout(400);
 
     const fileInput = pickerTarget.locator('input[type="file"]').first();
-    if ((await fileInput.count().catch(() => 0)) > 0) {
+    const hasDirectFileInput = (await fileInput.count().catch(() => 0)) > 0;
+    if (hasDirectFileInput) {
+      if (assertBeforeWrite) {
+        await assertBeforeWrite();
+      }
       await fileInput.setInputFiles([stagingPayload]);
     } else {
       const browseBtn = pickerTarget
@@ -2636,10 +2640,16 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
           'button:has-text("Duyệt qua"), button:has-text("Browse"), [role="button"]:has-text("Duyệt qua"), [role="button"]:has-text("Browse")'
         )
         .first();
+      if (assertBeforeWrite) {
+        await assertBeforeWrite();
+      }
       const fcPromise = sheetPage.waitForEvent("filechooser", { timeout: 10000 });
       fcPromise.catch(() => null);
       await browseBtn.click();
       const fc = await fcPromise;
+      if (assertBeforeWrite) {
+        await assertBeforeWrite();
+      }
       await fc.setFiles([stagingPayload]);
     }
 
@@ -3513,28 +3523,41 @@ export async function createAndUploadClassDemoSheetToDrive(
           );
         }
 
-        // F03: Final pre-publish ownership gate BEFORE deleting superseded Demo sheets or logging SUCCESS!
-        try {
-          await assertNoDemoOwnershipDriftNow();
-        } catch (prePublishDriftErr) {
-          if (nativeSpreadsheetId) {
-            ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
+        const assertNoDemoDriftBeforeFinalize = async (): Promise<void> => {
+          try {
+            await assertNoDemoOwnershipDriftNow();
+          } catch (prePublishDriftErr) {
+            if (nativeSpreadsheetId) {
+              ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
+            }
+            throw prePublishDriftErr;
           }
-          throw prePublishDriftErr;
-        }
+        };
+
+        // F03 / A06: Ownership gate BEFORE listing/cleaning superseded Demo sheets or logging SUCCESS!
+        await assertNoDemoDriftBeforeFinalize();
 
         // Clean up superseded Demo sheets / legacy .xlsx / staging items on Drive AFTER verification
         const legacyXlsxLower = `${sheetTitle}.xlsx`.toLowerCase();
         const currentItems = await listDriveFilesInFolder(page, classDriveFolderId);
+
+        // A06: Re-verify ownership AFTER listing Drive items and BEFORE entering the cleanup loop!
+        await assertNoDemoDriftBeforeFinalize();
+
         for (const item of currentItems) {
           if (item.id === nativeSpreadsheetId || item.isFolder) continue;
           const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
+          const isEphemeralItem = ephemeralDriveIdsToTrash.has(item.id);
           if (
-            ephemeralDriveIdsToTrash.has(item.id) ||
+            isEphemeralItem ||
             lower === legacyXlsxLower ||
             lower === targetLower ||
             lower.startsWith("_staging_gsheet_")
           ) {
+            // A06: Re-verify ownership BEFORE EVERY trash call targeting a pre-existing superseded item!
+            if (!isEphemeralItem) {
+              await assertNoDemoDriftBeforeFinalize();
+            }
             const ok = await moveDriveItemToTrash(
               page,
               driveBaseUrl,
@@ -3544,6 +3567,9 @@ export async function createAndUploadClassDemoSheetToDrive(
             if (ok) ephemeralDriveIdsToTrash.delete(item.id);
           }
         }
+
+        // A06: Re-verify ownership BEFORE deleting any legacy local .xlsx or writing SUCCESS log!
+        await assertNoDemoDriftBeforeFinalize();
 
         // Clean up any legacy local <sheetTitle>.xlsx left by older versions in the class folder
         try {
@@ -3561,6 +3587,9 @@ export async function createAndUploadClassDemoSheetToDrive(
         } catch {
           // Ignore optional legacy local file cleanup outside allowlist or transient DB lock
         }
+
+        // A06: Final ownership gate immediately BEFORE writing SUCCESS log and returning!
+        await assertNoDemoDriftBeforeFinalize();
 
         const googleSheetUrl = `${sheetsBaseUrl}/spreadsheets/d/${nativeSpreadsheetId}/edit?usp=sharing`;
         const skippedLabelList =

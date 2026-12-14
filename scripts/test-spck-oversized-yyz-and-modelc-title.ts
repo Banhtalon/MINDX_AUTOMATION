@@ -282,7 +282,7 @@ async function run() {
             };
             savedWorks.push(created);
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ data: { createStudentWork: created } }));
+            res.end(JSON.stringify({ data: { studentWorks: { create: created } } }));
             return;
           }
         }

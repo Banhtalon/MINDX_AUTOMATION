@@ -4164,17 +4164,224 @@ async function main() {
             "[F03:fallback] Phải ném trực tiếp DemoSheetOwnershipDriftError!"
           );
         }
+
+        // [A06-V3932] Drift right before Google Picker file assignment (`picker`), during post-verify
+        // Drive listing before cleanup (`cleanup`), during Read-after-Write verify (`verify`), AND
+        // mid-cleanup before trashing a second pre-existing old sheet (`perTrash`), vs clean `control`:
+        {
+          const { getDemoSheetTitleForClass } = await import("../src/lib/playwright/spck-demo-sheet");
+          const { default: AdmZip } = await import("adm-zip");
+          const a06Title = getDemoSheetTitleForClass(cidP14);
+          const oldId1 = "old_sheet_123456789012345";
+          const oldId2 = "old_sheet_223456789012345";
+          const newId = "new_sheet_123456789012345";
+
+          for (const mode of ["picker", "cleanup", "verify", "perTrash", "control"] as const) {
+            await resetP14Fixture();
+            let currentUrl = "";
+            let opened: ((p: any) => void) | null = null;
+            let sheetTitleVal = "";
+            let tabs: string[] = [];
+            let aiCalls = 0;
+            let drifted = false;
+            let loaded = false;
+            let listAfterReload = 0;
+            let clickedId = "";
+            const trashedIds: string[] = [];
+            let staleUploads = 0;
+            let imported = false;
+
+            const triggerDrift = async () => {
+              if (!drifted) {
+                await reassignAToCAndSwapCode();
+                drifted = true;
+              }
+            };
+
+            const loc = (sel: string): any => ({
+              first() {
+                return this;
+              },
+              last() {
+                return this;
+              },
+              filter() {
+                return this;
+              },
+              waitFor: async () => {},
+              count: async () => 1,
+              evaluate: async () => "",
+              isVisible: async () => true,
+              locator: (s: string) => loc(s),
+              fill: async (s: string) => {
+                sheetTitleVal = s;
+              },
+              inputValue: async () => sheetTitleVal,
+              press: async () => {},
+              selectOption: async () => {},
+              click: async () => {
+                if (sel.includes("Google Sheets") && opened) opened(mockSheetPage);
+                if (sel.includes('role="tab"') && mode === "picker") await triggerDrift();
+                if (sel.includes("import-data")) imported = true;
+                if (sel.includes("data-target")) {
+                  if (sel.includes(oldId2)) clickedId = oldId2;
+                  else if (sel.includes(oldId1)) clickedId = oldId1;
+                  else clickedId = newId;
+                }
+                if (sel.startsWith('[role="menuitem"]') && sel.includes("Move to trash")) {
+                  trashedIds.push(clickedId);
+                  if (mode === "perTrash" && clickedId === oldId1) {
+                    await triggerDrift();
+                  }
+                }
+              },
+              setInputFiles: async ([payload]: any[]) => {
+                if (drifted) staleUploads++;
+                const xml = new AdmZip(payload.buffer)
+                  .getEntry("xl/workbook.xml")!
+                  .getData()
+                  .toString("utf8");
+                tabs = Array.from(xml.matchAll(/<sheet\b[^>]*?\bname="([^"]+)"/gi)).map((m) =>
+                  m[1].trim()
+                );
+              },
+            });
+
+            const mockSheetPage = {
+              locator: loc,
+              url: () => `http://127.0.0.1:1/spreadsheets/d/${newId}/edit`,
+              frames: () => [],
+              close: async () => {},
+              waitForTimeout: async () => {},
+              waitForLoadState: async () => {},
+              evaluate: async (fn: any) =>
+                String(fn).includes("hasXlsxBadge") ? { tabs, hasXlsxBadge: false } : "settled",
+            };
+
+            const mockDrivePage = {
+              goto: async (u: string) => {
+                currentUrl = u;
+              },
+              title: async () => cidP14,
+              url: () => currentUrl,
+              locator: loc,
+              context: () => ({
+                on: (_evt: string, fn: any) => {
+                  opened = fn;
+                },
+                off: () => {},
+              }),
+              waitForTimeout: async () => {},
+              reload: async () => {
+                loaded = true;
+              },
+              evaluate: async (fn: any) => {
+                if (typeof fn === "string") return;
+                if (loaded) {
+                  listAfterReload++;
+                  if (
+                    (mode === "cleanup" && listAfterReload === 2) ||
+                    (mode === "verify" && listAfterReload === 1)
+                  ) {
+                    await triggerDrift();
+                  }
+                }
+                const baseIds =
+                  mode === "perTrash"
+                    ? [oldId1, oldId2, ...(loaded ? [newId] : [])]
+                    : [oldId1, ...(loaded ? [newId] : [])];
+                return baseIds
+                  .filter((id) => !trashedIds.includes(id))
+                  .map((id) => ({
+                    id,
+                    name: a06Title,
+                    isGoogleSheet: true,
+                    isFolder: false,
+                    isExcelFile: false,
+                  }));
+              },
+            };
+
+            const countSuccessLogs = () =>
+              Number(
+                (
+                  getDb()
+                    .prepare(
+                      `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'SUCCESS'`
+                    )
+                    .get(cidP14) as { cnt: number }
+                )?.cnt || 0
+              );
+            const successBefore = countSuccessLogs();
+            let errCaught: unknown = null;
+            let resultObj: any = null;
+            try {
+              resultObj = await createAndUploadClassDemoSheetToDrive({
+                classId: cidP14,
+                driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+                localClassFolderPath: p14Root,
+                enableAiPreScore: true,
+                _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+                _testAiScorerOverride: async ({ scorableCriteria }) => {
+                  aiCalls++;
+                  return {
+                    criteria: scorableCriteria.map((c) => ({
+                      rowNumber: c.rowNumber,
+                      rating: "Tốt" as const,
+                      evidenceNote: "A06 synthetic",
+                    })),
+                    bgkQuestions: [],
+                  };
+                },
+                _testHarness: {
+                  page: mockDrivePage as any,
+                  driveBaseUrl: "http://127.0.0.1:1",
+                  sheetsBaseUrl: "http://127.0.0.1:1",
+                },
+              });
+            } catch (err) {
+              errCaught = err;
+            }
+            const addedSuccess = countSuccessLogs() - successBefore;
+            assert.ok(aiCalls >= 2, `[A06:${mode}] AI phải chạy đủ trước Drive`);
+            if (mode === "control") {
+              assert.equal(errCaught, null, "[A06:control] Không drift phải thành công!");
+              assert.equal(resultObj?.aiPreScoredCount, 2);
+              assert.equal(imported, true);
+              assert.equal(addedSuccess, 1);
+              assert.ok(trashedIds.includes(oldId1), "[A06:control] Phải dọn bảng cũ sau xác minh!");
+              assert.equal(trashedIds.includes(newId), false, "[A06:control] Không được xóa bảng mới!");
+            } else if (mode === "picker") {
+              assert.equal(isDemoSheetOwnershipDriftError(errCaught), true, "[A06:picker] Phải ném DemoSheetOwnershipDriftError!");
+              assert.equal(staleUploads, 0, "[A06:picker] 0 lần gán tệp Excel cũ vào Google Picker sau drift!");
+              assert.equal(imported, false, "[A06:picker] Không được xác nhận Import!");
+              assert.equal(addedSuccess, 0, "[A06:picker] 0 log SUCCESS!");
+              assert.equal(trashedIds.includes(oldId1), false, "[A06:picker] Không được xóa bảng cũ!");
+              assert.ok(trashedIds.includes(newId), "[A06:picker] Phải dọn bảng tạm mới vừa tạo!");
+            } else if (mode === "cleanup" || mode === "verify") {
+              assert.equal(isDemoSheetOwnershipDriftError(errCaught), true, `[A06:${mode}] Phải ném DemoSheetOwnershipDriftError!`);
+              assert.equal(addedSuccess, 0, `[A06:${mode}] 0 log SUCCESS!`);
+              assert.equal(trashedIds.includes(oldId1), false, `[A06:${mode}] 0 lệnh xóa bảng cũ old_sheet_*!`);
+              assert.ok(trashedIds.includes(newId), `[A06:${mode}] Phải dọn bảng mới chứa dữ liệu cũ!`);
+            } else if (mode === "perTrash") {
+              assert.equal(isDemoSheetOwnershipDriftError(errCaught), true, "[A06:perTrash] Phải ném DemoSheetOwnershipDriftError!");
+              assert.equal(addedSuccess, 0, "[A06:perTrash] 0 log SUCCESS!");
+              assert.equal(trashedIds.includes(oldId2), false, "[A06:perTrash] Phải chặn trước lệnh xóa bảng cũ thứ 2!");
+              assert.ok(trashedIds.includes(newId), "[A06:perTrash] Phải dọn bảng mới tạo khi hủy!");
+            }
+          }
+        }
         await resetP14Fixture();
       }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929 + V3930 + F03] (P1-4 mid-run drift + F03 post-Drive-open drift + P2-3 tab retry).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929 + V3930 + F03 + A06] (P1-4 + F03 + A06 picker/cleanup/verify/perTrash + P2-3).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.31 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, P1-4, P2-3, F03)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.32 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, P1-4, P2-3, F03, A06)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

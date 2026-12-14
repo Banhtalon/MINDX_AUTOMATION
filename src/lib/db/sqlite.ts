@@ -3845,6 +3845,23 @@ export const spckUploadRepo = {
             r.draftStatus === "PENDING_VERIFICATION")
       );
 
+      // [A07 REVERSAL] Whenever a hashed content column on spck_uploads changes while spck_uploads
+      // holds APPROVED (or VERIFIED under syncThumbnailOnly), demote spck_uploads out of APPROVED/VERIFIED
+      // so spck_uploads NEVER keeps a stale status whose contentHash mismatches its columns (preserving
+      // verifiedAt and leaving other sessions' spck_session_submissions rows untouched!).
+      const sharedHashedFieldChanged =
+        normalizeSpckFolderKey(nextFolder) !== existingFolderKey ||
+        Number(nextConfirmed ?? 0) !== Number(existing.isConfirmedByTeacher ?? 0) ||
+        String(nextThumb ?? "") !== String(existing.thumbnailPath ?? "") ||
+        String(nextScreens ?? "[]") !== String(existing.screenshotsJson ?? "[]") ||
+        String(nextAttach ?? "[]") !== String(existing.attachmentsJson ?? "[]") ||
+        String(nextYt ?? "[]") !== String(existing.youtubeUrlsJson ?? "[]") ||
+        String(nextLinks ?? "[]") !== String(existing.relatedLinksJson ?? "[]");
+      const shouldDemoteStaleSharedApproval =
+        sharedHashedFieldChanged &&
+        (existing.status === "APPROVED" ||
+          (params.syncThumbnailOnly === true && existing.status === "VERIFIED"));
+
       if (hasAnyApprovedSessionRow) {
         // Update only shared resource pool columns so existing per-session approvals remain untouched until teacher explicitly clicks "Dùng tài nguyên mới nhất"
         db.prepare(
@@ -3865,6 +3882,9 @@ export const spckUploadRepo = {
                gxGamesGameId = ?,
                gxGamesStudioId = ?,
                gxGamesLastVersion = ?,
+               status = CASE WHEN ? = 1 THEN 'WAITING_APPROVAL' ELSE status END,
+               contentHash = CASE WHEN ? = 1 THEN '' ELSE contentHash END,
+               approvedSessionNumber = CASE WHEN ? = 1 THEN NULL ELSE approvedSessionNumber END,
                draftSeq = COALESCE(draftSeq, 0) + 1,
                updatedAt = datetime('now', 'localtime')
            WHERE classId = ? AND studentId = ?`
@@ -3885,6 +3905,9 @@ export const spckUploadRepo = {
           nextGxGameId ?? "",
           nextGxStudioId ?? "",
           nextGxLastVersion ?? "",
+          shouldDemoteStaleSharedApproval ? 1 : 0,
+          shouldDemoteStaleSharedApproval ? 1 : 0,
+          shouldDemoteStaleSharedApproval ? 1 : 0,
           params.classId,
           params.studentId
         );
@@ -3952,10 +3975,13 @@ export const spckUploadRepo = {
           );
 
           if (params.syncThumbnailOnly === true) {
-            // [Drive-3 + F06 + F10] Thumbnail-only propagation: ONLY update thumbnailPath & screenshotsJson
-            // on the explicit target session (or another unverified session sharing the exact same non-empty
-            // localFolderPath that lacks its own valid non-default thumbnail). NEVER replace another session's
-            // valid non-default thumbnail or overwrite another session's screenshotsJson!
+            // [Drive-3 + F06 + F10 + A07 + A08] Thumbnail-only propagation:
+            // 1. ONLY update the explicit target session (or another unverified session sharing the exact
+            //    same non-empty localFolderPath that lacks its own valid non-default thumbnail — EVEN when
+            //    syncSessionNumber is omitted in class-wide unscoped sync!).
+            // 2. NEVER copy `spck_uploads.screenshotsJson` (`nextScreens`) onto ANY session slot; instead
+            //    compute each updated session slot's `screenshotsJson` strictly from THAT session's own
+            //    `sessRow.thumbnailPath` and `sessRow.screenshotsJson`!
             const sessFolderKey = normalizeSpckFolderKey(sessRow.localFolderPath);
             const eligibleForThumbSync = isTargetSlot
               ? (!sessFolderKey && !nextFolderKey) ||
@@ -3973,17 +3999,60 @@ export const spckUploadRepo = {
               Boolean(sessThumbTrimmed) &&
               path.basename(sessThumbTrimmed).toLowerCase() !== "default-spck-thumbnail.png" &&
               !hasMissingThumbOnDisk;
-            if (isExplicitTargetMode && !isTargetSlot && sessHasOwnValidNonDefaultThumb) {
+            if (!isTargetSlot && sessHasOwnValidNonDefaultThumb) {
               continue;
             }
-            const nextScreensForSlot = isTargetSlot
-              ? nextScreens ?? "[]"
-              : sessRow.screenshotsJson || "[]";
+            const computeOwnSessionGallery = (
+              prevSessionThumb: string | null | undefined,
+              newSessionThumb: string,
+              rawSessionScreensJson: string | null | undefined
+            ): string => {
+              const samePath = (a: string, b: string): boolean => {
+                try {
+                  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+                } catch {
+                  return a.trim().toLowerCase() === b.trim().toLowerCase();
+                }
+              };
+              const nextClean = String(newSessionThumb || "").trim();
+              let gallery = parseSpckPathArraySafe(rawSessionScreensJson).filter((p) => {
+                if (!p) return false;
+                if (nextClean && samePath(p, nextClean)) return false;
+                if (/[\\/]_spck_owner_uploads[\\/]thumb_gdrive_/i.test(p)) return false;
+                try {
+                  return fs.existsSync(p);
+                } catch {
+                  return false;
+                }
+              });
+              const prevClean = String(prevSessionThumb || "").trim();
+              if (
+                prevClean &&
+                (!nextClean || !samePath(prevClean, nextClean)) &&
+                /[\\/]_spck_app_shots[\\/]/i.test(prevClean) &&
+                !gallery.some((g) => samePath(g, prevClean))
+              ) {
+                try {
+                  if (fs.existsSync(prevClean)) {
+                    gallery = [prevClean, ...gallery];
+                  }
+                } catch {}
+              }
+              if (gallery.length > 10) {
+                gallery = gallery.slice(0, 10);
+              }
+              return JSON.stringify(gallery);
+            };
+            const nextScreensForSlot = computeOwnSessionGallery(
+              sessRow.thumbnailPath,
+              nextThumb ?? "",
+              sessRow.screenshotsJson
+            );
             const needsThumbPatch =
               (sessRow.thumbnailPath || "") !== (nextThumb || "") ||
-              (isTargetSlot && (sessRow.screenshotsJson || "[]") !== nextScreensForSlot) ||
+              (sessRow.screenshotsJson || "[]") !== nextScreensForSlot ||
               hasMissingThumbOnDisk ||
-              (isTargetSlot && hasMissingScreenOnDisk);
+              hasMissingScreenOnDisk;
             if (!needsThumbPatch) {
               continue;
             }
@@ -4702,7 +4771,11 @@ export const spckLmsReceiptRepo = {
     );
     const cleanWorkId = String(lmsWorkId || "").trim();
     const cleanExpectedWorkId = String(options?.expectedWorkId || "").trim();
-    if (cleanExpectedWorkId && cleanWorkId && cleanWorkId !== cleanExpectedWorkId) {
+    // [A05 defense-in-depth] NEVER mark a receipt VERIFIED without a real non-empty LMS work ID!
+    if (!cleanWorkId) {
+      return { changes: 0, lastInsertRowid: 0 };
+    }
+    if (cleanExpectedWorkId && cleanWorkId !== cleanExpectedWorkId) {
       return { changes: 0, lastInsertRowid: 0 };
     }
     const db = getDb();

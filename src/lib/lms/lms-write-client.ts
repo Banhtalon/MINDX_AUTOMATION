@@ -588,11 +588,12 @@ export async function runLmsWriteGql<T = any>(params: {
   }
   const isDirectMutation = isGraphqlMutationQuery(params.query);
   const firstDirectWasPreExecAuth = isDefinitePreExecAuthRejection(resp.status, parsed);
+  // [A04 v3.9.32] For direct-endpoint mutations, ONLY retry token refresh on HTTP 401/403 when
+  // `isDefinitePreExecAuthRejection` proves the mutation did NOT execute on the server!
   if (
     (resp.status === 401 || resp.status === 403) &&
     !params.authTokenOverride &&
-    !hasCommittedMutationPayload(parsed) &&
-    !(isDirectMutation && hasNestedMutationExecutionError(parsed))
+    (isDirectMutation ? firstDirectWasPreExecAuth : !hasCommittedMutationPayload(parsed))
   ) {
     try {
       token = (await lmsHttpClient.getValidTokenRecord("TEACHER", { forceRefresh: true })).idToken;
@@ -2795,14 +2796,16 @@ export async function upsertClassSpckViaApi(options: {
         reusedExistingItem01 = true;
         clickedAddSpckButton = false;
         assertStillApprovedForWrite("ngay trước lệnh cập nhật SPCK (UpdateStudentWork)");
+        const requestedUpdateWorkId = String(primaryWork.id || "").trim();
         let updateRes: any;
         let partialUpdateError: unknown = null;
+        let partialUpdateReturnedId = "";
         try {
           updateRes = await runLmsWriteGql<any>({
             query: LMS_UPDATE_STUDENT_WORK_MUTATION,
             variables: {
               payload: {
-                id: String(primaryWork.id),
+                id: requestedUpdateWorkId,
                 payload: {
                   classId: lmsClassId,
                   classSessionId: slotId,
@@ -2838,7 +2841,13 @@ export async function upsertClassSpckViaApi(options: {
           const partialUpdId = String(partialUpd?.id || "").trim();
           if (partialUpdId) {
             mutatedWork = partialUpd;
-            mutatedWorkId = partialUpdId;
+            // [A03 v3.9.32] NEVER bind a mismatched returned work ID `B` onto receipt/session!
+            // Always pin the receipt to `requestedUpdateWorkId` (`A`) when `B !== A`.
+            partialUpdateReturnedId = partialUpdId;
+            mutatedWorkId =
+              requestedUpdateWorkId && partialUpdId !== requestedUpdateWorkId
+                ? requestedUpdateWorkId
+                : partialUpdId;
             anyMutationDispatched = true;
             anyStudentMutationDispatched = true;
             partialUpdateError = updateErr;
@@ -2866,12 +2875,22 @@ export async function upsertClassSpckViaApi(options: {
               ? partialUpdateError.message
               : String(partialUpdateError)
           );
-          const pendingMsg = `[Pending Verification - Partial GraphQL Error] Phản hồi UpdateStudentWork cho '${fullName}' Buổi ${targetSessionNumber} trả kèm lỗi (${partialReason}) nhưng vẫn trả về mã bài LMS (ID ${mutatedWorkId}). Đã lưu biên nhận UNVERIFIED và chặn gửi lại để tránh ghi trùng.`;
+          const hasPartialIdMismatch = Boolean(
+            requestedUpdateWorkId &&
+              partialUpdateReturnedId &&
+              partialUpdateReturnedId !== requestedUpdateWorkId
+          );
+          const pinnedReceiptWorkId = hasPartialIdMismatch
+            ? requestedUpdateWorkId
+            : mutatedWorkId;
+          const pendingMsg = hasPartialIdMismatch
+            ? `[Pending Verification - Update ID Mismatch] Yêu cầu UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' gửi mã bài '${requestedUpdateWorkId}', nhưng phản hồi kèm lỗi (${partialReason}) lại trả về mã bài khác ('${partialUpdateReturnedId}'). Đã từ chối gắn '${partialUpdateReturnedId}', giữ nguyên biên nhận UNVERIFIED cho '${requestedUpdateWorkId}' và chặn xóa bản trùng.`
+            : `[Pending Verification - Partial GraphQL Error] Phản hồi UpdateStudentWork cho '${fullName}' Buổi ${targetSessionNumber} trả kèm lỗi (${partialReason}) nhưng vẫn trả về mã bài LMS (ID ${pinnedReceiptWorkId}). Đã lưu biên nhận UNVERIFIED và chặn gửi lại để tránh ghi trùng.`;
           spckLmsReceiptRepo.recordUnverified({
             classId: normalizedClassId,
             studentId: record.studentId,
             sessionNumber: targetSessionNumber,
-            lmsWorkId: mutatedWorkId,
+            lmsWorkId: pinnedReceiptWorkId,
             operation: "UPDATE",
             submittedDraftVersion: expectedSessionDraftVersion ?? null,
             submittedContentHash: expectedHash,
@@ -2901,7 +2920,7 @@ export async function upsertClassSpckViaApi(options: {
               record.studentId,
               expectedHash,
               targetSessionNumber,
-              mutatedWorkId,
+              pinnedReceiptWorkId,
               pendingMsg
             );
           }
@@ -2916,15 +2935,79 @@ export async function upsertClassSpckViaApi(options: {
             relatedLinksAddedCount: relatedLinks.length,
             screenshotsUploadedCount,
             attachmentsUploadedCount,
-            lmsWorkId: mutatedWorkId,
+            lmsWorkId: pinnedReceiptWorkId,
             errorMessage: pendingMsg,
           });
           continue;
         }
         mutatedWork = updateRes?.studentWorks?.update || null;
-        mutatedWorkId = String(mutatedWork?.id || primaryWork.id || "").trim();
+        const returnedUpdateWorkId = String(mutatedWork?.id || "").trim();
         anyMutationDispatched = true;
         anyStudentMutationDispatched = true;
+        // [A03 v3.9.32] Validate UpdateStudentWork returned ID BEFORE recording any receipt,
+        // running duplicateWorks deletions, or entering Read-after-Write verification!
+        // Reject BOTH mismatched ID (`B !== A`) AND missing/null update response (`!mutatedWork || !returnedUpdateWorkId`).
+        if (
+          requestedUpdateWorkId &&
+          (!mutatedWork || !returnedUpdateWorkId || returnedUpdateWorkId !== requestedUpdateWorkId)
+        ) {
+          const updateIdMismatchMsg = `[Pending Verification - Update ID Mismatch] Yêu cầu UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' gửi mã bài '${requestedUpdateWorkId}', nhưng phản hồi LMS trả về mã bài không khớp ('${returnedUpdateWorkId || "(trống)"}'). Đã từ chối gắn '${returnedUpdateWorkId || "(trống)"}', chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED cho '${requestedUpdateWorkId}'.`;
+          mutatedWorkId = requestedUpdateWorkId;
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: requestedUpdateWorkId,
+            operation: "UPDATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+            errorReason: updateIdMismatchMsg,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${updateIdMismatchMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              requestedUpdateWorkId,
+              updateIdMismatchMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: requestedUpdateWorkId,
+            errorMessage: updateIdMismatchMsg,
+          });
+          continue;
+        }
+        mutatedWorkId = returnedUpdateWorkId || requestedUpdateWorkId;
         if (mutatedWorkId) {
           spckLmsReceiptRepo.recordUnverified({
             classId: normalizedClassId,
@@ -3151,6 +3234,56 @@ export async function upsertClassSpckViaApi(options: {
         mutatedWorkId = String(mutatedWork?.id || "").trim();
         anyMutationDispatched = true;
         anyStudentMutationDispatched = true;
+        if (!mutatedWorkId) {
+          const missingCreateIdMsg = `[Pending Verification - Missing Created Work ID] Phản hồi CreateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' không trả về mã bài LMS (id trống/null). Đã giữ nguyên biên nhận in-flight UNVERIFIED và từ chối đánh dấu VERIFIED.`;
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            missingCreateIdMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${missingCreateIdMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              null,
+              missingCreateIdMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            errorMessage: missingCreateIdMsg,
+          });
+          continue;
+        }
         if (mutatedWorkId) {
           spckLmsReceiptRepo.recordUnverified({
             classId: normalizedClassId,
