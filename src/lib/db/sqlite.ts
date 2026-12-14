@@ -3559,6 +3559,9 @@ export const spckUploadRepo = {
           classId: string;
           studentId: string;
           expectedFolderPath?: string;
+          expectedDraftSeq?: number;
+          expectedThumbnailPath?: string;
+          expectedIsConfirmedByTeacher?: number;
           localFolderPath?: string;
           matchScore?: number;
           isConfirmedByTeacher?: number;
@@ -3578,6 +3581,7 @@ export const spckUploadRepo = {
           syncSessionNumber?: SpckSessionSlotNumber;
           forceSyncTargetSession?: boolean;
           syncAllUnverifiedSessions?: boolean;
+          syncThumbnailOnly?: boolean;
         },
     studentIdArg?: string,
     patchArg?: {
@@ -3600,6 +3604,7 @@ export const spckUploadRepo = {
       syncSessionNumber?: SpckSessionSlotNumber;
       forceSyncTargetSession?: boolean;
       syncAllUnverifiedSessions?: boolean;
+      syncThumbnailOnly?: boolean;
     },
     expectedFolderPathArg?: string
   ): {
@@ -3635,6 +3640,40 @@ export const spckUploadRepo = {
         return {
           updated: false,
           reason: "Thư mục dự án của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè chéo học viên).",
+        };
+      }
+      // [P1-DRIVE2-SAME-FOLDER-DRIFT] Also detect mid-flight edits on the SAME folder
+      // (e.g. teacher manually updated thumbnailPath, confirmation, or saved a newer draftSeq).
+      if (
+        params.expectedDraftSeq !== undefined &&
+        Number(existing.draftSeq ?? 0) !== Number(params.expectedDraftSeq)
+      ) {
+        return {
+          updated: false,
+          reason:
+            "Bản ghi SPCK của học viên đã được giáo viên cập nhật trong lúc tác vụ nền đang chạy (draftSeq đã thay đổi, chặn ghi đè).",
+        };
+      }
+      if (
+        params.expectedThumbnailPath !== undefined &&
+        normalizeSpckFolderKey(existing.thumbnailPath) !==
+          normalizeSpckFolderKey(params.expectedThumbnailPath)
+      ) {
+        return {
+          updated: false,
+          reason:
+            "Ảnh bìa SPCK của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè lựa chọn của giáo viên).",
+        };
+      }
+      if (
+        params.expectedIsConfirmedByTeacher !== undefined &&
+        Number(existing.isConfirmedByTeacher ?? 0) !==
+          Number(params.expectedIsConfirmedByTeacher)
+      ) {
+        return {
+          updated: false,
+          reason:
+            "Trạng thái xác nhận thư mục SPCK của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè).",
         };
       }
 
@@ -3826,6 +3865,7 @@ export const spckUploadRepo = {
         (params.syncSessionNumber && isValidSpckSessionSlot(params.syncSessionNumber)) ||
         params.syncAllUnverifiedSessions === true
       ) {
+        const nextFolderKey = normalizeSpckFolderKey(nextFolder);
         for (const slotNum of [12, 13, 14] as const) {
           const sessRow = spckSessionRepo.findOne(
             params.classId,
@@ -3854,6 +3894,59 @@ export const spckUploadRepo = {
           const hasMissingScreenOnDisk = parseSpckPathArraySafe(sessRow.screenshotsJson).some(
             (p) => Boolean(p) && !fs.existsSync(p)
           );
+
+          if (params.syncThumbnailOnly === true) {
+            // [Drive-3] Thumbnail-only propagation: ONLY update thumbnailPath & screenshotsJson on
+            // the explicit target session (or another unverified session that ALREADY shares the
+            // exact same non-empty localFolderPath). NEVER touch empty sessions (e.g. Session 12)
+            // or different-folder sessions, and NEVER copy localFolderPath/attachments/links/confirmation!
+            const sessFolderKey = normalizeSpckFolderKey(sessRow.localFolderPath);
+            const eligibleForThumbSync = isTargetSlot
+              ? (!sessFolderKey && !nextFolderKey) ||
+                (Boolean(nextFolderKey) && sessFolderKey === nextFolderKey) ||
+                (!sessFolderKey && !existingFolderKey && Boolean(nextFolderKey))
+              : params.syncAllUnverifiedSessions === true &&
+                Boolean(nextFolderKey) &&
+                Boolean(sessFolderKey) &&
+                sessFolderKey === nextFolderKey;
+            if (!eligibleForThumbSync) {
+              continue;
+            }
+            const needsThumbPatch =
+              (sessRow.thumbnailPath || "") !== (nextThumb || "") ||
+              (sessRow.screenshotsJson || "[]") !== (nextScreens || "[]") ||
+              hasMissingThumbOnDisk ||
+              hasMissingScreenOnDisk;
+            if (!needsThumbPatch) {
+              continue;
+            }
+            const shouldDemoteApproved =
+              allowForceTarget && sessRow.draftStatus === "APPROVED";
+            db.prepare(
+              `UPDATE spck_session_submissions
+               SET thumbnailPath = ?,
+                   screenshotsJson = ?,
+                   draftVersion = COALESCE(draftVersion, 1) + 1,
+                   draftStatus = CASE WHEN ? = 1 THEN 'WAITING_APPROVAL' ELSE draftStatus END,
+                   approvedContentHash = CASE WHEN ? = 1 THEN '' ELSE approvedContentHash END,
+                   approvedSnapshotJson = CASE WHEN ? = 1 THEN '{}' ELSE approvedSnapshotJson END,
+                   approvedAt = CASE WHEN ? = 1 THEN NULL ELSE approvedAt END,
+                   updatedAt = datetime('now', 'localtime')
+               WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+            ).run(
+              nextThumb ?? "",
+              nextScreens ?? "[]",
+              shouldDemoteApproved ? 1 : 0,
+              shouldDemoteApproved ? 1 : 0,
+              shouldDemoteApproved ? 1 : 0,
+              shouldDemoteApproved ? 1 : 0,
+              params.classId,
+              params.studentId,
+              slotNum
+            );
+            continue;
+          }
+
           if (
             isTargetSlot ||
             params.syncAllUnverifiedSessions === true ||
@@ -4347,6 +4440,95 @@ export const spckLmsReceiptRepo = {
     return this.findOne(cleanClassId, cleanStudentId, sessionNumber)!;
   },
 
+  recordInFlight(params: {
+    classId: string;
+    studentId: string;
+    sessionNumber: unknown;
+    operation: "CREATE" | "UPDATE";
+    submittedDraftVersion?: number | null;
+    submittedContentHash?: string;
+    errorReason?: string | null;
+  }): SpckLmsWriteReceiptRecord {
+    const sessionNumber = parseSpckSessionSlotStrict(
+      params.sessionNumber,
+      "spckLmsReceiptRepo.recordInFlight"
+    );
+    const cleanClassId = String(params.classId || "").trim();
+    const cleanStudentId = String(params.studentId || "").trim();
+    if (!cleanClassId || !cleanStudentId) {
+      throw new Error("spckLmsReceiptRepo.recordInFlight requires classId and studentId.");
+    }
+    const cleanOp: "CREATE" | "UPDATE" = params.operation === "UPDATE" ? "UPDATE" : "CREATE";
+    const cleanDraftVersion =
+      typeof params.submittedDraftVersion === "number" && Number.isFinite(params.submittedDraftVersion)
+        ? Math.floor(params.submittedDraftVersion)
+        : null;
+    const cleanHash = String(params.submittedContentHash || "");
+    const cleanErr = params.errorReason ? String(params.errorReason) : null;
+
+    const db = getDb();
+    // [LMS-2] Persist durable in-flight UNVERIFIED receipt (lmsWorkId = '') BEFORE network send.
+    // NEVER overwrite an existing UNVERIFIED receipt that already carries a real non-empty lmsWorkId!
+    db.prepare(
+      `INSERT INTO spck_lms_write_receipts (
+        classId, studentId, sessionNumber, lmsWorkId, operation,
+        submittedDraftVersion, submittedContentHash, status, errorReason,
+        createdAt, updatedAt
+      ) VALUES (
+        ?, ?, ?, '', ?,
+        ?, ?, 'UNVERIFIED', ?,
+        datetime('now', 'localtime'), datetime('now', 'localtime')
+      )
+      ON CONFLICT(classId, studentId, sessionNumber) DO UPDATE SET
+        lmsWorkId = CASE
+          WHEN spck_lms_write_receipts.status = 'UNVERIFIED'
+           AND TRIM(COALESCE(spck_lms_write_receipts.lmsWorkId, '')) != ''
+          THEN spck_lms_write_receipts.lmsWorkId
+          ELSE ''
+        END,
+        operation = excluded.operation,
+        submittedDraftVersion = excluded.submittedDraftVersion,
+        submittedContentHash = excluded.submittedContentHash,
+        status = 'UNVERIFIED',
+        errorReason = excluded.errorReason,
+        updatedAt = datetime('now', 'localtime')`
+    ).run(
+      cleanClassId,
+      cleanStudentId,
+      sessionNumber,
+      cleanOp,
+      cleanDraftVersion,
+      cleanHash,
+      cleanErr
+    );
+
+    return this.findOne(cleanClassId, cleanStudentId, sessionNumber)!;
+  },
+
+  clearInFlight(
+    classId: string,
+    studentId: string,
+    rawSessionNumber: unknown
+  ) {
+    const sessionNumber = parseSpckSessionSlotStrict(
+      rawSessionNumber,
+      "spckLmsReceiptRepo.clearInFlight"
+    );
+    const db = getDb();
+    // [LMS-2] ONLY clear unknown-ID in-flight rows (lmsWorkId = ''); NEVER clear a known-ID UNVERIFIED receipt!
+    return db
+      .prepare(
+        `UPDATE spck_lms_write_receipts
+         SET status = 'CLEARED',
+             errorReason = NULL,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND sessionNumber = ?
+           AND status = 'UNVERIFIED'
+           AND TRIM(COALESCE(lmsWorkId, '')) = ''`
+      )
+      .run(classId, studentId, sessionNumber);
+  },
+
   findOne(
     classId: string,
     studentId: string,
@@ -4374,12 +4556,12 @@ export const spckLmsReceiptRepo = {
       "spckLmsReceiptRepo.findUnverified"
     );
     const db = getDb();
+    // [LMS-2] Return ANY UNVERIFIED row (both known-ID and unknown-ID '' in-flight rows).
     return db
       .prepare(
         `SELECT * FROM spck_lms_write_receipts
          WHERE classId = ? AND studentId = ? AND sessionNumber = ?
-           AND status = 'UNVERIFIED'
-           AND TRIM(COALESCE(lmsWorkId, '')) != ''`
+           AND status = 'UNVERIFIED'`
       )
       .get(classId, studentId, sessionNumber) as SpckLmsWriteReceiptRecord | undefined;
   },
@@ -4429,11 +4611,13 @@ export const spckLmsReceiptRepo = {
                lmsWorkId = CASE WHEN ? != '' THEN ? ELSE lmsWorkId END,
                errorReason = NULL,
                updatedAt = datetime('now', 'localtime')
-           WHERE classId = ? AND studentId = ? AND sessionNumber = ? AND lmsWorkId = ?`
+           WHERE classId = ? AND studentId = ? AND sessionNumber = ?
+             AND (lmsWorkId = ? OR (status = 'UNVERIFIED' AND TRIM(COALESCE(lmsWorkId, '')) = ''))`
         )
         .run(cleanWorkId, cleanWorkId, classId, studentId, sessionNumber, cleanExpectedWorkId);
     }
-    // [Finding #03] Never silently overwrite a DIFFERENT UNVERIFIED lmsWorkId!
+    // [Finding #03 + LMS-2] Never silently overwrite a DIFFERENT non-empty UNVERIFIED lmsWorkId,
+    // while allowing an unknown-ID ('') in-flight row to be reconciled to VERIFIED once proven!
     return db
       .prepare(
         `UPDATE spck_lms_write_receipts
@@ -4442,7 +4626,7 @@ export const spckLmsReceiptRepo = {
              errorReason = NULL,
              updatedAt = datetime('now', 'localtime')
          WHERE classId = ? AND studentId = ? AND sessionNumber = ?
-           AND NOT (status = 'UNVERIFIED' AND ? != '' AND lmsWorkId != ?)`
+           AND NOT (status = 'UNVERIFIED' AND TRIM(COALESCE(lmsWorkId, '')) != '' AND ? != '' AND lmsWorkId != ?)`
       )
       .run(
         cleanWorkId,

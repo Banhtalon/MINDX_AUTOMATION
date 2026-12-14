@@ -925,8 +925,9 @@ async function main() {
       `Nhánh Playwright fallback (synthetic stub) phải hoàn tất xác minh cho stu2, thực tế=${JSON.stringify(fbRes.results)}`
     );
 
-    // [API389-07] F02 (Coding CONTENT guard & PTB/CSB exempt), F03 (502 CreateStudentWork -> Playwright fallback), F08 ($& in StudentLetter)
-    // 1) F03: Force HTTP 502 on CreateStudentWork (not just resource CDN) -> must STILL trigger Playwright fallback!
+    // [API389-07] F02 (Coding CONTENT guard & PTB/CSB exempt), LMS-2 (502 AFTER CreateStudentWork dispatch MUST NOT fall back to Playwright; pre-send 502 already verified in API389-06), F08 ($& in StudentLetter)
+    // 1) LMS-2 (replaces legacy F03): HTTP 502 AFTER dispatching CreateStudentWork has ambiguous server commit outcome ->
+    // MUST persist in-flight UNVERIFIED receipt, return PENDING_VERIFICATION, and NEVER invoke Playwright fallback!
     const fallback502WorkFolder = path.join(spckRoot, cls, "Tran_502_Work");
     fs.mkdirSync(fallback502WorkFolder, { recursive: true });
     spckUploadRepo.upsert({
@@ -976,11 +977,20 @@ async function main() {
     });
     forceCreateWorkErrorStatus = 0;
     assert.strictEqual(
-      typeof fakePageCreate502.waitForResponse === "function",
-      true,
-      "F03: Lỗi HTTP 502 ngay ở CreateStudentWork đầu tiên phải kích hoạt Playwright fallback!"
+      typeof fakePageCreate502.waitForResponse,
+      "undefined",
+      "LMS-2: HTTP 502 SAU KHI phát CreateStudentWork tuyệt đối KHÔNG được kích hoạt Playwright fallback!"
     );
-    assert.strictEqual(fbWork502Res.verifiedCount, 1);
+    assert.strictEqual(fbWork502Res.verifiedCount, 0);
+    assert.strictEqual(fbWork502Res.pendingVerificationCount, 1);
+    assert.strictEqual(fbWork502Res.results[0]?.status, "PENDING_VERIFICATION");
+    assert.strictEqual(
+      sqliteMod.spckLmsReceiptRepo.findUnverified(cls, stu2.studentId, 13)?.status,
+      "UNVERIFIED",
+      "LMS-2: phải giữ biên nhận in-flight UNVERIFIED sau HTTP 502 CreateStudentWork!"
+    );
+    // Clean up test receipt for stu2 Session 13
+    sqliteMod.spckLmsReceiptRepo.clearSession(cls, stu2.studentId, 13);
 
     // 2) F02 + F08: Coding class CSI99 (no Robotics wording in CONTENT + preserve "$&" / "$$50" in StudentLetter) & SPCK-exempt PTB99
     const csiCls = "VT-CSI99";

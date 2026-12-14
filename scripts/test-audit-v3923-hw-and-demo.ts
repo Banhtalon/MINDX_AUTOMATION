@@ -202,6 +202,7 @@ async function main() {
   const { POST: hwApprovePost } = await import("../src/app/api/homework-grader/approve/route");
   const { isRoboticsClassCodePure } = await import("../src/lib/checkpoint/checkpoint-competency");
   const {
+    buildClassDemoStudentFolderMap,
     collectContestedConfirmedDbFolderKeys,
     DemoSheetOwnershipReadError,
     generateDemoSheetAiPreScoresForClass,
@@ -3315,16 +3316,231 @@ async function main() {
 
         // Control check: ordinary non-ownership error (not DemoSheetOwnershipReadError) still keeps normal fallback!
         assert.equal(isDemoSheetOwnershipReadError(new Error("HTTP 503 Gemini overloaded")), false);
+
+        // [V3929: Demo-shared-saved & Demo-shared-custom & Demo-students-busy]
+        // Fault-inject SQLITE_BUSY on `spck_uploads` (read #2, inside generateDemoSheetAiPreScoresForClass)
+        // AND `students` (read #2): MUST retry 3 times, throw DemoSheetOwnershipReadError, make 0 AI calls,
+        // 0 Drive create clicks, 0 XLSX uploads, and log ERROR (0 SUCCESS)!
+        const sharedUploadsSqlRe = /SELECT \* FROM spck_uploads WHERE classId = \? ORDER BY studentId ASC/i;
+        const studentsListSqlRe = /SELECT \* FROM students WHERE classId = \?/i;
+        for (const source of ["shared", "students"] as const) {
+          for (const kind of ["saved", "custom"] as const) {
+            const successBefore = countDemoSheetLogsByLevel("SUCCESS");
+            const errorBefore = countDemoSheetLogsByLevel("ERROR");
+            let reads = 0;
+            let attempts = 0;
+            let aiCalls = 0;
+            let driveTouches = 0;
+            let createClicked = false;
+            let uploadAttempted = false;
+            const mockDemoPage: any = {
+              goto: async () => {
+                driveTouches++;
+                throw new Error("DRIVE_MUST_NOT_BE_TOUCHED");
+              },
+              title: async () => cidNested,
+              url: () => "",
+              evaluate: async () => [],
+              context: () => ({
+                on() {},
+                off() {},
+                request: {
+                  get: async () => ({
+                    ok: () => true,
+                    status: () => 200,
+                    body: async () => csiTplBuf,
+                  }),
+                },
+              }),
+              locator: (selector: string) => ({
+                first() {
+                  return this;
+                },
+                isVisible: async () => true,
+                click: async () => {
+                  if (selector.includes("Google Sheets")) createClicked = true;
+                  throw new Error("DRIVE_CREATE_MUST_NOT_RUN");
+                },
+              }),
+              waitForEvent: async () => ({
+                setFiles: async () => {
+                  uploadAttempted = true;
+                  throw new Error("DRIVE_UPLOAD_MUST_NOT_RUN");
+                },
+              }),
+            };
+            dbAny.prepare = function (sql: string, ...args: any[]) {
+              const matched =
+                source === "shared" ? sharedUploadsSqlRe.test(sql) : studentsListSqlRe.test(sql);
+              if (matched && ++reads >= 2) {
+                attempts++;
+                throw Object.assign(
+                  new Error(`SQLITE_BUSY: injected read lock on ${source}`),
+                  { code: "SQLITE_BUSY" }
+                );
+              }
+              return origPrepare.call(this, sql, ...args);
+            };
+            let caughtErr: unknown = null;
+            try {
+              await createAndUploadClassDemoSheetToDrive({
+                classId: cidNested,
+                ...(kind === "custom"
+                  ? {
+                      templateSheetUrl:
+                        "https://docs.google.com/spreadsheets/d/TEST_CUSTOM_TPL_12345678901234/edit",
+                    }
+                  : {}),
+                driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+                localClassFolderPath: nestedRoot,
+                enableAiPreScore: true,
+                _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+                _testAiScorerOverride: async ({ scorableCriteria }) => {
+                  aiCalls++;
+                  return {
+                    criteria: scorableCriteria.map((c) => ({
+                      rowNumber: c.rowNumber,
+                      rating: "Tốt" as const,
+                      evidenceNote: "Should never execute",
+                    })),
+                    bgkQuestions: [],
+                  };
+                },
+                _testHarness: {
+                  page: mockDemoPage,
+                  driveBaseUrl: "http://127.0.0.1:1",
+                  sheetsBaseUrl: "http://127.0.0.1:1",
+                },
+              });
+              assert.fail(`[Demo-${source}-${kind}] Phải dừng fail-closed khi ${source} gặp SQLITE_BUSY!`);
+            } catch (e) {
+              caughtErr = e;
+            } finally {
+              dbAny.prepare = origPrepare;
+            }
+            assert.equal(
+              isDemoSheetOwnershipReadError(caughtErr),
+              true,
+              `[Demo-${source}-${kind}] Lỗi phải là DemoSheetOwnershipReadError!`
+            );
+            assert.equal(attempts, 3, `[Demo-${source}-${kind}] Phải thử lại đúng 3 lần trước khi fail-closed!`);
+            assert.equal(aiCalls, 0, `[Demo-${source}-${kind}] 0 lần gọi AI!`);
+            assert.equal(driveTouches, 0, `[Demo-${source}-${kind}] 0 lần chạm Drive!`);
+            assert.equal(createClicked, false, `[Demo-${source}-${kind}] 0 lần tạo Google Sheet!`);
+            assert.equal(uploadAttempted, false, `[Demo-${source}-${kind}] 0 lần tải XLSX!`);
+            assert.equal(countDemoSheetLogsByLevel("SUCCESS"), successBefore);
+            assert.ok(countDemoSheetLogsByLevel("ERROR") > errorBefore);
+          }
+        }
+
+        // Transient SQLITE_BUSY on spck_uploads attempt #1 -> recovers cleanly on attempt #2!
+        let sharedTransientHits = 0;
+        let sharedRecoveredP = false;
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (sharedUploadsSqlRe.test(sql)) {
+            sharedTransientHits++;
+            if (sharedTransientHits === 1) {
+              throw Object.assign(new Error("SQLITE_BUSY: brief shared lock #1"), {
+                code: "SQLITE_BUSY",
+              });
+            }
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        try {
+          await generateDemoSheetAiPreScoresForClass({
+            classId: cidNested,
+            studentTabs: [stuP],
+            templateBuffer: csiTplBuf,
+            localClassFolderPath: nestedRoot,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ promptText, scorableCriteria }) => {
+              sharedRecoveredP =
+                promptText.includes("MARKER_NESTED_PARENT_P") &&
+                !promptText.includes("MARKER_NESTED_CHILD_Q");
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Recovered spck_uploads retry #2",
+                })),
+                bgkQuestions: [],
+              };
+            },
+          });
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(sharedTransientHits, 2, "[V3929] spck_uploads SQLITE_BUSY lần 1 phải phục hồi ở lần 2!");
+        assert.equal(sharedRecoveredP, true, "[V3929] Sau phục hồi spck_uploads, P vẫn cô lập tuyệt đối khỏi Q!");
+
+        // [V3929: S13-shared defense-in-depth in buildClassDemoStudentFolderMap]
+        const stageRoot = path.join(tempSpckRoot, "S13_DEFENSE");
+        const stage12Dir = path.join(stageRoot, "Stage12");
+        const stage14Dir = path.join(stageRoot, "Stage14");
+        fs.mkdirSync(stage12Dir, { recursive: true });
+        fs.mkdirSync(stage14Dir, { recursive: true });
+
+        // Case A: coherent spck_uploads = Stage14 + sessions S12/S13/S14 -> resolves Stage14
+        const mapCoherent = buildClassDemoStudentFolderMap({
+          studentTabs: [{ studentId: "STU_E", fullName: "Vũ Thị Em" }],
+          allClassStudents: [{ studentId: "STU_E", fullName: "Vũ Thị Em", isActive: 1 }],
+          dbRecords: [{ studentId: "STU_E", localFolderPath: stage14Dir, isConfirmedByTeacher: 1 }],
+          sessionFolderBindings: [
+            { studentId: "STU_E", sessionNumber: 12, localFolderPath: stage12Dir, isConfirmedByTeacher: 1 },
+            { studentId: "STU_E", sessionNumber: 13, localFolderPath: stage12Dir, isConfirmedByTeacher: 1 },
+            { studentId: "STU_E", sessionNumber: 14, localFolderPath: stage14Dir, isConfirmedByTeacher: 1 },
+          ],
+          localClassFolderPath: stageRoot,
+        });
+        assert.equal(mapCoherent.get("STU_E"), stage14Dir, "[V3929:S13] spck_uploads chuẩn phải trả Stage14!");
+
+        // Case B: spck_uploads empty/unconfirmed while S14 confirmed & uncontested -> defense-in-depth returns Stage14
+        const mapFallbackS14 = buildClassDemoStudentFolderMap({
+          studentTabs: [{ studentId: "STU_E", fullName: "Vũ Thị Em" }],
+          allClassStudents: [{ studentId: "STU_E", fullName: "Vũ Thị Em", isActive: 1 }],
+          dbRecords: [{ studentId: "STU_E", localFolderPath: "", isConfirmedByTeacher: 0 }],
+          sessionFolderBindings: [
+            { studentId: "STU_E", sessionNumber: 12, localFolderPath: stage12Dir, isConfirmedByTeacher: 1 },
+            { studentId: "STU_E", sessionNumber: 14, localFolderPath: stage14Dir, isConfirmedByTeacher: 1 },
+          ],
+          localClassFolderPath: stageRoot,
+        });
+        assert.equal(
+          mapFallbackS14.get("STU_E"),
+          stage14Dir,
+          "[V3929:S13] Khi spck_uploads rỗng nhưng B14 đã xác nhận độc quyền -> trả Stage14!"
+        );
+
+        // Case C: S14 folder contested by 2 distinct students -> STILL fails closed (null)!
+        const mapContestedS14 = buildClassDemoStudentFolderMap({
+          studentTabs: [
+            { studentId: "STU_E", fullName: "Vũ Thị Em" },
+            { studentId: "STU_F", fullName: "Phạm Thị F" },
+          ],
+          allClassStudents: [
+            { studentId: "STU_E", fullName: "Vũ Thị Em", isActive: 1 },
+            { studentId: "STU_F", fullName: "Phạm Thị F", isActive: 1 },
+          ],
+          dbRecords: [],
+          sessionFolderBindings: [
+            { studentId: "STU_E", sessionNumber: 14, localFolderPath: stage14Dir, isConfirmedByTeacher: 1 },
+            { studentId: "STU_F", sessionNumber: 14, localFolderPath: stage14Dir, isConfirmedByTeacher: 1 },
+          ],
+          localClassFolderPath: stageRoot,
+        });
+        assert.equal(mapContestedS14.get("STU_E"), null, "[V3929:S13] Thư mục B14 bị tranh chấp vẫn phải fail-closed!");
+        assert.equal(mapContestedS14.get("STU_F"), null);
       }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10] (G5-A..B, A7-A..C, P1-F4, P1.3, B3, R5, F10 abort before Drive).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929] (Demo-shared/students 3-retry fail-closed + S13 defense-in-depth).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.28 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09, F10, F11)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.29 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, S13-defense)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

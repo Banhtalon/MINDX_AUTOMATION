@@ -461,6 +461,93 @@ function getHeaderSingle(
 }
 
 /**
+ * [LMS-1] Returns true if a GraphQL response payload already carries a committed mutation result
+ * (e.g., `studentWorks.{create|update|upsert|del}.id` or another non-null object with a non-empty `id`/`_id`).
+ * Used to forbid auth-refresh / Playwright-bootstrap retries after a server-committed mutation returned
+ * a field-level auth error (like Unauthorized/UNAUTHENTICATED on a child field).
+ */
+export function hasCommittedMutationPayload(parsed: any): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  const data = (parsed as any).data;
+  if (!data || typeof data !== "object") return false;
+  const sw = (data as any).studentWorks;
+  if (sw && typeof sw === "object") {
+    for (const key of ["create", "update", "upsert", "del", "delete", "remove"]) {
+      const node = sw[key];
+      if (node && typeof node === "object") {
+        if (String(node.id || "").trim()) return true;
+        if (
+          node.isDeleted === true ||
+          String(node.isDeleted || "").toLowerCase() === "true"
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  const seen = new Set<unknown>();
+  const hasIdDeep = (node: unknown, depth: number): boolean => {
+    if (!node || typeof node !== "object" || depth > 4 || seen.has(node)) return false;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      return node.some((item) => hasIdDeep(item, depth + 1));
+    }
+    const rec = node as Record<string, unknown>;
+    if (
+      (typeof rec.id === "string" && rec.id.trim().length > 0) ||
+      (typeof rec._id === "string" && rec._id.trim().length > 0)
+    ) {
+      return true;
+    }
+    for (const val of Object.values(rec)) {
+      if (hasIdDeep(val, depth + 1)) return true;
+    }
+    return false;
+  };
+  return hasIdDeep(data, 0);
+}
+
+export function hasAnyNonNullLeafData(data: unknown, depth = 0): boolean {
+  if (data === null || data === undefined) return false;
+  if (typeof data !== "object") return true;
+  if (depth > 6) return true;
+  if (Array.isArray(data)) {
+    return data.some((item) => hasAnyNonNullLeafData(item, depth + 1));
+  }
+  for (const val of Object.values(data as Record<string, unknown>)) {
+    if (hasAnyNonNullLeafData(val, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * [P1-LMS2-401-DEADLOCK] Returns true ONLY when MindX LMS definitively rejected the request at
+ * auth/permission middleware BEFORE executing the mutation (no committed payload and no non-null
+ * data leaves): HTTP 401/403 or GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
+ * NEVER true for LMS-1 committed partial errors, network drops, timeouts, 5xx, or non-JSON replies.
+ */
+export function isDefinitePreExecAuthRejection(status: number, parsed: any): boolean {
+  if (hasCommittedMutationPayload(parsed)) return false;
+  if (parsed && typeof parsed === "object" && hasAnyNonNullLeafData(parsed.data)) {
+    return false;
+  }
+  if (status === 401 || status === 403) return true;
+  if (isLmsAuthErrorStatusOrMessage(status, parsed)) return true;
+  const errors = Array.isArray(parsed?.errors) ? parsed.errors : [];
+  if (errors.length > 0) {
+    const codeStr = errors.map((e: any) => String(e?.extensions?.code || "")).join(" ");
+    const msgStr = errors.map((e: any) => String(e?.message || "")).join(" ");
+    if (
+      /\b(UNAUTHENTICATED|FORBIDDEN)\b/i.test(codeStr) ||
+      /\b(forbidden|access\s+denied|permission\s+denied)\b/i.test(msgStr)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Low-level HTTP/HTTPS transport using MindX authoritative DNS lookup, strict TLS verification,
  * request timeout, AbortSignal support, and immediate `Stop Bot` queue cancellation.
  */
@@ -473,6 +560,7 @@ export async function mindxNodeHttpRequest(params: {
   maxBytes?: number;
   signal?: AbortSignal;
   beforeDispatch?: () => void;
+  onBeforeTransportSend?: () => void;
 }): Promise<LmsHttpTransportResponse> {
   ensureQueueNotStopped();
 
@@ -483,6 +571,15 @@ export async function mindxNodeHttpRequest(params: {
   if (globalForLmsHttp.__mindxLmsHttpTransportForTest) {
     if (params.beforeDispatch) {
       params.beforeDispatch();
+    }
+    if (params.signal?.aborted) {
+      const reason = params.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new Error(String(reason || "Yêu cầu mạng LMS đã bị hủy."));
+    }
+    if (params.onBeforeTransportSend) {
+      params.onBeforeTransportSend();
     }
     const testResp = await globalForLmsHttp.__mindxLmsHttpTransportForTest({
       url: params.url,
@@ -531,6 +628,15 @@ export async function mindxNodeHttpRequest(params: {
   ensureQueueNotStopped();
   if (params.beforeDispatch) {
     params.beforeDispatch();
+  }
+  if (params.signal?.aborted) {
+    const reason = params.signal.reason;
+    throw reason instanceof Error
+      ? reason
+      : new Error(String(reason || "Yêu cầu mạng LMS đã bị hủy."));
+  }
+  if (params.onBeforeTransportSend) {
+    params.onBeforeTransportSend();
   }
 
   return await new Promise<LmsHttpTransportResponse>((resolve, reject) => {
@@ -1576,6 +1682,7 @@ export class LmsHttpClient {
     operationName?: string;
     timeoutMs?: number;
     beforeDispatch?: () => void;
+    onBeforeTransportSend?: () => void;
   }): Promise<{ status: number; data: T | null; errors?: any[]; rawJson: any }> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(params.role);
@@ -1615,6 +1722,7 @@ export class LmsHttpClient {
             body: bodyStr,
             timeoutMs: params.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
             beforeDispatch: params.beforeDispatch,
+            onBeforeTransportSend: params.onBeforeTransportSend,
           });
           break;
         } catch (netErr) {
@@ -1643,8 +1751,31 @@ export class LmsHttpClient {
     };
 
     try {
-      let attempt = await executeWithToken(tokenRec);
-      if (isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed)) {
+      const isMutationRequest = isGraphqlMutationQuery(params.query);
+      const isCommittedMutationAttempt = (att: { status: number; parsed: any }) =>
+        isMutationRequest &&
+        att.status >= 200 &&
+        att.status < 300 &&
+        hasCommittedMutationPayload(att.parsed);
+
+      let lastAttemptWasPreExecAuthRejected = false;
+      const runAttempt = async (rec: CachedLmsFirebaseToken) => {
+        // [P1-LMS2-401-DEADLOCK] Reset BEFORE dispatching each new attempt so if Retry #2 IS sent
+        // and then hits a socket hang up / timeout / 5xx, the in-flight receipt MUST stay UNVERIFIED!
+        lastAttemptWasPreExecAuthRejected = false;
+        const att = await executeWithToken(rec);
+        lastAttemptWasPreExecAuthRejected = isDefinitePreExecAuthRejection(att.status, att.parsed);
+        return att;
+      };
+
+      let attempt = await runAttempt(tokenRec);
+      // [LMS-1] NEVER retry token refresh or Playwright bootstrap if a GraphQL mutation
+      // already returned HTTP 200/201 with a committed work ID in `data` (even when a
+      // sibling/child field returned Unauthorized/UNAUTHENTICATED).
+      if (
+        !isCommittedMutationAttempt(attempt) &&
+        isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed)
+      ) {
         // Retry 1: Refresh via refreshToken once
         let refreshedOk = false;
         if (tokenRec.refreshToken && tokenRec.firebaseApiKey) {
@@ -1652,19 +1783,38 @@ export class LmsHttpClient {
             tokenRec = await this.refreshFirebaseIdToken(params.role, tokenRec);
             refreshedOk = true;
           } catch (refreshErr) {
-            if (isQueueStoppedError(refreshErr)) throw refreshErr;
+            if (isQueueStoppedError(refreshErr)) {
+              if (lastAttemptWasPreExecAuthRejected && refreshErr && typeof refreshErr === "object") {
+                (refreshErr as any).preExecAuthRejected = true;
+                (refreshErr as any).httpStatus = attempt.status;
+                (refreshErr as any).hasData = false;
+              }
+              throw refreshErr;
+            }
           }
         }
 
         if (refreshedOk) {
-          attempt = await executeWithToken(tokenRec);
+          attempt = await runAttempt(tokenRec);
         }
 
         // Retry 2: If refresh failed or still returned auth error, bootstrap via Playwright once
-        if (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed)) {
+        if (
+          !isCommittedMutationAttempt(attempt) &&
+          (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
+        ) {
           invalidateCachedLmsToken(params.role);
-          tokenRec = await this.bootstrapFirebaseTokenViaPlaywright(params.role);
-          attempt = await executeWithToken(tokenRec);
+          try {
+            tokenRec = await this.bootstrapFirebaseTokenViaPlaywright(params.role);
+          } catch (bootErr) {
+            if (lastAttemptWasPreExecAuthRejected && bootErr && typeof bootErr === "object") {
+              (bootErr as any).preExecAuthRejected = true;
+              (bootErr as any).httpStatus = attempt.status;
+              (bootErr as any).hasData = false;
+            }
+            throw bootErr;
+          }
+          attempt = await runAttempt(tokenRec);
         }
       }
 
@@ -1678,7 +1828,13 @@ export class LmsHttpClient {
         const errMsg = hasGraphqlErrors && attempt.parsed.errors[0]?.message
           ? String(attempt.parsed.errors[0].message)
           : `LMS GraphQL HTTP ${attempt.status}`;
-        throw new Error(redactSecrets(errMsg, activeSecrets));
+        const httpErr: any = new Error(redactSecrets(errMsg, activeSecrets));
+        httpErr.httpStatus = attempt.status;
+        httpErr.hasData = hasAnyNonNullLeafData(attempt.parsed?.data);
+        if (isDefinitePreExecAuthRejection(attempt.status, attempt.parsed)) {
+          httpErr.preExecAuthRejected = true;
+        }
+        throw httpErr;
       }
 
       if (!attempt.parsed || typeof attempt.parsed !== "object") {
@@ -1722,7 +1878,19 @@ export class LmsHttpClient {
       };
     } catch (err) {
       if (isQueueStoppedError(err) || (err as any)?.isStrictWriteError === true) throw err;
-      throw new Error(redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets));
+      const wrapped: any = new Error(
+        redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets)
+      );
+      if (typeof (err as any)?.httpStatus === "number") {
+        wrapped.httpStatus = (err as any).httpStatus;
+      }
+      if (typeof (err as any)?.hasData === "boolean") {
+        wrapped.hasData = (err as any).hasData;
+      }
+      if ((err as any)?.preExecAuthRejected === true) {
+        wrapped.preExecAuthRejected = true;
+      }
+      throw wrapped;
     }
   }
 

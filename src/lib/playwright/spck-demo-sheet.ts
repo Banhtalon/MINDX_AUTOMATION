@@ -20,6 +20,7 @@ import {
   summarizeSafeGeminiErrorForLog,
 } from "../gemini/client";
 import {
+  DemoSheetOwnershipReadError,
   extractDemoTemplateRubricStructure,
   generateDemoSheetAiPreScoresForClass,
   isDemoSheetOwnershipReadError,
@@ -269,8 +270,22 @@ export function resolveSession14DemoDate(classId: string): {
  */
 export function buildStudentTabsForClass(classId: string): DemoSheetStudentTab[] {
   const normalizedClassId = String(classId || "").trim().toUpperCase();
-  const activeStudents = studentRepo.findByClass(normalizedClassId, false);
-  const spckRows = spckUploadRepo.findByClass(normalizedClassId);
+  let activeStudents: ReturnType<typeof studentRepo.findByClass>;
+  let spckRows: ReturnType<typeof spckUploadRepo.findByClass>;
+  try {
+    activeStudents = studentRepo.findByClass(normalizedClassId, false);
+    spckRows = spckUploadRepo.findByClass(normalizedClassId);
+  } catch (err: any) {
+    const rawErrSummary = String(err?.message || err || "SQLite read failed")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 220);
+    throw new DemoSheetOwnershipReadError(
+      `[Ownership Read Error] Không thể đọc danh sách học viên / thư mục SPCK từ SQLite (${rawErrSummary}). Đã dừng tạo bảng Demo để tránh sai lệch học viên/thư mục.`,
+      1,
+      rawErrSummary
+    );
+  }
 
   const studentList: Array<{ studentId: string; fullName: string }> = [];
   const seenIds = new Set<string>();
@@ -2914,13 +2929,17 @@ export async function createAndUploadClassDemoSheetToDrive(
     }).catch((err) => {
       if (isDemoSheetStopped()) throw err;
       if (isDemoSheetOwnershipReadError(err)) {
-        jobLogRepo.add({
-          jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
-          jobType: "SPCK_DEMO_SHEET",
-          classId: normalizedClassId,
-          level: "ERROR",
-          message: err.message,
-        });
+        try {
+          jobLogRepo.add({
+            jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+            jobType: "SPCK_DEMO_SHEET",
+            classId: normalizedClassId,
+            level: "ERROR",
+            message: err.message,
+          });
+        } catch {
+          // Preserve DemoSheetOwnershipReadError even if SQLite log insert is also locked
+        }
         throw err;
       }
       aiTopLevelFailed = true;
@@ -2982,13 +3001,17 @@ export async function createAndUploadClassDemoSheetToDrive(
           }).catch((err) => {
             if (isDemoSheetStopped()) throw err;
             if (isDemoSheetOwnershipReadError(err)) {
-              jobLogRepo.add({
-                jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
-                jobType: "SPCK_DEMO_SHEET",
-                classId: normalizedClassId,
-                level: "ERROR",
-                message: err.message,
-              });
+              try {
+                jobLogRepo.add({
+                  jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+                  jobType: "SPCK_DEMO_SHEET",
+                  classId: normalizedClassId,
+                  level: "ERROR",
+                  message: err.message,
+                });
+              } catch {
+                // Preserve DemoSheetOwnershipReadError even if SQLite log insert is also locked
+              }
               throw err;
             }
             aiTopLevelFailed = true;
@@ -3303,20 +3326,20 @@ export async function createAndUploadClassDemoSheetToDrive(
         }
 
         // Clean up any legacy local <sheetTitle>.xlsx left by older versions in the class folder
-        const spckRows = spckUploadRepo.findByClass(normalizedClassId);
-        const inferredClassRoot =
-          (options.localClassFolderPath || "").trim() ||
-          (spckRows[0]?.localFolderPath ? path.dirname(spckRows[0].localFolderPath) : "");
-        if (inferredClassRoot) {
-          try {
+        try {
+          const spckRows = spckUploadRepo.findByClass(normalizedClassId);
+          const inferredClassRoot =
+            (options.localClassFolderPath || "").trim() ||
+            (spckRows[0]?.localFolderPath ? path.dirname(spckRows[0].localFolderPath) : "");
+          if (inferredClassRoot) {
             const safeRoot = assertPathAllowed(path.resolve(inferredClassRoot));
             const legacyLocalXlsx = assertPathAllowed(path.join(safeRoot, `${sheetTitle}.xlsx`));
             if (fs.existsSync(legacyLocalXlsx) && fs.lstatSync(legacyLocalXlsx).isFile()) {
               fs.rmSync(legacyLocalXlsx, { force: true });
             }
-          } catch {
-            // Ignore optional legacy local file cleanup outside allowlist
           }
+        } catch {
+          // Ignore optional legacy local file cleanup outside allowlist or transient DB lock
         }
 
         const googleSheetUrl = `${sheetsBaseUrl}/spreadsheets/d/${nativeSpreadsheetId}/edit?usp=sharing`;

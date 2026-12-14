@@ -132,6 +132,9 @@ import {
 import {
   DEFAULT_MINDX_LMS_API_URL,
   LMS_STUDENT_WORKS_HARD_CAP,
+  hasAnyNonNullLeafData,
+  hasCommittedMutationPayload,
+  isDefinitePreExecAuthRejection,
   isQueueStoppedError,
   lmsHttpClient,
   mindxNodeHttpRequest,
@@ -489,6 +492,7 @@ export async function runLmsWriteGql<T = any>(params: {
   authTokenOverride?: string;
   timeoutMs?: number;
   beforeDispatch?: () => void;
+  onBeforeTransportSend?: () => void;
 }): Promise<T> {
   ensureQueueNotStopped();
   const customEndpoint = params.graphqlEndpoint?.trim() || process.env.MINDX_LMS_API_URL?.trim();
@@ -505,20 +509,32 @@ export async function runLmsWriteGql<T = any>(params: {
       operationName: params.operationName,
       timeoutMs: params.timeoutMs,
       beforeDispatch: params.beforeDispatch,
+      onBeforeTransportSend: params.onBeforeTransportSend,
     });
     if (Array.isArray(res.errors) && res.errors.length > 0) {
       const err: any = new Error(
         String(res.errors[0]?.message || `GraphQL ${params.operationName} error`)
       );
+      err.httpStatus = res.status;
+      err.hasData = hasAnyNonNullLeafData(res.data);
+      if (isDefinitePreExecAuthRejection(res.status, { data: res.data, errors: res.errors })) {
+        err.preExecAuthRejected = true;
+      }
       if (res.data !== undefined && res.data !== null) {
         err.partialData = res.data;
       }
       throw err;
     }
     if (res.status < 200 || res.status >= 300 || !res.data) {
-      throw new Error(
+      const err: any = new Error(
         `GraphQL ${params.operationName} trả về HTTP ${res.status} hoặc thiếu dữ liệu.`
       );
+      err.httpStatus = res.status;
+      err.hasData = hasAnyNonNullLeafData(res.data);
+      if (isDefinitePreExecAuthRejection(res.status, { data: res.data, errors: res.errors })) {
+        err.preExecAuthRejected = true;
+      }
+      throw err;
     }
     return res.data;
   }
@@ -543,6 +559,7 @@ export async function runLmsWriteGql<T = any>(params: {
       }),
       timeoutMs: params.timeoutMs ?? 25000,
       beforeDispatch: params.beforeDispatch,
+      onBeforeTransportSend: params.onBeforeTransportSend,
     });
   };
 
@@ -550,17 +567,37 @@ export async function runLmsWriteGql<T = any>(params: {
     params.authTokenOverride?.trim() ||
     (await lmsHttpClient.getValidTokenRecord("TEACHER")).idToken;
   let resp = await executeDirectGql(token);
-  if ((resp.status === 401 || resp.status === 403) && !params.authTokenOverride) {
-    token = (await lmsHttpClient.getValidTokenRecord("TEACHER", { forceRefresh: true })).idToken;
-    resp = await executeDirectGql(token);
-  }
-
   let parsed: any = null;
   try {
     parsed = JSON.parse(resp.body.toString("utf8"));
   } catch {
     parsed = null;
   }
+  const firstDirectWasPreExecAuth = isDefinitePreExecAuthRejection(resp.status, parsed);
+  if (
+    (resp.status === 401 || resp.status === 403) &&
+    !params.authTokenOverride &&
+    !hasCommittedMutationPayload(parsed)
+  ) {
+    try {
+      token = (await lmsHttpClient.getValidTokenRecord("TEACHER", { forceRefresh: true })).idToken;
+    } catch (refreshErr) {
+      if (firstDirectWasPreExecAuth && refreshErr && typeof refreshErr === "object") {
+        (refreshErr as any).preExecAuthRejected = true;
+        (refreshErr as any).httpStatus = resp.status;
+        (refreshErr as any).hasData = false;
+      }
+      throw refreshErr;
+    }
+    resp = await executeDirectGql(token);
+    parsed = null;
+    try {
+      parsed = JSON.parse(resp.body.toString("utf8"));
+    } catch {
+      parsed = null;
+    }
+  }
+
   if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
     const err: any = new Error(
       redactSecrets(
@@ -568,18 +605,29 @@ export async function runLmsWriteGql<T = any>(params: {
         [token]
       )
     );
+    err.httpStatus = resp.status;
+    err.hasData = hasAnyNonNullLeafData(parsed?.data);
+    if (isDefinitePreExecAuthRejection(resp.status, parsed)) {
+      err.preExecAuthRejected = true;
+    }
     if (parsed?.data !== undefined && parsed?.data !== null) {
       err.partialData = parsed.data;
     }
     throw err;
   }
   if (resp.status < 200 || resp.status >= 300 || !parsed?.data) {
-    throw new Error(
+    const err: any = new Error(
       redactSecrets(
         `GraphQL ${params.operationName} trả về HTTP ${resp.status}.`,
         [token]
       )
     );
+    err.httpStatus = resp.status;
+    err.hasData = hasAnyNonNullLeafData(parsed?.data);
+    if (isDefinitePreExecAuthRejection(resp.status, parsed)) {
+      err.preExecAuthRejected = true;
+    }
+    throw err;
   }
   return parsed.data as T;
 }
@@ -1501,11 +1549,14 @@ function collectClearSessionStudentContext(params: {
       if (rcpt.status !== "UNVERIFIED") continue;
       const sid = String(rcpt.studentId || "").trim();
       const wid = String(rcpt.lmsWorkId || "").trim();
-      if (!wid) continue;
       if (sid) mergedSet.add(sid);
       if (filterSet && (!sid || !filterSet.has(sid))) continue;
+      // [LMS-2] Include BOTH known-ID AND unknown-ID ('') in-flight UNVERIFIED receipts so
+      // clearing 0 works NEVER unlocks an unknown-ID in-flight receipt!
       unverifiedReceipts.push({ studentId: sid, lmsWorkId: wid });
-      registerVerifiedWork(wid, sid);
+      if (wid) {
+        registerVerifiedWork(wid, sid);
+      }
     }
   } catch {}
 
@@ -2458,6 +2509,7 @@ export async function upsertClassSpckViaApi(options: {
     let mutatedWorkId = "";
     let anyStudentMutationDispatched = false;
     let recordedUnverifiedReceipt = false;
+    let inFlightDispatchedForStudent = false;
 
     try {
       const lmsStudentId = resolveLmsStudentIdForRecord(
@@ -2567,12 +2619,15 @@ export async function upsertClassSpckViaApi(options: {
         if (isQueueStoppedError(initialReadErr)) {
           throw initialReadErr;
         }
-        if (existingUnverifiedReceipt?.lmsWorkId) {
-          const receiptWorkId = existingUnverifiedReceipt.lmsWorkId;
+        if (existingUnverifiedReceipt) {
+          const receiptWorkId = String(existingUnverifiedReceipt.lmsWorkId || "").trim();
+          const receiptIdLabel = receiptWorkId
+            ? `ID ${receiptWorkId}`
+            : "đang ghi dở chưa nhận phản hồi (in-flight)";
           const readReason = redactSecrets(
             initialReadErr instanceof Error ? initialReadErr.message : String(initialReadErr)
           );
-          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (ID ${receiptWorkId}), nhưng bước đọc danh sách LMS trước khi gửi gặp lỗi (${readReason}). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (${receiptIdLabel}), nhưng bước đọc danh sách LMS trước khi gửi gặp lỗi (${readReason}). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
           spckLmsReceiptRepo.updateErrorReason(
             normalizedClassId,
             record.studentId,
@@ -2599,7 +2654,7 @@ export async function upsertClassSpckViaApi(options: {
             relatedLinksAddedCount: 0,
             screenshotsUploadedCount,
             attachmentsUploadedCount,
-            lmsWorkId: receiptWorkId,
+            ...(receiptWorkId ? { lmsWorkId: receiptWorkId } : {}),
             errorMessage: receiptBlockMsg,
           });
           continue;
@@ -2626,14 +2681,18 @@ export async function upsertClassSpckViaApi(options: {
         )
         .sort((a: any, b: any) => Number(a?.displayOrder ?? 0) - Number(b?.displayOrder ?? 0));
 
-      if (existingUnverifiedReceipt?.lmsWorkId) {
-        const matchedSoleLiveReceiptWork =
-          activeForStudentSession.length === 1 &&
-          String(activeForStudentSession[0]?.id || "").trim() ===
-            existingUnverifiedReceipt.lmsWorkId;
+      if (existingUnverifiedReceipt) {
+        const receiptWorkId = String(existingUnverifiedReceipt.lmsWorkId || "").trim();
+        const matchedSoleLiveReceiptWork = receiptWorkId
+          ? activeForStudentSession.length === 1 &&
+            String(activeForStudentSession[0]?.id || "").trim() === receiptWorkId
+          : activeForStudentSession.length === 1 &&
+            Boolean(String(activeForStudentSession[0]?.id || "").trim());
         if (!matchedSoleLiveReceiptWork) {
-          const receiptWorkId = existingUnverifiedReceipt.lmsWorkId;
-          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (ID ${receiptWorkId}), nhưng danh sách đọc từ LMS không khớp duy nhất mã bài này (thực tế thấy ${activeForStudentSession.length} bài hoạt động). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+          const receiptIdLabel = receiptWorkId
+            ? `ID ${receiptWorkId}`
+            : "đang ghi dở chưa nhận phản hồi (in-flight)";
+          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (${receiptIdLabel}), nhưng danh sách đọc từ LMS không khớp duy nhất bài đã gửi (thực tế thấy ${activeForStudentSession.length} bài hoạt động). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
           spckLmsReceiptRepo.updateErrorReason(
             normalizedClassId,
             record.studentId,
@@ -2660,7 +2719,7 @@ export async function upsertClassSpckViaApi(options: {
             relatedLinksAddedCount: 0,
             screenshotsUploadedCount,
             attachmentsUploadedCount,
-            lmsWorkId: receiptWorkId,
+            ...(receiptWorkId ? { lmsWorkId: receiptWorkId } : {}),
             errorMessage: receiptBlockMsg,
           });
           continue;
@@ -2706,6 +2765,21 @@ export async function upsertClassSpckViaApi(options: {
             authTokenOverride: options.authTokenOverride,
             beforeDispatch: () =>
               assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (UpdateStudentWork)"),
+            onBeforeTransportSend: () => {
+              spckLmsReceiptRepo.recordInFlight({
+                classId: normalizedClassId,
+                studentId: record.studentId,
+                sessionNumber: targetSessionNumber,
+                operation: "UPDATE",
+                submittedDraftVersion: expectedSessionDraftVersion ?? null,
+                submittedContentHash: expectedHash,
+                errorReason: `[In-Flight Write Receipt] Đang gửi lệnh UpdateStudentWork lên LMS cho '${fullName}' Buổi ${targetSessionNumber}.`,
+              });
+              anyMutationDispatched = true;
+              anyStudentMutationDispatched = true;
+              recordedUnverifiedReceipt = true;
+              inFlightDispatchedForStudent = true;
+            },
           });
         } catch (updateErr) {
           const partialUpd = (updateErr as any)?.partialData?.studentWorks?.update;
@@ -2717,6 +2791,18 @@ export async function upsertClassSpckViaApi(options: {
             anyStudentMutationDispatched = true;
             partialUpdateError = updateErr;
           } else {
+            const isDefinitePreExecRejection =
+              ((updateErr as any)?.httpStatus === 400 && (updateErr as any)?.hasData === false) ||
+              (updateErr as any)?.preExecAuthRejected === true;
+            if (isDefinitePreExecRejection && inFlightDispatchedForStudent && !existingUnverifiedReceipt) {
+              spckLmsReceiptRepo.clearInFlight(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber
+              );
+              inFlightDispatchedForStudent = false;
+              recordedUnverifiedReceipt = false;
+            }
             throw updateErr;
           }
         }
@@ -2846,6 +2932,21 @@ export async function upsertClassSpckViaApi(options: {
             authTokenOverride: options.authTokenOverride,
             beforeDispatch: () =>
               assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (CreateStudentWork)"),
+            onBeforeTransportSend: () => {
+              spckLmsReceiptRepo.recordInFlight({
+                classId: normalizedClassId,
+                studentId: record.studentId,
+                sessionNumber: targetSessionNumber,
+                operation: "CREATE",
+                submittedDraftVersion: expectedSessionDraftVersion ?? null,
+                submittedContentHash: expectedHash,
+                errorReason: `[In-Flight Write Receipt] Đang gửi lệnh CreateStudentWork lên LMS cho '${fullName}' Buổi ${targetSessionNumber}.`,
+              });
+              anyMutationDispatched = true;
+              anyStudentMutationDispatched = true;
+              recordedUnverifiedReceipt = true;
+              inFlightDispatchedForStudent = true;
+            },
           });
         } catch (createErr) {
           const partialCreated = (createErr as any)?.partialData?.studentWorks?.create;
@@ -2857,6 +2958,18 @@ export async function upsertClassSpckViaApi(options: {
             anyStudentMutationDispatched = true;
             partialCreateError = createErr;
           } else {
+            const isDefinitePreExecRejection =
+              ((createErr as any)?.httpStatus === 400 && (createErr as any)?.hasData === false) ||
+              (createErr as any)?.preExecAuthRejected === true;
+            if (isDefinitePreExecRejection && inFlightDispatchedForStudent && !existingUnverifiedReceipt) {
+              spckLmsReceiptRepo.clearInFlight(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber
+              );
+              inFlightDispatchedForStudent = false;
+              recordedUnverifiedReceipt = false;
+            }
             throw createErr;
           }
         }
@@ -3176,15 +3289,15 @@ export async function upsertClassSpckViaApi(options: {
       }
       const verifiedWorkId = String(verifiedWorks[0]?.id || "").trim();
       const actualNorm = normalizeLatestDataForCompare(verifiedWorks[0]?.latestData);
-      if (!isLatestDataEquivalent(actualNorm, expectedNorm)) {
-        throw new LmsWriteStrictError(
-          `[Read-after-Write] Dữ liệu SPCK đọc lại từ API LMS của '${fullName}' không khớp 100% với bản đã duyệt.`
-        );
-      }
+      const contentMatches = isLatestDataEquivalent(actualNorm, expectedNorm);
 
-      // [Finding #03] NEVER mark VERIFIED and NEVER overwrite receipt A with a different ID B!
+      // [Finding #03 + LMS-3] Check ID mismatch FIRST (even when content also differs!):
+      // NEVER mark VERIFIED and NEVER overwrite receipt A with a different ID B!
       if (mutatedWorkId && verifiedWorkId !== mutatedWorkId) {
-        const idMismatchMsg = `[Pending Verification - ID Mismatch] Đã ghi SPCK Buổi ${targetSessionNumber} cho '${fullName}' với mã bài LMS '${mutatedWorkId}', nhưng bước đọc đối chiếu Read-after-Write trả về mã bài khác ('${verifiedWorkId || "(trống)"}'). Giữ nguyên biên nhận UNVERIFIED cho '${mutatedWorkId}' (không ghi đè bằng '${verifiedWorkId || "(trống)"}') và chặn gửi lại để tránh tạo bản trùng.`;
+        const contentMismatchNote = contentMatches
+          ? ""
+          : " (đồng thời nội dung đọc lại cũng khác với bản đã duyệt)";
+        const idMismatchMsg = `[Pending Verification - ID Mismatch] Đã ghi SPCK Buổi ${targetSessionNumber} cho '${fullName}' với mã bài LMS '${mutatedWorkId}', nhưng bước đọc đối chiếu Read-after-Write trả về mã bài khác ('${verifiedWorkId || "(trống)"}')${contentMismatchNote}. Giữ nguyên biên nhận UNVERIFIED cho '${mutatedWorkId}' (không ghi đè bằng '${verifiedWorkId || "(trống)"}') và chặn gửi lại để tránh tạo bản trùng.`;
         spckLmsReceiptRepo.updateErrorReason(
           normalizedClassId,
           record.studentId,
@@ -3233,6 +3346,12 @@ export async function upsertClassSpckViaApi(options: {
           errorMessage: idMismatchMsg,
         });
         continue;
+      }
+
+      if (!contentMatches) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Dữ liệu SPCK đọc lại từ API LMS của '${fullName}' không khớp 100% với bản đã duyệt.`
+        );
       }
 
       assertStillApprovedForWrite("ngay trước khi đánh dấu VERIFIED");
@@ -3296,6 +3415,59 @@ export async function upsertClassSpckViaApi(options: {
         anyStudentMutationDispatched && mutatedWorkId && !errMsg.includes(mutatedWorkId)
           ? `${errMsg} (Biên nhận LMS đã ghi: lmsWorkId=${mutatedWorkId}; đã lưu trong spck_lms_write_receipts để chặn tạo bản trùng.)`
           : errMsg;
+
+      if (inFlightDispatchedForStudent && !mutatedWorkId) {
+        const opLabel = reusedExistingItem01 ? "UpdateStudentWork" : "CreateStudentWork";
+        const inFlightErrMsg = `[Pending Verification - Lost Write Response] Đã phát yêu cầu ${opLabel} SPCK Buổi ${targetSessionNumber} cho '${fullName}' lên LMS nhưng mất phản hồi hoặc lỗi máy chủ (${errMsg}). Đã giữ nguyên biên nhận UNVERIFIED và chặn fallback/gửi lại để tránh tạo bản trùng.`;
+        spckLmsReceiptRepo.updateErrorReason(
+          normalizedClassId,
+          record.studentId,
+          targetSessionNumber,
+          inFlightErrMsg
+        );
+        jobLogRepo.add({
+          jobId: `SPCK_${normalizedClassId}`,
+          jobType: "UPLOAD_SPCK",
+          classId: normalizedClassId,
+          sessionId: `SESSION_${targetSessionNumber}`,
+          studentId: record.studentId,
+          level: "WARN",
+          message: `[LMS API Write Receipt] ${inFlightErrMsg}`,
+        });
+        if (
+          !isIntegrityDriftError &&
+          resolveCurrentVerifiedRecord(
+            normalizedClassId,
+            record.studentId,
+            expectedHash,
+            targetSessionNumber,
+            expectedSessionDraftVersion
+          )
+        ) {
+          spckUploadRepo.markPendingVerification(
+            normalizedClassId,
+            record.studentId,
+            expectedHash,
+            targetSessionNumber,
+            null,
+            inFlightErrMsg
+          );
+        }
+        pendingVerificationCount++;
+        results.push({
+          studentId: record.studentId,
+          fullName,
+          status: "PENDING_VERIFICATION",
+          reusedExistingItem01,
+          clickedAddSpckButton,
+          youtubeAddedCount: 0,
+          relatedLinksAddedCount: 0,
+          screenshotsUploadedCount,
+          attachmentsUploadedCount,
+          errorMessage: inFlightErrMsg,
+        });
+        continue;
+      }
 
       if (anyStudentMutationDispatched && mutatedWorkId) {
         if (!recordedUnverifiedReceipt) {
@@ -3476,29 +3648,64 @@ export async function clearSessionSpckViaApi(options: {
   });
 
   const deletedWorkIdSet = new Set<string>();
+  const deletedStudentIdSet = new Set<string>();
+  let confirmedDeletedCount = 0;
   for (const w of toDelete) {
-    await runLmsWriteGql<any>({
+    const requestedId = String(w.id || "").trim();
+    const delRes = await runLmsWriteGql<any>({
       query: LMS_DELETE_STUDENT_WORK_MUTATION,
-      variables: { payload: { id: String(w.id) } },
+      variables: { payload: { id: requestedId } },
       operationName: "DeleteStudentWork",
       graphqlEndpoint: options.graphqlEndpoint,
       authTokenOverride: options.authTokenOverride,
     });
-    const deletedId = String(w.id || "").trim();
-    if (deletedId) deletedWorkIdSet.add(deletedId);
+    // [LMS-4] Verify LMS actually confirmed deleting the exact requested work ID (never assume success on wrong/empty del.id!).
+    const delNode = delRes?.studentWorks?.del;
+    const returnedDelId = String(delNode?.id || "").trim();
+    const isDeletedExplicitlyFalse =
+      delNode?.isDeleted !== undefined &&
+      delNode?.isDeleted !== null &&
+      delNode.isDeleted !== true &&
+      String(delNode.isDeleted).toLowerCase() !== "true";
+    if (!returnedDelId || returnedDelId !== requestedId || isDeletedExplicitlyFalse) {
+      throw new LmsWriteStrictError(
+        `[Delete Verification Failed] LMS không xác nhận xóa đúng mã bài SPCK '${requestedId}' (phản hồi del.id='${returnedDelId || "(trống)"}', isDeleted='${String(delNode?.isDeleted ?? "")}'). Biên nhận UNVERIFIED và lịch sử cục bộ được giữ nguyên.`
+      );
+    }
+    deletedWorkIdSet.add(requestedId);
+    const wSid = String(w.studentId || "").trim();
+    if (wSid) deletedStudentIdSet.add(wSid);
+    confirmedDeletedCount++;
   }
 
-  // [Finding #02] Clearing 0 works (or failing to actually find & delete an UNVERIFIED receipt's work ID)
+  // [Finding #02 + LMS-2 + LMS-4] Clearing 0 works (or failing to actually find & confirm-delete an UNVERIFIED receipt's work)
   // MUST NOT unlock the UNVERIFIED receipt or wipe local history!
-  const unprovedUnverifiedReceipts = clearStudentContext.unverifiedReceipts.filter(
-    (rcpt) => !deletedWorkIdSet.has(rcpt.lmsWorkId)
-  );
+  const unprovedUnverifiedReceipts = clearStudentContext.unverifiedReceipts.filter((rcpt) => {
+    if (rcpt.lmsWorkId) {
+      return !deletedWorkIdSet.has(rcpt.lmsWorkId);
+    }
+    // Unknown-ID in-flight receipt: require at least 1 confirmed deleted active work for this student on target session!
+    if (deletedStudentIdSet.has(rcpt.studentId)) {
+      return false;
+    }
+    try {
+      const mappedLmsSid = resolveLmsStudentIdForRecord(
+        rcpt.studentId,
+        rosterMap.get(rcpt.studentId) || rcpt.studentId,
+        classDoc,
+        slot
+      );
+      return !deletedStudentIdSet.has(mappedLmsSid);
+    } catch {
+      return true;
+    }
+  });
   if (unprovedUnverifiedReceipts.length > 0) {
     const missingIdsText = unprovedUnverifiedReceipts
-      .map((r) => `${r.lmsWorkId} (${r.studentId})`)
+      .map((r) => `${r.lmsWorkId || "(in-flight chưa rõ ID)"} (${r.studentId})`)
       .join(", ");
     throw new LmsWriteStrictError(
-      `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các mã bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${toDelete.length}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
+      `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${confirmedDeletedCount}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
     );
   }
 
@@ -3579,7 +3786,7 @@ export async function clearSessionSpckViaApi(options: {
   return {
     classId: normalizedClassId,
     sessionNumber: targetSessionNumber,
-    deletedCount: toDelete.length,
+    deletedCount: confirmedDeletedCount,
     clearedLocalRows,
   };
 }

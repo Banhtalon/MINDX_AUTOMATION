@@ -528,6 +528,17 @@ async function run() {
 
     const stuPhat = "STU_GI34_PHAT";
     const stuKhoa = "STU_GI34_KHOA";
+    const stuDirPhat = path.join(tempRoot, "GI34", "Đỗ Tấn Phát");
+    const stuDirKhoa = path.join(tempRoot, "GI34", "Bùi Đăng Khoa");
+    fs.mkdirSync(stuDirPhat, { recursive: true });
+    fs.mkdirSync(stuDirKhoa, { recursive: true });
+    fs.writeFileSync(path.join(stuDirPhat, "Step_0.gml"), "x += 2;\n", "utf8");
+    fs.writeFileSync(path.join(stuDirKhoa, "Step_0.gml"), "y += 2;\n", "utf8");
+    const tinyPngPhat = path.join(stuDirPhat, "thumb.png");
+    const tinyPngKhoa = path.join(stuDirKhoa, "thumb.png");
+    fs.copyFileSync(tinyPng, tinyPngPhat);
+    fs.copyFileSync(tinyPng, tinyPngKhoa);
+
     db.prepare(
       `INSERT OR REPLACE INTO students (studentId, classId, fullName, isActive) VALUES (?, ?, ?, 1)`
     ).run(stuPhat, "VT-C4K-GI34", "Đỗ Tấn Phát");
@@ -538,10 +549,10 @@ async function run() {
     spckUploadRepo.upsert({
       classId: "VT-C4K-GI34",
       studentId: stuPhat,
-      localFolderPath: stuDir,
+      localFolderPath: stuDirPhat,
       isConfirmedByTeacher: 1,
       projectTitle: "tanphat - Đỗ Tấn Phát — Buổi 12 (GĐ1)",
-      thumbnailPath: tinyPng,
+      thumbnailPath: tinyPngPhat,
       screenshotsJson: "[]",
       attachmentsJson: "[]",
       youtubeUrlsJson: "[]",
@@ -552,10 +563,10 @@ async function run() {
     spckUploadRepo.upsert({
       classId: "VT-C4K-GI34",
       studentId: stuKhoa,
-      localFolderPath: stuDir,
+      localFolderPath: stuDirKhoa,
       isConfirmedByTeacher: 1,
       projectTitle: "Game Đua Xe Không Gian - Bùi Đăng Khoa",
-      thumbnailPath: tinyPng,
+      thumbnailPath: tinyPngKhoa,
       screenshotsJson: "[]",
       attachmentsJson: "[]",
       youtubeUrlsJson: "[]",
@@ -596,7 +607,7 @@ async function run() {
             studentId: stuPhat,
             fullName: "Đỗ Tấn Phát",
             projectTitle: initPhat.projectTitle,
-            localFolderPath: stuDir,
+            localFolderPath: stuDirPhat,
             quickTags: ["[Tiến độ] Đã dựng khung game cơ bản"],
             teacherNote: "Cần bổ sung thêm quái vật và điểm số",
           },
@@ -604,7 +615,7 @@ async function run() {
             studentId: stuKhoa,
             fullName: "Bùi Đăng Khoa",
             projectTitle: "Game Đua Xe Không Gian - Bùi Đăng Khoa",
-            localFolderPath: stuDir,
+            localFolderPath: stuDirKhoa,
             quickTags: ["[Tiến độ] Đã dựng khung game cơ bản"],
             teacherNote: "Đang làm đường đua",
           },
@@ -648,6 +659,13 @@ async function run() {
     const stuAppr = "STU_F01_APPR";
     const stuVer = "STU_F01_VER";
     const stuShared = "STU_F01_SHARED";
+    const stuDirAppr = path.join(tempRoot, "GI34", "F01_APPR");
+    const stuDirVer = path.join(tempRoot, "GI34", "F01_VER");
+    const stuDirShared = path.join(tempRoot, "GI34", "F01_SHARED");
+    for (const d of [stuDirAppr, stuDirVer, stuDirShared]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "Step_0.gml"), "x += 1;\n", "utf8");
+    }
     for (const [id, name] of [
       [stuAppr, "Đỗ Tấn Phát"],
       [stuVer, "Võ Hải Nhật Khang"],
@@ -661,7 +679,7 @@ async function run() {
     spckUploadRepo.upsert({
       classId: "VT-C4K-GI34",
       studentId: stuAppr,
-      localFolderPath: stuDir,
+      localFolderPath: stuDirAppr,
       isConfirmedByTeacher: 1,
       projectTitle: "tanphat - Đỗ Tấn Phát",
       thumbnailPath: tinyPng,
@@ -689,7 +707,7 @@ async function run() {
     spckUploadRepo.upsert({
       classId: "VT-C4K-GI34",
       studentId: stuVer,
-      localFolderPath: stuDir,
+      localFolderPath: stuDirVer,
       isConfirmedByTeacher: 1,
       projectTitle: "GI-34 - Võ Hải Nhật Khang",
       thumbnailPath: tinyPng,
@@ -717,7 +735,7 @@ async function run() {
     spckUploadRepo.upsert({
       classId: "VT-C4K-GI34",
       studentId: stuShared,
-      localFolderPath: stuDir,
+      localFolderPath: stuDirShared,
       isConfirmedByTeacher: 1,
       projectTitle: "Game Rồng Lửa Siêu Cấp - Hoàng Huy Thuận",
       thumbnailPath: tinyPng,

@@ -3849,6 +3849,235 @@ async function main() {
         }
 
         console.log("   [PASS] [V3928: #05, #06, #07, #12] đạt 100%.");
+
+        // =========================================================================
+        // 9. [V3929: S12-second, S13-forward, S13-shared & Receipt In-Flight Repo]
+        // =========================================================================
+        console.log("\n[9/9] Kiểm thử v3.9.29 (S12-second, S13-forward, S13-shared & spckLmsReceiptRepo in-flight)...");
+        {
+          const { spckLmsReceiptRepo } = await import("../src/lib/db/sqlite");
+          const s13StuId = "STU_V3929_S13";
+          const s13StuName = "Nguyễn V3929 Trung Gian";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: s13StuId,
+            fullName: s13StuName,
+            isActive: 1,
+          });
+          const stage12 = makeV25Dir("v3929_stage12", "stage12.py");
+          const stage14 = makeV25Dir("v3929_stage14", "stage14.py");
+
+          const getDemoMapFolder = () =>
+            buildClassDemoStudentFolderMap({
+              studentTabs: [{ studentId: s13StuId, fullName: s13StuName }],
+              allClassStudents: studentRepo.findByClass(cidV25, true),
+              dbRecords: spckUploadRepo.findByClass(cidV25),
+              sessionFolderBindings: Object.values(
+                spckSessionRepo.findByStudent(cidV25, s13StuId)
+              ).filter(Boolean) as any[],
+              localClassFolderPath: tempSpckRoot,
+            }).get(s13StuId) || "";
+
+          // 9a. [S12-second]: S14 exists -> save empty S12 #1 (omitted) -> save empty S12 #2 (explicit "")
+          const s14Init = await v26Save(s13StuId, 14, stage14.dir, {
+            attachments: [stage14.file],
+            youtubeUrls: ["https://youtu.be/s14v3929001"],
+            projectTitle: "Stage 14",
+          });
+          assert.equal(s14Init.http, 200);
+          const s12First = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: s13StuId,
+              sessionNumber: 12,
+              teacherComment: "S12 first",
+            })
+          );
+          assert.equal(s12First.status, 200);
+          const s12AfterFirst = spckSessionRepo.findOne(cidV25, s13StuId, 12)!;
+          const s12Second = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: s13StuId,
+              sessionNumber: 12,
+              expectedVersion: s12AfterFirst.draftVersion,
+              localFolderPath: "",
+              attachments: [],
+              isConfirmedByTeacher: false,
+              teacherComment: "S12 second",
+            })
+          );
+          assert.equal(s12Second.status, 200);
+          const s12AfterSecond = spckSessionRepo.findOne(cidV25, s13StuId, 12)!;
+          assert.equal(s12AfterSecond.localFolderPath, "");
+          assert.equal(s12AfterSecond.attachmentsJson, "[]");
+          assert.equal(spckUploadRepo.findOne(cidV25, s13StuId)!.localFolderPath, stage14.dir);
+          assert.equal(
+            normalizeSpckFolderKey(getDemoMapFolder()),
+            normalizeSpckFolderKey(stage14.dir),
+            "[S12-second] Demo Sheet phải giữ Stage14 sau lần lưu rỗng thứ 2 của B12!"
+          );
+
+          // 9b. [S13-forward + S13-shared]: S12=Stage12 + S14=Stage14 -> save S13 comment-only (omitted resources)
+          const s12Confirmed = await v26Save(s13StuId, 12, stage12.dir, {
+            attachments: [stage12.file],
+            youtubeUrls: ["https://youtu.be/s12v3929001"],
+            projectTitle: "Stage 12",
+          });
+          assert.equal(s12Confirmed.http, 200);
+          const s14Confirmed = await v26Save(s13StuId, 14, stage14.dir, {
+            attachments: [stage14.file],
+            youtubeUrls: ["https://youtu.be/s14v3929001"],
+            projectTitle: "Stage 14",
+          });
+          assert.equal(s14Confirmed.http, 200);
+          assert.equal(spckSessionRepo.findOne(cidV25, s13StuId, 13), undefined);
+          assert.equal(
+            normalizeSpckFolderKey(getDemoMapFolder()),
+            normalizeSpckFolderKey(stage14.dir)
+          );
+
+          const s13First = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: s13StuId,
+              sessionNumber: 13,
+              teacherComment: "S13 first",
+            })
+          );
+          assert.equal(s13First.status, 200);
+          const s13Row = spckSessionRepo.findOne(cidV25, s13StuId, 13)!;
+          assert.equal(
+            s13Row.localFolderPath,
+            stage12.dir,
+            "[S13-forward] B13 lần đầu phải kế thừa xuôi Stage12 từ B12!"
+          );
+          assert.equal(
+            s13Row.attachmentsJson,
+            JSON.stringify([stage12.file]),
+            "[S13-forward] B13 lần đầu phải kế thừa tệp stage12.py từ B12!"
+          );
+          const sharedAfterS13 = spckUploadRepo.findOne(cidV25, s13StuId)!;
+          assert.equal(
+            sharedAfterS13.localFolderPath,
+            stage14.dir,
+            "[S13-shared] Lưu nhận xét B13 KHÔNG ĐƯỢC ghi đè spck_uploads.localFolderPath về Stage12!"
+          );
+          assert.ok(
+            String(sharedAfterS13.attachmentsJson || "").includes("stage14.py"),
+            "[S13-shared] spck_uploads phải giữ nguyên stage14.py!"
+          );
+          assert.equal(sharedAfterS13.isConfirmedByTeacher, 1);
+          assert.equal(
+            normalizeSpckFolderKey(getDemoMapFolder()),
+            normalizeSpckFolderKey(stage14.dir),
+            "[S13-shared] Demo Sheet phải vẫn giữ Stage14 sau khi lưu B13!"
+          );
+
+          // Real UI follow-up: editing S13 comment while sending back S13's unchanged Stage12 folderPath
+          // MUST ALSO preserve Stage14 on spck_uploads!
+          const s13UiEdit = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: s13StuId,
+              sessionNumber: 13,
+              expectedVersion: s13Row.draftVersion,
+              localFolderPath: stage12.dir,
+              attachments: [stage12.file],
+              isConfirmedByTeacher: true,
+              teacherComment: "S13 second edit via UI payload",
+            })
+          );
+          assert.equal(s13UiEdit.status, 200);
+          assert.equal(
+            spckUploadRepo.findOne(cidV25, s13StuId)!.localFolderPath,
+            stage14.dir,
+            "[S13-shared-UI] Sửa nhận xét B13 giữ nguyên Stage12 không được ghi đè spck_uploads Stage14!"
+          );
+
+          // Explicit [B3]-style folder assignment on S12 (changing folder to a new Stage12_Alt) STILL updates spck_uploads!
+          const stage12Alt = makeV25Dir("v3929_stage12_alt", "alt12.py");
+          const s12ExplicitSwitch = await v26Save(s13StuId, 12, stage12Alt.dir, {
+            attachments: [stage12Alt.file],
+            projectTitle: "Stage 12 Alt",
+          });
+          assert.equal(s12ExplicitSwitch.http, 200);
+          assert.equal(
+            spckUploadRepo.findOne(cidV25, s13StuId)!.localFolderPath,
+            stage12Alt.dir,
+            "[B3-compat] Giáo viên chủ động đổi sang thư mục mới ở B12 vẫn phải cập nhật spck_uploads!"
+          );
+
+          // 9c. [LMS-2 DB contract] spckLmsReceiptRepo recordInFlight / clearInFlight / findUnverified / markVerified
+          const rcptStu = "STU_V3929_RCPT";
+          const inFlight = spckLmsReceiptRepo.recordInFlight({
+            classId: cidV25,
+            studentId: rcptStu,
+            sessionNumber: 14,
+            operation: "CREATE",
+            submittedDraftVersion: 2,
+            submittedContentHash: "hash_v2",
+            errorReason: "Đang gửi CreateStudentWork...",
+          });
+          assert.equal(inFlight.status, "UNVERIFIED");
+          assert.equal(inFlight.lmsWorkId, "");
+          const foundInFlight = spckLmsReceiptRepo.findUnverified(cidV25, rcptStu, 14);
+          assert.ok(foundInFlight, "[LMS-2] findUnverified phải trả về cả dòng in-flight lmsWorkId=''!");
+          assert.equal(foundInFlight!.lmsWorkId, "");
+
+          // Unknown-ID in-flight row CAN be reconciled to VERIFIED once proven
+          const verifyInFlightRes = spckLmsReceiptRepo.markVerified(cidV25, rcptStu, 14, "WORK_NEW_1", {
+            expectedWorkId: "WORK_NEW_1",
+          });
+          assert.equal(verifyInFlightRes.changes, 1);
+          assert.equal(spckLmsReceiptRepo.findOne(cidV25, rcptStu, 14)?.status, "VERIFIED");
+          assert.equal(spckLmsReceiptRepo.findOne(cidV25, rcptStu, 14)?.lmsWorkId, "WORK_NEW_1");
+
+          // clearInFlight ONLY clears lmsWorkId='' rows, NEVER a known-ID UNVERIFIED receipt!
+          spckLmsReceiptRepo.recordUnverified({
+            classId: cidV25,
+            studentId: rcptStu,
+            sessionNumber: 14,
+            lmsWorkId: "WORK_KNOWN_A",
+            operation: "CREATE",
+            submittedDraftVersion: 3,
+            submittedContentHash: "hash_v3",
+          });
+          // Calling recordInFlight on a known-ID UNVERIFIED row MUST NEVER wipe WORK_KNOWN_A to ''!
+          const afterInFlightOnKnown = spckLmsReceiptRepo.recordInFlight({
+            classId: cidV25,
+            studentId: rcptStu,
+            sessionNumber: 14,
+            operation: "UPDATE",
+            submittedDraftVersion: 3,
+            submittedContentHash: "hash_v3",
+          });
+          assert.equal(
+            afterInFlightOnKnown.lmsWorkId,
+            "WORK_KNOWN_A",
+            "[LMS-2] recordInFlight TUYỆT ĐỐI không được ghi đè lmsWorkId đã biết bằng ''!"
+          );
+          const clearKnownRes = spckLmsReceiptRepo.clearInFlight(cidV25, rcptStu, 14);
+          assert.equal(clearKnownRes.changes, 0, "[LMS-2] clearInFlight không được xóa biên nhận đã có lmsWorkId!");
+          // [#03] markVerified MUST STILL refuse overwriting WORK_KNOWN_A with WORK_OTHER_B!
+          const mismatchMark = spckLmsReceiptRepo.markVerified(cidV25, rcptStu, 14, "WORK_OTHER_B");
+          assert.equal(mismatchMark.changes, 0);
+          assert.equal(spckLmsReceiptRepo.findUnverified(cidV25, rcptStu, 14)?.lmsWorkId, "WORK_KNOWN_A");
+
+          // Unknown-ID in-flight row on another slot CAN be cleared by clearInFlight (pre-execution HTTP 400)
+          spckLmsReceiptRepo.recordInFlight({
+            classId: cidV25,
+            studentId: rcptStu,
+            sessionNumber: 12,
+            operation: "CREATE",
+          });
+          assert.ok(spckLmsReceiptRepo.findUnverified(cidV25, rcptStu, 12));
+          const clearEmptyRes = spckLmsReceiptRepo.clearInFlight(cidV25, rcptStu, 12);
+          assert.equal(clearEmptyRes.changes, 1);
+          assert.equal(spckLmsReceiptRepo.findUnverified(cidV25, rcptStu, 12), undefined);
+          assert.equal(spckLmsReceiptRepo.findOne(cidV25, rcptStu, 12)?.status, "CLEARED");
+        }
+        console.log("   [PASS] [V3929: S12-second, S13-forward, S13-shared & Receipt In-Flight] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

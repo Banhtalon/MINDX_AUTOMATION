@@ -887,14 +887,16 @@ export class SpckUploader {
             if (rcpt.status !== "UNVERIFIED") continue;
             const sid = String(rcpt.studentId || "").trim();
             const wid = String(rcpt.lmsWorkId || "").trim();
-            if (!wid) continue;
             if (sid) knownStudentIdSet.add(sid);
             if (requestedStudentFilterSet && (!sid || !requestedStudentFilterSet.has(sid))) {
               continue;
             }
             if (sid) locallyVerifiedStudentIdSet.add(sid);
+            // [LMS-2] Include BOTH known-ID AND unknown-ID ('') in-flight UNVERIFIED receipts!
             unverifiedReceiptsForClear.push({ studentId: sid, lmsWorkId: wid });
-            registerLocalVerifiedWork(wid, sid);
+            if (wid) {
+              registerLocalVerifiedWork(wid, sid);
+            }
           }
         } catch {}
         const knownClassStudentIds = Array.from(knownStudentIdSet);
@@ -1719,9 +1721,12 @@ export class SpckUploader {
               );
               const delNode = delRes?.data?.studentWorks?.del;
               const hasGqlErr = Array.isArray(delRes?.errors) && delRes.errors.length > 0;
+              const requestedDelId = String(w.id || "").trim();
+              const returnedDelId = String(delNode?.id || "").trim();
               const isConfirmedDeleted =
                 !hasGqlErr &&
-                Boolean(delNode?.id) &&
+                Boolean(returnedDelId) &&
+                returnedDelId === requestedDelId &&
                 (delNode?.isDeleted === true ||
                   String(delNode?.isDeleted || "").toLowerCase() === "true");
 
@@ -1830,15 +1835,24 @@ export class SpckUploader {
                 .filter(Boolean)
             : []
         );
-        const unprovedUnverifiedReceipts = unverifiedReceiptsForClear.filter(
-          (rcpt) => !deletedWorkIdSet.has(rcpt.lmsWorkId)
+        const deletedStudentIdSet = new Set<string>(
+          Array.isArray(clearSummary?.deletedItems)
+            ? clearSummary.deletedItems
+                .map((item: any) => String(item?.studentId || "").trim())
+                .filter(Boolean)
+            : []
+        );
+        const unprovedUnverifiedReceipts = unverifiedReceiptsForClear.filter((rcpt) =>
+          rcpt.lmsWorkId
+            ? !deletedWorkIdSet.has(rcpt.lmsWorkId)
+            : !deletedStudentIdSet.has(rcpt.studentId)
         );
         if (unprovedUnverifiedReceipts.length > 0) {
           const missingIdsText = unprovedUnverifiedReceipts
-            .map((r) => `${r.lmsWorkId} (${r.studentId})`)
+            .map((r) => `${r.lmsWorkId || "(in-flight chưa rõ ID)"} (${r.studentId})`)
             .join(", ");
           throw new Error(
-            `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các mã bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${Number(clearSummary?.deletedCount || 0)}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
+            `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${Number(clearSummary?.deletedCount || 0)}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
           );
         }
 
@@ -2235,7 +2249,29 @@ export class SpckUploader {
           studentIds: options.studentIds,
         });
       } catch (apiErr) {
-        if (!isRecoverableLmsApiWriteError(apiErr)) {
+        // [LMS-2] NEVER fall back to Playwright if the error is non-recoverable OR if ANY target
+        // student already holds an UNVERIFIED write receipt (known-ID or unknown-ID in-flight)!
+        const hasTargetUnverifiedReceipt = (() => {
+          if (!resolvedSessionNumber || !isValidSpckSessionSlot(resolvedSessionNumber)) {
+            return false;
+          }
+          const reqSet =
+            Array.isArray(options.studentIds) && options.studentIds.length > 0
+              ? new Set(options.studentIds.map((id) => String(id).trim()).filter(Boolean))
+              : null;
+          try {
+            return spckLmsReceiptRepo
+              .findByClass(normalizedClassId, resolvedSessionNumber)
+              .some(
+                (r) =>
+                  r.status === "UNVERIFIED" &&
+                  (!reqSet || reqSet.has(String(r.studentId || "").trim()))
+              );
+          } catch {
+            return false;
+          }
+        })();
+        if (!isRecoverableLmsApiWriteError(apiErr) || hasTargetUnverifiedReceipt) {
           throw apiErr;
         }
         jobLogRepo.add({
@@ -2372,8 +2408,12 @@ export class SpckUploader {
               resolvedSessionNumber
             )
           : undefined;
-      if (unverifiedReceipt?.lmsWorkId) {
-        const receiptMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${resolvedSessionNumber} (ID ${unverifiedReceipt.lmsWorkId}). Đã chặn gửi dự phòng Playwright để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+      if (unverifiedReceipt) {
+        const receiptWorkId = String(unverifiedReceipt.lmsWorkId || "").trim();
+        const receiptIdLabel = receiptWorkId
+          ? `ID ${receiptWorkId}`
+          : "đang ghi dở chưa nhận phản hồi (in-flight)";
+        const receiptMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${resolvedSessionNumber} (${receiptIdLabel}). Đã chặn gửi dự phòng Playwright để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
         pendingVerificationCount++;
         results.push({
           studentId: rec.studentId,
@@ -2385,7 +2425,7 @@ export class SpckUploader {
           relatedLinksAddedCount: 0,
           screenshotsUploadedCount: 0,
           attachmentsUploadedCount: 0,
-          lmsWorkId: unverifiedReceipt.lmsWorkId,
+          ...(receiptWorkId ? { lmsWorkId: receiptWorkId } : {}),
           errorMessage: receiptMsg,
         });
         continue;
@@ -5209,6 +5249,27 @@ export class SpckUploader {
         );
       }
 
+      const expectedKnownLmsClassId = String(
+        resolveKnownLmsClassId(normalizedClassId).lmsClassId || ""
+      ).trim();
+      const expectedRecordStudentId = String(record.studentId || "").trim();
+      const expectedIsHex24StudentId = /^[a-f0-9]{24}$/i.test(expectedRecordStudentId);
+      let expectedKnownSlotIdForTarget = "";
+      const knownSlotIdsForOtherSessions = new Set<string>();
+      try {
+        for (const sessMeta of classSessionRepo.findByClass(normalizedClassId)) {
+          const sidHex = String(sessMeta?.sessionId || "").trim();
+          if (!/^[a-f0-9]{24}$/i.test(sidHex)) continue;
+          if (Number(sessMeta.sessionNumber) === targetSessionNumber) {
+            expectedKnownSlotIdForTarget = sidHex;
+          } else {
+            knownSlotIdsForOtherSessions.add(sidHex);
+          }
+        }
+      } catch {}
+
+      // [Modal-1] Strictly match ONLY StudentWork create/update/upsert mutations for this target
+      // student/class/session — NEVER match unrelated GraphQL mutations like UpdateSlotComment!
       const responsePromise = page.waitForResponse(
         (res: Response) => {
           const url = res.url().toLowerCase();
@@ -5224,21 +5285,95 @@ export class SpckUploader {
           ) {
             return false;
           }
-          const postData = res.request().postData() || "";
+          const req = res.request();
+          const postData = req.postData() || "";
           if (postData.includes('"findAllStudentWorks"')) {
             return false;
           }
           if (url.includes("graphql") || url.includes("lms-api.mindx.edu.vn")) {
-            return /CreateStudentWork|UpdateStudentWork|UpsertStudentWork|mutation|save|update|create|upsert|product|spck/i.test(
-              postData
-            );
+            let parsedBody: any = null;
+            if (typeof (req as any).postDataJSON === "function") {
+              try {
+                parsedBody = (req as any).postDataJSON();
+              } catch {
+                parsedBody = null;
+              }
+            }
+            if (!parsedBody && postData.trim().startsWith("{")) {
+              try {
+                parsedBody = JSON.parse(postData);
+              } catch {
+                parsedBody = null;
+              }
+            }
+
+            if (parsedBody && typeof parsedBody === "object") {
+              const opName = String(parsedBody.operationName || "").trim();
+              const queryStr = String(parsedBody.query || "");
+              const isAllowedOpName =
+                /^(CreateStudentWork|UpdateStudentWork|UpsertStudentWork)$/i.test(opName);
+              const isAllowedQueryMutation =
+                /\bmutation\b/i.test(queryStr) &&
+                /\bstudentWorks\b[\s\S]*\b(create|update|upsert)\b/i.test(queryStr);
+              if (opName ? !isAllowedOpName : !isAllowedQueryMutation) {
+                return false;
+              }
+              const outerPayload =
+                parsedBody.variables?.payload && typeof parsedBody.variables.payload === "object"
+                  ? parsedBody.variables.payload
+                  : null;
+              const innerPayload =
+                outerPayload?.payload && typeof outerPayload.payload === "object"
+                  ? outerPayload.payload
+                  : outerPayload;
+
+              if (innerPayload && typeof innerPayload === "object") {
+                const reqStudentId = String(innerPayload.studentId || "").trim();
+                if (
+                  reqStudentId &&
+                  expectedIsHex24StudentId &&
+                  reqStudentId !== expectedRecordStudentId
+                ) {
+                  return false;
+                }
+                const reqClassId = String(innerPayload.classId || "").trim();
+                if (
+                  reqClassId &&
+                  expectedKnownLmsClassId &&
+                  reqClassId !== expectedKnownLmsClassId &&
+                  reqClassId.toUpperCase() !== normalizedClassId
+                ) {
+                  return false;
+                }
+                const reqSessionNum = innerPayload.classSessionNumber;
+                const hasExplicitReqSessionNum =
+                  reqSessionNum !== undefined &&
+                  reqSessionNum !== null &&
+                  reqSessionNum !== "";
+                if (hasExplicitReqSessionNum && Number(reqSessionNum) !== targetSessionNumber) {
+                  return false;
+                }
+                const reqSessionId = String(innerPayload.classSessionId || "").trim();
+                if (reqSessionId) {
+                  if (knownSlotIdsForOtherSessions.has(reqSessionId)) {
+                    return false;
+                  }
+                  if (
+                    !hasExplicitReqSessionNum &&
+                    expectedKnownSlotIdForTarget &&
+                    reqSessionId !== expectedKnownSlotIdForTarget
+                  ) {
+                    return false;
+                  }
+                }
+              }
+              return true;
+            }
+
+            // Plain non-JSON fallback for simplified unit fixtures: only explicit StudentWork ops!
+            return /\b(CreateStudentWork|UpdateStudentWork|UpsertStudentWork)\b/i.test(postData);
           }
-          return (
-            url.includes("mindx.edu.vn") ||
-            url.includes("/api/spck") ||
-            url.includes("/spck") ||
-            url.includes("/student-work")
-          );
+          return url.includes("/api/spck") || url.includes("/student-work");
         },
         { timeout: 30000 }
       );

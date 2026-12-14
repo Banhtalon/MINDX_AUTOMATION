@@ -962,6 +962,29 @@ export function buildClassDemoStudentFolderMap(
     // If claimants.length >= 2 or contested across sessions: fail-closed (do not share)
   }
 
+  // Defense-in-depth: if a student had no confirmed folder in `spck_uploads` (e.g. empty/unconfirmed),
+  // fall back to their teacher-confirmed, uncontested Session 14 folder binding when present.
+  for (const sessRec of params.sessionFolderBindings || []) {
+    if (
+      !sessRec?.studentId ||
+      Number(sessRec.sessionNumber) !== 14 ||
+      Number(sessRec.isConfirmedByTeacher) !== 1 ||
+      dbConfirmedStudentIds.has(sessRec.studentId)
+    ) {
+      continue;
+    }
+    const validated = resolveValidatedLocalDirectory(sessRec.localFolderPath);
+    if (!validated) continue;
+    const allClaimants = allConfirmedClaimantsByKey.get(validated.key);
+    if (!allClaimants || allClaimants.size !== 1 || !allClaimants.has(sessRec.studentId)) {
+      continue;
+    }
+    dbConfirmedStudentIds.add(sessRec.studentId);
+    if (folderByStudentId.has(sessRec.studentId)) {
+      folderByStudentId.set(sessRec.studentId, validated.safePath);
+    }
+  }
+
   // Pass 2: Unclaimed non-symlink subdirectories of localClassFolderPath -> strict 100% autoConfirmed only
   const validatedClassRoot = resolveValidatedLocalDirectory(params.localClassFolderPath);
   if (!validatedClassRoot) {
@@ -1261,6 +1284,60 @@ export function isDemoSheetOwnershipReadError(
   );
 }
 
+function isTransientSqliteLockError(err: unknown): boolean {
+  const code = String((err as any)?.code || "");
+  const msg = String((err as any)?.message || err || "");
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(
+    `${code} ${msg}`
+  );
+}
+
+async function readDemoOwnershipSourceWithRetry<T>(params: {
+  sourceLabel: string;
+  reader: () => T;
+  checkAborted: () => boolean;
+  retryOptions?: DemoSheetRetryOptions;
+  maxAttempts?: number;
+}): Promise<T> {
+  const maxAttempts = params.maxAttempts ?? 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (params.checkAborted()) {
+      throw new Error(
+        "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
+      );
+    }
+    try {
+      return params.reader();
+    } catch (ownershipReadErr: any) {
+      const canRetryTransient =
+        attempt < maxAttempts && isTransientSqliteLockError(ownershipReadErr);
+      if (canRetryTransient) {
+        const retryDelayMs = params.retryOptions ? 5 : 60 * attempt;
+        await sleepAbortable(retryDelayMs, params.retryOptions?.shouldAbort);
+        continue;
+      }
+      const rawErrSummary = String(
+        ownershipReadErr?.message || ownershipReadErr || "SQLite read failed"
+      )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
+      throw new DemoSheetOwnershipReadError(
+        `[Ownership Read Error] Không thể đọc ${params.sourceLabel} từ SQLite${
+          attempt > 1 ? ` sau ${attempt} lần thử` : ""
+        } (${rawErrSummary}). Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`,
+        attempt,
+        rawErrSummary
+      );
+    }
+  }
+  throw new DemoSheetOwnershipReadError(
+    `[Ownership Read Error] Không thể đọc ${params.sourceLabel} từ SQLite. Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`,
+    maxAttempts,
+    "exhausted"
+  );
+}
+
 export function stripLeadingAiSuggestionLabel(rawNote: string): string {
   // Strip system badge prefixes (`[AI gợi ý: Tốt]`, `(Gợi ý của AI: ...)`, `Theo AI: ...`, `AI gợi ý: ...`)
   // while preserving valid student project descriptions (e.g., "AI gợi ý món ăn...", "AI gợi ý tốt cho người dùng...").
@@ -1341,9 +1418,24 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
   const normalizedClassId = String(params.classId || "").trim().toUpperCase();
   const structure = extractDemoTemplateRubricStructure(params.templateBuffer);
   const courseProfile = detectSpckCourseProfile(normalizedClassId);
-  const dbRows = spckUploadRepo.findByClass(normalizedClassId);
+
+  const checkAborted = () =>
+    (process as any)?.__mindxQueueStopped === true ||
+    Boolean(params._testRetryOptions?.shouldAbort?.());
+
+  const dbRows = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "bảng phân thư mục chung SPCK (spck_uploads)",
+    reader: () => spckUploadRepo.findByClass(normalizedClassId),
+    checkAborted,
+    retryOptions: params._testRetryOptions,
+  });
   const dbByStudentId = new Map(dbRows.map((r) => [r.studentId, r]));
-  const allClassDbStudents = studentRepo.findByClass(normalizedClassId, false);
+  const allClassDbStudents = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "danh sách học viên lớp (students)",
+    reader: () => studentRepo.findByClass(normalizedClassId, false),
+    checkAborted,
+    retryOptions: params._testRetryOptions,
+  });
   const peerNameSet = new Set<string>();
   for (const s of params.studentTabs) {
     if (s.fullName && s.fullName.trim()) peerNameSet.add(s.fullName.trim());
@@ -1352,10 +1444,6 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     if (s.fullName && s.fullName.trim()) peerNameSet.add(s.fullName.trim());
   }
   const peerNames = Array.from(peerNameSet);
-
-  const checkAborted = () =>
-    (process as any)?.__mindxQueueStopped === true ||
-    Boolean(params._testRetryOptions?.shouldAbort?.());
 
   const byTabName: Record<string, StudentDemoAiPreScoreResult> = {};
   let preScoredCount = 0;
@@ -1558,54 +1646,19 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
-  const isTransientSqliteLockError = (err: unknown): boolean => {
-    const code = String((err as any)?.code || "");
-    const msg = String((err as any)?.message || err || "");
-    return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(
-      `${code} ${msg}`
-    );
-  };
-
-  let sessionFolderBindings: DemoSessionFolderBinding[] = [];
-  const maxOwnershipReadAttempts = 3;
-  for (let attempt = 1; attempt <= maxOwnershipReadAttempts; attempt++) {
-    if (checkAborted()) {
-      throw new Error(
-        "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
-      );
-    }
-    try {
-      sessionFolderBindings = getDb()
+  const sessionFolderBindings = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "bảng phân thư mục SPCK theo buổi",
+    reader: () =>
+      getDb()
         .prepare(
           `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
            FROM spck_session_submissions
            WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
         )
-        .all(normalizedClassId) as DemoSessionFolderBinding[];
-      break;
-    } catch (ownershipReadErr: any) {
-      const canRetryTransient =
-        attempt < maxOwnershipReadAttempts && isTransientSqliteLockError(ownershipReadErr);
-      if (canRetryTransient) {
-        const retryDelayMs = params._testRetryOptions ? 5 : 60 * attempt;
-        await sleepAbortable(retryDelayMs, params._testRetryOptions?.shouldAbort);
-        continue;
-      }
-      const rawErrSummary = String(
-        ownershipReadErr?.message || ownershipReadErr || "SQLite read failed"
-      )
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 220);
-      throw new DemoSheetOwnershipReadError(
-        `[Ownership Read Error] Không thể đọc bảng phân thư mục SPCK theo buổi từ SQLite${
-          attempt > 1 ? ` sau ${attempt} lần thử` : ""
-        } (${rawErrSummary}). Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`,
-        attempt,
-        rawErrSummary
-      );
-    }
-  }
+        .all(normalizedClassId) as DemoSessionFolderBinding[],
+    checkAborted,
+    retryOptions: params._testRetryOptions,
+  });
 
   const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(
     dbRows,

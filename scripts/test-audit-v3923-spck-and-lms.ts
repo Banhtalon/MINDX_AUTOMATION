@@ -2385,6 +2385,760 @@ async function main() {
 
           spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
         }
+
+        // [V3929-LMS-MODAL] Regression tests for Audit v3.9.28 LMS-1, LMS-2, LMS-3, LMS-4 & Modal-1
+        {
+          const defaultApiOpts = { ...optsA11, graphqlEndpoint: undefined };
+          const withJsonBody = (res: any, obj: any) => ({
+            ...res,
+            body: Buffer.from(JSON.stringify(obj)),
+          });
+          const installV3929MockTransport = (
+            handler: (req: any, forward: () => Promise<any>) => Promise<any>
+          ) => {
+            setLmsHttpTransportForTest(async ({ url, method, headers, body, timeoutMs }) => {
+              if (url.includes("securetoken")) {
+                return {
+                  status: 200,
+                  headers: {},
+                  body: Buffer.from(
+                    JSON.stringify({
+                      id_token: makeJwt(process.env.LMS_USERNAME!, "uid_teacher_v3923"),
+                      refresh_token: "mockTeacherV3929",
+                      expires_in: 3600,
+                    })
+                  ),
+                };
+              }
+              if (url.includes("/api/v1/resources")) {
+                return forwardHttpToLocalServer({
+                  port: addr.port,
+                  pathName: "/api/v1/resources",
+                  method,
+                  headers,
+                  body,
+                  timeoutMs,
+                });
+              }
+              const parsedReq = JSON.parse(String(body));
+              const forward = async () =>
+                forwardHttpToLocalServer({
+                  port: addr.port,
+                  pathName: "/graphql",
+                  method,
+                  headers,
+                  body,
+                  timeoutMs,
+                });
+              return handler(parsedReq, forward);
+            });
+          };
+
+          const prevEnvApiUrl = process.env.MINDX_LMS_API_URL;
+          delete process.env.MINDX_LMS_API_URL;
+          try {
+            // LMS-1: Committed CreateStudentWork returning HTTP 200 + field-level UNAUTHENTICATED/Unauthorized
+            // MUST NOT trigger token-refresh/bootstrap retry -> exactly 1 create, UNVERIFIED receipt, PENDING_VERIFICATION!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_lms1_auth_partial");
+            createWorkCalls = 0;
+            installV3929MockTransport(async (req, forward) => {
+              const res = await forward();
+              if (req.operationName === "CreateStudentWork" && createWorkCalls === 1) {
+                const bodyObj = JSON.parse(res.body.toString("utf8"));
+                bodyObj.data.studentWorks.create.latestData.thumbnail = null;
+                bodyObj.errors = [
+                  {
+                    message: "Unauthorized",
+                    path: ["studentWorks", "create", "latestData", "thumbnail"],
+                    extensions: { code: "UNAUTHENTICATED" },
+                  },
+                ];
+                return withJsonBody(res, bodyObj);
+              }
+              return res;
+            });
+            const lms1Res = await upsertClassSpckViaApi(defaultApiOpts);
+            const lms1ActiveIds = activeP11().map((w) => w.id);
+            const lms1Rcpt = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+            assert.strictEqual(createWorkCalls, 1, "LMS-1: tuyệt đối không retry CreateStudentWork khi đã có id!");
+            assert.strictEqual(lms1ActiveIds.length, 1);
+            assert.strictEqual(lms1Res.pendingVerificationCount, 1);
+            assert.strictEqual(lms1Res.results[0]?.status, "PENDING_VERIFICATION");
+            assert.strictEqual(lms1Rcpt?.status, "UNVERIFIED");
+            assert.strictEqual(lms1Rcpt?.lmsWorkId, lms1ActiveIds[0]);
+
+            // LMS-2: Response lost ("socket hang up") AFTER server commit ->
+            // durable in-flight UNVERIFIED receipt (lmsWorkId = '') persists before send, blocks Playwright fallback,
+            // blocks direct & post-restart/re-approve retries on delayed empty reads, blocks clear-0 unlock,
+            // and reconciles cleanly to VERIFIED once sole committed work becomes visible!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_lms2_lost_response");
+            createWorkCalls = 0;
+            updateWorkCalls = 0;
+            let delayedEmptyReads = 0;
+            installV3929MockTransport(async (req, forward) => {
+              const res = await forward();
+              if (req.operationName === "CreateStudentWork" && createWorkCalls === 1) {
+                throw new Error("socket hang up after server commit");
+              }
+              if (delayedEmptyReads > 0 && req.operationName === "FindAllStudentWorks") {
+                delayedEmptyReads--;
+                return withJsonBody(res, { data: { findAllStudentWorks: { data: [] } } });
+              }
+              return res;
+            });
+            const lms2First = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(createWorkCalls, 1, "LMS-2: lần 1 đã tạo đúng 1 bài trên server trước khi đứt kết nối");
+            assert.strictEqual(activeP11().length, 1);
+            assert.strictEqual(lms2First.pendingVerificationCount, 1);
+            assert.strictEqual(lms2First.results[0]?.status, "PENDING_VERIFICATION");
+            const lms2RcptAfterDrop = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+            assert.strictEqual(lms2RcptAfterDrop?.status, "UNVERIFIED", "LMS-2: biên nhận in-flight UNVERIFIED phải được lưu!");
+            assert.strictEqual(lms2RcptAfterDrop?.lmsWorkId, "");
+
+            // Restart + re-approve + delayed empty reads -> BOTH API & Playwright MUST block with 0 duplicate creates!
+            closeDb();
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.status,
+              "UNVERIFIED",
+              "LMS-2: biên nhận in-flight UNVERIFIED phải sống qua restart!"
+            );
+            approveA11("v3929_lms2_reapproved_retry");
+            delayedEmptyReads = 2;
+            const lms2RetryApi = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(createWorkCalls, 1, "LMS-2: sau restart + duyệt lại khi LMS trả [] phải chặn 0 CreateStudentWork!");
+            assert.strictEqual(lms2RetryApi.pendingVerificationCount, 1);
+            assert.strictEqual(lms2RetryApi.results[0]?.status, "PENDING_VERIFICATION");
+
+            const lms2RetryPw = await SpckUploader.uploadApprovedSpck({
+              classId: p11ClassCode,
+              sessionNumber: 14,
+              studentIds: [p11StuId],
+              forcePlaywright: true,
+            });
+            assert.strictEqual(lms2RetryPw.pendingVerificationCount, 1, "LMS-2: Playwright fallback cũng phải bị chặn!");
+            assert.strictEqual(lms2RetryPw.results[0]?.status, "PENDING_VERIFICATION");
+
+            // Clearing 0 works against delayed empty LMS MUST NOT unlock unknown-ID in-flight receipt!
+            delayedEmptyReads = 2;
+            await assert.rejects(
+              () => clearSessionSpckViaApi(defaultApiOpts),
+              /Unverified Write Receipt/i,
+              "LMS-2: xóa 0 bài không được mở khóa biên nhận in-flight chưa rõ ID!"
+            );
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.status,
+              "UNVERIFIED"
+            );
+
+            // Once LMS readback returns the 1 real committed work -> retry reconciles in place (0 duplicate creates) -> VERIFIED!
+            delayedEmptyReads = 0;
+            const committedLms2Id = activeP11()[0].id;
+            const lms2Recover = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(createWorkCalls, 1, "LMS-2 recover: phải cập nhật tại chỗ, 0 tạo trùng!");
+            assert.strictEqual(lms2Recover.verifiedCount, 1);
+            const lms2RcptVerified = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+            assert.strictEqual(lms2RcptVerified?.status, "VERIFIED");
+            assert.strictEqual(lms2RcptVerified?.lmsWorkId, committedLms2Id);
+
+            // Definite pre-execution HTTP 400 validation error with data=null cleanly clears unknown-ID in-flight receipt
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_lms2_http400_preexec");
+            installV3929MockTransport(async (req, forward) => {
+              if (req.operationName === "CreateStudentWork") {
+                return {
+                  status: 400,
+                  headers: { "content-type": "application/json" },
+                  body: Buffer.from(
+                    JSON.stringify({
+                      data: null,
+                      errors: [{ message: "GRAPHQL_VALIDATION_FAILED: bad field" }],
+                    })
+                  ),
+                };
+              }
+              return forward();
+            });
+            const lms2Http400 = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(lms2Http400.failedCount, 1);
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14),
+              undefined,
+              "LMS-2: lỗi HTTP 400 validation (data=null) được phép giải phóng in-flight receipt!"
+            );
+
+            // [P1-LMS2-401-DEADLOCK] Pre-execution 401/403 / UNAUTHENTICATED / FORBIDDEN (data=null)
+            // MUST clear unknown-ID in-flight receipt so teacher can re-login & upload cleanly (0 permanent deadlock),
+            // while Attempt 2 socket-hangup AFTER 401 refresh MUST keep UNVERIFIED receipt!
+            // 401A: Direct authTokenOverride HTTP 401 data:null -> clears in-flight -> re-login retry succeeds VERIFIED!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_p1_401_deadlock_direct");
+            createWorkCalls = 0;
+            let rejectCreate401 = true;
+            installV3929MockTransport(async (req, forward) => {
+              if (req.operationName === "CreateStudentWork" && rejectCreate401) {
+                return {
+                  status: 401,
+                  headers: { "content-type": "application/json" },
+                  body: Buffer.from(
+                    JSON.stringify({
+                      data: null,
+                      errors: [{ message: "Unauthorized", extensions: { code: "UNAUTHENTICATED" } }],
+                    })
+                  ),
+                };
+              }
+              return forward();
+            });
+            const res401Direct = await upsertClassSpckViaApi({
+              ...defaultApiOpts,
+              authTokenOverride: "expired_direct_token",
+            });
+            assert.strictEqual(res401Direct.failedCount, 1, "401A: 401 pre-exec phải báo FAILED (không khóa PENDING_VERIFICATION)!");
+            assert.strictEqual(res401Direct.pendingVerificationCount, 0);
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14),
+              undefined,
+              "401A: phải xóa biên nhận in-flight rỗng sau 401 data=null!"
+            );
+            // Re-login succeeded -> re-approve & retry upload completes VERIFIED!
+            rejectCreate401 = false;
+            assert.strictEqual(spckSessionRepo.approveSessionDraft(p11ClassCode, p11StuId, 14).success, true);
+            const res401Recovered = await upsertClassSpckViaApi({
+              ...defaultApiOpts,
+              authTokenOverride: "fresh_relogin_token",
+            });
+            assert.strictEqual(res401Recovered.verifiedCount, 1, "401A: sau khi đăng nhập lại phải gửi thành công VERIFIED!");
+            assert.strictEqual(createWorkCalls, 1);
+
+            // 401B: GraphQL HTTP 200 FORBIDDEN with all-null data ({ studentWorks: { create: null } }) -> clears in-flight!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_p1_403_gql_forbidden");
+            installV3929MockTransport(async (req, forward) => {
+              if (req.operationName === "CreateStudentWork") {
+                return {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                  body: Buffer.from(
+                    JSON.stringify({
+                      data: { studentWorks: { create: null } },
+                      errors: [{ message: "Forbidden resource", extensions: { code: "FORBIDDEN" } }],
+                    })
+                  ),
+                };
+              }
+              return forward();
+            });
+            const res403Gql = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(res403Gql.failedCount, 1, "401B: GraphQL FORBIDDEN data=null phải báo FAILED!");
+            assert.strictEqual(res403Gql.pendingVerificationCount, 0);
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14),
+              undefined,
+              "401B: GraphQL FORBIDDEN all-null data phải xóa in-flight receipt!"
+            );
+
+            // 401C: lmsHttpClient.gql Attempt 1 gets 401 data:null -> refresh fails -> Playwright bootstrap throws
+            // BEFORE Attempt 2 is sent -> clears in-flight receipt -> subsequent retry after re-login succeeds!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_p1_401_bootstrap_throw");
+            createWorkCalls = 0;
+            setLmsHttpTransportForTest(async ({ url, method, headers, body, timeoutMs }) => {
+              if (url.includes("securetoken")) {
+                return {
+                  status: 400,
+                  headers: { "content-type": "application/json" },
+                  body: Buffer.from(JSON.stringify({ error: { message: "TOKEN_EXPIRED" } })),
+                };
+              }
+              if (url.includes("/api/v1/resources")) {
+                return forwardHttpToLocalServer({
+                  port: addr.port,
+                  pathName: "/api/v1/resources",
+                  method,
+                  headers,
+                  body,
+                  timeoutMs,
+                });
+              }
+              const parsedReq = JSON.parse(String(body));
+              if (parsedReq.operationName === "CreateStudentWork") {
+                return {
+                  status: 401,
+                  headers: { "content-type": "application/json" },
+                  body: Buffer.from(
+                    JSON.stringify({
+                      data: null,
+                      errors: [{ message: "Unauthorized", extensions: { code: "UNAUTHENTICATED" } }],
+                    })
+                  ),
+                };
+              }
+              return forwardHttpToLocalServer({
+                port: addr.port,
+                pathName: "/graphql",
+                method,
+                headers,
+                body,
+                timeoutMs,
+              });
+            });
+            lmsHttpMod.setLmsBootstrapHandlerForTest(async () => {
+              throw new Error("Simulated SSO bootstrap failed after 401");
+            });
+            try {
+              const res401Boot = await upsertClassSpckViaApi(defaultApiOpts);
+              assert.strictEqual(res401Boot.failedCount, 1, "401C: bootstrap lỗi sau 401 data=null phải báo FAILED!");
+              assert.strictEqual(res401Boot.pendingVerificationCount, 0);
+              assert.strictEqual(
+                spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14),
+                undefined,
+                "401C: bootstrap lỗi sau 401 data=null phải xóa in-flight receipt!"
+              );
+            } finally {
+              lmsHttpMod.setLmsBootstrapHandlerForTest(async (role: "TEACHER" | "ADMIN") => ({
+                role,
+                username: process.env.LMS_USERNAME!,
+                email: process.env.LMS_USERNAME!,
+                userId: "uid_teacher_v3923",
+                firebaseApiKey: "AIzaSyDummyKeyV3923",
+                idToken: makeJwt(process.env.LMS_USERNAME!, "uid_teacher_v3923"),
+                refreshToken: "mockTeacherRefreshTokenV3923",
+                expiresAtMs: Date.now() + 3600_000,
+                updatedAt: new Date().toISOString(),
+              }));
+            }
+            installV3929MockTransport(async (_req, forward) => forward());
+            assert.strictEqual(spckSessionRepo.approveSessionDraft(p11ClassCode, p11StuId, 14).success, true);
+            const res401BootRecover = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(res401BootRecover.verifiedCount, 1, "401C: sau khi phục hồi phiên phải gửi thành công VERIFIED!");
+            assert.strictEqual(createWorkCalls, 1);
+            lmsHttpMod.setLmsBootstrapHandlerForTest(async (role: "TEACHER" | "ADMIN") => {
+              throw new Error(`Unexpected Playwright bootstrap attempted for role=${role}`);
+            });
+
+            // 401D: Precision guard — Attempt 1 gets 401 data:null, token refresh SUCCEEDS, Attempt 2 IS dispatched
+            // and commits on server, THEN hits "socket hang up" -> MUST keep UNVERIFIED receipt (NEVER clearInFlight)!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_p1_401_then_attempt2_hangup");
+            createWorkCalls = 0;
+            let createAttempts401D = 0;
+            installV3929MockTransport(async (req, forward) => {
+              if (req.operationName === "CreateStudentWork") {
+                createAttempts401D++;
+                if (createAttempts401D === 1) {
+                  return {
+                    status: 401,
+                    headers: { "content-type": "application/json" },
+                    body: Buffer.from(JSON.stringify({ data: null, errors: [{ message: "Unauthorized" }] })),
+                  };
+                }
+                // Attempt 2 commits on mock server, then response drops!
+                await forward();
+                throw new Error("socket hang up on attempt 2 after refresh");
+              }
+              return forward();
+            });
+            const res401D = await upsertClassSpckViaApi(defaultApiOpts);
+            assert.strictEqual(createAttempts401D, 2, "401D: phải thực sự phát Attempt 2 sau khi refresh token!");
+            assert.strictEqual(createWorkCalls, 1);
+            assert.strictEqual(activeP11().length, 1);
+            assert.strictEqual(res401D.pendingVerificationCount, 1, "401D: Attempt 2 rớt mạng PHẢI trả PENDING_VERIFICATION!");
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.status,
+              "UNVERIFIED",
+              "401D: Attempt 2 rớt mạng PHẢI giữ nguyên biên nhận in-flight UNVERIFIED!"
+            );
+            spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+
+            // LMS-3: Read-after-Write returns DIFFERENT ID B AND DIFFERENT title ->
+            // MUST check ID mismatch FIRST -> PENDING_VERIFICATION, keep receipt A UNVERIFIED, log BOTH A & B!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_lms3_id_and_content_mismatch");
+            createWorkCalls = 0;
+            const lms3OtherId = "6b392903000000000000bbbb";
+            installV3929MockTransport(async (req, forward) => {
+              const res = await forward();
+              if (req.operationName === "FindAllStudentWorks" && createWorkCalls > 0) {
+                const payload = JSON.parse(res.body.toString("utf8"));
+                const firstWork = payload?.data?.findAllStudentWorks?.data?.[0];
+                if (firstWork) {
+                  firstWork.id = lms3OtherId;
+                  firstWork.latestData.title = "B - completely different title";
+                }
+                return withJsonBody(res, payload);
+              }
+              return res;
+            });
+            const lms3Res = await upsertClassSpckViaApi(defaultApiOpts);
+            const lms3WrittenA = activeP11()[0].id;
+            const lms3Rcpt = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+            assert.strictEqual(lms3Res.pendingVerificationCount, 1, "LMS-3: lệch ID + lệch nội dung vẫn phải là PENDING_VERIFICATION!");
+            assert.strictEqual(lms3Res.failedCount, 0);
+            assert.strictEqual(lms3Res.results[0]?.status, "PENDING_VERIFICATION");
+            assert.strictEqual(lms3Res.results[0]?.lmsWorkId, lms3WrittenA);
+            assert.strictEqual(lms3Rcpt?.status, "UNVERIFIED");
+            assert.strictEqual(lms3Rcpt?.lmsWorkId, lms3WrittenA);
+            assert.ok(
+              String(lms3Rcpt?.errorReason || "").includes(lms3WrittenA) &&
+                String(lms3Rcpt?.errorReason || "").includes(lms3OtherId),
+              "LMS-3: errorReason phải ghi đủ cả A và B!"
+            );
+            const lms3Logs = getDb()
+              .prepare(`SELECT message FROM job_logs WHERE classId = ? AND studentId = ? AND level = 'WARN'`)
+              .all(p11ClassCode, p11StuId) as Array<{ message: string }>;
+            assert.ok(
+              lms3Logs.some((r) => r.message.includes(lms3WrittenA) && r.message.includes(lms3OtherId)),
+              "LMS-3: job_logs WARN phải chứa đồng thời cả A và B!"
+            );
+
+            // LMS-4: DeleteStudentWork returns WRONG del.id even though subsequent read returns [] ->
+            // MUST fail closed and preserve UNVERIFIED receipt & local SQLite history!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_lms4_wrong_del_id");
+            const lms4Work = makeMockWork({
+              classId: p11LmsId,
+              sessionNumber: 14,
+              studentId: p11StuId,
+              title: "LMS-4 Original Active Work",
+            });
+            studentWorksDb.push(lms4Work);
+            spckLmsReceiptRepo.recordUnverified({
+              classId: p11ClassCode,
+              studentId: p11StuId,
+              sessionNumber: 14,
+              lmsWorkId: lms4Work.id,
+              operation: "CREATE",
+              submittedDraftVersion: spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.draftVersion,
+              submittedContentHash: spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.approvedContentHash,
+            });
+            const lms4WrongDelId = "6b392904000000000000bad0";
+            let lms4DelCalled = false;
+            installV3929MockTransport(async (req, forward) => {
+              if (req.operationName === "DeleteStudentWork") {
+                lms4DelCalled = true;
+                return withJsonBody(
+                  { status: 200, headers: {} },
+                  { data: { studentWorks: { del: { id: lms4WrongDelId } } } }
+                );
+              }
+              const res = await forward();
+              if (lms4DelCalled && req.operationName === "FindAllStudentWorks") {
+                return withJsonBody(res, { data: { findAllStudentWorks: { data: [] } } });
+              }
+              return res;
+            });
+            await assert.rejects(
+              () => clearSessionSpckViaApi(defaultApiOpts),
+              /Delete Verification Failed/i,
+              "LMS-4: del.id sai phải fail-closed kể cả khi đọc lại trả về []!"
+            );
+            assert.strictEqual(
+              spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status,
+              "UNVERIFIED",
+              "LMS-4: phải giữ nguyên biên nhận UNVERIFIED khi del.id không khớp!"
+            );
+            assert.strictEqual(activeP11().length, 1);
+
+            // Modal-1: Unrelated UpdateSlotComment & wrong-student/wrong-session responses arriving BEFORE
+            // target CreateStudentWork MUST be rejected by waitForResponse predicate; ONLY target Save matches!
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            approveA11("v3929_modal1_strict_predicate");
+            const modal1Rec = spckUploadRepo.findOne(p11ClassCode, p11StuId)!;
+            const modal1Sess = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+            const modal1WorkId = "6b3929050000000000000055";
+            let modal1Open = false;
+            let modal1RejectedUnrelated = false;
+            let modal1RejectedWrongStudent = false;
+            let modal1RejectedWrongSession = false;
+            let modal1MatchedTarget = false;
+            const makeModal1Loc = (opts: {
+              count?: number | (() => number);
+              visible?: boolean | (() => boolean);
+              text?: string;
+              inputVal?: string;
+              enabled?: boolean;
+              evalResult?: any;
+              onClick?: () => void;
+            }): any => {
+              const resolveCount = () => (typeof opts.count === "function" ? opts.count() : (opts.count ?? 1));
+              const resolveVisible = () => (typeof opts.visible === "function" ? opts.visible() : (opts.visible ?? true));
+              const loc: any = {
+                count: async () => resolveCount(),
+                first: () => loc,
+                last: () => loc,
+                nth: () => loc,
+                isVisible: async () => resolveVisible(),
+                isEnabled: async () => opts.enabled ?? true,
+                waitFor: async () => {},
+                click: async () => {
+                  if (opts.onClick) opts.onClick();
+                },
+                fill: async () => {},
+                clear: async () => {},
+                press: async () => {},
+                setInputFiles: async () => {},
+                scrollIntoViewIfNeeded: async () => {},
+                innerText: async () => opts.text ?? "Nguyễn Minh Khôi",
+                textContent: async () => opts.text ?? "Nguyễn Minh Khôi",
+                inputValue: async () => opts.inputVal ?? "",
+                getAttribute: async () => "",
+                evaluate: async () => (opts.evalResult !== undefined ? opts.evalResult : true),
+                locator: (sel: string) => {
+                  if (sel.includes("0?2") || sel.includes("02")) {
+                    return makeModal1Loc({ visible: false, count: 0 });
+                  }
+                  if (sel.includes("Sản phẩm của học sinh") || sel.includes("Sản phẩm học viên")) {
+                    return makeModal1Loc({
+                      visible: true,
+                      count: 1,
+                      onClick: () => {
+                        modal1Open = true;
+                      },
+                    });
+                  }
+                  if (sel.includes("Xem chi tiết") || sel.includes("Thêm sản phẩm") || sel.includes("add")) {
+                    return makeModal1Loc({ visible: false, count: 0 });
+                  }
+                  if (sel.includes('type="file"')) {
+                    return makeModal1Loc({ visible: true, count: 1 });
+                  }
+                  if (sel.includes("youtube") || sel.includes("video")) {
+                    return makeModal1Loc({ visible: false, count: 0 });
+                  }
+                  if (sel.includes("input#title") || sel.includes('name="title"') || sel.includes("Tiêu đề")) {
+                    return makeModal1Loc({ visible: true, count: 1, inputVal: modal1Sess.projectTitle });
+                  }
+                  if (sel.includes("textarea") || sel.includes("comment") || sel.includes("Nhận xét")) {
+                    return makeModal1Loc({ visible: true, count: 1, inputVal: modal1Sess.teacherComment });
+                  }
+                  if (sel.includes("Lưu") || sel.includes("Save") || sel.includes("submit")) {
+                    return makeModal1Loc({ visible: true, count: 1, enabled: true });
+                  }
+                  return makeModal1Loc({ visible: true, count: 1, text: "Nguyễn Minh Khôi", evalResult: true });
+                },
+              };
+              return loc;
+            };
+            const modal1Page: any = {
+              locator: (sel: string) => {
+                if (sel.includes("MuiSnackbar") || sel.includes("toast") || sel.includes("Forbidden") || sel.includes("MuiAlert")) {
+                  return makeModal1Loc({ visible: false, count: 0 });
+                }
+                if (sel.includes("MuiDialog-root") || sel.includes('role="dialog"') || sel.includes("MuiDialog-paper")) {
+                  return makeModal1Loc({
+                    visible: () => modal1Open,
+                    count: () => (modal1Open ? 1 : 0),
+                    text: "Nguyễn Minh Khôi",
+                  });
+                }
+                return makeModal1Loc({ visible: true, count: 1, text: "Nguyễn Minh Khôi", evalResult: true });
+              },
+              waitForResponse: async (pred: any) => {
+                const thumbResp = {
+                  status: () => 200,
+                  url: () => "https://resources.mindx.edu.vn/api/v1/resources",
+                  request: () => ({ method: () => "POST", postData: () => "" }),
+                  json: async () => ({
+                    url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-modal1.png",
+                    data: { url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-modal1.png" },
+                  }),
+                };
+                if (pred(thumbResp)) return thumbResp;
+                const unrelatedResp = {
+                  status: () => 200,
+                  url: () => "https://lms-api.mindx.edu.vn/",
+                  request: () => ({
+                    method: () => "POST",
+                    postData: () =>
+                      JSON.stringify({
+                        operationName: "UpdateSlotComment",
+                        query: "mutation UpdateSlotComment { updateSlotComment { id } }",
+                      }),
+                  }),
+                  json: async () => ({ data: { updateSlotComment: { id: "unrelated-1" } } }),
+                };
+                const wrongStuBody = {
+                  operationName: "CreateStudentWork",
+                  variables: {
+                    payload: {
+                      classId: p11LmsId,
+                      classSessionId: p11Slot14,
+                      classSessionNumber: 14,
+                      studentId: "6b9999999999999999999999",
+                    },
+                  },
+                };
+                const wrongStuResp = {
+                  status: () => 200,
+                  url: () => "https://lms-api.mindx.edu.vn/",
+                  request: () => ({
+                    method: () => "POST",
+                    postData: () => JSON.stringify(wrongStuBody),
+                    postDataJSON: () => wrongStuBody,
+                  }),
+                  json: async () => ({ data: { studentWorks: { create: { id: "wrong-stu-work" } } } }),
+                };
+                const wrongSessBody = {
+                  operationName: "CreateStudentWork",
+                  variables: {
+                    payload: {
+                      classId: p11LmsId,
+                      classSessionNumber: 12,
+                      studentId: p11StuId,
+                    },
+                  },
+                };
+                const wrongSessResp = {
+                  status: () => 200,
+                  url: () => "https://lms-api.mindx.edu.vn/",
+                  request: () => ({
+                    method: () => "POST",
+                    postData: () => JSON.stringify(wrongSessBody),
+                    postDataJSON: () => wrongSessBody,
+                  }),
+                  json: async () => ({ data: { studentWorks: { create: { id: "wrong-sess-work" } } } }),
+                };
+                const targetBody = {
+                  operationName: "CreateStudentWork",
+                  variables: {
+                    payload: {
+                      classId: p11LmsId,
+                      classSessionId: p11Slot14,
+                      classSessionNumber: 14,
+                      studentId: p11StuId,
+                    },
+                  },
+                };
+                const targetResp = {
+                  status: () => 200,
+                  url: () => "https://lms-api.mindx.edu.vn/",
+                  request: () => ({
+                    method: () => "POST",
+                    postData: () => JSON.stringify(targetBody),
+                    postDataJSON: () => targetBody,
+                  }),
+                  json: async () => ({
+                    data: {
+                      studentWorks: {
+                        create: {
+                          id: modal1WorkId,
+                          latestData: {
+                            title: "MISMATCHED_TO_KEEP_UNVERIFIED_RECEIPT",
+                            comment: modal1Sess.teacherComment,
+                          },
+                        },
+                      },
+                    },
+                  }),
+                };
+                if (!pred(unrelatedResp)) modal1RejectedUnrelated = true;
+                else return unrelatedResp;
+                if (!pred(wrongStuResp)) modal1RejectedWrongStudent = true;
+                else return wrongStuResp;
+                if (!pred(wrongSessResp)) modal1RejectedWrongSession = true;
+                else return wrongSessResp;
+                if (pred(targetResp)) {
+                  modal1MatchedTarget = true;
+                  return targetResp;
+                }
+                throw new Error("Modal-1 target CreateStudentWork response was unexpectedly rejected!");
+              },
+              waitForTimeout: async () => {},
+              keyboard: {
+                press: async (key: string) => {
+                  if (key === "Escape") modal1Open = false;
+                },
+              },
+              on: () => {},
+              off: () => {},
+            };
+            let modal1Caught: any = null;
+            try {
+              await (SpckUploader as any).uploadSingleStudentViaRealLmsModal({
+                page: modal1Page,
+                interceptor: {
+                  reset: () => {},
+                  getLastError: () => null,
+                  dismissForbiddenToast: async () => {},
+                },
+                normalizedClassId: p11ClassCode,
+                targetSessionNumber: 14,
+                record: {
+                  ...modal1Rec,
+                  projectTitle: modal1Sess.projectTitle,
+                  teacherComment: modal1Sess.teacherComment,
+                  thumbnailPath: "",
+                },
+                fullName: "Nguyễn Minh Khôi",
+                studentsInClass: [{ studentId: p11StuId, fullName: "Nguyễn Minh Khôi" }],
+                expectedHash: modal1Sess.approvedContentHash,
+                screenshots: [],
+                attachments: [],
+                youtubeUrls: [],
+                relatedLinks: [],
+              });
+            } catch (e) {
+              modal1Caught = e;
+            }
+            assert.ok(modal1Caught, "Modal-1: mismatched title still fails Read-after-Write");
+            assert.strictEqual(modal1RejectedUnrelated, true, "Modal-1: phải loại bỏ UpdateSlotComment!");
+            assert.strictEqual(modal1RejectedWrongStudent, true, "Modal-1: phải loại bỏ CreateStudentWork khác học viên!");
+            assert.strictEqual(modal1RejectedWrongSession, true, "Modal-1: phải loại bỏ CreateStudentWork khác buổi!");
+            assert.strictEqual(modal1MatchedTarget, true, "Modal-1: phải khớp đúng CreateStudentWork mục tiêu!");
+            assert.strictEqual(
+              spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId,
+              modal1WorkId,
+              "Modal-1: phải ghi đúng biên nhận UNVERIFIED của modal1WorkId!"
+            );
+            spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+          } finally {
+            setLmsHttpTransportForTest(null);
+            if (prevEnvApiUrl !== undefined) {
+              process.env.MINDX_LMS_API_URL = prevEnvApiUrl;
+            } else {
+              process.env.MINDX_LMS_API_URL = gqlUrl;
+            }
+            clearWorksForClass(p11LmsId);
+            spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+              clearUnverifiedReceipt: true,
+            });
+            createWorkCalls = 0;
+            updateWorkCalls = 0;
+            deleteWorkCalls = 0;
+          }
+        }
       }
 
       // (c) 20 old soft-deleted rows in S12 -> stops BEFORE CreateStudentWork (`create: 0, live: 0, failed: 1`)!
@@ -4285,6 +5039,107 @@ async function main() {
       assert.strictEqual(
         spckLmsReceiptRepo.findUnverified(cls14Pw, p13StuId, 14)?.lmsWorkId,
         "w_unverified_pw_02"
+      );
+
+      // 5.15A (browser LMS-4): DeleteWork returning wrong del.id (even with isDeleted: true and post-read []) ->
+      // MUST reject deletion & preserve UNVERIFIED receipt!
+      const cls15Pw = "VT-C4K-P13-15PW";
+      const lms15Pw = "69c4000000000000000015dd";
+      setupP13ClassState(cls15Pw, liveSlot14Hex, "w_pw_lms4_real");
+      spckLmsReceiptRepo.recordUnverified({
+        classId: cls15Pw,
+        studentId: p13StuId,
+        sessionNumber: 14,
+        lmsWorkId: "w_pw_lms4_real",
+        operation: "CREATE",
+      });
+      const del15Pw: string[] = [];
+      const works15Pw = [
+        {
+          id: "w_pw_lms4_real",
+          classId: lms15Pw,
+          studentId: p13StuId,
+          classSessionId: liveSlot14Hex,
+          classSessionNumber: 14,
+          isDeleted: "false",
+          latestData: { title: "Real Work PW LMS-4" },
+        },
+      ];
+      const baseFetch15 = buildP13MockFetch({
+        classCode: cls15Pw,
+        lmsClassId: lms15Pw,
+        works: works15Pw,
+        deletedIdsOut: del15Pw,
+      });
+      let pw15DelFired = false;
+      const page15Pw = createFakeBrowserClearPage((async (url: string, init?: any) => {
+        const parsed = JSON.parse(String(init?.body || "{}"));
+        const q = String(parsed.query || "");
+        if (q.includes("DeleteWork")) {
+          pw15DelFired = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              data: { studentWorks: { del: { id: "w_pw_lms4_WRONG_ID", isDeleted: true } } },
+            }),
+          };
+        }
+        if (pw15DelFired && q.includes("findAllStudentWorks")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ data: { findAllStudentWorks: { data: [] } } }),
+          };
+        }
+        return baseFetch15(url, init);
+      }) as any);
+      await assert.rejects(
+        () =>
+          SpckUploader.clearSessionSpck({
+            classId: cls15Pw,
+            sessionNumber: 14,
+            studentIds: [p13StuId],
+            customPage: page15Pw,
+            forcePlaywright: true,
+          }),
+        /Unverified Write Receipt|từ chối xóa|Verification Failed/i,
+        "5.15A (browser LMS-4): del.id sai phải dừng fail-closed và giữ nguyên biên nhận UNVERIFIED!"
+      );
+      assert.strictEqual(
+        spckLmsReceiptRepo.findUnverified(cls15Pw, p13StuId, 14)?.lmsWorkId,
+        "w_pw_lms4_real"
+      );
+
+      // 5.15B (browser LMS-2): Unknown-ID in-flight UNVERIFIED receipt (lmsWorkId === '') MUST NOT be cleared by 0-work delete!
+      const cls15bPw = "VT-C4K-P13-15BPW";
+      const lms15bPw = "69c4000000000000000015bd";
+      studentRepo.upsert({ classId: cls15bPw, studentId: p13StuId, fullName: "Học Viên P13-15B", isActive: 1 });
+      spckLmsReceiptRepo.recordInFlight({
+        classId: cls15bPw,
+        studentId: p13StuId,
+        sessionNumber: 14,
+        operation: "CREATE",
+      });
+      const del15bPw: string[] = [];
+      const page15bPw = createFakeBrowserClearPage(
+        buildP13MockFetch({ classCode: cls15bPw, lmsClassId: lms15bPw, works: [], deletedIdsOut: del15bPw })
+      );
+      await assert.rejects(
+        () =>
+          SpckUploader.clearSessionSpck({
+            classId: cls15bPw,
+            sessionNumber: 14,
+            studentIds: [p13StuId],
+            customPage: page15bPw,
+            forcePlaywright: true,
+          }),
+        /Unverified Write Receipt/i,
+        "5.15B (browser LMS-2): xóa 0 bài không được mở khóa biên nhận in-flight chưa rõ ID!"
+      );
+      assert.strictEqual(
+        spckLmsReceiptRepo.findUnverified(cls15bPw, p13StuId, 14)?.status,
+        "UNVERIFIED"
       );
     }
 
