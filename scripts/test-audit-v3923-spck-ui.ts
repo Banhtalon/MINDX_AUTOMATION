@@ -4078,6 +4078,100 @@ async function main() {
           assert.equal(spckLmsReceiptRepo.findOne(cidV25, rcptStu, 12)?.status, "CLEARED");
         }
         console.log("   [PASS] [V3929: S12-second, S13-forward, S13-shared & Receipt In-Flight] đạt 100%.");
+
+        // =========================================================================
+        // 10. [V3930: P2-2] Same-folder S13 vs S14 UI comment edit MUST NOT clobber S14's links in spck_uploads!
+        // =========================================================================
+        console.log("\n[10/10] Kiểm thử v3.9.30 (P2-2 S13 & S14 cùng thư mục, khác YouTube/RelatedLinks)...");
+        {
+          const p22StuId = "STU_V3930_P22";
+          const p22StuName = "Đỗ V3930 Cùng Thư Mục";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: p22StuId,
+            fullName: p22StuName,
+            isActive: 1,
+          });
+          const sharedDirP22 = makeV25Dir("v3930_p22_shared_dir", "main.py");
+          const s13Yt = "https://youtu.be/s13old12345";
+          const s14Yt = "https://youtu.be/s14new67890";
+          const s13Link = { name: "Link S13", url: "https://example.com/s13-demo" };
+          const s14Link = { name: "Link S14", url: "https://example.com/s14-demo" };
+
+          const saveS13Init = await v26Save(p22StuId, 13, sharedDirP22.dir, {
+            attachments: [sharedDirP22.file],
+            youtubeUrls: [s13Yt],
+            relatedLinks: [s13Link],
+            projectTitle: "SPCK S13",
+            teacherComment: "Nhận xét ban đầu B13.",
+          });
+          assert.equal(saveS13Init.http, 200);
+
+          const saveS14Init = await v26Save(p22StuId, 14, sharedDirP22.dir, {
+            attachments: [sharedDirP22.file],
+            youtubeUrls: [s14Yt],
+            relatedLinks: [s14Link],
+            projectTitle: "SPCK S14",
+            teacherComment: "Nhận xét ban đầu B14.",
+          });
+          assert.equal(saveS14Init.http, 200);
+
+          // Confirm spck_uploads currently holds S14's YouTube & relatedLinks
+          const preSharedP22 = spckUploadRepo.findOne(cidV25, p22StuId)!;
+          assert.deepEqual(JSON.parse(preSharedP22.youtubeUrlsJson || "[]"), [s14Yt]);
+          assert.ok(String(preSharedP22.relatedLinksJson || "").includes(s14Link.url));
+
+          // Simulate real UI `persistRowDraft` editing ONLY teacherComment on Session 13
+          // (UI always sends S13's full current row fields including SAME localFolderPath + S13's old youtubeUrls/relatedLinks!)
+          const s13PreEdit = spckSessionRepo.findOne(cidV25, p22StuId, 13)!;
+          const uiS13CommentEditRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: p22StuId,
+              sessionNumber: 13,
+              expectedVersion: s13PreEdit.draftVersion,
+              localFolderPath: sharedDirP22.dir,
+              thumbnailPath: s13PreEdit.thumbnailPath,
+              screenshots: JSON.parse(s13PreEdit.screenshotsJson || "[]"),
+              attachments: JSON.parse(s13PreEdit.attachmentsJson || "[]"),
+              youtubeUrls: [s13Yt],
+              relatedLinks: [s13Link],
+              isConfirmedByTeacher: true,
+              projectTitle: s13PreEdit.projectTitle,
+              teacherComment: "Giáo viên sửa nhận xét Buổi 13 từ giao diện.",
+            })
+          );
+          assert.equal(uiS13CommentEditRes.status, 200);
+
+          // S13 row updated cleanly with its own comment & links
+          const s13PostEdit = spckSessionRepo.findOne(cidV25, p22StuId, 13)!;
+          assert.equal(
+            s13PostEdit.teacherComment,
+            "Giáo viên sửa nhận xét Buổi 13 từ giao diện."
+          );
+          assert.deepEqual(JSON.parse(s13PostEdit.youtubeUrlsJson || "[]"), [s13Yt]);
+
+          // CRITICAL [P2-2]: spck_uploads MUST preserve S14's YouTube & relatedLinks (ZERO clobbering by S13!)
+          const postSharedP22 = spckUploadRepo.findOne(cidV25, p22StuId)!;
+          assert.deepEqual(
+            JSON.parse(postSharedP22.youtubeUrlsJson || "[]"),
+            [s14Yt],
+            "[P2-2] Sửa nhận xét B13 cùng thư mục KHÔNG ĐƯỢC ghi đè youtubeUrlsJson của B14 trên spck_uploads!"
+          );
+          assert.ok(
+            String(postSharedP22.relatedLinksJson || "").includes(s14Link.url) &&
+              !String(postSharedP22.relatedLinksJson || "").includes(s13Link.url),
+            "[P2-2] Sửa nhận xét B13 cùng thư mục KHÔNG ĐƯỢC ghi đè relatedLinksJson của B14 trên spck_uploads!"
+          );
+
+          // Enriched Session 14 list still shows S14's links cleanly
+          const list14P22 = buildEnrichedClassSpckRecords(cidV25, 14).find(
+            (r) => r.studentId === p22StuId
+          )!;
+          assert.deepEqual(JSON.parse(list14P22.youtubeUrlsJson || "[]"), [s14Yt]);
+          assert.ok(String(list14P22.relatedLinksJson || "").includes(s14Link.url));
+        }
+        console.log("   [PASS] [V3930: P2-2] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

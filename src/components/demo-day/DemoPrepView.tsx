@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { LocalQrCode } from "@/components/local-qr-code";
 import type { DemoDayStudentItem } from "@/lib/demo-day/demo-day-helpers";
 
 export interface DemoPreflightStudentStatus {
@@ -314,10 +315,9 @@ export function DemoPrepView({
               data-testid="dd-portal-qr-box"
               className="pt-2 border-t dd-divider flex flex-wrap items-center gap-4"
             >
-              <img
-                src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(
-                  portalShareUrl
-                )}`}
+              <LocalQrCode
+                value={portalShareUrl}
+                size={180}
                 alt={`Mã QR nộp bài lớp ${classId}`}
                 className="w-36 h-36 rounded-xl border-2 border-[#0f172a] bg-white p-1.5 shrink-0"
               />

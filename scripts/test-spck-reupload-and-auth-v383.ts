@@ -60,7 +60,11 @@ const MINIMAL_PNG_BUF = Buffer.from(
   "base64"
 );
 
-function buildRealStyleLmsModalHtml(classCode: string): string {
+function buildRealStyleLmsModalHtml(
+  classCode: string,
+  studentId: string,
+  lmsClassId = "644346f794300678908f9999"
+): string {
   const tenOldCards = Array.from({ length: 10 }, (_, idx) => {
     const n = idx + 1;
     const fname = n === 1 ? "Sản phẩm học viên 01 - Truong.pptx" : `old_att_${n}.py`;
@@ -304,7 +308,24 @@ function buildRealStyleLmsModalHtml(classCode: string): string {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           operationName: 'UpdateStudentWork',
-          variables: { title, comment, thumbUrl, screenshots, attachments, relativeUrls },
+          variables: {
+            payload: {
+              id: 'LMS_WORK_V383_14',
+              payload: {
+                classId: ${JSON.stringify(lmsClassId)},
+                classSessionNumber: 14,
+                studentId: ${JSON.stringify(studentId)},
+                latestData: {
+                  title,
+                  comment,
+                  thumbnail: { url: thumbUrl },
+                  screenshots,
+                  attachments,
+                  relativeUrls,
+                },
+              },
+            },
+          },
         }),
       });
     };
@@ -466,7 +487,7 @@ async function runTests() {
       const u = new URL(req.url || "/", "http://127.0.0.1");
       if (u.pathname === "/mock-lms-v383") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(buildRealStyleLmsModalHtml(classId));
+        res.end(buildRealStyleLmsModalHtml(classId, studentId));
         return;
       }
       if (u.pathname.startsWith("/resources.mindx.edu.vn/")) {
@@ -494,22 +515,31 @@ async function runTests() {
         req.on("data", (c) => (raw += c));
         req.on("end", () => {
           const parsed = JSON.parse(raw);
-          const vars = parsed.variables || {};
-          lastGraphqlVars = vars;
+          const outerPayload = parsed.variables?.payload || {};
+          const innerPayload = outerPayload.payload || {};
+          const ld = innerPayload.latestData || {};
+          lastGraphqlVars = {
+            ...ld,
+            thumbUrl: ld.thumbnail?.url,
+            payload: outerPayload,
+          };
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
               data: {
                 studentWorks: {
                   update: {
-                    id: "LMS_WORK_V383_14",
+                    id: outerPayload.id || "LMS_WORK_V383_14",
+                    classId: innerPayload.classId,
+                    studentId: innerPayload.studentId,
+                    classSessionNumber: innerPayload.classSessionNumber,
                     latestData: {
-                      title: vars.title,
-                      comment: vars.comment,
-                      thumbnail: { url: vars.thumbUrl },
-                      screenshots: vars.screenshots,
-                      attachments: vars.attachments,
-                      relativeUrls: vars.relativeUrls,
+                      title: ld.title,
+                      comment: ld.comment,
+                      thumbnail: ld.thumbnail,
+                      screenshots: ld.screenshots,
+                      attachments: ld.attachments,
+                      relativeUrls: ld.relativeUrls,
                     },
                   },
                 },

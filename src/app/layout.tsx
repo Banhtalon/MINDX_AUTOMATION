@@ -2,10 +2,11 @@ import type { Metadata } from "next";
 import Script from "next/script";
 import { LiveLogDrawer } from "@/components/live-log-drawer";
 import { TopNavbar } from "@/components/top-navbar";
+import { APP_VERSION_LABEL } from "@/lib/app-version";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "MindX Automation Bot (v3.9.0)",
+  title: `MindX Automation Bot (${APP_VERSION_LABEL})`,
   description: "Hệ thống trợ lý tự động hóa toàn diện dành cho Giáo viên tại MindX",
 };
 
@@ -36,7 +37,7 @@ export default function RootLayout({
 
         {/* Footer */}
         <footer className="mindx-footer py-2 text-center text-xs font-semibold">
-          MindX Automation Bot v3.9.0 • Local Workspace (127.0.0.1)
+          MindX Automation Bot {APP_VERSION_LABEL} • Local Workspace (127.0.0.1)
         </footer>
       </body>
     </html>

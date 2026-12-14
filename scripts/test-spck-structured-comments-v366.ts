@@ -501,6 +501,7 @@ async function main() {
     const pkgJson = JSON.parse(
       fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")
     );
+    const { APP_VERSION_LABEL } = await import("../src/lib/app-version");
     const layoutSrc = fs.readFileSync(
       path.join(repoRoot, "src", "app", "layout.tsx"),
       "utf8"
@@ -510,8 +511,15 @@ async function main() {
       "utf8"
     );
     assert.match(String(pkgJson.version || ""), /^3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)$/);
-    assert.ok(/\(v3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)\)/.test(layoutSrc));
-    assert.ok(/MindX Bot v3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)/.test(navbarSrc));
+    assert.match(APP_VERSION_LABEL, /^v3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)$/);
+    assert.ok(
+      /\(v3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)\)/.test(layoutSrc) ||
+        layoutSrc.includes("MindX Automation Bot (${APP_VERSION_LABEL})")
+    );
+    assert.ok(
+      /MindX Bot v3\.(?:6\.(?:[6-9]|\d{2,})|[7-9]\.\d+|\d{2,}\.\d+)/.test(navbarSrc) ||
+        navbarSrc.includes("MindX Bot {APP_VERSION_LABEL}")
+    );
 
     assert.strictEqual(
       normalizeTeacherSelfReferenceToGiaoVien(

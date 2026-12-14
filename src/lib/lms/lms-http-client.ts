@@ -521,27 +521,31 @@ export function hasAnyNonNullLeafData(data: unknown, depth = 0): boolean {
 }
 
 /**
- * [P1-LMS2-401-DEADLOCK] Returns true ONLY when MindX LMS definitively rejected the request at
- * auth/permission middleware BEFORE executing the mutation (no committed payload and no non-null
- * data leaves): HTTP 401/403 or GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
- * NEVER true for LMS-1 committed partial errors, network drops, timeouts, 5xx, or non-JSON replies.
+ * [P1-LMS2-401-DEADLOCK + P1-1] Returns true ONLY when MindX LMS definitively rejected the request
+ * at auth/permission middleware BEFORE executing the mutation (no committed payload and no non-null
+ * data leaves): HTTP 401/403 OR HTTP 2xx GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
+ * NEVER true for 5xx (ambiguous server/proxy errors even if body mentions Unauthorized), LMS-1 committed
+ * partial errors, network drops, timeouts, or non-JSON replies.
  */
 export function isDefinitePreExecAuthRejection(status: number, parsed: any): boolean {
+  if (!Number.isFinite(status) || status < 200 || status >= 500) return false;
   if (hasCommittedMutationPayload(parsed)) return false;
   if (parsed && typeof parsed === "object" && hasAnyNonNullLeafData(parsed.data)) {
     return false;
   }
   if (status === 401 || status === 403) return true;
-  if (isLmsAuthErrorStatusOrMessage(status, parsed)) return true;
-  const errors = Array.isArray(parsed?.errors) ? parsed.errors : [];
-  if (errors.length > 0) {
-    const codeStr = errors.map((e: any) => String(e?.extensions?.code || "")).join(" ");
-    const msgStr = errors.map((e: any) => String(e?.message || "")).join(" ");
-    if (
-      /\b(UNAUTHENTICATED|FORBIDDEN)\b/i.test(codeStr) ||
-      /\b(forbidden|access\s+denied|permission\s+denied)\b/i.test(msgStr)
-    ) {
-      return true;
+  if (status >= 200 && status < 300) {
+    if (isLmsAuthErrorStatusOrMessage(status, parsed)) return true;
+    const errors = Array.isArray(parsed?.errors) ? parsed.errors : [];
+    if (errors.length > 0) {
+      const codeStr = errors.map((e: any) => String(e?.extensions?.code || "")).join(" ");
+      const msgStr = errors.map((e: any) => String(e?.message || "")).join(" ");
+      if (
+        /\b(UNAUTHENTICATED|FORBIDDEN)\b/i.test(codeStr) ||
+        /\b(forbidden|access\s+denied|permission\s+denied)\b/i.test(msgStr)
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -1752,11 +1756,14 @@ export class LmsHttpClient {
 
     try {
       const isMutationRequest = isGraphqlMutationQuery(params.query);
+      // [P1-1] Check committed mutation payload across ALL HTTP statuses (200, 401, 403, 500, 502, 503...):
+      // if a mutation ALREADY committed an ID in `data`, NEVER retry auth/bootstrap and NEVER discard `data`!
       const isCommittedMutationAttempt = (att: { status: number; parsed: any }) =>
-        isMutationRequest &&
-        att.status >= 200 &&
-        att.status < 300 &&
-        hasCommittedMutationPayload(att.parsed);
+        isMutationRequest && hasCommittedMutationPayload(att.parsed);
+      const canRetryAuthOnAttempt = (att: { status: number; parsed: any }) =>
+        !isCommittedMutationAttempt(att) &&
+        !(isMutationRequest && att.status >= 500) &&
+        isLmsAuthErrorStatusOrMessage(att.status, att.parsed);
 
       let lastAttemptWasPreExecAuthRejected = false;
       const runAttempt = async (rec: CachedLmsFirebaseToken) => {
@@ -1769,13 +1776,9 @@ export class LmsHttpClient {
       };
 
       let attempt = await runAttempt(tokenRec);
-      // [LMS-1] NEVER retry token refresh or Playwright bootstrap if a GraphQL mutation
-      // already returned HTTP 200/201 with a committed work ID in `data` (even when a
-      // sibling/child field returned Unauthorized/UNAUTHENTICATED).
-      if (
-        !isCommittedMutationAttempt(attempt) &&
-        isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed)
-      ) {
+      // [LMS-1 + P1-1] NEVER retry token refresh or Playwright bootstrap if a GraphQL mutation
+      // already returned a committed work ID in `data` (on ANY HTTP status), or returned an ambiguous 5xx.
+      if (canRetryAuthOnAttempt(attempt)) {
         // Retry 1: Refresh via refreshToken once
         let refreshedOk = false;
         if (tokenRec.refreshToken && tokenRec.firebaseApiKey) {
@@ -1801,6 +1804,7 @@ export class LmsHttpClient {
         // Retry 2: If refresh failed or still returned auth error, bootstrap via Playwright once
         if (
           !isCommittedMutationAttempt(attempt) &&
+          !(isMutationRequest && attempt.status >= 500) &&
           (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
         ) {
           invalidateCachedLmsToken(params.role);
@@ -1823,8 +1827,13 @@ export class LmsHttpClient {
         Array.isArray(attempt.parsed.errors) &&
         attempt.parsed.errors.length > 0;
       const isApolloValidation400 = attempt.status === 400 && hasGraphqlErrors;
+      const isCommittedMutationNon2xx = isCommittedMutationAttempt(attempt);
 
-      if ((attempt.status < 200 || attempt.status >= 300) && !isApolloValidation400) {
+      if (
+        (attempt.status < 200 || attempt.status >= 300) &&
+        !isApolloValidation400 &&
+        !isCommittedMutationNon2xx
+      ) {
         const errMsg = hasGraphqlErrors && attempt.parsed.errors[0]?.message
           ? String(attempt.parsed.errors[0].message)
           : `LMS GraphQL HTTP ${attempt.status}`;

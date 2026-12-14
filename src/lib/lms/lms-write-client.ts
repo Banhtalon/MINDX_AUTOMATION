@@ -531,6 +531,9 @@ export async function runLmsWriteGql<T = any>(params: {
       );
       err.httpStatus = res.status;
       err.hasData = hasAnyNonNullLeafData(res.data);
+      if (res.data !== undefined && res.data !== null) {
+        err.partialData = res.data;
+      }
       if (isDefinitePreExecAuthRejection(res.status, { data: res.data, errors: res.errors })) {
         err.preExecAuthRejected = true;
       }
@@ -624,6 +627,9 @@ export async function runLmsWriteGql<T = any>(params: {
     );
     err.httpStatus = resp.status;
     err.hasData = hasAnyNonNullLeafData(parsed?.data);
+    if (parsed?.data !== undefined && parsed?.data !== null) {
+      err.partialData = parsed.data;
+    }
     if (isDefinitePreExecAuthRejection(resp.status, parsed)) {
       err.preExecAuthRejected = true;
     }
@@ -2187,6 +2193,34 @@ function demoteApiRecordToWaitingApproval(
 }
 
 /**
+ * [LMS-4 + P2-1] Shared verification for `DeleteStudentWork` GraphQL responses.
+ * Requires the returned `studentWorks.del.id` to exactly equal `requestedId` and rejects any
+ * explicit non-true `isDeleted` value.
+ */
+function verifyDeleteStudentWorkResponse(
+  delRes: any,
+  requestedId: string
+):
+  | { ok: true; deletedId: string }
+  | { ok: false; returnedDelId: string; isDeletedRaw: string } {
+  const delNode = delRes?.studentWorks?.del;
+  const returnedDelId = String(delNode?.id || "").trim();
+  const isDeletedExplicitlyFalse =
+    delNode?.isDeleted !== undefined &&
+    delNode?.isDeleted !== null &&
+    delNode.isDeleted !== true &&
+    String(delNode.isDeleted).toLowerCase() !== "true";
+  if (!returnedDelId || returnedDelId !== requestedId || isDeletedExplicitlyFalse) {
+    return {
+      ok: false,
+      returnedDelId,
+      isDeletedRaw: String(delNode?.isDeleted ?? ""),
+    };
+  }
+  return { ok: true, deletedId: returnedDelId };
+}
+
+/**
  * Uploads approved SPCK items for Sessions 12, 13, or 14 via pure-Node GraphQL + `/api/v1/resources`
  * with exact Item 01 overwrite semantics, Item 02+ duplicate cleanup, and Read-after-Write verification.
  */
@@ -2892,12 +2926,14 @@ export async function upsertClassSpckViaApi(options: {
             message: `[LMS API Write Receipt] Đã ghi nhận biên nhận UPDATE SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${mutatedWorkId}, draftVersion=${expectedSessionDraftVersion ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
           });
         }
+        let dupCleanupMismatchMsg = "";
         for (const dup of duplicateWorks) {
           if (dup?.id) {
+            const requestedDupId = String(dup.id).trim();
             assertStillApprovedForWrite("ngay trước lệnh dọn bản ghi SPCK trùng (DeleteStudentWork)");
-            await runLmsWriteGql<any>({
+            const dupDelRes = await runLmsWriteGql<any>({
               query: LMS_DELETE_STUDENT_WORK_MUTATION,
-              variables: { payload: { id: String(dup.id) } },
+              variables: { payload: { id: requestedDupId } },
               operationName: "DeleteStudentWork",
               graphqlEndpoint: options.graphqlEndpoint,
               authTokenOverride: options.authTokenOverride,
@@ -2906,7 +2942,62 @@ export async function upsertClassSpckViaApi(options: {
                   "ngay trước khi phát yêu cầu HTTP (DeleteStudentWork)"
                 ),
             });
+            const dupDelCheck = verifyDeleteStudentWorkResponse(dupDelRes, requestedDupId);
+            if (!dupDelCheck.ok) {
+              dupCleanupMismatchMsg = `[Pending Verification - Duplicate Cleanup Mismatch] Đã cập nhật SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${mutatedWorkId}), nhưng lệnh dọn bản trùng DeleteStudentWork('${requestedDupId}') không xác nhận đúng mã (phản hồi del.id='${dupDelCheck.returnedDelId || "(trống)"}', isDeleted='${dupDelCheck.isDeletedRaw}'). Giữ nguyên biên nhận UNVERIFIED và chặn đánh dấu VERIFIED.`;
+              break;
+            }
           }
+        }
+        if (dupCleanupMismatchMsg) {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            dupCleanupMismatchMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${dupCleanupMismatchMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              mutatedWorkId || null,
+              dupCleanupMismatchMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            ...(mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
+            errorMessage: dupCleanupMismatchMsg,
+          });
+          continue;
         }
       } else {
         reusedExistingItem01 = false;
@@ -3659,17 +3750,11 @@ export async function clearSessionSpckViaApi(options: {
       graphqlEndpoint: options.graphqlEndpoint,
       authTokenOverride: options.authTokenOverride,
     });
-    // [LMS-4] Verify LMS actually confirmed deleting the exact requested work ID (never assume success on wrong/empty del.id!).
-    const delNode = delRes?.studentWorks?.del;
-    const returnedDelId = String(delNode?.id || "").trim();
-    const isDeletedExplicitlyFalse =
-      delNode?.isDeleted !== undefined &&
-      delNode?.isDeleted !== null &&
-      delNode.isDeleted !== true &&
-      String(delNode.isDeleted).toLowerCase() !== "true";
-    if (!returnedDelId || returnedDelId !== requestedId || isDeletedExplicitlyFalse) {
+    // [LMS-4 + P2-1] Verify LMS actually confirmed deleting the exact requested work ID (never assume success on wrong/empty del.id!).
+    const delCheck = verifyDeleteStudentWorkResponse(delRes, requestedId);
+    if (!delCheck.ok) {
       throw new LmsWriteStrictError(
-        `[Delete Verification Failed] LMS không xác nhận xóa đúng mã bài SPCK '${requestedId}' (phản hồi del.id='${returnedDelId || "(trống)"}', isDeleted='${String(delNode?.isDeleted ?? "")}'). Biên nhận UNVERIFIED và lịch sử cục bộ được giữ nguyên.`
+        `[Delete Verification Failed] LMS không xác nhận xóa đúng mã bài SPCK '${requestedId}' (phản hồi del.id='${delCheck.returnedDelId || "(trống)"}', isDeleted='${delCheck.isDeletedRaw}'). Biên nhận UNVERIFIED và lịch sử cục bộ được giữ nguyên.`
       );
     }
     deletedWorkIdSet.add(requestedId);

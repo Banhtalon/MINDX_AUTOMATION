@@ -778,7 +778,10 @@ async function runTests(): Promise<void> {
     const pageSrc = fs.readFileSync(path.join(ROOT, "src/app/final-project/page.tsx"), "utf8");
     assert.ok(pageSrc.includes('\n  return (\n    <div className="space-y-6">'));
     const navbarSrc = fs.readFileSync(path.join(ROOT, "src/components/top-navbar.tsx"), "utf8");
-    assert.ok(navbarSrc.includes("MindX Bot v3.6.3"));
+    assert.ok(
+      navbarSrc.includes("MindX Bot v3.6.3") ||
+        navbarSrc.includes("MindX Bot {APP_VERSION_LABEL}")
+    );
     console.log("  -> PASS V363-04.");
 
     // =========================================================================
@@ -1540,7 +1543,418 @@ async function runTests(): Promise<void> {
       }
     }
     console.log("  -> PASS V363-07.");
-    console.log("\n=== TẤT CẢ KIỂM THỬ v3.6.3 (V363-01 -> V363-07) ĐỀU PASS 100% ===");
+
+    // =========================================================================
+    // [V363-08] v3.9.30 P1-5, P1-6, P1-7 (Ca 1 & Ca 2) Regression Guards
+    // =========================================================================
+    console.log("8. [V363-08] Verifying v3.9.30 P1-5 (other-session draft protection), P1-6 (manifest/same-file rollback), P1-7 (pre-network drift & PENDING_VERIFICATION)...");
+    {
+      const db8 = getDb();
+      const { deactivateGdriveThumbnailForStudent } = await import(
+        "../src/lib/google-drive/spck-drive-thumbnails"
+      );
+      const pngOld = makeSolidPngBuffer(32, 18, 20, 120, 220);
+      const pngNew = makeSolidPngBuffer(32, 18, 220, 80, 30);
+      const pngOldSha = crypto.createHash("sha256").update(pngOld).digest("hex");
+
+      // 8a. [P1-5] Syncing Session 14 MUST NOT delete a thumbnail file still referenced by Session 12 DRAFT!
+      {
+        const cidP15 = "VT-C4K-V3930-P15";
+        const stuP15 = "STU_P15";
+        for (const sn of [12, 13, 14] as const) {
+          db8
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+            )
+            .run(`${cidP15}_S${sn}`, cidP15, cidP15, sn);
+        }
+        studentRepo.upsert({
+          classId: cidP15,
+          studentId: stuP15,
+          fullName: "Nguyễn Bảo Vệ Nháp",
+          isActive: 1,
+        });
+        const rootP15 = resolveDefaultSpckClassFolder(cidP15, { createIfMissing: true });
+        const folder14 = path.join(rootP15, "Nguyen Bao Ve Nhap");
+        const ownerDir14 = path.join(folder14, "_spck_owner_uploads");
+        fs.mkdirSync(ownerDir14, { recursive: true });
+        const oldS12Thumb = path.join(ownerDir14, "thumb_gdrive_1OLD_S12_REF_0001.png");
+        fs.writeFileSync(oldS12Thumb, pngOld);
+
+        // Save Session 14 pointing to oldS12Thumb first, then save empty-folder Session 12 DRAFT referencing oldS12Thumb
+        assert.equal(
+          (
+            await saveDraftPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidP15,
+                studentId: stuP15,
+                sessionNumber: 14,
+                localFolderPath: folder14,
+                thumbnailPath: oldS12Thumb,
+                isConfirmedByTeacher: true,
+                projectTitle: "SPCK B14",
+              })
+            )
+          ).status,
+          200
+        );
+        assert.equal(
+          (
+            await saveDraftPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidP15,
+                studentId: stuP15,
+                sessionNumber: 12,
+                localFolderPath: "",
+                thumbnailPath: oldS12Thumb,
+                isConfirmedByTeacher: false,
+                teacherComment: "Nháp B12 dùng ảnh cũ",
+              })
+            )
+          ).status,
+          200
+        );
+        db8
+          .prepare(
+            `UPDATE spck_session_submissions SET draftStatus = 'DRAFT' WHERE classId = ? AND studentId = ? AND sessionNumber = 12`
+          )
+          .run(cidP15, stuP15);
+        assert.equal(spckSessionRepo.findOne(cidP15, stuP15, 12)!.thumbnailPath, oldS12Thumb);
+
+        const newPhotoId = "1NEW_S14_PHOTO_ID_0002";
+        const p15Sync = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidP15,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3930_P15_0001",
+          studentIds: [stuP15],
+          sessionNumber: 14,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: newPhotoId, name: "Nguyen Bao Ve Nhap.png", isFolder: false },
+            ],
+            downloadFile: async () => pngNew,
+          },
+        });
+        assert.equal(p15Sync.failedCount, 0);
+        assert.equal(p15Sync.results[0].status, "APPLIED_DRIVE");
+        assert.equal(
+          fs.existsSync(oldS12Thumb),
+          true,
+          "[P1-5] Ảnh bìa mà nháp Buổi 12 đang tham chiếu TUYỆT ĐỐI không được bị xóa khi đồng bộ Buổi 14!"
+        );
+        assert.equal(
+          crypto.createHash("sha256").update(fs.readFileSync(oldS12Thumb)).digest("hex"),
+          pngOldSha
+        );
+        assert.match(
+          path.basename(spckSessionRepo.findOne(cidP15, stuP15, 14)!.thumbnailPath || ""),
+          new RegExp(`^thumb_gdrive_${newPhotoId}\\.png$`)
+        );
+        // Also verify deactivateGdriveThumbnailForStudent for S14 preserves S12 DRAFT image
+        deactivateGdriveThumbnailForStudent({
+          classId: cidP15,
+          studentId: stuP15,
+          ownerDir: ownerDir14,
+          expectedParentRealDir: folder14,
+          forceOverwriteSessionNumber: 14,
+        });
+        assert.equal(
+          fs.existsSync(oldS12Thumb),
+          true,
+          "[P1-5] deactivateGdriveThumbnailForStudent cho B14 vẫn phải giữ ảnh của nháp B12!"
+        );
+      }
+
+      // 8b. [P1-6] Blocking `.active_gdrive_thumb.json.tmp` with a directory rolls back DB, draftVersion,
+      //     manifest, AND newly-written OR same-filename-overwritten image bytes!
+      {
+        const cidP16 = "VT-C4K-V3930-P16";
+        const stuP16 = "STU_P16";
+        for (const sn of [12, 13, 14] as const) {
+          db8
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+            )
+            .run(`${cidP16}_S${sn}`, cidP16, cidP16, sn);
+        }
+        studentRepo.upsert({
+          classId: cidP16,
+          studentId: stuP16,
+          fullName: "Trần Hoàn Tác Manifest",
+          isActive: 1,
+        });
+        const rootP16 = resolveDefaultSpckClassFolder(cidP16, { createIfMissing: true });
+        const folderP16 = path.join(rootP16, "Tran Hoan Tac Manifest");
+        const ownerDirP16 = path.join(folderP16, "_spck_owner_uploads");
+        fs.mkdirSync(ownerDirP16, { recursive: true });
+
+        const sameId = "1PHOTO_P16_SAME_ID_001";
+        const samePath = path.join(ownerDirP16, `thumb_gdrive_${sameId}.png`);
+        fs.writeFileSync(samePath, pngOld);
+        const priorManifestStr = JSON.stringify({
+          version: 1,
+          status: "ACTIVE",
+          activeFileName: path.basename(samePath),
+          fileId: sameId,
+          sourceFileName: "old.png",
+          updatedAt: "2026-12-14T00:00:00.000Z",
+        });
+        const manifestFileP16 = path.join(ownerDirP16, ACTIVE_GDRIVE_THUMB_MANIFEST);
+        fs.writeFileSync(manifestFileP16, priorManifestStr, "utf8");
+        // Block `.active_gdrive_thumb.json.tmp` with a directory to force EISDIR during manifest write!
+        fs.mkdirSync(`${manifestFileP16}.tmp`, { recursive: true });
+
+        assert.equal(
+          (
+            await saveDraftPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidP16,
+                studentId: stuP16,
+                sessionNumber: 14,
+                localFolderPath: folderP16,
+                thumbnailPath: samePath,
+                isConfirmedByTeacher: true,
+                projectTitle: "SPCK P16",
+              })
+            )
+          ).status,
+          200
+        );
+        const beforeUpload16 = spckUploadRepo.findOne(cidP16, stuP16)!;
+        const beforeS14_16 = spckSessionRepo.findOne(cidP16, stuP16, 14)!;
+
+        // Case A: Brand-new Drive photo ID -> manifest write fails -> new image deleted + DB & draftVersion rolled back!
+        const newId16 = "1PHOTO_P16_NEW_ID_0002";
+        const newPath16 = path.join(ownerDirP16, `thumb_gdrive_${newId16}.png`);
+        const p16NewRes = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidP16,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3930_P16_0001",
+          studentIds: [stuP16],
+          sessionNumber: 14,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: newId16, name: "Tran Hoan Tac Manifest.png", isFolder: false },
+            ],
+            downloadFile: async () => pngNew,
+          },
+        });
+        assert.equal(p16NewRes.failedCount, 1);
+        assert.equal(p16NewRes.results[0].status, "FAILED");
+        assert.equal(p16NewRes.downloadedCount, 0);
+        assert.equal(fs.existsSync(newPath16), false, "[P1-6A] Ảnh mới tạo phải bị xóa khi manifest lỗi!");
+        assert.equal(fs.existsSync(samePath), true, "[P1-6A] Ảnh cũ tuyệt đối không được bị cleanup!");
+        assert.equal(fs.readFileSync(manifestFileP16, "utf8"), priorManifestStr);
+        assert.equal(spckUploadRepo.findOne(cidP16, stuP16)!.thumbnailPath, beforeUpload16.thumbnailPath);
+        assert.equal(spckUploadRepo.findOne(cidP16, stuP16)!.draftSeq, beforeUpload16.draftSeq);
+        assert.equal(spckSessionRepo.findOne(cidP16, stuP16, 14)!.thumbnailPath, beforeS14_16.thumbnailPath);
+        assert.equal(
+          spckSessionRepo.findOne(cidP16, stuP16, 14)!.draftVersion,
+          beforeS14_16.draftVersion,
+          "[P1-6A] draftVersion Buổi 14 phải được hoàn tác về đúng bản trước commit!"
+        );
+
+        // Case B: Same-filename forced overwrite -> manifest write fails -> EXACT prior bytes restored!
+        const p16SameRes = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidP16,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3930_P16_0001",
+          studentIds: [stuP16],
+          sessionNumber: 14,
+          forceRedownload: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: sameId, name: "Tran Hoan Tac Manifest.png", isFolder: false },
+            ],
+            downloadFile: async () => pngNew,
+          },
+        });
+        assert.equal(p16SameRes.failedCount, 1);
+        assert.equal(p16SameRes.results[0].status, "FAILED");
+        assert.equal(
+          crypto.createHash("sha256").update(fs.readFileSync(samePath)).digest("hex"),
+          pngOldSha,
+          "[P1-6B] Ghi đè trùng tên thất bại ở bước manifest PHẢI khôi phục đúng nguyên vẹn byte ảnh cũ!"
+        );
+        assert.equal(fs.readFileSync(manifestFileP16, "utf8"), priorManifestStr);
+        assert.equal(spckSessionRepo.findOne(cidP16, stuP16, 14)!.draftVersion, beforeS14_16.draftVersion);
+      }
+
+      // 8c. [P1-7 Ca 1] Pre-network snapshot: manual thumbnail saved DURING `listFolder` await MUST abort sync!
+      {
+        const cidP17a = "VT-C4K-V3930-P17A";
+        const stuP17a = "STU_P17A";
+        for (const sn of [12, 13, 14] as const) {
+          db8
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+            )
+            .run(`${cidP17a}_S${sn}`, cidP17a, cidP17a, sn);
+        }
+        studentRepo.upsert({
+          classId: cidP17a,
+          studentId: stuP17a,
+          fullName: "Hoàng Sửa Lúc List",
+          isActive: 1,
+        });
+        const rootP17a = resolveDefaultSpckClassFolder(cidP17a, { createIfMissing: true });
+        const folderP17a = path.join(rootP17a, "Hoang Sua Luc List");
+        const ownerDirP17a = path.join(folderP17a, "_spck_owner_uploads");
+        fs.mkdirSync(ownerDirP17a, { recursive: true });
+        const manualThumbP17a = path.join(ownerDirP17a, "thumb_manual_during_list.png");
+        fs.writeFileSync(manualThumbP17a, pngOld);
+
+        assert.equal(
+          (
+            await saveDraftPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidP17a,
+                studentId: stuP17a,
+                sessionNumber: 14,
+                localFolderPath: folderP17a,
+                thumbnailPath: DEFAULT_SPCK_THUMBNAIL_PATH,
+                isConfirmedByTeacher: true,
+                projectTitle: "SPCK P17A",
+              })
+            )
+          ).status,
+          200
+        );
+
+        let dlCallsP17a = 0;
+        const p17aRes = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidP17a,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3930_P17A_001",
+          studentIds: [stuP17a],
+          sessionNumber: 14,
+          _testDriveProvider: {
+            listFolder: async () => {
+              // Teacher manually selects a custom thumbnail WHILE Drive is still listing folders!
+              assert.equal(
+                (
+                  await saveDraftPost(
+                    localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                      classId: cidP17a,
+                      studentId: stuP17a,
+                      sessionNumber: 14,
+                      localFolderPath: folderP17a,
+                      thumbnailPath: manualThumbP17a,
+                      isConfirmedByTeacher: true,
+                    })
+                  )
+                ).status,
+                200
+              );
+              return [{ id: "1PHOTO_P17A_ID_0001", name: "Hoang Sua Luc List.png", isFolder: false }];
+            },
+            downloadFile: async () => {
+              dlCallsP17a++;
+              return pngNew;
+            },
+          },
+        });
+        assert.equal(p17aRes.failedCount, 1);
+        assert.equal(p17aRes.results[0].status, "FAILED");
+        assert.equal(dlCallsP17a, 0, "[P1-7 Ca 1] Khi phát hiện drift ngay lúc listFolder thì không được tải/ghi đè!");
+        assert.equal(spckUploadRepo.findOne(cidP17a, stuP17a)!.thumbnailPath, manualThumbP17a);
+        assert.equal(spckSessionRepo.findOne(cidP17a, stuP17a, 14)!.thumbnailPath, manualThumbP17a);
+      }
+
+      // 8d. [P1-7 Ca 2] PENDING_VERIFICATION session MUST remain 100% untouched even with allowDemote + forceOverwrite!
+      {
+        const cidP17b = "VT-C4K-V3930-P17B";
+        const stuP17b = "STU_P17B";
+        for (const sn of [12, 13, 14] as const) {
+          db8
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+            )
+            .run(`${cidP17b}_S${sn}`, cidP17b, cidP17b, sn);
+        }
+        studentRepo.upsert({
+          classId: cidP17b,
+          studentId: stuP17b,
+          fullName: "Đặng Chờ Đối Chiếu",
+          isActive: 1,
+        });
+        const rootP17b = resolveDefaultSpckClassFolder(cidP17b, { createIfMissing: true });
+        const folderP17b = path.join(rootP17b, "Dang Cho Doi Chieu");
+        const ownerDirP17b = path.join(folderP17b, "_spck_owner_uploads");
+        fs.mkdirSync(ownerDirP17b, { recursive: true });
+        const pendingThumb = path.join(ownerDirP17b, "thumb_gdrive_1PENDING_ORIG_001.png");
+        fs.writeFileSync(pendingThumb, pngOld);
+
+        assert.equal(
+          (
+            await saveDraftPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidP17b,
+                studentId: stuP17b,
+                sessionNumber: 14,
+                localFolderPath: folderP17b,
+                thumbnailPath: pendingThumb,
+                isConfirmedByTeacher: true,
+                projectTitle: "SPCK Chờ Đối Chiếu",
+                teacherComment: "Nhận xét đã gửi LMS đang chờ đối chiếu.",
+              })
+            )
+          ).status,
+          200
+        );
+        const s14PrePending = spckSessionRepo.findOne(cidP17b, stuP17b, 14)!;
+        const pendingHash = computeSpckSessionContentHash(s14PrePending, 14);
+        db8
+          .prepare(
+            `UPDATE spck_session_submissions
+             SET draftStatus = 'PENDING_VERIFICATION',
+                 approvedContentHash = ?
+             WHERE classId = ? AND studentId = ? AND sessionNumber = 14`
+          )
+          .run(pendingHash, cidP17b, stuP17b);
+        const s14BeforeSync = spckSessionRepo.findOne(cidP17b, stuP17b, 14)!;
+
+        const p17bRes = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidP17b,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3930_P17B_001",
+          studentIds: [stuP17b],
+          sessionNumber: 14,
+          allowDemoteApprovedSession: true,
+          forceOverwriteVerifiedSession: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: "1PHOTO_P17B_NEW_0002", name: "Dang Cho Doi Chieu.png", isFolder: false },
+            ],
+            downloadFile: async () => pngNew,
+          },
+        });
+        assert.equal(p17bRes.failedCount, 0);
+        const s14AfterSync = spckSessionRepo.findOne(cidP17b, stuP17b, 14)!;
+        assert.equal(
+          s14AfterSync.draftStatus,
+          "PENDING_VERIFICATION",
+          "[P1-7 Ca 2] Buổi PENDING_VERIFICATION không được bị hạ trạng thái!"
+        );
+        assert.equal(
+          s14AfterSync.thumbnailPath,
+          pendingThumb,
+          "[P1-7 Ca 2] thumbnailPath của buổi PENDING_VERIFICATION tuyệt đối không được thay đổi!"
+        );
+        assert.equal(
+          s14AfterSync.draftVersion,
+          s14BeforeSync.draftVersion,
+          "[P1-7 Ca 2] draftVersion của buổi PENDING_VERIFICATION không được tăng!"
+        );
+        assert.equal(
+          computeSpckSessionContentHash(s14AfterSync, 14),
+          pendingHash,
+          "[P1-7 Ca 2] Content hash của buổi PENDING_VERIFICATION phải khớp 100%!"
+        );
+        assert.equal(
+          fs.existsSync(pendingThumb),
+          true,
+          "[P1-7 Ca 2] Tệp ảnh của buổi PENDING_VERIFICATION tuyệt đối không được bị cleanup xóa!"
+        );
+      }
+    }
+    console.log("  -> PASS V363-08.");
+    console.log("\n=== TẤT CẢ KIỂM THỬ v3.6.3 (V363-01 -> V363-08) ĐỀU PASS 100% ===");
   } finally {
     try {
       closeDb();

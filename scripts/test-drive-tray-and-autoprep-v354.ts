@@ -898,11 +898,16 @@ async function run(): Promise<void> {
     );
     assert.strictEqual(summaryBanner.includes("lỗi: Đang"), false);
 
+    const { APP_VERSION_LABEL } = await import("../src/lib/app-version");
     const navbarSrc = fs.readFileSync(
       path.join(ROOT, "src", "components", "top-navbar.tsx"),
       "utf8"
     );
-    assert.ok(/MindX Bot v3\.\d+\.\d+/.test(navbarSrc));
+    assert.match(APP_VERSION_LABEL, /^v3\.\d+\.\d+$/);
+    assert.ok(
+      /MindX Bot v3\.\d+\.\d+/.test(navbarSrc) ||
+        navbarSrc.includes("MindX Bot {APP_VERSION_LABEL}")
+    );
     console.log("  -> PASS R354-06.");
 
     console.log("\n=== TẤT CẢ 6 KỊCH BẢN KIỂM THỬ v3.5.4 (R354-01 → R354-06) ĐÃ ĐẠT 100% ===");

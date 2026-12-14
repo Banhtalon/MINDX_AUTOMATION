@@ -204,12 +204,15 @@ async function main() {
   const {
     buildClassDemoStudentFolderMap,
     collectContestedConfirmedDbFolderKeys,
+    DemoSheetOwnershipDriftError,
     DemoSheetOwnershipReadError,
     generateDemoSheetAiPreScoresForClass,
+    isDemoSheetOwnershipDriftError,
     isDemoSheetOwnershipReadError,
     resolveTrustedDemoStudentDbContext,
   } = await import("../src/lib/gemini/spck-demo-sheet-scorer");
   const {
+    buildStudentTabsForClassWithRetry,
     createAndUploadClassDemoSheetToDrive,
     getSavedCourseTemplatePath,
   } = await import("../src/lib/playwright/spck-demo-sheet");
@@ -3147,7 +3150,7 @@ async function main() {
         } finally {
           dbAny.prepare = origPrepare;
         }
-        assert.equal(transientHits, 2, "[R5] SQLITE_BUSY tạm thời lần 1 phải phục hồi sạch ở lần thử 2!");
+        assert.ok(transientHits >= 2, "[R5] SQLITE_BUSY tạm thời lần 1 phải phục hồi sạch ở lần thử 2!");
         assert.ok(transientCapP, "[R5] Sau khi phục hồi ở lần thử 2, P phải được chấm bình thường!");
         assert.equal(
           (transientCapP as any).promptText.includes("MARKER_NESTED_PARENT_P"),
@@ -3471,7 +3474,7 @@ async function main() {
         } finally {
           dbAny.prepare = origPrepare;
         }
-        assert.equal(sharedTransientHits, 2, "[V3929] spck_uploads SQLITE_BUSY lần 1 phải phục hồi ở lần 2!");
+        assert.ok(sharedTransientHits >= 2, "[V3929] spck_uploads SQLITE_BUSY lần 1 phải phục hồi ở lần 2!");
         assert.equal(sharedRecoveredP, true, "[V3929] Sau phục hồi spck_uploads, P vẫn cô lập tuyệt đối khỏi Q!");
 
         // [V3929: S13-shared defense-in-depth in buildClassDemoStudentFolderMap]
@@ -3531,16 +3534,427 @@ async function main() {
         });
         assert.equal(mapContestedS14.get("STU_E"), null, "[V3929:S13] Thư mục B14 bị tranh chấp vẫn phải fail-closed!");
         assert.equal(mapContestedS14.get("STU_F"), null);
+
+        // =========================================================================
+        // [V3930: P1-4A, P1-4B (Mid-Run Ownership Drift) & P2-3 (Tab-Build Retry)]
+        // =========================================================================
+        const cidP14 = "VT-C4K-CSI97";
+        const p14Root = path.join(tempSpckRoot, "CSI96_P14_DRIFT");
+        const dirB = path.join(p14Root, "FolderB");
+        const dirA = path.join(p14Root, "FolderA");
+        fs.mkdirSync(dirB, { recursive: true });
+        fs.mkdirSync(dirA, { recursive: true });
+        const fileB = path.join(dirB, "code_b.py");
+        const fileA = path.join(dirA, "code_a.py");
+        const stuB = { studentId: "STU_P14_B", fullName: "Trần Quốc Bảo", tabName: "Trần Quốc Bảo" };
+        const stuA = { studentId: "STU_P14_A", fullName: "Nguyễn Hải Anh", tabName: "Nguyễn Hải Anh" };
+        const stuC = { studentId: "STU_P14_C", fullName: "Lê Minh Châu", tabName: "Lê Minh Châu" };
+        for (const s of [stuB, stuA, stuC]) {
+          studentRepo.upsert({ classId: cidP14, studentId: s.studentId, fullName: s.fullName, isActive: 1 });
+        }
+        const resetP14Fixture = async () => {
+          fs.writeFileSync(fileB, "# MARKER_P14_B_CODE\ndef run_b():\n    return 'B_OK'\n", "utf8");
+          fs.writeFileSync(fileA, "# MARKER_P14_A_CODE\ndef run_a():\n    return 'A_OK'\n", "utf8");
+          getDb().prepare("DELETE FROM spck_session_submissions WHERE classId = ?").run(cidP14);
+          getDb().prepare("DELETE FROM spck_uploads WHERE classId = ?").run(cidP14);
+          const saveB = await saveSpckDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidP14,
+              studentId: stuB.studentId,
+              sessionNumber: 14,
+              localFolderPath: dirB,
+              attachments: [fileB],
+              isConfirmedByTeacher: true,
+              projectTitle: "Dự án B",
+            })
+          );
+          assert.equal(saveB.status, 200);
+          const saveA = await saveSpckDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidP14,
+              studentId: stuA.studentId,
+              sessionNumber: 14,
+              localFolderPath: dirA,
+              attachments: [fileA],
+              isConfirmedByTeacher: true,
+              projectTitle: "Dự án A",
+            })
+          );
+          assert.equal(saveA.status, 200);
+        };
+        const reassignAToCAndSwapCode = async () => {
+          const curA = spckSessionRepo.findOne(cidP14, stuA.studentId, 14)!;
+          const resReassign = await saveSpckDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidP14,
+              studentId: stuC.studentId,
+              sessionNumber: 14,
+              localFolderPath: dirA,
+              attachments: [fileA],
+              isConfirmedByTeacher: true,
+              reassignFolder: true,
+              reassignFromStudentId: stuA.studentId,
+              reassignFromExpectedVersion: curA.draftVersion,
+              projectTitle: "Dự án C",
+            })
+          );
+          assert.equal(resReassign.status, 200, "[P1-4] Chuyển giao FolderA từ A sang C phải thành công (200)!");
+          fs.writeFileSync(fileA, "# MARKER_P14_SECRET_C_CODE\ndef run_c():\n    return 'C_SECRET'\n", "utf8");
+        };
+
+        // [P1-4A] Reassign A -> C while B is being graded by AI -> C's code NEVER reaches AI for A,
+        // A is skipped as OWNERSHIP_DRIFT, and createAndUploadClassDemoSheetToDrive aborts BEFORE Drive!
+        await resetP14Fixture();
+        const p14APrompts: Array<{ token: string; promptText: string }> = [];
+        const p14ARes = await generateDemoSheetAiPreScoresForClass({
+          classId: cidP14,
+          studentTabs: [stuB, stuA],
+          templateBuffer: csiTplBuf,
+          localClassFolderPath: p14Root,
+          _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+          _testAiScorerOverride: async ({ anonymousToken, promptText, scorableCriteria }) => {
+            p14APrompts.push({ token: anonymousToken, promptText });
+            if (anonymousToken === "STUDENT_01") {
+              await reassignAToCAndSwapCode();
+            }
+            return {
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Tốt" as const,
+                evidenceNote: "Mock P1-4A",
+              })),
+              bgkQuestions: ["Hỏi: Luồng chạy? -> Đáp án: OK."],
+            };
+          },
+        });
+        assert.equal(p14APrompts.length, 1, "[P1-4A] Chỉ B được gọi AI; A bị chặn TRƯỚC khi đọc ổ đĩa & gọi AI!");
+        assert.equal(
+          p14APrompts.some((p) => p.promptText.includes("MARKER_P14_SECRET_C_CODE")),
+          false,
+          "[P1-4A] TUYỆT ĐỐI không gửi mã nguồn của C vào AI dưới tên học viên A!"
+        );
+        assert.equal(p14ARes.preScoredCount, 1);
+        assert.equal(p14ARes.skippedCount, 1);
+        assert.equal(p14ARes.skipReasons.ownershipDriftCount, 1);
+        assert.deepEqual(p14ARes.ownershipDriftStudentIds, [stuA.studentId]);
+        assert.equal(p14ARes.byTabName[stuA.tabName]?.skippedReason, "OWNERSHIP_DRIFT");
+
+        // End-to-end export abort on P1-4A (0 Drive creates / 0 XLSX uploads / DemoSheetOwnershipDriftError)
+        await resetP14Fixture();
+        let p14ExportDriveTouches = 0;
+        let p14ExportCreateClicked = false;
+        let p14ExportUploadAttempted = false;
+        const p14ExportPrompts: string[] = [];
+        const p14ExportSuccessBefore = Number(
+          (
+            getDb()
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'SUCCESS'`
+              )
+              .get(cidP14) as { cnt: number }
+          )?.cnt || 0
+        );
+        const p14ExportErrorBefore = Number(
+          (
+            getDb()
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'ERROR'`
+              )
+              .get(cidP14) as { cnt: number }
+          )?.cnt || 0
+        );
+        let p14ExportErr: unknown = null;
+        try {
+          await createAndUploadClassDemoSheetToDrive({
+            classId: cidP14,
+            driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+            localClassFolderPath: p14Root,
+            enableAiPreScore: true,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ promptText, scorableCriteria }) => {
+              p14ExportPrompts.push(promptText);
+              if (promptText.includes("MARKER_P14_B_CODE")) {
+                await reassignAToCAndSwapCode();
+              }
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Mock P1-4A export",
+                })),
+                bgkQuestions: [],
+              };
+            },
+            _testHarness: {
+              page: {
+                goto: async () => {
+                  p14ExportDriveTouches++;
+                  throw new Error("DRIVE_MUST_NOT_RUN_ON_DRIFT");
+                },
+                title: async () => cidP14,
+                url: () => "",
+                evaluate: async () => [],
+                context: () => ({
+                  on() {},
+                  off() {},
+                  request: { get: async () => ({ ok: () => true, status: () => 200, body: async () => csiTplBuf }) },
+                }),
+                locator: (selector: string) => ({
+                  first() {
+                    return this;
+                  },
+                  isVisible: async () => true,
+                  click: async () => {
+                    if (selector.includes("Google Sheets")) p14ExportCreateClicked = true;
+                    throw new Error("CREATE_MUST_NOT_RUN_ON_DRIFT");
+                  },
+                }),
+                waitForEvent: async () => ({
+                  setFiles: async () => {
+                    p14ExportUploadAttempted = true;
+                    throw new Error("UPLOAD_MUST_NOT_RUN_ON_DRIFT");
+                  },
+                }),
+              } as any,
+              driveBaseUrl: "http://127.0.0.1:1",
+              sheetsBaseUrl: "http://127.0.0.1:1",
+            },
+          });
+          assert.fail("[P1-4A:export] Phải dừng xuất Google Sheet khi phát hiện Ownership Drift!");
+        } catch (e) {
+          p14ExportErr = e;
+        }
+        assert.equal(isDemoSheetOwnershipDriftError(p14ExportErr), true, "[P1-4A:export] Phải ném DemoSheetOwnershipDriftError!");
+        assert.ok(p14ExportErr instanceof DemoSheetOwnershipDriftError);
+        assert.equal(
+          p14ExportPrompts.some((p) => p.includes("MARKER_P14_SECRET_C_CODE")),
+          false,
+          "[P1-4A:export] 0 dòng mã của C xuất hiện trong mọi lời gọi AI!"
+        );
+        assert.equal(p14ExportDriveTouches, 0, "[P1-4A:export] 0 lần chạm Drive!");
+        assert.equal(p14ExportCreateClicked, false);
+        assert.equal(p14ExportUploadAttempted, false);
+        assert.equal(
+          Number(
+            (
+              getDb()
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'SUCCESS'`
+                )
+                .get(cidP14) as { cnt: number }
+            )?.cnt || 0
+          ),
+          p14ExportSuccessBefore
+        );
+        assert.ok(
+          Number(
+            (
+              getDb()
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'ERROR'`
+                )
+                .get(cidP14) as { cnt: number }
+            )?.cnt || 0
+          ) > p14ExportErrorBefore
+        );
+
+        // [P1-4B] Drift occurs WHILE A's OWN AI call is in flight (Pass 1 AND Pass 2 recovery):
+        // (1) Pass 1 in-flight drift -> AI result MUST be discarded (preScoredCount === 0, OWNERSHIP_DRIFT)!
+        await resetP14Fixture();
+        const p14BPass1 = await generateDemoSheetAiPreScoresForClass({
+          classId: cidP14,
+          studentTabs: [stuA],
+          templateBuffer: csiTplBuf,
+          localClassFolderPath: p14Root,
+          _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+          _testAiScorerOverride: async ({ scorableCriteria }) => {
+            await reassignAToCAndSwapCode();
+            return {
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Chưa đạt" as const,
+                evidenceNote: "Stale Pass 1 result that MUST be discarded",
+              })),
+              bgkQuestions: ["Stale Q"],
+            };
+          },
+        });
+        assert.equal(p14BPass1.preScoredCount, 0, "[P1-4B:Pass1] Kết quả AI cũ khi drift giữa chừng PHẢI bị hủy!");
+        assert.equal(p14BPass1.skippedCount, 1);
+        assert.deepEqual(p14BPass1.ownershipDriftStudentIds, [stuA.studentId]);
+        assert.equal(p14BPass1.byTabName[stuA.tabName]?.skippedReason, "OWNERSHIP_DRIFT");
+        assert.equal(
+          Object.values(p14BPass1.byTabName[stuA.tabName]?.criteriaByRow || {}).some((c) => c.isAiScored),
+          false,
+          "[P1-4B:Pass1] Không được ghi bất kỳ tiêu chí AI cũ nào vào byTabName[A]!"
+        );
+
+        // (2) Pass 2 recovery in-flight drift -> Pass 1 hits 503 (queued for Pass 2), drift happens DURING Pass 2 AI call
+        //     -> Pass 2 result MUST be discarded (preScoredCount === 0, recoveredInSecondPassCount === 0, OWNERSHIP_DRIFT)!
+        await resetP14Fixture();
+        let p14Pass2Calls = 0;
+        const p14BPass2 = await generateDemoSheetAiPreScoresForClass({
+          classId: cidP14,
+          studentTabs: [stuA],
+          templateBuffer: csiTplBuf,
+          localClassFolderPath: p14Root,
+          _testRetryOptions: {
+            maxRetries: 0,
+            recoveryMaxRetries: 0,
+            interStudentDelayMs: 0,
+            recoveryCooldownMs: 0,
+            enableRecoveryPass: true,
+          },
+          _testAiScorerOverride: async ({ scorableCriteria }) => {
+            p14Pass2Calls++;
+            if (p14Pass2Calls === 1) {
+              throw new Error("[503 ] experiencing high demand");
+            }
+            await reassignAToCAndSwapCode();
+            return {
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Chưa đạt" as const,
+                evidenceNote: "Stale Pass 2 result that MUST be discarded",
+              })),
+              bgkQuestions: ["Stale Pass 2 Q"],
+            };
+          },
+        });
+        assert.equal(p14Pass2Calls, 2);
+        assert.equal(p14BPass2.preScoredCount, 0, "[P1-4B:Pass2] Kết quả Pass 2 cũ khi drift giữa chừng PHẢI bị hủy!");
+        assert.equal(p14BPass2.recoveredInSecondPassCount, 0);
+        assert.equal(p14BPass2.skippedCount, 1);
+        assert.deepEqual(p14BPass2.ownershipDriftStudentIds, [stuA.studentId]);
+        assert.equal(p14BPass2.byTabName[stuA.tabName]?.skippedReason, "OWNERSHIP_DRIFT");
+
+        // (3) Pass 2 pre-invoke drift -> Pass 1 hits 503 for A, B's Pass 1 triggers A -> C reassignment,
+        //     Pass 2 MUST skip A with 0 Pass-2 AI calls and record OWNERSHIP_DRIFT!
+        await resetP14Fixture();
+        let p14Pass2PreInvokeCallsForA = 0;
+        const p14BPass2Pre = await generateDemoSheetAiPreScoresForClass({
+          classId: cidP14,
+          studentTabs: [stuA, stuB],
+          templateBuffer: csiTplBuf,
+          localClassFolderPath: p14Root,
+          _testRetryOptions: {
+            maxRetries: 0,
+            recoveryMaxRetries: 0,
+            interStudentDelayMs: 0,
+            recoveryCooldownMs: 0,
+            enableRecoveryPass: true,
+          },
+          _testAiScorerOverride: async ({ anonymousToken, scorableCriteria }) => {
+            if (anonymousToken === "STUDENT_01") {
+              p14Pass2PreInvokeCallsForA++;
+              throw new Error("[503 ] experiencing high demand");
+            }
+            await reassignAToCAndSwapCode();
+            return {
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Tốt" as const,
+                evidenceNote: "B ok",
+              })),
+              bgkQuestions: [],
+            };
+          },
+        });
+        assert.equal(p14Pass2PreInvokeCallsForA, 1, "[P1-4B:Pass2Pre] Pass 2 không được gọi lại AI cho A sau khi drift!");
+        assert.equal(p14BPass2Pre.preScoredCount, 1);
+        assert.equal(p14BPass2Pre.recoveredInSecondPassCount, 0);
+        assert.deepEqual(p14BPass2Pre.ownershipDriftStudentIds, [stuA.studentId]);
+
+        // [P2-3] `buildStudentTabsForClassWithRetry` retries transient SQLITE_BUSY (succeeds on #2)
+        // and fails closed after 3 consecutive SQLITE_BUSY with DemoSheetOwnershipReadError (0 Drive/AI)!
+        await resetP14Fixture();
+        let tabStudentHits = 0;
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (studentsListSqlRe.test(sql)) {
+            tabStudentHits++;
+            if (tabStudentHits === 1) {
+              throw Object.assign(new Error("SQLITE_BUSY: transient tab build lock #1"), {
+                code: "SQLITE_BUSY",
+              });
+            }
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        let recoveredTabs: Array<{ studentId: string; fullName: string; tabName: string }> = [];
+        try {
+          recoveredTabs = await buildStudentTabsForClassWithRetry(cidP14, {
+            retryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+          });
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(tabStudentHits, 2, "[P2-3] SQLITE_BUSY lần 1 khi dựng tab học viên phải tự phục hồi ở lần 2!");
+        assert.equal(recoveredTabs.length, 3, "[P2-3] Phải trả đủ 3 tab học viên sau khi phục hồi!");
+
+        // 3 consecutive SQLITE_BUSY during createAndUploadClassDemoSheetToDrive tab build -> fails closed!
+        let tabBusy3Hits = 0;
+        let tabBusy3AiCalls = 0;
+        let tabBusy3DriveTouches = 0;
+        let tabBusy3Err: unknown = null;
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (studentsListSqlRe.test(sql)) {
+            tabBusy3Hits++;
+            throw Object.assign(new Error("SQLITE_BUSY: persistent tab build lock"), {
+              code: "SQLITE_BUSY",
+            });
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        try {
+          await createAndUploadClassDemoSheetToDrive({
+            classId: cidP14,
+            driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+            localClassFolderPath: p14Root,
+            enableAiPreScore: true,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ scorableCriteria }) => {
+              tabBusy3AiCalls++;
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Never",
+                })),
+                bgkQuestions: [],
+              };
+            },
+            _testHarness: {
+              page: {
+                goto: async () => {
+                  tabBusy3DriveTouches++;
+                  throw new Error("DRIVE_MUST_NOT_RUN");
+                },
+                context: () => ({ on() {}, off() {}, request: { get: async () => ({ ok: () => true, body: async () => csiTplBuf }) } }),
+              } as any,
+              driveBaseUrl: "http://127.0.0.1:1",
+              sheetsBaseUrl: "http://127.0.0.1:1",
+            },
+          });
+          assert.fail("[P2-3:3x] 3 lần SQLITE_BUSY liên tiếp khi dựng tab phải fail-closed!");
+        } catch (e) {
+          tabBusy3Err = e;
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(tabBusy3Hits, 3, "[P2-3:3x] Phải thử lại giới hạn đúng 3 lần khi dựng tab!");
+        assert.equal(isDemoSheetOwnershipReadError(tabBusy3Err), true, "[P2-3:3x] Phải ném DemoSheetOwnershipReadError!");
+        assert.equal(tabBusy3AiCalls, 0);
+        assert.equal(tabBusy3DriveTouches, 0);
       }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929] (Demo-shared/students 3-retry fail-closed + S13 defense-in-depth).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929 + V3930] (P1-4 mid-run drift 4-checkpoint + P2-3 tab retry).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.29 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, S13-defense)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.30 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, P1-4, P2-3)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

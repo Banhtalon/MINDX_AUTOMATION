@@ -921,7 +921,7 @@ export async function POST(req: Request) {
           existing.approvedSessionNumber !== sessionNumber
       );
 
-      // P1-R1 + P1-R2A-UI + Finding #06 + S13-shared:
+      // P1-R1 + P1-R2A-UI + Finding #06 + S13-shared + P2-2:
       // 1. If another student currently owns `folderKey` in `spck_uploads` strictly via another
       //    session (e.g. DST owns `both` on S14 while SRC edits its preserved S12), NEVER mirror
       //    `folderKey` back into `spck_uploads(studentId).localFolderPath` (otherwise DST collides on S14!).
@@ -930,11 +930,12 @@ export async function POST(req: Request) {
       //    preserve `existing` (`spck_uploads`) 100% intact (only bumping `draftSeq`), whether
       //    `body.localFolderPath` was omitted (`undefined`) OR explicit `""` (real UI payload)!
       //    Note: `!prevRawFolderPath` preserves B4 explicit folder clearing (`non-empty -> ""`).
-      // 3. [S13-shared] If a later session (e.g. S14) ALREADY exists and this earlier/middle
-      //    session save omits `localFolderPath` (e.g. first-time S13 comment-only save inheriting
-      //    Stage12 forward from S12) OR keeps its own earlier folder unchanged while `spck_uploads`
-      //    holds a different later-session folder (Stage14), preserve `spck_uploads` 100% intact
-      //    (while STILL allowing explicit folder reassignment like [B3] S12 -> Q_S12!).
+      // 3. [S13-shared + P2-2] If a later session (e.g. S14) ALREADY exists and this earlier/middle
+      //    session save does NOT change its own `localFolderPath` (including when S13 & S14 share
+      //    the SAME `localFolderPath` with different `youtubeUrls`/`relatedLinks`/`attachments`/
+      //    `screenshots`/`thumbnailPath`, and the UI re-sends S13's resource fields while editing
+      //    S13's comment/tags), preserve `spck_uploads` 100% intact (only bumping `draftSeq`),
+      //    while STILL honoring explicit folder changes like [B3] (S12 -> Q_S12) and B4 clears!
       const isUnchangedEmptySessionWithExistingShared = Boolean(
         (hasExistingSession || hasLaterSession) &&
           !prevRawFolderPath &&
@@ -942,15 +943,12 @@ export async function POST(req: Request) {
           existing &&
           (Boolean(existing.localFolderPath) || hasLaterSession)
       );
-      const existingSharedFolderKey = normalizeSpckFolderKey(
-        existing?.localFolderPath
-      );
+      const folderChangedForSession =
+        body.localFolderPath !== undefined && folderKey !== prevFolderKey;
       const isEarlierSessionWithoutExplicitFolderChange = Boolean(
         hasLaterSession &&
           existing &&
-          (body.localFolderPath === undefined ||
-            (folderKey === prevFolderKey &&
-              (!existingSharedFolderKey || folderKey !== existingSharedFolderKey)))
+          (body.localFolderPath === undefined || !folderChangedForSession)
       );
 
       if (

@@ -1219,7 +1219,17 @@ async function run() {
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
                   operationName: 'UpdateStudentWork',
-                  variables: { title, comment, relativeUrls },
+                  variables: {
+                    payload: {
+                      id: 'LMS_WORK_TUAN_13',
+                      payload: {
+                        classId: ${JSON.stringify(classId)},
+                        classSessionNumber: 13,
+                        studentId: 'JSB_TUAN',
+                        latestData: { title, comment, relativeUrls },
+                      },
+                    },
+                  },
                 }),
               });
             };
@@ -1233,25 +1243,33 @@ async function run() {
         req.on("data", (c) => (raw += c));
         req.on("end", () => {
           const parsed = JSON.parse(raw);
-          const vars = parsed.variables || {};
-          lastSavedVars = vars;
+          const outerPayload = parsed.variables?.payload || {};
+          const innerPayload = outerPayload.payload || {};
+          const ld = innerPayload.latestData || {};
+          lastSavedVars = {
+            ...ld,
+            payload: outerPayload,
+          };
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
               data: {
                 studentWorks: {
                   update: {
-                    id: "LMS_WORK_TUAN_13",
+                    id: outerPayload.id || "LMS_WORK_TUAN_13",
+                    classId: innerPayload.classId,
+                    studentId: innerPayload.studentId,
+                    classSessionNumber: innerPayload.classSessionNumber,
                     latestData: {
-                      title: vars.title,
-                      comment: vars.comment,
+                      title: ld.title,
+                      comment: ld.comment,
                       thumbnail: {
                         url: uploadedNewThumbUrl,
                         byteSha256: newThumbSha,
                       },
                       attachments: [],
                       screenshots: [],
-                      relativeUrls: vars.relativeUrls,
+                      relativeUrls: ld.relativeUrls,
                     },
                   },
                 },

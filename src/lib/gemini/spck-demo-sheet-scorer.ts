@@ -92,14 +92,15 @@ export interface DemoSheetAiSkipReasons {
   noEvidenceCount: number;
   parseErrorCount: number;
   aiErrorCount: number;
+  ownershipDriftCount?: number;
 }
 
 export interface DemoSheetSkippedStudentDetail {
   studentId: string;
   fullName: string;
   tabName: string;
-  reason: "NO_PROJECT_EVIDENCE" | "PARSE_ERROR" | "AI_ERROR";
-  /** Strictly non-secret, non-PII error summary from summarizeSafeGeminiErrorForLog when reason === "AI_ERROR" */
+  reason: "NO_PROJECT_EVIDENCE" | "PARSE_ERROR" | "AI_ERROR" | "OWNERSHIP_DRIFT";
+  /** Strictly non-secret, non-PII error summary from summarizeSafeGeminiErrorForLog or drift tag */
   errorSummary?: string;
 }
 
@@ -1284,6 +1285,29 @@ export function isDemoSheetOwnershipReadError(
   );
 }
 
+export class DemoSheetOwnershipDriftError extends Error {
+  readonly isOwnershipDriftError = true;
+  readonly driftedStudentIds: string[];
+
+  constructor(message: string, driftedStudentIds: string[]) {
+    super(message);
+    this.name = "DemoSheetOwnershipDriftError";
+    this.driftedStudentIds = driftedStudentIds;
+  }
+}
+
+export function isDemoSheetOwnershipDriftError(
+  err: unknown
+): err is DemoSheetOwnershipDriftError {
+  if (!err || typeof err !== "object") return false;
+  return (
+    err instanceof DemoSheetOwnershipDriftError ||
+    (err as any).isOwnershipDriftError === true ||
+    (err as any).name === "DemoSheetOwnershipDriftError" ||
+    /\[Ownership Drift\]/i.test(String((err as any).message || ""))
+  );
+}
+
 function isTransientSqliteLockError(err: unknown): boolean {
   const code = String((err as any)?.code || "");
   const msg = String((err as any)?.message || err || "");
@@ -1292,7 +1316,7 @@ function isTransientSqliteLockError(err: unknown): boolean {
   );
 }
 
-async function readDemoOwnershipSourceWithRetry<T>(params: {
+export async function readDemoOwnershipSourceWithRetry<T>(params: {
   sourceLabel: string;
   reader: () => T;
   checkAborted: () => boolean;
@@ -1336,6 +1360,207 @@ async function readDemoOwnershipSourceWithRetry<T>(params: {
     maxAttempts,
     "exhausted"
   );
+}
+
+export interface DemoSessionMetaBinding extends DemoSessionFolderBinding {
+  draftVersion?: number;
+  updatedAt?: string | null;
+}
+
+export interface DemoClassOwnershipSnapshot {
+  dbRows: ReturnType<typeof spckUploadRepo.findByClass>;
+  dbByStudentId: Map<string, ReturnType<typeof spckUploadRepo.findByClass>[number]>;
+  allClassDbStudents: ReturnType<typeof studentRepo.findByClass>;
+  sessionFolderBindings: DemoSessionFolderBinding[];
+  sessionMetaBindings: DemoSessionMetaBinding[];
+  contestedFolderKeys: Set<string>;
+  studentFolderMap: Map<string, string | null>;
+  allClassSubdirKeys: Set<string>;
+  validatedAssignedDirByStudent: Map<string, { safePath: string; key: string } | null>;
+  signatureByStudentId: Map<string, string>;
+}
+
+export async function loadDemoOwnershipSnapshot(params: {
+  classId: string;
+  studentTabs: Array<{ studentId: string; fullName: string; tabName?: string }>;
+  localClassFolderPath?: string;
+  checkAborted: () => boolean;
+  retryOptions?: DemoSheetRetryOptions;
+}): Promise<DemoClassOwnershipSnapshot> {
+  const normalizedClassId = String(params.classId || "").trim().toUpperCase();
+  const dbRows = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "bảng phân thư mục chung SPCK (spck_uploads)",
+    reader: () => spckUploadRepo.findByClass(normalizedClassId),
+    checkAborted: params.checkAborted,
+    retryOptions: params.retryOptions,
+  });
+  const dbByStudentId = new Map(dbRows.map((r) => [r.studentId, r]));
+  const allClassDbStudents = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "danh sách học viên lớp (students)",
+    reader: () => studentRepo.findByClass(normalizedClassId, false),
+    checkAborted: params.checkAborted,
+    retryOptions: params.retryOptions,
+  });
+  const sessionFolderBindings = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "bảng phân thư mục SPCK theo buổi",
+    reader: () =>
+      getDb()
+        .prepare(
+          `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
+           FROM spck_session_submissions
+           WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+        )
+        .all(normalizedClassId) as DemoSessionFolderBinding[],
+    checkAborted: params.checkAborted,
+    retryOptions: params.retryOptions,
+  });
+  const sessionMetaBindings = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "phiên bản phân thư mục SPCK theo buổi",
+    reader: () =>
+      getDb()
+        .prepare(
+          `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher, draftVersion, updatedAt
+           FROM spck_session_submissions
+           WHERE classId = ?
+           ORDER BY studentId ASC, sessionNumber ASC`
+        )
+        .all(normalizedClassId) as DemoSessionMetaBinding[],
+    checkAborted: params.checkAborted,
+    retryOptions: params.retryOptions,
+  });
+
+  const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(
+    dbRows,
+    sessionFolderBindings
+  );
+  const studentFolderMap = buildClassDemoStudentFolderMap({
+    studentTabs: params.studentTabs,
+    allClassStudents: allClassDbStudents,
+    dbRecords: dbRows,
+    sessionFolderBindings,
+    localClassFolderPath: params.localClassFolderPath,
+  });
+  const allClassSubdirKeys = collectClassSubdirectoryKeys(params.localClassFolderPath);
+  const validatedAssignedDirByStudent = new Map<string, { safePath: string; key: string } | null>();
+  for (const [stuId, assignedPath] of studentFolderMap.entries()) {
+    validatedAssignedDirByStudent.set(
+      stuId,
+      assignedPath ? resolveValidatedLocalDirectory(assignedPath) : null
+    );
+  }
+
+  // Precompute validated folder keys claimed by every student across `spck_uploads` + `spck_session_submissions`
+  // so per-student ownership signatures also capture cross-student reassignment and nested child folder claims.
+  const folderKeyOwners: Array<{ studentId: string; key: string }> = [];
+  for (const row of dbRows) {
+    if (!row?.studentId) continue;
+    const validated = resolveValidatedLocalDirectory(row.localFolderPath);
+    if (validated) {
+      folderKeyOwners.push({ studentId: row.studentId, key: validated.key });
+    }
+  }
+  for (const sRow of sessionFolderBindings) {
+    if (!sRow?.studentId) continue;
+    const validated = resolveValidatedLocalDirectory(sRow.localFolderPath);
+    if (validated) {
+      folderKeyOwners.push({ studentId: sRow.studentId, key: validated.key });
+    }
+  }
+
+  const sessionMetaByStudent = new Map<string, DemoSessionMetaBinding[]>();
+  for (const row of sessionMetaBindings) {
+    if (!row?.studentId) continue;
+    let list = sessionMetaByStudent.get(row.studentId);
+    if (!list) {
+      list = [];
+      sessionMetaByStudent.set(row.studentId, list);
+    }
+    list.push(row);
+  }
+
+  const signatureByStudentId = new Map<string, string>();
+  const allTargetStudentIds = new Set<string>();
+  for (const stu of params.studentTabs) {
+    if (stu?.studentId) allTargetStudentIds.add(stu.studentId);
+  }
+  for (const stuId of allTargetStudentIds) {
+    const assignedKey = validatedAssignedDirByStudent.get(stuId)?.key || "";
+    const dbRec = dbByStudentId.get(stuId);
+    const dbFolderValidated = resolveValidatedLocalDirectory(dbRec?.localFolderPath);
+    const dbFolderSig = dbFolderValidated?.key || String(dbRec?.localFolderPath || "").trim();
+    const stuSessions = (sessionMetaByStudent.get(stuId) || []).map((s) => {
+      const sValidated = resolveValidatedLocalDirectory(s.localFolderPath);
+      return [
+        Number(s.sessionNumber || 0),
+        sValidated?.key || String(s.localFolderPath || "").trim(),
+        Number(s.isConfirmedByTeacher || 0),
+        Number(s.draftVersion || 0),
+        String(s.updatedAt || ""),
+      ];
+    });
+    const otherOverlapOwners = assignedKey
+      ? Array.from(
+          new Set(
+            folderKeyOwners
+              .filter(
+                (item) =>
+                  item.studentId !== stuId &&
+                  (item.key === assignedKey || isDirKeyStrictAncestorOf(assignedKey, item.key))
+              )
+              .map((item) => `${item.studentId}::${item.key}`)
+          )
+        ).sort()
+      : [];
+    const sigPayload = {
+      assignedKey,
+      isContested: Boolean(assignedKey && contestedFolderKeys.has(assignedKey)),
+      dbFolderSig,
+      dbConfirmed: Number(dbRec?.isConfirmedByTeacher || 0),
+      dbDraftSeq: Number(dbRec?.draftSeq || 0),
+      dbThumb: String(dbRec?.thumbnailPath || ""),
+      dbAttachments: String(dbRec?.attachmentsJson || "[]"),
+      dbScreenshots: String(dbRec?.screenshotsJson || "[]"),
+      dbYoutube: String(dbRec?.youtubeUrlsJson || "[]"),
+      dbLinks: String(dbRec?.relatedLinksJson || "[]"),
+      stuSessions,
+      otherOverlapOwners,
+    };
+    signatureByStudentId.set(stuId, JSON.stringify(sigPayload));
+  }
+
+  return {
+    dbRows,
+    dbByStudentId,
+    allClassDbStudents,
+    sessionFolderBindings,
+    sessionMetaBindings,
+    contestedFolderKeys,
+    studentFolderMap,
+    allClassSubdirKeys,
+    validatedAssignedDirByStudent,
+    signatureByStudentId,
+  };
+}
+
+export function hasStudentOwnershipDrifted(
+  studentId: string,
+  expectedSnapshot: DemoClassOwnershipSnapshot,
+  freshSnapshot: DemoClassOwnershipSnapshot
+): boolean {
+  const expectedSig = expectedSnapshot.signatureByStudentId.get(studentId) ?? "";
+  const freshSig = freshSnapshot.signatureByStudentId.get(studentId) ?? "";
+  if (expectedSig !== freshSig) {
+    return true;
+  }
+  const expectedKey = expectedSnapshot.validatedAssignedDirByStudent.get(studentId)?.key || "";
+  const freshKey = freshSnapshot.validatedAssignedDirByStudent.get(studentId)?.key || "";
+  if (expectedKey !== freshKey) {
+    return true;
+  }
+  if (expectedKey && freshSnapshot.contestedFolderKeys.has(expectedKey)) {
+    return true;
+  }
+  return false;
 }
 
 export function stripLeadingAiSuggestionLabel(rawNote: string): string {
@@ -1414,6 +1639,8 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
   skippedStudents: DemoSheetSkippedStudentDetail[];
   recoveredInSecondPassCount: number;
   textOnlyFallbackCount: number;
+  ownershipDriftStudentIds: string[];
+  initialOwnershipSnapshot: DemoClassOwnershipSnapshot;
 }> {
   const normalizedClassId = String(params.classId || "").trim().toUpperCase();
   const structure = extractDemoTemplateRubricStructure(params.templateBuffer);
@@ -1423,24 +1650,19 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     (process as any)?.__mindxQueueStopped === true ||
     Boolean(params._testRetryOptions?.shouldAbort?.());
 
-  const dbRows = await readDemoOwnershipSourceWithRetry({
-    sourceLabel: "bảng phân thư mục chung SPCK (spck_uploads)",
-    reader: () => spckUploadRepo.findByClass(normalizedClassId),
+  const initialSnapshot = await loadDemoOwnershipSnapshot({
+    classId: normalizedClassId,
+    studentTabs: params.studentTabs,
+    localClassFolderPath: params.localClassFolderPath,
     checkAborted,
     retryOptions: params._testRetryOptions,
   });
-  const dbByStudentId = new Map(dbRows.map((r) => [r.studentId, r]));
-  const allClassDbStudents = await readDemoOwnershipSourceWithRetry({
-    sourceLabel: "danh sách học viên lớp (students)",
-    reader: () => studentRepo.findByClass(normalizedClassId, false),
-    checkAborted,
-    retryOptions: params._testRetryOptions,
-  });
+
   const peerNameSet = new Set<string>();
   for (const s of params.studentTabs) {
     if (s.fullName && s.fullName.trim()) peerNameSet.add(s.fullName.trim());
   }
-  for (const s of allClassDbStudents) {
+  for (const s of initialSnapshot.allClassDbStudents) {
     if (s.fullName && s.fullName.trim()) peerNameSet.add(s.fullName.trim());
   }
   const peerNames = Array.from(peerNameSet);
@@ -1452,11 +1674,35 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     noEvidenceCount: 0,
     parseErrorCount: 0,
     aiErrorCount: 0,
+    ownershipDriftCount: 0,
   };
   const skippedStudents: DemoSheetSkippedStudentDetail[] = [];
+  const ownershipDriftStudentIds = new Set<string>();
   let recoveredInSecondPassCount = 0;
   let textOnlyFallbackCount = 0;
   let liveGeminiCallCount = 0;
+
+  const recordStudentOwnershipDrift = (
+    stu: { studentId: string; fullName: string; tabName: string },
+    driftStage: string
+  ) => {
+    ownershipDriftStudentIds.add(stu.studentId);
+    skippedCount += 1;
+    skipReasons.ownershipDriftCount = (skipReasons.ownershipDriftCount || 0) + 1;
+    skippedStudents.push({
+      studentId: stu.studentId,
+      fullName: stu.fullName,
+      tabName: stu.tabName,
+      reason: "OWNERSHIP_DRIFT",
+      errorSummary: driftStage,
+    });
+    byTabName[stu.tabName] = buildDefaultAnnotationsResult(
+      stu.studentId,
+      structure,
+      "OWNERSHIP_DRIFT",
+      "Phân công thư mục/dữ liệu SPCK đã thay đổi trong lúc chấm — đã hủy kết quả cũ, vui lòng tải lại và chạy lại."
+    );
+  };
 
   const interStudentDelayMs =
     params._testRetryOptions?.interStudentDelayMs ??
@@ -1474,6 +1720,7 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     imageParts: Array<{ inlineData: { data: string; mimeType: string } }>;
     hasCodeOrLinkEvidence: boolean;
     pass1ErrorSummary: string;
+    expectedSnapshot: DemoClassOwnershipSnapshot;
   }
   const transientRetryQueue: QueuedTransientStudent[] = [];
 
@@ -1646,40 +1893,6 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
-  const sessionFolderBindings = await readDemoOwnershipSourceWithRetry({
-    sourceLabel: "bảng phân thư mục SPCK theo buổi",
-    reader: () =>
-      getDb()
-        .prepare(
-          `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
-           FROM spck_session_submissions
-           WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
-        )
-        .all(normalizedClassId) as DemoSessionFolderBinding[],
-    checkAborted,
-    retryOptions: params._testRetryOptions,
-  });
-
-  const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(
-    dbRows,
-    sessionFolderBindings
-  );
-  const studentFolderMap = buildClassDemoStudentFolderMap({
-    studentTabs: params.studentTabs,
-    allClassStudents: allClassDbStudents,
-    dbRecords: dbRows,
-    sessionFolderBindings,
-    localClassFolderPath: params.localClassFolderPath,
-  });
-  const allClassSubdirKeys = collectClassSubdirectoryKeys(params.localClassFolderPath);
-  const validatedAssignedDirByStudent = new Map<string, { safePath: string; key: string } | null>();
-  for (const [stuId, assignedPath] of studentFolderMap.entries()) {
-    validatedAssignedDirByStudent.set(
-      stuId,
-      assignedPath ? resolveValidatedLocalDirectory(assignedPath) : null
-    );
-  }
-
   for (let idx = 0; idx < params.studentTabs.length; idx++) {
     if (checkAborted()) {
       throw new Error(
@@ -1688,6 +1901,37 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     }
     const stu = params.studentTabs[idx];
     const anonymousToken = `STUDENT_${String(idx + 1).padStart(2, "0")}`;
+
+    // Checkpoint 1 (P1-4): Re-read fresh ownership BEFORE scanning/reading files on disk for this student.
+    // On idx === 0, `initialSnapshot` was just read with 0 intervening awaits.
+    const preReadSnapshot =
+      idx === 0
+        ? initialSnapshot
+        : await loadDemoOwnershipSnapshot({
+            classId: normalizedClassId,
+            studentTabs: params.studentTabs,
+            localClassFolderPath: params.localClassFolderPath,
+            checkAborted,
+            retryOptions: params._testRetryOptions,
+          });
+    if (
+      idx > 0 &&
+      hasStudentOwnershipDrifted(stu.studentId, initialSnapshot, preReadSnapshot)
+    ) {
+      recordStudentOwnershipDrift(stu, "ownership_changed_before_disk_read");
+      continue;
+    }
+
+    const {
+      dbRows,
+      dbByStudentId,
+      sessionFolderBindings,
+      contestedFolderKeys,
+      studentFolderMap,
+      allClassSubdirKeys,
+      validatedAssignedDirByStudent,
+    } = preReadSnapshot;
+
     const dbRec = dbByStudentId.get(stu.studentId);
     const folderPath = studentFolderMap.get(stu.studentId) ?? null;
     const validatedAssignedDir =
@@ -2135,6 +2379,24 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       if (liveGeminiCallCount > 0 && interStudentDelayMs > 0) {
         await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
       }
+
+      // Checkpoint 2 (P1-4): Re-verify ownership immediately BEFORE invoking AI
+      // (catches any drift during disk read or inter-student delay).
+      const preAiSnapshot = await loadDemoOwnershipSnapshot({
+        classId: normalizedClassId,
+        studentTabs: params.studentTabs,
+        localClassFolderPath: params.localClassFolderPath,
+        checkAborted,
+        retryOptions: params._testRetryOptions,
+      });
+      if (
+        hasStudentOwnershipDrifted(stu.studentId, preReadSnapshot, preAiSnapshot) ||
+        hasStudentOwnershipDrifted(stu.studentId, initialSnapshot, preAiSnapshot)
+      ) {
+        recordStudentOwnershipDrift(stu, "ownership_changed_before_ai_call");
+        continue;
+      }
+
       liveGeminiCallCount += 1;
 
       const pass1RetryConfig: GeminiRetryOptions = {
@@ -2145,7 +2407,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         label: `demo-scorer:${normalizedClassId}/${anonymousToken}`,
       };
 
-      byTabName[stu.tabName] = await invokeStudentDemoPreScore({
+      const pass1AiResult = await invokeStudentDemoPreScore({
         stu,
         anonymousToken,
         promptSections,
@@ -2156,9 +2418,30 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         imageParts,
         retryConfig: pass1RetryConfig,
       });
+
+      // Checkpoint 3a (P1-4): Re-verify ownership immediately AFTER Pass 1 AI response.
+      // If ownership changed while AI was running, discard the stale AI result cleanly!
+      const postAiSnapshot = await loadDemoOwnershipSnapshot({
+        classId: normalizedClassId,
+        studentTabs: params.studentTabs,
+        localClassFolderPath: params.localClassFolderPath,
+        checkAborted,
+        retryOptions: params._testRetryOptions,
+      });
+      if (
+        hasStudentOwnershipDrifted(stu.studentId, preAiSnapshot, postAiSnapshot) ||
+        hasStudentOwnershipDrifted(stu.studentId, initialSnapshot, postAiSnapshot)
+      ) {
+        recordStudentOwnershipDrift(stu, "ownership_changed_during_ai_pass1");
+        continue;
+      }
+
+      byTabName[stu.tabName] = pass1AiResult;
       preScoredCount += 1;
     } catch (err) {
       if (
+        isDemoSheetOwnershipReadError(err) ||
+        isDemoSheetOwnershipDriftError(err) ||
         checkAborted() ||
         /dừng khẩn cấp|đã dừng tác vụ/i.test(err instanceof Error ? err.message : String(err))
       ) {
@@ -2184,6 +2467,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
           imageParts,
           hasCodeOrLinkEvidence,
           pass1ErrorSummary: safeErrSummary,
+          expectedSnapshot: preReadSnapshot,
         });
       } else {
         console.warn(
@@ -2290,6 +2574,23 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       if (pass2GeminiCallCount > 0 && interStudentDelayMs > 0) {
         await sleepAbortable(interStudentDelayMs, params._testRetryOptions?.shouldAbort);
       }
+
+      // Checkpoint 3b (P1-4): Re-verify ownership BEFORE re-invoking AI in Pass 2 recovery.
+      const prePass2Snapshot = await loadDemoOwnershipSnapshot({
+        classId: normalizedClassId,
+        studentTabs: params.studentTabs,
+        localClassFolderPath: params.localClassFolderPath,
+        checkAborted,
+        retryOptions: params._testRetryOptions,
+      });
+      if (
+        hasStudentOwnershipDrifted(item.stu.studentId, item.expectedSnapshot, prePass2Snapshot) ||
+        hasStudentOwnershipDrifted(item.stu.studentId, initialSnapshot, prePass2Snapshot)
+      ) {
+        recordStudentOwnershipDrift(item.stu, "ownership_changed_before_ai_pass2");
+        continue;
+      }
+
       pass2GeminiCallCount += 1;
 
       const pass2RetryConfig: GeminiRetryOptions = {
@@ -2302,7 +2603,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
       };
 
       try {
-        byTabName[item.stu.tabName] = await invokeStudentDemoPreScore({
+        const pass2AiResult = await invokeStudentDemoPreScore({
           stu: item.stu,
           anonymousToken: item.anonymousToken,
           promptSections: item.promptSections,
@@ -2313,6 +2614,24 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
           imageParts: recoveryImg.parts,
           retryConfig: pass2RetryConfig,
         });
+
+        // Checkpoint 3c (P1-4): Re-verify ownership immediately AFTER Pass 2 AI response.
+        const postPass2Snapshot = await loadDemoOwnershipSnapshot({
+          classId: normalizedClassId,
+          studentTabs: params.studentTabs,
+          localClassFolderPath: params.localClassFolderPath,
+          checkAborted,
+          retryOptions: params._testRetryOptions,
+        });
+        if (
+          hasStudentOwnershipDrifted(item.stu.studentId, prePass2Snapshot, postPass2Snapshot) ||
+          hasStudentOwnershipDrifted(item.stu.studentId, initialSnapshot, postPass2Snapshot)
+        ) {
+          recordStudentOwnershipDrift(item.stu, "ownership_changed_during_ai_pass2");
+          continue;
+        }
+
+        byTabName[item.stu.tabName] = pass2AiResult;
         preScoredCount += 1;
         recoveredInSecondPassCount += 1;
         if (recoveryImg.droppedHeavyImages && recoveryImg.parts.length === 0) {
@@ -2320,6 +2639,8 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
         }
       } catch (err2) {
         if (
+          isDemoSheetOwnershipReadError(err2) ||
+          isDemoSheetOwnershipDriftError(err2) ||
           checkAborted() ||
           /dừng khẩn cấp|đã dừng tác vụ/i.test(err2 instanceof Error ? err2.message : String(err2))
         ) {
@@ -2353,6 +2674,33 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
     }
   }
 
+  // Final reconciliation pass (P1-4): if an earlier student's ownership drifted AFTER their own turn
+  // (e.g., stuA was scored at idx=0 and reassigned while stuB was scored at idx=1), invalidate stuA's
+  // stale result right here so even direct callers of `generateDemoSheetAiPreScoresForClass` never receive
+  // stale AI scores alongside `ownershipDriftStudentIds`.
+  if (params.studentTabs.length > 1 && preScoredCount > 0) {
+    const finalSnapshot = await loadDemoOwnershipSnapshot({
+      classId: normalizedClassId,
+      studentTabs: params.studentTabs,
+      localClassFolderPath: params.localClassFolderPath,
+      checkAborted,
+      retryOptions: params._testRetryOptions,
+    });
+    for (const stu of params.studentTabs) {
+      if (ownershipDriftStudentIds.has(stu.studentId)) continue;
+      if (hasStudentOwnershipDrifted(stu.studentId, initialSnapshot, finalSnapshot)) {
+        const prevEntry = byTabName[stu.tabName];
+        const wasAlreadyScored = Boolean(prevEntry && !prevEntry.skippedReason);
+        if (wasAlreadyScored) {
+          preScoredCount = Math.max(0, preScoredCount - 1);
+          recordStudentOwnershipDrift(stu, "ownership_changed_after_student_scored");
+        } else {
+          ownershipDriftStudentIds.add(stu.studentId);
+        }
+      }
+    }
+  }
+
   return {
     byTabName,
     preScoredCount,
@@ -2361,5 +2709,7 @@ TRẢ VỀ DUY NHẤT JSON HỢP LỆ THEO ĐỊNH DẠNG:
     skippedStudents,
     recoveredInSecondPassCount,
     textOnlyFallbackCount,
+    ownershipDriftStudentIds: Array.from(ownershipDriftStudentIds),
+    initialOwnershipSnapshot: initialSnapshot,
   };
 }

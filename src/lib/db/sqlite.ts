@@ -3791,9 +3791,11 @@ export const spckUploadRepo = {
       const hasAnyApprovedSessionRow = Object.values(sessionRowsMap).some(
         (r) =>
           r &&
-          (r.draftStatus === "APPROVED" ||
+          (Boolean(r.lastVerifiedAt) ||
+            r.draftStatus === "APPROVED" ||
             r.draftStatus === "SAVING" ||
-            r.draftStatus === "VERIFIED")
+            r.draftStatus === "VERIFIED" ||
+            r.draftStatus === "PENDING_VERIFICATION")
       );
 
       if (hasAnyApprovedSessionRow) {
@@ -3879,13 +3881,16 @@ export const spckUploadRepo = {
             Boolean(params.syncSessionNumber) && slotNum === params.syncSessionNumber;
           const allowForceTarget =
             isTargetSlot && params.forceSyncTargetSession === true;
+          // [P1-7 Ca 2] Unconditionally protect BOTH SAVING and PENDING_VERIFICATION even when
+          // allowForceTarget === true so an in-flight / unverified LMS submission's thumbnail or
+          // draftVersion is NEVER mutated behind its submitted hash!
           if (
             sessRow.draftStatus === "SAVING" ||
+            sessRow.draftStatus === "PENDING_VERIFICATION" ||
             (!allowForceTarget &&
               (sessRow.lastVerifiedAt ||
                 sessRow.draftStatus === "APPROVED" ||
-                sessRow.draftStatus === "VERIFIED" ||
-                sessRow.draftStatus === "PENDING_VERIFICATION"))
+                sessRow.draftStatus === "VERIFIED"))
           ) {
             continue;
           }

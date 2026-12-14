@@ -20,10 +20,16 @@ import {
   summarizeSafeGeminiErrorForLog,
 } from "../gemini/client";
 import {
+  DemoSheetOwnershipDriftError,
   DemoSheetOwnershipReadError,
   extractDemoTemplateRubricStructure,
   generateDemoSheetAiPreScoresForClass,
+  hasStudentOwnershipDrifted,
+  isDemoSheetOwnershipDriftError,
   isDemoSheetOwnershipReadError,
+  loadDemoOwnershipSnapshot,
+  readDemoOwnershipSourceWithRetry,
+  type DemoClassOwnershipSnapshot,
   type DemoSheetAiScorerOverride,
   type DemoSheetAiSkipReasons,
   type DemoSheetRetryOptions,
@@ -146,6 +152,9 @@ export function formatDemoSheetSkippedStudentLabel(
   if (item.reason === "PARSE_ERROR") {
     return `${name} (tệp dự án lỗi đọc tự động)`;
   }
+  if (item.reason === "OWNERSHIP_DRIFT") {
+    return `${name} (thư mục/dữ liệu SPCK thay đổi trong lúc chấm — cần tải lại)`;
+  }
   return `${name} (${item.errorSummary || "lỗi gọi AI"})`;
 }
 
@@ -264,29 +273,10 @@ export function resolveSession14DemoDate(classId: string): {
   };
 }
 
-/**
- * Builds unique, valid Excel/Google Sheets worksheet tab names (<= 31 chars, no []:*?/\)
- * for the class's student roster.
- */
-export function buildStudentTabsForClass(classId: string): DemoSheetStudentTab[] {
-  const normalizedClassId = String(classId || "").trim().toUpperCase();
-  let activeStudents: ReturnType<typeof studentRepo.findByClass>;
-  let spckRows: ReturnType<typeof spckUploadRepo.findByClass>;
-  try {
-    activeStudents = studentRepo.findByClass(normalizedClassId, false);
-    spckRows = spckUploadRepo.findByClass(normalizedClassId);
-  } catch (err: any) {
-    const rawErrSummary = String(err?.message || err || "SQLite read failed")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 220);
-    throw new DemoSheetOwnershipReadError(
-      `[Ownership Read Error] Không thể đọc danh sách học viên / thư mục SPCK từ SQLite (${rawErrSummary}). Đã dừng tạo bảng Demo để tránh sai lệch học viên/thư mục.`,
-      1,
-      rawErrSummary
-    );
-  }
-
+function mapStudentRowsToDemoTabs(
+  activeStudents: ReturnType<typeof studentRepo.findByClass>,
+  spckRows: ReturnType<typeof spckUploadRepo.findByClass>
+): DemoSheetStudentTab[] {
   const studentList: Array<{ studentId: string; fullName: string }> = [];
   const seenIds = new Set<string>();
 
@@ -322,6 +312,63 @@ export function buildStudentTabsForClass(classId: string): DemoSheetStudentTab[]
       tabName: candidate,
     };
   });
+}
+
+/**
+ * Builds unique, valid Excel/Google Sheets worksheet tab names (<= 31 chars, no []:*?/\)
+ * for the class's student roster.
+ */
+export function buildStudentTabsForClass(classId: string): DemoSheetStudentTab[] {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  let activeStudents: ReturnType<typeof studentRepo.findByClass>;
+  let spckRows: ReturnType<typeof spckUploadRepo.findByClass>;
+  try {
+    activeStudents = studentRepo.findByClass(normalizedClassId, false);
+    spckRows = spckUploadRepo.findByClass(normalizedClassId);
+  } catch (err: any) {
+    const rawErrSummary = String(err?.message || err || "SQLite read failed")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 220);
+    throw new DemoSheetOwnershipReadError(
+      `[Ownership Read Error] Không thể đọc danh sách học viên / thư mục SPCK từ SQLite (${rawErrSummary}). Đã dừng tạo bảng Demo để tránh sai lệch học viên/thư mục.`,
+      1,
+      rawErrSummary
+    );
+  }
+  return mapStudentRowsToDemoTabs(activeStudents, spckRows);
+}
+
+/**
+ * Async variant of `buildStudentTabsForClass` with bounded 3-attempt retry on transient
+ * SQLite lock errors (`SQLITE_BUSY` / `SQLITE_LOCKED`), failing closed with
+ * `DemoSheetOwnershipReadError` if reads still fail.
+ */
+export async function buildStudentTabsForClassWithRetry(
+  classId: string,
+  options?: {
+    checkAborted?: () => boolean;
+    retryOptions?: DemoSheetRetryOptions;
+  }
+): Promise<DemoSheetStudentTab[]> {
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
+  const checkAborted =
+    options?.checkAborted ??
+    (() =>
+      isDemoSheetStopped() || Boolean(options?.retryOptions?.shouldAbort?.()));
+  const activeStudents = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "danh sách học viên lớp (students)",
+    reader: () => studentRepo.findByClass(normalizedClassId, false),
+    checkAborted,
+    retryOptions: options?.retryOptions,
+  });
+  const spckRows = await readDemoOwnershipSourceWithRetry({
+    sourceLabel: "bảng phân thư mục chung SPCK (spck_uploads)",
+    reader: () => spckUploadRepo.findByClass(normalizedClassId),
+    checkAborted,
+    retryOptions: options?.retryOptions,
+  });
+  return mapStudentRowsToDemoTabs(activeStudents, spckRows);
 }
 
 /**
@@ -2852,7 +2899,31 @@ export async function createAndUploadClassDemoSheetToDrive(
   const demoDate = (options.customDemoDate || "").trim() || resolvedDates.demoDate;
   const evalDate = (options.customEvalDate || "").trim() || resolvedDates.evalDate;
 
-  const studentTabs = buildStudentTabsForClass(normalizedClassId);
+  const checkDemoSheetAborted = () =>
+    isDemoSheetStopped() || Boolean(options._testRetryOptions?.shouldAbort?.());
+
+  let studentTabs: DemoSheetStudentTab[];
+  try {
+    studentTabs = await buildStudentTabsForClassWithRetry(normalizedClassId, {
+      checkAborted: checkDemoSheetAborted,
+      retryOptions: options._testRetryOptions,
+    });
+  } catch (tabErr) {
+    if (isDemoSheetOwnershipReadError(tabErr)) {
+      try {
+        jobLogRepo.add({
+          jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+          jobType: "SPCK_DEMO_SHEET",
+          classId: normalizedClassId,
+          level: "ERROR",
+          message: tabErr.message,
+        });
+      } catch {
+        // Preserve DemoSheetOwnershipReadError even if SQLite log insert is also locked
+      }
+    }
+    throw tabErr;
+  }
   if (studentTabs.length === 0) {
     throw new Error(
       `Lớp ${normalizedClassId} chưa có danh sách học viên trong CSDL. Vui lòng đồng bộ lớp hoặc quét thư mục SPCK trước.`
@@ -2913,9 +2984,80 @@ export async function createAndUploadClassDemoSheetToDrive(
     skippedStudents: DemoSheetSkippedStudentDetail[];
     recoveredInSecondPassCount: number;
     textOnlyFallbackCount: number;
+    ownershipDriftStudentIds: string[];
+    initialOwnershipSnapshot: DemoClassOwnershipSnapshot;
   } | null = null;
   let aiTopLevelFailed = false;
   let aiTopLevelErrorSummary = "";
+
+  const assertNoDemoOwnershipDriftBeforeExport = async (
+    result: NonNullable<typeof aiAnnotationsResult>
+  ): Promise<void> => {
+    const driftedIds = new Set<string>(result.ownershipDriftStudentIds || []);
+    if (result.initialOwnershipSnapshot) {
+      let preExportSnapshot: DemoClassOwnershipSnapshot;
+      try {
+        preExportSnapshot = await loadDemoOwnershipSnapshot({
+          classId: normalizedClassId,
+          studentTabs,
+          localClassFolderPath: options.localClassFolderPath,
+          checkAborted: checkDemoSheetAborted,
+          retryOptions: options._testRetryOptions,
+        });
+      } catch (readErr) {
+        if (isDemoSheetOwnershipReadError(readErr)) {
+          try {
+            jobLogRepo.add({
+              jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+              jobType: "SPCK_DEMO_SHEET",
+              classId: normalizedClassId,
+              level: "ERROR",
+              message: readErr.message,
+            });
+          } catch {
+            // Preserve DemoSheetOwnershipReadError even if SQLite log insert is locked
+          }
+        }
+        throw readErr;
+      }
+      for (const tab of studentTabs) {
+        if (
+          hasStudentOwnershipDrifted(
+            tab.studentId,
+            result.initialOwnershipSnapshot,
+            preExportSnapshot
+          )
+        ) {
+          driftedIds.add(tab.studentId);
+        }
+      }
+    }
+    if (driftedIds.size > 0) {
+      const driftedList = Array.from(driftedIds);
+      const driftedNames = driftedList
+        .map((id) => {
+          const matchedTab = studentTabs.find((t) => t.studentId === id);
+          return matchedTab ? `${matchedTab.fullName} (${id})` : id;
+        })
+        .join(", ");
+      const driftErr = new DemoSheetOwnershipDriftError(
+        `[Ownership Drift] Phân công thư mục hoặc dữ liệu SPCK của ${driftedNames} đã thay đổi trong lúc chấm nháp Demo. Đã dừng tạo Google Trang tính để tránh ghi nhầm điểm — vui lòng tải lại danh sách và chạy lại.`,
+        driftedList
+      );
+      try {
+        jobLogRepo.add({
+          jobId: `DEMO_SHEET_OWNERSHIP_DRIFT_${normalizedClassId}_${Date.now()}`,
+          jobType: "SPCK_DEMO_SHEET",
+          classId: normalizedClassId,
+          level: "ERROR",
+          message: driftErr.message,
+        });
+      } catch {
+        // Preserve DemoSheetOwnershipDriftError even if SQLite log insert is locked
+      }
+      throw driftErr;
+    }
+  };
 
   // Run AI pre-grading before entering SequentialTaskQueue so Playwright browser lock stays free during Gemini calls.
   if (shouldRunAiPreScore && preloadedSavedTemplateBuf) {
@@ -2928,7 +3070,7 @@ export async function createAndUploadClassDemoSheetToDrive(
       _testRetryOptions: options._testRetryOptions,
     }).catch((err) => {
       if (isDemoSheetStopped()) throw err;
-      if (isDemoSheetOwnershipReadError(err)) {
+      if (isDemoSheetOwnershipReadError(err) || isDemoSheetOwnershipDriftError(err)) {
         try {
           jobLogRepo.add({
             jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
@@ -2938,7 +3080,7 @@ export async function createAndUploadClassDemoSheetToDrive(
             message: err.message,
           });
         } catch {
-          // Preserve DemoSheetOwnershipReadError even if SQLite log insert is also locked
+          // Preserve ownership error even if SQLite log insert is also locked
         }
         throw err;
       }
@@ -2949,6 +3091,9 @@ export async function createAndUploadClassDemoSheetToDrive(
       );
       return null;
     });
+    if (aiAnnotationsResult) {
+      await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
+    }
   }
 
   assertDemoSheetNotStopped();
@@ -3000,7 +3145,7 @@ export async function createAndUploadClassDemoSheetToDrive(
             _testRetryOptions: options._testRetryOptions,
           }).catch((err) => {
             if (isDemoSheetStopped()) throw err;
-            if (isDemoSheetOwnershipReadError(err)) {
+            if (isDemoSheetOwnershipReadError(err) || isDemoSheetOwnershipDriftError(err)) {
               try {
                 jobLogRepo.add({
                   jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
@@ -3010,7 +3155,7 @@ export async function createAndUploadClassDemoSheetToDrive(
                   message: err.message,
                 });
               } catch {
-                // Preserve DemoSheetOwnershipReadError even if SQLite log insert is also locked
+                // Preserve ownership error even if SQLite log insert is also locked
               }
               throw err;
             }
@@ -3021,6 +3166,12 @@ export async function createAndUploadClassDemoSheetToDrive(
             );
             return null;
           });
+        }
+
+        // Checkpoint 4 (P1-4): Final ownership verification immediately BEFORE building workbook
+        // and touching Google Drive (catches both custom-template drift & queue-wait drift).
+        if (shouldRunAiPreScore && aiAnnotationsResult) {
+          await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
         }
 
         // Surface Pass 2 recovery and skipped-student details in Live Log (INFO/WARN only — never SUCCESS,

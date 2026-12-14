@@ -15,6 +15,7 @@ import {
   Video,
   Wrench,
 } from "lucide-react";
+import { LocalQrCode } from "@/components/local-qr-code";
 import { Session14Panel } from "./Session14Panel";
 import {
   DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI,
@@ -470,12 +471,13 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
                 {showPortalQr && (
                   <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center space-x-4">
-                    <img
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(
+                    <LocalQrCode
+                      value={
                         studentPortalPublicUrl ||
-                          studentPortalShareUrl ||
-                          studentPortalLanUrl
-                      )}`}
+                        studentPortalShareUrl ||
+                        studentPortalLanUrl
+                      }
+                      size={150}
                       alt="QR Nộp Bài SPCK"
                       className="w-28 h-28 rounded bg-white p-1.5 shrink-0"
                     />

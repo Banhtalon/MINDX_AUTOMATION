@@ -3,6 +3,7 @@
 import React, { useLayoutEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { APP_VERSION_LABEL } from "@/lib/app-version";
 
 const NAV_ITEMS = [
   { href: "/", label: "Tổng quan" },
@@ -62,8 +63,10 @@ export function TopNavbar() {
             <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#facc15] border-2 border-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] text-[#0f172a] text-xs">
               ⚡
             </span>
-            {/* Version history: upgraded from MindX Bot v3.5.5 -> MindX Bot v3.6.0 -> MindX Bot v3.6.1 -> MindX Bot v3.6.2 -> MindX Bot v3.6.3 -> MindX Bot v3.6.4 -> MindX Bot v3.6.5 -> MindX Bot v3.6.6 -> MindX Bot v3.6.7 -> MindX Bot v3.6.8 -> MindX Bot v3.6.9 -> MindX Bot v3.7.0 -> MindX Bot v3.8.0 -> MindX Bot v3.8.1 -> MindX Bot v3.8.2 -> MindX Bot v3.8.3 -> MindX Bot v3.8.4 -> MindX Bot v3.8.5 -> MindX Bot v3.8.6 -> MindX Bot v3.8.7 -> MindX Bot v3.8.8 -> MindX Bot v3.8.9 -> MindX Bot v3.8.10 -> MindX Bot v3.8.11 -> MindX Bot v3.9.0 */}
-            <span className="mindx-brand-text whitespace-nowrap">MindX Bot v3.9.0</span>
+            {/* Single-source version label derived from package.json via src/lib/app-version.ts */}
+            <span className="mindx-brand-text whitespace-nowrap">
+              MindX Bot {APP_VERSION_LABEL}
+            </span>
           </span>
         </Link>
 
