@@ -172,6 +172,8 @@ async function runTests(): Promise<void> {
     spckSessionRepo,
     spckUploadRepo,
     studentRepo,
+    verifySpckContentIntegrity,
+    verifySpckSessionIntegrity,
   } = await import("../src/lib/db/sqlite");
   const {
     ACTIVE_GDRIVE_THUMB_MANIFEST,
@@ -1954,7 +1956,439 @@ async function runTests(): Promise<void> {
       }
     }
     console.log("  -> PASS V363-08.");
-    console.log("\n=== TẤT CẢ KIỂM THỬ v3.6.3 (V363-01 -> V363-08) ĐỀU PASS 100% ===");
+
+    // =========================================================================
+    // [V363-09] v3.9.31 Audit Guards: F04 (inactive roster), F05 (listInsert &
+    //           mid-flight approve), F06 (otherSession & noSession), F07 (list
+    //           auto-heal lock on PENDING_VERIFICATION/SAVING/VERIFIED),
+    //           F09 (else readError rollback), F10 (forceVerified demotion)
+    // =========================================================================
+    console.log("9. [V363-09] Verifying v3.9.31 F04, F05, F06, F07, F09, F10 audit guards...");
+    {
+      const db9 = getDb();
+      const pngA = makeSolidPngBuffer(32, 18, 25, 110, 215);
+      const pngB = makeSolidPngBuffer(34, 20, 215, 70, 35);
+      const pngASha = crypto.createHash("sha256").update(pngA).digest("hex");
+
+      const initClass9 = (cid: string, stuName = "Bùi Anh Kiệt") => {
+        for (const sn of [12, 13, 14] as const) {
+          db9
+            .prepare(
+              `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+            )
+            .run(`${cid}_S${sn}`, cid, cid, sn);
+        }
+        studentRepo.upsert({ classId: cid, studentId: "E", fullName: stuName, isActive: 1 });
+        const rootDir = resolveDefaultSpckClassFolder(cid, { createIfMissing: true });
+        const stuFolder = path.join(rootDir, "Bui Anh Kiet");
+        const ownerDir = path.join(stuFolder, "_spck_owner_uploads");
+        fs.mkdirSync(ownerDir, { recursive: true });
+        const oldThumb = path.join(ownerDir, "thumb_gdrive_1OLD_V3931_0001.png");
+        const manualThumb = path.join(ownerDir, "thumb_manual.png");
+        const s12Shot = path.join(stuFolder, "s12.png");
+        const s14Shot = path.join(stuFolder, "s14.png");
+        for (const p of [oldThumb, manualThumb, s12Shot, s14Shot]) {
+          fs.writeFileSync(p, pngA);
+        }
+        const save9 = async (sn: 12 | 13 | 14, fields: Record<string, unknown>) => {
+          const res = await saveDraftPost(
+            localJsonRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cid,
+              studentId: "E",
+              sessionNumber: sn,
+              ...fields,
+            })
+          );
+          assert.equal(res.status, 200, `save9(${cid}, S${sn}) must succeed`);
+        };
+        return { rootDir, stuFolder, ownerDir, oldThumb, manualThumb, s12Shot, s14Shot, save9 };
+      };
+
+      // 9a. [F04] Inactive roster student MUST block photo theft by active classmate!
+      {
+        const cid = "VT-C4K-V3931-F04";
+        const env = initClass9(cid);
+        studentRepo.upsert({
+          classId: cid,
+          studentId: "F",
+          fullName: "Nguyễn Trần Gia Kiệt",
+          isActive: 0,
+        });
+        await env.save9(14, {
+          localFolderPath: env.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: env.oldThumb,
+          projectTitle: "SPCK F04",
+          teacherComment: "Nhận xét F04",
+        });
+        let dl = 0;
+        const res = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cid,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F04_001",
+          studentIds: ["E"],
+          sessionNumber: 14,
+          forceRedownload: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: "1PHOTO_F04_INACT_01", name: "Gia Kiệt.png", isFolder: false },
+            ],
+            downloadFile: async () => {
+              dl++;
+              return pngB;
+            },
+          },
+        });
+        assert.equal(dl, 0, "[F04] Ảnh của học viên đã nghỉ KHÔNG được tải cho bạn đang học trùng tên!");
+        assert.equal(res.results[0]?.matchedFileName, undefined);
+        assert.equal(spckUploadRepo.findOne(cid, "E")!.thumbnailPath, env.manualThumb);
+      }
+
+      // 9b. [F05] listInsert + approveDuringList + approveDuringDownload + approveBefore
+      {
+        // listInsert: row does NOT exist before sync; teacher inserts manual thumbnail during listFolder
+        const cidIns = "VT-C4K-V3931-F05-INS";
+        const envIns = initClass9(cidIns);
+        let dlIns = 0;
+        const resIns = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidIns,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F05I_01",
+          studentIds: ["E"],
+          sessionNumber: 14,
+          forceRedownload: true,
+          _testDriveProvider: {
+            listFolder: async () => {
+              await envIns.save9(14, {
+                localFolderPath: envIns.stuFolder,
+                isConfirmedByTeacher: true,
+                thumbnailPath: envIns.manualThumb,
+                projectTitle: "SPCK F05 Insert",
+              });
+              return [{ id: "1PHOTO_F05_INS_0001", name: "Bùi Anh Kiệt.png", isFolder: false }];
+            },
+            downloadFile: async () => {
+              dlIns++;
+              return pngB;
+            },
+          },
+        });
+        assert.equal(dlIns, 0, "[F05-listInsert] Không được tải/ghi đè bản ghi mới tạo lúc listFolder!");
+        assert.equal(resIns.results[0]?.status, "FAILED");
+        assert.equal(spckUploadRepo.findOne(cidIns, "E")!.thumbnailPath, envIns.manualThumb);
+        assert.equal(spckSessionRepo.findOne(cidIns, "E", 14)!.thumbnailPath, envIns.manualThumb);
+
+        // approveDuringList, approveDuringDownload, approveBefore
+        for (const mode of ["approveDuringList", "approveDuringDownload", "approveBefore"] as const) {
+          const cid = `VT-C4K-V3931-F05-${mode.toUpperCase()}`;
+          const env = initClass9(cid);
+          await env.save9(14, {
+            localFolderPath: env.stuFolder,
+            isConfirmedByTeacher: true,
+            thumbnailPath: env.oldThumb,
+            projectTitle: "SPCK F05 Approve",
+            teacherComment: "Nội dung đã duyệt",
+          });
+          const seqBefore = spckUploadRepo.findOne(cid, "E")!.draftSeq;
+          const doApprove = () => {
+            const appRes = spckSessionRepo.approveSessionDraft(cid, "E", 14);
+            assert.equal(appRes.success, true);
+            assert.ok(
+              Number(spckUploadRepo.findOne(cid, "E")!.draftSeq ?? 0) > Number(seqBefore ?? 0),
+              "[F05] approveSessionDraft phải tăng spck_uploads.draftSeq!"
+            );
+          };
+          if (mode === "approveBefore") doApprove();
+          const syncRes = await syncClassStudentThumbnailsFromGoogleDrive({
+            classId: cid,
+            driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F05A_01",
+            studentIds: ["E"],
+            sessionNumber: 14,
+            forceOverwriteVerifiedSession: true,
+            _testDriveProvider: {
+              listFolder: async () => {
+                if (mode === "approveDuringList") doApprove();
+                return [{ id: "1PHOTO_F05_NEW_0002", name: "Bùi Anh Kiệt.png", isFolder: false }];
+              },
+              downloadFile: async () => {
+                if (mode === "approveDuringDownload") doApprove();
+                return pngB;
+              },
+            },
+          });
+          const s14 = spckSessionRepo.findOne(cid, "E", 14)!;
+          const shared = spckUploadRepo.findOne(cid, "E")!;
+          if (mode === "approveBefore") {
+            assert.equal(syncRes.results[0]?.status, "APPLIED_DRIVE");
+            assert.equal(s14.draftStatus, "WAITING_APPROVAL");
+            assert.equal(shared.status, "WAITING_APPROVAL");
+            assert.equal(shared.approvedSessionNumber, null);
+          } else {
+            assert.equal(syncRes.results[0]?.status, "FAILED");
+            assert.equal(s14.draftStatus, "APPROVED");
+            assert.equal(shared.status, "APPROVED");
+            assert.equal(verifySpckSessionIntegrity(s14, 14), true);
+            assert.equal(verifySpckContentIntegrity(shared), true);
+          }
+        }
+      }
+
+      // 9c. [F06] otherSession (preserve S12 valid thumb & screenshots) + noSession (preserve old bytes)
+      {
+        const cidOther = "VT-C4K-V3931-F06-OTH";
+        const envOther = initClass9(cidOther);
+        await envOther.save9(12, {
+          localFolderPath: envOther.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: envOther.oldThumb,
+          screenshots: [envOther.s12Shot],
+          projectTitle: "SPCK B12",
+          teacherComment: "Nháp B12",
+        });
+        await envOther.save9(14, {
+          localFolderPath: envOther.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: envOther.oldThumb,
+          screenshots: [envOther.s14Shot],
+          projectTitle: "SPCK B14",
+          teacherComment: "Nháp B14",
+        });
+        const resOther = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidOther,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F06O_01",
+          studentIds: ["E"],
+          sessionNumber: 14,
+          forceRedownload: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: "1PHOTO_F06_NEW_0002", name: "Bùi Anh Kiệt.png", isFolder: false },
+            ],
+            downloadFile: async () => pngB,
+          },
+        });
+        assert.equal(resOther.results[0]?.status, "APPLIED_DRIVE");
+        const s12After = spckSessionRepo.findOne(cidOther, "E", 12)!;
+        assert.equal(s12After.thumbnailPath, envOther.oldThumb, "[F06-otherSession] B12 phải giữ nguyên ảnh bìa hợp lệ!");
+        assert.ok(
+          (JSON.parse(s12After.screenshotsJson || "[]") as string[]).includes(envOther.s12Shot),
+          "[F06-otherSession] B12 phải giữ nguyên screenshotsJson riêng (s12.png)!"
+        );
+        assert.equal(fs.existsSync(envOther.oldThumb), true);
+
+        const cidNoSess = "VT-C4K-V3931-F06-NOS";
+        const envNoSess = initClass9(cidNoSess);
+        await envNoSess.save9(14, {
+          localFolderPath: envNoSess.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: envNoSess.oldThumb,
+          screenshots: [envNoSess.s14Shot],
+          projectTitle: "SPCK B14",
+        });
+        await envNoSess.save9(12, {
+          localFolderPath: "",
+          isConfirmedByTeacher: false,
+          thumbnailPath: envNoSess.oldThumb,
+          teacherComment: "B12 giữ ảnh cũ nguyên vẹn",
+        });
+        const resNoSess = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cidNoSess,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F06N_01",
+          studentIds: ["E"],
+          sessionNumber: undefined,
+          forceRedownload: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: "1OLD_V3931_0001", name: "Bùi Anh Kiệt.png", isFolder: false },
+            ],
+            downloadFile: async () => pngB,
+          },
+        });
+        assert.equal(resNoSess.results[0]?.status, "APPLIED_DRIVE");
+        assert.equal(
+          crypto.createHash("sha256").update(fs.readFileSync(envNoSess.oldThumb)).digest("hex"),
+          pngASha,
+          "[F06-noSession] Đồng bộ không chỉ định sessionNumber KHÔNG ĐƯỢC ghi đè tại chỗ ảnh B12 đang tham chiếu!"
+        );
+        assert.notEqual(
+          spckSessionRepo.findOne(cidNoSess, "E", 14)!.thumbnailPath,
+          envNoSess.oldThumb
+        );
+      }
+
+      // 9d. [F07] POST /api/spck/sync-drive-thumbnails MUST NEVER auto-heal PENDING_VERIFICATION/VERIFIED/SAVING!
+      {
+        const origFetch9 = globalThis.fetch;
+        try {
+          globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const u = String(input);
+            if (u.includes("embeddedfolderview")) {
+              return new Response(
+                '<div class="flip-entries"><div class="flip-entry" id="entry-1PHOTO_F07_0001"><div class="flip-entry-title"><a href="https://drive.google.com/file/d/1PHOTO_F07_0001/view">Bùi Anh Kiệt.png</a></div></div></div>',
+                { status: 200, headers: { "content-type": "text/html" } }
+              );
+            }
+            if (u.includes("1PHOTO_F07_0001")) {
+              return new Response(new Uint8Array(pngB), {
+                status: 200,
+                headers: { "content-type": "image/png" },
+              });
+            }
+            throw new Error("Offline only");
+          }) as typeof fetch;
+
+          for (const mode of ["pendingPresent", "pendingMissing", "verifiedMissing", "savingMissing"] as const) {
+            const cid = `VT-C4K-V3931-F07-${mode.toUpperCase()}`;
+            const env = initClass9(cid);
+            const appShot = path.join(env.stuFolder, "_spck_app_shots", "app_01_main_f07.png");
+            fs.mkdirSync(path.dirname(appShot), { recursive: true });
+            fs.writeFileSync(appShot, pngA);
+            await env.save9(14, {
+              localFolderPath: env.stuFolder,
+              isConfirmedByTeacher: true,
+              thumbnailPath: appShot,
+              projectTitle: "SPCK F07",
+              teacherComment: "Đã nộp",
+            });
+            assert.equal(spckSessionRepo.approveSessionDraft(cid, "E", 14).success, true);
+            const approvedHash = spckSessionRepo.findOne(cid, "E", 14)!.approvedContentHash;
+            if (mode === "verifiedMissing") {
+              assert.ok(spckUploadRepo.markVerified(cid, "E", approvedHash, 14, "offline-W1").changes);
+            } else if (mode === "savingMissing") {
+              db9
+                .prepare(
+                  `UPDATE spck_session_submissions SET draftStatus = 'SAVING' WHERE classId = ? AND studentId = 'E' AND sessionNumber = 14`
+                )
+                .run(cid);
+            } else {
+              assert.ok(
+                spckUploadRepo.markPendingVerification(
+                  cid,
+                  "E",
+                  approvedHash,
+                  14,
+                  "offline-W1",
+                  "Offline pending"
+                ).changes
+              );
+            }
+            const before = spckSessionRepo.findOne(cid, "E", 14)!;
+            if (mode !== "pendingPresent") fs.unlinkSync(appShot);
+
+            const routeRes = await syncDriveThumbsPost(
+              localJsonRequest("http://127.0.0.1:3000/api/spck/sync-drive-thumbnails", {
+                classId: cid,
+                sessionNumber: 14,
+                studentIds: ["E"],
+                syncActiveSession: true,
+                driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F07_001",
+              })
+            );
+            assert.equal(routeRes.status, 200);
+            const payload = (await routeRes.json()) as {
+              records: Array<{ thumbnailPath: string }>;
+            };
+            if (mode !== "pendingPresent") fs.writeFileSync(appShot, pngA);
+            const after = spckSessionRepo.findOne(cid, "E", 14)!;
+            assert.equal(after.thumbnailPath, appShot, `[F07-${mode}] Không được tự sửa thumbnailPath trong SQLite!`);
+            assert.equal(payload.records[0]?.thumbnailPath, appShot);
+            assert.equal(after.draftVersion, before.draftVersion);
+            assert.equal(verifySpckSessionIntegrity(after, 14), true);
+          }
+        } finally {
+          globalThis.fetch = origFetch9;
+        }
+      }
+
+      // 9e. [F09] Simulated EIO during `else` (no-Drive-match) cleanup MUST roll back DB completely!
+      {
+        const cid = "VT-C4K-V3931-F09";
+        const env = initClass9(cid);
+        await env.save9(14, {
+          localFolderPath: env.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: env.oldThumb,
+          projectTitle: "SPCK F09",
+        });
+        const vBefore = spckSessionRepo.findOne(cid, "E", 14)!.draftVersion;
+        const origReaddir = fs.readdirSync;
+        try {
+          (fs as unknown as { readdirSync: typeof fs.readdirSync }).readdirSync = function (
+            this: unknown,
+            dir: fs.PathLike,
+            ...args: unknown[]
+          ) {
+            if (
+              path.resolve(String(dir)).toLowerCase() === path.resolve(env.ownerDir).toLowerCase() &&
+              spckUploadRepo.findOne(cid, "E")?.thumbnailPath !== env.oldThumb
+            ) {
+              throw Object.assign(new Error("Simulated EIO in else cleanup"), { code: "EIO" });
+            }
+            return (origReaddir as (...a: unknown[]) => unknown).call(this, dir, ...args);
+          } as typeof fs.readdirSync;
+
+          const resF09 = await syncClassStudentThumbnailsFromGoogleDrive({
+            classId: cid,
+            driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F09_001",
+            studentIds: ["E"],
+            sessionNumber: 14,
+            _testDriveProvider: {
+              listFolder: async () => [],
+              downloadFile: async () => pngB,
+            },
+          });
+          assert.equal(resF09.results[0]?.status, "FAILED");
+          assert.equal(spckUploadRepo.findOne(cid, "E")!.thumbnailPath, env.oldThumb);
+          assert.equal(spckSessionRepo.findOne(cid, "E", 14)!.thumbnailPath, env.oldThumb);
+          assert.equal(spckSessionRepo.findOne(cid, "E", 14)!.draftVersion, vBefore);
+        } finally {
+          (fs as unknown as { readdirSync: typeof fs.readdirSync }).readdirSync = origReaddir;
+        }
+      }
+
+      // 9f. [F10] forceOverwriteVerifiedSession on VERIFIED session MUST demote status & keep old snapshot file!
+      {
+        const cid = "VT-C4K-V3931-F10";
+        const env = initClass9(cid);
+        await env.save9(14, {
+          localFolderPath: env.stuFolder,
+          isConfirmedByTeacher: true,
+          thumbnailPath: env.oldThumb,
+          projectTitle: "SPCK F10",
+          teacherComment: "Đã nộp Verified",
+        });
+        assert.equal(spckSessionRepo.approveSessionDraft(cid, "E", 14).success, true);
+        spckSessionRepo.markSessionVerifiedFromUpload(
+          cid,
+          "E",
+          14,
+          spckUploadRepo.findOne(cid, "E")!,
+          "2026-12-14 12:00:00",
+          "offline-f10-work"
+        );
+        assert.equal(verifySpckSessionIntegrity(spckSessionRepo.findOne(cid, "E", 14)!, 14), true);
+
+        const resF10 = await syncClassStudentThumbnailsFromGoogleDrive({
+          classId: cid,
+          driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_V3931_F10_001",
+          studentIds: ["E"],
+          sessionNumber: 14,
+          forceOverwriteVerifiedSession: true,
+          _testDriveProvider: {
+            listFolder: async () => [
+              { id: "1PHOTO_F10_NEW_0002", name: "Bùi Anh Kiệt.png", isFolder: false },
+            ],
+            downloadFile: async () => pngB,
+          },
+        });
+        assert.equal(resF10.results[0]?.status, "APPLIED_DRIVE");
+        const s14After = spckSessionRepo.findOne(cid, "E", 14)!;
+        const sharedAfter = spckUploadRepo.findOne(cid, "E")!;
+        assert.equal(s14After.draftStatus, "WAITING_APPROVAL", "[F10] forceOverwriteVerifiedSession phải hạ trạng thái VERIFIED về WAITING_APPROVAL!");
+        assert.equal(sharedAfter.status, "WAITING_APPROVAL");
+        assert.equal(fs.existsSync(env.oldThumb), true, "[F10] Tệp ảnh của snapshot VERIFIED cũ vẫn phải còn trên đĩa!");
+        assert.ok(s14After.lastVerifiedAt, "[F10] Lịch sử lastVerifiedAt cũ vẫn phải được giữ nguyên!");
+      }
+    }
+    console.log("  -> PASS V363-09.");
+    console.log("\n=== TẤT CẢ KIỂM THỬ v3.6.3 (V363-01 -> V363-09) ĐỀU PASS 100% ===");
   } finally {
     try {
       closeDb();

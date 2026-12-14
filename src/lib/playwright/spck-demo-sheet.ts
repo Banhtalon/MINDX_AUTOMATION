@@ -2463,6 +2463,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
   expectedTabNames: string[];
   ephemeralDriveIdsToTrash: Set<string>;
   fileMenuTimeoutMs?: number;
+  assertBeforeWrite?: () => Promise<void>;
 }): Promise<string> {
   const {
     page,
@@ -2473,6 +2474,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     expectedTabNames,
     ephemeralDriveIdsToTrash,
     fileMenuTimeoutMs,
+    assertBeforeWrite,
   } = params;
 
   await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId);
@@ -2480,6 +2482,9 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     page,
     '[role="menuitem"]:has-text("Google Trang tính"):visible, [role="menuitem"]:has-text("Google Sheets"):visible'
   );
+  if (assertBeforeWrite) {
+    await assertBeforeWrite();
+  }
 
   let openedPopupPage: Page | null = null;
   const popupListener = (p: Page) => {
@@ -2548,6 +2553,9 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
             '[role="menuitem"]:has-text("Google Trang tính"):visible, [role="menuitem"]:has-text("Google Sheets"):visible'
           ).catch(() => null);
           if (retryOpened) {
+            if (assertBeforeWrite) {
+              await assertBeforeWrite();
+            }
             await retryOpened.menuItem.click().catch(() => {});
             openDeadline = Math.max(openDeadline, Date.now() + 12_000);
           }
@@ -2686,6 +2694,9 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
       )
       .first();
     await confirmImportBtn.waitFor({ state: "visible", timeout: 8000 });
+    if (assertBeforeWrite) {
+      await assertBeforeWrite();
+    }
     await confirmImportBtn.click();
 
     await renameAndVerifyNativeGoogleSheetEditor(sheetPage, sheetTitle, expectedTabNames);
@@ -2711,6 +2722,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
   preExistingIds: Set<string>;
   ephemeralDriveIdsToTrash: Set<string>;
   fileMenuTimeoutMs?: number;
+  assertBeforeWrite?: () => Promise<void>;
 }): Promise<string> {
   const {
     page,
@@ -2723,6 +2735,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
     preExistingIds,
     ephemeralDriveIdsToTrash,
     fileMenuTimeoutMs,
+    assertBeforeWrite,
   } = params;
 
   await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId);
@@ -2730,10 +2743,16 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
     page,
     '[role="menuitem"]:has-text("Tải tệp lên"):visible, [role="menuitem"]:has-text("File upload"):visible'
   );
+  if (assertBeforeWrite) {
+    await assertBeforeWrite();
+  }
   const fcPromise = page.waitForEvent("filechooser", { timeout: 12000 });
   fcPromise.catch(() => null);
   await fileUploadItem.click();
   const fc = await fcPromise;
+  if (assertBeforeWrite) {
+    await assertBeforeWrite();
+  }
   await fc.setFiles([stagingPayload]);
 
   let stagingDriveId = "";
@@ -2779,6 +2798,10 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
       }
     };
     page.context().on("page", popupListener);
+
+    if (assertBeforeWrite) {
+      await assertBeforeWrite();
+    }
 
     await openGoogleSheetsFileMenuAndClickItem({
       sheetPage: xlsxPage,
@@ -3168,11 +3191,16 @@ export async function createAndUploadClassDemoSheetToDrive(
           });
         }
 
-        // Checkpoint 4 (P1-4): Final ownership verification immediately BEFORE building workbook
-        // and touching Google Drive (catches both custom-template drift & queue-wait drift).
-        if (shouldRunAiPreScore && aiAnnotationsResult) {
-          await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
-        }
+        // Checkpoint 4 (P1-4 / F03): Final ownership verification helper re-used immediately BEFORE
+        // building workbook, before creating a Drive folder, before primary/fallback Drive writes,
+        // and after Drive creation before publishing SUCCESS.
+        const assertNoDemoOwnershipDriftNow = async (): Promise<void> => {
+          if (shouldRunAiPreScore && aiAnnotationsResult) {
+            await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
+          }
+        };
+
+        await assertNoDemoOwnershipDriftNow();
 
         // Surface Pass 2 recovery and skipped-student details in Live Log (INFO/WARN only — never SUCCESS,
         // preserving `WHERE jobType = 'SPCK_DEMO_SHEET' AND level = 'SUCCESS'` URL lookups).
@@ -3279,6 +3307,7 @@ export async function createAndUploadClassDemoSheetToDrive(
         }
 
         if (!classDriveFolderId) {
+          await assertNoDemoOwnershipDriftNow();
           const leftoverNewFolderDlg = page
             .locator('[role="dialog"]')
             .filter({ hasText: /Thư mục mới|New folder/i });
@@ -3349,6 +3378,10 @@ export async function createAndUploadClassDemoSheetToDrive(
           (await listDriveFilesInFolder(page, classDriveFolderId)).map((i) => i.id)
         );
 
+        // F03: Re-verify ownership AFTER navigating/listing Google Drive and IMMEDIATELY BEFORE
+        // creating/uploading any Google Sheet or XLSX fallback!
+        await assertNoDemoOwnershipDriftNow();
+
         let nativeSpreadsheetId = "";
         try {
           nativeSpreadsheetId = await createNativeGoogleSheetViaDriveAndImport({
@@ -3361,9 +3394,17 @@ export async function createAndUploadClassDemoSheetToDrive(
               expectedAllTabs.length > 0 ? expectedAllTabs : studentTabs.map((s) => s.tabName),
             ephemeralDriveIdsToTrash,
             fileMenuTimeoutMs: options._testHarness?.fileMenuTimeoutMs,
+            assertBeforeWrite: assertNoDemoOwnershipDriftNow,
           });
         } catch (primaryErr) {
           assertDemoSheetNotStopped();
+          if (
+            isDemoSheetOwnershipDriftError(primaryErr) ||
+            isDemoSheetOwnershipReadError(primaryErr)
+          ) {
+            throw primaryErr;
+          }
+          await assertNoDemoOwnershipDriftNow();
           nativeSpreadsheetId = await createNativeGoogleSheetViaSaveAsFallback({
             page,
             driveBaseUrl,
@@ -3376,7 +3417,14 @@ export async function createAndUploadClassDemoSheetToDrive(
             preExistingIds,
             ephemeralDriveIdsToTrash,
             fileMenuTimeoutMs: options._testHarness?.fileMenuTimeoutMs,
+            assertBeforeWrite: assertNoDemoOwnershipDriftNow,
           }).catch((fallbackErr) => {
+            if (
+              isDemoSheetOwnershipDriftError(fallbackErr) ||
+              isDemoSheetOwnershipReadError(fallbackErr)
+            ) {
+              throw fallbackErr;
+            }
             throw new Error(
               `Không thể tạo Google Trang tính chấm điểm Demo cho lớp ${normalizedClassId}: ${
                 primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
@@ -3385,6 +3433,17 @@ export async function createAndUploadClassDemoSheetToDrive(
               }`
             );
           });
+        }
+
+        // F03: Re-verify ownership right after sheet creation; if ownership drifted while
+        // Drive was writing, mark the newly created sheet for trashing and abort before publishing!
+        try {
+          await assertNoDemoOwnershipDriftNow();
+        } catch (postCreateDriftErr) {
+          if (nativeSpreadsheetId) {
+            ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
+          }
+          throw postCreateDriftErr;
         }
 
         // Read-after-Write Verification inside Google Drive Class Folder
@@ -3452,6 +3511,16 @@ export async function createAndUploadClassDemoSheetToDrive(
           throw new Error(
             `Không thể xác nhận Google Trang tính '${sheetTitle}' trong thư mục Google Drive của lớp ${normalizedClassId}.`
           );
+        }
+
+        // F03: Final pre-publish ownership gate BEFORE deleting superseded Demo sheets or logging SUCCESS!
+        try {
+          await assertNoDemoOwnershipDriftNow();
+        } catch (prePublishDriftErr) {
+          if (nativeSpreadsheetId) {
+            ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
+          }
+          throw prePublishDriftErr;
         }
 
         // Clean up superseded Demo sheets / legacy .xlsx / staging items on Drive AFTER verification

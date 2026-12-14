@@ -4172,6 +4172,90 @@ async function main() {
           assert.ok(String(list14P22.relatedLinksJson || "").includes(s14Link.url));
         }
         console.log("   [PASS] [V3930: P2-2] đạt 100%.");
+
+        // =========================================================================
+        // 11. [V3931: F08] First folder bind on empty earlier session (`"" -> Early`)
+        //     MUST NOT mix `spck_uploads.localFolderPath = Early` with S14's old files/links!
+        // =========================================================================
+        console.log("\n[11/11] Kiểm thử v3.9.31 (F08 firstFolder: S12 '' -> Early không trộn tệp/link S14 trên spck_uploads)...");
+        {
+          const f08StuId = "STU_V3931_F08";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: f08StuId,
+            fullName: "Phạm V3931 First Folder",
+            isActive: 1,
+          });
+          const s14DirF08 = makeV25Dir("v3931_f08_s14", "Final14.py");
+          const earlyDirF08 = makeV25Dir("v3931_f08_early", "README_early.txt");
+          const s14YtF08 = "https://youtu.be/s14demo1234";
+          const s14LinkF08 = { name: "Demo S14", url: "https://example.com/s14-f08" };
+
+          assert.equal(
+            (
+              await v26Save(f08StuId, 14, s14DirF08.dir, {
+                attachments: [s14DirF08.file],
+                youtubeUrls: [s14YtF08],
+                relatedLinks: [s14LinkF08],
+                projectTitle: "SPCK S14 F08",
+                teacherComment: "Nhận xét B14 F08",
+              })
+            ).http,
+            200
+          );
+          // Initialize empty Session 12 (localFolderPath === "")
+          const initS12Res = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: f08StuId,
+              sessionNumber: 12,
+              localFolderPath: "",
+              teacherComment: "Draft S12 F08",
+            })
+          );
+          assert.equal(initS12Res.status, 200);
+          assert.equal(spckSessionRepo.findOne(cidV25, f08StuId, 12)!.localFolderPath, "");
+
+          // Bind first folder `"" -> earlyDirF08.dir` on Session 12 without sending attachments/youtubeUrls
+          const bindS12Res = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: f08StuId,
+              sessionNumber: 12,
+              localFolderPath: earlyDirF08.dir,
+              isConfirmedByTeacher: true,
+            })
+          );
+          assert.equal(bindS12Res.status, 200);
+
+          const s12AfterF08 = spckSessionRepo.findOne(cidV25, f08StuId, 12)!;
+          const s14AfterF08 = spckSessionRepo.findOne(cidV25, f08StuId, 14)!;
+          const sharedAfterF08 = spckUploadRepo.findOne(cidV25, f08StuId)!;
+
+          assert.equal(
+            path.basename(String(sharedAfterF08.localFolderPath || "")),
+            path.basename(earlyDirF08.dir)
+          );
+          assert.equal(
+            sharedAfterF08.attachmentsJson,
+            s12AfterF08.attachmentsJson,
+            "[F08] spck_uploads.attachmentsJson phải khớp S12 ('[]'), KHÔNG được trộn Final14.py của S14!"
+          );
+          assert.equal(
+            sharedAfterF08.youtubeUrlsJson,
+            s12AfterF08.youtubeUrlsJson,
+            "[F08] spck_uploads.youtubeUrlsJson phải khớp S12 ('[]'), KHÔNG được trộn video của S14!"
+          );
+          assert.equal(
+            sharedAfterF08.relatedLinksJson,
+            s12AfterF08.relatedLinksJson,
+            "[F08] spck_uploads.relatedLinksJson phải khớp S12 ('[]'), KHÔNG được trộn link của S14!"
+          );
+          // S14's own session row remains 100% intact
+          assert.ok(String(s14AfterF08.attachmentsJson || "").includes("Final14.py"));
+          assert.deepEqual(JSON.parse(s14AfterF08.youtubeUrlsJson || "[]"), [s14YtF08]);
+        }
+        console.log("   [PASS] [V3931: F08] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

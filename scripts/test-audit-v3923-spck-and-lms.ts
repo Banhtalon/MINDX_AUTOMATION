@@ -3862,6 +3862,308 @@ async function main() {
                   assert.strictEqual(rcptPartialB?.lmsWorkId, partialWorkIdB);
                   spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
                 }
+
+                // [V3931-F01] Nested GraphQL child-field execution error (non-null bubbling to create: null)
+                // MUST NOT be treated as definite pre-exec auth rejection and MUST NOT trigger auth/bootstrap retry!
+                {
+                  // Direct helper unit assertions
+                  const nestedPayload = {
+                    data: { studentWorks: { create: null } },
+                    errors: [
+                      {
+                        message: "Unauthorized",
+                        path: ["studentWorks", "create", "latestData", "thumbnail"],
+                        extensions: { code: "UNAUTHENTICATED" },
+                      },
+                    ],
+                  };
+                  const flatChildPayload = {
+                    data: { createStudentWork: null },
+                    errors: [
+                      {
+                        message: "Unauthorized",
+                        path: ["createStudentWork", "latestData"],
+                        extensions: { code: "UNAUTHENTICATED" },
+                      },
+                    ],
+                  };
+                  const rootPreExecPayload = {
+                    data: { studentWorks: { create: null } },
+                    errors: [
+                      {
+                        message: "Unauthorized",
+                        path: ["studentWorks", "create"],
+                        extensions: { code: "UNAUTHENTICATED" },
+                      },
+                    ],
+                  };
+                  assert.strictEqual(lmsHttpMod.hasNestedMutationExecutionError(nestedPayload), true);
+                  assert.strictEqual(lmsHttpMod.hasNestedMutationExecutionError(flatChildPayload), true);
+                  assert.strictEqual(lmsHttpMod.hasNestedMutationExecutionError(rootPreExecPayload), false);
+                  assert.strictEqual(lmsHttpMod.isDefinitePreExecAuthRejection(200, nestedPayload), false);
+                  assert.strictEqual(lmsHttpMod.isDefinitePreExecAuthRejection(401, nestedPayload), false);
+                  assert.strictEqual(lmsHttpMod.isDefinitePreExecAuthRejection(403, nestedPayload), false);
+                  assert.strictEqual(lmsHttpMod.isDefinitePreExecAuthRejection(200, flatChildPayload), false);
+                  assert.strictEqual(lmsHttpMod.isDefinitePreExecAuthRejection(401, rootPreExecPayload), true);
+
+                  // F01A: API CreateStudentWork commits Work A, then child field thumbnail fails UNAUTHENTICATED
+                  // and bubbles studentWorks.create to null (HTTP 200) -> 1 create, PENDING_VERIFICATION, UNVERIFIED receipt!
+                  clearWorksForClass(p11LmsId);
+                  spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+                    clearUnverifiedReceipt: true,
+                  });
+                  approveA11("v3931_f01a_nested_child_200");
+                  createWorkCalls = 0;
+                  installV3929MockTransport(async (req, forward) => {
+                    const resp = await forward();
+                    if (req.operationName === "CreateStudentWork" && createWorkCalls === 1) {
+                      return withJsonBody(resp, nestedPayload);
+                    }
+                    return resp;
+                  });
+                  const f01aRes = await upsertClassSpckViaApi(defaultApiOpts);
+                  assert.strictEqual(createWorkCalls, 1, "F01A: tuyệt đối cấm retry tạo trùng sau lỗi field con!");
+                  assert.strictEqual(activeP11().length, 1);
+                  assert.strictEqual(f01aRes.pendingVerificationCount, 1);
+                  assert.strictEqual(f01aRes.failedCount, 0);
+                  assert.strictEqual(f01aRes.verifiedCount, 0);
+                  assert.strictEqual(f01aRes.results[0]?.status, "PENDING_VERIFICATION");
+                  assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "UNVERIFIED");
+                  assert.strictEqual(
+                    spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.draftStatus,
+                    "PENDING_VERIFICATION"
+                  );
+
+                  // F01B: Same nested child error on HTTP 401 -> STILL 1 create, NO auth retry, UNVERIFIED receipt!
+                  clearWorksForClass(p11LmsId);
+                  spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+                    clearUnverifiedReceipt: true,
+                  });
+                  approveA11("v3931_f01b_nested_child_401");
+                  createWorkCalls = 0;
+                  installV3929MockTransport(async (req, forward) => {
+                    const resp = await forward();
+                    if (req.operationName === "CreateStudentWork" && createWorkCalls === 1) {
+                      return {
+                        status: 401,
+                        headers: { "content-type": "application/json" },
+                        body: Buffer.from(JSON.stringify(nestedPayload)),
+                      };
+                    }
+                    return resp;
+                  });
+                  const f01bRes = await upsertClassSpckViaApi(defaultApiOpts);
+                  assert.strictEqual(createWorkCalls, 1, "F01B: HTTP 401 kèm path con tuyệt đối cấm retry!");
+                  assert.strictEqual(f01bRes.pendingVerificationCount, 1);
+                  assert.strictEqual(f01bRes.failedCount, 0);
+                  assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "UNVERIFIED");
+
+                  // F01C: Modal receives HTTP 401 + nested child path -> MUST NOT clear in-flight receipt!
+                  const sessF01c = seedCleanModalDraft30("v3931_f01c_modal_nested_child");
+                  const modalPageF01c = buildSimpleModalPage30(sessF01c, async (pred) => {
+                    const reqBody = {
+                      operationName: "CreateStudentWork",
+                      variables: {
+                        payload: {
+                          classId: p11LmsId,
+                          classSessionId: p11Slot14,
+                          classSessionNumber: 14,
+                          studentId: p11StuId,
+                        },
+                      },
+                    };
+                    const nestedModalResp = {
+                      status: () => 401,
+                      url: () => "https://lms-api.mindx.edu.vn/",
+                      request: () => ({
+                        method: () => "POST",
+                        postData: () => JSON.stringify(reqBody),
+                        postDataJSON: () => reqBody,
+                      }),
+                      json: async () => nestedPayload,
+                    };
+                    assert.strictEqual(pred(nestedModalResp), true);
+                    return nestedModalResp;
+                  });
+                  const resF01c = await SpckUploader.runUploadInternal({
+                    classId: p11ClassCode,
+                    sessionNumber: 14,
+                    studentIds: [p11StuId],
+                    forcePlaywright: true,
+                    customPage: modalPageF01c as any,
+                  });
+                  assert.strictEqual(resF01c.pendingVerificationCount, 1);
+                  assert.strictEqual(resF01c.failedCount, 0);
+                  assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.status, "UNVERIFIED");
+                  spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+                  installV3929MockTransport(async (_req, forward) => forward());
+                }
+
+                // [V3931-F02] Playwright Modal UpdateStudentWork response returning different work ID B !== A
+                // MUST refuse B, keep UNVERIFIED receipt pinned to A, log BOTH A & B, and park PENDING_VERIFICATION!
+                {
+                  // F02A: Bound VERIFIED receipt A, request updates A, response returns B !== A
+                  const sessF02a = seedCleanModalDraft30("v3931_f02a_update_id_mismatch");
+                  const existingWorkIdA = "6b39310200000000000000a1";
+                  const wrongReturnedIdB = "6b39310200000000000000b2";
+                  spckLmsReceiptRepo.recordUnverified({
+                    classId: p11ClassCode,
+                    studentId: p11StuId,
+                    sessionNumber: 14,
+                    lmsWorkId: existingWorkIdA,
+                    operation: "UPDATE",
+                    submittedDraftVersion: sessF02a.draftVersion,
+                    submittedContentHash: sessF02a.approvedContentHash,
+                  });
+                  spckLmsReceiptRepo.markVerified(p11ClassCode, p11StuId, 14, existingWorkIdA, {
+                    expectedWorkId: existingWorkIdA,
+                  });
+                  const modalPageF02a = buildSimpleModalPage30(sessF02a, async (pred) => {
+                    const reqBody = {
+                      operationName: "UpdateStudentWork",
+                      variables: {
+                        payload: {
+                          id: existingWorkIdA,
+                          payload: {
+                            classId: p11LmsId,
+                            classSessionId: p11Slot14,
+                            classSessionNumber: 14,
+                            studentId: p11StuId,
+                          },
+                        },
+                      },
+                    };
+                    const wrongIdResp = {
+                      status: () => 200,
+                      url: () => "https://lms-api.mindx.edu.vn/",
+                      request: () => ({
+                        method: () => "POST",
+                        postData: () => JSON.stringify(reqBody),
+                        postDataJSON: () => reqBody,
+                      }),
+                      json: async () => ({
+                        data: {
+                          studentWorks: {
+                            update: {
+                              id: wrongReturnedIdB,
+                              studentId: p11StuId,
+                              classId: p11LmsId,
+                              classSessionId: p11Slot14,
+                              classSessionNumber: 14,
+                              latestData: {
+                                title: sessF02a.projectTitle,
+                                comment: sessF02a.teacherComment,
+                                thumbnail: {
+                                  url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-30.png",
+                                },
+                              },
+                            },
+                          },
+                        },
+                      }),
+                    };
+                    assert.strictEqual(pred(wrongIdResp), true);
+                    return wrongIdResp;
+                  });
+                  const resF02a = await SpckUploader.runUploadInternal({
+                    classId: p11ClassCode,
+                    sessionNumber: 14,
+                    studentIds: [p11StuId],
+                    forcePlaywright: true,
+                    customPage: modalPageF02a as any,
+                  });
+                  assert.strictEqual(resF02a.verifiedCount, 0, "F02A: UpdateStudentWork trả về ID B !== A cấm đánh dấu VERIFIED!");
+                  assert.strictEqual(resF02a.pendingVerificationCount, 1);
+                  assert.strictEqual(resF02a.failedCount, 0);
+                  assert.strictEqual(resF02a.results[0]?.status, "PENDING_VERIFICATION");
+                  assert.strictEqual(resF02a.results[0]?.lmsWorkId, existingWorkIdA);
+                  const rcptF02a = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+                  assert.strictEqual(rcptF02a?.status, "UNVERIFIED");
+                  assert.strictEqual(rcptF02a?.lmsWorkId, existingWorkIdA, "F02A: biên nhận phải giữ nguyên mã A, tuyệt đối không ghi B!");
+                  const sessAfterF02a = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+                  assert.strictEqual(sessAfterF02a.draftStatus, "PENDING_VERIFICATION");
+                  assert.strictEqual(sessAfterF02a.lastVerifiedLmsWorkId, existingWorkIdA);
+                  const logsF02a = getDb()
+                    .prepare(`SELECT message FROM job_logs WHERE classId = ? AND studentId = ? AND level = 'WARN'`)
+                    .all(p11ClassCode, p11StuId) as Array<{ message: string }>;
+                  assert.ok(
+                    logsF02a.some(
+                      (r) => r.message.includes(existingWorkIdA) && r.message.includes(wrongReturnedIdB)
+                    ),
+                    "F02A: job_logs WARN phải ghi đồng thời cả A và B!"
+                  );
+                  spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+
+                  // F02B: Unbound (no prior receipt), request sends UpdateStudentWork(id: A) with full innerPayload,
+                  // server responds with id: B !== A -> MUST STILL reject B and preserve UNVERIFIED(A)!
+                  const sessF02b = seedCleanModalDraft30("v3931_f02b_unbound_update_id_mismatch");
+                  const reqWorkIdA2 = "6b39310200000000000000c1";
+                  const wrongReturnedIdB2 = "6b39310200000000000000d2";
+                  const modalPageF02b = buildSimpleModalPage30(sessF02b, async (pred) => {
+                    const reqBody = {
+                      operationName: "UpdateStudentWork",
+                      variables: {
+                        payload: {
+                          id: reqWorkIdA2,
+                          payload: {
+                            classId: p11LmsId,
+                            classSessionId: p11Slot14,
+                            classSessionNumber: 14,
+                            studentId: p11StuId,
+                          },
+                        },
+                      },
+                    };
+                    const wrongIdResp = {
+                      status: () => 200,
+                      url: () => "https://lms-api.mindx.edu.vn/",
+                      request: () => ({
+                        method: () => "POST",
+                        postData: () => JSON.stringify(reqBody),
+                        postDataJSON: () => reqBody,
+                      }),
+                      json: async () => ({
+                        data: {
+                          studentWorks: {
+                            update: {
+                              id: wrongReturnedIdB2,
+                              studentId: p11StuId,
+                              classId: p11LmsId,
+                              classSessionId: p11Slot14,
+                              classSessionNumber: 14,
+                              latestData: {
+                                title: sessF02b.projectTitle,
+                                comment: sessF02b.teacherComment,
+                                thumbnail: {
+                                  url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-30.png",
+                                },
+                              },
+                            },
+                          },
+                        },
+                      }),
+                    };
+                    assert.strictEqual(pred(wrongIdResp), true);
+                    return wrongIdResp;
+                  });
+                  const resF02b = await SpckUploader.runUploadInternal({
+                    classId: p11ClassCode,
+                    sessionNumber: 14,
+                    studentIds: [p11StuId],
+                    forcePlaywright: true,
+                    customPage: modalPageF02b as any,
+                  });
+                  assert.strictEqual(resF02b.verifiedCount, 0);
+                  assert.strictEqual(resF02b.pendingVerificationCount, 1);
+                  const rcptF02b = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+                  assert.strictEqual(rcptF02b?.status, "UNVERIFIED");
+                  assert.strictEqual(rcptF02b?.lmsWorkId, reqWorkIdA2);
+                  assert.notStrictEqual(
+                    spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId,
+                    wrongReturnedIdB2
+                  );
+                  spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+                }
               } finally {
                 (authService as any).ensureAuthenticated = origEnsureAuth30;
                 (LmsHelpers as any).openClassDrawer = origOpenDrawer30;

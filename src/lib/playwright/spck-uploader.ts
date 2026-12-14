@@ -57,6 +57,7 @@ import { resolveKnownLmsClassId } from "../lms/lms-class-id-store";
 import {
   hasAnyNonNullLeafData,
   hasCommittedMutationPayload,
+  hasNestedMutationExecutionError,
   isDefinitePreExecAuthRejection,
 } from "../lms/lms-http-client";
 import {
@@ -5347,6 +5348,8 @@ export class SpckUploader {
       })();
 
       let matchedReqPositivelyProvedStudentId = false;
+      let matchedReqIsUpdateOp = false;
+      let matchedReqUpdateWorkId = "";
 
       // [Modal-1 + P1-3] Strictly match ONLY StudentWork create/update/upsert mutations that
       // POSITIVELY PROVE target student/class/session (or exact bound work ID for UpdateStudentWork)!
@@ -5497,6 +5500,8 @@ export class SpckUploader {
               if (hasPositiveStudentProof) {
                 matchedReqPositivelyProvedStudentId = true;
               }
+              matchedReqIsUpdateOp = isUpdateOp;
+              matchedReqUpdateWorkId = isUpdateOp ? String(outerPayload?.id || "").trim() : "";
               return true;
             }
 
@@ -5552,10 +5557,12 @@ export class SpckUploader {
         // Non-JSON response
       }
 
-      // Check definite pre-execution rejection (HTTP 400/401/403 with no committed payload & no non-null data)
+      // Check definite pre-execution rejection (HTTP 400/401/403 with no committed payload,
+      // no non-null data, and no nested child-field mutation execution error)
       const isDefinitePreExecModalReject =
         !hasCommittedMutationPayload(responseBody) &&
         !hasAnyNonNullLeafData(responseBody?.data) &&
+        !hasNestedMutationExecutionError(responseBody) &&
         ((httpStatus === 400 || httpStatus === 401 || httpStatus === 403) ||
           isDefinitePreExecAuthRejection(httpStatus, responseBody));
       if (isDefinitePreExecModalReject) {
@@ -5588,11 +5595,59 @@ export class SpckUploader {
         ? "CREATE"
         : responseBody?.data?.studentWorks?.update
         ? "UPDATE"
-        : reusedExistingItem01
+        : matchedReqIsUpdateOp || reusedExistingItem01
         ? "UPDATE"
         : "CREATE";
+      const isUpdateMutation =
+        matchedReqIsUpdateOp ||
+        modalReceiptOp === "UPDATE" ||
+        Boolean(responseBody?.data?.studentWorks?.update);
+      const expectedUpdateWorkId = isUpdateMutation
+        ? (matchedReqUpdateWorkId || expectedBoundWorkId)
+        : "";
 
       if (savedWork && typeof savedWork === "object") {
+        // [F02 v3.9.31] For UpdateStudentWork, the returned `id` MUST match the exact requested/bound
+        // work ID `A`. If LMS returns a different ID `B` (or omits `id` after a real UpdateStudentWork
+        // carrying `payload.id = A`), REFUSE to bind `B` or mark VERIFIED; preserve UNVERIFIED receipt
+        // for `A`, log BOTH `A` and `B`, and park in PENDING_VERIFICATION!
+        const isUpdateIdMismatch =
+          Boolean(expectedUpdateWorkId) &&
+          ((Boolean(rawReturnedWorkId) && rawReturnedWorkId !== expectedUpdateWorkId) ||
+            (Boolean(matchedReqUpdateWorkId) && !rawReturnedWorkId));
+        if (isUpdateIdMismatch) {
+          const updateIdMismatchMsg = `[Identity Guard - Modal Update ID Mismatch] Yêu cầu UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' gửi mã bài '${expectedUpdateWorkId}', nhưng phản hồi LMS trả về mã bài khác ('${rawReturnedWorkId || "(trống)"}'). Đã từ chối gắn mã bài '${rawReturnedWorkId || "(trống)"}' và giữ nguyên biên nhận UNVERIFIED cho '${expectedUpdateWorkId}'.`;
+          savedWorkId = expectedUpdateWorkId;
+          if (isValidSpckSessionSlot(targetSessionNumber)) {
+            const currentSessVer =
+              spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+                ?.draftVersion ?? null;
+            spckLmsReceiptRepo.recordUnverified({
+              classId: normalizedClassId,
+              studentId: record.studentId,
+              sessionNumber: targetSessionNumber,
+              lmsWorkId: expectedUpdateWorkId,
+              operation: "UPDATE",
+              submittedDraftVersion: currentSessVer,
+              submittedContentHash: expectedHash,
+              errorReason: updateIdMismatchMsg,
+            });
+            jobLogRepo.add({
+              jobId: `SPCK_${normalizedClassId}`,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              sessionId: `SESSION_${targetSessionNumber}`,
+              studentId: record.studentId,
+              level: "WARN",
+              message: `[Playwright Modal Write Receipt] ${updateIdMismatchMsg}`,
+            });
+          }
+          const updateIdMismatchErr: any = new Error(updateIdMismatchMsg);
+          updateIdMismatchErr.markPendingVerification = true;
+          updateIdMismatchErr.savedWorkId = expectedUpdateWorkId;
+          throw updateIdMismatchErr;
+        }
+
         const respStudentId = String(savedWork.studentId || "").trim();
         const respClassId = String(savedWork.classId || "").trim();
         const respSessionNum = savedWork.classSessionNumber;
@@ -5670,7 +5725,7 @@ export class SpckUploader {
         }
       }
 
-      savedWorkId = rawReturnedWorkId;
+      savedWorkId = rawReturnedWorkId || expectedUpdateWorkId;
       if (savedWorkId && isValidSpckSessionSlot(targetSessionNumber)) {
         const currentSessVer =
           spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)

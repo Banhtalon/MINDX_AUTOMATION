@@ -134,7 +134,9 @@ import {
   LMS_STUDENT_WORKS_HARD_CAP,
   hasAnyNonNullLeafData,
   hasCommittedMutationPayload,
+  hasNestedMutationExecutionError,
   isDefinitePreExecAuthRejection,
+  isGraphqlMutationQuery,
   isQueueStoppedError,
   lmsHttpClient,
   mindxNodeHttpRequest,
@@ -517,7 +519,11 @@ export async function runLmsWriteGql<T = any>(params: {
       );
       err.httpStatus = res.status;
       err.hasData = hasAnyNonNullLeafData(res.data);
-      if (isDefinitePreExecAuthRejection(res.status, { data: res.data, errors: res.errors })) {
+      const parsedPayload = { data: res.data, errors: res.errors };
+      if (hasNestedMutationExecutionError(parsedPayload)) {
+        err.hasNestedExecutionError = true;
+      }
+      if (isDefinitePreExecAuthRejection(res.status, parsedPayload)) {
         err.preExecAuthRejected = true;
       }
       if (res.data !== undefined && res.data !== null) {
@@ -534,7 +540,11 @@ export async function runLmsWriteGql<T = any>(params: {
       if (res.data !== undefined && res.data !== null) {
         err.partialData = res.data;
       }
-      if (isDefinitePreExecAuthRejection(res.status, { data: res.data, errors: res.errors })) {
+      const parsedPayload = { data: res.data, errors: res.errors };
+      if (hasNestedMutationExecutionError(parsedPayload)) {
+        err.hasNestedExecutionError = true;
+      }
+      if (isDefinitePreExecAuthRejection(res.status, parsedPayload)) {
         err.preExecAuthRejected = true;
       }
       throw err;
@@ -576,11 +586,13 @@ export async function runLmsWriteGql<T = any>(params: {
   } catch {
     parsed = null;
   }
+  const isDirectMutation = isGraphqlMutationQuery(params.query);
   const firstDirectWasPreExecAuth = isDefinitePreExecAuthRejection(resp.status, parsed);
   if (
     (resp.status === 401 || resp.status === 403) &&
     !params.authTokenOverride &&
-    !hasCommittedMutationPayload(parsed)
+    !hasCommittedMutationPayload(parsed) &&
+    !(isDirectMutation && hasNestedMutationExecutionError(parsed))
   ) {
     try {
       token = (await lmsHttpClient.getValidTokenRecord("TEACHER", { forceRefresh: true })).idToken;
@@ -610,6 +622,9 @@ export async function runLmsWriteGql<T = any>(params: {
     );
     err.httpStatus = resp.status;
     err.hasData = hasAnyNonNullLeafData(parsed?.data);
+    if (hasNestedMutationExecutionError(parsed)) {
+      err.hasNestedExecutionError = true;
+    }
     if (isDefinitePreExecAuthRejection(resp.status, parsed)) {
       err.preExecAuthRejected = true;
     }
@@ -629,6 +644,9 @@ export async function runLmsWriteGql<T = any>(params: {
     err.hasData = hasAnyNonNullLeafData(parsed?.data);
     if (parsed?.data !== undefined && parsed?.data !== null) {
       err.partialData = parsed.data;
+    }
+    if (hasNestedMutationExecutionError(parsed)) {
+      err.hasNestedExecutionError = true;
     }
     if (isDefinitePreExecAuthRejection(resp.status, parsed)) {
       err.preExecAuthRejected = true;
@@ -2826,7 +2844,9 @@ export async function upsertClassSpckViaApi(options: {
             partialUpdateError = updateErr;
           } else {
             const isDefinitePreExecRejection =
-              ((updateErr as any)?.httpStatus === 400 && (updateErr as any)?.hasData === false) ||
+              ((updateErr as any)?.httpStatus === 400 &&
+                (updateErr as any)?.hasData === false &&
+                !(updateErr as any)?.hasNestedExecutionError) ||
               (updateErr as any)?.preExecAuthRejected === true;
             if (isDefinitePreExecRejection && inFlightDispatchedForStudent && !existingUnverifiedReceipt) {
               spckLmsReceiptRepo.clearInFlight(
@@ -3050,7 +3070,9 @@ export async function upsertClassSpckViaApi(options: {
             partialCreateError = createErr;
           } else {
             const isDefinitePreExecRejection =
-              ((createErr as any)?.httpStatus === 400 && (createErr as any)?.hasData === false) ||
+              ((createErr as any)?.httpStatus === 400 &&
+                (createErr as any)?.hasData === false &&
+                !(createErr as any)?.hasNestedExecutionError) ||
               (createErr as any)?.preExecAuthRejected === true;
             if (isDefinitePreExecRejection && inFlightDispatchedForStudent && !existingUnverifiedReceipt) {
               spckLmsReceiptRepo.clearInFlight(

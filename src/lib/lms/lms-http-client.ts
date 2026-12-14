@@ -520,16 +520,54 @@ export function hasAnyNonNullLeafData(data: unknown, depth = 0): boolean {
   return false;
 }
 
+const LMS_MUTATION_NAMESPACE_ROOTS = new Set([
+  "studentWorks",
+  "classes",
+  "studentLetters",
+  "studentHomework",
+  "homework",
+  "students",
+  "users",
+  "comments",
+]);
+
 /**
- * [P1-LMS2-401-DEADLOCK + P1-1] Returns true ONLY when MindX LMS definitively rejected the request
- * at auth/permission middleware BEFORE executing the mutation (no committed payload and no non-null
- * data leaves): HTTP 401/403 OR HTTP 2xx GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
- * NEVER true for 5xx (ambiguous server/proxy errors even if body mentions Unauthorized), LMS-1 committed
- * partial errors, network drops, timeouts, or non-JSON replies.
+ * [F01 v3.9.31] Returns true when a GraphQL response contains ANY error whose `path` descends
+ * below the mutation operation root (e.g. `["studentWorks", "create", "latestData", "thumbnail"]`
+ * where non-null bubbling collapsed `data.studentWorks.create` to `null` AFTER the record was
+ * already persisted on LMS, or a flat mutation child path like `["createStudentWork", "latestData"]`).
+ * Such responses prove server-side mutation execution already ran, so they MUST NEVER be treated
+ * as definite pre-execution auth rejections and MUST NEVER trigger auth/bootstrap mutation retries.
+ */
+export function hasNestedMutationExecutionError(parsed: any): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  const errors = Array.isArray(parsed.errors) ? parsed.errors : [];
+  if (errors.length === 0) return false;
+  for (const err of errors) {
+    const errPath = err?.path;
+    if (!Array.isArray(errPath) || errPath.length < 2) continue;
+    if (errPath.length > 2) return true;
+    const firstSeg = String(errPath[0] ?? "").trim();
+    if (!LMS_MUTATION_NAMESPACE_ROOTS.has(firstSeg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * [P1-LMS2-401-DEADLOCK + P1-1 + F01] Returns true ONLY when MindX LMS definitively rejected the
+ * request at auth/permission middleware BEFORE executing the mutation (no committed payload, no
+ * non-null data leaves, and no nested child-field execution error path): HTTP 401/403 OR HTTP 2xx
+ * GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
+ * NEVER true for 5xx (ambiguous server/proxy errors even if body mentions Unauthorized), LMS-1
+ * committed partial errors, F01 nested field-level execution errors whose null bubbled to the root,
+ * network drops, timeouts, or non-JSON replies.
  */
 export function isDefinitePreExecAuthRejection(status: number, parsed: any): boolean {
   if (!Number.isFinite(status) || status < 200 || status >= 500) return false;
   if (hasCommittedMutationPayload(parsed)) return false;
+  if (hasNestedMutationExecutionError(parsed)) return false;
   if (parsed && typeof parsed === "object" && hasAnyNonNullLeafData(parsed.data)) {
     return false;
   }
@@ -1760,8 +1798,11 @@ export class LmsHttpClient {
       // if a mutation ALREADY committed an ID in `data`, NEVER retry auth/bootstrap and NEVER discard `data`!
       const isCommittedMutationAttempt = (att: { status: number; parsed: any }) =>
         isMutationRequest && hasCommittedMutationPayload(att.parsed);
+      const isNestedMutationExecutionAttempt = (att: { status: number; parsed: any }) =>
+        isMutationRequest && hasNestedMutationExecutionError(att.parsed);
       const canRetryAuthOnAttempt = (att: { status: number; parsed: any }) =>
         !isCommittedMutationAttempt(att) &&
+        !isNestedMutationExecutionAttempt(att) &&
         !(isMutationRequest && att.status >= 500) &&
         isLmsAuthErrorStatusOrMessage(att.status, att.parsed);
 
@@ -1804,6 +1845,7 @@ export class LmsHttpClient {
         // Retry 2: If refresh failed or still returned auth error, bootstrap via Playwright once
         if (
           !isCommittedMutationAttempt(attempt) &&
+          !isNestedMutationExecutionAttempt(attempt) &&
           !(isMutationRequest && attempt.status >= 500) &&
           (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
         ) {
@@ -1840,6 +1882,9 @@ export class LmsHttpClient {
         const httpErr: any = new Error(redactSecrets(errMsg, activeSecrets));
         httpErr.httpStatus = attempt.status;
         httpErr.hasData = hasAnyNonNullLeafData(attempt.parsed?.data);
+        if (hasNestedMutationExecutionError(attempt.parsed)) {
+          httpErr.hasNestedExecutionError = true;
+        }
         if (isDefinitePreExecAuthRejection(attempt.status, attempt.parsed)) {
           httpErr.preExecAuthRejected = true;
         }

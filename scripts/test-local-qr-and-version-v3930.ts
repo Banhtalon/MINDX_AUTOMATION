@@ -156,22 +156,42 @@ async function main() {
   console.log("  -> PASS [P1-8]: 100% offline local QR SVG verified (0 fetch, 0 qrserver in src/).");
 
   // =========================================================================
-  // [P3-1] Single-Source UI & Package Version Consistency (`3.9.30` / `v3.9.30`)
+  // [P3-1] Single-Source UI & Package Version Consistency (dynamic parity + >= 3.9.31)
   // =========================================================================
   console.log("\n[P3-1] Kiểm tra đồng bộ phiên bản duy nhất (package.json, package-lock.json, app-version.ts, layout.tsx, top-navbar.tsx)...");
   const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   const lockJson = JSON.parse(fs.readFileSync(path.join(repoRoot, "package-lock.json"), "utf8"));
 
-  assert.strictEqual(pkgJson.version, "3.9.30", "[P3-1] package.json version must be 3.9.30");
-  assert.strictEqual(lockJson.version, "3.9.30", "[P3-1] package-lock.json root version must be 3.9.30");
+  const expectedVersion = String(pkgJson.version || "").trim();
+  assert.match(
+    expectedVersion,
+    /^3\.9\.\d+$/,
+    `[P3-1] package.json version must match ^3.9.\\d+$, got: ${expectedVersion}`
+  );
+  assert.ok(
+    Number(expectedVersion.split(".")[2]) >= 31,
+    `[P3-1] package.json patch version must be >= 31 (release >= 3.9.31), got: ${expectedVersion}`
+  );
+  assert.strictEqual(
+    lockJson.version,
+    expectedVersion,
+    `[P3-1] package-lock.json root version must match package.json (${expectedVersion})`
+  );
   assert.strictEqual(
     lockJson.packages?.[""]?.version,
-    "3.9.30",
-    '[P3-1] package-lock.json packages[""].version must be 3.9.30'
+    expectedVersion,
+    `[P3-1] package-lock.json packages[""].version must match package.json (${expectedVersion})`
   );
-  assert.strictEqual(APP_VERSION, pkgJson.version, "[P3-1] APP_VERSION must equal package.json version");
-  assert.strictEqual(APP_VERSION, "3.9.30", "[P3-1] APP_VERSION must be 3.9.30");
-  assert.strictEqual(APP_VERSION_LABEL, "v3.9.30", "[P3-1] APP_VERSION_LABEL must be v3.9.30");
+  assert.strictEqual(
+    APP_VERSION,
+    expectedVersion,
+    `[P3-1] APP_VERSION must equal package.json version (${expectedVersion})`
+  );
+  assert.strictEqual(
+    APP_VERSION_LABEL,
+    `v${expectedVersion}`,
+    `[P3-1] APP_VERSION_LABEL must equal v${expectedVersion}`
+  );
 
   const layoutSrc = fs.readFileSync(path.join(repoRoot, "src", "app", "layout.tsx"), "utf8");
   const topNavbarSrc = fs.readFileSync(
@@ -211,8 +231,8 @@ async function main() {
     "[P3-1] top-navbar.tsx must contain ZERO hardcoded v3.9.0 strings"
   );
 
-  console.log("  -> PASS [P3-1]: Single-source version v3.9.30 verified across package.json, package-lock.json, layout.tsx & top-navbar.tsx.");
-  console.log("\n✅ ALL v3.9.30 LOCAL QR (P1-8) & UNIFIED VERSION LABEL (P3-1) TESTS PASSED!");
+  console.log(`  -> PASS [P3-1]: Single-source version ${APP_VERSION_LABEL} verified across package.json, package-lock.json, layout.tsx & top-navbar.tsx.`);
+  console.log(`\n✅ ALL LOCAL QR (P1-8) & UNIFIED VERSION LABEL (P3-1, ${APP_VERSION_LABEL}) TESTS PASSED!`);
 }
 
 main().catch((err) => {

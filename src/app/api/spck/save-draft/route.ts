@@ -987,6 +987,18 @@ export async function POST(req: Request) {
           });
         }
       } else {
+        // [F08] When binding a first folder on an empty session (`"" -> Early`) or switching to a
+        // folder that differs from `existing.localFolderPath`, replace `spck_uploads` resources with
+        // this session's own coherent resources so `spck_uploads` NEVER mixes a new folder with old
+        // attachments/YouTube links from a different folder!
+        const sharedFolderChanged = Boolean(
+          existing &&
+            normalizeSpckFolderKey(localFolderPath) !==
+              normalizeSpckFolderKey(existing.localFolderPath)
+        );
+        const replaceSharedResourcesForFolderChange =
+          folderChanged || folderChangedForSession || sharedFolderChanged;
+
         spckUploadRepo.upsert({
           classId,
           studentId,
@@ -1003,23 +1015,23 @@ export async function POST(req: Request) {
             : projectTitle,
           baseProjectTitle,
           thumbnailPath:
-            body.thumbnailPath !== undefined || folderChanged
+            body.thumbnailPath !== undefined || replaceSharedResourcesForFolderChange
               ? thumbnailPath
               : existing?.thumbnailPath || thumbnailPath,
           screenshotsJson:
-            Array.isArray(body.screenshots) || folderChanged
+            Array.isArray(body.screenshots) || replaceSharedResourcesForFolderChange
               ? JSON.stringify(rawScreenshots)
               : existing?.screenshotsJson || JSON.stringify(rawScreenshots),
           attachmentsJson:
-            Array.isArray(body.attachments) || folderChanged
+            Array.isArray(body.attachments) || replaceSharedResourcesForFolderChange
               ? JSON.stringify(rawAttachments)
               : existing?.attachmentsJson || JSON.stringify(rawAttachments),
           youtubeUrlsJson:
-            Array.isArray(body.youtubeUrls) || folderChanged
+            Array.isArray(body.youtubeUrls) || replaceSharedResourcesForFolderChange
               ? JSON.stringify(rawYoutubeUrls)
               : existing?.youtubeUrlsJson || JSON.stringify(rawYoutubeUrls),
           relatedLinksJson:
-            Array.isArray(body.relatedLinks) || folderChanged
+            Array.isArray(body.relatedLinks) || replaceSharedResourcesForFolderChange
               ? JSON.stringify(rawRelatedLinks)
               : existing?.relatedLinksJson || JSON.stringify(rawRelatedLinks),
           teacherComment: preserveOtherApprovedSession

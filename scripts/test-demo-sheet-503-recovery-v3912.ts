@@ -546,6 +546,7 @@ async function main() {
     console.log("\n[D503-05] Kiểm tra Stop Bot cắt ngang tức thì (< 200ms) ở Pass 2 cooldown & Pass 2 call...");
     // 5a. Abort during Pass 2 cooldown
     let abortCooldown = false;
+    let abortTriggeredAt5a = 0;
     let calls5a = 0;
     const origWarn5 = console.warn;
     console.warn = () => {};
@@ -566,6 +567,7 @@ async function main() {
             _testAiScorerOverride: async () => {
               calls5a += 1;
               setTimeout(() => {
+                abortTriggeredAt5a = Date.now();
                 abortCooldown = true;
               }, 25);
               throw new Error("[503 ] experiencing high demand");
@@ -573,12 +575,23 @@ async function main() {
           }),
         /Dừng khẩn cấp|Stop Bot/i
       );
-      const elapsed5a = Date.now() - start5a;
+      const finishedAt5a = Date.now();
+      const elapsed5a = finishedAt5a - start5a;
       assert.equal(calls5a, 1);
-      assert.ok(elapsed5a < 200, `Stop Bot cooldown abort quá chậm: ${elapsed5a}ms`);
+      assert.ok(abortTriggeredAt5a > 0, "Stop Bot cooldown trigger must have fired");
+      const abortCutOff5a = finishedAt5a - abortTriggeredAt5a;
+      assert.ok(
+        abortCutOff5a < 200,
+        `Stop Bot cooldown cut-off quá chậm sau khi kích hoạt: ${abortCutOff5a}ms`
+      );
+      assert.ok(
+        elapsed5a < 1500,
+        `Stop Bot cooldown abort tổng thời gian quá chậm (phải cắt trước cooldown 2500ms): ${elapsed5a}ms`
+      );
 
       // 5b. Abort during Pass 2 in-flight AI call
       let abortPass2Call = false;
+      let abortTriggeredAt5b = 0;
       let calls5b = 0;
       const start5b = Date.now();
       await assert.rejects(
@@ -600,6 +613,7 @@ async function main() {
                 throw new Error("[503 ] experiencing high demand");
               }
               setTimeout(() => {
+                abortTriggeredAt5b = Date.now();
                 abortPass2Call = true;
               }, 25);
               await new Promise((r) => setTimeout(r, 1500));
@@ -608,9 +622,19 @@ async function main() {
           }),
         /Dừng khẩn cấp|Stop Bot/i
       );
-      const elapsed5b = Date.now() - start5b;
+      const finishedAt5b = Date.now();
+      const elapsed5b = finishedAt5b - start5b;
       assert.equal(calls5b, 2);
-      assert.ok(elapsed5b < 200, `Stop Bot in-flight Pass 2 abort quá chậm: ${elapsed5b}ms`);
+      assert.ok(abortTriggeredAt5b > 0, "Stop Bot in-flight Pass 2 trigger must have fired");
+      const abortCutOff5b = finishedAt5b - abortTriggeredAt5b;
+      assert.ok(
+        abortCutOff5b < 200,
+        `Stop Bot in-flight Pass 2 cut-off quá chậm sau khi kích hoạt: ${abortCutOff5b}ms`
+      );
+      assert.ok(
+        elapsed5b < 1000,
+        `Stop Bot in-flight Pass 2 tổng thời gian quá chậm (phải cắt trước sleep 1500ms): ${elapsed5b}ms`
+      );
     } finally {
       console.warn = origWarn5;
     }

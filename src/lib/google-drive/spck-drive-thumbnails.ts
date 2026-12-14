@@ -925,6 +925,10 @@ export function collectProtectedThumbPathsForStudent(params: {
 
   const activeTargetSessionNum =
     params.targetSessionNumber ?? params.forceOverwriteSessionNumber;
+  // [F06] When no target sessionNumber is specified (unscoped sync), EVERY existing session row's
+  // thumbnail/screenshots MUST be protected against in-place overwrite on disk so same-fileId forced
+  // redownload writes a versioned filename instead of clobbering another session's referenced file!
+  const isUnscopedSessionSync = !activeTargetSessionNum;
 
   for (const sr of sessRows) {
     // Always protect every path inside frozen verified/approved snapshots across all sessions
@@ -932,10 +936,9 @@ export function collectProtectedThumbPathsForStudent(params: {
     addSnapshotPaths(sr.lastVerifiedSnapshotJson);
 
     const status = String(sr.draftStatus || "").toUpperCase();
-    // [P1-5] ALWAYS protect thumbnail/screenshots referenced by ANY OTHER session of this student
-    // (regardless of draftStatus, including DRAFT and WAITING_APPROVAL), AND protect all
-    // PENDING_VERIFICATION / SAVING / APPROVED / VERIFIED / lastVerifiedAt rows, AND on post-commit
-    // cleanup protect EVERY path still referenced in DB!
+    // [P1-5 + F06] ALWAYS protect thumbnail/screenshots referenced by ANY OTHER session of this student
+    // (or EVERY session when unscoped), AND protect all PENDING_VERIFICATION / SAVING / APPROVED /
+    // VERIFIED / lastVerifiedAt rows, AND on post-commit cleanup protect EVERY path still referenced in DB!
     const isOtherSession =
       Boolean(activeTargetSessionNum) &&
       Number(sr.sessionNumber) !== Number(activeTargetSessionNum);
@@ -953,6 +956,7 @@ export function collectProtectedThumbPathsForStudent(params: {
     const isProtectedApproved = status === "APPROVED" && !isBeingForceOverwritten;
     if (
       params.protectAllCurrentReferences === true ||
+      isUnscopedSessionSync ||
       isOtherSession ||
       isHardProtectedStatus ||
       isProtectedApproved
@@ -1314,6 +1318,8 @@ function applyDriveThumbnailDbUpdate(params: {
   sessionNumber?: SpckSessionSlotNumber;
   allowDemote: boolean;
   forceOverwriteVerifiedSession?: boolean;
+  expectedTargetSessionVersion?: number | null;
+  expectedTargetSessionStatus?: string | null;
 }): void {
   const nextScreensJson = JSON.stringify(params.nextGallery);
   const sharedChanged =
@@ -1325,6 +1331,7 @@ function applyDriveThumbnailDbUpdate(params: {
   const nextFolderKeyForCheck = normalizeSpckFolderKey(nextFolderForCheck);
   const existingFolderKeyForCheck = normalizeSpckFolderKey(params.row.localFolderPath);
   const sessionsMap = spckSessionRepo.findByStudent(params.classId, params.row.studentId);
+  const isExplicitTargetMode = Boolean(params.sessionNumber);
   const anyUnverifiedSessionNeedsSync = ([12, 13, 14] as const).some((slotNum) => {
     const s = sessionsMap[String(slotNum) as "12" | "13" | "14"];
     if (!s) return false;
@@ -1348,7 +1355,20 @@ function applyDriveThumbnailDbUpdate(params: {
         Boolean(sessFolderKey) &&
         sessFolderKey === nextFolderKeyForCheck;
     if (!eligible) return false;
-    return s.thumbnailPath !== params.resolvedThumb || (s.screenshotsJson || "[]") !== nextScreensJson;
+    if (isExplicitTargetMode && !isTargetSlot) {
+      const thumbTrimmed = String(s.thumbnailPath || "").trim();
+      const hasOwnValidNonDefaultThumb =
+        Boolean(thumbTrimmed) &&
+        path.basename(thumbTrimmed).toLowerCase() !== "default-spck-thumbnail.png" &&
+        fs.existsSync(thumbTrimmed);
+      if (hasOwnValidNonDefaultThumb) {
+        return false;
+      }
+      return s.thumbnailPath !== params.resolvedThumb;
+    }
+    return isTargetSlot
+      ? s.thumbnailPath !== params.resolvedThumb || (s.screenshotsJson || "[]") !== nextScreensJson
+      : s.thumbnailPath !== params.resolvedThumb;
   });
 
   const targetSlot = params.sessionNumber
@@ -1372,10 +1392,9 @@ function applyDriveThumbnailDbUpdate(params: {
     return;
   }
 
-  // [Drive-2 + Drive-3 + P1-DRIVE2-SAME-FOLDER-DRIFT] Preserve empty expectedFolderPath ("")
-  // AND guard draftSeq/thumbnailPath/isConfirmedByTeacher so mid-download teacher edits on the
-  // same folder are never overwritten; use syncThumbnailOnly: true so empty/different-folder
-  // sessions (e.g. Session 12) never inherit S14 resources!
+  // [Drive-2 + Drive-3 + P1-DRIVE2-SAME-FOLDER-DRIFT + F05] Preserve empty expectedFolderPath ("")
+  // AND guard draftSeq/thumbnailPath/isConfirmedByTeacher + target session version/status so
+  // mid-flight teacher edits/approvals are never overwritten!
   const upd = spckUploadRepo.updateSharedResources({
     classId: params.classId,
     studentId: params.row.studentId,
@@ -1387,6 +1406,8 @@ function applyDriveThumbnailDbUpdate(params: {
       typeof params.row.isConfirmedByTeacher === "number"
         ? params.row.isConfirmedByTeacher
         : undefined,
+    expectedTargetSessionVersion: params.expectedTargetSessionVersion,
+    expectedTargetSessionStatus: params.expectedTargetSessionStatus,
     localFolderPath: params.newLocalFolderPath ?? (params.row.localFolderPath || undefined),
     thumbnailPath: params.resolvedThumb,
     screenshotsJson: nextScreensJson,
@@ -1455,12 +1476,48 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
   const allowDemote = options.allowDemoteApprovedSession !== false;
   const forceRedownload = options.forceRedownload === true;
 
-  // [P1-7 Ca 1] Capture pre-network DB snapshot IMMEDIATELY at entry BEFORE any Drive folder listing
-  // `await` so concurrent teacher edits made while `listDriveFolderWithFallback` is in flight are
-  // always detected and never overwritten!
+  // [P1-7 Ca 1 + F05] Capture pre-network DB snapshot (BOTH spck_uploads AND spck_session_submissions)
+  // IMMEDIATELY at entry BEFORE any Drive folder listing `await` so concurrent teacher inserts, edits,
+  // or approvals made while `listDriveFolderWithFallback` or `downloadFile` is in flight are always
+  // detected and never overwritten!
   const preNetworkRowsByStudentId = new Map<string, SpckUploadRecord>(
     spckUploadRepo.findByClass(normalizedClassId).map((r) => [r.studentId, r])
   );
+  type PreNetworkSessionSnap = {
+    sessionNumber: number;
+    draftVersion: number;
+    draftStatus: string;
+    approvedContentHash: string;
+    thumbnailPath: string;
+    screenshotsJson: string;
+    localFolderPath: string;
+  };
+  const preNetworkSessionsByStudentId = new Map<string, Map<number, PreNetworkSessionSnap>>();
+  {
+    const preSessRows = getDb()
+      .prepare(
+        `SELECT studentId, sessionNumber, draftVersion, draftStatus, approvedContentHash, thumbnailPath, screenshotsJson, localFolderPath
+         FROM spck_session_submissions
+         WHERE classId = ?`
+      )
+      .all(normalizedClassId) as Array<PreNetworkSessionSnap & { studentId: string }>;
+    for (const sr of preSessRows) {
+      let stuMap = preNetworkSessionsByStudentId.get(sr.studentId);
+      if (!stuMap) {
+        stuMap = new Map<number, PreNetworkSessionSnap>();
+        preNetworkSessionsByStudentId.set(sr.studentId, stuMap);
+      }
+      stuMap.set(Number(sr.sessionNumber), {
+        sessionNumber: Number(sr.sessionNumber),
+        draftVersion: Number(sr.draftVersion ?? 0),
+        draftStatus: String(sr.draftStatus || ""),
+        approvedContentHash: String(sr.approvedContentHash || ""),
+        thumbnailPath: String(sr.thumbnailPath || ""),
+        screenshotsJson: String(sr.screenshotsJson || "[]"),
+        localFolderPath: String(sr.localFolderPath || ""),
+      });
+    }
+  }
 
   // Step 1: Read root Drive folder & locate matching class subfolder BEFORE changing any local files/DB
   const rootEntries = await listDriveFolderWithFallback(
@@ -1493,8 +1550,9 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
     }
   }
 
-  // Load FULL class roster (both active and inactive) to guard against inactive name stealing
-  const allClassStudents = studentRepo.findByClass(normalizedClassId, true);
+  // [F04] Load FULL class roster (both active AND inactive: onlyActive = false) so inactive students
+  // claim their own photos and NEVER let an inactive student's photo steal an active classmate's slot!
+  const allClassStudents = studentRepo.findByClass(normalizedClassId, false);
   const activeStudents = allClassStudents.filter((s) => s.isActive !== 0);
   const studentMap = new Map(allClassStudents.map((s) => [s.studentId, s]));
 
@@ -1505,6 +1563,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
   );
 
   // Optionally seed Robotics students if no spck_uploads rows exist yet and explicitly requested
+  const seededStudentIdsByThisSync = new Set<string>();
   if (
     options.seedMissingActiveStudents &&
     spckUploadRepo.findByClass(normalizedClassId).length === 0 &&
@@ -1536,6 +1595,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
         contentHash: "",
         status: "DRAFT",
       });
+      seededStudentIdsByThisSync.add(stu.studentId);
     }
   }
 
@@ -1633,7 +1693,67 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
     const fullName = stu?.fullName || rawRow.studentId;
     const driveMatch = matchResult.matchedByStudentId.get(rawRow.studentId);
     const preNetworkRow = preNetworkRowsByStudentId.get(rawRow.studentId);
+    const preNetworkStuSessions = preNetworkSessionsByStudentId.get(rawRow.studentId);
+    const preNetworkTargetSess =
+      options.sessionNumber !== undefined
+        ? preNetworkStuSessions?.get(options.sessionNumber) ?? null
+        : undefined;
     const row = preNetworkRow ?? rawRow;
+    const hasSessionDriftedSinceEntry = (): boolean => {
+      if (seededStudentIdsByThisSync.has(rawRow.studentId)) return false;
+      if (options.sessionNumber !== undefined) {
+        const liveTarget = spckSessionRepo.findOne(
+          normalizedClassId,
+          row.studentId,
+          options.sessionNumber
+        );
+        if (!preNetworkTargetSess) {
+          return Boolean(liveTarget);
+        }
+        if (!liveTarget) return true;
+        return (
+          Number(liveTarget.draftVersion ?? 0) !== preNetworkTargetSess.draftVersion ||
+          String(liveTarget.draftStatus || "") !== preNetworkTargetSess.draftStatus ||
+          String(liveTarget.approvedContentHash || "") !==
+            preNetworkTargetSess.approvedContentHash ||
+          normalizeSpckFolderKey(liveTarget.thumbnailPath) !==
+            normalizeSpckFolderKey(preNetworkTargetSess.thumbnailPath) ||
+          normalizeSpckFolderKey(liveTarget.localFolderPath) !==
+            normalizeSpckFolderKey(preNetworkTargetSess.localFolderPath)
+        );
+      }
+      const liveMap = spckSessionRepo.findByStudent(normalizedClassId, row.studentId);
+      for (const sn of [12, 13, 14] as const) {
+        const preS = preNetworkStuSessions?.get(sn);
+        const liveS = liveMap[String(sn) as "12" | "13" | "14"];
+        if (!preS && !liveS) continue;
+        if (!preS || !liveS) return true;
+        if (
+          Number(liveS.draftVersion ?? 0) !== preS.draftVersion ||
+          String(liveS.draftStatus || "") !== preS.draftStatus ||
+          String(liveS.approvedContentHash || "") !== preS.approvedContentHash ||
+          normalizeSpckFolderKey(liveS.thumbnailPath) !==
+            normalizeSpckFolderKey(preS.thumbnailPath) ||
+          normalizeSpckFolderKey(liveS.localFolderPath) !==
+            normalizeSpckFolderKey(preS.localFolderPath)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const expectedTargetSessionVersionForDb =
+      options.sessionNumber !== undefined && !seededStudentIdsByThisSync.has(rawRow.studentId)
+        ? preNetworkTargetSess
+          ? preNetworkTargetSess.draftVersion
+          : null
+        : undefined;
+    const expectedTargetSessionStatusForDb =
+      options.sessionNumber !== undefined &&
+      !seededStudentIdsByThisSync.has(rawRow.studentId) &&
+      preNetworkTargetSess
+        ? preNetworkTargetSess.draftStatus
+        : undefined;
     const protectedPathsLower = collectProtectedThumbPathsForStudent({
       classId: normalizedClassId,
       studentId: row.studentId,
@@ -1642,7 +1762,13 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
     });
 
     try {
-      // [P1-7 Ca 1] Reject immediately if the student's DB record drifted while Drive was listing folders!
+      // [P1-7 Ca 1 + F05] Reject immediately if a brand-new record was created by teacher during
+      // `listFolder` (`listInsert`) OR if existing shared/session state drifted during listing!
+      if (!preNetworkRow && !seededStudentIdsByThisSync.has(rawRow.studentId)) {
+        throw new Error(
+          "Bản ghi SPCK của học viên vừa được giáo viên tạo mới trong lúc đọc danh sách thư mục Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
+        );
+      }
       if (preNetworkRow) {
         const driftedDuringListing =
           normalizeSpckFolderKey(rawRow.localFolderPath) !==
@@ -1653,10 +1779,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
             normalizeSpckFolderKey(preNetworkRow.thumbnailPath) ||
           (typeof preNetworkRow.isConfirmedByTeacher === "number" &&
             Number(rawRow.isConfirmedByTeacher ?? 0) !==
-              Number(preNetworkRow.isConfirmedByTeacher));
+              Number(preNetworkRow.isConfirmedByTeacher)) ||
+          hasSessionDriftedSinceEntry();
         if (driftedDuringListing) {
           throw new Error(
-            "Bản ghi SPCK của học viên (thư mục/ảnh bìa/xác nhận) đã được giáo viên cập nhật trong lúc đọc danh sách thư mục Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
+            "Bản ghi SPCK của học viên (thư mục/ảnh bìa/xác nhận/trạng thái duyệt) đã được giáo viên cập nhật trong lúc đọc danh sách thư mục Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
           );
         }
       }
@@ -1852,10 +1979,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
               normalizeSpckFolderKey(row.thumbnailPath || "") ||
             (typeof row.isConfirmedByTeacher === "number" &&
               Number(freshRowAfterDownload.isConfirmedByTeacher ?? 0) !==
-                Number(row.isConfirmedByTeacher));
+                Number(row.isConfirmedByTeacher)) ||
+            hasSessionDriftedSinceEntry();
           if (hasMidDownloadStudentDrift) {
             throw new Error(
-              "Bản ghi SPCK của học viên (thư mục/ảnh bìa/xác nhận) đã được giáo viên cập nhật trong lúc tải ảnh bìa từ Google Drive (đã hủy ghi tệp và giữ nguyên lựa chọn của giáo viên)."
+              "Bản ghi SPCK của học viên (thư mục/ảnh bìa/xác nhận/trạng thái duyệt) đã được giáo viên cập nhật trong lúc tải ảnh bìa từ Google Drive (đã hủy ghi tệp và giữ nguyên lựa chọn của giáo viên)."
             );
           }
           if (!row.localFolderPath) {
@@ -2016,7 +2144,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
 
         const priorUploadSnapshot = db
           .prepare(
-            `SELECT localFolderPath, thumbnailPath, screenshotsJson, draftSeq, status, contentHash, updatedAt
+            `SELECT localFolderPath, thumbnailPath, screenshotsJson, draftSeq, status, contentHash, approvedSessionNumber, updatedAt
              FROM spck_uploads
              WHERE classId = ? AND studentId = ?`
           )
@@ -2028,6 +2156,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
               draftSeq?: number | null;
               status?: string | null;
               contentHash?: string | null;
+              approvedSessionNumber?: number | null;
               updatedAt?: string | null;
             }
           | undefined;
@@ -2055,6 +2184,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
                        draftSeq = ?,
                        status = ?,
                        contentHash = ?,
+                       approvedSessionNumber = ?,
                        updatedAt = ?
                    WHERE classId = ? AND studentId = ?`
                 ).run(
@@ -2064,6 +2194,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
                   priorUploadSnapshot.draftSeq ?? 0,
                   priorUploadSnapshot.status ?? "DRAFT",
                   priorUploadSnapshot.contentHash ?? "",
+                  priorUploadSnapshot.approvedSessionNumber ?? null,
                   priorUploadSnapshot.updatedAt ?? new Date().toISOString(),
                   normalizedClassId,
                   row.studentId
@@ -2117,6 +2248,8 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           sessionNumber: options.sessionNumber,
           allowDemote,
           forceOverwriteVerifiedSession: options.forceOverwriteVerifiedSession === true,
+          expectedTargetSessionVersion: expectedTargetSessionVersionForDb,
+          expectedTargetSessionStatus: expectedTargetSessionStatusForDb,
         });
 
         const imgTmpPath = `${finalDriveThumbPath}.tmp`;
@@ -2260,7 +2393,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
 
         const priorElseUploadSnapshot = db
           .prepare(
-            `SELECT localFolderPath, thumbnailPath, screenshotsJson, draftSeq, status, contentHash, updatedAt
+            `SELECT localFolderPath, thumbnailPath, screenshotsJson, draftSeq, status, contentHash, approvedSessionNumber, updatedAt
              FROM spck_uploads
              WHERE classId = ? AND studentId = ?`
           )
@@ -2272,6 +2405,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
               draftSeq?: number | null;
               status?: string | null;
               contentHash?: string | null;
+              approvedSessionNumber?: number | null;
               updatedAt?: string | null;
             }
           | undefined;
@@ -2300,6 +2434,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
                        draftSeq = ?,
                        status = ?,
                        contentHash = ?,
+                       approvedSessionNumber = ?,
                        updatedAt = ?
                    WHERE classId = ? AND studentId = ?`
                 ).run(
@@ -2309,6 +2444,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
                   priorElseUploadSnapshot.draftSeq ?? 0,
                   priorElseUploadSnapshot.status ?? "DRAFT",
                   priorElseUploadSnapshot.contentHash ?? "",
+                  priorElseUploadSnapshot.approvedSessionNumber ?? null,
                   priorElseUploadSnapshot.updatedAt ?? new Date().toISOString(),
                   normalizedClassId,
                   row.studentId
@@ -2357,30 +2493,38 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           sessionNumber: options.sessionNumber,
           allowDemote,
           forceOverwriteVerifiedSession: options.forceOverwriteVerifiedSession === true,
+          expectedTargetSessionVersion: expectedTargetSessionVersionForDb,
+          expectedTargetSessionStatus: expectedTargetSessionStatusForDb,
         });
 
+        // [F09] Wrap ALL post-DB-commit disk inspection (`assertSafeRealDirectory`, `fs.readdirSync`),
+        // manifest update/unlink, and cleanup inside ONE rollback `try/catch` so any I/O error
+        // (e.g. EIO) rolls back BOTH SQLite tables (`spck_uploads` + `spck_session_submissions`)
+        // AND the manifest cleanly!
         if (ownerDir && fs.existsSync(ownerDir)) {
-          const postCommitProtectedPathsLower = collectProtectedThumbPathsForClass({
-            classId: normalizedClassId,
-            studentId: row.studentId,
-            targetSessionNumber: options.sessionNumber,
-            forceOverwriteSessionNumber: allowDemote ? options.sessionNumber : undefined,
-            protectAllCurrentReferences: true,
-          });
-          const safeOwnerDirForElse = assertSafeRealDirectory(ownerDir, safeStudentFolder);
-          const hasProtectedLegacyThumb = fs.readdirSync(safeOwnerDirForElse).some((entryName) => {
-            if (!entryName.toLowerCase().startsWith("thumb_gdrive_")) return false;
-            try {
-              const fullPath = assertPathAllowed(path.join(safeOwnerDirForElse, entryName));
-              return postCommitProtectedPathsLower.has(path.resolve(fullPath).toLowerCase());
-            } catch {
-              return true;
-            }
-          });
-
           const elseManifestTmp = `${elseManifestPath}.tmp`;
+          let elseManifestTouched = false;
           try {
+            const postCommitProtectedPathsLower = collectProtectedThumbPathsForClass({
+              classId: normalizedClassId,
+              studentId: row.studentId,
+              targetSessionNumber: options.sessionNumber,
+              forceOverwriteSessionNumber: allowDemote ? options.sessionNumber : undefined,
+              protectAllCurrentReferences: true,
+            });
+            const safeOwnerDirForElse = assertSafeRealDirectory(ownerDir, safeStudentFolder);
+            const hasProtectedLegacyThumb = fs.readdirSync(safeOwnerDirForElse).some((entryName) => {
+              if (!entryName.toLowerCase().startsWith("thumb_gdrive_")) return false;
+              try {
+                const fullPath = assertPathAllowed(path.join(safeOwnerDirForElse, entryName));
+                return postCommitProtectedPathsLower.has(path.resolve(fullPath).toLowerCase());
+              } catch {
+                return true;
+              }
+            });
+
             if (hasProtectedLegacyThumb) {
+              elseManifestTouched = true;
               writeActiveGdriveThumbManifest(
                 ownerDir,
                 {
@@ -2394,37 +2538,19 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
             } else if (elseManifestPath) {
               const st = fs.lstatSync(elseManifestPath, { throwIfNoEntry: false });
               if (st && !st.isSymbolicLink() && st.isFile()) {
+                elseManifestTouched = true;
                 fs.unlinkSync(elseManifestPath);
               }
             }
-          } catch (elseManifestErr) {
-            try {
-              const st = fs.lstatSync(elseManifestTmp, { throwIfNoEntry: false });
-              if (st && (st.isFile() || st.isSymbolicLink())) {
-                fs.unlinkSync(elseManifestTmp);
-              }
-            } catch {}
-            try {
-              if (elseManifestPath) {
-                if (priorElseManifestBytes !== null) {
-                  fs.writeFileSync(elseManifestPath, priorElseManifestBytes);
-                } else if (fs.lstatSync(elseManifestPath, { throwIfNoEntry: false })?.isFile()) {
-                  fs.unlinkSync(elseManifestPath);
-                }
-              }
-            } catch {}
-            rollbackElseDbSnapshot();
-            throw elseManifestErr;
-          }
 
-          const keptLegacy = cleanupObsoleteGdriveThumbFiles(
-            ownerDir,
-            null,
-            postCommitProtectedPathsLower,
-            safeStudentFolder
-          );
-          if (keptLegacy && !hasProtectedLegacyThumb) {
-            try {
+            const keptLegacy = cleanupObsoleteGdriveThumbFiles(
+              ownerDir,
+              null,
+              postCommitProtectedPathsLower,
+              safeStudentFolder
+            );
+            if (keptLegacy && !hasProtectedLegacyThumb) {
+              elseManifestTouched = true;
               writeActiveGdriveThumbManifest(
                 ownerDir,
                 {
@@ -2435,7 +2561,29 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
                 },
                 safeStudentFolder
               );
+            }
+          } catch (elseDiskErr) {
+            try {
+              if (elseManifestTmp) {
+                const st = fs.lstatSync(elseManifestTmp, { throwIfNoEntry: false });
+                if (st && (st.isFile() || st.isSymbolicLink())) {
+                  fs.unlinkSync(elseManifestTmp);
+                }
+              }
             } catch {}
+            if (elseManifestTouched) {
+              try {
+                if (elseManifestPath) {
+                  if (priorElseManifestBytes !== null) {
+                    fs.writeFileSync(elseManifestPath, priorElseManifestBytes);
+                  } else if (fs.lstatSync(elseManifestPath, { throwIfNoEntry: false })?.isFile()) {
+                    fs.unlinkSync(elseManifestPath);
+                  }
+                }
+              } catch {}
+            }
+            rollbackElseDbSnapshot();
+            throw elseDiskErr;
           }
         }
 

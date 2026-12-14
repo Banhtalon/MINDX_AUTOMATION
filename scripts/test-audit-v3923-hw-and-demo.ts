@@ -3945,16 +3945,236 @@ async function main() {
         assert.equal(isDemoSheetOwnershipReadError(tabBusy3Err), true, "[P2-3:3x] Phải ném DemoSheetOwnershipReadError!");
         assert.equal(tabBusy3AiCalls, 0);
         assert.equal(tabBusy3DriveTouches, 0);
+
+        // [F03-V3931] Ownership drift occurring AFTER AI pre-scoring completes — while navigating/opening
+        // Google Drive (`page.goto`) for BOTH saved and custom templates — MUST abort BEFORE calling
+        // `createNativeGoogleSheetViaDriveAndImport` (`createRequests === 0`) AND BEFORE falling back
+        // to `createNativeGoogleSheetViaSaveAsFallback` (`uploadRequests === 0`), throwing
+        // `DemoSheetOwnershipDriftError` and logging 0 `SUCCESS` entries!
+        for (const useCustom of [false, true]) {
+          await resetP14Fixture();
+          let mockPageUrl = "";
+          let changed = false;
+          let aiCalls = 0;
+          let createRequests = 0;
+          let uploadRequests = 0;
+          let observedError: unknown = null;
+          const f03SuccessBefore = Number(
+            (
+              getDb()
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'SUCCESS'`
+                )
+                .get(cidP14) as { cnt: number }
+            )?.cnt || 0
+          );
+          const f03MockPage = {
+            goto: async (nextUrl: string) => {
+              mockPageUrl = nextUrl;
+              if (!changed) {
+                changed = true;
+                await reassignAToCAndSwapCode();
+              }
+            },
+            title: async () => cidP14,
+            url: () => mockPageUrl,
+            evaluate: async () => [],
+            waitForTimeout: async () => {},
+            keyboard: { press: async () => {} },
+            context: () => ({
+              on() {},
+              off() {},
+              request: {
+                get: async () => ({
+                  ok: () => true,
+                  status: () => 200,
+                  body: async () => csiTplBuf,
+                }),
+              },
+            }),
+            locator: (selector: string) => ({
+              first() {
+                return this;
+              },
+              filter() {
+                return this;
+              },
+              isVisible: async () => true,
+              click: async () => {
+                if (selector.includes("Google Sheets")) {
+                  createRequests++;
+                  throw new Error("Simulated create intercepted");
+                }
+              },
+            }),
+            waitForEvent: async () => ({
+              setFiles: async () => {
+                uploadRequests++;
+                throw new Error("Simulated upload intercepted");
+              },
+            }),
+          };
+          try {
+            await createAndUploadClassDemoSheetToDrive({
+              classId: cidP14,
+              driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+              ...(useCustom
+                ? {
+                    templateSheetUrl:
+                      "https://docs.google.com/spreadsheets/d/TEST_CUSTOM_TPL_12345678901234/edit",
+                  }
+                : {}),
+              localClassFolderPath: p14Root,
+              enableAiPreScore: true,
+              _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+              _testAiScorerOverride: async ({ scorableCriteria }) => {
+                aiCalls++;
+                return {
+                  criteria: scorableCriteria.map((c) => ({
+                    rowNumber: c.rowNumber,
+                    rating: "Tốt" as const,
+                    evidenceNote: "Synthetic F03 test",
+                  })),
+                  bgkQuestions: [],
+                };
+              },
+              _testHarness: {
+                page: f03MockPage as any,
+                driveBaseUrl: "http://127.0.0.1:1",
+                sheetsBaseUrl: "http://127.0.0.1:1",
+              },
+            });
+            assert.fail(`[F03:${useCustom ? "custom" : "saved"}] Phải dừng xuất khi drift xảy ra trong lúc mở Drive!`);
+          } catch (err) {
+            observedError = err;
+          }
+          assert.equal(changed, true, `[F03:${useCustom ? "custom" : "saved"}] Drift phải xảy ra trong page.goto!`);
+          assert.equal(
+            spckSessionRepo.findOne(cidP14, stuC.studentId, 14)?.localFolderPath,
+            dirA,
+            `[F03:${useCustom ? "custom" : "saved"}] C phải trở thành chủ sở hữu dirA!`
+          );
+          assert.ok(aiCalls >= 2, `[F03:${useCustom ? "custom" : "saved"}] AI phải chạy xong trước khi mở Drive (aiCalls=${aiCalls})`);
+          assert.equal(createRequests, 0, `[F03:${useCustom ? "custom" : "saved"}] 0 lần click tạo Google Sheets sau khi drift!`);
+          assert.equal(uploadRequests, 0, `[F03:${useCustom ? "custom" : "saved"}] 0 lần upload XLSX dự phòng sau khi drift!`);
+          assert.equal(
+            isDemoSheetOwnershipDriftError(observedError),
+            true,
+            `[F03:${useCustom ? "custom" : "saved"}] Phải ném DemoSheetOwnershipDriftError!`
+          );
+          assert.equal(
+            Number(
+              (
+                getDb()
+                  .prepare(
+                    `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = 'SUCCESS'`
+                  )
+                  .get(cidP14) as { cnt: number }
+              )?.cnt || 0
+            ),
+            f03SuccessBefore,
+            `[F03:${useCustom ? "custom" : "saved"}] 0 bản ghi SUCCESS mới khi abort vì drift!`
+          );
+        }
+
+        // [F03-PRIMARY-FALLBACK] Drift occurs AFTER primary `createNativeGoogleSheetViaDriveAndImport`
+        // throws a normal UI error (before fallback `SaveAsFallback` runs) -> MUST abort with
+        // DemoSheetOwnershipDriftError and 0 XLSX uploads!
+        {
+          await resetP14Fixture();
+          let mockPageUrl = "";
+          let driftedDuringPrimaryFail = false;
+          let fallbackUploadRequests = 0;
+          let fallbackDriftErr: unknown = null;
+          const f03FallbackPage = {
+            goto: async (nextUrl: string) => {
+              mockPageUrl = nextUrl;
+            },
+            title: async () => cidP14,
+            url: () => mockPageUrl,
+            evaluate: async () => [],
+            waitForTimeout: async () => {},
+            keyboard: { press: async () => {} },
+            context: () => ({
+              on() {},
+              off() {},
+              request: {
+                get: async () => ({
+                  ok: () => true,
+                  status: () => 200,
+                  body: async () => csiTplBuf,
+                }),
+              },
+            }),
+            locator: (selector: string) => ({
+              first() {
+                return this;
+              },
+              filter() {
+                return this;
+              },
+              isVisible: async () => true,
+              click: async () => {
+                if (selector.includes("Google Sheets")) {
+                  if (!driftedDuringPrimaryFail) {
+                    driftedDuringPrimaryFail = true;
+                    await reassignAToCAndSwapCode();
+                  }
+                  throw new Error("Simulated primary UI failure");
+                }
+              },
+            }),
+            waitForEvent: async () => ({
+              setFiles: async () => {
+                fallbackUploadRequests++;
+                throw new Error("UPLOAD_FALLBACK_MUST_NOT_RUN");
+              },
+            }),
+          };
+          try {
+            await createAndUploadClassDemoSheetToDrive({
+              classId: cidP14,
+              driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+              localClassFolderPath: p14Root,
+              enableAiPreScore: true,
+              _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+              _testAiScorerOverride: async ({ scorableCriteria }) => ({
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Synthetic F03 fallback test",
+                })),
+                bgkQuestions: [],
+              }),
+              _testHarness: {
+                page: f03FallbackPage as any,
+                driveBaseUrl: "http://127.0.0.1:1",
+                sheetsBaseUrl: "http://127.0.0.1:1",
+              },
+            });
+            assert.fail("[F03:fallback] Phải chặn SaveAsFallback khi drift xảy ra trong luồng chính!");
+          } catch (err) {
+            fallbackDriftErr = err;
+          }
+          assert.equal(driftedDuringPrimaryFail, true);
+          assert.equal(fallbackUploadRequests, 0, "[F03:fallback] 0 lần upload XLSX ở nhánh dự phòng khi đã drift!");
+          assert.equal(
+            isDemoSheetOwnershipDriftError(fallbackDriftErr),
+            true,
+            "[F03:fallback] Phải ném trực tiếp DemoSheetOwnershipDriftError!"
+          );
+        }
+        await resetP14Fixture();
       }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929 + V3930] (P1-4 mid-run drift 4-checkpoint + P2-3 tab retry).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10 + V3929 + V3930 + F03] (P1-4 mid-run drift + F03 post-Drive-open drift + P2-3 tab retry).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.30 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, P1-4, P2-3)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.31 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09-F11, Demo-shared, P1-4, P2-3, F03)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

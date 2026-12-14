@@ -310,10 +310,16 @@ export function buildEnrichedClassSpckRecords(
         ? sessRow.relatedLinksJson || "[]"
         : sessRow.relatedLinksJson || rec.relatedLinksJson || "[]";
 
+      let effectiveDraftVersion = sessRow.draftVersion;
+      // [F07] NEVER auto-heal missing thumbnail/screenshots on frozen or in-flight submissions
+      // (APPROVED, VERIFIED, PENDING_VERIFICATION, SAVING, or lastVerifiedAt set) so file drift
+      // NEVER permanently corrupts submitted rows or their integrity hashes!
       if (
         !isSyntheticAbsent &&
         sessRow.draftStatus !== "APPROVED" &&
         sessRow.draftStatus !== "VERIFIED" &&
+        sessRow.draftStatus !== "PENDING_VERIFICATION" &&
+        sessRow.draftStatus !== "SAVING" &&
         !sessRow.lastVerifiedAt
       ) {
         let parsedActiveScreens: string[] = [];
@@ -331,20 +337,31 @@ export function buildEnrichedClassSpckRecords(
           activeScreensJson = JSON.stringify(healedRes.screenshots);
           try {
             const db = getDb();
-            db.prepare(
-              `UPDATE spck_session_submissions
-               SET thumbnailPath = ?, screenshotsJson = ?
-               WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
-            ).run(
-              activeThumb,
-              activeScreensJson,
-              classId,
-              rec.studentId,
-              sessionNumber
-            );
+            const healSessRes = db
+              .prepare(
+                `UPDATE spck_session_submissions
+                 SET thumbnailPath = ?,
+                     screenshotsJson = ?,
+                     draftVersion = COALESCE(draftVersion, 1) + 1
+                 WHERE classId = ? AND studentId = ? AND sessionNumber = ?
+                   AND draftStatus NOT IN ('APPROVED', 'VERIFIED', 'PENDING_VERIFICATION', 'SAVING')
+                   AND lastVerifiedAt IS NULL`
+              )
+              .run(
+                activeThumb,
+                activeScreensJson,
+                classId,
+                rec.studentId,
+                sessionNumber
+              );
+            if (healSessRes.changes === 1) {
+              effectiveDraftVersion = Number(effectiveDraftVersion ?? 0) + 1;
+            }
             if (
               rec.status !== "APPROVED" &&
               rec.status !== "VERIFIED" &&
+              rec.status !== "PENDING_VERIFICATION" &&
+              rec.status !== "SAVING" &&
               (!isInitializedSession ||
                 normalizeSpckFolderKey(rec.localFolderPath) ===
                   normalizeSpckFolderKey(effectiveLocalFolderPath))
@@ -352,7 +369,8 @@ export function buildEnrichedClassSpckRecords(
               db.prepare(
                 `UPDATE spck_uploads
                  SET thumbnailPath = ?, screenshotsJson = ?
-                 WHERE classId = ? AND studentId = ?`
+                 WHERE classId = ? AND studentId = ?
+                   AND status NOT IN ('APPROVED', 'VERIFIED', 'PENDING_VERIFICATION', 'SAVING')`
               ).run(activeThumb, activeScreensJson, classId, rec.studentId);
             }
           } catch {}
@@ -414,7 +432,7 @@ export function buildEnrichedClassSpckRecords(
         teacherComment: activeComment,
         teacherNote: sessRow.teacherNote || "",
         quickTagsJson: sessRow.quickTagsJson || "[]",
-        draftVersion: sessRow.draftVersion,
+        draftVersion: effectiveDraftVersion,
         status: sessRow.draftStatus,
         errorMessage:
           sessionHistory.sessions[String(sessionNumber) as "12" | "13" | "14"]

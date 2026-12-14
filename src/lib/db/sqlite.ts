@@ -3562,6 +3562,8 @@ export const spckUploadRepo = {
           expectedDraftSeq?: number;
           expectedThumbnailPath?: string;
           expectedIsConfirmedByTeacher?: number;
+          expectedTargetSessionVersion?: number | null;
+          expectedTargetSessionStatus?: string | null;
           localFolderPath?: string;
           matchScore?: number;
           isConfirmedByTeacher?: number;
@@ -3605,6 +3607,8 @@ export const spckUploadRepo = {
       forceSyncTargetSession?: boolean;
       syncAllUnverifiedSessions?: boolean;
       syncThumbnailOnly?: boolean;
+      expectedTargetSessionVersion?: number | null;
+      expectedTargetSessionStatus?: string | null;
     },
     expectedFolderPathArg?: string
   ): {
@@ -3675,6 +3679,49 @@ export const spckUploadRepo = {
           reason:
             "Trạng thái xác nhận thư mục SPCK của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè).",
         };
+      }
+      // [F05] Also guard target session row version/status inside BEGIN IMMEDIATE so mid-flight
+      // approvals/edits to spck_session_submissions are atomically rejected!
+      if (
+        params.syncSessionNumber &&
+        isValidSpckSessionSlot(params.syncSessionNumber) &&
+        (params.expectedTargetSessionVersion !== undefined ||
+          params.expectedTargetSessionStatus !== undefined)
+      ) {
+        const liveTargetSess = spckSessionRepo.findOne(
+          params.classId,
+          params.studentId,
+          params.syncSessionNumber
+        );
+        if (params.expectedTargetSessionVersion !== undefined) {
+          if (params.expectedTargetSessionVersion === null) {
+            if (liveTargetSess) {
+              return {
+                updated: false,
+                reason: `Bản nháp Buổi ${params.syncSessionNumber} vừa được giáo viên tạo mới trong lúc tác vụ nền đang chạy (chặn ghi đè).`,
+              };
+            }
+          } else if (
+            !liveTargetSess ||
+            Number(liveTargetSess.draftVersion ?? 0) !== Number(params.expectedTargetSessionVersion)
+          ) {
+            return {
+              updated: false,
+              reason: `Bản nháp Buổi ${params.syncSessionNumber} đã thay đổi phiên bản (draftVersion) trong lúc tác vụ nền đang chạy (chặn ghi đè).`,
+            };
+          }
+        }
+        if (
+          params.expectedTargetSessionStatus !== undefined &&
+          params.expectedTargetSessionStatus !== null &&
+          (!liveTargetSess ||
+            String(liveTargetSess.draftStatus || "") !== String(params.expectedTargetSessionStatus))
+        ) {
+          return {
+            updated: false,
+            reason: `Trạng thái duyệt Buổi ${params.syncSessionNumber} đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè).`,
+          };
+        }
       }
 
       const nextThumb = params.thumbnailPath !== undefined ? params.thumbnailPath : existing.thumbnailPath;
@@ -3868,6 +3915,10 @@ export const spckUploadRepo = {
         params.syncAllUnverifiedSessions === true
       ) {
         const nextFolderKey = normalizeSpckFolderKey(nextFolder);
+        const isExplicitTargetMode = Boolean(
+          params.syncSessionNumber && isValidSpckSessionSlot(params.syncSessionNumber)
+        );
+        let demotedTargetSlot: SpckSessionSlotNumber | null = null;
         for (const slotNum of [12, 13, 14] as const) {
           const sessRow = spckSessionRepo.findOne(
             params.classId,
@@ -3901,10 +3952,10 @@ export const spckUploadRepo = {
           );
 
           if (params.syncThumbnailOnly === true) {
-            // [Drive-3] Thumbnail-only propagation: ONLY update thumbnailPath & screenshotsJson on
-            // the explicit target session (or another unverified session that ALREADY shares the
-            // exact same non-empty localFolderPath). NEVER touch empty sessions (e.g. Session 12)
-            // or different-folder sessions, and NEVER copy localFolderPath/attachments/links/confirmation!
+            // [Drive-3 + F06 + F10] Thumbnail-only propagation: ONLY update thumbnailPath & screenshotsJson
+            // on the explicit target session (or another unverified session sharing the exact same non-empty
+            // localFolderPath that lacks its own valid non-default thumbnail). NEVER replace another session's
+            // valid non-default thumbnail or overwrite another session's screenshotsJson!
             const sessFolderKey = normalizeSpckFolderKey(sessRow.localFolderPath);
             const eligibleForThumbSync = isTargetSlot
               ? (!sessFolderKey && !nextFolderKey) ||
@@ -3917,16 +3968,31 @@ export const spckUploadRepo = {
             if (!eligibleForThumbSync) {
               continue;
             }
+            const sessThumbTrimmed = String(sessRow.thumbnailPath || "").trim();
+            const sessHasOwnValidNonDefaultThumb =
+              Boolean(sessThumbTrimmed) &&
+              path.basename(sessThumbTrimmed).toLowerCase() !== "default-spck-thumbnail.png" &&
+              !hasMissingThumbOnDisk;
+            if (isExplicitTargetMode && !isTargetSlot && sessHasOwnValidNonDefaultThumb) {
+              continue;
+            }
+            const nextScreensForSlot = isTargetSlot
+              ? nextScreens ?? "[]"
+              : sessRow.screenshotsJson || "[]";
             const needsThumbPatch =
               (sessRow.thumbnailPath || "") !== (nextThumb || "") ||
-              (sessRow.screenshotsJson || "[]") !== (nextScreens || "[]") ||
+              (isTargetSlot && (sessRow.screenshotsJson || "[]") !== nextScreensForSlot) ||
               hasMissingThumbOnDisk ||
-              hasMissingScreenOnDisk;
+              (isTargetSlot && hasMissingScreenOnDisk);
             if (!needsThumbPatch) {
               continue;
             }
-            const shouldDemoteApproved =
-              allowForceTarget && sessRow.draftStatus === "APPROVED";
+            const shouldDemoteTarget =
+              allowForceTarget &&
+              (sessRow.draftStatus === "APPROVED" || sessRow.draftStatus === "VERIFIED");
+            if (shouldDemoteTarget) {
+              demotedTargetSlot = slotNum;
+            }
             db.prepare(
               `UPDATE spck_session_submissions
                SET thumbnailPath = ?,
@@ -3940,11 +4006,11 @@ export const spckUploadRepo = {
                WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
             ).run(
               nextThumb ?? "",
-              nextScreens ?? "[]",
-              shouldDemoteApproved ? 1 : 0,
-              shouldDemoteApproved ? 1 : 0,
-              shouldDemoteApproved ? 1 : 0,
-              shouldDemoteApproved ? 1 : 0,
+              nextScreensForSlot,
+              shouldDemoteTarget ? 1 : 0,
+              shouldDemoteTarget ? 1 : 0,
+              shouldDemoteTarget ? 1 : 0,
+              shouldDemoteTarget ? 1 : 0,
               params.classId,
               params.studentId,
               slotNum
@@ -3963,6 +4029,38 @@ export const spckUploadRepo = {
               params.studentId,
               slotNum
             );
+          }
+        }
+        // [F05 + F10] Keep spck_uploads consistent when allowForceTarget demotes an APPROVED/VERIFIED
+        // target session (preserving verifiedAt & verified snapshot history).
+        if (demotedTargetSlot !== null) {
+          const refreshedSessions = spckSessionRepo.findByStudent(
+            params.classId,
+            params.studentId
+          );
+          const hasOtherProtectedSession = ([12, 13, 14] as const).some((sn) => {
+            if (sn === demotedTargetSlot) return false;
+            const sr = refreshedSessions[String(sn) as "12" | "13" | "14"];
+            return Boolean(
+              sr &&
+                (sr.draftStatus === "APPROVED" ||
+                  sr.draftStatus === "VERIFIED" ||
+                  sr.draftStatus === "PENDING_VERIFICATION" ||
+                  sr.draftStatus === "SAVING")
+            );
+          });
+          if (
+            existing.approvedSessionNumber === demotedTargetSlot ||
+            !hasOtherProtectedSession
+          ) {
+            db.prepare(
+              `UPDATE spck_uploads
+               SET status = 'WAITING_APPROVAL',
+                   contentHash = '',
+                   approvedSessionNumber = NULL,
+                   updatedAt = datetime('now', 'localtime')
+               WHERE classId = ? AND studentId = ? AND status IN ('APPROVED', 'VERIFIED')`
+            ).run(params.classId, params.studentId);
           }
         }
       }
@@ -5793,6 +5891,7 @@ export const spckSessionRepo = {
         contentHash: legacyHash,
         status: "APPROVED",
         errorMessage: null,
+        draftSeq: Number(shared?.draftSeq ?? 0) + 1,
         approvedSessionNumber: stageInfo.sessionNumber,
       });
 
