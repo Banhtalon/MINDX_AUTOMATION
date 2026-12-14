@@ -46,7 +46,8 @@ const tempSpckRoot = path.join(tempRoot, "spck_folders");
 fs.mkdirSync(tempSpckRoot, { recursive: true });
 
 process.env.MINDX_DB_PATH = tempDbPath;
-process.env.SPCK_ALLOWED_ROOTS = tempSpckRoot;
+process.env.SPCK_ALLOWED_ROOTS = tempRoot;
+process.env.ALLOWED_LOCAL_DIRS = tempRoot;
 process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "TEST_DUMMY_KEY_V3923";
 
 function localReq(url: string, body?: unknown, method = "POST"): Request {
@@ -3184,6 +3185,670 @@ async function main() {
         }
 
         console.log("   [PASS] [V3927: R1, R2a, R2b, R7] đạt 100%.");
+
+        // =========================================================================
+        // 8. [V3928: #05, #06, #07, #12] Audit v3.9.27 Regression Guards
+        // =========================================================================
+        console.log("\n[8/8] Kiểm thử v3.9.28 (#05 AI S12->S14, #06 First-Save S12, #07 Drive Sync Ownership, #12 Conflict Labels)...");
+        const { buildClassDemoStudentFolderMap } = await import(
+          "../src/lib/gemini/spck-demo-sheet-scorer"
+        );
+        const { syncClassStudentThumbnailsFromGoogleDrive } = await import(
+          "../src/lib/google-drive/spck-drive-thumbnails"
+        );
+        const { resolveDefaultSpckClassFolder } = await import(
+          "../src/lib/local-files/spck-scanner"
+        );
+        const { normalizeSpckFolderKey } = await import("../src/lib/db/sqlite");
+
+        const valid16x9Png = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+          "base64"
+        );
+
+        // 8a. [V3928 #05] AI saving comment on empty Session 12 MUST NEVER wipe Session 14 spck_uploads or break Demo Sheet
+        {
+          for (const [sid, fullName] of [
+            ["STU_F05_EXPLICIT", "Nguyễn F05 Rõ Ràng"],
+            ["STU_F05_OMITTED", "Trần F05 Bỏ Trống"],
+          ] as const) {
+            studentRepo.upsert({ classId: cidV25, studentId: sid, fullName, isActive: 1 });
+            const dir14 = makeV25Dir(`v3928_f05_${sid}`, "game_s14.py");
+            const thumb14 = path.join(dir14.dir, "thumb_s14.png");
+            fs.writeFileSync(thumb14, valid16x9Png);
+            const s14Save = await v26Save(sid, 14, dir14.dir, {
+              projectTitle: `Game Cuối Khóa ${sid}`,
+              thumbnailPath: thumb14,
+              attachments: [dir14.file],
+              isConfirmedByTeacher: true,
+              teacherComment: "Nhận xét B14 đã lưu.",
+            });
+            assert.equal(s14Save.http, 200);
+
+            // Confirm pre-state: spck_uploads & Demo Sheet folder map point to dir14
+            const preShared = spckUploadRepo.findOne(cidV25, sid)!;
+            assert.equal(preShared.localFolderPath, dir14.dir);
+            assert.equal(preShared.isConfirmedByTeacher, 1);
+            assert.equal(preShared.thumbnailPath, thumb14);
+            assert.ok(String(preShared.attachmentsJson || "").includes("game_s14.py"));
+            const getDemoFolderFor = (targetSid: string, targetFullName: string) =>
+              buildClassDemoStudentFolderMap({
+                studentTabs: [{ studentId: targetSid, fullName: targetFullName }],
+                allClassStudents: studentRepo.findByClass(cidV25, true),
+                dbRecords: spckUploadRepo.findByClass(cidV25),
+                localClassFolderPath: tempSpckRoot,
+              }).get(targetSid) || "";
+
+            assert.equal(
+              normalizeSpckFolderKey(getDemoFolderFor(sid, fullName)),
+              normalizeSpckFolderKey(dir14.dir),
+              `[#05 pre] Demo Sheet phải thấy thư mục B14 của ${sid}!`
+            );
+
+            if (sid === "STU_F05_EXPLICIT") {
+              // Initialize empty Session 12 via list, then run AI with EXPLICIT empty ""/[] fields
+              const s12Rec = buildEnrichedClassSpckRecords(cidV25, 12).find(
+                (r) => r.studentId === sid
+              )!;
+              assert.equal(s12Rec.localFolderPath, "");
+              const aiRes = await spckGenerateAiPost(
+                localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+                  classId: cidV25,
+                  sessionNumber: 12,
+                  students: [
+                    {
+                      studentId: sid,
+                      expectedVersion: s12Rec.draftVersion,
+                      expectedStatus: s12Rec.status,
+                      projectTitle: s12Rec.projectTitle,
+                      localFolderPath: "",
+                      thumbnailPath: "",
+                      screenshots: [],
+                      attachments: [],
+                      youtubeUrls: [],
+                      relatedLinks: [],
+                      quickTags: ["Đang lên ý tưởng"],
+                      teacherNote: "Học viên mới phác thảo ý tưởng Buổi 12.",
+                    },
+                  ],
+                })
+              );
+              assert.equal(aiRes.status, 200, "[#05-explicit] AI Buổi 12 phải trả HTTP 200!");
+              const aiData = await aiRes.json();
+              assert.equal(aiData.success, true);
+              assert.ok(
+                String(aiData.results?.[0]?.formattedTeacherComment || "").trim().length > 0
+              );
+            } else {
+              // Run AI on UNINITIALIZED Session 12 with OMITTED resource fields!
+              assert.equal(spckSessionRepo.findOne(cidV25, sid, 12), undefined);
+              const aiRes = await spckGenerateAiPost(
+                localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+                  classId: cidV25,
+                  sessionNumber: 12,
+                  students: [
+                    {
+                      studentId: sid,
+                      quickTags: ["Đang lên ý tưởng"],
+                      teacherNote: "Học viên mới phác thảo ý tưởng Buổi 12 (omitted fields).",
+                    },
+                  ],
+                })
+              );
+              assert.equal(aiRes.status, 200, "[#05-omitted] AI Buổi 12 phải trả HTTP 200!");
+              const aiData = await aiRes.json();
+              assert.equal(aiData.success, true);
+              assert.ok(
+                String(aiData.results?.[0]?.formattedTeacherComment || "").trim().length > 0
+              );
+            }
+
+            // Post-state invariant: Session 12 stays empty folder with saved comment,
+            // AND spck_uploads STILL preserves 100% of Session 14 folder + confirmed + thumb + attachments
+            // AND buildClassDemoStudentFolderMap STILL finds Session 14 folder!
+            const postS12 = spckSessionRepo.findOne(cidV25, sid, 12)!;
+            assert.equal(postS12.localFolderPath, "", `[#05] B12 của ${sid} phải vẫn trống thư mục!`);
+            assert.ok(postS12.teacherComment.trim().length > 0);
+            const postShared = spckUploadRepo.findOne(cidV25, sid)!;
+            assert.equal(
+              postShared.localFolderPath,
+              dir14.dir,
+              `[#05] AI B12 KHÔNG ĐƯỢC xóa localFolderPath B14 trên spck_uploads của ${sid}!`
+            );
+            assert.equal(
+              postShared.isConfirmedByTeacher,
+              1,
+              `[#05] AI B12 KHÔNG ĐƯỢC xóa isConfirmedByTeacher trên spck_uploads của ${sid}!`
+            );
+            assert.equal(
+              postShared.thumbnailPath,
+              thumb14,
+              `[#05] AI B12 KHÔNG ĐƯỢC xóa thumbnailPath B14 trên spck_uploads của ${sid}!`
+            );
+            assert.ok(
+              String(postShared.attachmentsJson || "").includes("game_s14.py"),
+              `[#05] AI B12 KHÔNG ĐƯỢC xóa attachmentsJson B14 trên spck_uploads của ${sid}!`
+            );
+            assert.equal(
+              normalizeSpckFolderKey(getDemoFolderFor(sid, fullName)),
+              normalizeSpckFolderKey(dir14.dir),
+              `[#05] buildClassDemoStudentFolderMap vẫn phải tìm thấy thư mục B14 của ${sid}!`
+            );
+          }
+        }
+
+        // 8b. [V3928 #06] First-time save-draft on UNINITIALIZED Session 12 (NEVER calling list first!)
+        //     after Session 14 exists -> BOTH omitted & explicit empty payloads keep S12 empty & S14 intact!
+        {
+          for (const mode of ["OMITTED", "EXPLICIT_EMPTY"] as const) {
+            const sid = `STU_F06_${mode}`;
+            const fullName =
+              mode === "OMITTED" ? "Lê F06 Bỏ Trường" : "Phạm F06 Truyền Rỗng";
+            studentRepo.upsert({ classId: cidV25, studentId: sid, fullName, isActive: 1 });
+            const dir14 = makeV25Dir(`v3928_f06_${mode}`, "final_s14.py");
+            const thumb14 = path.join(dir14.dir, "thumb_f06.png");
+            fs.writeFileSync(thumb14, valid16x9Png);
+
+            const s14Save = await v26Save(sid, 14, dir14.dir, {
+              projectTitle: "Game Vu Tru Cuoi Khoa B14",
+              thumbnailPath: thumb14,
+              attachments: [dir14.file],
+              youtubeUrls: ["https://youtu.be/s14demo1234"],
+              isConfirmedByTeacher: true,
+            });
+            assert.equal(s14Save.http, 200);
+            // Strictly verify Session 12 has NEVER been opened/initialized!
+            assert.equal(
+              spckSessionRepo.findOne(cidV25, sid, 12),
+              undefined,
+              `[#06] Buổi 12 của ${sid} phải chưa tồn tại trước lần lưu đầu tiên!`
+            );
+
+            const payload =
+              mode === "OMITTED"
+                ? {
+                    classId: cidV25,
+                    studentId: sid,
+                    sessionNumber: 12,
+                    teacherComment: "Nhận xét nháp đầu tiên B12 (bỏ trống trường tài nguyên).",
+                    quickTags: ["Đang lên ý tưởng"],
+                  }
+                : {
+                    classId: cidV25,
+                    studentId: sid,
+                    sessionNumber: 12,
+                    localFolderPath: "",
+                    thumbnailPath: "",
+                    screenshots: [],
+                    attachments: [],
+                    youtubeUrls: [],
+                    relatedLinks: [],
+                    isConfirmedByTeacher: false,
+                    teacherComment: "Nhận xét nháp đầu tiên B12 (truyền rỗng tường minh).",
+                    quickTags: ["Đang lên ý tưởng"],
+                  };
+
+            const s12Res = await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", payload)
+            );
+            assert.equal(
+              s12Res.status,
+              200,
+              `[#06-${mode}] Lưu nháp lần đầu B12 phải trả HTTP 200!`
+            );
+            const s12Row = spckSessionRepo.findOne(cidV25, sid, 12)!;
+            assert.ok(s12Row, `[#06-${mode}] Phải tạo bản ghi B12!`);
+            assert.equal(
+              s12Row.localFolderPath,
+              "",
+              `[#06-${mode}] B12 lần đầu KHÔNG được sao chép ngược thư mục B14!`
+            );
+            assert.deepEqual(
+              JSON.parse(s12Row.attachmentsJson || "[]"),
+              [],
+              `[#06-${mode}] B12 lần đầu phải có 0 tệp đính kèm (không copy final_s14.py)!`
+            );
+            assert.equal(s12Row.thumbnailPath, "");
+            assert.equal(s12Row.isConfirmedByTeacher, 0);
+            assert.ok(
+              !s12Row.projectTitle.includes("Game Vu Tru Cuoi Khoa B14"),
+              `[#06-${mode}] B12 lần đầu không được sao chép ngược tiêu đề B14!`
+            );
+
+            // spck_uploads (Session 14 shared state) MUST remain 100% intact!
+            const sharedAfter = spckUploadRepo.findOne(cidV25, sid)!;
+            assert.equal(
+              sharedAfter.localFolderPath,
+              dir14.dir,
+              `[#06-${mode}] spck_uploads phải giữ nguyên thư mục B14!`
+            );
+            assert.equal(sharedAfter.isConfirmedByTeacher, 1);
+            assert.equal(sharedAfter.thumbnailPath, thumb14);
+            assert.ok(String(sharedAfter.attachmentsJson || "").includes("final_s14.py"));
+            assert.ok(String(sharedAfter.youtubeUrlsJson || "").includes("s14demo1234"));
+            const f06DemoFolder =
+              buildClassDemoStudentFolderMap({
+                studentTabs: [{ studentId: sid, fullName }],
+                allClassStudents: studentRepo.findByClass(cidV25, true),
+                dbRecords: spckUploadRepo.findByClass(cidV25),
+                localClassFolderPath: tempSpckRoot,
+              }).get(sid) || "";
+            assert.equal(
+              normalizeSpckFolderKey(f06DemoFolder),
+              normalizeSpckFolderKey(dir14.dir)
+            );
+
+            // Middle-session check (S12 empty + S14 full -> first-time save on uninitialized S13)
+            const s13Res = await spckSaveDraftPost(
+              localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+                classId: cidV25,
+                studentId: sid,
+                sessionNumber: 13,
+                teacherComment: "Nhận xét nháp đầu tiên B13 khi đã có B12 trống và B14 đầy đủ.",
+              })
+            );
+            assert.equal(s13Res.status, 200);
+            const s13Row = spckSessionRepo.findOne(cidV25, sid, 13)!;
+            assert.equal(s13Row.localFolderPath, "", `[#06-S13-${mode}] B13 không được kế thừa ngược từ B14!`);
+            assert.deepEqual(JSON.parse(s13Row.attachmentsJson || "[]"), []);
+            assert.equal(spckUploadRepo.findOne(cidV25, sid)!.localFolderPath, dir14.dir);
+          }
+        }
+
+        // 8c. [V3928 #07] Drive thumbnail sync for Student B NEVER claims Student A's folder
+        //     (even when A owns a folder whose name matches B's fullName), and conflicts report FAILED!
+        {
+          const cidF07 = "VT-C4K-V3928-F07";
+          for (const sn of [12, 13, 14] as const) {
+            getDb()
+              .prepare(
+                `INSERT OR REPLACE INTO classes_sessions (sessionId, classId, className, sessionNumber, date) VALUES (?, ?, ?, ?, '2026-12-14')`
+              )
+              .run(`${cidF07}_S${sn}`, cidF07, cidF07, sn);
+          }
+          const stuAId = "STU_F07_A";
+          const stuBId = "STU_F07_B";
+          const stuBName = "Trần Minh Bảo";
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuAId,
+            fullName: "Nguyễn Văn Anh",
+            isActive: 1,
+          });
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuBId,
+            fullName: stuBName,
+            isActive: 1,
+          });
+
+          // Student A owns `<defaultRoot>/Trần Minh Bảo` (same name as Student B!)
+          const f07DefaultRoot = resolveDefaultSpckClassFolder(cidF07, {
+            createIfMissing: true,
+          });
+          const aFolderNamedLikeB = path.join(f07DefaultRoot, stuBName);
+          fs.mkdirSync(aFolderNamedLikeB, { recursive: true });
+          const aCodeFile = path.join(aFolderNamedLikeB, "student_a.py");
+          fs.writeFileSync(aCodeFile, "print('student A owns this folder')\n", "utf8");
+
+          const aSaveInit = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidF07,
+              studentId: stuAId,
+              sessionNumber: 14,
+              localFolderPath: aFolderNamedLikeB,
+              attachments: [aCodeFile],
+              isConfirmedByTeacher: true,
+              projectTitle: "Dự án của A",
+            })
+          );
+          assert.equal(aSaveInit.status, 200);
+          const aInitData = await aSaveInit.json();
+
+          // Student B has an existing spck_uploads row with EMPTY localFolderPath
+          spckUploadRepo.upsert({
+            classId: cidF07,
+            studentId: stuBId,
+            localFolderPath: "",
+            matchScore: 0,
+            isConfirmedByTeacher: 0,
+            projectTitle: `SPCK ${stuBName}`,
+            baseProjectTitle: `SPCK ${stuBName}`,
+            thumbnailPath: "",
+            screenshotsJson: "[]",
+            attachmentsJson: "[]",
+            youtubeUrlsJson: "[]",
+            relatedLinksJson: "[]",
+            teacherComment: "",
+            contentHash: "",
+            status: "DRAFT",
+          });
+
+          const driveSyncRes = await syncClassStudentThumbnailsFromGoogleDrive({
+            classId: cidF07,
+            driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_F07_TEST_FOLDER_ID_0001",
+            studentIds: [stuBId],
+            sessionNumber: 14,
+            _testDriveProvider: {
+              listFolder: async (folderId: string) => {
+                if (folderId === "1ROOT_F07_TEST_FOLDER_ID_0001") {
+                  return [{ id: "1CLS_F07_SUB_FOLDER_ID_0001", name: "V3928-F07", isFolder: true }];
+                }
+                if (folderId === "1CLS_F07_SUB_FOLDER_ID_0001") {
+                  return [{ id: "1PHOTO_F07_B_FILE_ID_0001", name: "Tran Minh Bao.png", isFolder: false }];
+                }
+                return [];
+              },
+              downloadFile: async (fileId: string) =>
+                fileId === "1PHOTO_F07_B_FILE_ID_0001" ? valid16x9Png : null,
+            },
+          });
+
+          assert.equal(
+            driveSyncRes.failedCount,
+            0,
+            `[#07] Unexpected Drive sync failure: ${JSON.stringify(driveSyncRes.results)}`
+          );
+          assert.equal(driveSyncRes.results.length, 1);
+          assert.equal(driveSyncRes.results[0].status, "APPLIED_DRIVE");
+
+          const bAfter = spckUploadRepo.findOne(cidF07, stuBId)!;
+          const aAfter = spckUploadRepo.findOne(cidF07, stuAId)!;
+          assert.ok(
+            String(bAfter.localFolderPath || "").trim().length > 0,
+            "[#07] B phải được cấp thư mục riêng!"
+          );
+          assert.notEqual(
+            normalizeSpckFolderKey(bAfter.localFolderPath),
+            normalizeSpckFolderKey(aFolderNamedLikeB),
+            "[#07] Đồng bộ Drive cho B TUYỆT ĐỐI KHÔNG ĐƯỢC chiếm thư mục đang thuộc sở hữu của A!"
+          );
+          assert.equal(
+            normalizeSpckFolderKey(aAfter.localFolderPath),
+            normalizeSpckFolderKey(aFolderNamedLikeB),
+            "[#07] A phải vẫn giữ nguyên quyền sở hữu thư mục!"
+          );
+          assert.ok(
+            !fs.existsSync(path.join(aFolderNamedLikeB, "_spck_owner_uploads", "thumb_gdrive_1PHOTO_F07_B_FILE_ID_0001.png")),
+            "[#07] Không được ghi tệp ảnh Drive của B vào thư mục của A trên ổ đĩa!"
+          );
+
+          // Student A MUST still be able to save HTTP 200 (never locked out by B!)
+          const aSaveAfter = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidF07,
+              studentId: stuAId,
+              sessionNumber: 14,
+              expectedVersion: aInitData.sessionDraft.draftVersion,
+              localFolderPath: aFolderNamedLikeB,
+              attachments: [aCodeFile],
+              isConfirmedByTeacher: true,
+              teacherComment: "A lưu tiếp bình thường sau khi đồng bộ Drive cho B.",
+            })
+          );
+          assert.equal(
+            aSaveAfter.status,
+            200,
+            "[#07] A PHẢI vẫn lưu được HTTP 200 (không bị B chiếm thư mục khóa sổ)!"
+          );
+
+          // Second sub-case: Pre-existing shared folder conflict in DB -> Drive sync MUST report FAILED (NEVER APPLIED_DRIVE with 0 errors!)
+          const stuCId = "STU_F07_C";
+          const stuDId = "STU_F07_D";
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuCId,
+            fullName: "Hoàng Văn C",
+            isActive: 1,
+          });
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuDId,
+            fullName: "Đỗ Thị D",
+            isActive: 1,
+          });
+          const sharedConflictDir = path.join(f07DefaultRoot, "Conflict_CD");
+          fs.mkdirSync(sharedConflictDir, { recursive: true });
+          for (const sid of [stuCId, stuDId]) {
+            getDb()
+              .prepare(
+                `INSERT OR REPLACE INTO spck_uploads (classId, studentId, localFolderPath, isConfirmedByTeacher, projectTitle, draftSeq)
+                 VALUES (?, ?, ?, 1, 'Conflict CD', 1)`
+              )
+              .run(cidF07, sid, sharedConflictDir);
+          }
+
+          const conflictSyncRes = await syncClassStudentThumbnailsFromGoogleDrive({
+            classId: cidF07,
+            driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_F07_TEST_FOLDER_ID_0001",
+            studentIds: [stuDId],
+            sessionNumber: 14,
+            _testDriveProvider: {
+              listFolder: async (folderId: string) => {
+                if (folderId === "1ROOT_F07_TEST_FOLDER_ID_0001") {
+                  return [{ id: "1CLS_F07_SUB_FOLDER_ID_0001", name: "V3928-F07", isFolder: true }];
+                }
+                if (folderId === "1CLS_F07_SUB_FOLDER_ID_0001") {
+                  return [{ id: "1PHOTO_F07_D_FILE_ID_0001", name: "Do Thi D.png", isFolder: false }];
+                }
+                return [];
+              },
+              downloadFile: async (fileId: string) =>
+                fileId === "1PHOTO_F07_D_FILE_ID_0001" ? valid16x9Png : null,
+            },
+          });
+          assert.equal(
+            conflictSyncRes.failedCount,
+            1,
+            "[#07-conflict] Trùng chủ thư mục PHẢI tăng failedCount = 1!"
+          );
+          assert.equal(
+            conflictSyncRes.results[0]?.status,
+            "FAILED",
+            "[#07-conflict] Trùng chủ thư mục PHẢI trả status FAILED (cấm APPLIED_DRIVE)!"
+          );
+          assert.equal(conflictSyncRes.downloadedCount, 0);
+          assert.ok(
+            !fs.existsSync(
+              path.join(sharedConflictDir, "_spck_owner_uploads", "thumb_gdrive_1PHOTO_F07_D_FILE_ID_0001.png")
+            ),
+            "[#07-conflict] Không được ghi tệp ảnh Drive vào thư mục đang tranh chấp!"
+          );
+
+          // Third sub-case: Concurrent race during downloadFile where another student claims E's
+          // candidate folder right before updateSharedResources -> DB rejects FOLDER_CONFLICT,
+          // Drive sync MUST record FAILED (failedCount = 1, downloadedCount = 0, NEVER APPLIED_DRIVE)!
+          const stuEId = "STU_F07_E";
+          const stuEName = "Vũ Thị Em";
+          const stuFId = "STU_F07_F";
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuEId,
+            fullName: stuEName,
+            isActive: 1,
+          });
+          studentRepo.upsert({
+            classId: cidF07,
+            studentId: stuFId,
+            fullName: "Ngô Văn F",
+            isActive: 1,
+          });
+          spckUploadRepo.upsert({
+            classId: cidF07,
+            studentId: stuEId,
+            localFolderPath: "",
+            matchScore: 0,
+            isConfirmedByTeacher: 0,
+            projectTitle: `SPCK ${stuEName}`,
+            baseProjectTitle: `SPCK ${stuEName}`,
+            thumbnailPath: "",
+            screenshotsJson: "[]",
+            attachmentsJson: "[]",
+            youtubeUrlsJson: "[]",
+            relatedLinksJson: "[]",
+            teacherComment: "",
+            contentHash: "",
+            status: "DRAFT",
+          });
+          const eCandidateDir = path.join(f07DefaultRoot, stuEName);
+          const raceSyncRes = await syncClassStudentThumbnailsFromGoogleDrive({
+            classId: cidF07,
+            driveFolderUrl: "https://drive.google.com/drive/folders/1ROOT_F07_TEST_FOLDER_ID_0001",
+            studentIds: [stuEId],
+            sessionNumber: 14,
+            _testDriveProvider: {
+              listFolder: async (folderId: string) => {
+                if (folderId === "1ROOT_F07_TEST_FOLDER_ID_0001") {
+                  return [{ id: "1CLS_F07_SUB_FOLDER_ID_0001", name: "V3928-F07", isFolder: true }];
+                }
+                if (folderId === "1CLS_F07_SUB_FOLDER_ID_0001") {
+                  return [{ id: "1PHOTO_F07_E_FILE_ID_0001", name: "Vu Thi Em.png", isFolder: false }];
+                }
+                return [];
+              },
+              downloadFile: async (fileId: string) => {
+                if (fileId === "1PHOTO_F07_E_FILE_ID_0001") {
+                  // Simulate concurrent writer assigning eCandidateDir to stuFId mid-download!
+                  getDb()
+                    .prepare(
+                      `INSERT OR REPLACE INTO spck_uploads (classId, studentId, localFolderPath, isConfirmedByTeacher, projectTitle, draftSeq)
+                       VALUES (?, ?, ?, 1, 'Race Owner F', 1)`
+                    )
+                    .run(cidF07, stuFId, eCandidateDir);
+                  return valid16x9Png;
+                }
+                return null;
+              },
+            },
+          });
+          assert.equal(
+            raceSyncRes.failedCount,
+            1,
+            "[#07-race] Khi updateSharedResources từ chối FOLDER_CONFLICT, Drive sync PHẢI báo failedCount = 1!"
+          );
+          assert.equal(
+            raceSyncRes.results[0]?.status,
+            "FAILED",
+            "[#07-race] Khi updateSharedResources từ chối FOLDER_CONFLICT, status PHẢI là FAILED (cấm APPLIED_DRIVE)!"
+          );
+          assert.equal(raceSyncRes.downloadedCount, 0);
+          assert.equal(
+            spckUploadRepo.findOne(cidF07, stuEId)?.localFolderPath,
+            "",
+            "[#07-race] E không được chiếm thư mục của F trong CSDL khi updateSharedResources từ chối!"
+          );
+        }
+
+        // 8d. [V3928 #12] Complete FullName (ID) labels on save-draft 409 FOLDER_CONFLICT AND per-row warning banner
+        {
+          const anId = "AN";
+          const kimId = "KIM";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: anId,
+            fullName: "Học sinh AN",
+            isActive: 1,
+          });
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: kimId,
+            fullName: "Học sinh KIM",
+            isActive: 1,
+          });
+          const kimDir = makeV25Dir("v3928_f12_kim_folder", "kim.py");
+          const kimSave = await v26Save(kimId, 14, kimDir.dir, {
+            attachments: [kimDir.file],
+          });
+          assert.equal(kimSave.http, 200);
+
+          const anConflict = await v26Save(anId, 14, kimDir.dir, {
+            teacherComment: "AN thử lưu trùng thư mục của KIM",
+          });
+          assert.equal(anConflict.http, 409, "[#12] Lưu trùng thư mục AN->KIM phải trả HTTP 409!");
+          assert.equal(anConflict.reason, "FOLDER_CONFLICT");
+          assert.deepEqual(
+            anConflict.data.conflictingStudentIds,
+            [kimId],
+            "[#12] conflictingStudentIds phải giữ đúng chủ hiện tại ['KIM']!"
+          );
+          assert.deepEqual(anConflict.data.conflictingStudentNames, ["Học sinh KIM"]);
+          assert.deepEqual(anConflict.data.involvedStudentLabels, [
+            "Học sinh AN (AN)",
+            "Học sinh KIM (KIM)",
+          ]);
+          const errStr = String(anConflict.data.error || "");
+          assert.ok(
+            errStr.includes("Học sinh AN (AN)") && errStr.includes("Học sinh KIM (KIM)"),
+            `[#12] Lỗi 409 FOLDER_CONFLICT phải nêu ĐỦ cả AN và KIM dạng FullName (ID) (nhận: ${errStr})`
+          );
+
+          // Real persistRowDraft VM check: error banner displays BOTH labels!
+          p.setActiveUiClassId(cidV25);
+          p.setSelectedClassId(cidV25);
+          p.setSelectedSessionNumber(14);
+          p.setStudentsUi([
+            { studentId: anId, classId: cidV25, fullName: "Học sinh AN", isActive: 1 },
+            { studentId: kimId, classId: cidV25, fullName: "Học sinh KIM", isActive: 1 },
+          ]);
+          const rowAn = makeRow({
+            folderName: "v3928_f12_kim_folder",
+            folderPath: kimDir.dir,
+            assignedStudentId: anId,
+            projectTitle: "SPCK AN",
+          });
+          const rowKim = makeRow({
+            folderName: "v3928_f12_kim_folder",
+            folderPath: kimDir.dir,
+            assignedStudentId: kimId,
+            projectTitle: "SPCK KIM",
+          });
+          p.setRows([rowAn, rowKim]);
+          p = renderSpck();
+
+          const persistRes = await p.persistRowDraft(rowAn, {
+            teacherComment: "AN thử lưu qua persistRowDraft",
+          });
+          assert.equal(persistRes, false);
+          p = renderSpck();
+          const bannerTxt = String(p.bannerMessage?.text || "");
+          assert.ok(
+            bannerTxt.includes("Học sinh AN (AN)") && bannerTxt.includes("Học sinh KIM (KIM)"),
+            `[#12-UI] Banner lỗi save-draft 409 phải chứa đủ cả AN và KIM (nhận: ${bannerTxt})`
+          );
+
+          // Per-row duplicate-folder warning helper & StudentRow.tsx wiring check
+          const dupMapF12 = spckUiHelpers.findDuplicateAssignedFolderPaths([rowAn, rowKim]);
+          const rowWarnText = spckUiHelpers.formatSpckDuplicateFolderWarningText(
+            rowAn,
+            [rowAn, rowKim],
+            [
+              { studentId: anId, fullName: "Học sinh AN" },
+              { studentId: kimId, fullName: "Học sinh KIM" },
+            ],
+            dupMapF12
+          );
+          assert.ok(
+            rowWarnText.includes("Học sinh AN (AN)") &&
+              rowWarnText.includes("Học sinh KIM (KIM)"),
+            `[#12-Row] Cảnh báo từng dòng phải hiển thị đủ chủ thư mục (nhận: ${rowWarnText})`
+          );
+          assert.ok(
+            !rowWarnText.includes("Nhiều học viên"),
+            `[#12-Row] Cảnh báo từng dòng không được dùng chữ chung chung 'Nhiều học viên'!`
+          );
+
+          const studentRowSourceF12 = fs.readFileSync(
+            path.join(ROOT, "src/components/final-project/StudentRow.tsx"),
+            "utf8"
+          );
+          assert.ok(
+            studentRowSourceF12.includes("formatSpckDuplicateFolderWarningText(") &&
+              !studentRowSourceF12.includes("Nhiều học viên đang trỏ cùng một"),
+            "[#12-Row] StudentRow.tsx phải dùng formatSpckDuplicateFolderWarningText thay vì text chung chung!"
+          );
+        }
+
+        console.log("   [PASS] [V3928: #05, #06, #07, #12] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

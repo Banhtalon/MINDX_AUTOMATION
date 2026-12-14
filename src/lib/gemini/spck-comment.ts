@@ -2769,6 +2769,10 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
               normalizedClassId
             ));
 
+        // [Finding #05] NEVER mirror an empty/earlier session draft back into `spck_uploads`
+        // via `updateSharedPool: true` (default) when saving an AI comment — otherwise generating
+        // an AI comment on empty Session 12 wipes Session 14's confirmed folder & files in
+        // `spck_uploads` and breaks Demo Sheet folder lookup (`buildClassDemoStudentFolderMap`).
         const savedDraft = spckSessionRepo.saveSessionDraft({
           classId: normalizedClassId,
           studentId: item.studentId,
@@ -2780,14 +2784,42 @@ Hãy trả về đúng định dạng JSON sau (không kèm markdown fence \`\`\
           requireExplicitOverwriteForLocked: true,
           allowOverwriteVerified: itemCanOverwriteLocked,
           ...(aiUpgradedModelCTitle ? { projectTitle: aiUpgradedModelCTitle } : {}),
-          ...(aiUpgradedModelCTitle
-            ? { updateSharedPool: sharedTitleNeedsAiUpgrade }
-            : {}),
+          updateSharedPool: false,
           teacherComment: formattedTeacherComment,
           teacherNote,
           quickTagsJson: JSON.stringify(quickTags),
           draftStatus: "WAITING_APPROVAL",
         });
+
+        // If AI legitimately upgraded a default/weak shared title, update ONLY the title columns
+        // on `spck_uploads` (NEVER touching localFolderPath, isConfirmedByTeacher, or media/links,
+        // and NEVER mutating a row locked/approved for another session).
+        if (
+          !savedDraft.conflict &&
+          aiUpgradedModelCTitle &&
+          sharedTitleNeedsAiUpgrade &&
+          currentDbRow
+        ) {
+          const isLockedForOtherSession = Boolean(
+            (currentDbRow.status === "APPROVED" ||
+              currentDbRow.status === "VERIFIED" ||
+              currentDbRow.status === "SAVING") &&
+              currentDbRow.approvedSessionNumber &&
+              currentDbRow.approvedSessionNumber !== stageInfo.sessionNumber
+          );
+          if (!isLockedForOtherSession) {
+            const db = getDb();
+            const nextBaseTitle =
+              stripSpckSessionSuffix(aiUpgradedModelCTitle) || aiUpgradedModelCTitle;
+            db.prepare(
+              `UPDATE spck_uploads
+               SET projectTitle = ?,
+                   baseProjectTitle = ?,
+                   updatedAt = CURRENT_TIMESTAMP
+               WHERE classId = ? AND studentId = ?`
+            ).run(aiUpgradedModelCTitle, nextBaseTitle, normalizedClassId, item.studentId);
+          }
+        }
 
         results.push({
           studentId: item.studentId,

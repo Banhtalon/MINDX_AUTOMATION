@@ -203,10 +203,15 @@ async function main() {
   const { isRoboticsClassCodePure } = await import("../src/lib/checkpoint/checkpoint-competency");
   const {
     collectContestedConfirmedDbFolderKeys,
+    DemoSheetOwnershipReadError,
     generateDemoSheetAiPreScoresForClass,
+    isDemoSheetOwnershipReadError,
     resolveTrustedDemoStudentDbContext,
   } = await import("../src/lib/gemini/spck-demo-sheet-scorer");
-  const { getSavedCourseTemplatePath } = await import("../src/lib/playwright/spck-demo-sheet");
+  const {
+    createAndUploadClassDemoSheetToDrive,
+    getSavedCourseTemplatePath,
+  } = await import("../src/lib/playwright/spck-demo-sheet");
 
   const origDownloadViaPresignedUrl = (SubmissionDownloader as any).downloadViaPresignedUrl;
 
@@ -956,6 +961,8 @@ async function main() {
         `    handleCopyOrphanedDraft,\n` +
         `    handleDiscardOrphanedDraft,\n` +
         `    banner,\n` +
+        `    isOpen,\n` +
+        `    setIsOpen,\n` +
         `    setLessonKind,\n` +
         `    setStage,\n` +
         `    setHomeworkSessionNumber,\n` +
@@ -1849,7 +1856,7 @@ async function main() {
               assert.equal(pApi.orphanedDraftList.length, 0, "[R6] Đổi buổi/bài TUYỆT ĐỐI không rò rỉ orphan từ buổi trước!");
               assert.equal(pApi.overrideEdits[subId2], undefined);
 
-              // Switch back to Session 1 and test honest banner when submissions GET returns HTTP 500
+              // Switch back to Session 1 and test [F11] honest reload-error banner when submissions GET returns HTTP 500 or network error
               approvedRows.splice(1, 0, removedRow2);
               pApi.setHomeworkSessionNumber(1);
               pApi.setHomeworkLessonId("L_G3");
@@ -1866,10 +1873,33 @@ async function main() {
               mockSubmissionsGetError = false;
               pApi = renderPanel();
               assert.equal(
+                pApi.banner?.type,
+                "error",
+                "[F11] Khi tải lại danh sách bài nộp bị HTTP 500 sau chấm AI, banner PHẢI là 'error' (không bị ghi đè thành 'success')!"
+              );
+              assert.match(
+                String(pApi.banner?.text || ""),
+                /tải lại danh sách bài nộp bị lỗi/i,
+                "[F11] Banner phải nêu rõ tải lại danh sách bài nộp bị lỗi!"
+              );
+              assert.match(
+                String(pApi.banner?.text || ""),
+                /Mô phỏng lỗi tải danh sách bài nộp/i,
+                "[F11] Banner phải giữ nguyên chi tiết lỗi tải lại từ máy chủ!"
+              );
+              assert.equal(
+                /bấm Duyệt/i.test(String(pApi.banner?.text || "")),
+                false,
+                "[F11] Khi danh sách chưa tải lại được, TUYỆT ĐỐI không khuyên giáo viên bấm Duyệt!"
+              );
+              assert.equal(
                 /giữ nguyên bản nháp tay/i.test(String(pApi.banner?.text || "")),
                 false,
                 "[R6] Khi tải lại danh sách bài nộp thất bại (HTTP 500), banner không được tuyên bố sai đã kiểm chứng giữ nháp sau tải lại!"
               );
+              assert.equal(pApi.overrideEdits[subId2], "91", "[F11] Điểm '91' trên màn hình vẫn phải được giữ nguyên!");
+              assert.equal(pApi.noteEdits[subId2], "Review pending", "[F11] Nhận xét 'Review pending' vẫn phải được giữ nguyên!");
+              assert.equal(Boolean(pApi.dirtySubIds[subId2]), true);
             } finally {
               mockSubmissionsGetError = false;
               if (!approvedRows.some((r) => r.submissionId === subId2)) {
@@ -1881,6 +1911,221 @@ async function main() {
             mockDraft409ForSub2 = false;
             Object.assign(approvedRows[1], origRow2R6);
           }
+        }
+
+        // [F09] Real dependency-tracked useEffect test: collapsing (isOpen=false) and reopening (isOpen=true)
+        // on the SAME class/session/lesson MUST preserve unsaved edits ("91", "Review pending"), orphaned recovery panel,
+        // rubric edits, and batch LMS guard — while actually changing scope resets cleanly!
+        {
+          const effectSlots: Array<{ deps?: unknown[]; cleanup?: () => void }> = [];
+          let pendingEffects: Array<{ slotIdx: number; fn: () => void | (() => void); deps?: unknown[] }> = [];
+          const effHookSlots: any[] = [];
+          let effCursor = 0;
+          const effRuntime = {
+            resetCursor() {
+              effCursor = 0;
+              pendingEffects = [];
+            },
+            useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+              const idx = effCursor++;
+              if (!(idx in effHookSlots)) {
+                effHookSlots[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+              }
+              return [
+                effHookSlots[idx],
+                (next: T | ((prev: T) => T)) => {
+                  effHookSlots[idx] =
+                    typeof next === "function" ? (next as (prev: T) => T)(effHookSlots[idx]) : next;
+                },
+              ];
+            },
+            useRef<T>(initial: T): { current: T } {
+              const idx = effCursor++;
+              if (!(idx in effHookSlots)) {
+                effHookSlots[idx] = { current: initial };
+              }
+              return effHookSlots[idx];
+            },
+            useCallback<T extends Function>(fn: T): T {
+              effCursor++;
+              return fn;
+            },
+            useMemo<T>(factory: () => T): T {
+              effCursor++;
+              return factory();
+            },
+            useEffect(fn: () => void | (() => void), deps?: unknown[]) {
+              const slotIdx = effCursor++;
+              const prev = effectSlots[slotIdx];
+              const changed =
+                !prev ||
+                !deps ||
+                !prev.deps ||
+                deps.length !== prev.deps.length ||
+                deps.some((d, i) => !Object.is(d, prev.deps![i]));
+              if (changed) {
+                pendingEffects.push({ slotIdx, fn, deps });
+              }
+            },
+            async flushEffects() {
+              const queue = pendingEffects.splice(0, pendingEffects.length);
+              for (const item of queue) {
+                effectSlots[item.slotIdx]?.cleanup?.();
+                const cleanup = item.fn();
+                effectSlots[item.slotIdx] = {
+                  deps: item.deps ? [...item.deps] : undefined,
+                  cleanup: typeof cleanup === "function" ? cleanup : undefined,
+                };
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            },
+          };
+
+          let effSubGetCalls = 0;
+          let effConfirmCalls = 0;
+          const effRows = [
+            { ...approvedRows[0] },
+            {
+              ...approvedRows[1],
+              status: "WAITING_APPROVAL",
+              contentHash: "",
+              parseStatus: "PARSED",
+              teacherOverrideScore: null,
+              feedbackHtml: "<p>AI original</p>",
+            },
+          ];
+          const effFetch = async (url: string, init?: any) => {
+            const u = String(url);
+            if (u.includes("/api/homework-grader/rubric-ai")) {
+              return Response.json({
+                success: true,
+                data: { rubric: savedServerRubric, datasetFiles: [] },
+              });
+            }
+            if (u.includes("/api/homework-grader/submissions") && (!init?.method || init.method === "GET")) {
+              effSubGetCalls++;
+              return Response.json({
+                success: true,
+                data: {
+                  submissions: effRows,
+                  absentOrUnsubmittedStudents: [],
+                  columnInfo: { columnId: "L_G3", lessonId: "L_G3", title: "HW1", isCheckpoint: false },
+                  availableColumns: [],
+                },
+              });
+            }
+            return Response.json({ success: true, data: {} });
+          };
+          const effCtx = vm.createContext({
+            console,
+            fetch: effFetch,
+            Response,
+            Request,
+            URL,
+            URLSearchParams,
+            setTimeout,
+            clearTimeout,
+            window: {
+              localStorage: { getItem: () => null, setItem: () => {} },
+              confirm: () => {
+                effConfirmCalls++;
+                return false;
+              },
+              dispatchEvent: () => true,
+            },
+            CustomEvent: class CustomEvent {
+              type: string;
+              detail: any;
+              constructor(type: string, opts?: any) {
+                this.type = type;
+                this.detail = opts?.detail;
+              }
+            },
+            React: {},
+            useState: effRuntime.useState,
+            useEffect: effRuntime.useEffect,
+            useRef: effRuntime.useRef,
+            useCallback: effRuntime.useCallback,
+            useMemo: effRuntime.useMemo,
+            isRoboticsClassCodePure,
+          });
+          vm.runInContext(panelJs, effCtx);
+          const renderEffPanel = async () => {
+            effRuntime.resetCursor();
+            const api = (effCtx as any).__renderPanel({ classId: "VT-C4K-G3", classCode: "VT-C4K-G3" });
+            await effRuntime.flushEffects();
+            effRuntime.resetCursor();
+            return (effCtx as any).__renderPanel({ classId: "VT-C4K-G3", classCode: "VT-C4K-G3" });
+          };
+
+          // 1. Mount open on HOMEWORK session 1 L_G3 -> loads initial rows cleanly
+          let eApi = await renderEffPanel();
+          eApi.setIsOpen(true);
+          eApi.setLessonKind("HOMEWORK");
+          eApi.setHomeworkSessionNumber(1);
+          eApi.setHomeworkLessonId("L_G3");
+          eApi = await renderEffPanel();
+          assert.equal(eApi.isOpen, true);
+          assert.equal(eApi.submissions.length, 2, "[F09] Mở khung lần đầu phải tải đủ 2 học viên!");
+          const getsAfterMount = effSubGetCalls;
+
+          // 2. Type unsaved edit on subId1 (in-table) AND create an orphaned draft on subId2
+          eApi.setOverrideEdits((prev: any) => ({ ...prev, [subId1]: "89", [subId2]: "91" }));
+          eApi.setNoteEdits((prev: any) => ({ ...prev, [subId1]: "In-table edit", [subId2]: "Review pending" }));
+          eApi.setDirtySubIds({ [subId1]: true, [subId2]: true });
+          eApi = await renderEffPanel();
+          const hiddenEffRow2 = effRows.splice(1, 1)[0];
+          await eApi.handleRefreshPanelData(false);
+          eApi = await renderEffPanel();
+          assert.equal(eApi.orphanedDraftList.length, 1, "[F09] Tạo 1 bản nháp mồ côi trước khi thu gọn");
+          const getsBeforeCollapse = effSubGetCalls;
+
+          // 3. Collapse (isOpen=false) on SAME scope -> MUST NOT wipe edits or orphan!
+          eApi.setIsOpen(false);
+          eApi = await renderEffPanel();
+          assert.equal(eApi.isOpen, false);
+          assert.equal(eApi.overrideEdits[subId1], "89", "[F09] Thu gọn không được xóa điểm đang sửa trong bảng!");
+          assert.equal(eApi.overrideEdits[subId2], "91", "[F09] Thu gọn không được xóa điểm '91' của bản nháp mồ côi!");
+          assert.equal(eApi.noteEdits[subId2], "Review pending", "[F09] Thu gọn không được xóa nhận xét 'Review pending'!");
+          assert.equal(eApi.orphanedDraftList.length, 1, "[F09] Thu gọn không được xóa mục Khôi phục bản nháp!");
+          assert.equal(eApi.batchSaveToLmsGuard.ok, false);
+          assert.equal(effSubGetCalls, getsBeforeCollapse, "[F09] Thu gọn không gọi tải lại thừa!");
+
+          // 4. Reopen (isOpen=true) on SAME scope -> MUST preserve 100% edits, orphan panel, and batch guard!
+          eApi.setIsOpen(true);
+          eApi = await renderEffPanel();
+          assert.equal(eApi.isOpen, true);
+          assert.equal(eApi.overrideEdits[subId1], "89", "[F09] Mở lại cùng buổi phải giữ nguyên điểm '89' trong bảng!");
+          assert.equal(eApi.noteEdits[subId1], "In-table edit");
+          assert.equal(eApi.overrideEdits[subId2], "91", "[F09] Mở lại cùng buổi phải giữ nguyên điểm '91' của orphan!");
+          assert.equal(eApi.noteEdits[subId2], "Review pending", "[F09] Mở lại cùng buổi phải giữ nguyên 'Review pending'!");
+          assert.equal(Boolean(eApi.dirtySubIds[subId2]), true);
+          assert.equal(eApi.orphanedDraftList.length, 1, "[F09] Mở lại cùng buổi phải giữ nguyên mục Khôi phục!");
+          assert.equal(eApi.batchSaveToLmsGuard.ok, false, "[F09] Mở lại cùng buổi vẫn phải chặn đẩy hàng loạt!");
+          assert.equal(effSubGetCalls, getsBeforeCollapse, "[F09] Mở lại cùng buổi đã tải không được reset/tải đè!");
+          assert.equal(effConfirmCalls, 0);
+
+          // 5. Actually change scope (Session 2) while open -> cleanly resets old drafts/orphan and loads Session 2!
+          effRows.splice(1, 0, hiddenEffRow2);
+          eApi.setHomeworkSessionNumber(2);
+          eApi.setHomeworkLessonId("L_G3_S2");
+          eApi = await renderEffPanel();
+          assert.equal(eApi.orphanedDraftList.length, 0, "[F09] Đổi buổi mới phải dọn sạch orphan buổi cũ!");
+          assert.equal(eApi.overrideEdits[subId2], "", "[F09] Đổi buổi mới phải nạp dữ liệu sạch của buổi mới!");
+          assert.equal(effSubGetCalls, getsBeforeCollapse + 1, "[F09] Đổi buổi mới khi đang mở phải tải dữ liệu mới!");
+
+          // 6. Collapse, change scope to Session 3 while collapsed -> 0 fetch while collapsed, then reopen loads Session 3!
+          const getsBeforeCollapsedSwitch = effSubGetCalls;
+          eApi.setIsOpen(false);
+          eApi = await renderEffPanel();
+          eApi.setHomeworkSessionNumber(3);
+          eApi.setHomeworkLessonId("L_G3_S3");
+          eApi = await renderEffPanel();
+          assert.equal(effSubGetCalls, getsBeforeCollapsedSwitch, "[F09] Đổi buổi lúc đang thu gọn không được gọi tải ngay!");
+          eApi.setIsOpen(true);
+          eApi = await renderEffPanel();
+          assert.equal(effSubGetCalls, getsBeforeCollapsedSwitch + 1, "[F09] Mở khung sau khi đổi buổi lúc thu gọn phải tải buổi mới!");
+          assert.ok(getsAfterMount >= 1);
         }
 
         for (const action of [
@@ -2060,7 +2305,7 @@ async function main() {
         approvedRows[0].feedbackHtml = origFbP14;
       }
     }
-    console.log("  -> PASS [G3 + A5 + P1.4 + B5 + B8 + R6] (all 7 reload paths, failed-409 AI guard, orphaned draft recovery, confirm discard).");
+    console.log("  -> PASS [G3 + A5 + P1.4 + B5 + B8 + R6 + F09 + F11] (all 7 reload paths, failed-409 AI guard, orphaned draft, collapse/reopen, HTTP 500 banner, confirm discard).");
 
     // =========================================================================
     // [G5] Contested Confirmed DB Folder Leak Isolation in Demo Sheet AI Scorer
@@ -2918,16 +3163,168 @@ async function main() {
           1,
           "[R5] Sau phục hồi retry #2, P chỉ có đúng 1 ảnh của P!"
         );
+
+        // [F10] End-to-end `createAndUploadClassDemoSheetToDrive`:
+        // Persistent SQLITE_BUSY on `spck_session_submissions` MUST abort BEFORE any Drive folder/file creation
+        // on BOTH saved-template and custom-template paths, log ERROR (0 SUCCESS), and surface DemoSheetOwnershipReadError —
+        // while an ordinary non-ownership error still preserves the default "Tốt" fallback!
+        const countDemoSheetLogsByLevel = (level: "SUCCESS" | "ERROR") => {
+          const row = getDb()
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM job_logs WHERE jobType = 'SPCK_DEMO_SHEET' AND classId = ? AND level = ?`
+            )
+            .get(cidNested, level) as { cnt: number };
+          return Number(row?.cnt || 0);
+        };
+
+        const savedSuccessBefore = countDemoSheetLogsByLevel("SUCCESS");
+        const savedErrorBefore = countDemoSheetLogsByLevel("ERROR");
+        let savedPathDriveTouches = 0;
+        let savedPathAiCalls = 0;
+        const mockDriveAbortPage: any = {
+          goto: async () => {
+            savedPathDriveTouches++;
+            throw new Error("DRIVE_SHOULD_NOT_BE_TOUCHED");
+          },
+          title: async () => "",
+          context: () => ({
+            request: {
+              get: async () => ({
+                ok: () => true,
+                status: () => 200,
+                body: async () => csiTplBuf,
+              }),
+            },
+          }),
+        };
+
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (ownershipSqlRe.test(sql)) {
+            throw new Error("SQLITE_BUSY: F10 saved-template ownership read failure");
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        let caughtF10Saved: unknown = null;
+        try {
+          await createAndUploadClassDemoSheetToDrive({
+            classId: cidNested,
+            driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+            localClassFolderPath: nestedRoot,
+            enableAiPreScore: true,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ scorableCriteria }) => {
+              savedPathAiCalls++;
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Should never execute",
+                })),
+                bgkQuestions: [],
+              };
+            },
+            _testHarness: {
+              page: mockDriveAbortPage,
+              driveBaseUrl: "http://127.0.0.1:1",
+              sheetsBaseUrl: "http://127.0.0.1:1",
+            },
+          });
+          assert.fail("[F10:saved] Phải dừng ngay trước khi tạo Google Sheet trên Drive khi SQLITE_BUSY!");
+        } catch (err) {
+          caughtF10Saved = err;
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(
+          isDemoSheetOwnershipReadError(caughtF10Saved),
+          true,
+          "[F10:saved] Lỗi ném ra phải là DemoSheetOwnershipReadError!"
+        );
+        assert.ok(caughtF10Saved instanceof DemoSheetOwnershipReadError);
+        assert.equal(savedPathAiCalls, 0, "[F10:saved] 0 lần gọi AI!");
+        assert.equal(savedPathDriveTouches, 0, "[F10:saved] TUYỆT ĐỐI 0 lần chạm Drive để tạo bảng mặc định!");
+        assert.equal(
+          countDemoSheetLogsByLevel("SUCCESS"),
+          savedSuccessBefore,
+          "[F10:saved] TUYỆT ĐỐI không ghi log SUCCESS!"
+        );
+        assert.ok(
+          countDemoSheetLogsByLevel("ERROR") > savedErrorBefore,
+          "[F10:saved] Phải ghi log ERROR chứa thông báo lỗi đọc phân thư mục!"
+        );
+
+        // Custom templateSheetUrl path inside taskQueue.enqueue:
+        const customSuccessBefore = countDemoSheetLogsByLevel("SUCCESS");
+        const customErrorBefore = countDemoSheetLogsByLevel("ERROR");
+        let customPathDriveTouches = 0;
+        const mockCustomTplPage: any = {
+          goto: async () => {
+            customPathDriveTouches++;
+            throw new Error("DRIVE_SHOULD_NOT_BE_TOUCHED_CUSTOM");
+          },
+          title: async () => "",
+          context: () => ({
+            request: {
+              get: async () => ({
+                ok: () => true,
+                status: () => 200,
+                body: async () => csiTplBuf,
+              }),
+            },
+          }),
+        };
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (ownershipSqlRe.test(sql)) {
+            throw new Error("SQLITE_BUSY: F10 custom-template ownership read failure");
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        let caughtF10Custom: unknown = null;
+        try {
+          await createAndUploadClassDemoSheetToDrive({
+            classId: cidNested,
+            templateSheetUrl: "https://docs.google.com/spreadsheets/d/TEST_CUSTOM_TPL_12345678901234/edit",
+            driveFolderUrl: "https://drive.google.com/drive/folders/TEST_CLASS_FOLDER_1234567890",
+            localClassFolderPath: nestedRoot,
+            enableAiPreScore: true,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ scorableCriteria }) => ({
+              criteria: scorableCriteria.map((c) => ({
+                rowNumber: c.rowNumber,
+                rating: "Tốt" as const,
+                evidenceNote: "Should never execute",
+              })),
+              bgkQuestions: [],
+            }),
+            _testHarness: {
+              page: mockCustomTplPage,
+              driveBaseUrl: "http://127.0.0.1:1",
+              sheetsBaseUrl: "http://127.0.0.1:1",
+            },
+          });
+          assert.fail("[F10:custom] Đường dẫn mẫu riêng cũng phải dừng trước khi tạo bảng trên Drive!");
+        } catch (err) {
+          caughtF10Custom = err;
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(isDemoSheetOwnershipReadError(caughtF10Custom), true);
+        assert.equal(customPathDriveTouches, 0, "[F10:custom] 0 lần chạm Drive!");
+        assert.equal(countDemoSheetLogsByLevel("SUCCESS"), customSuccessBefore);
+        assert.ok(countDemoSheetLogsByLevel("ERROR") > customErrorBefore);
+
+        // Control check: ordinary non-ownership error (not DemoSheetOwnershipReadError) still keeps normal fallback!
+        assert.equal(isDemoSheetOwnershipReadError(new Error("HTTP 503 Gemini overloaded")), false);
       }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5] (G5-A..B, A7-A..C, P1-F4, P1.3 nested symmetry, B3 session-aware isolation, R5 fail-closed DB read).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5 + F10] (G5-A..B, A7-A..C, P1-F4, P1.3, B3, R5, F10 abort before Drive).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.27 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.28 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6, F09, F10, F11)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

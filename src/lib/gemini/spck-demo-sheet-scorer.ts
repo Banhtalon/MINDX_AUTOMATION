@@ -1236,6 +1236,31 @@ class DemoSheetAiUnscoredError extends Error {
   }
 }
 
+export class DemoSheetOwnershipReadError extends Error {
+  readonly isOwnershipReadError = true;
+  readonly attempts: number;
+  readonly causeMessage: string;
+
+  constructor(message: string, attempts: number, causeMessage: string) {
+    super(message);
+    this.name = "DemoSheetOwnershipReadError";
+    this.attempts = attempts;
+    this.causeMessage = causeMessage;
+  }
+}
+
+export function isDemoSheetOwnershipReadError(
+  err: unknown
+): err is DemoSheetOwnershipReadError {
+  if (!err || typeof err !== "object") return false;
+  return (
+    err instanceof DemoSheetOwnershipReadError ||
+    (err as any).isOwnershipReadError === true ||
+    (err as any).name === "DemoSheetOwnershipReadError" ||
+    /\[Ownership Read Error\]/i.test(String((err as any).message || ""))
+  );
+}
+
 export function stripLeadingAiSuggestionLabel(rawNote: string): string {
   // Strip system badge prefixes (`[AI gợi ý: Tốt]`, `(Gợi ý của AI: ...)`, `Theo AI: ...`, `AI gợi ý: ...`)
   // while preserving valid student project descriptions (e.g., "AI gợi ý món ăn...", "AI gợi ý tốt cho người dùng...").
@@ -1572,10 +1597,12 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 220);
-      throw new Error(
+      throw new DemoSheetOwnershipReadError(
         `[Ownership Read Error] Không thể đọc bảng phân thư mục SPCK theo buổi từ SQLite${
           attempt > 1 ? ` sau ${attempt} lần thử` : ""
-        } (${rawErrSummary}). Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`
+        } (${rawErrSummary}). Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`,
+        attempt,
+        rawErrSummary
       );
     }
   }

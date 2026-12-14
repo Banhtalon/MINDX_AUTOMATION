@@ -3602,7 +3602,15 @@ export const spckUploadRepo = {
       syncAllUnverifiedSessions?: boolean;
     },
     expectedFolderPathArg?: string
-  ): { updated: boolean; reason?: string; record?: SpckUploadRecord } {
+  ): {
+    updated: boolean;
+    conflict?: boolean;
+    conflictReason?: "FOLDER_CONFLICT";
+    conflictingStudentIds?: string[];
+    conflictingStudentNames?: string[];
+    reason?: string;
+    record?: SpckUploadRecord;
+  } {
     const params =
       typeof paramsOrClassId === "string"
         ? {
@@ -3612,189 +3620,260 @@ export const spckUploadRepo = {
             ...(patchArg || {}),
           }
         : paramsOrClassId;
-    const existing = this.findOne(params.classId, params.studentId);
-    if (!existing) {
-      return { updated: false, reason: "Không tìm thấy bản ghi SPCK của học viên." };
-    }
-    if (
-      params.expectedFolderPath !== undefined &&
-      normalizeSpckFolderKey(params.expectedFolderPath) !==
-        normalizeSpckFolderKey(existing.localFolderPath)
-    ) {
-      return {
-        updated: false,
-        reason: "Thư mục dự án của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè chéo học viên).",
-      };
-    }
-
-    const nextThumb = params.thumbnailPath !== undefined ? params.thumbnailPath : existing.thumbnailPath;
-    const nextScreens = params.screenshotsJson !== undefined ? params.screenshotsJson : existing.screenshotsJson;
-    const nextAttach = params.attachmentsJson !== undefined ? params.attachmentsJson : existing.attachmentsJson;
-    const nextYt = params.youtubeUrlsJson !== undefined ? params.youtubeUrlsJson : existing.youtubeUrlsJson;
-    const nextLinks = params.relatedLinksJson !== undefined ? params.relatedLinksJson : existing.relatedLinksJson;
-    const nextFolder = params.localFolderPath !== undefined ? params.localFolderPath : existing.localFolderPath;
-    const nextConfirmed =
-      params.isConfirmedByTeacher !== undefined ? params.isConfirmedByTeacher : existing.isConfirmedByTeacher;
-    const nextBaseTitle =
-      params.baseProjectTitle !== undefined
-        ? stripSpckSessionSuffix(params.baseProjectTitle)
-        : existing.baseProjectTitle || stripSpckSessionSuffix(existing.projectTitle);
-    const nextMatchScore = params.matchScore !== undefined ? params.matchScore : existing.matchScore;
-    const nextDigest =
-      params.lastPreppedFolderDigest !== undefined
-        ? params.lastPreppedFolderDigest
-        : existing.lastPreppedFolderDigest ?? "";
-    const nextDriveDigest =
-      params.lastDriveUploadedDigest !== undefined
-        ? params.lastDriveUploadedDigest
-        : existing.lastDriveUploadedDigest ?? "";
-    const nextWebDigest =
-      params.lastWebDeployedDigest !== undefined
-        ? params.lastWebDeployedDigest
-        : existing.lastWebDeployedDigest ?? "";
-    const nextGxDigest =
-      params.lastGxGamesDeployedDigest !== undefined
-        ? params.lastGxGamesDeployedDigest
-        : existing.lastGxGamesDeployedDigest ?? "";
-    const nextGxGameId =
-      params.gxGamesGameId !== undefined
-        ? params.gxGamesGameId
-        : existing.gxGamesGameId ?? "";
-    const nextGxStudioId =
-      params.gxGamesStudioId !== undefined
-        ? params.gxGamesStudioId
-        : existing.gxGamesStudioId ?? "";
-    const nextGxLastVersion =
-      params.gxGamesLastVersion !== undefined
-        ? params.gxGamesLastVersion
-        : existing.gxGamesLastVersion ?? "";
-
     const db = getDb();
-    const sessionRowsMap = spckSessionRepo.findByStudent(params.classId, params.studentId);
-    const hasAnyApprovedSessionRow = Object.values(sessionRowsMap).some(
-      (r) =>
-        r &&
-        (r.draftStatus === "APPROVED" ||
-          r.draftStatus === "SAVING" ||
-          r.draftStatus === "VERIFIED")
-    );
 
-    if (hasAnyApprovedSessionRow) {
-      // Update only shared resource pool columns so existing per-session approvals remain untouched until teacher explicitly clicks "Dùng tài nguyên mới nhất"
-      db.prepare(
-        `UPDATE spck_uploads
-         SET localFolderPath = ?,
-             matchScore = ?,
-             isConfirmedByTeacher = ?,
-             baseProjectTitle = ?,
-             thumbnailPath = ?,
-             screenshotsJson = ?,
-             attachmentsJson = ?,
-             youtubeUrlsJson = ?,
-             relatedLinksJson = ?,
-             lastPreppedFolderDigest = ?,
-             lastDriveUploadedDigest = ?,
-             lastWebDeployedDigest = ?,
-             lastGxGamesDeployedDigest = ?,
-             gxGamesGameId = ?,
-             gxGamesStudioId = ?,
-             gxGamesLastVersion = ?,
-             draftSeq = COALESCE(draftSeq, 0) + 1,
-             updatedAt = datetime('now', 'localtime')
-         WHERE classId = ? AND studentId = ?`
-      ).run(
-        nextFolder ?? "",
-        nextMatchScore ?? 0.0,
-        nextConfirmed ?? 0,
-        nextBaseTitle ?? "",
-        nextThumb ?? "",
-        nextScreens ?? "[]",
-        nextAttach ?? "[]",
-        nextYt ?? "[]",
-        nextLinks ?? "[]",
-        nextDigest ?? "",
-        nextDriveDigest ?? "",
-        nextWebDigest ?? "",
-        nextGxDigest ?? "",
-        nextGxGameId ?? "",
-        nextGxStudioId ?? "",
-        nextGxLastVersion ?? "",
-        params.classId,
-        params.studentId
-      );
-    } else {
-      this.upsert({
-        ...existing,
-        localFolderPath: nextFolder,
-        matchScore: nextMatchScore,
-        isConfirmedByTeacher: nextConfirmed,
-        baseProjectTitle: nextBaseTitle,
-        thumbnailPath: nextThumb,
-        screenshotsJson: nextScreens,
-        attachmentsJson: nextAttach,
-        youtubeUrlsJson: nextYt,
-        relatedLinksJson: nextLinks,
-        lastPreppedFolderDigest: nextDigest,
-        lastDriveUploadedDigest: nextDriveDigest,
-        lastWebDeployedDigest: nextWebDigest,
-        lastGxGamesDeployedDigest: nextGxDigest,
-        gxGamesGameId: nextGxGameId,
-        gxGamesStudioId: nextGxStudioId,
-        gxGamesLastVersion: nextGxLastVersion,
-      });
-    }
+    return runImmediateTransaction(db, () => {
+      const existing = this.findOne(params.classId, params.studentId);
+      if (!existing) {
+        return { updated: false, reason: "Không tìm thấy bản ghi SPCK của học viên." };
+      }
+      const existingFolderKey = normalizeSpckFolderKey(existing.localFolderPath);
+      if (
+        params.expectedFolderPath !== undefined &&
+        normalizeSpckFolderKey(params.expectedFolderPath) !== existingFolderKey
+      ) {
+        return {
+          updated: false,
+          reason: "Thư mục dự án của học viên đã thay đổi trong lúc tác vụ nền đang chạy (chặn ghi đè chéo học viên).",
+        };
+      }
 
-    if (
-      (params.syncSessionNumber && isValidSpckSessionSlot(params.syncSessionNumber)) ||
-      params.syncAllUnverifiedSessions === true
-    ) {
-      for (const slotNum of [12, 13, 14] as const) {
-        const sessRow = spckSessionRepo.findOne(
+      const nextThumb = params.thumbnailPath !== undefined ? params.thumbnailPath : existing.thumbnailPath;
+      const nextScreens = params.screenshotsJson !== undefined ? params.screenshotsJson : existing.screenshotsJson;
+      const nextAttach = params.attachmentsJson !== undefined ? params.attachmentsJson : existing.attachmentsJson;
+      const nextYt = params.youtubeUrlsJson !== undefined ? params.youtubeUrlsJson : existing.youtubeUrlsJson;
+      const nextLinks = params.relatedLinksJson !== undefined ? params.relatedLinksJson : existing.relatedLinksJson;
+      const nextFolder = params.localFolderPath !== undefined ? params.localFolderPath : existing.localFolderPath;
+      const nextConfirmed =
+        params.isConfirmedByTeacher !== undefined ? params.isConfirmedByTeacher : existing.isConfirmedByTeacher;
+      const nextBaseTitle =
+        params.baseProjectTitle !== undefined
+          ? stripSpckSessionSuffix(params.baseProjectTitle)
+          : existing.baseProjectTitle || stripSpckSessionSuffix(existing.projectTitle);
+      const nextMatchScore = params.matchScore !== undefined ? params.matchScore : existing.matchScore;
+      const nextDigest =
+        params.lastPreppedFolderDigest !== undefined
+          ? params.lastPreppedFolderDigest
+          : existing.lastPreppedFolderDigest ?? "";
+      const nextDriveDigest =
+        params.lastDriveUploadedDigest !== undefined
+          ? params.lastDriveUploadedDigest
+          : existing.lastDriveUploadedDigest ?? "";
+      const nextWebDigest =
+        params.lastWebDeployedDigest !== undefined
+          ? params.lastWebDeployedDigest
+          : existing.lastWebDeployedDigest ?? "";
+      const nextGxDigest =
+        params.lastGxGamesDeployedDigest !== undefined
+          ? params.lastGxGamesDeployedDigest
+          : existing.lastGxGamesDeployedDigest ?? "";
+      const nextGxGameId =
+        params.gxGamesGameId !== undefined
+          ? params.gxGamesGameId
+          : existing.gxGamesGameId ?? "";
+      const nextGxStudioId =
+        params.gxGamesStudioId !== undefined
+          ? params.gxGamesStudioId
+          : existing.gxGamesStudioId ?? "";
+      const nextGxLastVersion =
+        params.gxGamesLastVersion !== undefined
+          ? params.gxGamesLastVersion
+          : existing.gxGamesLastVersion ?? "";
+
+      // [Finding #07] Transactional folder ownership check across BOTH spck_uploads AND spck_session_submissions
+      // BEFORE any write to spck_uploads or spck_session_submissions!
+      const incomingFolderKey =
+        params.localFolderPath !== undefined
+          ? normalizeSpckFolderKey(params.localFolderPath)
+          : "";
+      if (incomingFolderKey) {
+        const otherOwnersAnySession = findAllOtherSpckFolderOwnersInClass(
           params.classId,
           params.studentId,
-          slotNum
+          params.localFolderPath
         );
-        if (!sessRow) {
-          continue;
+        const otherOwnersTargetSession =
+          params.syncSessionNumber && isValidSpckSessionSlot(params.syncSessionNumber)
+            ? findSpckFolderOwnersAtSession(
+                params.classId,
+                params.syncSessionNumber,
+                params.localFolderPath
+              ).filter((sid) => sid !== params.studentId)
+            : [];
+        const otherUploadRows = db
+          .prepare(
+            `SELECT studentId, localFolderPath
+             FROM spck_uploads
+             WHERE classId = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+          )
+          .all(params.classId, params.studentId) as Array<{
+          studentId: string;
+          localFolderPath: string;
+        }>;
+        const otherOwnersInUploads = otherUploadRows
+          .filter((r) => normalizeSpckFolderKey(r.localFolderPath) === incomingFolderKey)
+          .map((r) => r.studentId);
+
+        const isClaimingNewFolder = incomingFolderKey !== existingFolderKey;
+        const conflictingSet = new Set<string>();
+        if (isClaimingNewFolder) {
+          for (const sid of otherOwnersAnySession) conflictingSet.add(sid);
+        } else {
+          for (const sid of otherOwnersTargetSession) conflictingSet.add(sid);
+          for (const sid of otherOwnersInUploads) conflictingSet.add(sid);
         }
-        const isTargetSlot =
-          Boolean(params.syncSessionNumber) && slotNum === params.syncSessionNumber;
-        const allowForceTarget =
-          isTargetSlot && params.forceSyncTargetSession === true;
-        if (
-          sessRow.draftStatus === "SAVING" ||
-          (!allowForceTarget &&
-            (sessRow.lastVerifiedAt ||
-              sessRow.draftStatus === "APPROVED" ||
-              sessRow.draftStatus === "VERIFIED" ||
-              sessRow.draftStatus === "PENDING_VERIFICATION"))
-        ) {
-          continue;
+
+        if (conflictingSet.size > 0) {
+          const conflictingStudentIds = Array.from(conflictingSet).sort();
+          const conflictingStudentNames = resolveSpckStudentNamesByIds(
+            db,
+            params.classId,
+            conflictingStudentIds
+          );
+          const ownerLabels = conflictingStudentIds
+            .map((sid, idx) => {
+              const name = conflictingStudentNames[idx] || "";
+              return name && name !== sid ? `${name} (${sid})` : sid;
+            })
+            .join(", ");
+          return {
+            updated: false,
+            conflict: true,
+            conflictReason: "FOLDER_CONFLICT" as const,
+            conflictingStudentIds,
+            conflictingStudentNames,
+            reason: `Thư mục '${params.localFolderPath}' đã thuộc sở hữu của học viên khác (${ownerLabels}). Đã hủy cập nhật tài nguyên chung để tránh trùng chủ thư mục.`,
+            record: existing,
+          };
         }
-        const hasMissingThumbOnDisk =
-          Boolean(sessRow.thumbnailPath) && !fs.existsSync(sessRow.thumbnailPath);
-        const hasMissingScreenOnDisk = parseSpckPathArraySafe(sessRow.screenshotsJson).some(
-          (p) => Boolean(p) && !fs.existsSync(p)
+      }
+
+      const sessionRowsMap = spckSessionRepo.findByStudent(params.classId, params.studentId);
+      const hasAnyApprovedSessionRow = Object.values(sessionRowsMap).some(
+        (r) =>
+          r &&
+          (r.draftStatus === "APPROVED" ||
+            r.draftStatus === "SAVING" ||
+            r.draftStatus === "VERIFIED")
+      );
+
+      if (hasAnyApprovedSessionRow) {
+        // Update only shared resource pool columns so existing per-session approvals remain untouched until teacher explicitly clicks "Dùng tài nguyên mới nhất"
+        db.prepare(
+          `UPDATE spck_uploads
+           SET localFolderPath = ?,
+               matchScore = ?,
+               isConfirmedByTeacher = ?,
+               baseProjectTitle = ?,
+               thumbnailPath = ?,
+               screenshotsJson = ?,
+               attachmentsJson = ?,
+               youtubeUrlsJson = ?,
+               relatedLinksJson = ?,
+               lastPreppedFolderDigest = ?,
+               lastDriveUploadedDigest = ?,
+               lastWebDeployedDigest = ?,
+               lastGxGamesDeployedDigest = ?,
+               gxGamesGameId = ?,
+               gxGamesStudioId = ?,
+               gxGamesLastVersion = ?,
+               draftSeq = COALESCE(draftSeq, 0) + 1,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = ? AND studentId = ?`
+        ).run(
+          nextFolder ?? "",
+          nextMatchScore ?? 0.0,
+          nextConfirmed ?? 0,
+          nextBaseTitle ?? "",
+          nextThumb ?? "",
+          nextScreens ?? "[]",
+          nextAttach ?? "[]",
+          nextYt ?? "[]",
+          nextLinks ?? "[]",
+          nextDigest ?? "",
+          nextDriveDigest ?? "",
+          nextWebDigest ?? "",
+          nextGxDigest ?? "",
+          nextGxGameId ?? "",
+          nextGxStudioId ?? "",
+          nextGxLastVersion ?? "",
+          params.classId,
+          params.studentId
         );
-        if (
-          isTargetSlot ||
-          params.syncAllUnverifiedSessions === true ||
-          hasMissingThumbOnDisk ||
-          hasMissingScreenOnDisk
-        ) {
-          spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
+      } else {
+        this.upsert({
+          ...existing,
+          localFolderPath: nextFolder,
+          matchScore: nextMatchScore,
+          isConfirmedByTeacher: nextConfirmed,
+          baseProjectTitle: nextBaseTitle,
+          thumbnailPath: nextThumb,
+          screenshotsJson: nextScreens,
+          attachmentsJson: nextAttach,
+          youtubeUrlsJson: nextYt,
+          relatedLinksJson: nextLinks,
+          lastPreppedFolderDigest: nextDigest,
+          lastDriveUploadedDigest: nextDriveDigest,
+          lastWebDeployedDigest: nextWebDigest,
+          lastGxGamesDeployedDigest: nextGxDigest,
+          gxGamesGameId: nextGxGameId,
+          gxGamesStudioId: nextGxStudioId,
+          gxGamesLastVersion: nextGxLastVersion,
+        });
+      }
+
+      if (
+        (params.syncSessionNumber && isValidSpckSessionSlot(params.syncSessionNumber)) ||
+        params.syncAllUnverifiedSessions === true
+      ) {
+        for (const slotNum of [12, 13, 14] as const) {
+          const sessRow = spckSessionRepo.findOne(
             params.classId,
             params.studentId,
             slotNum
           );
+          if (!sessRow) {
+            continue;
+          }
+          const isTargetSlot =
+            Boolean(params.syncSessionNumber) && slotNum === params.syncSessionNumber;
+          const allowForceTarget =
+            isTargetSlot && params.forceSyncTargetSession === true;
+          if (
+            sessRow.draftStatus === "SAVING" ||
+            (!allowForceTarget &&
+              (sessRow.lastVerifiedAt ||
+                sessRow.draftStatus === "APPROVED" ||
+                sessRow.draftStatus === "VERIFIED" ||
+                sessRow.draftStatus === "PENDING_VERIFICATION"))
+          ) {
+            continue;
+          }
+          const hasMissingThumbOnDisk =
+            Boolean(sessRow.thumbnailPath) && !fs.existsSync(sessRow.thumbnailPath);
+          const hasMissingScreenOnDisk = parseSpckPathArraySafe(sessRow.screenshotsJson).some(
+            (p) => Boolean(p) && !fs.existsSync(p)
+          );
+          if (
+            isTargetSlot ||
+            params.syncAllUnverifiedSessions === true ||
+            hasMissingThumbOnDisk ||
+            hasMissingScreenOnDisk
+          ) {
+            spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
+              params.classId,
+              params.studentId,
+              slotNum
+            );
+          }
         }
       }
-    }
 
-    return {
-      updated: true,
-      record: this.findOne(params.classId, params.studentId),
-    };
+      return {
+        updated: true,
+        record: this.findOne(params.classId, params.studentId),
+      };
+    });
   },
 
   markFolderPrepped(classId: string, studentId: string, folderDigest: string) {
@@ -4329,14 +4408,32 @@ export const spckLmsReceiptRepo = {
     classId: string,
     studentId: string,
     rawSessionNumber: unknown,
-    lmsWorkId?: string | null
+    lmsWorkId?: string | null,
+    options?: { expectedWorkId?: string | null }
   ) {
     const sessionNumber = parseSpckSessionSlotStrict(
       rawSessionNumber,
       "spckLmsReceiptRepo.markVerified"
     );
     const cleanWorkId = String(lmsWorkId || "").trim();
+    const cleanExpectedWorkId = String(options?.expectedWorkId || "").trim();
+    if (cleanExpectedWorkId && cleanWorkId && cleanWorkId !== cleanExpectedWorkId) {
+      return { changes: 0, lastInsertRowid: 0 };
+    }
     const db = getDb();
+    if (cleanExpectedWorkId) {
+      return db
+        .prepare(
+          `UPDATE spck_lms_write_receipts
+           SET status = 'VERIFIED',
+               lmsWorkId = CASE WHEN ? != '' THEN ? ELSE lmsWorkId END,
+               errorReason = NULL,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = ? AND studentId = ? AND sessionNumber = ? AND lmsWorkId = ?`
+        )
+        .run(cleanWorkId, cleanWorkId, classId, studentId, sessionNumber, cleanExpectedWorkId);
+    }
+    // [Finding #03] Never silently overwrite a DIFFERENT UNVERIFIED lmsWorkId!
     return db
       .prepare(
         `UPDATE spck_lms_write_receipts
@@ -4344,21 +4441,42 @@ export const spckLmsReceiptRepo = {
              lmsWorkId = CASE WHEN ? != '' THEN ? ELSE lmsWorkId END,
              errorReason = NULL,
              updatedAt = datetime('now', 'localtime')
-         WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+         WHERE classId = ? AND studentId = ? AND sessionNumber = ?
+           AND NOT (status = 'UNVERIFIED' AND ? != '' AND lmsWorkId != ?)`
       )
-      .run(cleanWorkId, cleanWorkId, classId, studentId, sessionNumber);
+      .run(
+        cleanWorkId,
+        cleanWorkId,
+        classId,
+        studentId,
+        sessionNumber,
+        cleanWorkId,
+        cleanWorkId
+      );
   },
 
   clearSession(
     classId: string,
     studentId: string,
-    rawSessionNumber: unknown
+    rawSessionNumber: unknown,
+    options?: { preserveUnverified?: boolean }
   ) {
     const sessionNumber = parseSpckSessionSlotStrict(
       rawSessionNumber,
       "spckLmsReceiptRepo.clearSession"
     );
     const db = getDb();
+    if (options?.preserveUnverified === true) {
+      return db
+        .prepare(
+          `UPDATE spck_lms_write_receipts
+           SET status = 'CLEARED',
+               errorReason = NULL,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = ? AND studentId = ? AND sessionNumber = ? AND status != 'UNVERIFIED'`
+        )
+        .run(classId, studentId, sessionNumber);
+    }
     return db
       .prepare(
         `UPDATE spck_lms_write_receipts
@@ -4373,13 +4491,15 @@ export const spckLmsReceiptRepo = {
   clearClassSession(
     classId: string,
     rawSessionNumber: unknown,
-    studentIds?: string[]
+    studentIds?: string[],
+    options?: { preserveUnverified?: boolean }
   ) {
     const sessionNumber = parseSpckSessionSlotStrict(
       rawSessionNumber,
       "spckLmsReceiptRepo.clearClassSession"
     );
     const db = getDb();
+    const guardSql = options?.preserveUnverified === true ? ` AND status != 'UNVERIFIED'` : "";
     const cleanIds = Array.isArray(studentIds)
       ? Array.from(new Set(studentIds.map((s) => String(s || "").trim()).filter(Boolean)))
       : [];
@@ -4390,7 +4510,7 @@ export const spckLmsReceiptRepo = {
            SET status = 'CLEARED',
                errorReason = NULL,
                updatedAt = datetime('now', 'localtime')
-           WHERE classId = ? AND sessionNumber = ?`
+           WHERE classId = ? AND sessionNumber = ?${guardSql}`
         )
         .run(classId, sessionNumber);
     }
@@ -4401,7 +4521,7 @@ export const spckLmsReceiptRepo = {
          SET status = 'CLEARED',
              errorReason = NULL,
              updatedAt = datetime('now', 'localtime')
-         WHERE classId = ? AND sessionNumber = ? AND studentId IN (${placeholders})`
+         WHERE classId = ? AND sessionNumber = ? AND studentId IN (${placeholders})${guardSql}`
       )
       .run(classId, sessionNumber, ...cleanIds);
   },
@@ -4531,6 +4651,49 @@ export function findSpckFolderOwnersAtSession(
   }
 
   return Array.from(allOwnerSet).sort();
+}
+
+export function findAllOtherSpckFolderOwnersInClass(
+  classId: string,
+  studentId: string,
+  folderPath: string | null | undefined
+): string[] {
+  const folderKey = normalizeSpckFolderKey(folderPath);
+  if (!classId || !folderKey) return [];
+  const db = getDb();
+  const rawKeyCache = new Map<string, string>();
+  const getNormKey = (raw: string): string => {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    let cached = rawKeyCache.get(trimmed);
+    if (cached === undefined) {
+      cached = normalizeSpckFolderKey(trimmed);
+      rawKeyCache.set(trimmed, cached);
+    }
+    return cached;
+  };
+  const ownerSet = new Set<string>();
+  const uploadRows = db
+    .prepare(
+      `SELECT studentId, localFolderPath
+       FROM spck_uploads
+       WHERE classId = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+    )
+    .all(classId, studentId) as Array<{ studentId: string; localFolderPath: string }>;
+  for (const r of uploadRows) {
+    if (getNormKey(r.localFolderPath) === folderKey) ownerSet.add(r.studentId);
+  }
+  const sessionRows = db
+    .prepare(
+      `SELECT studentId, localFolderPath
+       FROM spck_session_submissions
+       WHERE classId = ? AND studentId != ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+    )
+    .all(classId, studentId) as Array<{ studentId: string; localFolderPath: string }>;
+  for (const r of sessionRows) {
+    if (getNormKey(r.localFolderPath) === folderKey) ownerSet.add(r.studentId);
+  }
+  return Array.from(ownerSet).sort();
 }
 
 export function isSharedFolderOwnedByOtherInSession(
@@ -5618,7 +5781,8 @@ export const spckSessionRepo = {
   clearSessionSubmissionHistory(
     classId: string,
     studentId: string,
-    rawSessionNumber: unknown
+    rawSessionNumber: unknown,
+    options?: { clearUnverifiedReceipt?: boolean }
   ) {
     const stageInfo = getSpckStageInfo(
       rawSessionNumber,
@@ -5666,7 +5830,10 @@ export const spckSessionRepo = {
       );
     }
 
-    spckLmsReceiptRepo.clearSession(classId, studentId, stageInfo.sessionNumber);
+    // [Finding #02] Never unconditionally wipe an UNVERIFIED durable receipt without explicit deletion proof!
+    spckLmsReceiptRepo.clearSession(classId, studentId, stageInfo.sessionNumber, {
+      preserveUnverified: options?.clearUnverifiedReceipt !== true,
+    });
   },
 
   getStudentSessionAttendanceMap(

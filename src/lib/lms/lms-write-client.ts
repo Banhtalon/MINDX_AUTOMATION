@@ -507,9 +507,13 @@ export async function runLmsWriteGql<T = any>(params: {
       beforeDispatch: params.beforeDispatch,
     });
     if (Array.isArray(res.errors) && res.errors.length > 0) {
-      throw new Error(
+      const err: any = new Error(
         String(res.errors[0]?.message || `GraphQL ${params.operationName} error`)
       );
+      if (res.data !== undefined && res.data !== null) {
+        err.partialData = res.data;
+      }
+      throw err;
     }
     if (res.status < 200 || res.status >= 300 || !res.data) {
       throw new Error(
@@ -558,12 +562,16 @@ export async function runLmsWriteGql<T = any>(params: {
     parsed = null;
   }
   if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
-    throw new Error(
+    const err: any = new Error(
       redactSecrets(
         String(parsed.errors[0]?.message || `GraphQL ${params.operationName} error`),
         [token]
       )
     );
+    if (parsed?.data !== undefined && parsed?.data !== null) {
+      err.partialData = parsed.data;
+    }
+    throw err;
   }
   if (resp.status < 200 || resp.status >= 300 || !parsed?.data) {
     throw new Error(
@@ -1374,6 +1382,7 @@ function collectClearSessionStudentContext(params: {
   expectedMinStudentCount?: number;
   knownVerifiedWorkIds: string[];
   knownVerifiedWorks: KnownVerifiedSpckWorkExpectation[];
+  unverifiedReceipts: Array<{ studentId: string; lmsWorkId: string }>;
 } {
   const remoteRosterSet = new Set<string>();
   const activeRemoteRosterSet = new Set<string>();
@@ -1483,6 +1492,23 @@ function collectClearSessionStudentContext(params: {
     }
   } catch {}
 
+  const unverifiedReceipts: Array<{ studentId: string; lmsWorkId: string }> = [];
+  try {
+    for (const rcpt of spckLmsReceiptRepo.findByClass(
+      params.normalizedClassId,
+      params.targetSessionNumber
+    )) {
+      if (rcpt.status !== "UNVERIFIED") continue;
+      const sid = String(rcpt.studentId || "").trim();
+      const wid = String(rcpt.lmsWorkId || "").trim();
+      if (!wid) continue;
+      if (sid) mergedSet.add(sid);
+      if (filterSet && (!sid || !filterSet.has(sid))) continue;
+      unverifiedReceipts.push({ studentId: sid, lmsWorkId: wid });
+      registerVerifiedWork(wid, sid);
+    }
+  } catch {}
+
   let expectedMinStudentCount: number | undefined;
   for (const rawCount of [
     params.classDoc?.numberOfStudents,
@@ -1505,6 +1531,7 @@ function collectClearSessionStudentContext(params: {
     expectedMinStudentCount,
     knownVerifiedWorkIds: knownVerifiedWorks.map((item) => item.workId),
     knownVerifiedWorks,
+    unverifiedReceipts,
   };
 }
 
@@ -1601,7 +1628,7 @@ export async function fetchStudentWorksScoped(params: {
 
     if (missingIds.length > 0) {
       throw new LmsWriteStrictError(
-        `[Read-after-Write] Không tìm thấy ${missingIds.length} mã bài SPCK đã từng xác minh trong kết quả đọc từ LMS. Đã dừng thao tác để tránh bỏ sót hoặc xóa nhầm lịch sử cục bộ.`
+        `[Read-after-Write] Không tìm thấy ${missingIds.length} mã bài SPCK đã từng xác minh/ghi biên nhận (${missingIds.join(", ")}) trong kết quả đọc từ LMS. Đã dừng thao tác để tránh bỏ sót hoặc xóa nhầm lịch sử cục bộ.`
       );
     }
   };
@@ -2657,26 +2684,103 @@ export async function upsertClassSpckViaApi(options: {
         reusedExistingItem01 = true;
         clickedAddSpckButton = false;
         assertStillApprovedForWrite("ngay trước lệnh cập nhật SPCK (UpdateStudentWork)");
-        const updateRes = await runLmsWriteGql<any>({
-          query: LMS_UPDATE_STUDENT_WORK_MUTATION,
-          variables: {
-            payload: {
-              id: String(primaryWork.id),
+        let updateRes: any;
+        let partialUpdateError: unknown = null;
+        try {
+          updateRes = await runLmsWriteGql<any>({
+            query: LMS_UPDATE_STUDENT_WORK_MUTATION,
+            variables: {
               payload: {
-                classId: lmsClassId,
-                classSessionId: slotId,
-                studentId: lmsStudentId,
-                displayOrder: 0,
-                latestData,
+                id: String(primaryWork.id),
+                payload: {
+                  classId: lmsClassId,
+                  classSessionId: slotId,
+                  studentId: lmsStudentId,
+                  displayOrder: 0,
+                  latestData,
+                },
               },
             },
-          },
-          operationName: "UpdateStudentWork",
-          graphqlEndpoint: options.graphqlEndpoint,
-          authTokenOverride: options.authTokenOverride,
-          beforeDispatch: () =>
-            assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (UpdateStudentWork)"),
-        });
+            operationName: "UpdateStudentWork",
+            graphqlEndpoint: options.graphqlEndpoint,
+            authTokenOverride: options.authTokenOverride,
+            beforeDispatch: () =>
+              assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (UpdateStudentWork)"),
+          });
+        } catch (updateErr) {
+          const partialUpd = (updateErr as any)?.partialData?.studentWorks?.update;
+          const partialUpdId = String(partialUpd?.id || "").trim();
+          if (partialUpdId) {
+            mutatedWork = partialUpd;
+            mutatedWorkId = partialUpdId;
+            anyMutationDispatched = true;
+            anyStudentMutationDispatched = true;
+            partialUpdateError = updateErr;
+          } else {
+            throw updateErr;
+          }
+        }
+        if (partialUpdateError) {
+          const partialReason = redactSecrets(
+            partialUpdateError instanceof Error
+              ? partialUpdateError.message
+              : String(partialUpdateError)
+          );
+          const pendingMsg = `[Pending Verification - Partial GraphQL Error] Phản hồi UpdateStudentWork cho '${fullName}' Buổi ${targetSessionNumber} trả kèm lỗi (${partialReason}) nhưng vẫn trả về mã bài LMS (ID ${mutatedWorkId}). Đã lưu biên nhận UNVERIFIED và chặn gửi lại để tránh ghi trùng.`;
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: mutatedWorkId,
+            operation: "UPDATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+            errorReason: pendingMsg,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${pendingMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              mutatedWorkId,
+              pendingMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: mutatedWorkId,
+            errorMessage: pendingMsg,
+          });
+          continue;
+        }
         mutatedWork = updateRes?.studentWorks?.update || null;
         mutatedWorkId = String(mutatedWork?.id || primaryWork.id || "").trim();
         anyMutationDispatched = true;
@@ -2722,24 +2826,101 @@ export async function upsertClassSpckViaApi(options: {
         reusedExistingItem01 = false;
         clickedAddSpckButton = true;
         assertStillApprovedForWrite("ngay trước lệnh tạo mới SPCK (CreateStudentWork)");
-        const createRes = await runLmsWriteGql<any>({
-          query: LMS_CREATE_STUDENT_WORK_MUTATION,
-          variables: {
-            payload: {
-              classId: lmsClassId,
-              classSessionId: slotId,
-              classSessionNumber: targetSessionNumber,
-              studentId: lmsStudentId,
-              displayOrder: 0,
-              latestData,
+        let createRes: any;
+        let partialCreateError: unknown = null;
+        try {
+          createRes = await runLmsWriteGql<any>({
+            query: LMS_CREATE_STUDENT_WORK_MUTATION,
+            variables: {
+              payload: {
+                classId: lmsClassId,
+                classSessionId: slotId,
+                classSessionNumber: targetSessionNumber,
+                studentId: lmsStudentId,
+                displayOrder: 0,
+                latestData,
+              },
             },
-          },
-          operationName: "CreateStudentWork",
-          graphqlEndpoint: options.graphqlEndpoint,
-          authTokenOverride: options.authTokenOverride,
-          beforeDispatch: () =>
-            assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (CreateStudentWork)"),
-        });
+            operationName: "CreateStudentWork",
+            graphqlEndpoint: options.graphqlEndpoint,
+            authTokenOverride: options.authTokenOverride,
+            beforeDispatch: () =>
+              assertStillApprovedForWrite("ngay trước khi phát yêu cầu HTTP (CreateStudentWork)"),
+          });
+        } catch (createErr) {
+          const partialCreated = (createErr as any)?.partialData?.studentWorks?.create;
+          const partialCreatedId = String(partialCreated?.id || "").trim();
+          if (partialCreatedId) {
+            mutatedWork = partialCreated;
+            mutatedWorkId = partialCreatedId;
+            anyMutationDispatched = true;
+            anyStudentMutationDispatched = true;
+            partialCreateError = createErr;
+          } else {
+            throw createErr;
+          }
+        }
+        if (partialCreateError) {
+          const partialReason = redactSecrets(
+            partialCreateError instanceof Error
+              ? partialCreateError.message
+              : String(partialCreateError)
+          );
+          const pendingMsg = `[Pending Verification - Partial GraphQL Error] Phản hồi CreateStudentWork cho '${fullName}' Buổi ${targetSessionNumber} trả kèm lỗi (${partialReason}) nhưng vẫn trả về mã bài LMS (ID ${mutatedWorkId}). Đã lưu biên nhận UNVERIFIED và chặn gửi lại để tránh tạo bản trùng.`;
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: mutatedWorkId,
+            operation: "CREATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+            errorReason: pendingMsg,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${pendingMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              mutatedWorkId,
+              pendingMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: mutatedWorkId,
+            errorMessage: pendingMsg,
+          });
+          continue;
+        }
         mutatedWork = createRes?.studentWorks?.create || null;
         mutatedWorkId = String(mutatedWork?.id || "").trim();
         anyMutationDispatched = true;
@@ -2993,11 +3174,65 @@ export async function upsertClassSpckViaApi(options: {
           `[Read-after-Write] Mong đợi đúng 1 bản ghi SPCK trên Buổi ${targetSessionNumber} cho '${fullName}', thực tế trên LMS có ${verifiedWorks.length}.`
         );
       }
+      const verifiedWorkId = String(verifiedWorks[0]?.id || "").trim();
       const actualNorm = normalizeLatestDataForCompare(verifiedWorks[0]?.latestData);
       if (!isLatestDataEquivalent(actualNorm, expectedNorm)) {
         throw new LmsWriteStrictError(
           `[Read-after-Write] Dữ liệu SPCK đọc lại từ API LMS của '${fullName}' không khớp 100% với bản đã duyệt.`
         );
+      }
+
+      // [Finding #03] NEVER mark VERIFIED and NEVER overwrite receipt A with a different ID B!
+      if (mutatedWorkId && verifiedWorkId !== mutatedWorkId) {
+        const idMismatchMsg = `[Pending Verification - ID Mismatch] Đã ghi SPCK Buổi ${targetSessionNumber} cho '${fullName}' với mã bài LMS '${mutatedWorkId}', nhưng bước đọc đối chiếu Read-after-Write trả về mã bài khác ('${verifiedWorkId || "(trống)"}'). Giữ nguyên biên nhận UNVERIFIED cho '${mutatedWorkId}' (không ghi đè bằng '${verifiedWorkId || "(trống)"}') và chặn gửi lại để tránh tạo bản trùng.`;
+        spckLmsReceiptRepo.updateErrorReason(
+          normalizedClassId,
+          record.studentId,
+          targetSessionNumber,
+          idMismatchMsg
+        );
+        jobLogRepo.add({
+          jobId: `SPCK_${normalizedClassId}`,
+          jobType: "UPLOAD_SPCK",
+          classId: normalizedClassId,
+          sessionId: `SESSION_${targetSessionNumber}`,
+          studentId: record.studentId,
+          level: "WARN",
+          message: `[LMS API Write Receipt] ${idMismatchMsg}`,
+        });
+        if (
+          resolveCurrentVerifiedRecord(
+            normalizedClassId,
+            record.studentId,
+            expectedHash,
+            targetSessionNumber,
+            expectedSessionDraftVersion
+          )
+        ) {
+          spckUploadRepo.markPendingVerification(
+            normalizedClassId,
+            record.studentId,
+            expectedHash,
+            targetSessionNumber,
+            mutatedWorkId,
+            idMismatchMsg
+          );
+        }
+        pendingVerificationCount++;
+        results.push({
+          studentId: record.studentId,
+          fullName,
+          status: "PENDING_VERIFICATION",
+          reusedExistingItem01,
+          clickedAddSpckButton,
+          youtubeAddedCount: youtubeUrls.length,
+          relatedLinksAddedCount: relatedLinks.length,
+          screenshotsUploadedCount,
+          attachmentsUploadedCount,
+          lmsWorkId: mutatedWorkId,
+          errorMessage: idMismatchMsg,
+        });
+        continue;
       }
 
       assertStillApprovedForWrite("ngay trước khi đánh dấu VERIFIED");
@@ -3006,7 +3241,7 @@ export async function upsertClassSpckViaApi(options: {
         record.studentId,
         expectedHash,
         targetSessionNumber,
-        String(verifiedWorks[0]?.id || "")
+        verifiedWorkId
       );
       if (markRes.changes === 0) {
         throw new LmsWriteStrictError(
@@ -3018,7 +3253,8 @@ export async function upsertClassSpckViaApi(options: {
         normalizedClassId,
         record.studentId,
         targetSessionNumber,
-        String(verifiedWorks[0]?.id || mutatedWorkId || "")
+        verifiedWorkId || mutatedWorkId || "",
+        { expectedWorkId: mutatedWorkId || undefined }
       );
 
       jobLogRepo.add({
@@ -3239,6 +3475,7 @@ export async function clearSessionSpckViaApi(options: {
     return Boolean(w?.id);
   });
 
+  const deletedWorkIdSet = new Set<string>();
   for (const w of toDelete) {
     await runLmsWriteGql<any>({
       query: LMS_DELETE_STUDENT_WORK_MUTATION,
@@ -3247,6 +3484,22 @@ export async function clearSessionSpckViaApi(options: {
       graphqlEndpoint: options.graphqlEndpoint,
       authTokenOverride: options.authTokenOverride,
     });
+    const deletedId = String(w.id || "").trim();
+    if (deletedId) deletedWorkIdSet.add(deletedId);
+  }
+
+  // [Finding #02] Clearing 0 works (or failing to actually find & delete an UNVERIFIED receipt's work ID)
+  // MUST NOT unlock the UNVERIFIED receipt or wipe local history!
+  const unprovedUnverifiedReceipts = clearStudentContext.unverifiedReceipts.filter(
+    (rcpt) => !deletedWorkIdSet.has(rcpt.lmsWorkId)
+  );
+  if (unprovedUnverifiedReceipts.length > 0) {
+    const missingIdsText = unprovedUnverifiedReceipts
+      .map((r) => `${r.lmsWorkId} (${r.studentId})`)
+      .join(", ");
+    throw new LmsWriteStrictError(
+      `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các mã bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${toDelete.length}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
+    );
   }
 
   // Read-after-Write GraphQL check: 0 active works remaining on target session for target scope
@@ -3298,7 +3551,8 @@ export async function clearSessionSpckViaApi(options: {
     spckSessionRepo.clearSessionSubmissionHistory(
       normalizedClassId,
       r.studentId,
-      targetSessionNumber
+      targetSessionNumber,
+      { clearUnverifiedReceipt: true }
     );
     clearedLocalRows++;
   }
@@ -3309,7 +3563,8 @@ export async function clearSessionSpckViaApi(options: {
         spckSessionRepo.clearSessionSubmissionHistory(
           normalizedClassId,
           reqSid,
-          targetSessionNumber
+          targetSessionNumber,
+          { clearUnverifiedReceipt: true }
         );
         clearedLocalRows++;
       }

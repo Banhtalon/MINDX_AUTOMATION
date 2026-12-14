@@ -3021,6 +3021,274 @@ async function main() {
     console.log("  -> PASS [R3-V3927]");
 
     // =========================================================================
+    // [F08-V3928] Audit v3.9.27 Finding #08:
+    //   - Single SPCK session reaches 20 distinct raw works AFTER merging when #20 & #21 lack
+    //     `classSessionId` (`""`), so `{ classSessionId: slot14 }` returns only 19 (< 20)!
+    //     MUST fail closed (`dataUnavailable: true`, `totalMissingUploads: 0`) across ALL 3 paths
+    //     for BOTH `sameSlot` (6 active + 14 deleted) AND `allActive` (20 active) AND mixed
+    //     `slotId-only + missing-slotId` works.
+    //   - Strict Option 2 Non-Regression Matrix: 7, 8, 9, 10, 11, and 12 students across 3 sessions
+    //     (21, 24, 27, 30, 33, 36 works — every session 7..12 < 20) MUST remain usable
+    //     (`dataUnavailable: false`, `0` missing uploads, `rosterCoverageWarning` present) on ALL 3 paths!
+    // =========================================================================
+    console.log("\n[F08-V3928] Kiểm tra Finding #08 (#20 & #21 thiếu classSessionId trong cùng Buổi 14) & ma trận 7..12 HS Option 2 trên cả 3 đường đọc...");
+    {
+      // 1) Finding #08 variants: `sameSlot`, `allActive`, and `slotIdOnlyPlusMissingId`
+      for (const variant of ["sameSlot", "allActive", "slotIdOnlyPlusMissingId"] as const) {
+        const isAllActive = variant === "allActive";
+        const code =
+          variant === "sameSlot"
+            ? "VT-C4K-F08A"
+            : variant === "allActive"
+            ? "VT-C4K-F08C"
+            : "VT-C4K-F08M";
+        const lmsId = `lms_v3928_f08_${variant}`;
+        const everyone = isAllActive ? makeStudents("F8E", 21) : makeStudents("F8S", 7);
+        const listed = everyone.slice(0, -1);
+        const cls: any = buildClassPayload({
+          lmsClassId: lmsId,
+          classCode: code,
+          students: listed,
+          occurredCount: 14,
+        });
+        delete cls.numberOfStudents;
+
+        const visible = buildWorksForSessions({
+          lmsClassId: lmsId,
+          students: listed,
+          sessions: [14],
+        });
+        const oldDeleted: MockWork[] = Array.from({ length: 20 - listed.length }, (_, i) => ({
+          ...visible[i % listed.length],
+          id: `f08_${variant}_old_${i}`,
+          isDeleted: "true",
+          status: "DELETED",
+          classSessionId: `${lmsId}_slot_14`,
+          classSessionNumber: 14,
+        }));
+        const unlistedWork = buildWorksForSessions({
+          lmsClassId: lmsId,
+          students: everyone.slice(-1),
+          sessions: [14],
+        })[0];
+        unlistedWork.id = `f08_${variant}_unlisted_21`;
+
+        const all21: MockWork[] = [...visible, ...oldDeleted, unlistedWork].map((w) => ({ ...w }));
+        assert.strictEqual(all21.length, 21);
+
+        // #20 (index 19, listed student) AND #21 (index 20, unlisted student) BOTH lack classSessionId!
+        // Thus querying `{ classId, classSessionId: slot14 }` returns only 19 (< 20)!
+        all21[19].classSessionId = "";
+        all21[19].classSessionNumber = 14;
+        all21[20].classSessionId = "";
+        all21[20].classSessionNumber = 14;
+
+        if (variant === "slotIdOnlyPlusMissingId") {
+          // Items 0..18 carry ONLY `classSessionId: slot14` (omitting `classSessionNumber`),
+          // while #20 carries `classSessionId: ""` + `classSessionNumber: 14` -> 19 + 1 = 20!
+          for (let i = 0; i < 19; i++) {
+            delete (all21[i] as any).classSessionNumber;
+          }
+        }
+
+        const slot14DirectCount = all21.filter(
+          (w) => w.classSessionId === `${lmsId}_slot_14`
+        ).length;
+        assert.strictEqual(slot14DirectCount, 19, `[F08 ${variant}] Slot 14 query must see only 19 (< 20) items`);
+
+        state.classesById.set(lmsId, cls);
+        state.worksByClassId.set(lmsId, all21);
+        state.worksModeByClassId.set(lmsId, "ok");
+
+        // Verify `extractSpckScopeFromClassPayload` populates `sessionIdToNumber`
+        const scopeF08 = extractSpckScopeFromClassPayload(cls);
+        assert.strictEqual(scopeF08.sessionIdToNumber[`${lmsId}_slot_14`], 14);
+
+        // Path 1a (Node single): MUST fail closed with [Truncated] mentioning missing classSessionId!
+        await assert.rejects(
+          fetchSingleLmsClassViaAdminApi(code, { lmsClassId: lmsId }),
+          /Truncated.*thiếu classSessionId/i,
+          `[F08 ${variant} Node single] Must fail closed when merged S14 raw count hits 20!`
+        );
+
+        // Path 1b (Node scan): dataUnavailable=true, totalMissingUploads=0
+        resetAdminScanProgressForTest();
+        const nodeScan = await scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: code,
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        });
+        assert.strictEqual(nodeScan.success, false, `[F08 ${variant} Node scan] success must be false`);
+        const nodeRow = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === code
+        )!;
+        assert.strictEqual(nodeRow.spckAudit.dataUnavailable, true, `[F08 ${variant} Node] dataUnavailable must be true`);
+        assert.match(nodeRow.spckAudit.dataUnavailableReason || "", /Truncated.*thiếu classSessionId/i);
+        assert.strictEqual(nodeRow.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(nodeRow.spckAudit.rosterCoverageWarning, undefined);
+
+        // Path 2 (Single-class Playwright VM): MUST fail closed!
+        LmsHelpers.openClassDrawer = async () => {};
+        LmsHelpers.switchDrawerTab = async () => {};
+        try {
+          await assert.rejects(
+            fetchSingleLmsClassGqlInAdminSession(mockVmPage, code, { lmsClassId: lmsId }),
+            /Truncated.*thiếu classSessionId/i,
+            `[F08 ${variant} Single Web] Must fail closed when merged S14 raw count hits 20!`
+          );
+        } finally {
+          LmsHelpers.openClassDrawer = origOpenDrawer;
+          LmsHelpers.switchDrawerTab = origSwitchTab;
+        }
+
+        // Path 3 (Multi-class Playwright VM batch): fresh class -> dataUnavailable=true, totalMissingUploads=0!
+        const pwCode = `${code}P`;
+        const pwId = `${lmsId}_pw`;
+        const pwCls: any = buildClassPayload({
+          lmsClassId: pwId,
+          classCode: pwCode,
+          students: listed,
+          occurredCount: 14,
+        });
+        delete pwCls.numberOfStudents;
+        state.classesById.set(pwId, pwCls);
+        state.worksByClassId.set(
+          pwId,
+          all21.map((w) => ({
+            ...w,
+            classId: pwId,
+            classSessionId: String(w.classSessionId || "").replace(lmsId, pwId),
+          }))
+        );
+        state.worksModeByClassId.set(pwId, "ok");
+
+        resetAdminScanProgressForTest();
+        const pwScan = await runViaPlaywrightMulti(() =>
+          scanAdminCenterClasses({
+            scope: "SINGLE_CLASS",
+            classCode: pwCode,
+            includeMakeup: false,
+            teachingDeps: teachingDeps as any,
+          })
+        );
+        assert.strictEqual(pwScan.success, false, `[F08 ${variant} Batch Web] success must be false`);
+        const pwRow = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === pwCode
+        )!;
+        assert.strictEqual(pwRow.spckAudit.dataUnavailable, true, `[F08 ${variant} Batch Web] dataUnavailable must be true`);
+        assert.match(pwRow.spckAudit.dataUnavailableReason || "", /Truncated.*thiếu classSessionId/i);
+        assert.strictEqual(pwRow.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(pwRow.spckAudit.rosterCoverageWarning, undefined);
+      }
+
+      // 2) Strict Option 2 Non-Regression Matrix: 7, 8, 9, 10, 11, and 12 students across 3 sessions
+      //    (21, 24, 27, 30, 33, 36 works — every single session has 7..12 < 20 works)
+      for (const nStu of [7, 8, 9, 10, 11, 12] as const) {
+        const expectedTotalWorks = nStu * 3;
+        const studentsN = makeStudents(`M${nStu}`, nStu);
+        const codeNode = `VT-C4K-M${nStu}N`;
+        const lmsIdNode = `lms_v3928_matrix_${nStu}_node`;
+        const clsN: any = buildClassPayload({
+          lmsClassId: lmsIdNode,
+          classCode: codeNode,
+          students: studentsN,
+          occurredCount: 14,
+        });
+        delete clsN.numberOfStudents;
+        const worksN = buildWorksForSessions({
+          lmsClassId: lmsIdNode,
+          students: studentsN,
+          sessions: [12, 13, 14],
+        });
+        assert.strictEqual(worksN.length, expectedTotalWorks);
+        state.classesById.set(lmsIdNode, clsN);
+        state.worksByClassId.set(lmsIdNode, worksN);
+        state.worksModeByClassId.set(lmsIdNode, "ok");
+
+        // Path 1a (Node single)
+        const resNode = await fetchSingleLmsClassViaAdminApi(codeNode, { lmsClassId: lmsIdNode });
+        assert.strictEqual(resNode.studentWorks.length, expectedTotalWorks, `[Matrix ${nStu} Node single] Must read ${expectedTotalWorks} works`);
+        assert.match(resNode.worksRosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+
+        // Path 1b (Node scan)
+        resetAdminScanProgressForTest();
+        const scanNode = await scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: codeNode,
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        });
+        assert.strictEqual(scanNode.success, true, `[Matrix ${nStu} Node scan] Must succeed`);
+        const rowNode = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === codeNode
+        )!;
+        assert.strictEqual(rowNode.spckAudit.dataUnavailable, false, `[Matrix ${nStu} Node] dataUnavailable must be false`);
+        assert.strictEqual(rowNode.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(rowNode.spckAudit.slots["12"].uploadedCount, nStu);
+        assert.strictEqual(rowNode.spckAudit.slots["13"].uploadedCount, nStu);
+        assert.strictEqual(rowNode.spckAudit.slots["14"].uploadedCount, nStu);
+        assert.match(rowNode.spckAudit.rosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+
+        // Path 2 (Single-class Playwright VM)
+        LmsHelpers.openClassDrawer = async () => {};
+        LmsHelpers.switchDrawerTab = async () => {};
+        try {
+          const resWeb = await fetchSingleLmsClassGqlInAdminSession(mockVmPage, codeNode, {
+            lmsClassId: lmsIdNode,
+          });
+          assert.strictEqual(resWeb.studentWorks.length, expectedTotalWorks, `[Matrix ${nStu} Single Web] Must read ${expectedTotalWorks} works`);
+          assert.match(resWeb.worksRosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+        } finally {
+          LmsHelpers.openClassDrawer = origOpenDrawer;
+          LmsHelpers.switchDrawerTab = origSwitchTab;
+        }
+
+        // Path 3 (Multi-class Playwright VM batch)
+        const codePw = `VT-C4K-M${nStu}P`;
+        const lmsIdPw = `lms_v3928_matrix_${nStu}_pw`;
+        const clsNPw: any = buildClassPayload({
+          lmsClassId: lmsIdPw,
+          classCode: codePw,
+          students: studentsN,
+          occurredCount: 14,
+        });
+        delete clsNPw.numberOfStudents;
+        state.classesById.set(lmsIdPw, clsNPw);
+        state.worksByClassId.set(
+          lmsIdPw,
+          buildWorksForSessions({
+            lmsClassId: lmsIdPw,
+            students: studentsN,
+            sessions: [12, 13, 14],
+          })
+        );
+        state.worksModeByClassId.set(lmsIdPw, "ok");
+
+        resetAdminScanProgressForTest();
+        const scanPw = await runViaPlaywrightMulti(() =>
+          scanAdminCenterClasses({
+            scope: "SINGLE_CLASS",
+            classCode: codePw,
+            includeMakeup: false,
+            teachingDeps: teachingDeps as any,
+          })
+        );
+        assert.strictEqual(scanPw.success, true, `[Matrix ${nStu} Batch Web] Must succeed`);
+        const rowPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === codePw
+        )!;
+        assert.strictEqual(rowPw.spckAudit.dataUnavailable, false, `[Matrix ${nStu} Batch Web] dataUnavailable must be false`);
+        assert.strictEqual(rowPw.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(rowPw.spckAudit.slots["12"].uploadedCount, nStu);
+        assert.strictEqual(rowPw.spckAudit.slots["13"].uploadedCount, nStu);
+        assert.strictEqual(rowPw.spckAudit.slots["14"].uploadedCount, nStu);
+        assert.match(rowPw.spckAudit.rosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+      }
+    }
+    console.log("  -> PASS [F08-V3928]");
+
+    // =========================================================================
     // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"
     // =========================================================================
     console.log("\n[UI-SSR] Kiểm tra hiển thị UI Tab 3 cho trạng thái dataUnavailable, mediaFieldsUnavailable & rosterCoverageWarning...");

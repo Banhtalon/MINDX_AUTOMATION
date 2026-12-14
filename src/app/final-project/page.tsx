@@ -1538,9 +1538,58 @@ export default function FinalProjectPage() {
         }
 
         if (!options?.silentErrorBanner) {
+          let bannerErrorText = data?.error || "Không thể lưu nháp SPCK.";
+          if (
+            data?.conflictReason === "FOLDER_CONFLICT" ||
+            data?.conflictReason === "MULTI_OWNER_FOLDER_CONFLICT"
+          ) {
+            const safeStudents = typeof students !== "undefined" && Array.isArray(students) ? students : [];
+            const safeRows = typeof rows !== "undefined" && Array.isArray(rows) ? rows : [];
+            const stuNameById = new Map(
+              safeStudents.map((s) => [s.studentId, s.fullName])
+            );
+            const fmtLabel = (sid: string, fallbackName?: string) =>
+              typeof formatSpckStudentNameWithId === "function"
+                ? formatSpckStudentNameWithId(
+                    sid,
+                    fallbackName ||
+                      stuNameById.get(sid) ||
+                      safeRows.find((r) => r.assignedStudentId === sid)?.folderName
+                  )
+                : fallbackName && fallbackName !== sid
+                ? `${fallbackName} (${sid})`
+                : sid;
+            const involvedLabels: string[] = Array.isArray(data?.involvedStudentLabels)
+              ? data.involvedStudentLabels
+                  .map((v: unknown) => String(v || "").trim())
+                  .filter(Boolean)
+              : [];
+            if (involvedLabels.length === 0) {
+              const targetSid = String(merged.assignedStudentId || "").trim();
+              if (targetSid) involvedLabels.push(fmtLabel(targetSid));
+              const cIds: string[] = Array.isArray(data?.conflictingStudentIds)
+                ? data.conflictingStudentIds
+                : [];
+              const cNames: string[] = Array.isArray(data?.conflictingStudentNames)
+                ? data.conflictingStudentNames
+                : [];
+              cIds.forEach((cid, i) => {
+                const cleanCid = String(cid || "").trim();
+                if (!cleanCid) return;
+                const lbl = fmtLabel(cleanCid, cNames[i]);
+                if (!involvedLabels.includes(lbl)) involvedLabels.push(lbl);
+              });
+            }
+            const missingLabels = involvedLabels.filter(
+              (lbl) => lbl && !bannerErrorText.includes(lbl)
+            );
+            if (missingLabels.length > 0) {
+              bannerErrorText = `${bannerErrorText} (${involvedLabels.join(", ")})`;
+            }
+          }
           setBannerMessage({
             type: "error",
-            text: data?.error || "Không thể lưu nháp SPCK.",
+            text: bannerErrorText,
           });
         }
         return false;

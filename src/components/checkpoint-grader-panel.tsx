@@ -232,6 +232,7 @@ export interface OrphanedUnsavedDraft {
 export interface LoadPanelDataResult {
   loaded: boolean;
   submissionsLoaded: boolean;
+  submissionsError?: string;
   preservedInListIds: string[];
   preservedOrphanIds: string[];
 }
@@ -810,6 +811,7 @@ export default function CheckpointGraderPanel({
       const preservedInListIds: string[] = [];
       const preservedOrphanIds: string[] = [];
       let submissionsLoaded = false;
+      let submissionsError: string | undefined;
 
       if (subRes.ok && subJson?.success && subJson.data) {
         submissionsLoaded = true;
@@ -1006,23 +1008,36 @@ export default function CheckpointGraderPanel({
         setDecisionEdits(nextDecisions);
         setDirtySubIds(nextDirty);
         setOrphanedUnsavedDrafts(nextOrphans);
-      } else if (subJson?.error) {
-        setBanner({ type: "error", text: subJson.error });
+      } else {
+        submissionsError =
+          String(subJson?.error || "").trim() ||
+          (!subRes.ok
+            ? `Máy chủ trả lỗi HTTP ${subRes.status} khi tải danh sách bài nộp.`
+            : "Không tải được danh sách bài nộp mới từ máy chủ.");
+        setBanner({ type: "error", text: submissionsError });
       }
       return {
         loaded: true,
         submissionsLoaded,
+        submissionsError,
         preservedInListIds,
         preservedOrphanIds,
       };
     } catch (err: any) {
+      const errMsg = err instanceof Error ? err.message : "Lỗi tải dữ liệu chấm bài.";
       if (activeScopeRef.current === expectedScope) {
         setBanner({
           type: "error",
-          text: err instanceof Error ? err.message : "Lỗi tải dữ liệu chấm bài.",
+          text: errMsg,
         });
       }
-      return emptyResult;
+      return {
+        loaded: false,
+        submissionsLoaded: false,
+        submissionsError: errMsg,
+        preservedInListIds: [],
+        preservedOrphanIds: [],
+      };
     } finally {
       if (activeScopeRef.current === expectedScope && loadSeqRef.current === mySeq) {
         setIsLoadingData(false);
@@ -1079,6 +1094,7 @@ export default function CheckpointGraderPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [normalizedClass]);
 
+  // Effect 1: Scope-change reset ONLY (never triggered by collapsing/reopening `isOpen` on the same scope!)
   useEffect(() => {
     setBanner(null);
     setSubmissions([]);
@@ -1089,9 +1105,12 @@ export default function CheckpointGraderPanel({
     promptImagesRef.current = [];
     pendingDatasetFileRef.current = null;
     setExpandedSubIds({});
+    setNoteEdits({});
+    setOverrideEdits({});
     setDecisionEdits({});
     setDirtySubIds({});
     setOrphanedUnsavedDrafts({});
+    submissionsRef.current = [];
     orphanedUnsavedDraftsRef.current = {};
     dirtySubIdsRef.current = {};
     overrideEditsRef.current = {};
@@ -1114,15 +1133,23 @@ export default function CheckpointGraderPanel({
     setSingleGradingSubId(null);
     setOpeningFileSubId(null);
     setApprovingManualSubId(null);
-    if (isOpen && normalizedClass && !isRobotics) {
-      void loadPanelData(
-        normalizedClass,
-        lessonKind,
-        stage,
-        homeworkSessionNumber,
-        homeworkLessonId
-      );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [normalizedClass, lessonKind, stage, homeworkSessionNumber, homeworkLessonId, isRobotics]);
+
+  // Effect 2: Load data when panel is open and the current scope has not been loaded yet.
+  // Reopening the SAME already-loaded scope preserves all unsaved drafts, orphaned recovery items, and rubric edits!
+  useEffect(() => {
+    if (!isOpen || !normalizedClass || isRobotics) return;
+    if (lastLoadedScopeRef.current === currentScopeKey) {
+      return;
     }
+    void loadPanelData(
+      normalizedClass,
+      lessonKind,
+      stage,
+      homeworkSessionNumber,
+      homeworkLessonId
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, normalizedClass, lessonKind, stage, homeworkSessionNumber, homeworkLessonId, isRobotics]);
 
@@ -1568,6 +1595,33 @@ export default function CheckpointGraderPanel({
         (g) => g.status === "FAILED" && g.parseStatus !== "PARSE_ERROR"
       );
       const failedCount = failedItems.length;
+      if (!reloadSummary.submissionsLoaded) {
+        const reloadErrDetail =
+          reloadSummary.submissionsError || "không tải được danh sách bài nộp mới từ máy chủ";
+        const hasVisibleLocalDrafts =
+          submissionsRef.current.some((s) =>
+            hasUnsavedLocalEditsForRow({
+              row: s,
+              isCheckpointTarget,
+              overrideEdits: overrideEditsRef.current,
+              noteEdits: noteEditsRef.current,
+              decisionEdits: decisionEditsRef.current,
+              dirtySubIds: dirtySubIdsRef.current,
+              pendingDraftSubIds: pendingDraftPromisesRef.current,
+            })
+          ) || Object.keys(orphanedUnsavedDraftsRef.current).length > 0;
+        setBanner({
+          type: "error",
+          text: `Đã chấm nháp ${okCount} bài trên máy chủ${
+            failedCount > 0 ? ` (${failedCount} bài AI chấm lỗi)` : ""
+          }, nhưng tải lại danh sách bài nộp bị lỗi (${reloadErrDetail}). Màn hình chưa được cập nhật — vui lòng bấm "Làm mới" trước khi thực hiện bước tiếp theo!${
+            hasVisibleLocalDrafts
+              ? " Các chỉnh sửa chưa lưu đang hiển thị trên màn hình vẫn được giữ nguyên."
+              : ""
+          }`,
+        });
+        return;
+      }
       let preservedUnsavedNote = "";
       if (verifiedPreservedInListIds.length > 0 && verifiedPreservedOrphanIds.length > 0) {
         preservedUnsavedNote = ` (Đã giữ nguyên bản nháp tay chưa lưu của ${verifiedPreservedInListIds.length} học viên trong bảng và lưu tạm riêng ${verifiedPreservedOrphanIds.length} bản nháp không còn trong danh sách tải lại.)`;

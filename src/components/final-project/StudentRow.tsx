@@ -19,6 +19,10 @@ import {
   isPresentationQuickTag,
 } from "@/lib/spck/spck-quick-tags";
 import {
+  collectConflictingFolderOwnerLabels,
+  formatSpckDuplicateFolderWarningText,
+} from "@/lib/spck/spck-ui-helpers";
+import {
   formatAwardBadgeMeta,
   formatUiSessionTitle,
   getRowReadinessSummary,
@@ -46,6 +50,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     duplicateStudentIds,
     duplicateFolderPaths,
     selectedSessionNumber,
+    rows,
     students,
     setSnapshotModalData,
     isAnyOperationBusy,
@@ -146,6 +151,14 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
       normalizedRowFolder &&
       duplicateFolderPaths?.has(normalizedRowFolder)
   );
+  const dupeFolderOwnerLabels = isDupeFolder
+    ? collectConflictingFolderOwnerLabels(
+        [row],
+        rows || [],
+        students || [],
+        duplicateFolderPaths || new Map<string, string[]>()
+      )
+    : [];
   const readiness = getRowReadinessSummary(
     row,
     duplicateStudentIds,
@@ -446,7 +459,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 disabled={isAnyOperationBusy || isDupeFolder}
                 title={
                   isDupeFolder
-                    ? "Thư mục đang bị gắn trùng cho nhiều học viên — hãy tách thư mục xung đột trước khi chuyển học viên."
+                    ? dupeFolderOwnerLabels.length > 0
+                      ? `Thư mục đang bị gắn trùng cho các học viên (${dupeFolderOwnerLabels.join(", ")}) — hãy tách thư mục xung đột trước khi chuyển học viên.`
+                      : "Thư mục đang bị gắn trùng cho nhiều học viên — hãy tách thư mục xung đột trước khi chuyển học viên."
                     : undefined
                 }
                 onChange={(e) => {
@@ -848,9 +863,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
               >
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>
-                  Cảnh báo trùng thư mục SPCK: Nhiều học viên đang trỏ cùng một
-                  thư mục! Đã tạm khóa chuyển học viên, chạy AI và duyệt/nộp cho
-                  đến khi tách thư mục riêng.
+                  {formatSpckDuplicateFolderWarningText(
+                    row,
+                    rows || [],
+                    students || [],
+                    duplicateFolderPaths
+                  )}
                 </span>
               </div>
             )}

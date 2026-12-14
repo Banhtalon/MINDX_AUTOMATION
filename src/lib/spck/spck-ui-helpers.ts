@@ -295,6 +295,33 @@ export function collectConflictingFolderOwnerLabels(
   );
 }
 
+/**
+ * Finding #12: Build the per-row duplicate-folder warning message displaying ALL
+ * conflicting owners formatted as `FullName (ID)` instead of generic "Nhiều học viên".
+ */
+export function formatSpckDuplicateFolderWarningText(
+  row: Pick<ScannedFolderUIItem, "assignedStudentId" | "folderPath" | "folderName">,
+  allRows: Array<
+    Pick<ScannedFolderUIItem, "assignedStudentId" | "folderPath" | "folderName">
+  >,
+  students: Array<{ studentId: string; fullName?: string | null }>,
+  dupFolderMap?: Map<string, string[]>
+): string {
+  const resolvedMap = dupFolderMap ?? findDuplicateAssignedFolderPaths(allRows);
+  const ownerLabels = collectConflictingFolderOwnerLabels(
+    [row],
+    allRows,
+    students,
+    resolvedMap
+  );
+  if (ownerLabels.length > 0) {
+    return `Cảnh báo trùng thư mục SPCK (${ownerLabels.join(
+      ", "
+    )}): Các học viên này đang trỏ cùng một thư mục! Đã tạm khóa chuyển học viên, chạy AI và duyệt/nộp cho đến khi tách thư mục riêng.`;
+  }
+  return "Cảnh báo trùng thư mục SPCK: Nhiều học viên đang trỏ cùng một thư mục! Đã tạm khóa chuyển học viên, chạy AI và duyệt/nộp cho đến khi tách thư mục riêng.";
+}
+
 export interface MergeSpckServerRecordOptions {
   mode?: "portal" | "tool";
   conflictMessage?: string;

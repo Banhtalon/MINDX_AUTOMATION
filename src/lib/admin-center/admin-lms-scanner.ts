@@ -3742,11 +3742,20 @@ const FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY = LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_
  */
 export function extractSpckScopeFromClassPayload(clsPayload: any): {
   classSessionIds: string[];
+  sessionIdToNumber: Record<string, number>;
   studentIds: string[];
   sessionScopeIncomplete: boolean;
   expectedMinStudentCount?: number;
 } {
   const slots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
+  const isOneBased = detectOneBasedSlotIndex(slots);
+  const sessionIdToNumber: Record<string, number> = {};
+  for (let i = 0; i < slots.length; i++) {
+    const sid = String(slots[i]?._id || slots[i]?.id || "").trim();
+    if (sid) {
+      sessionIdToNumber[sid] = resolveSlotSessionNumber(slots[i], i, isOneBased);
+    }
+  }
   const sessionIdSet = new Set<string>();
   let missingAnySpckSlot = false;
 
@@ -3755,6 +3764,7 @@ export function extractSpckScopeFromClassPayload(clsPayload: any): {
     const sid = String(slotObj?._id || slotObj?.id || "").trim();
     if (sid) {
       sessionIdSet.add(sid);
+      sessionIdToNumber[sid] = sn;
     } else {
       missingAnySpckSlot = true;
     }
@@ -3792,6 +3802,7 @@ export function extractSpckScopeFromClassPayload(clsPayload: any): {
 
   return {
     classSessionIds: Array.from(sessionIdSet),
+    sessionIdToNumber,
     studentIds: Array.from(studentIdSet),
     sessionScopeIncomplete,
     ...(expectedMinStudentCount > 0 ? { expectedMinStudentCount } : {}),
@@ -4574,6 +4585,15 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 }
               }
             }
+            const slotIdToNumber: Record<string, number> = {};
+            for (let i = 0; i < clsSlots.length; i++) {
+              const s = clsSlots[i];
+              const sid = String(s?._id || s?.id || "").trim();
+              if (!sid) continue;
+              const idx = parseSlotIdx(s);
+              const sn = idx !== null ? (isOneBasedIdx ? idx : idx + 1) : i + 1;
+              if (sn >= 1) slotIdToNumber[sid] = sn;
+            }
             const spckSlotIdSet = new Set<string>();
             for (const sn of [12, 13, 14]) {
               const targetIdx = isOneBasedIdx ? sn : sn - 1;
@@ -4587,7 +4607,10 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 }
               }
               const sid = String(slotObj?._id || slotObj?.id || "").trim();
-              if (sid) spckSlotIdSet.add(sid);
+              if (sid) {
+                spckSlotIdSet.add(sid);
+                slotIdToNumber[sid] = sn;
+              }
             }
             const spckSlotIds = Array.from(spckSlotIdSet);
 
@@ -4694,9 +4717,54 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 } else {
                   studentWorks = mergedAll;
                 }
-              } else {
+              } else if (hasAuthoritativeRosterCount) {
                 studentWorks = mergedAll;
-                if (!hasAuthoritativeRosterCount) {
+              } else {
+                const sessionRawCounts: Record<number, number> = { 12: 0, 13: 0, 14: 0 };
+                for (const w of mergedAll) {
+                  if (!w || typeof w !== "object") continue;
+                  const wSid = String(w.classSessionId || "").trim();
+                  let mappedSn: number | null = null;
+                  if (wSid && Object.prototype.hasOwnProperty.call(slotIdToNumber, wSid)) {
+                    const candidate = Number(slotIdToNumber[wSid]);
+                    if (Number.isInteger(candidate) && candidate > 0) mappedSn = candidate;
+                  }
+                  let explicitSn: number | null = null;
+                  const rawExplicit = w.classSessionNumber;
+                  if (
+                    rawExplicit !== null &&
+                    rawExplicit !== undefined &&
+                    String(rawExplicit).trim() !== ""
+                  ) {
+                    const parsed = Number(rawExplicit);
+                    if (Number.isInteger(parsed) && parsed > 0) explicitSn = parsed;
+                  }
+                  const targets = new Set<number>();
+                  if (mappedSn !== null && explicitSn !== null && mappedSn !== explicitSn) {
+                    if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) targets.add(mappedSn);
+                    if (explicitSn === 12 || explicitSn === 13 || explicitSn === 14) {
+                      targets.add(explicitSn);
+                    }
+                  } else if (mappedSn !== null) {
+                    if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) targets.add(mappedSn);
+                  } else if (explicitSn !== null) {
+                    if (explicitSn === 12 || explicitSn === 13 || explicitSn === 14) {
+                      targets.add(explicitSn);
+                    }
+                  }
+                  for (const sn of targets) {
+                    sessionRawCounts[sn]++;
+                  }
+                }
+                if (
+                  sessionRawCounts[12] >= HARD_CAP ||
+                  sessionRawCounts[13] >= HARD_CAP ||
+                  sessionRawCounts[14] >= HARD_CAP
+                ) {
+                  worksErr = `[Truncated] Buổi SPCK chạm trần cứng ${HARD_CAP} bản ghi (gồm cả bản ghi thiếu classSessionId) nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+                  studentWorks = [];
+                } else {
+                  studentWorks = mergedAll;
                   worksRosterCoverageWarning = ROSTER_COVERAGE_WARNING_MSG;
                 }
               }
@@ -4950,6 +5018,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   const spckScope = extractSpckScopeFromClassPayload(resolvedClsPayload);
   const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", lmsId, {
     classSessionIds: spckScope.classSessionIds,
+    sessionIdToNumber: spckScope.sessionIdToNumber,
     studentIds: spckScope.studentIds,
     sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
     expectedMinStudentCount: spckScope.expectedMinStudentCount,
@@ -5461,6 +5530,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         const spckScope = extractSpckScopeFromClassPayload(clsPayload);
         const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", item.lmsClassId, {
           classSessionIds: spckScope.classSessionIds,
+          sessionIdToNumber: spckScope.sessionIdToNumber,
           studentIds: spckScope.studentIds,
           sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
           expectedMinStudentCount: spckScope.expectedMinStudentCount,
@@ -7067,6 +7137,15 @@ export async function scanAdminCenterClasses(options?: {
                             }
                             const initialUnlisted = findUnlistedStuIds(firstWorks.raw, false);
 
+                            const slotIdToNumber: Record<string, number> = {};
+                            for (let i = 0; i < slotsArr.length; i++) {
+                              const s = slotsArr[i];
+                              const sid = String(s?._id || s?.id || "").trim();
+                              if (!sid) continue;
+                              const idx = parseSlotIdx(s);
+                              const sn = idx !== null ? (isOneBasedIdx ? idx : idx + 1) : i + 1;
+                              if (sn >= 1) slotIdToNumber[sid] = sn;
+                            }
                             const spckSlotIdSet = new Set<string>();
                             for (const sn of [12, 13, 14]) {
                               const targetIdx = isOneBasedIdx ? sn : sn - 1;
@@ -7081,7 +7160,10 @@ export async function scanAdminCenterClasses(options?: {
                                 }
                               }
                               const sid = String(slotObj?._id || slotObj?.id || "").trim();
-                              if (sid) spckSlotIdSet.add(sid);
+                              if (sid) {
+                                spckSlotIdSet.add(sid);
+                                slotIdToNumber[sid] = sn;
+                              }
                             }
                             const spckSlotIds = Array.from(spckSlotIdSet);
 
@@ -7195,9 +7277,79 @@ export async function scanAdminCenterClasses(options?: {
                                 } else {
                                   studentWorks = mergedAll;
                                 }
-                              } else {
+                              } else if (hasAuthoritativeRosterCount) {
                                 studentWorks = mergedAll;
-                                if (!hasAuthoritativeRosterCount) {
+                              } else {
+                                const sessionRawCounts: Record<number, number> = {
+                                  12: 0,
+                                  13: 0,
+                                  14: 0,
+                                };
+                                for (const w of mergedAll) {
+                                  if (!w || typeof w !== "object") continue;
+                                  const wSid = String(w.classSessionId || "").trim();
+                                  let mappedSn: number | null = null;
+                                  if (
+                                    wSid &&
+                                    Object.prototype.hasOwnProperty.call(slotIdToNumber, wSid)
+                                  ) {
+                                    const candidate = Number(slotIdToNumber[wSid]);
+                                    if (Number.isInteger(candidate) && candidate > 0) {
+                                      mappedSn = candidate;
+                                    }
+                                  }
+                                  let explicitSn: number | null = null;
+                                  const rawExplicit = w.classSessionNumber;
+                                  if (
+                                    rawExplicit !== null &&
+                                    rawExplicit !== undefined &&
+                                    String(rawExplicit).trim() !== ""
+                                  ) {
+                                    const parsed = Number(rawExplicit);
+                                    if (Number.isInteger(parsed) && parsed > 0) explicitSn = parsed;
+                                  }
+                                  const targets = new Set<number>();
+                                  if (
+                                    mappedSn !== null &&
+                                    explicitSn !== null &&
+                                    mappedSn !== explicitSn
+                                  ) {
+                                    if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) {
+                                      targets.add(mappedSn);
+                                    }
+                                    if (
+                                      explicitSn === 12 ||
+                                      explicitSn === 13 ||
+                                      explicitSn === 14
+                                    ) {
+                                      targets.add(explicitSn);
+                                    }
+                                  } else if (mappedSn !== null) {
+                                    if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) {
+                                      targets.add(mappedSn);
+                                    }
+                                  } else if (explicitSn !== null) {
+                                    if (
+                                      explicitSn === 12 ||
+                                      explicitSn === 13 ||
+                                      explicitSn === 14
+                                    ) {
+                                      targets.add(explicitSn);
+                                    }
+                                  }
+                                  for (const sn of targets) {
+                                    sessionRawCounts[sn]++;
+                                  }
+                                }
+                                if (
+                                  sessionRawCounts[12] >= HARD_CAP ||
+                                  sessionRawCounts[13] >= HARD_CAP ||
+                                  sessionRawCounts[14] >= HARD_CAP
+                                ) {
+                                  worksError = `[Truncated] Buổi SPCK chạm trần cứng ${HARD_CAP} bản ghi (gồm cả bản ghi thiếu classSessionId) nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+                                  studentWorks = [];
+                                } else {
+                                  studentWorks = mergedAll;
                                   worksRosterCoverageWarning = ROSTER_COVERAGE_WARNING_MSG;
                                 }
                               }

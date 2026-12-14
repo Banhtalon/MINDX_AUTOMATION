@@ -10,7 +10,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  findAllOtherSpckFolderOwnersInClass,
+  findSpckFolderOwnersAtSession,
   getDb,
+  normalizeSpckFolderKey,
   spckSessionRepo,
   spckUploadRepo,
   studentRepo,
@@ -1216,7 +1219,7 @@ function applyDriveThumbnailDbUpdate(params: {
     classId: params.classId,
     studentId: params.row.studentId,
     expectedFolderPath: params.row.localFolderPath || undefined,
-    localFolderPath: params.newLocalFolderPath,
+    localFolderPath: params.newLocalFolderPath ?? (params.row.localFolderPath || undefined),
     thumbnailPath: params.resolvedThumb,
     screenshotsJson: nextScreensJson,
     syncSessionNumber: params.sessionNumber,
@@ -1385,6 +1388,69 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
   let keptManualOwnerCount = 0;
   let failedCount = 0;
 
+  // [Finding #07] Precompute class-wide folder ownership ONCE in O(N) across BOTH
+  // `spck_uploads` AND `spck_session_submissions` so a student without a folder NEVER claims
+  // another student's folder (e.g. A owns a folder whose name matches B's fullName) and a
+  // pre-existing duplicate folder never silently writes into another student's directory on disk.
+  const db = getDb();
+  const normFolderKeyCache = new Map<string, string>();
+  const getCachedFolderKey = (rawPath?: string | null): string => {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    let cached = normFolderKeyCache.get(trimmed);
+    if (cached === undefined) {
+      cached = normalizeSpckFolderKey(trimmed);
+      normFolderKeyCache.set(trimmed, cached);
+    }
+    return cached;
+  };
+  const ownedFolderPathsByStudent = new Map<string, Set<string>>();
+  const folderOwnersByKey = new Map<string, Set<string>>();
+  const uploadFolderOwnersByKey = new Map<string, Set<string>>();
+  const registerFolderOwnership = (
+    sid: string,
+    rawPath: string | null | undefined,
+    isSharedUploadRow: boolean
+  ) => {
+    const cleanSid = String(sid || "").trim();
+    const trimmed = String(rawPath || "").trim();
+    const key = getCachedFolderKey(trimmed);
+    if (!cleanSid || !trimmed || !key) return;
+    let pathsSet = ownedFolderPathsByStudent.get(cleanSid);
+    if (!pathsSet) {
+      pathsSet = new Set<string>();
+      ownedFolderPathsByStudent.set(cleanSid, pathsSet);
+    }
+    pathsSet.add(trimmed);
+    let ownersSet = folderOwnersByKey.get(key);
+    if (!ownersSet) {
+      ownersSet = new Set<string>();
+      folderOwnersByKey.set(key, ownersSet);
+    }
+    ownersSet.add(cleanSid);
+    if (isSharedUploadRow) {
+      let uploadOwnersSet = uploadFolderOwnersByKey.get(key);
+      if (!uploadOwnersSet) {
+        uploadOwnersSet = new Set<string>();
+        uploadFolderOwnersByKey.set(key, uploadOwnersSet);
+      }
+      uploadOwnersSet.add(cleanSid);
+    }
+  };
+  for (const r of allDbRows) {
+    registerFolderOwnership(r.studentId, r.localFolderPath, true);
+  }
+  const allClassSessionFolders = db
+    .prepare(
+      `SELECT studentId, localFolderPath
+       FROM spck_session_submissions
+       WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+    )
+    .all(normalizedClassId) as Array<{ studentId: string; localFolderPath: string }>;
+  for (const sRow of allClassSessionFolders) {
+    registerFolderOwnership(sRow.studentId, sRow.localFolderPath, false);
+  }
+
   for (const row of targetRows) {
     assertDriveThumbNotStopped();
     const stu = studentMap.get(row.studentId);
@@ -1398,19 +1464,99 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
 
     try {
       let studentFolder = String(row.localFolderPath || "").trim();
+      const isFolderOwnedByOtherAnySession = (candidatePath: string): boolean => {
+        const key = getCachedFolderKey(candidatePath);
+        if (!key) return false;
+        const cachedOwners = folderOwnersByKey.get(key);
+        if (cachedOwners && Array.from(cachedOwners).some((oid) => oid !== row.studentId)) {
+          return true;
+        }
+        return (
+          findAllOtherSpckFolderOwnersInClass(
+            normalizedClassId,
+            row.studentId,
+            candidatePath
+          ).length > 0
+        );
+      };
       if (!studentFolder && driveMatch) {
         const defaultRoot = resolveDefaultSpckClassFolder(normalizedClassId, {
           createIfMissing: true,
         });
         assertSafeRealDirectory(defaultRoot);
+        const otherStudentFolderPaths: string[] = [];
+        for (const [ownerSid, pathsSet] of ownedFolderPathsByStudent.entries()) {
+          if (ownerSid === row.studentId) continue;
+          for (const p of pathsSet) otherStudentFolderPaths.push(p);
+        }
         studentFolder = resolveStudentFolderInsideClassRoot(
           defaultRoot,
           fullName,
-          row.studentId
+          row.studentId,
+          otherStudentFolderPaths
         );
+        if (isFolderOwnedByOtherAnySession(studentFolder)) {
+          const safeSidSlug =
+            String(row.studentId || "")
+              .replace(/[^A-Za-z0-9_-]+/g, "_")
+              .replace(/^_+|_+$/g, "") || "student";
+          const cleanBaseName =
+            String(fullName || row.studentId)
+              .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+              .replace(/\s+/g, " ")
+              .trim()
+              .replace(/\.+$/, "")
+              .trim() || safeSidSlug;
+          let uniqueCandidate = path.join(defaultRoot, `${cleanBaseName}_${safeSidSlug}`);
+          let suffix = 2;
+          while (isFolderOwnedByOtherAnySession(uniqueCandidate) && suffix <= 100) {
+            uniqueCandidate = path.join(
+              defaultRoot,
+              `${cleanBaseName}_${safeSidSlug}_${suffix}`
+            );
+            suffix++;
+          }
+          if (isFolderOwnedByOtherAnySession(uniqueCandidate)) {
+            throw new Error(
+              `Không thể tạo thư mục riêng không trùng chủ sở hữu cho học viên '${fullName}' (${row.studentId}).`
+            );
+          }
+          studentFolder = uniqueCandidate;
+        }
         assertSafeRealDirectory(studentFolder, defaultRoot);
         if (!fs.existsSync(studentFolder)) {
           fs.mkdirSync(assertPathAllowed(studentFolder), { recursive: true });
+        }
+      } else if (studentFolder) {
+        // Guard against writing Drive thumbnails into a pre-existing conflicting folder owned by
+        // another student in `spck_uploads` or at the target `options.sessionNumber`.
+        const key = getCachedFolderKey(studentFolder);
+        const otherUploadOwners = key
+          ? Array.from(uploadFolderOwnersByKey.get(key) || []).filter(
+              (oid) => oid !== row.studentId
+            )
+          : [];
+        const otherTargetSessionOwners =
+          options.sessionNumber && key
+            ? findSpckFolderOwnersAtSession(
+                normalizedClassId,
+                options.sessionNumber,
+                studentFolder
+              ).filter((oid) => oid !== row.studentId)
+            : [];
+        const conflictingIds = Array.from(
+          new Set([...otherUploadOwners, ...otherTargetSessionOwners])
+        ).sort();
+        if (conflictingIds.length > 0) {
+          const ownerLabels = conflictingIds
+            .map((oid) => {
+              const name = studentMap.get(oid)?.fullName || "";
+              return name && name !== oid ? `${name} (${oid})` : oid;
+            })
+            .join(", ");
+          throw new Error(
+            `Thư mục '${studentFolder}' đang bị trùng chủ sở hữu với học viên khác (${ownerLabels}). Đã hủy đồng bộ ảnh bìa để tránh ghi đè chéo thư mục.`
+          );
         }
       }
       const safeStudentFolder = studentFolder
@@ -1557,9 +1703,6 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
             fs.renameSync(tmpPath, finalDriveThumbPath);
           }
           usedCache = false;
-          downloadedCount++;
-        } else {
-          reusedCachedCount++;
         }
 
         const activeFileName = path.basename(finalDriveThumbPath);
@@ -1598,6 +1741,15 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           allowDemote,
           forceOverwriteVerifiedSession: options.forceOverwriteVerifiedSession === true,
         });
+
+        if (!row.localFolderPath && safeStudentFolder) {
+          registerFolderOwnership(row.studentId, safeStudentFolder, true);
+        }
+        if (usedCache) {
+          reusedCachedCount++;
+        } else {
+          downloadedCount++;
+        }
 
         if (driveMatch.matchWarning) {
           warnings.push(driveMatch.matchWarning);

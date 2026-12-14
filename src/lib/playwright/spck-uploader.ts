@@ -878,6 +878,25 @@ export class SpckUploader {
             }
           }
         } catch {}
+        const unverifiedReceiptsForClear: Array<{ studentId: string; lmsWorkId: string }> = [];
+        try {
+          for (const rcpt of spckLmsReceiptRepo.findByClass(
+            normalizedClassId,
+            targetSessionNumber
+          )) {
+            if (rcpt.status !== "UNVERIFIED") continue;
+            const sid = String(rcpt.studentId || "").trim();
+            const wid = String(rcpt.lmsWorkId || "").trim();
+            if (!wid) continue;
+            if (sid) knownStudentIdSet.add(sid);
+            if (requestedStudentFilterSet && (!sid || !requestedStudentFilterSet.has(sid))) {
+              continue;
+            }
+            if (sid) locallyVerifiedStudentIdSet.add(sid);
+            unverifiedReceiptsForClear.push({ studentId: sid, lmsWorkId: wid });
+            registerLocalVerifiedWork(wid, sid);
+          }
+        } catch {}
         const knownClassStudentIds = Array.from(knownStudentIdSet);
         const locallyVerifiedStudentIds = Array.from(locallyVerifiedStudentIdSet);
         const locallyVerifiedWorks = Array.from(locallyVerifiedWorkMap.values());
@@ -1804,6 +1823,25 @@ export class SpckUploader {
           throw new Error(String(clearSummary.error));
         }
 
+        const deletedWorkIdSet = new Set<string>(
+          Array.isArray(clearSummary?.deletedItems)
+            ? clearSummary.deletedItems
+                .map((item: any) => String(item?.id || "").trim())
+                .filter(Boolean)
+            : []
+        );
+        const unprovedUnverifiedReceipts = unverifiedReceiptsForClear.filter(
+          (rcpt) => !deletedWorkIdSet.has(rcpt.lmsWorkId)
+        );
+        if (unprovedUnverifiedReceipts.length > 0) {
+          const missingIdsText = unprovedUnverifiedReceipts
+            .map((r) => `${r.lmsWorkId} (${r.studentId})`)
+            .join(", ");
+          throw new Error(
+            `[Unverified Write Receipt] Không thể xóa lịch sử và mở khóa biên nhận chưa đối chiếu Buổi ${targetSessionNumber} vì chưa có bằng chứng các mã bài LMS sau đã được tìm thấy và xóa thực sự trên LMS (deletedCount=${Number(clearSummary?.deletedCount || 0)}): ${missingIdsText}. Biên nhận UNVERIFIED và bản nháp cục bộ được giữ nguyên để chặn tạo bản trùng.`
+          );
+        }
+
         const failedDeleteSet = new Set<string>(
           Array.isArray(clearSummary?.failedDeleteStudentIds)
             ? clearSummary.failedDeleteStudentIds
@@ -1824,7 +1862,8 @@ export class SpckUploader {
           spckSessionRepo.clearSessionSubmissionHistory(
             normalizedClassId,
             r.studentId,
-            targetSessionNumber
+            targetSessionNumber,
+            { clearUnverifiedReceipt: true }
           );
         }
 
@@ -2667,6 +2706,7 @@ export class SpckUploader {
               attachments,
               youtubeUrls,
               relatedLinks,
+              deferReceiptVerificationToCaller: true,
             });
           let modalStats: Awaited<ReturnType<typeof runRealModalUpload>>;
           try {
@@ -2756,16 +2796,62 @@ export class SpckUploader {
           screenshotsUploadedCount = modalStats.screenshotsUploadedCount;
           attachmentsUploadedCount = modalStats.attachmentsUploadedCount;
 
+          const modalSavedWorkId = String(modalStats.savedWorkId || "").trim();
           const markRes = spckUploadRepo.markVerified(
             normalizedClassId,
             record.studentId,
             expectedHash,
-            targetSessionNumber
+            targetSessionNumber,
+            modalSavedWorkId || undefined
           );
           if (markRes.changes === 0) {
-            throw new Error(
-              `[Integrity Guard] Bản ghi SPCK của '${record.studentId}' đã bị chỉnh sửa trong lúc upload nên không đánh dấu VERIFIED.`
-            );
+            const driftMsg = `[Integrity Guard] Bản ghi SPCK của '${record.studentId}' đã bị chỉnh sửa trong lúc upload nên không đánh dấu VERIFIED.`;
+            if (targetSessionNumber && isValidSpckSessionSlot(targetSessionNumber) && modalSavedWorkId) {
+              spckLmsReceiptRepo.updateErrorReason(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber,
+                driftMsg
+              );
+              jobLogRepo.add({
+                jobId: `SPCK_${normalizedClassId}`,
+                jobType: "UPLOAD_SPCK",
+                classId: normalizedClassId,
+                sessionId: `SESSION_${targetSessionNumber}`,
+                studentId: record.studentId,
+                level: "WARN",
+                message: `[Playwright Modal Write Receipt] Đã ghi SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${modalSavedWorkId}) nhưng bản nháp bị chỉnh sửa song song trước khi chốt VERIFIED. Giữ nguyên biên nhận UNVERIFIED để chặn gửi trùng.`,
+              });
+            }
+            const driftErr: any = new Error(driftMsg);
+            if (modalSavedWorkId) driftErr.savedWorkId = modalSavedWorkId;
+            throw driftErr;
+          }
+          if (targetSessionNumber && isValidSpckSessionSlot(targetSessionNumber)) {
+            if (modalSavedWorkId) {
+              spckLmsReceiptRepo.markVerified(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber,
+                modalSavedWorkId,
+                { expectedWorkId: modalSavedWorkId }
+              );
+            } else if (modalStats.modalReceiptOp === "UPDATE") {
+              const prevUnverified = spckLmsReceiptRepo.findUnverified(
+                normalizedClassId,
+                record.studentId,
+                targetSessionNumber
+              );
+              if (prevUnverified && prevUnverified.operation === "UPDATE") {
+                spckLmsReceiptRepo.markVerified(
+                  normalizedClassId,
+                  record.studentId,
+                  targetSessionNumber,
+                  prevUnverified.lmsWorkId,
+                  { expectedWorkId: prevUnverified.lmsWorkId }
+                );
+              }
+            }
           }
 
           jobLogRepo.add({
@@ -3316,7 +3402,12 @@ export class SpckUploader {
           attachmentsUploadedCount,
         });
       } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
+        const rawErrMsg = err instanceof Error ? err.message : String(err);
+        const caughtSavedWorkId = String((err as any)?.savedWorkId || "").trim();
+        const errMsg =
+          caughtSavedWorkId && !rawErrMsg.includes(caughtSavedWorkId)
+            ? `${rawErrMsg} (Biên nhận LMS đã ghi: lmsWorkId=${caughtSavedWorkId}; đã lưu trong spck_lms_write_receipts để chặn tạo bản trùng.)`
+            : rawErrMsg;
         if (targetSessionNumber) {
           spckUploadRepo.recordSessionFailure(
             normalizedClassId,
@@ -3346,6 +3437,7 @@ export class SpckUploader {
           relatedLinksAddedCount,
           screenshotsUploadedCount,
           attachmentsUploadedCount,
+          ...(caughtSavedWorkId ? { lmsWorkId: caughtSavedWorkId } : {}),
           errorMessage: errMsg,
         });
       }
@@ -3379,6 +3471,7 @@ export class SpckUploader {
     attachments: string[];
     youtubeUrls: string[];
     relatedLinks: SpckRelatedLink[];
+    deferReceiptVerificationToCaller?: boolean;
   }): Promise<{
     demotedToWaitingApproval?: boolean;
     errorMessage?: string;
@@ -3388,6 +3481,8 @@ export class SpckUploader {
     relatedLinksAddedCount: number;
     screenshotsUploadedCount: number;
     attachmentsUploadedCount: number;
+    savedWorkId?: string;
+    modalReceiptOp?: "CREATE" | "UPDATE";
   }> {
     const {
       page,
@@ -3414,6 +3509,7 @@ export class SpckUploader {
     const normText = (s: string) => normalizeVietnameseName(String(s || ""));
 
     let saveMutationDispatched = false;
+    let savedWorkId = "";
 
     // Ensure no leftover dialog or toast is open
     await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
@@ -5163,17 +5259,49 @@ export class SpckUploader {
         // Non-JSON response
       }
 
+      // [Finding #04] Extract returned work ID & persist durable UNVERIFIED receipt IMMEDIATELY
+      // upon HTTP 200/201 BEFORE checking partial GraphQL errors or Read-after-Write title/content!
+      const savedWork =
+        responseBody?.data?.studentWorks?.create ||
+        responseBody?.data?.studentWorks?.update ||
+        responseBody?.data?.studentWorks?.upsert;
+      savedWorkId = String(savedWork?.id || "").trim();
+      const modalReceiptOp: "CREATE" | "UPDATE" = responseBody?.data?.studentWorks?.create
+        ? "CREATE"
+        : responseBody?.data?.studentWorks?.update
+        ? "UPDATE"
+        : reusedExistingItem01
+        ? "UPDATE"
+        : "CREATE";
+      if (savedWorkId && isValidSpckSessionSlot(targetSessionNumber)) {
+        const currentSessVer =
+          spckSessionRepo.findOne(normalizedClassId, record.studentId, targetSessionNumber)
+            ?.draftVersion ?? null;
+        spckLmsReceiptRepo.recordUnverified({
+          classId: normalizedClassId,
+          studentId: record.studentId,
+          sessionNumber: targetSessionNumber,
+          lmsWorkId: savedWorkId,
+          operation: modalReceiptOp,
+          submittedDraftVersion: currentSessVer,
+          submittedContentHash: expectedHash,
+        });
+        jobLogRepo.add({
+          jobId: `SPCK_${normalizedClassId}`,
+          jobType: "UPLOAD_SPCK",
+          classId: normalizedClassId,
+          sessionId: `SESSION_${targetSessionNumber}`,
+          studentId: record.studentId,
+          level: "INFO",
+          message: `[Playwright Modal Write Receipt] Đã ghi nhận biên nhận ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${savedWorkId}, draftVersion=${currentSessVer ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
+        });
+      }
+
       if (responseBody && Array.isArray(responseBody.errors) && responseBody.errors.length > 0) {
         throw new Error(
           `GraphQL Lưu SPCK trả về lỗi: ${responseBody.errors[0]?.message || "Unknown GraphQL error"}`
         );
       }
-
-      // Verify GraphQL response payload returned by CreateStudentWork / UpdateStudentWork
-      const savedWork =
-        responseBody?.data?.studentWorks?.create ||
-        responseBody?.data?.studentWorks?.update ||
-        responseBody?.data?.studentWorks?.upsert;
 
       if (!savedWork || typeof savedWork.latestData !== "object" || savedWork.latestData === null) {
         const errMsg =
@@ -5566,6 +5694,47 @@ export class SpckUploader {
         await page.waitForTimeout(400);
       }
 
+      // Only after ALL API + byte/SHA-256 + DOM Read-after-Write checks succeed AND the approved
+      // snapshot has not drifted concurrently, reconcile a matching receipt to VERIFIED.
+      // When called from runUploadInternal (`deferReceiptVerificationToCaller: true`), receipt
+      // reconciliation is strictly deferred until AFTER `finally` modal cleanup AND after
+      // `spckUploadRepo.markVerified(...)` confirms `changes > 0` (fixes P1-F04-MODAL-FINALLY-RACE).
+      if (
+        !params.deferReceiptVerificationToCaller &&
+        isValidSpckSessionSlot(targetSessionNumber) &&
+        SpckUploader.verifyRecordStillApproved(
+          normalizedClassId,
+          record.studentId,
+          expectedHash,
+          targetSessionNumber
+        )
+      ) {
+        if (savedWorkId) {
+          spckLmsReceiptRepo.markVerified(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            savedWorkId,
+            { expectedWorkId: savedWorkId }
+          );
+        } else if (modalReceiptOp === "UPDATE") {
+          const prevUnverified = spckLmsReceiptRepo.findUnverified(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber
+          );
+          if (prevUnverified && prevUnverified.operation === "UPDATE") {
+            spckLmsReceiptRepo.markVerified(
+              normalizedClassId,
+              record.studentId,
+              targetSessionNumber,
+              prevUnverified.lmsWorkId,
+              { expectedWorkId: prevUnverified.lmsWorkId }
+            );
+          }
+        }
+      }
+
       return {
         reusedExistingItem01,
         clickedAddSpckButton,
@@ -5573,10 +5742,33 @@ export class SpckUploader {
         relatedLinksAddedCount,
         screenshotsUploadedCount,
         attachmentsUploadedCount,
+        ...(savedWorkId ? { savedWorkId } : {}),
+        modalReceiptOp,
       };
     } catch (modalErr) {
+      if (savedWorkId && isValidSpckSessionSlot(targetSessionNumber)) {
+        const modalErrMsg = modalErr instanceof Error ? modalErr.message : String(modalErr);
+        spckLmsReceiptRepo.updateErrorReason(
+          normalizedClassId,
+          record.studentId,
+          targetSessionNumber,
+          modalErrMsg
+        );
+        jobLogRepo.add({
+          jobId: `SPCK_${normalizedClassId}`,
+          jobType: "UPLOAD_SPCK",
+          classId: normalizedClassId,
+          sessionId: `SESSION_${targetSessionNumber}`,
+          studentId: record.studentId,
+          level: "WARN",
+          message: `[Playwright Modal Write Receipt] Đã ghi SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${savedWorkId}) nhưng hậu kiểm Read-after-Write thất bại: ${modalErrMsg}. Giữ nguyên biên nhận UNVERIFIED để chặn gửi trùng.`,
+        });
+      }
       if (modalErr && typeof modalErr === "object") {
         (modalErr as any).saveMutationDispatched = saveMutationDispatched;
+        if (savedWorkId) {
+          (modalErr as any).savedWorkId = savedWorkId;
+        }
       }
       throw modalErr;
     } finally {

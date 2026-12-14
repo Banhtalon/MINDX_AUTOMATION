@@ -55,6 +55,7 @@ export interface FindAllStudentWorksOptions {
   classSessionId?: string;
   studentId?: string;
   classSessionIds?: string[];
+  sessionIdToNumber?: Record<string, number>;
   studentIds?: string[];
   sessionScopeIncomplete?: boolean;
   expectedMinStudentCount?: number;
@@ -1940,6 +1941,10 @@ export class LmsHttpClient {
     const singleSessionId = String(options?.classSessionId || "").trim();
     const singleStudentId = String(options?.studentId || "").trim();
     const sessionIdList = dedupeNonEmptyStrings(options?.classSessionIds);
+    const sessionIdToNumber: Record<string, number> =
+      options?.sessionIdToNumber && typeof options.sessionIdToNumber === "object"
+        ? options.sessionIdToNumber
+        : {};
     const studentIdList = dedupeNonEmptyStrings(options?.studentIds);
     const strictSingleSlotCapCheck = Boolean(options?.strictSingleSlotCapCheck);
     const expectedMinStudentCount =
@@ -1953,8 +1958,47 @@ export class LmsHttpClient {
     const studentIdSet = new Set(studentIdList);
 
     const SINGLE_SLOT_CAP_UNVERIFIED_ERR = `[Truncated] Buổi SPCK chạm trần cứng ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+    const SINGLE_SESSION_MERGED_CAP_UNVERIFIED_ERR = `[Truncated] Buổi SPCK chạm trần cứng ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi (gồm cả bản ghi thiếu classSessionId) nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
     const ROSTER_COVERAGE_WARNING_MSG =
       "Lớp vượt mốc 20 sản phẩm và LMS chưa trả tổng sĩ số — chưa thể kiểm chứng bài thiếu mã buổi của học viên ngoài danh sách.";
+
+    const countDistinctRawWorksPerSpckSession = (
+      rows: any[]
+    ): Record<12 | 13 | 14, number> => {
+      const counts: Record<12 | 13 | 14, number> = { 12: 0, 13: 0, 14: 0 };
+      for (const w of rows || []) {
+        if (!w || typeof w !== "object") continue;
+        const wSid = String(w.classSessionId || "").trim();
+        let mappedSn: number | null = null;
+        if (wSid && Object.prototype.hasOwnProperty.call(sessionIdToNumber, wSid)) {
+          const candidate = Number(sessionIdToNumber[wSid]);
+          if (Number.isInteger(candidate) && candidate > 0) mappedSn = candidate;
+        }
+        let explicitSn: number | null = null;
+        const rawExplicit = w.classSessionNumber;
+        if (
+          rawExplicit !== null &&
+          rawExplicit !== undefined &&
+          String(rawExplicit).trim() !== ""
+        ) {
+          const parsed = Number(rawExplicit);
+          if (Number.isInteger(parsed) && parsed > 0) explicitSn = parsed;
+        }
+        const targets = new Set<12 | 13 | 14>();
+        if (mappedSn !== null && explicitSn !== null && mappedSn !== explicitSn) {
+          if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) targets.add(mappedSn);
+          if (explicitSn === 12 || explicitSn === 13 || explicitSn === 14) targets.add(explicitSn);
+        } else if (mappedSn !== null) {
+          if (mappedSn === 12 || mappedSn === 13 || mappedSn === 14) targets.add(mappedSn);
+        } else if (explicitSn !== null) {
+          if (explicitSn === 12 || explicitSn === 13 || explicitSn === 14) targets.add(explicitSn);
+        }
+        for (const sn of targets) {
+          counts[sn]++;
+        }
+      }
+      return counts;
+    };
 
     const extractServerWorksTotal = (payload: any): number | null => {
       for (const raw of [
@@ -2332,6 +2376,16 @@ export class LmsHttpClient {
         usedMinimalSchema: useMinimalOnly,
         truncated: false,
       };
+    }
+    if (strictSingleSlotCapCheck) {
+      const sessionRawCounts = countDistinctRawWorksPerSpckSession(mergedAll);
+      if (
+        sessionRawCounts[12] >= LMS_STUDENT_WORKS_HARD_CAP ||
+        sessionRawCounts[13] >= LMS_STUDENT_WORKS_HARD_CAP ||
+        sessionRawCounts[14] >= LMS_STUDENT_WORKS_HARD_CAP
+      ) {
+        return makeTruncatedResult(SINGLE_SESSION_MERGED_CAP_UNVERIFIED_ERR);
+      }
     }
     return {
       works: mergedAll,

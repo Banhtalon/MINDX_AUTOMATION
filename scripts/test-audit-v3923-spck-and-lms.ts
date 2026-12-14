@@ -205,6 +205,9 @@ async function main() {
   let forceFullWorksSchemaFailure = false;
   let failPostCreateSlotReadMode: "none" | "graphql" | "invalid_payload" | "corrupt_title" = "none";
   let failPostCreateUnscopedReadNetwork = false;
+  let forcePartialCreateGraphqlError = false;
+  let forcePartialUpdateGraphqlError = false;
+  let rewritePostCreateReadWorkId: string | null = null;
   let onFindAllWorksHook:
     | ((vars: { classId?: string; classSessionId?: string; studentId?: string }) => Promise<void> | void)
     | null = null;
@@ -414,6 +417,9 @@ async function main() {
           return true;
         });
         const sliced = matched.slice(0, MINDX_HARD_CAP).map((w) => {
+          if (rewritePostCreateReadWorkId && createWorkCalls > 0 && w.isDeleted !== "true") {
+            return { ...w, id: rewritePostCreateReadWorkId };
+          }
           if (failPostCreateSlotReadMode === "corrupt_title" && classSessionId && createWorkCalls > 0 && w.isDeleted !== "true") {
             return { ...w, latestData: { ...w.latestData, title: "MISMATCHED_LMS_TITLE" } };
           }
@@ -465,6 +471,15 @@ async function main() {
         };
         studentWorksDb.push(created);
         res.writeHead(200, { "content-type": "application/json" });
+        if (forcePartialCreateGraphqlError) {
+          res.end(
+            JSON.stringify({
+              data: { studentWorks: { create: created } },
+              errors: [{ message: "Simulated partial GraphQL warning after create" }],
+            })
+          );
+          return;
+        }
         res.end(JSON.stringify({ data: { studentWorks: { create: created } } }));
         return;
       }
@@ -478,6 +493,15 @@ async function main() {
         target.displayOrder = Number(p.payload.displayOrder ?? 0);
         target.version = (target.version || 1) + 1;
         res.writeHead(200, { "content-type": "application/json" });
+        if (forcePartialUpdateGraphqlError) {
+          res.end(
+            JSON.stringify({
+              data: { studentWorks: { update: target } },
+              errors: [{ message: "Simulated partial GraphQL warning after update" }],
+            })
+          );
+          return;
+        }
         res.end(JSON.stringify({ data: { studentWorks: { update: target } } }));
         return;
       }
@@ -1348,7 +1372,7 @@ async function main() {
       // (b2) 19 old soft-deleted rows IN SESSION 14 ITSELF -> both unscoped AND slot14 hit 20 after create ->
       // still marks PENDING_VERIFICATION from CreateStudentWork mutation response (0 duplicate on retry)!
       clearWorksForClass(p11LmsId);
-      spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+      spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
       for (let k = 0; k < 19; k++) {
         studentWorksDb.push(
           makeMockWork({ classId: p11LmsId, sessionNumber: 14, studentId: p11StuId, title: `Old19S14_${k}`, isDeleted: "true" })
@@ -1369,7 +1393,7 @@ async function main() {
       // keep `lastVerifiedAt === null`, and block subsequent retries with 0 duplicate creates!
       {
         clearWorksForClass(p11LmsId);
-        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
         for (let k = 0; k < 19; k++) {
           studentWorksDb.push(
             makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `B6Del_${k}`, isDeleted: "true" })
@@ -1421,7 +1445,7 @@ async function main() {
       // (b4) [V3926-B6] Post-create unscoped readback HTTP 503 + slot read invalid payload -> PENDING_VERIFICATION with savedId!
       {
         clearWorksForClass(p11LmsId);
-        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
         approveA11("b6_unscoped_503");
         createWorkCalls = 0;
         failPostCreateUnscopedReadNetwork = true;
@@ -1442,12 +1466,14 @@ async function main() {
         assert.strictEqual(rowNet.lastVerifiedAt, null);
         assert.strictEqual(resB6Net.pendingVerificationCount, 1);
         assert.strictEqual(resB6Net.failedCount, 0);
+        // Clean test receipt after (b4) so subsequent subcases & verbatim lms.inc start fresh
+        spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
       }
 
       // (b5) [V3926-B6] Genuine slot readback data mismatch (corrupted title on LMS) MUST still fail strictly (`FAILED`, NOT `PENDING_VERIFICATION`)!
       {
         clearWorksForClass(p11LmsId);
-        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
         for (let k = 0; k < 19; k++) {
           studentWorksDb.push(
             makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `B6Mis_${k}`, isDeleted: "true" })
@@ -1476,7 +1502,7 @@ async function main() {
       // 4) Reconciles cleanly to VERIFIED when sole live work matches receipt ID, and clears cleanly via clearSessionSpckViaApi!
       {
         clearWorksForClass(p11LmsId);
-        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
         for (let k = 0; k < 19; k++) {
           studentWorksDb.push(
             makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `R4Old_${k}`, isDeleted: "true" })
@@ -1597,9 +1623,773 @@ async function main() {
         assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "CLEARED");
       }
 
+      // [V3928-FINDINGS-01-02-03-04] Comprehensive tests for Audit v3.9.27 Findings #01, #02, #03, #04
+      {
+        // #01A: Partial GraphQL error on CreateStudentWork returning work ID -> durable UNVERIFIED receipt,
+        // PENDING_VERIFICATION (no Playwright fallback), job_logs entry, restart retry blocked (0 duplicates)!
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
+        approveA11("v3928_01_create_partial");
+        createWorkCalls = 0;
+        forcePartialCreateGraphqlError = true;
+        let res01Create: any;
+        try {
+          res01Create = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          forcePartialCreateGraphqlError = false;
+        }
+        const created01Id = activeP11()[0]?.id || "";
+        assert.ok(Boolean(created01Id), "#01A: CreateStudentWork partial error must have created ID on LMS");
+        assert.strictEqual(createWorkCalls, 1);
+        assert.strictEqual(res01Create.pendingVerificationCount, 1);
+        assert.strictEqual(res01Create.failedCount, 0);
+        assert.strictEqual(res01Create.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(res01Create.results[0]?.lmsWorkId, created01Id);
+        assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId, created01Id);
+        assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.operation, "CREATE");
+        const logs01 = getDb()
+          .prepare(`SELECT message FROM job_logs WHERE classId = ? AND studentId = ?`)
+          .all(p11ClassCode, p11StuId) as Array<{ message: string }>;
+        assert.ok(logs01.some((l) => l.message.includes(created01Id)), "#01A: job_logs must contain created ID");
+
+        // Restart + clear LMS visibility (simulate hidden work) + re-approve -> 0 duplicate CreateStudentWork!
+        closeDb();
+        clearWorksForClass(p11LmsId);
+        approveA11("v3928_01_create_retry_after_restart");
+        const retry01AfterRestart = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "#01A (restart retry): 0 duplicate CreateStudentWork!");
+        assert.strictEqual(retry01AfterRestart.pendingVerificationCount, 1);
+        assert.strictEqual(retry01AfterRestart.results[0]?.lmsWorkId, created01Id);
+
+        // #01B: Partial GraphQL error on UpdateStudentWork returning work ID -> durable UNVERIFIED receipt + PENDING_VERIFICATION!
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
+        const existingUpdWork = makeMockWork({
+          id: "6b39280100000000000000b1",
+          classId: p11LmsId,
+          sessionNumber: 14,
+          studentId: p11StuId,
+          title: "Old Title Before Partial Update",
+        });
+        studentWorksDb.push(existingUpdWork);
+        approveA11("v3928_01_update_partial");
+        updateWorkCalls = 0;
+        forcePartialUpdateGraphqlError = true;
+        let res01Update: any;
+        try {
+          res01Update = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          forcePartialUpdateGraphqlError = false;
+        }
+        assert.strictEqual(updateWorkCalls, 1);
+        assert.strictEqual(res01Update.pendingVerificationCount, 1);
+        assert.strictEqual(res01Update.failedCount, 0);
+        assert.strictEqual(res01Update.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(res01Update.results[0]?.lmsWorkId, existingUpdWork.id);
+        const rcpt01Upd = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+        assert.strictEqual(rcpt01Upd?.lmsWorkId, existingUpdWork.id);
+        assert.strictEqual(rcpt01Upd?.operation, "UPDATE");
+
+        // #02: Clearing 0 works (LMS returns empty list) MUST NOT unlock an UNVERIFIED receipt!
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
+        const unprovedId02 = "6b39280200000000000000a2";
+        approveA11("v3928_02_clear_zero");
+        spckLmsReceiptRepo.recordUnverified({
+          classId: p11ClassCode,
+          studentId: p11StuId,
+          sessionNumber: 14,
+          lmsWorkId: unprovedId02,
+          operation: "CREATE",
+          submittedDraftVersion: spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.draftVersion,
+          submittedContentHash: spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.approvedContentHash,
+        });
+        // Calling clearSessionSubmissionHistory WITHOUT { clearUnverifiedReceipt: true } MUST preserve UNVERIFIED receipt!
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        assert.strictEqual(
+          spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId,
+          unprovedId02,
+          "#02: clearSessionSubmissionHistory mặc định không được xóa biên nhận UNVERIFIED!"
+        );
+        // Re-approve teacher draft, then clearSessionSpckViaApi against empty LMS (0 works) -> MUST FAIL CLOSED!
+        approveA11("v3928_02_keep_draft");
+        const commentBeforeClear02 = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.teacherComment;
+        await assert.rejects(
+          () =>
+            clearSessionSpckViaApi({
+              classId: p11ClassCode,
+              sessionNumber: 14,
+              studentIds: [p11StuId],
+              lmsClassIdOverride: p11LmsId,
+              graphqlEndpoint: gqlUrl,
+            }),
+          /Unverified Write Receipt|Không tìm thấy.*mã bài SPCK|chưa có bằng chứng/i,
+          "#02: xóa 0 bài trên LMS phải dừng fail-closed, không được mở khóa biên nhận UNVERIFIED!"
+        );
+        assert.strictEqual(
+          spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId,
+          unprovedId02,
+          "#02: biên nhận UNVERIFIED vẫn phải giữ nguyên sau lệnh xóa 0 bài!"
+        );
+        assert.strictEqual(
+          spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.teacherComment,
+          commentBeforeClear02,
+          "#02: nháp của giáo viên phải giữ nguyên!"
+        );
+        // Subsequent upload MUST STILL be blocked with 0 duplicate CreateStudentWork!
+        createWorkCalls = 0;
+        const blockedAfterEmptyClear = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 0, "#02: sau lệnh xóa 0 bài, gửi lại vẫn phải chặn 0 CreateStudentWork!");
+        assert.strictEqual(blockedAfterEmptyClear.pendingVerificationCount, 1);
+        assert.strictEqual(blockedAfterEmptyClear.results[0]?.lmsWorkId, unprovedId02);
+
+        // Once the exact unprovedId02 IS active on LMS and deleted (deletedCount=1), clearSessionSpckViaApi unlocks it cleanly!
+        studentWorksDb.push(
+          makeMockWork({
+            id: unprovedId02,
+            classId: p11LmsId,
+            sessionNumber: 14,
+            studentId: p11StuId,
+            title: "Actual Work To Delete",
+          })
+        );
+        const realClear02 = await clearSessionSpckViaApi({
+          classId: p11ClassCode,
+          sessionNumber: 14,
+          studentIds: [p11StuId],
+          lmsClassIdOverride: p11LmsId,
+          graphqlEndpoint: gqlUrl,
+        });
+        assert.strictEqual(realClear02.deletedCount, 1);
+        assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "CLEARED");
+
+        // #03: Read-after-Write matching content with DIFFERENT work ID (written A vs read-back B):
+        // MUST NOT mark VERIFIED, MUST NOT overwrite receipt A with B, MUST log BOTH A & B, return PENDING_VERIFICATION!
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
+        approveA11("v3928_03_id_mismatch");
+        createWorkCalls = 0;
+        const bogusReadIdB = "6b39280300000000000000bb";
+        rewritePostCreateReadWorkId = bogusReadIdB;
+        let res03: any;
+        try {
+          res03 = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          rewritePostCreateReadWorkId = null;
+        }
+        const writtenIdA = activeP11()[0]?.id || "";
+        assert.ok(Boolean(writtenIdA) && writtenIdA !== bogusReadIdB);
+        assert.strictEqual(res03.verifiedCount, 0, "#03: không được đánh dấu VERIFIED khi lệch ID A vs B!");
+        assert.strictEqual(res03.pendingVerificationCount, 1);
+        assert.strictEqual(res03.failedCount, 0);
+        assert.strictEqual(res03.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(res03.results[0]?.lmsWorkId, writtenIdA);
+        const rcpt03 = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+        assert.strictEqual(rcpt03?.lmsWorkId, writtenIdA, "#03: biên nhận phải giữ nguyên mã A, cấm ghi đè bằng mã B!");
+        assert.strictEqual(rcpt03?.status, "UNVERIFIED");
+        assert.ok(
+          String(rcpt03?.errorReason || "").includes(writtenIdA) &&
+            String(rcpt03?.errorReason || "").includes(bogusReadIdB),
+          "#03: errorReason phải ghi đủ cả mã A và mã B!"
+        );
+        const logs03 = getDb()
+          .prepare(`SELECT level, message FROM job_logs WHERE classId = ? AND studentId = ?`)
+          .all(p11ClassCode, p11StuId) as Array<{ level: string; message: string }>;
+        assert.ok(
+          logs03.some((l) => l.level === "WARN" && l.message.includes(writtenIdA) && l.message.includes(bogusReadIdB)),
+          "#03: job_logs WARN phải chứa cả mã A và mã B!"
+        );
+        // Direct repo guard: markVerified with different ID B MUST refuse to overwrite UNVERIFIED receipt A!
+        const refuseMark03 = spckLmsReceiptRepo.markVerified(p11ClassCode, p11StuId, 14, bogusReadIdB);
+        assert.strictEqual(refuseMark03.changes, 0, "#03: spckLmsReceiptRepo.markVerified phải từ chối ghi đè A bằng B!");
+        assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId, writtenIdA);
+
+        // #04: Playwright modal fallback records durable UNVERIFIED receipt IMMEDIATELY on HTTP 200
+        // BEFORE Read-after-Write title check -> survives restart & blocks subsequent retries!
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
+        approveA11("v3928_04_modal_receipt");
+        const modalRec04 = spckUploadRepo.findOne(p11ClassCode, p11StuId)!;
+        const modalSess04 = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+        const modalWorkId04 = "6b3928040000000000000044";
+        let modalOpen = false;
+        const makeFakeModalLocator = (opts: {
+          count?: number | (() => number);
+          visible?: boolean | (() => boolean);
+          text?: string;
+          inputVal?: string;
+          enabled?: boolean;
+          evalResult?: any;
+          onClick?: () => void;
+        }): any => {
+          const resolveCount = () => (typeof opts.count === "function" ? opts.count() : (opts.count ?? 1));
+          const resolveVisible = () => (typeof opts.visible === "function" ? opts.visible() : (opts.visible ?? true));
+          const loc: any = {
+            count: async () => resolveCount(),
+            first: () => loc,
+            last: () => loc,
+            nth: () => loc,
+            isVisible: async () => resolveVisible(),
+            isEnabled: async () => opts.enabled ?? true,
+            waitFor: async () => {},
+            click: async () => {
+              if (opts.onClick) opts.onClick();
+            },
+            fill: async () => {},
+            clear: async () => {},
+            press: async () => {},
+            setInputFiles: async () => {},
+            scrollIntoViewIfNeeded: async () => {},
+            innerText: async () => opts.text ?? "Nguyễn Minh Khôi",
+            textContent: async () => opts.text ?? "Nguyễn Minh Khôi",
+            inputValue: async () => opts.inputVal ?? "",
+            getAttribute: async () => "",
+            evaluate: async () => (opts.evalResult !== undefined ? opts.evalResult : true),
+            locator: (sel: string) => {
+              if (sel.includes("0?2") || sel.includes("02")) {
+                return makeFakeModalLocator({ visible: false, count: 0 });
+              }
+              if (sel.includes("Sản phẩm của học sinh") || sel.includes("Sản phẩm học viên")) {
+                return makeFakeModalLocator({
+                  visible: true,
+                  count: 1,
+                  onClick: () => {
+                    modalOpen = true;
+                  },
+                });
+              }
+              if (sel.includes("Xem chi tiết") || sel.includes("Thêm sản phẩm") || sel.includes("add")) {
+                return makeFakeModalLocator({ visible: false, count: 0 });
+              }
+              if (sel.includes('type="file"')) {
+                return makeFakeModalLocator({ visible: true, count: 1 });
+              }
+              if (sel.includes("youtube") || sel.includes("video")) {
+                return makeFakeModalLocator({ visible: false, count: 0 });
+              }
+              if (sel.includes("input#title") || sel.includes('name="title"') || sel.includes("Tiêu đề")) {
+                return makeFakeModalLocator({ visible: true, count: 1, inputVal: modalSess04.projectTitle });
+              }
+              if (sel.includes("textarea") || sel.includes("comment") || sel.includes("Nhận xét")) {
+                return makeFakeModalLocator({ visible: true, count: 1, inputVal: modalSess04.teacherComment });
+              }
+              if (sel.includes("Lưu") || sel.includes("Save") || sel.includes("submit")) {
+                return makeFakeModalLocator({ visible: true, count: 1, enabled: true });
+              }
+              return makeFakeModalLocator({ visible: true, count: 1, text: "Nguyễn Minh Khôi", evalResult: true });
+            },
+          };
+          return loc;
+        };
+        const fakeModalPage: any = {
+          locator: (sel: string) => {
+            if (sel.includes("MuiSnackbar") || sel.includes("toast") || sel.includes("Forbidden") || sel.includes("MuiAlert")) {
+              return makeFakeModalLocator({ visible: false, count: 0 });
+            }
+            if (sel.includes("MuiDialog-root") || sel.includes('role="dialog"') || sel.includes("MuiDialog-paper")) {
+              return makeFakeModalLocator({
+                visible: () => modalOpen,
+                count: () => (modalOpen ? 1 : 0),
+                text: "Nguyễn Minh Khôi",
+              });
+            }
+            return makeFakeModalLocator({ visible: true, count: 1, text: "Nguyễn Minh Khôi", evalResult: true });
+          },
+          waitForResponse: async (predicate: any) => {
+            const thumbResp = {
+              status: () => 200,
+              url: () => "https://resources.mindx.edu.vn/api/v1/resources",
+              request: () => ({ method: () => "POST", postData: () => "" }),
+              json: async () => ({
+                url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-04.png",
+                data: { url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-04.png" },
+              }),
+            };
+            const saveResp = {
+              status: () => 200,
+              url: () => "https://lms-api.mindx.edu.vn/",
+              request: () => ({ method: () => "POST", postData: () => "CreateStudentWork" }),
+              json: async () => ({
+                data: {
+                  studentWorks: {
+                    create: {
+                      id: modalWorkId04,
+                      latestData: {
+                        title: "MISMATCHED_MODAL_TITLE",
+                        comment: modalSess04.teacherComment,
+                      },
+                    },
+                  },
+                },
+              }),
+            };
+            if (typeof predicate === "function") {
+              try {
+                if (await predicate(saveResp)) return saveResp;
+              } catch {}
+              try {
+                if (await predicate(thumbResp)) return thumbResp;
+              } catch {}
+            }
+            return saveResp;
+          },
+          waitForTimeout: async () => {},
+          keyboard: {
+            press: async (key: string) => {
+              if (key === "Escape") modalOpen = false;
+            },
+          },
+          on: () => {},
+          off: () => {},
+        };
+        let modalErrCaught: any = null;
+        try {
+          await (SpckUploader as any).uploadSingleStudentViaRealLmsModal({
+            page: fakeModalPage,
+            interceptor: {
+              reset: () => {},
+              getLastError: () => null,
+              dismissForbiddenToast: async () => {},
+            },
+            normalizedClassId: p11ClassCode,
+            targetSessionNumber: 14,
+            record: {
+              ...modalRec04,
+              projectTitle: modalSess04.projectTitle,
+              teacherComment: modalSess04.teacherComment,
+              thumbnailPath: "",
+            },
+            fullName: "Nguyễn Minh Khôi",
+            studentsInClass: [{ studentId: p11StuId, fullName: "Nguyễn Minh Khôi" }],
+            expectedHash: modalSess04.approvedContentHash,
+            screenshots: [],
+            attachments: [],
+            youtubeUrls: [],
+            relatedLinks: [],
+          });
+        } catch (err) {
+          modalErrCaught = err;
+        }
+        assert.ok(modalErrCaught, "#04: modal title mismatch must still fail Read-after-Write");
+        assert.strictEqual(
+          modalErrCaught.savedWorkId,
+          modalWorkId04,
+          `#04: thrown error must carry savedWorkId (caught=${modalErrCaught?.message})`
+        );
+        // Simulate app restart & verify receipt persisted BEFORE Read-after-Write failure!
+        closeDb();
+        const modalRcptAfterRestart = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+        assert.strictEqual(
+          modalRcptAfterRestart?.lmsWorkId,
+          modalWorkId04,
+          "#04: Playwright modal phải lưu biên nhận UNVERIFIED ngay khi nhận HTTP 200 trước kiểm tra tiêu đề và sống qua restart!"
+        );
+        const modalLogs04 = getDb()
+          .prepare(`SELECT message FROM job_logs WHERE classId = ? AND studentId = ?`)
+          .all(p11ClassCode, p11StuId) as Array<{ message: string }>;
+        assert.ok(
+          modalLogs04.some((l) => l.message.includes(modalWorkId04)),
+          "#04: job_logs phải chứa mã bài modal vừa lưu!"
+        );
+        // Both Playwright fallback AND API retry MUST now block duplicate creation!
+        const pwRetry04 = await SpckUploader.uploadApprovedSpck({
+          classId: p11ClassCode,
+          sessionNumber: 14,
+          studentIds: [p11StuId],
+          forcePlaywright: true,
+        });
+        assert.strictEqual(pwRetry04.pendingVerificationCount, 1, "#04: retry Playwright sau restart phải bị chặn!");
+        assert.strictEqual(pwRetry04.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(pwRetry04.results[0]?.lmsWorkId, modalWorkId04);
+
+        createWorkCalls = 0;
+        const apiRetry04 = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 0, "#04: retry API sau modal receipt phải chặn 0 CreateStudentWork!");
+        assert.strictEqual(apiRetry04.pendingVerificationCount, 1);
+        assert.strictEqual(apiRetry04.results[0]?.lmsWorkId, modalWorkId04);
+
+        spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+
+        // #04-R2 [P1-F04-MODAL-FINALLY-RACE]: Concurrent POST /api/spck/save-draft during
+        // uploadSingleStudentViaRealLmsModal's `finally` (`await page.waitForTimeout(300)`):
+        // receipt MUST stay UNVERIFIED (NOT flipped to VERIFIED before `finally` + `spckUploadRepo.markVerified`),
+        // Tab B's draft MUST survive untouched, and after restart + re-approve + empty LMS search,
+        // BOTH API and Playwright retry MUST block with 0 duplicate CreateStudentWork!
+        {
+          const { authService } = await import("../src/lib/playwright/auth");
+          const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
+          const { POST: saveDraftPost } = await import("../src/app/api/spck/save-draft/route");
+          const { NextRequest } = await import("next/server");
+
+          clearWorksForClass(p11LmsId);
+          spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, {
+            clearUnverifiedReceipt: true,
+          });
+          const raceTitle = "SPCK Race Modal Buổi 14";
+          const raceCommentV1 =
+            "- **Điểm mạnh của học viên:** Hoàn thành sản phẩm đúng tiến độ (bản duyệt V1).\n" +
+            "- **Điểm cần cải thiện:** Bổ sung mô tả ngắn gọn.\n" +
+            "- **Lời khuyên:** Tiếp tục hoàn thiện thêm tính năng mới.";
+          const raceCommentTabB =
+            "- **Điểm mạnh của học viên:** Bản chỉnh sửa song song từ Tab B trong lúc modal đang finally.\n" +
+            "- **Điểm cần cải thiện:** Kiểm tra lại âm thanh.\n" +
+            "- **Lời khuyên:** Giữ vững phong độ.";
+
+          spckSessionRepo.saveSessionDraft({
+            classId: p11ClassCode,
+            studentId: p11StuId,
+            sessionNumber: 14,
+            localFolderPath: p11Dir,
+            isConfirmedByTeacher: 1,
+            projectTitle: raceTitle,
+            thumbnailPath: p11Thumb,
+            screenshotsJson: "[]",
+            attachmentsJson: "[]",
+            youtubeUrlsJson: "[]",
+            relatedLinksJson: "[]",
+            teacherComment: raceCommentV1,
+            draftStatus: "WAITING_APPROVAL",
+            updateSharedPool: true,
+          });
+          const approvedRaceRes = spckSessionRepo.approveSessionDraft(p11ClassCode, p11StuId, 14);
+          assert.ok(approvedRaceRes.success && approvedRaceRes.record.draftStatus === "APPROVED");
+          const approvedRaceSess = approvedRaceRes.record;
+
+          const raceModalWorkId = "6b3928040000000000000099";
+          const thumbSha256 = crypto
+            .createHash("sha256")
+            .update(fs.readFileSync(p11Thumb))
+            .digest("hex");
+          let raceModalOpen = false;
+          let raceEscapeCount = 0;
+          let raceSaveResponded = false;
+          let tabBMutatedDuringFinally = false;
+          let tabBHttpStatus = 0;
+
+          const makeRaceModalLocator = (opts: {
+            count?: number | (() => number);
+            visible?: boolean | (() => boolean);
+            text?: string;
+            inputVal?: string;
+            enabled?: boolean;
+            attrClass?: string;
+            evalResult?: any;
+            onClick?: () => void;
+          }): any => {
+            const resolveCount = () =>
+              typeof opts.count === "function" ? opts.count() : (opts.count ?? 1);
+            const resolveVisible = () =>
+              typeof opts.visible === "function" ? opts.visible() : (opts.visible ?? true);
+            const loc: any = {
+              count: async () => resolveCount(),
+              first: () => loc,
+              last: () => loc,
+              nth: () => loc,
+              isVisible: async () => resolveVisible(),
+              isEnabled: async () => opts.enabled ?? true,
+              waitFor: async () => {},
+              click: async () => {
+                if (opts.onClick) opts.onClick();
+              },
+              fill: async () => {},
+              clear: async () => {},
+              press: async () => {},
+              setInputFiles: async () => {},
+              scrollIntoViewIfNeeded: async () => {},
+              innerText: async () => opts.text ?? "Nguyễn Minh Khôi",
+              textContent: async () => opts.text ?? "Nguyễn Minh Khôi",
+              inputValue: async () => opts.inputVal ?? "",
+              getAttribute: async (name: string) =>
+                name === "class" ? (opts.attrClass ?? "active") : "",
+              evaluate: async (fn?: any) => {
+                if (opts.evalResult !== undefined) return opts.evalResult;
+                if (typeof fn === "function") {
+                  try {
+                    return fn({
+                      classList: { contains: (cls: string) => cls === "active" },
+                      naturalWidth: 500,
+                      src: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-race.png",
+                    });
+                  } catch {
+                    return true;
+                  }
+                }
+                return true;
+              },
+              locator: (sel: string) => {
+                if (sel.includes("0?2") || sel.includes("02")) {
+                  return makeRaceModalLocator({ visible: false, count: 0 });
+                }
+                if (sel.includes("Sản phẩm của học sinh") || sel.includes("Sản phẩm học viên")) {
+                  return makeRaceModalLocator({
+                    visible: true,
+                    count: 1,
+                    onClick: () => {
+                      raceModalOpen = true;
+                    },
+                  });
+                }
+                if (
+                  sel.includes("Xem chi tiết") ||
+                  sel.includes("Thêm sản phẩm") ||
+                  sel.includes("add")
+                ) {
+                  return makeRaceModalLocator({ visible: false, count: 0 });
+                }
+                if (sel.includes('type="file"')) {
+                  return makeRaceModalLocator({ visible: true, count: 1 });
+                }
+                if (sel.includes("youtube") || sel.includes("video")) {
+                  return makeRaceModalLocator({ visible: false, count: 0 });
+                }
+                if (
+                  sel.includes("input#title") ||
+                  sel.includes('name="title"') ||
+                  sel.includes("Tiêu đề")
+                ) {
+                  return makeRaceModalLocator({ visible: true, count: 1, inputVal: raceTitle });
+                }
+                if (
+                  sel.includes("textarea") ||
+                  sel.includes("comment") ||
+                  sel.includes("Nhận xét")
+                ) {
+                  return makeRaceModalLocator({
+                    visible: true,
+                    count: 1,
+                    inputVal: raceCommentV1,
+                  });
+                }
+                if (sel.includes("Lưu") || sel.includes("Save") || sel.includes("submit")) {
+                  return makeRaceModalLocator({ visible: true, count: 1, enabled: true });
+                }
+                return makeRaceModalLocator({
+                  visible: true,
+                  count: 1,
+                  text: "Nguyễn Minh Khôi",
+                });
+              },
+            };
+            return loc;
+          };
+
+          const raceModalPage: any = {
+            url: () => "https://lms.mindx.edu.vn/admin/classes",
+            goto: async () => {},
+            locator: (sel: string) => {
+              if (
+                sel.includes("data-student-id") ||
+                sel.includes("data-studentid") ||
+                sel.includes("MuiSnackbar") ||
+                sel.includes("toast") ||
+                sel.includes("Forbidden") ||
+                sel.includes("MuiAlert") ||
+                sel.includes("tab-spck") ||
+                sel.includes("Sản phẩm cuối khóa")
+              ) {
+                return makeRaceModalLocator({ visible: false, count: 0 });
+              }
+              if (
+                sel.includes("MuiDialog-root") ||
+                sel.includes('role="dialog"') ||
+                sel.includes("MuiDialog-paper")
+              ) {
+                return makeRaceModalLocator({
+                  visible: () => raceModalOpen,
+                  count: () => (raceModalOpen ? 1 : 0),
+                  text: "Nguyễn Minh Khôi",
+                });
+              }
+              return makeRaceModalLocator({
+                visible: true,
+                count: 1,
+                text: "Nguyễn Minh Khôi",
+                attrClass: "active",
+              });
+            },
+            waitForResponse: async (predicate: any) => {
+              const thumbResp = {
+                status: () => 200,
+                url: () => "https://resources.mindx.edu.vn/api/v1/resources",
+                request: () => ({ method: () => "POST", postData: () => "" }),
+                json: async () => ({
+                  url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-race.png",
+                  data: {
+                    url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-race.png",
+                  },
+                }),
+              };
+              const saveResp = {
+                status: () => 200,
+                url: () => "https://lms-api.mindx.edu.vn/",
+                request: () => ({ method: () => "POST", postData: () => "CreateStudentWork" }),
+                json: async () => ({
+                  data: {
+                    studentWorks: {
+                      create: {
+                        id: raceModalWorkId,
+                        latestData: {
+                          title: raceTitle,
+                          comment: raceCommentV1,
+                          thumbnail: {
+                            name: path.basename(p11Thumb),
+                            url: "https://resources.mindx.edu.vn/api/v1/resources/mock-thumb-race.png",
+                            byteSha256: thumbSha256,
+                          },
+                        },
+                      },
+                    },
+                  },
+                }),
+              };
+              if (typeof predicate === "function") {
+                try {
+                  if (await predicate(saveResp)) {
+                    raceSaveResponded = true;
+                    return saveResp;
+                  }
+                } catch {}
+                try {
+                  if (await predicate(thumbResp)) return thumbResp;
+                } catch {}
+              }
+              raceSaveResponded = true;
+              return saveResp;
+            },
+            waitForTimeout: async (ms: number) => {
+              // Trigger concurrent Tab B edit STRICTLY during modal's `finally` (`waitForTimeout(300)`)!
+              if (ms === 300 && raceSaveResponded && !tabBMutatedDuringFinally) {
+                tabBMutatedDuringFinally = true;
+                const req = new NextRequest("http://127.0.0.1:3000/api/spck/save-draft", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    origin: "http://127.0.0.1:3000",
+                    host: "127.0.0.1:3000",
+                  },
+                  body: JSON.stringify({
+                    classId: p11ClassCode,
+                    studentId: p11StuId,
+                    sessionNumber: 14,
+                    expectedVersion: approvedRaceSess.draftVersion,
+                    teacherComment: raceCommentTabB,
+                  }),
+                });
+                const res = await saveDraftPost(req);
+                tabBHttpStatus = res.status;
+              }
+            },
+            keyboard: {
+              press: async (key: string) => {
+                if (key === "Escape") {
+                  raceEscapeCount++;
+                  // Keep modal open after the first Escape inside `try` so `finally` executes its
+                  // real `modal.isVisible() -> Escape -> waitForTimeout(300)` cleanup branch!
+                  if (raceEscapeCount >= 2) {
+                    raceModalOpen = false;
+                  }
+                }
+              },
+            },
+            on: () => {},
+            off: () => {},
+          };
+
+          const origEnsureAuth = authService.ensureAuthenticated.bind(authService);
+          const origOpenDrawer = LmsHelpers.openClassDrawer;
+          const origSwitchTab = LmsHelpers.switchDrawerTab;
+          let raceRes: any;
+          try {
+            (authService as any).ensureAuthenticated = async () => {};
+            (LmsHelpers as any).openClassDrawer = async () => {};
+            (LmsHelpers as any).switchDrawerTab = async () => {};
+            raceRes = await SpckUploader.runUploadInternal({
+              classId: p11ClassCode,
+              sessionNumber: 14,
+              studentIds: [p11StuId],
+              forcePlaywright: true,
+              customPage: raceModalPage,
+            });
+          } finally {
+            (authService as any).ensureAuthenticated = origEnsureAuth;
+            (LmsHelpers as any).openClassDrawer = origOpenDrawer;
+            (LmsHelpers as any).switchDrawerTab = origSwitchTab;
+          }
+
+          assert.strictEqual(
+            tabBMutatedDuringFinally,
+            true,
+            "#04-R2: test harness MUST fire Tab B edit during modal finally waitForTimeout(300)!"
+          );
+          assert.strictEqual(tabBHttpStatus, 200, "#04-R2: Tab B save-draft phải trả HTTP 200!");
+          assert.strictEqual(raceRes.verifiedCount, 0, "#04-R2: không được chốt VERIFIED khi Tab B sửa trong finally!");
+          assert.strictEqual(raceRes.failedCount, 1);
+          assert.strictEqual(raceRes.results[0]?.status, "FAILED");
+          assert.strictEqual(raceRes.results[0]?.lmsWorkId, raceModalWorkId);
+          assert.match(String(raceRes.results[0]?.errorMessage || ""), /Integrity Guard/i);
+
+          // Tab B's draft MUST be 100% preserved (never clobbered by recordSessionFailure or markVerified)!
+          const sessAfterRace = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+          assert.strictEqual(sessAfterRace.draftStatus, "WAITING_APPROVAL");
+          assert.strictEqual(sessAfterRace.teacherComment, raceCommentTabB);
+          assert.strictEqual(sessAfterRace.lastVerifiedLmsWorkId, null);
+
+          // Receipt MUST remain UNVERIFIED (NOT prematurely flipped to VERIFIED before finally)!
+          const rcptBeforeRestart = spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14);
+          assert.strictEqual(rcptBeforeRestart?.status, "UNVERIFIED", "#04-R2: biên nhận phải giữ nguyên UNVERIFIED!");
+          assert.strictEqual(rcptBeforeRestart?.lmsWorkId, raceModalWorkId);
+          assert.match(String(rcptBeforeRestart?.errorReason || ""), /Integrity Guard/i);
+
+          const raceLogs = getDb()
+            .prepare(`SELECT level, message FROM job_logs WHERE classId = ? AND studentId = ?`)
+            .all(p11ClassCode, p11StuId) as Array<{ level: string; message: string }>;
+          assert.ok(
+            raceLogs.some((l) => l.level === "WARN" && l.message.includes(raceModalWorkId)),
+            "#04-R2: job_logs WARN phải ghi lại mã bài modal khi gặp Integrity Guard drift!"
+          );
+
+          // Simulate restart + re-approve Tab B's draft + empty LMS search -> 0 duplicate CreateStudentWork!
+          closeDb();
+          assert.strictEqual(
+            spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId,
+            raceModalWorkId,
+            "#04-R2: biên nhận UNVERIFIED phải sống qua restart!"
+          );
+          spckSessionRepo.approveSessionDraft(p11ClassCode, p11StuId, 14);
+          clearWorksForClass(p11LmsId);
+
+          createWorkCalls = 0;
+          const apiAfterRace = await upsertClassSpckViaApi(optsA11);
+          assert.strictEqual(
+            createWorkCalls,
+            0,
+            "#04-R2: sau restart + duyệt lại Tab B, API retry PHẢI chặn 0 CreateStudentWork!"
+          );
+          assert.strictEqual(apiAfterRace.pendingVerificationCount, 1);
+          assert.strictEqual(apiAfterRace.results[0]?.status, "PENDING_VERIFICATION");
+          assert.strictEqual(apiAfterRace.results[0]?.lmsWorkId, raceModalWorkId);
+
+          const pwAfterRace = await SpckUploader.uploadApprovedSpck({
+            classId: p11ClassCode,
+            sessionNumber: 14,
+            studentIds: [p11StuId],
+            forcePlaywright: true,
+          });
+          assert.strictEqual(
+            pwAfterRace.pendingVerificationCount,
+            1,
+            "#04-R2: sau restart + duyệt lại Tab B, Playwright retry PHẢI chặn!"
+          );
+          assert.strictEqual(pwAfterRace.results[0]?.status, "PENDING_VERIFICATION");
+          assert.strictEqual(pwAfterRace.results[0]?.lmsWorkId, raceModalWorkId);
+
+          spckLmsReceiptRepo.clearSession(p11ClassCode, p11StuId, 14);
+        }
+      }
+
       // (c) 20 old soft-deleted rows in S12 -> stops BEFORE CreateStudentWork (`create: 0, live: 0, failed: 1`)!
       clearWorksForClass(p11LmsId);
-      spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+      spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14, { clearUnverifiedReceipt: true });
       for (let k = 0; k < 20; k++) {
         studentWorksDb.push(
           makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `Old20_${k}`, isDeleted: "true" })
@@ -3471,6 +4261,31 @@ async function main() {
       const res13C = await SpckUploader.clearSessionSpck({ classId: cls13C, sessionNumber: 14, studentIds: [p13StuId], customPage: page13C, forcePlaywright: true });
       assert.strictEqual(res13C.deletedCount, 1, "5.13C (browser A1.3): bài xóa mềm lịch sử xung đột mã buổi không được chặn xóa bài active hợp lệ!");
       assert.deepStrictEqual(del13C, ["w_active_valid_14"]);
+
+      // 5.14 (browser #02): Clearing 0 works MUST fail closed and preserve UNVERIFIED receipt!
+      const cls14Pw = "VT-C4K-P13-14PW";
+      const lms14Pw = "69c4000000000000000014dd";
+      setupP13ClassState(cls14Pw, liveSlot14Hex, "w_unverified_pw_02");
+      spckLmsReceiptRepo.recordUnverified({
+        classId: cls14Pw,
+        studentId: p13StuId,
+        sessionNumber: 14,
+        lmsWorkId: "w_unverified_pw_02",
+        operation: "CREATE",
+      });
+      const del14Pw: string[] = [];
+      const page14Pw = createFakeBrowserClearPage(
+        buildP13MockFetch({ classCode: cls14Pw, lmsClassId: lms14Pw, works: [], deletedIdsOut: del14Pw })
+      );
+      await assert.rejects(
+        () => SpckUploader.clearSessionSpck({ classId: cls14Pw, sessionNumber: 14, studentIds: [p13StuId], customPage: page14Pw, forcePlaywright: true }),
+        /Unverified Write Receipt|Không tìm thấy.*mã bài SPCK|chưa có bằng chứng/i,
+        "5.14 (browser #02): xóa 0 bài phải dừng fail-closed và giữ nguyên biên nhận UNVERIFIED!"
+      );
+      assert.strictEqual(
+        spckLmsReceiptRepo.findUnverified(cls14Pw, p13StuId, 14)?.lmsWorkId,
+        "w_unverified_pw_02"
+      );
     }
 
     process.env.MINDX_LMS_API_WRITE = prevApiWriteEnv;
@@ -3756,10 +4571,85 @@ async function main() {
       );
       assert.strictEqual(okSyncRes.success, true);
       assert.strictEqual(okSyncRes.record.relatedLinksJson, JSON.stringify(["https://example.com/fwd-new"]));
-    }
-    console.log("  -> PASS [V3926-P1-R1-DB + V3927-R1-SYNC-DB].");
 
-    console.log("\n=== ALL [V3923-CONTRACT, P1.1, P1.2, P1.3, V3926-P1-R1-DB, V3927-R1+R4] TESTS PASSED 100%! ===");
+      // [V3928-FINDING-07-DB] updateSharedResources MUST atomically reject claiming another student's folder
+      // across BOTH spck_uploads AND spck_session_submissions with 0 writes to either table!
+      {
+        const drvCls = "VT-C4K-V3928-07";
+        const ownerDir = path.join(tmpRoot, "v3928_07_owner_dir");
+        fs.mkdirSync(ownerDir, { recursive: true });
+        studentRepo.upsert({ classId: drvCls, studentId: "STU_A_07", fullName: "Nguyen Chu A", isActive: 1 });
+        studentRepo.upsert({ classId: drvCls, studentId: "STU_B_07", fullName: "Tran Nguoi B", isActive: 1 });
+        // Case 7A: A owns ownerDir ONLY in spck_session_submissions (Session 12), spck_uploads(A) is empty!
+        spckUploadRepo.upsert({
+          classId: drvCls,
+          studentId: "STU_A_07",
+          localFolderPath: "",
+          matchScore: 0,
+          isConfirmedByTeacher: 0,
+          projectTitle: "SPCK A",
+          baseProjectTitle: "SPCK A",
+          thumbnailPath: "",
+          screenshotsJson: "[]",
+          attachmentsJson: "[]",
+          youtubeUrlsJson: "[]",
+          relatedLinksJson: "[]",
+          teacherComment: "",
+          contentHash: "",
+          status: "DRAFT",
+        });
+        spckSessionRepo.saveSessionDraft({
+          classId: drvCls,
+          studentId: "STU_A_07",
+          sessionNumber: 12,
+          localFolderPath: ownerDir,
+          isConfirmedByTeacher: 1,
+          updateSharedPool: false,
+        });
+        spckUploadRepo.upsert({
+          classId: drvCls,
+          studentId: "STU_B_07",
+          localFolderPath: "",
+          matchScore: 0,
+          isConfirmedByTeacher: 0,
+          projectTitle: "SPCK B",
+          baseProjectTitle: "SPCK B",
+          thumbnailPath: "",
+          screenshotsJson: "[]",
+          attachmentsJson: "[]",
+          youtubeUrlsJson: "[]",
+          relatedLinksJson: "[]",
+          teacherComment: "",
+          contentHash: "",
+          status: "DRAFT",
+        });
+        const bBefore07 = spckUploadRepo.findOne(drvCls, "STU_B_07")!;
+        const updRes07 = spckUploadRepo.updateSharedResources({
+          classId: drvCls,
+          studentId: "STU_B_07",
+          localFolderPath: ownerDir,
+          thumbnailPath: p11Thumb,
+          syncSessionNumber: 12,
+        });
+        assert.strictEqual(updRes07.updated, false, "#07 DB: updateSharedResources phải từ chối cướp thư mục của A!");
+        assert.strictEqual(updRes07.conflict, true);
+        assert.strictEqual(updRes07.conflictReason, "FOLDER_CONFLICT");
+        assert.deepStrictEqual(updRes07.conflictingStudentIds, ["STU_A_07"]);
+        assert.deepStrictEqual(updRes07.conflictingStudentNames, ["Nguyen Chu A"]);
+        const bAfter07 = spckUploadRepo.findOne(drvCls, "STU_B_07")!;
+        assert.strictEqual(bAfter07.localFolderPath, "", "#07 DB: 0 ghi vào spck_uploads(B)!");
+        assert.strictEqual(bAfter07.thumbnailPath, "", "#07 DB: không ghi thumbnail vào spck_uploads(B)!");
+        assert.strictEqual(bAfter07.draftSeq, bBefore07.draftSeq, "#07 DB: draftSeq của B không đổi!");
+        assert.strictEqual(
+          spckSessionRepo.findOne(drvCls, "STU_B_07", 12),
+          undefined,
+          "#07 DB: 0 ghi vào spck_session_submissions(B, 12)!"
+        );
+      }
+    }
+    console.log("  -> PASS [V3926-P1-R1-DB + V3927-R1-SYNC-DB + V3928-07-DB].");
+
+    console.log("\n=== ALL [V3923-CONTRACT, P1.1..P1.3, V3927-R1+R4, V3928-01..04+07] TESTS PASSED 100%! ===");
   } finally {
     if (lmsHttpMod) {
       lmsHttpMod.setLmsHttpTransportForTest(null);

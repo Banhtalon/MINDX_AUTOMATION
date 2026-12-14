@@ -22,6 +22,7 @@ import {
 import {
   extractDemoTemplateRubricStructure,
   generateDemoSheetAiPreScoresForClass,
+  isDemoSheetOwnershipReadError,
   type DemoSheetAiScorerOverride,
   type DemoSheetAiSkipReasons,
   type DemoSheetRetryOptions,
@@ -2912,6 +2913,16 @@ export async function createAndUploadClassDemoSheetToDrive(
       _testRetryOptions: options._testRetryOptions,
     }).catch((err) => {
       if (isDemoSheetStopped()) throw err;
+      if (isDemoSheetOwnershipReadError(err)) {
+        jobLogRepo.add({
+          jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+          jobType: "SPCK_DEMO_SHEET",
+          classId: normalizedClassId,
+          level: "ERROR",
+          message: err.message,
+        });
+        throw err;
+      }
       aiTopLevelFailed = true;
       aiTopLevelErrorSummary = summarizeSafeGeminiErrorForLog(err);
       console.warn(
@@ -2970,6 +2981,16 @@ export async function createAndUploadClassDemoSheetToDrive(
             _testRetryOptions: options._testRetryOptions,
           }).catch((err) => {
             if (isDemoSheetStopped()) throw err;
+            if (isDemoSheetOwnershipReadError(err)) {
+              jobLogRepo.add({
+                jobId: `DEMO_SHEET_OWNERSHIP_ERR_${normalizedClassId}_${Date.now()}`,
+                jobType: "SPCK_DEMO_SHEET",
+                classId: normalizedClassId,
+                level: "ERROR",
+                message: err.message,
+              });
+              throw err;
+            }
             aiTopLevelFailed = true;
             aiTopLevelErrorSummary = summarizeSafeGeminiErrorForLog(err);
             console.warn(

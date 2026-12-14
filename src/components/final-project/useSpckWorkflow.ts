@@ -2226,16 +2226,20 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           enableAiPreScore,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       const activeClass = getActiveUiClassId();
       if (activeClass && activeClass !== requestClassId) {
         return;
       }
 
-      if (!data.success) {
+      if (!res.ok || !data?.success) {
         setBannerMessage({
           type: "error",
-          text: data.error || "Lỗi khi tạo Bảng chấm điểm buổi Demo.",
+          text:
+            data?.error ||
+            (!res.ok
+              ? `Lỗi HTTP ${res.status} khi tạo Bảng chấm điểm buổi Demo.`
+              : "Lỗi khi tạo Bảng chấm điểm buổi Demo."),
         });
         return;
       }
