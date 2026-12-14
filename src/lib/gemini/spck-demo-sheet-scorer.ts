@@ -1533,17 +1533,51 @@ export async function generateDemoSheetAiPreScoresForClass(params: {
     };
   };
 
+  const isTransientSqliteLockError = (err: unknown): boolean => {
+    const code = String((err as any)?.code || "");
+    const msg = String((err as any)?.message || err || "");
+    return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(
+      `${code} ${msg}`
+    );
+  };
+
   let sessionFolderBindings: DemoSessionFolderBinding[] = [];
-  try {
-    sessionFolderBindings = getDb()
-      .prepare(
-        `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
-         FROM spck_session_submissions
-         WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+  const maxOwnershipReadAttempts = 3;
+  for (let attempt = 1; attempt <= maxOwnershipReadAttempts; attempt++) {
+    if (checkAborted()) {
+      throw new Error(
+        "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
+      );
+    }
+    try {
+      sessionFolderBindings = getDb()
+        .prepare(
+          `SELECT studentId, sessionNumber, localFolderPath, isConfirmedByTeacher
+           FROM spck_session_submissions
+           WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+        )
+        .all(normalizedClassId) as DemoSessionFolderBinding[];
+      break;
+    } catch (ownershipReadErr: any) {
+      const canRetryTransient =
+        attempt < maxOwnershipReadAttempts && isTransientSqliteLockError(ownershipReadErr);
+      if (canRetryTransient) {
+        const retryDelayMs = params._testRetryOptions ? 5 : 60 * attempt;
+        await sleepAbortable(retryDelayMs, params._testRetryOptions?.shouldAbort);
+        continue;
+      }
+      const rawErrSummary = String(
+        ownershipReadErr?.message || ownershipReadErr || "SQLite read failed"
       )
-      .all(normalizedClassId) as DemoSessionFolderBinding[];
-  } catch {
-    sessionFolderBindings = [];
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
+      throw new Error(
+        `[Ownership Read Error] Không thể đọc bảng phân thư mục SPCK theo buổi từ SQLite${
+          attempt > 1 ? ` sau ${attempt} lần thử` : ""
+        } (${rawErrSummary}). Đã dừng chấm Demo để tránh chấm nhầm tệp/ảnh giữa các học viên.`
+      );
+    }
   }
 
   const contestedFolderKeys = collectContestedConfirmedDbFolderKeys(

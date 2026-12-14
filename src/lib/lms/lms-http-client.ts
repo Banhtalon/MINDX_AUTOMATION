@@ -58,6 +58,7 @@ export interface FindAllStudentWorksOptions {
   studentIds?: string[];
   sessionScopeIncomplete?: boolean;
   expectedMinStudentCount?: number;
+  strictSingleSlotCapCheck?: boolean;
 }
 
 function dedupeNonEmptyStrings(values?: string[]): string[] {
@@ -1929,6 +1930,8 @@ export class LmsHttpClient {
     error?: string;
     usedMinimalSchema?: boolean;
     truncated?: boolean;
+    rosterCoverageWarning?: string;
+    unverifiedExternalMissingSession?: boolean;
   }> {
     const cleanId = String(lmsClassId || "").trim();
     if (!cleanId) return { works: null, error: "Thiếu lmsClassId." };
@@ -1938,13 +1941,34 @@ export class LmsHttpClient {
     const singleStudentId = String(options?.studentId || "").trim();
     const sessionIdList = dedupeNonEmptyStrings(options?.classSessionIds);
     const studentIdList = dedupeNonEmptyStrings(options?.studentIds);
+    const strictSingleSlotCapCheck = Boolean(options?.strictSingleSlotCapCheck);
     const expectedMinStudentCount =
       typeof options?.expectedMinStudentCount === "number" &&
       Number.isFinite(options.expectedMinStudentCount) &&
       options.expectedMinStudentCount > 0
         ? Math.floor(options.expectedMinStudentCount)
         : 0;
+    const hasAuthoritativeRosterCount =
+      expectedMinStudentCount > 0 && studentIdList.length >= expectedMinStudentCount;
     const studentIdSet = new Set(studentIdList);
+
+    const SINGLE_SLOT_CAP_UNVERIFIED_ERR = `[Truncated] Buổi SPCK chạm trần cứng ${LMS_STUDENT_WORKS_HARD_CAP} bản ghi nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+    const ROSTER_COVERAGE_WARNING_MSG =
+      "Lớp vượt mốc 20 sản phẩm và LMS chưa trả tổng sĩ số — chưa thể kiểm chứng bài thiếu mã buổi của học viên ngoài danh sách.";
+
+    const extractServerWorksTotal = (payload: any): number | null => {
+      for (const raw of [
+        payload?.pagination?.total,
+        payload?.total,
+        payload?.totalCount,
+        payload?.count,
+      ]) {
+        if (raw === null || raw === undefined || raw === "") continue;
+        const n = Number(raw);
+        if (Number.isInteger(n) && n >= 0) return n;
+      }
+      return null;
+    };
 
     const isRawWorkDeleted = (w: any): boolean => {
       if (!w || typeof w !== "object") return true;
@@ -1976,10 +2000,22 @@ export class LmsHttpClient {
     let fullSchemaConfirmed = false;
     let useMinimalOnly = false;
 
-    const makeOkResult = (lists: any[][]) => ({
+    const makeOkResult = (
+      lists: any[][],
+      extra?: {
+        rosterCoverageWarning?: string;
+        unverifiedExternalMissingSession?: boolean;
+      }
+    ) => ({
       works: mergeDedupeStudentWorks(lists),
       usedMinimalSchema: useMinimalOnly,
       truncated: false,
+      ...(extra?.rosterCoverageWarning
+        ? { rosterCoverageWarning: extra.rosterCoverageWarning }
+        : {}),
+      ...(extra?.unverifiedExternalMissingSession
+        ? { unverifiedExternalMissingSession: true }
+        : {}),
     });
     const makeErrResult = (err?: string) => ({
       works: null as any[] | null,
@@ -2008,7 +2044,7 @@ export class LmsHttpClient {
     const queryOnce = async (scope: {
       classSessionId?: string;
       studentId?: string;
-    }): Promise<{ rawWorks: any[] | null; error?: string }> => {
+    }): Promise<{ rawWorks: any[] | null; serverTotal: number | null; error?: string }> => {
       ensureQueueNotStopped();
       const variables: Record<string, string> = { classId: cleanId };
       if (scope.classSessionId) variables.classSessionId = scope.classSessionId;
@@ -2033,7 +2069,10 @@ export class LmsHttpClient {
 
         if (!firstFailed) {
           if (!useMinimalOnly) fullSchemaConfirmed = true;
-          return { rawWorks: res.data.findAllStudentWorks.data };
+          return {
+            rawWorks: res.data.findAllStudentWorks.data,
+            serverTotal: extractServerWorksTotal(res.data.findAllStudentWorks),
+          };
         }
 
         // Only fall back to minimal schema on initial schema mismatch (never downgrade mid-fan-out)
@@ -2044,7 +2083,10 @@ export class LmsHttpClient {
             !Array.isArray(res.data?.findAllStudentWorks?.data);
           if (!minFailed) {
             useMinimalOnly = true;
-            return { rawWorks: res.data.findAllStudentWorks.data };
+            return {
+              rawWorks: res.data.findAllStudentWorks.data,
+              serverTotal: extractServerWorksTotal(res.data.findAllStudentWorks),
+            };
           }
         }
 
@@ -2054,12 +2096,14 @@ export class LmsHttpClient {
             : "Phản hồi danh sách SPCK (findAllStudentWorks.data) từ LMS không hợp lệ.";
         return {
           rawWorks: null,
+          serverTotal: null,
           error: redactSecrets(errMsg, activeSecrets),
         };
       } catch (err) {
         if (isQueueStoppedError(err)) throw err;
         return {
           rawWorks: null,
+          serverTotal: null,
           error: redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets),
         };
       }
@@ -2123,6 +2167,13 @@ export class LmsHttpClient {
           `phát hiện ${sessUnlisted.length} học viên ngoài danh sách lớp`
         );
       }
+      if (
+        strictSingleSlotCapCheck &&
+        !hasAuthoritativeRosterCount &&
+        sessRes.serverTotal === null
+      ) {
+        return makeTruncatedResult(SINGLE_SLOT_CAP_UNVERIFIED_ERR);
+      }
       const chunks: any[][] = [sessRes.rawWorks];
       for (const stuId of studentIdList) {
         const sub = await queryOnce({
@@ -2136,6 +2187,14 @@ export class LmsHttpClient {
           return makeTruncatedResult();
         }
         chunks.push(sub.rawWorks);
+      }
+      if (sessRes.serverTotal !== null) {
+        const mergedSlot = mergeDedupeStudentWorks(chunks);
+        if (mergedSlot.length < sessRes.serverTotal) {
+          return makeTruncatedResult(
+            `[Truncated] Buổi SPCK chỉ đọc được ${mergedSlot.length}/${sessRes.serverTotal} bản ghi so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`
+          );
+        }
       }
       return makeOkResult(chunks);
     }
@@ -2179,9 +2238,14 @@ export class LmsHttpClient {
     const collectedLists: any[][] = [initial.rawWorks];
     // Always inspect every known SPCK session slot first (even if another slot ID is missing)
     // so unlisted students hidden past item #20 in any known slot are caught immediately (B7b),
-    // and overflowed slots still fan out by (slotId, studentId).
+    // and under strictSingleSlotCapCheck (Admin Center R3a/R3c), fail closed if any single slot
+    // hits 20 without an authoritative independent total count.
     if (sessionIdList.length > 0) {
-      const overflowSessionIds: string[] = [];
+      const overflowSlots: Array<{
+        slotId: string;
+        initialRows: any[];
+        serverTotal: number | null;
+      }> = [];
       for (const slotId of sessionIdList) {
         const slotRes = await queryOnce({ classSessionId: slotId });
         if (slotRes.error || !slotRes.rawWorks) {
@@ -2195,10 +2259,22 @@ export class LmsHttpClient {
         }
         collectedLists.push(slotRes.rawWorks);
         if (slotRes.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {
-          overflowSessionIds.push(slotId);
+          if (
+            strictSingleSlotCapCheck &&
+            !hasAuthoritativeRosterCount &&
+            slotRes.serverTotal === null
+          ) {
+            return makeTruncatedResult(SINGLE_SLOT_CAP_UNVERIFIED_ERR);
+          }
+          overflowSlots.push({
+            slotId,
+            initialRows: slotRes.rawWorks,
+            serverTotal: slotRes.serverTotal,
+          });
         }
       }
-      for (const slotId of overflowSessionIds) {
+      for (const { slotId, initialRows, serverTotal } of overflowSlots) {
+        const slotChunks: any[][] = [initialRows];
         for (const stuId of studentIdList) {
           const stuRes = await queryOnce({
             classSessionId: slotId,
@@ -2210,7 +2286,16 @@ export class LmsHttpClient {
           if (stuRes.rawWorks.length >= LMS_STUDENT_WORKS_HARD_CAP) {
             return makeTruncatedResult();
           }
+          slotChunks.push(stuRes.rawWorks);
           collectedLists.push(stuRes.rawWorks);
+        }
+        if (serverTotal !== null) {
+          const mergedSlot = mergeDedupeStudentWorks(slotChunks);
+          if (mergedSlot.length < serverTotal) {
+            return makeTruncatedResult(
+              `[Truncated] Buổi SPCK chỉ đọc được ${mergedSlot.length}/${serverTotal} bản ghi so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`
+            );
+          }
         }
       }
     }
@@ -2227,7 +2312,34 @@ export class LmsHttpClient {
       }
       collectedLists.push(stuRes.rawWorks);
     }
-    return makeOkResult(collectedLists);
+
+    const mergedAll = mergeDedupeStudentWorks(collectedLists);
+    if (initial.serverTotal !== null) {
+      if (mergedAll.length < initial.serverTotal) {
+        return makeTruncatedResult(
+          `[Truncated] Chỉ đọc được ${mergedAll.length}/${initial.serverTotal} bản ghi SPCK so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`
+        );
+      }
+      return {
+        works: mergedAll,
+        usedMinimalSchema: useMinimalOnly,
+        truncated: false,
+      };
+    }
+    if (hasAuthoritativeRosterCount) {
+      return {
+        works: mergedAll,
+        usedMinimalSchema: useMinimalOnly,
+        truncated: false,
+      };
+    }
+    return {
+      works: mergedAll,
+      usedMinimalSchema: useMinimalOnly,
+      truncated: false,
+      rosterCoverageWarning: ROSTER_COVERAGE_WARNING_MSG,
+      unverifiedExternalMissingSession: true,
+    };
   }
 
   public async findClassesMissAttendOrComment(

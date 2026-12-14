@@ -729,6 +729,16 @@ export function AdminTabsContent({
                                 Ảnh/link: Chưa đọc được
                               </span>
                             )}
+                            {Boolean(s.rosterCoverageWarning) && (
+                              <span
+                                data-testid={`admin-spck-roster-warning-${cls.classCode}`}
+                                title={s.rosterCoverageWarning}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold bg-amber-100 text-amber-950 border-2 border-slate-900 shadow-[2px_2px_0px_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0px_#020617]"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                Vượt 20 bài: Chưa kiểm chứng HV ngoài DS
+                              </span>
+                            )}
                           </>
                         )}
                         {s.session14FinalEval.applicable && (
@@ -880,6 +890,15 @@ export function AdminTabsContent({
                               </div>
                             );
                           })
+                      )}
+                      {!isDataUnavailable && s.rosterCoverageWarning && (
+                        <div
+                          data-testid={`admin-spck-roster-warning-detail-${cls.classCode}`}
+                          className="md:col-span-3 px-2.5 py-2 rounded-lg font-medium bg-amber-100 text-amber-950 border-2 border-slate-900 shadow-[2px_2px_0px_#0f172a] dark:bg-amber-950 dark:text-amber-100 dark:border-amber-400 dark:shadow-[2px_2px_0px_#020617] flex items-start gap-2"
+                        >
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span>{s.rosterCoverageWarning}</span>
+                        </div>
                       )}
                       {s.session14FinalEval.applicable && (
                         <div className="md:col-span-3 p-2.5 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-card)]">

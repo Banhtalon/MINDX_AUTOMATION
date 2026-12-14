@@ -215,6 +215,27 @@ export interface SaveToLmsGuardSubmission {
   decision: "GRADE" | "REDO";
 }
 
+export interface OrphanedUnsavedDraft {
+  scopeKey: string;
+  classId: string;
+  sessionId: string;
+  lessonId: string;
+  submissionId: string;
+  studentId: string;
+  fullName: string;
+  score: string;
+  note: string;
+  decision: "GRADE" | "REDO";
+  savedAtIso: string;
+}
+
+export interface LoadPanelDataResult {
+  loaded: boolean;
+  submissionsLoaded: boolean;
+  preservedInListIds: string[];
+  preservedOrphanIds: string[];
+}
+
 export interface SaveToLmsGuardInput {
   submissions: SaveToLmsGuardSubmission[];
   singleSubmissionId?: string;
@@ -224,6 +245,7 @@ export interface SaveToLmsGuardInput {
   decisionEdits: Record<string, "GRADE" | "REDO">;
   dirtySubIds: Record<string, boolean>;
   pendingDraftSubIds: Record<string, unknown>;
+  orphanedDrafts?: Record<string, Pick<OrphanedUnsavedDraft, "submissionId" | "fullName">>;
 }
 
 export type SaveToLmsGuardResult =
@@ -456,6 +478,24 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
     }
   }
 
+  // Pass 4 (batch push only): Block pushing all rows while an orphaned unsaved draft still awaits
+  // explicit recovery or discard (so teacher never silently forgets an unsaved manual draft).
+  if (!singleSubmissionId) {
+    const inTableIdSet = new Set(targetRows.map((s) => s.submissionId));
+    for (const [orphanSubId, isDirty] of Object.entries(dirtySubIds)) {
+      if (!isDirty || inTableIdSet.has(orphanSubId)) continue;
+      const orphanMeta = input.orphanedDrafts?.[orphanSubId];
+      const orphanName = orphanMeta?.fullName || orphanSubId;
+      return {
+        ok: false,
+        reason: "UNSAVED_LOCAL_EDITS",
+        submissionId: orphanSubId,
+        fullName: orphanName,
+        message: `Còn bản nháp chưa lưu của '${orphanName}' (${orphanSubId}) không còn trong danh sách tải lại. Vui lòng sao chép hoặc bỏ bản nháp đó trước khi đẩy hàng loạt lên LMS.`,
+      };
+    }
+  }
+
   return { ok: true };
 }
 
@@ -525,6 +565,9 @@ export default function CheckpointGraderPanel({
     type: "success" | "error" | "info";
     text: string;
   } | null>(null);
+  const [orphanedUnsavedDrafts, setOrphanedUnsavedDrafts] = useState<
+    Record<string, OrphanedUnsavedDraft>
+  >({});
 
   const activeScopeRef = useRef("");
   const lastLoadedScopeRef = useRef("");
@@ -533,6 +576,7 @@ export default function CheckpointGraderPanel({
   const overrideEditsRef = useRef<Record<string, string>>({});
   const decisionEditsRef = useRef<Record<string, "GRADE" | "REDO">>({});
   const dirtySubIdsRef = useRef<Record<string, boolean>>({});
+  const orphanedUnsavedDraftsRef = useRef<Record<string, OrphanedUnsavedDraft>>({});
   const rubricRef = useRef<GradingRubricDto | null>(null);
   const rubricTitleRef = useRef("");
   const rubricPromptRef = useRef("");
@@ -546,6 +590,7 @@ export default function CheckpointGraderPanel({
   overrideEditsRef.current = overrideEdits;
   decisionEditsRef.current = decisionEdits;
   dirtySubIdsRef.current = dirtySubIds;
+  orphanedUnsavedDraftsRef.current = orphanedUnsavedDrafts;
   rubricRef.current = rubric;
   rubricTitleRef.current = rubricTitle;
   rubricPromptRef.current = rubricPrompt;
@@ -664,8 +709,14 @@ export default function CheckpointGraderPanel({
       forceDiscardUnsavedEdits?: boolean;
       resetSubIds?: string[];
     }
-  ) => {
-    if (!targetClass || isRoboticsClassCodePure(targetClass)) return;
+  ): Promise<LoadPanelDataResult> => {
+    const emptyResult: LoadPanelDataResult = {
+      loaded: false,
+      submissionsLoaded: false,
+      preservedInListIds: [],
+      preservedOrphanIds: [],
+    };
+    if (!targetClass || isRoboticsClassCodePure(targetClass)) return emptyResult;
     const targetSessNum =
       targetKind === "CHECKPOINT"
         ? targetStage === 1
@@ -704,7 +755,7 @@ export default function CheckpointGraderPanel({
       ]);
 
       if (activeScopeRef.current !== expectedScope || loadSeqRef.current !== mySeq) {
-        return;
+        return emptyResult;
       }
 
       const canPreserveSameScope =
@@ -756,18 +807,27 @@ export default function CheckpointGraderPanel({
         });
       }
 
+      const preservedInListIds: string[] = [];
+      const preservedOrphanIds: string[] = [];
+      let submissionsLoaded = false;
+
       if (subRes.ok && subJson?.success && subJson.data) {
+        submissionsLoaded = true;
         const rows: SubmissionItemDto[] = Array.isArray(subJson.data.submissions)
           ? subJson.data.submissions
           : [];
+        const returnedSubIdSet = new Set(rows.map((r) => r.submissionId));
         const resetSubIdSet = new Set(refreshOptions?.resetSubIds || []);
         const prevSubById = new Map(submissionsRef.current.map((s) => [s.submissionId, s]));
+        const prevOrphans = canPreserveSameScope ? orphanedUnsavedDraftsRef.current : {};
         const preservedSubIds = new Set<string>();
 
         const nextNotes: Record<string, string> = {};
         const nextOverrides: Record<string, string> = {};
         const nextDecisions: Record<string, "GRADE" | "REDO"> = {};
         const nextDirty: Record<string, boolean> = {};
+        const nextOrphans: Record<string, OrphanedUnsavedDraft> = {};
+
         for (const r of rows) {
           const serverNote = htmlToEditableText(r.feedbackHtml);
           const serverOverride =
@@ -782,36 +842,44 @@ export default function CheckpointGraderPanel({
             targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
 
           const prevRow = prevSubById.get(r.submissionId);
+          const matchingPrevOrphan =
+            prevOrphans[r.submissionId]?.scopeKey === expectedScope
+              ? prevOrphans[r.submissionId]
+              : undefined;
           const shouldPreserveRow =
             canPreserveSameScope &&
             !resetSubIdSet.has(r.submissionId) &&
-            Boolean(prevRow) &&
-            hasUnsavedLocalEditsForRow({
-              row: prevRow!,
-              isCheckpointTarget: targetKind === "CHECKPOINT",
-              overrideEdits: overrideEditsRef.current,
-              noteEdits: noteEditsRef.current,
-              decisionEdits: decisionEditsRef.current,
-              dirtySubIds: dirtySubIdsRef.current,
-              pendingDraftSubIds: pendingDraftPromisesRef.current,
-            });
+            (Boolean(matchingPrevOrphan) ||
+              (Boolean(prevRow) &&
+                hasUnsavedLocalEditsForRow({
+                  row: prevRow!,
+                  isCheckpointTarget: targetKind === "CHECKPOINT",
+                  overrideEdits: overrideEditsRef.current,
+                  noteEdits: noteEditsRef.current,
+                  decisionEdits: decisionEditsRef.current,
+                  dirtySubIds: dirtySubIdsRef.current,
+                  pendingDraftSubIds: pendingDraftPromisesRef.current,
+                })));
 
           if (shouldPreserveRow) {
             preservedSubIds.add(r.submissionId);
+            preservedInListIds.push(r.submissionId);
             nextNotes[r.submissionId] = Object.prototype.hasOwnProperty.call(
               noteEditsRef.current,
               r.submissionId
             )
               ? noteEditsRef.current[r.submissionId]
-              : serverNote;
+              : matchingPrevOrphan?.note ?? serverNote;
             nextOverrides[r.submissionId] = Object.prototype.hasOwnProperty.call(
               overrideEditsRef.current,
               r.submissionId
             )
               ? overrideEditsRef.current[r.submissionId]
-              : serverOverride;
+              : matchingPrevOrphan?.score ?? serverOverride;
             nextDecisions[r.submissionId] =
-              decisionEditsRef.current[r.submissionId] ?? serverDecision;
+              decisionEditsRef.current[r.submissionId] ??
+              matchingPrevOrphan?.decision ??
+              serverDecision;
             nextDirty[r.submissionId] = true;
           } else {
             nextNotes[r.submissionId] = serverNote;
@@ -820,8 +888,109 @@ export default function CheckpointGraderPanel({
           }
         }
 
+        // Preserve unsaved local drafts for rows that disappeared from the reload response
+        // keyed strictly by (expectedScope, submissionId) — NEVER auto-attaching to any other row!
+        if (canPreserveSameScope) {
+          for (const [prevSubId, prevRow] of prevSubById.entries()) {
+            if (returnedSubIdSet.has(prevSubId) || resetSubIdSet.has(prevSubId)) continue;
+            const hasUnsaved = hasUnsavedLocalEditsForRow({
+              row: prevRow,
+              isCheckpointTarget: targetKind === "CHECKPOINT",
+              overrideEdits: overrideEditsRef.current,
+              noteEdits: noteEditsRef.current,
+              decisionEdits: decisionEditsRef.current,
+              dirtySubIds: dirtySubIdsRef.current,
+              pendingDraftSubIds: pendingDraftPromisesRef.current,
+            });
+            if (!hasUnsaved) continue;
+            const prevOverrideFallback =
+              typeof prevRow.teacherOverrideScore === "number" &&
+              Number.isFinite(prevRow.teacherOverrideScore)
+                ? String(
+                    targetKind === "CHECKPOINT"
+                      ? Math.round(prevRow.teacherOverrideScore)
+                      : prevRow.teacherOverrideScore
+                  )
+                : "";
+            const keptOverride = Object.prototype.hasOwnProperty.call(
+              overrideEditsRef.current,
+              prevSubId
+            )
+              ? overrideEditsRef.current[prevSubId]
+              : prevOverrideFallback;
+            const keptNote = Object.prototype.hasOwnProperty.call(noteEditsRef.current, prevSubId)
+              ? noteEditsRef.current[prevSubId]
+              : htmlToEditableText(prevRow.feedbackHtml);
+            const keptDecision: "GRADE" | "REDO" =
+              decisionEditsRef.current[prevSubId] ??
+              (targetKind === "HOMEWORK" && prevRow.decision === "REDO" ? "REDO" : "GRADE");
+
+            preservedSubIds.add(prevSubId);
+            preservedOrphanIds.push(prevSubId);
+            nextOverrides[prevSubId] = keptOverride;
+            nextNotes[prevSubId] = keptNote;
+            nextDecisions[prevSubId] = keptDecision;
+            nextDirty[prevSubId] = true;
+            nextOrphans[prevSubId] = {
+              scopeKey: expectedScope,
+              classId: targetClass,
+              sessionId: targetSessId,
+              lessonId: targetLessonId,
+              submissionId: prevSubId,
+              studentId: prevRow.studentId,
+              fullName: prevRow.fullName || prevRow.studentId,
+              score: keptOverride,
+              note: keptNote,
+              decision: keptDecision,
+              savedAtIso: new Date().toISOString(),
+            };
+          }
+
+          // Carry forward any previously orphaned drafts in this exact scope if still absent
+          for (const [orphanSubId, existingOrphan] of Object.entries(prevOrphans)) {
+            if (
+              existingOrphan.scopeKey !== expectedScope ||
+              returnedSubIdSet.has(orphanSubId) ||
+              resetSubIdSet.has(orphanSubId) ||
+              nextOrphans[orphanSubId]
+            ) {
+              continue;
+            }
+            const keptOverride = Object.prototype.hasOwnProperty.call(
+              overrideEditsRef.current,
+              orphanSubId
+            )
+              ? overrideEditsRef.current[orphanSubId]
+              : existingOrphan.score;
+            const keptNote = Object.prototype.hasOwnProperty.call(noteEditsRef.current, orphanSubId)
+              ? noteEditsRef.current[orphanSubId]
+              : existingOrphan.note;
+            const keptDecision: "GRADE" | "REDO" =
+              decisionEditsRef.current[orphanSubId] ?? existingOrphan.decision;
+
+            preservedSubIds.add(orphanSubId);
+            preservedOrphanIds.push(orphanSubId);
+            nextOverrides[orphanSubId] = keptOverride;
+            nextNotes[orphanSubId] = keptNote;
+            nextDecisions[orphanSubId] = keptDecision;
+            nextDirty[orphanSubId] = true;
+            nextOrphans[orphanSubId] = {
+              ...existingOrphan,
+              score: keptOverride,
+              note: keptNote,
+              decision: keptDecision,
+            };
+          }
+        }
+
         syncLoadedDraftMeta(rows, preservedSubIds);
         lastLoadedScopeRef.current = expectedScope;
+        submissionsRef.current = rows;
+        noteEditsRef.current = nextNotes;
+        overrideEditsRef.current = nextOverrides;
+        decisionEditsRef.current = nextDecisions;
+        dirtySubIdsRef.current = nextDirty;
+        orphanedUnsavedDraftsRef.current = nextOrphans;
         setSubmissions(rows);
         setAbsentStudents(
           Array.isArray(subJson.data.absentOrUnsubmittedStudents)
@@ -836,9 +1005,16 @@ export default function CheckpointGraderPanel({
         setOverrideEdits(nextOverrides);
         setDecisionEdits(nextDecisions);
         setDirtySubIds(nextDirty);
+        setOrphanedUnsavedDrafts(nextOrphans);
       } else if (subJson?.error) {
         setBanner({ type: "error", text: subJson.error });
       }
+      return {
+        loaded: true,
+        submissionsLoaded,
+        preservedInListIds,
+        preservedOrphanIds,
+      };
     } catch (err: any) {
       if (activeScopeRef.current === expectedScope) {
         setBanner({
@@ -846,6 +1022,7 @@ export default function CheckpointGraderPanel({
           text: err instanceof Error ? err.message : "Lỗi tải dữ liệu chấm bài.",
         });
       }
+      return emptyResult;
     } finally {
       if (activeScopeRef.current === expectedScope && loadSeqRef.current === mySeq) {
         setIsLoadingData(false);
@@ -914,6 +1091,12 @@ export default function CheckpointGraderPanel({
     setExpandedSubIds({});
     setDecisionEdits({});
     setDirtySubIds({});
+    setOrphanedUnsavedDrafts({});
+    orphanedUnsavedDraftsRef.current = {};
+    dirtySubIdsRef.current = {};
+    overrideEditsRef.current = {};
+    noteEditsRef.current = {};
+    decisionEditsRef.current = {};
     setSavingDraftSubIds({});
     rubricDirtyRef.current = false;
     lastLoadedScopeRef.current = "";
@@ -1322,40 +1505,24 @@ export default function CheckpointGraderPanel({
       }
 
       const gradedList: any[] = Array.isArray(json.data?.gradeResults) ? json.data.gradeResults : [];
-      const prevSubById = new Map(submissionsRef.current.map((s) => [s.submissionId, s]));
-      const candidateGradedSubIds = gradedList
-        .filter(
-          (g) =>
-            Boolean(g?.submissionId) &&
-            !g?.staleIgnored &&
-            g?.parseStatus !== "PARSE_ERROR" &&
-            (g?.status === "WAITING_APPROVAL" ||
-              g?.status === "APPROVED" ||
-              g?.status === "VERIFIED")
-        )
-        .map((g) => String(g.submissionId).trim())
-        .filter(Boolean);
-      const preservedUnsavedGradedIds: string[] = [];
-      for (const subId of candidateGradedSubIds) {
-        const prevRow = prevSubById.get(subId);
-        if (
-          prevRow &&
-          hasUnsavedLocalEditsForRow({
-            row: prevRow,
-            isCheckpointTarget,
-            overrideEdits: overrideEditsRef.current,
-            noteEdits: noteEditsRef.current,
-            decisionEdits: decisionEditsRef.current,
-            dirtySubIds: dirtySubIdsRef.current,
-            pendingDraftSubIds: pendingDraftPromisesRef.current,
-          })
-        ) {
-          preservedUnsavedGradedIds.push(subId);
-        }
-      }
+      const candidateGradedSubIdSet = new Set(
+        gradedList
+          .filter(
+            (g) =>
+              Boolean(g?.submissionId) &&
+              !g?.staleIgnored &&
+              g?.parseStatus !== "PARSE_ERROR" &&
+              (g?.status === "WAITING_APPROVAL" ||
+                g?.status === "APPROVED" ||
+                g?.status === "VERIFIED")
+          )
+          .map((g) => String(g.submissionId).trim())
+          .filter(Boolean)
+      );
       // Never force-reset rows with unsaved manual edits during batch AI reload:
-      // clean rows automatically sync fresh server results while dirty/failed-save rows stay protected.
-      await loadPanelData(
+      // clean rows automatically sync fresh server results while dirty/failed-save rows stay protected
+      // (including rows that disappeared from the reload response, saved separately as orphaned drafts).
+      const reloadSummary = await loadPanelData(
         normalizedClass,
         lessonKind,
         stage,
@@ -1365,6 +1532,30 @@ export default function CheckpointGraderPanel({
           preserveUnsavedEdits: true,
         }
       );
+      if (activeScopeRef.current !== scopeAtStart) return;
+
+      // Compute preservation notice STRICTLY from verified POST-RELOAD state!
+      const verifiedPreservedInListIds = reloadSummary.submissionsLoaded
+        ? reloadSummary.preservedInListIds.filter(
+            (id) =>
+              candidateGradedSubIdSet.has(id) &&
+              Boolean(dirtySubIdsRef.current[id]) &&
+              (Object.prototype.hasOwnProperty.call(overrideEditsRef.current, id) ||
+                Object.prototype.hasOwnProperty.call(noteEditsRef.current, id))
+          )
+        : [];
+      const verifiedPreservedOrphanIds = reloadSummary.submissionsLoaded
+        ? reloadSummary.preservedOrphanIds.filter(
+            (id) =>
+              Boolean(dirtySubIdsRef.current[id]) &&
+              Boolean(orphanedUnsavedDraftsRef.current[id]) &&
+              (Object.prototype.hasOwnProperty.call(overrideEditsRef.current, id) ||
+                Object.prototype.hasOwnProperty.call(noteEditsRef.current, id))
+          )
+        : [];
+      const totalVerifiedPreserved =
+        verifiedPreservedInListIds.length + verifiedPreservedOrphanIds.length;
+
       const okCount = gradedList.filter(
         (g) =>
           g.status === "WAITING_APPROVAL" ||
@@ -1377,10 +1568,14 @@ export default function CheckpointGraderPanel({
         (g) => g.status === "FAILED" && g.parseStatus !== "PARSE_ERROR"
       );
       const failedCount = failedItems.length;
-      const preservedUnsavedNote =
-        preservedUnsavedGradedIds.length > 0
-          ? ` (Đã giữ nguyên bản nháp tay chưa lưu của ${preservedUnsavedGradedIds.length} học viên thay vì ghi đè bằng kết quả AI.)`
-          : "";
+      let preservedUnsavedNote = "";
+      if (verifiedPreservedInListIds.length > 0 && verifiedPreservedOrphanIds.length > 0) {
+        preservedUnsavedNote = ` (Đã giữ nguyên bản nháp tay chưa lưu của ${verifiedPreservedInListIds.length} học viên trong bảng và lưu tạm riêng ${verifiedPreservedOrphanIds.length} bản nháp không còn trong danh sách tải lại.)`;
+      } else if (verifiedPreservedInListIds.length > 0) {
+        preservedUnsavedNote = ` (Đã giữ nguyên bản nháp tay chưa lưu của ${verifiedPreservedInListIds.length} học viên thay vì ghi đè bằng kết quả AI.)`;
+      } else if (verifiedPreservedOrphanIds.length > 0) {
+        preservedUnsavedNote = ` (Đã giữ nguyên bản nháp tay chưa lưu của ${verifiedPreservedOrphanIds.length} học viên ở mục Khôi phục riêng vì bài nộp không còn trong danh sách tải lại.)`;
+      }
       if (failedCount > 0) {
         const firstErrRaw = String(
           failedItems[0]?.errorMessage || "AI trả về kết quả không hợp lệ."
@@ -1395,7 +1590,7 @@ export default function CheckpointGraderPanel({
         });
       } else {
         setBanner({
-          type: preservedUnsavedGradedIds.length > 0 ? "info" : "success",
+          type: totalVerifiedPreserved > 0 ? "info" : "success",
           text: `Đã tải & chấm nháp xong ${okCount} bài hợp lệ${
             parseErrCount > 0 ? ` (${parseErrCount} bài cảnh báo thiếu file code cần kiểm tra tay)` : ""
           }. Giáo viên kiểm tra và bấm Duyệt!${preservedUnsavedNote}`,
@@ -2028,6 +2223,68 @@ export default function CheckpointGraderPanel({
     }
   };
 
+  const handleCopyOrphanedDraft = async (draft: OrphanedUnsavedDraft) => {
+    const formatted = [
+      `Học viên: ${draft.fullName} (${draft.submissionId})`,
+      `Điểm nháp: ${draft.score || "(trống)"}`,
+      `Nhận xét: ${draft.note || "(trống)"}`,
+    ].join("\n");
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(formatted);
+        setBanner({
+          type: "success",
+          text: `Đã sao chép bản nháp chưa lưu của '${draft.fullName}' (${draft.submissionId}).`,
+        });
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    setBanner({
+      type: "info",
+      text: `Bản nháp của '${draft.fullName}' (${draft.submissionId}): Điểm ${draft.score || "(trống)"} — ${draft.note || "(trống)"}`,
+    });
+  };
+
+  const handleDiscardOrphanedDraft = (submissionId: string, skipConfirm = false) => {
+    const existing = orphanedUnsavedDraftsRef.current[submissionId];
+    if (!existing) return;
+    if (!skipConfirm) {
+      const confirmed =
+        typeof window !== "undefined" && typeof window.confirm === "function"
+          ? window.confirm(
+              `Bạn có chắc chắn muốn bỏ bản nháp chưa lưu của '${existing.fullName}' (${submissionId}) không?`
+            )
+          : false;
+      if (!confirmed) return;
+    }
+    const nextOrphans = { ...orphanedUnsavedDraftsRef.current };
+    delete nextOrphans[submissionId];
+    orphanedUnsavedDraftsRef.current = nextOrphans;
+    setOrphanedUnsavedDrafts(nextOrphans);
+
+    const nextDirty = { ...dirtySubIdsRef.current };
+    delete nextDirty[submissionId];
+    dirtySubIdsRef.current = nextDirty;
+    setDirtySubIds(nextDirty);
+
+    const nextOverrides = { ...overrideEditsRef.current };
+    delete nextOverrides[submissionId];
+    overrideEditsRef.current = nextOverrides;
+    setOverrideEdits(nextOverrides);
+
+    const nextNotes = { ...noteEditsRef.current };
+    delete nextNotes[submissionId];
+    noteEditsRef.current = nextNotes;
+    setNoteEdits(nextNotes);
+
+    const nextDecisions = { ...decisionEditsRef.current };
+    delete nextDecisions[submissionId];
+    decisionEditsRef.current = nextDecisions;
+    setDecisionEdits(nextDecisions);
+  };
+
   const handleRefreshPanelData = async (discardUnsaved = false) => {
     const hasAnyUnsavedStudent = submissionsRef.current.some((s) =>
       hasUnsavedLocalEditsForRow({
@@ -2040,6 +2297,9 @@ export default function CheckpointGraderPanel({
         pendingDraftSubIds: pendingDraftPromisesRef.current,
       })
     );
+    const hasAnyOrphanedDraft = Object.values(orphanedUnsavedDraftsRef.current).some(
+      (d) => d.scopeKey === currentScopeKey
+    );
     const hasAnyUnsavedRubric = hasUnsavedRubricEdits({
       savedRubric: rubricRef.current,
       rubricTitle: rubricTitleRef.current,
@@ -2050,7 +2310,7 @@ export default function CheckpointGraderPanel({
       hasPendingRubricAttachments:
         promptImagesRef.current.length > 0 || Boolean(pendingDatasetFileRef.current),
     });
-    if (discardUnsaved && (hasAnyUnsavedStudent || hasAnyUnsavedRubric)) {
+    if (discardUnsaved && (hasAnyUnsavedStudent || hasAnyOrphanedDraft || hasAnyUnsavedRubric)) {
       const confirmed =
         typeof window !== "undefined" && typeof window.confirm === "function"
           ? window.confirm(
@@ -2090,6 +2350,7 @@ export default function CheckpointGraderPanel({
       decisionEdits,
       dirtySubIds,
       pendingDraftSubIds: pendingDraftPromisesRef.current,
+      orphanedDrafts: orphanedUnsavedDraftsRef.current,
     });
     if (!saveGuard.ok) {
       setBanner({
@@ -2325,6 +2586,9 @@ export default function CheckpointGraderPanel({
     ...savingDraftSubIds,
     ...pendingDraftPromisesRef.current,
   };
+  const orphanedDraftList = Object.values(orphanedUnsavedDrafts).filter(
+    (d) => d.scopeKey === currentScopeKey
+  );
   const batchSaveToLmsGuard = validateBeforeSaveToLms({
     submissions,
     isCheckpointTarget,
@@ -2333,9 +2597,11 @@ export default function CheckpointGraderPanel({
     decisionEdits,
     dirtySubIds,
     pendingDraftSubIds: activePendingDraftSubIds,
+    orphanedDrafts: orphanedUnsavedDrafts,
   });
   const hasAnyUnsavedWork =
     !batchSaveToLmsGuard.ok ||
+    orphanedDraftList.length > 0 ||
     hasUnsavedRubricEdits({
       savedRubric: rubric,
       rubricTitle,
@@ -2945,6 +3211,60 @@ export default function CheckpointGraderPanel({
                   </button>
                 </div>
               </div>
+
+              {orphanedDraftList.length > 0 && (
+                <div
+                  data-testid="cp-orphaned-drafts-panel"
+                  className="rounded-xl border-2 border-slate-900 dark:border-amber-400 bg-amber-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-[3px_3px_0px_#0f172a] dark:shadow-[3px_3px_0px_#020617] p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold">
+                      Bản nháp chưa lưu không còn trong danh sách tải lại ({orphanedDraftList.length})
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {orphanedDraftList.map((draft) => (
+                      <div
+                        key={draft.submissionId}
+                        data-testid={`cp-orphaned-draft-${draft.submissionId}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-900/25 dark:border-slate-600 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-bold">
+                            {draft.fullName} ({draft.submissionId}) — Điểm:{" "}
+                            <span className="font-extrabold">{draft.score || "(trống)"}</span>
+                          </div>
+                          {draft.note && (
+                            <div className="text-[11px] text-slate-700 dark:text-slate-300 truncate">
+                              {draft.note}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`cp-copy-orphan-${draft.submissionId}`}
+                            onClick={() => void handleCopyOrphanedDraft(draft)}
+                            className="neo-btn-neutral px-2 py-1 rounded-lg text-[11px] font-bold cursor-pointer"
+                            title="Sao chép điểm và nhận xét chưa lưu để dán lại thủ công"
+                          >
+                            Sao chép
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`cp-discard-orphan-${draft.submissionId}`}
+                            onClick={() => handleDiscardOrphanedDraft(draft.submissionId)}
+                            className="px-2 py-1 rounded-lg text-[11px] font-bold border-2 border-slate-900 dark:border-rose-400 bg-rose-100 dark:bg-rose-950 text-rose-900 dark:text-rose-100 cursor-pointer"
+                            title="Bỏ bản nháp chưa lưu này"
+                          >
+                            Bỏ nháp
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Roster Grading Table */}
               <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700/80">

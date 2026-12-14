@@ -223,6 +223,78 @@ export function selectSpckRowsForAiGeneration(
   });
 }
 
+/**
+ * R7: Format a student label consistently as `FullName (ID)` across all conflict banners & error items.
+ */
+export function formatSpckStudentNameWithId(
+  studentId: string,
+  fullName?: string | null
+): string {
+  const sid = String(studentId || "").trim();
+  const name = String(fullName || "").trim();
+  if (name && sid && name !== sid) {
+    return `${name} (${sid})`;
+  }
+  return name || sid;
+}
+
+/**
+ * R7: Collect ALL conflicting owners for every duplicated folder touched by `targetStudentIdsOrRows`
+ * and format each owner consistently as `FullName (ID)`.
+ */
+export function collectConflictingFolderOwnerLabels(
+  targetStudentIdsOrRows: Array<
+    string | Pick<ScannedFolderUIItem, "assignedStudentId" | "folderPath" | "folderName">
+  >,
+  allRows: Array<
+    Pick<ScannedFolderUIItem, "assignedStudentId" | "folderPath" | "folderName">
+  >,
+  students: Array<{ studentId: string; fullName?: string | null }>,
+  dupFolderMap: Map<string, string[]>
+): string[] {
+  const studentNameById = new Map<string, string>();
+  for (const stu of students || []) {
+    const sid = String(stu?.studentId || "").trim();
+    const fullName = String(stu?.fullName || "").trim();
+    if (sid && fullName) {
+      studentNameById.set(sid, fullName);
+    }
+  }
+  const rowNameById = new Map<string, string>();
+  for (const row of allRows || []) {
+    const sid = String(row?.assignedStudentId || "").trim();
+    const fn = String(row?.folderName || "").trim();
+    if (sid && fn && !rowNameById.has(sid)) {
+      rowNameById.set(sid, fn);
+    }
+  }
+
+  const ownerIds = new Set<string>();
+  for (const entry of targetStudentIdsOrRows || []) {
+    const isStr = typeof entry === "string";
+    const sid = isStr
+      ? entry.trim()
+      : String(entry?.assignedStudentId || "").trim();
+    const row = isStr
+      ? (allRows || []).find((r) => String(r?.assignedStudentId || "").trim() === sid)
+      : entry;
+    const nf = normalizeSpckFolderPath(row?.folderPath);
+    const folderOwners = nf ? dupFolderMap.get(nf) : undefined;
+    if (folderOwners && folderOwners.length > 0) {
+      for (const oid of folderOwners) {
+        const cleanOid = String(oid || "").trim();
+        if (cleanOid) ownerIds.add(cleanOid);
+      }
+    } else if (sid) {
+      ownerIds.add(sid);
+    }
+  }
+
+  return Array.from(ownerIds).map((sid) =>
+    formatSpckStudentNameWithId(sid, studentNameById.get(sid) || rowNameById.get(sid))
+  );
+}
+
 export interface MergeSpckServerRecordOptions {
   mode?: "portal" | "tool";
   conflictMessage?: string;

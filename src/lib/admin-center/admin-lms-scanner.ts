@@ -1044,6 +1044,7 @@ export interface ComputeAdminClassAuditsInput {
   studentLetters?: any[];
   worksError?: string;
   spckMediaFieldsUnavailable?: boolean;
+  spckRosterCoverageWarning?: string;
   teachingScheduleEntry?: TeachingScheduleClassEntry | null;
   teachingCheckRows?: TeachingCheckNhanXetEntry[];
   teachingDetail?: TeachingPerClassDetail | null;
@@ -2598,6 +2599,10 @@ export function computeAdminClassAudits(
   const spckMediaFieldsUnavailable = Boolean(
     spckApplicable && !spckDataUnavailable && input.spckMediaFieldsUnavailable
   );
+  const spckRosterCoverageWarning =
+    spckApplicable && !spckDataUnavailable && input.spckRosterCoverageWarning
+      ? redactSecrets(String(input.spckRosterCoverageWarning).trim())
+      : "";
   const spckAudit: AdminSpckAuditSummary = {
     applicable: spckApplicable,
     ...(spckDataUnavailable
@@ -2607,6 +2612,9 @@ export function computeAdminClassAudits(
         }
       : { dataUnavailable: false }),
     ...(spckMediaFieldsUnavailable ? { mediaFieldsUnavailable: true } : {}),
+    ...(spckRosterCoverageWarning
+      ? { rosterCoverageWarning: spckRosterCoverageWarning }
+      : {}),
     slots: spckSlots,
     session14FinalEval,
     totalMissingUploads,
@@ -3021,6 +3029,9 @@ export function mapAdminClassRecordToDto(
         ...parsedSpck,
         ...(parsedSpck.dataUnavailableReason
           ? { dataUnavailableReason: redactSecrets(parsedSpck.dataUnavailableReason) }
+          : {}),
+        ...(parsedSpck.rosterCoverageWarning
+          ? { rosterCoverageWarning: redactSecrets(parsedSpck.rosterCoverageWarning) }
           : {}),
       };
     })(),
@@ -4030,6 +4041,7 @@ export interface AdminLmsFetchedBundle {
       subError?: string;
       worksError?: string;
       worksUsedMinimalSchema?: boolean;
+      worksRosterCoverageWarning?: string;
     }
   >;
   stoppedEarly: boolean;
@@ -4048,6 +4060,7 @@ export async function fetchSingleLmsClassGqlInAdminSession(
   submissionGqlData: any | null;
   studentWorks: any[];
   worksUsedMinimalSchema?: boolean;
+  worksRosterCoverageWarning?: string;
 }> {
   const adminCfg = getDynamicAdminConfig();
   const knownLmsClassId = String(options?.lmsClassId || "").trim();
@@ -4377,10 +4390,28 @@ export async function fetchSingleLmsClassGqlInAdminSession(
         let studentWorks: any[] = [];
         let worksErr = "";
         let worksUsedMinimalSchema = false;
+        let worksRosterCoverageWarning = "";
         {
           const HARD_CAP = 20;
           const TRUNCATED_ERR =
             `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${HARD_CAP} bản ghi (không thể xác minh đầy đủ).`;
+          const SINGLE_SLOT_CAP_UNVERIFIED_ERR =
+            `[Truncated] Buổi SPCK chạm trần cứng ${HARD_CAP} bản ghi nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+          const ROSTER_COVERAGE_WARNING_MSG =
+            "Lớp vượt mốc 20 sản phẩm và LMS chưa trả tổng sĩ số — chưa thể kiểm chứng bài thiếu mã buổi của học viên ngoài danh sách.";
+          const extractServerWorksTotal = (payload: any): number | null => {
+            for (const raw of [
+              payload?.pagination?.total,
+              payload?.total,
+              payload?.totalCount,
+              payload?.count,
+            ]) {
+              if (raw === null || raw === undefined || raw === "") continue;
+              const n = Number(raw);
+              if (Number.isInteger(n) && n >= 0) return n;
+            }
+            return null;
+          };
           let fullWorksSchemaConfirmed = false;
           let useMinimalWorksOnly = false;
           const runWorksOnce = async (scopeVars: Record<string, string>) => {
@@ -4393,7 +4424,11 @@ export async function fetchSingleLmsClassGqlInAdminSession(
               !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
             if (!firstBad) {
               if (!useMinimalWorksOnly) fullWorksSchemaConfirmed = true;
-              return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+              return {
+                raw: wRes.data.findAllStudentWorks.data as any[],
+                serverTotal: extractServerWorksTotal(wRes.data.findAllStudentWorks),
+                err: "",
+              };
             }
             if (!useMinimalWorksOnly && !fullWorksSchemaConfirmed && worksMinQ) {
               wRes = await gql(worksMinQ, scopeVars);
@@ -4402,11 +4437,16 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
               if (!minBad) {
                 useMinimalWorksOnly = true;
-                return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+                return {
+                  raw: wRes.data.findAllStudentWorks.data as any[],
+                  serverTotal: extractServerWorksTotal(wRes.data.findAllStudentWorks),
+                  err: "",
+                };
               }
             }
             return {
               raw: null,
+              serverTotal: null,
               err:
                 (Array.isArray(wRes?.errors) && wRes.errors[0]?.message) ||
                 `Không đọc được danh sách sản phẩm SPCK của lớp ${clsCode} từ LMS GraphQL.`,
@@ -4551,6 +4591,8 @@ export async function fetchSingleLmsClassGqlInAdminSession(
             }
             const spckSlotIds = Array.from(spckSlotIdSet);
 
+            const hasAuthoritativeRosterCount =
+              expectedMinStudentCount > 0 && allStuIds.length >= expectedMinStudentCount;
             const collectedChunks: any[][] = [firstWorks.raw];
             if (allStuIds.length === 0) {
               worksErr = TRUNCATED_ERR;
@@ -4560,7 +4602,11 @@ export async function fetchSingleLmsClassGqlInAdminSession(
               worksErr = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${initialUnlisted.length} học viên ngoài danh sách lớp).`;
             } else {
               if (spckSlotIds.length > 0) {
-                const overflowSlotIds: string[] = [];
+                const overflowSlots: Array<{
+                  slotId: string;
+                  initialRows: any[];
+                  serverTotal: number | null;
+                }> = [];
                 for (const slotId of spckSlotIds) {
                   const slotRes = await runWorksOnce({
                     classId: lmsId,
@@ -4577,11 +4623,20 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                   }
                   collectedChunks.push(slotRes.raw);
                   if (slotRes.raw.length >= HARD_CAP) {
-                    overflowSlotIds.push(slotId);
+                    if (!hasAuthoritativeRosterCount && slotRes.serverTotal === null) {
+                      worksErr = SINGLE_SLOT_CAP_UNVERIFIED_ERR;
+                      break;
+                    }
+                    overflowSlots.push({
+                      slotId,
+                      initialRows: slotRes.raw,
+                      serverTotal: slotRes.serverTotal,
+                    });
                   }
                 }
                 if (!worksErr) {
-                  for (const slotId of overflowSlotIds) {
+                  for (const { slotId, initialRows, serverTotal } of overflowSlots) {
+                    const slotChunks: any[][] = [initialRows];
                     for (const stuId of allStuIds) {
                       const stuSlotRes = await runWorksOnce({
                         classId: lmsId,
@@ -4596,9 +4651,17 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                         worksErr = TRUNCATED_ERR;
                         break;
                       }
+                      slotChunks.push(stuSlotRes.raw);
                       collectedChunks.push(stuSlotRes.raw);
                     }
                     if (worksErr) break;
+                    if (serverTotal !== null) {
+                      const mergedSlot = mergeDedupeWorks(slotChunks);
+                      if (mergedSlot.length < serverTotal) {
+                        worksErr = `[Truncated] Buổi SPCK chỉ đọc được ${mergedSlot.length}/${serverTotal} bản ghi so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`;
+                        break;
+                      }
+                    }
                   }
                 }
               }
@@ -4620,7 +4683,24 @@ export async function fetchSingleLmsClassGqlInAdminSession(
                 }
               }
             }
-            studentWorks = worksErr ? [] : mergeDedupeWorks(collectedChunks);
+            if (worksErr) {
+              studentWorks = [];
+            } else {
+              const mergedAll = mergeDedupeWorks(collectedChunks);
+              if (firstWorks.serverTotal !== null) {
+                if (mergedAll.length < firstWorks.serverTotal) {
+                  worksErr = `[Truncated] Chỉ đọc được ${mergedAll.length}/${firstWorks.serverTotal} bản ghi SPCK so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`;
+                  studentWorks = [];
+                } else {
+                  studentWorks = mergedAll;
+                }
+              } else {
+                studentWorks = mergedAll;
+                if (!hasAuthoritativeRosterCount) {
+                  worksRosterCoverageWarning = ROSTER_COVERAGE_WARNING_MSG;
+                }
+              }
+            }
           }
           worksUsedMinimalSchema = useMinimalWorksOnly;
         }
@@ -4631,6 +4711,7 @@ export async function fetchSingleLmsClassGqlInAdminSession(
           submissionGqlData,
           studentWorks,
           worksUsedMinimalSchema,
+          worksRosterCoverageWarning,
           err: subErr || worksErr || "",
         };
       },
@@ -4668,6 +4749,9 @@ export async function fetchSingleLmsClassGqlInAdminSession(
       submissionGqlData: res.submissionGqlData,
       studentWorks: res.studentWorks,
       worksUsedMinimalSchema: Boolean(res.worksUsedMinimalSchema),
+      ...(res.worksRosterCoverageWarning
+        ? { worksRosterCoverageWarning: redactSecrets(String(res.worksRosterCoverageWarning)) }
+        : {}),
     };
   } finally {
     page.off("request", reqListener);
@@ -4793,6 +4877,7 @@ export async function fetchSingleLmsClassViaAdminApi(
   submissionGqlData: any | null;
   studentWorks: any[];
   worksUsedMinimalSchema?: boolean;
+  worksRosterCoverageWarning?: string;
 }> {
   ensureQueueNotStopped();
   const normCode = String(classCode || "").trim().toUpperCase();
@@ -4868,6 +4953,7 @@ export async function fetchSingleLmsClassViaAdminApi(
     studentIds: spckScope.studentIds,
     sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
     expectedMinStudentCount: spckScope.expectedMinStudentCount,
+    strictSingleSlotCapCheck: true,
   });
   if (worksRes.error || !Array.isArray(worksRes.works)) {
     throw new Error(
@@ -4884,6 +4970,9 @@ export async function fetchSingleLmsClassViaAdminApi(
     submissionGqlData,
     studentWorks: worksRes.works,
     worksUsedMinimalSchema: Boolean(worksRes.usedMinimalSchema),
+    ...(worksRes.rosterCoverageWarning
+      ? { worksRosterCoverageWarning: redactSecrets(worksRes.rosterCoverageWarning) }
+      : {}),
   };
 }
 
@@ -5258,6 +5347,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       subError?: string;
       worksError?: string;
       worksUsedMinimalSchema?: boolean;
+      worksRosterCoverageWarning?: string;
     }
   >();
   const skippedHistoricalClasses = new Set<string>();
@@ -5366,6 +5456,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
       let studentLetters: any[] = [];
       let worksError = "";
       let worksUsedMinimalSchema = false;
+      let worksRosterCoverageWarning = "";
       if (needsWorks) {
         const spckScope = extractSpckScopeFromClassPayload(clsPayload);
         const worksRes = await lmsHttpClient.findAllStudentWorks("ADMIN", item.lmsClassId, {
@@ -5373,6 +5464,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           studentIds: spckScope.studentIds,
           sessionScopeIncomplete: spckScope.sessionScopeIncomplete,
           expectedMinStudentCount: spckScope.expectedMinStudentCount,
+          strictSingleSlotCapCheck: true,
         });
         if (worksRes.error || !Array.isArray(worksRes.works)) {
           worksError =
@@ -5380,6 +5472,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         } else {
           studentWorks = worksRes.works;
           worksUsedMinimalSchema = Boolean(worksRes.usedMinimalSchema);
+          worksRosterCoverageWarning = String(worksRes.rosterCoverageWarning || "").trim();
         }
         const lettersRes = await lmsHttpClient.findStudentLettersByClass("ADMIN", item.lmsClassId);
         studentLetters = lettersRes.letters || [];
@@ -5393,6 +5486,9 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
         ...(subError ? { subError: sanitizeErrorMessage(subError) } : {}),
         ...(worksError ? { worksError: sanitizeErrorMessage(worksError) } : {}),
         ...(worksUsedMinimalSchema ? { worksUsedMinimalSchema: true } : {}),
+        ...(worksRosterCoverageWarning
+          ? { worksRosterCoverageWarning: redactSecrets(worksRosterCoverageWarning) }
+          : {}),
       });
     } catch (clsErr: any) {
       if (isQueueStoppedError(clsErr)) {
@@ -6501,6 +6597,7 @@ export async function scanAdminCenterClasses(options?: {
                   subError?: string;
                   worksError?: string;
                   worksUsedMinimalSchema?: boolean;
+                  worksRosterCoverageWarning?: string;
                 }
               >();
               const skippedHistoricalClasses = new Set<string>();
@@ -6818,11 +6915,29 @@ export async function scanAdminCenterClasses(options?: {
                       let studentLetters: any[] = [];
                       let worksError = "";
                       let worksUsedMinimalSchema = false;
+                      let worksRosterCoverageWarning = "";
                       if (needsWorks) {
                         {
                           const HARD_CAP = 20;
                           const TRUNCATED_ERR =
                             `[Truncated] Phản hồi findAllStudentWorks chạm giới hạn ${HARD_CAP} bản ghi (không thể xác minh đầy đủ).`;
+                          const SINGLE_SLOT_CAP_UNVERIFIED_ERR =
+                            `[Truncated] Buổi SPCK chạm trần cứng ${HARD_CAP} bản ghi nhưng LMS không cung cấp tổng sĩ số/phân trang độc lập, nên không thể chứng minh đã đọc đủ học viên ngoài danh sách.`;
+                          const ROSTER_COVERAGE_WARNING_MSG =
+                            "Lớp vượt mốc 20 sản phẩm và LMS chưa trả tổng sĩ số — chưa thể kiểm chứng bài thiếu mã buổi của học viên ngoài danh sách.";
+                          const extractServerWorksTotal = (payload: any): number | null => {
+                            for (const raw of [
+                              payload?.pagination?.total,
+                              payload?.total,
+                              payload?.totalCount,
+                              payload?.count,
+                            ]) {
+                              if (raw === null || raw === undefined || raw === "") continue;
+                              const n = Number(raw);
+                              if (Number.isInteger(n) && n >= 0) return n;
+                            }
+                            return null;
+                          };
                           let fullWorksSchemaConfirmed = false;
                           let useMinimalWorksOnly = false;
                           const runWorksOnce = async (scopeVars: Record<string, string>) => {
@@ -6835,7 +6950,11 @@ export async function scanAdminCenterClasses(options?: {
                               !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
                             if (!firstBad) {
                               if (!useMinimalWorksOnly) fullWorksSchemaConfirmed = true;
-                              return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+                              return {
+                                raw: wRes.data.findAllStudentWorks.data as any[],
+                                serverTotal: extractServerWorksTotal(wRes.data.findAllStudentWorks),
+                                err: "",
+                              };
                             }
                             if (!useMinimalWorksOnly && !fullWorksSchemaConfirmed && worksMinQ) {
                               wRes = await gql(worksMinQ, scopeVars);
@@ -6844,11 +6963,16 @@ export async function scanAdminCenterClasses(options?: {
                                 !Array.isArray(wRes?.data?.findAllStudentWorks?.data);
                               if (!minBad) {
                                 useMinimalWorksOnly = true;
-                                return { raw: wRes.data.findAllStudentWorks.data as any[], err: "" };
+                                return {
+                                  raw: wRes.data.findAllStudentWorks.data as any[],
+                                  serverTotal: extractServerWorksTotal(wRes.data.findAllStudentWorks),
+                                  err: "",
+                                };
                               }
                             }
                             return {
                               raw: null,
+                              serverTotal: null,
                               err:
                                 (Array.isArray(wRes?.errors) && wRes.errors[0]?.message) ||
                                 "Không đọc được danh sách sản phẩm SPCK (findAllStudentWorks) từ LMS GraphQL.",
@@ -6961,6 +7085,9 @@ export async function scanAdminCenterClasses(options?: {
                             }
                             const spckSlotIds = Array.from(spckSlotIdSet);
 
+                            const hasAuthoritativeRosterCount =
+                              expectedMinStudentCount > 0 &&
+                              allStuIds.length >= expectedMinStudentCount;
                             const collectedChunks: any[][] = [firstWorks.raw];
                             if (allStuIds.length === 0) {
                               worksError = TRUNCATED_ERR;
@@ -6973,7 +7100,11 @@ export async function scanAdminCenterClasses(options?: {
                               worksError = `[Truncated] Danh sách học viên lớp chưa đầy đủ khi vượt trần ${HARD_CAP} bản ghi (phát hiện ${initialUnlisted.length} học viên ngoài danh sách lớp).`;
                             } else {
                               if (spckSlotIds.length > 0) {
-                                const overflowSlotIds: string[] = [];
+                                const overflowSlots: Array<{
+                                  slotId: string;
+                                  initialRows: any[];
+                                  serverTotal: number | null;
+                                }> = [];
                                 for (const slotId of spckSlotIds) {
                                   const slotRes = await runWorksOnce({
                                     classId: lmsId,
@@ -6990,11 +7121,23 @@ export async function scanAdminCenterClasses(options?: {
                                   }
                                   collectedChunks.push(slotRes.raw);
                                   if (slotRes.raw.length >= HARD_CAP) {
-                                    overflowSlotIds.push(slotId);
+                                    if (
+                                      !hasAuthoritativeRosterCount &&
+                                      slotRes.serverTotal === null
+                                    ) {
+                                      worksError = SINGLE_SLOT_CAP_UNVERIFIED_ERR;
+                                      break;
+                                    }
+                                    overflowSlots.push({
+                                      slotId,
+                                      initialRows: slotRes.raw,
+                                      serverTotal: slotRes.serverTotal,
+                                    });
                                   }
                                 }
                                 if (!worksError) {
-                                  for (const slotId of overflowSlotIds) {
+                                  for (const { slotId, initialRows, serverTotal } of overflowSlots) {
+                                    const slotChunks: any[][] = [initialRows];
                                     for (const stuId of allStuIds) {
                                       const stuSlotRes = await runWorksOnce({
                                         classId: lmsId,
@@ -7009,9 +7152,17 @@ export async function scanAdminCenterClasses(options?: {
                                         worksError = TRUNCATED_ERR;
                                         break;
                                       }
+                                      slotChunks.push(stuSlotRes.raw);
                                       collectedChunks.push(stuSlotRes.raw);
                                     }
                                     if (worksError) break;
+                                    if (serverTotal !== null) {
+                                      const mergedSlot = mergeDedupeWorks(slotChunks);
+                                      if (mergedSlot.length < serverTotal) {
+                                        worksError = `[Truncated] Buổi SPCK chỉ đọc được ${mergedSlot.length}/${serverTotal} bản ghi so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`;
+                                        break;
+                                      }
+                                    }
                                   }
                                 }
                               }
@@ -7033,7 +7184,24 @@ export async function scanAdminCenterClasses(options?: {
                                 }
                               }
                             }
-                            studentWorks = worksError ? [] : mergeDedupeWorks(collectedChunks);
+                            if (worksError) {
+                              studentWorks = [];
+                            } else {
+                              const mergedAll = mergeDedupeWorks(collectedChunks);
+                              if (firstWorks.serverTotal !== null) {
+                                if (mergedAll.length < firstWorks.serverTotal) {
+                                  worksError = `[Truncated] Chỉ đọc được ${mergedAll.length}/${firstWorks.serverTotal} bản ghi SPCK so với tổng phân trang LMS (có thể còn học viên ngoài danh sách).`;
+                                  studentWorks = [];
+                                } else {
+                                  studentWorks = mergedAll;
+                                }
+                              } else {
+                                studentWorks = mergedAll;
+                                if (!hasAuthoritativeRosterCount) {
+                                  worksRosterCoverageWarning = ROSTER_COVERAGE_WARNING_MSG;
+                                }
+                              }
+                            }
                           }
                           worksUsedMinimalSchema = useMinimalWorksOnly;
                         }
@@ -7062,6 +7230,7 @@ export async function scanAdminCenterClasses(options?: {
                         studentWorks,
                         studentLetters,
                         worksUsedMinimalSchema,
+                        worksRosterCoverageWarning,
                         err: "",
                         subError,
                         worksError,
@@ -7162,6 +7331,13 @@ export async function scanAdminCenterClasses(options?: {
                     ...(fetched.subError ? { subError: sanitizeErrorMessage(fetched.subError) } : {}),
                     ...(fetched.worksError ? { worksError: sanitizeErrorMessage(fetched.worksError) } : {}),
                     ...(fetched.worksUsedMinimalSchema ? { worksUsedMinimalSchema: true } : {}),
+                    ...(fetched.worksRosterCoverageWarning
+                      ? {
+                          worksRosterCoverageWarning: redactSecrets(
+                            String(fetched.worksRosterCoverageWarning)
+                          ),
+                        }
+                      : {}),
                   });
                 } catch (clsErr: any) {
                   if (String(clsErr?.message || "").includes("QUEUE_STOPPED")) {
@@ -7356,6 +7532,7 @@ export async function scanAdminCenterClasses(options?: {
             studentLetters: per.studentLetters || [],
             worksError: per.worksError,
             spckMediaFieldsUnavailable: Boolean(per.worksUsedMinimalSchema),
+            spckRosterCoverageWarning: per.worksRosterCoverageWarning,
             teachingScheduleEntry: teachingOverview.scheduleByClass.get(meta.classCode) || null,
             teachingCheckRows: teachingOverview.checkRowsByClass.get(meta.classCode) || [],
             teachingDetail: tDetail,

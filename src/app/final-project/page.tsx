@@ -45,6 +45,8 @@ const {
   hasUnresolvedFolderConflict,
   updateSpckRowInList,
   selectSpckRowsForAiGeneration,
+  formatSpckStudentNameWithId,
+  collectConflictingFolderOwnerLabels,
   mergeSpckServerRecordSafely,
   DEFAULT_SPCK_TAGS,
   SESSION14_SPCK_TAGS,
@@ -1805,7 +1807,37 @@ export default function FinalProjectPage() {
       return Boolean(nf && dupFolderMapAi.has(nf));
     });
     if (conflictingFolderAiRows.length > 0) {
-      const conflictNames = conflictingFolderAiRows.map(getRowDisplayName).join(", ");
+      const conflictLabels =
+        typeof collectConflictingFolderOwnerLabels === "function"
+          ? collectConflictingFolderOwnerLabels(
+              conflictingFolderAiRows,
+              rows,
+              students,
+              dupFolderMapAi
+            )
+          : (() => {
+              const nameMap = new Map(
+                (students || []).map((s) => [s.studentId, s.fullName])
+              );
+              const ownerIds = new Set<string>();
+              for (const r of conflictingFolderAiRows) {
+                const nf = normFolderAiLocal(r.folderPath);
+                const list = nf ? dupFolderMapAi.get(nf) : undefined;
+                if (list && list.length > 0) {
+                  for (const id of list) if (id) ownerIds.add(id);
+                } else if (r.assignedStudentId) {
+                  ownerIds.add(r.assignedStudentId);
+                }
+              }
+              return Array.from(ownerIds).map((sid) => {
+                const nm =
+                  nameMap.get(sid) ||
+                  rows.find((r) => r.assignedStudentId === sid)?.folderName ||
+                  "";
+                return nm && nm !== sid ? `${nm} (${sid})` : sid;
+              });
+            })();
+      const conflictNames = conflictLabels.join(", ");
       const bannerText = `Không thể chạy AI nhận xét vì phát hiện nhiều học viên đang trỏ cùng 1 thư mục SPCK (${conflictNames}). Vui lòng tách riêng thư mục cho từng học viên trước khi tiếp tục.`;
       if (!options?.silentBanner) {
         setBannerMessage({ type: "error", text: bannerText });
@@ -2393,7 +2425,26 @@ export default function FinalProjectPage() {
     }
 
     if (duplicateStudentIds.size > 0) {
-      const dupErr = `Phát hiện học viên bị ghép trùng nhiều thư mục (${Array.from(duplicateStudentIds).join(", ")}). Vui lòng xử lý trên Bảng Ghép nối trước khi nộp.`;
+      const dupNameMap = new Map((students || []).map((s) => [s.studentId, s.fullName]));
+      const fmtStudentLabel = (sid: string) =>
+        typeof formatSpckStudentNameWithId === "function"
+          ? formatSpckStudentNameWithId(
+              sid,
+              dupNameMap.get(sid) ||
+                rows.find((r) => r.assignedStudentId === sid)?.folderName
+            )
+          : (() => {
+              const nm =
+                dupNameMap.get(sid) ||
+                rows.find((r) => r.assignedStudentId === sid)?.folderName ||
+                "";
+              return nm && nm !== sid ? `${nm} (${sid})` : sid;
+            })();
+      const dupErr = `Phát hiện học viên bị ghép trùng nhiều thư mục (${Array.from(
+        duplicateStudentIds
+      )
+        .map(fmtStudentLabel)
+        .join(", ")}). Vui lòng xử lý trên Bảng Ghép nối trước khi nộp.`;
       setBannerMessage({
         type: "error",
         text: dupErr,
@@ -2404,7 +2455,7 @@ export default function FinalProjectPage() {
         verifiedItems: [],
         failedItems: normalizedTargetIds.map((id) => ({
           studentId: id,
-          studentName: id,
+          studentName: fmtStudentLabel(id),
           reason: dupErr,
         })),
         skippedItems: [],
@@ -2447,7 +2498,44 @@ export default function FinalProjectPage() {
       return Boolean(nf && dupFolderMapApprove.has(nf));
     });
     if (conflictingApproveIds.length > 0) {
-      const dupFolderErr = `Phát hiện nhiều học viên đang trỏ cùng 1 thư mục SPCK (${conflictingApproveIds.join(", ")}). Vui lòng tách riêng thư mục cho từng học viên trước khi duyệt/nộp.`;
+      const approveNameMap = new Map((students || []).map((s) => [s.studentId, s.fullName]));
+      const fmtApproveLabel = (sid: string) =>
+        typeof formatSpckStudentNameWithId === "function"
+          ? formatSpckStudentNameWithId(
+              sid,
+              approveNameMap.get(sid) ||
+                rows.find((r) => r.assignedStudentId === sid)?.folderName
+            )
+          : (() => {
+              const nm =
+                approveNameMap.get(sid) ||
+                rows.find((r) => r.assignedStudentId === sid)?.folderName ||
+                "";
+              return nm && nm !== sid ? `${nm} (${sid})` : sid;
+            })();
+      const conflictOwnerLabels =
+        typeof collectConflictingFolderOwnerLabels === "function"
+          ? collectConflictingFolderOwnerLabels(
+              conflictingApproveIds,
+              rows,
+              students,
+              dupFolderMapApprove
+            )
+          : (() => {
+              const ownerIds = new Set<string>();
+              for (const sid of conflictingApproveIds) {
+                const r = rows.find((item) => item.assignedStudentId === sid);
+                const nf = r ? normFolderApprove(r.folderPath) : "";
+                const list = nf ? dupFolderMapApprove.get(nf) : undefined;
+                if (list && list.length > 0) {
+                  for (const oid of list) if (oid) ownerIds.add(oid);
+                } else if (sid) {
+                  ownerIds.add(sid);
+                }
+              }
+              return Array.from(ownerIds).map(fmtApproveLabel);
+            })();
+      const dupFolderErr = `Phát hiện nhiều học viên đang trỏ cùng 1 thư mục SPCK (${conflictOwnerLabels.join(", ")}). Vui lòng tách riêng thư mục cho từng học viên trước khi duyệt/nộp.`;
       setBannerMessage({
         type: "error",
         text: dupFolderErr,
@@ -2458,7 +2546,7 @@ export default function FinalProjectPage() {
         verifiedItems: [],
         failedItems: conflictingApproveIds.map((id) => ({
           studentId: id,
-          studentName: id,
+          studentName: fmtApproveLabel(id),
           reason: dupFolderErr,
         })),
         skippedItems: [],

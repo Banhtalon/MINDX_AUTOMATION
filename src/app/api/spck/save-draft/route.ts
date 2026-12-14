@@ -132,11 +132,39 @@ export async function POST(req: Request) {
         expectedVersion
       );
       if (syncRes.conflict) {
+        const conflictReason = syncRes.conflictReason || "STALE_CONFLICT";
+        const conflictIds = Array.isArray(syncRes.conflictingStudentIds)
+          ? syncRes.conflictingStudentIds
+          : [];
+        const conflictNames = Array.isArray(syncRes.conflictingStudentNames)
+          ? syncRes.conflictingStudentNames
+          : [];
+        const formatSyncOwnerLabel = (sid: string, idx: number) => {
+          const fullName = String(conflictNames[idx] || "").trim();
+          return fullName && fullName !== sid ? `${fullName} (${sid})` : sid;
+        };
+        const targetStudentLabel =
+          student.fullName && student.fullName !== studentId
+            ? `${student.fullName} (${studentId})`
+            : studentId;
+        const ownerLabels = conflictIds.map(formatSyncOwnerLabel).join(", ");
+        const errorMessage =
+          conflictReason === "FOLDER_CONFLICT" ||
+          conflictReason === "MULTI_OWNER_FOLDER_CONFLICT"
+            ? `Không thể đồng bộ tài nguyên chung sang Buổi ${sessionNumber} cho ${targetStudentLabel} vì thư mục đang thuộc ${
+                ownerLabels || "học viên khác"
+              } tại Buổi ${sessionNumber}.`
+            : `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên ${targetStudentLabel} đã thay đổi trên phiên khác (version hiện tại: ${syncRes.record.draftVersion}). Vui lòng tải lại trước khi đồng bộ tài nguyên.`;
         return NextResponse.json(
           {
             success: false,
             conflict: true,
-            error: `[Stale Conflict] Bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã thay đổi trên phiên khác. Vui lòng tải lại trước khi đồng bộ tài nguyên.`,
+            conflictReason,
+            ...(conflictIds.length > 0 ? { conflictingStudentIds: conflictIds } : {}),
+            ...(conflictNames.length > 0
+              ? { conflictingStudentNames: conflictNames }
+              : {}),
+            error: errorMessage,
             currentDraftVersion: syncRes.record.draftVersion,
           },
           { status: 409 }
@@ -226,9 +254,11 @@ export async function POST(req: Request) {
       );
     }
 
-    const prevRawFolderPath = String(
-      existingSessionDraft?.localFolderPath || existing?.localFolderPath || ""
-    ).trim();
+    const hasExistingSession = Boolean(existingSessionDraft);
+
+    const prevRawFolderPath = hasExistingSession
+      ? String(existingSessionDraft!.localFolderPath ?? "").trim()
+      : String(existing?.localFolderPath || "").trim();
     const prevCanonicalFolderPath = prevRawFolderPath
       ? canonicalizeSpckFolderPath(prevRawFolderPath)
       : "";
@@ -237,7 +267,9 @@ export async function POST(req: Request) {
     const rawFolderPath =
       body.localFolderPath !== undefined
         ? String(body.localFolderPath || "").trim()
-        : existingSessionDraft?.localFolderPath || existing?.localFolderPath || "";
+        : hasExistingSession
+        ? String(existingSessionDraft!.localFolderPath ?? "").trim()
+        : String(existing?.localFolderPath || "").trim();
     const localFolderPath = rawFolderPath ? canonicalizeSpckFolderPath(rawFolderPath) : "";
     const folderKey = normalizeSpckFolderKey(localFolderPath);
     const folderChanged = Boolean(
@@ -308,13 +340,16 @@ export async function POST(req: Request) {
       ? body.isConfirmedByTeacher
         ? 1
         : 0
-      : existingSessionDraft?.isConfirmedByTeacher ?? existing?.isConfirmedByTeacher ?? 0;
+      : hasExistingSession
+      ? Number(existingSessionDraft!.isConfirmedByTeacher ?? 0)
+      : Number(existing?.isConfirmedByTeacher ?? 0);
 
     const rawTitleInput =
       body.projectTitle !== undefined
         ? String(body.projectTitle || "")
-        : existingSessionDraft?.projectTitle ||
-          existing?.baseProjectTitle ||
+        : hasExistingSession
+        ? existingSessionDraft!.projectTitle || `SPCK ${student.fullName}`
+        : existing?.baseProjectTitle ||
           existing?.projectTitle ||
           `SPCK ${student.fullName}`;
     const baseProjectTitle = sanitizeSpckTitle(
@@ -339,7 +374,9 @@ export async function POST(req: Request) {
 
     const rawFallbackThumb = folderChanged
       ? ""
-      : existingSessionDraft?.thumbnailPath || existing?.thumbnailPath || "";
+      : hasExistingSession
+      ? String(existingSessionDraft!.thumbnailPath || "")
+      : String(existing?.thumbnailPath || "");
     const rawCandidateThumbnailPath =
       body.thumbnailPath !== undefined
         ? String(body.thumbnailPath || "").trim()
@@ -359,35 +396,30 @@ export async function POST(req: Request) {
         ? body.screenshots.map((p: string) => assertPathAllowed(String(p)))
         : folderChanged
         ? []
-        : (
-            existingSessionDraft?.screenshotsJson
-              ? JSON.parse(existingSessionDraft.screenshotsJson)
+        : parseStringArraySafe(
+            hasExistingSession
+              ? existingSessionDraft!.screenshotsJson
               : existing?.screenshotsJson
-              ? JSON.parse(existing.screenshotsJson)
-              : []
-          ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
+          ).filter((p: string) => Boolean(p.trim()) && fs.existsSync(p))
     ).filter((p: string) => !shouldDropFileOnFolderChange(p));
 
     const existingDbScreens: string[] = folderChanged
       ? []
-      : (() => {
-          try {
-            const p = existing?.screenshotsJson ? JSON.parse(existing.screenshotsJson) : [];
-            return Array.isArray(p) ? p : [];
-          } catch {
-            return [];
-          }
-        })();
+      : parseStringArraySafe(
+          hasExistingSession
+            ? existingSessionDraft!.screenshotsJson
+            : existing?.screenshotsJson
+        );
 
     const healedAppShots = resolveValidAppShotResources({
-      localFolderPath: folderChanged
-        ? localFolderPath
-        : localFolderPath || existingSessionDraft?.localFolderPath || existing?.localFolderPath,
+      localFolderPath,
       thumbnailPath: candidateThumbnailPath,
       screenshots: candidateScreenshots,
       fallbackThumbnailPath: folderChanged
         ? ""
-        : existing?.thumbnailPath || existingSessionDraft?.thumbnailPath,
+        : hasExistingSession
+        ? String(existingSessionDraft!.thumbnailPath || "")
+        : String(existing?.thumbnailPath || ""),
       fallbackScreenshots: existingDbScreens,
     });
     const thumbnailPath = healedAppShots.thumbnailPath;
@@ -398,13 +430,11 @@ export async function POST(req: Request) {
         ? body.attachments.map((p: string) => assertPathAllowed(String(p)))
         : folderChanged
         ? []
-        : (
-            existingSessionDraft?.attachmentsJson
-              ? JSON.parse(existingSessionDraft.attachmentsJson)
+        : parseStringArraySafe(
+            hasExistingSession
+              ? existingSessionDraft!.attachmentsJson
               : existing?.attachmentsJson
-              ? JSON.parse(existing.attachmentsJson)
-              : []
-          ).filter((p: unknown) => typeof p === "string" && p.trim() && fs.existsSync(p))
+          ).filter((p: string) => Boolean(p.trim()) && fs.existsSync(p))
     ).filter((p: string) => !shouldDropFileOnFolderChange(p));
 
     const rawYoutubeUrls: string[] = Array.isArray(body.youtubeUrls)
@@ -419,11 +449,9 @@ export async function POST(req: Request) {
           )
       : folderChanged && !keepExistingLinksOnFolderChange
       ? []
-      : existingSessionDraft?.youtubeUrlsJson
-      ? parseStringArraySafe(existingSessionDraft.youtubeUrlsJson)
-      : existing?.youtubeUrlsJson
-      ? parseStringArraySafe(existing.youtubeUrlsJson)
-      : [];
+      : hasExistingSession
+      ? parseStringArraySafe(existingSessionDraft!.youtubeUrlsJson)
+      : parseStringArraySafe(existing?.youtubeUrlsJson);
 
     const rawRelatedLinks: Array<{ name: string; url: string; category?: string }> =
       Array.isArray(body.relatedLinks)
@@ -441,11 +469,9 @@ export async function POST(req: Request) {
             )
         : folderChanged && !keepExistingLinksOnFolderChange
         ? []
-        : existingSessionDraft?.relatedLinksJson
-        ? parseRelatedLinksSafe(existingSessionDraft.relatedLinksJson)
-        : existing?.relatedLinksJson
-        ? parseRelatedLinksSafe(existing.relatedLinksJson)
-        : [];
+        : hasExistingSession
+        ? parseRelatedLinksSafe(existingSessionDraft!.relatedLinksJson)
+        : parseRelatedLinksSafe(existing?.relatedLinksJson);
 
     const limitCheck = validateSpckResourceLimits({
       screenshots: rawScreenshots,
@@ -846,10 +872,26 @@ export async function POST(req: Request) {
           existing.approvedSessionNumber !== sessionNumber
       );
 
-      // P1-R1: If another student currently owns `folderKey` in `spck_uploads` strictly via another
-      // session (e.g. DST owns `both` on S14 while SRC edits its preserved S12), NEVER mirror
-      // `folderKey` back into `spck_uploads(studentId).localFolderPath` (otherwise DST collides on S14!).
-      if (anotherStudentOwnsFolderInSharedViaOtherSession) {
+      // P1-R1 + P1-R2A-UI:
+      // 1. If another student currently owns `folderKey` in `spck_uploads` strictly via another
+      //    session (e.g. DST owns `both` on S14 while SRC edits its preserved S12), NEVER mirror
+      //    `folderKey` back into `spck_uploads(studentId).localFolderPath` (otherwise DST collides on S14!).
+      // 2. If saving an ALREADY-EMPTY initialized session (`!prevRawFolderPath && !localFolderPath`)
+      //    while `existing` (`spck_uploads`) holds another session's folder/media (e.g. S14 `only14`),
+      //    preserve `existing` 100% intact (only bumping `draftSeq`), whether `body.localFolderPath`
+      //    was omitted (`undefined`) OR explicit `""` (real UI `persistRowDraft` payload)!
+      //    Note: `!prevRawFolderPath` preserves B4 explicit folder clearing (`non-empty -> ""`).
+      const isUnchangedEmptySessionWithExistingShared = Boolean(
+        hasExistingSession &&
+          !prevRawFolderPath &&
+          !localFolderPath &&
+          existing?.localFolderPath
+      );
+
+      if (
+        anotherStudentOwnsFolderInSharedViaOtherSession ||
+        isUnchangedEmptySessionWithExistingShared
+      ) {
         if (existing) {
           db.prepare(
             `UPDATE spck_uploads

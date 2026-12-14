@@ -951,6 +951,10 @@ async function main() {
         `    setDecisionEdits,\n` +
         `    dirtySubIds,\n` +
         `    setDirtySubIds,\n` +
+        `    orphanedUnsavedDrafts,\n` +
+        `    orphanedDraftList,\n` +
+        `    handleCopyOrphanedDraft,\n` +
+        `    handleDiscardOrphanedDraft,\n` +
         `    banner,\n` +
         `    setLessonKind,\n` +
         `    setStage,\n` +
@@ -977,6 +981,7 @@ async function main() {
       let mockDownloadAndGradeMode: "error" | "partial" = "error";
       let mockServerRubric: any = null;
       let mockRubricFetchError = false;
+      let mockSubmissionsGetError = false;
       let mockDraft409ForSub2 = false;
       let mockConfirmResult = false;
       let confirmCallCount = 0;
@@ -1065,6 +1070,12 @@ async function main() {
           });
         }
         if (u.includes("/api/homework-grader/submissions") && (!init?.method || init.method === "GET")) {
+          if (mockSubmissionsGetError) {
+            return Response.json(
+              { success: false, error: "Mô phỏng lỗi tải danh sách bài nộp từ máy chủ" },
+              { status: 500 }
+            );
+          }
           return Response.json({
             success: true,
             data: {
@@ -1693,6 +1704,185 @@ async function main() {
           }
         }
 
+        // [R6] Orphaned unsaved manual draft when row disappears from reload response:
+        // Preserves score ("91"), note ("Review pending"), dirty flag & recovery metadata keyed by (scope, submissionId),
+        // NEVER auto-attaches to a different submissionId, updates banner honestly from post-reload state,
+        // supports explicit discard, and never leaks across scope switches!
+        {
+          const origRow2R6 = { ...approvedRows[1] };
+          Object.assign(approvedRows[1], {
+            status: "WAITING_APPROVAL",
+            contentHash: "",
+            parseStatus: "PARSED",
+            teacherOverrideScore: null,
+            feedbackHtml: "<p>AI original</p>",
+          });
+          try {
+            await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3", {
+              preserveUnsavedEdits: false,
+            });
+            pApi = renderPanel();
+            pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId2]: "91" }));
+            pApi.setNoteEdits((prev: any) => ({ ...prev, [subId2]: "Review pending" }));
+            pApi.setDirtySubIds({ [subId2]: true });
+            pApi = renderPanel();
+
+            mockDraft409ForSub2 = true;
+            const r6FailSave = await pApi.saveDraftForSubmission(pApi.submissions[1]);
+            mockDraft409ForSub2 = false;
+            pApi = renderPanel();
+            assert.equal(r6FailSave, null, "[R6] Lưu nháp bị 409 phải trả null");
+
+            // 1. Disappear subId2 from reloaded submissions during handleDownloadAndGradeAi()
+            const removedRow2 = approvedRows.splice(1, 1)[0];
+            assert.equal(removedRow2.submissionId, subId2);
+            try {
+              mockDownloadAndGradeMode = "partial";
+              await pApi.handleDownloadAndGradeAi();
+              pApi = renderPanel();
+
+              assert.equal(pApi.overrideEdits[subId2], "91", "[R6] Điểm '91' của dòng biến mất PHẢI được giữ nguyên!");
+              assert.equal(pApi.noteEdits[subId2], "Review pending", "[R6] Nhận xét 'Review pending' PHẢI được giữ nguyên!");
+              assert.equal(Boolean(pApi.dirtySubIds[subId2]), true, "[R6] dirtySubIds[subId2] PHẢI giữ nguyên true!");
+              assert.equal(pApi.orphanedDraftList.length, 1, "[R6] Phải có đúng 1 bản nháp trong mục Khôi phục riêng!");
+              assert.equal(pApi.orphanedUnsavedDrafts[subId2]?.score, "91");
+              assert.equal(pApi.orphanedUnsavedDrafts[subId2]?.note, "Review pending");
+              assert.equal(pApi.orphanedUnsavedDrafts[subId2]?.fullName, "Trần Ngọc Ánh");
+              assert.equal(pApi.hasAnyUnsavedWork, true);
+              assert.equal(
+                pApi.batchSaveToLmsGuard.ok,
+                false,
+                "[R6] Đẩy hàng loạt lên LMS phải bị chặn khi còn bản nháp mồ côi chưa xử lý!"
+              );
+              assert.match(
+                String(pApi.banner?.text || ""),
+                /Khôi phục riêng/i,
+                "[R6] Banner sau tải lại phải phản ánh trung thực bản nháp đang giữ ở mục Khôi phục riêng!"
+              );
+
+              // Single-row push guard for subId1 MUST NOT be blocked by subId2's orphan
+              const singleGuardSub1 = validateBeforeSaveToLms({
+                submissions: pApi.submissions,
+                singleSubmissionId: subId1,
+                isCheckpointTarget: false,
+                overrideEdits: pApi.overrideEdits,
+                noteEdits: pApi.noteEdits,
+                decisionEdits: pApi.decisionEdits,
+                dirtySubIds: pApi.dirtySubIds,
+                pendingDraftSubIds: {},
+                orphanedDrafts: pApi.orphanedUnsavedDrafts,
+              });
+              assert.equal(singleGuardSub1.ok, true, "[R6] Đẩy lẻ học viên sạch subId1 không được bị chặn bởi orphan của subId2!");
+
+              // 2. If a DIFFERENT submissionId for the SAME student appears, NEVER auto-attach subId2's draft to it!
+              const newSubIdForSameStudent = "SUB_G3_NEW_03";
+              approvedRows.push({
+                ...removedRow2,
+                submissionId: newSubIdForSameStudent,
+                teacherOverrideScore: null as any,
+                feedbackHtml: "<p>Brand new submission</p>",
+              });
+              await pApi.handleRefreshPanelData(false);
+              pApi = renderPanel();
+              assert.equal(
+                pApi.overrideEdits[newSubIdForSameStudent],
+                "",
+                "[R6] TUYỆT ĐỐI không tự gắn điểm '91' của subId2 sang submissionId mới!"
+              );
+              assert.equal(
+                pApi.noteEdits[newSubIdForSameStudent],
+                "Brand new submission",
+                "[R6] TUYỆT ĐỐI không tự gắn nhận xét của subId2 sang submissionId mới!"
+              );
+              assert.equal(pApi.overrideEdits[subId2], "91", "[R6] Orphan subId2 vẫn được giữ nguyên qua lần tải lại tiếp theo!");
+              assert.equal(pApi.orphanedDraftList.length, 1);
+              approvedRows.pop();
+
+              // 3. Explicit discard of orphaned draft: cancel keeps, confirm clears cleanly!
+              mockConfirmResult = false;
+              pApi.handleDiscardOrphanedDraft(subId2);
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 1, "[R6] Hủy confirm bỏ orphan -> phải giữ nguyên!");
+              assert.equal(pApi.overrideEdits[subId2], "91");
+
+              mockConfirmResult = true;
+              pApi.handleDiscardOrphanedDraft(subId2);
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 0, "[R6] Xác nhận bỏ orphan -> phải xóa sạch!");
+              assert.equal(pApi.overrideEdits[subId2], undefined);
+              assert.equal(Boolean(pApi.dirtySubIds[subId2]), false);
+              assert.equal(pApi.batchSaveToLmsGuard.ok, true);
+
+              // 4. Re-create orphan, verify exact subId2 re-attaches cleanly if exact subId2 reappears,
+              //    and verify scope switch NEVER leaks orphan into another session!
+              approvedRows.splice(1, 0, removedRow2);
+              await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3", { preserveUnsavedEdits: false });
+              pApi = renderPanel();
+              pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId2]: "91" }));
+              pApi.setNoteEdits((prev: any) => ({ ...prev, [subId2]: "Review pending" }));
+              pApi.setDirtySubIds({ [subId2]: true });
+              pApi = renderPanel();
+              approvedRows.splice(1, 1);
+              await pApi.handleRefreshPanelData(false);
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 1);
+
+              // Exact subId2 reappears in same scope -> seamlessly re-attaches back into table!
+              approvedRows.splice(1, 0, removedRow2);
+              await pApi.handleRefreshPanelData(false);
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 0, "[R6] Khi đúng subId2 quay lại, bỏ khỏi mục orphan và gắn lại vào bảng!");
+              assert.equal(pApi.overrideEdits[subId2], "91");
+              assert.equal(pApi.noteEdits[subId2], "Review pending");
+              assert.equal(Boolean(pApi.dirtySubIds[subId2]), true);
+
+              // Disappear again, then switch scope (Session 2) -> orphan MUST NOT leak to Session 2!
+              approvedRows.splice(1, 1);
+              await pApi.handleRefreshPanelData(false);
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 1);
+              pApi.setHomeworkSessionNumber(2);
+              pApi.setHomeworkLessonId("L_G3_S2");
+              pApi = renderPanel();
+              await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 2, "L_G3_S2");
+              pApi = renderPanel();
+              assert.equal(pApi.orphanedDraftList.length, 0, "[R6] Đổi buổi/bài TUYỆT ĐỐI không rò rỉ orphan từ buổi trước!");
+              assert.equal(pApi.overrideEdits[subId2], undefined);
+
+              // Switch back to Session 1 and test honest banner when submissions GET returns HTTP 500
+              approvedRows.splice(1, 0, removedRow2);
+              pApi.setHomeworkSessionNumber(1);
+              pApi.setHomeworkLessonId("L_G3");
+              pApi = renderPanel();
+              await pApi.loadPanelData("VT-C4K-G3", "HOMEWORK", 1, 1, "L_G3", { preserveUnsavedEdits: false });
+              pApi = renderPanel();
+              pApi.setOverrideEdits((prev: any) => ({ ...prev, [subId2]: "91" }));
+              pApi.setNoteEdits((prev: any) => ({ ...prev, [subId2]: "Review pending" }));
+              pApi.setDirtySubIds({ [subId2]: true });
+              pApi = renderPanel();
+              mockSubmissionsGetError = true;
+              mockDownloadAndGradeMode = "partial";
+              await pApi.handleDownloadAndGradeAi();
+              mockSubmissionsGetError = false;
+              pApi = renderPanel();
+              assert.equal(
+                /giữ nguyên bản nháp tay/i.test(String(pApi.banner?.text || "")),
+                false,
+                "[R6] Khi tải lại danh sách bài nộp thất bại (HTTP 500), banner không được tuyên bố sai đã kiểm chứng giữ nháp sau tải lại!"
+              );
+            } finally {
+              mockSubmissionsGetError = false;
+              if (!approvedRows.some((r) => r.submissionId === subId2)) {
+                approvedRows.splice(1, 0, removedRow2);
+              }
+            }
+          } finally {
+            mockSubmissionsGetError = false;
+            mockDraft409ForSub2 = false;
+            Object.assign(approvedRows[1], origRow2R6);
+          }
+        }
+
         for (const action of [
           "saveB",
           "verifyB",
@@ -1870,7 +2060,7 @@ async function main() {
         approvedRows[0].feedbackHtml = origFbP14;
       }
     }
-    console.log("  -> PASS [G3 + A5 + P1.4 + B5 + B8] (all 7 reload paths, failed-409 AI guard, confirm discard).");
+    console.log("  -> PASS [G3 + A5 + P1.4 + B5 + B8 + R6] (all 7 reload paths, failed-409 AI guard, orphaned draft recovery, confirm discard).");
 
     // =========================================================================
     // [G5] Contested Confirmed DB Folder Leak Isolation in Demo Sheet AI Scorer
@@ -2590,15 +2780,154 @@ async function main() {
         assert.equal(capR.promptText.includes("MARKER_NESTED_CHILD_Q"), false, "[B3:all] R không nhận child.py của Q");
         assert.equal(capR.imagePartsCount, 0, "[B3:all] R không nhận ảnh từ P/Q");
       }
+
+      // [R5] Fail-closed on SQLite `spck_session_submissions` ownership read failure + bounded retry recovery!
+      {
+        const dbAny: any = getDb();
+        const origPrepare = dbAny.prepare;
+        const ownershipSqlRe =
+          /select\s+studentId,\s*sessionNumber,\s*localFolderPath,\s*isConfirmedByTeacher\s+from\s+spck_session_submissions/i;
+
+        // (1) Persistent SQLITE_BUSY -> retries 3 times then fails closed with 0 AI calls!
+        let busyHits = 0;
+        let aiCallsOnPersistentBusy = 0;
+        let caughtBusyMsg = "";
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (ownershipSqlRe.test(sql)) {
+            busyHits++;
+            throw new Error("SQLITE_BUSY: simulated persistent ownership read failure");
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        try {
+          await generateDemoSheetAiPreScoresForClass({
+            classId: cidNested,
+            studentTabs: [stuP],
+            templateBuffer: csiTplBuf,
+            localClassFolderPath: nestedRoot,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ scorableCriteria }) => {
+              aiCallsOnPersistentBusy++;
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Should never run",
+                })),
+                bgkQuestions: [],
+              };
+            },
+          });
+          assert.fail("[R5] Phải ném lỗi fail-closed khi SQLITE_BUSY kéo dài!");
+        } catch (err: any) {
+          caughtBusyMsg = String(err?.message || "");
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(busyHits, 3, "[R5] SQLITE_BUSY tạm thời phải thử lại giới hạn đúng 3 lần rồi dừng!");
+        assert.equal(aiCallsOnPersistentBusy, 0, "[R5] Khi đọc phân thư mục thất bại, TUYỆT ĐỐI không gọi AI (0 lần)!");
+        assert.match(caughtBusyMsg, /Ownership Read Error|SQLITE_BUSY/i);
+        assert.match(caughtBusyMsg, /thư mục/i);
+
+        // (2) Non-transient SQLite error -> fails closed immediately on attempt 1 (0 AI calls)!
+        let corruptHits = 0;
+        let aiCallsOnCorrupt = 0;
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (ownershipSqlRe.test(sql)) {
+            corruptHits++;
+            throw new Error("SQLITE_CORRUPT: database disk image is malformed");
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        try {
+          await generateDemoSheetAiPreScoresForClass({
+            classId: cidNested,
+            studentTabs: [stuP],
+            templateBuffer: csiTplBuf,
+            localClassFolderPath: nestedRoot,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ scorableCriteria }) => {
+              aiCallsOnCorrupt++;
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Should never run",
+                })),
+                bgkQuestions: [],
+              };
+            },
+          });
+          assert.fail("[R5] Lỗi SQLite không tạm thời phải fail-closed ngay!");
+        } catch (err: any) {
+          assert.match(String(err?.message || ""), /SQLITE_CORRUPT|Ownership Read Error/i);
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(corruptHits, 1, "[R5] Lỗi SQLITE_CORRUPT không tạm thời phải fail-closed ngay lần thử 1!");
+        assert.equal(aiCallsOnCorrupt, 0);
+
+        // (3) Transient SQLITE_BUSY fails once, succeeds on attempt #2 -> cleanly isolates P from Q!
+        let transientHits = 0;
+        let transientCapP: { promptText: string; imagePartsCount: number } | null = null;
+        dbAny.prepare = function (sql: string, ...args: any[]) {
+          if (ownershipSqlRe.test(sql)) {
+            transientHits++;
+            if (transientHits === 1) {
+              throw new Error("SQLITE_BUSY: brief lock on attempt 1");
+            }
+          }
+          return origPrepare.call(this, sql, ...args);
+        };
+        try {
+          await generateDemoSheetAiPreScoresForClass({
+            classId: cidNested,
+            studentTabs: [stuP],
+            templateBuffer: csiTplBuf,
+            localClassFolderPath: nestedRoot,
+            _testRetryOptions: { maxRetries: 1, interStudentDelayMs: 0, recoveryCooldownMs: 0 },
+            _testAiScorerOverride: async ({ promptText, imagePartsCount, scorableCriteria }) => {
+              transientCapP = { promptText, imagePartsCount };
+              return {
+                criteria: scorableCriteria.map((c) => ({
+                  rowNumber: c.rowNumber,
+                  rating: "Tốt" as const,
+                  evidenceNote: "Recovered after retry #2",
+                })),
+                bgkQuestions: ["Hỏi: Luồng chính? -> Đáp án: OK."],
+              };
+            },
+          });
+        } finally {
+          dbAny.prepare = origPrepare;
+        }
+        assert.equal(transientHits, 2, "[R5] SQLITE_BUSY tạm thời lần 1 phải phục hồi sạch ở lần thử 2!");
+        assert.ok(transientCapP, "[R5] Sau khi phục hồi ở lần thử 2, P phải được chấm bình thường!");
+        assert.equal(
+          (transientCapP as any).promptText.includes("MARKER_NESTED_PARENT_P"),
+          true,
+          "[R5] Sau phục hồi retry #2, P vẫn nhận đúng parent.py"
+        );
+        assert.equal(
+          (transientCapP as any).promptText.includes("MARKER_NESTED_CHILD_Q"),
+          false,
+          "[R5] Sau phục hồi retry #2, P TUYỆT ĐỐI không rò rỉ child.py của Q!"
+        );
+        assert.equal(
+          (transientCapP as any).imagePartsCount,
+          1,
+          "[R5] Sau phục hồi retry #2, P chỉ có đúng 1 ảnh của P!"
+        );
+      }
     }
-    console.log("  -> PASS [G5 + A7 + P1.3 + B3] (G5-A..B, A7-A..C, P1-F4, P1.3 nested symmetry, B3 session-aware isolation).");
+    console.log("  -> PASS [G5 + A7 + P1.3 + B3 + R5] (G5-A..B, A7-A..C, P1-F4, P1.3 nested symmetry, B3 session-aware isolation, R5 fail-closed DB read).");
 
     assert.equal(
       unhandledRejections.length,
       0,
       `Phát hiện ${unhandledRejections.length} unhandledRejection!`
     );
-    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.26 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8)!");
+    console.log("\n✅ PASS TOÀN BỘ BỘ KIỂM THỬ v3.9.27 (G1, G3, G5, A5, A7, P1.3, P1.4, B3, B5, B8, R5, R6)!");
   } finally {
     (SubmissionDownloader as any).downloadViaPresignedUrl = origDownloadViaPresignedUrl;
     process.off("unhandledRejection", onUnhandled);

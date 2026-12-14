@@ -94,6 +94,7 @@ export interface AdminSpckAuditSummary {
   dataUnavailable?: boolean;
   dataUnavailableReason?: string;
   mediaFieldsUnavailable?: boolean;
+  rosterCoverageWarning?: string;
   slots: {
     "12": AdminSpckSlotAuditItem;
     "13": AdminSpckSlotAuditItem;

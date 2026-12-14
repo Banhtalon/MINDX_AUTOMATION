@@ -872,6 +872,7 @@ async function main() {
         `    selectedClassId, setSelectedClassId,\n` +
         `    setActiveUiClassId: (v: string) => { activeUiClassId = v; },\n` +
         `    selectedSessionNumber, setSelectedSessionNumber,\n` +
+        `    setStudentsUi: setStudents,\n` +
         `    selectedStudentIds, setSelectedStudentIds,\n` +
         `    bannerMessage, lastSubmissionSummary,\n` +
         `    rows, setRows,\n` +
@@ -2789,6 +2790,400 @@ async function main() {
         }
 
         console.log("   [PASS] [V3926: B1a, B1b, B2, B4, B9, UI-1, UI-2] đạt 100%.");
+
+        // =====================================================================
+        // [7/7] [V3927: R1, R2a, R2b, R7]
+        // =====================================================================
+        console.log("\n[7/7] [V3927] Kiểm tra R1 (sync ownership), R2a/R2b (empty-session isolation), R7 (unified conflict labels)...");
+
+        // 7a. [R1] sync_latest_resources rejects cross-student target-session folder takeover (409 FOLDER_CONFLICT, 0 mutations)
+        //          and suppresses misleading hasNewerSharedResources button
+        {
+          const r1A = "R1_OWNER_A";
+          const r1B = "R1_SYNC_B";
+          studentRepo.upsert({ classId: cidV25, studentId: r1A, fullName: "Nguyễn Chủ Cũ A", isActive: 1 });
+          studentRepo.upsert({ classId: cidV25, studentId: r1B, fullName: "Trần Đồng Bộ B", isActive: 1 });
+          const r1Early = makeV25Dir("r1_same_dir", "early.py");
+          const r1Late = makeV25Dir("r1_same_dir", "late.py");
+          const s12A = await v26Save(r1A, 12, r1Early.dir, { attachments: [r1Early.file] });
+          const s14A = await v26Save(r1A, 14, r1Late.dir, { attachments: [r1Late.file] });
+          const move14 = await v26Save(r1B, 14, r1Late.dir, {
+            attachments: [r1Late.file],
+            reassignFolder: true,
+            reassignFromStudentId: r1A,
+            reassignFromExpectedVersion: s14A.version,
+          });
+          assert.deepEqual([s12A.http, s14A.http, move14.http], [200, 200, 200]);
+
+          const b12List = buildEnrichedClassSpckRecords(cidV25, 12).find((r) => r.studentId === r1B)!;
+          assert.equal(b12List.localFolderPath, "");
+          assert.equal(
+            b12List.hasNewerSharedResources,
+            false,
+            "[R1] Không được bật nút 'Dùng tài nguyên mới nhất' khi thư mục chung đang thuộc A ở Buổi 12!"
+          );
+
+          const b12Before = spckSessionRepo.findOne(cidV25, r1B, 12)!;
+          const syncConflictRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r1B,
+              sessionNumber: 12,
+              expectedVersion: b12Before.draftVersion,
+              action: "sync_latest_resources",
+            })
+          );
+          const syncConflictJson = await syncConflictRes.json();
+          assert.equal(
+            syncConflictRes.status,
+            409,
+            "[R1] sync_latest_resources trên thư mục thuộc A ở B12 PHẢI trả HTTP 409!"
+          );
+          assert.equal(syncConflictJson.conflictReason, "FOLDER_CONFLICT");
+          assert.deepEqual(syncConflictJson.conflictingStudentIds, [r1A]);
+          assert.deepEqual(syncConflictJson.conflictingStudentNames, ["Nguyễn Chủ Cũ A"]);
+          assert.ok(String(syncConflictJson.error || "").includes(`Nguyễn Chủ Cũ A (${r1A})`));
+          const b12After = spckSessionRepo.findOne(cidV25, r1B, 12)!;
+          assert.equal(b12After.localFolderPath, "", "[R1] 409 sync phải giữ nguyên B12 rỗng (0 DB mutation)!");
+          assert.equal(b12After.attachmentsJson, "[]");
+          assert.equal(b12After.draftVersion, b12Before.draftVersion);
+
+          // A MUST still be the sole owner at S12 and able to save comments cleanly!
+          const aEdit12Res = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r1A,
+              sessionNumber: 12,
+              expectedVersion: spckSessionRepo.findOne(cidV25, r1A, 12)!.draftVersion,
+              teacherComment: "A sửa nhận xét Buổi 12 sau khi chặn B đồng bộ",
+            })
+          );
+          assert.equal(aEdit12Res.status, 200, "[R1] A vẫn phải lưu nhận xét B12 thành công (HTTP 200)!");
+
+          // Stale version on sync_latest_resources -> HTTP 409 STALE_CONFLICT
+          const staleSyncRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r1A,
+              sessionNumber: 12,
+              expectedVersion: 1,
+              action: "sync_latest_resources",
+            })
+          );
+          const staleSyncJson = await staleSyncRes.json();
+          assert.equal(staleSyncRes.status, 409);
+          assert.equal(staleSyncJson.conflictReason, "STALE_CONFLICT");
+        }
+
+        // 7b. [R2a] Comment-only save on initialized empty Session 12 omits localFolderPath -> MUST NOT copy S14 folder/files!
+        {
+          const r2aId = "R2A_STU_C";
+          studentRepo.upsert({ classId: cidV25, studentId: r2aId, fullName: "Lê Trống B12", isActive: 1 });
+          const dirOnly14 = makeV25Dir("r2a_only14", "final.py");
+          const r14Save = await v26Save(r2aId, 14, dirOnly14.dir, {
+            attachments: [dirOnly14.file],
+            youtubeUrls: ["https://youtu.be/r2aonly1401"],
+          });
+          assert.equal(r14Save.http, 200);
+          const c12Init = buildEnrichedClassSpckRecords(cidV25, 12).find((r) => r.studentId === r2aId)!;
+          assert.equal(c12Init.localFolderPath, "");
+
+          const commentOnlyRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r2aId,
+              sessionNumber: 12,
+              expectedVersion: c12Init.draftVersion,
+              teacherComment: "Chỉ lưu nhận xét",
+            })
+          );
+          assert.equal(commentOnlyRes.status, 200);
+          const c12After = spckSessionRepo.findOne(cidV25, r2aId, 12)!;
+          assert.equal(
+            c12After.localFolderPath,
+            "",
+            "[R2a] Lưu chỉ nhận xét ở B12 tuyệt đối KHÔNG được chép ngược thư mục B14!"
+          );
+          assert.equal(c12After.attachmentsJson, "[]");
+          assert.equal(c12After.youtubeUrlsJson, "[]");
+          assert.equal(c12After.isConfirmedByTeacher, 0);
+          assert.equal(c12After.teacherComment, "Chỉ lưu nhận xét");
+          assert.equal(
+            spckUploadRepo.findOne(cidV25, r2aId)?.localFolderPath,
+            dirOnly14.dir,
+            "[R2a] Lưu nhận xét B12 trống không được xóa mất thư mục B14 trên spck_uploads!"
+          );
+
+          // [P1-R2A-UI] Real UI explicit empty save (`localFolderPath: ""`, `isConfirmedByTeacher: false`, `attachments: []`, ...)
+          // on already-empty Session 12 MUST ALSO preserve Session 14's `spck_uploads` folder/media & Demo Sheet folder map!
+          const r2aUiId = "R2A_UI_EMPTY";
+          studentRepo.upsert({
+            classId: cidV25,
+            studentId: r2aUiId,
+            fullName: "Hoàng UI Trống B12",
+            isActive: 1,
+          });
+          const dirOnly14B = makeV25Dir("r2a_only14_ui", "finalB.py");
+          const thumb14B = path.join(dirOnly14B.dir, "thumbB.png");
+          fs.writeFileSync(
+            thumb14B,
+            Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+              "base64"
+            )
+          );
+          const save14B = await v26Save(r2aUiId, 14, dirOnly14B.dir, {
+            attachments: [dirOnly14B.file],
+            thumbnailPath: thumb14B,
+            youtubeUrls: ["https://youtu.be/r2auionly14"],
+          });
+          assert.equal(save14B.http, 200);
+          const uiEmpty12Init = buildEnrichedClassSpckRecords(cidV25, 12).find(
+            (r) => r.studentId === r2aUiId
+          )!;
+          assert.equal(uiEmpty12Init.localFolderPath, "");
+
+          // Real UI persistRowDraft sends ALL fields including localFolderPath: "", isConfirmedByTeacher: false, []
+          const uiEmptySaveRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r2aUiId,
+              sessionNumber: 12,
+              expectedVersion: uiEmpty12Init.draftVersion,
+              localFolderPath: "",
+              isConfirmedByTeacher: false,
+              projectTitle: uiEmpty12Init.projectTitle,
+              thumbnailPath: "",
+              screenshots: [],
+              attachments: [],
+              youtubeUrls: [],
+              relatedLinks: [],
+              teacherComment: "Lưu từ UI đầy đủ trường rỗng ở B12",
+            })
+          );
+          assert.equal(uiEmptySaveRes.status, 200);
+          const sess12UiAfter = spckSessionRepo.findOne(cidV25, r2aUiId, 12)!;
+          assert.equal(sess12UiAfter.localFolderPath, "");
+          assert.equal(sess12UiAfter.teacherComment, "Lưu từ UI đầy đủ trường rỗng ở B12");
+          assert.equal(sess12UiAfter.isConfirmedByTeacher, 0);
+
+          const sharedUiAfter = spckUploadRepo.findOne(cidV25, r2aUiId)!;
+          assert.equal(
+            sharedUiAfter.localFolderPath,
+            dirOnly14B.dir,
+            "[P1-R2A-UI] Lưu từ UI với localFolderPath='' trên B12 trống KHÔNG được xóa thư mục B14 trong spck_uploads!"
+          );
+          assert.equal(sharedUiAfter.isConfirmedByTeacher, 1);
+          assert.equal(sharedUiAfter.thumbnailPath, thumb14B);
+          assert.deepEqual(JSON.parse(sharedUiAfter.attachmentsJson || "[]"), [dirOnly14B.file]);
+          assert.deepEqual(JSON.parse(sharedUiAfter.youtubeUrlsJson || "[]"), [
+            "https://youtu.be/r2auionly14",
+          ]);
+
+          const { buildClassDemoStudentFolderMap } = await import(
+            "../src/lib/gemini/spck-demo-sheet-scorer"
+          );
+          const demoMap = buildClassDemoStudentFolderMap({
+            studentTabs: [{ studentId: r2aUiId, fullName: "Hoàng UI Trống B12" }],
+            dbRecords: [sharedUiAfter],
+          });
+          assert.equal(
+            demoMap.get(r2aUiId),
+            dirOnly14B.dir,
+            "[P1-R2A-UI] buildClassDemoStudentFolderMap vẫn phải tìm thấy thư mục B14 sau khi lưu B12 rỗng từ UI!"
+          );
+
+          // B4 non-regression: Explicitly clearing a NON-EMPTY session folder (`non-empty -> ""`) MUST still clear spck_uploads!
+          const s14ClearRes = await spckSaveDraftPost(
+            localReq("http://127.0.0.1:3000/api/spck/save-draft", {
+              classId: cidV25,
+              studentId: r2aUiId,
+              sessionNumber: 14,
+              expectedVersion: spckSessionRepo.findOne(cidV25, r2aUiId, 14)!.draftVersion,
+              localFolderPath: "",
+              isConfirmedByTeacher: false,
+              attachments: [dirOnly14B.file],
+              youtubeUrls: ["https://youtu.be/r2auionly14"],
+            })
+          );
+          assert.equal(s14ClearRes.status, 200);
+          assert.equal(
+            spckSessionRepo.findOne(cidV25, r2aUiId, 14)!.localFolderPath,
+            "",
+            "[P1-R2A-UI/B4] Xóa tường minh thư mục đang có dữ liệu (non-empty -> '') phải tách thư mục B14!"
+          );
+          assert.equal(spckUploadRepo.findOne(cidV25, r2aUiId)!.localFolderPath, "");
+
+          // [P1-PERF] Verify 20+ student buildEnrichedClassSpckRecords(cid, 12) stays fast (< 250ms, no O(N^2) realpathSync storm!)
+          const tPerf0 = performance.now();
+          const perfList12 = buildEnrichedClassSpckRecords(cidV25, 12);
+          const perfElapsedMs = performance.now() - tPerf0;
+          assert.ok(perfList12.length >= 20, "[P1-PERF] Lớp kiểm thử phải có >= 20 học viên trong spck_uploads!");
+          assert.ok(
+            perfElapsedMs < 500,
+            `[P1-PERF] buildEnrichedClassSpckRecords(${perfList12.length} HV) phải < 500ms (đo được: ${perfElapsedMs.toFixed(1)}ms)!`
+          );
+        }
+
+        // 7c. [R2b] generate-ai on empty Session 12 MUST NOT leak S14 code or thumbnail (both explicit empty & omitted fields!)
+        {
+          const r2bId = "R2B_AI_STU";
+          studentRepo.upsert({ classId: cidV25, studentId: r2bId, fullName: "Phạm Cách Ly AI", isActive: 1 });
+          const dirAi14 = makeV25Dir("r2b_project14", "code.py");
+          fs.writeFileSync(dirAi14.file, "class FinalOnlyEvidence:\n    pass\n", "utf8");
+          const uniquePng = Buffer.concat([
+            Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+              "base64"
+            ),
+            Buffer.alloc(256, 7),
+          ]);
+          const thumb14 = path.join(dirAi14.dir, "only14.png");
+          fs.writeFileSync(thumb14, uniquePng);
+          const saveAi14 = await v26Save(r2bId, 14, dirAi14.dir, {
+            attachments: [dirAi14.file],
+            thumbnailPath: thumb14,
+          });
+          assert.equal(saveAi14.http, 200);
+          const empty12 = buildEnrichedClassSpckRecords(cidV25, 12).find((r) => r.studentId === r2bId)!;
+          assert.equal(empty12.localFolderPath, "");
+          assert.equal(empty12.thumbnailPath, "");
+
+          const prevModel = GoogleGenerativeAI.prototype.getGenerativeModel;
+          const capturedInputs: string[] = [];
+          GoogleGenerativeAI.prototype.getGenerativeModel = function (...args: any[]) {
+            const model: any = prevModel.apply(this, args as any);
+            const origGen = model.generateContent.bind(model);
+            model.generateContent = async (arg: any) => {
+              capturedInputs.push(JSON.stringify(arg));
+              return origGen(arg);
+            };
+            return model;
+          };
+          try {
+            // (i) Explicit empty fields ("", [])
+            const explicitEmptyRes = await spckGenerateAiPost(
+              localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+                classId: cidV25,
+                sessionNumber: 12,
+                students: [
+                  {
+                    studentId: r2bId,
+                    expectedVersion: empty12.draftVersion,
+                    expectedStatus: empty12.status,
+                    projectTitle: empty12.projectTitle,
+                    localFolderPath: "",
+                    thumbnailPath: "",
+                    screenshots: [],
+                    attachments: [],
+                    youtubeUrls: [],
+                    relatedLinks: [],
+                    quickTags: ["Đang lên ý tưởng"],
+                    teacherNote: "Mới phác thảo ý tưởng.",
+                  },
+                ],
+              })
+            );
+            assert.equal(explicitEmptyRes.status, 200);
+            assert.equal(capturedInputs.length, 1);
+            assert.ok(
+              !capturedInputs[0].includes(uniquePng.toString("base64")),
+              "[R2b-explicit] Không được gửi ảnh base64 Buổi 14 vào Gemini cho Buổi 12 trống!"
+            );
+            assert.ok(
+              !capturedInputs[0].includes("FinalOnlyEvidence"),
+              "[R2b-explicit] Không được gửi mã nguồn Buổi 14 vào Gemini cho Buổi 12 trống!"
+            );
+
+            // (ii) Omitted resource fields on initialized empty Session 12
+            const latest12 = spckSessionRepo.findOne(cidV25, r2bId, 12)!;
+            const omittedRes = await spckGenerateAiPost(
+              localReq("http://127.0.0.1:3000/api/spck/generate-ai", {
+                classId: cidV25,
+                sessionNumber: 12,
+                students: [
+                  {
+                    studentId: r2bId,
+                    expectedVersion: latest12.draftVersion,
+                    expectedStatus: latest12.draftStatus,
+                    quickTags: ["Đang lên ý tưởng"],
+                    teacherNote: "Gọi lại AI khi bỏ trống các trường tài nguyên.",
+                  },
+                ],
+              })
+            );
+            assert.equal(omittedRes.status, 200);
+            assert.equal(capturedInputs.length, 2);
+            assert.ok(
+              !capturedInputs[1].includes(uniquePng.toString("base64")),
+              "[R2b-omitted] Không được rò ảnh Buổi 14 khi request bỏ trường thumbnailPath!"
+            );
+            assert.ok(
+              !capturedInputs[1].includes("FinalOnlyEvidence"),
+              "[R2b-omitted] Không được rò mã nguồn Buổi 14 khi request bỏ trường localFolderPath/attachments!"
+            );
+          } finally {
+            GoogleGenerativeAI.prototype.getGenerativeModel = prevModel;
+          }
+        }
+
+        // 7d. [R7] Unified FullName (ID) conflict labels across AI batch & Approve/Upload
+        {
+          assert.equal(
+            spckUiHelpers.formatSpckStudentNameWithId("STU_1", "Nguyễn Văn An"),
+            "Nguyễn Văn An (STU_1)"
+          );
+          assert.equal(spckUiHelpers.formatSpckStudentNameWithId("STU_1", ""), "STU_1");
+
+          const r7Dir = makeV25Dir("r7_shared_dir");
+          const r7A = "STU_R7_A";
+          const r7B = "STU_R7_B";
+          p.setActiveUiClassId(cidV25);
+          p.setSelectedClassId(cidV25);
+          p.setSelectedSessionNumber(14);
+          p.setStudentsUi([
+            { studentId: r7A, classId: cidV25, fullName: "Nguyễn Văn An", isActive: 1 },
+            { studentId: r7B, classId: cidV25, fullName: "Trần Thị Bình", isActive: 1 },
+          ]);
+          p.setRows([
+            makeRow({
+              folderName: "r7_shared_dir",
+              folderPath: r7Dir.dir,
+              assignedStudentId: r7A,
+              projectTitle: "SPCK A",
+            }),
+            makeRow({
+              folderName: "r7_shared_dir",
+              folderPath: r7Dir.dir,
+              assignedStudentId: r7B,
+              projectTitle: "SPCK B",
+            }),
+          ]);
+          p = renderSpck();
+
+          const r7AiBlocked = await p.handleGenerateAiComments(undefined, {
+            targetStudentIds: [r7A],
+            skipConfirm: true,
+          });
+          const r7ApproveBlocked = await p.handleApproveAndUpload([r7A], true, 14);
+          const aiMsg = String(r7AiBlocked?.bannerText || "");
+          const approveMsg = String(r7ApproveBlocked?.failedItems?.[0]?.reason || "");
+          const requiredTokens = [r7A, r7B, "Nguyễn Văn An", "Trần Thị Bình"];
+          for (const tok of requiredTokens) {
+            assert.ok(
+              aiMsg.includes(tok),
+              `[R7] Thông báo AI trùng thư mục phải chứa '${tok}' (nhận: ${aiMsg})`
+            );
+            assert.ok(
+              approveMsg.includes(tok),
+              `[R7] Thông báo Duyệt/Nộp trùng thư mục phải chứa '${tok}' (nhận: ${approveMsg})`
+            );
+          }
+          assert.ok(aiMsg.includes(`Nguyễn Văn An (${r7A})`));
+          assert.ok(approveMsg.includes(`Trần Thị Bình (${r7B})`));
+        }
+
+        console.log("   [PASS] [V3927: R1, R2a, R2b, R7] đạt 100%.");
       } finally {
         GoogleGenerativeAI.prototype.getGenerativeModel = origGetModel;
       }

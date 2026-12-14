@@ -2679,19 +2679,362 @@ async function main() {
     console.log("  -> PASS [B7-V3926]");
 
     // =========================================================================
+    // [R3-V3927] Audit v3.9.26 R3 Option 2 across ALL 3 read paths:
+    //   - R3a (`sameSlot`): 6 active + 14 soft-deleted + #21 unlisted all in S14 -> fail-closed
+    //   - R3c (`allActive`): 20 listed + #21 unlisted all active in S14 -> fail-closed
+    //   - C2 (`splitSlots`): 6 active S14 + 14 soft-deleted S12 + #21 unlisted valid S14 -> fail-closed
+    //   - R3b (`missingId`) + real 7-student class (`VT-C4K-GI34`-shaped): every single slot < 20 ->
+    //     remains usable with `rosterCoverageWarning` across all 3 paths (0 false dataUnavailable),
+    //     while authoritative `numberOfStudents` suppresses warning & allows verified 20-cap slot!
+    // =========================================================================
+    console.log("\n[R3-V3927] Kiểm tra R3a (sameSlot), R3c (allActive), C2 (splitSlots) fail-closed & R3b (Option 2 warning badge) trên cả 3 đường đọc...");
+    {
+      const all7R3 = makeStudents("R3S", 7);
+      const only6R3 = all7R3.slice(0, 6);
+
+      // 1) R3a (`sameSlot`), R3c (`allActive`), C2 (`splitSlots`) -> MUST fail closed on ALL 3 read paths!
+      for (const variant of ["sameSlot", "allActive", "splitSlots"] as const) {
+        const isAllActive = variant === "allActive";
+        const code =
+          variant === "sameSlot"
+            ? "VT-C4K-R3A27"
+            : variant === "allActive"
+            ? "VT-C4K-R3C27"
+            : "VT-C4K-C227";
+        const lmsId = `lms_v3927_${variant}`;
+        const everyone = isAllActive ? makeStudents("R3E", 21) : all7R3;
+        const listed = everyone.slice(0, -1);
+        const cls: any = buildClassPayload({
+          lmsClassId: lmsId,
+          classCode: code,
+          students: listed,
+          occurredCount: 14,
+        });
+        delete cls.numberOfStudents;
+
+        const visible = buildWorksForSessions({
+          lmsClassId: lmsId,
+          students: listed,
+          sessions: [14],
+        });
+        const oldDeleted: MockWork[] = Array.from({ length: 20 - listed.length }, (_, i) => ({
+          ...visible[i % listed.length],
+          id: `${variant}_old_${i}`,
+          isDeleted: "true",
+          status: "DELETED",
+          classSessionId: `${lmsId}_slot_${variant === "sameSlot" ? 14 : 12}`,
+          classSessionNumber: variant === "sameSlot" ? 14 : 12,
+        }));
+        const unlistedWork = buildWorksForSessions({
+          lmsClassId: lmsId,
+          students: everyone.slice(-1),
+          sessions: [14],
+        })[0];
+        unlistedWork.id = `${variant}_not_in_roster`;
+        const all21Works = [...visible, ...oldDeleted, unlistedWork];
+        assert.strictEqual(all21Works.length, 21);
+
+        state.classesById.set(lmsId, cls);
+        state.worksByClassId.set(lmsId, all21Works);
+        state.worksModeByClassId.set(lmsId, "ok");
+
+        // Path 1a (Node single): rejects with [Truncated]
+        await assert.rejects(
+          fetchSingleLmsClassViaAdminApi(code, { lmsClassId: lmsId }),
+          /Truncated|chưa đầy đủ/i,
+          `[R3-V3927 ${variant} Node single] Must reject fail-closed!`
+        );
+
+        // Path 1b (Node scan): dataUnavailable=true, totalMissingUploads=0
+        resetAdminScanProgressForTest();
+        const nodeScan = await scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: code,
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        });
+        assert.strictEqual(nodeScan.success, false, `[R3-V3927 ${variant} Node scan] success must be false`);
+        const nodeRow = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === code
+        )!;
+        assert.strictEqual(nodeRow.spckAudit.dataUnavailable, true, `[R3-V3927 ${variant} Node] dataUnavailable must be true`);
+        assert.strictEqual(nodeRow.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(nodeRow.spckAudit.rosterCoverageWarning, undefined);
+
+        // Path 2 (Single-class Playwright VM): rejects with [Truncated]
+        LmsHelpers.openClassDrawer = async () => {};
+        LmsHelpers.switchDrawerTab = async () => {};
+        try {
+          await assert.rejects(
+            fetchSingleLmsClassGqlInAdminSession(mockVmPage, code, { lmsClassId: lmsId }),
+            /Truncated|chưa đầy đủ/i,
+            `[R3-V3927 ${variant} Single Web] Must reject fail-closed!`
+          );
+        } finally {
+          LmsHelpers.openClassDrawer = origOpenDrawer;
+          LmsHelpers.switchDrawerTab = origSwitchTab;
+        }
+
+        // Path 3 (Multi-class Playwright VM batch): fresh class -> dataUnavailable=true, totalMissingUploads=0
+        const pwCode = `${code}P`;
+        const pwId = `${lmsId}_pw`;
+        const pwCls: any = buildClassPayload({
+          lmsClassId: pwId,
+          classCode: pwCode,
+          students: listed,
+          occurredCount: 14,
+        });
+        delete pwCls.numberOfStudents;
+        state.classesById.set(pwId, pwCls);
+        state.worksByClassId.set(
+          pwId,
+          all21Works.map((w) => ({
+            ...w,
+            classId: pwId,
+            classSessionId: String(w.classSessionId || "").replace(lmsId, pwId),
+          }))
+        );
+        state.worksModeByClassId.set(pwId, "ok");
+
+        resetAdminScanProgressForTest();
+        const pwScan = await runViaPlaywrightMulti(() =>
+          scanAdminCenterClasses({
+            scope: "SINGLE_CLASS",
+            classCode: pwCode,
+            includeMakeup: false,
+            teachingDeps: teachingDeps as any,
+          })
+        );
+        assert.strictEqual(pwScan.success, false, `[R3-V3927 ${variant} Batch Web] success must be false`);
+        const pwRow = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+          (c) => c.classCode === pwCode
+        )!;
+        assert.strictEqual(pwRow.spckAudit.dataUnavailable, true, `[R3-V3927 ${variant} Batch Web] dataUnavailable must be true`);
+        assert.strictEqual(pwRow.spckAudit.totalMissingUploads, 0);
+        assert.strictEqual(pwRow.spckAudit.rosterCoverageWarning, undefined);
+      }
+
+      // 2) R3b Option 2 — real 7-student class (`VT-C4K-GI34` shape: 7x3 = 21 works, 7/slot < 20, no numberOfStudents)
+      //    MUST stay usable (21/21, 0 missing uploads) AND emit `rosterCoverageWarning` across ALL 3 paths!
+      const clsGi34Like: any = buildClassPayload({
+        lmsClassId: "lms_v3927_gi34_opt2",
+        classCode: "VT-C4K-GI34OPT2",
+        students: all7R3,
+        occurredCount: 14,
+      });
+      delete clsGi34Like.numberOfStudents;
+      const worksGi34Like = buildWorksForSessions({
+        lmsClassId: clsGi34Like.id,
+        students: all7R3,
+        sessions: [12, 13, 14],
+      });
+      state.classesById.set(clsGi34Like.id, clsGi34Like);
+      state.worksByClassId.set(clsGi34Like.id, worksGi34Like);
+      state.worksModeByClassId.set(clsGi34Like.id, "ok");
+
+      const gi34NodeSingle = await fetchSingleLmsClassViaAdminApi("VT-C4K-GI34OPT2", {
+        lmsClassId: clsGi34Like.id,
+      });
+      assert.strictEqual(gi34NodeSingle.studentWorks.length, 21, "[R3b GI34 Node single] Must read 21/21");
+      assert.match(
+        gi34NodeSingle.worksRosterCoverageWarning || "",
+        /vượt mốc 20|tổng sĩ số/i,
+        "[R3b GI34 Node single] Must emit rosterCoverageWarning"
+      );
+
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const gi34WebSingle = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-GI34OPT2",
+          { lmsClassId: clsGi34Like.id }
+        );
+        assert.strictEqual(gi34WebSingle.studentWorks.length, 21, "[R3b GI34 Single Web] Must read 21/21");
+        assert.match(
+          gi34WebSingle.worksRosterCoverageWarning || "",
+          /vượt mốc 20|tổng sĩ số/i,
+          "[R3b GI34 Single Web] Must emit rosterCoverageWarning"
+        );
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+
+      resetAdminScanProgressForTest();
+      const gi34NodeScan = await scanAdminCenterClasses({
+        scope: "SINGLE_CLASS",
+        classCode: "VT-C4K-GI34OPT2",
+        includeMakeup: false,
+        teachingDeps: teachingDeps as any,
+      });
+      assert.strictEqual(gi34NodeScan.success, true, "[R3b GI34 Node scan] Must succeed");
+      const rowGi34Node = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-GI34OPT2"
+      )!;
+      assert.strictEqual(rowGi34Node.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowGi34Node.spckAudit.slots["14"].uploadedCount, 7);
+      assert.strictEqual(rowGi34Node.spckAudit.totalMissingUploads, 0);
+      assert.match(
+        rowGi34Node.spckAudit.rosterCoverageWarning || "",
+        /vượt mốc 20|tổng sĩ số/i,
+        "[R3b GI34 Node scan] Must persist rosterCoverageWarning in spckAudit"
+      );
+
+      // Batch Web path on fresh GI34-like class
+      const clsGi34Pw: any = buildClassPayload({
+        lmsClassId: "lms_v3927_gi34_opt2_pw",
+        classCode: "VT-C4K-GI34P2",
+        students: all7R3,
+        occurredCount: 14,
+      });
+      delete clsGi34Pw.numberOfStudents;
+      state.classesById.set(clsGi34Pw.id, clsGi34Pw);
+      state.worksByClassId.set(
+        clsGi34Pw.id,
+        buildWorksForSessions({
+          lmsClassId: clsGi34Pw.id,
+          students: all7R3,
+          sessions: [12, 13, 14],
+        })
+      );
+      state.worksModeByClassId.set(clsGi34Pw.id, "ok");
+
+      resetAdminScanProgressForTest();
+      const gi34PwScan = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-GI34P2",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(gi34PwScan.success, true, "[R3b GI34 Batch Web] Must succeed");
+      const rowGi34Pw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-GI34P2"
+      )!;
+      assert.strictEqual(rowGi34Pw.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowGi34Pw.spckAudit.slots["14"].uploadedCount, 7);
+      assert.strictEqual(rowGi34Pw.spckAudit.totalMissingUploads, 0);
+      assert.match(
+        rowGi34Pw.spckAudit.rosterCoverageWarning || "",
+        /vượt mốc 20|tổng sĩ số/i,
+        "[R3b GI34 Batch Web] Must persist rosterCoverageWarning in spckAudit"
+      );
+
+      // 3) R3b (`missingId` shape: 6 active S14 + 14 soft-deleted S12 + #21 unlisted missing classSessionId):
+      //    Option 2 keeps class usable for known 6 students AND emits `rosterCoverageWarning` across all 3 paths!
+      const clsR3b: any = buildClassPayload({
+        lmsClassId: "lms_v3927_r3b_missid",
+        classCode: "VT-C4K-R3B27",
+        students: only6R3,
+        occurredCount: 14,
+      });
+      delete clsR3b.numberOfStudents;
+      const r3bVisible = buildWorksForSessions({
+        lmsClassId: clsR3b.id,
+        students: only6R3,
+        sessions: [14],
+      });
+      const r3bOld14: MockWork[] = Array.from({ length: 14 }, (_, i) => ({
+        ...r3bVisible[i % 6],
+        id: `r3b_old_${i}`,
+        isDeleted: "true",
+        status: "DELETED",
+        classSessionId: `${clsR3b.id}_slot_12`,
+        classSessionNumber: 12,
+      }));
+      const r3bUnlistedMissingId = buildWorksForSessions({
+        lmsClassId: clsR3b.id,
+        students: all7R3.slice(-1),
+        sessions: [14],
+      })[0];
+      r3bUnlistedMissingId.id = "r3b_unlisted_missing_sid";
+      r3bUnlistedMissingId.classSessionId = "";
+      state.classesById.set(clsR3b.id, clsR3b);
+      state.worksByClassId.set(clsR3b.id, [...r3bVisible, ...r3bOld14, r3bUnlistedMissingId]);
+      state.worksModeByClassId.set(clsR3b.id, "ok");
+
+      const r3bNodeSingle = await fetchSingleLmsClassViaAdminApi("VT-C4K-R3B27", {
+        lmsClassId: clsR3b.id,
+      });
+      assert.strictEqual(r3bNodeSingle.studentWorks.length, 20);
+      assert.match(r3bNodeSingle.worksRosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+
+      resetAdminScanProgressForTest();
+      const r3bPwScan = await runViaPlaywrightMulti(() =>
+        scanAdminCenterClasses({
+          scope: "SINGLE_CLASS",
+          classCode: "VT-C4K-R3B27",
+          includeMakeup: false,
+          teachingDeps: teachingDeps as any,
+        })
+      );
+      assert.strictEqual(r3bPwScan.success, true);
+      const rowR3bPw = buildAdminOverviewResponse({ includeMakeup: false }).classes.find(
+        (c) => c.classCode === "VT-C4K-R3B27"
+      )!;
+      assert.strictEqual(rowR3bPw.spckAudit.dataUnavailable, false);
+      assert.strictEqual(rowR3bPw.spckAudit.slots["14"].uploadedCount, 6);
+      assert.match(rowR3bPw.spckAudit.rosterCoverageWarning || "", /vượt mốc 20|tổng sĩ số/i);
+
+      // 4) Positive authoritative guard: when LMS DOES supply matching `numberOfStudents = 7`,
+      //    21-work class succeeds with ZERO `rosterCoverageWarning` across Node & Web!
+      const clsAuthOk: any = buildClassPayload({
+        lmsClassId: "lms_v3927_auth7_ok",
+        classCode: "VT-C4K-AUTH7",
+        students: all7R3,
+        occurredCount: 14,
+      });
+      clsAuthOk.numberOfStudents = 7;
+      state.classesById.set(clsAuthOk.id, clsAuthOk);
+      state.worksByClassId.set(
+        clsAuthOk.id,
+        buildWorksForSessions({
+          lmsClassId: clsAuthOk.id,
+          students: all7R3,
+          sessions: [12, 13, 14],
+        })
+      );
+      state.worksModeByClassId.set(clsAuthOk.id, "ok");
+
+      const auth7Node = await fetchSingleLmsClassViaAdminApi("VT-C4K-AUTH7", {
+        lmsClassId: clsAuthOk.id,
+      });
+      assert.strictEqual(auth7Node.studentWorks.length, 21);
+      assert.strictEqual(auth7Node.worksRosterCoverageWarning, undefined, "[R3-V3927 auth7 Node] Authoritative count must not emit warning");
+      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.switchDrawerTab = async () => {};
+      try {
+        const auth7Web = await fetchSingleLmsClassGqlInAdminSession(
+          mockVmPage,
+          "VT-C4K-AUTH7",
+          { lmsClassId: clsAuthOk.id }
+        );
+        assert.strictEqual(auth7Web.studentWorks.length, 21);
+        assert.strictEqual(auth7Web.worksRosterCoverageWarning, undefined, "[R3-V3927 auth7 Web] Authoritative count must not emit warning");
+      } finally {
+        LmsHelpers.openClassDrawer = origOpenDrawer;
+        LmsHelpers.switchDrawerTab = origSwitchTab;
+      }
+    }
+    console.log("  -> PASS [R3-V3927]");
+
+    // =========================================================================
     // [UI-SSR] Verify AdminTabsContent renders "Chưa đủ dữ liệu" & "Ảnh/link: Chưa đọc được"
     // =========================================================================
-    console.log("\n[UI-SSR] Kiểm tra hiển thị UI Tab 3 cho trạng thái dataUnavailable & mediaFieldsUnavailable...");
+    console.log("\n[UI-SSR] Kiểm tra hiển thị UI Tab 3 cho trạng thái dataUnavailable, mediaFieldsUnavailable & rosterCoverageWarning...");
     {
       const overviewFinal = buildAdminOverviewResponse({ includeMakeup: false });
       const unavailableRow = overviewFinal.classes.find((c) => c.classCode === "VT-C4K-LEAFPW")!;
       const minimalRow = overviewFinal.classes.find((c) => c.classCode === "VT-C4K-P23MIN")!;
-      assert.ok(unavailableRow && minimalRow);
+      const gi34Opt2Row = overviewFinal.classes.find((c) => c.classCode === "VT-C4K-GI34OPT2")!;
+      assert.ok(unavailableRow && minimalRow && gi34Opt2Row);
 
       const html = ReactDOMServer.renderToStaticMarkup(
         React.createElement(AdminTabsContent, {
           activeTab: "spck",
-          classes: [unavailableRow, minimalRow],
+          classes: [unavailableRow, minimalRow, gi34Opt2Row],
           instructors: [],
           campusZaloSummaryText: "",
           teachingBaseOrigin: "https://teachingmindx.top",
@@ -2724,6 +3067,19 @@ async function main() {
       assert.ok(
         html.includes("Ảnh/link: Chưa đọc được"),
         '[UI-SSR] Must render "Ảnh/link: Chưa đọc được" text'
+      );
+      assert.ok(
+        html.includes('data-testid="admin-spck-roster-warning-VT-C4K-GI34OPT2"'),
+        "[UI-SSR] Must render rosterCoverageWarning badge for VT-C4K-GI34OPT2"
+      );
+      assert.ok(
+        html.includes("Vượt 20 bài: Chưa kiểm chứng HV ngoài DS"),
+        "[UI-SSR] Must render rosterCoverageWarning badge label"
+      );
+      assert.strictEqual(
+        html.includes('data-testid="admin-spck-roster-warning-VT-C4K-LEAFPW"'),
+        false,
+        "[UI-SSR] Unavailable card must NOT render rosterCoverageWarning badge"
       );
       // Verify the unavailable card does NOT falsely say "Xem chi tiết đủ 100%"
       const leafSectionStart = html.indexOf("VT-C4K-LEAFPW");

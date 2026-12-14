@@ -27,6 +27,7 @@ import {
   normalizeSpckFolderKey,
   parseSpckSessionResults,
   parseSpckSubmissionSnapshot,
+  spckLmsReceiptRepo,
   spckSessionRepo,
   spckUploadRepo,
   stripSpckSessionSuffix,
@@ -1838,6 +1839,12 @@ export class SpckUploader {
           throw new Error(`[Clear SPCK Verification Failed] ${reason}`);
         }
 
+        spckLmsReceiptRepo.clearClassSession(
+          normalizedClassId,
+          targetSessionNumber,
+          requestedStudentIds.length > 0 ? requestedStudentIds : undefined
+        );
+
         // Reload page so UI reflects the cleared state
         if (!options.customPage) {
           await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
@@ -2314,6 +2321,33 @@ export class SpckUploader {
           attachmentsUploadedCount: 0,
           ...(pendingWorkId ? { lmsWorkId: pendingWorkId } : {}),
           errorMessage: pendingMsg,
+        });
+        continue;
+      }
+
+      const unverifiedReceipt =
+        resolvedSessionNumber && isValidSpckSessionSlot(resolvedSessionNumber)
+          ? spckLmsReceiptRepo.findUnverified(
+              normalizedClassId,
+              rec.studentId,
+              resolvedSessionNumber
+            )
+          : undefined;
+      if (unverifiedReceipt?.lmsWorkId) {
+        const receiptMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${resolvedSessionNumber} (ID ${unverifiedReceipt.lmsWorkId}). Đã chặn gửi dự phòng Playwright để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+        pendingVerificationCount++;
+        results.push({
+          studentId: rec.studentId,
+          fullName,
+          status: "PENDING_VERIFICATION",
+          reusedExistingItem01: true,
+          clickedAddSpckButton: false,
+          youtubeAddedCount: 0,
+          relatedLinksAddedCount: 0,
+          screenshotsUploadedCount: 0,
+          attachmentsUploadedCount: 0,
+          lmsWorkId: unverifiedReceipt.lmsWorkId,
+          errorMessage: receiptMsg,
         });
         continue;
       }

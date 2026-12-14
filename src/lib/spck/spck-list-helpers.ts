@@ -140,11 +140,93 @@ export function buildEnrichedClassSpckRecords(
       createIfMissing: false,
     });
 
+    // R1 / P1-PERF: Precompute class-wide 3-session (12, 13, 14) folder ownership ONCE per list call
+    // inside `withRequestScopedFileSha256Cache` so `buildStudentSessionHistorySummary` and
+    // `hasNewerSharedResources` run in O(N) with zero inner DB scans or duplicate Windows realpathSync syscalls.
+    const folderKeyCache = new Map<string, string>();
+    const cachedFolderKey = (raw?: string | null): string => {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      const hit = folderKeyCache.get(s);
+      if (hit !== undefined) return hit;
+      const norm = normalizeSpckFolderKey(s);
+      folderKeyCache.set(s, norm);
+      return norm;
+    };
+    const allClassSessionFolderRows = getDb()
+      .prepare(
+        `SELECT studentId, sessionNumber, localFolderPath
+         FROM spck_session_submissions
+         WHERE classId = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+      )
+      .all(classId) as Array<{
+      studentId: string;
+      sessionNumber: number;
+      localFolderPath: string;
+    }>;
+    const sessionOwnersBySlot: Record<12 | 13 | 14, Map<string, Set<string>>> = {
+      12: new Map(),
+      13: new Map(),
+      14: new Map(),
+    };
+    const anySessionOwnersByFolderKey = new Map<string, Set<string>>();
+    const addOwner = (map: Map<string, Set<string>>, fk: string, sid: string) => {
+      let set = map.get(fk);
+      if (!set) {
+        set = new Set<string>();
+        map.set(fk, set);
+      }
+      set.add(sid);
+    };
+    for (const sRow of allClassSessionFolderRows) {
+      const fk = cachedFolderKey(sRow.localFolderPath);
+      const sn = Number(sRow.sessionNumber);
+      if (!fk || (sn !== 12 && sn !== 13 && sn !== 14)) continue;
+      addOwner(sessionOwnersBySlot[sn as 12 | 13 | 14], fk, sRow.studentId);
+      addOwner(anySessionOwnersByFolderKey, fk, sRow.studentId);
+    }
+    const effectiveOwnersBySlot: Record<12 | 13 | 14, Map<string, Set<string>>> = {
+      12: new Map(),
+      13: new Map(),
+      14: new Map(),
+    };
+    for (const slot of [12, 13, 14] as const) {
+      for (const [fk, set] of sessionOwnersBySlot[slot].entries()) {
+        effectiveOwnersBySlot[slot].set(fk, new Set(set));
+      }
+      for (const uRec of rawRecords) {
+        const fk = cachedFolderKey(uRec.localFolderPath);
+        if (!fk) continue;
+        const inTarget = sessionOwnersBySlot[slot].get(fk)?.has(uRec.studentId) ?? false;
+        const inAny = anySessionOwnersByFolderKey.get(fk)?.has(uRec.studentId) ?? false;
+        if (inAny && !inTarget) continue;
+        addOwner(effectiveOwnersBySlot[slot], fk, uRec.studentId);
+      }
+    }
+    const isSharedFolderOwnedByOtherAtSlotFast = (
+      slot: 12 | 13 | 14,
+      sid: string,
+      sharedFolder?: string | null
+    ): boolean => {
+      const fk = cachedFolderKey(sharedFolder);
+      if (!fk) return false;
+      const owners = effectiveOwnersBySlot[slot].get(fk);
+      if (!owners || owners.size === 0) return false;
+      for (const ownerId of owners) {
+        if (ownerId !== sid) return true;
+      }
+      return false;
+    };
+
     return combinedRecords.map(({ rawRec, isSyntheticAbsent }) => {
       const stu = studentMap.get(rawRec.studentId);
       const sessionHistory = spckSessionRepo.buildStudentSessionHistorySummary(
         classId,
-        rawRec.studentId
+        rawRec.studentId,
+        {
+          isSharedFolderOwnedByOther: (slot, folderPath) =>
+            isSharedFolderOwnedByOtherAtSlotFast(slot, rawRec.studentId, folderPath),
+        }
       );
       const rec = isSyntheticAbsent
         ? rawRec
@@ -343,7 +425,24 @@ export function buildEnrichedClassSpckRecords(
           sessRow.approvedContentHash ||
           (rec.approvedSessionNumber === sessionNumber ? rec.contentHash : "") ||
           "",
-        hasNewerSharedResources: spckSessionRepo.hasNewerSharedResources(rec, sessRow),
+        hasNewerSharedResources: (() => {
+          const sharedFk = cachedFolderKey(rec.localFolderPath);
+          const sessFk = cachedFolderKey(sessRow.localFolderPath);
+          const hasFieldDiff =
+            sharedFk !== sessFk
+              ? Boolean(rec.localFolderPath && rec.localFolderPath.trim())
+              : (rec.thumbnailPath || "") !== (sessRow.thumbnailPath || "") ||
+                (rec.screenshotsJson || "[]") !== (sessRow.screenshotsJson || "[]") ||
+                (rec.attachmentsJson || "[]") !== (sessRow.attachmentsJson || "[]") ||
+                (rec.youtubeUrlsJson || "[]") !== (sessRow.youtubeUrlsJson || "[]") ||
+                (rec.relatedLinksJson || "[]") !== (sessRow.relatedLinksJson || "[]");
+          if (!hasFieldDiff) return false;
+          return !isSharedFolderOwnedByOtherAtSlotFast(
+            sessionNumber,
+            rec.studentId,
+            rec.localFolderPath
+          );
+        })(),
         thumbnailInspection: thumbInspection,
         classifiedRelatedLinks: classifiedLinks,
         titleValidation: {

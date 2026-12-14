@@ -124,43 +124,63 @@ export async function POST(req: Request) {
         sessDraft.draftStatus === "PENDING_VERIFICATION" ||
         sessDraft.draftStatus === "SAVING";
       const dbSpck = spckUploadRepo.findOne(classId, studentId);
-      const effectiveFolderPath = String(
-        s?.localFolderPath || sessDraft.localFolderPath || dbSpck?.localFolderPath || ""
-      ).trim();
+      // R2b: Respect explicit empty values ("", []) sent by caller AND empty values on an initialized
+      // session row (sessDraft.isDraftInitialized === 1) — NEVER fall back to dbSpck (another session's
+      // spck_uploads) via `||`!
+      const hasInitializedSession = Boolean(
+        sessDraft && Number(sessDraft.isDraftInitialized ?? 0) === 1
+      );
+      const parseJsonArraySafeAi = (raw?: string | null): any[] => {
+        if (!raw) return [];
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      };
+      const effectiveFolderPath =
+        s?.localFolderPath !== undefined
+          ? String(s.localFolderPath ?? "").trim()
+          : hasInitializedSession
+          ? String(sessDraft.localFolderPath ?? "").trim()
+          : String(dbSpck?.localFolderPath ?? "").trim();
 
-      const screenshots =
-        s?.screenshots ||
-        (sessDraft.screenshotsJson
-          ? JSON.parse(sessDraft.screenshotsJson)
-          : dbSpck?.screenshotsJson
-          ? JSON.parse(dbSpck.screenshotsJson)
-          : []);
-      const attachments =
-        s?.attachments ||
-        (sessDraft.attachmentsJson
-          ? JSON.parse(sessDraft.attachmentsJson)
-          : dbSpck?.attachmentsJson
-          ? JSON.parse(dbSpck.attachmentsJson)
-          : []);
-      const youtubeUrls =
-        s?.youtubeUrls ||
-        (sessDraft.youtubeUrlsJson
-          ? JSON.parse(sessDraft.youtubeUrlsJson)
-          : dbSpck?.youtubeUrlsJson
-          ? JSON.parse(dbSpck.youtubeUrlsJson)
-          : []);
-      const relatedLinks =
-        s?.relatedLinks ||
-        (sessDraft.relatedLinksJson
-          ? JSON.parse(sessDraft.relatedLinksJson)
-          : dbSpck?.relatedLinksJson
-          ? JSON.parse(dbSpck.relatedLinksJson)
-          : []);
+      const screenshots = Array.isArray(s?.screenshots)
+        ? s.screenshots
+        : hasInitializedSession
+        ? parseJsonArraySafeAi(sessDraft.screenshotsJson)
+        : parseJsonArraySafeAi(dbSpck?.screenshotsJson);
+      const attachments = Array.isArray(s?.attachments)
+        ? s.attachments
+        : hasInitializedSession
+        ? parseJsonArraySafeAi(sessDraft.attachmentsJson)
+        : parseJsonArraySafeAi(dbSpck?.attachmentsJson);
+      const youtubeUrls = Array.isArray(s?.youtubeUrls)
+        ? s.youtubeUrls
+        : hasInitializedSession
+        ? parseJsonArraySafeAi(sessDraft.youtubeUrlsJson)
+        : parseJsonArraySafeAi(dbSpck?.youtubeUrlsJson);
+      const relatedLinks = Array.isArray(s?.relatedLinks)
+        ? s.relatedLinks
+        : hasInitializedSession
+        ? parseJsonArraySafeAi(sessDraft.relatedLinksJson)
+        : parseJsonArraySafeAi(dbSpck?.relatedLinksJson);
+      const effectiveThumbnailPath =
+        s?.thumbnailPath !== undefined
+          ? String(s.thumbnailPath ?? "").trim()
+          : hasInitializedSession
+          ? String(sessDraft.thumbnailPath ?? "").trim()
+          : String(dbSpck?.thumbnailPath ?? "").trim();
 
       // 1. Auto-upgrade default/weak title ("SPCK <Tên>", "BLANK GAME5", "GI-34", "tanphat", ...)
       //    using real topic extracted from HTML/GameMaker/Python/Scratch (and strip any legacy Buổi 12/13 suffix).
       let resolvedProjectTitle = String(
-        s?.projectTitle || sessDraft.projectTitle || dbSpck?.projectTitle || `SPCK ${dbStu.fullName}`
+        s?.projectTitle !== undefined && String(s.projectTitle).trim()
+          ? s.projectTitle
+          : hasInitializedSession
+          ? sessDraft.projectTitle || `SPCK ${dbStu.fullName}`
+          : sessDraft.projectTitle || dbSpck?.projectTitle || `SPCK ${dbStu.fullName}`
       ).trim();
       let didMutateUnapprovedDraft = false;
 
@@ -359,7 +379,7 @@ export async function POST(req: Request) {
         fullName: dbStu.fullName,
         projectTitle: resolvedProjectTitle,
         localFolderPath: effectiveFolderPath,
-        thumbnailPath: s?.thumbnailPath || sessDraft.thumbnailPath || dbSpck?.thumbnailPath || "",
+        thumbnailPath: effectiveThumbnailPath,
         screenshots,
         attachments,
         youtubeUrls,

@@ -518,9 +518,13 @@ async function main() {
 
     const {
       classSessionRepo,
+      closeDb,
       computeSpckContentHash,
+      findSpckFolderOwnersAtSession,
       getDb,
+      isSharedFolderOwnedByOtherInSession,
       parseSpckSessionResults,
+      spckLmsReceiptRepo,
       spckSessionRepo,
       spckUploadRepo,
       studentRepo,
@@ -1325,14 +1329,16 @@ async function main() {
       );
       assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.draftStatus, "PENDING_VERIFICATION");
 
-      // Retry #2 WITH re-approving -> pre-write unscoped hits 20 -> blocked BEFORE CreateStudentWork (0 duplicates, preserves lmsWorkId)!
+      // Retry #2 WITH re-approving -> durable UNVERIFIED receipt blocks BEFORE CreateStudentWork (0 duplicates, preserves lmsWorkId)!
       approveA11("19old_retry");
       const retryReapproved = await upsertClassSpckViaApi(optsA11);
       assert.deepStrictEqual(
-        [createWorkCalls, activeP11().length, retryReapproved.verifiedCount, retryReapproved.failedCount],
-        [1, 1, 0, 1],
-        "A1.1 (retry sau duyệt lại): phải chặn trước CreateStudentWork, 0 tạo trùng!"
+        [createWorkCalls, activeP11().length, retryReapproved.verifiedCount, retryReapproved.pendingVerificationCount ?? 0, retryReapproved.failedCount],
+        [1, 1, 0, 1, 0],
+        "A1.1 (retry sau duyệt lại): biên nhận UNVERIFIED phải chặn trước CreateStudentWork với PENDING_VERIFICATION và 0 tạo trùng!"
       );
+      assert.strictEqual(retryReapproved.results[0]?.status, "PENDING_VERIFICATION");
+      assert.strictEqual(retryReapproved.results[0]?.lmsWorkId, created19Id);
       assert.strictEqual(
         spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId,
         created19Id,
@@ -1401,12 +1407,14 @@ async function main() {
         assert.strictEqual(retryB6Direct.pendingVerificationCount, 1);
         assert.strictEqual(retryB6Direct.failedCount, 0);
 
-        // Subsequent re-approved retry MUST hit pre-write 20-cap and create 0 duplicates while keeping savedId
+        // Subsequent re-approved retry MUST be blocked by durable UNVERIFIED receipt (0 duplicates, preserves savedId)
         approveA11("b6_retry_reapproved");
         const retryB6Reapproved = await upsertClassSpckViaApi(optsA11);
         assert.strictEqual(createWorkCalls, 1, "B6 retry sau duyệt lại: 0 tạo trùng!");
         assert.strictEqual(activeP11().length, 1);
-        assert.strictEqual(retryB6Reapproved.failedCount, 1);
+        assert.strictEqual(retryB6Reapproved.pendingVerificationCount, 1);
+        assert.strictEqual(retryB6Reapproved.failedCount, 0);
+        assert.strictEqual(retryB6Reapproved.results[0]?.lmsWorkId, liveIdB6);
         assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.lastVerifiedLmsWorkId, liveIdB6);
       }
 
@@ -1459,6 +1467,134 @@ async function main() {
         assert.strictEqual(resB6Mis.results[0]?.status, "FAILED");
         assert.match(String(resB6Mis.results[0]?.errorMessage || ""), /không khớp 100%/i);
         assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.draftStatus, "FAILED");
+      }
+
+      // (b6) [V3927-R4] Durable LMS write receipt survives concurrent Tab B edit + simulated app restart (closeDb/getDb):
+      // 1) Immediately persists UNVERIFIED receipt & job_logs entry on CreateStudentWork,
+      // 2) Keeps Tab B's newer draft untouched (NEVER marked VERIFIED) while surfacing lmsWorkId in result, job_logs & spck_lms_write_receipts,
+      // 3) Across simulated restart + re-approval: blocks blind CreateStudentWork (0 duplicates) on 20-cap AND on missing live work,
+      // 4) Reconciles cleanly to VERIFIED when sole live work matches receipt ID, and clears cleanly via clearSessionSpckViaApi!
+      {
+        clearWorksForClass(p11LmsId);
+        spckSessionRepo.clearSessionSubmissionHistory(p11ClassCode, p11StuId, 14);
+        for (let k = 0; k < 19; k++) {
+          studentWorksDb.push(
+            makeMockWork({ classId: p11LmsId, sessionNumber: 12, studentId: p11StuId, title: `R4Old_${k}`, isDeleted: "true" })
+          );
+        }
+        approveA11("r4_race_after_create");
+        const submittedVerBeforeRace = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.draftVersion;
+        const submittedHashBeforeRace = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.approvedContentHash;
+        createWorkCalls = 0;
+        updateWorkCalls = 0;
+        failPostCreateSlotReadMode = "graphql";
+        const { POST: saveDraftPost } = await import("../src/app/api/spck/save-draft/route");
+        let tabBEdited = false;
+        let tabBStatus = 0;
+        onFindAllWorksHook = async () => {
+          if (!createWorkCalls || tabBEdited) return;
+          tabBEdited = true;
+          const row = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+          const editRes = await saveDraftPost(
+            new Request("http://127.0.0.1:3000/api/spck/save-draft", {
+              method: "POST",
+              headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+              body: JSON.stringify({
+                classId: p11ClassCode,
+                studentId: p11StuId,
+                sessionNumber: 14,
+                expectedVersion: row.draftVersion,
+                teacherComment: "Bản mới của tab B (R4)",
+              }),
+            })
+          );
+          tabBStatus = editRes.status;
+        };
+        let r4Res: any;
+        try {
+          r4Res = await upsertClassSpckViaApi(optsA11);
+        } finally {
+          onFindAllWorksHook = null;
+          failPostCreateSlotReadMode = "none";
+        }
+        assert.strictEqual(tabBEdited, true, "R4: Tab B phải sửa sau CreateStudentWork");
+        assert.strictEqual(tabBStatus, 200, "R4: Tab B save-draft phải trả HTTP 200");
+        assert.strictEqual(createWorkCalls, 1, "R4: đúng 1 CreateStudentWork");
+        const r4RemoteId = activeP11()[0]?.id || "";
+        assert.ok(Boolean(r4RemoteId), "R4: phải có mã bài đã tạo trên LMS");
+
+        const draftAfterRace = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!;
+        assert.strictEqual(draftAfterRace.teacherComment, "Bản mới của tab B (R4)", "R4: phải giữ nguyên 100% nháp mới của Tab B!");
+        assert.strictEqual(draftAfterRace.draftStatus, "WAITING_APPROVAL", "R4: không được đánh dấu VERIFIED cho nháp mới của Tab B!");
+        assert.strictEqual(draftAfterRace.lastVerifiedAt, null, "R4: không được giả mạo lastVerifiedAt!");
+        assert.strictEqual(r4Res.results[0]?.lmsWorkId, r4RemoteId, "R4: kết quả trả về phải có lmsWorkId vừa tạo!");
+        assert.ok(
+          String(r4Res.results[0]?.errorMessage || "").includes(r4RemoteId),
+          "R4: errorMessage phải ghi rõ lmsWorkId vừa tạo!"
+        );
+        const r4Logs = getDb()
+          .prepare(`SELECT level, message FROM job_logs WHERE classId = ? AND studentId = ?`)
+          .all(p11ClassCode, p11StuId) as Array<{ level: string; message: string }>;
+        assert.ok(
+          r4Logs.some((l) => l.level === "WARN" && l.message.includes(r4RemoteId)),
+          "R4: job_logs phải có mục WARN chứa lmsWorkId vừa tạo!"
+        );
+        const r4Receipt = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+        assert.ok(r4Receipt, "R4: phải tồn tại biên nhận UNVERIFIED trong spck_lms_write_receipts!");
+        assert.strictEqual(r4Receipt!.lmsWorkId, r4RemoteId);
+        assert.strictEqual(r4Receipt!.operation, "CREATE");
+        assert.strictEqual(r4Receipt!.status, "UNVERIFIED");
+        assert.strictEqual(r4Receipt!.submittedDraftVersion, submittedVerBeforeRace);
+        assert.strictEqual(r4Receipt!.submittedContentHash, submittedHashBeforeRace);
+
+        // Simulate app restart (close SQLite connection & reopen cleanly)
+        closeDb();
+        const receiptAfterRestart = spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14);
+        assert.strictEqual(receiptAfterRestart?.lmsWorkId, r4RemoteId, "R4 (restart): biên nhận UNVERIFIED phải sống qua restart!");
+        assert.strictEqual(spckLmsReceiptRepo.findByClass(p11ClassCode, 14).length >= 1, true);
+
+        // Re-approve Tab B's newer draft and retry while 20-cap still blocks unscoped read -> 0 duplicate CreateStudentWork!
+        const verTabB = spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)!.draftVersion;
+        const appTabB = spckSessionRepo.approveSessionDraft(p11ClassCode, p11StuId, 14, verTabB);
+        assert.strictEqual(appTabB.success, true);
+        const retryAfterRestartCap = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "R4 (restart retry 20-cap): tuyệt đối 0 CreateStudentWork trùng lặp!");
+        assert.strictEqual(activeP11().length, 1);
+        assert.strictEqual(retryAfterRestartCap.pendingVerificationCount, 1);
+        assert.strictEqual(retryAfterRestartCap.failedCount, 0);
+        assert.strictEqual(retryAfterRestartCap.results[0]?.status, "PENDING_VERIFICATION");
+        assert.strictEqual(retryAfterRestartCap.results[0]?.lmsWorkId, r4RemoteId);
+        assert.strictEqual(spckSessionRepo.findOne(p11ClassCode, p11StuId, 14)?.teacherComment, "Bản mới của tab B (R4)");
+
+        // Even when LMS returns < 20 items WITHOUT r4RemoteId (eventual consistency lag / hidden work),
+        // durable receipt MUST STILL block blind CreateStudentWork (0 duplicates)!
+        const savedCreatedWork = activeP11()[0];
+        clearWorksForClass(p11LmsId);
+        const retryMissingLive = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "R4 (<20 thiếu mã biên nhận): vẫn phải chặn 0 CreateStudentWork trùng!");
+        assert.strictEqual(retryMissingLive.pendingVerificationCount, 1);
+        assert.strictEqual(retryMissingLive.results[0]?.lmsWorkId, r4RemoteId);
+        assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14)?.lmsWorkId, r4RemoteId);
+
+        // Once LMS < 20 returns r4RemoteId as the sole active work, retry safely updates in-place (0 creates!) & marks receipt VERIFIED!
+        studentWorksDb.push(savedCreatedWork);
+        const retryReconcile = await upsertClassSpckViaApi(optsA11);
+        assert.strictEqual(createWorkCalls, 1, "R4 (reconcile): phải update in-place, 0 CreateStudentWork mới!");
+        assert.strictEqual(updateWorkCalls, 1, "R4 (reconcile): phải gọi 1 UpdateStudentWork trên đúng mã biên nhận!");
+        assert.strictEqual(retryReconcile.verifiedCount, 1);
+        assert.strictEqual(retryReconcile.failedCount, 0);
+        assert.strictEqual(spckLmsReceiptRepo.findUnverified(p11ClassCode, p11StuId, 14), undefined);
+        assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "VERIFIED");
+
+        // Clear session -> marks receipt CLEARED so subsequent fresh upload creates cleanly!
+        await clearSessionSpckViaApi({
+          classId: p11ClassCode,
+          sessionNumber: 14,
+          studentIds: [p11StuId],
+          lmsClassIdOverride: p11LmsId,
+          graphqlEndpoint: gqlUrl,
+        });
+        assert.strictEqual(spckLmsReceiptRepo.findOne(p11ClassCode, p11StuId, 14)?.status, "CLEARED");
       }
 
       // (c) 20 old soft-deleted rows in S12 -> stops BEFORE CreateStudentWork (`create: 0, live: 0, failed: 1`)!
@@ -3555,10 +3691,75 @@ async function main() {
       assert.strictEqual(leg14.localFolderPath, legDir, "P1-R1(5): uncontested legacy student must still inherit");
       assert.strictEqual(leg14.attachmentsJson, JSON.stringify([legFile]));
       assert.strictEqual(leg14.teacherComment, "Nhan xet di san");
-    }
-    console.log("  -> PASS [V3926-P1-R1-DB].");
 
-    console.log("\n=== ALL [V3923-CONTRACT, P1.1, P1.2, P1.3, V3926-P1-R1-DB] TESTS PASSED 100%! ===");
+      // [V3927-R1-SYNC-DB] Transactional folder ownership & expectedVersion guard inside syncLatestSharedResourcesToSessionDraft
+      assert.deepStrictEqual(findSpckFolderOwnersAtSession(r1Cls, 12, bothDir), ["SRC"]);
+      assert.deepStrictEqual(findSpckFolderOwnersAtSession(r1Cls, 14, bothDir), ["DST"]);
+      assert.strictEqual(isSharedFolderOwnedByOtherInSession(r1Cls, "DST", 12, bothDir), true);
+      assert.strictEqual(isSharedFolderOwnedByOtherInSession(r1Cls, "SRC", 12, bothDir), false);
+      assert.strictEqual(
+        spckSessionRepo.hasNewerSharedResources(
+          spckUploadRepo.findOne(r1Cls, "DST"),
+          spckSessionRepo.findOne(r1Cls, "DST", 12)
+        ),
+        false,
+        "R1: hasNewerSharedResources phải tắt cho DST ở Buổi 12 vì SRC đang giữ same-dir ở Buổi 12!"
+      );
+
+      const dst12BeforeSync = spckSessionRepo.findOne(r1Cls, "DST", 12)!;
+      const blockedSyncDst12 = spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
+        r1Cls,
+        "DST",
+        12,
+        dst12BeforeSync.draftVersion
+      );
+      assert.strictEqual(blockedSyncDst12.success, false, "R1: syncLatestSharedResourcesToSessionDraft phải từ chối khi bạn khác giữ thư mục ở Buổi 12!");
+      assert.strictEqual(blockedSyncDst12.conflict, true);
+      assert.strictEqual(blockedSyncDst12.conflictReason, "FOLDER_CONFLICT");
+      assert.deepStrictEqual(blockedSyncDst12.conflictingStudentIds, ["SRC"]);
+      assert.deepStrictEqual(blockedSyncDst12.conflictingStudentNames, ["Nguyen Nguon"]);
+      const dst12AfterSync = spckSessionRepo.findOne(r1Cls, "DST", 12)!;
+      assert.strictEqual(dst12AfterSync.localFolderPath, "", "R1: 0 ghi DB — DST Buổi 12 vẫn rỗng!");
+      assert.strictEqual(dst12AfterSync.attachmentsJson, "[]");
+      assert.strictEqual(dst12AfterSync.draftVersion, dst12BeforeSync.draftVersion);
+
+      // Stale expectedVersion guard (0 DB writes)
+      const staleSyncRes = spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
+        r1Cls,
+        "FWD_OK",
+        13,
+        999
+      );
+      assert.strictEqual(staleSyncRes.success, false);
+      assert.strictEqual(staleSyncRes.conflict, true);
+      assert.strictEqual(staleSyncRes.conflictReason, "STALE_CONFLICT");
+
+      // Uncontested sync for FWD_OK at S13 with matching expectedVersion succeeds cleanly
+      spckUploadRepo.updateSharedResources({
+        classId: r1Cls,
+        studentId: "FWD_OK",
+        relatedLinksJson: JSON.stringify(["https://example.com/fwd-new"]),
+      });
+      const fwd13BeforeSync = spckSessionRepo.findOne(r1Cls, "FWD_OK", 13)!;
+      assert.strictEqual(
+        spckSessionRepo.hasNewerSharedResources(
+          spckUploadRepo.findOne(r1Cls, "FWD_OK"),
+          fwd13BeforeSync
+        ),
+        true
+      );
+      const okSyncRes = spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
+        r1Cls,
+        "FWD_OK",
+        13,
+        fwd13BeforeSync.draftVersion
+      );
+      assert.strictEqual(okSyncRes.success, true);
+      assert.strictEqual(okSyncRes.record.relatedLinksJson, JSON.stringify(["https://example.com/fwd-new"]));
+    }
+    console.log("  -> PASS [V3926-P1-R1-DB + V3927-R1-SYNC-DB].");
+
+    console.log("\n=== ALL [V3923-CONTRACT, P1.1, P1.2, P1.3, V3926-P1-R1-DB, V3927-R1+R4] TESTS PASSED 100%! ===");
   } finally {
     if (lmsHttpMod) {
       lmsHttpMod.setLmsHttpTransportForTest(null);

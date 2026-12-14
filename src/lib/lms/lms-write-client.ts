@@ -71,6 +71,7 @@ import {
   session14ClassSummaryRepo,
   session14EvalRepo,
   sessionFeedbackRepo,
+  spckLmsReceiptRepo,
   spckSessionRepo,
   spckUploadRepo,
   stripSpckSessionSuffix,
@@ -2426,6 +2427,10 @@ export async function upsertClassSpckViaApi(options: {
     let clickedAddSpckButton = false;
     let screenshotsUploadedCount = 0;
     let attachmentsUploadedCount = 0;
+    let mutatedWork: any = null;
+    let mutatedWorkId = "";
+    let anyStudentMutationDispatched = false;
+    let recordedUnverifiedReceipt = false;
 
     try {
       const lmsStudentId = resolveLmsStudentIdForRecord(
@@ -2512,15 +2517,68 @@ export async function upsertClassSpckViaApi(options: {
       // Pre-fetch CAS check before querying LMS works
       assertStillApprovedForWrite("ngay trước khi đọc danh sách bài trên LMS");
 
+      // [R4] Check durable write receipt BEFORE creating/updating so an unverified prior write
+      // (even across app restarts & re-approvals) NEVER triggers a blind duplicate CreateStudentWork.
+      const existingUnverifiedReceipt = spckLmsReceiptRepo.findUnverified(
+        normalizedClassId,
+        record.studentId,
+        targetSessionNumber
+      );
+
       // Query strictly scoped to (classId, classSessionId, studentId) so MindX LMS's 20-item hard cap
       // never hides an existing work (prevents duplicate CreateStudentWork on retry).
-      const scopedInitialWorks = await fetchStudentWorksScoped({
-        lmsClassId,
-        slotId,
-        studentId: lmsStudentId,
-        graphqlEndpoint: options.graphqlEndpoint,
-        authTokenOverride: options.authTokenOverride,
-      });
+      let scopedInitialWorks: any[];
+      try {
+        scopedInitialWorks = await fetchStudentWorksScoped({
+          lmsClassId,
+          slotId,
+          studentId: lmsStudentId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+      } catch (initialReadErr) {
+        if (isQueueStoppedError(initialReadErr)) {
+          throw initialReadErr;
+        }
+        if (existingUnverifiedReceipt?.lmsWorkId) {
+          const receiptWorkId = existingUnverifiedReceipt.lmsWorkId;
+          const readReason = redactSecrets(
+            initialReadErr instanceof Error ? initialReadErr.message : String(initialReadErr)
+          );
+          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (ID ${receiptWorkId}), nhưng bước đọc danh sách LMS trước khi gửi gặp lỗi (${readReason}). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            receiptBlockMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write] ${receiptBlockMsg}`,
+          });
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01: true,
+            clickedAddSpckButton: false,
+            youtubeAddedCount: 0,
+            relatedLinksAddedCount: 0,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: receiptWorkId,
+            errorMessage: receiptBlockMsg,
+          });
+          continue;
+        }
+        throw initialReadErr;
+      }
 
       // Mandatory post-fetch CAS check immediately after awaiting fetchStudentWorksScoped (closes P1.2 race window)
       assertStillApprovedForWrite("trong lúc chờ đọc danh sách bài trên LMS");
@@ -2541,6 +2599,47 @@ export async function upsertClassSpckViaApi(options: {
         )
         .sort((a: any, b: any) => Number(a?.displayOrder ?? 0) - Number(b?.displayOrder ?? 0));
 
+      if (existingUnverifiedReceipt?.lmsWorkId) {
+        const matchedSoleLiveReceiptWork =
+          activeForStudentSession.length === 1 &&
+          String(activeForStudentSession[0]?.id || "").trim() ===
+            existingUnverifiedReceipt.lmsWorkId;
+        if (!matchedSoleLiveReceiptWork) {
+          const receiptWorkId = existingUnverifiedReceipt.lmsWorkId;
+          const receiptBlockMsg = `[Unverified Write Receipt] Đã tồn tại biên nhận ghi LMS chưa đối chiếu cho '${fullName}' Buổi ${targetSessionNumber} (ID ${receiptWorkId}), nhưng danh sách đọc từ LMS không khớp duy nhất mã bài này (thực tế thấy ${activeForStudentSession.length} bài hoạt động). Đã chặn gửi lại để tránh tạo bản trùng cho đến khi đối chiếu hoặc xóa buổi.`;
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            receiptBlockMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write] ${receiptBlockMsg}`,
+          });
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01: true,
+            clickedAddSpckButton: false,
+            youtubeAddedCount: 0,
+            relatedLinksAddedCount: 0,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: receiptWorkId,
+            errorMessage: receiptBlockMsg,
+          });
+          continue;
+        }
+      }
+
       const primaryWork = activeForStudentSession[0];
       const duplicateWorks = activeForStudentSession.slice(1);
       const alreadyMatchesSingleWork =
@@ -2548,9 +2647,6 @@ export async function upsertClassSpckViaApi(options: {
         duplicateWorks.length === 0 &&
         String(primaryWork?.classSessionId || "").trim() === slotId &&
         isLatestDataEquivalent(normalizeLatestDataForCompare(primaryWork?.latestData), expectedNorm);
-
-      let mutatedWork: any = null;
-      let mutatedWorkId = "";
 
       if (alreadyMatchesSingleWork) {
         reusedExistingItem01 = true;
@@ -2584,6 +2680,28 @@ export async function upsertClassSpckViaApi(options: {
         mutatedWork = updateRes?.studentWorks?.update || null;
         mutatedWorkId = String(mutatedWork?.id || primaryWork.id || "").trim();
         anyMutationDispatched = true;
+        anyStudentMutationDispatched = true;
+        if (mutatedWorkId) {
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: mutatedWorkId,
+            operation: "UPDATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "INFO",
+            message: `[LMS API Write Receipt] Đã ghi nhận biên nhận UPDATE SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${mutatedWorkId}, draftVersion=${expectedSessionDraftVersion ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
+          });
+        }
         for (const dup of duplicateWorks) {
           if (dup?.id) {
             assertStillApprovedForWrite("ngay trước lệnh dọn bản ghi SPCK trùng (DeleteStudentWork)");
@@ -2625,11 +2743,33 @@ export async function upsertClassSpckViaApi(options: {
         mutatedWork = createRes?.studentWorks?.create || null;
         mutatedWorkId = String(mutatedWork?.id || "").trim();
         anyMutationDispatched = true;
+        anyStudentMutationDispatched = true;
+        if (mutatedWorkId) {
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: mutatedWorkId,
+            operation: "CREATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "INFO",
+            message: `[LMS API Write Receipt] Đã ghi nhận biên nhận CREATE SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${mutatedWorkId}, draftVersion=${expectedSessionDraftVersion ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
+          });
+        }
       }
 
       // Mandatory Read-after-Write GraphQL Verification (includes unscoped student check + conflict detection)
       const hasConfirmedMutationPayload = Boolean(
-        anyMutationDispatched &&
+        anyStudentMutationDispatched &&
           mutatedWorkId &&
           (!mutatedWork?.latestData ||
             isLatestDataEquivalent(
@@ -2654,7 +2794,7 @@ export async function upsertClassSpckViaApi(options: {
           throw verifyErr;
         }
         const isCapStrict =
-          anyMutationDispatched &&
+          anyStudentMutationDispatched &&
           verifyErr instanceof LmsWriteStrictError &&
           verifyErr.isHardCapTruncation;
         const isOtherStrictError =
@@ -2671,7 +2811,7 @@ export async function upsertClassSpckViaApi(options: {
         }
       }
 
-      if ((verifyCapError || unscopedReadError) && anyMutationDispatched) {
+      if ((verifyCapError || unscopedReadError) && anyStudentMutationDispatched) {
         // A1.1 + B6: Write succeeded on LMS, but full unscoped Read-after-Write could not complete
         // (20-item hard cap OR transient GraphQL/network read error). Attempt targeted slot-scoped read
         // verification; NEVER fake VERIFIED and NEVER lose `mutatedWorkId` on a read error — persist
@@ -2799,6 +2939,14 @@ export async function upsertClassSpckViaApi(options: {
             `[Integrity Guard] Bản ghi SPCK của '${record.studentId}' đã bị chỉnh sửa trong lúc ghi API nên không đánh dấu PENDING_VERIFICATION.`
           );
         }
+        if (confirmedWorkId) {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            pendingMsg
+          );
+        }
 
         jobLogRepo.add({
           jobId: `SPCK_${normalizedClassId}`,
@@ -2866,6 +3014,13 @@ export async function upsertClassSpckViaApi(options: {
         );
       }
 
+      spckLmsReceiptRepo.markVerified(
+        normalizedClassId,
+        record.studentId,
+        targetSessionNumber,
+        String(verifiedWorks[0]?.id || mutatedWorkId || "")
+      );
+
       jobLogRepo.add({
         jobId: `SPCK_${normalizedClassId}`,
         jobType: "UPLOAD_SPCK",
@@ -2901,6 +3056,42 @@ export async function upsertClassSpckViaApi(options: {
       const isIntegrityDriftError =
         (err instanceof LmsWriteStrictError || (err as any)?.isStrictWriteError === true) &&
         /\[Integrity Guard\]/i.test(errMsg);
+      const finalErrMsg =
+        anyStudentMutationDispatched && mutatedWorkId && !errMsg.includes(mutatedWorkId)
+          ? `${errMsg} (Biên nhận LMS đã ghi: lmsWorkId=${mutatedWorkId}; đã lưu trong spck_lms_write_receipts để chặn tạo bản trùng.)`
+          : errMsg;
+
+      if (anyStudentMutationDispatched && mutatedWorkId) {
+        if (!recordedUnverifiedReceipt) {
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: mutatedWorkId,
+            operation: reusedExistingItem01 ? "UPDATE" : "CREATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+            errorReason: finalErrMsg,
+          });
+        } else {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            finalErrMsg
+          );
+        }
+        jobLogRepo.add({
+          jobId: `SPCK_${normalizedClassId}`,
+          jobType: "UPLOAD_SPCK",
+          classId: normalizedClassId,
+          sessionId: `SESSION_${targetSessionNumber}`,
+          studentId: record.studentId,
+          level: "WARN",
+          message: `[LMS API Write Receipt] Đã ghi SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${mutatedWorkId}) nhưng hậu kiểm/CAS dừng lại: ${errMsg}. Giữ nguyên nháp hiện tại và giữ biên nhận UNVERIFIED.`,
+        });
+      }
+
       if (
         !isIntegrityDriftError &&
         resolveCurrentVerifiedRecord(
@@ -2916,7 +3107,7 @@ export async function upsertClassSpckViaApi(options: {
           record.studentId,
           targetSessionNumber,
           expectedHash,
-          errMsg
+          finalErrMsg
         );
       }
       failedCount++;
@@ -2930,7 +3121,8 @@ export async function upsertClassSpckViaApi(options: {
         relatedLinksAddedCount: 0,
         screenshotsUploadedCount,
         attachmentsUploadedCount,
-        errorMessage: errMsg,
+        ...(anyStudentMutationDispatched && mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
+        errorMessage: finalErrMsg,
       });
     }
   }
@@ -3123,6 +3315,11 @@ export async function clearSessionSpckViaApi(options: {
       }
     }
   }
+  spckLmsReceiptRepo.clearClassSession(
+    normalizedClassId,
+    targetSessionNumber,
+    requestedStudentIds.length > 0 ? requestedStudentIds : undefined
+  );
 
   return {
     classId: normalizedClassId,
