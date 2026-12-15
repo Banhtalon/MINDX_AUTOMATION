@@ -15,9 +15,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  findSpckFolderOwnersAtSession,
   getDb,
+  isValidSpckSessionSlot,
+  normalizeSpckFolderKey,
+  spckSessionRepo,
   spckUploadRepo,
   type SpckSessionSlotNumber,
+  type SpckSessionSubmissionRecord,
 } from "../db/sqlite";
 import { getGeminiModel } from "../gemini/client";
 import { SequentialTaskQueue } from "../queue/task-queue";
@@ -2997,6 +3002,7 @@ export async function captureClassAppScreenshotsAndSelectThumbnails(params: {
   ensureCaptureNotStopped();
   const normalizedClassId = String(params.classId || "").trim().toUpperCase();
   const allowDemote = params.allowDemoteApprovedSession !== false;
+  const hasExplicitSession = isValidSpckSessionSlot(params.sessionNumber);
   const rows = spckUploadRepo.findByClass(normalizedClassId);
   const rowsByStudentId = new Map(rows.map((r) => [r.studentId, r]));
   const explicitIds =
@@ -3010,46 +3016,151 @@ export async function captureClassAppScreenshotsAndSelectThumbnails(params: {
         )
       : null;
 
-  const targetRows: Array<(typeof rows)[number]> = [];
+  type CaptureTargetEntry = {
+    studentId: string;
+    row: (typeof rows)[number] | undefined;
+    sessionRow: SpckSessionSubmissionRecord | undefined;
+    folderPath: string;
+    usingSessionFolder: boolean;
+  };
+  const targetEntries: CaptureTargetEntry[] = [];
   const results: StudentAppCaptureResult[] = [];
   let totalScreenshotsCaptured = 0;
 
-  if (explicitIds) {
-    for (const sid of explicitIds) {
-      const row = rowsByStudentId.get(sid);
-      if (!row || !row.localFolderPath) {
+  const resolveCandidateEntry = (
+    sid: string,
+    emitErrorOnMissing: boolean
+  ): CaptureTargetEntry | null => {
+    const row = rowsByStudentId.get(sid);
+    const sessionRow = hasExplicitSession
+      ? spckSessionRepo.findOne(normalizedClassId, sid, params.sessionNumber!)
+      : undefined;
+    const sessFolder = String(sessionRow?.localFolderPath || "").trim();
+    const sharedFolder = String(row?.localFolderPath || "").trim();
+
+    if (!row && !sessFolder) {
+      if (emitErrorOnMissing) {
         results.push({
           studentId: sid,
-          folderPath: row?.localFolderPath || "",
+          folderPath: "",
           capturedCount: 0,
-          thumbnailPath: row?.thumbnailPath || DEFAULT_SPCK_THUMBNAIL_PATH,
+          thumbnailPath: DEFAULT_SPCK_THUMBNAIL_PATH,
           galleryScreenshots: [],
           ownerUploadedImages: [],
           ownerRootPhotos: [],
-          error: !row
-            ? "Không tìm thấy bản ghi SPCK của học viên."
-            : "Học viên chưa có thư mục dự án trên máy để chụp hình.",
+          error: "Không tìm thấy bản ghi SPCK của học viên.",
         });
-        continue;
       }
-      targetRows.push(row);
+      return null;
+    }
+
+    // [Audit v3.9.33 G13] When params.sessionNumber is specified, ALWAYS resolve the target
+    // session's own localFolderPath first (validating folder ownership at that session), and fall
+    // back to spck_uploads.localFolderPath ONLY when the session row has no folder.
+    let resolvedFolder = "";
+    let usingSessionFolder = false;
+    if (hasExplicitSession && sessFolder) {
+      resolvedFolder = sessFolder;
+      usingSessionFolder = true;
+    } else if (sharedFolder) {
+      resolvedFolder = sharedFolder;
+      usingSessionFolder = false;
+    }
+
+    if (!resolvedFolder) {
+      if (emitErrorOnMissing) {
+        results.push({
+          studentId: sid,
+          folderPath: "",
+          capturedCount: 0,
+          thumbnailPath:
+            sessionRow?.thumbnailPath || row?.thumbnailPath || DEFAULT_SPCK_THUMBNAIL_PATH,
+          galleryScreenshots: [],
+          ownerUploadedImages: [],
+          ownerRootPhotos: [],
+          error: "Học viên chưa có thư mục dự án trên máy để chụp hình.",
+        });
+      }
+      return null;
+    }
+
+    if (hasExplicitSession) {
+      const otherOwners = findSpckFolderOwnersAtSession(
+        normalizedClassId,
+        params.sessionNumber!,
+        resolvedFolder
+      ).filter((ownerId) => ownerId !== sid);
+      if (otherOwners.length > 0) {
+        if (emitErrorOnMissing) {
+          results.push({
+            studentId: sid,
+            folderPath: resolvedFolder,
+            capturedCount: 0,
+            thumbnailPath:
+              sessionRow?.thumbnailPath || row?.thumbnailPath || DEFAULT_SPCK_THUMBNAIL_PATH,
+            galleryScreenshots: [],
+            ownerUploadedImages: [],
+            ownerRootPhotos: [],
+            error: `Thư mục dự án tại Buổi ${params.sessionNumber} đang xung đột sở hữu với học viên khác (${otherOwners.join(", ")}). Đã chặn chụp ảnh.`,
+          });
+        }
+        return null;
+      }
+    }
+
+    return {
+      studentId: sid,
+      row,
+      sessionRow,
+      folderPath: resolvedFolder,
+      usingSessionFolder,
+    };
+  };
+
+  if (explicitIds) {
+    for (const sid of explicitIds) {
+      const entry = resolveCandidateEntry(sid, true);
+      if (entry) {
+        targetEntries.push(entry);
+      }
     }
   } else {
-    for (const row of rows) {
-      if (row.localFolderPath) {
-        targetRows.push(row);
+    const candidateStudentIds = new Set<string>(rows.map((r) => r.studentId));
+    if (hasExplicitSession) {
+      try {
+        const db = getDb();
+        const sessOnlyRows = db
+          .prepare(
+            `SELECT studentId FROM spck_session_submissions
+             WHERE classId = ? AND sessionNumber = ? AND TRIM(COALESCE(localFolderPath, '')) != ''`
+          )
+          .all(normalizedClassId, params.sessionNumber!) as Array<{ studentId: string }>;
+        for (const sr of sessOnlyRows) {
+          if (sr?.studentId) candidateStudentIds.add(sr.studentId);
+        }
+      } catch {
+        // fallback to rows already loaded
+      }
+    }
+    for (const sid of candidateStudentIds) {
+      const entry = resolveCandidateEntry(sid, false);
+      if (entry) {
+        targetEntries.push(entry);
       }
     }
   }
 
-  for (const row of targetRows) {
+  for (const entry of targetEntries) {
     ensureCaptureNotStopped();
-    if (!row.localFolderPath) continue;
-    const appShotsSnapshot = snapshotAppShotsDirectory(row.localFolderPath);
+    const { studentId: sid, row, sessionRow, folderPath, usingSessionFolder } = entry;
+    if (!folderPath) continue;
+    const activeRef = usingSessionFolder && sessionRow ? sessionRow : row;
+    const appShotsSnapshot = snapshotAppShotsDirectory(folderPath);
     try {
       let preservedFrames: string[] = [];
+      const rawScreensSource = activeRef?.screenshotsJson || row?.screenshotsJson || "[]";
       try {
-        const parsed = JSON.parse(row.screenshotsJson || "[]");
+        const parsed = JSON.parse(rawScreensSource);
         if (Array.isArray(parsed)) {
           preservedFrames = parsed
             .map((p: unknown) => String(p || ""))
@@ -3062,24 +3173,25 @@ export async function captureClassAppScreenshotsAndSelectThumbnails(params: {
         preservedFrames = [];
       }
       const cap = await captureStudentAppScreenshots({
-        studentId: row.studentId,
+        studentId: sid,
         classId: normalizedClassId,
         forceOverwriteSessionNumber: allowDemote ? params.sessionNumber : undefined,
-        folderPath: row.localFolderPath,
+        folderPath,
         useAiVision: params.useAiVision ?? true,
         preferDefaultLogoWhenNoOwnerPhoto: params.preferDefaultLogoWhenNoOwnerPhoto,
         preservedFrames,
       });
 
+      const refThumb = String(activeRef?.thumbnailPath || "");
+      const refScreens = String(activeRef?.screenshotsJson || "");
       const prevReferencedAppShots =
-        /[\\/]_spck_app_shots[\\/]/i.test(row.thumbnailPath || "") ||
-        /[\\/]_spck_app_shots[\\/]/i.test(row.screenshotsJson || "");
-      const hasMissingCurrentThumb =
-        Boolean(row.thumbnailPath) && !fs.existsSync(String(row.thumbnailPath));
+        /[\\/]_spck_app_shots[\\/]/i.test(refThumb) ||
+        /[\\/]_spck_app_shots[\\/]/i.test(refScreens);
+      const hasMissingCurrentThumb = Boolean(refThumb) && !fs.existsSync(refThumb);
       const forceLogoReset =
         Boolean(params.preferDefaultLogoWhenNoOwnerPhoto) &&
-        Boolean(row.thumbnailPath) &&
-        !samePathLoose(String(row.thumbnailPath), cap.thumbnailPath);
+        Boolean(refThumb) &&
+        !samePathLoose(refThumb, cap.thumbnailPath);
       if (
         cap.capturedCount > 0 ||
         cap.ownerUploadedImages.length > 0 ||
@@ -3089,15 +3201,29 @@ export async function captureClassAppScreenshotsAndSelectThumbnails(params: {
         hasMissingCurrentThumb ||
         forceLogoReset
       ) {
+        const sharedFolderKey = normalizeSpckFolderKey(row?.localFolderPath);
+        const targetFolderKey = normalizeSpckFolderKey(folderPath);
+        const targetFolderDiffersFromShared =
+          hasExplicitSession && usingSessionFolder && targetFolderKey !== sharedFolderKey;
+        const sessionScopedOnly =
+          targetFolderDiffersFromShared && (Boolean(sharedFolderKey) || !row);
+
         const upd = spckUploadRepo.updateSharedResources({
           classId: normalizedClassId,
-          studentId: row.studentId,
-          expectedFolderPath: row.localFolderPath,
+          studentId: sid,
+          expectedFolderPath: row?.localFolderPath ?? "",
+          ...(hasExplicitSession && usingSessionFolder
+            ? { expectedTargetSessionFolderPath: folderPath }
+            : {}),
+          ...(targetFolderDiffersFromShared && !sharedFolderKey && row
+            ? { localFolderPath: folderPath }
+            : {}),
+          ...(sessionScopedOnly ? { targetSessionScopedOnly: true } : {}),
           thumbnailPath: cap.thumbnailPath,
           screenshotsJson: JSON.stringify(cap.galleryScreenshots),
           syncSessionNumber: params.sessionNumber,
           forceSyncTargetSession: allowDemote && Boolean(params.sessionNumber),
-          syncAllUnverifiedSessions: Boolean(params.sessionNumber),
+          syncAllUnverifiedSessions: Boolean(params.sessionNumber) && !sessionScopedOnly,
         });
         if (!upd.updated) {
           throw new Error(
@@ -3114,10 +3240,11 @@ export async function captureClassAppScreenshotsAndSelectThumbnails(params: {
         throw err;
       }
       results.push({
-        studentId: row.studentId,
-        folderPath: row.localFolderPath,
+        studentId: sid,
+        folderPath,
         capturedCount: 0,
-        thumbnailPath: row.thumbnailPath || DEFAULT_SPCK_THUMBNAIL_PATH,
+        thumbnailPath:
+          activeRef?.thumbnailPath || row?.thumbnailPath || DEFAULT_SPCK_THUMBNAIL_PATH,
         galleryScreenshots: [],
         ownerUploadedImages: [],
         ownerRootPhotos: [],

@@ -555,31 +555,47 @@ export function hasNestedMutationExecutionError(parsed: any): boolean {
   return false;
 }
 
+const POST_WRITE_AMBIGUITY_SIGNAL_REGEX =
+  /\b(saved|created|updated|written|committed|completed|partial(?:[_ -]?write)?|after\s+write|post[- ]?write|write\s+(?:completed|succeeded|committed)|response\s+denied|(?:view|read)\s+response|token\s+refresh|refresh\s+failed)\b/i;
+
+const STRICT_PRE_EXEC_AUTH_CODE_REGEX =
+  /^(UNAUTHENTICATED|FORBIDDEN|UNAUTHORIZED|AUTH_ERROR|TOKEN_EXPIRED|INVALID_TOKEN|ID_TOKEN_EXPIRED)$/i;
+
+const STRICT_PRE_EXEC_REST_AUTH_MESSAGE_REGEX =
+  /^(?:authentication\s+(?:token\s+is\s+missing|failed|required)|unauthenticated|unauthorized|forbidden(?:\s+resource)?|access\s+denied|permission\s+denied|invalid\s+(?:id\s+)?token|expired\s+(?:id\s+)?token|(?:firebase\s+)?(?:id\s+)?token\s+(?:has\s+)?(?:expired|is\s+invalid|is\s+missing|is\s+revoked|revoked|missing|invalid)|jwt\s+(?:expired|invalid|malformed|missing)|id-token-expired|failed\s+to\s+build\s+auth\s+user)(?:[\s.:!,-]*)$/i;
+
 function isSingleGraphqlAuthError(e: any): boolean {
   if (!e || typeof e !== "object") return false;
   const code = String(e?.extensions?.code || "").trim();
   const msg = String(e?.message || "").trim();
-  if (/^(UNAUTHENTICATED|FORBIDDEN)$/i.test(code)) return true;
+  // [G04 v3.9.34] Never classify an error mentioning post-write / partial-write / token-refresh
+  // failure as a definite pre-execution auth rejection, even if it carries an auth code.
   if (
-    code &&
-    !/^(UNAUTHENTICATED|FORBIDDEN|UNAUTHORIZED|AUTH_ERROR)$/i.test(code)
+    (msg && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(msg)) ||
+    (code && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(code))
   ) {
     return false;
   }
-  return /authentication\s+(?:token\s+is\s+missing|failed)|unauthenticated|unauthorized|token.*(?:expired|invalid|missing|revoked)|jwt\s+expired|id-token-expired|failed\s+to\s+build\s+auth\s+user|\b(?:forbidden|access\s+denied|permission\s+denied)\b/i.test(
+  if (/^(UNAUTHENTICATED|FORBIDDEN)$/i.test(code)) return true;
+  if (code && !STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(code)) {
+    return false;
+  }
+  return /authentication\s+(?:token\s+is\s+missing|failed|required)|unauthenticated|unauthorized|(?:firebase\s+)?(?:id\s+)?token\s+(?:has\s+)?(?:expired|is\s+invalid|is\s+missing|is\s+revoked|invalid|missing|revoked)|jwt\s+(?:expired|invalid|missing)|id-token-expired|failed\s+to\s+build\s+auth\s+user|\b(?:forbidden|access\s+denied|permission\s+denied)\b/i.test(
     msg
   );
 }
 
 /**
- * [P1-LMS2-401-DEADLOCK + P1-1 + F01 + F04] Returns true ONLY when MindX LMS definitively rejected
- * the request at auth/permission middleware BEFORE executing the mutation:
+ * [P1-LMS2-401-DEADLOCK + P1-1 + F01 + F04 + G04] Returns true ONLY when MindX LMS definitively
+ * rejected the request at auth/permission middleware BEFORE executing the mutation:
  * - HTTP status in 200..499 (NEVER 5xx)
  * - Parsed JSON object body (NEVER non-JSON HTML/text proxy 401/403 replies)
  * - No committed mutation payload, no non-null data leaves, and no nested child-field path
- * - When `errors` is present, EVERY error entry must be a definite auth/permission error (rejects
- *   mixed arrays such as `INTERNAL_SERVER_ERROR` + `UNAUTHENTICATED` on HTTP 200/401/403).
- * - When `errors` is absent on HTTP 401/403, requires an explicit JSON auth/forbidden message/error.
+ * - If `errors` is present and non-null, it MUST be a non-empty Array (rejects object payloads
+ *   like `errors: { code: "PARTIAL_WRITE" }`), and EVERY entry must be a definite pre-exec auth error.
+ * - When `errors` is absent on HTTP 401/403, rejects ANY post-write/partial-write/token-refresh
+ *   ambiguity signal and requires an exact known pre-execution auth code or message (never loose
+ *   substrings like `token` or `auth`).
  */
 export function isDefinitePreExecAuthRejection(status: number, parsed: any): boolean {
   if (!Number.isFinite(status) || status < 200 || status >= 500) return false;
@@ -587,6 +603,32 @@ export function isDefinitePreExecAuthRejection(status: number, parsed: any): boo
   if (hasCommittedMutationPayload(parsed)) return false;
   if (hasNestedMutationExecutionError(parsed)) return false;
   if (hasAnyNonNullLeafData(parsed.data)) return false;
+
+  // [G04 v3.9.34] Reject non-array `errors` shapes (e.g. `errors: { code: "PARTIAL_WRITE" }`)
+  // and empty `errors: []` arrays immediately instead of falling through to REST 401/403 checks.
+  if (parsed.errors !== undefined && parsed.errors !== null) {
+    if (!Array.isArray(parsed.errors) || parsed.errors.length === 0) {
+      return false;
+    }
+  }
+
+  const topMessage = typeof parsed.message === "string" ? parsed.message.trim() : "";
+  const topErrorStr = typeof parsed.error === "string" ? parsed.error.trim() : "";
+  const nestedErrorMsg =
+    parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string"
+      ? parsed.error.message.trim()
+      : "";
+  const topCode = String(
+    parsed.code ??
+      parsed.errorCode ??
+      (parsed.error && typeof parsed.error === "object" ? parsed.error.code ?? "" : "")
+  ).trim();
+  const topDetail = typeof parsed.detail === "string" ? parsed.detail.trim() : "";
+
+  const allTopStrings = [topMessage, topErrorStr, nestedErrorMsg, topCode, topDetail].filter(Boolean);
+  if (allTopStrings.some((s) => POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(s))) {
+    return false;
+  }
 
   const errors = Array.isArray(parsed.errors) ? parsed.errors : [];
   if (errors.length > 0) {
@@ -599,15 +641,18 @@ export function isDefinitePreExecAuthRejection(status: number, parsed: any): boo
   }
 
   if (status === 401 || status === 403) {
-    const topSignal = String(
-      parsed.message ?? parsed.error ?? parsed.code ?? ""
-    ).trim();
-    if (
-      topSignal &&
-      /unauthenticated|unauthorized|forbidden|access\s+denied|permission\s+denied|token|jwt|auth/i.test(
-        topSignal
-      )
-    ) {
+    if (topCode && !STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(topCode)) {
+      return false;
+    }
+    const candidateMessages = [topMessage, nestedErrorMsg, topErrorStr].filter(Boolean);
+    if (candidateMessages.length > 0) {
+      return candidateMessages.every(
+        (m) =>
+          STRICT_PRE_EXEC_REST_AUTH_MESSAGE_REGEX.test(m) ||
+          STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(m)
+      );
+    }
+    if (topCode && STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(topCode)) {
       return true;
     }
     return false;

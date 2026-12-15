@@ -229,14 +229,26 @@ export default function FinalProjectPage() {
     typeof useRef === "function"
       ? useRef<Set<string>>(new Set())
       : { current: new Set<string>() };
+  // Session/Class Load Integrity State (G01 — appended at end of state hooks to preserve uiHarness indices)
+  const [loadedClassId, setLoadedClassId] = useState<string>("");
+  const [loadedSessionNumber, setLoadedSessionNumber] = useState<
+    12 | 13 | 14 | null
+  >(null);
+  const [classLoadError, setClassLoadError] = useState<string | null>(null);
 
   const hydrateRowsFromDb = useCallback(
     (
       dbRecords: SpckRecordRow[],
       classStudents: StudentOption[],
-      activeSessNum?: 12 | 13 | 14
+      activeSessNum?: 12 | 13 | 14,
+      options?: { requireReviewedFileHashes?: boolean; fallbackClassId?: string }
     ) => {
       const targetSess = activeSessNum || 13;
+      const fallbackClass = String(
+        options?.fallbackClassId || dbRecords[0]?.classId || activeUiClassId || ""
+      )
+        .trim()
+        .toUpperCase();
       for (const rec of dbRecords) {
         const recSeq = typeof (rec as any).draftSeq === "number" ? (rec as any).draftSeq : 0;
         if (recSeq > clientDraftSequence) {
@@ -244,13 +256,25 @@ export default function FinalProjectPage() {
         }
       }
       const studentMap = new Map(classStudents.map((s) => [s.studentId, s]));
-      const mapped: ScannedFolderUIItem[] = dbRecords.map((rec) =>
-        buildRowFromDbRecord(rec, studentMap.get(rec.studentId), targetSess)
-      );
+      const mapped: ScannedFolderUIItem[] = dbRecords.map((rec) => {
+        const built = buildRowFromDbRecord(
+          rec,
+          studentMap.get(rec.studentId),
+          targetSess
+        );
+        if (!built.sourceClassId && fallbackClass) {
+          built.sourceClassId = fallbackClass;
+        }
+        built.sourceSessionNumber = targetSess;
+        if (options?.requireReviewedFileHashes && built.reviewedFileHashes === undefined) {
+          built.reviewedFileHashes = {};
+        }
+        return built;
+      });
       for (const item of mapped) {
         if (item.assignedStudentId && typeof item.draftVersion === "number") {
           const rKey = getSpckRowCacheKey(
-            dbRecords[0]?.classId || activeUiClassId || "",
+            fallbackClass,
             targetSess,
             item
           );
@@ -334,17 +358,28 @@ export default function FinalProjectPage() {
         }
         const query = queryParts.length > 0 ? `?${queryParts.join("&")}` : "";
         const res = await fetch(`/api/spck/list${query}`);
-        const data = await res.json();
+        let data: any = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
         if (
           reqSeq !== loadClassRequestSeq ||
           (requestedClassId && activeUiClassId && activeUiClassId !== requestedClassId)
         ) {
           return;
         }
-        if (!data.success) {
+        if (!res.ok || !data?.success) {
+          const loadErrText =
+            data?.error ||
+            (!res.ok
+              ? `Không thể tải dữ liệu lớp học SPCK (HTTP ${res.status}).`
+              : "Không thể tải dữ liệu lớp học SPCK.");
+          setClassLoadError(loadErrText);
           setBannerMessage({
             type: "error",
-            text: data.error || "Không thể tải dữ liệu lớp học SPCK.",
+            text: loadErrText,
           });
           return;
         }
@@ -432,6 +467,9 @@ export default function FinalProjectPage() {
               [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
             ? (Number(matchedClass.currentSessionNumber) as 12 | 13 | 14)
             : 13);
+        setLoadedClassId(effectiveClassId);
+        setLoadedSessionNumber(resolvedSession);
+        setClassLoadError(null);
         setSelectedSessionNumber(resolvedSession);
         setStudents(data.students || []);
         const resolvedFolder = data.defaultFolderPath || data.savedFolderPath;
@@ -458,7 +496,10 @@ export default function FinalProjectPage() {
           setDemoScoreSourceInput((prev) => (prev.trim() ? prev : latestDemoSheet));
         }
         setSelectedStudentIds(["__AUTO_SELECT__"]);
-        hydrateRowsFromDb(data.records || [], data.students || [], resolvedSession);
+        hydrateRowsFromDb(data.records || [], data.students || [], resolvedSession, {
+          requireReviewedFileHashes: true,
+          fallbackClassId: effectiveClassId,
+        });
 
         // Auto-sync once per class per page session when an unsynced class (e.g. substitute class) is opened
         const needsAutoSync = Boolean(
@@ -531,9 +572,11 @@ export default function FinalProjectPage() {
         }
       } catch (err) {
         if (reqSeq === loadClassRequestSeq) {
+          const loadErrText = err instanceof Error ? err.message : String(err);
+          setClassLoadError(loadErrText);
           setBannerMessage({
             type: "error",
-            text: err instanceof Error ? err.message : String(err),
+            text: loadErrText,
           });
         }
       } finally {
@@ -579,6 +622,9 @@ export default function FinalProjectPage() {
     activeUiClassId = normalizedClassId;
     clientDraftSequence++;
     setSelectedClassId(normalizedClassId);
+    setLoadedClassId("");
+    setLoadedSessionNumber(null);
+    setClassLoadError(null);
     try {
       if (typeof window !== "undefined") {
         if (normalizedClassId && window.localStorage) {
@@ -633,17 +679,25 @@ export default function FinalProjectPage() {
           forceResyncAll: true,
         }),
       });
-      const data = await res.json();
-      if (!data.success) {
+      let data: any = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.success) {
         setBannerMessage({
           type: "error",
-          text: data.error || "Không thể quét danh sách lớp từ tài khoản giáo viên trên LMS.",
+          text:
+            data?.error ||
+            "Không thể quét danh sách lớp từ tài khoản giáo viên trên LMS.",
         });
         return;
       }
       const classList: ClassOption[] = data.classes || [];
       setClasses(classList);
       const resolvedClassId = data.selectedClassId || "";
+      const normResolvedClass = String(resolvedClassId || "").trim().toUpperCase();
       setSelectedClassId(resolvedClassId);
       setSelectedClassMetaApi(data.selectedClassMeta || null);
       const matchedClass = classList.find((c) => c.classId === resolvedClassId);
@@ -657,6 +711,9 @@ export default function FinalProjectPage() {
             [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
           ? (Number(matchedClass.currentSessionNumber) as 12 | 13 | 14)
           : selectedSessionNumber;
+      setLoadedClassId(normResolvedClass);
+      setLoadedSessionNumber(resolvedSession);
+      setClassLoadError(null);
       setSelectedSessionNumber(resolvedSession);
       setStudents(data.students || []);
       const resolvedFolder = data.defaultFolderPath || data.savedFolderPath;
@@ -682,7 +739,10 @@ export default function FinalProjectPage() {
       if (latestDemoSheet) {
         setDemoScoreSourceInput((prev) => (prev.trim() ? prev : latestDemoSheet));
       }
-      hydrateRowsFromDb(data.records || [], data.students || [], resolvedSession);
+      hydrateRowsFromDb(data.records || [], data.students || [], resolvedSession, {
+        requireReviewedFileHashes: true,
+        fallbackClassId: normResolvedClass,
+      });
       setBannerMessage({
         type: "success",
         text: `Đã quét tài khoản giáo viên (${data.totalRunningClasses || 0} lớp đang dạy & mới kết thúc ≤ 15 ngày) → Lọc được ${(data.classes || []).length} lớp đủ điều kiện nộp SPCK (Buổi ≥ 12).`,
@@ -736,6 +796,29 @@ export default function FinalProjectPage() {
     }
 
     const requestClassId = selectedClassId;
+    const normReqClassId = String(requestClassId || "").trim().toUpperCase();
+    const activeLoadError =
+      typeof classLoadError !== "undefined" ? classLoadError : null;
+    const activeLoadedClassId =
+      typeof loadedClassId !== "undefined"
+        ? String(loadedClassId || "").trim().toUpperCase()
+        : "";
+    const activeLoadedSessionNum =
+      typeof loadedSessionNumber !== "undefined" ? loadedSessionNumber : null;
+    if (
+      activeLoadError ||
+      (activeLoadedClassId && activeLoadedClassId !== normReqClassId) ||
+      (activeLoadedSessionNum !== null &&
+        activeLoadedSessionNum !== selectedSessionNumber)
+    ) {
+      setBannerMessage({
+        type: "error",
+        text:
+          activeLoadError ||
+          `Dữ liệu hiển thị chưa khớp với Lớp ${requestClassId} — Buổi ${selectedSessionNumber}. Vui lòng tải lại đúng buổi học trước khi quét thư mục.`,
+      });
+      return { success: false, scannedItems: [] as ScannedFolderUIItem[] };
+    }
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
@@ -836,6 +919,29 @@ export default function FinalProjectPage() {
             item.folderName
           );
 
+          const dbRecReviewedFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(dbRec)
+              : undefined;
+          const itemReviewedFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(item) ??
+                extractReviewedFileHashesFromRecord(pkg)
+              : undefined;
+          const mergedScanReviewedFileHashes =
+            dbRecReviewedFileHashes && itemReviewedFileHashes
+              ? { ...itemReviewedFileHashes, ...dbRecReviewedFileHashes }
+              : dbRecReviewedFileHashes ?? itemReviewedFileHashes;
+          const prevRowReviewedFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(prevRow)
+              : undefined;
+          const resolvedSourceClassId = String(
+            dbRec?.classId || requestClassId || ""
+          )
+            .trim()
+            .toUpperCase();
+
           if (hasDirtyOrConflictedPrev && prevRow) {
             const nextConfirmed = serverUnconfirmedOnScan
               ? false
@@ -875,6 +981,11 @@ export default function FinalProjectPage() {
               hasPortalBackup: Boolean(
                 dbRec?.hasPortalBackup ?? prevRow.hasPortalBackup
               ),
+              reviewedFileHashes:
+                prevRowReviewedFileHashes ?? mergedScanReviewedFileHashes ?? {},
+              sourceClassId: prevRow.sourceClassId || resolvedSourceClassId,
+              sourceSessionNumber:
+                prevRow.sourceSessionNumber ?? selectedSessionNumber,
               isDirty: Boolean(prevRow.isDirty),
               hasVersionConflict: scanVersionDiverged
                 ? true
@@ -939,6 +1050,9 @@ export default function FinalProjectPage() {
             hasPortalBackup: Boolean(
               dbRec?.hasPortalBackup ?? prevRow?.hasPortalBackup
             ),
+            reviewedFileHashes: mergedScanReviewedFileHashes ?? {},
+            sourceClassId: resolvedSourceClassId,
+            sourceSessionNumber: selectedSessionNumber,
             isDirty: keptUnsavedFromScreen,
           };
         }
@@ -1086,6 +1200,40 @@ export default function FinalProjectPage() {
 
     const targetSessionNum = overrideSessionNumber || selectedSessionNumber;
     const requestClassId = selectedClassId;
+    const normReqClassId = String(requestClassId || "").trim().toUpperCase();
+    const activeLoadError =
+      typeof classLoadError !== "undefined" ? classLoadError : null;
+    const activeLoadedClassId =
+      typeof loadedClassId !== "undefined"
+        ? String(loadedClassId || "").trim().toUpperCase()
+        : "";
+    const activeLoadedSessionNum =
+      typeof loadedSessionNumber !== "undefined" ? loadedSessionNumber : null;
+    const rowSourceClassId = String(row?.sourceClassId || "")
+      .trim()
+      .toUpperCase();
+    const rowSourceSessionNum =
+      typeof row?.sourceSessionNumber === "number"
+        ? row.sourceSessionNumber
+        : null;
+    if (
+      activeLoadError ||
+      (activeLoadedClassId && activeLoadedClassId !== normReqClassId) ||
+      (activeLoadedSessionNum !== null &&
+        activeLoadedSessionNum !== targetSessionNum) ||
+      (rowSourceClassId && rowSourceClassId !== normReqClassId) ||
+      (rowSourceSessionNum !== null && rowSourceSessionNum !== targetSessionNum)
+    ) {
+      if (!options?.silentErrorBanner) {
+        setBannerMessage({
+          type: "error",
+          text:
+            activeLoadError ||
+            `Dữ liệu dòng '${row.folderName || merged.assignedStudentId}' không khớp với Lớp ${requestClassId} — Buổi ${targetSessionNum}. Đã chặn lưu nháp để tránh ghi nhầm buổi — vui lòng tải lại đúng buổi học.`,
+        });
+      }
+      return false;
+    }
     if (!activeUiClassId) {
       activeUiClassId = selectedClassId;
     }
@@ -1310,7 +1458,6 @@ export default function FinalProjectPage() {
               ? extractReviewedFileHashesFromRecord(srvRecord)
               : undefined;
           const fileHashesMatch = (() => {
-            if (!mergedFileHashes || !serverFileHashes) return true;
             const paths = [
               merged.thumbnailPath,
               ...(merged.screenshots || []),
@@ -1318,6 +1465,9 @@ export default function FinalProjectPage() {
             ]
               .map((p) => String(p || "").trim())
               .filter(Boolean);
+            if (paths.length === 0) return true;
+            if (!mergedFileHashes && !serverFileHashes) return true;
+            if (!mergedFileHashes || !serverFileHashes) return false;
             for (const p of paths) {
               const localHash =
                 typeof lookupReviewedFileHash === "function"
@@ -1761,8 +1911,16 @@ export default function FinalProjectPage() {
       const freshStudent = (Array.isArray(data.students) ? data.students : students).find(
         (s: StudentOption) => s.studentId === targetStudentId
       );
+      const builtConflictRow = buildRowFromDbRecord(
+        freshRec,
+        freshStudent,
+        reqSessionNum
+      );
       const rebuiltRow: ScannedFolderUIItem = {
-        ...buildRowFromDbRecord(freshRec, freshStudent, reqSessionNum),
+        ...builtConflictRow,
+        reviewedFileHashes: builtConflictRow.reviewedFileHashes ?? {},
+        sourceClassId: builtConflictRow.sourceClassId || reqClassId,
+        sourceSessionNumber: reqSessionNum,
         isDirty: false,
         hasVersionConflict: false,
         conflictServerVersion: null,
@@ -1799,10 +1957,18 @@ export default function FinalProjectPage() {
 
   // Safe session switch: flushes any unsaved drafts for the current session before loading the next session
   const handleSessionChange = async (nextSessionNum: 12 | 13 | 14) => {
-    if (nextSessionNum === selectedSessionNumber) return;
+    const isCurrentViewHealthy =
+      !classLoadError &&
+      (loadedSessionNumber === null ||
+        loadedSessionNumber === selectedSessionNumber) &&
+      (!loadedClassId ||
+        loadedClassId === String(selectedClassId || "").trim().toUpperCase());
+    if (nextSessionNum === selectedSessionNumber && isCurrentViewHealthy) return;
     if (isAnyOperationBusy) return;
 
-    const dirtyRows = rows.filter((r) => r.assignedStudentId && r.isDirty);
+    const dirtyRows = isCurrentViewHealthy
+      ? rows.filter((r) => r.assignedStudentId && r.isDirty)
+      : [];
     if (dirtyRows.length > 0 && selectedClassId) {
       for (const dirtyRow of dirtyRows) {
         const savedOk = await persistRowDraft(
@@ -1820,12 +1986,14 @@ export default function FinalProjectPage() {
       }
     }
 
-    setSelectedSessionNumber(nextSessionNum);
-    setSelectedStudentIds(["__AUTO_SELECT__"]);
-    setBannerMessage(null);
+    // G01: Do NOT switch selectedSessionNumber prematurely before loadClassData succeeds!
     if (selectedClassId) {
+      setBannerMessage(null);
       await loadClassData(selectedClassId, nextSessionNum);
     } else {
+      setSelectedSessionNumber(nextSessionNum);
+      setSelectedStudentIds(["__AUTO_SELECT__"]);
+      setBannerMessage(null);
       setRows((prev) =>
         prev.map((r) => {
           const nextTitle = formatUiSessionTitle(
@@ -1930,6 +2098,48 @@ export default function FinalProjectPage() {
 
     const requestClassId = selectedClassId;
     const requestSessionNum = selectedSessionNumber;
+    const normReqClassIdAi = String(requestClassId || "").trim().toUpperCase();
+    const activeLoadErrorAi =
+      typeof classLoadError !== "undefined" ? classLoadError : null;
+    const activeLoadedClassIdAi =
+      typeof loadedClassId !== "undefined"
+        ? String(loadedClassId || "").trim().toUpperCase()
+        : "";
+    const activeLoadedSessionNumAi =
+      typeof loadedSessionNumber !== "undefined" ? loadedSessionNumber : null;
+    const hasRowProvenanceMismatchAi = allTargetRows.some((r) => {
+      const rClass = String(r.sourceClassId || "").trim().toUpperCase();
+      const rSess =
+        typeof r.sourceSessionNumber === "number" ? r.sourceSessionNumber : null;
+      return (
+        Boolean(rClass && rClass !== normReqClassIdAi) ||
+        (rSess !== null && rSess !== requestSessionNum)
+      );
+    });
+    if (
+      activeLoadErrorAi ||
+      (activeLoadedClassIdAi && activeLoadedClassIdAi !== normReqClassIdAi) ||
+      (activeLoadedSessionNumAi !== null &&
+        activeLoadedSessionNumAi !== requestSessionNum) ||
+      hasRowProvenanceMismatchAi
+    ) {
+      const bannerText =
+        activeLoadErrorAi ||
+        `Dữ liệu hiển thị không khớp với Lớp ${requestClassId} — Buổi ${requestSessionNum}. Đã chặn chạy AI để tránh ghi nhầm buổi — vui lòng tải lại đúng buổi học.`;
+      if (!options?.silentBanner) {
+        setBannerMessage({ type: "error", text: bannerText });
+      }
+      return {
+        totalTargeted: allTargetRows.length,
+        successCount: 0,
+        skippedVerifiedCount: 0,
+        staleConflictCount: 0,
+        insufficientCount: 0,
+        failedCount: allTargetRows.length,
+        bannerType: "error",
+        bannerText,
+      };
+    }
     const safeStudentsList: StudentOption[] =
       typeof students !== "undefined" && Array.isArray(students) ? students : [];
     const studentNameById = new Map(
@@ -2714,15 +2924,68 @@ export default function FinalProjectPage() {
     }
 
     const requestClassId = selectedClassId;
-    if (!activeUiClassId) {
-      activeUiClassId = selectedClassId;
-    }
-
+    const normReqClassId = String(requestClassId || "").trim().toUpperCase();
+    const activeLoadError =
+      typeof classLoadError !== "undefined" ? classLoadError : null;
+    const activeLoadedClassId =
+      typeof loadedClassId !== "undefined"
+        ? String(loadedClassId || "").trim().toUpperCase()
+        : "";
+    const activeLoadedSessionNum =
+      typeof loadedSessionNumber !== "undefined" ? loadedSessionNumber : null;
     const studentNameMap = new Map(students.map((s) => [s.studentId, s.fullName]));
     const resolveStudentLabel = (sid: string) =>
       studentNameMap.get(sid) ||
       rows.find((r) => r.assignedStudentId === sid)?.folderName ||
       sid;
+
+    // G01 Guard: Verify class/session load succeeded and every targeted row's provenance matches target (classId, sessionNumber)
+    const mismatchedTargetIds = normalizedTargetIds.filter((sid) => {
+      const r = rows.find((item) => item.assignedStudentId === sid);
+      if (!r) return false;
+      const rClass = String(r.sourceClassId || "").trim().toUpperCase();
+      const rSess =
+        typeof r.sourceSessionNumber === "number" ? r.sourceSessionNumber : null;
+      return (
+        Boolean(rClass && rClass !== normReqClassId) ||
+        (rSess !== null && rSess !== targetSessionNum)
+      );
+    });
+    if (
+      activeLoadError ||
+      (activeLoadedClassId && activeLoadedClassId !== normReqClassId) ||
+      (activeLoadedSessionNum !== null &&
+        activeLoadedSessionNum !== targetSessionNum) ||
+      mismatchedTargetIds.length > 0
+    ) {
+      const scopeErr =
+        activeLoadError ||
+        `Dữ liệu hiển thị không khớp với Lớp ${requestClassId} — Buổi ${targetSessionNum}. Đã chặn Duyệt & Nộp để tránh ghi nhầm buổi — vui lòng tải lại đúng buổi học.`;
+      setBannerMessage({
+        type: "error",
+        text: scopeErr,
+      });
+      const scopeFailSummary: SpckBatchSubmissionSummaryUI = {
+        classId: requestClassId,
+        sessionNumber: targetSessionNum,
+        totalSelected: normalizedTargetIds.length,
+        verifiedItems: [],
+        failedItems: normalizedTargetIds.map((id) => ({
+          studentId: id,
+          studentName: resolveStudentLabel(id),
+          reason: scopeErr,
+        })),
+        skippedItems: [],
+        retryStudentIds: normalizedTargetIds,
+        completedAt: new Date().toLocaleTimeString("vi-VN"),
+      };
+      setLastSubmissionSummary(scopeFailSummary);
+      return scopeFailSummary;
+    }
+
+    if (!activeUiClassId) {
+      activeUiClassId = selectedClassId;
+    }
 
     setUploading(true);
     setActiveActionLabel(
@@ -2819,6 +3082,9 @@ export default function FinalProjectPage() {
         return;
       }
 
+      const isRealLoadedSession = Boolean(
+        activeLoadedClassId || activeLoadedSessionNum !== null
+      );
       const reviewedItems = idsForApprove
         .map((sid) => savedRowsByStudent.get(sid) || rows.find((r) => r.assignedStudentId === sid))
         .filter(Boolean)
@@ -2827,6 +3093,8 @@ export default function FinalProjectPage() {
             typeof extractReviewedFileHashesFromRecord === "function"
               ? extractReviewedFileHashesFromRecord(r)
               : (r as any)?.reviewedFileHashes;
+          const shouldSendReviewedHashes =
+            rowReviewedHashes !== undefined || isRealLoadedSession;
           return {
             studentId: r!.assignedStudentId,
             draftVersion: r!.draftVersion,
@@ -2839,8 +3107,8 @@ export default function FinalProjectPage() {
             youtubeUrlsJson: JSON.stringify(parseYoutubeUrlsFromText(r!.youtubeUrlsText)),
             relatedLinksJson: JSON.stringify(parseRelatedLinksFromText(r!.relatedLinksText)),
             teacherComment: r!.teacherComment,
-            ...(rowReviewedHashes !== undefined
-              ? { reviewedFileHashes: rowReviewedHashes }
+            ...(shouldSendReviewedHashes
+              ? { reviewedFileHashes: rowReviewedHashes ?? {} }
               : {}),
           };
         });
@@ -4069,6 +4337,9 @@ export default function FinalProjectPage() {
           autoSyncingSubstitute,
           togglingSubstituteMode,
           handleToggleSubstituteMode,
+          loadedClassId,
+          loadedSessionNumber,
+          classLoadError,
         })
       : (null as any);
 

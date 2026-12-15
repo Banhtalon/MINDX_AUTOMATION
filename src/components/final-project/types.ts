@@ -192,6 +192,7 @@ export interface SpckRecordRow {
   sessionHistory?: SpckStudentSessionHistorySummaryUI;
   hasPortalBackup?: boolean;
   lastPreppedFolderDigest?: string;
+  reviewedFileHashes?: Record<string, string>;
 }
 
 export interface ScannedFolderUIItem {
@@ -227,6 +228,9 @@ export interface ScannedFolderUIItem {
   folderContentChanged?: boolean;
   hasHtmlFiles?: boolean;
   hasPortalBackup?: boolean;
+  reviewedFileHashes?: Record<string, string>;
+  sourceClassId?: string;
+  sourceSessionNumber?: 12 | 13 | 14;
   isDirty?: boolean;
   hasVersionConflict?: boolean;
   conflictServerVersion?: number | null;

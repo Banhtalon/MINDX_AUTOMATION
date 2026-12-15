@@ -101,8 +101,9 @@ export function extractDriveFolderNameFromPageTitle(rawTitle: string): string {
 
 /**
  * Matches a Google Drive folder page title against `classId` strictly on whole-token boundaries
- * (no adjacent `[A-Z0-9_-]`), preventing prefix collisions such as `VT-C4K-CSI15` matching
- * `VT-C4K-CSI150 - Google Drive` or `VT-C4K-CSI15-HB - Google Drive`.
+ * (no adjacent `[A-Z0-9_-]`) AND requires zero foreign class codes in the same title,
+ * preventing prefix collisions (`VT-C4K-CSI150`, `VT-C4K-CSI15-HB`) and merged-class titles
+ * (`HN-C4K-CSI45 / VT-C4K-CSI45 - Google Drive`).
  */
 export function doesDriveFolderTitleMatchClassId(
   rawPageTitle: string,
@@ -112,15 +113,17 @@ export function doesDriveFolderTitleMatchClassId(
   const folderName = extractDriveFolderNameFromPageTitle(rawPageTitle);
   if (!normClass || !folderName) return false;
   if (folderName === normClass) return true;
+  if (detectForeignClassCodeInDriveFolderTitle(rawPageTitle, normClass)) return false;
   const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const wholeTokenRe = new RegExp(`(?:^|[^A-Z0-9_-])${escaped}(?:$|[^A-Z0-9_-])`);
   return wholeTokenRe.test(folderName);
 }
 
 /**
- * Detects whether a Google Drive folder title belongs to a DIFFERENT class code (e.g.,
- * `VT-C4K-CSI150`, `HN-C4K-CSI15`, `CSI150`, `VT-C4K-CSI15-HB` when targeting `VT-C4K-CSI15`)
- * while allowing generic course/root parent folders (`CSI`, `2. GA`, `CODING - SPCK`, empty).
+ * Detects whether a Google Drive folder title belongs to or ALSO mentions a DIFFERENT class code
+ * (e.g., `VT-C4K-CSI150`, `HN-C4K-CSI15`, `CSI150`, `VT-C4K-CSI15-HB`, or merged titles like
+ * `HN-C4K-CSI45 / VT-C4K-CSI45` when targeting `VT-C4K-CSI45`), while allowing generic
+ * course/root parent folders (`CSI`, `2. GA`, `CODING - SPCK`, empty).
  */
 export function detectForeignClassCodeInDriveFolderTitle(
   rawPageTitle: string,
@@ -129,23 +132,27 @@ export function detectForeignClassCodeInDriveFolderTitle(
   const normClass = String(classId || "").replace(/\s+/g, " ").trim().toUpperCase();
   const folderName = extractDriveFolderNameFromPageTitle(rawPageTitle);
   if (!normClass || !folderName) return null;
-  if (doesDriveFolderTitleMatchClassId(rawPageTitle, normClass)) return null;
+  if (folderName === normClass) return null;
 
   const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const extendedTokenRe = new RegExp(
-    `(?:^|[^A-Z0-9_-])([A-Z0-9_-]*${escaped}[A-Z0-9_-]+|[A-Z0-9_-]+${escaped}[A-Z0-9_-]*)(?:$|[^A-Z0-9_-])`
+    `(?:^|[^A-Z0-9_-])([A-Z0-9_-]*${escaped}[A-Z0-9_-]+|[A-Z0-9_-]+${escaped}[A-Z0-9_-]*)(?=$|[^A-Z0-9_-])`,
+    "g"
   );
-  const extMatch = folderName.match(extendedTokenRe);
-  if (extMatch && extMatch[1]) {
-    return extMatch[1];
+  for (const extMatch of folderName.matchAll(extendedTokenRe)) {
+    if (extMatch[1] && extMatch[1] !== normClass) {
+      return extMatch[1];
+    }
   }
 
   const classTokenRe = new RegExp(
-    `(?:^|[^A-Z0-9_-])((?:[A-Z0-9]{2,6}-){0,2}(?:${MINDX_COURSE_CODE_PATTERN})\\d+[A-Z0-9-]*)(?:$|[^A-Z0-9_-])`
+    `(?:^|[^A-Z0-9_-])((?:[A-Z0-9]{2,6}-){0,3}(?:${MINDX_COURSE_CODE_PATTERN})\\d+[A-Z0-9_-]*)(?=$|[^A-Z0-9_-])`,
+    "g"
   );
-  const classMatch = folderName.match(classTokenRe);
-  if (classMatch && classMatch[1] && classMatch[1] !== normClass) {
-    return classMatch[1];
+  for (const classMatch of folderName.matchAll(classTokenRe)) {
+    if (classMatch[1] && classMatch[1] !== normClass) {
+      return classMatch[1];
+    }
   }
 
   return null;
@@ -420,10 +427,12 @@ export async function buildStudentTabsForClassWithRetry(
   }
 ): Promise<DemoSheetStudentTab[]> {
   const normalizedClassId = String(classId || "").trim().toUpperCase();
+  const localStartStopEpoch = getCurrentStopEpoch();
   const checkAborted =
     options?.checkAborted ??
     (() =>
-      isDemoSheetStopped() || Boolean(options?.retryOptions?.shouldAbort?.()));
+      isDemoSheetStopped(localStartStopEpoch) ||
+      Boolean(options?.retryOptions?.shouldAbort?.()));
   const activeStudents = await readDemoOwnershipSourceWithRetry({
     sourceLabel: "danh sách học viên lớp (students)",
     reader: () => studentRepo.findByClass(normalizedClassId, false),
@@ -1897,15 +1906,28 @@ export function buildDemoScoringWorkbookBuffer(params: {
   return zip.toBuffer();
 }
 
-function isDemoSheetStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as any)?.__mindxQueueStopped === true
-  );
+function getCurrentStopEpoch(): number {
+  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
+  const procEpoch =
+    typeof (process as any)?.__mindxQueueStopEpoch === "number"
+      ? Number((process as any).__mindxQueueStopEpoch)
+      : 0;
+  return Math.max(queueEpoch, procEpoch);
 }
 
-function assertDemoSheetNotStopped(): void {
-  if (isDemoSheetStopped()) {
+function isDemoSheetStopped(startStopEpoch?: number): boolean {
+  const status = taskQueue.getStatus();
+  if (status.isStopped || (process as any)?.__mindxQueueStopped === true) {
+    return true;
+  }
+  if (typeof startStopEpoch === "number" && getCurrentStopEpoch() !== startStopEpoch) {
+    return true;
+  }
+  return false;
+}
+
+function assertDemoSheetNotStopped(startStopEpoch?: number): void {
+  if (isDemoSheetStopped(startStopEpoch)) {
     throw new Error(
       "Đã dừng tác vụ tạo Google Trang tính chấm điểm Demo theo lệnh Dừng khẩn cấp (Stop Bot)."
     );
@@ -2117,9 +2139,80 @@ export async function listDriveFilesInFolder(
             (!metaLower.includes("in shared folder") &&
               !knownFileExtRe.test(name) &&
               /\b(?:shared\s+)?folder\b/.test(metaLower));
+          // G08: Detect explicit non-Sheet Google Workspace / document MIME types, attributes,
+          // labels, or extensions so a Google Doc / Slide / Form / Word / PDF with the same title
+          // as the Demo sheet is NEVER misclassified as `isGoogleSheet = true` via title heuristics.
+          const hasExplicitNonSheetMime =
+            Boolean(dataMime) &&
+            dataMime !== "application/vnd.google-apps.spreadsheet" &&
+            !dataMime.includes("spreadsheetml") &&
+            !dataMime.includes("ms-excel") &&
+            (dataMime.includes("/") ||
+              dataMime.includes("document") ||
+              dataMime.includes("presentation") ||
+              dataMime.includes("pdf"));
+          const hasExplicitNonSheetType =
+            dataType === "document" ||
+            dataType === "presentation" ||
+            dataType === "slide" ||
+            dataType === "slides" ||
+            dataType === "form" ||
+            dataType === "drawing" ||
+            dataType === "pdf" ||
+            dataType === "image" ||
+            dataType === "video" ||
+            dataType === "audio";
+          const hasExplicitNonSheetSignal =
+            !isExplicitDriveFolder &&
+            (hasExplicitNonSheetMime ||
+              hasExplicitNonSheetType ||
+              (knownFileExtRe.test(name) && !/\.xls[xm]?$/i.test(name)) ||
+              metaParts.some((p) =>
+                /^(?:pdf|adobe pdf|tệp pdf|tài liệu pdf|pdf document|google docs?|google tài liệu|google slides?|google trang trình bày|google forms?|google biểu mẫu|google drawings?|google bản vẽ|microsoft word|office word|microsoft powerpoint|office powerpoint)$/i.test(
+                  p.trim()
+                )
+              ) ||
+              /\bgoogle\s+docs?\b/.test(metaLower) ||
+              metaLower.includes("google tài liệu") ||
+              metaLower.includes("tài liệu của google") ||
+              metaLower.includes("tài liệu google") ||
+              /\bgoogle\s+slides?\b/.test(metaLower) ||
+              metaLower.includes("google trang trình bày") ||
+              metaLower.includes("trang trình bày của google") ||
+              metaLower.includes("trang trình bày google") ||
+              /\bgoogle\s+forms?\b/.test(metaLower) ||
+              metaLower.includes("google biểu mẫu") ||
+              metaLower.includes("biểu mẫu của google") ||
+              /\bgoogle\s+drawings?\b/.test(metaLower) ||
+              metaLower.includes("google bản vẽ") ||
+              metaLower.includes("microsoft word") ||
+              metaLower.includes("office word") ||
+              metaLower.includes("tài liệu word") ||
+              metaLower.includes("microsoft powerpoint") ||
+              metaLower.includes("office powerpoint") ||
+              metaLower.includes("pdf document") ||
+              metaLower.includes("tệp pdf") ||
+              metaLower.includes("tài liệu pdf") ||
+              metaLower.includes("adobe pdf") ||
+              /\bpdf\b/.test(ariaLower) ||
+              htmlLower.includes("vnd.google-apps.document") ||
+              htmlLower.includes("vnd.google-apps.presentation") ||
+              htmlLower.includes("vnd.google-apps.form") ||
+              htmlLower.includes("vnd.google-apps.drawing") ||
+              htmlLower.includes("vnd.google-apps.shortcut") ||
+              htmlLower.includes("icon_11_document") ||
+              htmlLower.includes("icon_11_presentation") ||
+              htmlLower.includes("icon_11_form") ||
+              htmlLower.includes("icon_11_pdf") ||
+              htmlLower.includes("wordprocessingml") ||
+              htmlLower.includes("presentationml") ||
+              htmlLower.includes("application/pdf") ||
+              htmlLower.includes("document/d/") ||
+              htmlLower.includes("presentation/d/"));
           const hasSheetLabel =
             !hasExcelLabel &&
             !isExplicitDriveFolder &&
+            !hasExplicitNonSheetSignal &&
             (dataMime === "application/vnd.google-apps.spreadsheet" ||
               dataType === "spreadsheet" ||
               metaLower.includes("google trang tính") ||
@@ -2144,6 +2237,7 @@ export async function listDriveFilesInFolder(
             dataType === "file" ||
             hasExcelLabel ||
             hasSheetLabel ||
+            hasExplicitNonSheetSignal ||
             (!isExplicitDriveFolder && knownFileExtRe.test(name)) ||
             metaLower.includes("tệp") ||
             metaLower.includes("file") ||
@@ -2209,8 +2303,10 @@ async function ensureDriveFolderReady(
   page: Page,
   driveBaseUrl: string,
   folderId: string,
-  forceWaitMount = false
+  forceWaitMount = false,
+  startStopEpoch?: number
 ): Promise<void> {
+  assertDemoSheetNotStopped(startStopEpoch);
   const targetUrl = `${driveBaseUrl}/drive/folders/${folderId}`;
   let didNavigate = false;
   if (!isExactDriveFolderUrl(page.url(), folderId)) {
@@ -2224,13 +2320,13 @@ async function ensureDriveFolderReady(
     .first();
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(startStopEpoch);
     if (await newBtn.isVisible().catch(() => false)) {
       if (/^https:\/\/drive\.google\.com\b/i.test(driveBaseUrl)) {
         const mountDeadline =
           Date.now() + (didNavigate || forceWaitMount ? 2_500 : 1_200);
         while (Date.now() < mountDeadline) {
-          assertDemoSheetNotStopped();
+          assertDemoSheetNotStopped(startStopEpoch);
           const hasMainMounted = await page
             .evaluate(() => {
               const mainEl = document.querySelector('[role="main"]') as HTMLElement | null;
@@ -2264,9 +2360,12 @@ async function moveDriveItemToTrash(
   itemId: string,
   options?: {
     assertBeforeTrash?: () => Promise<void>;
+    onTrashDispatched?: () => void;
+    startStopEpoch?: number;
   }
 ): Promise<boolean> {
   if (!itemId) return true;
+  assertDemoSheetNotStopped(options?.startStopEpoch);
   if (!isExactDriveFolderUrl(page.url(), classDriveFolderId)) {
     await page
       .goto(`${driveBaseUrl}/drive/folders/${classDriveFolderId}`, {
@@ -2291,8 +2390,9 @@ async function moveDriveItemToTrash(
     )
     .first();
   if (await trashItem.isVisible().catch(() => false)) {
-    // F08: Re-verify ownership right before clicking Move to trash so drift during row selection/menu opening
-    // aborts cleanly BEFORE trashing the pre-existing sheet.
+    // F08 / G07: Re-verify stop/ownership right before clicking Move to trash so drift during
+    // row selection/menu opening aborts cleanly BEFORE trashing the pre-existing sheet.
+    assertDemoSheetNotStopped(options?.startStopEpoch);
     if (options?.assertBeforeTrash) {
       try {
         await options.assertBeforeTrash();
@@ -2301,13 +2401,18 @@ async function moveDriveItemToTrash(
         throw err;
       }
     }
+    assertDemoSheetNotStopped(options?.startStopEpoch);
+    options?.onTrashDispatched?.();
     await trashItem.click().catch(() => {});
   } else {
     await page.keyboard?.press?.("Escape").catch(() => {});
     await row.click().catch(() => {});
+    assertDemoSheetNotStopped(options?.startStopEpoch);
     if (options?.assertBeforeTrash) {
       await options.assertBeforeTrash();
     }
+    assertDemoSheetNotStopped(options?.startStopEpoch);
+    options?.onTrashDispatched?.();
     await page.keyboard?.press?.("Delete").catch(() => {});
   }
 
@@ -2315,7 +2420,7 @@ async function moveDriveItemToTrash(
 
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(options?.startStopEpoch);
     await page.waitForTimeout(500);
     const listed = await listDriveFilesInFolder(page, classDriveFolderId);
     if (!listed.some((i) => i.id === itemId)) return true;
@@ -2326,8 +2431,10 @@ async function moveDriveItemToTrash(
 async function renameAndVerifyNativeGoogleSheetEditor(
   sheetPage: Page,
   expectedTitle: string,
-  expectedTabNames: string[]
+  expectedTabNames: string[],
+  startStopEpoch?: number
 ): Promise<void> {
+  assertDemoSheetNotStopped(startStopEpoch);
   const titleInput = sheetPage
     .locator('input.docs-title-input, #docs-title-widget input')
     .first();
@@ -2336,7 +2443,7 @@ async function renameAndVerifyNativeGoogleSheetEditor(
   const tabDeadline = Date.now() + 25_000;
   let actualTabs: string[] = [];
   while (Date.now() < tabDeadline) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(startStopEpoch);
     const state = await sheetPage
       .evaluate(() => {
         const badges = Array.from(
@@ -2407,7 +2514,7 @@ async function renameAndVerifyNativeGoogleSheetEditor(
     const cleanTitleLower = cleanTitle.toLowerCase();
     const docTitleDeadline = Date.now() + 2_500;
     while (Date.now() < docTitleDeadline) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       const docTitle = (await sheetPage.title().catch(() => "")).trim().toLowerCase();
       if (docTitle.includes(cleanTitleLower)) break;
       await sheetPage.waitForTimeout(250);
@@ -2417,7 +2524,7 @@ async function renameAndVerifyNativeGoogleSheetEditor(
   // Wait briefly if Google Sheets is still actively saving changes to Drive
   const saveDeadline = Date.now() + 10_000;
   while (Date.now() < saveDeadline) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(startStopEpoch);
     const saveState = await sheetPage
       .evaluate(() => {
         const nodes = Array.from(
@@ -2455,8 +2562,16 @@ async function openGoogleSheetsFileMenuAndClickItem(params: {
   itemLabel: string;
   totalTimeoutMs?: number;
   beforeItemClick?: () => void;
+  startStopEpoch?: number;
 }): Promise<void> {
-  const { sheetPage, itemPattern, itemLabel, totalTimeoutMs = 24_000, beforeItemClick } = params;
+  const {
+    sheetPage,
+    itemPattern,
+    itemLabel,
+    totalTimeoutMs = 24_000,
+    beforeItemClick,
+    startStopEpoch,
+  } = params;
   const fileMenu = sheetPage.locator("#docs-file-menu").first();
   await fileMenu.waitFor({
     state: "visible",
@@ -2472,6 +2587,7 @@ async function openGoogleSheetsFileMenuAndClickItem(params: {
     .first();
 
   const clickTarget = async () => {
+    assertDemoSheetNotStopped(startStopEpoch);
     beforeItemClick?.();
     try {
       await targetItem.click({ timeout: 5000 });
@@ -2482,7 +2598,7 @@ async function openGoogleSheetsFileMenuAndClickItem(params: {
 
   const deadline = Date.now() + totalTimeoutMs;
   for (let attempt = 0; Date.now() < deadline; attempt++) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(startStopEpoch);
 
     if (await targetItem.isVisible().catch(() => false)) {
       await clickTarget();
@@ -2493,7 +2609,7 @@ async function openGoogleSheetsFileMenuAndClickItem(params: {
       // Google Sheets (.xlsx compatibility) may populate menu items slightly after opening File menu
       const populateDeadline = Math.min(deadline, Date.now() + 1_600);
       while (Date.now() < populateDeadline) {
-        assertDemoSheetNotStopped();
+        assertDemoSheetNotStopped(startStopEpoch);
         if (await targetItem.isVisible().catch(() => false)) {
           await clickTarget();
           return;
@@ -2524,7 +2640,7 @@ async function openGoogleSheetsFileMenuAndClickItem(params: {
 
     const pollDeadline = Math.min(deadline, Date.now() + 2_400);
     while (Date.now() < pollDeadline) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       if (await targetItem.isVisible().catch(() => false)) {
         await clickTarget();
         return;
@@ -2548,6 +2664,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
   ephemeralDriveIdsToTrash: Set<string>;
   fileMenuTimeoutMs?: number;
   assertBeforeWrite?: () => Promise<void>;
+  startStopEpoch?: number;
 }): Promise<string> {
   const {
     page,
@@ -2559,13 +2676,15 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     ephemeralDriveIdsToTrash,
     fileMenuTimeoutMs,
     assertBeforeWrite,
+    startStopEpoch,
   } = params;
 
-  await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId);
+  await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, false, startStopEpoch);
   const { menuItem: sheetsMenuItem } = await openDriveNewMenuAndGetItem(
     page,
     '[role="menuitem"]:has-text("Google Trang tính"):visible, [role="menuitem"]:has-text("Google Sheets"):visible'
   );
+  assertDemoSheetNotStopped(startStopEpoch);
   if (assertBeforeWrite) {
     await assertBeforeWrite();
   }
@@ -2591,7 +2710,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     let clickedBlankSubmenu = false;
     let retriedMenuClick = false;
     while (Date.now() < openDeadline && !openedPopupPage) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       if (extractGoogleSheetId(page.url())) {
         sheetPage = page;
         break;
@@ -2637,6 +2756,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
             '[role="menuitem"]:has-text("Google Trang tính"):visible, [role="menuitem"]:has-text("Google Sheets"):visible'
           ).catch(() => null);
           if (retryOpened) {
+            assertDemoSheetNotStopped(startStopEpoch);
             if (assertBeforeWrite) {
               await assertBeforeWrite();
             }
@@ -2663,7 +2783,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     await sheetPage.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
     const idDeadline = Date.now() + 20_000;
     while (Date.now() < idDeadline) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       createdSheetId = extractGoogleSheetId(sheetPage.url()) || "";
       if (createdSheetId) break;
       await sheetPage.waitForTimeout(350);
@@ -2677,12 +2797,13 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
       itemPattern: /^Nhập$|^Import$/i,
       itemLabel: "Nhập (Import)",
       totalTimeoutMs: fileMenuTimeoutMs,
+      startStopEpoch,
     });
 
     let pickerTarget: Frame | Page | null = null;
     const pickerDeadline = Date.now() + 18_000;
     while (Date.now() < pickerDeadline && !pickerTarget) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       for (const frame of sheetPage.frames()) {
         if (frame === sheetPage.mainFrame()) continue;
         const tab = frame
@@ -2714,6 +2835,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
     const fileInput = pickerTarget.locator('input[type="file"]').first();
     const hasDirectFileInput = (await fileInput.count().catch(() => 0)) > 0;
     if (hasDirectFileInput) {
+      assertDemoSheetNotStopped(startStopEpoch);
       if (assertBeforeWrite) {
         await assertBeforeWrite();
       }
@@ -2724,6 +2846,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
           'button:has-text("Duyệt qua"), button:has-text("Browse"), [role="button"]:has-text("Duyệt qua"), [role="button"]:has-text("Browse")'
         )
         .first();
+      assertDemoSheetNotStopped(startStopEpoch);
       if (assertBeforeWrite) {
         await assertBeforeWrite();
       }
@@ -2731,6 +2854,7 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
       fcPromise.catch(() => null);
       await browseBtn.click();
       const fc = await fcPromise;
+      assertDemoSheetNotStopped(startStopEpoch);
       if (assertBeforeWrite) {
         await assertBeforeWrite();
       }
@@ -2788,15 +2912,23 @@ async function createNativeGoogleSheetViaDriveAndImport(params: {
       )
       .first();
     await confirmImportBtn.waitFor({ state: "visible", timeout: 8000 });
+    assertDemoSheetNotStopped(startStopEpoch);
     if (assertBeforeWrite) {
       await assertBeforeWrite();
     }
     await confirmImportBtn.click();
 
-    await renameAndVerifyNativeGoogleSheetEditor(sheetPage, sheetTitle, expectedTabNames);
+    await renameAndVerifyNativeGoogleSheetEditor(
+      sheetPage,
+      sheetTitle,
+      expectedTabNames,
+      startStopEpoch
+    );
     return createdSheetId;
   } catch (err) {
-    if (createdSheetId) ephemeralDriveIdsToTrash.add(createdSheetId);
+    if (createdSheetId && !isDemoSheetStopped(startStopEpoch)) {
+      ephemeralDriveIdsToTrash.add(createdSheetId);
+    }
     throw err;
   } finally {
     if (sheetPage && sheetPage !== page) {
@@ -2817,6 +2949,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
   ephemeralDriveIdsToTrash: Set<string>;
   fileMenuTimeoutMs?: number;
   assertBeforeWrite?: () => Promise<void>;
+  startStopEpoch?: number;
 }): Promise<string> {
   const {
     page,
@@ -2830,13 +2963,15 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
     ephemeralDriveIdsToTrash,
     fileMenuTimeoutMs,
     assertBeforeWrite,
+    startStopEpoch,
   } = params;
 
-  await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId);
+  await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, false, startStopEpoch);
   const { menuItem: fileUploadItem } = await openDriveNewMenuAndGetItem(
     page,
     '[role="menuitem"]:has-text("Tải tệp lên"):visible, [role="menuitem"]:has-text("File upload"):visible'
   );
+  assertDemoSheetNotStopped(startStopEpoch);
   if (assertBeforeWrite) {
     await assertBeforeWrite();
   }
@@ -2844,6 +2979,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
   fcPromise.catch(() => null);
   await fileUploadItem.click();
   const fc = await fcPromise;
+  assertDemoSheetNotStopped(startStopEpoch);
   if (assertBeforeWrite) {
     await assertBeforeWrite();
   }
@@ -2854,7 +2990,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
   const stagingPrefix = stagingLower.replace(/_\d+_[a-f0-9]+\.xlsx$/i, "_");
   const uploadDeadline = Date.now() + 30_000;
   while (Date.now() < uploadDeadline) {
-    assertDemoSheetNotStopped();
+    assertDemoSheetNotStopped(startStopEpoch);
     await page.waitForTimeout(900);
     const items = await listDriveFilesInFolder(page, classDriveFolderId);
     const found = items.find(
@@ -2893,6 +3029,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
     };
     page.context().on("page", popupListener);
 
+    assertDemoSheetNotStopped(startStopEpoch);
     if (assertBeforeWrite) {
       await assertBeforeWrite();
     }
@@ -2902,11 +3039,12 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
       itemPattern: /Lưu dưới dạng Google Trang tính|Save as Google Sheets/i,
       itemLabel: "Lưu dưới dạng Google Trang tính",
       totalTimeoutMs: fileMenuTimeoutMs,
+      startStopEpoch,
     });
 
     const convertOpenDeadline = Date.now() + 25_000;
     while (Date.now() < convertOpenDeadline && !openedPopupPage) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       const inPlaceId = extractGoogleSheetId(xlsxPage.url()) || "";
       if (inPlaceId && inPlaceId !== stagingDriveId) {
         break;
@@ -2921,7 +3059,7 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
     await convertedPage.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
     const idDeadline = Date.now() + 25_000;
     while (Date.now() < idDeadline) {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       const id = extractGoogleSheetId(convertedPage.url()) || "";
       if (id && id !== stagingDriveId) {
         convertedSheetId = id;
@@ -2933,10 +3071,17 @@ async function createNativeGoogleSheetViaSaveAsFallback(params: {
       throw new Error("Không nhận được ID của Google Trang tính sau khi chuyển đổi.");
     }
 
-    await renameAndVerifyNativeGoogleSheetEditor(convertedPage, sheetTitle, expectedTabNames);
+    await renameAndVerifyNativeGoogleSheetEditor(
+      convertedPage,
+      sheetTitle,
+      expectedTabNames,
+      startStopEpoch
+    );
     return convertedSheetId;
   } catch (err) {
-    if (convertedSheetId) ephemeralDriveIdsToTrash.add(convertedSheetId);
+    if (convertedSheetId && !isDemoSheetStopped(startStopEpoch)) {
+      ephemeralDriveIdsToTrash.add(convertedSheetId);
+    }
     throw err;
   } finally {
     if (popupListener) {
@@ -2961,6 +3106,7 @@ export async function exportGoogleSheetBufferViaBrowser(
 ): Promise<Buffer | null> {
   const cleanSheetId = String(sheetId || "").trim();
   if (!cleanSheetId) return null;
+  const startStopEpoch = getCurrentStopEpoch();
   const normalizedClassId = String(classId || "").trim().toUpperCase() || "UNKNOWN";
   const baseOrigin =
     originOverride && /^https?:\/\//i.test(originOverride)
@@ -2974,13 +3120,14 @@ export async function exportGoogleSheetBufferViaBrowser(
     classId: normalizedClassId,
     sessionId: "SESSION_14",
     execute: async () => {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       const page = await BrowserManager.getInstance().getPage();
       const resp = await page
         .context()
         .request.get(`${baseOrigin}/spreadsheets/d/${cleanSheetId}/export?format=xlsx`, {
           timeout: 25000,
         });
+      assertDemoSheetNotStopped(startStopEpoch);
       if (!resp.ok()) return null;
       const body = await resp.body();
       return body && body.length > 4 && body[0] === 0x50 && body[1] === 0x4b
@@ -2998,6 +3145,10 @@ export async function exportGoogleSheetBufferViaBrowser(
 export async function createAndUploadClassDemoSheetToDrive(
   options: CreateDemoSheetOptions
 ): Promise<CreateDemoSheetResult> {
+  // G10: Pin the queue stopEpoch at run start so Stop followed by Resume mid-run
+  // still revokes write permission for this in-flight Demo sheet run.
+  const startStopEpoch = getCurrentStopEpoch();
+
   const normalizedClassId = String(options.classId || "").trim().toUpperCase();
   if (!normalizedClassId) {
     throw new Error("Thiếu mã lớp (classId) để tạo Bảng chấm điểm buổi Demo.");
@@ -3017,7 +3168,11 @@ export async function createAndUploadClassDemoSheetToDrive(
   const evalDate = (options.customEvalDate || "").trim() || resolvedDates.evalDate;
 
   const checkDemoSheetAborted = () =>
-    isDemoSheetStopped() || Boolean(options._testRetryOptions?.shouldAbort?.());
+    isDemoSheetStopped(startStopEpoch) || Boolean(options._testRetryOptions?.shouldAbort?.());
+  const effectiveRetryOptions: DemoSheetRetryOptions = {
+    ...(options._testRetryOptions || {}),
+    shouldAbort: checkDemoSheetAborted,
+  };
 
   let studentTabs: DemoSheetStudentTab[];
   try {
@@ -3111,6 +3266,7 @@ export async function createAndUploadClassDemoSheetToDrive(
     initialOwnershipSnapshot: DemoClassOwnershipSnapshot;
     ownershipDriftStudentIds?: string[];
   }): Promise<void> => {
+    assertDemoSheetNotStopped(startStopEpoch);
     const driftedIds = new Set<string>(params.ownershipDriftStudentIds || []);
     const rosterDriftDetails: string[] = [];
     if (params.initialOwnershipSnapshot) {
@@ -3254,9 +3410,9 @@ export async function createAndUploadClassDemoSheetToDrive(
       templateBuffer: preloadedSavedTemplateBuf,
       localClassFolderPath: options.localClassFolderPath,
       _testAiScorerOverride: options._testAiScorerOverride,
-      _testRetryOptions: options._testRetryOptions,
+      _testRetryOptions: effectiveRetryOptions,
     }).catch((err) => {
-      if (isDemoSheetStopped()) throw err;
+      if (isDemoSheetStopped(startStopEpoch)) throw err;
       if (isDemoSheetOwnershipReadError(err) || isDemoSheetOwnershipDriftError(err)) {
         try {
           jobLogRepo.add({
@@ -3283,7 +3439,7 @@ export async function createAndUploadClassDemoSheetToDrive(
     }
   }
 
-  assertDemoSheetNotStopped();
+  assertDemoSheetNotStopped(startStopEpoch);
 
   const driveBaseUrl = (options._testHarness?.driveBaseUrl || "https://drive.google.com").replace(
     /\/+$/,
@@ -3301,7 +3457,7 @@ export async function createAndUploadClassDemoSheetToDrive(
     classId: normalizedClassId,
     sessionId: "SESSION_14",
     execute: async () => {
-      assertDemoSheetNotStopped();
+      assertDemoSheetNotStopped(startStopEpoch);
       const page = options._testHarness?.page || (await BrowserManager.getInstance().getPage());
       const ephemeralDriveIdsToTrash = new Set<string>();
       let classDriveFolderId = "";
@@ -3311,6 +3467,7 @@ export async function createAndUploadClassDemoSheetToDrive(
         if (explicitTemplateSheetId) {
           const exportUrl = `${sheetsBaseUrl}/spreadsheets/d/${explicitTemplateSheetId}/export?format=xlsx`;
           const resp = await page.context().request.get(exportUrl, { timeout: 20000 });
+          assertDemoSheetNotStopped(startStopEpoch);
           if (!resp.ok()) {
             throw new Error(
               `Không thể tải mẫu bảng chấm điểm Demo từ '${rawTemplateUrl}' (HTTP ${resp.status()}).`
@@ -3329,9 +3486,9 @@ export async function createAndUploadClassDemoSheetToDrive(
             templateBuffer,
             localClassFolderPath: options.localClassFolderPath,
             _testAiScorerOverride: options._testAiScorerOverride,
-            _testRetryOptions: options._testRetryOptions,
+            _testRetryOptions: effectiveRetryOptions,
           }).catch((err) => {
-            if (isDemoSheetStopped()) throw err;
+            if (isDemoSheetStopped(startStopEpoch)) throw err;
             if (isDemoSheetOwnershipReadError(err) || isDemoSheetOwnershipDriftError(err)) {
               try {
                 jobLogRepo.add({
@@ -3366,10 +3523,12 @@ export async function createAndUploadClassDemoSheetToDrive(
           });
         }
 
-        // Checkpoint 4 (P1-4 / F03 / F14): Final ownership, file-content, and roster verification
-        // helper re-used immediately BEFORE building workbook, before creating a Drive folder,
-        // before primary/fallback Drive writes, before trashing pre-existing sheets, and before SUCCESS.
+        // Checkpoint 4 (P1-4 / F03 / F14 / G10): Final stopEpoch, ownership, file-content, and
+        // roster verification helper re-used immediately BEFORE building workbook, before creating
+        // a Drive folder, before primary/fallback Drive writes, before trashing pre-existing sheets,
+        // and before SUCCESS.
         const assertNoDemoOwnershipDriftNow = async (): Promise<void> => {
+          assertDemoSheetNotStopped(startStopEpoch);
           if (aiAnnotationsResult?.initialOwnershipSnapshot) {
             await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
           } else if (fallbackBaselineOwnershipSnapshot) {
@@ -3377,6 +3536,7 @@ export async function createAndUploadClassDemoSheetToDrive(
               initialOwnershipSnapshot: fallbackBaselineOwnershipSnapshot,
             });
           }
+          assertDemoSheetNotStopped(startStopEpoch);
         };
 
         await assertNoDemoOwnershipDriftNow();
@@ -3451,25 +3611,31 @@ export async function createAndUploadClassDemoSheetToDrive(
           i.isFolder &&
           i.name.replace(/\s+/g, " ").trim().toUpperCase() === normalizedClassId;
 
-        await ensureDriveFolderReady(page, driveBaseUrl, courseParentFolderId);
+        await ensureDriveFolderReady(
+          page,
+          driveBaseUrl,
+          courseParentFolderId,
+          false,
+          startStopEpoch
+        );
         const rawFolderTitle = await page.title().catch(() => "");
+        // F09 / G08: ALWAYS reject if the opened Drive folder title belongs to OR merges a DIFFERENT
+        // class code (e.g., `VT-C4K-CSI150`, `HN-C4K-CSI15`, or `HN-C4K-CSI45 / VT-C4K-CSI45` when
+        // targeting `VT-C4K-CSI45`) BEFORE accepting `doesDriveFolderTitleMatchClassId`!
+        const foreignClassCode = detectForeignClassCodeInDriveFolderTitle(
+          rawFolderTitle,
+          normalizedClassId
+        );
+        if (foreignClassCode) {
+          const cleanFolderTitle = extractDriveFolderNameFromPageTitle(rawFolderTitle);
+          throw new Error(
+            `[Wrong Class Drive Folder] Thư mục Google Drive hiện tại ('${cleanFolderTitle}') thuộc hoặc chứa mã lớp khác ('${foreignClassCode}'), không khớp duy nhất với lớp '${normalizedClassId}'. Đã dừng để tránh tạo/xóa nhầm bảng Demo ở lớp khác.`
+          );
+        }
+
         if (doesDriveFolderTitleMatchClassId(rawFolderTitle, normalizedClassId)) {
           classDriveFolderId = courseParentFolderId;
         } else {
-          // F09: Reject immediately if the opened Drive folder belongs to a DIFFERENT class code
-          // (e.g., `VT-C4K-CSI150 - Google Drive` or `HN-C4K-CSI15 - Google Drive` when targeting
-          // `VT-C4K-CSI15`) — NEVER publish into or nest a subfolder inside another class's folder!
-          const foreignClassCode = detectForeignClassCodeInDriveFolderTitle(
-            rawFolderTitle,
-            normalizedClassId
-          );
-          if (foreignClassCode) {
-            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(rawFolderTitle);
-            throw new Error(
-              `[Wrong Class Drive Folder] Thư mục Google Drive hiện tại ('${cleanFolderTitle}') thuộc lớp khác ('${foreignClassCode}'), không khớp với lớp '${normalizedClassId}'. Đã dừng để tránh tạo/xóa nhầm bảng Demo ở lớp khác.`
-            );
-          }
-
           const courseItems = await listDriveFilesInFolder(page, courseParentFolderId);
           const matchingClassFolders = courseItems.filter(matchesClassFolder);
           if (matchingClassFolders.length === 1) {
@@ -3481,8 +3647,8 @@ export async function createAndUploadClassDemoSheetToDrive(
             let bestScore = -1;
             let bestFolderIds: string[] = [];
             for (const cand of matchingClassFolders) {
-              assertDemoSheetNotStopped();
-              await ensureDriveFolderReady(page, driveBaseUrl, cand.id);
+              assertDemoSheetNotStopped(startStopEpoch);
+              await ensureDriveFolderReady(page, driveBaseUrl, cand.id, false, startStopEpoch);
               const children = await listDriveFilesInFolder(page, cand.id);
               const matchedStudents = children.filter(
                 (c) =>
@@ -3554,7 +3720,7 @@ export async function createAndUploadClassDemoSheetToDrive(
 
           const createDeadline = Date.now() + 15_000;
           while (!classDriveFolderId && Date.now() < createDeadline) {
-            assertDemoSheetNotStopped();
+            assertDemoSheetNotStopped(startStopEpoch);
             await page.waitForTimeout(900);
             const polledItems = await listDriveFilesInFolder(page, courseParentFolderId);
             classDriveFolderId = polledItems.find(matchesClassFolder)?.id || "";
@@ -3562,7 +3728,13 @@ export async function createAndUploadClassDemoSheetToDrive(
 
           if (!classDriveFolderId) {
             await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-            await ensureDriveFolderReady(page, driveBaseUrl, courseParentFolderId);
+            await ensureDriveFolderReady(
+              page,
+              driveBaseUrl,
+              courseParentFolderId,
+              false,
+              startStopEpoch
+            );
             const reloadedItems = await listDriveFilesInFolder(page, courseParentFolderId);
             classDriveFolderId = reloadedItems.find(matchesClassFolder)?.id || "";
           }
@@ -3575,13 +3747,50 @@ export async function createAndUploadClassDemoSheetToDrive(
         }
 
         const classDriveFolderUrl = `${driveBaseUrl}/drive/folders/${classDriveFolderId}`;
-        await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId);
-        const preExistingIds = new Set(
-          (await listDriveFilesInFolder(page, classDriveFolderId)).map((i) => i.id)
+        await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, false, startStopEpoch);
+        const resolvedFolderTitle = await page.title().catch(() => "");
+        const foreignInResolvedFolder = detectForeignClassCodeInDriveFolderTitle(
+          resolvedFolderTitle,
+          normalizedClassId
+        );
+        if (foreignInResolvedFolder) {
+          const cleanFolderTitle = extractDriveFolderNameFromPageTitle(resolvedFolderTitle);
+          throw new Error(
+            `[Wrong Class Drive Folder] Thư mục Google Drive của lớp ('${cleanFolderTitle}') chứa mã lớp khác ('${foreignInResolvedFolder}'), không khớp duy nhất với lớp '${normalizedClassId}'. Đã dừng để tránh tạo/xóa nhầm bảng Demo.`
+          );
+        }
+
+        const targetLower = sheetTitle.replace(/\s+/g, " ").trim().toLowerCase();
+        const legacyXlsxLower = `${sheetTitle}.xlsx`.replace(/\s+/g, " ").trim().toLowerCase();
+        const ownClassStagingPrefix = `_staging_gsheet_${normalizedClassId.toLowerCase()}_`;
+
+        // G08: Strict file-type + exact-title qualification so Google Docs / Slides / PDFs or
+        // arbitrary personal files renamed mid-run to `targetLower` are NEVER eligible for cleanup.
+        const isSupersededDemoSheetItem = (item: DriveFolderItemSummary): boolean => {
+          if (item.isFolder) return false;
+          const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
+          return (
+            (item.isGoogleSheet && !item.isExcelFile && lower === targetLower) ||
+            (item.isExcelFile && lower === legacyXlsxLower)
+          );
+        };
+        const isOwnClassStagingItem = (item: DriveFolderItemSummary): boolean => {
+          if (item.isFolder) return false;
+          const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
+          return (item.isExcelFile || item.isGoogleSheet) && lower.startsWith(ownClassStagingPrefix);
+        };
+
+        const preExistingFolderItems = await listDriveFilesInFolder(page, classDriveFolderId);
+        const preExistingIds = new Set(preExistingFolderItems.map((i) => i.id));
+        const preExistingSupersededDemoIds = new Set(
+          preExistingFolderItems.filter((i) => isSupersededDemoSheetItem(i)).map((i) => i.id)
+        );
+        const preExistingOwnStagingIds = new Set(
+          preExistingFolderItems.filter((i) => isOwnClassStagingItem(i)).map((i) => i.id)
         );
 
-        // F03: Re-verify ownership AFTER navigating/listing Google Drive and IMMEDIATELY BEFORE
-        // creating/uploading any Google Sheet or XLSX fallback!
+        // F03 / G10: Re-verify stopEpoch & ownership AFTER navigating/listing Google Drive and
+        // IMMEDIATELY BEFORE creating/uploading any Google Sheet or XLSX fallback!
         await assertNoDemoOwnershipDriftNow();
 
         let nativeSpreadsheetId = "";
@@ -3597,9 +3806,10 @@ export async function createAndUploadClassDemoSheetToDrive(
             ephemeralDriveIdsToTrash,
             fileMenuTimeoutMs: options._testHarness?.fileMenuTimeoutMs,
             assertBeforeWrite: assertNoDemoOwnershipDriftNow,
+            startStopEpoch,
           });
         } catch (primaryErr) {
-          assertDemoSheetNotStopped();
+          assertDemoSheetNotStopped(startStopEpoch);
           if (
             isDemoSheetOwnershipDriftError(primaryErr) ||
             isDemoSheetOwnershipReadError(primaryErr)
@@ -3620,8 +3830,10 @@ export async function createAndUploadClassDemoSheetToDrive(
             ephemeralDriveIdsToTrash,
             fileMenuTimeoutMs: options._testHarness?.fileMenuTimeoutMs,
             assertBeforeWrite: assertNoDemoOwnershipDriftNow,
+            startStopEpoch,
           }).catch((fallbackErr) => {
             if (
+              isDemoSheetStopped(startStopEpoch) ||
               isDemoSheetOwnershipDriftError(fallbackErr) ||
               isDemoSheetOwnershipReadError(fallbackErr)
             ) {
@@ -3637,12 +3849,12 @@ export async function createAndUploadClassDemoSheetToDrive(
           });
         }
 
-        // F03: Re-verify ownership right after sheet creation; if ownership drifted while
-        // Drive was writing, mark the newly created sheet for trashing and abort before publishing!
+        // F03 / G10: Re-verify stopEpoch & ownership right after sheet creation; if ownership drifted
+        // while Drive was writing, mark the newly created sheet for trashing and abort before publishing!
         try {
           await assertNoDemoOwnershipDriftNow();
         } catch (postCreateDriftErr) {
-          if (nativeSpreadsheetId) {
+          if (nativeSpreadsheetId && !isDemoSheetStopped(startStopEpoch)) {
             ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
           }
           throw postCreateDriftErr;
@@ -3664,18 +3876,24 @@ export async function createAndUploadClassDemoSheetToDrive(
             timeout: 30000,
           });
         }
-        await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, true);
+        await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, true, startStopEpoch);
 
-        const targetLower = sheetTitle.replace(/\s+/g, " ").trim().toLowerCase();
         let verifiedOnDrive = false;
         let didMidVerifyReload = false;
         const verifyStartedAt = Date.now();
         const verifyDeadline = verifyStartedAt + 25_000;
         while (Date.now() < verifyDeadline) {
-          assertDemoSheetNotStopped();
+          assertDemoSheetNotStopped(startStopEpoch);
           const folderItems = await listDriveFilesInFolder(page, classDriveFolderId);
+          assertDemoSheetNotStopped(startStopEpoch);
           const item = folderItems.find((i) => i.id === nativeSpreadsheetId);
-          if (item && !item.isFolder && !item.isExcelFile && !preExistingIds.has(item.id)) {
+          if (
+            item &&
+            !item.isFolder &&
+            !item.isExcelFile &&
+            item.isGoogleSheet &&
+            !preExistingIds.has(item.id)
+          ) {
             const normName = item.name.replace(/\s+/g, " ").trim().toLowerCase();
             const hasEllipsis = normName.includes("…") || normName.endsWith("...");
             const ellipsisPrefix = hasEllipsis
@@ -3702,12 +3920,19 @@ export async function createAndUploadClassDemoSheetToDrive(
           if (!didMidVerifyReload && Date.now() - verifyStartedAt >= 6_000) {
             didMidVerifyReload = true;
             await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-            await ensureDriveFolderReady(page, driveBaseUrl, classDriveFolderId, true);
+            await ensureDriveFolderReady(
+              page,
+              driveBaseUrl,
+              classDriveFolderId,
+              true,
+              startStopEpoch
+            );
             continue;
           }
           await page.waitForTimeout(900);
         }
 
+        assertDemoSheetNotStopped(startStopEpoch);
         if (!verifiedOnDrive) {
           ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
           throw new Error(
@@ -3715,29 +3940,64 @@ export async function createAndUploadClassDemoSheetToDrive(
           );
         }
 
-        // F08: Track ONLY pre-existing superseded Demo sheets so we NEVER leave the Drive folder
-        // with 0 active Demo sheets if ownership/data drifts after the last pre-existing sheet
-        // has already been moved to Trash (`after-trash`).
-        const remainingPreExistingDemoSheetIds = new Set<string>();
-        let trashedPreExistingDemoSheetCount = 0;
+        // F08 / G07: Separate 3 explicit trash states for pre-existing superseded Demo sheets
+        // (`NOT_DISPATCHED` -> `DISPATCHED_UNCONFIRMED` -> `CONFIRMED_TRASHED`) so even when a
+        // trash command was dispatched but Drive listing stayed stale for 8s (`stale-then-drift`),
+        // we NEVER trash `nativeSpreadsheetId` and leave 0 active Demo sheets!
+        type PreExistingDemoTrashState =
+          | "NOT_DISPATCHED"
+          | "DISPATCHED_UNCONFIRMED"
+          | "CONFIRMED_TRASHED";
+        const preExistingDemoTrashStates = new Map<string, PreExistingDemoTrashState>();
+        const dispatchedTrashOnPreExistingIds = new Set<string>();
+
+        const isActiveNativeSheetInList = (items: DriveFolderItemSummary[]): boolean =>
+          items.some(
+            (i) =>
+              i.id === nativeSpreadsheetId &&
+              !i.isFolder &&
+              !i.isExcelFile &&
+              i.isGoogleSheet
+          );
 
         const assertNoDemoDriftBeforeFinalize = async (): Promise<void> => {
+          assertDemoSheetNotStopped(startStopEpoch);
           try {
             await assertNoDemoOwnershipDriftNow();
           } catch (prePublishDriftErr) {
+            if (isDemoSheetStopped(startStopEpoch)) {
+              throw prePublishDriftErr;
+            }
+            const unconfirmedPreExistingCount = Array.from(
+              preExistingDemoTrashStates.values()
+            ).filter((st) => st === "DISPATCHED_UNCONFIRMED").length;
+            const confirmedTrashedPreExistingCount = Array.from(
+              preExistingDemoTrashStates.values()
+            ).filter((st) => st === "CONFIRMED_TRASHED").length;
+            const stillUntouchedPreExistingCount = Array.from(
+              preExistingDemoTrashStates.values()
+            ).filter((st) => st === "NOT_DISPATCHED").length;
+            const hasDispatchedOrTrashedPreExisting =
+              dispatchedTrashOnPreExistingIds.size > 0 ||
+              unconfirmedPreExistingCount > 0 ||
+              confirmedTrashedPreExistingCount > 0;
             const wouldLeaveZeroActiveDemoSheets =
-              trashedPreExistingDemoSheetCount > 0 &&
-              remainingPreExistingDemoSheetIds.size === 0;
+              unconfirmedPreExistingCount > 0 ||
+              (hasDispatchedOrTrashedPreExisting && stillUntouchedPreExistingCount === 0);
             if (nativeSpreadsheetId && !wouldLeaveZeroActiveDemoSheets) {
               ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
             } else if (nativeSpreadsheetId && wouldLeaveZeroActiveDemoSheets) {
+              ephemeralDriveIdsToTrash.delete(nativeSpreadsheetId);
               try {
                 jobLogRepo.add({
                   jobId: `DEMO_SHEET_PRESERVE_NEW_${normalizedClassId}_${Date.now()}`,
                   jobType: "SPCK_DEMO_SHEET",
                   classId: normalizedClassId,
                   level: "WARN",
-                  message: `Phát hiện thay đổi dữ liệu sau khi bảng Demo cũ đã chuyển vào Thùng rác — giữ nguyên bảng mới (${nativeSpreadsheetId}) trên Drive để tránh mất cả hai bản, chưa ghi nhận thành công.`,
+                  message:
+                    unconfirmedPreExistingCount > 0
+                      ? `Phát hiện thay đổi dữ liệu sau khi đã gửi lệnh đưa bảng Demo cũ vào Thùng rác (chưa xác nhận hết khỏi danh sách Drive) — giữ nguyên bảng mới (${nativeSpreadsheetId}) trên Drive để tránh mất cả hai bản, vui lòng đối soát thủ công, chưa ghi nhận thành công.`
+                      : `Phát hiện thay đổi dữ liệu sau khi bảng Demo cũ đã chuyển vào Thùng rác — giữ nguyên bảng mới (${nativeSpreadsheetId}) trên Drive để tránh mất cả hai bản, chưa ghi nhận thành công.`,
                 });
               } catch {
                 // Best-effort WARN log; preserve drift error
@@ -3747,45 +4007,86 @@ export async function createAndUploadClassDemoSheetToDrive(
           }
         };
 
-        // F03 / A06 / F08: Ownership gate BEFORE listing/cleaning superseded Demo sheets or logging SUCCESS!
+        // F03 / A06 / F08 / G10: StopEpoch & ownership gate BEFORE listing/cleaning superseded Demo sheets!
         await assertNoDemoDriftBeforeFinalize();
 
         // Clean up ONLY ephemeral items created by this run OR pre-existing superseded Demo sheets /
-        // pre-existing own-class staging files present BEFORE this run started (F08 `unrelated`).
-        const legacyXlsxLower = `${sheetTitle}.xlsx`.toLowerCase();
-        const ownClassStagingPrefix = `_staging_gsheet_${normalizedClassId.toLowerCase()}_`;
+        // pre-existing own-class staging files that ALREADY qualified at folder entry (F08 / G08).
         const currentItems = await listDriveFilesInFolder(page, classDriveFolderId);
+        assertDemoSheetNotStopped(startStopEpoch);
+
+        // G07 (`new-vanishes`): Verify `nativeSpreadsheetId` is STILL present in the Drive folder
+        // as a valid non-folder, non-excel Google Sheet BEFORE trashing ANY superseded `old_sheet`!
+        if (!isActiveNativeSheetInList(currentItems)) {
+          throw new Error(
+            `[New Demo Sheet Missing] Google Trang tính mới (${nativeSpreadsheetId}) không còn tồn tại trong thư mục Google Drive lớp ${normalizedClassId} trước khi dọn bản cũ — đã dừng để bảo vệ bảng Demo hiện có.`
+          );
+        }
 
         for (const item of currentItems) {
           if (item.id === nativeSpreadsheetId || item.isFolder) continue;
-          if (!preExistingIds.has(item.id) || ephemeralDriveIdsToTrash.has(item.id)) continue;
-          const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
-          if (lower === legacyXlsxLower || lower === targetLower) {
-            remainingPreExistingDemoSheetIds.add(item.id);
+          if (ephemeralDriveIdsToTrash.has(item.id)) continue;
+          if (preExistingSupersededDemoIds.has(item.id) && isSupersededDemoSheetItem(item)) {
+            preExistingDemoTrashStates.set(item.id, "NOT_DISPATCHED");
           }
         }
 
         // A06: Re-verify ownership AFTER listing Drive items and BEFORE entering the cleanup loop!
         await assertNoDemoDriftBeforeFinalize();
 
+        const assertSafeBeforePreExistingTrash = async (): Promise<void> => {
+          await assertNoDemoDriftBeforeFinalize();
+          const curTitle = await page.title().catch(() => "");
+          const foreignInTrashFolder = detectForeignClassCodeInDriveFolderTitle(
+            curTitle,
+            normalizedClassId
+          );
+          if (foreignInTrashFolder) {
+            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(curTitle);
+            throw new Error(
+              `[Wrong Class Drive Folder] Tiêu đề thư mục Drive ('${cleanFolderTitle}') chứa mã lớp khác ('${foreignInTrashFolder}') trước khi dọn bản cũ của lớp '${normalizedClassId}'.`
+            );
+          }
+        };
+
+        let processedAnyPreExistingItem = false;
         for (const item of currentItems) {
           if (item.id === nativeSpreadsheetId || item.isFolder) continue;
-          const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
           const isEphemeralItem = ephemeralDriveIdsToTrash.has(item.id);
-          const isPreExistingItem = preExistingIds.has(item.id);
           const isPreExistingSupersededDemo =
-            isPreExistingItem && (lower === legacyXlsxLower || lower === targetLower);
+            preExistingSupersededDemoIds.has(item.id) && isSupersededDemoSheetItem(item);
           const isOwnClassPreExistingStaging =
-            isPreExistingItem && lower.startsWith(ownClassStagingPrefix);
+            preExistingOwnStagingIds.has(item.id) && isOwnClassStagingItem(item);
           if (
             isEphemeralItem ||
             isPreExistingSupersededDemo ||
             isOwnClassPreExistingStaging
           ) {
-            // A06 / F08: Re-verify ownership BEFORE EVERY trash call targeting a pre-existing item,
-            // AND inside moveDriveItemToTrash right before clicking Move to trash / pressing Delete!
+            // A06 / F08 / G07 / G08: Re-verify stopEpoch, ownership, folder class, and (on subsequent
+            // pre-existing items) fresh Drive presence of `nativeSpreadsheetId` + target type/title!
             if (!isEphemeralItem) {
-              await assertNoDemoDriftBeforeFinalize();
+              await assertSafeBeforePreExistingTrash();
+              if (processedAnyPreExistingItem) {
+                const liveItemsBeforeNextTrash = await listDriveFilesInFolder(
+                  page,
+                  classDriveFolderId
+                );
+                assertDemoSheetNotStopped(startStopEpoch);
+                if (!isActiveNativeSheetInList(liveItemsBeforeNextTrash)) {
+                  throw new Error(
+                    `[New Demo Sheet Missing] Google Trang tính mới (${nativeSpreadsheetId}) không còn tồn tại trong thư mục lớp ${normalizedClassId} giữa bước dọn bản cũ — đã dừng.`
+                  );
+                }
+                const liveTarget = liveItemsBeforeNextTrash.find((x) => x.id === item.id);
+                if (
+                  !liveTarget ||
+                  (isPreExistingSupersededDemo && !isSupersededDemoSheetItem(liveTarget)) ||
+                  (isOwnClassPreExistingStaging && !isOwnClassStagingItem(liveTarget))
+                ) {
+                  continue;
+                }
+              }
+              processedAnyPreExistingItem = true;
             }
             const ok = await moveDriveItemToTrash(
               page,
@@ -3793,20 +4094,37 @@ export async function createAndUploadClassDemoSheetToDrive(
               classDriveFolderId,
               item.id,
               isEphemeralItem
-                ? undefined
-                : { assertBeforeTrash: assertNoDemoDriftBeforeFinalize }
+                ? { startStopEpoch }
+                : {
+                    assertBeforeTrash: assertSafeBeforePreExistingTrash,
+                    onTrashDispatched: isPreExistingSupersededDemo
+                      ? () => {
+                          preExistingDemoTrashStates.set(item.id, "DISPATCHED_UNCONFIRMED");
+                          dispatchedTrashOnPreExistingIds.add(item.id);
+                        }
+                      : undefined,
+                    startStopEpoch,
+                  }
             );
             if (ok) {
               ephemeralDriveIdsToTrash.delete(item.id);
-              if (remainingPreExistingDemoSheetIds.delete(item.id)) {
-                trashedPreExistingDemoSheetCount += 1;
+              if (preExistingDemoTrashStates.has(item.id)) {
+                preExistingDemoTrashStates.set(item.id, "CONFIRMED_TRASHED");
               }
             }
           }
         }
 
-        // A06 / F08: Re-verify ownership BEFORE deleting any legacy local .xlsx or writing SUCCESS log!
+        // A06 / F08 / G07 / G10: Re-verify stopEpoch, ownership, AND that `nativeSpreadsheetId`
+        // is STILL present on Google Drive right before deleting legacy local .xlsx or logging SUCCESS!
         await assertNoDemoDriftBeforeFinalize();
+        const postCleanupItems = await listDriveFilesInFolder(page, classDriveFolderId);
+        assertDemoSheetNotStopped(startStopEpoch);
+        if (!isActiveNativeSheetInList(postCleanupItems)) {
+          throw new Error(
+            `[New Demo Sheet Missing] Google Trang tính mới (${nativeSpreadsheetId}) không còn tồn tại trong thư mục Google Drive lớp ${normalizedClassId} sau khi dọn bản cũ — chưa ghi nhận thành công.`
+          );
+        }
 
         // Clean up any legacy local <sheetTitle>.xlsx left by older versions in the class folder
         try {
@@ -3825,7 +4143,7 @@ export async function createAndUploadClassDemoSheetToDrive(
           // Ignore optional legacy local file cleanup outside allowlist or transient DB lock
         }
 
-        // A06: Final ownership gate immediately BEFORE writing SUCCESS log and returning!
+        // A06 / G10: Final stopEpoch & ownership gate immediately BEFORE writing SUCCESS log and returning!
         await assertNoDemoDriftBeforeFinalize();
 
         const googleSheetUrl = `${sheetsBaseUrl}/spreadsheets/d/${nativeSpreadsheetId}/edit?usp=sharing`;
@@ -3880,11 +4198,16 @@ export async function createAndUploadClassDemoSheetToDrive(
           aiRecoveredInSecondPassCount: aiAnnotationsResult?.recoveredInSecondPassCount ?? 0,
         };
       } finally {
-        if (ephemeralDriveIdsToTrash.size > 0 && classDriveFolderId && !isDemoSheetStopped()) {
+        if (
+          ephemeralDriveIdsToTrash.size > 0 &&
+          classDriveFolderId &&
+          !isDemoSheetStopped(startStopEpoch)
+        ) {
           for (const trashId of Array.from(ephemeralDriveIdsToTrash)) {
-            await moveDriveItemToTrash(page, driveBaseUrl, classDriveFolderId, trashId).catch(
-              () => {}
-            );
+            if (isDemoSheetStopped(startStopEpoch)) break;
+            await moveDriveItemToTrash(page, driveBaseUrl, classDriveFolderId, trashId, {
+              startStopEpoch,
+            }).catch(() => {});
           }
         }
       }

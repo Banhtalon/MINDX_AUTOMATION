@@ -58,6 +58,7 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
     selectedSubstituteMainTeacher,
     togglingSubstituteMode,
     handleToggleSubstituteMode,
+    isSessionLoadLocked = false,
   } = workflow;
 
   const displayFolder =
@@ -91,6 +92,13 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
     selectedSessionNumber === 14
       ? rows.length > 0 || session14Evals.length > 0
       : rows.length > 0;
+
+  const isEvalOnlySession14 =
+    selectedSessionNumber === 14 &&
+    rows.length === 0 &&
+    session14Evals.length > 0;
+  const hasSelectedForStep3 =
+    effectiveSelectedStudentIds.length > 0 || isEvalOnlySession14;
 
   const step1SubLabel = studentPortalRunning
     ? "Đóng Cổng HS → Quét bài & Drive"
@@ -394,7 +402,10 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               title={step2SubLabel}
               onClick={() => void handleMainStep2Ai()}
               disabled={
-                isAnyOperationBusy || !selectedClassId || !hasDataForStep2
+                isAnyOperationBusy ||
+                isSessionLoadLocked ||
+                !selectedClassId ||
+                !hasDataForStep2
               }
               className="spck-step-card-indigo group relative flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -420,7 +431,11 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               title={step3SubLabel}
               onClick={() => void handleMainStep3SubmitAll()}
               disabled={
-                isAnyOperationBusy || !selectedClassId || !hasDataForStep3
+                isAnyOperationBusy ||
+                isSessionLoadLocked ||
+                !selectedClassId ||
+                !hasDataForStep3 ||
+                !hasSelectedForStep3
               }
               className="spck-step-card-emerald group relative flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -442,8 +457,14 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
                       Chỉ LMS
                     </span>
                   )}
-                  {effectiveSelectedStudentIds.length > 0 && (
-                    <span className="spck-pill-success inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0">
+                  {rows.length > 0 && (
+                    <span
+                      className={`${
+                        effectiveSelectedStudentIds.length > 0
+                          ? "spck-pill-success"
+                          : "spck-pill-neutral"
+                      } inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0`}
+                    >
                       <CheckCircle2 className="w-3 h-3" />
                       <span>{effectiveSelectedStudentIds.length} HV</span>
                     </span>

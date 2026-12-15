@@ -337,6 +337,9 @@ export interface SpckWorkflowHookParams {
   autoSyncingSubstitute?: boolean;
   togglingSubstituteMode?: boolean;
   handleToggleSubstituteMode?: (nextIsSubstitute: boolean) => Promise<void>;
+  loadedClassId?: string;
+  loadedSessionNumber?: 12 | 13 | 14 | null;
+  classLoadError?: string | null;
 }
 
 export interface SpckToolStepResult {
@@ -460,7 +463,39 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     autoSyncingSubstitute = false,
     togglingSubstituteMode = false,
     handleToggleSubstituteMode,
+    loadedClassId = "",
+    loadedSessionNumber = null,
+    classLoadError = null,
   } = params;
+
+  const isSessionLoadLocked = useMemo(() => {
+    const normSelectedClass = String(selectedClassId || "").trim().toUpperCase();
+    const normLoadedClass = String(loadedClassId || "").trim().toUpperCase();
+    const hasRowScopeMismatch = rows.some((r) => {
+      const rClass = String(r.sourceClassId || "").trim().toUpperCase();
+      const rSess =
+        typeof r.sourceSessionNumber === "number" ? r.sourceSessionNumber : null;
+      return (
+        Boolean(rClass && normSelectedClass && rClass !== normSelectedClass) ||
+        (rSess !== null && rSess !== selectedSessionNumber)
+      );
+    });
+    return Boolean(
+      classLoadError ||
+        (normLoadedClass && normSelectedClass && normLoadedClass !== normSelectedClass) ||
+        (loadedSessionNumber !== null &&
+          loadedSessionNumber !== undefined &&
+          loadedSessionNumber !== selectedSessionNumber) ||
+        hasRowScopeMismatch
+    );
+  }, [
+    classLoadError,
+    loadedClassId,
+    loadedSessionNumber,
+    rows,
+    selectedClassId,
+    selectedSessionNumber,
+  ]);
 
   const [autoRunToolsAfterScan, setAutoRunToolsAfterScan] = useState<boolean>(true);
   const duplicateFolderPaths = useMemo(
@@ -6315,6 +6350,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   // =========================================================================
   const handleMainStep2Ai = async () => {
     if (!selectedClassId || isAnyOperationBusy) return;
+    if (isSessionLoadLocked) {
+      setBannerMessage({
+        type: "error",
+        text:
+          classLoadError ||
+          `Dữ liệu hiển thị chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Vui lòng tải lại đúng buổi học trước khi chạy AI.`,
+      });
+      return;
+    }
     if (selectedSessionNumber === 14) {
       await handleGenerateSession14AllAi();
     } else {
@@ -6330,16 +6374,40 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     if (!selectedClassId || isAnyOperationBusy) return;
     const reqClassId = selectedClassId;
     const reqSessionNum = selectedSessionNumber;
+    const normReqClassId = String(reqClassId || "").trim().toUpperCase();
     const isStaleClass = () => {
       const currentActive = getActiveUiClassId?.();
       return Boolean(currentActive && currentActive !== reqClassId);
     };
+
+    // G01 Guard: NEVER save, approve, or submit when the current class/session failed to load
+    // or when loadedClassId / loadedSessionNumber / row provenance does not match the active target!
+    if (isSessionLoadLocked) {
+      setBannerMessage({
+        type: "error",
+        text:
+          classLoadError ||
+          `Dữ liệu trên màn hình chưa khớp với Lớp ${reqClassId} — Buổi ${reqSessionNum} (hoặc vừa tải lỗi). Đã khóa Duyệt & Nộp để tránh ghi nhầm buổi — vui lòng tải lại đúng buổi học.`,
+      });
+      return;
+    }
 
     const explicitSet =
       explicitStudentIds && explicitStudentIds.length > 0
         ? new Set(explicitStudentIds)
         : null;
     const selectedSet = new Set(effectiveSelectedStudentIds);
+    const isEvalOnlySession14 =
+      reqSessionNum === 14 && rows.length === 0 && session14Evals.length > 0;
+
+    // G02 Guard: NEVER treat empty selection (0 HV) as "submit entire class"!
+    if (!explicitSet && selectedSet.size === 0 && !isEvalOnlySession14) {
+      setBannerMessage({
+        type: "warning",
+        text: "Vui lòng chọn ít nhất 1 học viên trước khi duyệt & nộp.",
+      });
+      return;
+    }
 
     // Build active roster + matched rows candidate universe
     const activeRosterStudents = (students || []).filter(
@@ -6351,6 +6419,19 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const matchedRowByStudent = new Map<string, ScannedFolderUIItem>();
     for (const r of rows) {
       if (r.assignedStudentId && !duplicateStudentIds.has(r.assignedStudentId)) {
+        const rClass = String(r.sourceClassId || "").trim().toUpperCase();
+        const rSess =
+          typeof r.sourceSessionNumber === "number" ? r.sourceSessionNumber : null;
+        if (
+          (rClass && rClass !== normReqClassId) ||
+          (rSess !== null && rSess !== reqSessionNum)
+        ) {
+          setBannerMessage({
+            type: "error",
+            text: `Phát hiện dữ liệu hiển thị của học viên '${r.folderName || r.assignedStudentId}' thuộc lớp/buổi khác với Buổi ${reqSessionNum}. Đã chặn Duyệt & Nộp để tránh ghi nhầm buổi.`,
+          });
+          return;
+        }
         matchedRowByStudent.set(r.assignedStudentId, r);
       }
     }
@@ -6362,12 +6443,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       ])
     ).filter((sid) => {
       if (explicitSet) return explicitSet.has(sid);
+      if (isEvalOnlySession14) return true;
       // Include roster students without rows so we flag them clearly as missing/unready
       if (!matchedRowByStudent.has(sid) && reqSessionNum !== 14) return true;
-      if (selectedSet.size > 0) {
-        return selectedSet.has(sid) || !matchedRowByStudent.has(sid);
-      }
-      return true;
+      return selectedSet.has(sid) || !matchedRowByStudent.has(sid);
     });
 
     const unreadyReasons: Record<string, string> = {};
@@ -6399,7 +6478,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         if (slot.state === "ABSENT_EXEMPT" && !explicitSet) {
           continue;
         }
-        if (!explicitSet && selectedSet.size > 0 && !selectedSet.has(sid)) {
+        if (!explicitSet && !selectedSet.has(sid)) {
           continue;
         }
 
@@ -6527,7 +6606,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let alreadyVerifiedEvalCount = 0;
 
     for (const sid of candidateUniverseIds) {
-      if (!explicitSet && selectedSet.size > 0 && !selectedSet.has(sid)) {
+      if (!explicitSet && !isEvalOnlySession14 && !selectedSet.has(sid)) {
         const hasRow = matchedRowByStudent.has(sid);
         const ev = evalMap.get(sid);
         if (hasRow || ev?.status === "VERIFIED") {
@@ -6831,6 +6910,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     partToRun: "both" | "spck_only" | "eval_only" = "both"
   ) => {
     if (!selectedClassId) return;
+    if (isSessionLoadLocked) {
+      setBannerMessage({
+        type: "error",
+        text:
+          classLoadError ||
+          `Dữ liệu hiển thị chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Vui lòng tải lại đúng buổi học trước khi nộp.`,
+      });
+      return;
+    }
     if (partToRun === "both") {
       await handleMainStep3SubmitAll(targetStudentIds);
       return;
@@ -7376,6 +7464,10 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     autoSyncingSubstitute,
     togglingSubstituteMode,
     handleToggleSubstituteMode,
+    loadedClassId,
+    loadedSessionNumber,
+    classLoadError,
+    isSessionLoadLocked,
     isSpckExemptClass,
     isRoboticsClass,
     activeDemoScoreItems,

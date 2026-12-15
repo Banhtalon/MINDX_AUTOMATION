@@ -377,12 +377,14 @@ export function mergeRowReviewedFileHashes(
   if (options?.replaceAll) {
     return serverHashes ? { ...serverHashes } : undefined;
   }
-  if (!prevHashes && !serverHashes) return undefined;
   const updatedNormSet = new Set(
     (options?.updatedPaths || [])
       .map((p) => normalizeReviewedFileHashKey(p))
       .filter(Boolean)
   );
+  if (!prevHashes && (!serverHashes || updatedNormSet.size === 0)) {
+    return undefined;
+  }
   const activePaths = (options?.activePaths || [])
     .map((p) => String(p || "").trim())
     .filter(Boolean);
@@ -401,9 +403,9 @@ export function mergeRowReviewedFileHashes(
         }
       } else if (prevVal !== undefined) {
         result[p] = prevVal;
-      } else if (srvVal !== undefined && !prevHashes) {
-        result[p] = srvVal;
       }
+      // G03: NEVER backfill missing prevHashes from live serverHashes for paths
+      // that the teacher did NOT explicitly override/replace.
     }
     return Object.keys(result).length > 0 || Boolean(prevHashes) ? result : undefined;
   }
@@ -924,7 +926,24 @@ export function mergeSpckServerRecordSafely(
     hasPortalBackup: nextHasPortalBackup,
     ...(recReviewedFileHashes &&
     (scope === "all" || scope === "media" || scope === "youtubeMedia")
-      ? { reviewedFileHashes: recReviewedFileHashes }
+      ? (() => {
+          const mergedHashes = mergeRowReviewedFileHashes(
+            row.reviewedFileHashes,
+            recReviewedFileHashes,
+            {
+              replaceAll: scope === "all",
+              updatedPaths: [nextThumbnailPath, ...nextScreenshots].filter(Boolean),
+              activePaths: [
+                nextThumbnailPath,
+                ...nextScreenshots,
+                ...nextAttachments,
+              ].filter(Boolean),
+            }
+          );
+          return mergedHashes !== undefined
+            ? { reviewedFileHashes: mergedHashes }
+            : {};
+        })()
       : {}),
     ...(options?.clearFolderContentChanged ? { folderContentChanged: false } : {}),
     isDirty: false,
@@ -1741,6 +1760,8 @@ export function buildRowFromDbRecord(
     thumbnailInspection: rec.thumbnailInspection,
     hasPortalBackup: Boolean(rec.hasPortalBackup),
     ...(reviewedFileHashes !== undefined ? { reviewedFileHashes } : {}),
+    sourceClassId: String(rec.classId || "").trim().toUpperCase() || undefined,
+    sourceSessionNumber: targetSess,
     isDirty: false,
   } as ScannedFolderUIItem;
 }

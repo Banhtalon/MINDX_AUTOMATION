@@ -33,10 +33,34 @@ function normalizeReviewedFilePathKey(rawPath?: string | null): string {
   return trimmed ? trimmed.replace(/[\\/]+/g, "/") : "";
 }
 
+function isDefaultSpckThumbnailPath(rawPath: string): boolean {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return false;
+  const resolved = path.resolve(trimmed);
+  const candidates = [
+    path.resolve(process.cwd(), "data", "config", "default-spck-thumbnail.png"),
+  ];
+  if (process.env.MINDX_CONFIG_DIR) {
+    candidates.push(
+      path.resolve(process.env.MINDX_CONFIG_DIR, "default-spck-thumbnail.png")
+    );
+  }
+  return candidates.some((c) => c.toLowerCase() === resolved.toLowerCase());
+}
+
 function extractReviewedFileHashes(rev: any): Record<string, string> | null {
   if (!rev || typeof rev !== "object") return null;
+  if (
+    !Object.prototype.hasOwnProperty.call(rev, "reviewedFileHashes") ||
+    rev.reviewedFileHashes === undefined
+  ) {
+    return null;
+  }
   const raw = rev.reviewedFileHashes;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    // Explicitly provided non-object (e.g. null) -> fail closed as empty hash map
+    return {};
+  }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const key = String(k || "").trim();
@@ -91,17 +115,31 @@ function verifyReviewedFileHashesOnDisk(
     attachments: string[];
   }
 ): string | null {
-  const pathsToCheck = [
-    String(files.thumbnailPath || "").trim(),
-    ...files.screenshots.map((p) => String(p || "").trim()),
-    ...files.attachments.map((p) => String(p || "").trim()),
-  ].filter(Boolean);
+  const thumbPath = String(files.thumbnailPath || "").trim();
+  const pathsToCheck: Array<{ filePath: string; isDefaultThumb: boolean }> = [];
+  if (thumbPath) {
+    pathsToCheck.push({
+      filePath: thumbPath,
+      isDefaultThumb: isDefaultSpckThumbnailPath(thumbPath),
+    });
+  }
+  for (const p of files.screenshots) {
+    const clean = String(p || "").trim();
+    if (clean) pathsToCheck.push({ filePath: clean, isDefaultThumb: false });
+  }
+  for (const p of files.attachments) {
+    const clean = String(p || "").trim();
+    if (clean) pathsToCheck.push({ filePath: clean, isDefaultThumb: false });
+  }
 
-  for (const filePath of pathsToCheck) {
+  for (const { filePath, isDefaultThumb } of pathsToCheck) {
     const expectedHash = lookupReviewedFileHash(reviewedFileHashes, filePath);
+    if (isDefaultThumb && !expectedHash) {
+      continue;
+    }
     const liveHash = computeLiveFileByteDigestNoCache(filePath);
     if (!expectedHash || expectedHash !== liveHash) {
-      return `[Stale Conflict] Nội dung tệp '${path.basename(filePath)}' đã thay đổi hoặc không còn khớp trên ổ cứng sau khi hiển thị. Vui lòng tải lại để xem lại trước khi duyệt.`;
+      return `[Stale Conflict] Nội dung tệp '${path.basename(filePath)}' đã thay đổi hoặc thiếu dấu xác thực SHA-256 trên ổ cứng sau khi hiển thị. Vui lòng tải lại để xem lại trước khi duyệt.`;
     }
   }
   return null;

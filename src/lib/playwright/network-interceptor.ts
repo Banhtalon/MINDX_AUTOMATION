@@ -6,6 +6,42 @@ export interface ApiFilter {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 }
 
+function hasNonNullGraphqlDataResult(data: unknown): boolean {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return false;
+  }
+  const entries = Object.entries(data as Record<string, unknown>);
+  if (entries.length === 0) {
+    return false;
+  }
+  const hasTruthyPayloadNode = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (typeof node === "boolean") {
+      return depth <= 1 ? node === true : true;
+    }
+    if (typeof node === "string") {
+      return depth <= 1 ? node.trim().length > 0 : true;
+    }
+    if (typeof node === "number") {
+      return Number.isFinite(node);
+    }
+    if (Array.isArray(node)) {
+      return node.length > 0 && node.some((item) => hasTruthyPayloadNode(item, depth + 1));
+    }
+    if (typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      if (obj.ok === false || obj.success === false) {
+        return false;
+      }
+      const vals = Object.values(obj);
+      if (vals.length === 0) return false;
+      return vals.some((v) => hasTruthyPayloadNode(v, depth + 1));
+    }
+    return false;
+  };
+  return entries.some(([, val]) => hasTruthyPayloadNode(val, 1));
+}
+
 export class NetworkInterceptor {
   private page: Page;
 
@@ -146,14 +182,34 @@ export class NetworkInterceptor {
       );
     }
 
-    // Also inspect GraphQL body for top-level errors array even when HTTP status is 200
+    // Also inspect GraphQL body for invalid JSON, top-level errors array, or empty/null data even when HTTP status is 200
     if (typeof (response as any).json === "function") {
-      const bodyJson = await response.json().catch(() => null);
-      if (bodyJson && Array.isArray(bodyJson.errors) && bodyJson.errors.length > 0) {
-        const firstErrMsg = bodyJson.errors[0]?.message || JSON.stringify(bodyJson.errors[0]);
-        throw new Error(
-          `[GraphQL API Error] Business API ${method} '${url.slice(0, 100)}' returned GraphQL errors: ${firstErrMsg}`
-        );
+      const isGraphqlRequest = Boolean(opts?.operationName) || /graphql/i.test(url);
+      let bodyJson: any = null;
+      let jsonParseFailed = false;
+      try {
+        bodyJson = await response.json();
+      } catch {
+        jsonParseFailed = true;
+      }
+      if (jsonParseFailed || !bodyJson || typeof bodyJson !== "object" || Array.isArray(bodyJson)) {
+        if (isGraphqlRequest) {
+          throw new Error(
+            `[Network API Error] Business API ${method} '${url.slice(0, 100)}' returned non-JSON or malformed response body (HTTP ${status})`
+          );
+        }
+      } else {
+        if (Array.isArray(bodyJson.errors) && bodyJson.errors.length > 0) {
+          const firstErrMsg = bodyJson.errors[0]?.message || JSON.stringify(bodyJson.errors[0]);
+          throw new Error(
+            `[GraphQL API Error] Business API ${method} '${url.slice(0, 100)}' returned GraphQL errors: ${firstErrMsg}`
+          );
+        }
+        if (isGraphqlRequest && !hasNonNullGraphqlDataResult(bodyJson.data)) {
+          throw new Error(
+            `[GraphQL API Error] Business API ${method} '${url.slice(0, 100)}' returned empty or null GraphQL data`
+          );
+        }
       }
     }
 

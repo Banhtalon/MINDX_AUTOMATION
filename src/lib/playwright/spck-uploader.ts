@@ -5232,20 +5232,114 @@ export class SpckUploader {
         }
       }
 
-      // 6. Add Related Links (remove stale/duplicate non-YouTube links on reused modals first)
+      // 6. Add Related Links (remove stale/duplicate/stale-labeled non-YouTube links on reused modals first)
+      const readModalRelatedLinksDom = async (): Promise<{
+        isRealDom: boolean;
+        hasRelSection: boolean;
+        entries: Array<{ name: string; url: string; normUrl: string }>;
+      }> => {
+        const raw = await modal
+          .evaluate((modalEl) => {
+            const relListEl = modalEl.querySelector("#rel-list");
+            const hasRelSection = Boolean(
+              relListEl ||
+                modalEl.querySelector(
+                  'input#inputRelativeUrl, input#inputRelativeUrlName, input[placeholder*="Đặt tên đường dẫn" i]'
+                )
+            );
+            const anchors = Array.from(
+              relListEl
+                ? relListEl.querySelectorAll("a[href]")
+                : modalEl.querySelectorAll('a[href^="http"]')
+            ) as HTMLAnchorElement[];
+            const items: Array<{ name: string; url: string }> = [];
+            for (const anchor of anchors) {
+              if (
+                !relListEl &&
+                anchor.closest(
+                  "#att-list, .lms-file-card, .row-attachments, #yt-list, .yt-row, .row-youtube"
+                )
+              ) {
+                continue;
+              }
+              const rawHref = (anchor.getAttribute("href") || anchor.href || "").trim();
+              if (!rawHref) continue;
+              const lowerHref = rawHref.toLowerCase();
+              if (
+                !relListEl &&
+                (lowerHref.includes("youtube.com") ||
+                  lowerHref.includes("youtu.be") ||
+                  lowerHref.includes("resources.mindx.edu.vn"))
+              ) {
+                continue;
+              }
+              items.push({
+                name: (anchor.textContent || "").trim(),
+                url: rawHref,
+              });
+            }
+            return { __mindxRelDomSnap: true, hasRelSection, items };
+          })
+          .catch(() => null);
+        if (!raw || typeof raw !== "object" || (raw as any).__mindxRelDomSnap !== true) {
+          return { isRealDom: false, hasRelSection: false, entries: [] };
+        }
+        const entries = (Array.isArray((raw as any).items) ? (raw as any).items : [])
+          .map((it: any) => {
+            const url = String(it?.url || "").trim();
+            return {
+              name: String(it?.name || "").trim(),
+              url,
+              normUrl: normalizeSpckUrlPreservingPathCase(url),
+            };
+          })
+          .filter((e: { normUrl: string }) => e.normUrl.length > 0);
+        return {
+          isRealDom: true,
+          hasRelSection: Boolean((raw as any).hasRelSection) || entries.length > 0,
+          entries,
+        };
+      };
+
+      const preExistingRelatedNormUrls = new Set<string>();
       if (reusedExistingItem01) {
-        const allowedUrlsNormalized = relatedLinks
-          .map((r) => normalizeSpckUrlPreservingPathCase(r.url))
-          .filter(Boolean);
-        for (let pass = 0; pass < 10; pass++) {
+        const initialRelDom = await readModalRelatedLinksDom();
+        if (initialRelDom.isRealDom) {
+          for (const entry of initialRelDom.entries) {
+            if (entry.normUrl) preExistingRelatedNormUrls.add(entry.normUrl);
+          }
+        }
+        // [G06 v3.9.34] Require BOTH normalized URL (case-preserving path/query/hash) AND exact
+        // teacher-approved label match when keeping an existing link row; any stale URL, duplicate
+        // row, or same-URL row with an outdated label is removed and re-added with the approved name.
+        const expectedRelEntries = relatedLinks
+          .map((r) => ({
+            normUrl: normalizeSpckUrlPreservingPathCase(r.url),
+            name: String(r.name || "").trim(),
+          }))
+          .filter((r) => r.normUrl.length > 0);
+        for (let pass = 0; pass < 20; pass++) {
           const removedOne = await modal
-            .evaluate((modalEl, allowedArr) => {
-              const allowedSet = new Set(allowedArr);
-              const seenUrls = new Set<string>();
+            .evaluate((modalEl, expectedArr) => {
+              const remainingExpected = expectedArr.map((item) => ({
+                normUrl: item.normUrl,
+                name: item.name,
+              }));
+              const relListEl = modalEl.querySelector("#rel-list");
               const anchors = Array.from(
-                modalEl.querySelectorAll('a[href^="http"]')
+                relListEl
+                  ? relListEl.querySelectorAll("a[href]")
+                  : modalEl.querySelectorAll('a[href^="http"]')
               ) as HTMLAnchorElement[];
               for (const anchor of anchors) {
+                if (
+                  !relListEl &&
+                  anchor.closest(
+                    "#att-list, .lms-file-card, .row-attachments, #yt-list, .yt-row, .row-youtube"
+                  )
+                ) {
+                  continue;
+                }
                 const rawHref = (anchor.getAttribute("href") || anchor.href || "").trim();
                 let normHref = rawHref.replace(/\/+$/, "");
                 if (rawHref) {
@@ -5265,19 +5359,25 @@ export class SpckUploader {
                 const lowerHref = rawHref.toLowerCase();
                 if (!normHref) continue;
                 if (
-                  lowerHref.includes("youtube.com") ||
-                  lowerHref.includes("youtu.be") ||
-                  lowerHref.includes("resources.mindx.edu.vn")
+                  !relListEl &&
+                  (lowerHref.includes("youtube.com") ||
+                    lowerHref.includes("youtu.be") ||
+                    lowerHref.includes("resources.mindx.edu.vn"))
                 ) {
                   continue;
                 }
-                const isStaleOrDup = !allowedSet.has(normHref) || seenUrls.has(normHref);
-                seenUrls.add(normHref);
-                if (!isStaleOrDup) continue;
+                const actualName = (anchor.textContent || "").trim();
+                const exactIdx = remainingExpected.findIndex(
+                  (exp) => exp.normUrl === normHref && (!exp.name || exp.name === actualName)
+                );
+                if (exactIdx >= 0) {
+                  remainingExpected.splice(exactIdx, 1);
+                  continue;
+                }
 
                 let container: HTMLElement | null = anchor.parentElement;
                 for (let depth = 0; depth < 4 && container && container !== modalEl; depth++) {
-                  const rowAnchors = container.querySelectorAll('a[href^="http"]');
+                  const rowAnchors = container.querySelectorAll('a[href]');
                   if (rowAnchors.length > 1) {
                     break;
                   }
@@ -5305,7 +5405,7 @@ export class SpckUploader {
                 }
               }
               return false;
-            }, allowedUrlsNormalized)
+            }, expectedRelEntries)
             .catch(() => false);
           if (removedOne !== true) break;
           await page.waitForTimeout(250);
@@ -5328,24 +5428,30 @@ export class SpckUploader {
         )
         .first();
 
-      const reusedModalLinkNamesByNormUrl = new Map<string, string>();
+      const consumedDomExactLinkCounts = new Map<string, number>();
       for (const rel of relatedLinks) {
-        const existingAnchorLoc = modal.locator(`a[href="${rel.url}"]`);
-        const existingHrefCount = await existingAnchorLoc
-          .count()
-          .catch(() => 0);
-        const modalText = (await modal.innerText().catch(() => "")) || "";
-        if (existingHrefCount > 0 || modalText.includes(rel.url)) {
-          if (reusedExistingItem01 && existingHrefCount > 0) {
-            const existingLabel = (
-              (await existingAnchorLoc.first().textContent().catch(() => "")) || ""
-            ).trim();
-            const normUrl = normalizeSpckUrlPreservingPathCase(rel.url);
-            if (normUrl && existingLabel) {
-              reusedModalLinkNamesByNormUrl.set(normUrl, existingLabel);
-            }
+        const normUrl = normalizeSpckUrlPreservingPathCase(rel.url);
+        const expectedName = String(rel.name || "").trim();
+        const curRelDom = await readModalRelatedLinksDom();
+        if (curRelDom.isRealDom) {
+          const exactKey = `${normUrl}\0${expectedName}`;
+          const alreadyConsumed = consumedDomExactLinkCounts.get(exactKey) || 0;
+          const matchingDomCount = curRelDom.entries.filter(
+            (e) => e.normUrl === normUrl && (!expectedName || e.name === expectedName)
+          ).length;
+          if (matchingDomCount > alreadyConsumed) {
+            consumedDomExactLinkCounts.set(exactKey, alreadyConsumed + 1);
+            continue;
           }
-          continue;
+        } else {
+          const existingAnchorLoc = modal.locator(`a[href="${rel.url}"]`);
+          const existingHrefCount = await existingAnchorLoc
+            .count()
+            .catch(() => 0);
+          const modalText = (await modal.innerText().catch(() => "")) || "";
+          if (existingHrefCount > 0 || modalText.includes(rel.url)) {
+            continue;
+          }
         }
         await relNameInput.scrollIntoViewIfNeeded().catch(() => {});
         await relNameInput.click().catch(() => {});
@@ -5359,7 +5465,18 @@ export class SpckUploader {
         await relAddBtn.click();
         await page.waitForTimeout(450);
 
-        relatedLinksAddedCount++;
+        // Count only net-new URLs in `relatedLinksAddedCount` (replacing a stale label on an
+        // already-present URL updates the existing link in place without inflating added count).
+        if (!preExistingRelatedNormUrls.has(normUrl)) {
+          relatedLinksAddedCount++;
+        }
+        if (curRelDom.isRealDom) {
+          const exactKey = `${normUrl}\0${expectedName}`;
+          consumedDomExactLinkCounts.set(
+            exactKey,
+            (consumedDomExactLinkCounts.get(exactKey) || 0) + 1
+          );
+        }
       }
 
       // 7. Fill Teacher Comment
@@ -5384,7 +5501,7 @@ export class SpckUploader {
         return driftResult;
       }
 
-      // Verify pre-save DOM values match (including Related Links, YouTube URLs, and Attachments)
+      // Verify pre-save DOM values match (including Related Links URL + exact approved label)
       const preSaveTitle = (await titleInput.inputValue()).trim();
       const preSaveComment = (await commentTextarea.inputValue()).trim();
       if (preSaveTitle !== expectedTitle || preSaveComment !== expectedComment) {
@@ -5392,7 +5509,35 @@ export class SpckUploader {
           `[Read-after-Write] Nội dung Tiêu đề hoặc Bình luận trong Modal không khớp với bản đã duyệt trước khi bấm Save.`
         );
       }
-      if (relatedLinks.length > 0) {
+      const preSaveRelDom = await readModalRelatedLinksDom();
+      if (preSaveRelDom.isRealDom && (preSaveRelDom.hasRelSection || relatedLinks.length > 0)) {
+        const remainingPreSave = [...preSaveRelDom.entries];
+        for (const rel of relatedLinks) {
+          const normExpected = normalizeSpckUrlPreservingPathCase(rel.url);
+          const expectedName = String(rel.name || "").trim();
+          const urlIdx = remainingPreSave.findIndex((e) => e.normUrl === normExpected);
+          if (urlIdx < 0) {
+            throw new Error(
+              `[Read-after-Write] Đường dẫn liên quan '${rel.name}' (${rel.url}) chưa xuất hiện trong danh sách trên Modal trước khi bấm Save.`
+            );
+          }
+          const exactIdx = remainingPreSave.findIndex(
+            (e) => e.normUrl === normExpected && (!expectedName || e.name === expectedName)
+          );
+          if (exactIdx < 0) {
+            throw new Error(
+              `[Read-after-Write] Tên đường dẫn liên quan trên Modal trước khi bấm Save cho '${rel.url}' ('${remainingPreSave[urlIdx].name}') không khớp bản đã duyệt ('${expectedName}').`
+            );
+          }
+          remainingPreSave.splice(exactIdx, 1);
+        }
+        if (remainingPreSave.length > 0) {
+          const extraDesc = remainingPreSave.map((e) => `${e.name || "(trống)"} (${e.url})`).join(", ");
+          throw new Error(
+            `[Read-after-Write] Modal trước khi bấm Save còn thừa ${remainingPreSave.length} đường dẫn liên quan không khớp bản đã duyệt (${extraDesc}).`
+          );
+        }
+      } else if (relatedLinks.length > 0) {
         const preSaveModalText = (await modal.innerText().catch(() => "")) || "";
         for (const rel of relatedLinks) {
           const hrefCount = await modal
@@ -6424,9 +6569,6 @@ export class SpckUploader {
           for (const rel of relatedLinks) {
             const normExpected = normalizeSpckUrlPreservingPathCase(rel.url);
             const expectedName = String(rel.name || "").trim();
-            const reusedDomName = reusedExistingItem01
-              ? reusedModalLinkNamesByNormUrl.get(normExpected) || ""
-              : "";
             const urlMatchIdx = remainingServerRels.findIndex(
               (entry) => entry.normUrl === normExpected
             );
@@ -6441,12 +6583,11 @@ export class SpckUploader {
               );
               throw new Error(errMsg);
             }
+            // [G06 v3.9.34] Strictly require exact match with the teacher-approved link name (never accept stale reused labels!).
             const exactMatchIdx = remainingServerRels.findIndex(
               (entry) =>
                 entry.normUrl === normExpected &&
-                (!expectedName ||
-                  entry.name === expectedName ||
-                  (Boolean(reusedDomName) && entry.name === reusedDomName))
+                (!expectedName || entry.name === expectedName)
             );
             if (exactMatchIdx < 0) {
               const actualName = remainingServerRels[urlMatchIdx].name;
@@ -6490,55 +6631,212 @@ export class SpckUploader {
 
       await page.waitForTimeout(800);
 
-      const verifyDomYoutubeLinksIfUnverifiedByApi = async () => {
-        if (apiVerifiedVideoUrls || expectedYoutubeNorms.length === 0) return;
-        const rawDomYtHrefs = await modal
-          .evaluate((el) =>
-            Array.from(el.querySelectorAll('a[href*="youtube.com"], a[href*="youtu.be"]'))
-              .map((a) => (a.getAttribute("href") || (a as HTMLAnchorElement).href || "").trim())
-              .filter(Boolean)
-          )
-          .catch(() => null);
-        if (!Array.isArray(rawDomYtHrefs)) {
-          const errMsg = `[Read-after-Write] Không thể đối chiếu danh sách link YouTube trên giao diện Modal sau khi lưu.`;
-          spckUploadRepo.recordSessionFailure(
-            normalizedClassId,
-            record.studentId,
-            targetSessionNumber,
-            expectedHash,
-            errMsg
+      // [G06 v3.9.34] Independent DOM Read-after-Write verification on both still-open and reopened
+      // modals: verifies actual DOM related links (count, case-preserving URL, exact approved name),
+      // DOM YouTube links, and DOM attachment/screenshot containers when rendered in the modal.
+      const verifyPostSaveModalDomContent = async (contextLabel: string) => {
+        const throwPendingDomMismatch = (detail: string): never => {
+          const domErr: any = new Error(
+            `[Pending Verification - Read-after-Write Modal DOM Mismatch] ${contextLabel} cho '${fullName}': ${detail} Đã giữ nguyên biên nhận UNVERIFIED.`
           );
-          throw new Error(errMsg);
-        }
-        const domYtNorms = rawDomYtHrefs
-          .map((u) => normalizeSpckUrlPreservingPathCase(u))
-          .filter(Boolean);
-        if (domYtNorms.length !== expectedYoutubeNorms.length) {
-          const errMsg = `[Read-after-Write] Số lượng link YouTube trên Modal sau lưu (${domYtNorms.length}) không khớp bản đã duyệt (${expectedYoutubeNorms.length}).`;
-          spckUploadRepo.recordSessionFailure(
-            normalizedClassId,
-            record.studentId,
-            targetSessionNumber,
-            expectedHash,
-            errMsg
-          );
-          throw new Error(errMsg);
-        }
-        const remainingDomYt = [...domYtNorms];
-        for (const expYt of expectedYoutubeNorms) {
-          const idx = remainingDomYt.indexOf(expYt);
-          if (idx < 0) {
-            const errMsg = `[Read-after-Write] Modal sau lưu thiếu hoặc sai link YouTube '${expYt}'.`;
-            spckUploadRepo.recordSessionFailure(
-              normalizedClassId,
-              record.studentId,
-              targetSessionNumber,
-              expectedHash,
-              errMsg
+          domErr.markPendingVerification = true;
+          if (savedWorkId) domErr.savedWorkId = savedWorkId;
+          throw domErr;
+        };
+
+        let evalThrew = false;
+        const domSnap = await modal
+          .evaluate((modalEl) => {
+            const relListEl = modalEl.querySelector("#rel-list");
+            const hasRelSection = Boolean(
+              relListEl ||
+                modalEl.querySelector(
+                  'input#inputRelativeUrl, input#inputRelativeUrlName, input[placeholder*="Đặt tên đường dẫn" i]'
+                )
             );
-            throw new Error(errMsg);
+            const relAnchors = Array.from(
+              relListEl
+                ? relListEl.querySelectorAll("a[href]")
+                : modalEl.querySelectorAll('a[href^="http"]')
+            ) as HTMLAnchorElement[];
+            const domRelatedLinks: Array<{ name: string; url: string }> = [];
+            for (const anchor of relAnchors) {
+              if (
+                !relListEl &&
+                anchor.closest(
+                  "#att-list, .lms-file-card, .row-attachments, #yt-list, .yt-row, .row-youtube"
+                )
+              ) {
+                continue;
+              }
+              const rawHref = (anchor.getAttribute("href") || anchor.href || "").trim();
+              if (!rawHref) continue;
+              const lowerHref = rawHref.toLowerCase();
+              if (
+                !relListEl &&
+                (lowerHref.includes("youtube.com") ||
+                  lowerHref.includes("youtu.be") ||
+                  lowerHref.includes("resources.mindx.edu.vn"))
+              ) {
+                continue;
+              }
+              domRelatedLinks.push({
+                name: (anchor.textContent || "").trim(),
+                url: rawHref,
+              });
+            }
+
+            const ytListEl = modalEl.querySelector("#yt-list");
+            const hasYtSection = Boolean(
+              ytListEl ||
+                modalEl.querySelector(
+                  'input#inputYoutube, input[placeholder*="youtube" i]'
+                )
+            );
+            const ytAnchors = Array.from(
+              ytListEl
+                ? ytListEl.querySelectorAll("a[href]")
+                : modalEl.querySelectorAll('a[href*="youtube.com"], a[href*="youtu.be"]')
+            ) as HTMLAnchorElement[];
+            const domYoutubeUrls = ytAnchors
+              .map((a) => (a.getAttribute("href") || a.href || "").trim())
+              .filter(Boolean);
+
+            const attListEl = modalEl.querySelector("#att-list");
+            const hasAttList = Boolean(attListEl);
+            const attachmentCount = attListEl
+              ? attListEl.querySelectorAll(".lms-file-card, .att-tile").length
+              : null;
+
+            const galleryListEl = modalEl.querySelector("#gallery-list");
+            const hasGalleryList = Boolean(galleryListEl);
+            const screenshotCount = galleryListEl
+              ? galleryListEl.querySelectorAll("img").length
+              : null;
+
+            return {
+              __mindxPostSaveDomSnap: true,
+              hasRelSection: hasRelSection || domRelatedLinks.length > 0,
+              relatedLinks: domRelatedLinks,
+              hasYtSection: hasYtSection || domYoutubeUrls.length > 0,
+              youtubeUrls: domYoutubeUrls,
+              hasAttList,
+              attachmentCount,
+              hasGalleryList,
+              screenshotCount,
+            };
+          })
+          .catch(() => {
+            evalThrew = true;
+            return null;
+          });
+
+        if (evalThrew) {
+          throwPendingDomMismatch(
+            "Không thể đọc nội dung DOM từ Modal LMS sau khi lưu để đối chiếu độc lập."
+          );
+        }
+
+        // Synthetic non-DOM locator mocks (e.g. unit-test `evaluate: async () => true`) do not
+        // execute browser DOM queries; preserve the existing API-unverified YouTube fail-closed check.
+        if (!domSnap || typeof domSnap !== "object" || (domSnap as any).__mindxPostSaveDomSnap !== true) {
+          if (!apiVerifiedVideoUrls && expectedYoutubeNorms.length > 0) {
+            throwPendingDomMismatch(
+              "Không thể đối chiếu danh sách link YouTube trên giao diện Modal sau khi lưu."
+            );
           }
-          remainingDomYt.splice(idx, 1);
+          return;
+        }
+
+        const snap = domSnap as {
+          hasRelSection: boolean;
+          relatedLinks: Array<{ name: string; url: string }>;
+          hasYtSection: boolean;
+          youtubeUrls: string[];
+          hasAttList: boolean;
+          attachmentCount: number | null;
+          hasGalleryList: boolean;
+          screenshotCount: number | null;
+        };
+
+        // (1) DOM Related Links bidirectional check (count + case-preserving URL + exact approved label)
+        if (snap.hasRelSection || relatedLinks.length > 0 || snap.relatedLinks.length > 0) {
+          const domRelEntries = snap.relatedLinks
+            .map((item) => {
+              const url = String(item?.url || "").trim();
+              return {
+                name: String(item?.name || "").trim(),
+                url,
+                normUrl: normalizeSpckUrlPreservingPathCase(url),
+              };
+            })
+            .filter((e) => e.normUrl.length > 0);
+          if (domRelEntries.length !== relatedLinks.length) {
+            const actualDesc = domRelEntries
+              .map((e) => `${e.name || "(trống)"} (${e.url})`)
+              .join(", ");
+            throwPendingDomMismatch(
+              `Số lượng đường dẫn liên quan đọc lại trên DOM (${domRelEntries.length}) không khớp bản đã duyệt (${relatedLinks.length}); DOM hiện tại: [${actualDesc || "trống"}].`
+            );
+          }
+          const remainingDomRels = [...domRelEntries];
+          for (const rel of relatedLinks) {
+            const normExpected = normalizeSpckUrlPreservingPathCase(rel.url);
+            const expectedName = String(rel.name || "").trim();
+            const urlIdx = remainingDomRels.findIndex((e) => e.normUrl === normExpected);
+            if (urlIdx < 0) {
+              throwPendingDomMismatch(
+                `DOM thiếu hoặc sai đường dẫn liên quan '${rel.name}' (${rel.url}).`
+              );
+            }
+            const exactIdx = remainingDomRels.findIndex(
+              (e) => e.normUrl === normExpected && (!expectedName || e.name === expectedName)
+            );
+            if (exactIdx < 0) {
+              throwPendingDomMismatch(
+                `Tên đường dẫn liên quan đọc lại trên DOM cho '${rel.url}' ('${remainingDomRels[urlIdx].name}') không khớp bản đã duyệt ('${expectedName}').`
+              );
+            }
+            remainingDomRels.splice(exactIdx, 1);
+          }
+          if (remainingDomRels.length > 0) {
+            const extraDesc = remainingDomRels.map((e) => e.url).join(", ");
+            throwPendingDomMismatch(
+              `DOM còn thừa ${remainingDomRels.length} đường dẫn liên quan không thuộc bản đã duyệt (${extraDesc}).`
+            );
+          }
+        }
+
+        // (2) DOM YouTube URLs bidirectional check (case-preserving!)
+        if (snap.hasYtSection || expectedYoutubeNorms.length > 0 || snap.youtubeUrls.length > 0) {
+          const domYtNorms = snap.youtubeUrls
+            .map((u) => normalizeSpckUrlPreservingPathCase(u))
+            .filter(Boolean);
+          if (domYtNorms.length !== expectedYoutubeNorms.length) {
+            throwPendingDomMismatch(
+              `Số lượng link YouTube đọc lại trên DOM (${domYtNorms.length}) không khớp bản đã duyệt (${expectedYoutubeNorms.length}).`
+            );
+          }
+          const remainingDomYt = [...domYtNorms];
+          for (const expYt of expectedYoutubeNorms) {
+            const idx = remainingDomYt.indexOf(expYt);
+            if (idx < 0) {
+              throwPendingDomMismatch(`DOM thiếu hoặc sai link YouTube '${expYt}'.`);
+            }
+            remainingDomYt.splice(idx, 1);
+          }
+        }
+
+        // (3) DOM Attachment & Screenshot containers when explicitly rendered
+        if (snap.hasAttList && snap.attachmentCount !== expectedModalAttachmentFiles.length) {
+          throwPendingDomMismatch(
+            `Số lượng tệp đính kèm đọc lại trên DOM (${snap.attachmentCount}) không khớp bản đã duyệt (${expectedModalAttachmentFiles.length}).`
+          );
+        }
+        if (snap.hasGalleryList && snap.screenshotCount !== cappedScreenshots.length) {
+          throwPendingDomMismatch(
+            `Số lượng hình ảnh sản phẩm đọc lại trên DOM (${snap.screenshotCount}) không khớp bản đã duyệt (${cappedScreenshots.length}).`
+          );
         }
       };
 
@@ -6546,21 +6844,27 @@ export class SpckUploader {
       if (await modal.isVisible().catch(() => false)) {
         const domTitleAfter = (await titleInput.inputValue({ timeout: 2000 }).catch(() => "")).trim();
         if (domTitleAfter !== expectedTitle) {
-          throw new Error(
-            `[Read-after-Write] Tiêu đề SPCK sau lưu ('${domTitleAfter}') không khớp với bản đã duyệt ('${expectedTitle}').`
+          const titleErr: any = new Error(
+            `[Pending Verification - Read-after-Write Modal DOM Mismatch] Tiêu đề SPCK sau lưu ('${domTitleAfter}') không khớp với bản đã duyệt ('${expectedTitle}').`
           );
+          titleErr.markPendingVerification = true;
+          if (savedWorkId) titleErr.savedWorkId = savedWorkId;
+          throw titleErr;
         }
         if (await commentTextarea.isVisible().catch(() => false)) {
           const domCommentAfter = (
             await commentTextarea.inputValue({ timeout: 2000 }).catch(() => "")
           ).trim();
           if (domCommentAfter !== expectedComment) {
-            throw new Error(
-              `[Read-after-Write] Bình luận SPCK sau lưu không khớp với bản đã duyệt.`
+            const cmtErr: any = new Error(
+              `[Pending Verification - Read-after-Write Modal DOM Mismatch] Bình luận SPCK sau lưu không khớp với bản đã duyệt.`
             );
+            cmtErr.markPendingVerification = true;
+            if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
+            throw cmtErr;
           }
         }
-        await verifyDomYoutubeLinksIfUnverifiedByApi();
+        await verifyPostSaveModalDomContent("Modal sau lưu");
         await page.keyboard.press("Escape").catch(() => {});
         await page.waitForTimeout(400);
       } else {
@@ -6581,21 +6885,27 @@ export class SpckUploader {
             await titleInput.inputValue({ timeout: 2000 }).catch(() => "")
           ).trim();
           if (persistedTitle !== expectedTitle) {
-            throw new Error(
-              `[Read-after-Write] Đối chiếu lại Modal SPCK của '${fullName}' sau khi lưu không khớp dữ liệu đã duyệt.`
+            const titleErr: any = new Error(
+              `[Pending Verification - Read-after-Write Modal DOM Mismatch] Đối chiếu lại Modal SPCK của '${fullName}' sau khi lưu không khớp tiêu đề đã duyệt.`
             );
+            titleErr.markPendingVerification = true;
+            if (savedWorkId) titleErr.savedWorkId = savedWorkId;
+            throw titleErr;
           }
           if (await commentTextarea.isVisible().catch(() => false)) {
             const persistedComment = (
               await commentTextarea.inputValue({ timeout: 2000 }).catch(() => "")
             ).trim();
             if (persistedComment !== expectedComment) {
-              throw new Error(
-                `[Read-after-Write] Bình luận trên Modal SPCK mở lại của '${fullName}' sau khi lưu không khớp dữ liệu đã duyệt.`
+              const cmtErr: any = new Error(
+                `[Pending Verification - Read-after-Write Modal DOM Mismatch] Bình luận trên Modal SPCK mở lại của '${fullName}' sau khi lưu không khớp dữ liệu đã duyệt.`
               );
+              cmtErr.markPendingVerification = true;
+              if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
+              throw cmtErr;
             }
           }
-          await verifyDomYoutubeLinksIfUnverifiedByApi();
+          await verifyPostSaveModalDomContent("Modal mở lại sau lưu");
         } else {
           // [F07 v3.9.33] NEVER silently accept savedWork.latestData alone when the modal closed
           // and failed to reopen for independent DOM verification — keep UNVERIFIED receipt & park!

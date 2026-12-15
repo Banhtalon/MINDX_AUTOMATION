@@ -5,6 +5,7 @@ import {
   assertClassHasSpckSession,
   canonicalizeSpckFolderPath,
   checkSpckSnapshotFileDrift,
+  computeSafeFileByteDigest,
   computeSpckContentHash,
   computeSpckSessionContentHash,
   formatSpckSessionTitle,
@@ -131,6 +132,31 @@ export async function POST(req: Request) {
 
     // Persist matched records into SQLite; reset teacher confirmation if folder changed or match is ambiguous
     for (const item of scanResult.items) {
+      // [P1-G03-UNMATCHED-SCAN-LOCKOUT]: Always capture scan-time SHA-256 hashes on every
+      // scanned item (including unmatched or colliding folders skipped for auto-persistence)
+      // so manually matching the student later preserves exact reviewed-file evidence.
+      const itemReviewedFileHashes: Record<string, string> = {};
+      const recordItemFileDigest = (rawFilePath?: string | null) => {
+        const trimmed = String(rawFilePath || "").trim();
+        if (
+          !trimmed ||
+          Object.prototype.hasOwnProperty.call(itemReviewedFileHashes, trimmed)
+        ) {
+          return;
+        }
+        itemReviewedFileHashes[trimmed] = computeSafeFileByteDigest(trimmed);
+      };
+      if (item.packageData?.thumbnailPath) {
+        recordItemFileDigest(item.packageData.thumbnailPath);
+      }
+      for (const p of item.packageData?.screenshots || []) {
+        recordItemFileDigest(p);
+      }
+      for (const p of item.packageData?.attachments || []) {
+        recordItemFileDigest(p);
+      }
+      (item as any).reviewedFileHashes = itemReviewedFileHashes;
+
       const rawLimitCheck = validateSpckResourceLimits({
         screenshots: item.packageData.allScreenshots || item.packageData.screenshots || [],
         attachments: item.packageData.allAttachments || item.packageData.attachments || [],

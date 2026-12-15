@@ -42,11 +42,21 @@ export function SubmitBar({
     selectedSessionNumber,
     selectedClassId,
     setLastSubmissionSummary,
+    isSessionLoadLocked = false,
   } = workflow;
 
   const isSubstituteClass = Boolean(
     isSelectedClassSubstituteProp ?? workflowIsSubstitute
   );
+  const isEvalOnlySession14 =
+    selectedSessionNumber === 14 &&
+    rows.length === 0 &&
+    session14Evals.length > 0;
+  const hasDataForStep3 =
+    rows.length > 0 ||
+    (selectedSessionNumber === 14 && session14Evals.length > 0);
+  const hasSelectedForStep3 =
+    effectiveSelectedStudentIds.length > 0 || isEvalOnlySession14;
 
   const pushReqSeqRef = useRef(0);
   const [teachingPushState, setTeachingPushState] = useState<{
@@ -405,7 +415,7 @@ export function SubmitBar({
                     "spck_only"
                   )
                 }
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 className="spck-pill-warning flex items-center space-x-1.5 px-3.5 py-2 rounded-xl disabled:opacity-50 text-xs font-bold transition-colors cursor-pointer"
               >
                 <RefreshCw
@@ -429,7 +439,7 @@ export function SubmitBar({
                     "eval_only"
                   )
                 }
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 className="spck-pill-warning flex items-center space-x-1.5 px-3.5 py-2 rounded-xl disabled:opacity-50 text-xs font-bold transition-colors cursor-pointer"
               >
                 <RefreshCw
@@ -458,7 +468,7 @@ export function SubmitBar({
                     lastSubmissionSummary.sessionNumber
                   )
                 }
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 className="spck-pill-warning flex items-center space-x-1.5 px-4 py-2 rounded-xl disabled:opacity-50 text-xs font-bold transition-colors cursor-pointer"
               >
                 <RefreshCw
@@ -490,9 +500,10 @@ export function SubmitBar({
             onClick={() => void handleMainStep3SubmitAll()}
             disabled={
               isAnyOperationBusy ||
+              isSessionLoadLocked ||
               !selectedClassId ||
-              (rows.length === 0 &&
-                (selectedSessionNumber !== 14 || session14Evals.length === 0))
+              !hasDataForStep3 ||
+              !hasSelectedForStep3
             }
             className="spck-btn-primary flex items-center space-x-2 px-5 py-2.5 rounded-xl disabled:opacity-50 text-sm font-extrabold transition-colors cursor-pointer shadow"
           >
@@ -507,7 +518,9 @@ export function SubmitBar({
             <span>
               3. Duyệt &amp; Nộp tất cả
               {selectedSessionNumber === 14
-                ? " (Buổi 14)"
+                ? rows.length > 0
+                  ? ` (Buổi 14 • ${effectiveSelectedStudentIds.length} HV)`
+                  : " (Buổi 14)"
                 : ` (${effectiveSelectedStudentIds.length} HV)`}
             </span>
           </button>

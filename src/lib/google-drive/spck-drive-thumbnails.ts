@@ -141,11 +141,24 @@ function isDriveThumbStoppedError(err: unknown): boolean {
   );
 }
 
-function assertDriveThumbNotStopped(): void {
-  if (
-    taskQueue.getStatus().isStopped ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  ) {
+function getCurrentDriveStopEpoch(): number {
+  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
+  const procEpoch = (process as unknown as { __mindxQueueStopEpoch?: number })
+    ?.__mindxQueueStopEpoch;
+  if (typeof procEpoch === "number" && Number.isFinite(procEpoch)) {
+    return Math.max(queueEpoch, procEpoch);
+  }
+  return queueEpoch;
+}
+
+function assertDriveThumbNotStopped(expectedStopEpoch?: number): void {
+  const status = taskQueue.getStatus();
+  const procStopped =
+    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true;
+  const epochChanged =
+    typeof expectedStopEpoch === "number" &&
+    getCurrentDriveStopEpoch() !== expectedStopEpoch;
+  if (status.isStopped || procStopped || epochChanged) {
     throw new DriveThumbStoppedError();
   }
 }
@@ -516,6 +529,110 @@ const DRIVE_NON_CAMPUS_DESCRIPTOR_TOKENS = new Set([
   "CHIEU",
   "SANG",
   "TOI",
+  "MINDX",
+  "CO",
+  "SO",
+  "QUAN",
+  "TECH",
+  "SCHOOL",
+  "ACADEMY",
+  "CN",
+  "CHU",
+  "NHAT",
+  "NGAY",
+  "TUAN",
+  "CUOI",
+  "SAN",
+  "PHAM",
+  "CHUONG",
+  "TRINH",
+  "LAP",
+  "ROBOTICS",
+  "CODING",
+  "GAME",
+  "WEB",
+  "AI",
+  "PYTHON",
+  "SCRATCH",
+  "PROJECT",
+  "ARCHIVE",
+  "DATA",
+  "FILE",
+  "FILES",
+  "IMG",
+  "IMAGE",
+  "IMAGES",
+  "PIC",
+  "PICS",
+  "AVATAR",
+  "COVER",
+  "BANNER",
+  "PROFILE",
+  "THAY",
+  "GV",
+  "TA",
+  "MENTOR",
+  "MR",
+  "MS",
+  "MRS",
+  "MISS",
+  "PHONG",
+  "ROOM",
+]);
+
+const DRIVE_COHORT_VARIANT_SUFFIX_TOKENS = new Set([
+  "HB",
+  "HYBRID",
+  "ON",
+  "ONL",
+  "ONLINE",
+  "OFF",
+  "OFFLINE",
+  "VIP",
+  "PRO",
+  "PLUS",
+  "ADV",
+  "ADVANCED",
+  "INT",
+  "INTENSIVE",
+  "BAS",
+  "BASIC",
+  "1V1",
+  "1K1",
+  "1ON1",
+  "PREM",
+  "PREMIUM",
+  "STD",
+  "STANDARD",
+  "REG",
+  "REGULAR",
+  "EXT",
+  "EXTRA",
+  "SPEC",
+  "SPECIAL",
+  "BL",
+  "BILINGUAL",
+  "EN",
+  "ENG",
+  "ENGLISH",
+]);
+
+const DRIVE_STRONG_COHORT_VARIANT_TOKENS = new Set([
+  "HB",
+  "HYBRID",
+  "ONL",
+  "ONLINE",
+  "OFF",
+  "OFFLINE",
+  "VIP",
+  "PRO",
+  "1V1",
+  "1K1",
+  "1ON1",
+  "INTENSIVE",
+  "BILINGUAL",
+  "ADVANCED",
+  "PREMIUM",
 ]);
 
 function normalizeDriveClassFolderCode(rawName: string): {
@@ -536,7 +653,23 @@ function normalizeDriveClassFolderCode(rawName: string): {
 
 const DRIVE_CAMPUS_TOKEN_REGEX = /^[A-Z][A-Z0-9]{1,5}$/;
 const DRIVE_ALPHANUMERIC_DISTRICT_CAMPUS_REGEX =
-  /^(?:Q|D|CS|HN|HCM|SG|VT|DN|HP|CT|BT|TD|CG|TX|DD|HK|BD|BH)\d{1,2}$/;
+  /^(?:Q|D|CS|HN|HCM|SG|VT|DN|HP|CT|BT|TD|CG|TX|DD|HK|BD|BH|GV|TB|TP|PN|LB|HM|HBT|NTL|BTL|HD|NT|DL|QN|TH|BR|HNI|DNG|HPG|CTO)\d{1,2}$/;
+const DRIVE_NON_COURSE_DESCRIPTOR_WITH_NUM_REGEX =
+  /^(?:BUOI|NHOM|DOT|KHOA|THANG|NAM|CA|SPCK|DEMO|LOP|CLASS|TEAM|PART|PHAN|TUAN|NGAY|HK|KY|VER|REV|COPY|TEST|HV|HS)\d+$/;
+
+function escapeDriveRegexLiteral(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isExplicitMindxCampusToken(token: string): boolean {
+  if (!token) return false;
+  if (DRIVE_PROGRAM_TRACK_TOKENS.has(token)) return false;
+  if (DRIVE_NON_CAMPUS_DESCRIPTOR_TOKENS.has(token)) return false;
+  return (
+    DRIVE_KNOWN_CAMPUS_TOKENS.has(token) ||
+    DRIVE_ALPHANUMERIC_DISTRICT_CAMPUS_REGEX.test(token)
+  );
+}
 
 function isPlausibleCampusToken(token: string): boolean {
   if (!token) return false;
@@ -554,6 +687,8 @@ function parseDriveClassCodeParts(classId: string): {
   shortCode: string;
   campus: string | null;
   track: string | null;
+  suffixTokens: string[];
+  allTokens: string[];
 } {
   const base = extractSpckClassFolderCode(classId);
   const { hyphenCode, tokens } = normalizeDriveClassFolderCode(classId);
@@ -565,6 +700,8 @@ function parseDriveClassCodeParts(classId: string): {
       shortCode: "",
       campus: null,
       track: null,
+      suffixTokens: [],
+      allTokens: [],
     };
   }
 
@@ -579,7 +716,8 @@ function parseDriveClassCodeParts(classId: string): {
     const courseTokens = tokens.slice(trackIdx + 1);
     const shortCode = courseTokens[0] || base.shortCode;
     const tailCode = courseTokens.join("-") || base.tailCode;
-    return { fullCode, tailCode, shortCode, campus, track };
+    const suffixTokens = courseTokens.slice(1);
+    return { fullCode, tailCode, shortCode, campus, track, suffixTokens, allTokens: tokens };
   }
 
   // Case 2: No explicit track token, leading campus prefix before a course code token
@@ -593,7 +731,8 @@ function parseDriveClassCodeParts(classId: string): {
     const courseTokens = tokens.slice(1);
     const shortCode = courseTokens[0];
     const tailCode = courseTokens.join("-");
-    return { fullCode, tailCode, shortCode, campus, track: null };
+    const suffixTokens = courseTokens.slice(1);
+    return { fullCode, tailCode, shortCode, campus, track: null, suffixTokens, allTokens: tokens };
   }
 
   // Case 3: Fallback to `extractSpckClassFolderCode`
@@ -604,6 +743,7 @@ function parseDriveClassCodeParts(classId: string): {
     .split("-")[0];
   const courseIdx = shortNorm ? tokens.indexOf(shortNorm) : -1;
   const prefixTokens = courseIdx > 0 ? tokens.slice(0, courseIdx) : [];
+  const suffixTokens = courseIdx >= 0 ? tokens.slice(courseIdx + 1) : [];
   const track =
     prefixTokens.find((tok) => DRIVE_PROGRAM_TRACK_TOKENS.has(tok)) || null;
   const firstTok = prefixTokens[0] || "";
@@ -614,52 +754,232 @@ function parseDriveClassCodeParts(classId: string): {
     shortCode: base.shortCode,
     campus,
     track,
+    suffixTokens,
+    allTokens: tokens,
   };
 }
 
-function extractFolderCampusAndTrackBeforeMatch(
-  upperAscii: string,
-  folderTokens: string[],
-  matchStartIdx: number,
-  matchedTokenCount: number
-): { campus: string | null; track: string | null } {
-  if (matchStartIdx <= 0) {
-    return { campus: null, track: null };
+function detectDriveFolderConflictsAroundMatch(params: {
+  upperAscii: string;
+  folderTokens: string[];
+  matchStartIdx: number;
+  targetTokens: string[];
+  classCampus: string | null;
+  classTrack: string | null;
+  shortCode: string;
+  classSuffixTokens: Set<string>;
+  classAllTokens: Set<string>;
+}): {
+  hasCampusConflict: boolean;
+  hasTrackConflict: boolean;
+  hasCohortSuffixConflict: boolean;
+  hasForeignClassConflict: boolean;
+} {
+  const {
+    upperAscii,
+    folderTokens,
+    matchStartIdx,
+    targetTokens,
+    classCampus,
+    classTrack,
+    shortCode,
+    classSuffixTokens,
+    classAllTokens,
+  } = params;
+  const matchEndIdx = matchStartIdx + targetTokens.length;
+  const beforeTokens = folderTokens.slice(0, matchStartIdx);
+  const afterTokens = folderTokens.slice(matchEndIdx);
+
+  let hasCampusConflict = false;
+  let hasTrackConflict = false;
+  let hasCohortSuffixConflict = false;
+  let hasForeignClassConflict = false;
+
+  const inspectSegmentForGlobalConflicts = (segment: string[]) => {
+    for (let i = 0; i < segment.length; i++) {
+      const tok = segment[i];
+      const nextTok = segment[i + 1] || "";
+      const nextNextTok = segment[i + 2] || "";
+
+      // Catch split campus notations like `Q.7`, `Quận 7`, `D.7`, `CS 2`, `Cơ sở 2`
+      if (
+        (tok === "Q" || tok === "D" || tok === "CS" || tok === "QUAN") &&
+        /^\d{1,2}$/.test(nextTok)
+      ) {
+        const composed = `${tok === "QUAN" ? "Q" : tok}${nextTok}`;
+        if (classCampus && composed !== classCampus) {
+          hasCampusConflict = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (tok === "CO" && nextTok === "SO" && /^\d{1,2}$/.test(nextNextTok)) {
+        const composed = `CS${nextNextTok}`;
+        if (classCampus && composed !== classCampus) {
+          hasCampusConflict = true;
+        }
+        i += 2;
+        continue;
+      }
+
+      if (DRIVE_PROGRAM_TRACK_TOKENS.has(tok)) {
+        if (classTrack && tok !== classTrack) {
+          hasTrackConflict = true;
+        }
+        continue;
+      }
+
+      if (isExplicitMindxCampusToken(tok)) {
+        if (classCampus && tok !== classCampus) {
+          hasCampusConflict = true;
+        }
+        continue;
+      }
+
+      if (DRIVE_STRONG_COHORT_VARIANT_TOKENS.has(tok) && !classSuffixTokens.has(tok)) {
+        hasCohortSuffixConflict = true;
+        continue;
+      }
+
+      if (DRIVE_NON_CAMPUS_DESCRIPTOR_TOKENS.has(tok)) {
+        continue;
+      }
+
+      // Catch merged/multi-class folders carrying a SECOND distinct MindX course code
+      // (e.g. `VT-C4K-GI38 & VT-C4K-GI39`, `GI38 / JSB16`)
+      if (
+        /^[A-Z]{2,8}\d{1,4}[A-Z]?$/.test(tok) &&
+        !DRIVE_COHORT_VARIANT_SUFFIX_TOKENS.has(tok) &&
+        !DRIVE_NON_COURSE_DESCRIPTOR_WITH_NUM_REGEX.test(tok) &&
+        tok !== shortCode &&
+        !classAllTokens.has(tok)
+      ) {
+        hasForeignClassConflict = true;
+      }
+    }
+  };
+
+  // Scan ALL tokens both BEFORE and AFTER the matched class code
+  inspectSegmentForGlobalConflicts(beforeTokens);
+  inspectSegmentForGlobalConflicts(afterTokens);
+
+  // Structural unknown-campus prefix check BEFORE match (e.g. `XY-C4K-GI31`, `Lớp XY-GI31`,
+  // `XY - Lớp GI31`, `XY GI31`), skipping tracks & descriptor words like `Lớp`/`Class`.
+  if (matchStartIdx > 0) {
+    let idx = matchStartIdx - 1;
+    let seenTrackBefore = false;
+    let seenDescriptorBefore = false;
+    while (idx >= 0) {
+      const tok = folderTokens[idx];
+      if (DRIVE_PROGRAM_TRACK_TOKENS.has(tok)) {
+        seenTrackBefore = true;
+        idx--;
+        continue;
+      }
+      if (DRIVE_NON_CAMPUS_DESCRIPTOR_TOKENS.has(tok)) {
+        seenDescriptorBefore = true;
+        idx--;
+        continue;
+      }
+      break;
+    }
+    if (idx >= 0) {
+      const cand = folderTokens[idx];
+      if (cand && isPlausibleCampusToken(cand) && !isExplicitMindxCampusToken(cand)) {
+        const isTightPairFolder =
+          idx === 0 && folderTokens.length === matchEndIdx;
+        const firstMatchedTok = targetTokens[0] || "";
+        const isDirectlyHyphenAttachedBefore =
+          Boolean(firstMatchedTok) &&
+          new RegExp(
+            `(?:^|[^A-Z0-9])${escapeDriveRegexLiteral(cand)}[-_]${escapeDriveRegexLiteral(
+              firstMatchedTok
+            )}(?:$|[^A-Z0-9])`
+          ).test(upperAscii);
+        const isLeadingBeforeDescriptor =
+          idx === 0 && seenDescriptorBefore && /^[A-Z]{2,4}\d{0,2}$/.test(cand);
+        if (
+          seenTrackBefore ||
+          isTightPairFolder ||
+          isDirectlyHyphenAttachedBefore ||
+          isLeadingBeforeDescriptor
+        ) {
+          if (classCampus && cand !== classCampus) {
+            hasCampusConflict = true;
+          }
+        }
+      }
+    }
   }
-  let track: string | null = null;
-  let idx = matchStartIdx - 1;
-  while (idx >= 0 && DRIVE_PROGRAM_TRACK_TOKENS.has(folderTokens[idx])) {
-    if (!track) track = folderTokens[idx];
-    idx--;
+
+  // Cohort / track variant suffix guard AFTER match:
+  // Reject attached cohort suffixes like `VT-C4K-GI33-HB`, `GI33-HB`, `GI33-ON`, `GI33-OFF`,
+  // `GI33-VIP`, `GI33-PRO`, `GI33-A` as well as trailing cohort tokens like `GI33 (HB)` / `GI33 - HB`
+  // whenever `classId` does not itself carry that suffix!
+  if (afterTokens.length > 0) {
+    const afterFirst = afterTokens[0];
+    const lastMatchedTok = targetTokens[targetTokens.length - 1] || "";
+    const isDirectlyHyphenAttachedAfter =
+      Boolean(lastMatchedTok) &&
+      new RegExp(
+        `(?:^|[^A-Z0-9])${escapeDriveRegexLiteral(lastMatchedTok)}[-_]${escapeDriveRegexLiteral(
+          afterFirst
+        )}(?:$|[^A-Z0-9])`
+      ).test(upperAscii);
+
+    if (isDirectlyHyphenAttachedAfter) {
+      const isBenignAttachedSuffix =
+        DRIVE_NON_CAMPUS_DESCRIPTOR_TOKENS.has(afterFirst) ||
+        /^(?:19|20)\d{2}$/.test(afterFirst) ||
+        (Boolean(classCampus) && afterFirst === classCampus) ||
+        classSuffixTokens.has(afterFirst);
+      if (!isBenignAttachedSuffix) {
+        if (isExplicitMindxCampusToken(afterFirst)) {
+          if (classCampus && afterFirst !== classCampus) {
+            hasCampusConflict = true;
+          }
+        } else {
+          hasCohortSuffixConflict = true;
+        }
+      }
+    } else if (
+      DRIVE_COHORT_VARIANT_SUFFIX_TOKENS.has(afterFirst) &&
+      !classSuffixTokens.has(afterFirst) &&
+      !(afterFirst === "ON" && afterTokens[1] === "TAP")
+    ) {
+      hasCohortSuffixConflict = true;
+    }
+
+    for (let i = 1; i < afterTokens.length; i++) {
+      const tok = afterTokens[i];
+      if (
+        DRIVE_STRONG_COHORT_VARIANT_TOKENS.has(tok) &&
+        !classSuffixTokens.has(tok)
+      ) {
+        hasCohortSuffixConflict = true;
+      }
+    }
   }
-  if (idx < 0) {
-    return { campus: null, track };
+
+  // Symmetric check: if `classId` carries explicit cohort suffix(es) (e.g. `VT-C4K-CSA04-HB`)
+  // and the folder explicitly specifies the full campus prefix WITHOUT those suffix tokens
+  // (e.g. `VT-C4K-CSA04`), reject so the `-HB` class does not silently grab the base class folder.
+  if (classSuffixTokens.size > 0 && classCampus && beforeTokens.includes(classCampus)) {
+    const targetTokenSet = new Set(targetTokens);
+    const allTokensAfterStart = new Set(folderTokens.slice(matchStartIdx));
+    for (const reqSuffix of classSuffixTokens) {
+      if (!targetTokenSet.has(reqSuffix) && !allTokensAfterStart.has(reqSuffix)) {
+        hasCohortSuffixConflict = true;
+      }
+    }
   }
-  const cand = folderTokens[idx];
-  if (!cand || !isPlausibleCampusToken(cand)) {
-    return { campus: null, track };
-  }
-  if (
-    DRIVE_KNOWN_CAMPUS_TOKENS.has(cand) ||
-    DRIVE_ALPHANUMERIC_DISTRICT_CAMPUS_REGEX.test(cand)
-  ) {
-    return { campus: cand, track };
-  }
-  if (track !== null) {
-    return { campus: cand, track };
-  }
-  const isTightPairFolder =
-    idx === 0 && folderTokens.length === matchStartIdx + matchedTokenCount;
-  const nextToken = folderTokens[matchStartIdx] || "";
-  const isDirectlyHyphenAttached =
-    Boolean(nextToken) &&
-    new RegExp(`(?:^|[^A-Z0-9])${cand}[-_]${nextToken}(?:$|[^A-Z0-9])`).test(
-      upperAscii
-    );
-  if (isTightPairFolder || isDirectlyHyphenAttached) {
-    return { campus: cand, track };
-  }
-  return { campus: null, track };
+
+  return {
+    hasCampusConflict,
+    hasTrackConflict,
+    hasCohortSuffixConflict,
+    hasForeignClassConflict,
+  };
 }
 
 export interface DriveClassSubfolderResolution {
@@ -667,14 +987,19 @@ export interface DriveClassSubfolderResolution {
   folder: DriveEntryItem | null;
   candidates: DriveEntryItem[];
   rejectedOtherCampusFolders: DriveEntryItem[];
+  rejectedIncompatibleFolders?: DriveEntryItem[];
 }
 
 /**
  * Resolves a Google Drive class subfolder for `classId` with strict campus, track,
- * token-boundary, and ambiguity enforcement (`F09`).
- * - Never matches a folder carrying an explicit DIFFERENT campus prefix (e.g. `HN-C4K-GI31`,
- *   `Q7-C4K-GI31`, `HN1-C4K-GI31`, `HCM2-C4K-GI31`, `CS2-C4K-GI31` for `VT-C4K-GI31`).
- * - Still allows valid unprefixed short/descriptive names (e.g. `GI30`, `C4K-GI30`, `Lớp GI30 - Demo Day`).
+ * cohort-suffix, token-boundary, and ambiguity enforcement (`F09` / `G09`).
+ * - Scans ALL tokens BEFORE and AFTER the matched class code: rejects any conflicting campus
+ *   anywhere in the folder name (`HN-C4K-GI31`, `Q7-C4K-GI36`, `Q7 - Lớp GI37`, `GI34 - Q7`,
+ *   `C4K-GI35 - HN`, `GI38 (HCM2)`, `CS2`, `D7`, `BT1`, `TD2`, etc.).
+ * - Rejects cohort/variant suffixes not present in `classId` (`VT-C4K-GI33-HB`, `-ON`, `-OFF`,
+ *   `-VIP`, `-PRO`) and merged multi-class folders.
+ * - Still allows valid unprefixed short/descriptive names (`GI30`, `C4K-GI30`,
+ *   `Lớp GI30 - Demo Day`, `2026 - C4K-GI30`, `1. GI30`).
  * - Explicitly distinguishes `AMBIGUOUS` (2+ matching folders) from `NOT_FOUND`.
  */
 export function resolveDriveClassSubfolder(
@@ -687,6 +1012,8 @@ export function resolveDriveClassSubfolder(
     fullCode,
     campus: classCampus,
     track: classTrack,
+    suffixTokens,
+    allTokens,
   } = parseDriveClassCodeParts(classId);
   if (!fullCode) {
     return {
@@ -694,8 +1021,12 @@ export function resolveDriveClassSubfolder(
       folder: null,
       candidates: [],
       rejectedOtherCampusFolders: [],
+      rejectedIncompatibleFolders: [],
     };
   }
+
+  const classSuffixTokens = new Set(suffixTokens);
+  const classAllTokens = new Set(allTokens);
 
   const seenFolderIds = new Set<string>();
   const onlyFolders: DriveEntryItem[] = [];
@@ -712,6 +1043,7 @@ export function resolveDriveClassSubfolder(
       folder: null,
       candidates: [],
       rejectedOtherCampusFolders: [],
+      rejectedIncompatibleFolders: [],
     };
   }
 
@@ -734,6 +1066,7 @@ export function resolveDriveClassSubfolder(
   );
 
   const rejectedOtherCampusMap = new Map<string, DriveEntryItem>();
+  const rejectedIncompatibleMap = new Map<string, DriveEntryItem>();
 
   // Tier 1: Exact normalized code match (`fullCode` -> `tailCode` -> `shortCode`)
   for (const targetCode of exactCandidates) {
@@ -746,6 +1079,7 @@ export function resolveDriveClassSubfolder(
         folder: exactMatches[0].item,
         candidates: [exactMatches[0].item],
         rejectedOtherCampusFolders: Array.from(rejectedOtherCampusMap.values()),
+        rejectedIncompatibleFolders: Array.from(rejectedIncompatibleMap.values()),
       };
     }
     if (exactMatches.length > 1) {
@@ -754,12 +1088,14 @@ export function resolveDriveClassSubfolder(
         folder: null,
         candidates: exactMatches.map((m) => m.item),
         rejectedOtherCampusFolders: Array.from(rejectedOtherCampusMap.values()),
+        rejectedIncompatibleFolders: Array.from(rejectedIncompatibleMap.values()),
       };
     }
   }
 
   // Tier 2: Whole-token boundary match (e.g. "Lớp GA38 - Demo Day", "C4K-GI30")
-  // Reject any candidate carrying an explicit conflicting campus or program track prefix.
+  // Reject any candidate carrying a conflicting campus (before OR after match), conflicting track,
+  // extra cohort/variant suffix (`-HB`, `-ON`, `-OFF`, `-VIP`, `-PRO`), or foreign class code.
   for (const targetCode of exactCandidates) {
     const targetTokens = targetCode.split("-").filter(Boolean);
     if (targetTokens.length === 0) continue;
@@ -780,27 +1116,36 @@ export function resolveDriveClassSubfolder(
       if (matchIndices.length === 0) return false;
 
       let hasCampusConflict = false;
-      let hasTrackConflict = false;
+      let hasOtherConflict = false;
       for (const startIdx of matchIndices) {
-        const { campus: folderCampus, track: folderTrack } =
-          extractFolderCampusAndTrackBeforeMatch(
-            f.upperAscii,
-            f.tokens,
-            startIdx,
-            targetTokens.length
-          );
-        if (classCampus && folderCampus && folderCampus !== classCampus) {
+        const conflicts = detectDriveFolderConflictsAroundMatch({
+          upperAscii: f.upperAscii,
+          folderTokens: f.tokens,
+          matchStartIdx: startIdx,
+          targetTokens,
+          classCampus,
+          classTrack,
+          shortCode,
+          classSuffixTokens,
+          classAllTokens,
+        });
+        if (conflicts.hasCampusConflict) {
           hasCampusConflict = true;
         }
-        if (classTrack && folderTrack && folderTrack !== classTrack) {
-          hasTrackConflict = true;
+        if (
+          conflicts.hasTrackConflict ||
+          conflicts.hasCohortSuffixConflict ||
+          conflicts.hasForeignClassConflict
+        ) {
+          hasOtherConflict = true;
         }
       }
       if (hasCampusConflict) {
         rejectedOtherCampusMap.set(f.item.id || f.item.name, f.item);
         return false;
       }
-      if (hasTrackConflict) {
+      if (hasOtherConflict) {
+        rejectedIncompatibleMap.set(f.item.id || f.item.name, f.item);
         return false;
       }
       return true;
@@ -812,6 +1157,7 @@ export function resolveDriveClassSubfolder(
         folder: tokenBoundaryMatches[0].item,
         candidates: [tokenBoundaryMatches[0].item],
         rejectedOtherCampusFolders: Array.from(rejectedOtherCampusMap.values()),
+        rejectedIncompatibleFolders: Array.from(rejectedIncompatibleMap.values()),
       };
     }
     if (tokenBoundaryMatches.length > 1) {
@@ -820,6 +1166,7 @@ export function resolveDriveClassSubfolder(
         folder: null,
         candidates: tokenBoundaryMatches.map((m) => m.item),
         rejectedOtherCampusFolders: Array.from(rejectedOtherCampusMap.values()),
+        rejectedIncompatibleFolders: Array.from(rejectedIncompatibleMap.values()),
       };
     }
   }
@@ -829,6 +1176,7 @@ export function resolveDriveClassSubfolder(
     folder: null,
     candidates: [],
     rejectedOtherCampusFolders: Array.from(rejectedOtherCampusMap.values()),
+    rejectedIncompatibleFolders: Array.from(rejectedIncompatibleMap.values()),
   };
 }
 
@@ -1965,12 +2313,14 @@ export async function syncClassStudentThumbnailsFromGoogleDrive(options: {
   seedMissingActiveStudents?: boolean;
   _testDriveProvider?: DriveThumbTestProvider;
 }): Promise<ClassDriveThumbSyncResult> {
+  const startStopEpoch = getCurrentDriveStopEpoch();
+  assertDriveThumbNotStopped(startStopEpoch);
   const lockKey = String(options.classId || "").trim().toUpperCase() || "__DEFAULT__";
   const prevTail = classDriveSyncTailByClassId.get(lockKey) || Promise.resolve();
   let nextResult!: Promise<ClassDriveThumbSyncResult>;
   nextResult = prevTail
     .catch(() => {})
-    .then(() => syncClassStudentThumbnailsFromGoogleDriveInternal(options));
+    .then(() => syncClassStudentThumbnailsFromGoogleDriveInternal(options, startStopEpoch));
   const settledMarker = nextResult.then(
     () => undefined,
     () => undefined
@@ -1984,18 +2334,21 @@ export async function syncClassStudentThumbnailsFromGoogleDrive(options: {
   return nextResult;
 }
 
-async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
-  classId: string;
-  driveFolderUrl?: string;
-  studentIds?: string[];
-  sessionNumber?: SpckSessionSlotNumber;
-  allowDemoteApprovedSession?: boolean;
-  forceOverwriteVerifiedSession?: boolean;
-  forceRedownload?: boolean;
-  seedMissingActiveStudents?: boolean;
-  _testDriveProvider?: DriveThumbTestProvider;
-}): Promise<ClassDriveThumbSyncResult> {
-  assertDriveThumbNotStopped();
+async function syncClassStudentThumbnailsFromGoogleDriveInternal(
+  options: {
+    classId: string;
+    driveFolderUrl?: string;
+    studentIds?: string[];
+    sessionNumber?: SpckSessionSlotNumber;
+    allowDemoteApprovedSession?: boolean;
+    forceOverwriteVerifiedSession?: boolean;
+    forceRedownload?: boolean;
+    seedMissingActiveStudents?: boolean;
+    _testDriveProvider?: DriveThumbTestProvider;
+  },
+  startStopEpoch: number
+): Promise<ClassDriveThumbSyncResult> {
+  assertDriveThumbNotStopped(startStopEpoch);
   const normalizedClassId = String(options.classId || "").trim().toUpperCase();
   if (!normalizedClassId) {
     throw new Error("Thiếu mã lớp (classId) khi đồng bộ ảnh bìa từ Google Drive.");
@@ -2060,7 +2413,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
     normalizedClassId,
     options._testDriveProvider
   );
-  assertDriveThumbNotStopped();
+  assertDriveThumbNotStopped(startStopEpoch);
 
   const classFolderResolution = resolveDriveClassSubfolder(normalizedClassId, rootEntries);
   let matchedClassFolder: DriveEntryItem | null = classFolderResolution.folder;
@@ -2079,7 +2432,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
       normalizedClassId,
       options._testDriveProvider
     );
-    assertDriveThumbNotStopped();
+    assertDriveThumbNotStopped(startStopEpoch);
   } else {
     // Allow teacher to paste a direct class subfolder URL containing student images
     const rootHasSubfolders = rootEntries.some((e) => Boolean(e && e.isFolder));
@@ -2099,6 +2452,12 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
         .join(", ");
       abortReasonForMissingOrAmbiguousClassFolder =
         `Không tìm thấy thư mục lớp '${normalizedClassId}' trên Google Drive (đã từ chối thư mục khác cơ sở: ${rejectedNames}). Đã giữ nguyên ảnh bìa, trạng thái duyệt và tệp hiện tại.`;
+    } else if ((classFolderResolution.rejectedIncompatibleFolders?.length ?? 0) > 0) {
+      const rejectedNames = (classFolderResolution.rejectedIncompatibleFolders || [])
+        .map((c) => `'${c.name}'`)
+        .join(", ");
+      abortReasonForMissingOrAmbiguousClassFolder =
+        `Không tìm thấy thư mục lớp '${normalizedClassId}' trên Google Drive (đã từ chối thư mục khác hậu tố/hệ/lớp: ${rejectedNames}). Đã giữ nguyên ảnh bìa, trạng thái duyệt và tệp hiện tại.`;
     } else if (
       rootDriveFolderId === DEFAULT_SPCK_STUDENT_THUMBNAIL_FOLDER_ID ||
       rootHasSubfolders
@@ -2125,24 +2484,50 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
     normalizedClassId
   );
 
-  // Optionally seed Robotics students if no spck_uploads rows exist yet and explicitly requested.
-  // [F12 robotics-subset] When `options.studentIds` is provided, strictly seed ONLY requested students!
+  // [F12 robotics-subset + G14 incremental Robotics seeding]
+  // Seed ANY missing active Robotics student who:
+  // 1) does NOT already have a row in `spck_uploads` (so prior/concurrent rows are never overwritten),
+  // 2) is inside `targetIdSet` (when `options.studentIds` is provided), AND
+  // 3) has a unique photo match in `matchResult.matchedByStudentId` (never seeding unmatched/ambiguous students).
   const seededStudentIdsByThisSync = new Set<string>();
   if (
     !abortReasonForMissingOrAmbiguousClassFolder &&
     options.seedMissingActiveStudents &&
-    spckUploadRepo.findByClass(normalizedClassId).length === 0 &&
     isRoboticsCourseClassId(normalizedClassId) &&
     activeStudents.length > 0
   ) {
+    assertDriveThumbNotStopped(startStopEpoch);
+    const existingUploadStudentIds = new Set(
+      spckUploadRepo.findByClass(normalizedClassId).map((r) => r.studentId)
+    );
     const safeClassSlug = normalizedClassId.replace(/[^A-Za-z0-9_-]+/g, "_");
     for (const stu of activeStudents) {
+      assertDriveThumbNotStopped(startStopEpoch);
+      if (existingUploadStudentIds.has(stu.studentId)) continue;
       if (targetIdSet && !targetIdSet.has(stu.studentId)) continue;
       if (!matchResult.matchedByStudentId.has(stu.studentId)) continue;
       const safeStuSlug = stu.studentId.replace(/[^A-Za-z0-9_-]+/g, "_") || "student";
-      const stuDir = assertPathAllowed(
+      let stuDir = assertPathAllowed(
         path.resolve(process.cwd(), "data", "spck_youtube", safeClassSlug, safeStuSlug)
       );
+      if (findAllOtherSpckFolderOwnersInClass(normalizedClassId, stu.studentId, stuDir).length > 0) {
+        let suffix = 2;
+        while (
+          findAllOtherSpckFolderOwnersInClass(normalizedClassId, stu.studentId, stuDir).length > 0 &&
+          suffix <= 100
+        ) {
+          stuDir = assertPathAllowed(
+            path.resolve(
+              process.cwd(),
+              "data",
+              "spck_youtube",
+              safeClassSlug,
+              `${safeStuSlug}_${suffix}`
+            )
+          );
+          suffix++;
+        }
+      }
       fs.mkdirSync(stuDir, { recursive: true });
       spckUploadRepo.upsert({
         classId: normalizedClassId,
@@ -2161,6 +2546,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
         contentHash: "",
         status: "DRAFT",
       });
+      existingUploadStudentIds.add(stu.studentId);
       seededStudentIdsByThisSync.add(stu.studentId);
     }
   }
@@ -2294,7 +2680,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
   }
 
   for (const rawRow of targetRows) {
-    assertDriveThumbNotStopped();
+    assertDriveThumbNotStopped(startStopEpoch);
     const stu = studentMap.get(rawRow.studentId);
     const fullName = stu?.fullName || rawRow.studentId;
     const driveMatch = matchResult.matchedByStudentId.get(rawRow.studentId);
@@ -2686,26 +3072,84 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           }
         }
 
-        const assertLiveStudentActiveAndUniqueMatch = () => {
-          assertDriveThumbNotStopped();
-          const liveAllClassStudents = studentRepo.findByClass(normalizedClassId, false);
-          const liveStu = liveAllClassStudents.find((s) => s.studentId === row.studentId);
+        let latestVerifiedDriveFiles = classFolderFiles;
+        let didLiveDriveRelist = false;
+        const assertLiveStudentActiveAndUniqueMatch = async (opts?: {
+          relistDriveFolder?: boolean;
+        }): Promise<void> => {
+          assertDriveThumbNotStopped(startStopEpoch);
+          let liveAllClassStudents = studentRepo.findByClass(normalizedClassId, false);
+          let liveStu = liveAllClassStudents.find((s) => s.studentId === row.studentId);
           if (!liveStu || Number(liveStu.isActive) === 0) {
             throw new Error(
               `Học viên '${fullName}' (${row.studentId}) đã nghỉ học hoặc không còn trong danh sách lớp hoạt động (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
             );
           }
+          if (String(liveStu.fullName || "").trim() !== String(fullName || "").trim()) {
+            throw new Error(
+              `Họ tên học viên '${fullName}' (${row.studentId}) vừa thay đổi thành '${liveStu.fullName}' trong lúc đồng bộ ảnh bìa (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+            );
+          }
+
+          if (opts?.relistDriveFolder) {
+            if (!matchedClassFolder?.id) {
+              throw new Error(
+                `Không xác định được thư mục lớp Google Drive khi đối chiếu lại trước lúc lưu ảnh bìa cho '${fullName}'.`
+              );
+            }
+            const freshClassFolderFiles = await listDriveFolderWithFallback(
+              matchedClassFolder.id,
+              normalizedClassId,
+              options._testDriveProvider
+            );
+            assertDriveThumbNotStopped(startStopEpoch);
+            liveAllClassStudents = studentRepo.findByClass(normalizedClassId, false);
+            liveStu = liveAllClassStudents.find((s) => s.studentId === row.studentId);
+            if (!liveStu || Number(liveStu.isActive) === 0) {
+              throw new Error(
+                `Học viên '${fullName}' (${row.studentId}) đã nghỉ học hoặc không còn trong danh sách lớp hoạt động (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+              );
+            }
+            if (String(liveStu.fullName || "").trim() !== String(fullName || "").trim()) {
+              throw new Error(
+                `Họ tên học viên '${fullName}' (${row.studentId}) vừa thay đổi thành '${liveStu.fullName}' trong lúc kiểm tra lại Google Drive (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+              );
+            }
+            latestVerifiedDriveFiles = freshClassFolderFiles;
+            didLiveDriveRelist = true;
+          }
+
+          const freshFile = latestVerifiedDriveFiles.find(
+            (f) => f && !f.isFolder && f.id === driveMatch.file.id
+          );
+          if (!freshFile) {
+            throw new Error(
+              `Tệp ảnh '${driveMatch.file.name}' (ID: ${driveMatch.file.id}) không còn tồn tại trong thư mục Google Drive của lớp (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+            );
+          }
+          if (freshFile.name !== driveMatch.file.name) {
+            throw new Error(
+              `Tệp ảnh Google Drive (ID: ${driveMatch.file.id}) vừa đổi tên từ '${driveMatch.file.name}' sang '${freshFile.name}' trong lúc tải ảnh bìa (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+            );
+          }
+
           const liveMatchResult = matchDrivePhotosToStudents(
-            classFolderFiles,
+            latestVerifiedDriveFiles,
             liveAllClassStudents,
             normalizedClassId
           );
+          const liveAmbigReason = liveMatchResult.ambiguousReasonByStudentId.get(row.studentId);
           const liveDriveMatch = liveMatchResult.matchedByStudentId.get(row.studentId);
-          if (!liveDriveMatch || liveDriveMatch.file.id !== driveMatch.file.id) {
-            const liveAmbigReason = liveMatchResult.ambiguousReasonByStudentId.get(row.studentId);
+          if (
+            liveAmbigReason ||
+            !liveDriveMatch ||
+            liveDriveMatch.file.id !== driveMatch.file.id ||
+            liveDriveMatch.file.name !== driveMatch.file.name ||
+            liveDriveMatch.tier !== driveMatch.tier
+          ) {
             throw new Error(
               liveAmbigReason ||
-                `Danh sách học viên lớp vừa thay đổi trong lúc tải ảnh bìa khiến ảnh '${driveMatch.file.name}' không còn khớp duy nhất với '${fullName}' (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+                `Danh sách tệp Google Drive hoặc danh sách học viên lớp vừa thay đổi trong lúc tải ảnh bìa khiến ảnh '${driveMatch.file.name}' không còn khớp duy nhất với '${fullName}' (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
             );
           }
         };
@@ -2716,16 +3160,16 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
         let shouldWriteDownloadedBuf = false;
 
         if (!finalDriveThumbPath) {
-          assertDriveThumbNotStopped();
+          assertDriveThumbNotStopped(startStopEpoch);
           const buf = await downloadDriveFileWithFallback(
             driveMatch.file.id,
             normalizedClassId,
             options._testDriveProvider
           );
-          // [F10] Immediately after async download completes and BEFORE any DB/disk write:
-          // verify Stop Bot was not pressed, student is still active in live roster, and
-          // Drive photo still uniquely matches this student under the live roster!
-          assertLiveStudentActiveAndUniqueMatch();
+          // [F10 + G09 + G10] Immediately after async download completes and BEFORE any DB/disk write:
+          // verify Stop Bot / stopEpoch did not change, student is still active with same fullName,
+          // AND re-list the live Google Drive class folder to verify file ID, filename & unique match!
+          await assertLiveStudentActiveAndUniqueMatch({ relistDriveFolder: true });
           const check = validateDownloadedDriveImageBuffer(buf, driveMatch.file.name);
           if (!check.valid || !check.detectedExt) {
             throw new Error(check.reason || "Ảnh tải từ Google Drive không hợp lệ.");
@@ -2866,6 +3310,31 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           downloadedBufToWrite = buf;
           shouldWriteDownloadedBuf = disposition !== "REUSE";
           usedCache = false;
+        } else {
+          // [F10 + G09 + G10] Even when reusing a local cached file, re-verify Stop Bot / stopEpoch,
+          // live active student, live Drive folder listing, and DB freshness BEFORE capturing snapshots & committing!
+          await assertLiveStudentActiveAndUniqueMatch({ relistDriveFolder: true });
+          const freshRowAfterCachedRelist = spckUploadRepo.findOne(
+            normalizedClassId,
+            row.studentId
+          );
+          const hasCachedRelistDrift =
+            !freshRowAfterCachedRelist ||
+            normalizeSpckFolderKey(freshRowAfterCachedRelist.localFolderPath) !==
+              normalizeSpckFolderKey(row.localFolderPath || "") ||
+            (typeof row.draftSeq === "number" &&
+              Number(freshRowAfterCachedRelist.draftSeq ?? 0) !== Number(row.draftSeq)) ||
+            normalizeSpckFolderKey(freshRowAfterCachedRelist.thumbnailPath) !==
+              normalizeSpckFolderKey(row.thumbnailPath || "") ||
+            (typeof row.isConfirmedByTeacher === "number" &&
+              Number(freshRowAfterCachedRelist.isConfirmedByTeacher ?? 0) !==
+                Number(row.isConfirmedByTeacher)) ||
+            hasSessionDriftedSinceEntry();
+          if (hasCachedRelistDrift) {
+            throw new Error(
+              "Bản ghi SPCK của học viên đã được giáo viên cập nhật trong lúc kiểm tra lại Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
+            );
+          }
         }
 
         // [P1-6 + P1-DRIVE1-DB-BEFORE-DISK] Pre-check target image path & capture exact snapshots
@@ -3010,7 +3479,9 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
         // thumbnail/confirmation, and class-wide folder ownership inside BEGIN IMMEDIATE).
         // ONLY AFTER DB succeeds do we materialize the new image file AND write `.active_gdrive_thumb.json`
         // inside one atomic rollback block; cleanup runs ONLY after DB + image + manifest all succeed!
-        assertLiveStudentActiveAndUniqueMatch();
+        await assertLiveStudentActiveAndUniqueMatch({
+          relistDriveFolder: !didLiveDriveRelist,
+        });
         applyDriveThumbnailDbUpdate({
           classId: normalizedClassId,
           row,
@@ -3269,7 +3740,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(options: {
           } catch {}
         };
 
-        assertDriveThumbNotStopped();
+        assertDriveThumbNotStopped(startStopEpoch);
         if (studentMap.has(row.studentId)) {
           const liveElseStu = studentRepo.findOne(row.studentId, normalizedClassId);
           if (!liveElseStu || Number(liveElseStu.isActive) === 0) {

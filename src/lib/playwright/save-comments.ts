@@ -89,6 +89,36 @@ const safeResolveKnownLmsClassIdSc =
   typeof resolveKnownLmsClassId === "function"
     ? resolveKnownLmsClassId
     : () => ({ lmsClassId: null, source: "NONE" as const });
+const safeNormalizeRawPlainTextForEval = (rawPlain: string): string =>
+  typeof normalizeRawPlainTextForEval === "function"
+    ? normalizeRawPlainTextForEval(rawPlain)
+    : String(rawPlain || "")
+        .replace(/[\u200B\uFEFF]/g, "")
+        .normalize("NFC")
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+const safeNormalizeLmsCommentHtmlForCompare = (rawHtml: string): string =>
+  typeof normalizeLmsCommentHtmlForCompare === "function"
+    ? normalizeLmsCommentHtmlForCompare(rawHtml)
+    : String(rawHtml || "")
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/?(?:p|div|li|ul|ol|tr|h[1-6]|blockquote|section|article)\b[^>]*>/gi, "\n")
+        .replace(/<\/?(?:strong|b|em|i|u|s|strike|del|ins|mark|sub|sup|code|small|span|a|font)\b[^>]*>/gi, "")
+        .replace(/<\/?[a-z][a-z0-9:-]*\b[^>]*>/gi, " ")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;|&#39;/gi, "'")
+        .replace(/[\u200B\uFEFF]/g, "")
+        .normalize("NFC")
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        .replace(/\s+/g, " ")
+        .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
+        .trim();
 
 interface CapturedLmsClassIdentity {
   lmsClassId: string | null;
@@ -202,33 +232,42 @@ export function matchesSaveCommentMutationPayload(
       return false;
     };
 
+    const LEADING_STRUCTURED_LABEL_RE =
+      /^(?:[-•]\s*)?(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i;
     const expectedCommentRawNorm = String(ctx.commentText || "")
       .replace(/[\u200B\uFEFF]/g, "")
       .normalize("NFC")
       .replace(/\s+/g, " ")
       .trim();
-    const expectedCommentPlainNorm = normalizeRawPlainTextForEval(String(ctx.commentText || ""));
+    const expectedCommentRawStripped = expectedCommentRawNorm
+      .replace(LEADING_STRUCTURED_LABEL_RE, "")
+      .trim();
+    const expectedCommentPlainNorm = safeNormalizeRawPlainTextForEval(String(ctx.commentText || ""));
+    const expectedCommentPlainStripped = expectedCommentPlainNorm
+      .replace(LEADING_STRUCTURED_LABEL_RE, "")
+      .trim();
     const normalizeCommentPayloadText = (rawStr: string) =>
-      normalizeLmsCommentHtmlForCompare(rawStr);
+      safeNormalizeLmsCommentHtmlForCompare(rawStr);
 
-    const matchesExpectedCommentText = (
-      normalizedVal: string,
-      allowCheckpointSubstring: boolean
-    ): boolean => {
+    // [Audit v3.9.33 G11] NEVER allow arbitrary substring `.includes()` on Checkpoint comments
+    // (which would accept unapproved appended text like `longer-text`). Require exact normalized
+    // equality, stripping only the known structured general-assessment label prefix if present.
+    const matchesExpectedCommentText = (normalizedVal: string): boolean => {
       if (!normalizedVal) return false;
-      if (expectedCommentRawNorm.length > 0 && normalizedVal === expectedCommentRawNorm) {
+      const strippedVal = normalizedVal.replace(LEADING_STRUCTURED_LABEL_RE, "").trim();
+      if (
+        expectedCommentRawNorm.length > 0 &&
+        (normalizedVal === expectedCommentRawNorm ||
+          (strippedVal.length > 0 && strippedVal === expectedCommentRawStripped))
+      ) {
         return true;
       }
-      if (expectedCommentPlainNorm.length > 0 && normalizedVal === expectedCommentPlainNorm) {
+      if (
+        expectedCommentPlainNorm.length > 0 &&
+        (normalizedVal === expectedCommentPlainNorm ||
+          (strippedVal.length > 0 && strippedVal === expectedCommentPlainStripped))
+      ) {
         return true;
-      }
-      if (allowCheckpointSubstring && ctx.isCheckpointModal) {
-        if (expectedCommentPlainNorm.length > 0 && normalizedVal.includes(expectedCommentPlainNorm)) {
-          return true;
-        }
-        if (expectedCommentRawNorm.length > 0 && normalizedVal.includes(expectedCommentRawNorm)) {
-          return true;
-        }
       }
       return false;
     };
@@ -348,17 +387,21 @@ export function matchesSaveCommentMutationPayload(
         }
       }
 
+      // [Audit v3.9.33 G11] Reject any unverified `studentAttendanceId` (both when
+      // resolvedLmsAttendanceId is unknown AND when it mismatches) so a mixed payload carrying
+      // a valid studentId alongside another student's attendanceId can never pass!
       if (Object.prototype.hasOwnProperty.call(scope, "studentAttendanceId")) {
         const raw = scope.studentAttendanceId;
         if (typeof raw !== "string") return false;
         const val = raw.trim();
         if (!val) return false;
-        if (expectedLmsAttendanceId) {
-          if (!matchesExpectedIdList(val, [expectedLmsAttendanceId])) {
-            return false;
-          }
-          hasStudentIdentifier = true;
+        if (
+          !expectedLmsAttendanceId ||
+          !matchesExpectedIdList(val, [expectedLmsAttendanceId])
+        ) {
+          return false;
         }
+        hasStudentIdentifier = true;
       }
 
       return true;
@@ -394,9 +437,9 @@ export function matchesSaveCommentMutationPayload(
         const cleanedHtmlContent =
           typeof sc.content === "string" ? normalizeCommentPayloadText(sc.content) : "";
         const directContentMatches =
-          cleanedHtmlContent.length > 0 && matchesExpectedCommentText(cleanedHtmlContent, true);
+          cleanedHtmlContent.length > 0 && matchesExpectedCommentText(cleanedHtmlContent);
         const matchesByAreasContent = byAreasNormalizedContents.some((c: string) =>
-          matchesExpectedCommentText(c, ctx.isCheckpointModal)
+          matchesExpectedCommentText(c)
         );
         if (cleanedHtmlContent.length > 0 && !directContentMatches) {
           return false;
@@ -413,7 +456,7 @@ export function matchesSaveCommentMutationPayload(
           const raw = sc[ck];
           if (typeof raw !== "string") return false;
           const val = normalizeCommentPayloadText(raw);
-          if (!val || !matchesExpectedCommentText(val, true)) {
+          if (!val || !matchesExpectedCommentText(val)) {
             return false;
           }
           hasVerifiedCommentContent = true;
@@ -427,7 +470,7 @@ export function matchesSaveCommentMutationPayload(
           const raw = scope[ck];
           if (typeof raw !== "string") return false;
           const val = normalizeCommentPayloadText(raw);
-          if (!val || !matchesExpectedCommentText(val, true)) {
+          if (!val || !matchesExpectedCommentText(val)) {
             return false;
           }
           hasVerifiedCommentContent = true;
@@ -447,6 +490,674 @@ export function matchesSaveCommentMutationPayload(
   } catch {
     return false;
   }
+}
+
+/**
+ * Strictly validates the parsed JSON response body of a GraphQL save-comment mutation
+ * (`Audit v3.9.33 G11`).
+ *
+ * Guarantees:
+ * - Rejects non-object/null bodies, GraphQL `errors`, `{ data: null }`, and null/empty/false
+ *   mutation results (`{ data: { updateSlotComment: null } }`, `{ data: {} }`).
+ * - Walks returned mutation result objects (including nested `studentComment` and class-shaped
+ *   `classes.updateSlotComment { id, name, slots }` responses) and rejects ANY returned identity
+ *   or comment field (`studentId`, `studentUid`, `userId`, `student`, `studentAttendanceId`,
+ *   `slotNumber`, `sessionNumber`, `slotIndex`, `slotId`, `sessionId`, `classCode`, `classId`,
+ *   `className`, `comment`/`content`/`note`/`feedback`) that contradicts the expected target.
+ */
+export function validateSaveCommentApiResponseBody(
+  respBody: unknown,
+  ctx: SaveCommentMutationCheckContext
+): { valid: boolean; reason?: string; graphqlErrorText?: string } {
+  if (!isPlainJsonObject(respBody)) {
+    return {
+      valid: false,
+      reason: "Phản hồi API không phải đối tượng JSON hợp lệ.",
+    };
+  }
+  if (Array.isArray(respBody.errors) && respBody.errors.length > 0) {
+    const graphqlErrorText = respBody.errors
+      .map((e: any) => String(e?.message || ""))
+      .join("; ");
+    return {
+      valid: false,
+      graphqlErrorText,
+      reason: `GraphQL trả về lỗi: ${graphqlErrorText || "Unknown GraphQL error"}`,
+    };
+  }
+  if (!isPlainJsonObject(respBody.data)) {
+    return {
+      valid: false,
+      reason: "Phản hồi GraphQL thiếu trường data hợp lệ (data null hoặc rỗng).",
+    };
+  }
+
+  const dataObj = respBody.data;
+  const dataEntries = Object.entries(dataObj);
+  if (dataEntries.length === 0) {
+    return {
+      valid: false,
+      reason: "Phản hồi GraphQL trả về data rỗng ({}).",
+    };
+  }
+
+  const hasTruthyMutationPayload = (node: unknown, depth: number): boolean => {
+    if (node === null || node === undefined) return false;
+    if (typeof node === "boolean") {
+      return depth <= 1 ? node === true : true;
+    }
+    if (typeof node === "string") {
+      return depth <= 1 ? node.trim().length > 0 : true;
+    }
+    if (typeof node === "number") {
+      return Number.isFinite(node);
+    }
+    if (Array.isArray(node)) {
+      return node.length > 0 && node.some((item) => hasTruthyMutationPayload(item, depth + 1));
+    }
+    if (isPlainJsonObject(node)) {
+      if (node.ok === false || node.success === false) {
+        return false;
+      }
+      const vals = Object.values(node);
+      if (vals.length === 0) return false;
+      return vals.some((v) => hasTruthyMutationPayload(v, depth + 1));
+    }
+    return false;
+  };
+
+  if (!dataEntries.some(([, val]) => hasTruthyMutationPayload(val, 1))) {
+    return {
+      valid: false,
+      reason: "Phản hồi GraphQL không có kết quả mutation hợp lệ (tất cả giá trị trong data đều null/rỗng/false).",
+    };
+  }
+
+  const expectedClassCode = String(ctx.classCode || "").trim().toUpperCase();
+  const expectedClassId = String(ctx.classId || "").trim().toUpperCase();
+  const expectedSessionIdUpper = String(ctx.sessionId || "").trim().toUpperCase();
+  const expectedLmsClassIdUpper = String(ctx.resolvedLmsClassId || "").trim().toUpperCase();
+  const expectedLmsSlotIdUpper = String(ctx.resolvedLmsSlotId || "").trim().toUpperCase();
+  const expectedRecordStudentId = String(ctx.studentId || "").trim();
+  const expectedLmsStudentId = String(ctx.resolvedLmsStudentId || "").trim();
+  const expectedLmsAttendanceId = String(ctx.resolvedLmsAttendanceId || "").trim();
+
+  const matchesExpectedIdList = (candidate: string, allowed: string[]): boolean => {
+    const c = candidate.trim();
+    if (!c) return false;
+    for (const rawExp of allowed) {
+      const exp = rawExp.trim();
+      if (!exp) continue;
+      if (c === exp) return true;
+      if (isHexObjectId24(c) && isHexObjectId24(exp) && c.toLowerCase() === exp.toLowerCase()) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const LEADING_STRUCTURED_LABEL_RE =
+    /^(?:[-•]\s*)?(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i;
+  const expectedCommentRawNorm = String(ctx.commentText || "")
+    .replace(/[\u200B\uFEFF]/g, "")
+    .normalize("NFC")
+    .replace(/\s+/g, " ")
+    .trim();
+  const expectedCommentRawStripped = expectedCommentRawNorm
+    .replace(LEADING_STRUCTURED_LABEL_RE, "")
+    .trim();
+  const expectedCommentPlainNorm = safeNormalizeRawPlainTextForEval(String(ctx.commentText || ""));
+  const expectedCommentPlainStripped = expectedCommentPlainNorm
+    .replace(LEADING_STRUCTURED_LABEL_RE, "")
+    .trim();
+
+  const matchesExpectedCommentText = (normalizedVal: string): boolean => {
+    if (!normalizedVal) return false;
+    const strippedVal = normalizedVal.replace(LEADING_STRUCTURED_LABEL_RE, "").trim();
+    if (
+      expectedCommentRawNorm.length > 0 &&
+      (normalizedVal === expectedCommentRawNorm ||
+        (strippedVal.length > 0 && strippedVal === expectedCommentRawStripped))
+    ) {
+      return true;
+    }
+    if (
+      expectedCommentPlainNorm.length > 0 &&
+      (normalizedVal === expectedCommentPlainNorm ||
+        (strippedVal.length > 0 && strippedVal === expectedCommentPlainStripped))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  // Unwrap mutation result object(s) from data (supports both flat `data.updateSlotComment`
+  // and real MindX GraphQL nested `data.classes.updateSlotComment`)
+  const mutNodes: Record<string, any>[] = [];
+  for (const [k, v] of dataEntries) {
+    if (!isPlainJsonObject(v)) continue;
+    if (k === "classes") {
+      let foundNested = false;
+      for (const [, cv] of Object.entries(v)) {
+        if (isPlainJsonObject(cv)) {
+          mutNodes.push(cv);
+          foundNested = true;
+        }
+      }
+      if (!foundNested) {
+        mutNodes.push(v);
+      }
+    } else {
+      mutNodes.push(v);
+    }
+  }
+
+  const validateResponseScope = (scope: Record<string, any>): string | null => {
+    for (const k of ["classCode", "classId", "className"]) {
+      if (Object.prototype.hasOwnProperty.call(scope, k) && scope[k] !== undefined && scope[k] !== null) {
+        if (typeof scope[k] !== "string") {
+          return `Trường phản hồi ${k} không hợp lệ.`;
+        }
+        const val = scope[k].trim().toUpperCase();
+        if (!val) return `Trường phản hồi ${k} bị rỗng.`;
+        const ok =
+          val === expectedClassCode ||
+          val === expectedClassId ||
+          (k === "classId" &&
+            Boolean(expectedLmsClassIdUpper) &&
+            val === expectedLmsClassIdUpper);
+        if (!ok) {
+          return `Phản hồi API lệch lớp (${k}='${scope[k]}', kỳ vọng '${ctx.classCode}').`;
+        }
+      }
+    }
+
+    for (const k of ["sessionId", "slotId"]) {
+      if (Object.prototype.hasOwnProperty.call(scope, k) && scope[k] !== undefined && scope[k] !== null) {
+        if (typeof scope[k] !== "string") {
+          return `Trường phản hồi ${k} không hợp lệ.`;
+        }
+        const val = scope[k].trim().toUpperCase();
+        if (!val) return `Trường phản hồi ${k} bị rỗng.`;
+        const ok =
+          (Boolean(expectedSessionIdUpper) && val === expectedSessionIdUpper) ||
+          (k === "slotId" &&
+            Boolean(expectedLmsSlotIdUpper) &&
+            val === expectedLmsSlotIdUpper);
+        if (!ok) {
+          return `Phản hồi API lệch buổi học (${k}='${scope[k]}').`;
+        }
+      }
+    }
+
+    for (const k of ["slotNumber", "sessionNumber"]) {
+      if (Object.prototype.hasOwnProperty.call(scope, k) && scope[k] !== undefined && scope[k] !== null) {
+        if (typeof scope[k] !== "number" && typeof scope[k] !== "string") {
+          return `Trường phản hồi ${k} không hợp lệ.`;
+        }
+        const rawVal = String(scope[k]).trim();
+        const num = Number(rawVal);
+        if (!rawVal || !Number.isFinite(num) || num !== ctx.slotNumber) {
+          return `Phản hồi API lệch số buổi (${k}=${scope[k]}, kỳ vọng ${ctx.slotNumber}).`;
+        }
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(scope, "slotIndex") &&
+      scope.slotIndex !== undefined &&
+      scope.slotIndex !== null
+    ) {
+      if (typeof scope.slotIndex !== "number" && typeof scope.slotIndex !== "string") {
+        return "Trường phản hồi slotIndex không hợp lệ.";
+      }
+      const rawVal = String(scope.slotIndex).trim();
+      const idx = Number(rawVal);
+      if (!rawVal || !Number.isFinite(idx) || idx + 1 !== ctx.slotNumber) {
+        return `Phản hồi API lệch slotIndex (${scope.slotIndex}, kỳ vọng ${ctx.slotNumber - 1}).`;
+      }
+    }
+
+    for (const k of ["studentId", "studentUid", "userId"]) {
+      if (Object.prototype.hasOwnProperty.call(scope, k) && scope[k] !== undefined && scope[k] !== null) {
+        if (typeof scope[k] !== "string") {
+          return `Trường phản hồi ${k} không hợp lệ.`;
+        }
+        const val = scope[k].trim();
+        if (!val || !matchesExpectedIdList(val, [expectedRecordStudentId, expectedLmsStudentId])) {
+          return `Phản hồi API lệch học viên (${k}='${scope[k]}', kỳ vọng '${ctx.studentId}').`;
+        }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(scope, "student") && scope.student !== undefined && scope.student !== null) {
+      if (!isPlainJsonObject(scope.student)) {
+        return "Trường phản hồi student không hợp lệ.";
+      }
+      for (const sk of ["id", "_id", "studentId", "studentUid", "userId"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.student, sk) &&
+          scope.student[sk] !== undefined &&
+          scope.student[sk] !== null
+        ) {
+          if (typeof scope.student[sk] !== "string") {
+            return `Trường phản hồi student.${sk} không hợp lệ.`;
+          }
+          const val = scope.student[sk].trim();
+          if (!val || !matchesExpectedIdList(val, [expectedRecordStudentId, expectedLmsStudentId])) {
+            return `Phản hồi API lệch học viên (student.${sk}='${scope.student[sk]}', kỳ vọng '${ctx.studentId}').`;
+          }
+        }
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(scope, "slot") &&
+      scope.slot !== undefined &&
+      scope.slot !== null
+    ) {
+      if (!isPlainJsonObject(scope.slot)) {
+        return "Trường phản hồi slot không hợp lệ.";
+      }
+      for (const sk of ["id", "_id", "slotId", "sessionId"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.slot, sk) &&
+          scope.slot[sk] !== undefined &&
+          scope.slot[sk] !== null
+        ) {
+          if (typeof scope.slot[sk] !== "string") {
+            return `Trường phản hồi slot.${sk} không hợp lệ.`;
+          }
+          const val = scope.slot[sk].trim().toUpperCase();
+          const ok =
+            Boolean(val) &&
+            ((Boolean(expectedSessionIdUpper) && val === expectedSessionIdUpper) ||
+              (Boolean(expectedLmsSlotIdUpper) && val === expectedLmsSlotIdUpper));
+          if (!ok) {
+            return `Phản hồi API lệch buổi học (slot.${sk}='${scope.slot[sk]}').`;
+          }
+        }
+      }
+      for (const nk of ["slotNumber", "sessionNumber", "number"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.slot, nk) &&
+          scope.slot[nk] !== undefined &&
+          scope.slot[nk] !== null
+        ) {
+          if (typeof scope.slot[nk] !== "number" && typeof scope.slot[nk] !== "string") {
+            return `Trường phản hồi slot.${nk} không hợp lệ.`;
+          }
+          const rawVal = String(scope.slot[nk]).trim();
+          const num = Number(rawVal);
+          if (!rawVal || !Number.isFinite(num) || num !== ctx.slotNumber) {
+            return `Phản hồi API lệch số buổi (slot.${nk}=${scope.slot[nk]}, kỳ vọng ${ctx.slotNumber}).`;
+          }
+        }
+      }
+      for (const ik of ["index", "slotIndex"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.slot, ik) &&
+          scope.slot[ik] !== undefined &&
+          scope.slot[ik] !== null
+        ) {
+          if (typeof scope.slot[ik] !== "number" && typeof scope.slot[ik] !== "string") {
+            return `Trường phản hồi slot.${ik} không hợp lệ.`;
+          }
+          const rawVal = String(scope.slot[ik]).trim();
+          const idx = Number(rawVal);
+          if (!rawVal || !Number.isFinite(idx) || idx + 1 !== ctx.slotNumber) {
+            return `Phản hồi API lệch chỉ số buổi (slot.${ik}=${scope.slot[ik]}, kỳ vọng ${ctx.slotNumber - 1}).`;
+          }
+        }
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(scope, "session") &&
+      scope.session !== undefined &&
+      scope.session !== null
+    ) {
+      if (!isPlainJsonObject(scope.session)) {
+        return "Trường phản hồi session không hợp lệ.";
+      }
+      for (const sk of ["id", "_id", "sessionId", "slotId"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.session, sk) &&
+          scope.session[sk] !== undefined &&
+          scope.session[sk] !== null
+        ) {
+          if (typeof scope.session[sk] !== "string") {
+            return `Trường phản hồi session.${sk} không hợp lệ.`;
+          }
+          const val = scope.session[sk].trim().toUpperCase();
+          const ok =
+            Boolean(val) &&
+            ((Boolean(expectedSessionIdUpper) && val === expectedSessionIdUpper) ||
+              (Boolean(expectedLmsSlotIdUpper) && val === expectedLmsSlotIdUpper));
+          if (!ok) {
+            return `Phản hồi API lệch buổi học (session.${sk}='${scope.session[sk]}').`;
+          }
+        }
+      }
+      for (const nk of ["sessionNumber", "slotNumber", "number"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.session, nk) &&
+          scope.session[nk] !== undefined &&
+          scope.session[nk] !== null
+        ) {
+          if (typeof scope.session[nk] !== "number" && typeof scope.session[nk] !== "string") {
+            return `Trường phản hồi session.${nk} không hợp lệ.`;
+          }
+          const rawVal = String(scope.session[nk]).trim();
+          const num = Number(rawVal);
+          if (!rawVal || !Number.isFinite(num) || num !== ctx.slotNumber) {
+            return `Phản hồi API lệch số buổi (session.${nk}=${scope.session[nk]}, kỳ vọng ${ctx.slotNumber}).`;
+          }
+        }
+      }
+      for (const ik of ["index", "slotIndex"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.session, ik) &&
+          scope.session[ik] !== undefined &&
+          scope.session[ik] !== null
+        ) {
+          if (typeof scope.session[ik] !== "number" && typeof scope.session[ik] !== "string") {
+            return `Trường phản hồi session.${ik} không hợp lệ.`;
+          }
+          const rawVal = String(scope.session[ik]).trim();
+          const idx = Number(rawVal);
+          if (!rawVal || !Number.isFinite(idx) || idx + 1 !== ctx.slotNumber) {
+            return `Phản hồi API lệch chỉ số buổi (session.${ik}=${scope.session[ik]}, kỳ vọng ${ctx.slotNumber - 1}).`;
+          }
+        }
+      }
+    }
+
+    for (const clsKey of ["class", "classInfo"]) {
+      if (
+        Object.prototype.hasOwnProperty.call(scope, clsKey) &&
+        scope[clsKey] !== undefined &&
+        scope[clsKey] !== null
+      ) {
+        const clsObj = scope[clsKey];
+        if (!isPlainJsonObject(clsObj)) {
+          return `Trường phản hồi ${clsKey} không hợp lệ.`;
+        }
+        for (const ck of ["code", "name", "classCode", "className"]) {
+          if (
+            Object.prototype.hasOwnProperty.call(clsObj, ck) &&
+            clsObj[ck] !== undefined &&
+            clsObj[ck] !== null
+          ) {
+            if (typeof clsObj[ck] !== "string") {
+              return `Trường phản hồi ${clsKey}.${ck} không hợp lệ.`;
+            }
+            const val = clsObj[ck].trim().toUpperCase();
+            if (!val || (val !== expectedClassCode && val !== expectedClassId)) {
+              return `Phản hồi API lệch lớp (${clsKey}.${ck}='${clsObj[ck]}', kỳ vọng '${ctx.classCode}').`;
+            }
+          }
+        }
+        for (const ik of ["id", "_id", "classId"]) {
+          if (
+            Object.prototype.hasOwnProperty.call(clsObj, ik) &&
+            clsObj[ik] !== undefined &&
+            clsObj[ik] !== null
+          ) {
+            if (typeof clsObj[ik] !== "string") {
+              return `Trường phản hồi ${clsKey}.${ik} không hợp lệ.`;
+            }
+            const val = clsObj[ik].trim().toUpperCase();
+            const ok =
+              Boolean(val) &&
+              (val === expectedClassCode ||
+                val === expectedClassId ||
+                (Boolean(expectedLmsClassIdUpper) && val === expectedLmsClassIdUpper));
+            if (!ok) {
+              return `Phản hồi API lệch mã lớp (${clsKey}.${ik}='${clsObj[ik]}').`;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(scope, "studentAttendance") &&
+      isPlainJsonObject(scope.studentAttendance)
+    ) {
+      for (const ak of ["_id", "id"]) {
+        if (
+          Object.prototype.hasOwnProperty.call(scope.studentAttendance, ak) &&
+          scope.studentAttendance[ak] !== undefined &&
+          scope.studentAttendance[ak] !== null
+        ) {
+          if (typeof scope.studentAttendance[ak] !== "string") {
+            return `Trường phản hồi studentAttendance.${ak} không hợp lệ.`;
+          }
+          const val = scope.studentAttendance[ak].trim();
+          if (
+            !val ||
+            !expectedLmsAttendanceId ||
+            !matchesExpectedIdList(val, [expectedLmsAttendanceId])
+          ) {
+            return `Phản hồi API lệch hoặc không xác minh được studentAttendance.${ak} ('${scope.studentAttendance[ak]}').`;
+          }
+        }
+      }
+      const nestedAttErr = validateResponseScope(scope.studentAttendance);
+      if (nestedAttErr) return nestedAttErr;
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(scope, "studentAttendanceId") &&
+      scope.studentAttendanceId !== undefined &&
+      scope.studentAttendanceId !== null
+    ) {
+      if (typeof scope.studentAttendanceId !== "string") {
+        return "Trường phản hồi studentAttendanceId không hợp lệ.";
+      }
+      const val = scope.studentAttendanceId.trim();
+      if (
+        !val ||
+        !expectedLmsAttendanceId ||
+        !matchesExpectedIdList(val, [expectedLmsAttendanceId])
+      ) {
+        return `Phản hồi API lệch hoặc không xác minh được studentAttendanceId ('${scope.studentAttendanceId}').`;
+      }
+    }
+
+    for (const ck of ["comment", "content", "note", "feedback"]) {
+      if (Object.prototype.hasOwnProperty.call(scope, ck) && scope[ck] !== undefined && scope[ck] !== null) {
+        if (typeof scope[ck] !== "string") {
+          return `Trường phản hồi ${ck} không phải chuỗi hợp lệ.`;
+        }
+        const normalizedVal = safeNormalizeLmsCommentHtmlForCompare(scope[ck]);
+        if (normalizedVal.length > 0 && !matchesExpectedCommentText(normalizedVal)) {
+          return `Phản hồi API trả về nội dung nhận xét (${ck}) không khớp với bản đã duyệt.`;
+        }
+      }
+    }
+
+    if (Array.isArray(scope.byAreas)) {
+      const contentAreas = scope.byAreas
+        .filter(
+          (a: any) =>
+            isPlainJsonObject(a) &&
+            typeof a.content === "string" &&
+            (!a.type || String(a.type).toUpperCase() === "CONTENT")
+        )
+        .map((a: any) => safeNormalizeLmsCommentHtmlForCompare(a.content))
+        .filter(Boolean);
+      if (
+        contentAreas.length > 0 &&
+        !contentAreas.some((c: string) => matchesExpectedCommentText(c))
+      ) {
+        return "Phản hồi API trả về byAreas CONTENT không khớp với bản đã duyệt.";
+      }
+    }
+
+    return null;
+  };
+
+  // [Audit v3.9.34 P2-G11-NESTED-RESPONSE-DEPTH] Recursively collect nested plain objects
+  // under each mutation node up to depth 5 (skipping keys handled by dedicated entity/array checks).
+  const SKIP_RECURSIVE_RESPONSE_KEYS = new Set([
+    "slots",
+    "studentAttendance",
+    "byAreas",
+    "commentByAreas",
+    "student",
+    "slot",
+    "session",
+    "class",
+    "classInfo",
+  ]);
+  const MAX_RESPONSE_WALK_DEPTH = 5;
+
+  for (const mutNode of mutNodes) {
+    const scopesToCheck: Record<string, any>[] = [];
+    const visitedScopes = new Set<object>();
+    const collectNestedScopes = (node: Record<string, any>, depth: number) => {
+      if (visitedScopes.has(node)) return;
+      visitedScopes.add(node);
+      scopesToCheck.push(node);
+      if (depth >= MAX_RESPONSE_WALK_DEPTH) return;
+      for (const [childKey, childVal] of Object.entries(node)) {
+        if (SKIP_RECURSIVE_RESPONSE_KEYS.has(childKey)) continue;
+        if (isPlainJsonObject(childVal)) {
+          collectNestedScopes(childVal, depth + 1);
+        }
+      }
+    };
+    collectNestedScopes(mutNode, 0);
+
+    for (const sc of scopesToCheck) {
+      const err = validateResponseScope(sc);
+      if (err) {
+        return { valid: false, reason: err };
+      }
+    }
+
+    // Class-shaped real MindX GraphQL response (`classes.updateSlotComment { id, name, slots }`)
+    for (const sc of scopesToCheck) {
+      if (!Array.isArray(sc.slots)) continue;
+      for (const ck of ["name", "code"]) {
+        if (typeof sc[ck] === "string" && sc[ck].trim()) {
+          const val = sc[ck].trim().toUpperCase();
+          if (val !== expectedClassCode && val !== expectedClassId) {
+            return {
+              valid: false,
+              reason: `Phản hồi classes.updateSlotComment lệch lớp (${ck}='${sc[ck]}', kỳ vọng '${ctx.classCode}').`,
+            };
+          }
+        }
+      }
+      const mutClsId = String(sc.id || sc._id || "").trim().toUpperCase();
+      if (
+        mutClsId &&
+        expectedLmsClassIdUpper &&
+        mutClsId !== expectedLmsClassIdUpper &&
+        mutClsId !== expectedClassId &&
+        mutClsId !== expectedClassCode
+      ) {
+        return {
+          valid: false,
+          reason: `Phản hồi classes.updateSlotComment lệch class id ('${mutClsId}', kỳ vọng '${expectedLmsClassIdUpper}').`,
+        };
+      }
+      if (sc.slots.length > 0) {
+        const slotsHaveIdentity = sc.slots.some(
+          (s: any) =>
+            isPlainJsonObject(s) &&
+            (Boolean(s._id) ||
+              Boolean(s.id) ||
+              typeof s.index === "number" ||
+              typeof s.slotNumber === "number" ||
+              typeof s.sessionNumber === "number")
+        );
+        if (slotsHaveIdentity) {
+          const matchedSlot = sc.slots.find((s: any) => {
+            if (!isPlainJsonObject(s)) return false;
+            const sId = String(s._id || s.id || "").trim().toUpperCase();
+            if (expectedLmsSlotIdUpper && sId && sId === expectedLmsSlotIdUpper) return true;
+            if (typeof s.index === "number" && s.index + 1 === ctx.slotNumber) return true;
+            if (typeof s.slotNumber === "number" && s.slotNumber === ctx.slotNumber) return true;
+            if (typeof s.sessionNumber === "number" && s.sessionNumber === ctx.slotNumber) return true;
+            return false;
+          });
+          if (!matchedSlot) {
+            return {
+              valid: false,
+              reason: `Phản hồi classes.updateSlotComment không chứa buổi đích #${ctx.slotNumber}.`,
+            };
+          }
+          if (Array.isArray(matchedSlot.studentAttendance) && matchedSlot.studentAttendance.length > 0) {
+            const attsHaveIdentity = matchedSlot.studentAttendance.some(
+              (a: any) =>
+                isPlainJsonObject(a) &&
+                (Boolean(a._id) ||
+                  Boolean(a.id) ||
+                  Boolean(a.studentId) ||
+                  Boolean(a.student?.id) ||
+                  Boolean(a.student?._id))
+            );
+            if (attsHaveIdentity) {
+              const matchedAtt = matchedSlot.studentAttendance.find((a: any) => {
+                if (!isPlainJsonObject(a)) return false;
+                const aId = String(a._id || a.id || "").trim();
+                if (expectedLmsAttendanceId && aId && matchesExpectedIdList(aId, [expectedLmsAttendanceId])) {
+                  return true;
+                }
+                const sId = String(a.student?.id || a.student?._id || a.studentId || "").trim();
+                if (sId && matchesExpectedIdList(sId, [expectedRecordStudentId, expectedLmsStudentId])) {
+                  return true;
+                }
+                return false;
+              });
+              if (!matchedAtt) {
+                return {
+                  valid: false,
+                  reason: `Phản hồi classes.updateSlotComment không chứa bản ghi điểm danh của học viên '${ctx.studentId}'.`,
+                };
+              }
+              const attCommentNorm =
+                typeof matchedAtt.comment === "string"
+                  ? safeNormalizeLmsCommentHtmlForCompare(matchedAtt.comment)
+                  : "";
+              const attContentAreas = Array.isArray(matchedAtt.commentByAreas)
+                ? matchedAtt.commentByAreas
+                    .filter(
+                      (area: any) =>
+                        isPlainJsonObject(area) &&
+                        typeof area.content === "string" &&
+                        (!area.type || String(area.type).toUpperCase() === "CONTENT")
+                    )
+                    .map((area: any) => safeNormalizeLmsCommentHtmlForCompare(area.content))
+                    .filter(Boolean)
+                : [];
+              const hasAnyReturnedComment =
+                attCommentNorm.length > 0 || attContentAreas.length > 0;
+              if (hasAnyReturnedComment) {
+                const directOk =
+                  attCommentNorm.length > 0 && matchesExpectedCommentText(attCommentNorm);
+                const areaOk = attContentAreas.some((c: string) =>
+                  matchesExpectedCommentText(c)
+                );
+                if (!directOk && !areaOk) {
+                  return {
+                    valid: false,
+                    reason: `Phản hồi classes.updateSlotComment trả về nội dung nhận xét không khớp cho học viên '${ctx.studentId}'.`,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { valid: true };
 }
 
 export interface SaveCommentOptions {
@@ -1732,7 +2443,7 @@ export class CommentSaver {
           .normalize("NFC")
           .replace(/\s+/g, " ")
           .trim();
-        const expectedPlainNorm = normalizeRawPlainTextForEval(commentText);
+        const expectedPlainNorm = safeNormalizeRawPlainTextForEval(commentText);
         return { commentText, expectedRawNorm, expectedPlainNorm };
       };
 
@@ -1910,7 +2621,7 @@ export class CommentSaver {
       };
 
       const decodeHtmlEntitiesAndNormalizeComment = (rawStr: string): string =>
-        normalizeLmsCommentHtmlForCompare(rawStr);
+        safeNormalizeLmsCommentHtmlForCompare(rawStr);
 
       const toStudentLookupSlug = (rawName: string): string =>
         String(rawName || "")
@@ -2559,20 +3270,22 @@ export class CommentSaver {
               `${slotNumber}:${record.studentId}`
             ) || null;
 
+          const saveMutationCheckCtx: SaveCommentMutationCheckContext = {
+            classId,
+            classCode,
+            sessionId,
+            slotNumber,
+            studentId: record.studentId,
+            commentText,
+            isCheckpointModal,
+            resolvedLmsClassId,
+            resolvedLmsSlotId,
+            resolvedLmsStudentId,
+            resolvedLmsAttendanceId,
+          };
+
           const saveMutationPredicate = (postData: string) =>
-            matchesSaveCommentMutationPayload(postData, {
-              classId,
-              classCode,
-              sessionId,
-              slotNumber,
-              studentId: record.studentId,
-              commentText,
-              isCheckpointModal,
-              resolvedLmsClassId,
-              resolvedLmsSlotId,
-              resolvedLmsStudentId,
-              resolvedLmsAttendanceId,
-            });
+            matchesSaveCommentMutationPayload(postData, saveMutationCheckCtx);
 
           const saveMutationOpRegex = /^(UpdateSlotComment|CreateSlotComment|SaveSlotComment|CommentMakeup)$/i;
           let apiResponse: any = null;
@@ -2652,16 +3365,39 @@ export class CommentSaver {
             }
           }
 
-          // Check HTTP status AND ensure no GraphQL errors inside HTTP 200 payload
+          // Check HTTP status AND strictly validate JSON body, non-null GraphQL mutation result,
+          // and any returned student/session/class/comment identity fields (Audit v3.9.33 G11).
           let apiSuccess = Boolean(
             apiResponse && (apiResponse.status() === 200 || apiResponse.status() === 201)
           );
           let graphqlErrorText = "";
-          if (apiSuccess && typeof (apiResponse as any).json === "function") {
-            const respBody = await (apiResponse as any).json().catch(() => null);
-            if (respBody && Array.isArray(respBody.errors) && respBody.errors.length > 0) {
+          let apiValidationErrorReason = "";
+          if (apiSuccess) {
+            if (typeof (apiResponse as any).json === "function") {
+              let jsonParseFailed = false;
+              const respBody = await (apiResponse as any).json().catch(() => {
+                jsonParseFailed = true;
+                return null;
+              });
+              if (jsonParseFailed) {
+                apiSuccess = false;
+                apiValidationErrorReason = "Phản hồi API HTTP 200/201 không phải JSON hợp lệ.";
+              } else {
+                const bodyCheck = validateSaveCommentApiResponseBody(
+                  respBody,
+                  saveMutationCheckCtx
+                );
+                if (!bodyCheck.valid) {
+                  apiSuccess = false;
+                  graphqlErrorText = bodyCheck.graphqlErrorText || "";
+                  apiValidationErrorReason =
+                    bodyCheck.reason || "Phản hồi API không hợp lệ hoặc không khớp mục tiêu lưu.";
+                }
+              }
+            } else if (isCheckpointModal) {
               apiSuccess = false;
-              graphqlErrorText = respBody.errors.map((e: any) => String(e?.message || "")).join("; ");
+              apiValidationErrorReason =
+                "Phản hồi API Checkpoint thiếu phương thức đọc JSON để xác minh.";
             }
           }
           if (
@@ -2682,8 +3418,9 @@ export class CommentSaver {
 
           if (useDeferredBatchVerify) {
             if (!apiSuccess) {
+              const reasonSuffix = apiValidationErrorReason ? ` | ${apiValidationErrorReason}` : "";
               throw new Error(
-                `Không thể xác minh nội dung sau khi lưu (Read-after-Write check failed: apiSuccess=${apiSuccess}, deferredBatch=true).`
+                `Không thể xác minh nội dung sau khi lưu (Read-after-Write check failed: apiSuccess=${apiSuccess}, deferredBatch=true${reasonSuffix}).`
               );
             }
 
@@ -2854,8 +3591,10 @@ export class CommentSaver {
               !isCompetencyMatch && competencyMismatches.length > 0
                 ? ` | Lệch [ĐNL]: ${competencyMismatches.slice(0, 3).join("; ")}`
                 : "";
+            const apiErrNote =
+              !apiSuccess && apiValidationErrorReason ? ` | API: ${apiValidationErrorReason}` : "";
             throw new Error(
-              `Không thể xác minh nội dung sau khi lưu (Read-after-Write check failed: apiSuccess=${apiSuccess}, isContentMatch=${isTextMatch}, isCompetencyMatch=${isCompetencyMatch}${compErrNote}).`
+              `Không thể xác minh nội dung sau khi lưu (Read-after-Write check failed: apiSuccess=${apiSuccess}, isContentMatch=${isTextMatch}, isCompetencyMatch=${isCompetencyMatch}${compErrNote}${apiErrNote}).`
             );
           }
           }
