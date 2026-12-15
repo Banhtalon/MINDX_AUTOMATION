@@ -67,6 +67,10 @@ const {
   parseRelatedLinksFromText,
   parseYoutubeUrlsFromText,
   buildRowFromDbRecord,
+  normalizeReviewedFileHashKey,
+  lookupReviewedFileHash,
+  extractReviewedFileHashesFromRecord,
+  mergeRowReviewedFileHashes,
 } =
   typeof spckUiHelpersModule !== "undefined"
     ? spckUiHelpersModule
@@ -1269,13 +1273,67 @@ export default function FinalProjectPage() {
           options?.autoRetryOnConflict &&
           typeof data?.currentDraftVersion === "number"
         ) {
-          // P1-07: Do NOT advance _knownVerMap before retry succeeds!
+          // P1-07 + F01: Do NOT advance _knownVerMap before retry succeeds, and ONLY allow
+          // auto-retry when ALL submission-affecting fields (including thumbnailPath, screenshots,
+          // attachments, youtubeUrls, relatedLinks, and reviewed file hashes) match `srvDraft`!
           const srvDraft = data?.currentSessionDraft;
+          const srvRecord = data?.currentRecord;
           const normFolder = (p: unknown) =>
             String(p || "")
               .trim()
               .replace(/[\\/]+$/, "")
               .toLowerCase();
+          const normFilePath = (p: unknown) =>
+            String(p ?? "")
+              .trim()
+              .replace(/[\\/]+/g, "/");
+          const normFileList = (arr: unknown[]) => arr.map((p) => normFilePath(p));
+          const normYoutubeList = (arr: unknown[]) =>
+            arr.map((u) => String(u ?? "").trim()).filter(Boolean);
+          const normLinksList = (arr: unknown[]) =>
+            arr
+              .filter(
+                (item): item is Record<string, unknown> =>
+                  Boolean(item) && typeof item === "object"
+              )
+              .map((item) => ({
+                name: String(item.name ?? "").trim(),
+                url: String(item.url ?? "").trim(),
+              }));
+
+          const mergedFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(merged)
+              : undefined;
+          const serverFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(srvRecord)
+              : undefined;
+          const fileHashesMatch = (() => {
+            if (!mergedFileHashes || !serverFileHashes) return true;
+            const paths = [
+              merged.thumbnailPath,
+              ...(merged.screenshots || []),
+              ...(merged.attachments || []),
+            ]
+              .map((p) => String(p || "").trim())
+              .filter(Boolean);
+            for (const p of paths) {
+              const localHash =
+                typeof lookupReviewedFileHash === "function"
+                  ? lookupReviewedFileHash(mergedFileHashes, p)
+                  : mergedFileHashes[p];
+              const srvHash =
+                typeof lookupReviewedFileHash === "function"
+                  ? lookupReviewedFileHash(serverFileHashes, p)
+                  : serverFileHashes[p];
+              if (!localHash || !srvHash || localHash !== srvHash) {
+                return false;
+              }
+            }
+            return true;
+          })();
+
           const canSafelyAutoRetry =
             Boolean(srvDraft) &&
             String(merged.teacherComment ?? "") === String(srvDraft.teacherComment ?? "") &&
@@ -1286,24 +1344,18 @@ export default function FinalProjectPage() {
               stripUiSessionSuffix(srvDraft.projectTitle || "") &&
             normFolder(merged.folderPath) === normFolder(srvDraft.localFolderPath) &&
             Boolean(merged.isConfirmedByTeacher) === Boolean(srvDraft.isConfirmedByTeacher) &&
-            JSON.stringify(youtubeUrls) ===
-              JSON.stringify(parseConflictJsonArr(srvDraft.youtubeUrlsJson));
+            normFilePath(merged.thumbnailPath) === normFilePath(srvDraft.thumbnailPath) &&
+            JSON.stringify(normFileList(merged.screenshots || [])) ===
+              JSON.stringify(normFileList(parseConflictJsonArr(srvDraft.screenshotsJson))) &&
+            JSON.stringify(normFileList(merged.attachments || [])) ===
+              JSON.stringify(normFileList(parseConflictJsonArr(srvDraft.attachmentsJson))) &&
+            JSON.stringify(normYoutubeList(youtubeUrls)) ===
+              JSON.stringify(normYoutubeList(parseConflictJsonArr(srvDraft.youtubeUrlsJson))) &&
+            JSON.stringify(normLinksList(relatedLinks)) ===
+              JSON.stringify(normLinksList(parseConflictJsonArr(srvDraft.relatedLinksJson))) &&
+            fileHashesMatch;
 
           if (canSafelyAutoRetry) {
-            if (!(overrides && "thumbnailPath" in overrides) && srvDraft.thumbnailPath) {
-              merged.thumbnailPath = srvDraft.thumbnailPath;
-            }
-            if (!(overrides && "screenshots" in overrides)) {
-              merged.screenshots = parseConflictJsonArr(srvDraft.screenshotsJson);
-            }
-            if (!(overrides && "attachments" in overrides)) {
-              merged.attachments = parseConflictJsonArr(srvDraft.attachmentsJson);
-            }
-            if (!(overrides && "relatedLinksText" in overrides)) {
-              const srvLinks = parseConflictJsonArr(srvDraft.relatedLinksJson);
-              relatedLinks = srvLinks;
-              merged.relatedLinksText = serializeLinksLocal(srvLinks);
-            }
             ({ res, data } = await postSaveDraft(data.currentDraftVersion));
           }
         }
@@ -1357,7 +1409,42 @@ export default function FinalProjectPage() {
                 )
               : merged.relatedLinksText;
 
-          const resolvedSavedRow: ScannedFolderUIItem = {
+          const explicitUpdatedFilePaths: string[] = [];
+          if (overrides && "thumbnailPath" in overrides && resolvedThumbPath) {
+            explicitUpdatedFilePaths.push(resolvedThumbPath);
+          }
+          if (overrides && "screenshots" in overrides) {
+            for (const p of resolvedScreenshots) {
+              if (typeof p === "string" && p.trim()) explicitUpdatedFilePaths.push(p);
+            }
+          }
+          if (overrides && "attachments" in overrides) {
+            for (const p of resolvedAttachments) {
+              if (typeof p === "string" && p.trim()) explicitUpdatedFilePaths.push(p);
+            }
+          }
+          const prevRowFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(merged)
+              : undefined;
+          const serverRecordFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(data.record)
+              : undefined;
+          const resolvedReviewedFileHashes =
+            typeof mergeRowReviewedFileHashes === "function"
+              ? mergeRowReviewedFileHashes(prevRowFileHashes, serverRecordFileHashes, {
+                  replaceAll: isFolderChanged,
+                  updatedPaths: explicitUpdatedFilePaths,
+                  activePaths: [
+                    resolvedThumbPath,
+                    ...resolvedScreenshots,
+                    ...resolvedAttachments,
+                  ],
+                })
+              : prevRowFileHashes;
+
+          const resolvedSavedRow = {
             ...merged,
             projectTitle: data.record?.projectTitle || merged.projectTitle,
             baseProjectTitle:
@@ -1372,11 +1459,14 @@ export default function FinalProjectPage() {
             contentHash: data.record?.contentHash || "",
             errorMessage: data.record?.errorMessage || null,
             draftVersion: resolvedNextDraftVersion,
+            ...(resolvedReviewedFileHashes !== undefined
+              ? { reviewedFileHashes: resolvedReviewedFileHashes }
+              : {}),
             isDirty: false,
             hasVersionConflict: false,
             conflictServerVersion: null,
             conflictMessage: null,
-          };
+          } as ScannedFolderUIItem;
           if (data.record && !data.staleIgnored) {
             setRows((prev) =>
               updateTargetRowLocal(prev, (r) => {
@@ -1450,11 +1540,14 @@ export default function FinalProjectPage() {
                     ),
                   thumbnailInspection:
                     data.record.thumbnailInspection || r.thumbnailInspection,
+                  ...(resolvedReviewedFileHashes !== undefined
+                    ? { reviewedFileHashes: resolvedReviewedFileHashes }
+                    : {}),
                   isDirty: false,
                   hasVersionConflict: false,
                   conflictServerVersion: null,
                   conflictMessage: null,
-                };
+                } as ScannedFolderUIItem;
               })
             );
           }
@@ -1488,6 +1581,10 @@ export default function FinalProjectPage() {
         } else if (typeof data?.currentDraftVersion === "number") {
           const srvDraft = data?.currentSessionDraft;
           const srvRecord = data?.currentRecord;
+          const srvConflictFileHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(srvRecord)
+              : undefined;
           setRows((prev) =>
             updateTargetRowLocal(prev, (r) => {
               const nextVer = Math.max(r.draftVersion || 0, data.currentDraftVersion);
@@ -1498,11 +1595,18 @@ export default function FinalProjectPage() {
                 _knownVerMap.set(rowKey, nextVer);
                 return {
                   ...r,
+                  folderPath:
+                    typeof srvDraft.localFolderPath === "string"
+                      ? srvDraft.localFolderPath
+                      : r.folderPath,
                   projectTitle: srvDraft.projectTitle || r.projectTitle,
                   baseProjectTitle: stripUiSessionSuffix(
                     srvDraft.projectTitle || r.projectTitle
                   ),
-                  thumbnailPath: srvDraft.thumbnailPath || r.thumbnailPath,
+                  thumbnailPath:
+                    typeof srvDraft.thumbnailPath === "string"
+                      ? srvDraft.thumbnailPath
+                      : r.thumbnailPath,
                   screenshots: parseConflictJsonArr(srvDraft.screenshotsJson),
                   attachments: parseConflictJsonArr(srvDraft.attachmentsJson),
                   youtubeUrlsText: srvYt.join("\n"),
@@ -1517,12 +1621,15 @@ export default function FinalProjectPage() {
                     srvDraft.isConfirmedByTeacher !== undefined
                       ? Number(srvDraft.isConfirmedByTeacher) === 1
                       : r.isConfirmedByTeacher,
+                  ...(srvConflictFileHashes !== undefined
+                    ? { reviewedFileHashes: srvConflictFileHashes }
+                    : {}),
                   draftVersion: nextVer,
                   isDirty: false,
                   hasVersionConflict: false,
                   conflictServerVersion: null,
                   conflictMessage: null,
-                };
+                } as ScannedFolderUIItem;
               }
               // Dirty or conflicted or missing srvDraft -> keep r.draftVersion UNCHANGED & DO NOT update _knownVerMap!
               return {
@@ -2715,19 +2822,28 @@ export default function FinalProjectPage() {
       const reviewedItems = idsForApprove
         .map((sid) => savedRowsByStudent.get(sid) || rows.find((r) => r.assignedStudentId === sid))
         .filter(Boolean)
-        .map((r) => ({
-          studentId: r!.assignedStudentId,
-          draftVersion: r!.draftVersion,
-          localFolderPath: r!.folderPath,
-          isConfirmedByTeacher: r!.isConfirmedByTeacher ? 1 : 0,
-          projectTitle: r!.projectTitle,
-          thumbnailPath: r!.thumbnailPath,
-          screenshotsJson: JSON.stringify(r!.screenshots || []),
-          attachmentsJson: JSON.stringify(r!.attachments || []),
-          youtubeUrlsJson: JSON.stringify(parseYoutubeUrlsFromText(r!.youtubeUrlsText)),
-          relatedLinksJson: JSON.stringify(parseRelatedLinksFromText(r!.relatedLinksText)),
-          teacherComment: r!.teacherComment,
-        }));
+        .map((r) => {
+          const rowReviewedHashes =
+            typeof extractReviewedFileHashesFromRecord === "function"
+              ? extractReviewedFileHashesFromRecord(r)
+              : (r as any)?.reviewedFileHashes;
+          return {
+            studentId: r!.assignedStudentId,
+            draftVersion: r!.draftVersion,
+            localFolderPath: r!.folderPath,
+            isConfirmedByTeacher: r!.isConfirmedByTeacher ? 1 : 0,
+            projectTitle: r!.projectTitle,
+            thumbnailPath: r!.thumbnailPath,
+            screenshotsJson: JSON.stringify(r!.screenshots || []),
+            attachmentsJson: JSON.stringify(r!.attachments || []),
+            youtubeUrlsJson: JSON.stringify(parseYoutubeUrlsFromText(r!.youtubeUrlsText)),
+            relatedLinksJson: JSON.stringify(parseRelatedLinksFromText(r!.relatedLinksText)),
+            teacherComment: r!.teacherComment,
+            ...(rowReviewedHashes !== undefined
+              ? { reviewedFileHashes: rowReviewedHashes }
+              : {}),
+          };
+        });
 
       const approveRes = await fetch("/api/spck/approve", {
         method: "POST",

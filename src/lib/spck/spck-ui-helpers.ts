@@ -322,6 +322,106 @@ export function formatSpckDuplicateFolderWarningText(
   return "Cảnh báo trùng thư mục SPCK: Nhiều học viên đang trỏ cùng một thư mục! Đã tạm khóa chuyển học viên, chạy AI và duyệt/nộp cho đến khi tách thư mục riêng.";
 }
 
+export function normalizeReviewedFileHashKey(rawPath?: string | null): string {
+  const trimmed = String(rawPath || "").trim();
+  return trimmed ? trimmed.replace(/[\\/]+/g, "/") : "";
+}
+
+export function lookupReviewedFileHash(
+  hashes: Record<string, string> | undefined | null,
+  rawPath?: string | null
+): string | undefined {
+  if (!hashes || typeof hashes !== "object") return undefined;
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(hashes, trimmed) &&
+    typeof hashes[trimmed] === "string"
+  ) {
+    return hashes[trimmed];
+  }
+  const normTarget = normalizeReviewedFileHashKey(trimmed);
+  for (const [k, v] of Object.entries(hashes)) {
+    if (typeof v === "string" && normalizeReviewedFileHashKey(k) === normTarget) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+export function extractReviewedFileHashesFromRecord(
+  rec: unknown
+): Record<string, string> | undefined {
+  if (!rec || typeof rec !== "object") return undefined;
+  const raw = (rec as { reviewedFileHashes?: unknown }).reviewedFileHashes;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = String(k || "").trim();
+    if (key && typeof v === "string") {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+export function mergeRowReviewedFileHashes(
+  prevHashes: Record<string, string> | undefined,
+  serverHashes: Record<string, string> | undefined,
+  options?: {
+    replaceAll?: boolean;
+    updatedPaths?: string[];
+    activePaths?: string[];
+  }
+): Record<string, string> | undefined {
+  if (options?.replaceAll) {
+    return serverHashes ? { ...serverHashes } : undefined;
+  }
+  if (!prevHashes && !serverHashes) return undefined;
+  const updatedNormSet = new Set(
+    (options?.updatedPaths || [])
+      .map((p) => normalizeReviewedFileHashKey(p))
+      .filter(Boolean)
+  );
+  const activePaths = (options?.activePaths || [])
+    .map((p) => String(p || "").trim())
+    .filter(Boolean);
+  const result: Record<string, string> = {};
+  if (activePaths.length > 0) {
+    for (const p of activePaths) {
+      const normP = normalizeReviewedFileHashKey(p);
+      const isExplicitlyUpdated = updatedNormSet.has(normP);
+      const prevVal = lookupReviewedFileHash(prevHashes, p);
+      const srvVal = lookupReviewedFileHash(serverHashes, p);
+      if (isExplicitlyUpdated) {
+        if (srvVal !== undefined) {
+          result[p] = srvVal;
+        } else if (prevVal !== undefined) {
+          result[p] = prevVal;
+        }
+      } else if (prevVal !== undefined) {
+        result[p] = prevVal;
+      } else if (srvVal !== undefined && !prevHashes) {
+        result[p] = srvVal;
+      }
+    }
+    return Object.keys(result).length > 0 || Boolean(prevHashes) ? result : undefined;
+  }
+  if (prevHashes) {
+    for (const [k, v] of Object.entries(prevHashes)) {
+      result[k] = v;
+    }
+  }
+  if (serverHashes && updatedNormSet.size > 0) {
+    for (const [k, v] of Object.entries(serverHashes)) {
+      if (updatedNormSet.has(normalizeReviewedFileHashKey(k))) {
+        result[k] = v;
+      }
+    }
+  }
+  return Object.keys(result).length > 0 || Boolean(prevHashes) ? result : undefined;
+}
+
 export interface MergeSpckServerRecordOptions {
   mode?: "portal" | "tool";
   conflictMessage?: string;
@@ -342,6 +442,7 @@ export function mergeSpckServerRecordSafely(
   options?: MergeSpckServerRecordOptions
 ): ScannedFolderUIItem {
   const mode = options?.mode || "tool";
+  const recReviewedFileHashes = extractReviewedFileHashesFromRecord(rec);
   const hasRecField = <K extends keyof SpckRecordRow>(k: K): boolean =>
     Object.prototype.hasOwnProperty.call(rec, k) && rec[k] !== undefined;
 
@@ -604,12 +705,13 @@ export function mergeSpckServerRecordSafely(
       sessionResults: nextSessionResults,
       sessionHistory: nextSessionHistory,
       hasPortalBackup: nextHasPortalBackup,
+      ...(recReviewedFileHashes ? { reviewedFileHashes: recReviewedFileHashes } : {}),
       ...(options?.clearFolderContentChanged ? { folderContentChanged: false } : {}),
       isDirty: false,
       hasVersionConflict: false,
       conflictServerVersion: null,
       conflictMessage: null,
-    };
+    } as ScannedFolderUIItem;
   }
 
   // CASE 3: Older server version -> NEVER downgrade draftVersion or clobber newer state
@@ -820,9 +922,13 @@ export function mergeSpckServerRecordSafely(
     sessionResults: nextSessionResults,
     sessionHistory: nextSessionHistory,
     hasPortalBackup: nextHasPortalBackup,
+    ...(recReviewedFileHashes &&
+    (scope === "all" || scope === "media" || scope === "youtubeMedia")
+      ? { reviewedFileHashes: recReviewedFileHashes }
+      : {}),
     ...(options?.clearFolderContentChanged ? { folderContentChanged: false } : {}),
     isDirty: false,
-  };
+  } as ScannedFolderUIItem;
 }
 
 export const DEFAULT_SPCK_THUMBNAIL_DRIVE_URL_UI =
@@ -1596,6 +1702,7 @@ export function buildRowFromDbRecord(
     rec.activeSessionNumber === targetSess
       ? rawTitle
       : formatUiSessionTitle(rawTitle, targetSess, fallbackName);
+  const reviewedFileHashes = extractReviewedFileHashesFromRecord(rec);
 
   return {
     folderName,
@@ -1633,8 +1740,9 @@ export function buildRowFromDbRecord(
         : isDefaultUiProductTitle(formattedTitle, stu?.fullName),
     thumbnailInspection: rec.thumbnailInspection,
     hasPortalBackup: Boolean(rec.hasPortalBackup),
+    ...(reviewedFileHashes !== undefined ? { reviewedFileHashes } : {}),
     isDirty: false,
-  };
+  } as ScannedFolderUIItem;
 }
 
 export function getDemoScoreItemsForClassUi(
@@ -2078,6 +2186,10 @@ const spckUiHelpersBundle = {
   htmlSummaryToPlainText,
   plainTextSummaryToHtml,
   buildDefaultSession14ClassSummaryText,
+  normalizeReviewedFileHashKey,
+  lookupReviewedFileHash,
+  extractReviewedFileHashesFromRecord,
+  mergeRowReviewedFileHashes,
 };
 
 if (typeof console !== "undefined" && console && typeof console === "object") {

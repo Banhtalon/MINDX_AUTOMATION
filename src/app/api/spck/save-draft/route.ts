@@ -359,6 +359,7 @@ export async function POST(req: Request) {
       folderChanged && !keepExistingLinksOnFolderChange
         ? [
             ...parseStringArraySafe(existingSessionDraft?.youtubeUrlsJson),
+            ...parseStringArraySafe(fallbackResourceSource?.youtubeUrlsJson),
             ...(existingMatchesPrevFolder
               ? parseStringArraySafe(existing?.youtubeUrlsJson)
               : []),
@@ -371,6 +372,7 @@ export async function POST(req: Request) {
       folderChanged && !keepExistingLinksOnFolderChange
         ? [
             ...parseRelatedLinksSafe(existingSessionDraft?.relatedLinksJson),
+            ...parseRelatedLinksSafe(fallbackResourceSource?.relatedLinksJson),
             ...(existingMatchesPrevFolder
               ? parseRelatedLinksSafe(existing?.relatedLinksJson)
               : []),
@@ -904,8 +906,13 @@ export async function POST(req: Request) {
                  relatedLinksJson = '[]',
                  isConfirmedByTeacher = 0,
                  draftVersion = COALESCE(draftVersion, 1) + 1,
-                 draftStatus = CASE WHEN draftStatus = 'APPROVED' THEN 'WAITING_APPROVAL' ELSE draftStatus END,
+                 draftStatus = CASE
+                   WHEN draftStatus IN ('APPROVED', 'VERIFIED', 'SAVING', 'PENDING_VERIFICATION') THEN 'WAITING_APPROVAL'
+                   ELSE draftStatus
+                 END,
                  approvedContentHash = '',
+                 approvedSnapshotJson = '{}',
+                 approvedAt = NULL,
                  updatedAt = CURRENT_TIMESTAMP
              WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
           ).run(classId, duplicateBindingToReassign, sessionNumber);

@@ -1582,7 +1582,22 @@ async function run(): Promise<void> {
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({
                   operationName: 'UpdateStudentWork',
-                  variables: { title, comment, thumbUrl, screenshots, attachments, relativeUrls },
+                  variables: {
+                    title,
+                    comment,
+                    thumbUrl,
+                    screenshots,
+                    attachments,
+                    relativeUrls,
+                    payload: {
+                      id: 'LMS_WORK_LINH_13',
+                      payload: {
+                        classId: 'VT-JSB18',
+                        classSessionNumber: 13,
+                        studentId: 'JSB_LINH',
+                      },
+                    },
+                  },
                 }),
               });
             };

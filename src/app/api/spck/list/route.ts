@@ -186,7 +186,7 @@ export async function GET(req: Request) {
       ? buildEnrichedClassSpckRecords(targetClassId, activeSessionNumber)
       : [];
     const defaultFolderPath = targetClassId
-      ? resolveDefaultSpckClassFolder(targetClassId, { createIfMissing: true })
+      ? resolveDefaultSpckClassFolder(targetClassId, { createIfMissing: false })
       : "";
     const quickTags = getQuickTags();
     const selectedClassMeta = buildSelectedClassMeta(

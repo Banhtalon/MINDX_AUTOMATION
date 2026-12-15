@@ -24,6 +24,7 @@ import {
   DemoSheetOwnershipReadError,
   extractDemoTemplateRubricStructure,
   generateDemoSheetAiPreScoresForClass,
+  hasClassRosterDrifted,
   hasStudentOwnershipDrifted,
   isDemoSheetOwnershipDriftError,
   isDemoSheetOwnershipReadError,
@@ -82,6 +83,73 @@ export const COURSE_DEMO_TITLE_MAP: Record<string, string> = {
 };
 
 export const DEMO_EXEMPT_COURSES = new Set<string>(["PTB", "CSB"]);
+
+const MINDX_COURSE_CODE_PATTERN =
+  "SEMII|SEMIA|SEMIB|ARMI|ARMA|ARMB|PREI|PREA|PREB|PTB|PTA|PTI|PSI|JSB|JSA|JSI|CSB|CSA|CSI|ROB|GMB|GMA|GMI|SB|SA|SI|GB|GA|GI";
+
+/**
+ * Normalizes a Google Drive browser tab title into the underlying folder name (uppercased),
+ * stripping trailing ` - Google Drive` / ` | Google Drive` suffixes.
+ */
+export function extractDriveFolderNameFromPageTitle(rawTitle: string): string {
+  return String(rawTitle || "")
+    .replace(/\s*[-–—|]\s*Google\s*Drive\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+/**
+ * Matches a Google Drive folder page title against `classId` strictly on whole-token boundaries
+ * (no adjacent `[A-Z0-9_-]`), preventing prefix collisions such as `VT-C4K-CSI15` matching
+ * `VT-C4K-CSI150 - Google Drive` or `VT-C4K-CSI15-HB - Google Drive`.
+ */
+export function doesDriveFolderTitleMatchClassId(
+  rawPageTitle: string,
+  classId: string
+): boolean {
+  const normClass = String(classId || "").replace(/\s+/g, " ").trim().toUpperCase();
+  const folderName = extractDriveFolderNameFromPageTitle(rawPageTitle);
+  if (!normClass || !folderName) return false;
+  if (folderName === normClass) return true;
+  const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wholeTokenRe = new RegExp(`(?:^|[^A-Z0-9_-])${escaped}(?:$|[^A-Z0-9_-])`);
+  return wholeTokenRe.test(folderName);
+}
+
+/**
+ * Detects whether a Google Drive folder title belongs to a DIFFERENT class code (e.g.,
+ * `VT-C4K-CSI150`, `HN-C4K-CSI15`, `CSI150`, `VT-C4K-CSI15-HB` when targeting `VT-C4K-CSI15`)
+ * while allowing generic course/root parent folders (`CSI`, `2. GA`, `CODING - SPCK`, empty).
+ */
+export function detectForeignClassCodeInDriveFolderTitle(
+  rawPageTitle: string,
+  classId: string
+): string | null {
+  const normClass = String(classId || "").replace(/\s+/g, " ").trim().toUpperCase();
+  const folderName = extractDriveFolderNameFromPageTitle(rawPageTitle);
+  if (!normClass || !folderName) return null;
+  if (doesDriveFolderTitleMatchClassId(rawPageTitle, normClass)) return null;
+
+  const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const extendedTokenRe = new RegExp(
+    `(?:^|[^A-Z0-9_-])([A-Z0-9_-]*${escaped}[A-Z0-9_-]+|[A-Z0-9_-]+${escaped}[A-Z0-9_-]*)(?:$|[^A-Z0-9_-])`
+  );
+  const extMatch = folderName.match(extendedTokenRe);
+  if (extMatch && extMatch[1]) {
+    return extMatch[1];
+  }
+
+  const classTokenRe = new RegExp(
+    `(?:^|[^A-Z0-9_-])((?:[A-Z0-9]{2,6}-){0,2}(?:${MINDX_COURSE_CODE_PATTERN})\\d+[A-Z0-9-]*)(?:$|[^A-Z0-9_-])`
+  );
+  const classMatch = folderName.match(classTokenRe);
+  if (classMatch && classMatch[1] && classMatch[1] !== normClass) {
+    return classMatch[1];
+  }
+
+  return null;
+}
 
 /**
  * PTB & CSB are exempt from the final Demo / SPCK session per MindX LHP curriculum.
@@ -2193,7 +2261,10 @@ async function moveDriveItemToTrash(
   page: Page,
   driveBaseUrl: string,
   classDriveFolderId: string,
-  itemId: string
+  itemId: string,
+  options?: {
+    assertBeforeTrash?: () => Promise<void>;
+  }
 ): Promise<boolean> {
   if (!itemId) return true;
   if (!isExactDriveFolderUrl(page.url(), classDriveFolderId)) {
@@ -2220,11 +2291,24 @@ async function moveDriveItemToTrash(
     )
     .first();
   if (await trashItem.isVisible().catch(() => false)) {
+    // F08: Re-verify ownership right before clicking Move to trash so drift during row selection/menu opening
+    // aborts cleanly BEFORE trashing the pre-existing sheet.
+    if (options?.assertBeforeTrash) {
+      try {
+        await options.assertBeforeTrash();
+      } catch (err) {
+        await page.keyboard?.press?.("Escape").catch(() => {});
+        throw err;
+      }
+    }
     await trashItem.click().catch(() => {});
   } else {
-    await page.keyboard.press("Escape").catch(() => {});
+    await page.keyboard?.press?.("Escape").catch(() => {});
     await row.click().catch(() => {});
-    await page.keyboard.press("Delete").catch(() => {});
+    if (options?.assertBeforeTrash) {
+      await options.assertBeforeTrash();
+    }
+    await page.keyboard?.press?.("Delete").catch(() => {});
   }
 
   await confirmDriveTrashDialogIfPresent(page);
@@ -3023,11 +3107,13 @@ export async function createAndUploadClassDemoSheetToDrive(
   let aiTopLevelFailed = false;
   let aiTopLevelErrorSummary = "";
 
-  const assertNoDemoOwnershipDriftBeforeExport = async (
-    result: NonNullable<typeof aiAnnotationsResult>
-  ): Promise<void> => {
-    const driftedIds = new Set<string>(result.ownershipDriftStudentIds || []);
-    if (result.initialOwnershipSnapshot) {
+  const assertNoDemoOwnershipDriftBeforeExport = async (params: {
+    initialOwnershipSnapshot: DemoClassOwnershipSnapshot;
+    ownershipDriftStudentIds?: string[];
+  }): Promise<void> => {
+    const driftedIds = new Set<string>(params.ownershipDriftStudentIds || []);
+    const rosterDriftDetails: string[] = [];
+    if (params.initialOwnershipSnapshot) {
       let preExportSnapshot: DemoClassOwnershipSnapshot;
       try {
         preExportSnapshot = await loadDemoOwnershipSnapshot({
@@ -3057,15 +3143,77 @@ export async function createAndUploadClassDemoSheetToDrive(
         if (
           hasStudentOwnershipDrifted(
             tab.studentId,
-            result.initialOwnershipSnapshot,
+            params.initialOwnershipSnapshot,
             preExportSnapshot
           )
         ) {
           driftedIds.add(tab.studentId);
         }
       }
+
+      // F14: Detect class roster drift (student added/removed/renamed/active-status toggled)
+      const freshTabs = mapStudentRowsToDemoTabs(
+        preExportSnapshot.allClassDbStudents,
+        preExportSnapshot.dbRows
+      );
+      const initialTabKey = JSON.stringify(
+        studentTabs
+          .map((t) => [t.studentId, String(t.fullName || "").replace(/\s+/g, " ").trim()])
+          .sort((a, b) => a[0].localeCompare(b[0], "en"))
+      );
+      const freshTabKey = JSON.stringify(
+        freshTabs
+          .map((t) => [t.studentId, String(t.fullName || "").replace(/\s+/g, " ").trim()])
+          .sort((a, b) => a[0].localeCompare(b[0], "en"))
+      );
+      if (
+        hasClassRosterDrifted(params.initialOwnershipSnapshot, preExportSnapshot) ||
+        initialTabKey !== freshTabKey
+      ) {
+        const initById = new Map(
+          params.initialOwnershipSnapshot.allClassDbStudents.map((s) => [s.studentId, s])
+        );
+        const freshById = new Map(
+          preExportSnapshot.allClassDbStudents.map((s) => [s.studentId, s])
+        );
+        const allIds = new Set<string>([
+          ...Array.from(initById.keys()),
+          ...Array.from(freshById.keys()),
+          ...studentTabs.map((t) => t.studentId),
+          ...freshTabs.map((t) => t.studentId),
+        ]);
+        for (const sid of allIds) {
+          const prev = initById.get(sid);
+          const next = freshById.get(sid);
+          const prevTab = studentTabs.find((t) => t.studentId === sid);
+          const nextTab = freshTabs.find((t) => t.studentId === sid);
+          if (!prev && next) {
+            driftedIds.add(sid);
+            rosterDriftDetails.push(`+${next.fullName} (${sid})`);
+          } else if (prev && !next) {
+            driftedIds.add(sid);
+            rosterDriftDetails.push(`-${prev.fullName} (${sid})`);
+          } else if (
+            prev &&
+            next &&
+            (String(prev.fullName || "").replace(/\s+/g, " ").trim() !==
+              String(next.fullName || "").replace(/\s+/g, " ").trim() ||
+              Number(prev.isActive ?? 1) !== Number(next.isActive ?? 1))
+          ) {
+            driftedIds.add(sid);
+            rosterDriftDetails.push(`~${next.fullName} (${sid})`);
+          } else if (Boolean(prevTab) !== Boolean(nextTab)) {
+            driftedIds.add(sid);
+            const label = nextTab?.fullName || prevTab?.fullName || sid;
+            rosterDriftDetails.push(`${nextTab ? "+" : "-"}${label} (${sid})`);
+          }
+        }
+        if (rosterDriftDetails.length === 0) {
+          rosterDriftDetails.push("danh sách học viên lớp đã thay đổi");
+        }
+      }
     }
-    if (driftedIds.size > 0) {
+    if (driftedIds.size > 0 || rosterDriftDetails.length > 0) {
       const driftedList = Array.from(driftedIds);
       const driftedNames = driftedList
         .map((id) => {
@@ -3073,8 +3221,14 @@ export async function createAndUploadClassDemoSheetToDrive(
           return matchedTab ? `${matchedTab.fullName} (${id})` : id;
         })
         .join(", ");
+      const rosterSummary =
+        rosterDriftDetails.length > 0
+          ? ` Danh sách lớp thay đổi: ${rosterDriftDetails.join(", ")}.`
+          : "";
       const driftErr = new DemoSheetOwnershipDriftError(
-        `[Ownership Drift] Phân công thư mục hoặc dữ liệu SPCK của ${driftedNames} đã thay đổi trong lúc chấm nháp Demo. Đã dừng tạo Google Trang tính để tránh ghi nhầm điểm — vui lòng tải lại danh sách và chạy lại.`,
+        `[Ownership Drift] Phân công thư mục, tệp dự án hoặc dữ liệu SPCK của ${
+          driftedNames || normalizedClassId
+        } đã thay đổi trong lúc tạo/chấm nháp Demo.${rosterSummary} Đã dừng công bố Google Trang tính để tránh ghi nhầm điểm hoặc thiếu học viên — vui lòng tải lại danh sách và chạy lại.`,
         driftedList
       );
       try {
@@ -3201,12 +3355,27 @@ export async function createAndUploadClassDemoSheetToDrive(
           });
         }
 
-        // Checkpoint 4 (P1-4 / F03): Final ownership verification helper re-used immediately BEFORE
-        // building workbook, before creating a Drive folder, before primary/fallback Drive writes,
-        // and after Drive creation before publishing SUCCESS.
+        let fallbackBaselineOwnershipSnapshot: DemoClassOwnershipSnapshot | null = null;
+        if (!aiAnnotationsResult?.initialOwnershipSnapshot) {
+          fallbackBaselineOwnershipSnapshot = await loadDemoOwnershipSnapshot({
+            classId: normalizedClassId,
+            studentTabs,
+            localClassFolderPath: options.localClassFolderPath,
+            checkAborted: checkDemoSheetAborted,
+            retryOptions: options._testRetryOptions,
+          });
+        }
+
+        // Checkpoint 4 (P1-4 / F03 / F14): Final ownership, file-content, and roster verification
+        // helper re-used immediately BEFORE building workbook, before creating a Drive folder,
+        // before primary/fallback Drive writes, before trashing pre-existing sheets, and before SUCCESS.
         const assertNoDemoOwnershipDriftNow = async (): Promise<void> => {
-          if (shouldRunAiPreScore && aiAnnotationsResult) {
+          if (aiAnnotationsResult?.initialOwnershipSnapshot) {
             await assertNoDemoOwnershipDriftBeforeExport(aiAnnotationsResult);
+          } else if (fallbackBaselineOwnershipSnapshot) {
+            await assertNoDemoOwnershipDriftBeforeExport({
+              initialOwnershipSnapshot: fallbackBaselineOwnershipSnapshot,
+            });
           }
         };
 
@@ -3283,10 +3452,24 @@ export async function createAndUploadClassDemoSheetToDrive(
           i.name.replace(/\s+/g, " ").trim().toUpperCase() === normalizedClassId;
 
         await ensureDriveFolderReady(page, driveBaseUrl, courseParentFolderId);
-        const currentFolderTitle = (await page.title().catch(() => "")).toUpperCase();
-        if (currentFolderTitle.includes(normalizedClassId)) {
+        const rawFolderTitle = await page.title().catch(() => "");
+        if (doesDriveFolderTitleMatchClassId(rawFolderTitle, normalizedClassId)) {
           classDriveFolderId = courseParentFolderId;
         } else {
+          // F09: Reject immediately if the opened Drive folder belongs to a DIFFERENT class code
+          // (e.g., `VT-C4K-CSI150 - Google Drive` or `HN-C4K-CSI15 - Google Drive` when targeting
+          // `VT-C4K-CSI15`) — NEVER publish into or nest a subfolder inside another class's folder!
+          const foreignClassCode = detectForeignClassCodeInDriveFolderTitle(
+            rawFolderTitle,
+            normalizedClassId
+          );
+          if (foreignClassCode) {
+            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(rawFolderTitle);
+            throw new Error(
+              `[Wrong Class Drive Folder] Thư mục Google Drive hiện tại ('${cleanFolderTitle}') thuộc lớp khác ('${foreignClassCode}'), không khớp với lớp '${normalizedClassId}'. Đã dừng để tránh tạo/xóa nhầm bảng Demo ở lớp khác.`
+            );
+          }
+
           const courseItems = await listDriveFilesInFolder(page, courseParentFolderId);
           const matchingClassFolders = courseItems.filter(matchesClassFolder);
           if (matchingClassFolders.length === 1) {
@@ -3296,7 +3479,7 @@ export async function createAndUploadClassDemoSheetToDrive(
               studentTabs.map((s) => s.fullName.replace(/\s+/g, " ").trim().toLowerCase())
             );
             let bestScore = -1;
-            let bestFolderId = matchingClassFolders[0].id;
+            let bestFolderIds: string[] = [];
             for (const cand of matchingClassFolders) {
               assertDemoSheetNotStopped();
               await ensureDriveFolderReady(page, driveBaseUrl, cand.id);
@@ -3309,10 +3492,19 @@ export async function createAndUploadClassDemoSheetToDrive(
               const score = matchedStudents * 1000 + children.length;
               if (score > bestScore) {
                 bestScore = score;
-                bestFolderId = cand.id;
+                bestFolderIds = [cand.id];
+              } else if (score === bestScore) {
+                bestFolderIds.push(cand.id);
               }
             }
-            classDriveFolderId = bestFolderId;
+            if (bestFolderIds.length !== 1) {
+              throw new Error(
+                `[Ambiguous Class Drive Folder] Phát hiện ${matchingClassFolders.length} thư mục trùng tên '${normalizedClassId}' trên Google Drive (${matchingClassFolders
+                  .map((c) => `${c.name} [${c.id}]`)
+                  .join(", ")}) không thể phân biệt duy nhất. Vui lòng dán trực tiếp link thư mục lớp đúng hoặc gộp thư mục trùng.`
+              );
+            }
+            classDriveFolderId = bestFolderIds[0];
           }
         }
 
@@ -3523,23 +3715,55 @@ export async function createAndUploadClassDemoSheetToDrive(
           );
         }
 
+        // F08: Track ONLY pre-existing superseded Demo sheets so we NEVER leave the Drive folder
+        // with 0 active Demo sheets if ownership/data drifts after the last pre-existing sheet
+        // has already been moved to Trash (`after-trash`).
+        const remainingPreExistingDemoSheetIds = new Set<string>();
+        let trashedPreExistingDemoSheetCount = 0;
+
         const assertNoDemoDriftBeforeFinalize = async (): Promise<void> => {
           try {
             await assertNoDemoOwnershipDriftNow();
           } catch (prePublishDriftErr) {
-            if (nativeSpreadsheetId) {
+            const wouldLeaveZeroActiveDemoSheets =
+              trashedPreExistingDemoSheetCount > 0 &&
+              remainingPreExistingDemoSheetIds.size === 0;
+            if (nativeSpreadsheetId && !wouldLeaveZeroActiveDemoSheets) {
               ephemeralDriveIdsToTrash.add(nativeSpreadsheetId);
+            } else if (nativeSpreadsheetId && wouldLeaveZeroActiveDemoSheets) {
+              try {
+                jobLogRepo.add({
+                  jobId: `DEMO_SHEET_PRESERVE_NEW_${normalizedClassId}_${Date.now()}`,
+                  jobType: "SPCK_DEMO_SHEET",
+                  classId: normalizedClassId,
+                  level: "WARN",
+                  message: `Phát hiện thay đổi dữ liệu sau khi bảng Demo cũ đã chuyển vào Thùng rác — giữ nguyên bảng mới (${nativeSpreadsheetId}) trên Drive để tránh mất cả hai bản, chưa ghi nhận thành công.`,
+                });
+              } catch {
+                // Best-effort WARN log; preserve drift error
+              }
             }
             throw prePublishDriftErr;
           }
         };
 
-        // F03 / A06: Ownership gate BEFORE listing/cleaning superseded Demo sheets or logging SUCCESS!
+        // F03 / A06 / F08: Ownership gate BEFORE listing/cleaning superseded Demo sheets or logging SUCCESS!
         await assertNoDemoDriftBeforeFinalize();
 
-        // Clean up superseded Demo sheets / legacy .xlsx / staging items on Drive AFTER verification
+        // Clean up ONLY ephemeral items created by this run OR pre-existing superseded Demo sheets /
+        // pre-existing own-class staging files present BEFORE this run started (F08 `unrelated`).
         const legacyXlsxLower = `${sheetTitle}.xlsx`.toLowerCase();
+        const ownClassStagingPrefix = `_staging_gsheet_${normalizedClassId.toLowerCase()}_`;
         const currentItems = await listDriveFilesInFolder(page, classDriveFolderId);
+
+        for (const item of currentItems) {
+          if (item.id === nativeSpreadsheetId || item.isFolder) continue;
+          if (!preExistingIds.has(item.id) || ephemeralDriveIdsToTrash.has(item.id)) continue;
+          const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
+          if (lower === legacyXlsxLower || lower === targetLower) {
+            remainingPreExistingDemoSheetIds.add(item.id);
+          }
+        }
 
         // A06: Re-verify ownership AFTER listing Drive items and BEFORE entering the cleanup loop!
         await assertNoDemoDriftBeforeFinalize();
@@ -3548,13 +3772,18 @@ export async function createAndUploadClassDemoSheetToDrive(
           if (item.id === nativeSpreadsheetId || item.isFolder) continue;
           const lower = item.name.replace(/\s+/g, " ").trim().toLowerCase();
           const isEphemeralItem = ephemeralDriveIdsToTrash.has(item.id);
+          const isPreExistingItem = preExistingIds.has(item.id);
+          const isPreExistingSupersededDemo =
+            isPreExistingItem && (lower === legacyXlsxLower || lower === targetLower);
+          const isOwnClassPreExistingStaging =
+            isPreExistingItem && lower.startsWith(ownClassStagingPrefix);
           if (
             isEphemeralItem ||
-            lower === legacyXlsxLower ||
-            lower === targetLower ||
-            lower.startsWith("_staging_gsheet_")
+            isPreExistingSupersededDemo ||
+            isOwnClassPreExistingStaging
           ) {
-            // A06: Re-verify ownership BEFORE EVERY trash call targeting a pre-existing superseded item!
+            // A06 / F08: Re-verify ownership BEFORE EVERY trash call targeting a pre-existing item,
+            // AND inside moveDriveItemToTrash right before clicking Move to trash / pressing Delete!
             if (!isEphemeralItem) {
               await assertNoDemoDriftBeforeFinalize();
             }
@@ -3562,13 +3791,21 @@ export async function createAndUploadClassDemoSheetToDrive(
               page,
               driveBaseUrl,
               classDriveFolderId,
-              item.id
+              item.id,
+              isEphemeralItem
+                ? undefined
+                : { assertBeforeTrash: assertNoDemoDriftBeforeFinalize }
             );
-            if (ok) ephemeralDriveIdsToTrash.delete(item.id);
+            if (ok) {
+              ephemeralDriveIdsToTrash.delete(item.id);
+              if (remainingPreExistingDemoSheetIds.delete(item.id)) {
+                trashedPreExistingDemoSheetCount += 1;
+              }
+            }
           }
         }
 
-        // A06: Re-verify ownership BEFORE deleting any legacy local .xlsx or writing SUCCESS log!
+        // A06 / F08: Re-verify ownership BEFORE deleting any legacy local .xlsx or writing SUCCESS log!
         await assertNoDemoDriftBeforeFinalize();
 
         // Clean up any legacy local <sheetTitle>.xlsx left by older versions in the class folder

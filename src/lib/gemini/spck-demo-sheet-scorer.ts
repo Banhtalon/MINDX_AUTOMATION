@@ -9,6 +9,7 @@
  *   3. Generate concise Column G evidence notes and 2–3 practical, project-specific BGK Q&A questions.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import AdmZip from "adm-zip";
@@ -1378,6 +1379,168 @@ export interface DemoClassOwnershipSnapshot {
   allClassSubdirKeys: Set<string>;
   validatedAssignedDirByStudent: Map<string, { safePath: string; key: string } | null>;
   signatureByStudentId: Map<string, string>;
+  classRosterSignature: string;
+}
+
+const MAX_FULL_EVIDENCE_HASH_BYTES = 20 * 1024 * 1024;
+
+function hashSingleDemoEvidenceFileSafe(rawFilePath: string): string {
+  const trimmed = String(rawFilePath || "").trim();
+  if (!trimmed) return "EMPTY";
+  try {
+    const safePath = assertPathAllowed(path.resolve(trimmed));
+    const lstat = fs.lstatSync(safePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      return "NON_FILE";
+    }
+    const realPath = fs.realpathSync(safePath);
+    assertPathAllowed(realPath);
+    if (lstat.size <= MAX_FULL_EVIDENCE_HASH_BYTES) {
+      const sha256 = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(realPath))
+        .digest("hex");
+      return `sha256:${lstat.size}:${sha256}`;
+    }
+    const sliceSize = 64 * 1024;
+    const hasher = crypto.createHash("sha256");
+    hasher.update(`${lstat.size}:${Math.trunc(lstat.mtimeMs)}:`);
+    const fd = fs.openSync(realPath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(sliceSize);
+      for (const offset of [
+        0,
+        Math.max(0, Math.floor((lstat.size - sliceSize) / 2)),
+        Math.max(0, lstat.size - sliceSize),
+      ]) {
+        const bytesRead = fs.readSync(fd, buf, 0, sliceSize, offset);
+        if (bytesRead > 0) {
+          hasher.update(buf.subarray(0, bytesRead));
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return `sampled:${lstat.size}:${hasher.digest("hex")}`;
+  } catch (err: any) {
+    return `ERR:${String(err?.code || "READ_FAILED")}`;
+  }
+}
+
+function computeStudentEvidenceContentDigest(params: {
+  studentId: string;
+  assignedFolderPath: string | null;
+  validatedAssignedDir: { safePath: string; key: string } | null;
+  dbRec?: ReturnType<typeof spckUploadRepo.findByClass>[number];
+  contestedFolderKeys: Set<string>;
+  validatedAssignedDirByStudent: Map<string, { safePath: string; key: string } | null>;
+  folderKeyOwners: Array<{ studentId: string; key: string }>;
+  allClassSubdirKeys: Set<string>;
+}): string {
+  const {
+    studentId,
+    assignedFolderPath,
+    validatedAssignedDir,
+    dbRec,
+    contestedFolderKeys,
+    validatedAssignedDirByStudent,
+    folderKeyOwners,
+    allClassSubdirKeys,
+  } = params;
+
+  const forbiddenDirKeys = new Set<string>(contestedFolderKeys);
+  for (const [otherStuId, otherDir] of validatedAssignedDirByStudent.entries()) {
+    if (otherStuId !== studentId && otherDir) {
+      forbiddenDirKeys.add(otherDir.key);
+    }
+  }
+  for (const owner of folderKeyOwners) {
+    if (owner.studentId !== studentId) {
+      forbiddenDirKeys.add(owner.key);
+    }
+  }
+  for (const subdirKey of allClassSubdirKeys) {
+    forbiddenDirKeys.add(subdirKey);
+  }
+  if (validatedAssignedDir && !contestedFolderKeys.has(validatedAssignedDir.key)) {
+    forbiddenDirKeys.delete(validatedAssignedDir.key);
+  }
+
+  const walkExcludedDirKeys = buildNonAncestorForbiddenDirKeys(
+    validatedAssignedDir?.key || null,
+    forbiddenDirKeys
+  );
+  const folderScan = assignedFolderPath
+    ? walkStudentFilesSafe(assignedFolderPath, 3, walkExcludedDirKeys)
+    : { codeAndDocFiles: [], imageFiles: [], videoFiles: [] };
+
+  const { trustedDbRec } = resolveTrustedDemoStudentDbContext({
+    dbRec,
+    assignedFolderPath,
+    contestedFolderKeys,
+  });
+
+  const candidateByKey = new Map<string, string>();
+  const registerCandidate = (rawPath: string) => {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed || /default-spck-thumbnail\.png$/i.test(trimmed)) return;
+    let normKey: string;
+    try {
+      const resolved = path.resolve(trimmed);
+      normKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    } catch {
+      normKey = trimmed;
+    }
+    if (!candidateByKey.has(normKey)) {
+      candidateByKey.set(normKey, trimmed);
+    }
+  };
+
+  for (const p of folderScan.codeAndDocFiles) registerCandidate(p);
+  for (const p of folderScan.imageFiles) registerCandidate(p);
+
+  if (trustedDbRec) {
+    const collectJsonPaths = (rawJson?: string | null) => {
+      try {
+        const parsed = JSON.parse(rawJson || "[]");
+        if (!Array.isArray(parsed)) return;
+        for (const item of parsed) {
+          if (
+            typeof item === "string" &&
+            isDemoDbFileAllowedForStudent({
+              filePath: item,
+              validatedAssignedDir,
+              forbiddenDirKeys,
+            })
+          ) {
+            registerCandidate(item);
+          }
+        }
+      } catch {
+        // Ignore malformed JSON array
+      }
+    };
+    collectJsonPaths(trustedDbRec.attachmentsJson);
+    collectJsonPaths(trustedDbRec.screenshotsJson);
+    if (
+      trustedDbRec.thumbnailPath?.trim() &&
+      isDemoDbFileAllowedForStudent({
+        filePath: trustedDbRec.thumbnailPath,
+        validatedAssignedDir,
+        forbiddenDirKeys,
+      })
+    ) {
+      registerCandidate(trustedDbRec.thumbnailPath);
+    }
+  }
+
+  if (candidateByKey.size === 0) return "";
+
+  const entries = Array.from(candidateByKey.entries())
+    .sort((a, b) => a[0].localeCompare(b[0], "en"))
+    .map(([key, filePath]) => `${key}=>${hashSingleDemoEvidenceFileSafe(filePath)}`);
+
+  return crypto.createHash("sha256").update(entries.join("\n")).digest("hex");
 }
 
 export async function loadDemoOwnershipSnapshot(params: {
@@ -1478,13 +1641,32 @@ export async function loadDemoOwnershipSnapshot(params: {
     list.push(row);
   }
 
+  const rosterEntries = allClassDbStudents
+    .map((s) => [
+      String(s.studentId || "").trim(),
+      String(s.fullName || "").replace(/\s+/g, " ").trim(),
+      Number(s.isActive ?? 1),
+    ])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0]), "en"));
+  const rosterStudentIds = new Set(rosterEntries.map((e) => String(e[0])));
+  const extraSpckStudentIds = dbRows
+    .map((r) => String(r.studentId || "").trim())
+    .filter((id) => id && !rosterStudentIds.has(id))
+    .sort((a, b) => a.localeCompare(b, "en"));
+  const classRosterSignature = JSON.stringify({
+    students: rosterEntries,
+    extraSpckStudentIds,
+  });
+
   const signatureByStudentId = new Map<string, string>();
   const allTargetStudentIds = new Set<string>();
   for (const stu of params.studentTabs) {
     if (stu?.studentId) allTargetStudentIds.add(stu.studentId);
   }
   for (const stuId of allTargetStudentIds) {
-    const assignedKey = validatedAssignedDirByStudent.get(stuId)?.key || "";
+    const validatedAssignedDir = validatedAssignedDirByStudent.get(stuId) ?? null;
+    const assignedKey = validatedAssignedDir?.key || "";
+    const assignedFolderPath = studentFolderMap.get(stuId) ?? null;
     const dbRec = dbByStudentId.get(stuId);
     const dbFolderValidated = resolveValidatedLocalDirectory(dbRec?.localFolderPath);
     const dbFolderSig = dbFolderValidated?.key || String(dbRec?.localFolderPath || "").trim();
@@ -1511,12 +1693,23 @@ export async function loadDemoOwnershipSnapshot(params: {
           )
         ).sort()
       : [];
+    const evidenceContentDigest = computeStudentEvidenceContentDigest({
+      studentId: stuId,
+      assignedFolderPath,
+      validatedAssignedDir,
+      dbRec,
+      contestedFolderKeys,
+      validatedAssignedDirByStudent,
+      folderKeyOwners,
+      allClassSubdirKeys,
+    });
     const sigPayload = {
       assignedKey,
       isContested: Boolean(assignedKey && contestedFolderKeys.has(assignedKey)),
       dbFolderSig,
       dbConfirmed: Number(dbRec?.isConfirmedByTeacher || 0),
       dbDraftSeq: Number(dbRec?.draftSeq || 0),
+      dbProjectTitle: String(dbRec?.projectTitle || ""),
       dbThumb: String(dbRec?.thumbnailPath || ""),
       dbAttachments: String(dbRec?.attachmentsJson || "[]"),
       dbScreenshots: String(dbRec?.screenshotsJson || "[]"),
@@ -1524,6 +1717,7 @@ export async function loadDemoOwnershipSnapshot(params: {
       dbLinks: String(dbRec?.relatedLinksJson || "[]"),
       stuSessions,
       otherOverlapOwners,
+      evidenceContentDigest,
     };
     signatureByStudentId.set(stuId, JSON.stringify(sigPayload));
   }
@@ -1539,7 +1733,18 @@ export async function loadDemoOwnershipSnapshot(params: {
     allClassSubdirKeys,
     validatedAssignedDirByStudent,
     signatureByStudentId,
+    classRosterSignature,
   };
+}
+
+export function hasClassRosterDrifted(
+  expectedSnapshot: DemoClassOwnershipSnapshot,
+  freshSnapshot: DemoClassOwnershipSnapshot
+): boolean {
+  return (
+    String(expectedSnapshot.classRosterSignature || "") !==
+    String(freshSnapshot.classRosterSignature || "")
+  );
 }
 
 export function hasStudentOwnershipDrifted(

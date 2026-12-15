@@ -28,7 +28,7 @@ export function verifyContentIntegrity(content: string, expectedHash?: string | 
   return calculateSha256(content) === expectedHash;
 }
 
-function runImmediateTransaction<T>(db: Database.Database, fn: () => T): T {
+export function runImmediateTransaction<T>(db: Database.Database, fn: () => T): T {
   if (typeof (db as any).transaction !== "function") {
     return fn();
   }
@@ -4208,9 +4208,16 @@ export const spckUploadRepo = {
             computeSpckContentHash(sessRow) === expectedContentHash)
       );
 
+    const sharedTargetsDifferentSession = Boolean(
+      slot &&
+        current?.approvedSessionNumber &&
+        Number(current.approvedSessionNumber) !== slot
+    );
+
     const isLegacyCurrentValid =
       Boolean(
         current &&
+          !sharedTargetsDifferentSession &&
           (current.status === "APPROVED" ||
             current.status === "SAVING" ||
             current.status === "PENDING_VERIFICATION" ||
@@ -4277,7 +4284,10 @@ export const spckUploadRepo = {
       );
     }
 
-    if (isLegacyCurrentValid || !slot || current.approvedSessionNumber === slot) {
+    if (
+      !sharedTargetsDifferentSession &&
+      (isLegacyCurrentValid || !slot || Number(current.approvedSessionNumber) === slot)
+    ) {
       return db
         .prepare(`
           UPDATE spck_uploads
@@ -4333,8 +4343,15 @@ export const spckUploadRepo = {
           computeSpckContentHash(sessRow) === expectedContentHash)
     );
 
+    const sharedTargetsDifferentSession = Boolean(
+      slot &&
+        current?.approvedSessionNumber &&
+        Number(current.approvedSessionNumber) !== slot
+    );
+
     const isLegacyCurrentValid = Boolean(
       current &&
+        !sharedTargetsDifferentSession &&
         (current.status === "APPROVED" ||
           current.status === "SAVING" ||
           current.status === "PENDING_VERIFICATION" ||
@@ -4391,7 +4408,10 @@ export const spckUploadRepo = {
       );
     }
 
-    if (isLegacyCurrentValid || !slot || current.approvedSessionNumber === slot) {
+    if (
+      !sharedTargetsDifferentSession &&
+      (isLegacyCurrentValid || !slot || Number(current.approvedSessionNumber) === slot)
+    ) {
       return db
         .prepare(`
           UPDATE spck_uploads
@@ -4434,7 +4454,14 @@ export const spckUploadRepo = {
     const isSessionMatch = Boolean(
       slot && sessRow && sessRow.approvedContentHash === attemptedContentHash
     );
-    const isCurrentMatch = Boolean(current && current.contentHash === attemptedContentHash);
+    const sharedTargetsDifferentSession = Boolean(
+      slot &&
+        current?.approvedSessionNumber &&
+        Number(current.approvedSessionNumber) !== slot
+    );
+    const isCurrentMatch = Boolean(
+      current && !sharedTargetsDifferentSession && current.contentHash === attemptedContentHash
+    );
 
     if (!current || (!isSessionMatch && !isCurrentMatch)) {
       return { changes: 0, lastInsertRowid: 0 };
@@ -4477,7 +4504,10 @@ export const spckUploadRepo = {
       );
     }
 
-    if (isCurrentMatch || !slot || current.approvedSessionNumber === slot) {
+    if (
+      !sharedTargetsDifferentSession &&
+      (isCurrentMatch || !slot || Number(current.approvedSessionNumber) === slot)
+    ) {
       return db
         .prepare(`
           UPDATE spck_uploads
@@ -5106,13 +5136,16 @@ export const spckSessionRepo = {
     return map;
   },
 
-  getOrInitSessionDraft(
+  peekOrBuildSessionDraftReadOnly(
     classId: string,
     studentId: string,
     rawSessionNumber: unknown,
     fallbackStudentName?: string | null
   ): SpckSessionSubmissionRecord {
-    const stageInfo = getSpckStageInfo(rawSessionNumber, "spckSessionRepo.getOrInitSessionDraft");
+    const stageInfo = getSpckStageInfo(
+      rawSessionNumber,
+      "spckSessionRepo.peekOrBuildSessionDraftReadOnly"
+    );
     const existing = this.findOne(classId, studentId, stageInfo.sessionNumber);
     if (existing) {
       return existing;
@@ -5224,6 +5257,60 @@ export const spckSessionRepo = {
       }
     }
 
+    return {
+      classId,
+      studentId,
+      sessionNumber: stageInfo.sessionNumber,
+      stageNumber: stageInfo.stageNumber,
+      localFolderPath: folderPath,
+      isConfirmedByTeacher: isConfirmed,
+      projectTitle: formattedTitle,
+      thumbnailPath: thumbPath,
+      screenshotsJson: screensJson,
+      attachmentsJson: attachJson,
+      youtubeUrlsJson: ytJson,
+      relatedLinksJson: linksJson,
+      teacherComment: initialComment,
+      teacherNote: "",
+      quickTagsJson: inheritedQuickTagsJson,
+      draftVersion: 1,
+      isDraftInitialized: 1,
+      draftStatus: initialComment ? "WAITING_APPROVAL" : "DRAFT",
+      approvedContentHash: "",
+      approvedSnapshotJson: "{}",
+      approvedAt: null,
+      lastAttemptStatus: null,
+      lastAttemptHash: "",
+      lastAttemptAt: null,
+      lastErrorMessage: null,
+      lastVerifiedHash: "",
+      lastVerifiedAt: null,
+      lastVerifiedLmsWorkId: null,
+      lastVerifiedSnapshotJson: "{}",
+      missingLegacySnapshot: 0,
+    };
+  },
+
+  getOrInitSessionDraft(
+    classId: string,
+    studentId: string,
+    rawSessionNumber: unknown,
+    fallbackStudentName?: string | null
+  ): SpckSessionSubmissionRecord {
+    const stageInfo = getSpckStageInfo(rawSessionNumber, "spckSessionRepo.getOrInitSessionDraft");
+    const existing = this.findOne(classId, studentId, stageInfo.sessionNumber);
+    if (existing) {
+      return existing;
+    }
+
+    const db = getDb();
+    const initialDraft = this.peekOrBuildSessionDraftReadOnly(
+      classId,
+      studentId,
+      stageInfo.sessionNumber,
+      fallbackStudentName
+    );
+
     db.prepare(
       `INSERT INTO spck_session_submissions (
         classId, studentId, sessionNumber, stageNumber, localFolderPath,
@@ -5250,17 +5337,17 @@ export const spckSessionRepo = {
       studentId,
       stageInfo.sessionNumber,
       stageInfo.stageNumber,
-      folderPath,
-      isConfirmed,
-      formattedTitle,
-      thumbPath,
-      screensJson,
-      attachJson,
-      ytJson,
-      linksJson,
-      initialComment,
-      inheritedQuickTagsJson,
-      initialComment ? "WAITING_APPROVAL" : "DRAFT"
+      initialDraft.localFolderPath,
+      initialDraft.isConfirmedByTeacher,
+      initialDraft.projectTitle,
+      initialDraft.thumbnailPath,
+      initialDraft.screenshotsJson,
+      initialDraft.attachmentsJson,
+      initialDraft.youtubeUrlsJson,
+      initialDraft.relatedLinksJson,
+      initialDraft.teacherComment,
+      initialDraft.quickTagsJson,
+      initialDraft.draftStatus
     );
 
     return this.findOne(classId, studentId, stageInfo.sessionNumber)!;
@@ -5603,12 +5690,17 @@ export const spckSessionRepo = {
         current.approvedContentHash !== candidateHash &&
         current.approvedContentHash !== candidateLegacyHash;
       const verifiedByteDrift =
-        (current.draftStatus === "VERIFIED" || Boolean(current.lastVerifiedAt)) &&
+        current.draftStatus === "VERIFIED" &&
         ((Boolean(current.lastVerifiedHash) &&
           current.lastVerifiedHash !== candidateHash &&
           current.lastVerifiedHash !== candidateLegacyHash) ||
           checkSpckSnapshotFileDrift(parseSpckSubmissionSnapshot(current.lastVerifiedSnapshotJson))
             .hasFileDrift);
+      const approvedByteDrift =
+        current.draftStatus === "APPROVED" &&
+        checkSpckSnapshotFileDrift(parseSpckSubmissionSnapshot(current.approvedSnapshotJson))
+          .hasFileDrift;
+      const effectiveByteDrift = verifiedByteDrift || approvedByteDrift;
       const contentChangedFromCurrent =
         normalizeSpckFolderKey(nextFolder) !== normalizeSpckFolderKey(current.localFolderPath) ||
         nextConfirmed !== current.isConfirmedByTeacher ||
@@ -5627,8 +5719,8 @@ export const spckSessionRepo = {
       let nextApprovedSnapshot = current.approvedSnapshotJson || "{}";
       let nextApprovedAt = current.approvedAt || null;
 
-      if (contentChangedFromApproved || contentChangedFromCurrent || verifiedByteDrift) {
-        if (nextApprovedHash && (contentChangedFromApproved || verifiedByteDrift)) {
+      if (contentChangedFromApproved || contentChangedFromCurrent || effectiveByteDrift) {
+        if (nextApprovedHash && (contentChangedFromApproved || effectiveByteDrift)) {
           nextDraftStatus = "WAITING_APPROVAL";
           nextApprovedHash = "";
           nextApprovedSnapshot = "{}";
@@ -5666,7 +5758,7 @@ export const spckSessionRepo = {
       const nextVersion =
         contentChangedFromCurrent ||
         contentChangedFromApproved ||
-        verifiedByteDrift ||
+        effectiveByteDrift ||
         statusDemotedFromApprovedOrVerified
           ? current.draftVersion + 1
           : current.draftVersion;
@@ -6173,22 +6265,49 @@ export const spckSessionRepo = {
     if (shared) {
       const sessionMap = parseSpckSessionResults(shared.sessionResultsJson);
       delete sessionMap[String(stageInfo.sessionNumber) as "12" | "13" | "14"];
-      db.prepare(
-        `UPDATE spck_uploads
-         SET status = 'WAITING_APPROVAL',
-             contentHash = '',
-             verifiedAt = NULL,
-             errorMessage = NULL,
-             sessionResultsJson = ?,
-             approvedSessionNumber = CASE WHEN approvedSessionNumber = ? THEN NULL ELSE approvedSessionNumber END,
-             updatedAt = datetime('now', 'localtime')
-         WHERE classId = ? AND studentId = ?`
-      ).run(
-        JSON.stringify(sessionMap),
-        stageInfo.sessionNumber,
-        classId,
-        studentId
+      const otherSlot =
+        shared.approvedSessionNumber &&
+        Number(shared.approvedSessionNumber) !== stageInfo.sessionNumber &&
+        isValidSpckSessionSlot(shared.approvedSessionNumber)
+          ? (Number(shared.approvedSessionNumber) as SpckSessionSlotNumber)
+          : undefined;
+      const otherSlotRow = otherSlot
+        ? this.findOne(classId, studentId, otherSlot)
+        : undefined;
+      const preserveOtherSessionShared = Boolean(
+        otherSlot &&
+          (shared.status === "APPROVED" ||
+            shared.status === "VERIFIED" ||
+            shared.status === "SAVING" ||
+            shared.status === "PENDING_VERIFICATION" ||
+            otherSlotRow?.draftStatus === "APPROVED" ||
+            otherSlotRow?.draftStatus === "VERIFIED")
       );
+      if (preserveOtherSessionShared) {
+        db.prepare(
+          `UPDATE spck_uploads
+           SET sessionResultsJson = ?,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = ? AND studentId = ?`
+        ).run(JSON.stringify(sessionMap), classId, studentId);
+      } else {
+        db.prepare(
+          `UPDATE spck_uploads
+           SET status = 'WAITING_APPROVAL',
+               contentHash = '',
+               verifiedAt = NULL,
+               errorMessage = NULL,
+               sessionResultsJson = ?,
+               approvedSessionNumber = CASE WHEN approvedSessionNumber = ? THEN NULL ELSE approvedSessionNumber END,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = ? AND studentId = ?`
+        ).run(
+          JSON.stringify(sessionMap),
+          stageInfo.sessionNumber,
+          classId,
+          studentId
+        );
+      }
     }
 
     // [Finding #02] Never unconditionally wipe an UNVERIFIED durable receipt without explicit deletion proof!
@@ -6337,13 +6456,14 @@ export const spckSessionRepo = {
     }
 
     const sRow = this.findOne(classId, studentId, slot);
+    const slotIsReapproved = Boolean(sRow && sRow.draftStatus === "APPROVED");
     if (
       sRow &&
+      !slotIsReapproved &&
       !sRow.lastVerifiedAt &&
       !sRow.lastVerifiedHash &&
       (sRow.draftStatus === "FAILED" ||
         sRow.lastAttemptStatus === "FAILED" ||
-        sRow.draftStatus === "APPROVED" ||
         sRow.draftStatus === "SAVING")
     ) {
       const nextDraftStatus = String(sRow.teacherComment || "").trim()
@@ -6379,7 +6499,29 @@ export const spckSessionRepo = {
       if (entryNeverVerified) {
         delete sessionMap[key];
       }
-      if (
+      const sharedRepresentsOtherProtectedSession = Boolean(
+        shared.approvedSessionNumber &&
+          Number(shared.approvedSessionNumber) !== slot &&
+          (shared.status === "APPROVED" ||
+            shared.status === "VERIFIED" ||
+            shared.status === "SAVING" ||
+            shared.status === "PENDING_VERIFICATION")
+      );
+      const sharedRepresentsReapprovedTargetSlot = Boolean(
+        slotIsReapproved && Number(shared.approvedSessionNumber) === slot
+      );
+
+      if (sharedRepresentsOtherProtectedSession || sharedRepresentsReapprovedTargetSlot) {
+        if (entryNeverVerified) {
+          db.prepare(
+            `UPDATE spck_uploads
+             SET sessionResultsJson = ?,
+                 updatedAt = datetime('now', 'localtime')
+             WHERE classId = ? AND studentId = ?`
+          ).run(JSON.stringify(sessionMap), classId, studentId);
+          changed = true;
+        }
+      } else if (
         entryNeverVerified ||
         shared.status === "FAILED" ||
         shared.approvedSessionNumber === slot
@@ -6499,6 +6641,7 @@ export const spckSessionRepo = {
     classId: string,
     studentId: string,
     options?: {
+      readOnly?: boolean;
       isSharedFolderOwnedByOther?: (slot: 12 | 13 | 14, folderPath: string) => boolean;
     }
   ): {
@@ -6517,11 +6660,12 @@ export const spckSessionRepo = {
     let legacyResultsMap = parseSpckSessionResults(shared?.sessionResultsJson);
 
     let healedAbsentFailure = false;
-    if (!initialHistoryCorrupted) {
+    if (!options?.readOnly && !initialHistoryCorrupted) {
       for (const slot of [12, 13] as const) {
         const key = String(slot) as "12" | "13";
         if (attendanceMap[key] !== "ABSENT") continue;
         const sRow = sessionRowsMap[key];
+        if (sRow?.draftStatus === "APPROVED") continue;
         const legEntry = legacyResultsMap[key];
         const hasPriorVerified = Boolean(
           sRow?.lastVerifiedAt ||

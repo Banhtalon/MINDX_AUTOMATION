@@ -555,37 +555,64 @@ export function hasNestedMutationExecutionError(parsed: any): boolean {
   return false;
 }
 
+function isSingleGraphqlAuthError(e: any): boolean {
+  if (!e || typeof e !== "object") return false;
+  const code = String(e?.extensions?.code || "").trim();
+  const msg = String(e?.message || "").trim();
+  if (/^(UNAUTHENTICATED|FORBIDDEN)$/i.test(code)) return true;
+  if (
+    code &&
+    !/^(UNAUTHENTICATED|FORBIDDEN|UNAUTHORIZED|AUTH_ERROR)$/i.test(code)
+  ) {
+    return false;
+  }
+  return /authentication\s+(?:token\s+is\s+missing|failed)|unauthenticated|unauthorized|token.*(?:expired|invalid|missing|revoked)|jwt\s+expired|id-token-expired|failed\s+to\s+build\s+auth\s+user|\b(?:forbidden|access\s+denied|permission\s+denied)\b/i.test(
+    msg
+  );
+}
+
 /**
- * [P1-LMS2-401-DEADLOCK + P1-1 + F01] Returns true ONLY when MindX LMS definitively rejected the
- * request at auth/permission middleware BEFORE executing the mutation (no committed payload, no
- * non-null data leaves, and no nested child-field execution error path): HTTP 401/403 OR HTTP 2xx
- * GraphQL UNAUTHENTICATED/FORBIDDEN with `data: null` (or all-null).
- * NEVER true for 5xx (ambiguous server/proxy errors even if body mentions Unauthorized), LMS-1
- * committed partial errors, F01 nested field-level execution errors whose null bubbled to the root,
- * network drops, timeouts, or non-JSON replies.
+ * [P1-LMS2-401-DEADLOCK + P1-1 + F01 + F04] Returns true ONLY when MindX LMS definitively rejected
+ * the request at auth/permission middleware BEFORE executing the mutation:
+ * - HTTP status in 200..499 (NEVER 5xx)
+ * - Parsed JSON object body (NEVER non-JSON HTML/text proxy 401/403 replies)
+ * - No committed mutation payload, no non-null data leaves, and no nested child-field path
+ * - When `errors` is present, EVERY error entry must be a definite auth/permission error (rejects
+ *   mixed arrays such as `INTERNAL_SERVER_ERROR` + `UNAUTHENTICATED` on HTTP 200/401/403).
+ * - When `errors` is absent on HTTP 401/403, requires an explicit JSON auth/forbidden message/error.
  */
 export function isDefinitePreExecAuthRejection(status: number, parsed: any): boolean {
   if (!Number.isFinite(status) || status < 200 || status >= 500) return false;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   if (hasCommittedMutationPayload(parsed)) return false;
   if (hasNestedMutationExecutionError(parsed)) return false;
-  if (parsed && typeof parsed === "object" && hasAnyNonNullLeafData(parsed.data)) {
+  if (hasAnyNonNullLeafData(parsed.data)) return false;
+
+  const errors = Array.isArray(parsed.errors) ? parsed.errors : [];
+  if (errors.length > 0) {
+    if (!errors.every((e: any) => isSingleGraphqlAuthError(e))) {
+      return false;
+    }
+    if (status === 401 || status === 403) return true;
+    if (status >= 200 && status < 300) return true;
     return false;
   }
-  if (status === 401 || status === 403) return true;
-  if (status >= 200 && status < 300) {
-    if (isLmsAuthErrorStatusOrMessage(status, parsed)) return true;
-    const errors = Array.isArray(parsed?.errors) ? parsed.errors : [];
-    if (errors.length > 0) {
-      const codeStr = errors.map((e: any) => String(e?.extensions?.code || "")).join(" ");
-      const msgStr = errors.map((e: any) => String(e?.message || "")).join(" ");
-      if (
-        /\b(UNAUTHENTICATED|FORBIDDEN)\b/i.test(codeStr) ||
-        /\b(forbidden|access\s+denied|permission\s+denied)\b/i.test(msgStr)
-      ) {
-        return true;
-      }
+
+  if (status === 401 || status === 403) {
+    const topSignal = String(
+      parsed.message ?? parsed.error ?? parsed.code ?? ""
+    ).trim();
+    if (
+      topSignal &&
+      /unauthenticated|unauthorized|forbidden|access\s+denied|permission\s+denied|token|jwt|auth/i.test(
+        topSignal
+      )
+    ) {
+      return true;
     }
+    return false;
   }
+
   return false;
 }
 

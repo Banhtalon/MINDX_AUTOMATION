@@ -132,6 +132,10 @@ async function main() {
   const { ClassSyncer } = await import("../src/lib/playwright/sync-class");
   const { CommentGenerator } = await import("../src/lib/gemini/comment-generator");
   const { buildAutoZaloBroadcastText } = await import("../src/lib/zalo/zalo-summary");
+  const {
+    normalizeLmsCommentHtmlForCompare,
+    normalizeRawPlainTextForEval,
+  } = await import("../src/lib/lms/html-text-normalizer");
 
   const nextEnvPath = path.join(process.cwd(), "next-env.d.ts");
   const hadNextEnv = fs.existsSync(nextEnvPath);
@@ -1081,6 +1085,8 @@ async function main() {
       const sandbox: any = {
         module: { exports: {} },
         exports: {},
+        normalizeLmsCommentHtmlForCompare,
+        normalizeRawPlainTextForEval,
         console,
         Promise,
         Set,
@@ -1387,6 +1393,8 @@ async function main() {
       .replace(/\bexport\s+/g, "");
     const domSandbox: any = {
       console, Promise, Set, Map, RegExp, Math, JSON, Date, Error, Array, Object, String, Number, Boolean, parseInt,
+      normalizeLmsCommentHtmlForCompare,
+      normalizeRawPlainTextForEval,
       COMPETENCY_AREA_SPECS,
       clampCompetencyRating,
       parseCheckpointDataJson,
@@ -1700,6 +1708,9 @@ async function main() {
       require: (id: string) => {
         if (id.includes("checkpoint-competency")) {
           return { COMPETENCY_AREA_SPECS, clampCompetencyRating, parseCheckpointDataJson };
+        }
+        if (id.includes("html-text-normalizer")) {
+          return { normalizeLmsCommentHtmlForCompare, normalizeRawPlainTextForEval };
         }
         if (id.includes("db/sqlite")) {
           return {
@@ -2033,6 +2044,8 @@ async function main() {
       const f02Sandbox: any = {
         module: { exports: {} },
         exports: {},
+        normalizeLmsCommentHtmlForCompare,
+        normalizeRawPlainTextForEval,
         console, Promise, Set, Map, RegExp, Math, JSON, Date, Error, Array, Object, String, Number, Boolean, parseInt,
         BrowserManager: {
           getInstance: () => ({

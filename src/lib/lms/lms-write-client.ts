@@ -519,6 +519,7 @@ export async function runLmsWriteGql<T = any>(params: {
       );
       err.httpStatus = res.status;
       err.hasData = hasAnyNonNullLeafData(res.data);
+      err.isJsonGraphqlError = true;
       const parsedPayload = { data: res.data, errors: res.errors };
       if (hasNestedMutationExecutionError(parsedPayload)) {
         err.hasNestedExecutionError = true;
@@ -588,8 +589,9 @@ export async function runLmsWriteGql<T = any>(params: {
   }
   const isDirectMutation = isGraphqlMutationQuery(params.query);
   const firstDirectWasPreExecAuth = isDefinitePreExecAuthRejection(resp.status, parsed);
-  // [A04 v3.9.32] For direct-endpoint mutations, ONLY retry token refresh on HTTP 401/403 when
-  // `isDefinitePreExecAuthRejection` proves the mutation did NOT execute on the server!
+  // [A04 v3.9.32 + F04 v3.9.33] For direct-endpoint mutations, ONLY retry token refresh on HTTP 401/403
+  // when `isDefinitePreExecAuthRejection` proves the mutation did NOT execute on the server (requires
+  // parsed JSON auth/permission rejection with no data/nested path/mixed non-auth errors; NEVER HTML!).
   if (
     (resp.status === 401 || resp.status === 403) &&
     !params.authTokenOverride &&
@@ -623,6 +625,7 @@ export async function runLmsWriteGql<T = any>(params: {
     );
     err.httpStatus = resp.status;
     err.hasData = hasAnyNonNullLeafData(parsed?.data);
+    err.isJsonGraphqlError = true;
     if (hasNestedMutationExecutionError(parsed)) {
       err.hasNestedExecutionError = true;
     }
@@ -1349,15 +1352,66 @@ function hasInvalidWorkSessionNumber(w: any): boolean {
   return !isMissing && parseExplicitWorkSessionNumber(w) === null;
 }
 
+function doesWorkMatchExpectedClassId(w: any, expectedLmsClassId?: string): boolean {
+  const expected = String(expectedLmsClassId || "").trim();
+  const actual = String(w?.classId || "").trim();
+  if (!expected || !actual) return true;
+  return actual === expected;
+}
+
+function describeMutatedWorkIdentityMismatches(
+  w: any,
+  expected: {
+    lmsClassId: string;
+    lmsStudentId: string;
+    targetSessionNumber: SpckSessionSlotNumber;
+    slotId: string;
+  }
+): string[] {
+  const issues: string[] = [];
+  if (!w || typeof w !== "object") return issues;
+  if (isLmsStudentWorkDeleted(w)) {
+    issues.push(`isDeleted=${String(w.isDeleted)}`);
+  }
+  const actualClassId = String(w.classId || "").trim();
+  if (expected.lmsClassId && actualClassId && actualClassId !== expected.lmsClassId) {
+    issues.push(`classId='${actualClassId}' != '${expected.lmsClassId}'`);
+  }
+  const actualStudentId = String(w.studentId || "").trim();
+  if (expected.lmsStudentId && actualStudentId && actualStudentId !== expected.lmsStudentId) {
+    issues.push(`studentId='${actualStudentId}' != '${expected.lmsStudentId}'`);
+  }
+  if (hasInvalidWorkSessionNumber(w)) {
+    issues.push(`classSessionNumber='${String(w.classSessionNumber)}' không hợp lệ`);
+  } else {
+    const hasSessionMeta =
+      Boolean(String(w.classSessionId || "").trim()) ||
+      parseExplicitWorkSessionNumber(w) !== null;
+    if (
+      hasSessionMeta &&
+      !doesWorkMatchTargetSpckSession(w, expected.targetSessionNumber, expected.slotId)
+    ) {
+      issues.push(
+        `session(num=${String(w.classSessionNumber ?? "null")}, id='${String(
+          w.classSessionId ?? ""
+        )}') != Buổi ${expected.targetSessionNumber} ('${expected.slotId}')`
+      );
+    }
+  }
+  return issues;
+}
+
 function assertNoSpckSessionWorkConflicts(params: {
   works: any[];
   targetSessionNumber: SpckSessionSlotNumber;
   slotId: string;
   targetStudentIds?: Set<string> | null;
+  expectedLmsClassId?: string;
 }): void {
   const cleanSlotId = String(params.slotId || "").trim();
+  const cleanExpectedClassId = String(params.expectedLmsClassId || "").trim();
   const targetSn = Number(params.targetSessionNumber);
-  // A1.3: Enforce strict session-identity conflict checks across ALL active works only;
+  // A1.3: Enforce strict session-identity & class-identity conflict checks across ALL active works only;
   // historical soft-deleted records with stale/conflicting session metadata must not block valid active works.
   const relevant = params.works.filter((w: any) => {
     if (!w || typeof w !== "object") return false;
@@ -1370,6 +1424,15 @@ function assertNoSpckSessionWorkConflicts(params: {
 
   const distinctTargetSessionIds = new Set<string>();
   for (const w of relevant) {
+    const workClassId = String(w?.classId || "").trim();
+    if (cleanExpectedClassId && workClassId && workClassId !== cleanExpectedClassId) {
+      throw new LmsWriteStrictError(
+        `[Read-after-Write] Sản phẩm '${String(
+          w?.id || ""
+        )}' mang mã lớp LMS ('${workClassId}') không khớp lớp mục tiêu ('${cleanExpectedClassId}'). Đã dừng thao tác để bảo vệ dữ liệu.`
+      );
+    }
+
     const workSid = String(w?.classSessionId || "").trim();
     const explicitSn = parseExplicitWorkSessionNumber(w);
 
@@ -1679,7 +1742,13 @@ export async function fetchStudentWorksScoped(params: {
         missingIds.push(wid);
         continue;
       }
-      // A1.2: Verify the locally verified lmsWorkId actually belongs to the target session & expected student!
+      // A1.2 + F05: Verify the locally verified lmsWorkId actually belongs to the target class, session & expected student!
+      const actualClassId = String(matched?.classId || "").trim();
+      if (cleanClassId && actualClassId && actualClassId !== cleanClassId) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Mã bài SPCK đã từng xác minh '${wid}' mang mã lớp LMS ('${actualClassId}') khác với lớp mục tiêu ('${cleanClassId}'). Đã dừng thao tác để bảo vệ dữ liệu và lịch sử cục bộ.`
+        );
+      }
       if (
         params.targetSessionNumber !== undefined &&
         !doesWorkMatchTargetSpckSession(matched, params.targetSessionNumber, cleanSlotId)
@@ -2019,6 +2088,28 @@ function normalizeLatestDataForCompare(raw: any): NormalizedLatestData {
   };
 }
 
+/**
+ * [F07 v3.9.33] Normalizes a URL for Read-after-Write equivalence checks while STRICTLY preserving
+ * case sensitivity of path, query string, and fragment (only scheme and hostname are lowercased
+ * per RFC 3986, and trailing slashes on pathname are stripped without touching case).
+ */
+export function normalizeSpckUrlPreservingPathCase(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath =
+      parsed.pathname.length > 1
+        ? parsed.pathname.replace(/\/+$/, "")
+        : parsed.pathname === "/"
+        ? ""
+        : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host}${cleanPath}${parsed.search}${parsed.hash}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
 function isLatestDataEquivalent(a: NormalizedLatestData, b: NormalizedLatestData): boolean {
   if (a.title !== b.title || a.comment !== b.comment || a.thumbnail !== b.thumbnail) {
     return false;
@@ -2032,7 +2123,12 @@ function isLatestDataEquivalent(a: NormalizedLatestData, b: NormalizedLatestData
     return false;
   }
   for (let i = 0; i < a.videoUrls.length; i++) {
-    if (a.videoUrls[i] !== b.videoUrls[i]) return false;
+    if (
+      normalizeSpckUrlPreservingPathCase(a.videoUrls[i]) !==
+      normalizeSpckUrlPreservingPathCase(b.videoUrls[i])
+    ) {
+      return false;
+    }
   }
   for (let i = 0; i < a.imageUrl.length; i++) {
     if (a.imageUrl[i] !== b.imageUrl[i]) return false;
@@ -2041,8 +2137,8 @@ function isLatestDataEquivalent(a: NormalizedLatestData, b: NormalizedLatestData
     if (a.attachmentUrls[i] !== b.attachmentUrls[i]) return false;
   }
   for (let i = 0; i < a.relatedUrls.length; i++) {
-    const normA = a.relatedUrls[i].url.replace(/\/+$/, "").toLowerCase();
-    const normB = b.relatedUrls[i].url.replace(/\/+$/, "").toLowerCase();
+    const normA = normalizeSpckUrlPreservingPathCase(a.relatedUrls[i].url);
+    const normB = normalizeSpckUrlPreservingPathCase(b.relatedUrls[i].url);
     if (a.relatedUrls[i].name !== b.relatedUrls[i].name || normA !== normB) {
       return false;
     }
@@ -2723,12 +2819,14 @@ export async function upsertClassSpckViaApi(options: {
         targetSessionNumber,
         slotId,
         targetStudentIds: new Set([lmsStudentId]),
+        expectedLmsClassId: lmsClassId,
       });
 
       const activeForStudentSession = scopedInitialWorks
         .filter(
           (w: any) =>
             String(w?.studentId || "").trim() === lmsStudentId &&
+            doesWorkMatchExpectedClassId(w, lmsClassId) &&
             doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
             !isLmsStudentWorkDeleted(w)
         )
@@ -2784,6 +2882,7 @@ export async function upsertClassSpckViaApi(options: {
       const alreadyMatchesSingleWork =
         Boolean(primaryWork) &&
         duplicateWorks.length === 0 &&
+        doesWorkMatchExpectedClassId(primaryWork, lmsClassId) &&
         String(primaryWork?.classSessionId || "").trim() === slotId &&
         isLatestDataEquivalent(normalizeLatestDataForCompare(primaryWork?.latestData), expectedNorm);
 
@@ -2854,6 +2953,7 @@ export async function upsertClassSpckViaApi(options: {
           } else {
             const isDefinitePreExecRejection =
               ((updateErr as any)?.httpStatus === 400 &&
+                (updateErr as any)?.isJsonGraphqlError === true &&
                 (updateErr as any)?.hasData === false &&
                 !(updateErr as any)?.hasNestedExecutionError) ||
               (updateErr as any)?.preExecAuthRejected === true;
@@ -3007,6 +3107,73 @@ export async function upsertClassSpckViaApi(options: {
           });
           continue;
         }
+
+        // [F05 + F06 v3.9.33] Validate returned `mutatedWork` ownership/class/session/deleted metadata
+        // BEFORE deleting any `duplicateWorks` or proceeding to VERIFIED!
+        const updateIdentityMismatches = describeMutatedWorkIdentityMismatches(mutatedWork, {
+          lmsClassId,
+          lmsStudentId,
+          targetSessionNumber,
+          slotId,
+        });
+        if (updateIdentityMismatches.length > 0) {
+          const identityMismatchMsg = `[Pending Verification - Update Identity Mismatch] Phản hồi UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${requestedUpdateWorkId}) trả về thông tin định danh không khớp (${updateIdentityMismatches.join("; ")}). Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED cho '${requestedUpdateWorkId}'.`;
+          mutatedWorkId = requestedUpdateWorkId;
+          spckLmsReceiptRepo.recordUnverified({
+            classId: normalizedClassId,
+            studentId: record.studentId,
+            sessionNumber: targetSessionNumber,
+            lmsWorkId: requestedUpdateWorkId,
+            operation: "UPDATE",
+            submittedDraftVersion: expectedSessionDraftVersion ?? null,
+            submittedContentHash: expectedHash,
+            errorReason: identityMismatchMsg,
+          });
+          recordedUnverifiedReceipt = true;
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${identityMismatchMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              requestedUpdateWorkId,
+              identityMismatchMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            lmsWorkId: requestedUpdateWorkId,
+            errorMessage: identityMismatchMsg,
+          });
+          continue;
+        }
+
         mutatedWorkId = returnedUpdateWorkId || requestedUpdateWorkId;
         if (mutatedWorkId) {
           spckLmsReceiptRepo.recordUnverified({
@@ -3029,10 +3196,160 @@ export async function upsertClassSpckViaApi(options: {
             message: `[LMS API Write Receipt] Đã ghi nhận biên nhận UPDATE SPCK Buổi ${targetSessionNumber} cho ${fullName} (lmsWorkId=${mutatedWorkId}, draftVersion=${expectedSessionDraftVersion ?? "?"}). Đang chờ đối chiếu Read-after-Write.`,
           });
         }
-        let dupCleanupMismatchMsg = "";
-        for (const dup of duplicateWorks) {
-          if (dup?.id) {
-            const requestedDupId = String(dup.id).trim();
+
+        // [F06 v3.9.33] When duplicate works exist, NEVER delete duplicate B until primary work A
+        // has been verified via BOTH the mutation response AND an independent Read-after-Write
+        // confirming A exists, matches classId/studentId/session/workId, and matches expectedNorm!
+        if (duplicateWorks.length > 0) {
+          let preDeleteBlockMsg = "";
+          if (
+            mutatedWork?.latestData &&
+            !isLatestDataEquivalent(
+              normalizeLatestDataForCompare(mutatedWork.latestData),
+              expectedNorm
+            )
+          ) {
+            preDeleteBlockMsg = `[Pending Verification - Pre-Delete Update Content Mismatch] Phản hồi UpdateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${mutatedWorkId}) trả về nội dung không khớp bản đã duyệt. Đã chặn xóa ${duplicateWorks.length} bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED.`;
+          }
+
+          if (!preDeleteBlockMsg) {
+            let preDeleteWorks: any[] | null = null;
+            try {
+              preDeleteWorks = await fetchStudentWorksScoped({
+                lmsClassId,
+                slotId,
+                studentId: lmsStudentId,
+                graphqlEndpoint: options.graphqlEndpoint,
+                authTokenOverride: options.authTokenOverride,
+              });
+            } catch (preDelReadErr) {
+              if (isQueueStoppedError(preDelReadErr)) {
+                throw preDelReadErr;
+              }
+              const preDelReason = redactSecrets(
+                preDelReadErr instanceof Error
+                  ? preDelReadErr.message
+                  : String(preDelReadErr)
+              );
+              preDeleteBlockMsg = `[Pending Verification - Pre-Delete Readback Failed] Không thể đọc đối chiếu bản chính '${mutatedWorkId}' trước khi dọn ${duplicateWorks.length} bản trùng cho '${fullName}' Buổi ${targetSessionNumber} (${preDelReason}). Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED.`;
+            }
+
+            if (!preDeleteBlockMsg && preDeleteWorks) {
+              const wrongClassBeforeDel = preDeleteWorks.find(
+                (w: any) =>
+                  w &&
+                  typeof w === "object" &&
+                  !isLmsStudentWorkDeleted(w) &&
+                  String(w.studentId || "").trim() === lmsStudentId &&
+                  !doesWorkMatchExpectedClassId(w, lmsClassId)
+              );
+              if (wrongClassBeforeDel) {
+                preDeleteBlockMsg = `[Pending Verification - Pre-Delete Class Mismatch] Đọc đối chiếu bản chính '${mutatedWorkId}' cho '${fullName}' Buổi ${targetSessionNumber} phát hiện sản phẩm mang mã lớp khác ('${String(
+                  wrongClassBeforeDel.classId || ""
+                )}' != '${lmsClassId}'). Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED.`;
+              } else {
+                try {
+                  assertNoSpckSessionWorkConflicts({
+                    works: preDeleteWorks,
+                    targetSessionNumber,
+                    slotId,
+                    targetStudentIds: new Set([lmsStudentId]),
+                    expectedLmsClassId: lmsClassId,
+                  });
+                } catch (conflictErr) {
+                  preDeleteBlockMsg = `[Pending Verification - Pre-Delete Conflict] ${
+                    conflictErr instanceof Error ? conflictErr.message : String(conflictErr)
+                  } Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED.`;
+                }
+              }
+
+              if (!preDeleteBlockMsg) {
+                const preDeleteActive = preDeleteWorks.filter(
+                  (w: any) =>
+                    String(w?.studentId || "").trim() === lmsStudentId &&
+                    doesWorkMatchExpectedClassId(w, lmsClassId) &&
+                    doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
+                    !isLmsStudentWorkDeleted(w)
+                );
+                const verifiedPrimaryReadback = preDeleteActive.find(
+                  (w: any) => String(w?.id || "").trim() === mutatedWorkId
+                );
+                if (!verifiedPrimaryReadback) {
+                  const seenIds = preDeleteActive
+                    .map((w: any) => String(w?.id || "(trống)").trim())
+                    .join(", ");
+                  preDeleteBlockMsg = `[Pending Verification - Pre-Delete Primary ID Mismatch] Bước đọc đối chiếu trước khi dọn bản trùng cho '${fullName}' Buổi ${targetSessionNumber} không tìm thấy bản chính '${mutatedWorkId}' (các mã đọc được: ${seenIds || "(trống)"}). Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED cho '${mutatedWorkId}'.`;
+                } else {
+                  const primaryActualNorm = normalizeLatestDataForCompare(
+                    verifiedPrimaryReadback.latestData
+                  );
+                  if (!isLatestDataEquivalent(primaryActualNorm, expectedNorm)) {
+                    preDeleteBlockMsg = `[Pending Verification - Pre-Delete Primary Content Mismatch] Nội dung bản chính '${mutatedWorkId}' đọc lại từ LMS cho '${fullName}' Buổi ${targetSessionNumber} không khớp 100% với bản đã duyệt. Đã chặn xóa bản trùng (0 DeleteStudentWork) và giữ nguyên biên nhận UNVERIFIED.`;
+                  }
+                }
+              }
+            }
+          }
+
+          if (preDeleteBlockMsg) {
+            spckLmsReceiptRepo.updateErrorReason(
+              normalizedClassId,
+              record.studentId,
+              targetSessionNumber,
+              preDeleteBlockMsg
+            );
+            jobLogRepo.add({
+              jobId: `SPCK_${normalizedClassId}`,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              sessionId: `SESSION_${targetSessionNumber}`,
+              studentId: record.studentId,
+              level: "WARN",
+              message: `[LMS API Write Receipt] ${preDeleteBlockMsg}`,
+            });
+            if (
+              resolveCurrentVerifiedRecord(
+                normalizedClassId,
+                record.studentId,
+                expectedHash,
+                targetSessionNumber,
+                expectedSessionDraftVersion
+              )
+            ) {
+              spckUploadRepo.markPendingVerification(
+                normalizedClassId,
+                record.studentId,
+                expectedHash,
+                targetSessionNumber,
+                mutatedWorkId || null,
+                preDeleteBlockMsg
+              );
+            }
+            pendingVerificationCount++;
+            results.push({
+              studentId: record.studentId,
+              fullName,
+              status: "PENDING_VERIFICATION",
+              reusedExistingItem01,
+              clickedAddSpckButton,
+              youtubeAddedCount: youtubeUrls.length,
+              relatedLinksAddedCount: relatedLinks.length,
+              screenshotsUploadedCount,
+              attachmentsUploadedCount,
+              ...(mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
+              errorMessage: preDeleteBlockMsg,
+            });
+            continue;
+          }
+
+          // Primary work A is now proven live, owned by target student/class/session, and 100% content-matched!
+          // Safe to clean up duplicate works B, followed by final post-delete Read-after-Write below.
+          let dupCleanupMismatchMsg = "";
+          for (const dup of duplicateWorks) {
+            const requestedDupId = String(dup?.id || "").trim();
+            if (!requestedDupId || requestedDupId === mutatedWorkId) {
+              continue;
+            }
             assertStillApprovedForWrite("ngay trước lệnh dọn bản ghi SPCK trùng (DeleteStudentWork)");
             const dupDelRes = await runLmsWriteGql<any>({
               query: LMS_DELETE_STUDENT_WORK_MUTATION,
@@ -3051,56 +3368,56 @@ export async function upsertClassSpckViaApi(options: {
               break;
             }
           }
-        }
-        if (dupCleanupMismatchMsg) {
-          spckLmsReceiptRepo.updateErrorReason(
-            normalizedClassId,
-            record.studentId,
-            targetSessionNumber,
-            dupCleanupMismatchMsg
-          );
-          jobLogRepo.add({
-            jobId: `SPCK_${normalizedClassId}`,
-            jobType: "UPLOAD_SPCK",
-            classId: normalizedClassId,
-            sessionId: `SESSION_${targetSessionNumber}`,
-            studentId: record.studentId,
-            level: "WARN",
-            message: `[LMS API Write Receipt] ${dupCleanupMismatchMsg}`,
-          });
-          if (
-            resolveCurrentVerifiedRecord(
+          if (dupCleanupMismatchMsg) {
+            spckLmsReceiptRepo.updateErrorReason(
               normalizedClassId,
               record.studentId,
-              expectedHash,
               targetSessionNumber,
-              expectedSessionDraftVersion
-            )
-          ) {
-            spckUploadRepo.markPendingVerification(
-              normalizedClassId,
-              record.studentId,
-              expectedHash,
-              targetSessionNumber,
-              mutatedWorkId || null,
               dupCleanupMismatchMsg
             );
+            jobLogRepo.add({
+              jobId: `SPCK_${normalizedClassId}`,
+              jobType: "UPLOAD_SPCK",
+              classId: normalizedClassId,
+              sessionId: `SESSION_${targetSessionNumber}`,
+              studentId: record.studentId,
+              level: "WARN",
+              message: `[LMS API Write Receipt] ${dupCleanupMismatchMsg}`,
+            });
+            if (
+              resolveCurrentVerifiedRecord(
+                normalizedClassId,
+                record.studentId,
+                expectedHash,
+                targetSessionNumber,
+                expectedSessionDraftVersion
+              )
+            ) {
+              spckUploadRepo.markPendingVerification(
+                normalizedClassId,
+                record.studentId,
+                expectedHash,
+                targetSessionNumber,
+                mutatedWorkId || null,
+                dupCleanupMismatchMsg
+              );
+            }
+            pendingVerificationCount++;
+            results.push({
+              studentId: record.studentId,
+              fullName,
+              status: "PENDING_VERIFICATION",
+              reusedExistingItem01,
+              clickedAddSpckButton,
+              youtubeAddedCount: youtubeUrls.length,
+              relatedLinksAddedCount: relatedLinks.length,
+              screenshotsUploadedCount,
+              attachmentsUploadedCount,
+              ...(mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
+              errorMessage: dupCleanupMismatchMsg,
+            });
+            continue;
           }
-          pendingVerificationCount++;
-          results.push({
-            studentId: record.studentId,
-            fullName,
-            status: "PENDING_VERIFICATION",
-            reusedExistingItem01,
-            clickedAddSpckButton,
-            youtubeAddedCount: youtubeUrls.length,
-            relatedLinksAddedCount: relatedLinks.length,
-            screenshotsUploadedCount,
-            attachmentsUploadedCount,
-            ...(mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
-            errorMessage: dupCleanupMismatchMsg,
-          });
-          continue;
         }
       } else {
         reusedExistingItem01 = false;
@@ -3154,6 +3471,7 @@ export async function upsertClassSpckViaApi(options: {
           } else {
             const isDefinitePreExecRejection =
               ((createErr as any)?.httpStatus === 400 &&
+                (createErr as any)?.isJsonGraphqlError === true &&
                 (createErr as any)?.hasData === false &&
                 !(createErr as any)?.hasNestedExecutionError) ||
               (createErr as any)?.preExecAuthRejected === true;
@@ -3284,6 +3602,64 @@ export async function upsertClassSpckViaApi(options: {
           });
           continue;
         }
+        // [F05 v3.9.33] Validate CreateStudentWork returned work identity (classId/studentId/session/deleted)
+        // BEFORE binding the returned work ID onto receipt/session!
+        const createIdentityMismatches = describeMutatedWorkIdentityMismatches(mutatedWork, {
+          lmsClassId,
+          lmsStudentId,
+          targetSessionNumber,
+          slotId,
+        });
+        if (createIdentityMismatches.length > 0) {
+          const createIdMismatchMsg = `[Pending Verification - Create Identity Mismatch] Phản hồi CreateStudentWork SPCK Buổi ${targetSessionNumber} cho '${fullName}' trả về bản ghi '${mutatedWorkId}' không khớp định danh mục tiêu (${createIdentityMismatches.join("; ")}). Đã từ chối gắn mã bài và giữ nguyên biên nhận in-flight UNVERIFIED.`;
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            createIdMismatchMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${createIdMismatchMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              null,
+              createIdMismatchMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            errorMessage: createIdMismatchMsg,
+          });
+          continue;
+        }
         if (mutatedWorkId) {
           spckLmsReceiptRepo.recordUnverified({
             classId: normalizedClassId,
@@ -3388,10 +3764,12 @@ export async function upsertClassSpckViaApi(options: {
               targetSessionNumber,
               slotId,
               targetStudentIds: new Set([lmsStudentId]),
+              expectedLmsClassId: lmsClassId,
             });
             const slotActive = slotVerifyRaw.filter(
               (w: any) =>
                 String(w?.studentId || "").trim() === lmsStudentId &&
+                doesWorkMatchExpectedClassId(w, lmsClassId) &&
                 doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
                 !isLmsStudentWorkDeleted(w)
             );
@@ -3515,15 +3893,86 @@ export async function upsertClassSpckViaApi(options: {
         continue;
       }
 
+      // [F05 v3.9.33] Post-write Read-after-Write classId mismatch MUST park in PENDING_VERIFICATION
+      // and preserve the UNVERIFIED receipt (NEVER mark VERIFIED when readback carries another classId!).
+      if (anyStudentMutationDispatched) {
+        const readbackWrongClassWork = (scopedVerifyWorks || []).find(
+          (w: any) =>
+            w &&
+            typeof w === "object" &&
+            !isLmsStudentWorkDeleted(w) &&
+            String(w.studentId || "").trim() === lmsStudentId &&
+            !doesWorkMatchExpectedClassId(w, lmsClassId)
+        );
+        if (readbackWrongClassWork) {
+          const actualReadClassId = String(readbackWrongClassWork.classId || "").trim();
+          const classMismatchMsg = `[Pending Verification - Readback Class Mismatch] Đã ghi SPCK Buổi ${targetSessionNumber} cho '${fullName}'${
+            mutatedWorkId ? ` (lmsWorkId=${mutatedWorkId})` : ""
+          }, nhưng bước đọc đối chiếu Read-after-Write trả về bản ghi '${String(
+            readbackWrongClassWork.id || "(trống)"
+          )}' mang mã lớp LMS khác ('${actualReadClassId}' != '${lmsClassId}'). Giữ nguyên biên nhận UNVERIFIED và từ chối chốt VERIFIED.`;
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            classMismatchMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[LMS API Write Receipt] ${classMismatchMsg}`,
+          });
+          if (
+            resolveCurrentVerifiedRecord(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              expectedSessionDraftVersion
+            )
+          ) {
+            spckUploadRepo.markPendingVerification(
+              normalizedClassId,
+              record.studentId,
+              expectedHash,
+              targetSessionNumber,
+              mutatedWorkId || null,
+              classMismatchMsg
+            );
+          }
+          pendingVerificationCount++;
+          results.push({
+            studentId: record.studentId,
+            fullName,
+            status: "PENDING_VERIFICATION",
+            reusedExistingItem01,
+            clickedAddSpckButton,
+            youtubeAddedCount: youtubeUrls.length,
+            relatedLinksAddedCount: relatedLinks.length,
+            screenshotsUploadedCount,
+            attachmentsUploadedCount,
+            ...(mutatedWorkId ? { lmsWorkId: mutatedWorkId } : {}),
+            errorMessage: classMismatchMsg,
+          });
+          continue;
+        }
+      }
+
       assertNoSpckSessionWorkConflicts({
         works: scopedVerifyWorks!,
         targetSessionNumber,
         slotId,
         targetStudentIds: new Set([lmsStudentId]),
+        expectedLmsClassId: lmsClassId,
       });
       const verifiedWorks = scopedVerifyWorks!.filter(
         (w: any) =>
           String(w?.studentId || "").trim() === lmsStudentId &&
+          doesWorkMatchExpectedClassId(w, lmsClassId) &&
           doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId) &&
           !isLmsStudentWorkDeleted(w)
       );
@@ -3882,9 +4331,11 @@ export async function clearSessionSpckViaApi(options: {
     targetSessionNumber,
     slotId,
     targetStudentIds: targetLmsStudentSet,
+    expectedLmsClassId: lmsClassId,
   });
 
   const toDelete = scopedWorksBeforeDelete.filter((w: any) => {
+    if (!doesWorkMatchExpectedClassId(w, lmsClassId)) return false;
     if (!doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId)) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {
@@ -3971,8 +4422,10 @@ export async function clearSessionSpckViaApi(options: {
     targetSessionNumber,
     slotId,
     targetStudentIds: targetLmsStudentSet,
+    expectedLmsClassId: lmsClassId,
   });
   const remaining = scopedWorksAfterDelete.filter((w: any) => {
+    if (!doesWorkMatchExpectedClassId(w, lmsClassId)) return false;
     if (!doesWorkMatchTargetSpckSession(w, targetSessionNumber, slotId)) return false;
     if (isLmsStudentWorkDeleted(w)) return false;
     if (targetLmsStudentSet && !targetLmsStudentSet.has(String(w?.studentId || "").trim())) {

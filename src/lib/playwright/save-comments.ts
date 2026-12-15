@@ -36,6 +36,7 @@ import {
   normalizeLmsCommentHtmlForCompare,
   normalizeRawPlainTextForEval,
 } from "../lms/html-text-normalizer";
+import { resolveKnownLmsClassId } from "../lms/lms-class-id-store";
 
 const safeCompetencyAreaSpecs =
   typeof COMPETENCY_AREA_SPECS !== "undefined" ? COMPETENCY_AREA_SPECS : [];
@@ -84,6 +85,369 @@ const safeSyncVerifiedCheckpointToReportCardSc =
   typeof syncVerifiedCheckpointToReportCardSnapshot === "function"
     ? syncVerifiedCheckpointToReportCardSnapshot
     : null;
+const safeResolveKnownLmsClassIdSc =
+  typeof resolveKnownLmsClassId === "function"
+    ? resolveKnownLmsClassId
+    : () => ({ lmsClassId: null, source: "NONE" as const });
+
+interface CapturedLmsClassIdentity {
+  lmsClassId: string | null;
+  slotIdsByNumber: Map<number, string>;
+  studentIdsByLocalId: Map<string, string>;
+  attendanceIdsBySlotAndLocalId: Map<string, string>;
+}
+
+const capturedLmsClassIdentityByPage =
+  typeof WeakMap === "function"
+    ? new WeakMap<object, Map<string, CapturedLmsClassIdentity>>()
+    : null;
+
+export interface SaveCommentMutationCheckContext {
+  classId: string;
+  classCode: string;
+  sessionId: string;
+  slotNumber: number;
+  studentId: string;
+  commentText: string;
+  isCheckpointModal: boolean;
+  resolvedLmsClassId?: string | null;
+  resolvedLmsSlotId?: string | null;
+  resolvedLmsStudentId?: string | null;
+  resolvedLmsAttendanceId?: string | null;
+}
+
+const isPlainJsonObject = (val: unknown): val is Record<string, any> =>
+  Boolean(val && typeof val === "object" && !Array.isArray(val));
+
+const isHexObjectId24 = (v: string): boolean => /^[a-f0-9]{24}$/i.test(v);
+
+/**
+ * Strictly validates that an intercepted LMS GraphQL save-comment mutation belongs to the
+ * exact target class, session/slot, student, and approved comment content.
+ *
+ * Security invariants (Audit v3.9.32 F13):
+ * - Validates nested `studentComment.{studentId,studentUid,userId,student,studentAttendanceId}`
+ *   against the expected target student — never accepts arbitrary non-empty strings.
+ * - Rejects unmapped/arbitrary 24-hex ObjectIds for `classId`, `slotId`, and `studentId`
+ *   unless they exactly match the verified resolved LMS IDs for this class/slot/student.
+ * - Requires positive proof of student identity, session/slot identity, class-level scope
+ *   (explicit class identifier or class-bound session/slot ID), AND matching comment content.
+ */
+export function matchesSaveCommentMutationPayload(
+  postData: string,
+  ctx: SaveCommentMutationCheckContext
+): boolean {
+  if (!postData) return false;
+  try {
+    const parsed = JSON.parse(postData);
+    const op = String(parsed?.operationName || "").trim();
+    if (!/^(UpdateSlotComment|CreateSlotComment|SaveSlotComment|CommentMakeup)$/i.test(op)) {
+      return false;
+    }
+    const rawVars = parsed?.variables;
+    if (!isPlainJsonObject(rawVars)) {
+      return false;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rawVars, "payload") &&
+      !isPlainJsonObject(rawVars.payload)
+    ) {
+      return false;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rawVars, "input") &&
+      !isPlainJsonObject(rawVars.input)
+    ) {
+      return false;
+    }
+
+    const topScopes: Record<string, any>[] = [
+      rawVars,
+      rawVars.payload,
+      rawVars.input,
+    ].filter(isPlainJsonObject);
+
+    const studentCommentScopes: Record<string, any>[] = [];
+    for (const scope of topScopes) {
+      if (Object.prototype.hasOwnProperty.call(scope, "studentComment")) {
+        if (!isPlainJsonObject(scope.studentComment)) {
+          return false;
+        }
+        if (!studentCommentScopes.includes(scope.studentComment)) {
+          studentCommentScopes.push(scope.studentComment);
+        }
+      }
+    }
+
+    const expectedClassCode = String(ctx.classCode || "").trim().toUpperCase();
+    const expectedClassId = String(ctx.classId || "").trim().toUpperCase();
+    const expectedSessionIdUpper = String(ctx.sessionId || "").trim().toUpperCase();
+    const expectedLmsClassIdUpper = String(ctx.resolvedLmsClassId || "").trim().toUpperCase();
+    const expectedLmsSlotIdUpper = String(ctx.resolvedLmsSlotId || "").trim().toUpperCase();
+    const expectedRecordStudentId = String(ctx.studentId || "").trim();
+    const expectedLmsStudentId = String(ctx.resolvedLmsStudentId || "").trim();
+    const expectedLmsAttendanceId = String(ctx.resolvedLmsAttendanceId || "").trim();
+
+    const matchesExpectedIdList = (candidate: string, allowed: string[]): boolean => {
+      const c = candidate.trim();
+      if (!c) return false;
+      for (const rawExp of allowed) {
+        const exp = rawExp.trim();
+        if (!exp) continue;
+        if (c === exp) return true;
+        if (isHexObjectId24(c) && isHexObjectId24(exp) && c.toLowerCase() === exp.toLowerCase()) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const expectedCommentRawNorm = String(ctx.commentText || "")
+      .replace(/[\u200B\uFEFF]/g, "")
+      .normalize("NFC")
+      .replace(/\s+/g, " ")
+      .trim();
+    const expectedCommentPlainNorm = normalizeRawPlainTextForEval(String(ctx.commentText || ""));
+    const normalizeCommentPayloadText = (rawStr: string) =>
+      normalizeLmsCommentHtmlForCompare(rawStr);
+
+    const matchesExpectedCommentText = (
+      normalizedVal: string,
+      allowCheckpointSubstring: boolean
+    ): boolean => {
+      if (!normalizedVal) return false;
+      if (expectedCommentRawNorm.length > 0 && normalizedVal === expectedCommentRawNorm) {
+        return true;
+      }
+      if (expectedCommentPlainNorm.length > 0 && normalizedVal === expectedCommentPlainNorm) {
+        return true;
+      }
+      if (allowCheckpointSubstring && ctx.isCheckpointModal) {
+        if (expectedCommentPlainNorm.length > 0 && normalizedVal.includes(expectedCommentPlainNorm)) {
+          return true;
+        }
+        if (expectedCommentRawNorm.length > 0 && normalizedVal.includes(expectedCommentRawNorm)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let hasClassIdentifier = false;
+    let hasSessionIdentifier = false;
+    let hasClassBoundSessionIdentifier = false;
+    let hasStudentIdentifier = false;
+    let hasVerifiedCommentContent = false;
+
+    const validateEntityIdentifiers = (scope: Record<string, any>): boolean => {
+      for (const k of ["classCode", "classId", "className"]) {
+        if (Object.prototype.hasOwnProperty.call(scope, k)) {
+          const raw = scope[k];
+          if (typeof raw !== "string") return false;
+          const val = raw.trim().toUpperCase();
+          if (!val) return false;
+          const isMatchedClass =
+            val === expectedClassCode ||
+            val === expectedClassId ||
+            (k === "classId" &&
+              Boolean(expectedLmsClassIdUpper) &&
+              val === expectedLmsClassIdUpper);
+          if (!isMatchedClass) {
+            return false;
+          }
+          hasClassIdentifier = true;
+        }
+      }
+
+      const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const hasBoundedClassToken = (candidateUpper: string): boolean => {
+        for (const clsToken of [expectedClassCode, expectedClassId]) {
+          if (!clsToken) continue;
+          const rx = new RegExp(`(?:^|[^A-Z0-9-])${escapeRegExp(clsToken)}(?:$|[^A-Z0-9-])`);
+          if (rx.test(candidateUpper)) return true;
+        }
+        return false;
+      };
+
+      for (const k of ["sessionId", "slotId"]) {
+        if (Object.prototype.hasOwnProperty.call(scope, k)) {
+          const raw = scope[k];
+          if (typeof raw !== "string") return false;
+          const val = raw.trim().toUpperCase();
+          if (!val) return false;
+          const matchedExpectedSessionId =
+            Boolean(expectedSessionIdUpper) && val === expectedSessionIdUpper;
+          const matchedResolvedSlotId =
+            k === "slotId" &&
+            Boolean(expectedLmsSlotIdUpper) &&
+            val === expectedLmsSlotIdUpper;
+          if (!matchedExpectedSessionId && !matchedResolvedSlotId) {
+            return false;
+          }
+          hasSessionIdentifier = true;
+          if (matchedResolvedSlotId || isHexObjectId24(val) || hasBoundedClassToken(val)) {
+            hasClassBoundSessionIdentifier = true;
+          }
+        }
+      }
+
+      for (const k of ["slotNumber", "sessionNumber"]) {
+        if (Object.prototype.hasOwnProperty.call(scope, k)) {
+          const raw = scope[k];
+          if (typeof raw !== "number" && typeof raw !== "string") return false;
+          const rawVal = String(raw).trim();
+          const num = Number(rawVal);
+          if (!rawVal || !Number.isFinite(num) || num !== ctx.slotNumber) {
+            return false;
+          }
+          hasSessionIdentifier = true;
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(scope, "slotIndex")) {
+        const raw = scope.slotIndex;
+        if (typeof raw !== "number" && typeof raw !== "string") return false;
+        const rawVal = String(raw).trim();
+        const idx = Number(rawVal);
+        if (!rawVal || !Number.isFinite(idx) || idx + 1 !== ctx.slotNumber) {
+          return false;
+        }
+        hasSessionIdentifier = true;
+      }
+
+      for (const k of ["studentId", "studentUid", "userId"]) {
+        if (Object.prototype.hasOwnProperty.call(scope, k)) {
+          const raw = scope[k];
+          if (typeof raw !== "string") return false;
+          const val = raw.trim();
+          if (
+            !val ||
+            !matchesExpectedIdList(val, [expectedRecordStudentId, expectedLmsStudentId])
+          ) {
+            return false;
+          }
+          hasStudentIdentifier = true;
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(scope, "student")) {
+        if (!isPlainJsonObject(scope.student)) return false;
+        for (const sk of ["id", "_id", "studentId", "studentUid", "userId"]) {
+          if (Object.prototype.hasOwnProperty.call(scope.student, sk)) {
+            const raw = scope.student[sk];
+            if (typeof raw !== "string") return false;
+            const val = raw.trim();
+            if (
+              !val ||
+              !matchesExpectedIdList(val, [expectedRecordStudentId, expectedLmsStudentId])
+            ) {
+              return false;
+            }
+            hasStudentIdentifier = true;
+          }
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(scope, "studentAttendanceId")) {
+        const raw = scope.studentAttendanceId;
+        if (typeof raw !== "string") return false;
+        const val = raw.trim();
+        if (!val) return false;
+        if (expectedLmsAttendanceId) {
+          if (!matchesExpectedIdList(val, [expectedLmsAttendanceId])) {
+            return false;
+          }
+          hasStudentIdentifier = true;
+        }
+      }
+
+      return true;
+    };
+
+    for (const scope of topScopes) {
+      if (!validateEntityIdentifiers(scope)) {
+        return false;
+      }
+    }
+    for (const sc of studentCommentScopes) {
+      if (!validateEntityIdentifiers(sc)) {
+        return false;
+      }
+    }
+
+    for (const sc of studentCommentScopes) {
+      if (Object.prototype.hasOwnProperty.call(sc, "byAreas") && !Array.isArray(sc.byAreas)) {
+        return false;
+      }
+      const byAreasList = Array.isArray(sc.byAreas) ? sc.byAreas : [];
+      const byAreasNormalizedContents = byAreasList
+        .map((area: any) =>
+          typeof area?.content === "string" ? normalizeCommentPayloadText(area.content) : ""
+        )
+        .filter(Boolean);
+
+      const hasContentProp = Object.prototype.hasOwnProperty.call(sc, "content");
+      if (hasContentProp && typeof sc.content !== "string") {
+        return false;
+      }
+      if (hasContentProp || byAreasNormalizedContents.length > 0) {
+        const cleanedHtmlContent =
+          typeof sc.content === "string" ? normalizeCommentPayloadText(sc.content) : "";
+        const directContentMatches =
+          cleanedHtmlContent.length > 0 && matchesExpectedCommentText(cleanedHtmlContent, true);
+        const matchesByAreasContent = byAreasNormalizedContents.some((c: string) =>
+          matchesExpectedCommentText(c, ctx.isCheckpointModal)
+        );
+        if (cleanedHtmlContent.length > 0 && !directContentMatches) {
+          return false;
+        }
+        if (directContentMatches || matchesByAreasContent) {
+          hasVerifiedCommentContent = true;
+        } else {
+          return false;
+        }
+      }
+
+      for (const ck of ["comment", "note", "feedback"]) {
+        if (Object.prototype.hasOwnProperty.call(sc, ck)) {
+          const raw = sc[ck];
+          if (typeof raw !== "string") return false;
+          const val = normalizeCommentPayloadText(raw);
+          if (!val || !matchesExpectedCommentText(val, true)) {
+            return false;
+          }
+          hasVerifiedCommentContent = true;
+        }
+      }
+    }
+
+    for (const scope of topScopes) {
+      for (const ck of ["comment", "content", "note", "feedback"]) {
+        if (Object.prototype.hasOwnProperty.call(scope, ck)) {
+          const raw = scope[ck];
+          if (typeof raw !== "string") return false;
+          const val = normalizeCommentPayloadText(raw);
+          if (!val || !matchesExpectedCommentText(val, true)) {
+            return false;
+          }
+          hasVerifiedCommentContent = true;
+        }
+      }
+    }
+
+    if (
+      !hasStudentIdentifier ||
+      !hasSessionIdentifier ||
+      (!hasClassIdentifier && !hasClassBoundSessionIdentifier) ||
+      !hasVerifiedCommentContent
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface SaveCommentOptions {
   classId: string;
@@ -783,6 +1147,257 @@ export class CommentSaver {
     const interceptor = createNetworkInterceptor(page);
 
     const results: SaveCommentItemResult[] = [];
+
+    const toIdentityLookupSlug = (rawName: string): string =>
+      String(rawName || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "D")
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+
+    let initialKnownLmsClassId: string | null = String(options.lmsClassIdOverride || "").trim() || null;
+    if (!initialKnownLmsClassId) {
+      try {
+        const lookup = safeResolveKnownLmsClassIdSc(classCode);
+        const candidate = String(lookup?.lmsClassId || "").trim();
+        if (candidate && candidate.toUpperCase() !== classCode) {
+          initialKnownLmsClassId = candidate;
+        }
+      } catch {
+        initialKnownLmsClassId = null;
+      }
+    }
+
+    const createFreshCapturedIdentity = (seedClassId: string | null): CapturedLmsClassIdentity => ({
+      lmsClassId: seedClassId,
+      slotIdsByNumber: new Map<number, string>(),
+      studentIdsByLocalId: new Map<string, string>(),
+      attendanceIdsBySlotAndLocalId: new Map<string, string>(),
+    });
+
+    let capturedIdentity = createFreshCapturedIdentity(initialKnownLmsClassId);
+    if (capturedLmsClassIdentityByPage && page && typeof page === "object") {
+      let pageMap = capturedLmsClassIdentityByPage.get(page);
+      if (!pageMap) {
+        pageMap = new Map<string, CapturedLmsClassIdentity>();
+        capturedLmsClassIdentityByPage.set(page, pageMap);
+      }
+      const existingCached = pageMap.get(classCode);
+      if (
+        existingCached &&
+        (!initialKnownLmsClassId ||
+          !existingCached.lmsClassId ||
+          existingCached.lmsClassId.toLowerCase() === initialKnownLmsClassId.toLowerCase())
+      ) {
+        capturedIdentity = existingCached;
+        if (initialKnownLmsClassId && !capturedIdentity.lmsClassId) {
+          capturedIdentity.lmsClassId = initialKnownLmsClassId;
+        }
+      } else {
+        pageMap.set(classCode, capturedIdentity);
+      }
+    }
+
+    const ingestClassPayloadIntoIdentity = (clsPayload: any) => {
+      if (!isPlainJsonObject(clsPayload)) return;
+      const payloadCode = String(
+        clsPayload.name || clsPayload.code || clsPayload.classCode || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (!payloadCode || (payloadCode !== classCode && payloadCode !== classId)) {
+        return;
+      }
+      const payloadClassId = String(clsPayload.id || clsPayload._id || "").trim();
+      if (
+        capturedIdentity.lmsClassId &&
+        payloadClassId &&
+        payloadClassId.toLowerCase() !== capturedIdentity.lmsClassId.toLowerCase()
+      ) {
+        return;
+      }
+      if (payloadClassId) {
+        capturedIdentity.lmsClassId = payloadClassId;
+      }
+
+      const localRoster =
+        typeof studentRepo.findByClass === "function"
+          ? studentRepo.findByClass(classId, false) || []
+          : [];
+      const localIdExactMap = new Map<string, string>();
+      const localIdHexLowerMap = new Map<string, string>();
+      const localIdsBySlug = new Map<string, string[]>();
+      for (const st of localRoster) {
+        const sid = String(st?.studentId || "").trim();
+        if (!sid) continue;
+        localIdExactMap.set(sid, sid);
+        if (isHexObjectId24(sid)) {
+          localIdHexLowerMap.set(sid.toLowerCase(), sid);
+        }
+        const slug = toIdentityLookupSlug(st?.fullName || "");
+        if (slug) {
+          const arr = localIdsBySlug.get(slug) || [];
+          arr.push(sid);
+          localIdsBySlug.set(slug, arr);
+        }
+      }
+
+      // Collect all distinct CRM student IDs per normalized name slug across roster + slots to prevent duplicate-name aliasing
+      const crmIdsBySlug = new Map<string, Set<string>>();
+      const recordCrmEntryForSlug = (crmId: string, fullName: string) => {
+        const slug = toIdentityLookupSlug(fullName);
+        if (!slug || !crmId) return;
+        let set = crmIdsBySlug.get(slug);
+        if (!set) {
+          set = new Set<string>();
+          crmIdsBySlug.set(slug, set);
+        }
+        set.add(isHexObjectId24(crmId) ? crmId.toLowerCase() : crmId);
+      };
+
+      const rosterArr: any[] = Array.isArray(clsPayload.students) ? clsPayload.students : [];
+      for (const entry of rosterArr) {
+        const crmId = String(entry?.student?.id || entry?.student?._id || entry?.studentId || entry?.id || "").trim();
+        const crmName = String(entry?.student?.fullName || entry?.fullName || "").trim();
+        recordCrmEntryForSlug(crmId, crmName);
+      }
+
+      const slotsArr: any[] = Array.isArray(clsPayload.slots) ? clsPayload.slots : [];
+      for (const s of slotsArr) {
+        const atts: any[] = Array.isArray(s?.studentAttendance) ? s.studentAttendance : [];
+        for (const att of atts) {
+          const crmId = String(att?.student?.id || att?.student?._id || att?.studentId || "").trim();
+          const crmName = String(att?.student?.fullName || att?.fullName || "").trim();
+          recordCrmEntryForSlug(crmId, crmName);
+        }
+      }
+
+      const resolveLocalIdForCrmStudent = (crmId: string, crmName: string): string | null => {
+        if (crmId) {
+          if (localIdExactMap.has(crmId)) return localIdExactMap.get(crmId)!;
+          if (isHexObjectId24(crmId) && localIdHexLowerMap.has(crmId.toLowerCase())) {
+            return localIdHexLowerMap.get(crmId.toLowerCase())!;
+          }
+        }
+        const slug = toIdentityLookupSlug(crmName);
+        if (slug) {
+          const matchedLocalIds = localIdsBySlug.get(slug) || [];
+          const matchedCrmIds = crmIdsBySlug.get(slug);
+          if (matchedLocalIds.length === 1 && (!matchedCrmIds || matchedCrmIds.size <= 1)) {
+            return matchedLocalIds[0];
+          }
+        }
+        return null;
+      };
+
+      for (const entry of rosterArr) {
+        const crmId = String(entry?.student?.id || entry?.student?._id || entry?.studentId || entry?.id || "").trim();
+        const crmName = String(entry?.student?.fullName || entry?.fullName || "").trim();
+        const localId = resolveLocalIdForCrmStudent(crmId, crmName);
+        if (localId && crmId) {
+          capturedIdentity.studentIdsByLocalId.set(localId, crmId);
+        }
+      }
+
+      const allSlotsLackIndex = slotsArr.every((s: any) => !s || typeof s.index !== "number");
+      for (let arrIdx = 0; arrIdx < slotsArr.length; arrIdx++) {
+        const s = slotsArr[arrIdx];
+        if (!s || typeof s !== "object") continue;
+        let sNum: number | null = null;
+        if (typeof s.index === "number" && Number.isFinite(s.index)) {
+          sNum = s.index + 1;
+        } else if (typeof s.sessionNumber === "number" && Number.isFinite(s.sessionNumber)) {
+          sNum = s.sessionNumber;
+        } else if (typeof s.slotNumber === "number" && Number.isFinite(s.slotNumber)) {
+          sNum = s.slotNumber;
+        } else if (allSlotsLackIndex) {
+          sNum = arrIdx + 1;
+        }
+        if (sNum === null || sNum < 1) continue;
+
+        const slotOid = String(s._id || s.id || "").trim();
+        if (slotOid) {
+          capturedIdentity.slotIdsByNumber.set(sNum, slotOid);
+        }
+        const atts: any[] = Array.isArray(s.studentAttendance) ? s.studentAttendance : [];
+        for (const att of atts) {
+          if (!att || typeof att !== "object") continue;
+          const crmId = String(att?.student?.id || att?.student?._id || att?.studentId || "").trim();
+          const crmName = String(att?.student?.fullName || att?.fullName || "").trim();
+          const localId = resolveLocalIdForCrmStudent(crmId, crmName);
+          if (!localId) continue;
+          if (crmId) {
+            capturedIdentity.studentIdsByLocalId.set(localId, crmId);
+          }
+          const attId = String(att._id || att.id || "").trim();
+          if (attId) {
+            capturedIdentity.attendanceIdsBySlotAndLocalId.set(`${sNum}:${localId}`, attId);
+          }
+        }
+      }
+    };
+
+    let disposedIdentityListener = false;
+    const pendingIdentityParses = new Set<Promise<void>>();
+    const onClassIdentityResponse = (res: any) => {
+      if (disposedIdentityListener) return;
+      try {
+        const req = typeof res?.request === "function" ? res.request() : null;
+        const url = typeof res?.url === "function" ? String(res.url()) : "";
+        if (!/lms-api\.mindx\.edu\.vn|graphql/i.test(url)) return;
+        const method = typeof req?.method === "function" ? String(req.method()).toUpperCase() : "";
+        if (method && method !== "POST") return;
+        const status = typeof res?.status === "function" ? Number(res.status()) : 0;
+        if (status !== 200 && status !== 201) return;
+        const postData = typeof req?.postData === "function" ? String(req.postData() || "") : "";
+        let isClassQuery = false;
+        if (postData) {
+          try {
+            const parsedReq = JSON.parse(postData);
+            const opName = String(parsedReq?.operationName || "").trim();
+            const qStr = String(parsedReq?.query || "");
+            if (/^(Get)?Class(ById(Minimal)?|Detail)?$/i.test(opName)) {
+              isClassQuery = true;
+            } else if (
+              !opName &&
+              qStr &&
+              !/^\s*(?:mutation|subscription)\b/i.test(qStr) &&
+              /\b(?:classesById|classById|getClassById)\b/i.test(qStr)
+            ) {
+              isClassQuery = true;
+            }
+          } catch {}
+        }
+        if (!isClassQuery || typeof res?.json !== "function") return;
+
+        const parseTask = (async () => {
+          try {
+            const json = await res.json().catch(() => null);
+            if (disposedIdentityListener || !isPlainJsonObject(json)) return;
+            if (Array.isArray(json.errors) && json.errors.length > 0) return;
+            const clsObj =
+              json?.data?.classesById ||
+              json?.data?.classById ||
+              json?.data?.getClassById ||
+              json?.data?.class;
+            if (clsObj) {
+              ingestClassPayloadIntoIdentity(clsObj);
+            }
+          } catch {}
+        })().finally(() => {
+          pendingIdentityParses.delete(parseTask);
+        });
+        pendingIdentityParses.add(parseTask);
+      } catch {}
+    };
+
+    const canListenPageResponses = typeof (page as any).on === "function";
+    if (canListenPageResponses) {
+      (page as any).on("response", onClassIdentityResponse);
+    }
 
     if (typeof markSaveCommentsSessionRunning === "function") {
       markSaveCommentsSessionRunning(classId, sessionId, true);
@@ -1926,188 +2541,38 @@ export class CommentSaver {
                 : -1;
           }
 
-          const saveMutationPredicate = (postData: string) => {
-            if (!postData) return false;
-            try {
-              const parsed = JSON.parse(postData);
-              const op = String(parsed?.operationName || "").trim();
-              if (!/^(UpdateSlotComment|CreateSlotComment|SaveSlotComment|CommentMakeup)$/i.test(op)) {
-                return false;
-              }
-              const rawVars = parsed?.variables;
-              if (!rawVars || typeof rawVars !== "object" || Array.isArray(rawVars)) {
-                return false;
-              }
-              if (
-                Object.prototype.hasOwnProperty.call(rawVars, "payload") &&
-                (!rawVars.payload || typeof rawVars.payload !== "object" || Array.isArray(rawVars.payload))
-              ) {
-                return false;
-              }
-              if (
-                Object.prototype.hasOwnProperty.call(rawVars, "input") &&
-                (!rawVars.input || typeof rawVars.input !== "object" || Array.isArray(rawVars.input))
-              ) {
-                return false;
-              }
+          if (pendingIdentityParses.size > 0) {
+            await Promise.race([
+              Promise.allSettled(Array.from(pendingIdentityParses)),
+              typeof page.waitForTimeout === "function"
+                ? page.waitForTimeout(300).catch(() => {})
+                : Promise.resolve(),
+            ]);
+          }
 
-              const scopes = [
-                rawVars,
-                rawVars.payload,
-                rawVars.input,
-              ].filter((o) => o && typeof o === "object" && !Array.isArray(o));
+          const resolvedLmsClassId = capturedIdentity.lmsClassId || initialKnownLmsClassId || null;
+          const resolvedLmsSlotId = capturedIdentity.slotIdsByNumber.get(slotNumber) || null;
+          const resolvedLmsStudentId =
+            capturedIdentity.studentIdsByLocalId.get(record.studentId) || null;
+          const resolvedLmsAttendanceId =
+            capturedIdentity.attendanceIdsBySlotAndLocalId.get(
+              `${slotNumber}:${record.studentId}`
+            ) || null;
 
-              let hasClassIdentifier = false;
-              let hasSessionIdentifier = false;
-              let hasStudentIdentifier = false;
-              const expectedCommentRawNorm = commentText
-                .replace(/[\u200B\uFEFF]/g, "")
-                .normalize("NFC")
-                .replace(/\s+/g, " ")
-                .trim();
-              const expectedCommentPlainNorm = normalizeRawPlainTextForEval(commentText);
-              const normalizeCommentPayloadText = (rawStr: string) =>
-                normalizeLmsCommentHtmlForCompare(rawStr);
-              const isMongoObjectId = (v: string) => /^[a-f0-9]{24}$/i.test(v);
-
-              const studentCommentObj =
-                rawVars.payload?.studentComment || rawVars.input?.studentComment;
-              if (studentCommentObj && typeof studentCommentObj === "object") {
-                if (typeof studentCommentObj.studentId === "string" && studentCommentObj.studentId.trim()) {
-                  hasStudentIdentifier = true;
-                }
-                const byAreasList = Array.isArray(studentCommentObj.byAreas)
-                  ? studentCommentObj.byAreas
-                  : [];
-                const byAreasNormalizedContents = byAreasList
-                  .map((area: any) =>
-                    typeof area?.content === "string"
-                      ? normalizeCommentPayloadText(area.content)
-                      : ""
-                  )
-                  .filter(Boolean);
-                if (typeof studentCommentObj.content === "string" || byAreasNormalizedContents.length > 0) {
-                  const cleanedHtmlContent =
-                    typeof studentCommentObj.content === "string"
-                      ? normalizeCommentPayloadText(studentCommentObj.content)
-                      : "";
-                  const matchesByAreasContent =
-                    isCheckpointModal &&
-                    byAreasNormalizedContents.some(
-                      (c: string) =>
-                        c === expectedCommentRawNorm ||
-                        c === expectedCommentPlainNorm ||
-                        c.includes(expectedCommentPlainNorm) ||
-                        c.includes(expectedCommentRawNorm)
-                    );
-                  const matchesExpectedContent =
-                    cleanedHtmlContent === expectedCommentRawNorm ||
-                    cleanedHtmlContent === expectedCommentPlainNorm ||
-                    (isCheckpointModal &&
-                      (cleanedHtmlContent.includes(expectedCommentPlainNorm) ||
-                        cleanedHtmlContent.includes(expectedCommentRawNorm) ||
-                        matchesByAreasContent));
-                  if ((!cleanedHtmlContent && !matchesByAreasContent) || !matchesExpectedContent) {
-                    return false;
-                  }
-                }
-              }
-
-              for (const scope of scopes) {
-                for (const k of ["classCode", "classId", "className"]) {
-                  if (Object.prototype.hasOwnProperty.call(scope, k)) {
-                    const raw = scope[k];
-                    if (typeof raw !== "string") return false;
-                    const val = raw.trim().toUpperCase();
-                    const isRealLmsClassId =
-                      k === "classId" &&
-                      isMongoObjectId(val) &&
-                      !Object.prototype.hasOwnProperty.call(scope, "classCode");
-                    if (!val || (!isRealLmsClassId && val !== classCode && val !== classId)) {
-                      return false;
-                    }
-                    hasClassIdentifier = true;
-                  }
-                }
-
-                for (const k of ["sessionId", "slotId"]) {
-                  if (Object.prototype.hasOwnProperty.call(scope, k)) {
-                    const raw = scope[k];
-                    if (typeof raw !== "string") return false;
-                    const val = raw.trim().toUpperCase();
-                    const isRealLmsSlotId = k === "slotId" && isMongoObjectId(val);
-                    if (!val || (!isRealLmsSlotId && val !== sessionId.toUpperCase())) {
-                      return false;
-                    }
-                    hasSessionIdentifier = true;
-                  }
-                }
-
-                for (const k of ["slotNumber", "sessionNumber"]) {
-                  if (Object.prototype.hasOwnProperty.call(scope, k)) {
-                    const raw = scope[k];
-                    if (typeof raw !== "number" && typeof raw !== "string") return false;
-                    const rawVal = String(raw).trim();
-                    const num = Number(rawVal);
-                    if (!rawVal || !Number.isFinite(num) || num !== slotNumber) {
-                      return false;
-                    }
-                    hasSessionIdentifier = true;
-                  }
-                }
-
-                if (Object.prototype.hasOwnProperty.call(scope, "slotIndex")) {
-                  const raw = scope.slotIndex;
-                  if (typeof raw !== "number" && typeof raw !== "string") return false;
-                  const rawVal = String(raw).trim();
-                  const idx = Number(rawVal);
-                  if (!rawVal || !Number.isFinite(idx) || idx + 1 !== slotNumber) {
-                    return false;
-                  }
-                  hasSessionIdentifier = true;
-                }
-
-                for (const k of ["studentId", "studentUid", "userId"]) {
-                  if (Object.prototype.hasOwnProperty.call(scope, k)) {
-                    const raw = scope[k];
-                    if (typeof raw !== "string") return false;
-                    const val = raw.trim();
-                    const isRealLmsStudentId =
-                      (k === "studentId" || k === "studentUid") && isMongoObjectId(val);
-                    if (!val || (!isRealLmsStudentId && val !== record.studentId)) {
-                      return false;
-                    }
-                    hasStudentIdentifier = true;
-                  }
-                }
-
-                for (const k of ["comment", "content", "note", "feedback"]) {
-                  if (Object.prototype.hasOwnProperty.call(scope, k)) {
-                    const raw = scope[k];
-                    if (typeof raw !== "string") return false;
-                    const val = normalizeCommentPayloadText(raw);
-                    const matchesVal =
-                      val === expectedCommentRawNorm ||
-                      val === expectedCommentPlainNorm ||
-                      (isCheckpointModal &&
-                        (val.includes(expectedCommentPlainNorm) ||
-                          val.includes(expectedCommentRawNorm)));
-                    if (!val || !matchesVal) {
-                      return false;
-                    }
-                  }
-                }
-              }
-
-              // Must carry at least one concrete target entity identifier (never accept comment-only or empty payload)
-              if (!hasClassIdentifier && !hasSessionIdentifier && !hasStudentIdentifier) {
-                return false;
-              }
-              return true;
-            } catch {
-              return false;
-            }
-          };
+          const saveMutationPredicate = (postData: string) =>
+            matchesSaveCommentMutationPayload(postData, {
+              classId,
+              classCode,
+              sessionId,
+              slotNumber,
+              studentId: record.studentId,
+              commentText,
+              isCheckpointModal,
+              resolvedLmsClassId,
+              resolvedLmsSlotId,
+              resolvedLmsStudentId,
+              resolvedLmsAttendanceId,
+            });
 
           const saveMutationOpRegex = /^(UpdateSlotComment|CreateSlotComment|SaveSlotComment|CommentMakeup)$/i;
           let apiResponse: any = null;
@@ -2756,6 +3221,10 @@ export class CommentSaver {
             );
             didReopenDrawer = true;
             clsPayload = await parseValidClassPayload(reopenResp);
+          }
+
+          if (clsPayload) {
+            ingestClassPayloadIntoIdentity(clsPayload);
           }
 
           const slotsArr = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
@@ -3410,6 +3879,14 @@ export class CommentSaver {
       });
       throw new Error(globalError);
     } finally {
+      disposedIdentityListener = true;
+      if (canListenPageResponses) {
+        if (typeof (page as any).off === "function") {
+          (page as any).off("response", onClassIdentityResponse);
+        } else if (typeof (page as any).removeListener === "function") {
+          (page as any).removeListener("response", onClassIdentityResponse);
+        }
+      }
       if (typeof markSaveCommentsSessionRunning === "function") {
         markSaveCommentsSessionRunning(classId, sessionId, false);
       }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  computeSafeFileByteDigest,
   getDb,
   isDefaultSpckProductTitle,
   normalizeSpckFolderKey,
@@ -224,6 +225,7 @@ export function buildEnrichedClassSpckRecords(
         classId,
         rawRec.studentId,
         {
+          readOnly: true,
           isSharedFolderOwnedByOther: (slot, folderPath) =>
             isSharedFolderOwnedByOtherAtSlotFast(slot, rawRec.studentId, folderPath),
         }
@@ -265,7 +267,7 @@ export function buildEnrichedClassSpckRecords(
             lastVerifiedLmsWorkId: null,
             missingLegacySnapshot: 0,
           }
-        : spckSessionRepo.getOrInitSessionDraft(
+        : spckSessionRepo.peekOrBuildSessionDraftReadOnly(
             classId,
             rec.studentId,
             sessionNumber,
@@ -339,6 +341,32 @@ export function buildEnrichedClassSpckRecords(
         }
       }
 
+      // [F02] Capture SHA-256 byte digests of thumbnail, screenshots, and attachments at review time
+      // so `/api/spck/approve` can detect in-place disk modifications or swapped files before approving.
+      const reviewedFileHashes: Record<string, string> = {};
+      const recordReviewedFileDigest = (rawPath: unknown) => {
+        const trimmed = String(rawPath || "").trim();
+        if (!trimmed || Object.prototype.hasOwnProperty.call(reviewedFileHashes, trimmed)) {
+          return;
+        }
+        reviewedFileHashes[trimmed] = computeSafeFileByteDigest(trimmed);
+      };
+      if (activeThumb) {
+        recordReviewedFileDigest(activeThumb);
+      }
+      try {
+        const parsedScreens = JSON.parse(activeScreensJson);
+        if (Array.isArray(parsedScreens)) {
+          for (const p of parsedScreens) recordReviewedFileDigest(p);
+        }
+      } catch {}
+      try {
+        const parsedAttach = JSON.parse(activeAttachJson);
+        if (Array.isArray(parsedAttach)) {
+          for (const p of parsedAttach) recordReviewedFileDigest(p);
+        }
+      } catch {}
+
       let classifiedLinks: Array<{
         name: string;
         url: string;
@@ -405,6 +433,7 @@ export function buildEnrichedClassSpckRecords(
           sessRow.approvedContentHash ||
           (rec.approvedSessionNumber === sessionNumber ? rec.contentHash : "") ||
           "",
+        reviewedFileHashes,
         hasNewerSharedResources: (() => {
           const sharedFk = cachedFolderKey(rec.localFolderPath);
           const sessFk = cachedFolderKey(sessRow.localFolderPath);

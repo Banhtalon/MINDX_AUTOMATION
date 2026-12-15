@@ -2435,8 +2435,9 @@ async function main() {
             [],
             "[P1-R1] B12 của DST phải trống tệp đính kèm (không dính s14.py)!"
           );
+          // F11: buildEnrichedClassSpckRecords is 100% read-only (inserts 0 rows into spck_session_submissions)
           assert.equal(
-            spckSessionRepo.findOne(cidV25, "DST", 12)?.localFolderPath,
+            spckSessionRepo.findOne(cidV25, "DST", 12)?.localFolderPath ?? "",
             "",
             "[P1-R1] DB spck_session_submissions(DST, 12) không được có ghost folder!"
           );
@@ -2824,13 +2825,15 @@ async function main() {
             "[R1] Không được bật nút 'Dùng tài nguyên mới nhất' khi thư mục chung đang thuộc A ở Buổi 12!"
           );
 
-          const b12Before = spckSessionRepo.findOne(cidV25, r1B, 12)!;
+          // F11: buildEnrichedClassSpckRecords is 100% read-only; S12 row is uninserted (draftVersion comes from b12List)
+          const b12BeforeRow = spckSessionRepo.findOne(cidV25, r1B, 12);
+          const b12ExpectedVersion = b12BeforeRow?.draftVersion ?? b12List.draftVersion;
           const syncConflictRes = await spckSaveDraftPost(
             localReq("http://127.0.0.1:3000/api/spck/save-draft", {
               classId: cidV25,
               studentId: r1B,
               sessionNumber: 12,
-              expectedVersion: b12Before.draftVersion,
+              expectedVersion: b12ExpectedVersion,
               action: "sync_latest_resources",
             })
           );
@@ -2844,10 +2847,14 @@ async function main() {
           assert.deepEqual(syncConflictJson.conflictingStudentIds, [r1A]);
           assert.deepEqual(syncConflictJson.conflictingStudentNames, ["Nguyễn Chủ Cũ A"]);
           assert.ok(String(syncConflictJson.error || "").includes(`Nguyễn Chủ Cũ A (${r1A})`));
-          const b12After = spckSessionRepo.findOne(cidV25, r1B, 12)!;
-          assert.equal(b12After.localFolderPath, "", "[R1] 409 sync phải giữ nguyên B12 rỗng (0 DB mutation)!");
-          assert.equal(b12After.attachmentsJson, "[]");
-          assert.equal(b12After.draftVersion, b12Before.draftVersion);
+          const b12After = spckSessionRepo.findOne(cidV25, r1B, 12);
+          assert.equal(
+            b12After?.localFolderPath ?? "",
+            "",
+            "[R1] 409 sync phải giữ nguyên B12 rỗng (0 DB mutation)!"
+          );
+          assert.equal(b12After?.attachmentsJson ?? "[]", "[]");
+          assert.equal(b12After?.draftVersion ?? b12List.draftVersion, b12ExpectedVersion);
 
           // A MUST still be the sole owner at S12 and able to save comments cleanly!
           const aEdit12Res = await spckSaveDraftPost(
