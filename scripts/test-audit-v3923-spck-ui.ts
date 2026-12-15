@@ -2091,6 +2091,9 @@ async function main() {
         assert.equal(pvInitRes.status, 200);
         const pvInitJson = await pvInitRes.json();
         const pvStartVer = pvInitJson.sessionDraft.draftVersion;
+        const pvEnrichedRec = buildEnrichedClassSpckRecords(cidV25, 14).find(
+          (r) => r.studentId === pvStuId
+        );
 
         p.setSelectedClassId(cidV25);
         p.setSelectedSessionNumber(14);
@@ -2103,6 +2106,7 @@ async function main() {
             projectTitle: pvInitJson.sessionDraft.projectTitle,
             thumbnailPath: pvThumb,
             attachments: [pvDir.file],
+            reviewedFileHashes: pvEnrichedRec?.reviewedFileHashes,
             teacherComment: "Nhận xét chuẩn đã sẵn sàng nộp LMS (B14).",
             quickTags: ["Hoàn thành tốt sản phẩm cuối khóa"],
             isConfirmedByTeacher: true,

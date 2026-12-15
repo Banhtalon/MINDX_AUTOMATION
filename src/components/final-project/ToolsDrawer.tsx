@@ -120,6 +120,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
     handleResetSession14ClassSummary,
     session14AwardMap,
     activeStudentIdSet,
+    isSessionLoadLocked = false,
   } = workflow;
 
   const [enableAiDemoPreScore, setEnableAiDemoPreScore] = useState<boolean>(true);
@@ -225,11 +226,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
               data-testid="spck-gxgames-quick-deploy-btn"
               disabled={
                 isAnyOperationBusy ||
+                isSessionLoadLocked ||
                 loadingGxGamesStatus ||
                 !selectedClassId ||
                 rows.length === 0
               }
-              onClick={() => void handleDeployGameMakerToGxGames()}
+              onClick={() =>
+                !isSessionLoadLocked && void handleDeployGameMakerToGxGames()
+              }
               title="Đóng gói & đẩy game GameMaker (GB, GA, GI) của cả lớp lên GX.games, tự gắn link chơi thử vào LMS"
               className="neo-btn-yellow inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer disabled:opacity-50"
             >
@@ -322,7 +326,11 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     type="checkbox"
                     data-testid="spck-portal-auto-drive-checkbox"
                     checked={studentPortalAutoDrive}
-                    onChange={(e) => handleTogglePortalAutoDrive(e.target.checked)}
+                    disabled={isAnyOperationBusy || isSessionLoadLocked}
+                    onChange={(e) =>
+                      !isSessionLoadLocked &&
+                      handleTogglePortalAutoDrive(e.target.checked)
+                    }
                     className="rounded border-slate-600"
                   />
                   <span>Tự động Up Drive khi HS nộp</span>
@@ -332,10 +340,13 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   <button
                     type="button"
                     data-testid="spck-open-portal-btn"
-                    onClick={handleStartStudentPortal}
+                    onClick={() =>
+                      !isSessionLoadLocked && void handleStartStudentPortal()
+                    }
                     disabled={
                       togglingStudentPortal ||
                       isAnyOperationBusy ||
+                      isSessionLoadLocked ||
                       !selectedClassId ||
                       isSpckExemptClass
                     }
@@ -353,8 +364,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     <button
                       type="button"
                       data-testid="spck-close-portal-and-sync-btn"
-                      onClick={() => void handleMainStep1Sync()}
-                      disabled={togglingStudentPortal || mainSyncRunning}
+                      onClick={() =>
+                        !isSessionLoadLocked && void handleMainStep1Sync()
+                      }
+                      disabled={
+                        togglingStudentPortal ||
+                        mainSyncRunning ||
+                        isSessionLoadLocked
+                      }
                       className="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-extrabold text-xs transition-colors cursor-pointer shadow-sm"
                     >
                       {mainSyncRunning ? (
@@ -577,9 +594,9 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   type="text"
                   value={templateSheetUrl}
                   onChange={(e) => setTemplateSheetUrl(e.target.value)}
-                  disabled={isAnyOperationBusy}
+                  disabled={isAnyOperationBusy || isSessionLoadLocked}
                   placeholder="Để trống tự chọn đúng mẫu khóa học..."
-                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-blue-500"
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-blue-500 disabled:opacity-60"
                 />
               </div>
               <div className="md:col-span-3">
@@ -590,17 +607,21 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   type="text"
                   value={demoDateInput}
                   onChange={(e) => setDemoDateInput(e.target.value)}
-                  disabled={isAnyOperationBusy}
+                  disabled={isAnyOperationBusy || isSessionLoadLocked}
                   placeholder="YYYY-MM-DD"
-                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-blue-500"
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-blue-500 disabled:opacity-60"
                 />
               </div>
               <div className="md:col-span-4">
                 <button
                   type="button"
-                  onClick={() => handleCreateDemoScoringSheet(enableAiDemoPreScore)}
+                  onClick={() =>
+                    !isSessionLoadLocked &&
+                    handleCreateDemoScoringSheet(enableAiDemoPreScore)
+                  }
                   disabled={
                     isAnyOperationBusy ||
+                    isSessionLoadLocked ||
                     !selectedClassId ||
                     (isDemoExemptClass && !templateSheetUrl.trim())
                   }
@@ -628,6 +649,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   onChange={(e) => setEnableAiDemoPreScore(e.target.checked)}
                   disabled={
                     isAnyOperationBusy ||
+                    isSessionLoadLocked ||
                     (isDemoExemptClass && !templateSheetUrl.trim())
                   }
                   className="rounded border-slate-600 bg-slate-950 text-blue-500"
@@ -657,7 +679,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
             <textarea
               value={youtubeImportInput}
               onChange={(e) => setYoutubeImportInput(e.target.value)}
-              disabled={isAnyOperationBusy}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
               rows={2}
               placeholder={
                 "Dán link Playlist YouTube của lớp (https://www.youtube.com/playlist?list=PL...) hoặc từng dòng: Tên HV - Link YouTube"
@@ -668,9 +690,12 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
               <button
                 type="button"
                 title="Tự khớp tên học viên trong tiêu đề video, gắn link YouTube và trích 2 ảnh thuyết trình"
-                onClick={() => handleImportYoutubeProducts()}
+                onClick={() =>
+                  !isSessionLoadLocked && handleImportYoutubeProducts()
+                }
                 disabled={
                   isAnyOperationBusy ||
+                  isSessionLoadLocked ||
                   !selectedClassId ||
                   !youtubeImportInput.trim()
                 }
@@ -732,7 +757,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 type="checkbox"
                 data-testid="s5b-auto-run-tools-checkbox"
                 checked={autoRunToolsAfterScan}
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 onChange={(e) =>
                   handleToggleAutoRunToolsAfterScan(e.target.checked)
                 }
@@ -747,9 +772,12 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
             <button
               type="button"
               data-testid="s5b-init-student-folders-btn"
-              onClick={() => handleInitStudentFolders()}
+              onClick={() => !isSessionLoadLocked && handleInitStudentFolders()}
               disabled={
-                isAnyOperationBusy || !selectedClassId || !folderPathInput.trim()
+                isAnyOperationBusy ||
+                isSessionLoadLocked ||
+                !selectedClassId ||
+                !folderPathInput.trim()
               }
               className="spck-pill-neutral inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 font-semibold text-xs cursor-pointer"
             >
@@ -758,8 +786,10 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
             <button
               type="button"
-              onClick={() => handleScanFolder()}
-              disabled={isAnyOperationBusy || !selectedClassId}
+              onClick={() => !isSessionLoadLocked && handleScanFolder()}
+              disabled={
+                isAnyOperationBusy || isSessionLoadLocked || !selectedClassId
+              }
               className="spck-pill-neutral inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 font-semibold text-xs cursor-pointer"
             >
               {scanning ? (
@@ -773,8 +803,12 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
             {isAppOrGameProduct && (
               <button
                 type="button"
-                onClick={() => handleCaptureAppScreenshots()}
-                disabled={isAnyOperationBusy || rows.length === 0}
+                onClick={() =>
+                  !isSessionLoadLocked && handleCaptureAppScreenshots()
+                }
+                disabled={
+                  isAnyOperationBusy || isSessionLoadLocked || rows.length === 0
+                }
                 className="spck-pill-neutral inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 font-semibold text-xs cursor-pointer"
               >
                 {capturingScreenshots ? (
@@ -815,9 +849,9 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 data-testid="spck-thumb-drive-url-input"
                 value={thumbnailDriveFolderUrl}
                 onChange={(e) => setThumbnailDriveFolderUrl(e.target.value)}
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 placeholder="https://drive.google.com/drive/folders/..."
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-emerald-500"
+                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-emerald-500 disabled:opacity-60"
               />
             </div>
             <div className="md:col-span-4">
@@ -825,6 +859,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 type="button"
                 data-testid="spck-sync-drive-thumbs-btn"
                 onClick={() =>
+                  !isSessionLoadLocked &&
                   handleSyncDriveThumbnails(undefined, {
                     forceRedownload: true,
                     seedMissingActiveStudents: isRoboticsClass,
@@ -832,6 +867,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 }
                 disabled={
                   isAnyOperationBusy ||
+                  isSessionLoadLocked ||
                   !selectedClassId ||
                   isSpckExemptClass
                 }
@@ -857,17 +893,22 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 type="text"
                 value={driveFolderUrl}
                 onChange={(e) => setDriveFolderUrl(e.target.value)}
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 placeholder="https://drive.google.com/drive/folders/..."
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-sky-500"
+                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-sky-500 disabled:opacity-60"
               />
             </div>
             <div className="md:col-span-4">
               <button
                 type="button"
-                onClick={() => handleUploadToGoogleDrive()}
+                onClick={() =>
+                  !isSessionLoadLocked && handleUploadToGoogleDrive()
+                }
                 disabled={
-                  isAnyOperationBusy || !selectedClassId || rows.length === 0
+                  isAnyOperationBusy ||
+                  isSessionLoadLocked ||
+                  !selectedClassId ||
+                  rows.length === 0
                 }
                 className="w-full flex items-center justify-center space-x-1.5 px-3.5 py-2 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-semibold text-xs transition-colors cursor-pointer"
               >
@@ -890,17 +931,20 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 type="text"
                 value={webRepoUrl}
                 onChange={(e) => setWebRepoUrl(e.target.value)}
-                disabled={isAnyOperationBusy}
+                disabled={isAnyOperationBusy || isSessionLoadLocked}
                 placeholder="https://github.com/Banhtalon/WEB_PRODUCT_SHOW.git"
-                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-indigo-500 disabled:opacity-60"
               />
             </div>
             <div className="md:col-span-4">
               <button
                 type="button"
-                onClick={() => handleDeployWebToGithubPages()}
+                onClick={() =>
+                  !isSessionLoadLocked && handleDeployWebToGithubPages()
+                }
                 disabled={
                   isAnyOperationBusy ||
+                  isSessionLoadLocked ||
                   !selectedClassId ||
                   rows.length === 0 ||
                   !isWebClassOrProduct
@@ -953,8 +997,15 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                         <button
                           type="button"
                           data-testid="spck-gxgames-refresh-studios-btn"
-                          disabled={isAnyOperationBusy || loadingGxGamesStatus}
-                          onClick={() => void handleRefreshGxGamesStatus(true)}
+                          disabled={
+                            isAnyOperationBusy ||
+                            isSessionLoadLocked ||
+                            loadingGxGamesStatus
+                          }
+                          onClick={() =>
+                            !isSessionLoadLocked &&
+                            void handleRefreshGxGamesStatus(true)
+                          }
                           title="Tải lại danh sách Studio từ dev.gx.games"
                           className="spck-pill-neutral px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer disabled:opacity-50"
                         >
@@ -965,8 +1016,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                         <button
                           type="button"
                           data-testid="spck-gxgames-logout-btn"
-                          disabled={isAnyOperationBusy || loadingGxGamesStatus}
-                          onClick={() => void handleLogoutGxGames()}
+                          disabled={
+                            isAnyOperationBusy ||
+                            isSessionLoadLocked ||
+                            loadingGxGamesStatus
+                          }
+                          onClick={() =>
+                            !isSessionLoadLocked && void handleLogoutGxGames()
+                          }
                           title="Đăng xuất tài khoản Opera / GX Dev khỏi Bot"
                           className="spck-pill-neutral px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer disabled:opacity-50"
                         >
@@ -982,11 +1039,15 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                       value={gxGamesStatus?.selectedStudioId || ""}
                       disabled={
                         isAnyOperationBusy ||
+                        isSessionLoadLocked ||
                         loadingGxGamesStatus ||
                         !gxGamesStatus?.authenticated ||
                         (gxGamesStatus?.studios || []).length === 0
                       }
-                      onChange={(e) => void handleSelectGxGamesStudio(e.target.value)}
+                      onChange={(e) =>
+                        !isSessionLoadLocked &&
+                        void handleSelectGxGamesStudio(e.target.value)
+                      }
                       className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs focus:outline-none focus:border-amber-400 disabled:opacity-60"
                     >
                       {!gxGamesStatus?.authenticated ? (
@@ -1004,8 +1065,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     <button
                       type="button"
                       data-testid="spck-gxgames-login-btn"
-                      disabled={isAnyOperationBusy || loadingGxGamesStatus}
-                      onClick={() => void handleStartGxGamesLogin()}
+                      disabled={
+                        isAnyOperationBusy ||
+                        isSessionLoadLocked ||
+                        loadingGxGamesStatus
+                      }
+                      onClick={() =>
+                        !isSessionLoadLocked && void handleStartGxGamesLogin()
+                      }
                       title="Mở trang đăng nhập chính thức của Opera / GX Dev (chỉ cần làm 1 lần)"
                       className="spck-pill-neutral shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
                     >
@@ -1035,7 +1102,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                       type="checkbox"
                       data-testid="spck-gxgames-force-checkbox"
                       checked={forceGxGamesRedeploy}
-                      disabled={isAnyOperationBusy}
+                      disabled={isAnyOperationBusy || isSessionLoadLocked}
                       onChange={(e) => setForceGxGamesRedeploy(e.target.checked)}
                       className="rounded border-slate-600 cursor-pointer"
                     />
@@ -1045,12 +1112,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     type="button"
                     data-testid="spck-gxgames-deploy-all-btn"
                     onClick={() =>
+                      !isSessionLoadLocked &&
                       void handleDeployGameMakerToGxGames(undefined, {
                         forceRedeploy: forceGxGamesRedeploy,
                       })
                     }
                     disabled={
                       isAnyOperationBusy ||
+                      isSessionLoadLocked ||
                       loadingGxGamesStatus ||
                       !selectedClassId ||
                       rows.length === 0
@@ -1099,7 +1168,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     type="text"
                     value={demoScoreSourceInput}
                     onChange={(e) => setDemoScoreSourceInput(e.target.value)}
-                    disabled={isAnyOperationBusy}
+                    disabled={isAnyOperationBusy || isSessionLoadLocked}
                     placeholder={
                       generatedDemoSheetUrl ||
                       "Dán link Google Sheet BGK hoặc đường dẫn .xlsx..."
@@ -1108,8 +1177,10 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   />
                   <button
                     type="button"
-                    disabled={isAnyOperationBusy}
-                    onClick={() => void handleImportDemoScores()}
+                    disabled={isAnyOperationBusy || isSessionLoadLocked}
+                    onClick={() =>
+                      !isSessionLoadLocked && void handleImportDemoScores()
+                    }
                     className="spck-btn-primary px-3 py-1.5 rounded-lg disabled:opacity-50 text-xs font-semibold cursor-pointer shrink-0"
                   >
                     {importingDemoScores
@@ -1142,8 +1213,10 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
             <button
               type="button"
-              disabled={isAnyOperationBusy}
-              onClick={() => void handleResetSession14ClassSummary()}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
+              onClick={() =>
+                !isSessionLoadLocked && void handleResetSession14ClassSummary()
+              }
               className="spck-pill-neutral px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
               ↺ Tạo lại mẫu
@@ -1181,10 +1254,13 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
             data-testid="s14-class-summary-textarea"
             value={session14ClassSummaryText}
             onChange={(e) =>
+              !isSessionLoadLocked &&
               handleUpdateSession14ClassSummaryText(e.target.value)
             }
-            onBlur={() => void handlePersistSession14ClassSummary()}
-            disabled={isAnyOperationBusy}
+            onBlur={() =>
+              !isSessionLoadLocked && void handlePersistSession14ClassSummary()
+            }
+            disabled={isAnyOperationBusy || isSessionLoadLocked}
             rows={8}
             placeholder="Nội dung tổng kết buổi bảo vệ cuối khóa & vinh danh Giải Nhất / Nhì / Ba (tự động tạo từ bảng điểm BGK, thầy có thể sửa nhanh tại đây)..."
             className="w-full min-h-[160px] resize-y px-3 py-2 rounded-lg bg-slate-950/90 border border-slate-700 text-slate-100 text-xs leading-relaxed focus:outline-none focus:border-amber-500 disabled:opacity-60"

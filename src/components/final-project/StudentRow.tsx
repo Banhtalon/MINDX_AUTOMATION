@@ -40,9 +40,15 @@ export interface StudentRowProps {
   row: ScannedFolderUIItem;
   idx: number;
   workflow: SpckWorkflowController;
+  isSessionLoadLocked?: boolean;
 }
 
-export function StudentRow({ row, idx, workflow }: StudentRowProps) {
+export function StudentRow({
+  row,
+  idx,
+  workflow,
+  isSessionLoadLocked: isSessionLoadLockedProp,
+}: StudentRowProps) {
   const {
     expandedRowKeys,
     setExpandedRowKeys,
@@ -53,7 +59,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     rows,
     students,
     setSnapshotModalData,
-    isAnyOperationBusy,
+    isAnyOperationBusy: baseIsAnyOperationBusy,
     toggleSelectStudent,
     setRows,
     persistRowDraft,
@@ -97,6 +103,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
     session14AwardMap,
     skippedUnreadyByStudent,
   } = workflow;
+  const isSessionLoadLocked = Boolean(
+    isSessionLoadLockedProp ?? workflow.isSessionLoadLocked
+  );
+  const isAnyOperationBusy = baseIsAnyOperationBusy || isSessionLoadLocked;
+  const isRowWriteLocked = isAnyOperationBusy;
 
   const rowKey = getSpckRowIdentityKey(row);
   const rowCacheKey = getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row);
@@ -462,10 +473,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     ? dupeFolderOwnerLabels.length > 0
                       ? `Thư mục đang bị gắn trùng cho các học viên (${dupeFolderOwnerLabels.join(", ")}) — hãy tách thư mục xung đột trước khi chuyển học viên.`
                       : "Thư mục đang bị gắn trùng cho nhiều học viên — hãy tách thư mục xung đột trước khi chuyển học viên."
+                    : isSessionLoadLocked
+                    ? "Đang khóa chỉnh sửa do lỗi tải lớp/buổi học — vui lòng tải lại đúng buổi."
                     : undefined
                 }
                 onChange={(e) => {
-                  if (isDupeFolder) return;
+                  if (isDupeFolder || isSessionLoadLocked) return;
                   const newStuId = e.target.value;
                   const stu = students.find((s) => s.studentId === newStuId);
                   const updatedTitle = stu
@@ -492,7 +505,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     keepExistingLinksOnFolderChange: keepLinksOnFolderChange,
                   });
                 }}
-                className="min-w-0 flex-1 max-w-[175px] px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-white text-xs font-bold focus:outline-none focus:border-blue-500"
+                className="min-w-0 flex-1 max-w-[175px] px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-white text-xs font-bold focus:outline-none focus:border-blue-500 disabled:opacity-50"
               >
                 <option value="">-- Ghép học viên --</option>
                 {students.map((stu) => {
@@ -513,8 +526,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <input
                   type="checkbox"
                   checked={row.isConfirmedByTeacher}
-                  disabled={!row.assignedStudentId || isAnyOperationBusy}
+                  disabled={!row.assignedStudentId || isRowWriteLocked}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const confirmed = e.target.checked;
                     const overrides: Partial<ScannedFolderUIItem> = {
                       isConfirmedByTeacher: confirmed,
@@ -539,8 +553,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
               {!row.isConfirmedByTeacher && row.matchScore === 1.0 && (
                 <button
                   type="button"
-                  disabled={!row.assignedStudentId || isAnyOperationBusy}
+                  disabled={!row.assignedStudentId || isRowWriteLocked}
                   onClick={() => {
+                    if (isSessionLoadLocked) return;
                     const overrides: Partial<ScannedFolderUIItem> = {
                       isConfirmedByTeacher: true,
                       isDirty: true,
@@ -750,6 +765,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
               <button
                 type="button"
                 onClick={() =>
+                  !isSessionLoadLocked &&
                   row.assignedStudentId &&
                   handleApproveAndUpload(
                     [row.assignedStudentId],
@@ -758,7 +774,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   )
                 }
                 disabled={
-                  isAnyOperationBusy ||
+                  isRowWriteLocked ||
                   !row.assignedStudentId ||
                   isDupeStudent ||
                   isDupeFolder
@@ -821,8 +837,8 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
             <button
               type="button"
               data-testid={`spck-conflict-reload-${row.assignedStudentId || idx}`}
-              disabled={isAnyOperationBusy}
-              onClick={() => void handleReloadConflictRow(row)}
+              disabled={isRowWriteLocked}
+              onClick={() => !isSessionLoadLocked && void handleReloadConflictRow(row)}
               className="neo-btn-yellow px-2.5 py-1 rounded-md text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
               🔄 Tải bản mới từ máy chủ
@@ -936,9 +952,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     handleRefreshSingleStudentAllInOne(row.assignedStudentId)
                   }
-                  disabled={isAnyOperationBusy || isDupeStudent}
+                  disabled={isRowWriteLocked || isDupeStudent}
                   title="Xóa cũ – Thêm mới trọn gói cho học viên này (Chụp lại hình 16:9 • Đẩy GitHub Live • Đóng gói .zip lên Drive)"
                   className="spck-pill-neutral px-2.5 py-1 rounded-md disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
@@ -956,10 +973,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     type="button"
                     data-testid={`spck-row-gxgames-btn-${row.assignedStudentId}`}
                     onClick={() =>
+                      !isSessionLoadLocked &&
                       row.assignedStudentId &&
                       void handleDeployGameMakerToGxGames([row.assignedStudentId])
                     }
-                    disabled={isAnyOperationBusy || isDupeStudent}
+                    disabled={isRowWriteLocked || isDupeStudent}
                     title={
                       rowToolErrors.gxgames ||
                       "Đóng gói & đẩy riêng game GameMaker của học viên này lên GX.games"
@@ -980,9 +998,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     handleRestorePortalBackup(row.assignedStudentId)
                   }
-                  disabled={isAnyOperationBusy}
+                  disabled={isRowWriteLocked}
                   title="Khôi phục lại bản nộp trước đó từ kho dự phòng trên máy thầy"
                   className="spck-pill-warning px-2.5 py-1 rounded-md disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
@@ -995,9 +1014,11 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
               {row.hasNewerSharedResources && (
                 <button
                   type="button"
-                  onClick={() => handleSyncLatestResources(row)}
-                  disabled={isAnyOperationBusy}
-                  className="spck-btn-primary px-2.5 py-1 rounded text-xs font-semibold cursor-pointer"
+                  onClick={() =>
+                    !isSessionLoadLocked && handleSyncLatestResources(row)
+                  }
+                  disabled={isRowWriteLocked}
+                  className="spck-btn-primary px-2.5 py-1 rounded text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   🔄 Dùng tài nguyên mới nhất
                 </button>
@@ -1009,6 +1030,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     handleGenerateAiComments(
                       row.folderPath && row.folderPath.trim()
                         ? [row.folderPath.trim()]
@@ -1022,7 +1044,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     )
                   }
                   disabled={
-                    isAnyOperationBusy || !row.assignedStudentId || isDupeFolder
+                    isRowWriteLocked || !row.assignedStudentId || isDupeFolder
                   }
                   className="spck-pill-warning px-2.5 py-1 rounded disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
@@ -1034,12 +1056,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     row.assignedStudentId &&
                     handleSyncDriveThumbnails([row.assignedStudentId], {
                       forceRedownload: true,
                     })
                   }
-                  disabled={isAnyOperationBusy || !row.assignedStudentId}
+                  disabled={isRowWriteLocked || !row.assignedStudentId}
                   className="spck-pill-warning px-2.5 py-1 rounded disabled:opacity-40 text-xs font-semibold cursor-pointer"
                 >
                   {syncingDriveThumbnails
@@ -1052,11 +1075,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     row.assignedStudentId &&
                     handleUploadToGoogleDrive([row.assignedStudentId])
                   }
                   disabled={
-                    isAnyOperationBusy ||
+                    isRowWriteLocked ||
                     !row.assignedStudentId ||
                     !row.folderPath
                   }
@@ -1072,11 +1096,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 <button
                   type="button"
                   onClick={() =>
+                    !isSessionLoadLocked &&
                     row.assignedStudentId &&
                     handleDeployWebToGithubPages([row.assignedStudentId])
                   }
                   disabled={
-                    isAnyOperationBusy ||
+                    isRowWriteLocked ||
                     !row.assignedStudentId ||
                     !row.folderPath
                   }
@@ -1109,8 +1134,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </div>
                 <input
                   type="text"
+                  disabled={isSessionLoadLocked}
                   value={row.projectTitle}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const val = e.target.value;
                     bumpRowDraftSeq(
                       getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
@@ -1130,6 +1157,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     );
                   }}
                   onBlur={(e) => {
+                    if (isSessionLoadLocked) return;
                     const stu = students.find(
                       (s) => s.studentId === row.assignedStudentId
                     );
@@ -1151,7 +1179,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     }
                     persistRowDraft(row, overrides, undefined, { isAutoSave: true });
                   }}
-                  className={`w-full px-3 py-1.5 rounded bg-slate-950 border text-white text-xs ${
+                  className={`w-full px-3 py-1.5 rounded bg-slate-950 border text-white text-xs disabled:opacity-50 ${
                     row.projectTitle.length > 100
                       ? "border-rose-500"
                       : "border-slate-700"
@@ -1175,11 +1203,12 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       <button
                         type="button"
                         onClick={() =>
+                          !isSessionLoadLocked &&
                           row.assignedStudentId &&
                           handleCaptureAppScreenshots([row.assignedStudentId])
                         }
                         disabled={
-                          isAnyOperationBusy ||
+                          isRowWriteLocked ||
                           !row.assignedStudentId ||
                           !row.folderPath
                         }
@@ -1190,13 +1219,21 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       </button>
                     )}
 
-                    <label className="spck-pill-neutral inline-flex items-center space-x-1 px-2 py-0.5 rounded font-semibold cursor-pointer">
+                    <label
+                      className={`spck-pill-neutral inline-flex items-center space-x-1 px-2 py-0.5 rounded font-semibold ${
+                        isRowWriteLocked
+                          ? "opacity-40 pointer-events-none cursor-not-allowed"
+                          : "cursor-pointer"
+                      }`}
+                    >
                       <span>+ Owner Up Thumbnail</span>
                       <input
                         type="file"
                         accept="image/png,image/jpeg,image/webp"
+                        disabled={isRowWriteLocked}
                         className="hidden"
                         onChange={(e) => {
+                          if (isSessionLoadLocked) return;
                           handleOwnerUploadImage(
                             row.assignedStudentId,
                             "thumbnail",
@@ -1207,14 +1244,22 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       />
                     </label>
 
-                    <label className="spck-pill-neutral inline-flex items-center space-x-1 px-2 py-0.5 rounded font-semibold cursor-pointer">
+                    <label
+                      className={`spck-pill-neutral inline-flex items-center space-x-1 px-2 py-0.5 rounded font-semibold ${
+                        isRowWriteLocked
+                          ? "opacity-40 pointer-events-none cursor-not-allowed"
+                          : "cursor-pointer"
+                      }`}
+                    >
                       <span>+ Owner Up Ô Dưới</span>
                       <input
                         type="file"
                         accept="image/png,image/jpeg,image/webp"
                         multiple
+                        disabled={isRowWriteLocked}
                         className="hidden"
                         onChange={(e) => {
+                          if (isSessionLoadLocked) return;
                           handleOwnerUploadImage(
                             row.assignedStudentId,
                             "gallery",
@@ -1283,8 +1328,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </label>
                 <textarea
                   rows={2}
+                  disabled={isSessionLoadLocked}
                   value={row.youtubeUrlsText}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const val = e.target.value;
                     bumpRowDraftSeq(
                       getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
@@ -1304,12 +1351,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     );
                   }}
                   onBlur={() =>
+                    !isSessionLoadLocked &&
                     persistRowDraft(row, undefined, undefined, {
                       isAutoSave: true,
                     })
                   }
                   placeholder="https://www.youtube.com/watch?v=..."
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono disabled:opacity-50"
                 />
               </div>
 
@@ -1321,8 +1369,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </label>
                 <textarea
                   rows={2}
+                  disabled={isSessionLoadLocked}
                   value={row.relatedLinksText}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const val = e.target.value;
                     bumpRowDraftSeq(
                       getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
@@ -1342,12 +1392,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     );
                   }}
                   onBlur={() =>
+                    !isSessionLoadLocked &&
                     persistRowDraft(row, undefined, undefined, {
                       isAutoSave: true,
                     })
                   }
                   placeholder="Web chạy thử | https://... hoặc Kho file Drive | https://..."
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono"
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs font-mono disabled:opacity-50"
                 />
                 {readiness.classifiedLinks.length > 0 && (
                   <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
@@ -1372,8 +1423,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     <input
                       type="checkbox"
                       checked={keepLinksOnFolderChange}
-                      disabled={isAnyOperationBusy}
+                      disabled={isRowWriteLocked}
                       onChange={(e) => {
+                        if (isSessionLoadLocked) return;
                         const checked = e.target.checked;
                         setKeepLinksOnFolderChange(checked);
                         setRowKeepLinksOnFolderChange?.(rowCacheKey, checked);
@@ -1418,6 +1470,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                   );
 
                   const handleToggleQuickTag = (tag: string) => {
+                    if (isSessionLoadLocked) return;
                     const active = row.quickTags.includes(tag);
                     const nextTags = active
                       ? row.quickTags.filter((t) => t !== tag)
@@ -1455,8 +1508,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         <label className="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
                           <input
                             type="checkbox"
+                            disabled={isRowWriteLocked}
                             checked={row.includePresentation}
                             onChange={(e) => {
+                              if (isSessionLoadLocked) return;
                               const checked = e.target.checked;
                               setRows((prev) =>
                                 prev.map((r, i) =>
@@ -1509,8 +1564,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                     <button
                                       key={tag}
                                       type="button"
+                                      disabled={isRowWriteLocked}
                                       onClick={() => handleToggleQuickTag(tag)}
-                                      className={`px-2 py-1 rounded text-xs transition-colors cursor-pointer text-left ${
+                                      className={`px-2 py-1 rounded text-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed text-left ${
                                         active
                                           ? activeBtnClass
                                           : "bg-slate-950 border border-slate-800 text-slate-400 hover:text-slate-200"
@@ -1535,8 +1591,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                 <button
                                   key={tag}
                                   type="button"
+                                  disabled={isRowWriteLocked}
                                   onClick={() => handleToggleQuickTag(tag)}
-                                  className="spck-pill-primary px-2 py-1 rounded text-xs transition-colors cursor-pointer"
+                                  className="spck-pill-primary px-2 py-1 rounded text-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 >
                                   {tag}
                                 </button>
@@ -1556,8 +1613,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </label>
                 <input
                   type="text"
+                  disabled={isSessionLoadLocked}
                   value={row.teacherNote}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const val = e.target.value;
                     bumpRowDraftSeq(
                       getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
@@ -1571,12 +1630,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     );
                   }}
                   onBlur={() =>
+                    !isSessionLoadLocked &&
                     persistRowDraft(row, undefined, undefined, {
                       isAutoSave: true,
                     })
                   }
                   placeholder={getStageMeta(selectedSessionNumber).noteHint}
-                  className="w-full px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs"
+                  className="w-full px-3 py-1.5 rounded bg-slate-950 border border-slate-700 text-white text-xs disabled:opacity-50"
                 />
               </div>
 
@@ -1594,8 +1654,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                 </div>
                 <textarea
                   rows={9}
+                  disabled={isSessionLoadLocked}
                   value={row.teacherComment}
                   onChange={(e) => {
+                    if (isSessionLoadLocked) return;
                     const val = e.target.value;
                     bumpRowDraftSeq(
                       getSpckRowCacheKey(selectedClassId, selectedSessionNumber, row)
@@ -1615,12 +1677,13 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                     );
                   }}
                   onBlur={() =>
+                    !isSessionLoadLocked &&
                     persistRowDraft(row, undefined, undefined, {
                       isAutoSave: true,
                     })
                   }
                   placeholder={getStageMeta(selectedSessionNumber).commentHint}
-                  className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
+                  className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                 />
               </div>
             </div>
@@ -1681,8 +1744,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         <button
                           type="button"
                           data-testid={`s14-eval-conflict-reload-${studentEval14.studentId}`}
-                          disabled={isAnyOperationBusy}
+                          disabled={isRowWriteLocked}
                           onClick={() =>
+                            !isSessionLoadLocked &&
                             void handleReloadConflictSession14Eval(
                               studentEval14.studentId
                             )
@@ -1734,8 +1798,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         studentEval14.status === "FAILED") && (
                         <button
                           type="button"
-                          disabled={isAnyOperationBusy}
+                          disabled={isRowWriteLocked}
                           onClick={() =>
+                            !isSessionLoadLocked &&
                             handleGenerateSession14EvalAi([studentEval14.studentId])
                           }
                           className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
@@ -1746,8 +1811,9 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       {studentEval14.status === "FAILED" && (
                         <button
                           type="button"
-                          disabled={isAnyOperationBusy}
+                          disabled={isRowWriteLocked}
                           onClick={() =>
+                            !isSessionLoadLocked &&
                             handleApproveAndUploadSession14Eval([
                               studentEval14.studentId,
                             ])
@@ -1779,8 +1845,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             step="0.05"
                             min={0}
                             max={item.max}
+                            disabled={isRowWriteLocked}
                             value={studentEval14.demoScores[item.key]}
                             onChange={(e) => {
+                              if (isSessionLoadLocked) return;
                               const val = Number(e.target.value) || 0;
                               const nextDemo = {
                                 ...studentEval14.demoScores,
@@ -1796,7 +1864,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                 }
                               );
                             }}
-                            className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-xs font-mono"
+                            className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-xs font-mono disabled:opacity-50"
                           />
                         </div>
                       ))}
@@ -1818,8 +1886,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             {item.label}
                           </span>
                           <select
+                            disabled={isRowWriteLocked}
                             value={studentEval14.competencyScores[item.key]}
                             onChange={(e) => {
+                              if (isSessionLoadLocked) return;
                               const nextComp = {
                                 ...studentEval14.competencyScores,
                                 [item.key]: Number(e.target.value) || 4,
@@ -1831,7 +1901,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                 }
                               );
                             }}
-                            className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-cyan-300 text-xs font-bold"
+                            className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-cyan-300 text-xs font-bold disabled:opacity-50"
                           >
                             {[1, 2, 3, 4, 5].map((score) => (
                               <option key={score} value={score}>
@@ -1853,8 +1923,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                       </label>
                       <textarea
                         rows={8}
+                        disabled={isSessionLoadLocked}
                         value={studentEval14.learnedFromMindx}
                         onChange={(e) => {
+                          if (isSessionLoadLocked) return;
                           const val = e.target.value;
                           setSession14Evals((prev) =>
                             prev.map((it) =>
@@ -1874,6 +1946,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                           );
                         }}
                         onBlur={() =>
+                          !isSessionLoadLocked &&
                           handleSaveSession14EvalDraft(
                             studentEval14.studentId,
                             {
@@ -1882,7 +1955,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             { isAutoSave: true }
                           )
                         }
-                        className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
+                        className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                       />
                     </div>
 
@@ -1893,8 +1966,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         </label>
                         <textarea
                           rows={4}
+                          disabled={isSessionLoadLocked}
                           value={studentEval14.suggestionsFromMindx}
                           onChange={(e) => {
+                            if (isSessionLoadLocked) return;
                             const val = e.target.value;
                             setSession14Evals((prev) =>
                               prev.map((it) =>
@@ -1914,6 +1989,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             );
                           }}
                           onBlur={() =>
+                            !isSessionLoadLocked &&
                             handleSaveSession14EvalDraft(
                               studentEval14.studentId,
                               {
@@ -1923,7 +1999,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               { isAutoSave: true }
                             )
                           }
-                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
+                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                         />
                       </div>
 
@@ -1933,8 +2009,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         </label>
                         <textarea
                           rows={4}
+                          disabled={isSessionLoadLocked}
                           value={studentEval14.futureDirection}
                           onChange={(e) => {
+                            if (isSessionLoadLocked) return;
                             const val = e.target.value;
                             setSession14Evals((prev) =>
                               prev.map((it) =>
@@ -1954,6 +2032,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             );
                           }}
                           onBlur={() =>
+                            !isSessionLoadLocked &&
                             handleSaveSession14EvalDraft(
                               studentEval14.studentId,
                               {
@@ -1962,7 +2041,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                               { isAutoSave: true }
                             )
                           }
-                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
+                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                         />
                       </div>
                     </div>
@@ -1977,6 +2056,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             <span className="text-[11px] text-slate-300">Số thứ hạng LMS (0..5):</span>
                             <select
                               data-testid="s14-robotics-rank-grade"
+                              disabled={isRowWriteLocked}
                               value={
                                 studentEval14.awardRankGrade !== undefined &&
                                 studentEval14.awardRankGrade !== null
@@ -1984,6 +2064,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                   : ""
                               }
                               onChange={(e) => {
+                                if (isSessionLoadLocked) return;
                                 const raw = e.target.value;
                                 const nextGrade = raw === "" ? null : Number(raw);
                                 setSession14Evals((prev) =>
@@ -2009,7 +2090,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                                   }
                                 );
                               }}
-                              className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white text-xs"
+                              className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white text-xs disabled:opacity-50"
                             >
                               <option value="">
                                 Tự động ({studentEval14.effectiveAwardRankGrade ?? 5})
@@ -2025,8 +2106,10 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                         <textarea
                           rows={3}
                           data-testid="s14-robotics-award-text"
+                          disabled={isSessionLoadLocked}
                           value={studentEval14.awardRanking || ""}
                           onChange={(e) => {
+                            if (isSessionLoadLocked) return;
                             const val = e.target.value;
                             setSession14Evals((prev) =>
                               prev.map((it) =>
@@ -2046,6 +2129,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             );
                           }}
                           onBlur={() =>
+                            !isSessionLoadLocked &&
                             handleSaveSession14EvalDraft(
                               studentEval14.studentId,
                               {
@@ -2055,7 +2139,7 @@ export function StudentRow({ row, idx, workflow }: StudentRowProps) {
                             )
                           }
                           placeholder="VD: Giải Nhất (4.25/5.0 điểm) hoặc nhập đầy đủ 3 gạch đầu dòng Điểm mạnh / Điểm cần cải thiện / Lời khuyên..."
-                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed"
+                          className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                         />
                       </div>
                     )}

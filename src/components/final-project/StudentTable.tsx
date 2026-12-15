@@ -12,9 +12,13 @@ import {
 
 export interface StudentTableProps {
   workflow: SpckWorkflowController;
+  isSessionLoadLocked?: boolean;
 }
 
-export function StudentTable({ workflow }: StudentTableProps) {
+export function StudentTable({
+  workflow,
+  isSessionLoadLocked: isSessionLoadLockedProp,
+}: StudentTableProps) {
   const {
     rows,
     students,
@@ -30,6 +34,9 @@ export function StudentTable({ workflow }: StudentTableProps) {
     unsubmittedForActiveSessionStudentIds,
     selectedSessionNumber,
   } = workflow;
+  const effectiveIsSessionLoadLocked = Boolean(
+    isSessionLoadLockedProp ?? workflow.isSessionLoadLocked
+  );
 
   const assignedIdSet = useMemo(
     () => new Set(rows.map((r) => r.assignedStudentId).filter(Boolean)),
@@ -230,6 +237,7 @@ export function StudentTable({ workflow }: StudentTableProps) {
               row={row}
               idx={idx}
               workflow={workflow}
+              isSessionLoadLocked={effectiveIsSessionLoadLocked}
             />
           );
         })}

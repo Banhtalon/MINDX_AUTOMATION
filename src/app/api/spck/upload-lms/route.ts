@@ -14,11 +14,50 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const classId = String(body?.classId || "").trim().toUpperCase();
-    const studentIds: string[] | undefined = Array.isArray(body?.studentIds)
-      ? body.studentIds.map((id: any) => String(id).trim()).filter(Boolean)
-      : body?.studentId
-      ? [String(body.studentId).trim()]
-      : undefined;
+    const hasExplicitStudentIds = body?.studentIds !== undefined;
+    const hasExplicitStudentId = body?.studentId !== undefined;
+    let studentIds: string[] | undefined;
+
+    if (hasExplicitStudentIds) {
+      if (!Array.isArray(body.studentIds)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Tham số danh sách học viên (studentIds) không hợp lệ (phải là mảng).",
+          },
+          { status: 400 }
+        );
+      }
+      const cleanedIds: string[] = Array.from(
+        new Set<string>(
+          body.studentIds.map((id: unknown) => String(id ?? "").trim()).filter(Boolean)
+        )
+      );
+      if (cleanedIds.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Danh sách học viên được chọn đang trống (0 học viên hợp lệ). Hệ thống đã chặn thao tác trên toàn buổi học.",
+          },
+          { status: 400 }
+        );
+      }
+      studentIds = cleanedIds;
+    } else if (hasExplicitStudentId) {
+      const cleanedSingleId = String(body.studentId ?? "").trim();
+      if (!cleanedSingleId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Mã học viên (studentId) đang trống. Hệ thống đã chặn thao tác trên toàn buổi học.",
+          },
+          { status: 400 }
+        );
+      }
+      studentIds = [cleanedSingleId];
+    }
 
     if (!classId) {
       return NextResponse.json(

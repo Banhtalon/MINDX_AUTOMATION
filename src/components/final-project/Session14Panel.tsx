@@ -20,6 +20,7 @@ export function Session14Panel({ workflow }: Session14PanelProps) {
     uploadingS14EvalLms,
     session14Evals,
     session14ComboStatus,
+    isSessionLoadLocked = false,
   } = workflow;
 
   const [isManualPanelOpen, setIsManualPanelOpen] = useState(false);
@@ -77,8 +78,8 @@ export function Session14Panel({ workflow }: Session14PanelProps) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isAnyOperationBusy}
-              onClick={() => handleGenerateSession14EvalAi()}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
+              onClick={() => !isSessionLoadLocked && handleGenerateSession14EvalAi()}
               className="spck-btn-primary px-3.5 py-1.5 rounded-lg disabled:opacity-50 text-xs font-bold flex items-center space-x-1.5 cursor-pointer"
             >
               {generatingS14EvalAi ? (
@@ -91,8 +92,9 @@ export function Session14Panel({ workflow }: Session14PanelProps) {
 
             <button
               type="button"
-              disabled={isAnyOperationBusy}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
               onClick={() =>
+                !isSessionLoadLocked &&
                 void handleApproveAndUploadSession14Eval(undefined, {
                   classSummaryHtml: getEffectiveClassSummaryHtml(),
                   allowPartialApproval: true,

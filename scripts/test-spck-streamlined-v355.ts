@@ -1371,9 +1371,40 @@ async function run(): Promise<void> {
       teacherComment: "- Nhận xét Nam B13.",
     }).record;
 
+    const buildReviewedHashesForDraft = (draft: {
+      thumbnailPath?: string | null;
+      screenshotsJson?: string | null;
+      attachmentsJson?: string | null;
+    }): Record<string, string> => {
+      const hashes: Record<string, string> = {};
+      const addPath = (p?: string | null) => {
+        const clean = String(p || "").trim();
+        if (!clean) return;
+        const digest = computeSafeFileByteDigest(clean);
+        if (digest) hashes[clean] = digest;
+      };
+      addPath(draft.thumbnailPath);
+      try {
+        for (const p of JSON.parse(draft.screenshotsJson || "[]")) addPath(p);
+      } catch {}
+      try {
+        for (const p of JSON.parse(draft.attachmentsJson || "[]")) addPath(p);
+      } catch {}
+      return hashes;
+    };
+
     const conflictReviewedItems = [
-      { ...linhS13Ready, isConfirmedByTeacher: 1 },
-      { ...namS13Ready, draftVersion: 999999, isConfirmedByTeacher: 1 },
+      {
+        ...linhS13Ready,
+        isConfirmedByTeacher: 1,
+        reviewedFileHashes: buildReviewedHashesForDraft(linhS13Ready),
+      },
+      {
+        ...namS13Ready,
+        draftVersion: 999999,
+        isConfirmedByTeacher: 1,
+        reviewedFileHashes: buildReviewedHashesForDraft(namS13Ready),
+      },
     ];
 
     // Strict mode (isolatePerStudent omitted) -> HTTP 409 when 1 student has stale version

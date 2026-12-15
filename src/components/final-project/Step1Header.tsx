@@ -257,8 +257,14 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               <button
                 type="button"
                 data-testid="spck-toggle-substitute-btn"
-                disabled={isAnyOperationBusy || togglingSubstituteMode}
-                onClick={() => void handleToggleSubstituteMode(false)}
+                disabled={
+                  isAnyOperationBusy ||
+                  togglingSubstituteMode ||
+                  isSessionLoadLocked
+                }
+                onClick={() =>
+                  !isSessionLoadLocked && void handleToggleSubstituteMode(false)
+                }
                 title="Tắt chế độ Dạy thay để khôi phục đồng bộ Teaching cho lớp này"
                 className="neo-btn-neutral px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
@@ -291,8 +297,14 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
                 <button
                   type="button"
                   data-testid="spck-toggle-substitute-btn"
-                  disabled={isAnyOperationBusy || togglingSubstituteMode}
-                  onClick={() => void handleToggleSubstituteMode(true)}
+                  disabled={
+                    isAnyOperationBusy ||
+                    togglingSubstituteMode ||
+                    isSessionLoadLocked
+                  }
+                  onClick={() =>
+                    !isSessionLoadLocked && void handleToggleSubstituteMode(true)
+                  }
                   title="Đánh dấu lớp dạy thay (Bước 3 sẽ chỉ đẩy lên MindX LMS, bỏ qua Tiến độ & Phiếu điểm Teaching)"
                   className="spck-pill-neutral shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer disabled:opacity-50 hover:opacity-90"
                 >
@@ -345,14 +357,14 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               type="text"
               value={folderPathInput}
               onChange={(e) => setFolderPathInput(e.target.value)}
-              disabled={isAnyOperationBusy}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
               placeholder="VD: D:\MINDX DATA\MINDX_SPCK_FINAL\VT-C4K-PTA12"
               className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono focus:outline-none focus:border-blue-500 disabled:opacity-60"
             />
             <button
               type="button"
               onClick={handleBrowseFolder}
-              disabled={isAnyOperationBusy}
+              disabled={isAnyOperationBusy || isSessionLoadLocked}
               title="Mở cửa sổ chọn thư mục trên máy tính"
               className="spck-pill-neutral shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg disabled:opacity-50 font-semibold text-xs cursor-pointer"
             >
@@ -375,7 +387,9 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
               data-testid="spck-main-step1-sync"
               title={step1SubLabel}
               onClick={() => void handleMainStep1Sync()}
-              disabled={isAnyOperationBusy || !selectedClassId}
+              disabled={
+                isAnyOperationBusy || isSessionLoadLocked || !selectedClassId
+              }
               className="spck-step-card-blue group relative flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <div className="flex items-center justify-between w-full gap-2">

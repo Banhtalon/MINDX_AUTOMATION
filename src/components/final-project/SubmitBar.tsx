@@ -287,6 +287,7 @@ export function SubmitBar({
 
   const handleQuickUpdateTeachingProgress = async () => {
     if (
+      isSessionLoadLocked ||
       isSubstituteClass ||
       !selectedClassId ||
       !teachingSuggestion.shouldShow ||
@@ -786,8 +787,15 @@ export function SubmitBar({
                   <button
                     type="button"
                     data-testid="s6-push-teaching-progress-btn"
-                    onClick={handleQuickUpdateTeachingProgress}
-                    disabled={teachingPushState.loading || isAnyOperationBusy}
+                    onClick={() =>
+                      !isSessionLoadLocked &&
+                      void handleQuickUpdateTeachingProgress()
+                    }
+                    disabled={
+                      teachingPushState.loading ||
+                      isAnyOperationBusy ||
+                      isSessionLoadLocked
+                    }
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
                   >
                     {teachingPushState.loading ? (

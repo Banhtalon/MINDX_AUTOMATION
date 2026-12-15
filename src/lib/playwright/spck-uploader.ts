@@ -58,6 +58,7 @@ import {
   hasAnyNonNullLeafData,
   hasCommittedMutationPayload,
   hasNestedMutationExecutionError,
+  hasPostWriteAmbiguitySignal,
   isDefinitePreExecAuthRejection,
 } from "../lms/lms-http-client";
 import {
@@ -570,15 +571,33 @@ export class SpckUploader {
       assertClassHasSpckSession(normalizedClassId, validatedSession, "SpckUploader");
     }
 
+    const hasExplicitStudentIdsParam = options.studentIds !== undefined;
+    const normalizedRequestedStudentIds = Array.isArray(options.studentIds)
+      ? Array.from(
+          new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+        )
+      : [];
+    // [H05 v3.9.35] NEVER widen an explicit empty/whitespace-only `studentIds` list to the entire class!
+    if (hasExplicitStudentIdsParam && normalizedRequestedStudentIds.length === 0) {
+      return {
+        classId: normalizedClassId,
+        sessionNumber: validatedSession,
+        totalRequested: 0,
+        verifiedCount: 0,
+        pendingVerificationCount: 0,
+        failedCount: 0,
+        demotedCount: 0,
+        results: [],
+      };
+    }
+
     const studentsInClassPre = studentRepo.findByClass(normalizedClassId, false);
     if (
       studentsInClassPre.length > 0 &&
-      Array.isArray(options.studentIds) &&
-      options.studentIds.length > 0
+      normalizedRequestedStudentIds.length > 0
     ) {
       const knownIds = new Set(studentsInClassPre.map((s) => s.studentId));
-      for (const sid of options.studentIds) {
-        const cleanSid = String(sid || "").trim();
+      for (const cleanSid of normalizedRequestedStudentIds) {
         if (cleanSid && !knownIds.has(cleanSid)) {
           throw new Error(
             `[SpckUploader] Học viên '${cleanSid}' không thuộc danh sách lớp ${normalizedClassId}.`
@@ -603,6 +622,7 @@ export class SpckUploader {
           ...options,
           classId: normalizedClassId,
           sessionNumber: validatedSession,
+          ...(hasExplicitStudentIdsParam ? { studentIds: normalizedRequestedStudentIds } : {}),
         });
       },
     });
@@ -625,9 +645,21 @@ export class SpckUploader {
       throw new Error("[SpckUploader] Thiếu mã lớp (classId) khi xóa/reset SPCK.");
     }
     const targetSessionNumber = resolveValidatedSpckSession(options.sessionNumber, false)!;
+    const hasExplicitStudentIdsParam = options.studentIds !== undefined;
     const requestedStudentIds = Array.isArray(options.studentIds)
-      ? options.studentIds.map((id) => String(id).trim()).filter(Boolean)
+      ? Array.from(
+          new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+        )
       : [];
+    // [H05 v3.9.35] NEVER widen an explicit empty/whitespace-only `studentIds` list to clear the entire session!
+    if (hasExplicitStudentIdsParam && requestedStudentIds.length === 0) {
+      return {
+        classId: normalizedClassId,
+        sessionNumber: targetSessionNumber,
+        deletedCount: 0,
+        clearedLocalRows: 0,
+      };
+    }
 
     return await taskQueue.enqueue({
       id: `CLEAR_SPCK_${normalizedClassId}_S${targetSessionNumber}_${Date.now()}`,
@@ -642,7 +674,7 @@ export class SpckUploader {
             return await clearSessionSpckViaApi({
               classId: normalizedClassId,
               sessionNumber: targetSessionNumber,
-              studentIds: requestedStudentIds,
+              ...(hasExplicitStudentIdsParam ? { studentIds: requestedStudentIds } : {}),
             });
           } catch (apiErr) {
             if (!isRecoverableLmsApiWriteError(apiErr)) {
@@ -2249,12 +2281,32 @@ export class SpckUploader {
       Boolean(options.skipNavigation)
     );
 
+    // [H05 v3.9.35] NEVER widen an explicit empty/whitespace-only `studentIds` list to the entire class!
+    const hasExplicitStudentIdsParam = options.studentIds !== undefined;
+    const normalizedRequestedStudentIds = Array.isArray(options.studentIds)
+      ? Array.from(
+          new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+        )
+      : [];
+    if (hasExplicitStudentIdsParam && normalizedRequestedStudentIds.length === 0) {
+      return {
+        classId: normalizedClassId,
+        sessionNumber: resolvedSessionNumber,
+        totalRequested: 0,
+        verifiedCount: 0,
+        pendingVerificationCount: 0,
+        failedCount: 0,
+        demotedCount: 0,
+        results: [],
+      };
+    }
+
     if (isLmsApiWriteEnabled(options)) {
       try {
         return await upsertClassSpckViaApi({
           classId: normalizedClassId,
           sessionNumber: resolvedSessionNumber,
-          studentIds: options.studentIds,
+          ...(hasExplicitStudentIdsParam ? { studentIds: normalizedRequestedStudentIds } : {}),
         });
       } catch (apiErr) {
         // [LMS-2] NEVER fall back to Playwright if the error is non-recoverable OR if ANY target
@@ -2263,10 +2315,9 @@ export class SpckUploader {
           if (!resolvedSessionNumber || !isValidSpckSessionSlot(resolvedSessionNumber)) {
             return false;
           }
-          const reqSet =
-            Array.isArray(options.studentIds) && options.studentIds.length > 0
-              ? new Set(options.studentIds.map((id) => String(id).trim()).filter(Boolean))
-              : null;
+          const reqSet = hasExplicitStudentIdsParam
+            ? new Set(normalizedRequestedStudentIds)
+            : null;
           try {
             return spckLmsReceiptRepo
               .findByClass(normalizedClassId, resolvedSessionNumber)
@@ -2306,10 +2357,9 @@ export class SpckUploader {
     const studentsInClass = studentRepo.findByClass(normalizedClassId, false);
     const studentNameMap = new Map(studentsInClass.map((s) => [s.studentId, s.fullName]));
 
-    const requestedSet =
-      Array.isArray(options.studentIds) && options.studentIds.length > 0
-        ? new Set(options.studentIds.map((id) => String(id).trim()).filter(Boolean))
-        : null;
+    const requestedSet = hasExplicitStudentIdsParam
+      ? new Set(normalizedRequestedStudentIds)
+      : null;
 
     const targetRecords = effectiveClassRecords.filter((rec) =>
       requestedSet ? requestedSet.has(rec.studentId) : rec.status === "APPROVED"
@@ -5612,6 +5662,7 @@ export class SpckUploader {
       let matchedReqIsUpdateOp = false;
       let matchedReqIsUpsertOp = false;
       let matchedReqUpdateWorkId = "";
+      let matchedReqClassId = "";
       let matchedReqWasJsonGraphql = false;
 
       // [A01 + A02 v3.9.32] FINAL synchronous Stop Bot & Pinned-Approval interlocks right BEFORE
@@ -5787,6 +5838,7 @@ export class SpckUploader {
               matchedReqIsUpsertOp = isUpsertOp;
               matchedReqUpdateWorkId =
                 isUpdateOp || isUpsertOp ? String(outerPayload?.id || "").trim() : "";
+              matchedReqClassId = reqClassId;
               matchedReqWasJsonGraphql = true;
               return true;
             }
@@ -5839,9 +5891,9 @@ export class SpckUploader {
         // Non-JSON response
       }
 
-      // [F04 v3.9.33] Check definite pre-execution rejection ONLY when responseBody is a valid
+      // [F04 v3.9.33 + H01 v3.9.35] Check definite pre-execution rejection ONLY when responseBody is a valid
       // parsed JSON object (NEVER non-JSON HTML 401/403/400 proxy pages) with no committed payload,
-      // no non-null data, and no nested child-field mutation execution error.
+      // no non-null data, no nested child-field mutation execution error, and no post-write ambiguity signals.
       const hasParsedJsonObjectBody = Boolean(
         responseBody && typeof responseBody === "object" && !Array.isArray(responseBody)
       );
@@ -5850,6 +5902,7 @@ export class SpckUploader {
         !hasCommittedMutationPayload(responseBody) &&
         !hasAnyNonNullLeafData(responseBody?.data) &&
         !hasNestedMutationExecutionError(responseBody) &&
+        !hasPostWriteAmbiguitySignal(responseBody) &&
         ((httpStatus === 400 &&
           Array.isArray(responseBody?.errors) &&
           responseBody.errors.length > 0) ||
@@ -5981,6 +6034,15 @@ export class SpckUploader {
             );
           } else if (
             !expectedKnownLmsClassId &&
+            matchedReqClassId &&
+            respClassId !== matchedReqClassId &&
+            respClassId.toUpperCase() !== normalizedClassId
+          ) {
+            ownershipMismatches.push(
+              `classId phản hồi='${respClassId}' != lớp mục tiêu '${matchedReqClassId}'`
+            );
+          } else if (
+            !expectedKnownLmsClassId &&
             !/^[a-f0-9]{24}$/i.test(respClassId) &&
             respClassId.toUpperCase() !== normalizedClassId
           ) {
@@ -6077,6 +6139,53 @@ export class SpckUploader {
         const missingIdErr: any = new Error(missingIdMsg);
         missingIdErr.markPendingVerification = true;
         throw missingIdErr;
+      }
+
+      // [H14 v3.9.35 / G12 alignment] For GraphQL StudentWork responses where a target LMS class
+      // identifier is expected (or the response includes `classId`/ownership metadata or ran via
+      // `runUploadInternal`), NEVER silently accept omitted/empty `savedWork.classId` and mark VERIFIED!
+      // Keep the receipt UNVERIFIED and park in PENDING_VERIFICATION until verified by work ID!
+      const respClassIdForGuard = String(savedWork?.classId ?? "").trim();
+      const hasExplicitClassIdKey = Object.prototype.hasOwnProperty.call(savedWork, "classId");
+      const hasOtherRespIdentityMetadata = Boolean(
+        String(savedWork?.studentId || "").trim() ||
+          String(savedWork?.classSessionId || "").trim() ||
+          (savedWork?.classSessionNumber !== undefined &&
+            savedWork?.classSessionNumber !== null &&
+            savedWork?.classSessionNumber !== "")
+      );
+      const requiresNonEmptyRespClassId =
+        matchedReqWasJsonGraphql &&
+        (Boolean(expectedKnownLmsClassId) ||
+          /^[a-f0-9]{24}$/i.test(matchedReqClassId) ||
+          Boolean(params.deferReceiptVerificationToCaller) ||
+          hasExplicitClassIdKey ||
+          hasOtherRespIdentityMetadata);
+      if (requiresNonEmptyRespClassId && !respClassIdForGuard) {
+        const expectedClassLabel =
+          expectedKnownLmsClassId || matchedReqClassId || normalizedClassId;
+        const missingClassMsg = `[Pending Verification - Missing Modal Class ID] Phản hồi ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(trống)"}) thiếu hoặc rỗng mã lớp LMS (classId trống; mong đợi '${expectedClassLabel}'). Đã giữ nguyên biên nhận UNVERIFIED và từ chối đánh dấu VERIFIED.`;
+        if (isValidSpckSessionSlot(targetSessionNumber)) {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            missingClassMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[Playwright Modal Write Receipt] ${missingClassMsg}`,
+          });
+        }
+        const missingClassErr: any = new Error(missingClassMsg);
+        missingClassErr.markPendingVerification = true;
+        if (savedWorkId) missingClassErr.savedWorkId = savedWorkId;
+        throw missingClassErr;
       }
 
       // [F07 v3.9.33] Reject soft-deleted StudentWork returned by modal save response!
@@ -6631,9 +6740,10 @@ export class SpckUploader {
 
       await page.waitForTimeout(800);
 
-      // [G06 v3.9.34] Independent DOM Read-after-Write verification on both still-open and reopened
-      // modals: verifies actual DOM related links (count, case-preserving URL, exact approved name),
-      // DOM YouTube links, and DOM attachment/screenshot containers when rendered in the modal.
+      // [G06 v3.9.34 + H11 v3.9.35] Independent DOM Read-after-Write verification on both still-open
+      // and reopened modals: verifies actual DOM related links (count, case-preserving URL, exact approved
+      // name), DOM YouTube links, ALL supported DOM attachment containers/cards (deduplicated by DOM node,
+      // verifying both count AND file identity/label/URL), and DOM screenshot containers/tiles.
       const verifyPostSaveModalDomContent = async (contextLabel: string) => {
         const throwPendingDomMismatch = (detail: string): never => {
           const domErr: any = new Error(
@@ -6664,7 +6774,7 @@ export class SpckUploader {
               if (
                 !relListEl &&
                 anchor.closest(
-                  "#att-list, .lms-file-card, .row-attachments, #yt-list, .yt-row, .row-youtube"
+                  '#att-list, .lms-file-card, .att-tile, .row-attachments, [data-testid*="attachment" i], #yt-list, .yt-row, .row-youtube'
                 )
               ) {
                 continue;
@@ -6702,17 +6812,97 @@ export class SpckUploader {
               .map((a) => (a.getAttribute("href") || a.href || "").trim())
               .filter(Boolean);
 
-            const attListEl = modalEl.querySelector("#att-list");
-            const hasAttList = Boolean(attListEl);
-            const attachmentCount = attListEl
-              ? attListEl.querySelectorAll(".lms-file-card, .att-tile").length
-              : null;
+            // [H11a + H11b v3.9.35] Scan ALL supported attachment containers and cards inside the
+            // modal, deduplicated strictly by DOM Element so nested `.row-attachments > #att-list`
+            // never double-counts cards while stale cards outside `#att-list` are ALWAYS caught!
+            const attContainerEls = Array.from(
+              modalEl.querySelectorAll('#att-list, .row-attachments, [data-testid*="attachment" i]')
+            );
+            const attNodeSet = new Set<Element>();
+            const attSelectors = [
+              ".row-attachments .lms-file-card",
+              ".row-attachments .att-tile",
+              "#att-list .lms-file-card",
+              "#att-list .att-tile",
+              '[data-testid*="attachment" i] .lms-file-card',
+              '[data-testid*="attachment" i] .att-tile',
+              ".lms-file-card",
+              ".att-tile",
+            ];
+            for (const sel of attSelectors) {
+              for (const el of Array.from(modalEl.querySelectorAll(sel))) {
+                if (
+                  el.closest(
+                    "#gallery-list, .row-screenshots, .shot-tile, #thumb-box, #yt-list, .yt-row, #rel-list, .rel-row"
+                  )
+                ) {
+                  continue;
+                }
+                attNodeSet.add(el);
+              }
+            }
+            // Also catch bare attachment anchors inside explicit attachment containers not wrapped in a card
+            for (const container of attContainerEls) {
+              for (const anchor of Array.from(container.querySelectorAll("a[href]"))) {
+                let insideTrackedCard = false;
+                for (const tracked of attNodeSet) {
+                  if (tracked === anchor || tracked.contains(anchor)) {
+                    insideTrackedCard = true;
+                    break;
+                  }
+                }
+                if (!insideTrackedCard) {
+                  attNodeSet.add(anchor);
+                }
+              }
+            }
+            const domAttachments: Array<{ label: string; url: string }> = [];
+            for (const node of attNodeSet) {
+              const anchorEl =
+                node.tagName.toLowerCase() === "a"
+                  ? (node as HTMLAnchorElement)
+                  : (node.querySelector("a[href]") as HTMLAnchorElement | null);
+              const rawUrl = String(
+                node.getAttribute("data-url") ||
+                  anchorEl?.getAttribute("href") ||
+                  anchorEl?.href ||
+                  ""
+              ).trim();
+              const captionEl = node.querySelector(
+                ".MuiTypography-caption, [data-filename], .file-name"
+              );
+              const rawLabel = String(
+                anchorEl?.textContent ||
+                  captionEl?.textContent ||
+                  node.getAttribute("data-filename") ||
+                  node.getAttribute("title") ||
+                  node.textContent ||
+                  ""
+              )
+                .replace(/[✕×]\s*$/g, "")
+                .trim();
+              domAttachments.push({ label: rawLabel, url: rawUrl });
+            }
+            const hasAttSection = attContainerEls.length > 0 || domAttachments.length > 0;
 
-            const galleryListEl = modalEl.querySelector("#gallery-list");
-            const hasGalleryList = Boolean(galleryListEl);
-            const screenshotCount = galleryListEl
-              ? galleryListEl.querySelectorAll("img").length
-              : null;
+            const galleryContainerEls = Array.from(
+              modalEl.querySelectorAll('#gallery-list, .row-screenshots, [data-testid*="screenshot" i]')
+            );
+            const shotImgSet = new Set<Element>();
+            for (const container of galleryContainerEls) {
+              for (const img of Array.from(container.querySelectorAll("img"))) {
+                shotImgSet.add(img);
+              }
+            }
+            for (const tileImg of Array.from(modalEl.querySelectorAll(".shot-tile img"))) {
+              if (!tileImg.closest("#thumb-box")) {
+                shotImgSet.add(tileImg);
+              }
+            }
+            const domScreenshotSrcs = Array.from(shotImgSet).map((img) =>
+              String(img.getAttribute("src") || "").trim()
+            );
+            const hasGallerySection = galleryContainerEls.length > 0 || domScreenshotSrcs.length > 0;
 
             return {
               __mindxPostSaveDomSnap: true,
@@ -6720,10 +6910,12 @@ export class SpckUploader {
               relatedLinks: domRelatedLinks,
               hasYtSection: hasYtSection || domYoutubeUrls.length > 0,
               youtubeUrls: domYoutubeUrls,
-              hasAttList,
-              attachmentCount,
-              hasGalleryList,
-              screenshotCount,
+              hasAttList: hasAttSection,
+              attachmentCount: hasAttSection ? domAttachments.length : null,
+              attachments: domAttachments,
+              hasGalleryList: hasGallerySection,
+              screenshotCount: hasGallerySection ? domScreenshotSrcs.length : null,
+              screenshotSrcs: domScreenshotSrcs,
             };
           })
           .catch(() => {
@@ -6755,8 +6947,10 @@ export class SpckUploader {
           youtubeUrls: string[];
           hasAttList: boolean;
           attachmentCount: number | null;
+          attachments: Array<{ label: string; url: string }>;
           hasGalleryList: boolean;
           screenshotCount: number | null;
+          screenshotSrcs: string[];
         };
 
         // (1) DOM Related Links bidirectional check (count + case-preserving URL + exact approved label)
@@ -6827,16 +7021,125 @@ export class SpckUploader {
           }
         }
 
-        // (3) DOM Attachment & Screenshot containers when explicitly rendered
-        if (snap.hasAttList && snap.attachmentCount !== expectedModalAttachmentFiles.length) {
-          throwPendingDomMismatch(
-            `Số lượng tệp đính kèm đọc lại trên DOM (${snap.attachmentCount}) không khớp bản đã duyệt (${expectedModalAttachmentFiles.length}).`
-          );
+        // (3) [H11a + H11b v3.9.35] DOM Attachment count + identity check across ALL supported containers
+        if (snap.hasAttList || expectedModalAttachmentFiles.length > 0 || snap.attachments.length > 0) {
+          const actualAtts = Array.isArray(snap.attachments) ? snap.attachments : [];
+          if (actualAtts.length !== expectedModalAttachmentFiles.length) {
+            const attDesc = actualAtts
+              .map((a) => `${a.label || "(trống)"}${a.url ? ` (${a.url})` : ""}`)
+              .join(", ");
+            throwPendingDomMismatch(
+              `Số lượng tệp đính kèm đọc lại trên DOM (${actualAtts.length}) không khớp bản đã duyệt (${expectedModalAttachmentFiles.length}); DOM hiện tại: [${attDesc || "trống"}].`
+            );
+          }
+          if (expectedModalAttachmentFiles.length > 0) {
+            const remainingDomAtts = [...actualAtts];
+            for (const localAttPath of expectedModalAttachmentFiles) {
+              const localBase = path.basename(localAttPath).toLowerCase();
+              const localStem = path.parse(localAttPath).name.toLowerCase();
+              const collapsedLocalBase = localBase.replace(/\s+/g, " ");
+              const collapsedLocalStem = localStem.replace(/\s+/g, " ");
+              const expectedUploadedUrl = (
+                freshlyUploadedUrlByLocalPath.get(path.resolve(localAttPath)) || ""
+              ).toLowerCase();
+              const expectedUploadedBase = expectedUploadedUrl
+                ? path.basename(expectedUploadedUrl.split(/[?#]/)[0] || expectedUploadedUrl)
+                : "";
+              const matchIdx = remainingDomAtts.findIndex((domAtt) => {
+                const labelLower = String(domAtt.label || "").trim().toLowerCase();
+                const urlLower = String(domAtt.url || "").trim().toLowerCase();
+                const decodedUrl = (() => {
+                  try {
+                    return decodeURIComponent(urlLower);
+                  } catch {
+                    return urlLower;
+                  }
+                })();
+                const urlBase = decodedUrl
+                  ? path.basename(decodedUrl.split(/[?#]/)[0] || decodedUrl)
+                  : "";
+                const collapsedLabel = labelLower.replace(/\s+/g, " ");
+                const collapsedUrlBase = urlBase.replace(/\s+/g, " ");
+                return (
+                  (Boolean(expectedUploadedUrl) &&
+                    (urlLower.includes(expectedUploadedUrl) ||
+                      (Boolean(expectedUploadedBase) && urlBase === expectedUploadedBase))) ||
+                  labelLower === localBase ||
+                  collapsedLabel === collapsedLocalBase ||
+                  labelLower.includes(localBase) ||
+                  urlBase === localBase ||
+                  collapsedUrlBase === collapsedLocalBase ||
+                  decodedUrl.includes(localBase) ||
+                  (localStem.length >= 1 &&
+                    (labelLower.startsWith(`${localStem}.`) ||
+                      labelLower.startsWith(`${localStem}-`) ||
+                      collapsedLabel.startsWith(`${collapsedLocalStem}.`) ||
+                      collapsedLabel.startsWith(`${collapsedLocalStem}-`) ||
+                      urlBase.startsWith(`${localStem}.`) ||
+                      urlBase.startsWith(`${localStem}-`) ||
+                      collapsedUrlBase.startsWith(`${collapsedLocalStem}.`) ||
+                      collapsedUrlBase.startsWith(`${collapsedLocalStem}-`)))
+                );
+              });
+              if (matchIdx < 0) {
+                const actualDesc = remainingDomAtts
+                  .map((a) => `${a.label || "(trống)"}${a.url ? ` (${a.url})` : ""}`)
+                  .join(", ");
+                throwPendingDomMismatch(
+                  `DOM tệp đính kèm không khớp danh tính tệp đã duyệt '${path.basename(localAttPath)}' (DOM hiện tại: [${actualDesc || "trống"}]).`
+                );
+              }
+              remainingDomAtts.splice(matchIdx, 1);
+            }
+          }
         }
-        if (snap.hasGalleryList && snap.screenshotCount !== cappedScreenshots.length) {
-          throwPendingDomMismatch(
-            `Số lượng hình ảnh sản phẩm đọc lại trên DOM (${snap.screenshotCount}) không khớp bản đã duyệt (${cappedScreenshots.length}).`
+
+        // (4) DOM Screenshot container/tiles check
+        if (snap.hasGalleryList || cappedScreenshots.length > 0 || snap.screenshotSrcs.length > 0) {
+          const actualShots = Array.isArray(snap.screenshotSrcs) ? snap.screenshotSrcs : [];
+          if (actualShots.length !== cappedScreenshots.length) {
+            throwPendingDomMismatch(
+              `Số lượng hình ảnh sản phẩm đọc lại trên DOM (${actualShots.length}) không khớp bản đã duyệt (${cappedScreenshots.length}).`
+            );
+          }
+        }
+      };
+
+      // [H11c v3.9.35] Verify comment textarea on post-save / reopened modal fail-closed:
+      // when `expectedComment` is non-empty and the textarea is hidden, try clicking expand detail
+      // once; if STILL hidden/unobservable, DO NOT skip — fail Read-after-Write (UNVERIFIED)!
+      const verifyPostSaveCommentOnModal = async (contextLabel: string) => {
+        if (!expectedComment) return;
+        let isCommentVisible = await commentTextarea.isVisible().catch(() => false);
+        if (!isCommentVisible) {
+          const reopenExpandBtn = modal
+            .locator('button:has-text("Xem chi tiết trang"), button:has-text("Xem chi tiết")')
+            .first();
+          if (await reopenExpandBtn.isVisible().catch(() => false)) {
+            await reopenExpandBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await reopenExpandBtn.click({ force: true }).catch(() => {});
+            await page.waitForTimeout(300);
+            isCommentVisible = await commentTextarea.isVisible().catch(() => false);
+          }
+        }
+        if (!isCommentVisible) {
+          const hiddenCommentErr: any = new Error(
+            `[Pending Verification - Read-after-Write Modal Comment Unobservable] ${contextLabel} cho '${fullName}': Không thể quan sát ô bình luận trên Modal LMS (bị ẩn hoặc không hiển thị) để đối chiếu độc lập nội dung đã duyệt. Đã giữ nguyên biên nhận UNVERIFIED.`
           );
+          hiddenCommentErr.markPendingVerification = true;
+          if (savedWorkId) hiddenCommentErr.savedWorkId = savedWorkId;
+          throw hiddenCommentErr;
+        }
+        const domCommentAfter = (
+          await commentTextarea.inputValue({ timeout: 2000 }).catch(() => "")
+        ).trim();
+        if (domCommentAfter !== expectedComment) {
+          const cmtErr: any = new Error(
+            `[Pending Verification - Read-after-Write Modal DOM Mismatch] Bình luận trên ${contextLabel} của '${fullName}' sau khi lưu không khớp với bản đã duyệt.`
+          );
+          cmtErr.markPendingVerification = true;
+          if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
+          throw cmtErr;
         }
       };
 
@@ -6851,19 +7154,7 @@ export class SpckUploader {
           if (savedWorkId) titleErr.savedWorkId = savedWorkId;
           throw titleErr;
         }
-        if (await commentTextarea.isVisible().catch(() => false)) {
-          const domCommentAfter = (
-            await commentTextarea.inputValue({ timeout: 2000 }).catch(() => "")
-          ).trim();
-          if (domCommentAfter !== expectedComment) {
-            const cmtErr: any = new Error(
-              `[Pending Verification - Read-after-Write Modal DOM Mismatch] Bình luận SPCK sau lưu không khớp với bản đã duyệt.`
-            );
-            cmtErr.markPendingVerification = true;
-            if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
-            throw cmtErr;
-          }
-        }
+        await verifyPostSaveCommentOnModal("Modal sau lưu");
         await verifyPostSaveModalDomContent("Modal sau lưu");
         await page.keyboard.press("Escape").catch(() => {});
         await page.waitForTimeout(400);
@@ -6892,19 +7183,7 @@ export class SpckUploader {
             if (savedWorkId) titleErr.savedWorkId = savedWorkId;
             throw titleErr;
           }
-          if (await commentTextarea.isVisible().catch(() => false)) {
-            const persistedComment = (
-              await commentTextarea.inputValue({ timeout: 2000 }).catch(() => "")
-            ).trim();
-            if (persistedComment !== expectedComment) {
-              const cmtErr: any = new Error(
-                `[Pending Verification - Read-after-Write Modal DOM Mismatch] Bình luận trên Modal SPCK mở lại của '${fullName}' sau khi lưu không khớp dữ liệu đã duyệt.`
-              );
-              cmtErr.markPendingVerification = true;
-              if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
-              throw cmtErr;
-            }
-          }
+          await verifyPostSaveCommentOnModal("Modal mở lại sau lưu");
           await verifyPostSaveModalDomContent("Modal mở lại sau lưu");
         } else {
           // [F07 v3.9.33] NEVER silently accept savedWork.latestData alone when the modal closed

@@ -66,6 +66,7 @@ const {
   serializeRelatedLinksToText,
   parseRelatedLinksFromText,
   parseYoutubeUrlsFromText,
+  validateSpckListResponseScope,
   buildRowFromDbRecord,
   normalizeReviewedFileHashKey,
   lookupReviewedFileHash,
@@ -265,7 +266,20 @@ export default function FinalProjectPage() {
         if (!built.sourceClassId && fallbackClass) {
           built.sourceClassId = fallbackClass;
         }
-        built.sourceSessionNumber = targetSess;
+        const rawRecSess =
+          (rec as { sessionNumber?: number | string | null }).sessionNumber ??
+          rec.activeSessionNumber;
+        const parsedRecSess =
+          rawRecSess !== undefined &&
+          rawRecSess !== null &&
+          String(rawRecSess).trim() !== ""
+            ? Number(rawRecSess)
+            : NaN;
+        if ([12, 13, 14].includes(parsedRecSess)) {
+          built.sourceSessionNumber = parsedRecSess as 12 | 13 | 14;
+        } else if (!built.sourceSessionNumber) {
+          built.sourceSessionNumber = targetSess;
+        }
         if (options?.requireReviewedFileHashes && built.reviewedFileHashes === undefined) {
           built.reviewedFileHashes = {};
         }
@@ -274,8 +288,8 @@ export default function FinalProjectPage() {
       for (const item of mapped) {
         if (item.assignedStudentId && typeof item.draftVersion === "number") {
           const rKey = getSpckRowCacheKey(
-            fallbackClass,
-            targetSess,
+            item.sourceClassId || fallbackClass,
+            item.sourceSessionNumber ?? targetSess,
             item
           );
           latestKnownDraftVersionByRow.set(rKey, item.draftVersion);
@@ -452,22 +466,47 @@ export default function FinalProjectPage() {
           await loadClassData(resolvedClassId, urlSessionNum);
           return;
         }
+        const matchedClass = classList.find(
+          (c) =>
+            String(c.classId || "").trim().toUpperCase() === effectiveClassId
+        );
+        const fallbackSession: 12 | 13 | 14 =
+          matchedClass?.currentSessionNumber &&
+          [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
+            ? (Number(matchedClass.currentSessionNumber) as 12 | 13 | 14)
+            : 13;
+
+        // [H04a / H04b] Strictly verify response classId, selectedSessionNumber, and EVERY record's
+        // classId / sessionNumber / activeSessionNumber BEFORE updating UI state or rows.
+        const scopeCheck = validateSpckListResponseScope({
+          data,
+          explicitClassId: requestedClassId || undefined,
+          explicitSessionNumber: effectiveTargetSession,
+          fallbackSessionNumber: fallbackSession,
+        });
+        if (!scopeCheck.valid) {
+          const mismatchErrText =
+            scopeCheck.error ||
+            "Phản hồi danh sách SPCK không khớp lớp học hoặc buổi học yêu cầu. Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng buổi học.";
+          setClassLoadError(mismatchErrText);
+          setBannerMessage({
+            type: "error",
+            text: mismatchErrText,
+          });
+          return;
+        }
+
+        const resolvedSession: 12 | 13 | 14 =
+          scopeCheck.resolvedSessionNumber ?? fallbackSession;
+        const verifiedClassId = scopeCheck.resolvedClassId || effectiveClassId;
+
         activeUiClassId = resolvedClassId;
         setClasses(classList);
         if (resolvedClassId) {
           setSelectedClassId(resolvedClassId);
         }
         setSelectedClassMetaApi(data.selectedClassMeta || null);
-        const matchedClass = classList.find((c) => c.classId === resolvedClassId);
-        const resolvedSession: 12 | 13 | 14 =
-          effectiveTargetSession ||
-          ([12, 13, 14].includes(apiSelectedSession)
-            ? (apiSelectedSession as 12 | 13 | 14)
-            : matchedClass?.currentSessionNumber &&
-              [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
-            ? (Number(matchedClass.currentSessionNumber) as 12 | 13 | 14)
-            : 13);
-        setLoadedClassId(effectiveClassId);
+        setLoadedClassId(verifiedClassId);
         setLoadedSessionNumber(resolvedSession);
         setClassLoadError(null);
         setSelectedSessionNumber(resolvedSession);
@@ -695,23 +734,37 @@ export default function FinalProjectPage() {
         return;
       }
       const classList: ClassOption[] = data.classes || [];
-      setClasses(classList);
       const resolvedClassId = data.selectedClassId || "";
       const normResolvedClass = String(resolvedClassId || "").trim().toUpperCase();
-      setSelectedClassId(resolvedClassId);
-      setSelectedClassMetaApi(data.selectedClassMeta || null);
-      const matchedClass = classList.find((c) => c.classId === resolvedClassId);
-      const apiSelectedSession = Number(
-        data.selectedSessionNumber ?? data.activeSessionNumber
+      const matchedClass = classList.find(
+        (c) => String(c.classId || "").trim().toUpperCase() === normResolvedClass
       );
-      const resolvedSession: 12 | 13 | 14 =
-        [12, 13, 14].includes(apiSelectedSession)
-          ? (apiSelectedSession as 12 | 13 | 14)
-          : matchedClass?.currentSessionNumber &&
-            [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
+      const fallbackSession: 12 | 13 | 14 =
+        matchedClass?.currentSessionNumber &&
+        [12, 13, 14].includes(Number(matchedClass.currentSessionNumber))
           ? (Number(matchedClass.currentSessionNumber) as 12 | 13 | 14)
           : selectedSessionNumber;
-      setLoadedClassId(normResolvedClass);
+      const scopeCheck = validateSpckListResponseScope({
+        data,
+        fallbackSessionNumber: fallbackSession,
+      });
+      if (!scopeCheck.valid) {
+        const scopeErrText =
+          scopeCheck.error ||
+          "Phản hồi danh sách SPCK không nhất quán lớp học hoặc buổi học. Đã khóa thao tác ghi — vui lòng tải lại.";
+        setClassLoadError(scopeErrText);
+        setBannerMessage({
+          type: "error",
+          text: scopeErrText,
+        });
+        return;
+      }
+      const resolvedSession: 12 | 13 | 14 =
+        scopeCheck.resolvedSessionNumber ?? fallbackSession;
+      setClasses(classList);
+      setSelectedClassId(resolvedClassId);
+      setSelectedClassMetaApi(data.selectedClassMeta || null);
+      setLoadedClassId(scopeCheck.resolvedClassId || normResolvedClass);
       setLoadedSessionNumber(resolvedSession);
       setClassLoadError(null);
       setSelectedSessionNumber(resolvedSession);
@@ -1897,6 +1950,23 @@ export default function FinalProjectPage() {
         return;
       }
 
+      const reloadScopeCheck = validateSpckListResponseScope({
+        data,
+        explicitClassId: reqClassId,
+        explicitSessionNumber: reqSessionNum,
+      });
+      if (!reloadScopeCheck.valid) {
+        const scopeErr =
+          reloadScopeCheck.error ||
+          `Phản hồi tải lại không khớp Lớp ${reqClassId} — Buổi ${reqSessionNum}. Đã giữ nguyên dữ liệu hiện tại.`;
+        setClassLoadError(scopeErr);
+        setBannerMessage({
+          type: "error",
+          text: scopeErr,
+        });
+        return;
+      }
+
       const freshRec: SpckRecordRow | undefined = data.records.find(
         (r: SpckRecordRow) => r.studentId === targetStudentId
       );
@@ -1920,7 +1990,7 @@ export default function FinalProjectPage() {
         ...builtConflictRow,
         reviewedFileHashes: builtConflictRow.reviewedFileHashes ?? {},
         sourceClassId: builtConflictRow.sourceClassId || reqClassId,
-        sourceSessionNumber: reqSessionNum,
+        sourceSessionNumber: builtConflictRow.sourceSessionNumber ?? reqSessionNum,
         isDirty: false,
         hasVersionConflict: false,
         conflictServerVersion: null,
@@ -3839,6 +3909,29 @@ export default function FinalProjectPage() {
 
     const requestClassId = selectedClassId;
     const requestSessionNum = selectedSessionNumber;
+    const normReqClassIdYt = String(requestClassId || "").trim().toUpperCase();
+    const activeLoadErrorYt =
+      typeof classLoadError !== "undefined" ? classLoadError : null;
+    const activeLoadedClassIdYt =
+      typeof loadedClassId !== "undefined"
+        ? String(loadedClassId || "").trim().toUpperCase()
+        : "";
+    const activeLoadedSessionNumYt =
+      typeof loadedSessionNumber !== "undefined" ? loadedSessionNumber : null;
+    if (
+      activeLoadErrorYt ||
+      (activeLoadedClassIdYt && activeLoadedClassIdYt !== normReqClassIdYt) ||
+      (activeLoadedSessionNumYt !== null &&
+        activeLoadedSessionNumYt !== requestSessionNum)
+    ) {
+      setBannerMessage({
+        type: "error",
+        text:
+          activeLoadErrorYt ||
+          `Dữ liệu hiển thị chưa khớp với Lớp ${requestClassId} — Buổi ${requestSessionNum}. Đã khóa thao tác nhập YouTube — vui lòng tải lại đúng buổi học.`,
+      });
+      return { success: false, updatedRows: baseRows };
+    }
     setImportingYoutube(true);
     setYoutubeImportReport(null);
     setBannerMessage(null);
@@ -4117,6 +4210,32 @@ export default function FinalProjectPage() {
     async (nextIsSubstitute: boolean) => {
       const code = String(selectedClassId || "").trim().toUpperCase();
       if (!code || togglingSubstituteMode) return;
+      const normLoadedClassSub = String(loadedClassId || "").trim().toUpperCase();
+      const hasRowScopeMismatchSub = rows.some((r) => {
+        const rClass = String(r.sourceClassId || "").trim().toUpperCase();
+        const rSess =
+          typeof r.sourceSessionNumber === "number" ? r.sourceSessionNumber : null;
+        return (
+          Boolean(rClass && rClass !== code) ||
+          (rSess !== null && rSess !== selectedSessionNumber)
+        );
+      });
+      if (
+        classLoadError ||
+        (normLoadedClassSub && normLoadedClassSub !== code) ||
+        (loadedSessionNumber !== null &&
+          loadedSessionNumber !== undefined &&
+          loadedSessionNumber !== selectedSessionNumber) ||
+        hasRowScopeMismatchSub
+      ) {
+        setBannerMessage({
+          type: "error",
+          text:
+            classLoadError ||
+            `Dữ liệu trên màn hình chưa khớp với Lớp ${code} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa thay đổi chế độ Dạy thay — vui lòng tải lại đúng buổi học.`,
+        });
+        return;
+      }
       setTogglingSubstituteMode(true);
       try {
         const res = await fetch("/api/classes/substitute", {
@@ -4192,6 +4311,10 @@ export default function FinalProjectPage() {
       selectedSessionNumber,
       selectedSubstituteMainTeacher,
       togglingSubstituteMode,
+      classLoadError,
+      loadedClassId,
+      loadedSessionNumber,
+      rows,
     ]
   );
 
@@ -4383,7 +4506,10 @@ export default function FinalProjectPage() {
       {/* BƯỚC 2: Chuẩn bị, xem lại bài & Công cụ tùy chọn thu gọn */}
       <div className="spck-clean-card p-4 rounded-2xl space-y-3.5">
         <ToolsDrawer workflow={workflow} />
-        <StudentTable workflow={workflow} />
+        <StudentTable
+          workflow={workflow}
+          isSessionLoadLocked={workflow.isSessionLoadLocked}
+        />
       </div>
 
       <SubmitBar

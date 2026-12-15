@@ -1703,6 +1703,181 @@ export function getRowReadinessSummary(
   };
 }
 
+export interface SpckListScopeValidationResult {
+  valid: boolean;
+  error?: string;
+  resolvedClassId: string;
+  resolvedSessionNumber: 12 | 13 | 14 | null;
+}
+
+export function validateSpckListResponseScope(params: {
+  data: any;
+  explicitClassId?: string;
+  explicitSessionNumber?: 12 | 13 | 14;
+  fallbackSessionNumber?: 12 | 13 | 14;
+}): SpckListScopeValidationResult {
+  const { data } = params;
+  const explicitClass = String(params.explicitClassId || "")
+    .trim()
+    .toUpperCase();
+  const explicitSession = params.explicitSessionNumber;
+  const apiClassId = String(data?.selectedClassId || "")
+    .trim()
+    .toUpperCase();
+
+  const hasSelectedSession =
+    data?.selectedSessionNumber !== undefined &&
+    data?.selectedSessionNumber !== null &&
+    String(data.selectedSessionNumber).trim() !== "";
+  const hasActiveSession =
+    data?.activeSessionNumber !== undefined &&
+    data?.activeSessionNumber !== null &&
+    String(data.activeSessionNumber).trim() !== "";
+
+  if (
+    hasSelectedSession &&
+    hasActiveSession &&
+    Number(data.selectedSessionNumber) !== Number(data.activeSessionNumber)
+  ) {
+    return {
+      valid: false,
+      error: `Phản hồi máy chủ mâu thuẫn buổi học (selectedSessionNumber=${String(
+        data.selectedSessionNumber
+      )}, activeSessionNumber=${String(
+        data.activeSessionNumber
+      )}). Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng buổi học.`,
+      resolvedClassId: apiClassId || explicitClass,
+      resolvedSessionNumber: null,
+    };
+  }
+
+  const rawApiSession = hasSelectedSession
+    ? data.selectedSessionNumber
+    : hasActiveSession
+    ? data.activeSessionNumber
+    : undefined;
+  const hasApiSession = hasSelectedSession || hasActiveSession;
+  const parsedApiSession = hasApiSession ? Number(rawApiSession) : NaN;
+  const validApiSession: 12 | 13 | 14 | null = [12, 13, 14].includes(
+    parsedApiSession
+  )
+    ? (parsedApiSession as 12 | 13 | 14)
+    : null;
+
+  if (explicitClass && (!apiClassId || apiClassId !== explicitClass)) {
+    return {
+      valid: false,
+      error: `Phản hồi máy chủ không khớp lớp học yêu cầu (yêu cầu ${explicitClass}, nhận ${
+        apiClassId || "trống"
+      }). Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng lớp học.`,
+      resolvedClassId: apiClassId,
+      resolvedSessionNumber: validApiSession,
+    };
+  }
+
+  if (explicitSession !== undefined) {
+    if (!validApiSession || validApiSession !== explicitSession) {
+      return {
+        valid: false,
+        error: `Phản hồi máy chủ trả sai buổi học (yêu cầu Buổi ${explicitSession}, nhận ${
+          hasApiSession ? `Buổi ${String(rawApiSession)}` : "trống"
+        }). Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng buổi học.`,
+        resolvedClassId: apiClassId || explicitClass,
+        resolvedSessionNumber: validApiSession,
+      };
+    }
+  } else if (hasApiSession && !validApiSession) {
+    return {
+      valid: false,
+      error: `Phản hồi máy chủ trả buổi học không hợp lệ (${String(
+        rawApiSession
+      )}). Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại.`,
+      resolvedClassId: apiClassId || explicitClass,
+      resolvedSessionNumber: null,
+    };
+  }
+
+  const expectedClassId = explicitClass || apiClassId;
+  const expectedSession: 12 | 13 | 14 | null =
+    explicitSession ?? validApiSession ?? params.fallbackSessionNumber ?? null;
+
+  if (data?.records !== undefined && !Array.isArray(data.records)) {
+    return {
+      valid: false,
+      error:
+        "Phản hồi danh sách bài SPCK không hợp lệ (records không phải mảng). Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại.",
+      resolvedClassId: expectedClassId,
+      resolvedSessionNumber: expectedSession,
+    };
+  }
+
+  const records: any[] = Array.isArray(data?.records) ? data.records : [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== "object") continue;
+    const recClassId = String(rec.classId || "")
+      .trim()
+      .toUpperCase();
+    if (recClassId && expectedClassId && recClassId !== expectedClassId) {
+      return {
+        valid: false,
+        error: `Dữ liệu học viên '${
+          rec.studentId || "?"
+        }' thuộc lớp ${recClassId} không khớp lớp ${expectedClassId}. Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng lớp học.`,
+        resolvedClassId: expectedClassId,
+        resolvedSessionNumber: expectedSession,
+      };
+    }
+
+    const hasRecSessionNumber =
+      rec.sessionNumber !== undefined &&
+      rec.sessionNumber !== null &&
+      String(rec.sessionNumber).trim() !== "";
+    if (hasRecSessionNumber) {
+      const recSess = Number(rec.sessionNumber);
+      if (!expectedSession || recSess !== expectedSession) {
+        return {
+          valid: false,
+          error: `Dữ liệu học viên '${
+            rec.studentId || "?"
+          }' thuộc Buổi ${String(rec.sessionNumber)} không khớp Buổi ${
+            expectedSession ?? "?"
+          }. Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng buổi học.`,
+          resolvedClassId: expectedClassId,
+          resolvedSessionNumber: expectedSession,
+        };
+      }
+    }
+
+    const hasRecActiveSession =
+      rec.activeSessionNumber !== undefined &&
+      rec.activeSessionNumber !== null &&
+      String(rec.activeSessionNumber).trim() !== "";
+    if (hasRecActiveSession) {
+      const recActiveSess = Number(rec.activeSessionNumber);
+      if (!expectedSession || recActiveSess !== expectedSession) {
+        return {
+          valid: false,
+          error: `Dữ liệu học viên '${
+            rec.studentId || "?"
+          }' có activeSessionNumber Buổi ${String(
+            rec.activeSessionNumber
+          )} không khớp Buổi ${
+            expectedSession ?? "?"
+          }. Đã giữ nguyên màn hình và khóa mọi thao tác ghi — vui lòng tải lại đúng buổi học.`,
+          resolvedClassId: expectedClassId,
+          resolvedSessionNumber: expectedSession,
+        };
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    resolvedClassId: expectedClassId,
+    resolvedSessionNumber: expectedSession,
+  };
+}
+
 export function buildRowFromDbRecord(
   rec: SpckRecordRow,
   stu: StudentOption | undefined,
@@ -1716,9 +1891,25 @@ export function buildRowFromDbRecord(
   const folderParts = (rec.localFolderPath || "").split(/[\\/]/).filter(Boolean);
   const folderName = folderParts[folderParts.length - 1] || stu?.fullName || rec.studentId;
   const fallbackName = stu?.fullName || rec.studentId;
+  const rawRecSessionValue =
+    (rec as { sessionNumber?: number | string | null }).sessionNumber ??
+    rec.activeSessionNumber;
+  const parsedRecSession =
+    rawRecSessionValue !== undefined &&
+    rawRecSessionValue !== null &&
+    String(rawRecSessionValue).trim() !== ""
+      ? Number(rawRecSessionValue)
+      : NaN;
+  const resolvedSourceSession: 12 | 13 | 14 = [12, 13, 14].includes(
+    parsedRecSession
+  )
+    ? (parsedRecSession as 12 | 13 | 14)
+    : targetSess;
   const rawTitle = rec.projectTitle || `SPCK ${fallbackName}`;
   const formattedTitle =
-    rec.activeSessionNumber === targetSess
+    resolvedSourceSession !== targetSess ||
+    rec.activeSessionNumber === targetSess ||
+    parsedRecSession === targetSess
       ? rawTitle
       : formatUiSessionTitle(rawTitle, targetSess, fallbackName);
   const reviewedFileHashes = extractReviewedFileHashesFromRecord(rec);
@@ -1743,7 +1934,7 @@ export function buildRowFromDbRecord(
     relatedLinksText: serializeRelatedLinksToText(relatedLinks),
     quickTags,
     teacherNote: rec.teacherNote || "",
-    includePresentation: targetSess === 14,
+    includePresentation: resolvedSourceSession === 14,
     teacherComment: rec.teacherComment || "",
     contentHash: rec.contentHash || "",
     status: rec.status || "DRAFT",
@@ -1761,7 +1952,7 @@ export function buildRowFromDbRecord(
     hasPortalBackup: Boolean(rec.hasPortalBackup),
     ...(reviewedFileHashes !== undefined ? { reviewedFileHashes } : {}),
     sourceClassId: String(rec.classId || "").trim().toUpperCase() || undefined,
-    sourceSessionNumber: targetSess,
+    sourceSessionNumber: resolvedSourceSession,
     isDirty: false,
   } as ScannedFolderUIItem;
 }
@@ -2199,6 +2390,7 @@ const spckUiHelpersBundle = {
   parseRelatedLinksFromText,
   parseYoutubeUrlsFromText,
   getRowReadinessSummary,
+  validateSpckListResponseScope,
   buildRowFromDbRecord,
   getDemoScoreItemsForClassUi,
   resolveStudentAwardLabel,

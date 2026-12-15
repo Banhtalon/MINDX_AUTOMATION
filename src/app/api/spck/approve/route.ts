@@ -48,18 +48,23 @@ function isDefaultSpckThumbnailPath(rawPath: string): boolean {
   return candidates.some((c) => c.toLowerCase() === resolved.toLowerCase());
 }
 
-function extractReviewedFileHashes(rev: any): Record<string, string> | null {
-  if (!rev || typeof rev !== "object") return null;
+function extractReviewedFileHashes(rev: any): {
+  provided: boolean;
+  hashes: Record<string, string>;
+} {
+  if (!rev || typeof rev !== "object") {
+    return { provided: false, hashes: {} };
+  }
   if (
     !Object.prototype.hasOwnProperty.call(rev, "reviewedFileHashes") ||
     rev.reviewedFileHashes === undefined
   ) {
-    return null;
+    return { provided: false, hashes: {} };
   }
   const raw = rev.reviewedFileHashes;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     // Explicitly provided non-object (e.g. null) -> fail closed as empty hash map
-    return {};
+    return { provided: true, hashes: {} };
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -68,7 +73,7 @@ function extractReviewedFileHashes(rev: any): Record<string, string> | null {
       out[key] = v;
     }
   }
-  return out;
+  return { provided: true, hashes: out };
 }
 
 function lookupReviewedFileHash(
@@ -134,11 +139,17 @@ function verifyReviewedFileHashesOnDisk(
 
   for (const { filePath, isDefaultThumb } of pathsToCheck) {
     const expectedHash = lookupReviewedFileHash(reviewedFileHashes, filePath);
-    if (isDefaultThumb && !expectedHash) {
+    if (isDefaultThumb && expectedHash === undefined) {
       continue;
     }
     const liveHash = computeLiveFileByteDigestNoCache(filePath);
-    if (!expectedHash || expectedHash !== liveHash) {
+    if (
+      !expectedHash ||
+      !liveHash ||
+      liveHash === "MISSING" ||
+      liveHash === "DISALLOWED" ||
+      expectedHash !== liveHash
+    ) {
       return `[Stale Conflict] Nội dung tệp '${path.basename(filePath)}' đã thay đổi hoặc thiếu dấu xác thực SHA-256 trên ổ cứng sau khi hiển thị. Vui lòng tải lại để xem lại trước khi duyệt.`;
     }
   }
@@ -201,7 +212,7 @@ export async function POST(req: Request) {
       thumbnailPath: string;
       screenshots: string[];
       attachments: string[];
-      reviewedFileHashes: Record<string, string> | null;
+      reviewedFileHashes: Record<string, string>;
       needsLegacySyncFromUpload: boolean;
       legacySyncSnapshot?: {
         localFolderPath: string;
@@ -562,11 +573,12 @@ export async function POST(req: Request) {
         if (Array.isArray(pr)) relatedLinks = pr;
       } catch {}
 
-      // [F02] Verify live SHA-256 bytes of thumbnail, screenshots, and attachments against
+      // [F02/H06] Verify live SHA-256 bytes of thumbnail, screenshots, and attachments against
       // the hashes captured when the teacher viewed the row. NEVER silently replace missing
       // app-shots or approve bytes that changed in-place on disk!
-      const reviewedFileHashes = extractReviewedFileHashes(rev);
-      if (reviewedFileHashes) {
+      const { provided: hasExplicitReviewedFileHashes, hashes: reviewedFileHashes } =
+        extractReviewedFileHashes(rev);
+      if (hasExplicitReviewedFileHashes) {
         const fileHashMismatchErr = verifyReviewedFileHashesOnDisk(reviewedFileHashes, {
           thumbnailPath: sessionDraft.thumbnailPath,
           screenshots,
@@ -707,6 +719,31 @@ export async function POST(req: Request) {
         continue;
       }
 
+      // [H06] Fail closed with HTTP 409 (0 DB writes) whenever reviewedFileHashes is omitted
+      // and any non-default student file exists (preserving the MindX default logo exemption
+      // and keeping missing-file requests above at HTTP 400).
+      if (!hasExplicitReviewedFileHashes) {
+        const missingFileHashErr = verifyReviewedFileHashesOnDisk(reviewedFileHashes, {
+          thumbnailPath: sessionDraft.thumbnailPath,
+          screenshots,
+          attachments,
+        });
+        if (missingFileHashErr) {
+          if (isolatePerStudent) {
+            skipped.push({ studentId, reason: missingFileHashErr });
+            continue;
+          }
+          return NextResponse.json(
+            {
+              success: false,
+              conflict: true,
+              error: missingFileHashErr,
+            },
+            { status: 409 }
+          );
+        }
+      }
+
       pendingApprovals.push({
         studentId,
         studentFullName: student.fullName,
@@ -752,23 +789,21 @@ export async function POST(req: Request) {
               throw new Error(TX_CONFLICT_SENTINEL);
             }
 
-            if (item.reviewedFileHashes) {
-              const liveFileHashErr = verifyReviewedFileHashesOnDisk(
-                item.reviewedFileHashes,
-                {
-                  thumbnailPath: item.thumbnailPath,
-                  screenshots: item.screenshots,
-                  attachments: item.attachments,
-                }
-              );
-              if (liveFileHashErr) {
-                if (isolatePerStudent) {
-                  skipped.push({ studentId: item.studentId, reason: liveFileHashErr });
-                  continue;
-                }
-                conflictErr = liveFileHashErr;
-                throw new Error(TX_CONFLICT_SENTINEL);
+            const liveFileHashErr = verifyReviewedFileHashesOnDisk(
+              item.reviewedFileHashes,
+              {
+                thumbnailPath: item.thumbnailPath,
+                screenshots: item.screenshots,
+                attachments: item.attachments,
               }
+            );
+            if (liveFileHashErr) {
+              if (isolatePerStudent) {
+                skipped.push({ studentId: item.studentId, reason: liveFileHashErr });
+                continue;
+              }
+              conflictErr = liveFileHashErr;
+              throw new Error(TX_CONFLICT_SENTINEL);
             }
 
             const liveOwners = findSpckFolderOwnersAtSession(

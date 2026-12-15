@@ -377,6 +377,9 @@ async function runV270Tests() {
     // =========================================================================
     console.log("\n[T02] Kiểm tra nộp Buổi 12 và bảo toàn lịch sử khi thao tác Buổi 13 & công cụ nền...");
     const curS12 = spckSessionRepo.findOne(testClassCoding, "STU_V270_01", 12)!;
+    const curS12Enriched = buildEnrichedClassSpckRecords(testClassCoding, 12).find(
+      (r) => r.studentId === "STU_V270_01"
+    );
     const approve12Resp = await approvePost(
       makeLocalJsonRequest("http://127.0.0.1:3000/api/spck/approve", {
         classId: testClassCoding,
@@ -395,6 +398,7 @@ async function runV270Tests() {
             youtubeUrls: [],
             relatedLinks: [],
             teacherComment: curS12.teacherComment,
+            reviewedFileHashes: curS12Enriched?.reviewedFileHashes,
           },
         ],
       })
@@ -1053,9 +1057,13 @@ async function runV270Tests() {
         "STU_V270_02",
         13
       )!;
+      const freshStu2Enriched = buildEnrichedClassSpckRecords(testClassCoding, 13).find(
+        (r) => r.studentId === "STU_V270_02"
+      );
       const submitRowSnapshot = {
         ...uiState[0],
         draftVersion: freshStu2BeforeSubmit.draftVersion,
+        reviewedFileHashes: freshStu2Enriched?.reviewedFileHashes,
         teacherComment: "- Nhận xét vừa sửa ngay trước khi bấm Nộp.",
       };
       Object.assign(uiCtx, {

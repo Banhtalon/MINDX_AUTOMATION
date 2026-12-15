@@ -230,15 +230,30 @@ export interface SpckDriveUploadOptions {
   forceReupload?: boolean;
 }
 
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as any)?.__mindxQueueStopped === true
-  );
+function getCurrentDriveStopEpoch(): number {
+  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
+  const procEpoch =
+    typeof (process as any)?.__mindxQueueStopEpoch === "number"
+      ? Number((process as any).__mindxQueueStopEpoch)
+      : 0;
+  return Math.max(queueEpoch, procEpoch);
 }
 
-function assertDriveNotStopped(): void {
-  if (isEmergencyStopped()) {
+function isEmergencyStopped(startStopEpoch?: number): boolean {
+  if (
+    taskQueue.getStatus().isStopped ||
+    (process as any)?.__mindxQueueStopped === true
+  ) {
+    return true;
+  }
+  if (typeof startStopEpoch === "number" && getCurrentDriveStopEpoch() !== startStopEpoch) {
+    return true;
+  }
+  return false;
+}
+
+function assertDriveNotStopped(startStopEpoch?: number): void {
+  if (isEmergencyStopped(startStopEpoch)) {
     throw new Error("Đã dừng tác vụ Google Drive theo lệnh Dừng khẩn cấp (Stop Bot).");
   }
 }
@@ -658,9 +673,10 @@ function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
  */
 async function ensureGoogleDriveFolderReadyAndAuthenticated(
   page: Page,
-  folderId: string
+  folderId: string,
+  startStopEpoch?: number
 ): Promise<void> {
-  assertDriveNotStopped();
+  assertDriveNotStopped(startStopEpoch);
   const folderUrl = `https://drive.google.com/drive/folders/${folderId}`;
   if (!isExactDriveFolderUrl(page.url(), folderId)) {
     await page.goto(folderUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
@@ -695,7 +711,7 @@ async function ensureGoogleDriveFolderReadyAndAuthenticated(
   // Poll up to 180 seconds for the teacher to complete Google Sign-In once in the visible browser window
   const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
 
     const currentUrl = page.url();
     if (
@@ -779,11 +795,48 @@ async function scrollDriveItemIntoDom(page: Page, itemId: string): Promise<void>
   }
 }
 
+export interface ConfirmDriveTrashDialogOptions {
+  startStopEpoch?: number;
+  assertBeforeConfirm?: () => Promise<void> | void;
+}
+
+async function dismissDriveTrashDialogIfPresent(page: Page): Promise<void> {
+  const cancelBtn = page
+    .locator(
+      '[role="dialog"] button:has-text("Hủy"):visible, [role="dialog"] button:has-text("Huỷ"):visible, [role="dialog"] button:has-text("Cancel"):visible, [role="alertdialog"] button:has-text("Hủy"):visible, [role="alertdialog"] button:has-text("Huỷ"):visible, [role="alertdialog"] button:has-text("Cancel"):visible'
+    )
+    .first();
+  if (await cancelBtn.isVisible().catch(() => false)) {
+    await cancelBtn.click().catch(() => {});
+  }
+  await page.keyboard?.press?.("Escape").catch(() => {});
+}
+
 /**
  * Dismisses/confirms Google Drive's Shared-Folder trash confirmation modal
  * ("Chuyển vào thùng rác?" / "Move to trash?") if it appears after deleting an item.
+ * H13: Re-checks stop state (`isStopped` / `stopEpoch !== startStopEpoch`) and `assertBeforeConfirm`
+ * BOTH before `waitForTimeout(350)` AND immediately after `waitForTimeout(350)` right before clicking
+ * the Confirm button; if stopped or verification fails, dismisses the dialog cleanly without clicking Confirm.
  */
-export async function confirmDriveTrashDialogIfPresent(page: Page): Promise<boolean> {
+export async function confirmDriveTrashDialogIfPresent(
+  page: Page,
+  options?: ConfirmDriveTrashDialogOptions
+): Promise<boolean> {
+  const verifyBeforeConfirm = async (): Promise<void> => {
+    try {
+      assertDriveNotStopped(options?.startStopEpoch);
+      if (options?.assertBeforeConfirm) {
+        await options.assertBeforeConfirm();
+      }
+      assertDriveNotStopped(options?.startStopEpoch);
+    } catch (err) {
+      await dismissDriveTrashDialogIfPresent(page);
+      throw err;
+    }
+  };
+
+  await verifyBeforeConfirm();
   await page.waitForTimeout(350);
   const confirmTrashBtn = page
     .locator(
@@ -791,10 +844,12 @@ export async function confirmDriveTrashDialogIfPresent(page: Page): Promise<bool
     )
     .first();
   if (await confirmTrashBtn.isVisible().catch(() => false)) {
+    await verifyBeforeConfirm();
     await confirmTrashBtn.click().catch(() => {});
     await page.waitForTimeout(500);
     return true;
   }
+  assertDriveNotStopped(options?.startStopEpoch);
   return false;
 }
 
@@ -887,7 +942,13 @@ export async function openDriveNewMenuAndGetItem(
 /**
  * Moves an existing file item in the currently open Google Drive folder to trash so an updated local version can replace it cleanly.
  */
-async function moveDriveItemToTrash(page: Page, itemId: string): Promise<void> {
+async function moveDriveItemToTrash(
+  page: Page,
+  itemId: string,
+  startStopEpoch?: number
+): Promise<void> {
+  const effectiveStopEpoch = startStopEpoch ?? getCurrentDriveStopEpoch();
+  assertDriveNotStopped(effectiveStopEpoch);
   await scrollDriveItemIntoDom(page, itemId);
   const row = page
     .locator(`[role="main"] [data-target="doc"][data-id="${itemId}"]`)
@@ -897,6 +958,7 @@ async function moveDriveItemToTrash(page: Page, itemId: string): Promise<void> {
   }
   if (!(await row.isVisible().catch(() => false))) return;
 
+  assertDriveNotStopped(effectiveStopEpoch);
   await row.click({ button: "right" }).catch(() => {});
   await page.waitForTimeout(350);
   const trashMenuItem = page
@@ -905,16 +967,22 @@ async function moveDriveItemToTrash(page: Page, itemId: string): Promise<void> {
     )
     .first();
   if (await trashMenuItem.isVisible().catch(() => false)) {
+    if (isEmergencyStopped(effectiveStopEpoch)) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      assertDriveNotStopped(effectiveStopEpoch);
+    }
     await trashMenuItem.click().catch(() => {});
-    await confirmDriveTrashDialogIfPresent(page);
+    await confirmDriveTrashDialogIfPresent(page, { startStopEpoch: effectiveStopEpoch });
     await page.waitForTimeout(550);
   } else {
     await page.keyboard.press("Escape").catch(() => {});
     await page.waitForTimeout(150);
+    assertDriveNotStopped(effectiveStopEpoch);
     await row.click().catch(() => {});
     await page.waitForTimeout(150);
+    assertDriveNotStopped(effectiveStopEpoch);
     await page.keyboard.press("Delete").catch(() => {});
-    await confirmDriveTrashDialogIfPresent(page);
+    await confirmDriveTrashDialogIfPresent(page, { startStopEpoch: effectiveStopEpoch });
     await page.waitForTimeout(450);
   }
 }
@@ -925,10 +993,11 @@ async function moveDriveItemToTrash(page: Page, itemId: string): Promise<void> {
 async function findOrCreateDriveSubfolder(
   page: Page,
   parentFolderId: string,
-  targetFolderName: string
+  targetFolderName: string,
+  startStopEpoch?: number
 ): Promise<string> {
-  assertDriveNotStopped();
-  await ensureGoogleDriveFolderReadyAndAuthenticated(page, parentFolderId);
+  assertDriveNotStopped(startStopEpoch);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, parentFolderId, startStopEpoch);
 
   const existingItems = await listDriveItemsOnPage(page, parentFolderId);
   const normTarget = normalizeFolderTitle(targetFolderName);
@@ -943,8 +1012,8 @@ async function findOrCreateDriveSubfolder(
     let bestId = matchingExisting[0].id;
     let bestCount = -1;
     for (const cand of matchingExisting) {
-      assertDriveNotStopped();
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, cand.id);
+      assertDriveNotStopped(startStopEpoch);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(page, cand.id, startStopEpoch);
       const children = await listDriveItemsOnPage(page, cand.id);
       if (children.length > bestCount) {
         bestCount = children.length;
@@ -1004,7 +1073,7 @@ async function findOrCreateDriveSubfolder(
   // Poll up to 15 seconds strictly for the newly created folder matching `targetFolderName` inside `parentFolderId`
   const pollDeadline = Date.now() + 15_000;
   while (Date.now() < pollDeadline) {
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
     await page.waitForTimeout(900);
     const afterItems = await listDriveItemsOnPage(page, parentFolderId);
     const byName = afterItems.find(
@@ -1658,12 +1727,14 @@ export async function uploadFilesIntoDriveFolder(
   }>,
   options?: {
     avoidInPlaceReplace?: boolean;
+    startStopEpoch?: number;
   }
 ): Promise<number> {
   if (localFilePaths.length === 0 && !replaceAllStaleFiles) return 0;
-  assertDriveNotStopped();
+  const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
+  assertDriveNotStopped(startStopEpoch);
 
-  await ensureGoogleDriveFolderReadyAndAuthenticated(page, studentDriveFolderId);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, studentDriveFolderId, startStopEpoch);
   const existingItems = await listDriveItemsOnPage(page, studentDriveFolderId);
   const preExistingFiles = existingItems.filter((item) => !item.isFolder);
   const preExistingFileIds = new Set(preExistingFiles.map((item) => item.id));
@@ -1687,7 +1758,7 @@ export async function uploadFilesIntoDriveFolder(
         });
       } else {
         for (const oldId of staleIdsWhenEmpty) {
-          await moveDriveItemToTrash(page, oldId);
+          await moveDriveItemToTrash(page, oldId, startStopEpoch);
         }
         await page.keyboard.press("Escape").catch(() => {});
         await page.waitForTimeout(300);
@@ -1696,7 +1767,7 @@ export async function uploadFilesIntoDriveFolder(
     return 0;
   }
 
-  assertDriveNotStopped();
+  assertDriveNotStopped(startStopEpoch);
   await dismissIdleDriveUploadTray(page, true);
 
   const fileUploadMenuSelector =
@@ -1732,7 +1803,7 @@ export async function uploadFilesIntoDriveFolder(
 
   while (Date.now() < uploadDeadline && pollIterations < maxPollIterations) {
     pollIterations += 1;
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
     await page.waitForTimeout(1200);
 
     // In atomic `zip_bundle` mode (`avoidInPlaceReplace: true`), NEVER overwrite an existing Drive file
@@ -1916,7 +1987,7 @@ export async function uploadFilesIntoDriveFolder(
       });
     } else {
       for (const oldId of staleOldIds) {
-        await moveDriveItemToTrash(page, oldId);
+        await moveDriveItemToTrash(page, oldId, startStopEpoch);
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(300);
@@ -1948,9 +2019,10 @@ export function validateLocalDriveTreeBeforeUpload(
   localDirPath: string,
   studentId: string,
   fullName: string,
-  depth = 0
+  depth = 0,
+  startStopEpoch?: number
 ): number {
-  assertDriveNotStopped();
+  assertDriveNotStopped(startStopEpoch);
   if (depth > MAX_DRIVE_TREE_DEPTH) {
     throw new Error(
       `Cấu trúc thư mục SPCK của '${fullName}' vượt quá độ sâu cho phép (${MAX_DRIVE_TREE_DEPTH} cấp): '${localDirPath}'.`
@@ -1980,7 +2052,8 @@ export function validateLocalDriveTreeBeforeUpload(
       subLocalPath,
       studentId,
       fullName,
-      depth + 1
+      depth + 1,
+      startStopEpoch
     );
   }
 
@@ -1998,20 +2071,21 @@ export function validateLocalDriveTreeBeforeUpload(
  */
 async function purgeAllItemsInsideDriveFolder(
   page: Page,
-  targetDriveFolderId: string
+  targetDriveFolderId: string,
+  startStopEpoch?: number
 ): Promise<number> {
-  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
   let trashedCount = 0;
 
   for (let pass = 0; pass < 3; pass++) {
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
     const items = await listDriveItemsOnPage(page, targetDriveFolderId);
     if (items.length === 0) {
       return trashedCount;
     }
     for (const item of items) {
-      assertDriveNotStopped();
-      await moveDriveItemToTrash(page, item.id);
+      assertDriveNotStopped(startStopEpoch);
+      await moveDriveItemToTrash(page, item.id, startStopEpoch);
       trashedCount += 1;
     }
     await page.keyboard.press("Escape").catch(() => {});
@@ -2021,11 +2095,11 @@ async function purgeAllItemsInsideDriveFolder(
   let remaining = await listDriveItemsOnPage(page, targetDriveFolderId);
   if (remaining.length > 0) {
     await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId);
+    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
     remaining = await listDriveItemsOnPage(page, targetDriveFolderId);
     for (const item of remaining) {
-      assertDriveNotStopped();
-      await moveDriveItemToTrash(page, item.id);
+      assertDriveNotStopped(startStopEpoch);
+      await moveDriveItemToTrash(page, item.id, startStopEpoch);
       trashedCount += 1;
     }
     await page.keyboard.press("Escape").catch(() => {});
@@ -2065,9 +2139,10 @@ export async function uploadStudentDirectoryTreeToDrive(
     folderId: string;
     items: Array<{ id: string; cleanName: string }>;
   }>,
-  options?: { cleanDestinationBeforeUpload?: boolean }
+  options?: { cleanDestinationBeforeUpload?: boolean; startStopEpoch?: number }
 ): Promise<number> {
-  assertDriveNotStopped();
+  const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
+  assertDriveNotStopped(startStopEpoch);
   if (depth > MAX_DRIVE_TREE_DEPTH) {
     throw new Error(
       `Cấu trúc thư mục SPCK của '${fullName}' vượt quá độ sâu cho phép (${MAX_DRIVE_TREE_DEPTH} cấp): '${localDirPath}'.`
@@ -2076,8 +2151,8 @@ export async function uploadStudentDirectoryTreeToDrive(
   const safeDir = assertPathAllowed(localDirPath);
   const cleanMode = depth === 0 && options?.cleanDestinationBeforeUpload === true;
   if (cleanMode) {
-    validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0);
-    await purgeAllItemsInsideDriveFolder(page, targetDriveFolderId);
+    validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0, startStopEpoch);
+    await purgeAllItemsInsideDriveFolder(page, targetDriveFolderId, startStopEpoch);
   }
 
   const effectiveReplaceStale = cleanMode ? false : replaceAllStaleFiles;
@@ -2088,7 +2163,7 @@ export async function uploadStudentDirectoryTreeToDrive(
     deferredRenameAccumulator ||
     ([] as Array<{ folderId: string; items: Array<{ id: string; cleanName: string }> }>);
 
-  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
 
   let totalUploaded = await uploadFilesIntoDriveFolder(
     page,
@@ -2096,7 +2171,8 @@ export async function uploadStudentDirectoryTreeToDrive(
     directFiles,
     effectiveReplaceStale,
     cleanupQueue,
-    renameQueue
+    renameQueue,
+    { startStopEpoch }
   );
 
   // Recursively recreate non-ignored subdirectories (e.g. `gui`, `img`, `image`, `assets`, `src`)
@@ -2123,7 +2199,7 @@ export async function uploadStudentDirectoryTreeToDrive(
   }
 
   if (effectiveReplaceStale) {
-    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId);
+    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
     const existingRemoteItems = await listDriveItemsOnPage(page, targetDriveFolderId);
     const localSubdirNormNames = new Set(
       validSubdirEntries.map((d) => normalizeFolderTitle(d.name))
@@ -2144,11 +2220,12 @@ export async function uploadStudentDirectoryTreeToDrive(
   }
 
   for (const subEntry of validSubdirEntries) {
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
     const subDriveFolderId = await findOrCreateDriveSubfolder(
       page,
       targetDriveFolderId,
-      subEntry.name
+      subEntry.name,
+      startStopEpoch
     );
     totalUploaded += await uploadStudentDirectoryTreeToDrive(
       page,
@@ -2159,7 +2236,8 @@ export async function uploadStudentDirectoryTreeToDrive(
       depth + 1,
       effectiveReplaceStale,
       cleanupQueue,
-      renameQueue
+      renameQueue,
+      { startStopEpoch }
     );
   }
 
@@ -2172,10 +2250,10 @@ export async function uploadStudentDirectoryTreeToDrive(
   if (depth === 0 && cleanupQueue.length > 0) {
     for (const batch of cleanupQueue) {
       if (batch.itemIds.length === 0) continue;
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const staleId of batch.itemIds) {
-        assertDriveNotStopped();
-        await moveDriveItemToTrash(page, staleId);
+        assertDriveNotStopped(startStopEpoch);
+        await moveDriveItemToTrash(page, staleId, startStopEpoch);
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
@@ -2185,9 +2263,9 @@ export async function uploadStudentDirectoryTreeToDrive(
   if (depth === 0 && renameQueue.length > 0) {
     for (const batch of renameQueue) {
       if (batch.items.length === 0) continue;
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const dup of batch.items) {
-        assertDriveNotStopped();
+        assertDriveNotStopped(startStopEpoch);
         await renameDriveItemIfNeeded(page, dup.id, dup.cleanName);
       }
       await page.keyboard.press("Escape").catch(() => {});
@@ -2524,6 +2602,7 @@ export async function uploadStudentZipBundleToDrive(
   fullName: string,
   options?: {
     sessionNumber?: number;
+    startStopEpoch?: number;
   }
 ): Promise<{
   uploadedFilesCount: number;
@@ -2531,11 +2610,12 @@ export async function uploadStudentZipBundleToDrive(
   standaloneMediaCount: number;
   packagedDigest?: string;
 }> {
-  assertDriveNotStopped();
+  const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
+  assertDriveNotStopped(startStopEpoch);
   const safeDir = assertPathAllowed(localDirPath);
-  validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0);
+  validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0, startStopEpoch);
 
-  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
   const preExistingItems = await listDriveItemsOnPage(page, targetDriveFolderId);
   const preExistingItemIds = new Set(preExistingItems.map((item) => item.id));
   const preExistingNamesLower = new Set(
@@ -2569,7 +2649,7 @@ export async function uploadStudentZipBundleToDrive(
       true,
       cleanupQueue,
       renameQueue,
-      { avoidInPlaceReplace: true }
+      { avoidInPlaceReplace: true, startStopEpoch }
     );
 
     if (preExistingFolderIds.length > 0) {
@@ -2582,11 +2662,11 @@ export async function uploadStudentZipBundleToDrive(
     const trashedIds = new Set<string>();
     for (const batch of cleanupQueue) {
       if (batch.itemIds.length === 0) continue;
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const staleId of batch.itemIds) {
         if (trashedIds.has(staleId)) continue;
-        assertDriveNotStopped();
-        await moveDriveItemToTrash(page, staleId);
+        assertDriveNotStopped(startStopEpoch);
+        await moveDriveItemToTrash(page, staleId, startStopEpoch);
         trashedIds.add(staleId);
       }
       await page.keyboard.press("Escape").catch(() => {});
@@ -2624,9 +2704,9 @@ export async function uploadStudentZipBundleToDrive(
 
     for (const batch of renameQueue) {
       if (batch.items.length === 0) continue;
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const dup of batch.items) {
-        assertDriveNotStopped();
+        assertDriveNotStopped(startStopEpoch);
         await renameDriveItemIfNeeded(page, dup.id, dup.cleanName);
       }
       await page.keyboard.press("Escape").catch(() => {});
@@ -2845,6 +2925,8 @@ export class SpckDriveUploader {
     options: SpckDriveUploadOptions,
     jobId: string
   ): Promise<SpckDriveBatchResult> {
+    const startStopEpoch = getCurrentDriveStopEpoch();
+    assertDriveNotStopped(startStopEpoch);
     const normalizedClassId = options.classId.trim().toUpperCase();
     const rawDriveUrl = (options.driveFolderUrl || DEFAULT_SPCK_DRIVE_FOLDER_URL).trim();
     const inputFolderId = extractDriveFolderId(rawDriveUrl);
@@ -2899,15 +2981,24 @@ export class SpckDriveUploader {
       const page = await BrowserManager.getInstance().getPage();
 
       if (needsFallbackRoboticsFolderCreation && coursePrefix) {
-        await ensureGoogleDriveFolderReadyAndAuthenticated(page, ROBOTICS_SPCK_ROOT_FOLDER_ID);
+        await ensureGoogleDriveFolderReadyAndAuthenticated(
+          page,
+          ROBOTICS_SPCK_ROOT_FOLDER_ID,
+          startStopEpoch
+        );
         courseOrParentFolderId = await findOrCreateDriveSubfolder(
           page,
           ROBOTICS_SPCK_ROOT_FOLDER_ID,
-          coursePrefix
+          coursePrefix,
+          startStopEpoch
         );
       }
 
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, courseOrParentFolderId);
+      await ensureGoogleDriveFolderReadyAndAuthenticated(
+        page,
+        courseOrParentFolderId,
+        startStopEpoch
+      );
 
       // Ensure class folder (e.g. VT-C4K-PTA12) exists inside the course folder
       const pageTitle = (await page.title().catch(() => "")).toUpperCase();
@@ -2916,7 +3007,8 @@ export class SpckDriveUploader {
         classDriveFolderId = await findOrCreateDriveSubfolder(
           page,
           courseOrParentFolderId,
-          normalizedClassId
+          normalizedClassId,
+          startStopEpoch
         );
       }
     } catch (preErr) {
@@ -2943,7 +3035,7 @@ export class SpckDriveUploader {
     let failedCount = 0;
 
     for (let i = 0; i < targetRecords.length; i++) {
-      if (isEmergencyStopped()) {
+      if (isEmergencyStopped(startStopEpoch)) {
         break;
       }
 
@@ -2987,7 +3079,8 @@ export class SpckDriveUploader {
         const studentDriveFolderId = await findOrCreateDriveSubfolder(
           page,
           classDriveFolderId,
-          targetStudentFolderName
+          targetStudentFolderName,
+          startStopEpoch
         );
 
         const preUploadDigestInfo = computeStudentFolderContentDigest(
@@ -3009,7 +3102,7 @@ export class SpckDriveUploader {
             true,
             undefined,
             undefined,
-            { cleanDestinationBeforeUpload: true }
+            { cleanDestinationBeforeUpload: true, startStopEpoch }
           );
         } else {
           const zipUploadRes = await uploadStudentZipBundleToDrive(
@@ -3018,7 +3111,7 @@ export class SpckDriveUploader {
             record.localFolderPath,
             record.studentId,
             fullName,
-            { sessionNumber: options.sessionNumber }
+            { sessionNumber: options.sessionNumber, startStopEpoch }
           );
           uploadedFilesCount = zipUploadRes.uploadedFilesCount;
           zipFileName = zipUploadRes.zipFileName;
@@ -3026,6 +3119,7 @@ export class SpckDriveUploader {
           packagedDigestFromUpload = zipUploadRes.packagedDigest;
         }
 
+        assertDriveNotStopped(startStopEpoch);
         const studentDriveUrl = `https://drive.google.com/drive/folders/${studentDriveFolderId}`;
 
         // Read freshest DB record BEFORE merging links so links added concurrently are never lost
@@ -3226,7 +3320,8 @@ export async function listDriveFolderItemsReadOnlyViaBrowser(
     classId: normalizedClassId,
     description: `Đọc danh sách ảnh học viên trên Google Drive (${normalizedClassId})`,
     execute: async () => {
-      assertDriveNotStopped();
+      const startStopEpoch = getCurrentDriveStopEpoch();
+      assertDriveNotStopped(startStopEpoch);
       const page = await BrowserManager.getInstance().getPage();
       const folderUrl = `https://drive.google.com/drive/folders/${cleanFolderId}`;
       if (!isExactDriveFolderUrl(page.url(), cleanFolderId)) {
@@ -3244,7 +3339,7 @@ export async function listDriveFolderItemsReadOnlyViaBrowser(
       const waitDeadline = Date.now() + 180_000;
       let broughtToFront = false;
       while (Date.now() < waitDeadline) {
-        assertDriveNotStopped();
+        assertDriveNotStopped(startStopEpoch);
         const curUrl = page.url();
         if (
           curUrl.includes("drive.google.com/drive/") &&
@@ -3253,6 +3348,7 @@ export async function listDriveFolderItemsReadOnlyViaBrowser(
         ) {
           // Wait briefly for Drive grid entries to mount
           await page.waitForTimeout(1200);
+          assertDriveNotStopped(startStopEpoch);
           return await listDriveItemsOnPage(page, cleanFolderId);
         }
 
@@ -3318,14 +3414,16 @@ export async function fetchBoundedGoogleDriveBufferWithCookies(
   options?: {
     maxBytes?: number;
     _allowTestHttpLocalhost?: boolean;
+    startStopEpoch?: number;
   }
 ): Promise<Buffer | null> {
+  const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
   const maxBytes = options?.maxBytes ?? MAX_READONLY_DRIVE_DOWNLOAD_BYTES;
   const allowLocalTest = options?._allowTestHttpLocalhost === true;
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop < 6; hop++) {
-    assertDriveNotStopped();
+    assertDriveNotStopped(startStopEpoch);
     if (!isAllowedGoogleDriveDownloadUrl(currentUrl, allowLocalTest)) {
       return null;
     }
@@ -3381,7 +3479,7 @@ export async function fetchBoundedGoogleDriveBufferWithCookies(
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       while (true) {
-        assertDriveNotStopped();
+        assertDriveNotStopped(startStopEpoch);
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
@@ -3427,24 +3525,28 @@ export async function downloadDriveFileBufferViaBrowser(
     classId: normalizedClassId,
     description: `Tải ảnh học viên từ Google Drive (${normalizedClassId})`,
     execute: async () => {
-      assertDriveNotStopped();
+      const startStopEpoch = getCurrentDriveStopEpoch();
+      assertDriveNotStopped(startStopEpoch);
       const page = await BrowserManager.getInstance().getPage();
       const candidateUrls = [
         `https://drive.google.com/uc?export=download&id=${encodeURIComponent(cleanFileId)}&confirm=t`,
         `https://lh3.googleusercontent.com/d/${encodeURIComponent(cleanFileId)}=s0`,
       ];
       for (const targetUrl of candidateUrls) {
-        assertDriveNotStopped();
+        assertDriveNotStopped(startStopEpoch);
         try {
           const buf = await fetchBoundedGoogleDriveBufferWithCookies(
             targetUrl,
             (u) => page.context().cookies(u),
-            { maxBytes: MAX_READONLY_DRIVE_DOWNLOAD_BYTES }
+            { maxBytes: MAX_READONLY_DRIVE_DOWNLOAD_BYTES, startStopEpoch }
           );
           if (buf) {
             return buf;
           }
-        } catch {
+        } catch (err) {
+          if (isEmergencyStopped(startStopEpoch)) {
+            throw err;
+          }
           // Try next endpoint
         }
       }

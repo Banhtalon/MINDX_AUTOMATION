@@ -470,18 +470,44 @@ export class Session14EvalUploader {
   static async uploadApprovedEvaluations(
     options: UploadSession14EvalOptions
   ): Promise<UploadSession14EvalSummary> {
-    if (options.customPage) {
-      return this.runUploadInternal(options);
+    const normalizedClassId = String(options.classId || "").trim().toUpperCase();
+    const hasExplicitStudentIdsParam = options.studentIds !== undefined;
+    const normalizedRequestedStudentIds = Array.isArray(options.studentIds)
+      ? Array.from(
+          new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+        )
+      : [];
+    // [P2-H05-S14-EVAL-EMPTY-IDS] NEVER widen an explicit empty/whitespace-only `studentIds` list
+    // to upload all approved students or mutate Slot 14 Summary!
+    if (hasExplicitStudentIdsParam && normalizedRequestedStudentIds.length === 0) {
+      return {
+        classId: normalizedClassId,
+        totalRequested: 0,
+        verifiedCount: 0,
+        failedCount: 0,
+        demotedCount: 0,
+        skippedCount: 0,
+        results: [],
+      };
+    }
+
+    const sanitizedOptions: UploadSession14EvalOptions = {
+      ...options,
+      ...(hasExplicitStudentIdsParam ? { studentIds: normalizedRequestedStudentIds } : {}),
+    };
+
+    if (sanitizedOptions.customPage) {
+      return this.runUploadInternal(sanitizedOptions);
     }
 
     return await taskQueue.enqueue({
-      id: `UPLOAD_S14_EVAL_${options.classId}_${Date.now()}`,
+      id: `UPLOAD_S14_EVAL_${sanitizedOptions.classId}_${Date.now()}`,
       jobType: "UPLOAD_SPCK",
-      description: `Đẩy đánh giá tổng kết & Điểm Demo Buổi 14 lớp ${options.classId}`,
-      classId: options.classId,
-      sessionId: `${options.classId}_SESS_14_EVAL`,
+      description: `Đẩy đánh giá tổng kết & Điểm Demo Buổi 14 lớp ${sanitizedOptions.classId}`,
+      classId: sanitizedOptions.classId,
+      sessionId: `${sanitizedOptions.classId}_SESS_14_EVAL`,
       execute: async () => {
-        return await this.runUploadInternal(options);
+        return await this.runUploadInternal(sanitizedOptions);
       },
     });
   }
@@ -494,11 +520,31 @@ export class Session14EvalUploader {
       throw new Error("Thiếu mã lớp (classId) khi đẩy đánh giá Buổi 14.");
     }
 
+    // [P2-H05-S14-EVAL-EMPTY-IDS] Distinguish omitted `studentIds` from explicit empty/whitespace-only
+    // arrays: immediately return a 0-work summary with 0 LMS calls, 0 Summary edits, and 0 DB writes!
+    const hasExplicitStudentIdsParam = options.studentIds !== undefined;
+    const normalizedRequestedStudentIds = Array.isArray(options.studentIds)
+      ? Array.from(
+          new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+        )
+      : [];
+    if (hasExplicitStudentIdsParam && normalizedRequestedStudentIds.length === 0) {
+      return {
+        classId: normalizedClassId,
+        totalRequested: 0,
+        verifiedCount: 0,
+        failedCount: 0,
+        demotedCount: 0,
+        skippedCount: 0,
+        results: [],
+      };
+    }
+
     if (isLmsApiWriteEnabled(options)) {
       try {
         return await uploadSession14EvalViaApi({
           classId: normalizedClassId,
-          studentIds: options.studentIds,
+          ...(hasExplicitStudentIdsParam ? { studentIds: normalizedRequestedStudentIds } : {}),
           classSummaryHtml: options.classSummaryHtml,
           uploadClassSummary: options.uploadClassSummary,
           skipUnapproved: options.skipUnapproved,
@@ -525,9 +571,9 @@ export class Session14EvalUploader {
     const studentMap = new Map(roster.map((s) => [s.studentId, s]));
 
     const allEvalRows = session14EvalRepo.findByClass(normalizedClassId);
-    const hasExplicitStudentIds = Boolean(options.studentIds && options.studentIds.length > 0);
-    const targetRows = hasExplicitStudentIds
-      ? allEvalRows.filter((r) => options.studentIds!.includes(r.studentId))
+    const normalizedRequestedStudentIdSet = new Set(normalizedRequestedStudentIds);
+    const targetRows = hasExplicitStudentIdsParam
+      ? allEvalRows.filter((r) => normalizedRequestedStudentIdSet.has(r.studentId))
       : allEvalRows.filter((r) => {
           const stu = studentMap.get(r.studentId);
           return Number(stu?.isActive ?? 1) !== 0 && r.status === "APPROVED";

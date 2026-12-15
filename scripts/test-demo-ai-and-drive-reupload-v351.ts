@@ -814,6 +814,9 @@ async function run() {
     );
     assert.strictEqual(save12Res.status, 200);
     const s12Draft = spckSessionRepo.findOne("VT-C4K-PTA13", "PTA_S1", 12)!;
+    const s12Enriched = buildEnrichedClassSpckRecords("VT-C4K-PTA13", 12).find(
+      (r) => r.studentId === "PTA_S1"
+    );
     const app12Res = await approvePost(
       makeLocalRequest("http://127.0.0.1:3000/api/spck/approve", "POST", {
         classId: "VT-C4K-PTA13",
@@ -834,6 +837,7 @@ async function run() {
               { name: "Sản phẩm cuối khóa (Google Drive)", url: "https://drive.google.com/drive/folders/OLD_DRIVE" },
             ],
             teacherComment: s12Draft.teacherComment,
+            reviewedFileHashes: s12Enriched?.reviewedFileHashes,
           },
         ],
       })

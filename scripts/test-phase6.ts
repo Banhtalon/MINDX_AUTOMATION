@@ -16,6 +16,7 @@ import { chromium } from "playwright";
 import { POST as approvePost } from "../src/app/api/spck/approve/route";
 import { POST as uploadLmsPost } from "../src/app/api/spck/upload-lms/route";
 import {
+  computeSafeFileByteDigest,
   computeSpckContentHash,
   getDb,
   parseSpckSessionResults,
@@ -925,8 +926,25 @@ async function runPhase6Tests() {
         { studentId: "STU_P6_02", fullName: "Phạm Thiện Hoàng Khang" },
       ];
       renderUiHarness();
+      const phase6HydrateRecords = spckUploadRepo.findByClass(testClassId).map((rec) => {
+        const reviewedFileHashes: Record<string, string> = {};
+        const addHash = (p?: string | null) => {
+          const clean = String(p || "").trim();
+          if (!clean) return;
+          const digest = computeSafeFileByteDigest(clean);
+          if (digest) reviewedFileHashes[clean] = digest;
+        };
+        addHash(rec.thumbnailPath);
+        try {
+          for (const p of JSON.parse(rec.screenshotsJson || "[]")) addHash(p);
+        } catch {}
+        try {
+          for (const p of JSON.parse(rec.attachmentsJson || "[]")) addHash(p);
+        } catch {}
+        return { ...rec, reviewedFileHashes };
+      });
       capturedApi.hydrateRowsFromDb(
-        spckUploadRepo.findByClass(testClassId),
+        phase6HydrateRecords,
         uiStateSlots[2]
       );
       renderUiHarness();

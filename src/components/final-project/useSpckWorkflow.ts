@@ -497,6 +497,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     selectedSessionNumber,
   ]);
 
+  const guardSessionWriteLocked = (actionName: string): boolean => {
+    if (!isSessionLoadLocked) return false;
+    setBannerMessage({
+      type: "error",
+      text:
+        classLoadError ||
+        `Dữ liệu trên màn hình chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa thao tác "${actionName}" để tránh ghi nhầm buổi — vui lòng tải lại đúng buổi học.`,
+    });
+    return true;
+  };
+
   const [autoRunToolsAfterScan, setAutoRunToolsAfterScan] = useState<boolean>(true);
   const duplicateFolderPaths = useMemo(
     () => paramDuplicateFolderPaths ?? findDuplicateAssignedFolderPaths(rows),
@@ -1030,6 +1041,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   const handlePersistSession14ClassSummary = useCallback(
     async (overrideText?: string, approve = false) => {
+      if (isSessionLoadLocked) {
+        setBannerMessage({
+          type: "error",
+          text:
+            classLoadError ||
+            `Dữ liệu trên màn hình chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa lưu tổng kết lớp — vui lòng tải lại đúng buổi học.`,
+        });
+        return;
+      }
       const reqClassId = String(selectedClassId || "").trim().toUpperCase();
       if (!reqClassId) return;
       const textToSave =
@@ -1053,10 +1073,26 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       } catch {}
     },
-    [selectedClassId, session14ClassSummaryText]
+    [
+      isSessionLoadLocked,
+      classLoadError,
+      selectedClassId,
+      selectedSessionNumber,
+      session14ClassSummaryText,
+      setBannerMessage,
+    ]
   );
 
   const handleResetSession14ClassSummary = useCallback(async () => {
+    if (isSessionLoadLocked) {
+      setBannerMessage({
+        type: "error",
+        text:
+          classLoadError ||
+          `Dữ liệu trên màn hình chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa đặt lại tổng kết lớp — vui lòng tải lại đúng buổi học.`,
+      });
+      return;
+    }
     const reqClassId = String(selectedClassId || "").trim().toUpperCase();
     if (!reqClassId) return;
     try {
@@ -1084,11 +1120,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     );
     handleUpdateSession14ClassSummaryText(fallback);
   }, [
+    isSessionLoadLocked,
+    classLoadError,
     selectedClassId,
+    selectedSessionNumber,
     session14Evals,
     activeStudentIdSet,
     hydrateClassSummaryFromPayload,
     handleUpdateSession14ClassSummaryText,
+    setBannerMessage,
   ]);
 
   const getEffectiveClassSummaryHtml = useCallback((): string => {
@@ -1159,6 +1199,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   const handleConfirmBrowseSelection = async (chosenPath: string) => {
     if (!chosenPath.trim()) return;
+    if (guardSessionWriteLocked("Chọn thư mục bài làm SPCK")) return;
     setBrowsingFolder(true);
     try {
       const res = await fetch("/api/spck/browse-folder", {
@@ -1202,7 +1243,23 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     row: ScannedFolderUIItem,
     options?: { skipApprovalConfirm?: boolean }
   ) => {
+    if (guardSessionWriteLocked("Dùng tài nguyên mới nhất")) return;
     if (!selectedClassId || !row.assignedStudentId) return;
+    const normRowClass = String(row.sourceClassId || "").trim().toUpperCase();
+    const normSelClass = String(selectedClassId || "").trim().toUpperCase();
+    if (
+      (normRowClass && normSelClass && normRowClass !== normSelClass) ||
+      (typeof row.sourceSessionNumber === "number" &&
+        row.sourceSessionNumber !== selectedSessionNumber)
+    ) {
+      setBannerMessage({
+        type: "error",
+        text: `Dữ liệu dòng '${
+          row.folderName || row.assignedStudentId
+        }' không khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber}. Đã khóa thao tác "Dùng tài nguyên mới nhất" — vui lòng tải lại đúng buổi học.`,
+      });
+      return;
+    }
     if (
       !options?.skipApprovalConfirm &&
       !confirmBeforeDemotingApprovedRows([row.assignedStudentId])
@@ -1275,6 +1332,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const requestClassId = options?.classIdOverride || selectedClassId;
     const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
     const activeRows = options?.sourceRows || rows;
+    if (guardSessionWriteLocked("Tải sản phẩm lên Google Drive")) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!requestClassId) {
       setBannerMessage({
         type: "warning",
@@ -1531,6 +1595,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const requestClassId = options?.classIdOverride || selectedClassId;
     const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
     const activeRows = options?.sourceRows || rows;
+    if (guardSessionWriteLocked("Đẩy sản phẩm Web lên GitHub Pages")) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!requestClassId) {
       setBannerMessage({
         type: "warning",
@@ -1822,6 +1893,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   );
 
   const handleStartGxGamesLogin = async () => {
+    if (guardSessionWriteLocked("Đăng nhập GX.games")) return;
     const popup =
       typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
     setLoadingGxGamesStatus(true);
@@ -1896,6 +1968,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleSelectGxGamesStudio = async (studioId: string) => {
+    if (guardSessionWriteLocked("Chọn Studio GX.games")) return;
     const cleanId = String(studioId || "").trim();
     if (!cleanId) return;
     const matched = (gxGamesStatus?.studios || []).find((s) => s.studioId === cleanId);
@@ -1930,6 +2003,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleLogoutGxGames = async () => {
+    if (guardSessionWriteLocked("Đăng xuất GX.games")) return;
     stopGxLoginPolling();
     setGxGamesLoginUrl("");
     setLoadingGxGamesStatus(true);
@@ -1971,6 +2045,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const requestClassId = options?.classIdOverride || selectedClassId;
     const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
     const activeRows = options?.sourceRows || rows;
+    if (guardSessionWriteLocked("Đẩy game lên GX.games")) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
 
     if (!requestClassId) {
       setBannerMessage({
@@ -2231,6 +2312,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleCreateDemoScoringSheet = async (enableAiPreScore = true) => {
+    if (guardSessionWriteLocked("Tạo bảng chấm điểm Demo")) return;
     if (!selectedClassId) {
       setBannerMessage({
         type: "warning",
@@ -2378,6 +2460,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const requestClassId = options?.classIdOverride || selectedClassId;
     const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
     const activeRows = options?.sourceRows || rows;
+    if (guardSessionWriteLocked("Chụp hình giao diện App")) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!requestClassId) {
       setBannerMessage({
         type: "warning",
@@ -2622,6 +2711,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const activeRows = options?.sourceRows || rows;
     const requestClassId = options?.classIdOverride || selectedClassId;
     const requestSessionNum = options?.sessionOverride || selectedSessionNumber;
+    if (guardSessionWriteLocked("Đồng bộ ảnh bìa Google Drive")) {
+      return {
+        success: false,
+        updatedRows: activeRows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!requestClassId) {
       return {
         success: false,
@@ -2853,6 +2949,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     role: "thumbnail" | "gallery",
     fileList: FileList | null
   ) => {
+    if (guardSessionWriteLocked("Tải ảnh thủ công")) return;
     if (!selectedClassId || !studentId || !fileList || fileList.length === 0) {
       return;
     }
@@ -3000,6 +3097,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   latestApplyPortalStatusRef.current = applyPortalStatusState;
 
   const handleStartStudentPortal = async () => {
+    if (guardSessionWriteLocked("Mở Cổng thu bài học sinh")) return;
     if (!selectedClassId) {
       setBannerMessage({
         type: "warning",
@@ -3229,6 +3327,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleTogglePortalAutoDrive = async (enabled: boolean) => {
+    if (guardSessionWriteLocked("Thay đổi tự động tải Drive Cổng thu bài")) return;
     const reqClassUpper = String(selectedClassId || "").trim().toUpperCase();
     setStudentPortalAutoDrive(enabled);
     if (!studentPortalRunning) return;
@@ -3440,6 +3539,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     patch: Partial<Session14EvalItemUI>,
     options?: { isAutoSave?: boolean }
   ): Promise<{ success: boolean; record?: any; conflict?: boolean; error?: string }> => {
+    if (guardSessionWriteLocked("Lưu nháp đánh giá Buổi 14")) {
+      return {
+        success: false,
+        error: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     const reqClassId = String(selectedClassId || "").trim().toUpperCase();
     const sid = String(studentId || "").trim();
     if (!reqClassId || !sid)
@@ -3755,6 +3860,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     isAutoImport?: boolean;
     isMainSync?: boolean;
   }): Promise<{ success: boolean; matchedCount?: number; errorSummary?: string }> => {
+    if (isSessionLoadLocked) {
+      if (!options?.isAutoImport) {
+        guardSessionWriteLocked("Nhập điểm Demo BGK");
+      }
+      return {
+        success: false,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!selectedClassId) return { success: false, errorSummary: "Chưa chọn lớp" };
     const reqClassId = String(selectedClassId).trim().toUpperCase();
     const g = globalThis as any;
@@ -3935,6 +4049,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   useEffect(() => {
     if (!selectedClassId || selectedSessionNumber !== 14) return;
+    if (isSessionLoadLocked) return;
     if (importingDemoScores || session14Evals.length === 0) return;
     const reqClassId = String(selectedClassId).trim().toUpperCase();
     const hasMissingDemoScore = session14Evals.some(
@@ -3952,6 +4067,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   }, [
     selectedClassId,
     selectedSessionNumber,
+    isSessionLoadLocked,
     session14Evals,
     importingDemoScores,
     demoScoreSourceInput,
@@ -3962,6 +4078,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     targetStudentIds?: string[],
     options?: GenerateSession14EvalAiOptions
   ): Promise<GenerateSession14EvalAiSummary | void> => {
+    if (guardSessionWriteLocked("AI Soạn Thư 3 phần Buổi 14")) return;
     if (!selectedClassId) return;
     const reqClassId = String(selectedClassId).trim().toUpperCase();
     const g = globalThis as any;
@@ -4439,6 +4556,16 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     errorMessage: string | null;
     classSummarySaved?: boolean;
   }> => {
+    if (guardSessionWriteLocked("Duyệt & Nộp đánh giá Buổi 14")) {
+      return {
+        verifiedCount: 0,
+        verifiedStudentIds: [],
+        failedCount: 0,
+        retryStudentIds: targetStudentIds || [],
+        errorMessage:
+          classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (!selectedClassId) {
       return {
         verifiedCount: 0,
@@ -5733,6 +5860,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     skipApprovalConfirm?: boolean;
     sourceRows?: ScannedFolderUIItem[];
   }): Promise<SpckToolStepResult | void> => {
+    if (guardSessionWriteLocked("Nhập link YouTube sản phẩm")) {
+      return {
+        success: false,
+        updatedRows: options?.sourceRows || rows,
+        errorSummary: classLoadError || "Phiên tải lớp/buổi học đang bị khóa do lỗi tải.",
+      };
+    }
     if (
       !options?.skipApprovalConfirm &&
       !confirmBeforeDemotingApprovedRows(undefined, options?.sourceRows)
@@ -5769,6 +5903,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     targetFolderPaths?: string[],
     options?: GenerateSpckAiOptions
   ): Promise<GenerateSpckAiSummary | void> => {
+    if (guardSessionWriteLocked("AI Soạn nhận xét SPCK")) return;
     return await baseHandleGenerateAiComments(targetFolderPaths, options);
   };
 
@@ -5777,6 +5912,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     autoUploadAfterApprove = true,
     overrideSessionNum?: 12 | 13 | 14 | number
   ) => {
+    if (guardSessionWriteLocked("Duyệt & Nộp SPCK")) return;
     return await baseHandleApproveAndUpload(
       targetStudentIds,
       autoUploadAfterApprove,
@@ -5785,6 +5921,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleGenerateSession14AllAi = async (targetStudentIds?: string[]) => {
+    if (guardSessionWriteLocked("AI Soạn nhận xét & Thư Buổi 14")) return;
     if (!selectedClassId) return;
     const reqClassId = String(selectedClassId).trim().toUpperCase();
     const isStaleClassNow = () => {
@@ -6194,6 +6331,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   // =========================================================================
   const handleMainStep1Sync = async () => {
     if (!selectedClassId || isAnyOperationBusy) return;
+    if (guardSessionWriteLocked("Đồng bộ bài làm")) return;
     const reqClassId = selectedClassId;
     const reqSessionNum = selectedSessionNumber;
     const isStaleClass = () => {
@@ -7087,6 +7225,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleRefreshSingleStudentAllInOne = async (studentId: string) => {
+    if (guardSessionWriteLocked("Làm mới trọn gói bài làm")) return;
     if (!selectedClassId || !studentId) return;
     if (isSpckExemptClass) {
       setBannerMessage({
@@ -7242,6 +7381,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   };
 
   const handleRestorePortalBackup = async (studentId: string) => {
+    if (guardSessionWriteLocked("Khôi phục bản nộp trước đó")) return;
     if (!selectedClassId || !studentId) return;
     const reqClassId = selectedClassId;
     const reqSessionNum = selectedSessionNumber;
@@ -7331,6 +7471,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     overrideFolderPath?: string | React.MouseEvent,
     options?: { action?: "init_student_folders" }
   ) => {
+    if (guardSessionWriteLocked("Quét thư mục bài làm SPCK")) {
+      return { success: false, scannedItems: [] as ScannedFolderUIItem[] };
+    }
     const res = await baseHandleScanFolder(overrideFolderPath, options);
     if (
       res &&

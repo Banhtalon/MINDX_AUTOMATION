@@ -14,6 +14,7 @@ import {
   findSpckFolderOwnersAtSession,
   getDb,
   normalizeSpckFolderKey,
+  runImmediateTransaction,
   spckSessionRepo,
   spckUploadRepo,
   studentRepo,
@@ -2300,6 +2301,156 @@ function applyDriveThumbnailDbUpdate(params: {
   }
 }
 
+type PreNetworkSessionSnap = {
+  sessionNumber: number;
+  draftVersion: number;
+  draftStatus: string;
+  approvedContentHash: string;
+  thumbnailPath: string;
+  screenshotsJson: string;
+  localFolderPath: string;
+  isDraftInitialized: number;
+  lastVerifiedAt: string | null;
+};
+
+type SeededRoboticsRecordInfo = {
+  classId: string;
+  studentId: string;
+  seededDir: string;
+  dirCreatedBySeed: boolean;
+  postSeedUploadSnapshot: SpckUploadRecord;
+  postSeedSessions: Map<number, PreNetworkSessionSnap>;
+};
+
+/**
+ * [H12c] Atomically rolls back a newly seeded Robotics `spck_uploads` row (and removes the
+ * newly created empty student directory) when this sync fails or aborts before committing —
+ * STRICTLY ONLY if zero concurrent teacher edits occurred on `spck_uploads`,
+ * `spck_session_submissions`, or `spck_lms_write_receipts`.
+ */
+function rollbackUntouchedSeededRoboticsStudent(seedInfo: SeededRoboticsRecordInfo): boolean {
+  let deletedRow = false;
+  try {
+    const db = getDb();
+    deletedRow = runImmediateTransaction(db, () => {
+      const liveUpload = spckUploadRepo.findOne(seedInfo.classId, seedInfo.studentId);
+      if (!liveUpload) return false;
+
+      const snap = seedInfo.postSeedUploadSnapshot;
+      const uploadMutated =
+        (snap.id !== undefined && liveUpload.id !== snap.id) ||
+        normalizeSpckFolderKey(liveUpload.localFolderPath) !==
+          normalizeSpckFolderKey(snap.localFolderPath) ||
+        Number(liveUpload.matchScore ?? 0) !== Number(snap.matchScore ?? 0) ||
+        Number(liveUpload.isConfirmedByTeacher ?? 0) !== Number(snap.isConfirmedByTeacher ?? 0) ||
+        String(liveUpload.projectTitle ?? "") !== String(snap.projectTitle ?? "") ||
+        String(liveUpload.baseProjectTitle ?? "") !== String(snap.baseProjectTitle ?? "") ||
+        normalizeSpckFolderKey(liveUpload.thumbnailPath) !==
+          normalizeSpckFolderKey(snap.thumbnailPath) ||
+        String(liveUpload.screenshotsJson ?? "[]") !== String(snap.screenshotsJson ?? "[]") ||
+        String(liveUpload.attachmentsJson ?? "[]") !== String(snap.attachmentsJson ?? "[]") ||
+        String(liveUpload.youtubeUrlsJson ?? "[]") !== String(snap.youtubeUrlsJson ?? "[]") ||
+        String(liveUpload.relatedLinksJson ?? "[]") !== String(snap.relatedLinksJson ?? "[]") ||
+        String(liveUpload.teacherComment ?? "") !== String(snap.teacherComment ?? "") ||
+        String(liveUpload.contentHash ?? "") !== String(snap.contentHash ?? "") ||
+        String(liveUpload.status ?? "") !== String(snap.status ?? "") ||
+        (liveUpload.verifiedAt ?? null) !== (snap.verifiedAt ?? null) ||
+        (liveUpload.errorMessage ?? null) !== (snap.errorMessage ?? null) ||
+        Number(liveUpload.draftSeq ?? 0) !== Number(snap.draftSeq ?? 0) ||
+        String(liveUpload.sessionResultsJson ?? "{}") !== String(snap.sessionResultsJson ?? "{}") ||
+        Number(liveUpload.hasLegacyUnknownSessionHistory ?? 0) !==
+          Number(snap.hasLegacyUnknownSessionHistory ?? 0) ||
+        String(liveUpload.legacyHistoryMetaJson ?? "{}") !==
+          String(snap.legacyHistoryMetaJson ?? "{}") ||
+        Number(liveUpload.historyCorrupted ?? 0) !== Number(snap.historyCorrupted ?? 0) ||
+        (liveUpload.historyCorruptedReason ?? null) !== (snap.historyCorruptedReason ?? null) ||
+        (liveUpload.approvedSessionNumber ?? null) !== (snap.approvedSessionNumber ?? null) ||
+        Number(liveUpload.pendingPortalConfirmation ?? 0) !==
+          Number(snap.pendingPortalConfirmation ?? 0) ||
+        String(liveUpload.lastPreppedFolderDigest ?? "") !==
+          String(snap.lastPreppedFolderDigest ?? "") ||
+        String(liveUpload.lastDriveUploadedDigest ?? "") !==
+          String(snap.lastDriveUploadedDigest ?? "") ||
+        String(liveUpload.lastWebDeployedDigest ?? "") !==
+          String(snap.lastWebDeployedDigest ?? "") ||
+        String(liveUpload.lastGxGamesDeployedDigest ?? "") !==
+          String(snap.lastGxGamesDeployedDigest ?? "") ||
+        String(liveUpload.gxGamesGameId ?? "") !== String(snap.gxGamesGameId ?? "") ||
+        String(liveUpload.gxGamesStudioId ?? "") !== String(snap.gxGamesStudioId ?? "") ||
+        String(liveUpload.gxGamesLastVersion ?? "") !== String(snap.gxGamesLastVersion ?? "");
+      if (uploadMutated) {
+        return false;
+      }
+
+      const liveSessRows = db
+        .prepare(
+          `SELECT sessionNumber, draftVersion, draftStatus, approvedContentHash, thumbnailPath, screenshotsJson, localFolderPath, isDraftInitialized, lastVerifiedAt
+           FROM spck_session_submissions
+           WHERE classId = ? AND studentId = ?`
+        )
+        .all(seedInfo.classId, seedInfo.studentId) as PreNetworkSessionSnap[];
+      if (liveSessRows.length !== seedInfo.postSeedSessions.size) {
+        return false;
+      }
+      for (const liveS of liveSessRows) {
+        const preS = seedInfo.postSeedSessions.get(Number(liveS.sessionNumber));
+        if (!preS) return false;
+        if (
+          Number(liveS.draftVersion ?? 0) !== preS.draftVersion ||
+          String(liveS.draftStatus || "") !== preS.draftStatus ||
+          String(liveS.approvedContentHash || "") !== preS.approvedContentHash ||
+          normalizeSpckFolderKey(liveS.thumbnailPath) !==
+            normalizeSpckFolderKey(preS.thumbnailPath) ||
+          String(liveS.screenshotsJson || "[]") !== preS.screenshotsJson ||
+          normalizeSpckFolderKey(liveS.localFolderPath) !==
+            normalizeSpckFolderKey(preS.localFolderPath) ||
+          Number(liveS.isDraftInitialized ?? 0) !== preS.isDraftInitialized ||
+          (liveS.lastVerifiedAt ? String(liveS.lastVerifiedAt) : null) !== preS.lastVerifiedAt
+        ) {
+          return false;
+        }
+      }
+
+      const receiptRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM spck_lms_write_receipts WHERE classId = ? AND studentId = ?`
+        )
+        .get(seedInfo.classId, seedInfo.studentId) as { cnt?: number } | undefined;
+      if (Number(receiptRow?.cnt ?? 0) > 0) {
+        return false;
+      }
+
+      const delRes = db
+        .prepare(`DELETE FROM spck_uploads WHERE classId = ? AND studentId = ?`)
+        .run(seedInfo.classId, seedInfo.studentId);
+      return Number(delRes.changes ?? 0) > 0;
+    });
+  } catch {
+    return false;
+  }
+
+  if (deletedRow && seedInfo.dirCreatedBySeed) {
+    try {
+      const safeDir = assertPathAllowed(seedInfo.seededDir);
+      const st = fs.lstatSync(safeDir, { throwIfNoEntry: false });
+      if (st && !st.isSymbolicLink() && st.isDirectory()) {
+        const subOwner = path.join(safeDir, OWNER_UPLOADS_DIR_NAME);
+        const subSt = fs.lstatSync(subOwner, { throwIfNoEntry: false });
+        if (subSt && !subSt.isSymbolicLink() && subSt.isDirectory()) {
+          if (fs.readdirSync(subOwner).length === 0) {
+            fs.rmdirSync(subOwner);
+          }
+        }
+        if (fs.readdirSync(safeDir).length === 0) {
+          fs.rmdirSync(safeDir);
+        }
+      }
+    } catch {}
+  }
+
+  return deletedRow;
+}
+
 const classDriveSyncTailByClassId = new Map<string, Promise<unknown>>();
 
 export async function syncClassStudentThumbnailsFromGoogleDrive(options: {
@@ -2320,7 +2471,21 @@ export async function syncClassStudentThumbnailsFromGoogleDrive(options: {
   let nextResult!: Promise<ClassDriveThumbSyncResult>;
   nextResult = prevTail
     .catch(() => {})
-    .then(() => syncClassStudentThumbnailsFromGoogleDriveInternal(options, startStopEpoch));
+    .then(async () => {
+      const uncommittedSeededRoboticsByStudentId = new Map<string, SeededRoboticsRecordInfo>();
+      try {
+        return await syncClassStudentThumbnailsFromGoogleDriveInternal(
+          options,
+          startStopEpoch,
+          uncommittedSeededRoboticsByStudentId
+        );
+      } finally {
+        for (const seedInfo of Array.from(uncommittedSeededRoboticsByStudentId.values())) {
+          uncommittedSeededRoboticsByStudentId.delete(seedInfo.studentId);
+          rollbackUntouchedSeededRoboticsStudent(seedInfo);
+        }
+      }
+    });
   const settledMarker = nextResult.then(
     () => undefined,
     () => undefined
@@ -2346,7 +2511,8 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     seedMissingActiveStudents?: boolean;
     _testDriveProvider?: DriveThumbTestProvider;
   },
-  startStopEpoch: number
+  startStopEpoch: number,
+  uncommittedSeededRoboticsByStudentId: Map<string, SeededRoboticsRecordInfo>
 ): Promise<ClassDriveThumbSyncResult> {
   assertDriveThumbNotStopped(startStopEpoch);
   const normalizedClassId = String(options.classId || "").trim().toUpperCase();
@@ -2367,17 +2533,6 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
   const preNetworkRowsByStudentId = new Map<string, SpckUploadRecord>(
     spckUploadRepo.findByClass(normalizedClassId).map((r) => [r.studentId, r])
   );
-  type PreNetworkSessionSnap = {
-    sessionNumber: number;
-    draftVersion: number;
-    draftStatus: string;
-    approvedContentHash: string;
-    thumbnailPath: string;
-    screenshotsJson: string;
-    localFolderPath: string;
-    isDraftInitialized: number;
-    lastVerifiedAt: string | null;
-  };
   const preNetworkSessionsByStudentId = new Map<string, Map<number, PreNetworkSessionSnap>>();
   {
     const preSessRows = getDb()
@@ -2419,6 +2574,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
   let matchedClassFolder: DriveEntryItem | null = classFolderResolution.folder;
   let classFolderFiles: DriveEntryItem[] = [];
   let abortReasonForMissingOrAmbiguousClassFolder: string | null = null;
+  let resolvedFromRootFolder = false;
 
   if (classFolderResolution.status === "AMBIGUOUS") {
     const candidateSummary = classFolderResolution.candidates
@@ -2427,6 +2583,10 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     abortReasonForMissingOrAmbiguousClassFolder =
       `Tìm thấy ${classFolderResolution.candidates.length} thư mục lớp trùng khớp '${normalizedClassId}' trên Google Drive (${candidateSummary}). Đã dừng đồng bộ để giữ nguyên ảnh bìa, trạng thái duyệt và tệp hiện tại — vui lòng chọn hoặc dọn đúng 1 thư mục lớp.`;
   } else if (matchedClassFolder) {
+    resolvedFromRootFolder = Boolean(
+      classFolderResolution.status === "MATCHED" &&
+        matchedClassFolder.id !== rootDriveFolderId
+    );
     classFolderFiles = await listDriveFolderWithFallback(
       matchedClassFolder.id,
       normalizedClassId,
@@ -2468,6 +2628,41 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     }
   }
 
+  // [H08] When the class subfolder was resolved from `rootDriveFolderId`, re-list the parent
+  // root folder and re-run `resolveDriveClassSubfolder` before any DB commit or disk write to
+  // verify the folder is still uniquely matched under root with the exact same ID, name, campus,
+  // and cohort suffix (aborting if renamed to another class/campus/suffix, duplicated, or removed).
+  const assertLiveResolvedClassSubfolderStillValid = async (): Promise<void> => {
+    if (!resolvedFromRootFolder || !matchedClassFolder?.id) return;
+    assertDriveThumbNotStopped(startStopEpoch);
+    const freshRootEntries = await listDriveFolderWithFallback(
+      rootDriveFolderId,
+      normalizedClassId,
+      options._testDriveProvider
+    );
+    assertDriveThumbNotStopped(startStopEpoch);
+    const freshClassFolderResolution = resolveDriveClassSubfolder(
+      normalizedClassId,
+      freshRootEntries
+    );
+    if (
+      freshClassFolderResolution.status !== "MATCHED" ||
+      !freshClassFolderResolution.folder ||
+      freshClassFolderResolution.folder.id !== matchedClassFolder.id ||
+      freshClassFolderResolution.folder.name !== matchedClassFolder.name
+    ) {
+      const detail =
+        freshClassFolderResolution.status === "AMBIGUOUS"
+          ? `phát sinh ${freshClassFolderResolution.candidates.length} thư mục lớp trùng khớp (${freshClassFolderResolution.candidates.map((c) => `'${c.name}'`).join(", ")})`
+          : freshClassFolderResolution.folder
+            ? `thư mục khớp đổi sang '${freshClassFolderResolution.folder.name}' (ID: ${freshClassFolderResolution.folder.id})`
+            : `thư mục '${matchedClassFolder.name}' (ID: ${matchedClassFolder.id}) không còn nằm hợp lệ trong thư mục gốc hoặc đã đổi tên sang lớp/cơ sở khác`;
+      throw new Error(
+        `Thư mục lớp '${matchedClassFolder.name}' trên Google Drive vừa thay đổi trong lúc đồng bộ (${detail}; đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+      );
+    }
+  };
+
   // [F04] Load FULL class roster (both active AND inactive: onlyActive = false) so inactive students
   // claim their own photos and NEVER let an inactive student's photo steal an active classmate's slot!
   const allClassStudents = studentRepo.findByClass(normalizedClassId, false);
@@ -2484,11 +2679,14 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     normalizedClassId
   );
 
-  // [F12 robotics-subset + G14 incremental Robotics seeding]
+  // [F12 robotics-subset + G14 incremental Robotics seeding + H12]
   // Seed ANY missing active Robotics student who:
   // 1) does NOT already have a row in `spck_uploads` (so prior/concurrent rows are never overwritten),
   // 2) is inside `targetIdSet` (when `options.studentIds` is provided), AND
   // 3) has a unique photo match in `matchResult.matchedByStudentId` (never seeding unmatched/ambiguous students).
+  // Capture the exact post-seed DB snapshot (both `spck_uploads` AND `spck_session_submissions`)
+  // immediately BEFORE any async download so concurrent session saves (`H12b`/`H12a`) are detected
+  // and untouched seeded rows are rolled back cleanly on abort/failure (`H12c`)!
   const seededStudentIdsByThisSync = new Set<string>();
   if (
     !abortReasonForMissingOrAmbiguousClassFolder &&
@@ -2497,6 +2695,7 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     activeStudents.length > 0
   ) {
     assertDriveThumbNotStopped(startStopEpoch);
+    const seedDb = getDb();
     const existingUploadStudentIds = new Set(
       spckUploadRepo.findByClass(normalizedClassId).map((r) => r.studentId)
     );
@@ -2528,23 +2727,87 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           suffix++;
         }
       }
+      const dirExistedBeforeSeed = fs.existsSync(stuDir);
       fs.mkdirSync(stuDir, { recursive: true });
-      spckUploadRepo.upsert({
+      const seededSnapshot = runImmediateTransaction(seedDb, () => {
+        const liveStuNow = studentRepo.findOne(stu.studentId, normalizedClassId);
+        if (!liveStuNow || Number(liveStuNow.isActive) === 0) {
+          return null;
+        }
+        if (spckUploadRepo.findOne(normalizedClassId, stu.studentId)) {
+          return null;
+        }
+        const liveSessionsNow = spckSessionRepo.findByStudent(normalizedClassId, stu.studentId);
+        const preExistingStuSessions = preNetworkSessionsByStudentId.get(stu.studentId);
+        const hasNewSessionDuringList = ([12, 13, 14] as const).some((sn) => {
+          const liveS = liveSessionsNow[String(sn) as "12" | "13" | "14"];
+          return Boolean(liveS) && !preExistingStuSessions?.has(sn);
+        });
+        if (hasNewSessionDuringList) {
+          return null;
+        }
+        if (findAllOtherSpckFolderOwnersInClass(normalizedClassId, stu.studentId, stuDir).length > 0) {
+          return null;
+        }
+        spckUploadRepo.upsert({
+          classId: normalizedClassId,
+          studentId: stu.studentId,
+          localFolderPath: stuDir,
+          matchScore: 1,
+          isConfirmedByTeacher: 1,
+          projectTitle: `SPCK ${stu.fullName}`,
+          baseProjectTitle: `SPCK ${stu.fullName}`,
+          thumbnailPath: DEFAULT_SPCK_THUMBNAIL_PATH,
+          screenshotsJson: "[]",
+          attachmentsJson: "[]",
+          youtubeUrlsJson: "[]",
+          relatedLinksJson: "[]",
+          teacherComment: "",
+          contentHash: "",
+          status: "DRAFT",
+        });
+        const postSeedRow = spckUploadRepo.findOne(normalizedClassId, stu.studentId);
+        if (!postSeedRow) {
+          return null;
+        }
+        const postSeedSessions = new Map<number, PreNetworkSessionSnap>();
+        for (const sn of [12, 13, 14] as const) {
+          const sr = liveSessionsNow[String(sn) as "12" | "13" | "14"];
+          if (sr) {
+            postSeedSessions.set(sn, {
+              sessionNumber: sn,
+              draftVersion: Number(sr.draftVersion ?? 0),
+              draftStatus: String(sr.draftStatus || ""),
+              approvedContentHash: String(sr.approvedContentHash || ""),
+              thumbnailPath: String(sr.thumbnailPath || ""),
+              screenshotsJson: String(sr.screenshotsJson || "[]"),
+              localFolderPath: String(sr.localFolderPath || ""),
+              isDraftInitialized: Number(sr.isDraftInitialized ?? 0),
+              lastVerifiedAt: sr.lastVerifiedAt ? String(sr.lastVerifiedAt) : null,
+            });
+          }
+        }
+        return { postSeedRow, postSeedSessions };
+      });
+      if (!seededSnapshot) {
+        if (!dirExistedBeforeSeed) {
+          try {
+            if (fs.existsSync(stuDir) && fs.readdirSync(stuDir).length === 0) {
+              fs.rmdirSync(stuDir);
+            }
+          } catch {}
+        }
+        continue;
+      }
+      preNetworkRowsByStudentId.set(stu.studentId, seededSnapshot.postSeedRow);
+      preNetworkSessionsByStudentId.set(stu.studentId, seededSnapshot.postSeedSessions);
+      uncommittedSeededRoboticsByStudentId.set(stu.studentId, {
         classId: normalizedClassId,
         studentId: stu.studentId,
-        localFolderPath: stuDir,
-        matchScore: 1,
-        isConfirmedByTeacher: 1,
-        projectTitle: `SPCK ${stu.fullName}`,
-        baseProjectTitle: `SPCK ${stu.fullName}`,
-        thumbnailPath: DEFAULT_SPCK_THUMBNAIL_PATH,
-        screenshotsJson: "[]",
-        attachmentsJson: "[]",
-        youtubeUrlsJson: "[]",
-        relatedLinksJson: "[]",
-        teacherComment: "",
-        contentHash: "",
-        status: "DRAFT",
+        seededDir: stuDir,
+        dirCreatedBySeed: !dirExistedBeforeSeed,
+        postSeedUploadSnapshot: seededSnapshot.postSeedRow,
+        postSeedSessions: seededSnapshot.postSeedSessions,
       });
       existingUploadStudentIds.add(stu.studentId);
       seededStudentIdsByThisSync.add(stu.studentId);
@@ -2679,6 +2942,8 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     registerFolderOwnership(sRow.studentId, sRow.localFolderPath, false);
   }
 
+  let didAsyncDriveIoAfterStep1 = false;
+
   for (const rawRow of targetRows) {
     assertDriveThumbNotStopped(startStopEpoch);
     const stu = studentMap.get(rawRow.studentId);
@@ -2692,39 +2957,6 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         : undefined;
     const row = preNetworkRow ?? rawRow;
     const hasSessionDriftedSinceEntry = (): boolean => {
-      if (seededStudentIdsByThisSync.has(rawRow.studentId)) return false;
-      if (options.sessionNumber !== undefined) {
-        const liveTarget = spckSessionRepo.findOne(
-          normalizedClassId,
-          row.studentId,
-          options.sessionNumber
-        );
-        if (!preNetworkTargetSess) {
-          if (liveTarget) return true;
-          const liveMap = spckSessionRepo.findByStudent(normalizedClassId, row.studentId);
-          for (const sn of [12, 13, 14] as const) {
-            if (
-              sn > options.sessionNumber &&
-              !preNetworkStuSessions?.has(sn) &&
-              liveMap[String(sn) as "12" | "13" | "14"]
-            ) {
-              return true;
-            }
-          }
-          return false;
-        }
-        if (!liveTarget) return true;
-        return (
-          Number(liveTarget.draftVersion ?? 0) !== preNetworkTargetSess.draftVersion ||
-          String(liveTarget.draftStatus || "") !== preNetworkTargetSess.draftStatus ||
-          String(liveTarget.approvedContentHash || "") !==
-            preNetworkTargetSess.approvedContentHash ||
-          normalizeSpckFolderKey(liveTarget.thumbnailPath) !==
-            normalizeSpckFolderKey(preNetworkTargetSess.thumbnailPath) ||
-          normalizeSpckFolderKey(liveTarget.localFolderPath) !==
-            normalizeSpckFolderKey(preNetworkTargetSess.localFolderPath)
-        );
-      }
       const liveMap = spckSessionRepo.findByStudent(normalizedClassId, row.studentId);
       for (const sn of [12, 13, 14] as const) {
         const preS = preNetworkStuSessions?.get(sn);
@@ -2746,15 +2978,13 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
       return false;
     };
     const expectedTargetSessionVersionForDb =
-      options.sessionNumber !== undefined && !seededStudentIdsByThisSync.has(rawRow.studentId)
+      options.sessionNumber !== undefined
         ? preNetworkTargetSess
           ? preNetworkTargetSess.draftVersion
           : null
         : undefined;
     const expectedTargetSessionStatusForDb =
-      options.sessionNumber !== undefined &&
-      !seededStudentIdsByThisSync.has(rawRow.studentId) &&
-      preNetworkTargetSess
+      options.sessionNumber !== undefined && preNetworkTargetSess
         ? preNetworkTargetSess.draftStatus
         : undefined;
     const protectedPathsLower = collectProtectedThumbPathsForStudent({
@@ -2765,23 +2995,28 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     });
 
     try {
-      // [P1-7 Ca 1 + F05] Reject immediately if a brand-new record was created by teacher during
-      // `listFolder` (`listInsert`) OR if existing shared/session state drifted during listing!
+      // [P1-7 Ca 1 + F05 + H12] Reject immediately if a brand-new record was created by teacher during
+      // `listFolder` (`listInsert`) OR if existing/post-seed shared/session state drifted before download!
       if (!preNetworkRow && !seededStudentIdsByThisSync.has(rawRow.studentId)) {
         throw new Error(
           "Bản ghi SPCK của học viên vừa được giáo viên tạo mới trong lúc đọc danh sách thư mục Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
         );
       }
       if (preNetworkRow) {
+        const liveRowBeforeDownload = spckUploadRepo.findOne(
+          normalizedClassId,
+          rawRow.studentId
+        );
         const driftedDuringListing =
-          normalizeSpckFolderKey(rawRow.localFolderPath) !==
+          !liveRowBeforeDownload ||
+          normalizeSpckFolderKey(liveRowBeforeDownload.localFolderPath) !==
             normalizeSpckFolderKey(preNetworkRow.localFolderPath) ||
           (typeof preNetworkRow.draftSeq === "number" &&
-            Number(rawRow.draftSeq ?? 0) !== Number(preNetworkRow.draftSeq)) ||
-          normalizeSpckFolderKey(rawRow.thumbnailPath) !==
+            Number(liveRowBeforeDownload.draftSeq ?? 0) !== Number(preNetworkRow.draftSeq)) ||
+          normalizeSpckFolderKey(liveRowBeforeDownload.thumbnailPath) !==
             normalizeSpckFolderKey(preNetworkRow.thumbnailPath) ||
           (typeof preNetworkRow.isConfirmedByTeacher === "number" &&
-            Number(rawRow.isConfirmedByTeacher ?? 0) !==
+            Number(liveRowBeforeDownload.isConfirmedByTeacher ?? 0) !==
               Number(preNetworkRow.isConfirmedByTeacher)) ||
           hasSessionDriftedSinceEntry();
         if (driftedDuringListing) {
@@ -3097,6 +3332,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
                 `Không xác định được thư mục lớp Google Drive khi đối chiếu lại trước lúc lưu ảnh bìa cho '${fullName}'.`
               );
             }
+            didAsyncDriveIoAfterStep1 = true;
+            if (resolvedFromRootFolder) {
+              await assertLiveResolvedClassSubfolderStillValid();
+            }
+            assertDriveThumbNotStopped(startStopEpoch);
             const freshClassFolderFiles = await listDriveFolderWithFallback(
               matchedClassFolder.id,
               normalizedClassId,
@@ -3161,13 +3401,15 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
 
         if (!finalDriveThumbPath) {
           assertDriveThumbNotStopped(startStopEpoch);
+          didAsyncDriveIoAfterStep1 = true;
           const buf = await downloadDriveFileWithFallback(
             driveMatch.file.id,
             normalizedClassId,
             options._testDriveProvider
           );
-          // [F10 + G09 + G10] Immediately after async download completes and BEFORE any DB/disk write:
+          // [F10 + G09 + G10 + H08] Immediately after async download completes and BEFORE any DB/disk write:
           // verify Stop Bot / stopEpoch did not change, student is still active with same fullName,
+          // re-list `rootDriveFolderId` (when resolved from root) to verify class subfolder ID/name/campus/suffix,
           // AND re-list the live Google Drive class folder to verify file ID, filename & unique match!
           await assertLiveStudentActiveAndUniqueMatch({ relistDriveFolder: true });
           const check = validateDownloadedDriveImageBuffer(buf, driveMatch.file.name);
@@ -3482,6 +3724,12 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         await assertLiveStudentActiveAndUniqueMatch({
           relistDriveFolder: !didLiveDriveRelist,
         });
+        assertDriveThumbNotStopped(startStopEpoch);
+        if (hasSessionDriftedSinceEntry()) {
+          throw new Error(
+            "Bản nháp theo buổi của học viên đã được giáo viên cập nhật trong lúc đồng bộ ảnh bìa (đã hủy ghi để giữ nguyên lựa chọn của giáo viên)."
+          );
+        }
         applyDriveThumbnailDbUpdate({
           classId: normalizedClassId,
           row,
@@ -3580,6 +3828,9 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           rollbackDbSnapshotOnDiskError();
           throw diskCommitErr;
         }
+
+        // DB + image + ACTIVE manifest committed cleanly: this seeded Robotics student is now committed.
+        uncommittedSeededRoboticsByStudentId.delete(row.studentId);
 
         // [P1-5 + A10] Post-commit cleanup runs best-effort AFTER DB + new image + ACTIVE manifest
         // have already committed cleanly. A cleanup I/O error (e.g. EIO on readdirSync) MUST NOT
@@ -3741,6 +3992,10 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         };
 
         assertDriveThumbNotStopped(startStopEpoch);
+        if (resolvedFromRootFolder && didAsyncDriveIoAfterStep1) {
+          await assertLiveResolvedClassSubfolderStillValid();
+        }
+        assertDriveThumbNotStopped(startStopEpoch);
         if (studentMap.has(row.studentId)) {
           const liveElseStu = studentRepo.findOne(row.studentId, normalizedClassId);
           if (!liveElseStu || Number(liveElseStu.isActive) === 0) {
@@ -3748,6 +4003,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
               `Học viên '${fullName}' (${row.studentId}) đã nghỉ học hoặc không còn trong danh sách lớp hoạt động (đã hủy cập nhật ảnh bìa dự phòng).`
             );
           }
+        }
+        if (hasSessionDriftedSinceEntry()) {
+          throw new Error(
+            "Bản nháp theo buổi của học viên đã được giáo viên cập nhật trong lúc đồng bộ ảnh bìa (đã hủy cập nhật ảnh bìa dự phòng)."
+          );
         }
         applyDriveThumbnailDbUpdate({
           classId: normalizedClassId,
@@ -3857,6 +4117,8 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           }
         }
 
+        uncommittedSeededRoboticsByStudentId.delete(row.studentId);
+
         if (manualOwnerThumb) {
           keptManualOwnerCount++;
         } else {
@@ -3872,6 +4134,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         });
       }
     } catch (err) {
+      const pendingSeed = uncommittedSeededRoboticsByStudentId.get(row.studentId);
+      if (pendingSeed) {
+        uncommittedSeededRoboticsByStudentId.delete(row.studentId);
+        rollbackUntouchedSeededRoboticsStudent(pendingSeed);
+      }
       if (isDriveThumbStoppedError(err)) {
         throw err;
       }
