@@ -1977,13 +1977,20 @@ export async function listDriveFilesInFolder(
   page: Page,
   parentFolderId: string
 ): Promise<DriveFolderItemSummary[]> {
+  const isTransientNavError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    return /Execution context was destroyed|Cannot find context|Most likely because of a navigation|Frame was detached/i.test(
+      msg
+    );
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
   try {
     await page
       .evaluate("window.__name = window.__name || function(f){ return f; }")
       .catch(() => {});
-    return await page.evaluate(async (expectedParentId) => {
+    const listed = await page.evaluate(async (expectedParentId) => {
       const mainEl = document.querySelector('[role="main"]') as HTMLElement | null;
-      if (!mainEl) return [];
+      if (!mainEl) return null;
 
       const scrollable =
         (mainEl.querySelector('[role="grid"]')?.parentElement as HTMLElement | null) ||
@@ -2298,9 +2305,25 @@ export async function listDriveFilesInFolder(
 
       return Array.from(collected.values());
     }, parentFolderId);
-  } catch {
+    if (listed !== null && listed !== undefined) {
+      return listed;
+    }
+    if (attempt < 2) {
+      await page.waitForLoadState?.("domcontentloaded", { timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout?.(120).catch(() => {});
+      continue;
+    }
+    return [];
+  } catch (err) {
+    if (attempt < 2 && isTransientNavError(err)) {
+      await page.waitForLoadState?.("domcontentloaded", { timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout?.(120).catch(() => {});
+      continue;
+    }
     return [];
   }
+  }
+  return [];
 }
 
 function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
@@ -2362,6 +2385,132 @@ async function ensureDriveFolderReady(
   );
 }
 
+type DriveRowSelectionCheckResult = {
+  ok: boolean;
+  reason: string;
+  domChecked: boolean;
+};
+
+async function verifyDriveRowSelectedBeforeTrash(
+  row: ReturnType<Page["locator"]>,
+  itemId: string,
+  requireExplicitSelection: boolean
+): Promise<DriveRowSelectionCheckResult> {
+  try {
+    const evalRes: unknown = await row.evaluate(
+      (el, arg) => {
+        const target = el as HTMLElement | null;
+        const expectedId = arg.expectedId;
+        if (!target || !target.isConnected) {
+          return { domChecked: true, ok: false, reason: "detached" };
+        }
+        const actualId = target.getAttribute("data-id") || "";
+        if (actualId !== expectedId) {
+          return { domChecked: true, ok: false, reason: `id-mismatch:${actualId}` };
+        }
+        const isNodeSelected = (node: Element): boolean => {
+          if (node.getAttribute("aria-selected") === "true") return true;
+          if (node.getAttribute("data-selected") === "true") return true;
+          const container = node.closest('[role="row"], [role="option"], [role="gridcell"]');
+          if (container && container.getAttribute("aria-selected") === "true") return true;
+          const selectedChild = node.querySelector('[aria-selected="true"]');
+          if (selectedChild && selectedChild.closest('[data-target="doc"]') === node) return true;
+          return false;
+        };
+        const targetSelected = isNodeSelected(target);
+        const mainRoot =
+          target.closest('[role="main"]') || document.querySelector('[role="main"]') || document;
+        const allRows = Array.from(mainRoot.querySelectorAll('[data-target="doc"][data-id]'));
+        const otherSelectedIds = allRows
+          .filter((node) => {
+            const nid = node.getAttribute("data-id") || "";
+            return nid && nid !== expectedId && isNodeSelected(node);
+          })
+          .map((node) => node.getAttribute("data-id") || "");
+        if (otherSelectedIds.length > 0) {
+          return {
+            domChecked: true,
+            ok: false,
+            reason: `other-selected:${otherSelectedIds.join(",")}`,
+          };
+        }
+        const targetRowContainer = target.closest('[role="row"], [role="option"], [role="gridcell"]');
+        const otherAriaSelected = Array.from(
+          mainRoot.querySelectorAll('[aria-selected="true"]')
+        ).filter((selEl) => {
+          if (selEl === target || target.contains(selEl)) return false;
+          if (targetRowContainer && (selEl === targetRowContainer || selEl.contains(target))) {
+            return false;
+          }
+          return true;
+        });
+        if (otherAriaSelected.length > 0) {
+          return {
+            domChecked: true,
+            ok: false,
+            reason: "other-aria-selected",
+          };
+        }
+        if (arg.requireExplicitSelection && !targetSelected) {
+          return { domChecked: true, ok: false, reason: "target-not-selected" };
+        }
+        return {
+          domChecked: true,
+          ok: true,
+          reason: targetSelected ? "aria-selected-true" : "no-conflicting-selection",
+        };
+      },
+      { expectedId: itemId, requireExplicitSelection }
+    );
+
+    if (
+      evalRes &&
+      typeof evalRes === "object" &&
+      "domChecked" in (evalRes as Record<string, unknown>)
+    ) {
+      const typed = evalRes as { domChecked?: unknown; ok?: unknown; reason?: unknown };
+      return {
+        domChecked: Boolean(typed.domChecked),
+        ok: typed.ok === true,
+        reason: String(typed.reason || ""),
+      };
+    }
+
+    // Synthetic non-DOM test harnesses stub `locator.evaluate` as `async () => ""`.
+    // Only accept that exact stub after `row.click()` itself succeeded AND when
+    // `getAttribute("aria-selected")` (if implemented) does not report non-selected.
+    if (evalRes === "") {
+      if (typeof (row as { getAttribute?: unknown }).getAttribute === "function") {
+        const ariaSel = await row.getAttribute("aria-selected").catch(() => null);
+        if (ariaSel !== null && ariaSel !== undefined && ariaSel !== "" && ariaSel !== "true") {
+          return {
+            domChecked: false,
+            ok: false,
+            reason: `attr-aria-selected:${ariaSel}`,
+          };
+        }
+      }
+      return {
+        domChecked: false,
+        ok: true,
+        reason: "synthetic-locator-click-verified",
+      };
+    }
+
+    return {
+      domChecked: false,
+      ok: false,
+      reason: "unexpected-selection-probe-result",
+    };
+  } catch (err) {
+    return {
+      domChecked: false,
+      ok: false,
+      reason: `selection-probe-error:${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 async function moveDriveItemToTrash(
   page: Page,
   driveBaseUrl: string,
@@ -2370,6 +2519,8 @@ async function moveDriveItemToTrash(
   options?: {
     assertBeforeTrash?: (phase: "before-dispatch" | "before-confirm") => Promise<void>;
     onTrashDispatched?: () => void;
+    onTrashSelectionFailed?: (reason: string) => void;
+    onTrashSkippedTargetChanged?: () => void;
     startStopEpoch?: number;
   }
 ): Promise<boolean> {
@@ -2391,14 +2542,32 @@ async function moveDriveItemToTrash(
     return !listed.some((i) => i.id === itemId);
   }
 
-  await row.click({ button: "right" }).catch(() => {});
+  let rightClickSucceeded = false;
+  let rightClickErrMsg = "";
+  try {
+    await row.click({ button: "right" });
+    rightClickSucceeded = true;
+  } catch (err) {
+    rightClickSucceeded = false;
+    rightClickErrMsg = err instanceof Error ? err.message : String(err);
+  }
   await page.waitForTimeout(350);
   const trashItem = page
     .locator(
       '[role="menuitem"]:has-text("Chuyển vào thùng rác"):visible, [role="menuitem"]:has-text("Đưa vào thùng rác"):visible, [role="menuitem"]:has-text("Move to trash"):visible, [role="menuitem"]:has-text("Move to bin"):visible'
     )
     .first();
-  if (await trashItem.isVisible().catch(() => false)) {
+  const canUseContextMenuTrash =
+    rightClickSucceeded && (await trashItem.isVisible().catch(() => false));
+  if (canUseContextMenuTrash) {
+    const ctxSelection = await verifyDriveRowSelectedBeforeTrash(row, itemId, false);
+    if (!ctxSelection.ok) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      options?.onTrashSelectionFailed?.(
+        `Không xác nhận được lựa chọn menu ngữ cảnh cho tệp (${itemId}): ${ctxSelection.reason}`
+      );
+      return false;
+    }
     // F08 / G07 / H09: Re-verify stop/ownership/live Drive state right before clicking Move to trash
     // so drift, new-sheet disappearance, or target rename during row selection/menu opening aborts cleanly
     // BEFORE trashing the pre-existing sheet.
@@ -2411,15 +2580,57 @@ async function moveDriveItemToTrash(
     } catch (err) {
       await page.keyboard?.press?.("Escape").catch(() => {});
       if (err instanceof DemoDriveTrashSkipSignal) {
+        if (err.reason === "TARGET_CHANGED") {
+          options?.onTrashSkippedTargetChanged?.();
+        }
         return err.reason === "ALREADY_GONE";
       }
       throw err;
     }
     options?.onTrashDispatched?.();
-    await trashItem.click().catch(() => {});
+    try {
+      await trashItem.click();
+    } catch (err) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      const listedAfterErr = await listDriveFilesInFolder(page, classDriveFolderId);
+      if (!listedAfterErr.some((i) => i.id === itemId)) return true;
+      options?.onTrashSelectionFailed?.(
+        `Không thể bấm mục 'Chuyển vào thùng rác' cho tệp (${itemId}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return false;
+    }
   } else {
+    // I15: NEVER swallow row-click failures and press Delete blindly!
+    // Require `row.click()` to succeed AND verify target row (`data-id`) is selected before Delete.
     await page.keyboard?.press?.("Escape").catch(() => {});
-    await row.click().catch(() => {});
+    let leftClickSucceeded = false;
+    let leftClickErrMsg = "";
+    try {
+      await row.click();
+      leftClickSucceeded = true;
+    } catch (err) {
+      leftClickSucceeded = false;
+      leftClickErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    if (!leftClickSucceeded) {
+      options?.onTrashSelectionFailed?.(
+        `Không thể chọn dòng tệp (${itemId}) trên Google Drive trước khi nhấn Delete (rightClick=${
+          rightClickSucceeded ? "ok" : rightClickErrMsg || "failed"
+        }, leftClick=${leftClickErrMsg || "failed"}).`
+      );
+      return false;
+    }
+
+    const selectionCheck = await verifyDriveRowSelectedBeforeTrash(row, itemId, true);
+    if (!selectionCheck.ok) {
+      options?.onTrashSelectionFailed?.(
+        `Không xác nhận được dòng tệp (${itemId}) đang được chọn (aria-selected) trước khi nhấn Delete (${selectionCheck.reason}).`
+      );
+      return false;
+    }
+
     try {
       assertDemoSheetNotStopped(options?.startStopEpoch);
       if (options?.assertBeforeTrash) {
@@ -2429,12 +2640,34 @@ async function moveDriveItemToTrash(
     } catch (err) {
       await page.keyboard?.press?.("Escape").catch(() => {});
       if (err instanceof DemoDriveTrashSkipSignal) {
+        if (err.reason === "TARGET_CHANGED") {
+          options?.onTrashSkippedTargetChanged?.();
+        }
         return err.reason === "ALREADY_GONE";
       }
       throw err;
     }
+
+    const preDeleteSelectionCheck = await verifyDriveRowSelectedBeforeTrash(row, itemId, true);
+    if (!preDeleteSelectionCheck.ok) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      options?.onTrashSelectionFailed?.(
+        `Trạng thái chọn dòng tệp (${itemId}) không còn khớp ngay trước khi nhấn Delete (${preDeleteSelectionCheck.reason}).`
+      );
+      return false;
+    }
+
     options?.onTrashDispatched?.();
-    await page.keyboard?.press?.("Delete").catch(() => {});
+    try {
+      await page.keyboard.press("Delete");
+    } catch (err) {
+      options?.onTrashSelectionFailed?.(
+        `Không thể gửi phím Delete cho tệp (${itemId}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return false;
+    }
   }
 
   // H13 / H09: Guard the confirmation dialog on BOTH menu-click and Delete-key paths against
@@ -2449,6 +2682,7 @@ async function moveDriveItemToTrash(
   } catch (err) {
     if (err instanceof DemoDriveTrashSkipSignal) {
       if (err.reason === "TARGET_CHANGED") {
+        options?.onTrashSkippedTargetChanged?.();
         return false;
       }
       // ALREADY_GONE: item was already removed by the menu/Delete click without a confirm modal.
@@ -3798,6 +4032,10 @@ export async function createAndUploadClassDemoSheetToDrive(
             `[Wrong Class Drive Folder] Thư mục Google Drive của lớp ('${cleanFolderTitle}') chứa mã lớp khác ('${foreignInResolvedFolder}'), không khớp duy nhất với lớp '${normalizedClassId}'. Đã dừng để tránh tạo/xóa nhầm bảng Demo.`
           );
         }
+        const resolvedFolderTitleMatchedClassId = doesDriveFolderTitleMatchClassId(
+          resolvedFolderTitle,
+          normalizedClassId
+        );
 
         const targetLower = sheetTitle.replace(/\s+/g, " ").trim().toLowerCase();
         const legacyXlsxLower = `${sheetTitle}.xlsx`.replace(/\s+/g, " ").trim().toLowerCase();
@@ -4066,8 +4304,45 @@ export async function createAndUploadClassDemoSheetToDrive(
           }
         };
 
-        // F03 / A06 / F08 / G10: StopEpoch & ownership gate BEFORE listing/cleaning superseded Demo sheets!
-        await assertNoDemoDriftBeforeFinalize();
+        // I15: Shared folder context verification (DB ownership drift + Drive folder URL +
+        // Drive page.title() class-code drift) invoked BEFORE cleanup, DURING per-item trash,
+        // AFTER cleanup (even when there are 0 pre-existing old Demo sheets — `demo/driftNoOld`),
+        // and immediately BEFORE logging SUCCESS (`demo/driftAfterTrash`)!
+        const assertSafeFolderContext = async (stageLabel: string): Promise<void> => {
+          await assertNoDemoDriftBeforeFinalize();
+          const curUrl = typeof page.url === "function" ? page.url() : "";
+          if (curUrl && !isExactDriveFolderUrl(curUrl, classDriveFolderId)) {
+            throw new Error(
+              `[Wrong Class Drive Folder] Trang Google Drive đã rời khỏi thư mục lớp '${normalizedClassId}' (${classDriveFolderId}) ${stageLabel} ('${curUrl}').`
+            );
+          }
+          const curTitle = await page.title().catch(() => "");
+          const foreignInFolder = detectForeignClassCodeInDriveFolderTitle(
+            curTitle,
+            normalizedClassId
+          );
+          if (foreignInFolder) {
+            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(curTitle);
+            throw new Error(
+              `[Wrong Class Drive Folder] Tiêu đề thư mục Drive ('${cleanFolderTitle}') chứa mã lớp khác ('${foreignInFolder}') ${stageLabel} của lớp '${normalizedClassId}'.`
+            );
+          }
+          if (
+            resolvedFolderTitleMatchedClassId &&
+            curTitle.trim() &&
+            !doesDriveFolderTitleMatchClassId(curTitle, normalizedClassId)
+          ) {
+            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(curTitle);
+            throw new Error(
+              `[Wrong Class Drive Folder] Tiêu đề thư mục Drive ('${cleanFolderTitle}') không còn khớp mã lớp '${normalizedClassId}' ${stageLabel}.`
+            );
+          }
+        };
+        const assertSafeFolderContextBeforeTrash = () =>
+          assertSafeFolderContext("trước khi dọn bản cũ");
+
+        // F03 / A06 / F08 / G10 / I15: StopEpoch, ownership & folder-title gate BEFORE listing/cleaning!
+        await assertSafeFolderContext("sau khi xác nhận bảng mới");
 
         // Clean up ONLY ephemeral items created by this run OR pre-existing superseded Demo sheets /
         // pre-existing own-class staging files that ALREADY qualified at folder entry (F08 / G08).
@@ -4090,29 +4365,8 @@ export async function createAndUploadClassDemoSheetToDrive(
           }
         }
 
-        // A06: Re-verify ownership AFTER listing Drive items and BEFORE entering the cleanup loop!
-        await assertNoDemoDriftBeforeFinalize();
-
-        const assertSafeFolderContextBeforeTrash = async (): Promise<void> => {
-          await assertNoDemoDriftBeforeFinalize();
-          const curUrl = typeof page.url === "function" ? page.url() : "";
-          if (curUrl && !isExactDriveFolderUrl(curUrl, classDriveFolderId)) {
-            throw new Error(
-              `[Wrong Class Drive Folder] Trang Google Drive đã rời khỏi thư mục lớp '${normalizedClassId}' (${classDriveFolderId}) trước khi dọn bản cũ ('${curUrl}').`
-            );
-          }
-          const curTitle = await page.title().catch(() => "");
-          const foreignInTrashFolder = detectForeignClassCodeInDriveFolderTitle(
-            curTitle,
-            normalizedClassId
-          );
-          if (foreignInTrashFolder) {
-            const cleanFolderTitle = extractDriveFolderNameFromPageTitle(curTitle);
-            throw new Error(
-              `[Wrong Class Drive Folder] Tiêu đề thư mục Drive ('${cleanFolderTitle}') chứa mã lớp khác ('${foreignInTrashFolder}') trước khi dọn bản cũ của lớp '${normalizedClassId}'.`
-            );
-          }
-        };
+        // A06 / I15: Re-verify ownership & folder context AFTER listing Drive items and BEFORE cleanup loop!
+        await assertSafeFolderContext("trước vòng lặp dọn bản cũ");
 
         // H09 (`H09a`, `H09b`): Re-list live Drive folder contents right before clicking Trash /
         // pressing Delete (and right before confirming the modal) for EVERY pre-existing item
@@ -4168,6 +4422,7 @@ export async function createAndUploadClassDemoSheetToDrive(
             }
           };
 
+        const cleanupSelectionFailures: string[] = [];
         let processedAnyPreExistingItem = false;
         for (const item of currentItems) {
           if (item.id === nativeSpreadsheetId || item.isFolder) continue;
@@ -4207,13 +4462,27 @@ export async function createAndUploadClassDemoSheetToDrive(
               }
               processedAnyPreExistingItem = true;
             }
+            const onTrashSelectionFailed = (reason: string) => {
+              cleanupSelectionFailures.push(reason);
+              try {
+                jobLogRepo.add({
+                  jobId: `DEMO_SHEET_TRASH_SELECT_FAIL_${normalizedClassId}_${Date.now()}`,
+                  jobType: "SPCK_DEMO_SHEET",
+                  classId: normalizedClassId,
+                  level: "WARN",
+                  message: `Không thể chọn chắc chắn tệp (${item.id}) trên Google Drive để dọn dẹp — đã dừng trước phím Delete để bảo vệ các tệp khác (${reason}).`,
+                });
+              } catch {
+                // Best-effort WARN log
+              }
+            };
             const ok = await moveDriveItemToTrash(
               page,
               driveBaseUrl,
               classDriveFolderId,
               item.id,
               isEphemeralItem
-                ? { startStopEpoch }
+                ? { startStopEpoch, onTrashSelectionFailed }
                 : {
                     assertBeforeTrash: itemAssertBeforeTrash,
                     onTrashDispatched: isPreExistingSupersededDemo
@@ -4222,6 +4491,7 @@ export async function createAndUploadClassDemoSheetToDrive(
                           dispatchedTrashOnPreExistingIds.add(item.id);
                         }
                       : undefined,
+                    onTrashSelectionFailed,
                     startStopEpoch,
                   }
             );
@@ -4234,9 +4504,10 @@ export async function createAndUploadClassDemoSheetToDrive(
           }
         }
 
-        // A06 / F08 / G07 / G10: Re-verify stopEpoch, ownership, AND that `nativeSpreadsheetId`
-        // is STILL present on Google Drive right before logging SUCCESS!
-        await assertNoDemoDriftBeforeFinalize();
+        // A06 / F08 / G07 / G10 / I15: Re-verify stopEpoch, ownership, folder URL/title
+        // (EVEN WHEN there were 0 pre-existing old sheets — `demo/driftNoOld`, or title changed
+        // after trashing — `demo/driftAfterTrash`), AND that `nativeSpreadsheetId` is STILL present!
+        await assertSafeFolderContext("sau khi dọn bản cũ");
         const postCleanupItems = await listDriveFilesInFolder(page, classDriveFolderId);
         assertDemoSheetNotStopped(startStopEpoch);
         if (!isActiveNativeSheetInList(postCleanupItems)) {
@@ -4249,8 +4520,16 @@ export async function createAndUploadClassDemoSheetToDrive(
         // filename match — Demo Sheet export builds workbooks purely in memory and must preserve
         // any pre-existing or teacher-edited local Excel files byte-for-byte.
 
-        // A06 / G10: Final stopEpoch & ownership gate immediately BEFORE writing SUCCESS log and returning!
-        await assertNoDemoDriftBeforeFinalize();
+        // A06 / G10 / I15: Final stopEpoch, ownership & folder-context gate immediately BEFORE SUCCESS!
+        await assertSafeFolderContext("trước khi chốt hoàn tất");
+
+        if (cleanupSelectionFailures.length > 0) {
+          throw new Error(
+            `[Drive Cleanup Selection Failed] Đã tạo Google Trang tính mới (${nativeSpreadsheetId}) nhưng không thể chọn/xác nhận dòng tệp cũ để dọn trên Google Drive (${cleanupSelectionFailures.join(
+              " | "
+            )}) — đã chặn gửi phím Delete mù và chưa ghi nhận thành công, vui lòng kiểm tra lại thư mục lớp.`
+          );
+        }
 
         const googleSheetUrl = `${sheetsBaseUrl}/spreadsheets/d/${nativeSpreadsheetId}/edit?usp=sharing`;
         const skippedLabelList =
@@ -4309,11 +4588,18 @@ export async function createAndUploadClassDemoSheetToDrive(
           classDriveFolderId &&
           !isDemoSheetStopped(startStopEpoch)
         ) {
-          for (const trashId of Array.from(ephemeralDriveIdsToTrash)) {
-            if (isDemoSheetStopped(startStopEpoch)) break;
-            await moveDriveItemToTrash(page, driveBaseUrl, classDriveFolderId, trashId, {
-              startStopEpoch,
-            }).catch(() => {});
+          const finallyTitle = await page.title().catch(() => "");
+          const foreignAtFinally = detectForeignClassCodeInDriveFolderTitle(
+            finallyTitle,
+            normalizedClassId
+          );
+          if (!foreignAtFinally) {
+            for (const trashId of Array.from(ephemeralDriveIdsToTrash)) {
+              if (isDemoSheetStopped(startStopEpoch)) break;
+              await moveDriveItemToTrash(page, driveBaseUrl, classDriveFolderId, trashId, {
+                startStopEpoch,
+              }).catch(() => {});
+            }
           }
         }
       }

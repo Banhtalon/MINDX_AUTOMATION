@@ -144,6 +144,8 @@ export interface SaveCommentMutationCheckContext {
   resolvedLmsSlotId?: string | null;
   resolvedLmsStudentId?: string | null;
   resolvedLmsAttendanceId?: string | null;
+  expectedCompetencyScores?: CompetencyScores | null;
+  expectedRateByAreaId?: Record<string, number> | null;
 }
 
 const isPlainJsonObject = (val: unknown): val is Record<string, any> =>
@@ -151,17 +153,309 @@ const isPlainJsonObject = (val: unknown): val is Record<string, any> =>
 
 const isHexObjectId24 = (v: string): boolean => /^[a-f0-9]{24}$/i.test(v);
 
+function parseStrictCompetencyRateGrade(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return null;
+  const str = typeof raw === "string" ? raw.trim() : String(raw);
+  if (!str) return null;
+  const num = Number(str);
+  if (!Number.isInteger(num) || num < 1 || num > 5) return null;
+  return num;
+}
+
+function normalizeAreaLabelAscii(raw: string): string {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractExpectedCompetencyEntries(
+  classCode: string,
+  expectedScores: CompetencyScores
+): Array<{
+  key: keyof CompetencyScores;
+  commentAreaId: string;
+  aliasIds: string[];
+  labelNorms: string[];
+  keywordsNorm: string[];
+  expectedGrade: number;
+}> {
+  const isLego = safeIsLegoRoboticsClassCode(classCode);
+  const specs: readonly any[] =
+    isLego && safeLegoCompetencyAreaSpecs.length > 0
+      ? safeLegoCompetencyAreaSpecs
+      : safeCompetencyAreaSpecs;
+  const out: Array<{
+    key: keyof CompetencyScores;
+    commentAreaId: string;
+    aliasIds: string[];
+    labelNorms: string[];
+    keywordsNorm: string[];
+    expectedGrade: number;
+  }> = [];
+  for (const spec of specs) {
+    if (!spec || !spec.key) continue;
+    const expectedGrade = parseStrictCompetencyRateGrade((expectedScores as any)[spec.key]);
+    if (expectedGrade === null) continue;
+    const aliasIds: string[] = [];
+    if (spec.commentAreaId) aliasIds.push(String(spec.commentAreaId).trim().toLowerCase());
+    if (Array.isArray(spec.aliasCommentAreaIds)) {
+      for (const a of spec.aliasCommentAreaIds) {
+        if (a) aliasIds.push(String(a).trim().toLowerCase());
+      }
+    }
+    const labelNorms: string[] = [];
+    if (spec.labelVi) labelNorms.push(normalizeAreaLabelAscii(spec.labelVi));
+    if (spec.roboticsLabelVi) labelNorms.push(normalizeAreaLabelAscii(spec.roboticsLabelVi));
+    out.push({
+      key: spec.key as keyof CompetencyScores,
+      commentAreaId: String(spec.commentAreaId || "").trim(),
+      aliasIds,
+      labelNorms: labelNorms.filter(Boolean),
+      keywordsNorm: Array.isArray(spec.keywordsNorm) ? spec.keywordsNorm : [],
+      expectedGrade,
+    });
+  }
+  return out;
+}
+
+function validateCheckpointRateAreasList(
+  areas: unknown[],
+  ctx: SaveCommentMutationCheckContext,
+  opts: { requireWhenEmpty: boolean }
+): string | null {
+  for (const item of areas) {
+    if (!isPlainJsonObject(item)) {
+      return "Chứa phần tử không hợp lệ trong danh sách vùng nhận xét.";
+    }
+  }
+
+  const rateItems: Array<{
+    rawId: string;
+    labelNorm: string;
+    grade: number | null;
+  }> = [];
+  for (const area of areas as Record<string, any>[]) {
+    const rawType = String(area.type ?? area.commentArea?.type ?? "").trim().toUpperCase();
+    const hasGradeOrRateProp =
+      Object.prototype.hasOwnProperty.call(area, "grade") ||
+      Object.prototype.hasOwnProperty.call(area, "rate");
+    const isRate =
+      rawType === "RATE" ||
+      (!rawType &&
+        hasGradeOrRateProp &&
+        !Object.prototype.hasOwnProperty.call(area, "content"));
+    if (!isRate) continue;
+
+    const rawGrade = Object.prototype.hasOwnProperty.call(area, "grade")
+      ? area.grade
+      : area.rate;
+    const grade = parseStrictCompetencyRateGrade(rawGrade);
+    const rawId = String(
+      area.commentAreaId ??
+        area.criteriaId ??
+        area.areaId ??
+        area.commentArea?._id ??
+        area.commentArea?.id ??
+        area.id ??
+        ""
+    ).trim();
+    const labelNorm = normalizeAreaLabelAscii(
+      String(
+        area.commentArea?.name ??
+          area.commentArea?.title ??
+          area.name ??
+          area.title ??
+          area.label ??
+          ""
+      )
+    );
+    rateItems.push({ rawId, labelNorm, grade });
+  }
+
+  const expectedRateEntries = ctx.expectedRateByAreaId
+    ? Object.entries(ctx.expectedRateByAreaId)
+    : [];
+  const hasExpectedRateMap = expectedRateEntries.length > 0;
+  const hasExpectedCompScores = Boolean(ctx.expectedCompetencyScores);
+
+  if (rateItems.length === 0) {
+    if (opts.requireWhenEmpty && ctx.isCheckpointModal && (hasExpectedCompScores || hasExpectedRateMap)) {
+      return "Thiếu toàn bộ tiêu chí Điểm Năng lực RATE [ĐNL] cho buổi Checkpoint.";
+    }
+    return null;
+  }
+
+  // Every RATE item must carry a valid integer rating 1..5
+  for (let i = 0; i < rateItems.length; i++) {
+    if (rateItems[i].grade === null) {
+      return `Tiêu chí RATE thứ ${i + 1} (${rateItems[i].rawId || "không rõ mã"}) có điểm không hợp lệ (cần số nguyên 1..5).`;
+    }
+  }
+
+  // If outgoing request supplied explicit RATE areaId -> grade pairs, enforce exact match
+  if (hasExpectedRateMap) {
+    const actualById = new Map<string, number>();
+    for (const item of rateItems) {
+      if (!item.rawId) {
+        return "Tiêu chí RATE thiếu commentAreaId/criteriaId để đối chiếu với yêu cầu đã gửi.";
+      }
+      const keyLower = item.rawId.toLowerCase();
+      const prev = actualById.get(keyLower);
+      if (prev !== undefined && prev !== item.grade) {
+        return `Tiêu chí RATE '${item.rawId}' xuất hiện trùng lặp với điểm mâu thuẫn (${prev} vs ${item.grade}).`;
+      }
+      actualById.set(keyLower, item.grade as number);
+    }
+    for (const [expId, expGrade] of expectedRateEntries) {
+      const actual = actualById.get(expId.toLowerCase());
+      if (actual === undefined) {
+        return `Thiêu tiêu chí RATE '${expId}' (kỳ vọng điểm ${expGrade}).`;
+      }
+      if (actual !== expGrade) {
+        return `Tiêu chí RATE '${expId}' lệch điểm (thực tế=${actual}, kỳ vọng=${expGrade}).`;
+      }
+    }
+  }
+
+  if (ctx.isCheckpointModal && ctx.expectedCompetencyScores) {
+    const expectedEntries = extractExpectedCompetencyEntries(
+      ctx.classCode,
+      ctx.expectedCompetencyScores
+    );
+    if (expectedEntries.length === 0) {
+      return "Thiếu cấu hình chuẩn tiêu chí [ĐNL] để đối chiếu điểm RATE.";
+    }
+
+    const matchToSpec = (item: { rawId: string; labelNorm: string }) => {
+      const idLower = item.rawId.toLowerCase();
+      if (idLower) {
+        const byKey = expectedEntries.find((e) => e.key.toLowerCase() === idLower);
+        if (byKey) return byKey;
+        const byAlias = expectedEntries.find((e) => e.aliasIds.includes(idLower));
+        if (byAlias) return byAlias;
+      }
+      if (item.labelNorm) {
+        const byLabel = expectedEntries.find((e) => e.labelNorms.includes(item.labelNorm));
+        if (byLabel) return byLabel;
+        const byKw = expectedEntries.find((e) =>
+          e.keywordsNorm.some((kw) => kw && item.labelNorm.includes(kw))
+        );
+        if (byKw) return byKw;
+      }
+      return null;
+    };
+
+    const matchedGradeByKey = new Map<keyof CompetencyScores, number>();
+    let knownMatchedCount = 0;
+    for (const item of rateItems) {
+      const matched = matchToSpec(item);
+      if (!matched) continue;
+      knownMatchedCount++;
+      const prev = matchedGradeByKey.get(matched.key);
+      if (prev !== undefined && prev !== item.grade) {
+        return `Tiêu chí [ĐNL] '${matched.key}' có giá trị RATE mâu thuẫn (${prev} vs ${item.grade}).`;
+      }
+      matchedGradeByKey.set(matched.key, item.grade as number);
+    }
+
+    if (knownMatchedCount > 0) {
+      for (const entry of expectedEntries) {
+        const actual = matchedGradeByKey.get(entry.key);
+        if (actual === undefined) {
+          return `Thiếu tiêu chí [ĐNL] '${entry.key}' trong danh sách RATE.`;
+        }
+        if (actual !== entry.expectedGrade) {
+          return `Tiêu chí [ĐNL] '${entry.key}' lệch điểm RATE (thực tế=${actual}, kỳ vọng=${entry.expectedGrade}).`;
+        }
+      }
+    } else {
+      // Synthetic/opaque areaIds (e.g. "r0".."r8"): require exact count, distinct non-empty IDs, and exact order match
+      if (rateItems.length !== expectedEntries.length) {
+        return `Số lượng tiêu chí RATE (${rateItems.length}) không khớp số tiêu chí [ĐNL] kỳ vọng (${expectedEntries.length}).`;
+      }
+      const seenIds = new Set<string>();
+      for (let i = 0; i < expectedEntries.length; i++) {
+        const item = rateItems[i];
+        const expected = expectedEntries[i];
+        if (!item.rawId) {
+          return `Tiêu chí RATE thứ ${i + 1} thiếu commentAreaId/criteriaId.`;
+        }
+        const idLower = item.rawId.toLowerCase();
+        if (seenIds.has(idLower)) {
+          return `Tiêu chí RATE bị trùng mã '${item.rawId}'.`;
+        }
+        seenIds.add(idLower);
+        if (item.grade !== expected.expectedGrade) {
+          return `Tiêu chí RATE '${item.rawId}' (${expected.key}) lệch điểm (thực tế=${item.grade}, kỳ vọng=${expected.expectedGrade}).`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractValidatedRateByAreaIdFromRequest(postData: string): Record<string, number> | null {
+  try {
+    const parsed = JSON.parse(postData);
+    const rawVars = parsed?.variables;
+    if (!isPlainJsonObject(rawVars)) return null;
+    const scopes = [rawVars, rawVars.payload, rawVars.input].filter(isPlainJsonObject);
+    const areaArrays: unknown[][] = [];
+    for (const scope of scopes) {
+      if (Array.isArray(scope.byAreas)) areaArrays.push(scope.byAreas);
+      if (isPlainJsonObject(scope.studentComment) && Array.isArray(scope.studentComment.byAreas)) {
+        areaArrays.push(scope.studentComment.byAreas);
+      }
+    }
+    const out: Record<string, number> = {};
+    let count = 0;
+    for (const arr of areaArrays) {
+      for (const area of arr) {
+        if (!isPlainJsonObject(area)) continue;
+        const rawType = String(area.type ?? area.commentArea?.type ?? "").trim().toUpperCase();
+        if (rawType !== "RATE") continue;
+        const rawId = String(
+          area.commentAreaId ??
+            area.criteriaId ??
+            area.areaId ??
+            area.commentArea?._id ??
+            area.commentArea?.id ??
+            area.id ??
+            ""
+        ).trim();
+        const rawGrade = Object.prototype.hasOwnProperty.call(area, "grade")
+          ? area.grade
+          : area.rate;
+        const grade = parseStrictCompetencyRateGrade(rawGrade);
+        if (!rawId || grade === null) return null;
+        out[rawId] = grade;
+        count++;
+      }
+    }
+    return count > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Strictly validates that an intercepted LMS GraphQL save-comment mutation belongs to the
- * exact target class, session/slot, student, and approved comment content.
+ * exact target class, session/slot, student, and approved comment content (plus Checkpoint RATE grades).
  *
- * Security invariants (Audit v3.9.32 F13):
+ * Security invariants (Audit v3.9.32 F13 + v3.9.35 I20):
  * - Validates nested `studentComment.{studentId,studentUid,userId,student,studentAttendanceId}`
  *   against the expected target student — never accepts arbitrary non-empty strings.
  * - Rejects unmapped/arbitrary 24-hex ObjectIds for `classId`, `slotId`, and `studentId`
  *   unless they exactly match the verified resolved LMS IDs for this class/slot/student.
  * - Requires positive proof of student identity, session/slot identity, class-level scope
- *   (explicit class identifier or class-bound session/slot ID), AND matching comment content.
+ *   (explicit class identifier or class-bound session/slot ID), matching comment content
+ *   (every non-empty CONTENT area must match), AND matching Checkpoint RATE criteria grades.
  */
 export function matchesSaveCommentMutationPayload(
   postData: string,
@@ -418,33 +712,94 @@ export function matchesSaveCommentMutationPayload(
       }
     }
 
+    const validateByAreasPayload = (
+      byAreasList: unknown[]
+    ): { ok: boolean; matchedContent: boolean; hasContentAreas: boolean } => {
+      for (const areaItem of byAreasList) {
+        if (!isPlainJsonObject(areaItem)) {
+          return { ok: false, matchedContent: false, hasContentAreas: false };
+        }
+      }
+      const contentAreas = (byAreasList as Record<string, any>[]).filter(
+        (area) => !area.type || String(area.type).trim().toUpperCase() === "CONTENT"
+      );
+      const seenContentIds = new Set<string>();
+      const nonEmptyNormalizedContents: string[] = [];
+      for (const ca of contentAreas) {
+        if (
+          Object.prototype.hasOwnProperty.call(ca, "content") &&
+          ca.content !== undefined &&
+          typeof ca.content !== "string"
+        ) {
+          return { ok: false, matchedContent: false, hasContentAreas: true };
+        }
+        const caId = String(
+          ca.commentAreaId ?? ca.criteriaId ?? ca.areaId ?? ca.commentArea?._id ?? ""
+        )
+          .trim()
+          .toLowerCase();
+        if (caId) {
+          if (seenContentIds.has(caId)) {
+            return { ok: false, matchedContent: false, hasContentAreas: true };
+          }
+          seenContentIds.add(caId);
+        }
+        if (typeof ca.content === "string") {
+          const norm = normalizeCommentPayloadText(ca.content);
+          if (norm.length > 0) {
+            nonEmptyNormalizedContents.push(norm);
+          }
+        }
+      }
+
+      if (
+        nonEmptyNormalizedContents.length > 0 &&
+        !nonEmptyNormalizedContents.every((c) => matchesExpectedCommentText(c))
+      ) {
+        return { ok: false, matchedContent: false, hasContentAreas: true };
+      }
+
+      // Validate Checkpoint RATE criteria whenever RATE entries are present in outgoing request (`cp/bad-grade-request`)
+      const rateErr = validateCheckpointRateAreasList(byAreasList, ctx, {
+        requireWhenEmpty: false,
+      });
+      if (rateErr) {
+        return { ok: false, matchedContent: false, hasContentAreas: contentAreas.length > 0 };
+      }
+
+      return {
+        ok: true,
+        matchedContent:
+          nonEmptyNormalizedContents.length > 0 &&
+          nonEmptyNormalizedContents.every((c) => matchesExpectedCommentText(c)),
+        hasContentAreas: contentAreas.length > 0,
+      };
+    };
+
     for (const sc of studentCommentScopes) {
       if (Object.prototype.hasOwnProperty.call(sc, "byAreas") && !Array.isArray(sc.byAreas)) {
         return false;
       }
-      const byAreasList = Array.isArray(sc.byAreas) ? sc.byAreas : [];
-      const byAreasNormalizedContents = byAreasList
-        .map((area: any) =>
-          typeof area?.content === "string" ? normalizeCommentPayloadText(area.content) : ""
-        )
-        .filter(Boolean);
+      const byAreasCheck = Array.isArray(sc.byAreas)
+        ? validateByAreasPayload(sc.byAreas)
+        : { ok: true, matchedContent: false, hasContentAreas: false };
+      if (!byAreasCheck.ok) {
+        return false;
+      }
 
       const hasContentProp = Object.prototype.hasOwnProperty.call(sc, "content");
       if (hasContentProp && typeof sc.content !== "string") {
         return false;
       }
-      if (hasContentProp || byAreasNormalizedContents.length > 0) {
+      if (hasContentProp || byAreasCheck.hasContentAreas) {
         const cleanedHtmlContent =
           typeof sc.content === "string" ? normalizeCommentPayloadText(sc.content) : "";
         const directContentMatches =
           cleanedHtmlContent.length > 0 && matchesExpectedCommentText(cleanedHtmlContent);
-        const matchesByAreasContent = byAreasNormalizedContents.some((c: string) =>
-          matchesExpectedCommentText(c)
-        );
         if (cleanedHtmlContent.length > 0 && !directContentMatches) {
           return false;
         }
-        if (directContentMatches || matchesByAreasContent) {
+        if (directContentMatches || byAreasCheck.matchedContent) {
           hasVerifiedCommentContent = true;
         } else {
           return false;
@@ -465,6 +820,14 @@ export function matchesSaveCommentMutationPayload(
     }
 
     for (const scope of topScopes) {
+      if (Object.prototype.hasOwnProperty.call(scope, "byAreas")) {
+        if (!Array.isArray(scope.byAreas)) return false;
+        const topByAreasCheck = validateByAreasPayload(scope.byAreas);
+        if (!topByAreasCheck.ok) return false;
+        if (topByAreasCheck.matchedContent) {
+          hasVerifiedCommentContent = true;
+        }
+      }
       for (const ck of ["comment", "content", "note", "feedback"]) {
         if (Object.prototype.hasOwnProperty.call(scope, ck)) {
           const raw = scope[ck];
@@ -573,7 +936,7 @@ export function validateSaveCommentApiResponseBody(
   };
 
   const EXPLICIT_MUTATION_KEY_RE =
-    /^(updateSlotComment|createSlotComment|saveSlotComment|commentMakeup|updateComment|saveComment)$/i;
+    /^(updateSlotComment|createSlotComment|saveSlotComment|commentMakeup|updateComment|saveComment|updateClassSlot)$/i;
 
   const collectPlainObjectsFromArray = (
     arr: unknown[],
@@ -591,74 +954,85 @@ export function validateSaveCommentApiResponseBody(
     }
   };
 
-  // Unwrap & strictly validate mutation result field(s) from data (supports both flat
-  // `data.updateSlotComment` and real MindX GraphQL nested `data.classes.updateSlotComment`).
-  // Any explicit mutation key (or child field under `classes` mutation namespace) that is
-  // `null`, `undefined`, `false`, or has no real truthy payload MUST fail immediately.
-  const mutNodes: Record<string, any>[] = [];
+  // Unwrap & strictly validate recognized comment mutation result field(s) from data
+  // (supports flat `data.updateSlotComment`, nested `data.classes.updateSlotComment`, and
+  // `data.studentComments.updateSlotComment`). Reject unknown-only envelopes like
+  // `{ data: { serverTime: "..." } }` (`cp/other-field`).
+  const mutEntries: Array<{ node: Record<string, any>; fromClassesNamespace: boolean }> = [];
   let hasValidMutationResult = false;
   for (const [k, v] of dataEntries) {
+    const isClassesNs = k === "classes";
+    const isCommentNs = k === "studentComments" || k === "slotComments";
+    const isExplicitMutKey = EXPLICIT_MUTATION_KEY_RE.test(k);
+    if (!isClassesNs && !isCommentNs && !isExplicitMutKey) {
+      continue;
+    }
+
     if (v === null || v === undefined || v === false) {
       return {
         valid: false,
         reason: `Phản hồi GraphQL trả về trường mutation '${k}' không thành công (${String(v)}).`,
       };
     }
-    if (k === "classes") {
+    if (isClassesNs || isCommentNs) {
       if (isPlainJsonObject(v)) {
-        const classEntries = Object.entries(v).filter(([ck]) => ck !== "__typename");
-        if (classEntries.length === 0) {
+        const nsEntries = Object.entries(v).filter(([ck]) => ck !== "__typename");
+        if (nsEntries.length === 0) {
           return {
             valid: false,
-            reason: "Phản hồi GraphQL classes rỗng hoặc chỉ chứa __typename.",
+            reason: `Phản hồi GraphQL ${k} rỗng hoặc chỉ chứa __typename.`,
           };
         }
-        const isDirectClassObject = Array.isArray(v.slots);
+        const isDirectClassObject = isClassesNs && Array.isArray(v.slots);
         let foundNestedMutation = false;
-        for (const [ck, cv] of classEntries) {
-          if (EXPLICIT_MUTATION_KEY_RE.test(ck) || !isDirectClassObject) {
+        for (const [ck, cv] of nsEntries) {
+          if (EXPLICIT_MUTATION_KEY_RE.test(ck)) {
             if (cv === null || cv === undefined || cv === false) {
               return {
                 valid: false,
-                reason: `Phản hồi GraphQL classes.${ck} trả về ${String(cv)}.`,
+                reason: `Phản hồi GraphQL ${k}.${ck} trả về ${String(cv)}.`,
               };
             }
             if (!hasTruthyMutationPayload(cv)) {
               return {
                 valid: false,
-                reason: `Phản hồi GraphQL classes.${ck} không chứa kết quả mutation hợp lệ.`,
+                reason: `Phản hồi GraphQL ${k}.${ck} không chứa kết quả mutation hợp lệ.`,
               };
             }
             if (isPlainJsonObject(cv)) {
-              mutNodes.push(cv);
+              mutEntries.push({ node: cv, fromClassesNamespace: isClassesNs });
             } else if (Array.isArray(cv)) {
-              collectPlainObjectsFromArray(cv, mutNodes);
+              const collected: Record<string, any>[] = [];
+              collectPlainObjectsFromArray(cv, collected);
+              for (const item of collected) {
+                mutEntries.push({ node: item, fromClassesNamespace: isClassesNs });
+              }
             }
             foundNestedMutation = true;
             hasValidMutationResult = true;
           }
         }
         if (!foundNestedMutation) {
+          if (!isDirectClassObject) {
+            return {
+              valid: false,
+              reason: `Phản hồi GraphQL ${k} không chứa trường kết quả mutation nhận xét hợp lệ.`,
+            };
+          }
           if (!hasTruthyMutationPayload(v)) {
             return {
               valid: false,
-              reason: "Phản hồi GraphQL classes không chứa dữ liệu hợp lệ.",
+              reason: `Phản hồi GraphQL ${k} không chứa dữ liệu hợp lệ.`,
             };
           }
-          mutNodes.push(v);
+          mutEntries.push({ node: v, fromClassesNamespace: true });
           hasValidMutationResult = true;
         }
       } else {
-        if (!hasTruthyMutationPayload(v)) {
-          return {
-            valid: false,
-            reason: "Phản hồi GraphQL classes không chứa kết quả mutation hợp lệ.",
-          };
-        }
-        if (Array.isArray(v)) {
-          collectPlainObjectsFromArray(v, mutNodes);
-        }
-        hasValidMutationResult = true;
+        return {
+          valid: false,
+          reason: `Phản hồi GraphQL trường '${k}' không phải đối tượng hợp lệ.`,
+        };
       }
     } else {
       if (!hasTruthyMutationPayload(v)) {
@@ -668,9 +1042,13 @@ export function validateSaveCommentApiResponseBody(
         };
       }
       if (isPlainJsonObject(v)) {
-        mutNodes.push(v);
+        mutEntries.push({ node: v, fromClassesNamespace: false });
       } else if (Array.isArray(v)) {
-        collectPlainObjectsFromArray(v, mutNodes);
+        const collected: Record<string, any>[] = [];
+        collectPlainObjectsFromArray(v, collected);
+        for (const item of collected) {
+          mutEntries.push({ node: item, fromClassesNamespace: false });
+        }
       }
       hasValidMutationResult = true;
     }
@@ -679,7 +1057,9 @@ export function validateSaveCommentApiResponseBody(
   if (!hasValidMutationResult) {
     return {
       valid: false,
-      reason: "Phản hồi GraphQL không có kết quả mutation hợp lệ (tất cả giá trị trong data đều null/rỗng/false).",
+      reason: `Phản hồi GraphQL không có trường kết quả mutation nhận xét hợp lệ (chỉ nhận được: ${dataEntries
+        .map(([k]) => k)
+        .join(", ")}).`,
     };
   }
 
@@ -1073,11 +1453,17 @@ export function validateSaveCommentApiResponseBody(
       }
     }
 
-    // [Audit v3.9.34 H03c] Whenever a comment field is present as a string on the response
-    // scope/record AND ctx.commentText is non-empty, an empty/whitespace-only string MUST FAIL
-    // verification (never silently skip empty returned strings).
+    // [Audit v3.9.34 H03c + v3.9.35 I20] Whenever a comment field is present on the response
+    // scope/record AND ctx.commentText is non-empty, `null`, non-string, or empty/whitespace-only
+    // strings MUST FAIL verification (`cp/null-comment`, `cp/malformed-feedback`).
     for (const ck of ["comment", "content", "note", "feedback"]) {
-      if (Object.prototype.hasOwnProperty.call(scope, ck) && scope[ck] !== undefined && scope[ck] !== null) {
+      if (Object.prototype.hasOwnProperty.call(scope, ck) && scope[ck] !== undefined) {
+        if (scope[ck] === null) {
+          if (hasExpectedComment) {
+            return `Phản hồi API trả về trường nhận xét (${ck}) bằng null trong khi bản đã duyệt có nội dung.`;
+          }
+          continue;
+        }
         if (typeof scope[ck] !== "string") {
           return `Trường phản hồi ${ck} không phải chuỗi hợp lệ.`;
         }
@@ -1095,28 +1481,87 @@ export function validateSaveCommentApiResponseBody(
       }
     }
 
+    // [Audit v3.9.35 I20] Strictly validate `byAreas` / `commentByAreas`:
+    // - Reject null/non-array, empty arrays (`cp/malformed-feedback`), non-object items,
+    //   null/non-string CONTENT.content (`cp/null-comment`), duplicate CONTENT area IDs,
+    //   and ANY non-empty CONTENT entry that mismatches (`cp/mixed-content` — no `.some()` bypass!).
+    // - Validate EVERY expected Checkpoint `RATE` criterion (`criteriaId`/`commentAreaId` + `grade`/`rate`)
+    //   against the approved 9 (or 7 Lego) [ĐNL] scores (`cp/wrong-rates`, `cp/bad-grade-request`).
     for (const areaKey of ["byAreas", "commentByAreas"]) {
-      if (Array.isArray(scope[areaKey])) {
-        const rawContentAreas = scope[areaKey].filter(
-          (a: any) =>
-            isPlainJsonObject(a) &&
-            typeof a.content === "string" &&
-            (!a.type || String(a.type).toUpperCase() === "CONTENT")
+      if (Object.prototype.hasOwnProperty.call(scope, areaKey) && scope[areaKey] !== undefined) {
+        const rawAreasVal = scope[areaKey];
+        if (!Array.isArray(rawAreasVal)) {
+          return `Phản hồi API chứa trường ${areaKey} không phải mảng hợp lệ.`;
+        }
+        const hasExpectedRates = Boolean(
+          ctx.isCheckpointModal &&
+            (ctx.expectedCompetencyScores ||
+              (ctx.expectedRateByAreaId && Object.keys(ctx.expectedRateByAreaId).length > 0))
         );
-        if (rawContentAreas.length > 0) {
-          const normalizedAreas = rawContentAreas.map((a: any) =>
-            safeNormalizeLmsCommentHtmlForCompare(a.content)
-          );
-          const hasMatchedContentArea = normalizedAreas.some(
-            (c: string) => c.length > 0 && matchesExpectedCommentText(c)
-          );
-          if (hasExpectedComment) {
-            if (!hasMatchedContentArea) {
-              return `Phản hồi API trả về ${areaKey} CONTENT rỗng hoặc không khớp với bản đã duyệt.`;
+        if (rawAreasVal.length === 0 && (hasExpectedComment || hasExpectedRates)) {
+          return `Phản hồi API trả về mảng ${areaKey} rỗng.`;
+        }
+        for (const areaItem of rawAreasVal) {
+          if (!isPlainJsonObject(areaItem)) {
+            return `Phản hồi API chứa phần tử không hợp lệ trong ${areaKey}.`;
+          }
+        }
+
+        const contentAreas = rawAreasVal.filter(
+          (a: Record<string, any>) =>
+            !a.type || String(a.type).trim().toUpperCase() === "CONTENT"
+        );
+        const seenContentAreaIds = new Set<string>();
+        const nonEmptyNormalizedContentAreas: string[] = [];
+        for (const ca of contentAreas) {
+          if (
+            Object.prototype.hasOwnProperty.call(ca, "content") &&
+            ca.content !== undefined &&
+            typeof ca.content !== "string"
+          ) {
+            return `Phản hồi API chứa mục ${areaKey} CONTENT có trường content không hợp lệ (${String(
+              ca.content
+            )}).`;
+          }
+          const caId = String(
+            ca.commentAreaId ?? ca.criteriaId ?? ca.areaId ?? ca.commentArea?._id ?? ""
+          )
+            .trim()
+            .toLowerCase();
+          if (caId) {
+            if (seenContentAreaIds.has(caId)) {
+              return `Phản hồi API chứa nhiều mục ${areaKey} CONTENT trùng mã vùng '${caId}'.`;
             }
-          } else if (normalizedAreas.some((c: string) => c.length > 0) && !hasMatchedContentArea) {
+            seenContentAreaIds.add(caId);
+          }
+          if (typeof ca.content === "string") {
+            const norm = safeNormalizeLmsCommentHtmlForCompare(ca.content);
+            if (norm.length > 0) {
+              nonEmptyNormalizedContentAreas.push(norm);
+            }
+          }
+        }
+        if (contentAreas.length > 0) {
+          if (hasExpectedComment) {
+            if (nonEmptyNormalizedContentAreas.length === 0) {
+              return `Phản hồi API trả về ${areaKey} CONTENT rỗng trong khi bản đã duyệt có nội dung.`;
+            }
+            if (!nonEmptyNormalizedContentAreas.every((c) => matchesExpectedCommentText(c))) {
+              return `Phản hồi API trả về ${areaKey} CONTENT chứa nội dung không khớp với bản đã duyệt.`;
+            }
+          } else if (
+            nonEmptyNormalizedContentAreas.length > 0 &&
+            !nonEmptyNormalizedContentAreas.every((c) => matchesExpectedCommentText(c))
+          ) {
             return `Phản hồi API trả về ${areaKey} CONTENT không khớp với bản đã duyệt.`;
           }
+        }
+
+        const rateErr = validateCheckpointRateAreasList(rawAreasVal, ctx, {
+          requireWhenEmpty: hasExpectedRates,
+        });
+        if (rateErr) {
+          return `Phản hồi API (${areaKey}): ${rateErr}`;
         }
       }
     }
@@ -1319,7 +1764,55 @@ export function validateSaveCommentApiResponseBody(
     }
   };
 
-  for (const mutNode of mutNodes) {
+  const validateClassObjectIdentity = (sc: Record<string, any>): string | null => {
+    for (const ck of ["name", "code"]) {
+      if (Object.prototype.hasOwnProperty.call(sc, ck) && sc[ck] !== undefined) {
+        if (typeof sc[ck] !== "string") {
+          return `Phản hồi classes.updateSlotComment chứa trường ${ck} không hợp lệ.`;
+        }
+        const val = sc[ck].trim().toUpperCase();
+        if (!val || (val !== expectedClassCode && val !== expectedClassId)) {
+          return `Phản hồi classes.updateSlotComment lệch lớp (${ck}='${sc[ck]}', kỳ vọng '${ctx.classCode}').`;
+        }
+      }
+    }
+    for (const ik of ["id", "_id"]) {
+      if (Object.prototype.hasOwnProperty.call(sc, ik) && sc[ik] !== undefined) {
+        if (typeof sc[ik] !== "string") {
+          return `Phản hồi classes.updateSlotComment chứa trường ${ik} không hợp lệ.`;
+        }
+        const mutClsId = sc[ik].trim().toUpperCase();
+        if (!mutClsId) {
+          return `Phản hồi classes.updateSlotComment chứa ${ik} rỗng.`;
+        }
+        if (expectedLmsClassIdUpper) {
+          if (
+            mutClsId !== expectedLmsClassIdUpper &&
+            mutClsId !== expectedClassId &&
+            mutClsId !== expectedClassCode
+          ) {
+            return `Phản hồi classes.updateSlotComment lệch class ${ik} ('${mutClsId}', kỳ vọng '${expectedLmsClassIdUpper}').`;
+          }
+        } else if (isHexObjectId24(mutClsId)) {
+          return `Phản hồi classes.updateSlotComment chứa class ${ik} 24-hex ('${mutClsId}') chưa được ánh xạ xác minh.`;
+        } else if (mutClsId !== expectedClassId && mutClsId !== expectedClassCode) {
+          return `Phản hồi classes.updateSlotComment lệch class ${ik} ('${mutClsId}', kỳ vọng '${ctx.classCode}').`;
+        }
+      }
+    }
+    return null;
+  };
+
+  for (const { node: mutNode, fromClassesNamespace } of mutEntries) {
+    // [Audit v3.9.35 I20] Validate class-level id/name on `classes.*` mutation responses
+    // EVEN WHEN `slots` is omitted (`cp/class-id-only`).
+    if (fromClassesNamespace) {
+      const clsIdErr = validateClassObjectIdentity(mutNode);
+      if (clsIdErr) {
+        return { valid: false, reason: clsIdErr };
+      }
+    }
+
     const scopesToCheck: Record<string, any>[] = [];
     const visitedScopes = new Set<object>();
     collectNestedScopesInto(mutNode, 0, scopesToCheck, visitedScopes);
@@ -1346,29 +1839,26 @@ export function validateSaveCommentApiResponseBody(
       }
       const attsHaveIdentity = attInspections.some((entry) => entry.check.hasAnyIdentityField);
 
-      let matchedAtt: Record<string, any> | null = null;
-      if (attsHaveIdentity) {
-        const matchedAtts: Record<string, any>[] = [];
-        for (const { att, check } of attInspections) {
-          if (!check.matchedAny) continue;
-          if (check.contradictions.length > 0) {
-            return `Phản hồi classes.updateSlotComment có định danh học viên/điểm danh mâu thuẫn trên cùng bản ghi (${check.contradictions.join(", ")}).`;
-          }
-          matchedAtts.push(att);
-        }
-        if (matchedAtts.length === 0) {
-          return `Phản hồi classes.updateSlotComment không chứa bản ghi điểm danh của học viên '${ctx.studentId}'.`;
-        }
-        if (matchedAtts.length > 1) {
-          return `Phản hồi classes.updateSlotComment chứa nhiều bản ghi điểm danh trùng cho học viên '${ctx.studentId}'.`;
-        }
-        matchedAtt = matchedAtts[0];
-      } else {
-        if (attArray.length !== 1 || attInspections.length !== 1) {
-          return `Phản hồi classes.updateSlotComment chứa nhiều bản ghi studentAttendance thiếu định danh học viên (không thể xác định '${ctx.studentId}').`;
-        }
-        matchedAtt = attInspections[0].att;
+      // [Audit v3.9.35 I20] Reject un-ID'd `studentAttendance` arrays even when length === 1 (`cp/one-unknown`).
+      if (!attsHaveIdentity) {
+        return `Phản hồi classes.updateSlotComment chứa mảng studentAttendance thiếu định danh học viên/điểm danh (không thể xác minh bản ghi thuộc '${ctx.studentId}').`;
       }
+
+      const matchedAtts: Record<string, any>[] = [];
+      for (const { att, check } of attInspections) {
+        if (!check.matchedAny) continue;
+        if (check.contradictions.length > 0) {
+          return `Phản hồi classes.updateSlotComment có định danh học viên/điểm danh mâu thuẫn trên cùng bản ghi (${check.contradictions.join(", ")}).`;
+        }
+        matchedAtts.push(att);
+      }
+      if (matchedAtts.length === 0) {
+        return `Phản hồi classes.updateSlotComment không chứa bản ghi điểm danh của học viên '${ctx.studentId}'.`;
+      }
+      if (matchedAtts.length > 1) {
+        return `Phản hồi classes.updateSlotComment chứa nhiều bản ghi điểm danh trùng cho học viên '${ctx.studentId}'.`;
+      }
+      const matchedAtt = matchedAtts[0];
 
       const attScopes: Record<string, any>[] = [];
       const attVisited = new Set<object>();
@@ -1382,7 +1872,7 @@ export function validateSaveCommentApiResponseBody(
       return null;
     };
 
-    // Also validate direct `studentAttendance` arrays on any non-slot scope (e.g. slot-shaped mutation response)
+    // Also validate direct `studentAttendance` arrays/nulls on any non-slot scope
     for (const sc of scopesToCheck) {
       if (Array.isArray(sc.studentAttendance)) {
         const directAttErr = validateStudentAttendanceArray(sc.studentAttendance);
@@ -1392,12 +1882,11 @@ export function validateSaveCommentApiResponseBody(
       } else if (
         Object.prototype.hasOwnProperty.call(sc, "studentAttendance") &&
         sc.studentAttendance !== undefined &&
-        sc.studentAttendance !== null &&
         !isPlainJsonObject(sc.studentAttendance)
       ) {
         return {
           valid: false,
-          reason: "Phản hồi API chứa trường studentAttendance không hợp lệ.",
+          reason: "Phản hồi API chứa trường studentAttendance không hợp lệ (null hoặc sai kiểu).",
         };
       }
     }
@@ -1407,63 +1896,21 @@ export function validateSaveCommentApiResponseBody(
       if (
         Object.prototype.hasOwnProperty.call(sc, "slots") &&
         sc.slots !== undefined &&
-        sc.slots !== null &&
         !Array.isArray(sc.slots)
       ) {
         return {
           valid: false,
-          reason: "Phản hồi classes.updateSlotComment chứa trường slots không phải mảng hợp lệ.",
+          reason: "Phản hồi classes.updateSlotComment chứa trường slots không phải mảng hợp lệ (null hoặc sai kiểu).",
         };
       }
       if (!Array.isArray(sc.slots)) continue;
-      for (const ck of ["name", "code"]) {
-        if (Object.prototype.hasOwnProperty.call(sc, ck) && sc[ck] !== undefined && sc[ck] !== null) {
-          if (typeof sc[ck] !== "string") {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment chứa trường ${ck} không hợp lệ.`,
-            };
-          }
-          const val = sc[ck].trim().toUpperCase();
-          if (!val || (val !== expectedClassCode && val !== expectedClassId)) {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment lệch lớp (${ck}='${sc[ck]}', kỳ vọng '${ctx.classCode}').`,
-            };
-          }
-        }
-      }
-      for (const ik of ["id", "_id"]) {
-        if (Object.prototype.hasOwnProperty.call(sc, ik) && sc[ik] !== undefined && sc[ik] !== null) {
-          if (typeof sc[ik] !== "string") {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment chứa trường ${ik} không hợp lệ.`,
-            };
-          }
-          const mutClsId = sc[ik].trim().toUpperCase();
-          if (!mutClsId) {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment chứa ${ik} rỗng.`,
-            };
-          }
-          if (
-            expectedLmsClassIdUpper &&
-            mutClsId !== expectedLmsClassIdUpper &&
-            mutClsId !== expectedClassId &&
-            mutClsId !== expectedClassCode
-          ) {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment lệch class ${ik} ('${mutClsId}', kỳ vọng '${expectedLmsClassIdUpper}').`,
-            };
-          }
-        }
+      const scClassIdErr = validateClassObjectIdentity(sc);
+      if (scClassIdErr) {
+        return { valid: false, reason: scClassIdErr };
       }
 
-      // [Audit v3.9.35 P2-H03-EMPTY-OR-UNIDED-ARRAYS] Fail closed when `slots` is empty or
-      // contains un-ID'd multi-item entries (preserving minimal mocks that omit `slots` entirely).
+      // [Audit v3.9.35 P2-H03-EMPTY-OR-UNIDED-ARRAYS + I20] Fail closed when `slots` is empty or
+      // lacks slot identity fields.
       if (sc.slots.length === 0) {
         return {
           valid: false,
@@ -1484,42 +1931,37 @@ export function validateSaveCommentApiResponseBody(
         };
       }
       const slotsHaveIdentity = slotInspections.some((entry) => entry.check.hasAnyIdentityField);
-
-      let matchedSlot: Record<string, any> | null = null;
-      if (slotsHaveIdentity) {
-        const matchedSlots: Record<string, any>[] = [];
-        for (const { slot, check } of slotInspections) {
-          if (!check.matchedAny) continue;
-          if (check.contradictions.length > 0) {
-            return {
-              valid: false,
-              reason: `Phản hồi classes.updateSlotComment có định danh buổi học mâu thuẫn trên cùng bản ghi slot (${check.contradictions.join(", ")}).`,
-            };
-          }
-          matchedSlots.push(slot);
-        }
-        if (matchedSlots.length === 0) {
-          return {
-            valid: false,
-            reason: `Phản hồi classes.updateSlotComment không chứa buổi đích #${ctx.slotNumber}.`,
-          };
-        }
-        if (matchedSlots.length > 1) {
-          return {
-            valid: false,
-            reason: `Phản hồi classes.updateSlotComment chứa nhiều bản ghi trùng buổi đích #${ctx.slotNumber}.`,
-          };
-        }
-        matchedSlot = matchedSlots[0];
-      } else {
-        if (sc.slots.length !== 1 || slotInspections.length !== 1) {
-          return {
-            valid: false,
-            reason: `Phản hồi classes.updateSlotComment chứa nhiều bản ghi slots thiếu định danh buổi học (không thể xác định buổi đích #${ctx.slotNumber}).`,
-          };
-        }
-        matchedSlot = slotInspections[0].slot;
+      if (!slotsHaveIdentity) {
+        return {
+          valid: false,
+          reason: `Phản hồi classes.updateSlotComment chứa bản ghi slots thiếu định danh buổi học (không thể xác định buổi đích #${ctx.slotNumber}).`,
+        };
       }
+
+      const matchedSlots: Record<string, any>[] = [];
+      for (const { slot, check } of slotInspections) {
+        if (!check.matchedAny) continue;
+        if (check.contradictions.length > 0) {
+          return {
+            valid: false,
+            reason: `Phản hồi classes.updateSlotComment có định danh buổi học mâu thuẫn trên cùng bản ghi slot (${check.contradictions.join(", ")}).`,
+          };
+        }
+        matchedSlots.push(slot);
+      }
+      if (matchedSlots.length === 0) {
+        return {
+          valid: false,
+          reason: `Phản hồi classes.updateSlotComment không chứa buổi đích #${ctx.slotNumber}.`,
+        };
+      }
+      if (matchedSlots.length > 1) {
+        return {
+          valid: false,
+          reason: `Phản hồi classes.updateSlotComment chứa nhiều bản ghi trùng buổi đích #${ctx.slotNumber}.`,
+        };
+      }
+      const matchedSlot = matchedSlots[0];
 
       const slotScopes: Record<string, any>[] = [];
       const slotVisited = new Set<object>();
@@ -1533,8 +1975,7 @@ export function validateSaveCommentApiResponseBody(
 
       if (
         Object.prototype.hasOwnProperty.call(matchedSlot, "studentAttendance") &&
-        matchedSlot.studentAttendance !== undefined &&
-        matchedSlot.studentAttendance !== null
+        matchedSlot.studentAttendance !== undefined
       ) {
         if (Array.isArray(matchedSlot.studentAttendance)) {
           const attErr = validateStudentAttendanceArray(matchedSlot.studentAttendance);
@@ -1544,7 +1985,7 @@ export function validateSaveCommentApiResponseBody(
         } else if (!isPlainJsonObject(matchedSlot.studentAttendance)) {
           return {
             valid: false,
-            reason: "Phản hồi classes.updateSlotComment chứa trường studentAttendance không hợp lệ.",
+            reason: "Phản hồi classes.updateSlotComment chứa trường studentAttendance không hợp lệ (null hoặc sai kiểu).",
           };
         }
       }
@@ -1559,6 +2000,7 @@ export interface SaveCommentOptions {
   classCode: string;
   sessionId: string;
   studentId?: string; // If provided, only saves for this 1 student (Lưu thử 1 học viên)
+  studentIds?: string[]; // Optional explicit list of students to save
   topic?: string;
   keyKnowledge?: string[];
   homeworkBrief?: string;
@@ -2075,8 +2517,59 @@ export class CommentSaver {
     const classId = (options.classId || "").trim().toUpperCase();
     const classCode = (options.classCode || "").trim().toUpperCase();
     const sessionId = (options.sessionId || "").trim();
-    const { studentId } = options;
     const jobId = `save_comment_${classCode}_${sessionId}_${Date.now()}`;
+
+    // [Audit v3.9.35 I17] Distinguish omitted studentId/studentIds (valid batch)
+    // from explicitly passed blank/null/whitespace/empty values -> fail closed with 0 writes.
+    const hasExplicitStudentId =
+      Object.prototype.hasOwnProperty.call(options, "studentId") &&
+      options.studentId !== undefined;
+    let studentId: string | undefined;
+    if (hasExplicitStudentId) {
+      if (typeof options.studentId !== "string" || options.studentId.trim().length === 0) {
+        const invalidStudentIdMsg =
+          "Mã học viên (studentId) được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng sang gửi cả buổi.";
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_COMMENTS",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: invalidStudentIdMsg,
+        });
+        throw new Error(invalidStudentIdMsg);
+      }
+      studentId = options.studentId.trim();
+    }
+
+    const hasExplicitStudentIds =
+      Object.prototype.hasOwnProperty.call(options, "studentIds") &&
+      options.studentIds !== undefined;
+    let normalizedStudentIds: string[] | undefined;
+    if (hasExplicitStudentIds) {
+      if (
+        !Array.isArray(options.studentIds) ||
+        options.studentIds.length === 0 ||
+        options.studentIds.some(
+          (id: unknown) => typeof id !== "string" || id.trim().length === 0
+        )
+      ) {
+        const invalidStudentIdsMsg =
+          "Danh sách mã học viên (studentIds) được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng sang gửi cả buổi.";
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_COMMENTS",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: invalidStudentIdsMsg,
+        });
+        throw new Error(invalidStudentIdsMsg);
+      }
+      normalizedStudentIds = Array.from(
+        new Set(options.studentIds.map((id) => id.trim()))
+      );
+    }
 
     // Strict Guardrail 1: classId and classCode must be identical and non-empty
     if (!classId || !classCode || classId !== classCode) {
@@ -2133,9 +2626,15 @@ export class CommentSaver {
 
     // 1. Fetch records to save from SQLite
     let candidateFeedbacks: SessionFeedbackRecord[] = [];
+    const hasExplicitTargetStudents = Boolean(studentId || normalizedStudentIds);
     if (studentId) {
       const fb = sessionFeedbackRepo.findOne(classId, sessionId, studentId);
       if (fb) candidateFeedbacks = [fb];
+    } else if (normalizedStudentIds) {
+      for (const sid of normalizedStudentIds) {
+        const fb = sessionFeedbackRepo.findOne(classId, sessionId, sid);
+        if (fb) candidateFeedbacks.push(fb);
+      }
     } else {
       candidateFeedbacks = sessionFeedbackRepo.findBySession(classId, sessionId);
     }
@@ -2152,7 +2651,7 @@ export class CommentSaver {
     const stageForSkipCheck = safeResolveCheckpointStageSc(classCode, parsedSessionNum);
     let skippedVerifiedCount = 0;
     const validRecords = rawValidRecords.filter((r) => {
-      if (studentId) return true;
+      if (hasExplicitTargetStudents) return true;
       if (r.status !== "VERIFIED") return true;
       if (!verifyContentIntegrity(r.finalText || "", r.contentHash)) return true;
       const cpParsed = safeParseCheckpointDataJson(r.checkpointDataJson);
@@ -2208,7 +2707,40 @@ export class CommentSaver {
     // Pure-Node LMS GraphQL Write API first (Buổi 1..13) with strict CAS/Read-after-Write & safe Playwright fallback
     if (safeIsLmsApiWriteEnabledSc(options) && safeUploadSessionCommentsViaApi) {
       try {
-        return await safeUploadSessionCommentsViaApi(options);
+        if (normalizedStudentIds && !studentId) {
+          const aggResults: SaveCommentItemResult[] = [];
+          let aggSaved = 0;
+          let aggVerified = 0;
+          let aggFailed = 0;
+          let aggSkipped = 0;
+          for (const sid of normalizedStudentIds) {
+            const singleRes = await safeUploadSessionCommentsViaApi({
+              ...options,
+              studentId: sid,
+            });
+            aggSaved += Number(singleRes.savedCount || 0);
+            aggVerified += Number(singleRes.verifiedCount || 0);
+            aggFailed += Number(singleRes.failedCount || 0);
+            aggSkipped += Number(singleRes.skippedVerifiedCount || 0);
+            if (Array.isArray(singleRes.results)) {
+              aggResults.push(...singleRes.results);
+            }
+          }
+          return {
+            classCode,
+            sessionId,
+            totalCandidates: candidateFeedbacks.length,
+            savedCount: aggSaved,
+            verifiedCount: aggVerified,
+            failedCount: aggFailed,
+            skippedVerifiedCount: aggSkipped,
+            results: aggResults,
+          };
+        }
+        return await safeUploadSessionCommentsViaApi({
+          ...options,
+          ...(studentId !== undefined ? { studentId } : {}),
+        });
       } catch (apiErr) {
         if (!safeIsRecoverableLmsApiWriteErrorSc(apiErr)) {
           const strictMsg = apiErr instanceof Error ? apiErr.message : String(apiErr);
@@ -3676,6 +4208,8 @@ export class CommentSaver {
             resolvedLmsSlotId,
             resolvedLmsStudentId,
             resolvedLmsAttendanceId,
+            expectedCompetencyScores:
+              isCheckpointModal && desiredCompetencyScores ? desiredCompetencyScores : null,
           };
 
           const saveMutationPredicate = (postData: string) =>
@@ -3760,7 +4294,7 @@ export class CommentSaver {
           }
 
           // Check HTTP status AND strictly validate JSON body, non-null GraphQL mutation result,
-          // and any returned student/session/class/comment identity fields (Audit v3.9.33 G11).
+          // and any returned student/session/class/comment/RATE identity fields (Audit v3.9.33 G11 + v3.9.35 I20).
           let apiSuccess = Boolean(
             apiResponse && (apiResponse.status() === 200 || apiResponse.status() === 201)
           );
@@ -3777,9 +4311,31 @@ export class CommentSaver {
                 apiSuccess = false;
                 apiValidationErrorReason = "Phản hồi API HTTP 200/201 không phải JSON hợp lệ.";
               } else {
+                let capturedReqRateMap: Record<string, number> | null = null;
+                if (isCheckpointModal && desiredCompetencyScores) {
+                  try {
+                    const matchedReq =
+                      typeof (apiResponse as any).request === "function"
+                        ? (apiResponse as any).request()
+                        : null;
+                    const matchedPostData =
+                      matchedReq && typeof matchedReq.postData === "function"
+                        ? matchedReq.postData()
+                        : "";
+                    if (typeof matchedPostData === "string" && matchedPostData) {
+                      capturedReqRateMap = extractValidatedRateByAreaIdFromRequest(matchedPostData);
+                    }
+                  } catch {
+                    capturedReqRateMap = null;
+                  }
+                }
+                const responseCheckCtx: SaveCommentMutationCheckContext = {
+                  ...saveMutationCheckCtx,
+                  ...(capturedReqRateMap ? { expectedRateByAreaId: capturedReqRateMap } : {}),
+                };
                 const bodyCheck = validateSaveCommentApiResponseBody(
                   respBody,
-                  saveMutationCheckCtx
+                  responseCheckCtx
                 );
                 if (!bodyCheck.valid) {
                   apiSuccess = false;
@@ -4618,31 +5174,69 @@ export class CommentSaver {
             const rawAreas: any[] = Array.isArray(serverAtt.commentByAreas)
               ? serverAtt.commentByAreas
               : [];
-            const serverAreaTexts = rawAreas
-              .filter(
-                (a: any) =>
-                  a &&
-                  typeof a.content === "string" &&
-                  (!a.type || String(a.type).toUpperCase() === "CONTENT")
+            const rawContentAreas = rawAreas.filter(
+              (a: any) =>
+                isPlainJsonObject(a) &&
+                (!a.type || String(a.type).toUpperCase() === "CONTENT")
+            );
+            const hasMalformedContentArea = rawContentAreas.some(
+              (a: any) =>
+                Object.prototype.hasOwnProperty.call(a, "content") &&
+                a.content !== undefined &&
+                typeof a.content !== "string"
+            );
+            if (hasMalformedContentArea) {
+              return { status: "MISMATCH" as const };
+            }
+            const serverAreaTexts = rawContentAreas
+              .map((a: any) =>
+                typeof a.content === "string"
+                  ? decodeHtmlEntitiesAndNormalizeComment(a.content)
+                  : ""
               )
-              .map((a: any) => decodeHtmlEntitiesAndNormalizeComment(a.content))
               .filter(Boolean);
             const directServerText =
               typeof serverAtt.comment === "string"
                 ? decodeHtmlEntitiesAndNormalizeComment(serverAtt.comment)
                 : "";
-            const combinedServerText = serverAreaTexts.join(" ").replace(/\s+/g, " ").trim();
-            const hasAnyServerText = Boolean(directServerText || combinedServerText);
+            const hasAnyServerText = Boolean(directServerText || serverAreaTexts.length > 0);
+            const directMatches =
+              !directServerText ||
+              directServerText === expectedPlainNorm ||
+              directServerText === expectedRawNorm;
+            const areasAllMatch =
+              serverAreaTexts.length === 0 ||
+              serverAreaTexts.every(
+                (t: string) => t === expectedPlainNorm || t === expectedRawNorm
+              );
+
+            const recCpDataForServer = safeParseCheckpointDataJson(rec.checkpointDataJson);
+            const recDesiredCompForServer = recCpDataForServer?.competencyScores ?? null;
+            if (recDesiredCompForServer) {
+              const rateErr = validateCheckpointRateAreasList(
+                rawAreas,
+                {
+                  classId,
+                  classCode,
+                  sessionId,
+                  slotNumber,
+                  studentId: rec.studentId,
+                  commentText: approvedText,
+                  isCheckpointModal: true,
+                  expectedCompetencyScores: recDesiredCompForServer,
+                },
+                { requireWhenEmpty: true }
+              );
+              if (rateErr) {
+                return { status: hasAnyServerText ? ("MISMATCH" as const) : ("EMPTY_LAG" as const) };
+              }
+            }
 
             const serverExactMatch =
               expectedPlainNorm.length > 0 &&
-              (directServerText === expectedPlainNorm ||
-                directServerText === expectedRawNorm ||
-                combinedServerText === expectedPlainNorm ||
-                combinedServerText === expectedRawNorm ||
-                serverAreaTexts.some(
-                  (t: string) => t === expectedPlainNorm || t === expectedRawNorm
-                ));
+              hasAnyServerText &&
+              directMatches &&
+              areasAllMatch;
 
             if (serverExactMatch) {
               return { status: "EXACT_MATCH" as const };

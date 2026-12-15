@@ -93,10 +93,25 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
       ? rows.length > 0 || session14Evals.length > 0
       : rows.length > 0;
 
+  const inactiveStudentIdSet = new Set(
+    (workflow.students || [])
+      .filter(
+        (s) =>
+          s &&
+          s.isActive !== undefined &&
+          s.isActive !== null &&
+          Number(s.isActive) === 0 &&
+          Boolean(s.studentId)
+      )
+      .map((s) => s.studentId)
+  );
+  const activeSession14EvalsCount = session14Evals.filter(
+    (ev) => Boolean(ev?.studentId) && !inactiveStudentIdSet.has(ev.studentId)
+  ).length;
   const isEvalOnlySession14 =
     selectedSessionNumber === 14 &&
     rows.length === 0 &&
-    session14Evals.length > 0;
+    activeSession14EvalsCount > 0;
   const hasSelectedForStep3 =
     effectiveSelectedStudentIds.length > 0 || isEvalOnlySession14;
 

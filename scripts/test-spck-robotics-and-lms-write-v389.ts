@@ -1881,7 +1881,8 @@ async function main() {
           return;
         }
         if (op === "CreateStudentLetters" || op === "UpdateStudentLetters") {
-          const rec = { id: "ltr_adv_1", status: "DRAFT", ...vars.payload };
+          const prev = op === "UpdateStudentLetters" ? strictLettersDb.get("ADV_LETTER") || {} : {};
+          const rec = { id: "ltr_adv_1", status: "DRAFT", ...prev, ...vars.payload };
           strictLettersDb.set("ADV_LETTER", rec);
           res.end(
             JSON.stringify({
@@ -2145,7 +2146,8 @@ async function main() {
           return;
         }
         if (op === "CreateStudentLetters" || op === "UpdateStudentLetters") {
-          const rec = { id: "ltr_fb_1", status: "DRAFT", ...vars.payload };
+          const prev = op === "UpdateStudentLetters" ? fbLetters.get("FB_LTR") || {} : {};
+          const rec = { id: "ltr_fb_1", status: "DRAFT", ...prev, ...vars.payload };
           fbLetters.set("FB_LTR", rec);
           res.end(
             JSON.stringify({

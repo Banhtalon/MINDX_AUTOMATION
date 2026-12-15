@@ -213,18 +213,6 @@ export async function POST(req: Request) {
       screenshots: string[];
       attachments: string[];
       reviewedFileHashes: Record<string, string>;
-      needsLegacySyncFromUpload: boolean;
-      legacySyncSnapshot?: {
-        localFolderPath: string;
-        isConfirmedByTeacher: number;
-        projectTitle: string;
-        thumbnailPath: string;
-        screenshotsJson: string;
-        attachmentsJson: string;
-        youtubeUrlsJson: string;
-        relatedLinksJson: string;
-        teacherComment: string;
-      };
     }> = [];
 
     for (const studentId of studentIds) {
@@ -233,6 +221,25 @@ export async function POST(req: Request) {
         skipped.push({ studentId, reason: "Học viên không tồn tại trong lớp." });
         continue;
       }
+      if (
+        student.isActive !== undefined &&
+        student.isActive !== null &&
+        Number(student.isActive) === 0
+      ) {
+        const inactiveMsg = `Học viên '${student.fullName || studentId}' (${studentId}) đã ngừng hoạt động (nghỉ học/chuyển lớp) — không thể duyệt tự động.`;
+        if (isolatePerStudent) {
+          skipped.push({ studentId, reason: inactiveMsg });
+          continue;
+        }
+        return NextResponse.json(
+          {
+            success: false,
+            error: inactiveMsg,
+            skipped: [{ studentId, reason: inactiveMsg }],
+          },
+          { status: 409 }
+        );
+      }
 
       const record = spckUploadRepo.findOne(classId, studentId);
       if (!record) {
@@ -240,7 +247,7 @@ export async function POST(req: Request) {
         continue;
       }
 
-      let sessionDraft = spckSessionRepo.peekOrBuildSessionDraftReadOnly(
+      const sessionDraft = spckSessionRepo.peekOrBuildSessionDraftReadOnly(
         classId,
         studentId,
         sessionNumber,
@@ -290,12 +297,23 @@ export async function POST(req: Request) {
         );
       }
 
+      const rawRevDraftVersion = rev.draftVersion;
+      const parsedRevDraftVersion =
+        typeof rawRevDraftVersion === "number"
+          ? rawRevDraftVersion
+          : typeof rawRevDraftVersion === "string" && rawRevDraftVersion.trim() !== ""
+          ? Number(rawRevDraftVersion)
+          : NaN;
       if (
-        rev.draftVersion !== undefined &&
-        rev.draftVersion !== null &&
-        Number(rev.draftVersion) !== Number(sessionDraft.draftVersion)
+        !Number.isFinite(parsedRevDraftVersion) ||
+        !Number.isInteger(parsedRevDraftVersion) ||
+        parsedRevDraftVersion < 1 ||
+        parsedRevDraftVersion !== Number(sessionDraft.draftVersion)
       ) {
-        const verConflictMsg = `[Stale Conflict] Phiên bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã thay đổi (UI=${rev.draftVersion}, DB=${sessionDraft.draftVersion}). Vui lòng tải lại trước khi duyệt.`;
+        const verConflictMsg =
+          rawRevDraftVersion === undefined || rawRevDraftVersion === null
+            ? `[Stale Conflict] Thiếu phiên bản nháp (draftVersion) Buổi ${sessionNumber} của học viên '${studentId}' (DB=${sessionDraft.draftVersion}). Vui lòng tải lại trước khi duyệt.`
+            : `[Stale Conflict] Phiên bản nháp Buổi ${sessionNumber} của học viên '${studentId}' đã thay đổi (UI=${String(rawRevDraftVersion)}, DB=${sessionDraft.draftVersion}). Vui lòng tải lại trước khi duyệt.`;
         if (isolatePerStudent) {
           skipped.push({ studentId, reason: verConflictMsg });
           continue;
@@ -422,49 +440,7 @@ export async function POST(req: Request) {
         );
       };
 
-      let isMatch = matchesTarget(sessionDraft);
-      let needsLegacySyncFromUpload = false;
-      let legacySyncSnapshot:
-        | {
-            localFolderPath: string;
-            isConfirmedByTeacher: number;
-            projectTitle: string;
-            thumbnailPath: string;
-            screenshotsJson: string;
-            attachmentsJson: string;
-            youtubeUrlsJson: string;
-            relatedLinksJson: string;
-            teacherComment: string;
-          }
-        | undefined;
-
-      if (!isMatch && rev.draftVersion === undefined && matchesTarget(record)) {
-        // Prepare legacy sync candidate in memory ONLY — NEVER write to SQLite until all validations succeed!
-        const legacyBaseTitle =
-          stripSpckSessionSuffix(record.projectTitle) || `SPCK ${student.fullName}`;
-        const legacyFormattedTitle = formatSpckSessionTitle(
-          legacyBaseTitle,
-          sessionNumber,
-          student.fullName
-        );
-        legacySyncSnapshot = {
-          localFolderPath: record.localFolderPath || "",
-          isConfirmedByTeacher: Number(record.isConfirmedByTeacher ?? 0),
-          projectTitle: legacyFormattedTitle,
-          thumbnailPath: record.thumbnailPath || "",
-          screenshotsJson: record.screenshotsJson || "[]",
-          attachmentsJson: record.attachmentsJson || "[]",
-          youtubeUrlsJson: record.youtubeUrlsJson || "[]",
-          relatedLinksJson: record.relatedLinksJson || "[]",
-          teacherComment: record.teacherComment || "",
-        };
-        sessionDraft = {
-          ...sessionDraft,
-          ...legacySyncSnapshot,
-        };
-        needsLegacySyncFromUpload = true;
-        isMatch = true;
-      }
+      const isMatch = matchesTarget(sessionDraft);
 
       if (!isMatch) {
         const mismatchMsg = `[Stale Conflict] Dữ liệu SPCK Buổi ${sessionNumber} của học viên '${studentId}' trong DB đã thay đổi so với bản hiển thị trên giao diện. Vui lòng tải lại trước khi duyệt.`;
@@ -756,8 +732,6 @@ export async function POST(req: Request) {
         screenshots,
         attachments,
         reviewedFileHashes,
-        needsLegacySyncFromUpload,
-        legacySyncSnapshot,
       });
     }
 
@@ -781,6 +755,19 @@ export async function POST(req: Request) {
             const liveStudent = studentRepo.findOne(item.studentId, classId);
             if (!liveStudent) {
               const cMsg = `[Stale Conflict] Học viên '${item.studentId}' không còn tồn tại trong lớp '${classId}'.`;
+              if (isolatePerStudent) {
+                skipped.push({ studentId: item.studentId, reason: cMsg });
+                continue;
+              }
+              conflictErr = cMsg;
+              throw new Error(TX_CONFLICT_SENTINEL);
+            }
+            if (
+              liveStudent.isActive !== undefined &&
+              liveStudent.isActive !== null &&
+              Number(liveStudent.isActive) === 0
+            ) {
+              const cMsg = `[Stale Conflict] Học viên '${liveStudent.fullName || item.studentId}' (${item.studentId}) đã ngừng hoạt động trong lớp '${classId}'.`;
               if (isolatePerStudent) {
                 skipped.push({ studentId: item.studentId, reason: cMsg });
                 continue;
@@ -822,87 +809,55 @@ export async function POST(req: Request) {
             }
 
             let effectiveExpectedVersion = item.expectedVersion;
-            if (item.needsLegacySyncFromUpload && item.legacySyncSnapshot) {
-              const liveUpload = spckUploadRepo.findOne(classId, item.studentId);
-              if (
-                !liveUpload ||
-                normalizeSpckFolderKey(liveUpload.localFolderPath) !== item.expectedFolderKey
-              ) {
-                const cMsg = `[Stale Conflict] Dữ liệu SPCK của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
-                if (isolatePerStudent) {
-                  skipped.push({ studentId: item.studentId, reason: cMsg });
-                  continue;
-                }
-                conflictErr = cMsg;
-                throw new Error(TX_CONFLICT_SENTINEL);
-              }
-              const synced = spckSessionRepo.saveSessionDraft({
-                classId,
-                studentId: item.studentId,
-                sessionNumber,
-                ...item.legacySyncSnapshot,
-              });
-              if (synced.conflict) {
-                const cMsg = `[Stale Conflict] Bản nháp của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
-                if (isolatePerStudent) {
-                  skipped.push({ studentId: item.studentId, reason: cMsg });
-                  continue;
-                }
-                conflictErr = cMsg;
-                throw new Error(TX_CONFLICT_SENTINEL);
-              }
-              effectiveExpectedVersion = synced.record.draftVersion;
-            } else {
-              const existingCur = spckSessionRepo.findOne(
-                classId,
-                item.studentId,
-                sessionNumber
-              );
-              const curDraft =
-                existingCur ||
-                spckSessionRepo.peekOrBuildSessionDraftReadOnly(
-                  classId,
-                  item.studentId,
-                  sessionNumber,
-                  item.studentFullName
-                );
-              if (
-                Number(curDraft.draftVersion) !== Number(effectiveExpectedVersion) ||
-                normalizeSpckFolderKey(curDraft.localFolderPath) !== item.expectedFolderKey
-              ) {
-                const cMsg = `[Stale Conflict] Bản nháp của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
-                if (isolatePerStudent) {
-                  skipped.push({ studentId: item.studentId, reason: cMsg });
-                  continue;
-                }
-                conflictErr = cMsg;
-                throw new Error(TX_CONFLICT_SENTINEL);
-              }
-              const persistedCur = spckSessionRepo.getOrInitSessionDraft(
+            const existingCur = spckSessionRepo.findOne(
+              classId,
+              item.studentId,
+              sessionNumber
+            );
+            const curDraft =
+              existingCur ||
+              spckSessionRepo.peekOrBuildSessionDraftReadOnly(
                 classId,
                 item.studentId,
                 sessionNumber,
                 item.studentFullName
               );
-              if (persistedCur.projectTitle !== item.formattedTitle) {
-                const updated = spckSessionRepo.saveSessionDraft({
-                  classId,
-                  studentId: item.studentId,
-                  sessionNumber,
-                  expectedVersion: effectiveExpectedVersion,
-                  projectTitle: item.formattedTitle,
-                });
-                if (updated.conflict) {
-                  const cMsg = `[Stale Conflict] Bản nháp của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
-                  if (isolatePerStudent) {
-                    skipped.push({ studentId: item.studentId, reason: cMsg });
-                    continue;
-                  }
-                  conflictErr = cMsg;
-                  throw new Error(TX_CONFLICT_SENTINEL);
-                }
-                effectiveExpectedVersion = updated.record.draftVersion;
+            if (
+              Number(curDraft.draftVersion) !== Number(effectiveExpectedVersion) ||
+              normalizeSpckFolderKey(curDraft.localFolderPath) !== item.expectedFolderKey
+            ) {
+              const cMsg = `[Stale Conflict] Bản nháp của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
+              if (isolatePerStudent) {
+                skipped.push({ studentId: item.studentId, reason: cMsg });
+                continue;
               }
+              conflictErr = cMsg;
+              throw new Error(TX_CONFLICT_SENTINEL);
+            }
+            const persistedCur = spckSessionRepo.getOrInitSessionDraft(
+              classId,
+              item.studentId,
+              sessionNumber,
+              item.studentFullName
+            );
+            if (persistedCur.projectTitle !== item.formattedTitle) {
+              const updated = spckSessionRepo.saveSessionDraft({
+                classId,
+                studentId: item.studentId,
+                sessionNumber,
+                expectedVersion: effectiveExpectedVersion,
+                projectTitle: item.formattedTitle,
+              });
+              if (updated.conflict) {
+                const cMsg = `[Stale Conflict] Bản nháp của học viên '${item.studentId}' đã thay đổi trong lúc duyệt.`;
+                if (isolatePerStudent) {
+                  skipped.push({ studentId: item.studentId, reason: cMsg });
+                  continue;
+                }
+                conflictErr = cMsg;
+                throw new Error(TX_CONFLICT_SENTINEL);
+              }
+              effectiveExpectedVersion = updated.record.draftVersion;
             }
 
             const appRes = spckSessionRepo.approveSessionDraft(

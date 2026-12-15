@@ -122,6 +122,229 @@ function parseJsonArraySafe<T>(raw?: string | null): T[] {
   }
 }
 
+/**
+ * [I10 v3.9.36] Strictly normalizes a file path, label, or URL basename to a full
+ * normalized filename INCLUDING its extension (NFC, collapsed spaces, lowercase).
+ * Never strips extensions or matches partial stem prefixes.
+ */
+export function normalizeModalFilenameForCompare(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const withoutQuery = trimmed.split(/[?#]/)[0] || trimmed;
+  let decoded = withoutQuery;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    decoded = withoutQuery;
+  }
+  const cleanNoTrailingSlash = decoded.replace(/[\\/]+$/, "");
+  const segments = cleanNoTrailingSlash.split(/[\\/]/).filter(Boolean);
+  const base = segments.length > 0 ? segments[segments.length - 1] : cleanNoTrailingSlash;
+  return base.normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+const MODAL_RESOURCE_IDENTITY_QUERY_KEYS = new Set([
+  "id",
+  "file",
+  "fileid",
+  "filename",
+  "name",
+  "key",
+  "path",
+  "object",
+  "src",
+  "url",
+]);
+
+function normalizeModalResourcePathname(pathname: string): string {
+  const clean =
+    pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname === "/" ? "" : pathname;
+  try {
+    return decodeURIComponent(clean);
+  } catch {
+    return clean;
+  }
+}
+
+function haveConflictingModalResourceQueryParams(a: URL, b: URL): boolean {
+  const keys = new Set<string>();
+  for (const k of a.searchParams.keys()) keys.add(k.toLowerCase());
+  for (const k of b.searchParams.keys()) keys.add(k.toLowerCase());
+  for (const key of keys) {
+    if (!MODAL_RESOURCE_IDENTITY_QUERY_KEYS.has(key)) continue;
+    const valsA = Array.from(a.searchParams.entries())
+      .filter(([k]) => k.toLowerCase() === key)
+      .map(([, v]) => v);
+    const valsB = Array.from(b.searchParams.entries())
+      .filter(([k]) => k.toLowerCase() === key)
+      .map(([, v]) => v);
+    if (valsA.length !== valsB.length || valsA.some((v, idx) => v !== valsB[idx])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * [I10 v3.9.36] Strictly compares an observed modal resource URL (attachment href/data-url,
+ * thumbnail src, screenshot src) against an expected uploaded/server URL.
+ * Preserves path case, verifies origin when both are absolute, rejects conflicting paths or
+ * identity query parameters, and handles relative `/path` vs absolute `https://host/path`.
+ */
+export function doModalResourceUrlsMatch(
+  actualRawUrl: string,
+  expectedRawUrl: string,
+  actualResolvedUrl = ""
+): boolean {
+  const expTrimmed = String(expectedRawUrl || "").trim();
+  if (!expTrimmed) return false;
+  const candidates = [
+    String(actualRawUrl || "").trim(),
+    String(actualResolvedUrl || "").trim(),
+  ].filter(Boolean);
+  if (candidates.length === 0) return false;
+
+  const expNorm = normalizeSpckUrlPreservingPathCase(expTrimmed);
+  let expParsed: URL | null = null;
+  try {
+    expParsed = new URL(expTrimmed);
+  } catch {
+    expParsed = null;
+  }
+  const expIsRelativePath = !expParsed && expTrimmed.startsWith("/");
+
+  for (const actTrimmed of candidates) {
+    const actNorm = normalizeSpckUrlPreservingPathCase(actTrimmed);
+    if (actNorm && expNorm && actNorm === expNorm) {
+      return true;
+    }
+
+    let actParsed: URL | null = null;
+    try {
+      actParsed = new URL(actTrimmed);
+    } catch {
+      actParsed = null;
+    }
+    const actIsRelativePath = !actParsed && actTrimmed.startsWith("/");
+
+    if (actParsed && expParsed) {
+      if (
+        actParsed.protocol.toLowerCase() === expParsed.protocol.toLowerCase() &&
+        actParsed.host.toLowerCase() === expParsed.host.toLowerCase() &&
+        normalizeModalResourcePathname(actParsed.pathname) ===
+          normalizeModalResourcePathname(expParsed.pathname) &&
+        !haveConflictingModalResourceQueryParams(actParsed, expParsed) &&
+        (actParsed.search === expParsed.search ||
+          normalizeModalResourcePathname(actParsed.pathname).length > 1)
+      ) {
+        return true;
+      }
+      continue;
+    }
+
+    if (actIsRelativePath && expParsed) {
+      try {
+        const resolvedAct = new URL(actTrimmed, expParsed.origin);
+        if (
+          normalizeModalResourcePathname(resolvedAct.pathname) ===
+            normalizeModalResourcePathname(expParsed.pathname) &&
+          !haveConflictingModalResourceQueryParams(resolvedAct, expParsed) &&
+          (resolvedAct.search === expParsed.search ||
+            normalizeModalResourcePathname(expParsed.pathname).length > 1)
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore malformed relative path
+      }
+      continue;
+    }
+
+    if (expIsRelativePath && actParsed) {
+      try {
+        const resolvedExp = new URL(expTrimmed, actParsed.origin);
+        if (
+          normalizeModalResourcePathname(actParsed.pathname) ===
+            normalizeModalResourcePathname(resolvedExp.pathname) &&
+          !haveConflictingModalResourceQueryParams(actParsed, resolvedExp) &&
+          (actParsed.search === resolvedExp.search ||
+            normalizeModalResourcePathname(actParsed.pathname).length > 1)
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore malformed relative path
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * [I10 v3.9.36] Strictly matches a DOM attachment card/anchor against an expected local file
+ * and optional expected uploaded/server resource URL:
+ * - Never matches via `localStem + "."` (extension mismatch like `.zip` vs `.pdf`) or
+ *   `localStem + "-"` (stale-version like `new_report-old.pdf` vs `new_report.pdf`).
+ * - When an expected uploaded URL is known, NEVER accepts a DOM item whose `href`/`data-url`
+ *   points to a conflicting file (like `old.pdf`) even if the visible label matches.
+ */
+export function doesDomAttachmentMatchExpected(
+  domAtt: { label: string; url: string; resolvedUrl?: string },
+  expected: { localPath: string; expectedUploadedUrl?: string; serverAttachmentUrl?: string }
+): boolean {
+  const expectedLocalName = normalizeModalFilenameForCompare(path.basename(expected.localPath));
+  if (!expectedLocalName) return false;
+
+  const domLabelRaw = String(domAtt.label || "").trim();
+  const domUrlRaw = String(domAtt.url || "").trim();
+  const domResolvedUrlRaw = String(domAtt.resolvedUrl || "").trim();
+  const domLabelNorm = domLabelRaw ? normalizeModalFilenameForCompare(domLabelRaw) : "";
+  const domUrlBase = domUrlRaw ? normalizeModalFilenameForCompare(domUrlRaw) : "";
+
+  const expectedUrls = Array.from(
+    new Set(
+      [
+        String(expected.expectedUploadedUrl || "").trim(),
+        String(expected.serverAttachmentUrl || "").trim(),
+      ].filter(Boolean)
+    )
+  );
+  const primaryExpectedUrl = expectedUrls[0] || "";
+  const expectedUrlBases = expectedUrls
+    .map((u) => normalizeModalFilenameForCompare(u))
+    .filter(Boolean);
+
+  if (primaryExpectedUrl) {
+    if (domUrlRaw || domResolvedUrlRaw) {
+      if (!doModalResourceUrlsMatch(domUrlRaw, primaryExpectedUrl, domResolvedUrlRaw)) {
+        return false;
+      }
+      if (!domLabelRaw) {
+        return true;
+      }
+      return (
+        domLabelNorm === expectedLocalName ||
+        expectedUrlBases.includes(domLabelNorm) ||
+        doModalResourceUrlsMatch(domLabelRaw, primaryExpectedUrl)
+      );
+    }
+    return Boolean(
+      domLabelNorm &&
+        (domLabelNorm === expectedLocalName || expectedUrlBases.includes(domLabelNorm))
+    );
+  }
+
+  if (!domLabelNorm && !domUrlBase) return false;
+  if (domUrlRaw && domUrlBase !== expectedLocalName) {
+    return false;
+  }
+  if (domLabelRaw && domLabelNorm !== expectedLocalName) {
+    return false;
+  }
+  return true;
+}
+
 function normalizeUrlQueryClassToken(rawValue: string | null): string {
   if (!rawValue) return "";
   let cleaned = String(rawValue).trim();
@@ -3959,6 +4182,9 @@ export class SpckUploader {
           `[Identity Guard] Modal SPCK đang mở là của '${modalHeader}', không khớp với học viên '${fullName}'. Đã hủy thao tác.`
         );
       }
+      const initialModalHeaderMatchedStudent = Boolean(
+        modalHeader && normText(modalHeader) && normText(modalHeader).includes(normTarget)
+      );
 
       // Guard against foreign/duplicate SPCK card 02
       const hasCard02 =
@@ -4343,6 +4569,8 @@ export class SpckUploader {
       const replaceThumbBtn = modal.locator('button:has-text("Thay ảnh")').first();
       const hasExistingThumbnailBtn = await replaceThumbBtn.isVisible().catch(() => false);
 
+      let expectedModalThumbUrl = "";
+
       if (effectiveThumbPath) {
         const safeThumb = assertPathAllowed(effectiveThumbPath);
         const thumbInput = modal
@@ -4378,10 +4606,16 @@ export class SpckUploader {
 
         if (!isSameThumbAlreadyLoaded) {
           await uploadToDropzoneAndWait(thumbInput, safeThumb, "Ảnh Thumbnail");
+          expectedModalThumbUrl =
+            freshlyUploadedUrlByLocalPath.get(path.resolve(safeThumb)) || "";
         } else {
           const thumbDigest = computeSafeFileByteDigest(safeThumb);
-          if (firstImgInfo.src && thumbDigest) {
-            freshlyUploadedResourceUrlDigests.set(firstImgInfo.src.trim(), thumbDigest);
+          expectedModalThumbUrl = firstImgInfo.src.trim();
+          if (expectedModalThumbUrl) {
+            freshlyUploadedUrlByLocalPath.set(path.resolve(safeThumb), expectedModalThumbUrl);
+          }
+          if (expectedModalThumbUrl && thumbDigest) {
+            freshlyUploadedResourceUrlDigests.set(expectedModalThumbUrl, thumbDigest);
           }
         }
       }
@@ -5663,6 +5897,8 @@ export class SpckUploader {
       let matchedReqIsUpsertOp = false;
       let matchedReqUpdateWorkId = "";
       let matchedReqClassId = "";
+      let matchedReqStudentId = "";
+      let matchedReqSessionId = "";
       let matchedReqWasJsonGraphql = false;
 
       // [A01 + A02 v3.9.32] FINAL synchronous Stop Bot & Pinned-Approval interlocks right BEFORE
@@ -5839,6 +6075,8 @@ export class SpckUploader {
               matchedReqUpdateWorkId =
                 isUpdateOp || isUpsertOp ? String(outerPayload?.id || "").trim() : "";
               matchedReqClassId = reqClassId;
+              matchedReqStudentId = reqStudentId;
+              matchedReqSessionId = reqSessionId;
               matchedReqWasJsonGraphql = true;
               return true;
             }
@@ -6005,6 +6243,15 @@ export class SpckUploader {
           if (expectedIsHex24StudentId && respStudentId !== expectedRecordStudentId) {
             ownershipMismatches.push(
               `studentId phản hồi='${respStudentId}' != mục tiêu '${expectedRecordStudentId}'`
+            );
+          } else if (
+            !expectedIsHex24StudentId &&
+            matchedReqStudentId &&
+            respStudentId !== matchedReqStudentId &&
+            respStudentId !== expectedRecordStudentId
+          ) {
+            ownershipMismatches.push(
+              `studentId phản hồi='${respStudentId}' != học viên gửi lên '${matchedReqStudentId}'`
             );
           } else if (
             !expectedIsHex24StudentId &&
@@ -6188,6 +6435,106 @@ export class SpckUploader {
         throw missingClassErr;
       }
 
+      // [I10 v3.9.36] Fail-closed on omitted/empty `savedWork.studentId` when the GraphQL
+      // mutation targets a known LMS student or carries ownership metadata (while preserving
+      // legacy non-hex unit fixtures that omit all ownership fields).
+      const respStudentIdForGuard = String(savedWork?.studentId ?? "").trim();
+      const hasExplicitStudentIdKey = Object.prototype.hasOwnProperty.call(savedWork, "studentId");
+      const hasOtherRespIdentityBesidesStudent = Boolean(
+        respClassIdForGuard ||
+          String(savedWork?.classSessionId || "").trim() ||
+          (savedWork?.classSessionNumber !== undefined &&
+            savedWork?.classSessionNumber !== null &&
+            String(savedWork?.classSessionNumber).trim() !== "")
+      );
+      const requiresNonEmptyRespStudentId =
+        matchedReqWasJsonGraphql &&
+        (expectedIsHex24StudentId ||
+          Boolean(expectedKnownLmsClassId) ||
+          /^[a-f0-9]{24}$/i.test(matchedReqStudentId) ||
+          Boolean(params.deferReceiptVerificationToCaller) ||
+          hasExplicitStudentIdKey ||
+          hasOtherRespIdentityBesidesStudent);
+      if (requiresNonEmptyRespStudentId && !respStudentIdForGuard) {
+        const expectedStudentLabel = expectedRecordStudentId || matchedReqStudentId || fullName;
+        const missingStudentMsg = `[Pending Verification - Missing Modal Student ID] Phản hồi ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(trống)"}) thiếu hoặc rỗng mã học viên (studentId trống; mong đợi '${expectedStudentLabel}'). Đã giữ nguyên biên nhận UNVERIFIED và từ chối đánh dấu VERIFIED.`;
+        if (isValidSpckSessionSlot(targetSessionNumber)) {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            missingStudentMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[Playwright Modal Write Receipt] ${missingStudentMsg}`,
+          });
+        }
+        const missingStudentErr: any = new Error(missingStudentMsg);
+        missingStudentErr.markPendingVerification = true;
+        if (savedWorkId) missingStudentErr.savedWorkId = savedWorkId;
+        throw missingStudentErr;
+      }
+
+      // [I10 v3.9.36] Fail-closed when BOTH `savedWork.classSessionId` AND `savedWork.classSessionNumber`
+      // are omitted/empty on a GraphQL mutation response carrying identity expectations.
+      const respSessionIdForGuard = String(savedWork?.classSessionId ?? "").trim();
+      const respSessionNumRawForGuard = savedWork?.classSessionNumber;
+      const hasValidRespSessionNumForGuard =
+        respSessionNumRawForGuard !== undefined &&
+        respSessionNumRawForGuard !== null &&
+        String(respSessionNumRawForGuard).trim() !== "" &&
+        Number.isFinite(Number(respSessionNumRawForGuard)) &&
+        Number(respSessionNumRawForGuard) === targetSessionNumber;
+      const hasValidRespSessionProof =
+        Boolean(respSessionIdForGuard) || hasValidRespSessionNumForGuard;
+      const hasExplicitSessionKey =
+        Object.prototype.hasOwnProperty.call(savedWork, "classSessionId") ||
+        Object.prototype.hasOwnProperty.call(savedWork, "classSessionNumber");
+      const hasOtherRespIdentityBesidesSession = Boolean(
+        respClassIdForGuard || respStudentIdForGuard
+      );
+      const requiresNonEmptyRespSession =
+        matchedReqWasJsonGraphql &&
+        (Boolean(expectedKnownSlotIdForTarget) ||
+          Boolean(expectedKnownLmsClassId) ||
+          /^[a-f0-9]{24}$/i.test(matchedReqSessionId) ||
+          Boolean(params.deferReceiptVerificationToCaller) ||
+          hasExplicitSessionKey ||
+          hasOtherRespIdentityBesidesSession);
+      if (requiresNonEmptyRespSession && !hasValidRespSessionProof) {
+        const expectedSessionLabel = expectedKnownSlotIdForTarget
+          ? `slot='${expectedKnownSlotIdForTarget}' / Buổi ${targetSessionNumber}`
+          : `Buổi ${targetSessionNumber}`;
+        const missingSessionMsg = `[Pending Verification - Missing Modal Session Identity] Phản hồi ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(trống)"}) thiếu cả mã slot (classSessionId) lẫn số buổi (classSessionNumber) (mong đợi ${expectedSessionLabel}). Đã giữ nguyên biên nhận UNVERIFIED và từ chối đánh dấu VERIFIED.`;
+        if (isValidSpckSessionSlot(targetSessionNumber)) {
+          spckLmsReceiptRepo.updateErrorReason(
+            normalizedClassId,
+            record.studentId,
+            targetSessionNumber,
+            missingSessionMsg
+          );
+          jobLogRepo.add({
+            jobId: `SPCK_${normalizedClassId}`,
+            jobType: "UPLOAD_SPCK",
+            classId: normalizedClassId,
+            sessionId: `SESSION_${targetSessionNumber}`,
+            studentId: record.studentId,
+            level: "WARN",
+            message: `[Playwright Modal Write Receipt] ${missingSessionMsg}`,
+          });
+        }
+        const missingSessionErr: any = new Error(missingSessionMsg);
+        missingSessionErr.markPendingVerification = true;
+        if (savedWorkId) missingSessionErr.savedWorkId = savedWorkId;
+        throw missingSessionErr;
+      }
+
       // [F07 v3.9.33] Reject soft-deleted StudentWork returned by modal save response!
       if (isLmsStudentWorkDeleted(savedWork)) {
         const deletedWorkMsg = `[Pending Verification - Deleted Modal Work] Phản hồi ${modalReceiptOp} SPCK Buổi ${targetSessionNumber} cho '${fullName}' (lmsWorkId=${savedWorkId || "(trống)"}) trả về bản ghi đã bị đánh dấu xóa (isDeleted=${String(savedWork.isDeleted)}). Đã từ chối chốt VERIFIED và giữ nguyên biên nhận UNVERIFIED.`;
@@ -6302,6 +6649,8 @@ export class SpckUploader {
           return false;
         });
 
+      const serverVerifiedFileUrlByLocalPath = new Map<string, string>();
+
       const verifyReturnedFileListMatch = (
         serverItems: any[],
         localPaths: string[],
@@ -6309,64 +6658,51 @@ export class SpckUploader {
       ) => {
         const remainingPool = [...serverItems];
         for (const localPath of localPaths) {
-          const localBase = path.basename(localPath).toLowerCase();
           const localStem = path.parse(localPath).name.toLowerCase();
-          const collapsedLocalBase = localBase.replace(/\s+/g, " ");
-          const collapsedLocalStem = localStem.replace(/\s+/g, " ");
+          const normalizedLocalBase = normalizeModalFilenameForCompare(path.basename(localPath));
           const localDigest = computeSafeFileByteDigest(localPath);
-          const expectedUploadedLink = (
+          const expectedUploadedLinkRaw = (
             freshlyUploadedUrlByLocalPath.get(path.resolve(localPath)) || ""
-          ).toLowerCase();
-          const expectedUploadedBase = expectedUploadedLink
-            ? path.basename(expectedUploadedLink)
+          ).trim();
+          const expectedUploadedBase = expectedUploadedLinkRaw
+            ? normalizeModalFilenameForCompare(expectedUploadedLinkRaw)
             : "";
           const candidateServerItems = remainingPool.filter((item: any) => {
-            const rawName = String(
-              typeof item === "string"
-                ? item
-                : item?.name || item?.fileName || item?.url || item?.src || ""
-            ).toLowerCase();
-            const decodedRawName = (() => {
-              try {
-                return decodeURIComponent(rawName);
-              } catch {
-                return rawName;
+            const itemUrlRaw = String(
+              typeof item === "string" ? item : item?.url || item?.src || ""
+            ).trim();
+            const itemLabelRaw =
+              typeof item === "object" && item !== null
+                ? String(item?.name || item?.fileName || "").trim()
+                : "";
+            // [I10 v3.9.36] When we know the exact uploaded URL and the API item has a URL,
+            // NEVER accept an item whose URL points to a different/stale file!
+            if (expectedUploadedLinkRaw && itemUrlRaw) {
+              if (!doModalResourceUrlsMatch(itemUrlRaw, expectedUploadedLinkRaw)) {
+                return false;
               }
-            })();
-            const parsedBase = path.basename(decodedRawName);
-            const collapsedParsedBase = parsedBase.replace(/\s+/g, " ");
+              if (!itemLabelRaw) return true;
+              const normItemLabel = normalizeModalFilenameForCompare(itemLabelRaw);
+              return (
+                normItemLabel === normalizedLocalBase ||
+                (Boolean(expectedUploadedBase) && normItemLabel === expectedUploadedBase) ||
+                doModalResourceUrlsMatch(itemLabelRaw, expectedUploadedLinkRaw)
+              );
+            }
+            const primaryToken = itemLabelRaw || itemUrlRaw;
+            const normParsedBase = normalizeModalFilenameForCompare(primaryToken);
             return (
-              (expectedUploadedLink &&
-                (rawName.includes(expectedUploadedLink) ||
-                  parsedBase === expectedUploadedBase)) ||
-              parsedBase === localBase ||
-              collapsedParsedBase === collapsedLocalBase ||
-              decodedRawName.includes(localBase) ||
-              (localStem.length >= 1 &&
-                (parsedBase.startsWith(`${localStem}-`) ||
-                  parsedBase.startsWith(`${localStem}.`) ||
-                  collapsedParsedBase.startsWith(`${collapsedLocalStem}-`) ||
-                  collapsedParsedBase.startsWith(`${collapsedLocalStem}.`)))
+              normParsedBase === normalizedLocalBase ||
+              (Boolean(expectedUploadedBase) && normParsedBase === expectedUploadedBase)
             );
           });
-          const exactFreshServerItem = expectedUploadedLink
+          const exactFreshServerItem = expectedUploadedLinkRaw
             ? candidateServerItems.find((item: any) => {
-                const rawName = String(
-                  typeof item === "string"
-                    ? item
-                    : item?.name || item?.fileName || item?.url || item?.src || ""
-                ).toLowerCase();
-                const decodedRawName = (() => {
-                  try {
-                    return decodeURIComponent(rawName);
-                  } catch {
-                    return rawName;
-                  }
-                })();
-                const parsedBase = path.basename(decodedRawName);
-                return (
-                  rawName.includes(expectedUploadedLink) ||
-                  parsedBase === expectedUploadedBase
+                const itemUrlRaw = String(
+                  typeof item === "string" ? item : item?.url || item?.src || ""
+                ).trim();
+                return Boolean(
+                  itemUrlRaw && doModalResourceUrlsMatch(itemUrlRaw, expectedUploadedLinkRaw)
                 );
               })
             : undefined;
@@ -6392,6 +6728,14 @@ export class SpckUploader {
           const matchedPoolIdx = remainingPool.indexOf(matchedServerItem);
           if (matchedPoolIdx >= 0) {
             remainingPool.splice(matchedPoolIdx, 1);
+          }
+          const matchedServerItemUrl = String(
+            typeof matchedServerItem === "string"
+              ? matchedServerItem
+              : matchedServerItem?.url || matchedServerItem?.src || ""
+          ).trim();
+          if (matchedServerItemUrl) {
+            serverVerifiedFileUrlByLocalPath.set(path.resolve(localPath), matchedServerItemUrl);
           }
           const effectiveServerDigest = extractServerItemByteDigest(
             matchedServerItem,
@@ -6454,6 +6798,29 @@ export class SpckUploader {
           );
         }
         if (effectiveThumbPath) {
+          const serverThumbUrl = String(
+            typeof savedWork.latestData.thumbnail === "string"
+              ? savedWork.latestData.thumbnail
+              : savedWork.latestData.thumbnail?.url || savedWork.latestData.thumbnail?.src || ""
+          ).trim();
+          if (
+            expectedModalThumbUrl &&
+            serverThumbUrl &&
+            !doModalResourceUrlsMatch(serverThumbUrl, expectedModalThumbUrl)
+          ) {
+            const errMsg = `[Read-after-Write] URL Ảnh Thumbnail từ API sau lưu ('${serverThumbUrl}') không khớp ảnh vừa tải lên ('${expectedModalThumbUrl}').`;
+            spckUploadRepo.recordSessionFailure(
+              normalizedClassId,
+              record.studentId,
+              targetSessionNumber,
+              expectedHash,
+              errMsg
+            );
+            throw new Error(errMsg);
+          }
+          if (!expectedModalThumbUrl && serverThumbUrl) {
+            expectedModalThumbUrl = serverThumbUrl;
+          }
           const localThumbDigest = computeSafeFileByteDigest(effectiveThumbPath);
           const serverThumbDigest = extractServerItemByteDigest(
             savedWork.latestData.thumbnail
@@ -6740,11 +7107,14 @@ export class SpckUploader {
 
       await page.waitForTimeout(800);
 
-      // [G06 v3.9.34 + H11 v3.9.35] Independent DOM Read-after-Write verification on both still-open
-      // and reopened modals: verifies actual DOM related links (count, case-preserving URL, exact approved
-      // name), DOM YouTube links, ALL supported DOM attachment containers/cards (deduplicated by DOM node,
-      // verifying both count AND file identity/label/URL), and DOM screenshot containers/tiles.
-      const verifyPostSaveModalDomContent = async (contextLabel: string) => {
+      // [G06 v3.9.34 + H11 v3.9.35 + I10 v3.9.36] Independent DOM Read-after-Write verification on
+      // both still-open and reopened modals: verifies student identity header, `#modal-thumb` /
+      // thumbnail image, DOM related links (count, case-preserving URL, exact approved name), DOM
+      // YouTube links, ALL supported DOM attachment containers/cards (count + strict full filename
+      // & extension + URL match), and DOM screenshot containers/tiles (count + URL/filename identity).
+      const verifyPostSaveModalDomContent = async (
+        contextLabel: string
+      ): Promise<{ isRealDom: boolean; fingerprint: string }> => {
         const throwPendingDomMismatch = (detail: string): never => {
           const domErr: any = new Error(
             `[Pending Verification - Read-after-Write Modal DOM Mismatch] ${contextLabel} cho '${fullName}': ${detail} Đã giữ nguyên biên nhận UNVERIFIED.`
@@ -6757,6 +7127,64 @@ export class SpckUploader {
         let evalThrew = false;
         const domSnap = await modal
           .evaluate((modalEl) => {
+            const headerEl =
+              modalEl.querySelector("h3, h2, .MuiTypography-h6") ||
+              modalEl.querySelector(".MuiDialogTitle-root");
+            const modalHeaderText = (headerEl?.textContent || "").replace(/\s+/g, " ").trim();
+
+            const thumbInputEl = modalEl.querySelector(
+              'input[type="file"][accept*="image"]:not([multiple])'
+            );
+            let thayAnhBtnEl: Element | null = null;
+            for (const b of Array.from(modalEl.querySelectorAll("button"))) {
+              if (/^thay ảnh$/i.test((b.textContent || "").replace(/\s+/g, " ").trim())) {
+                thayAnhBtnEl = b;
+                break;
+              }
+            }
+            let thumbImgEl = modalEl.querySelector(
+              "img#modal-thumb, #thumb-box img"
+            ) as HTMLImageElement | null;
+            if (!thumbImgEl && (thumbInputEl || thayAnhBtnEl)) {
+              let cur: HTMLElement | null = (thumbInputEl || thayAnhBtnEl)?.parentElement || null;
+              for (let depth = 0; depth < 4 && cur && cur !== modalEl; depth++) {
+                if (
+                  cur.querySelector(
+                    "#gallery-list, .row-screenshots, #att-list, .row-attachments"
+                  )
+                ) {
+                  break;
+                }
+                const candidateImg = cur.querySelector(
+                  "img[src]:not(.MuiDialogTitle-root img):not(h2 img):not(h3 img):not(.shot-tile img):not(.lms-file-card img):not(.att-tile img)"
+                ) as HTMLImageElement | null;
+                if (candidateImg) {
+                  thumbImgEl = candidateImg;
+                  break;
+                }
+                cur = cur.parentElement;
+              }
+            }
+            if (!thumbImgEl) {
+              const fallbackImgs = Array.from(
+                modalEl.querySelectorAll("img[src]")
+              ) as HTMLImageElement[];
+              thumbImgEl =
+                fallbackImgs.find(
+                  (img) =>
+                    !img.closest(
+                      ".MuiDialogTitle-root, h2, h3, #gallery-list, .row-screenshots, .shot-tile, #att-list, .row-attachments, .lms-file-card, .att-tile, #yt-list, #rel-list"
+                    )
+                ) || null;
+            }
+            const hasThumbSection = Boolean(
+              thumbImgEl || thumbInputEl || thayAnhBtnEl || modalEl.querySelector("#thumb-box")
+            );
+            const domThumbRawSrc = thumbImgEl
+              ? String(thumbImgEl.getAttribute("src") || "").trim()
+              : "";
+            const domThumbResolvedSrc = thumbImgEl ? String(thumbImgEl.src || "").trim() : "";
+
             const relListEl = modalEl.querySelector("#rel-list");
             const hasRelSection = Boolean(
               relListEl ||
@@ -6856,7 +7284,7 @@ export class SpckUploader {
                 }
               }
             }
-            const domAttachments: Array<{ label: string; url: string }> = [];
+            const domAttachments: Array<{ label: string; url: string; resolvedUrl: string }> = [];
             for (const node of attNodeSet) {
               const anchorEl =
                 node.tagName.toLowerCase() === "a"
@@ -6868,6 +7296,7 @@ export class SpckUploader {
                   anchorEl?.href ||
                   ""
               ).trim();
+              const resolvedUrl = String(anchorEl?.href || "").trim();
               const captionEl = node.querySelector(
                 ".MuiTypography-caption, [data-filename], .file-name"
               );
@@ -6881,7 +7310,7 @@ export class SpckUploader {
               )
                 .replace(/[✕×]\s*$/g, "")
                 .trim();
-              domAttachments.push({ label: rawLabel, url: rawUrl });
+              domAttachments.push({ label: rawLabel, url: rawUrl, resolvedUrl });
             }
             const hasAttSection = attContainerEls.length > 0 || domAttachments.length > 0;
 
@@ -6899,13 +7328,18 @@ export class SpckUploader {
                 shotImgSet.add(tileImg);
               }
             }
-            const domScreenshotSrcs = Array.from(shotImgSet).map((img) =>
-              String(img.getAttribute("src") || "").trim()
-            );
-            const hasGallerySection = galleryContainerEls.length > 0 || domScreenshotSrcs.length > 0;
+            const domScreenshots = Array.from(shotImgSet).map((img) => ({
+              rawSrc: String(img.getAttribute("src") || "").trim(),
+              resolvedSrc: String((img as HTMLImageElement).src || "").trim(),
+            }));
+            const hasGallerySection = galleryContainerEls.length > 0 || domScreenshots.length > 0;
 
             return {
               __mindxPostSaveDomSnap: true,
+              modalHeader: modalHeaderText,
+              hasThumbSection,
+              thumbRawSrc: domThumbRawSrc,
+              thumbResolvedSrc: domThumbResolvedSrc,
               hasRelSection: hasRelSection || domRelatedLinks.length > 0,
               relatedLinks: domRelatedLinks,
               hasYtSection: hasYtSection || domYoutubeUrls.length > 0,
@@ -6914,8 +7348,8 @@ export class SpckUploader {
               attachmentCount: hasAttSection ? domAttachments.length : null,
               attachments: domAttachments,
               hasGalleryList: hasGallerySection,
-              screenshotCount: hasGallerySection ? domScreenshotSrcs.length : null,
-              screenshotSrcs: domScreenshotSrcs,
+              screenshotCount: hasGallerySection ? domScreenshots.length : null,
+              screenshots: domScreenshots,
             };
           })
           .catch(() => {
@@ -6937,21 +7371,55 @@ export class SpckUploader {
               "Không thể đối chiếu danh sách link YouTube trên giao diện Modal sau khi lưu."
             );
           }
-          return;
+          return { isRealDom: false, fingerprint: "" };
         }
 
         const snap = domSnap as {
+          modalHeader: string;
+          hasThumbSection: boolean;
+          thumbRawSrc: string;
+          thumbResolvedSrc: string;
           hasRelSection: boolean;
           relatedLinks: Array<{ name: string; url: string }>;
           hasYtSection: boolean;
           youtubeUrls: string[];
           hasAttList: boolean;
           attachmentCount: number | null;
-          attachments: Array<{ label: string; url: string }>;
+          attachments: Array<{ label: string; url: string; resolvedUrl: string }>;
           hasGalleryList: boolean;
           screenshotCount: number | null;
-          screenshotSrcs: string[];
+          screenshots: Array<{ rawSrc: string; resolvedSrc: string }>;
         };
+
+        // (0) [I10 v3.9.36] DOM Student Identity verification on post-save / reopened modal
+        const postSaveHeader = String(snap.modalHeader || "").trim();
+        const normPostSaveHeader = normText(postSaveHeader);
+        if (postSaveHeader && normPostSaveHeader) {
+          if (!normPostSaveHeader.includes(normTarget)) {
+            throwPendingDomMismatch(
+              `Tiêu đề học viên trên DOM Modal sau lưu ('${postSaveHeader}') không khớp học viên mục tiêu '${fullName}'.`
+            );
+          }
+          const conflictingPeer = studentsInClass.find((s) => {
+            if (s.studentId === record.studentId) return false;
+            const normOther = normText(s.fullName);
+            return (
+              Boolean(normOther) &&
+              normOther !== normTarget &&
+              !normTarget.includes(normOther) &&
+              normPostSaveHeader.includes(normOther)
+            );
+          });
+          if (conflictingPeer) {
+            throwPendingDomMismatch(
+              `Tiêu đề học viên trên DOM Modal sau lưu ('${postSaveHeader}') chứa tên học viên khác ('${conflictingPeer.fullName}').`
+            );
+          }
+        } else if (initialModalHeaderMatchedStudent) {
+          throwPendingDomMismatch(
+            `Không còn quan sát thấy tên học viên '${fullName}' trên tiêu đề Modal sau lưu để xác nhận đúng chủ sở hữu.`
+          );
+        }
 
         // (1) DOM Related Links bidirectional check (count + case-preserving URL + exact approved label)
         if (snap.hasRelSection || relatedLinks.length > 0 || snap.relatedLinks.length > 0) {
@@ -7021,7 +7489,7 @@ export class SpckUploader {
           }
         }
 
-        // (3) [H11a + H11b v3.9.35] DOM Attachment count + identity check across ALL supported containers
+        // (3) [H11a + H11b v3.9.35 + I10 v3.9.36] DOM Attachment count + strict identity/URL check
         if (snap.hasAttList || expectedModalAttachmentFiles.length > 0 || snap.attachments.length > 0) {
           const actualAtts = Array.isArray(snap.attachments) ? snap.attachments : [];
           if (actualAtts.length !== expectedModalAttachmentFiles.length) {
@@ -7035,58 +7503,26 @@ export class SpckUploader {
           if (expectedModalAttachmentFiles.length > 0) {
             const remainingDomAtts = [...actualAtts];
             for (const localAttPath of expectedModalAttachmentFiles) {
-              const localBase = path.basename(localAttPath).toLowerCase();
-              const localStem = path.parse(localAttPath).name.toLowerCase();
-              const collapsedLocalBase = localBase.replace(/\s+/g, " ");
-              const collapsedLocalStem = localStem.replace(/\s+/g, " ");
+              const resolvedLocalAtt = path.resolve(localAttPath);
               const expectedUploadedUrl = (
-                freshlyUploadedUrlByLocalPath.get(path.resolve(localAttPath)) || ""
-              ).toLowerCase();
-              const expectedUploadedBase = expectedUploadedUrl
-                ? path.basename(expectedUploadedUrl.split(/[?#]/)[0] || expectedUploadedUrl)
-                : "";
-              const matchIdx = remainingDomAtts.findIndex((domAtt) => {
-                const labelLower = String(domAtt.label || "").trim().toLowerCase();
-                const urlLower = String(domAtt.url || "").trim().toLowerCase();
-                const decodedUrl = (() => {
-                  try {
-                    return decodeURIComponent(urlLower);
-                  } catch {
-                    return urlLower;
-                  }
-                })();
-                const urlBase = decodedUrl
-                  ? path.basename(decodedUrl.split(/[?#]/)[0] || decodedUrl)
-                  : "";
-                const collapsedLabel = labelLower.replace(/\s+/g, " ");
-                const collapsedUrlBase = urlBase.replace(/\s+/g, " ");
-                return (
-                  (Boolean(expectedUploadedUrl) &&
-                    (urlLower.includes(expectedUploadedUrl) ||
-                      (Boolean(expectedUploadedBase) && urlBase === expectedUploadedBase))) ||
-                  labelLower === localBase ||
-                  collapsedLabel === collapsedLocalBase ||
-                  labelLower.includes(localBase) ||
-                  urlBase === localBase ||
-                  collapsedUrlBase === collapsedLocalBase ||
-                  decodedUrl.includes(localBase) ||
-                  (localStem.length >= 1 &&
-                    (labelLower.startsWith(`${localStem}.`) ||
-                      labelLower.startsWith(`${localStem}-`) ||
-                      collapsedLabel.startsWith(`${collapsedLocalStem}.`) ||
-                      collapsedLabel.startsWith(`${collapsedLocalStem}-`) ||
-                      urlBase.startsWith(`${localStem}.`) ||
-                      urlBase.startsWith(`${localStem}-`) ||
-                      collapsedUrlBase.startsWith(`${collapsedLocalStem}.`) ||
-                      collapsedUrlBase.startsWith(`${collapsedLocalStem}-`)))
-                );
-              });
+                freshlyUploadedUrlByLocalPath.get(resolvedLocalAtt) || ""
+              ).trim();
+              const serverAttachmentUrl = (
+                serverVerifiedFileUrlByLocalPath.get(resolvedLocalAtt) || ""
+              ).trim();
+              const matchIdx = remainingDomAtts.findIndex((domAtt) =>
+                doesDomAttachmentMatchExpected(domAtt, {
+                  localPath: localAttPath,
+                  expectedUploadedUrl,
+                  serverAttachmentUrl,
+                })
+              );
               if (matchIdx < 0) {
                 const actualDesc = remainingDomAtts
                   .map((a) => `${a.label || "(trống)"}${a.url ? ` (${a.url})` : ""}`)
                   .join(", ");
                 throwPendingDomMismatch(
-                  `DOM tệp đính kèm không khớp danh tính tệp đã duyệt '${path.basename(localAttPath)}' (DOM hiện tại: [${actualDesc || "trống"}]).`
+                  `DOM tệp đính kèm không khớp danh tính/URL tệp đã duyệt '${path.basename(localAttPath)}'${expectedUploadedUrl ? ` (mong đợi URL '${expectedUploadedUrl}')` : ""} (DOM hiện tại: [${actualDesc || "trống"}]).`
                 );
               }
               remainingDomAtts.splice(matchIdx, 1);
@@ -7094,22 +7530,105 @@ export class SpckUploader {
           }
         }
 
-        // (4) DOM Screenshot container/tiles check
-        if (snap.hasGalleryList || cappedScreenshots.length > 0 || snap.screenshotSrcs.length > 0) {
-          const actualShots = Array.isArray(snap.screenshotSrcs) ? snap.screenshotSrcs : [];
+        // (4) [I10 v3.9.36] DOM Thumbnail verification (`#modal-thumb` / thumbnail img element)
+        if (
+          effectiveThumbPath &&
+          (snap.hasThumbSection || Boolean(snap.thumbRawSrc) || Boolean(expectedModalThumbUrl))
+        ) {
+          if (!snap.thumbRawSrc && !snap.thumbResolvedSrc) {
+            throwPendingDomMismatch(
+              `Không tìm thấy ảnh Thumbnail trên DOM Modal sau khi lưu (mong đợi '${path.basename(effectiveThumbPath)}').`
+            );
+          }
+          if (expectedModalThumbUrl) {
+            if (
+              !doModalResourceUrlsMatch(
+                snap.thumbRawSrc,
+                expectedModalThumbUrl,
+                snap.thumbResolvedSrc
+              )
+            ) {
+              throwPendingDomMismatch(
+                `Ảnh Thumbnail đọc lại trên DOM ('${snap.thumbRawSrc || snap.thumbResolvedSrc}') không khớp ảnh đã tải lên ('${expectedModalThumbUrl}').`
+              );
+            }
+          } else {
+            const expectedThumbBase = normalizeModalFilenameForCompare(
+              path.basename(effectiveThumbPath)
+            );
+            const domThumbBase = normalizeModalFilenameForCompare(
+              snap.thumbRawSrc || snap.thumbResolvedSrc
+            );
+            if (!domThumbBase || domThumbBase !== expectedThumbBase) {
+              throwPendingDomMismatch(
+                `Ảnh Thumbnail đọc lại trên DOM ('${snap.thumbRawSrc || snap.thumbResolvedSrc}') không khớp tên tệp đã duyệt ('${path.basename(effectiveThumbPath)}').`
+              );
+            }
+          }
+        }
+
+        // (5) DOM Screenshot container/tiles count + identity check
+        if (snap.hasGalleryList || cappedScreenshots.length > 0 || snap.screenshots.length > 0) {
+          const actualShots = Array.isArray(snap.screenshots) ? snap.screenshots : [];
           if (actualShots.length !== cappedScreenshots.length) {
             throwPendingDomMismatch(
               `Số lượng hình ảnh sản phẩm đọc lại trên DOM (${actualShots.length}) không khớp bản đã duyệt (${cappedScreenshots.length}).`
             );
           }
+          if (cappedScreenshots.length > 0) {
+            const remainingDomShots = [...actualShots];
+            for (const shotPath of cappedScreenshots) {
+              const resolvedShot = path.resolve(shotPath);
+              const expectedShotUrl = (
+                freshlyUploadedUrlByLocalPath.get(resolvedShot) ||
+                serverVerifiedFileUrlByLocalPath.get(resolvedShot) ||
+                ""
+              ).trim();
+              const expectedShotBase = normalizeModalFilenameForCompare(path.basename(shotPath));
+              const shotIdx = remainingDomShots.findIndex((domShot) => {
+                if (expectedShotUrl) {
+                  return doModalResourceUrlsMatch(
+                    domShot.rawSrc,
+                    expectedShotUrl,
+                    domShot.resolvedSrc
+                  );
+                }
+                const domShotBase = normalizeModalFilenameForCompare(
+                  domShot.rawSrc || domShot.resolvedSrc
+                );
+                return Boolean(domShotBase && domShotBase === expectedShotBase);
+              });
+              if (shotIdx < 0) {
+                const actualDesc = remainingDomShots
+                  .map((s) => s.rawSrc || s.resolvedSrc || "(trống)")
+                  .join(", ");
+                throwPendingDomMismatch(
+                  `DOM hình ảnh sản phẩm không khớp ảnh đã duyệt '${path.basename(shotPath)}' (DOM hiện tại: [${actualDesc || "trống"}]).`
+                );
+              }
+              remainingDomShots.splice(shotIdx, 1);
+            }
+          }
         }
+
+        return {
+          isRealDom: true,
+          fingerprint: JSON.stringify({
+            header: postSaveHeader,
+            thumb: snap.thumbRawSrc || snap.thumbResolvedSrc,
+            attachments: snap.attachments.map((a) => ({ label: a.label, url: a.url })),
+            screenshots: snap.screenshots.map((s) => s.rawSrc || s.resolvedSrc),
+            relatedLinks: snap.relatedLinks,
+            youtubeUrls: snap.youtubeUrls,
+          }),
+        };
       };
 
       // [H11c v3.9.35] Verify comment textarea on post-save / reopened modal fail-closed:
       // when `expectedComment` is non-empty and the textarea is hidden, try clicking expand detail
       // once; if STILL hidden/unobservable, DO NOT skip — fail Read-after-Write (UNVERIFIED)!
-      const verifyPostSaveCommentOnModal = async (contextLabel: string) => {
-        if (!expectedComment) return;
+      const verifyPostSaveCommentOnModal = async (contextLabel: string): Promise<string> => {
+        if (!expectedComment) return "";
         let isCommentVisible = await commentTextarea.isVisible().catch(() => false);
         if (!isCommentVisible) {
           const reopenExpandBtn = modal
@@ -7141,21 +7660,85 @@ export class SpckUploader {
           if (savedWorkId) cmtErr.savedWorkId = savedWorkId;
           throw cmtErr;
         }
+        return domCommentAfter;
       };
 
-      // 9. Read-after-Write DOM Verification on Real MindX LMS
-      if (await modal.isVisible().catch(() => false)) {
-        const domTitleAfter = (await titleInput.inputValue({ timeout: 2000 }).catch(() => "")).trim();
+      // [I10 v3.9.36] Execute a complete post-save DOM Read-after-Write pass and wait for DOM
+      // stabilization on real browser DOMs so delayed async overwrites (e.g. delayed comment/form
+      // re-hydration after 500ms) are caught before reconciling the receipt to VERIFIED.
+      const verifyPostSaveModalOnce = async (
+        contextLabel: string
+      ): Promise<{ isRealDom: boolean; fingerprint: string }> => {
+        const isTitleVisible = await titleInput.isVisible().catch(() => false);
+        if (!isTitleVisible) {
+          const titleHiddenErr: any = new Error(
+            `[Pending Verification - Read-after-Write Modal DOM Mismatch] ${contextLabel} cho '${fullName}': Ô tiêu đề không còn hiển thị trên Modal LMS để đối chiếu độc lập. Đã giữ nguyên biên nhận UNVERIFIED.`
+          );
+          titleHiddenErr.markPendingVerification = true;
+          if (savedWorkId) titleHiddenErr.savedWorkId = savedWorkId;
+          throw titleHiddenErr;
+        }
+        const domTitleAfter = (
+          await titleInput.inputValue({ timeout: 2000 }).catch(() => "")
+        ).trim();
         if (domTitleAfter !== expectedTitle) {
           const titleErr: any = new Error(
-            `[Pending Verification - Read-after-Write Modal DOM Mismatch] Tiêu đề SPCK sau lưu ('${domTitleAfter}') không khớp với bản đã duyệt ('${expectedTitle}').`
+            `[Pending Verification - Read-after-Write Modal DOM Mismatch] Tiêu đề SPCK trên ${contextLabel} ('${domTitleAfter}') không khớp với bản đã duyệt ('${expectedTitle}').`
           );
           titleErr.markPendingVerification = true;
           if (savedWorkId) titleErr.savedWorkId = savedWorkId;
           throw titleErr;
         }
-        await verifyPostSaveCommentOnModal("Modal sau lưu");
-        await verifyPostSaveModalDomContent("Modal sau lưu");
+        const domCommentAfter = await verifyPostSaveCommentOnModal(contextLabel);
+        const domCheck = await verifyPostSaveModalDomContent(contextLabel);
+        return {
+          isRealDom: domCheck.isRealDom,
+          fingerprint: domCheck.isRealDom
+            ? JSON.stringify({
+                title: domTitleAfter,
+                comment: domCommentAfter,
+                dom: domCheck.fingerprint,
+              })
+            : "",
+        };
+      };
+
+      const verifyPostSaveModalWithStabilization = async (
+        contextLabel: string,
+        alreadySettledPostSave: boolean
+      ) => {
+        const pass1 = await verifyPostSaveModalOnce(contextLabel);
+        if (!pass1.isRealDom) {
+          return;
+        }
+        // NOTE: Never pass `300` to `waitForTimeout` here (300ms is reserved for `finally` cleanup).
+        await page.waitForTimeout(450);
+        const pass2 = await verifyPostSaveModalOnce(`${contextLabel} (hậu kiểm ổn định)`);
+        if (alreadySettledPostSave && pass2.fingerprint === pass1.fingerprint) {
+          return;
+        }
+        let prevFp = pass2.fingerprint;
+        for (let settleStep = 0; settleStep < 3; settleStep++) {
+          await page.waitForTimeout(250);
+          const nextPass = await verifyPostSaveModalOnce(
+            `${contextLabel} (hậu kiểm ổn định #${settleStep + 2})`
+          );
+          if (nextPass.fingerprint === prevFp) {
+            return;
+          }
+          prevFp = nextPass.fingerprint;
+        }
+        const unstableErr: any = new Error(
+          `[Pending Verification - Read-after-Write Modal DOM Unstable] ${contextLabel} cho '${fullName}': Nội dung DOM trên Modal LMS liên tục thay đổi sau khi lưu và chưa ổn định. Đã giữ nguyên biên nhận UNVERIFIED.`
+        );
+        unstableErr.markPendingVerification = true;
+        if (savedWorkId) unstableErr.savedWorkId = savedWorkId;
+        throw unstableErr;
+      };
+
+      // 9. Read-after-Write DOM Verification on Real MindX LMS
+      if (await modal.isVisible().catch(() => false)) {
+        await verifyPostSaveModalWithStabilization("Modal sau lưu", true);
         await page.keyboard.press("Escape").catch(() => {});
         await page.waitForTimeout(400);
       } else {
@@ -7172,19 +7755,7 @@ export class SpckUploader {
         await modal.waitFor({ state: "visible", timeout: 6000 }).catch(() => {});
         await page.waitForTimeout(500);
         if (await titleInput.isVisible().catch(() => false)) {
-          const persistedTitle = (
-            await titleInput.inputValue({ timeout: 2000 }).catch(() => "")
-          ).trim();
-          if (persistedTitle !== expectedTitle) {
-            const titleErr: any = new Error(
-              `[Pending Verification - Read-after-Write Modal DOM Mismatch] Đối chiếu lại Modal SPCK của '${fullName}' sau khi lưu không khớp tiêu đề đã duyệt.`
-            );
-            titleErr.markPendingVerification = true;
-            if (savedWorkId) titleErr.savedWorkId = savedWorkId;
-            throw titleErr;
-          }
-          await verifyPostSaveCommentOnModal("Modal mở lại sau lưu");
-          await verifyPostSaveModalDomContent("Modal mở lại sau lưu");
+          await verifyPostSaveModalWithStabilization("Modal mở lại sau lưu", false);
         } else {
           // [F07 v3.9.33] NEVER silently accept savedWork.latestData alone when the modal closed
           // and failed to reopen for independent DOM verification — keep UNVERIFIED receipt & park!

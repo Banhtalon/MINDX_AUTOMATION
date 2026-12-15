@@ -491,6 +491,8 @@ async function main() {
 
     let storedStudentLetter: any = {
       id: "letter_s14_the_anh",
+      studentId: "lms_stu_the_anh",
+      classId: lmsClassId,
       status: "DRAFT",
       content:
         "<p>Chào @studentFullName,</p><h3>Đã học</h3>@learnedFromMindx<h3>Gợi ý</h3>@suggestionsFromMindx<h3>Định hướng</h3>@futureDirection",

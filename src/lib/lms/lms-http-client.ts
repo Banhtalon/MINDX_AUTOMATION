@@ -555,17 +555,42 @@ export function hasNestedMutationExecutionError(parsed: any): boolean {
   return false;
 }
 
+function normalizeTextForPostWriteAmbiguity(raw: string): string {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[đĐ]/g, "d")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 const POST_WRITE_AMBIGUITY_SIGNAL_REGEX =
-  /\b(saved|created|updated|inserted|written|persisted|mutated|committed|completed|succeeded|partial(?:[_ -]?(?:write|commit|save|update|create|mutation|success))?|after\s+write|post[- ]?write|(?:insert(?:ed)?|write|operation|mutation|create|update|save)\s+(?:completed|succeeded|committed|persisted|applied)|succeeded\s+but|denied\s+on\s+response|response\s+denied|(?:view|read)\s+response|token\s+refresh|refresh\s+failed)\b/i;
+  /\b(saved|created|updated|inserted|written|persisted|mutated|committed|completed|succeeded|successful|applied|stored|recorded|partial(?:\s+(?:write|commit|save|update|create|mutation|success))?|after\s+write|post\s+write|(?:insert(?:ed)?|write|operation|mutation|create|update|save)\s+(?:completed|succeeded|successful|committed|persisted|applied)|succeeded\s+but|while\s+returning|returning\s+(?:the\s+)?result|denied\s+on\s+response|response\s+denied|(?:view|read)\s+response|token\s+refresh|refresh\s+failed|rows?\s+affected|affected\s+rows?|insert\s+id|da\s+(?:luu|tao|cap\s+nhat|ghi|xoa|hoan\s+tat|thuc\s+thi)|(?:luu|tao|cap\s+nhat|ghi|xoa)\s+thanh\s+cong|thanh\s+cong|sau\s+khi\s+(?:luu|tao|cap\s+nhat|ghi|xoa)|khong\s+co\s+quyen\s+(?:xem|doc)\s+ket\s+qua)\b/i;
 
 const POST_WRITE_AMBIGUITY_KEY_REGEX =
-  /(write|commit|saved|created|updated|inserted|persisted|partial|mutated|affectedRows|rowCount)/i;
+  /(write|commit|saved|created|updated|inserted|insertid|persisted|partial|mutated|affected|rowsaffected|affectedrows|rowcount|modifiedcount|insertedcount|matchedcount|upsertedid|upsertedcount|deletedcount|workid|recordid|documentid|entityid)/i;
+
+const ALLOWED_PRE_EXEC_EXTENSION_KEYS = new Set([
+  "code",
+  "status",
+  "statuscode",
+  "http",
+  "exception",
+  "originalerror",
+  "timestamp",
+  "requestid",
+  "traceid",
+  "service",
+  "servicename",
+  "response",
+]);
 
 const STRICT_PRE_EXEC_AUTH_CODE_REGEX =
   /^(UNAUTHENTICATED|FORBIDDEN|UNAUTHORIZED|AUTH_ERROR|TOKEN_EXPIRED|INVALID_TOKEN|ID_TOKEN_EXPIRED)$/i;
 
 const STRICT_PRE_EXEC_REST_AUTH_MESSAGE_REGEX =
-  /^(?:authentication\s+(?:token\s+is\s+missing|failed|required)|unauthenticated|unauthorized|forbidden(?:\s+resource)?|access\s+denied|permission\s+denied|invalid\s+(?:id\s+)?token|expired\s+(?:id\s+)?token|(?:firebase\s+)?(?:id\s+)?token\s+(?:has\s+)?(?:expired|is\s+invalid|is\s+missing|is\s+revoked|revoked|missing|invalid)|jwt\s+(?:expired|invalid|malformed|missing)|id-token-expired|failed\s+to\s+build\s+auth\s+user)(?:[\s.:!,-]*)$/i;
+  /^(?:authentication\s+(?:token\s+is\s+missing|failed|required)|unauthenticated|unauthorized|forbidden(?:\s+resource)?|access\s+denied|permission\s+denied|invalid\s+(?:id\s+)?token|expired\s+(?:id\s+)?token|(?:firebase\s+)?(?:id\s+)?token\s+(?:has\s+)?(?:expired|is\s+invalid|is\s+missing|is\s+revoked|revoked|missing|invalid)(?:\.\s*get\s+a\s+fresh\s+id\s+token[^.]*)?|decoding\s+firebase\s+id\s+token\s+failed|jwt\s+(?:expired|invalid|malformed|missing)|id-token-expired|failed\s+to\s+build\s+auth\s+user)(?:[\s.:!,-]*)$/i;
 
 function isTruthyPostWriteKeyValue(val: unknown): boolean {
   if (val === true) return true;
@@ -586,7 +611,7 @@ function hasPostWriteAmbiguityInValue(
 ): boolean {
   if (val === null || val === undefined) return false;
   if (typeof val === "string") {
-    return POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(val);
+    return POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(normalizeTextForPostWriteAmbiguity(val));
   }
   if (typeof val !== "object") return false;
   if (depth > 8) return true;
@@ -608,9 +633,21 @@ function hasPostWriteAmbiguityInValue(
   return false;
 }
 
+function hasUnexpectedTruthyExtensionKeys(ext: unknown): boolean {
+  if (!ext || typeof ext !== "object" || Array.isArray(ext)) return false;
+  for (const [k, v] of Object.entries(ext as Record<string, unknown>)) {
+    if (!ALLOWED_PRE_EXEC_EXTENSION_KEYS.has(k.toLowerCase()) && isTruthyPostWriteKeyValue(v)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * [H01 v3.9.35] Recursively inspects a parsed LMS response (`extensions`, `errors[i].extensions`,
- * messages, codes, and extra metadata) for ANY post-write / partial-write / write-committed signal.
+ * [H01 v3.9.35 + I09 v3.9.36] Recursively inspects a parsed LMS response (`extensions`,
+ * `errors[i].extensions`, messages, codes, and extra metadata) for ANY post-write / partial-write /
+ * write-committed signal (including underscore tokens like `MUTATION_COMMITTED`, `rowsAffected`,
+ * `insertId`, `"successful"`, and Vietnamese post-commit phrases).
  * Used to forbid mutation retries and forbid clearing in-flight UNVERIFIED receipts on contradictory
  * 400/401/403/200 replies.
  */
@@ -643,13 +680,14 @@ function isSingleGraphqlAuthError(e: any): boolean {
   if (!e || typeof e !== "object") return false;
   const code = String(e?.extensions?.code || "").trim();
   const msg = String(e?.message || "").trim();
-  // [G04 v3.9.34 + H01 v3.9.35] Never classify an error mentioning post-write / partial-write /
-  // write-committed / token-refresh signals (in message, code, extensions, or nested metadata)
-  // as a definite pre-execution auth rejection, even if it carries an auth code.
+  // [G04 v3.9.34 + H01 v3.9.35 + I09 v3.9.36] Never classify an error mentioning post-write /
+  // partial-write / write-committed / token-refresh signals or unexpected truthy extension metadata
+  // as a definite pre-execution auth rejection, even if it carries UNAUTHENTICATED/FORBIDDEN code.
   if (
-    (msg && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(msg)) ||
-    (code && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(code)) ||
-    hasPostWriteAmbiguityInValue(e?.extensions)
+    (msg && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(normalizeTextForPostWriteAmbiguity(msg))) ||
+    (code && POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(normalizeTextForPostWriteAmbiguity(code))) ||
+    hasPostWriteAmbiguityInValue(e?.extensions) ||
+    hasUnexpectedTruthyExtensionKeys(e?.extensions)
   ) {
     return false;
   }
@@ -661,25 +699,29 @@ function isSingleGraphqlAuthError(e: any): boolean {
   if (hasPostWriteAmbiguityInValue(extraErrFields)) {
     return false;
   }
-  if (/^(UNAUTHENTICATED|FORBIDDEN)$/i.test(code)) return true;
   if (code && !STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(code)) {
     return false;
   }
-  return /authentication\s+(?:token\s+is\s+missing|failed|required)|unauthenticated|unauthorized|(?:firebase\s+)?(?:id\s+)?token\s+(?:has\s+)?(?:expired|is\s+invalid|is\s+missing|is\s+revoked|invalid|missing|revoked)|jwt\s+(?:expired|invalid|missing)|id-token-expired|failed\s+to\s+build\s+auth\s+user|\b(?:forbidden|access\s+denied|permission\s+denied)\b/i.test(
-    msg
-  );
+  if (msg) {
+    return (
+      STRICT_PRE_EXEC_REST_AUTH_MESSAGE_REGEX.test(msg) ||
+      STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(msg)
+    );
+  }
+  return Boolean(code && STRICT_PRE_EXEC_AUTH_CODE_REGEX.test(code));
 }
 
 /**
- * [P1-LMS2-401-DEADLOCK + P1-1 + F01 + F04 + G04 + H01] Returns true ONLY when MindX LMS definitively
- * rejected the request at auth/permission middleware BEFORE executing the mutation:
+ * [P1-LMS2-401-DEADLOCK + P1-1 + F01 + F04 + G04 + H01 + I09] Returns true ONLY when MindX LMS
+ * definitively rejected the request at auth/permission middleware BEFORE executing the mutation:
  * - HTTP status in 200..499 (NEVER 5xx)
  * - Parsed JSON object body (NEVER non-JSON HTML/text proxy 401/403 replies)
  * - No committed mutation payload, no non-null data leaves, and no nested child-field path
  * - No post-write / partial-write / write-committed signals anywhere in top-level fields,
- *   `parsed.extensions`, or `errors[i].extensions` (recursive inspection)
+ *   `parsed.extensions`, or `errors[i].extensions` (recursive inspection + unexpected extension guard)
  * - If `errors` is present and non-null, it MUST be a non-empty Array (rejects object payloads
- *   like `errors: { code: "PARTIAL_WRITE" }`), and EVERY entry must be a definite pre-exec auth error.
+ *   like `errors: { code: "PARTIAL_WRITE" }`), and EVERY entry must be a definite pre-exec auth error
+ *   whose message/code/extensions pass strict pre-execution allowlists.
  * - When `errors` is absent on HTTP 401/403, rejects ANY post-write/partial-write/token-refresh
  *   ambiguity signal and requires an exact known pre-execution auth code or message (never loose
  *   substrings like `token` or `auth`).
@@ -699,9 +741,9 @@ export function isDefinitePreExecAuthRejection(status: number, parsed: any): boo
     }
   }
 
-  // [H01 v3.9.35] Reject ANY post-write / committed / partial-write signal in top-level fields,
-  // `parsed.extensions`, or `errors[i].extensions` before considering auth retry or receipt clear!
-  if (hasPostWriteAmbiguitySignal(parsed)) {
+  // [H01 v3.9.35 + I09 v3.9.36] Reject ANY post-write / committed / partial-write signal or
+  // unexpected truthy top-level extensions before considering auth retry or receipt clear!
+  if (hasPostWriteAmbiguitySignal(parsed) || hasUnexpectedTruthyExtensionKeys(parsed.extensions)) {
     return false;
   }
 
@@ -719,7 +761,11 @@ export function isDefinitePreExecAuthRejection(status: number, parsed: any): boo
   const topDetail = typeof parsed.detail === "string" ? parsed.detail.trim() : "";
 
   const allTopStrings = [topMessage, topErrorStr, nestedErrorMsg, topCode, topDetail].filter(Boolean);
-  if (allTopStrings.some((s) => POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(s))) {
+  if (
+    allTopStrings.some((s) =>
+      POST_WRITE_AMBIGUITY_SIGNAL_REGEX.test(normalizeTextForPostWriteAmbiguity(s))
+    )
+  ) {
     return false;
   }
 

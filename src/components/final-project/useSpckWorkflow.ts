@@ -609,6 +609,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   latestStudentsRef.current = students;
   const latestGetActiveUiClassIdRef = useRef(getActiveUiClassId);
   latestGetActiveUiClassIdRef.current = getActiveUiClassId;
+  const session14DirtyRef = useRef<boolean>(false);
+  const session14SummaryTextRef = useRef<string>("");
+  const session14SummaryRawHtmlRef = useRef<string>("");
+  const session14SummaryClassIdRef = useRef<string>("");
+  const session14SummaryEditSeqRef = useRef<number>(0);
+  const session14SummaryOpSeqRef = useRef<number>(0);
 
   const isCurrentPortalUiClassMatch = useCallback((expectedClassUpper: string): boolean => {
     const activeUi = String(latestGetActiveUiClassIdRef.current() || "")
@@ -638,6 +644,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   }, [selectedClassId, setTogglingStudentPortal]);
 
   useEffect(() => {
+    const normClass = String(selectedClassId || "").trim().toUpperCase();
+    session14SummaryEditSeqRef.current += 1;
+    session14SummaryOpSeqRef.current += 1;
+    session14SummaryClassIdRef.current = normClass;
+    session14SummaryTextRef.current = "";
+    session14SummaryRawHtmlRef.current = "";
+    session14DirtyRef.current = false;
     setSession14ClassSummaryText("");
     setSession14ClassSummaryRawHtml("");
     setSession14ClassSummaryDirty(false);
@@ -647,6 +660,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   }, [selectedClassId]);
 
   useEffect(() => {
+    session14SummaryOpSeqRef.current += 1;
     setSkippedUnreadyByStudent({});
     setTeachingProgressPushState({
       status: "IDLE",
@@ -802,25 +816,57 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     Boolean(restoringBackupStudentId) ||
     session14ComboStatus.running;
 
+  const inactiveStudentIdSet = useMemo(() => {
+    return new Set<string>(
+      (students || [])
+        .filter(
+          (s) =>
+            s &&
+            s.isActive !== undefined &&
+            s.isActive !== null &&
+            Number(s.isActive) === 0 &&
+            Boolean(s.studentId)
+        )
+        .map((s) => s.studentId)
+    );
+  }, [students]);
+
   const activeStudentIdSet = useMemo(() => {
-    const activeIds = (students || [])
-      .filter((s) => s && s.isActive !== 0 && Boolean(s.studentId))
-      .map((s) => s.studentId);
-    if (activeIds.length > 0) {
-      return new Set<string>(activeIds);
+    const rosterList = (students || []).filter((s) => Boolean(s?.studentId));
+    if (rosterList.length > 0) {
+      return new Set<string>(
+        rosterList
+          .filter(
+            (s) =>
+              s.isActive === undefined ||
+              s.isActive === null ||
+              Number(s.isActive) !== 0
+          )
+          .map((s) => s.studentId)
+      );
     }
     return new Set<string>(
       (rows || []).map((r) => r.assignedStudentId).filter(Boolean)
     );
   }, [students, rows]);
 
+  const isStudentActiveByRoster = useCallback(
+    (studentId: string): boolean => {
+      if (!studentId) return false;
+      if (inactiveStudentIdSet.has(studentId)) return false;
+      const rosterCount = (students || []).filter((s) => Boolean(s?.studentId)).length;
+      if (rosterCount > 0) {
+        return activeStudentIdSet.has(studentId);
+      }
+      return true;
+    },
+    [students, activeStudentIdSet, inactiveStudentIdSet]
+  );
+
   const session14AwardMap = useMemo(
     () => computeClientFallbackAwardMap(session14Evals, activeStudentIdSet),
     [session14Evals, activeStudentIdSet]
   );
-
-  const session14DirtyRef = useRef<boolean>(false);
-  session14DirtyRef.current = session14ClassSummaryDirty;
 
   const hydrateClassSummaryFromPayload = useCallback(
     (
@@ -829,12 +875,46 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       evalRecords?: Session14EvalItemUI[],
       options?: { autoShowBox?: boolean; forceRefresh?: boolean }
     ) => {
+      const normTargetClass = String(targetClassId || "").trim().toUpperCase();
+      const liveClass = String(latestSelectedClassIdRef.current || "")
+        .trim()
+        .toUpperCase();
+      const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+        .trim()
+        .toUpperCase();
+      const liveGlobalClass = String(
+        (globalThis as any).__s14LatestRenderedClassId || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (
+        !normTargetClass ||
+        (liveClass && liveClass !== normTargetClass) ||
+        (liveActiveUi && liveActiveUi !== normTargetClass) ||
+        (liveGlobalClass && liveGlobalClass !== normTargetClass)
+      ) {
+        return;
+      }
+
       let srvHtml = "";
       let srvText = "";
       const rawSummary =
         payload?.classSummary ??
         payload?.importResult?.classSummary ??
         payload?.summary;
+      const respClassId = String(
+        (rawSummary && typeof rawSummary === "object"
+          ? rawSummary.classId
+          : "") ||
+          payload?.classId ||
+          ""
+      )
+        .trim()
+        .toUpperCase();
+      if (respClassId && respClassId !== normTargetClass) {
+        return;
+      }
+
       if (typeof rawSummary === "string" && rawSummary.trim()) {
         if (/<[a-z][\s\S]*>/i.test(rawSummary)) {
           srvHtml = rawSummary.trim();
@@ -901,11 +981,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       if (!session14DirtyRef.current || options?.forceRefresh) {
         if (srvText || srvHtml) {
           const resolvedText = srvText || htmlSummaryToPlainText(srvHtml);
+          const resolvedHtml = srvHtml || plainTextSummaryToHtml(resolvedText);
+          session14SummaryClassIdRef.current = normTargetClass;
+          session14SummaryTextRef.current = resolvedText;
+          session14SummaryRawHtmlRef.current = resolvedHtml;
           setSession14ClassSummaryText(resolvedText);
-          setSession14ClassSummaryRawHtml(
-            srvHtml || plainTextSummaryToHtml(resolvedText)
-          );
+          setSession14ClassSummaryRawHtml(resolvedHtml);
           if (options?.forceRefresh) {
+            session14DirtyRef.current = false;
             setSession14ClassSummaryDirty(false);
           }
         } else if (Array.isArray(evalRecords) && evalRecords.length > 0) {
@@ -915,6 +998,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             activeStudentIdSet
           );
           if (fallbackText) {
+            if (!session14SummaryTextRef.current) {
+              session14SummaryClassIdRef.current = normTargetClass;
+              session14SummaryTextRef.current = fallbackText;
+              session14SummaryRawHtmlRef.current =
+                plainTextSummaryToHtml(fallbackText);
+            }
             setSession14ClassSummaryText((prev) => prev || fallbackText);
             setSession14ClassSummaryRawHtml((prev) =>
               prev || plainTextSummaryToHtml(fallbackText)
@@ -1033,27 +1122,59 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   );
 
   const handleUpdateSession14ClassSummaryText = useCallback((nextText: string) => {
+    const liveClass = String(latestSelectedClassIdRef.current || "")
+      .trim()
+      .toUpperCase();
+    const nextHtml = plainTextSummaryToHtml(nextText);
+    session14SummaryEditSeqRef.current += 1;
+    session14SummaryOpSeqRef.current += 1;
+    session14SummaryClassIdRef.current = liveClass;
+    session14SummaryTextRef.current = nextText;
+    session14SummaryRawHtmlRef.current = nextHtml;
+    session14DirtyRef.current = true;
     setSession14ClassSummaryText(nextText);
-    setSession14ClassSummaryRawHtml(plainTextSummaryToHtml(nextText));
+    setSession14ClassSummaryRawHtml(nextHtml);
     setSession14ClassSummaryDirty(true);
     setShowSession14SummaryBox(true);
   }, []);
 
   const handlePersistSession14ClassSummary = useCallback(
-    async (overrideText?: string, approve = false) => {
+    async (
+      overrideText?: string,
+      approve = false
+    ): Promise<{
+      success: boolean;
+      stale?: boolean;
+      summaryHtml?: string;
+      error?: string;
+    }> => {
       if (isSessionLoadLocked) {
+        const errMsg =
+          classLoadError ||
+          `Dữ liệu trên màn hình chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa lưu tổng kết lớp — vui lòng tải lại đúng buổi học.`;
         setBannerMessage({
           type: "error",
-          text:
-            classLoadError ||
-            `Dữ liệu trên màn hình chưa khớp với Lớp ${selectedClassId} — Buổi ${selectedSessionNumber} (hoặc vừa tải lỗi). Đã khóa lưu tổng kết lớp — vui lòng tải lại đúng buổi học.`,
+          text: errMsg,
         });
-        return;
+        return { success: false, error: errMsg };
       }
-      const reqClassId = String(selectedClassId || "").trim().toUpperCase();
-      if (!reqClassId) return;
+      const reqClassId = String(
+        latestSelectedClassIdRef.current || selectedClassId || ""
+      )
+        .trim()
+        .toUpperCase();
+      const reqSessionNumber =
+        latestSelectedSessionRef.current ?? selectedSessionNumber;
+      if (!reqClassId) {
+        return { success: false, error: "Chưa chọn lớp học." };
+      }
+      const capturedEditSeq = session14SummaryEditSeqRef.current;
+      const reqOpSeq = ++session14SummaryOpSeqRef.current;
       const textToSave =
-        overrideText !== undefined ? overrideText : session14ClassSummaryText;
+        overrideText !== undefined
+          ? overrideText
+          : session14SummaryTextRef.current || session14ClassSummaryText;
+      const compiledHtml = plainTextSummaryToHtml(textToSave);
       try {
         const res = await fetch("/api/spck/session14-eval", {
           method: "POST",
@@ -1062,16 +1183,83 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             action: "save_class_summary",
             classId: reqClassId,
             bodyText: textToSave,
-            summaryHtml: plainTextSummaryToHtml(textToSave),
+            summaryHtml: compiledHtml,
             approve,
           }),
         });
         const data = await res.json().catch(() => null);
-        if (res.ok && data?.success && data?.classSummary?.summaryHtml) {
-          setSession14ClassSummaryRawHtml(String(data.classSummary.summaryHtml));
-          setSession14ClassSummaryDirty(false);
+        const liveClass = String(latestSelectedClassIdRef.current || "")
+          .trim()
+          .toUpperCase();
+        const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+          .trim()
+          .toUpperCase();
+        const liveGlobalClass = String(
+          (globalThis as any).__s14LatestRenderedClassId || ""
+        )
+          .trim()
+          .toUpperCase();
+        const liveSession = latestSelectedSessionRef.current;
+        const classMatches =
+          liveClass === reqClassId &&
+          (!liveActiveUi || liveActiveUi === reqClassId) &&
+          (!liveGlobalClass || liveGlobalClass === reqClassId) &&
+          liveSession === reqSessionNumber;
+        const seqMatches =
+          capturedEditSeq === session14SummaryEditSeqRef.current &&
+          reqOpSeq === session14SummaryOpSeqRef.current;
+        if (!classMatches || !seqMatches) {
+          return {
+            success: false,
+            stale: true,
+            error:
+              "Phản hồi lưu tổng kết lớp cũ đã bị bỏ qua do lớp/buổi hoặc nội dung vừa thay đổi.",
+          };
         }
-      } catch {}
+        const respClassId = String(
+          data?.classSummary?.classId || data?.classId || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (respClassId && respClassId !== reqClassId) {
+          return {
+            success: false,
+            stale: true,
+            error: `Phản hồi lưu tổng kết thuộc lớp khác (${respClassId} ≠ ${reqClassId}).`,
+          };
+        }
+        if (!res.ok || !data?.success || !data?.classSummary?.summaryHtml) {
+          const errMsg =
+            data?.error ||
+            `Không thể lưu tổng kết lớp Buổi 14 (HTTP ${res.status}).`;
+          return { success: false, error: errMsg };
+        }
+        const savedHtml = String(data.classSummary.summaryHtml).trim();
+        const savedPlain = htmlSummaryToPlainText(savedHtml)
+          .replace(/\s+/g, " ")
+          .trim();
+        const expectedPlain = String(textToSave || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        const finalHtml =
+          expectedPlain && savedPlain && savedPlain !== expectedPlain
+            ? compiledHtml
+            : savedHtml;
+        session14SummaryClassIdRef.current = reqClassId;
+        session14SummaryRawHtmlRef.current = finalHtml;
+        session14DirtyRef.current = false;
+        setSession14ClassSummaryRawHtml(finalHtml);
+        setSession14ClassSummaryDirty(false);
+        return { success: true, summaryHtml: finalHtml };
+      } catch (err) {
+        return {
+          success: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Lỗi kết nối khi lưu tổng kết lớp Buổi 14.",
+        };
+      }
     },
     [
       isSessionLoadLocked,
@@ -1093,8 +1281,40 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       });
       return;
     }
-    const reqClassId = String(selectedClassId || "").trim().toUpperCase();
+    const reqClassId = String(
+      latestSelectedClassIdRef.current || selectedClassId || ""
+    )
+      .trim()
+      .toUpperCase();
+    const reqSessionNumber =
+      latestSelectedSessionRef.current ?? selectedSessionNumber;
     if (!reqClassId) return;
+    const reqEditSeq = ++session14SummaryEditSeqRef.current;
+    const reqOpSeq = ++session14SummaryOpSeqRef.current;
+
+    const isStillCurrentResetTarget = (): boolean => {
+      const liveClass = String(latestSelectedClassIdRef.current || "")
+        .trim()
+        .toUpperCase();
+      const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+        .trim()
+        .toUpperCase();
+      const liveGlobalClass = String(
+        (globalThis as any).__s14LatestRenderedClassId || ""
+      )
+        .trim()
+        .toUpperCase();
+      const liveSession = latestSelectedSessionRef.current;
+      return (
+        liveClass === reqClassId &&
+        (!liveActiveUi || liveActiveUi === reqClassId) &&
+        (!liveGlobalClass || liveGlobalClass === reqClassId) &&
+        liveSession === reqSessionNumber &&
+        reqEditSeq === session14SummaryEditSeqRef.current &&
+        reqOpSeq === session14SummaryOpSeqRef.current
+      );
+    };
+
     try {
       const res = await fetch("/api/spck/session14-eval", {
         method: "POST",
@@ -1105,6 +1325,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }),
       });
       const data = await res.json().catch(() => null);
+      if (!isStillCurrentResetTarget()) {
+        return;
+      }
+      const respClassId = String(
+        data?.classSummary?.classId || data?.classId || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (respClassId && respClassId !== reqClassId) {
+        return;
+      }
       if (res.ok && data?.success && data?.classSummary) {
         hydrateClassSummaryFromPayload(data, reqClassId, session14Evals, {
           forceRefresh: true,
@@ -1113,8 +1344,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         return;
       }
     } catch {}
+    if (!isStillCurrentResetTarget()) {
+      return;
+    }
     const fallback = buildDefaultSession14ClassSummaryText(
-      selectedClassId,
+      reqClassId,
       session14Evals,
       activeStudentIdSet
     );
@@ -1132,14 +1366,37 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   ]);
 
   const getEffectiveClassSummaryHtml = useCallback((): string => {
-    if (session14ClassSummaryDirty) {
-      return plainTextSummaryToHtml(session14ClassSummaryText);
+    const currentClassUpper = String(
+      latestSelectedClassIdRef.current || selectedClassId || ""
+    )
+      .trim()
+      .toUpperCase();
+    const displayedText = String(session14ClassSummaryText || "").trim();
+    const rawHtml = String(session14ClassSummaryRawHtml || "").trim();
+    if (session14ClassSummaryDirty || session14DirtyRef.current) {
+      return plainTextSummaryToHtml(
+        displayedText || session14SummaryTextRef.current
+      );
     }
-    if (session14ClassSummaryRawHtml.trim()) {
-      return session14ClassSummaryRawHtml.trim();
+    if (
+      rawHtml &&
+      (!session14SummaryClassIdRef.current ||
+        session14SummaryClassIdRef.current === currentClassUpper)
+    ) {
+      if (displayedText) {
+        const normDisplayed = displayedText.replace(/\s+/g, " ").trim();
+        const normRawPlain = htmlSummaryToPlainText(rawHtml)
+          .replace(/\s+/g, " ")
+          .trim();
+        if (normRawPlain === normDisplayed) {
+          return rawHtml;
+        }
+        return plainTextSummaryToHtml(displayedText);
+      }
+      return rawHtml;
     }
-    if (session14ClassSummaryText.trim()) {
-      return plainTextSummaryToHtml(session14ClassSummaryText);
+    if (displayedText) {
+      return plainTextSummaryToHtml(displayedText);
     }
     const fallbackText = buildDefaultSession14ClassSummaryText(
       selectedClassId,
@@ -3428,13 +3685,20 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         );
         const data = await res.json();
         if (!data?.success || !Array.isArray(data.records)) return;
-        if (String(selectedClassId || "").trim().toUpperCase() !== reqClass) return;
+        const liveClass = String(latestSelectedClassIdRef.current || selectedClassId || "")
+          .trim()
+          .toUpperCase();
+        if (liveClass !== reqClass) return;
         if (
           g.__s14LatestRenderedClassId &&
           String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClass
         ) {
           return;
         }
+        const respClassId = String(data.classId || "").trim().toUpperCase();
+        if (respClassId && respClassId !== reqClass) return;
+        const latestAppliedSeq = runtime.latestAppliedLoadSeq.get(reqClass) || 0;
+        if (reqSeq < latestAppliedSeq) return;
 
         const validRecords = enrichEvalRecordsWithAwards(
           data.records.filter(
@@ -4115,11 +4379,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
     const allTargeted =
       targetStudentIds && targetStudentIds.length > 0
-        ? liveStartList.filter((e) => targetStudentIds.includes(e.studentId))
-        : liveStartList.filter(
+        ? liveStartList.filter(
             (e) =>
-              activeStudentIdSet.size === 0 || activeStudentIdSet.has(e.studentId)
-          );
+              targetStudentIds.includes(e.studentId) &&
+              isStudentActiveByRoster(e.studentId)
+          )
+        : liveStartList.filter((e) => isStudentActiveByRoster(e.studentId));
     if (allTargeted.length === 0) return;
 
     const isEvalLocked = (e: Session14EvalItemUI) =>
@@ -4595,16 +4860,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         : currentList
             .filter(
               (ev) =>
-                (activeStudentIdSet.size === 0 ||
-                  activeStudentIdSet.has(ev.studentId)) &&
+                isStudentActiveByRoster(ev.studentId) &&
                 ev.learnedFromMindx.trim() &&
                 ev.suggestionsFromMindx.trim() &&
                 ev.futureDirection.trim()
             )
             .map((ev) => ev.studentId);
-    const ids = rawIds.filter(
-      (sid) => activeStudentIdSet.size === 0 || activeStudentIdSet.has(sid)
-    );
+    const ids = rawIds.filter((sid) => isStudentActiveByRoster(sid));
 
     if (ids.length === 0) {
       const warnMsg =
@@ -4774,7 +5036,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         };
       }
 
-      if (String(selectedClassId || "").trim().toUpperCase() !== reqClassId) {
+      if (
+        String(latestSelectedClassIdRef.current || selectedClassId || "")
+          .trim()
+          .toUpperCase() !== reqClassId
+      ) {
         return {
           verifiedCount: 0,
           verifiedStudentIds: [],
@@ -4806,11 +5072,53 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       }
 
-      if (session14ClassSummaryDirty && session14ClassSummaryText.trim()) {
-        await handlePersistSession14ClassSummary(
-          session14ClassSummaryText,
+      let persistedSummaryHtml: string | undefined;
+      const summaryTextToPersist = String(
+        session14SummaryTextRef.current || session14ClassSummaryText || ""
+      );
+      if (
+        (session14DirtyRef.current || session14ClassSummaryDirty) &&
+        summaryTextToPersist.trim()
+      ) {
+        const persistRes = await handlePersistSession14ClassSummary(
+          summaryTextToPersist,
           true
         );
+        if (!persistRes?.success) {
+          const errMsg =
+            persistRes?.error ||
+            "Không thể lưu tổng kết lớp Buổi 14 lên máy chủ. Đã dừng duyệt và đẩy lên LMS.";
+          if (!options?.silentBanner && !persistRes?.stale) {
+            setBannerMessage({
+              type: "error",
+              text: errMsg,
+            });
+          }
+          return {
+            verifiedCount: 0,
+            verifiedStudentIds: [],
+            failedCount: persistRes?.stale ? 0 : ids.length,
+            retryStudentIds: persistRes?.stale ? [] : ids,
+            errorMessage: persistRes?.stale ? null : errMsg,
+          };
+        }
+        persistedSummaryHtml = persistRes.summaryHtml;
+      }
+
+      if (
+        String(latestSelectedClassIdRef.current || selectedClassId || "")
+          .trim()
+          .toUpperCase() !== reqClassId ||
+        (g.__s14LatestRenderedClassId &&
+          String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId)
+      ) {
+        return {
+          verifiedCount: 0,
+          verifiedStudentIds: [],
+          failedCount: 0,
+          retryStudentIds: [],
+          errorMessage: null,
+        };
       }
 
       const appRes = await fetch("/api/spck/session14-eval", {
@@ -4858,7 +5166,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           "quickTags",
         ] as const;
         setSession14Evals((prev: Session14EvalItemUI[]) => {
-          if (String(selectedClassId || "").trim().toUpperCase() !== reqClassId) {
+          if (
+            String(latestSelectedClassIdRef.current || selectedClassId || "")
+              .trim()
+              .toUpperCase() !== reqClassId
+          ) {
             return prev;
           }
           if (
@@ -4925,8 +5237,26 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         };
       }
 
+      if (
+        String(latestSelectedClassIdRef.current || selectedClassId || "")
+          .trim()
+          .toUpperCase() !== reqClassId ||
+        (g.__s14LatestRenderedClassId &&
+          String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId)
+      ) {
+        return {
+          verifiedCount: 0,
+          verifiedStudentIds: [],
+          failedCount: 0,
+          retryStudentIds: [],
+          errorMessage: null,
+        };
+      }
+
       const resolvedSummaryHtml =
-        options?.classSummaryHtml !== undefined
+        persistedSummaryHtml !== undefined
+          ? persistedSummaryHtml
+          : options?.classSummaryHtml !== undefined
           ? options.classSummaryHtml
           : getEffectiveClassSummaryHtml();
 
@@ -4945,7 +5275,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }),
       });
       const upData = await upRes.json();
-      if (String(selectedClassId || "").trim().toUpperCase() !== reqClassId) {
+      if (
+        String(latestSelectedClassIdRef.current || selectedClassId || "")
+          .trim()
+          .toUpperCase() !== reqClassId
+      ) {
         return {
           verifiedCount: 0,
           verifiedStudentIds: [],
@@ -5933,6 +6267,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       ? rows.filter(
           (r) =>
             r.assignedStudentId &&
+            isStudentActiveByRoster(r.assignedStudentId) &&
             (!targetStudentIds ||
               targetStudentIds.length === 0 ||
               targetStudentIds.includes(r.assignedStudentId))
@@ -5945,11 +6280,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
     const targetedEvals =
       targetStudentIds && targetStudentIds.length > 0
-        ? session14Evals.filter((e) => targetStudentIds.includes(e.studentId))
-        : session14Evals.filter(
+        ? session14Evals.filter(
             (e) =>
-              activeStudentIdSet.size === 0 || activeStudentIdSet.has(e.studentId)
-          );
+              targetStudentIds.includes(e.studentId) &&
+              isStudentActiveByRoster(e.studentId)
+          )
+        : session14Evals.filter((e) => isStudentActiveByRoster(e.studentId));
 
     const lockedSpckRows = targetedSpckRows.filter(
       (r) => r.status === "APPROVED" || r.status === "VERIFIED"
@@ -6534,12 +6870,49 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       explicitStudentIds && explicitStudentIds.length > 0
         ? new Set(explicitStudentIds)
         : null;
-    const selectedSet = new Set(effectiveSelectedStudentIds);
-    const isEvalOnlySession14 =
-      reqSessionNum === 14 && rows.length === 0 && session14Evals.length > 0;
 
-    // G02 Guard: NEVER treat empty selection (0 HV) as "submit entire class"!
-    if (!explicitSet && selectedSet.size === 0 && !isEvalOnlySession14) {
+    // Build active roster + matched rows candidate universe (excluding isActive === 0)
+    const activeRosterStudents = (students || []).filter(
+      (s) =>
+        s &&
+        (s.isActive === undefined ||
+          s.isActive === null ||
+          Number(s.isActive) !== 0) &&
+        Boolean(s.studentId)
+    );
+    const activeRosterMap = new Map(
+      activeRosterStudents.map((s) => [s.studentId, s])
+    );
+    const activeSession14Evals = session14Evals.filter((ev) =>
+      isStudentActiveByRoster(ev.studentId)
+    );
+    const isEvalOnlySession14 =
+      reqSessionNum === 14 &&
+      rows.length === 0 &&
+      activeSession14Evals.length > 0;
+
+    // Snapshot the exact locked active target student IDs at click time (I02 + I16)
+    const lockedTargetIds: string[] = explicitSet
+      ? Array.from(explicitSet).filter((sid) => isStudentActiveByRoster(sid))
+      : isEvalOnlySession14
+      ? Array.from(
+          new Set(
+            (activeRosterStudents.length > 0
+              ? activeRosterStudents.map((s) => s.studentId)
+              : activeSession14Evals.map((ev) => ev.studentId)
+            ).filter((sid) => isStudentActiveByRoster(sid))
+          )
+        )
+      : Array.from(
+          new Set(
+            effectiveSelectedStudentIds.filter((sid) =>
+              isStudentActiveByRoster(sid)
+            )
+          )
+        );
+
+    // G02 / I16 Guard: NEVER treat empty selection (0 HV) or all-inactive selection as "submit entire class"!
+    if (lockedTargetIds.length === 0) {
       setBannerMessage({
         type: "warning",
         text: "Vui lòng chọn ít nhất 1 học viên trước khi duyệt & nộp.",
@@ -6547,13 +6920,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       return;
     }
 
-    // Build active roster + matched rows candidate universe
-    const activeRosterStudents = (students || []).filter(
-      (s) => s && s.isActive !== 0 && Boolean(s.studentId)
-    );
-    const activeRosterMap = new Map(
-      activeRosterStudents.map((s) => [s.studentId, s])
-    );
     const matchedRowByStudent = new Map<string, ScannedFolderUIItem>();
     for (const r of rows) {
       if (r.assignedStudentId && !duplicateStudentIds.has(r.assignedStudentId)) {
@@ -6574,18 +6940,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
     }
 
-    const candidateUniverseIds = Array.from(
-      new Set([
-        ...activeRosterStudents.map((s) => s.studentId),
-        ...Array.from(matchedRowByStudent.keys()),
-      ])
-    ).filter((sid) => {
-      if (explicitSet) return explicitSet.has(sid);
-      if (isEvalOnlySession14) return true;
-      // Include roster students without rows so we flag them clearly as missing/unready
-      if (!matchedRowByStudent.has(sid) && reqSessionNum !== 14) return true;
-      return selectedSet.has(sid) || !matchedRowByStudent.has(sid);
-    });
+    // I02: Use the exact same locked selection snapshot for display, SPCK approval/upload, AND Session 14 eval!
+    const candidateUniverseIds = lockedTargetIds;
 
     const unreadyReasons: Record<string, string> = {};
 
@@ -6614,9 +6970,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           continue;
         }
         if (slot.state === "ABSENT_EXEMPT" && !explicitSet) {
-          continue;
-        }
-        if (!explicitSet && !selectedSet.has(sid)) {
           continue;
         }
 
@@ -6668,10 +7021,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
 
         const totalVerifiedForSession = verifiedNowCount + alreadyVerifiedCount;
+        const shouldPushTeachingForSession =
+          verifiedNowCount > 0 ||
+          (readySpckIds.length === 0 && alreadyVerifiedCount > 0);
         const targetMilestone: 3 | 4 = reqSessionNum === 12 ? 3 : 4;
         const targetPct = reqSessionNum === 12 ? 60 : 80;
 
-        if (totalVerifiedForSession > 0) {
+        if (shouldPushTeachingForSession) {
           const skippedUnreadyCount = Object.keys(unreadyReasons).length;
           if (isSelectedClassSubstitute) {
             const hasAnyWarning = failedNowCount > 0 || skippedUnreadyCount > 0;
@@ -6744,24 +7100,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let alreadyVerifiedEvalCount = 0;
 
     for (const sid of candidateUniverseIds) {
-      if (!explicitSet && !isEvalOnlySession14 && !selectedSet.has(sid)) {
-        const hasRow = matchedRowByStudent.has(sid);
-        const ev = evalMap.get(sid);
-        if (hasRow || ev?.status === "VERIFIED") {
-          if (
-            hasRow &&
-            getSessionSlotDisplay(matchedRowByStudent.get(sid)!, 14).state ===
-              "VERIFIED_CURRENT"
-          ) {
-            alreadyVerifiedSpckCount += 1;
-          }
-          if (ev?.status === "VERIFIED") {
-            alreadyVerifiedEvalCount += 1;
-          }
-          continue;
-        }
-      }
-
       const missingNotesForStu: string[] = [];
 
       // Check Part 1: SPCK Column 3 readiness (unless PTB/CSB exempt)
@@ -6916,15 +7254,19 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         nextClassSummarySaved = Boolean(evalRes.classSummarySaved);
       }
 
-      const spckVerifiedTotal =
-        (nextSpckSummary?.verifiedItems?.length || 0) + alreadyVerifiedSpckCount;
+      const spckVerifiedNow = nextSpckSummary?.verifiedItems?.length || 0;
+      const spckVerifiedTotal = spckVerifiedNow + alreadyVerifiedSpckCount;
       const evalVerifiedTotal = nextEvalVerified + alreadyVerifiedEvalCount;
+      const verifiedNowTotal = spckVerifiedNow + nextEvalVerified;
+      const attemptedBatchCount =
+        (!isSpckExemptClass ? readySpckIds.length : 0) + readyEvalIds.length;
+      const shouldPushTeachingAfterBatch =
+        verifiedNowTotal > 0 ||
+        (attemptedBatchCount === 0 &&
+          (alreadyVerifiedSpckCount > 0 || alreadyVerifiedEvalCount > 0));
 
-      // (3) & (4) Nếu KHÔNG phải lớp Dạy thay và có ít nhất >= 1 HV đạt VERIFIED trên LMS -> Chạy nối tiếp Teaching 100% + Phiếu điểm cuối khóa!
-      if (
-        !isSelectedClassSubstitute &&
-        (spckVerifiedTotal > 0 || evalVerifiedTotal > 0)
-      ) {
+      // (3) & (4) Chỉ đẩy Teaching 100% + Phiếu điểm khi đợt nộp hiện tại có >= 1 HV vừa VERIFIED (hoặc toàn bộ danh sách đã chọn đều đã VERIFIED sẵn và không có lệnh mới lỗi)!
+      if (!isSelectedClassSubstitute && shouldPushTeachingAfterBatch) {
         setMainStep3PhaseLabel(
           "[3/4] Đang tự động đẩy Tiến độ dự án Teaching lên 100%..."
         );
@@ -7067,10 +7409,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const currentActive = getActiveUiClassId?.();
       return Boolean(currentActive && currentActive !== reqClassId);
     };
-    const ids =
+    const ids = (
       targetStudentIds && targetStudentIds.length > 0
         ? targetStudentIds
-        : effectiveSelectedStudentIds;
+        : effectiveSelectedStudentIds
+    ).filter((sid) => isStudentActiveByRoster(sid));
     if (ids.length === 0) {
       setBannerMessage({
         type: "warning",
@@ -7507,6 +7850,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         : prev;
       if (base.includes(studentId)) {
         return base.filter((id) => id !== studentId);
+      }
+      if (!isStudentActiveByRoster(studentId)) {
+        return base;
       }
       return [...base, studentId];
     });

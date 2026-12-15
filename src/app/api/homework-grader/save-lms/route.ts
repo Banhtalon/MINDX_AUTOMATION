@@ -11,6 +11,16 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Dữ liệu yêu cầu không hợp lệ (cần đối tượng JSON).",
+        },
+        { status: 400 }
+      );
+    }
+
     const classId = String(body.classId || "").trim().toUpperCase();
     const classCode = String(body.classCode || classId).trim().toUpperCase();
     const sessionId = String(body.sessionId || "").trim();
@@ -18,7 +28,50 @@ export async function POST(req: Request) {
     const rawKind = String(body.lessonKind || "").trim().toUpperCase();
     const lessonKind: "CHECKPOINT" | "HOMEWORK" | undefined =
       rawKind === "CHECKPOINT" || rawKind === "HOMEWORK" ? rawKind : undefined;
-    const submissionId = body.submissionId ? String(body.submissionId).trim() : undefined;
+
+    const hasExplicitSubmissionId =
+      Object.prototype.hasOwnProperty.call(body, "submissionId") && body.submissionId !== undefined;
+    let submissionId: string | undefined;
+    if (hasExplicitSubmissionId) {
+      if (typeof body.submissionId !== "string" || body.submissionId.trim().length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Mã bài nộp (submissionId) không hợp lệ hoặc bị rỗng. Vui lòng truyền mã bài nộp cụ thể hoặc bỏ hẳn trường submissionId để lưu hàng loạt.",
+          },
+          { status: 400 }
+        );
+      }
+      submissionId = body.submissionId.trim();
+    }
+
+    const hasExplicitSubmissionIds =
+      Object.prototype.hasOwnProperty.call(body, "submissionIds") &&
+      body.submissionIds !== undefined;
+    let submissionIds: string[] | undefined;
+    if (hasExplicitSubmissionIds) {
+      if (
+        !Array.isArray(body.submissionIds) ||
+        body.submissionIds.length === 0 ||
+        body.submissionIds.some(
+          (id: unknown) => typeof id !== "string" || id.trim().length === 0
+        )
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Danh sách mã bài nộp (submissionIds) không hợp lệ hoặc đang rỗng. Đã chặn thao tác để tránh tự động mở rộng sang chấm hàng loạt.",
+          },
+          { status: 400 }
+        );
+      }
+      submissionIds = Array.from(
+        new Set(body.submissionIds.map((id: string) => id.trim()))
+      );
+    }
+
     const verifyOnly = Boolean(body.verifyOnly);
 
     if (!classId || !classCode || classId !== classCode || !sessionId) {
@@ -61,7 +114,8 @@ export async function POST(req: Request) {
           sessionId,
           lessonId,
           lessonKind,
-          submissionId,
+          ...(submissionId !== undefined ? { submissionId } : {}),
+          ...(submissionIds !== undefined ? { submissionIds } : {}),
           verifyOnly,
         });
         if (gradeRes.verifiedCount > 0 && body.refreshScores !== false) {

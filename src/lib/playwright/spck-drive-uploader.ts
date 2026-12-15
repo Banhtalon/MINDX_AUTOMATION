@@ -10,11 +10,14 @@ import path from "node:path";
 import AdmZip from "adm-zip";
 import type { Page } from "playwright";
 import {
+  getDb,
   jobLogRepo,
+  runImmediateTransaction,
   spckSessionRepo,
   spckUploadRepo,
   studentRepo,
   type SpckSessionNumber,
+  type SpckSessionSubmissionRecord,
   type SpckUploadRecord,
 } from "../db/sqlite";
 import {
@@ -225,6 +228,9 @@ export interface SpckDriveUploadOptions {
   studentIds?: string[];
   uploadMode?: SpckDriveUploadMode;
   sessionNumber?: SpckSessionNumber;
+  /** When true (or omitted with sessionNumber on direct calls), updates ONLY the active `sessionNumber` draft's Drive link. Never overwrites other sessions. */
+  syncActiveSession?: boolean;
+  /** @deprecated Preserved for backwards-compatible callers; when `sessionNumber` is specified, never overwrites other sessions. */
   syncAllUnverifiedSessions?: boolean;
   allowDemoteApprovedSession?: boolean;
   forceReupload?: boolean;
@@ -461,6 +467,109 @@ function parseJsonArraySafe<T>(raw?: string | null): T[] {
   }
 }
 
+const DRIVE_UPLOAD_MINDX_COURSE_CODE_PATTERN =
+  "SEMII|SEMIA|SEMIB|ARMI|ARMA|ARMB|PREI|PREA|PREB|PTB|PTA|PTI|PSI|JSB|JSA|JSI|CSB|CSA|CSI|ROB|GMB|GMA|GMI|SB|SA|SI|GB|GA|GI";
+
+/**
+ * Normalizes a Google Drive browser tab title into the underlying folder name (uppercased),
+ * stripping trailing ` - Google Drive` / ` | Google Drive` suffixes.
+ */
+export function extractDriveUploadFolderNameFromPageTitle(rawTitle: string): string {
+  return String(rawTitle || "")
+    .replace(/\s*[-–—|]\s*Google\s*Drive\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+/**
+ * Detects whether a Google Drive folder page title belongs to or ALSO mentions a DIFFERENT
+ * class code (e.g., `VT-C4K-JSA130`, `HN-C4K-JSA13`, `JSA130`, `VT-C4K-JSA13-HB`, or merged
+ * titles like `HN-C4K-JSA13 / VT-C4K-JSA13` when targeting `VT-C4K-JSA13`), while allowing
+ * generic course/root parent folders (`2. JSA`, `7. JSB`, `CODING - SPCK`, empty).
+ */
+export function detectForeignClassCodeInDriveUploadFolderTitle(
+  rawPageTitle: string,
+  classId: string
+): string | null {
+  const normClass = String(classId || "").replace(/\s+/g, " ").trim().toUpperCase();
+  const folderName = extractDriveUploadFolderNameFromPageTitle(rawPageTitle);
+  if (!normClass || !folderName) return null;
+  if (folderName === normClass) return null;
+
+  const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const extendedTokenRe = new RegExp(
+    `(?:^|[^A-Z0-9_-])([A-Z0-9_-]*${escaped}[A-Z0-9_-]+|[A-Z0-9_-]+${escaped}[A-Z0-9_-]*)(?=$|[^A-Z0-9_-])`,
+    "g"
+  );
+  for (const extMatch of folderName.matchAll(extendedTokenRe)) {
+    if (extMatch[1] && extMatch[1] !== normClass) {
+      return extMatch[1];
+    }
+  }
+
+  const classTokenRe = new RegExp(
+    `(?:^|[^A-Z0-9_-])((?:[A-Z0-9]{2,6}-){0,3}(?:${DRIVE_UPLOAD_MINDX_COURSE_CODE_PATTERN})\\d+[A-Z0-9_-]*)(?=$|[^A-Z0-9_-])`,
+    "g"
+  );
+  for (const classMatch of folderName.matchAll(classTokenRe)) {
+    if (classMatch[1] && classMatch[1] !== normClass) {
+      return classMatch[1];
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Matches a Google Drive folder page title against `classId` strictly on whole-token boundaries
+ * (no adjacent `[A-Z0-9_-]`) AND requires zero foreign class codes in the same title,
+ * ensuring `VT-C4K-JSA13` NEVER matches `VT-C4K-JSA130` or `VT-C4K-JSA13-HB`.
+ */
+export function doesDriveUploadFolderTitleMatchClassId(
+  rawPageTitle: string,
+  classId: string
+): boolean {
+  const normClass = String(classId || "").replace(/\s+/g, " ").trim().toUpperCase();
+  const folderName = extractDriveUploadFolderNameFromPageTitle(rawPageTitle);
+  if (!normClass || !folderName) return false;
+  if (folderName === normClass) return true;
+  if (detectForeignClassCodeInDriveUploadFolderTitle(rawPageTitle, normClass)) return false;
+  const escaped = normClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wholeTokenRe = new RegExp(`(?:^|[^A-Z0-9_-])${escaped}(?:$|[^A-Z0-9_-])`);
+  return wholeTokenRe.test(folderName);
+}
+
+function normalizeLocalFolderKey(raw?: string | null): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  try {
+    return path.resolve(trimmed).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  } catch {
+    return trimmed.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function extractSavedDriveFolderIdsFromLinks(rawLinksJson?: string | null): string[] {
+  const links = parseJsonArraySafe<SpckRelatedLink>(rawLinksJson);
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const link of links) {
+    const rawUrl = String(link?.url || "").trim();
+    if (!rawUrl || !rawUrl.includes("drive.google.com/drive/folders/")) continue;
+    try {
+      const fid = extractDriveFolderId(rawUrl);
+      if (fid && !seen.has(fid)) {
+        seen.add(fid);
+        ids.push(fid);
+      }
+    } catch {
+      // Ignore malformed Drive URLs
+    }
+  }
+  return ids;
+}
+
 /**
  * Prepares the list of direct files in a directory for upload to Google Drive (no synthetic .zip created).
  */
@@ -516,7 +625,8 @@ export function prepareStudentFilesForDriveUpload(
  */
 async function listDriveItemsOnPage(
   page: Page,
-  parentFolderId?: string
+  parentFolderId?: string,
+  throwOnEvalError = false
 ): Promise<Array<{ id: string; name: string; isFolder: boolean }>> {
   const results = new Map<string, { id: string; name: string; isFolder: boolean }>();
 
@@ -655,11 +765,36 @@ async function listDriveItemsOnPage(
     for (const item of domItems) {
       results.set(item.id, item);
     }
-  } catch {
+  } catch (evalErr) {
+    if (throwOnEvalError) {
+      throw evalErr;
+    }
     // Ignore evaluation errors
   }
 
   return Array.from(results.values());
+}
+
+/**
+ * Re-lists items in the currently open Drive folder, tolerating a transient navigation/reload
+ * (e.g., after an immediate trash click triggers `location.reload()` without a confirm modal).
+ */
+async function listDriveItemsResilient(
+  page: Page,
+  parentFolderId?: string,
+  startStopEpoch?: number
+): Promise<Array<{ id: string; name: string; isFolder: boolean }>> {
+  try {
+    return await listDriveItemsOnPage(page, parentFolderId, true);
+  } catch {
+    assertDriveNotStopped(startStopEpoch);
+    if (typeof (page as any).waitForLoadState === "function") {
+      await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => {});
+    }
+    await page.waitForTimeout(200);
+    assertDriveNotStopped(startStopEpoch);
+    return await listDriveItemsOnPage(page, parentFolderId, false);
+  }
 }
 
 function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
@@ -939,14 +1074,32 @@ export async function openDriveNewMenuAndGetItem(
   return { menuItem, openedDirectlyFromMenu: false };
 }
 
+export class DriveTrashSkipSignal extends Error {
+  readonly reason: "ALREADY_GONE" | "TARGET_CHANGED";
+  constructor(reason: "ALREADY_GONE" | "TARGET_CHANGED", message: string) {
+    super(message);
+    this.name = "DriveTrashSkipSignal";
+    this.reason = reason;
+  }
+}
+
+export interface MoveDriveItemToTrashOptions {
+  assertBeforeTrash?: (phase: "before-dispatch" | "before-confirm") => Promise<void> | void;
+}
+
 /**
  * Moves an existing file item in the currently open Google Drive folder to trash so an updated local version can replace it cleanly.
+ * I13 / I15:
+ *  - Runs `assertBeforeTrash("before-dispatch")` right before clicking Trash / pressing Delete,
+ *    and `assertBeforeTrash("before-confirm")` inside `confirmDriveTrashDialogIfPresent`.
+ *  - NEVER presses `Delete` blindly when `row.click()` fails or `aria-selected="true"` is not confirmed.
  */
-async function moveDriveItemToTrash(
+export async function moveDriveItemToTrash(
   page: Page,
   itemId: string,
-  startStopEpoch?: number
-): Promise<void> {
+  startStopEpoch?: number,
+  options?: MoveDriveItemToTrashOptions
+): Promise<boolean> {
   const effectiveStopEpoch = startStopEpoch ?? getCurrentDriveStopEpoch();
   assertDriveNotStopped(effectiveStopEpoch);
   await scrollDriveItemIntoDom(page, itemId);
@@ -956,71 +1109,217 @@ async function moveDriveItemToTrash(
   if (typeof (row as any).scrollIntoViewIfNeeded === "function") {
     await row.scrollIntoViewIfNeeded().catch(() => {});
   }
-  if (!(await row.isVisible().catch(() => false))) return;
+  if (!(await row.isVisible().catch(() => false))) return false;
+
+  const runBeforeDispatchCheck = async (): Promise<"proceed" | "already-gone" | "skip"> => {
+    try {
+      assertDriveNotStopped(effectiveStopEpoch);
+      if (options?.assertBeforeTrash) {
+        await options.assertBeforeTrash("before-dispatch");
+      }
+      assertDriveNotStopped(effectiveStopEpoch);
+      return "proceed";
+    } catch (err) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      if (err instanceof DriveTrashSkipSignal) {
+        return err.reason === "ALREADY_GONE" ? "already-gone" : "skip";
+      }
+      throw err;
+    }
+  };
+
+  const confirmAfterDispatch = async (): Promise<boolean> => {
+    try {
+      await confirmDriveTrashDialogIfPresent(page, {
+        startStopEpoch: effectiveStopEpoch,
+        assertBeforeConfirm: options?.assertBeforeTrash
+          ? () => options.assertBeforeTrash!("before-confirm")
+          : undefined,
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof DriveTrashSkipSignal) {
+        return err.reason === "ALREADY_GONE";
+      }
+      throw err;
+    }
+  };
 
   assertDriveNotStopped(effectiveStopEpoch);
-  await row.click({ button: "right" }).catch(() => {});
-  await page.waitForTimeout(350);
-  const trashMenuItem = page
-    .locator(
-      '[role="menuitem"]:has-text("Chuyển vào thùng rác"):visible, [role="menuitem"]:has-text("Đưa vào thùng rác"):visible, [role="menuitem"]:has-text("Move to trash"):visible, [role="menuitem"]:has-text("Move to bin"):visible, [role="menuitem"]:has-text("Xóa"):visible, [role="menuitem"]:has-text("Remove"):visible'
-    )
-    .first();
-  if (await trashMenuItem.isVisible().catch(() => false)) {
-    if (isEmergencyStopped(effectiveStopEpoch)) {
-      await page.keyboard?.press?.("Escape").catch(() => {});
-      assertDriveNotStopped(effectiveStopEpoch);
-    }
-    await trashMenuItem.click().catch(() => {});
-    await confirmDriveTrashDialogIfPresent(page, { startStopEpoch: effectiveStopEpoch });
-    await page.waitForTimeout(550);
-  } else {
-    await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(150);
-    assertDriveNotStopped(effectiveStopEpoch);
-    await row.click().catch(() => {});
-    await page.waitForTimeout(150);
-    assertDriveNotStopped(effectiveStopEpoch);
-    await page.keyboard.press("Delete").catch(() => {});
-    await confirmDriveTrashDialogIfPresent(page, { startStopEpoch: effectiveStopEpoch });
-    await page.waitForTimeout(450);
+  let rightClickSucceeded = false;
+  try {
+    await row.click({ button: "right" });
+    rightClickSucceeded = true;
+  } catch {
+    rightClickSucceeded = false;
   }
+
+  if (rightClickSucceeded) {
+    await page.waitForTimeout(350);
+    const trashMenuItem = page
+      .locator(
+        '[role="menuitem"]:has-text("Chuyển vào thùng rác"):visible, [role="menuitem"]:has-text("Đưa vào thùng rác"):visible, [role="menuitem"]:has-text("Move to trash"):visible, [role="menuitem"]:has-text("Move to bin"):visible, [role="menuitem"]:has-text("Xóa"):visible, [role="menuitem"]:has-text("Remove"):visible'
+      )
+      .first();
+    if (await trashMenuItem.isVisible().catch(() => false)) {
+      const dispatchGate = await runBeforeDispatchCheck();
+      if (dispatchGate === "already-gone") return true;
+      if (dispatchGate === "skip") return false;
+
+      try {
+        await trashMenuItem.click();
+      } catch {
+        await page.keyboard?.press?.("Escape").catch(() => {});
+        return false;
+      }
+      const confirmedOk = await confirmAfterDispatch();
+      await page.waitForTimeout(550);
+      return confirmedOk;
+    }
+  }
+
+  // Fallback Delete-key path: close any open menu, explicitly click the target row,
+  // and verify selection (`aria-selected="true"` when DOM/attribute inspection is available)
+  // BEFORE EVER dispatching `page.keyboard.press("Delete")`!
+  await page.keyboard?.press?.("Escape").catch(() => {});
+  await page.waitForTimeout(150);
+  assertDriveNotStopped(effectiveStopEpoch);
+
+  try {
+    await row.click();
+  } catch {
+    // I13/I15: Row selection click failed — NEVER fire global Delete blindly!
+    return false;
+  }
+  await page.waitForTimeout(150);
+  assertDriveNotStopped(effectiveStopEpoch);
+
+  if (typeof (row as any).evaluate === "function") {
+    const selectionConfirmed = await (row as any)
+      .evaluate((el: Element, expectedId: string) => {
+        const container = el.closest('[role="row"], [role="gridcell"], [data-target="doc"]');
+        const selfOrRowSelected =
+          el.getAttribute("aria-selected") === "true" ||
+          Boolean(container && container.getAttribute("aria-selected") === "true") ||
+          Boolean(el.querySelector('[aria-selected="true"]'));
+        if (!selfOrRowSelected) return false;
+        const mainEl = document.querySelector('[role="main"]');
+        if (mainEl) {
+          const allSelectedDocs = mainEl.querySelectorAll(
+            '[data-target="doc"][data-id][aria-selected="true"]'
+          );
+          for (let i = 0; i < allSelectedDocs.length; i++) {
+            if (allSelectedDocs[i].getAttribute("data-id") !== expectedId) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }, itemId)
+      .catch(() => false);
+    if (!selectionConfirmed) {
+      return false;
+    }
+  } else if (typeof (row as any).getAttribute === "function") {
+    const ariaSelected = await (row as any).getAttribute("aria-selected").catch(() => null);
+    if (ariaSelected !== "true") {
+      return false;
+    }
+  }
+
+  const dispatchGate = await runBeforeDispatchCheck();
+  if (dispatchGate === "already-gone") return true;
+  if (dispatchGate === "skip") return false;
+
+  await page.keyboard?.press?.("Delete").catch(() => {});
+  const confirmedOk = await confirmAfterDispatch();
+  await page.waitForTimeout(450);
+  return confirmedOk;
 }
 
 /**
  * Finds an existing subfolder by name inside `parentFolderId`, or creates it on Google Drive and returns its `folderId`.
+ * I12: Prefers a saved valid Drive folder ID (`options.preferredFolderIds`) when verified under `parentFolderId`.
+ * If multiple candidate folders exist and cannot be uniquely disambiguated via a saved folder ID, FAILS CLOSED
+ * instead of silently picking a folder with more files.
  */
 async function findOrCreateDriveSubfolder(
   page: Page,
   parentFolderId: string,
   targetFolderName: string,
-  startStopEpoch?: number
+  startStopEpoch?: number,
+  options?: {
+    preferredFolderIds?: string[];
+    otherStudentNormalizedNames?: Set<string>;
+  }
 ): Promise<string> {
   assertDriveNotStopped(startStopEpoch);
   await ensureGoogleDriveFolderReadyAndAuthenticated(page, parentFolderId, startStopEpoch);
 
   const existingItems = await listDriveItemsOnPage(page, parentFolderId);
   const normTarget = normalizeFolderTitle(targetFolderName);
+  const preferredSet = new Set(
+    (options?.preferredFolderIds || [])
+      .map((id) => String(id || "").trim())
+      .filter((id) => Boolean(id) && id !== parentFolderId)
+  );
 
   const matchingExisting = existingItems.filter(
     (item) => item.isFolder && normalizeFolderTitle(item.name) === normTarget
   );
-  if (matchingExisting.length === 1) {
-    return matchingExisting[0].id;
+  const preferredInMatching = matchingExisting.filter((item) => preferredSet.has(item.id));
+  const preferredInParent = existingItems.filter(
+    (item) => item.isFolder && preferredSet.has(item.id)
+  );
+
+  if (preferredInMatching.length === 1) {
+    return preferredInMatching[0].id;
+  }
+  if (preferredInMatching.length > 1) {
+    throw new Error(
+      `[Ambiguous Drive Folder] Phát hiện ${preferredInMatching.length} thư mục trùng tên '${targetFolderName}' cùng khớp danh sách link Drive đã lưu (${preferredInMatching
+        .map((c) => `${c.name} [${c.id}]`)
+        .join(", ")}). Đã dừng để tránh ghi đè hoặc xóa nhầm tệp.`
+    );
   }
   if (matchingExisting.length > 1) {
-    let bestId = matchingExisting[0].id;
-    let bestCount = -1;
-    for (const cand of matchingExisting) {
-      assertDriveNotStopped(startStopEpoch);
-      await ensureGoogleDriveFolderReadyAndAuthenticated(page, cand.id, startStopEpoch);
-      const children = await listDriveItemsOnPage(page, cand.id);
-      if (children.length > bestCount) {
-        bestCount = children.length;
-        bestId = cand.id;
-      }
+    throw new Error(
+      `[Ambiguous Drive Folder] Phát hiện ${matchingExisting.length} thư mục trùng tên '${targetFolderName}' trên Google Drive (${matchingExisting
+        .map((c) => `${c.name} [${c.id}]`)
+        .join(", ")}) và không thể phân biệt duy nhất qua link Drive đã lưu. Đã dừng để tránh tải đè hoặc xóa nhầm tệp — vui lòng xóa bớt thư mục trùng hoặc gắn đúng link thư mục của học viên.`
+    );
+  }
+  if (matchingExisting.length === 1) {
+    if (
+      preferredInParent.length > 0 &&
+      !preferredInParent.some((p) => p.id === matchingExisting[0].id)
+    ) {
+      throw new Error(
+        `[Ambiguous Drive Folder] Link thư mục Drive đã lưu (${preferredInParent
+          .map((p) => `${p.name} [${p.id}]`)
+          .join(", ")}) mâu thuẫn với thư mục cùng tên '${matchingExisting[0].name}' [${matchingExisting[0].id}] trong cùng thư mục lớp. Đã dừng để tránh ghi nhầm thư mục.`
+      );
     }
-    return bestId;
+    return matchingExisting[0].id;
+  }
+
+  // `matchingExisting.length === 0`: accept a unique saved folder directly under `parentFolderId`
+  // only if its name does not belong to another student in the class.
+  if (preferredInParent.length === 1) {
+    const savedCand = preferredInParent[0];
+    const savedNormName = normalizeFolderTitle(savedCand.name);
+    const collidesWithOtherStudent = Boolean(
+      savedNormName && options?.otherStudentNormalizedNames?.has(savedNormName)
+    );
+    if (!collidesWithOtherStudent) {
+      return savedCand.id;
+    }
+  } else if (preferredInParent.length > 1) {
+    throw new Error(
+      `[Ambiguous Drive Folder] Có ${preferredInParent.length} thư mục khớp link Drive đã lưu (${preferredInParent
+        .map((p) => `${p.name} [${p.id}]`)
+        .join(", ")}) cho '${targetFolderName}'. Đã dừng để tránh ghi nhầm thư mục.`
+    );
   }
 
   // Dismiss any leftover modal dialog ("Thư mục mới" / "New folder") before opening "+ Mới"
@@ -1076,14 +1375,19 @@ async function findOrCreateDriveSubfolder(
     assertDriveNotStopped(startStopEpoch);
     await page.waitForTimeout(900);
     const afterItems = await listDriveItemsOnPage(page, parentFolderId);
-    const byName = afterItems.find(
+    const createdMatches = afterItems.filter(
       (item) =>
         item.id !== parentFolderId &&
         item.isFolder &&
         normalizeFolderTitle(item.name) === normTarget
     );
-    if (byName) {
-      return byName.id;
+    if (createdMatches.length === 1) {
+      return createdMatches[0].id;
+    }
+    if (createdMatches.length > 1) {
+      throw new Error(
+        `[Ambiguous Drive Folder] Phát hiện ${createdMatches.length} thư mục trùng tên '${targetFolderName}' sau khi tạo mới trên Google Drive. Đã dừng để tránh ghi nhầm thư mục.`
+      );
     }
   }
 
@@ -1091,14 +1395,19 @@ async function findOrCreateDriveSubfolder(
   await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
   await page.waitForTimeout(2500);
   const reloadedItems = await listDriveItemsOnPage(page, parentFolderId);
-  const afterReload = reloadedItems.find(
+  const reloadedMatches = reloadedItems.filter(
     (item) =>
       item.id !== parentFolderId &&
       item.isFolder &&
       normalizeFolderTitle(item.name) === normTarget
   );
-  if (afterReload) {
-    return afterReload.id;
+  if (reloadedMatches.length === 1) {
+    return reloadedMatches[0].id;
+  }
+  if (reloadedMatches.length > 1) {
+    throw new Error(
+      `[Ambiguous Drive Folder] Phát hiện ${reloadedMatches.length} thư mục trùng tên '${targetFolderName}' sau khi tải lại trang Google Drive. Đã dừng để tránh ghi nhầm thư mục.`
+    );
   }
 
   throw new Error(
@@ -1728,6 +2037,9 @@ export async function uploadFilesIntoDriveFolder(
   options?: {
     avoidInPlaceReplace?: boolean;
     startStopEpoch?: number;
+    uploadedNewItemsOut?: Array<{ id: string; name: string }>;
+    assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
+    onWarnLog?: (message: string) => void;
   }
 ): Promise<number> {
   if (localFilePaths.length === 0 && !replaceAllStaleFiles) return 0;
@@ -1768,6 +2080,7 @@ export async function uploadFilesIntoDriveFolder(
   }
 
   assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("pre-filechooser");
   await dismissIdleDriveUploadTray(page, true);
 
   const fileUploadMenuSelector =
@@ -1777,10 +2090,16 @@ export async function uploadFilesIntoDriveFolder(
     fileUploadMenuSelector
   );
 
+  assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("before-filechooser");
   const [fileChooser] = await Promise.all([
     page.waitForEvent("filechooser", { timeout: 12000 }),
     fileUploadMenuItem.click(),
   ]);
+  // I23: Re-check stop state IMMEDIATELY before `fileChooser.setFiles` so a stop/resume
+  // triggered while opening the file chooser aborts cleanly with 0 uploaded files!
+  assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("before-setfiles");
   await fileChooser.setFiles(localFilePaths);
 
   // Wait for all uploaded files to appear AND finish uploading (no active progressbar/dialog/error)
@@ -1944,8 +2263,10 @@ export async function uploadFilesIntoDriveFolder(
   // Never trash an in-place replaced file keeping the same ID!
   const newItemsWithDistinctIds = new Set<string>();
   const duplicateNewItemsToRename: Array<{ id: string; cleanName: string }> = [];
+  const uploadedNewItems: Array<{ id: string; name: string }> = [];
   for (const item of latestItemsAfterUpload) {
     if (!item.isFolder && !preExistingFileIds.has(item.id)) {
+      uploadedNewItems.push({ id: item.id, name: item.name });
       const lower = item.name.toLowerCase();
       const stripped = stripDriveDuplicateSuffix(lower);
       newItemsWithDistinctIds.add(lower);
@@ -1960,7 +2281,11 @@ export async function uploadFilesIntoDriveFolder(
       }
     }
   }
+  if (options?.uploadedNewItemsOut) {
+    options.uploadedNewItemsOut.push(...uploadedNewItems);
+  }
 
+  const preExistingById = new Map(preExistingFiles.map((f) => [f.id, f]));
   const staleOldIds: string[] = [];
   for (const oldFile of preExistingFiles) {
     const oldLower = oldFile.name.toLowerCase();
@@ -1986,8 +2311,70 @@ export async function uploadFilesIntoDriveFolder(
         itemIds: staleOldIds,
       });
     } else {
+      await options?.assertLiveDbStillValid?.("direct-cleanup-start");
       for (const oldId of staleOldIds) {
-        await moveDriveItemToTrash(page, oldId, startStopEpoch);
+        const expectedOld = preExistingById.get(oldId);
+        await moveDriveItemToTrash(page, oldId, startStopEpoch, {
+          assertBeforeTrash: async (phase) => {
+            assertDriveNotStopped(startStopEpoch);
+            await options?.assertLiveDbStillValid?.(`direct-trash-${phase}`);
+            const liveItemsNow = await listDriveItemsResilient(
+              page,
+              studentDriveFolderId,
+              startStopEpoch
+            );
+            assertDriveNotStopped(startStopEpoch);
+            // Verify every expected uploaded file is STILL present before trashing old item
+            const liveNewNames = new Set<string>();
+            for (const it of liveItemsNow) {
+              if (!it.isFolder && !preExistingFileIds.has(it.id)) {
+                const l = it.name.toLowerCase();
+                liveNewNames.add(l);
+                if (!exactExpectedByLower.has(l)) {
+                  liveNewNames.add(stripDriveDuplicateSuffix(l));
+                }
+              }
+            }
+            const allReplacementsPresent = expectedBaseNames.every((name) => {
+              if (liveNewNames.has(name)) return true;
+              if (
+                preExistingNamesLower.has(name) &&
+                !avoidInPlaceReplace &&
+                liveItemsNow.some((it) => !it.isFolder && it.name.toLowerCase() === name)
+              ) {
+                return true;
+              }
+              return false;
+            });
+            if (!allReplacementsPresent) {
+              throw new Error(
+                `[New Drive Upload Missing] Tệp mới tải lên không còn tồn tại trong thư mục Google Drive trước bước ${
+                  phase === "before-confirm" ? "xác nhận xóa" : "xóa"
+                } bản cũ — đã dừng dọn dẹp để bảo vệ bài cũ trên Drive.`
+              );
+            }
+            const liveTarget = liveItemsNow.find((it) => it.id === oldId);
+            if (!liveTarget) {
+              throw new DriveTrashSkipSignal(
+                "ALREADY_GONE",
+                `Tệp cũ (${oldId}) không còn trong thư mục Drive trước bước ${phase}.`
+              );
+            }
+            if (
+              expectedOld &&
+              (liveTarget.isFolder !== expectedOld.isFolder ||
+                liveTarget.name.trim().toLowerCase() !== expectedOld.name.trim().toLowerCase())
+            ) {
+              options?.onWarnLog?.(
+                `Bỏ qua đưa tệp cũ (${oldId}) vào Thùng rác vì tên/loại đã đổi từ '${expectedOld.name}' thành '${liveTarget.name}' ngay trước bước ${phase}.`
+              );
+              throw new DriveTrashSkipSignal(
+                "TARGET_CHANGED",
+                `Tệp cũ (${oldId}) đã đổi tên/loại từ '${expectedOld.name}' thành '${liveTarget.name}'.`
+              );
+            }
+          },
+        });
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(300);
@@ -2072,21 +2459,57 @@ export function validateLocalDriveTreeBeforeUpload(
 async function purgeAllItemsInsideDriveFolder(
   page: Page,
   targetDriveFolderId: string,
-  startStopEpoch?: number
+  startStopEpoch?: number,
+  options?: {
+    assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
+    onWarnLog?: (message: string) => void;
+  }
 ): Promise<number> {
+  await options?.assertLiveDbStillValid?.("pre-purge");
   await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
   let trashedCount = 0;
 
+  const makePurgeItemGuard = (item: { id: string; name: string; isFolder: boolean }) => async (
+    phase: "before-dispatch" | "before-confirm"
+  ): Promise<void> => {
+    assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.(`purge-${phase}`);
+    const liveItemsNow = await listDriveItemsResilient(page, targetDriveFolderId, startStopEpoch);
+    assertDriveNotStopped(startStopEpoch);
+    const liveTarget = liveItemsNow.find((it) => it.id === item.id);
+    if (!liveTarget) {
+      throw new DriveTrashSkipSignal(
+        "ALREADY_GONE",
+        `Mục cũ (${item.id}) không còn tồn tại trong thư mục Drive trước bước ${phase}.`
+      );
+    }
+    if (
+      liveTarget.isFolder !== item.isFolder ||
+      liveTarget.name.trim().toLowerCase() !== item.name.trim().toLowerCase()
+    ) {
+      options?.onWarnLog?.(
+        `Bỏ qua đưa mục cũ (${item.id}) vào Thùng rác vì tên/loại đã đổi từ '${item.name}' thành '${liveTarget.name}' ngay trước bước ${phase}.`
+      );
+      throw new DriveTrashSkipSignal(
+        "TARGET_CHANGED",
+        `Mục cũ (${item.id}) đã đổi tên/loại từ '${item.name}' thành '${liveTarget.name}'.`
+      );
+    }
+  };
+
   for (let pass = 0; pass < 3; pass++) {
     assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.("purge-pass");
     const items = await listDriveItemsOnPage(page, targetDriveFolderId);
     if (items.length === 0) {
       return trashedCount;
     }
     for (const item of items) {
       assertDriveNotStopped(startStopEpoch);
-      await moveDriveItemToTrash(page, item.id, startStopEpoch);
-      trashedCount += 1;
+      const ok = await moveDriveItemToTrash(page, item.id, startStopEpoch, {
+        assertBeforeTrash: makePurgeItemGuard(item),
+      });
+      if (ok) trashedCount += 1;
     }
     await page.keyboard.press("Escape").catch(() => {});
     await page.waitForTimeout(450);
@@ -2099,8 +2522,10 @@ async function purgeAllItemsInsideDriveFolder(
     remaining = await listDriveItemsOnPage(page, targetDriveFolderId);
     for (const item of remaining) {
       assertDriveNotStopped(startStopEpoch);
-      await moveDriveItemToTrash(page, item.id, startStopEpoch);
-      trashedCount += 1;
+      const ok = await moveDriveItemToTrash(page, item.id, startStopEpoch, {
+        assertBeforeTrash: makePurgeItemGuard(item),
+      });
+      if (ok) trashedCount += 1;
     }
     await page.keyboard.press("Escape").catch(() => {});
     await page.waitForTimeout(450);
@@ -2139,10 +2564,16 @@ export async function uploadStudentDirectoryTreeToDrive(
     folderId: string;
     items: Array<{ id: string; cleanName: string }>;
   }>,
-  options?: { cleanDestinationBeforeUpload?: boolean; startStopEpoch?: number }
+  options?: {
+    cleanDestinationBeforeUpload?: boolean;
+    startStopEpoch?: number;
+    assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
+    onWarnLog?: (message: string) => void;
+  }
 ): Promise<number> {
   const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
   assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("tree-start");
   if (depth > MAX_DRIVE_TREE_DEPTH) {
     throw new Error(
       `Cấu trúc thư mục SPCK của '${fullName}' vượt quá độ sâu cho phép (${MAX_DRIVE_TREE_DEPTH} cấp): '${localDirPath}'.`
@@ -2152,7 +2583,10 @@ export async function uploadStudentDirectoryTreeToDrive(
   const cleanMode = depth === 0 && options?.cleanDestinationBeforeUpload === true;
   if (cleanMode) {
     validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0, startStopEpoch);
-    await purgeAllItemsInsideDriveFolder(page, targetDriveFolderId, startStopEpoch);
+    await purgeAllItemsInsideDriveFolder(page, targetDriveFolderId, startStopEpoch, {
+      assertLiveDbStillValid: options?.assertLiveDbStillValid,
+      onWarnLog: options?.onWarnLog,
+    });
   }
 
   const effectiveReplaceStale = cleanMode ? false : replaceAllStaleFiles;
@@ -2164,6 +2598,8 @@ export async function uploadStudentDirectoryTreeToDrive(
     ([] as Array<{ folderId: string; items: Array<{ id: string; cleanName: string }> }>);
 
   await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
+  const preTreeItems = await listDriveItemsOnPage(page, targetDriveFolderId);
+  const preTreeById = new Map(preTreeItems.map((it) => [it.id, it]));
 
   let totalUploaded = await uploadFilesIntoDriveFolder(
     page,
@@ -2172,7 +2608,11 @@ export async function uploadStudentDirectoryTreeToDrive(
     effectiveReplaceStale,
     cleanupQueue,
     renameQueue,
-    { startStopEpoch }
+    {
+      startStopEpoch,
+      assertLiveDbStillValid: options?.assertLiveDbStillValid,
+      onWarnLog: options?.onWarnLog,
+    }
   );
 
   // Recursively recreate non-ignored subdirectories (e.g. `gui`, `img`, `image`, `assets`, `src`)
@@ -2221,6 +2661,7 @@ export async function uploadStudentDirectoryTreeToDrive(
 
   for (const subEntry of validSubdirEntries) {
     assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.("tree-subdir");
     const subDriveFolderId = await findOrCreateDriveSubfolder(
       page,
       targetDriveFolderId,
@@ -2237,7 +2678,11 @@ export async function uploadStudentDirectoryTreeToDrive(
       effectiveReplaceStale,
       cleanupQueue,
       renameQueue,
-      { startStopEpoch }
+      {
+        startStopEpoch,
+        assertLiveDbStillValid: options?.assertLiveDbStillValid,
+        onWarnLog: options?.onWarnLog,
+      }
     );
   }
 
@@ -2248,12 +2693,44 @@ export async function uploadStudentDirectoryTreeToDrive(
   }
 
   if (depth === 0 && cleanupQueue.length > 0) {
+    await options?.assertLiveDbStillValid?.("tree-post-upload");
     for (const batch of cleanupQueue) {
       if (batch.itemIds.length === 0) continue;
       await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
+      const batchPreItems = await listDriveItemsOnPage(page, batch.folderId);
+      const batchPreById = new Map(batchPreItems.map((it) => [it.id, it]));
       for (const staleId of batch.itemIds) {
         assertDriveNotStopped(startStopEpoch);
-        await moveDriveItemToTrash(page, staleId, startStopEpoch);
+        const expectedOld =
+          (batch.folderId === targetDriveFolderId ? preTreeById.get(staleId) : undefined) ||
+          batchPreById.get(staleId);
+        await moveDriveItemToTrash(page, staleId, startStopEpoch, {
+          assertBeforeTrash: async (phase) => {
+            assertDriveNotStopped(startStopEpoch);
+            await options?.assertLiveDbStillValid?.(`tree-trash-${phase}`);
+            const liveNow = await listDriveItemsResilient(page, batch.folderId, startStopEpoch);
+            const liveTarget = liveNow.find((it) => it.id === staleId);
+            if (!liveTarget) {
+              throw new DriveTrashSkipSignal(
+                "ALREADY_GONE",
+                `Mục cũ (${staleId}) không còn tồn tại trước bước ${phase}.`
+              );
+            }
+            if (
+              expectedOld &&
+              (liveTarget.isFolder !== expectedOld.isFolder ||
+                liveTarget.name.trim().toLowerCase() !== expectedOld.name.trim().toLowerCase())
+            ) {
+              options?.onWarnLog?.(
+                `Bỏ qua đưa mục cũ (${staleId}) vào Thùng rác vì tên/loại đã đổi từ '${expectedOld.name}' thành '${liveTarget.name}'.`
+              );
+              throw new DriveTrashSkipSignal(
+                "TARGET_CHANGED",
+                `Mục cũ (${staleId}) đã đổi tên/loại từ '${expectedOld.name}' thành '${liveTarget.name}'.`
+              );
+            }
+          },
+        });
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
@@ -2270,6 +2747,18 @@ export async function uploadStudentDirectoryTreeToDrive(
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
+    }
+  }
+
+  if (depth === 0) {
+    assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.("tree-final-post-check");
+    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
+    const finalTreeItems = await listDriveItemsResilient(page, targetDriveFolderId, startStopEpoch);
+    if (finalTreeItems.length === 0) {
+      throw new Error(
+        `[New Drive Upload Missing] Thư mục Google Drive của '${fullName}' bị rỗng ở bước hậu kiểm cuối — chưa ghi nhận thành công.`
+      );
     }
   }
 
@@ -2292,6 +2781,7 @@ export interface PreparedDriveZipBundle {
   zipFileName: string;
   stageDirPath: string;
   archivedFilesCount: number;
+  expectedZipEntryNames: string[];
   standaloneMediaPaths: string[];
   uploadFilePaths: string[];
   packagedDigest?: string;
@@ -2520,6 +3010,37 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
       );
     }
 
+    // I11: Verify packed ZIP entries strictly match genuine files inside `safeRootDir` BEFORE upload.
+    const expectedZipEntryNames = genuineFiles
+      .map((f) => f.relPosixPath.replace(/\\/g, "/"))
+      .sort((a, b) => a.localeCompare(b, "en"));
+    const verifiedZip = new AdmZip(zipFilePath);
+    const actualZipEntryNames = verifiedZip
+      .getEntries()
+      .filter((entry) => !entry.isDirectory)
+      .map((entry) => String(entry.entryName || "").replace(/\\/g, "/"))
+      .sort((a, b) => a.localeCompare(b, "en"));
+    const entriesExactMatch =
+      actualZipEntryNames.length === expectedZipEntryNames.length &&
+      actualZipEntryNames.every((name, idx) => name === expectedZipEntryNames[idx]);
+    if (!entriesExactMatch) {
+      throw new Error(
+        `[ZIP Content Mismatch] Nội dung gói nén '${zipFileName}' không khớp danh sách tệp của thư mục buổi học '${safeRootDir}'. Đã hủy tải lên Google Drive.`
+      );
+    }
+    const normalizedRootPrefix = path.resolve(safeRootDir) + path.sep;
+    for (const relEntry of actualZipEntryNames) {
+      const resolvedMember = path.resolve(safeRootDir, ...relEntry.split("/"));
+      if (
+        !resolvedMember.startsWith(normalizedRootPrefix) ||
+        !fs.existsSync(resolvedMember)
+      ) {
+        throw new Error(
+          `[ZIP Content Mismatch] Tệp '${relEntry}' trong gói nén '${zipFileName}' không thuộc thư mục buổi học '${safeRootDir}'. Đã hủy tải lên Google Drive.`
+        );
+      }
+    }
+
     const preExistingAvoidLower = options?.avoidNamesLower || new Set<string>();
     const stagedUploadMediaPaths: string[] = [];
     const stagedMediaTempRenames: Array<{
@@ -2572,6 +3093,7 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
       zipFileName,
       stageDirPath,
       archivedFilesCount: genuineFiles.length,
+      expectedZipEntryNames,
       standaloneMediaPaths,
       uploadFilePaths: [zipFilePath, ...stagedUploadMediaPaths],
       packagedDigest,
@@ -2586,13 +3108,13 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
 
 /**
  * "Cách 1" Upload-First Google Drive Bundle Uploader:
- * 1. Validates local folder BEFORE touching Google Drive.
+ * 1. Validates local folder & packed ZIP entries BEFORE touching Google Drive.
  * 2. Uploads the new versioned `.zip` archive (+ standalone Slide/Video files using collision-free
  *    temporary names when an older file shares the same name) FIRST into `targetDriveFolderId`.
  * 3. Verifies 100% upload completion (no active progress bar, no error alert, all new IDs visible in DOM).
- * 4. ONLY AFTER verified completion, moves all superseded older `.zip` files, raw files, and legacy subfolders
- *    inside `targetDriveFolderId` to Trash and renames any temporary media items to their clean filenames,
- *    preserving `targetDriveFolderId` and its share URL 100% intact.
+ * 4. ONLY AFTER verified completion AND live Drive+DB re-checks before every trash dispatch/confirm (I13),
+ *    moves superseded older `.zip` files, raw files, and legacy subfolders to Trash and renames temporary
+ *    media items, followed by a final post-check on the target folder before returning.
  */
 export async function uploadStudentZipBundleToDrive(
   page: Page,
@@ -2603,6 +3125,8 @@ export async function uploadStudentZipBundleToDrive(
   options?: {
     sessionNumber?: number;
     startStopEpoch?: number;
+    assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
+    onWarnLog?: (message: string) => void;
   }
 ): Promise<{
   uploadedFilesCount: number;
@@ -2612,11 +3136,13 @@ export async function uploadStudentZipBundleToDrive(
 }> {
   const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
   assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("zip-pre-upload");
   const safeDir = assertPathAllowed(localDirPath);
   validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0, startStopEpoch);
 
   await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
   const preExistingItems = await listDriveItemsOnPage(page, targetDriveFolderId);
+  const preExistingById = new Map(preExistingItems.map((item) => [item.id, item]));
   const preExistingItemIds = new Set(preExistingItems.map((item) => item.id));
   const preExistingNamesLower = new Set(
     preExistingItems.map((item) => item.name.toLowerCase())
@@ -2640,6 +3166,7 @@ export async function uploadStudentZipBundleToDrive(
     folderId: string;
     items: Array<{ id: string; cleanName: string }>;
   }> = [];
+  const uploadedNewItems: Array<{ id: string; name: string }> = [];
 
   try {
     await uploadFilesIntoDriveFolder(
@@ -2649,8 +3176,67 @@ export async function uploadStudentZipBundleToDrive(
       true,
       cleanupQueue,
       renameQueue,
-      { avoidInPlaceReplace: true, startStopEpoch }
+      {
+        avoidInPlaceReplace: true,
+        startStopEpoch,
+        uploadedNewItemsOut: uploadedNewItems,
+        assertLiveDbStillValid: options?.assertLiveDbStillValid,
+        onWarnLog: options?.onWarnLog,
+      }
     );
+
+    // I13 / I16: Immediately re-check stop state & live DB state (isActive, isConfirmedByTeacher,
+    // localFolderPath, draftVersion) right after upload and BEFORE touching ANY old item!
+    assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.("zip-post-upload");
+
+    const zipNameLower = bundle.zipFileName.toLowerCase();
+    const uploadedZipItem = uploadedNewItems.find((it) => {
+      const l = it.name.toLowerCase();
+      return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
+    });
+    const tempToFinalMediaMap = new Map<string, string>(
+      (bundle.stagedMediaTempRenames || []).map((r) => [
+        r.tempUploadNameLower,
+        r.finalCleanName.toLowerCase(),
+      ])
+    );
+    const expectedMediaLowerNames = bundle.uploadFilePaths
+      .slice(1)
+      .map((p) => path.basename(p).toLowerCase());
+
+    const isExpectedReplacementBundlePresent = (
+      liveItems: Array<{ id: string; name: string; isFolder: boolean }>,
+      allowFinalCleanMediaNames: boolean
+    ): boolean => {
+      const zipPresent = liveItems.some((item) => {
+        if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+        if (uploadedZipItem && item.id !== uploadedZipItem.id) return false;
+        const l = item.name.toLowerCase();
+        return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
+      });
+      if (!zipPresent) return false;
+
+      for (const mediaNameLower of expectedMediaLowerNames) {
+        const finalCleanLower = tempToFinalMediaMap.get(mediaNameLower);
+        const mediaPresent = liveItems.some((item) => {
+          if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+          const l = item.name.toLowerCase();
+          const stripped = stripDriveDuplicateSuffix(l);
+          if (l === mediaNameLower || stripped === mediaNameLower) return true;
+          if (
+            allowFinalCleanMediaNames &&
+            finalCleanLower &&
+            (l === finalCleanLower || stripped === finalCleanLower)
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (!mediaPresent) return false;
+      }
+      return true;
+    };
 
     if (preExistingFolderIds.length > 0) {
       cleanupQueue.push({
@@ -2666,15 +3252,72 @@ export async function uploadStudentZipBundleToDrive(
       for (const staleId of batch.itemIds) {
         if (trashedIds.has(staleId)) continue;
         assertDriveNotStopped(startStopEpoch);
-        await moveDriveItemToTrash(page, staleId, startStopEpoch);
-        trashedIds.add(staleId);
+        const expectedOld = preExistingById.get(staleId);
+        const ok = await moveDriveItemToTrash(page, staleId, startStopEpoch, {
+          assertBeforeTrash: async (phase) => {
+            assertDriveNotStopped(startStopEpoch);
+            await options?.assertLiveDbStillValid?.(`zip-trash-${phase}`);
+            const curUrl = typeof page.url === "function" ? page.url() : "";
+            if (curUrl && !isExactDriveFolderUrl(curUrl, batch.folderId)) {
+              throw new Error(
+                `[Wrong Drive Folder] Trang Google Drive đã rời khỏi thư mục học viên (${batch.folderId}) trước bước ${
+                  phase === "before-confirm" ? "xác nhận xóa" : "xóa"
+                } bản cũ.`
+              );
+            }
+            const liveItemsNow = await listDriveItemsResilient(
+              page,
+              batch.folderId,
+              startStopEpoch
+            );
+            assertDriveNotStopped(startStopEpoch);
+
+            // (a) Verify newly uploaded replacement ZIP & media STILL exist before trashing old item (`drive/vanish`)
+            if (!isExpectedReplacementBundlePresent(liveItemsNow, false)) {
+              throw new Error(
+                `[New Drive Upload Missing] Tệp ZIP mới '${bundle.zipFileName}' không còn tồn tại trong thư mục Google Drive trước bước ${
+                  phase === "before-confirm" ? "xác nhận xóa" : "xóa"
+                } bản cũ — đã dừng dọn dẹp để bảo vệ bài cũ trên Drive.`
+              );
+            }
+
+            // (b) Verify target old item STILL exists with its exact expected name & kind (`drive/renamed`)
+            const liveTarget = liveItemsNow.find((it) => it.id === staleId);
+            if (!liveTarget) {
+              throw new DriveTrashSkipSignal(
+                "ALREADY_GONE",
+                `Mục cũ (${staleId}) không còn tồn tại trong thư mục Drive trước bước ${phase}.`
+              );
+            }
+            if (
+              expectedOld &&
+              (liveTarget.isFolder !== expectedOld.isFolder ||
+                liveTarget.name.trim().toLowerCase() !== expectedOld.name.trim().toLowerCase())
+            ) {
+              options?.onWarnLog?.(
+                `Bỏ qua đưa mục cũ (${staleId}) vào Thùng rác vì tên hoặc loại tệp đã đổi từ '${expectedOld.name}' thành '${liveTarget.name}' ngay trước bước ${phase} — giữ nguyên tệp để bảo vệ dữ liệu.`
+              );
+              throw new DriveTrashSkipSignal(
+                "TARGET_CHANGED",
+                `Mục cũ (${staleId}) đã đổi tên/loại từ '${expectedOld.name}' thành '${liveTarget.name}' ngay trước thao tác xóa.`
+              );
+            }
+          },
+        });
+        if (ok) {
+          trashedIds.add(staleId);
+        }
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
     }
 
     if (bundle.stagedMediaTempRenames && bundle.stagedMediaTempRenames.length > 0) {
-      const postTrashItems = await listDriveItemsOnPage(page, targetDriveFolderId);
+      const postTrashItems = await listDriveItemsResilient(
+        page,
+        targetDriveFolderId,
+        startStopEpoch
+      );
       const stagedRenameItems: Array<{ id: string; cleanName: string }> = [];
       for (const pendingRename of bundle.stagedMediaTempRenames) {
         const matchedNew = postTrashItems.find((item) => {
@@ -2707,10 +3350,23 @@ export async function uploadStudentZipBundleToDrive(
       await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const dup of batch.items) {
         assertDriveNotStopped(startStopEpoch);
+        await options?.assertLiveDbStillValid?.("zip-rename");
         await renameDriveItemIfNeeded(page, dup.id, dup.cleanName);
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
+    }
+
+    // I13: Final post-check on target Drive folder before ever saving Drive links or reporting SUCCESS!
+    assertDriveNotStopped(startStopEpoch);
+    await options?.assertLiveDbStillValid?.("zip-final-post-check");
+    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
+    const finalItems = await listDriveItemsResilient(page, targetDriveFolderId, startStopEpoch);
+    assertDriveNotStopped(startStopEpoch);
+    if (!isExpectedReplacementBundlePresent(finalItems, true)) {
+      throw new Error(
+        `[New Drive Upload Missing] Không xác nhận được tệp ZIP mới '${bundle.zipFileName}' còn tồn tại trong thư mục Google Drive ở bước hậu kiểm cuối — chưa gắn link và chưa ghi nhận thành công.`
+      );
     }
 
     return {
@@ -2724,74 +3380,295 @@ export async function uploadStudentZipBundleToDrive(
   }
 }
 
+interface DriveUploadTargetItem {
+  studentId: string;
+  fullName: string;
+  localFolderPath: string;
+  isConfirmedByTeacher: number;
+  relatedLinksJson: string;
+  sessionRow?: SpckSessionSubmissionRecord;
+  sharedRow?: SpckUploadRecord;
+  isSessionFolderDivergentFromShared: boolean;
+}
+
+function buildUpdatedDriveLinksJson(
+  existingLinksJson: string | null | undefined,
+  fullName: string,
+  studentDriveUrl: string
+): string {
+  const existingLinks = parseJsonArraySafe<SpckRelatedLink>(existingLinksJson);
+  const nonDriveLinks = existingLinks.filter(
+    (l) => !String(l.url || "").includes("drive.google.com/drive/folders/")
+  );
+  const updatedLinks: SpckRelatedLink[] = [
+    { name: `Link Google Drive SPCK (${fullName})`.slice(0, 80), url: studentDriveUrl },
+    ...nonDriveLinks,
+  ];
+  if (updatedLinks.length > MAX_SPCK_RELATED_LINKS) {
+    throw new Error(
+      `Không thể tự động thêm Link Google Drive cho '${fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
+    );
+  }
+  return JSON.stringify(updatedLinks);
+}
+
 export class SpckDriveUploader {
-  private static syncStudentDriveLinkSessionsIfNeeded(
+  private static shouldSyncTargetSession(options: SpckDriveUploadOptions): boolean {
+    if (options.syncActiveSession !== undefined) {
+      return options.syncActiveSession === true;
+    }
+    return Boolean(options.sessionNumber);
+  }
+
+  /**
+   * I11 / I16 / I17: Resolves the exact list of active target students and their
+   * session-scoped source folders/metadata (from `spckSessionRepo` when `sessionNumber`
+   * is specified), excluding `isActive === 0` students and treating explicit empty
+   * `studentIds` as 0-work.
+   */
+  private static resolveDriveUploadTargets(
+    normalizedClassId: string,
+    options: SpckDriveUploadOptions
+  ): {
+    targets: DriveUploadTargetItem[];
+    preRejected: SpckDriveStudentResult[];
+    allStudentsInClass: ReturnType<typeof studentRepo.findByClass>;
+    allSharedRows: SpckUploadRecord[];
+  } {
+    // I17: Explicit empty/non-array `studentIds` MUST execute 0 work (never fall back to whole class)
+    let explicitRequestedIds: string[] | null = null;
+    if (options.studentIds !== undefined) {
+      if (!Array.isArray(options.studentIds)) {
+        return {
+          targets: [],
+          preRejected: [],
+          allStudentsInClass: [],
+          allSharedRows: [],
+        };
+      }
+      explicitRequestedIds = Array.from(
+        new Set(options.studentIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+      );
+      if (explicitRequestedIds.length === 0) {
+        return {
+          targets: [],
+          preRejected: [],
+          allStudentsInClass: [],
+          allSharedRows: [],
+        };
+      }
+    }
+
+    // I16: Load ALL students (active AND inactive) so we never mistake an inactive student
+    // for an unknown student or fall back to `fullName = record.studentId`.
+    const allStudentsInClass = studentRepo.findByClass(normalizedClassId, false);
+    const allStudentMap = new Map(allStudentsInClass.map((s) => [s.studentId, s]));
+
+    const allSharedRows = spckUploadRepo.findByClass(normalizedClassId);
+    const sharedByStudent = new Map(allSharedRows.map((r) => [r.studentId, r]));
+
+    const sessionByStudent = new Map<string, SpckSessionSubmissionRecord>();
+    if (options.sessionNumber) {
+      const sessionRowsForSlot = getDb()
+        .prepare(
+          `SELECT * FROM spck_session_submissions WHERE classId = ? AND sessionNumber = ?`
+        )
+        .all(normalizedClassId, options.sessionNumber) as SpckSessionSubmissionRecord[];
+      for (const sr of sessionRowsForSlot) {
+        sessionByStudent.set(sr.studentId, sr);
+      }
+    }
+
+    const candidateIds: string[] = [];
+    if (explicitRequestedIds !== null) {
+      candidateIds.push(...explicitRequestedIds);
+    } else {
+      const seen = new Set<string>();
+      for (const r of allSharedRows) {
+        if (!seen.has(r.studentId)) {
+          seen.add(r.studentId);
+          candidateIds.push(r.studentId);
+        }
+      }
+      for (const sid of sessionByStudent.keys()) {
+        if (!seen.has(sid)) {
+          seen.add(sid);
+          candidateIds.push(sid);
+        }
+      }
+    }
+
+    const targets: DriveUploadTargetItem[] = [];
+    const preRejected: SpckDriveStudentResult[] = [];
+
+    for (const studentId of candidateIds) {
+      const stu = allStudentMap.get(studentId);
+      const isExplicitlyInactive = Boolean(stu && Number(stu.isActive ?? 1) === 0);
+      const isMissingFromRoster = !stu && allStudentsInClass.length > 0;
+
+      if (isExplicitlyInactive || isMissingFromRoster) {
+        if (explicitRequestedIds !== null) {
+          const displayName = stu?.fullName || studentId;
+          preRejected.push({
+            studentId,
+            fullName: displayName,
+            status: "FAILED",
+            uploadedFilesCount: 0,
+            errorMessage: isExplicitlyInactive
+              ? `Học viên '${displayName}' đã ngừng hoạt động (isActive = 0) trong lớp ${normalizedClassId} — đã chặn thao tác Google Drive.`
+              : `Học viên '${studentId}' không thuộc danh sách lớp ${normalizedClassId} — đã chặn thao tác Google Drive.`,
+          });
+        }
+        continue;
+      }
+
+      const sharedRow = sharedByStudent.get(studentId);
+      const sessionRow = options.sessionNumber ? sessionByStudent.get(studentId) : undefined;
+      if (!sharedRow && !sessionRow) {
+        continue;
+      }
+
+      const fullName = stu?.fullName || studentId;
+      let localFolderPath = "";
+      let isConfirmedByTeacher = 0;
+      let relatedLinksJson = "[]";
+      let isSessionFolderDivergentFromShared = false;
+
+      if (options.sessionNumber && sessionRow) {
+        // I11: Authoritative session draft for the requested sessionNumber
+        localFolderPath = String(sessionRow.localFolderPath || "").trim();
+        isConfirmedByTeacher = Number(sessionRow.isConfirmedByTeacher ?? 0);
+        relatedLinksJson = sessionRow.relatedLinksJson || "[]";
+        isSessionFolderDivergentFromShared =
+          !sharedRow ||
+          normalizeLocalFolderKey(localFolderPath) !==
+            normalizeLocalFolderKey(sharedRow.localFolderPath);
+      } else if (options.sessionNumber && !sessionRow) {
+        const allStuSessions = spckSessionRepo.findByStudent(normalizedClassId, studentId);
+        const existingSlots = Object.keys(allStuSessions)
+          .map((k) => Number(k))
+          .filter((n) => Number.isFinite(n));
+        const priorSlots = existingSlots
+          .filter((n) => n < options.sessionNumber!)
+          .sort((a, b) => b - a);
+        const laterSlots = existingSlots.filter((n) => n > options.sessionNumber!);
+
+        if (laterSlots.length > 0 && priorSlots.length === 0) {
+          // Never clone backwards from a later session's shared pool (e.g. S14 -> S12)
+          localFolderPath = "";
+          isConfirmedByTeacher = 0;
+          relatedLinksJson = "[]";
+          isSessionFolderDivergentFromShared = true;
+        } else if (laterSlots.length > 0 && priorSlots.length > 0) {
+          const latestPrior =
+            allStuSessions[String(priorSlots[0]) as "12" | "13" | "14"];
+          localFolderPath = String(latestPrior?.localFolderPath || "").trim();
+          isConfirmedByTeacher = Number(latestPrior?.isConfirmedByTeacher ?? 0);
+          relatedLinksJson = latestPrior?.relatedLinksJson || "[]";
+          isSessionFolderDivergentFromShared =
+            !sharedRow ||
+            normalizeLocalFolderKey(localFolderPath) !==
+              normalizeLocalFolderKey(sharedRow.localFolderPath);
+        } else {
+          localFolderPath = String(sharedRow?.localFolderPath || "").trim();
+          isConfirmedByTeacher = Number(sharedRow?.isConfirmedByTeacher ?? 0);
+          relatedLinksJson = sharedRow?.relatedLinksJson || "[]";
+          isSessionFolderDivergentFromShared = false;
+        }
+      } else {
+        localFolderPath = String(sharedRow?.localFolderPath || "").trim();
+        isConfirmedByTeacher = Number(sharedRow?.isConfirmedByTeacher ?? 0);
+        relatedLinksJson = sharedRow?.relatedLinksJson || "[]";
+        isSessionFolderDivergentFromShared = false;
+      }
+
+      if (explicitRequestedIds === null && !localFolderPath) {
+        continue;
+      }
+
+      targets.push({
+        studentId,
+        fullName,
+        localFolderPath,
+        isConfirmedByTeacher,
+        relatedLinksJson,
+        sessionRow,
+        sharedRow,
+        isSessionFolderDivergentFromShared,
+      });
+    }
+
+    return { targets, preRejected, allStudentsInClass, allSharedRows };
+  }
+
+  /**
+   * I11: On fast-skip, ONLY attach the already-verified Drive link to the active
+   * `options.sessionNumber` draft if missing — NEVER overwrite other sessions'
+   * `localFolderPath`, `attachmentsJson`, `relatedLinksJson`, or `draftVersion`.
+   */
+  private static syncTargetSessionDriveLinkOnFastSkip(
     classId: string,
-    studentId: string,
+    target: DriveUploadTargetItem,
+    driveFolderUrl: string,
     options: SpckDriveUploadOptions
   ): void {
-    if (options.syncAllUnverifiedSessions) {
-      for (const slot of [12, 13, 14] as const) {
-        try {
-          const sessRow = spckSessionRepo.findOne(classId, studentId, slot);
-          const allowForceTargetApproved =
-            options.allowDemoteApprovedSession === true &&
-            Boolean(options.sessionNumber) &&
-            slot === options.sessionNumber;
-          if (
-            !sessRow ||
-            sessRow.lastVerifiedAt ||
-            sessRow.draftStatus === "VERIFIED" ||
-            sessRow.draftStatus === "SAVING" ||
-            (!allowForceTargetApproved && sessRow.draftStatus === "APPROVED")
-          ) {
-            continue;
-          }
-          const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-          const hasDriveInSess = sessLinks.some((l) =>
-            String(l.url || "").includes("drive.google.com/drive/folders/")
-          );
-          if (!hasDriveInSess) {
-            spckSessionRepo.syncLatestSharedResourcesToSessionDraft(classId, studentId, slot);
-          }
-        } catch {}
+    if (!options.sessionNumber || !SpckDriveUploader.shouldSyncTargetSession(options)) {
+      return;
+    }
+    try {
+      const sessRow = spckSessionRepo.findOne(classId, target.studentId, options.sessionNumber);
+      if (
+        !sessRow ||
+        sessRow.lastVerifiedAt ||
+        sessRow.draftStatus === "VERIFIED" ||
+        sessRow.draftStatus === "SAVING" ||
+        (options.allowDemoteApprovedSession === false && sessRow.draftStatus === "APPROVED")
+      ) {
+        return;
       }
-    } else if (options.sessionNumber) {
-      try {
-        const sessRow = spckSessionRepo.findOne(classId, studentId, options.sessionNumber);
-        if (
-          sessRow &&
-          !sessRow.lastVerifiedAt &&
-          sessRow.draftStatus !== "VERIFIED" &&
-          sessRow.draftStatus !== "SAVING" &&
-          !(options.allowDemoteApprovedSession === false && sessRow.draftStatus === "APPROVED")
-        ) {
-          const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-          const hasDriveInSess = sessLinks.some((l) =>
-            String(l.url || "").includes("drive.google.com/drive/folders/")
-          );
-          if (!hasDriveInSess) {
-            spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
-              classId,
-              studentId,
-              options.sessionNumber
-            );
-          }
-        }
-      } catch {}
+      if (
+        normalizeLocalFolderKey(sessRow.localFolderPath) !==
+        normalizeLocalFolderKey(target.localFolderPath)
+      ) {
+        return;
+      }
+      const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
+      const hasDriveInSess = sessLinks.some((l) =>
+        String(l.url || "").includes("drive.google.com/drive/folders/")
+      );
+      if (!hasDriveInSess) {
+        const updatedSessLinksJson = buildUpdatedDriveLinksJson(
+          sessRow.relatedLinksJson,
+          target.fullName,
+          driveFolderUrl
+        );
+        spckSessionRepo.saveSessionDraft({
+          classId,
+          studentId: target.studentId,
+          sessionNumber: options.sessionNumber,
+          expectedVersion: sessRow.draftVersion,
+          relatedLinksJson: updatedSessLinksJson,
+          updateSharedPool: false,
+        });
+      }
+    } catch {
+      // Non-fatal fast-skip session link sync
     }
   }
 
   private static checkFastSkipEligible(
-    record: SpckUploadRecord,
-    fullName: string,
+    target: DriveUploadTargetItem,
     forceReupload?: boolean
   ): SpckDriveStudentResult | null {
     if (forceReupload === true) return null;
-    if (!record.localFolderPath || Number(record.isConfirmedByTeacher) !== 1) {
+    if (!target.localFolderPath || Number(target.isConfirmedByTeacher) !== 1) {
       return null;
     }
-    const existingLinks = parseJsonArraySafe<SpckRelatedLink>(record.relatedLinksJson);
+    // Never reuse shared pool digest when this session owns a different localFolderPath
+    if (target.isSessionFolderDivergentFromShared || !target.sharedRow) {
+      return null;
+    }
+    const existingLinks = parseJsonArraySafe<SpckRelatedLink>(target.relatedLinksJson);
     const existingDriveLink = existingLinks.find((l) =>
       String(l.url || "").includes("drive.google.com/drive/folders/")
     );
@@ -2805,21 +3682,21 @@ export class SpckDriveUploader {
     }
     if (!existingFolderId) return null;
 
-    const digestInfo = computeStudentFolderContentDigest(record.localFolderPath);
+    const digestInfo = computeStudentFolderContentDigest(target.localFolderPath);
     if (!digestInfo.readableDirectory || digestInfo.filesCount <= 0 || !digestInfo.digest) {
       return null;
     }
 
     const knownUploadedDigest =
-      String(record.lastDriveUploadedDigest || "").trim() ||
-      String(record.lastPreppedFolderDigest || "").trim();
+      String(target.sharedRow.lastDriveUploadedDigest || "").trim() ||
+      String(target.sharedRow.lastPreppedFolderDigest || "").trim();
     if (!knownUploadedDigest || knownUploadedDigest !== digestInfo.digest) {
       return null;
     }
 
     return {
-      studentId: record.studentId,
-      fullName,
+      studentId: target.studentId,
+      fullName: target.fullName,
       status: "SUCCESS",
       skippedUnchanged: true,
       driveFolderId: existingFolderId,
@@ -2845,38 +3722,28 @@ export class SpckDriveUploader {
     const inputFolderId = extractDriveFolderId(rawDriveUrl);
     resolveDriveUploadParentOrThrow(inputFolderId, normalizedClassId);
 
-    if (options.forceReupload !== true) {
-      const allClassRecords = spckUploadRepo.findByClass(normalizedClassId);
-      const targetRecords =
-        options.studentIds && options.studentIds.length > 0
-          ? allClassRecords.filter((r) => options.studentIds!.includes(r.studentId))
-          : allClassRecords.filter((r) => Boolean(r.localFolderPath));
+    // I16 & I17: Check resolved targets before enqueueing so explicit empty `studentIds`
+    // or all-inactive targets execute 0 browser/Drive ops and 0 DB writes immediately.
+    const resolvedPre = SpckDriveUploader.resolveDriveUploadTargets(normalizedClassId, options);
+    if (resolvedPre.targets.length === 0) {
+      return {
+        classId: normalizedClassId,
+        parentDriveFolderUrl: rawDriveUrl,
+        totalRequested: resolvedPre.preRejected.length,
+        successCount: 0,
+        failedCount: resolvedPre.preRejected.length,
+        uploadedStudentsCount: 0,
+        skippedUnchangedCount: 0,
+        failedStudentsCount: resolvedPre.preRejected.length,
+        results: resolvedPre.preRejected,
+      };
+    }
 
-      if (targetRecords.length === 0) {
-        return {
-          classId: normalizedClassId,
-          parentDriveFolderUrl: rawDriveUrl,
-          totalRequested: 0,
-          successCount: 0,
-          failedCount: 0,
-          uploadedStudentsCount: 0,
-          skippedUnchangedCount: 0,
-          failedStudentsCount: 0,
-          results: [],
-        };
-      }
-
-      const studentsInClass = studentRepo.findByClass(normalizedClassId);
-      const studentMap = new Map(studentsInClass.map((s) => [s.studentId, s]));
+    if (options.forceReupload !== true && resolvedPre.preRejected.length === 0) {
       const fastSkippedResults: SpckDriveStudentResult[] = [];
       let allEligible = true;
-      for (const rec of targetRecords) {
-        const fullName = studentMap.get(rec.studentId)?.fullName || rec.studentId;
-        const fastRes = SpckDriveUploader.checkFastSkipEligible(
-          rec,
-          fullName,
-          options.forceReupload
-        );
+      for (const target of resolvedPre.targets) {
+        const fastRes = SpckDriveUploader.checkFastSkipEligible(target, options.forceReupload);
         if (!fastRes) {
           allEligible = false;
           break;
@@ -2884,18 +3751,23 @@ export class SpckDriveUploader {
         fastSkippedResults.push(fastRes);
       }
 
-      if (allEligible && fastSkippedResults.length === targetRecords.length) {
-        for (const rec of targetRecords) {
-          SpckDriveUploader.syncStudentDriveLinkSessionsIfNeeded(
-            normalizedClassId,
-            rec.studentId,
-            options
-          );
+      if (allEligible && fastSkippedResults.length === resolvedPre.targets.length) {
+        for (let idx = 0; idx < resolvedPre.targets.length; idx++) {
+          const target = resolvedPre.targets[idx];
+          const fastRes = fastSkippedResults[idx];
+          if (fastRes.driveFolderUrl) {
+            SpckDriveUploader.syncTargetSessionDriveLinkOnFastSkip(
+              normalizedClassId,
+              target,
+              fastRes.driveFolderUrl,
+              options
+            );
+          }
         }
         return {
           classId: normalizedClassId,
           parentDriveFolderUrl: rawDriveUrl,
-          totalRequested: targetRecords.length,
+          totalRequested: resolvedPre.targets.length,
           successCount: fastSkippedResults.length,
           failedCount: 0,
           uploadedStudentsCount: 0,
@@ -2937,43 +3809,46 @@ export class SpckDriveUploader {
     } = resolveDriveUploadParentOrThrow(inputFolderId, normalizedClassId);
     let courseOrParentFolderId = resolvedCourseOrParentFolderId;
 
-    const allClassRecords = spckUploadRepo.findByClass(normalizedClassId);
-    const targetRecords =
-      options.studentIds && options.studentIds.length > 0
-        ? allClassRecords.filter((r) => options.studentIds!.includes(r.studentId))
-        : allClassRecords.filter((r) => Boolean(r.localFolderPath));
+    const { targets, preRejected, allStudentsInClass, allSharedRows } =
+      SpckDriveUploader.resolveDriveUploadTargets(normalizedClassId, options);
 
-    if (targetRecords.length === 0) {
+    if (targets.length === 0) {
       return {
         classId: normalizedClassId,
         parentDriveFolderUrl: rawDriveUrl,
-        totalRequested: 0,
+        totalRequested: preRejected.length,
         successCount: 0,
-        failedCount: 0,
+        failedCount: preRejected.length,
         uploadedStudentsCount: 0,
-        failedStudentsCount: 0,
-        results: [],
+        skippedUnchangedCount: 0,
+        failedStudentsCount: preRejected.length,
+        results: preRejected,
       };
     }
 
-    const studentsInClass = studentRepo.findByClass(normalizedClassId);
-    const studentMap = new Map(studentsInClass.map((s) => [s.studentId, s]));
+    const allStudentMap = new Map(allStudentsInClass.map((s) => [s.studentId, s]));
 
-    // Detect duplicate normalized student names in the class to prevent two students from sharing one Drive folder
+    // Detect duplicate normalized student names across ALL students in class (active + inactive)
+    // to prevent two students from ever sharing one Drive folder.
     const nameOwners = new Map<string, Set<string>>();
     const registerNameCandidate = (stuId: string, name: string) => {
       const norm = normalizeFolderTitle(name || stuId);
+      if (!norm) return;
       if (!nameOwners.has(norm)) {
         nameOwners.set(norm, new Set());
       }
       nameOwners.get(norm)!.add(stuId);
     };
-    for (const s of studentsInClass) {
+    for (const s of allStudentsInClass) {
       registerNameCandidate(s.studentId, s.fullName);
     }
-    for (const r of allClassRecords) {
-      const s = studentMap.get(r.studentId);
-      registerNameCandidate(r.studentId, s?.fullName || r.studentId);
+    for (const r of allSharedRows) {
+      const s = allStudentMap.get(r.studentId);
+      if (s) {
+        registerNameCandidate(r.studentId, s.fullName);
+      } else if (allStudentsInClass.length === 0) {
+        registerNameCandidate(r.studentId, r.studentId);
+      }
     }
 
     let classDriveFolderId = courseOrParentFolderId;
@@ -3000,16 +3875,45 @@ export class SpckDriveUploader {
         startStopEpoch
       );
 
-      // Ensure class folder (e.g. VT-C4K-PTA12) exists inside the course folder
-      const pageTitle = (await page.title().catch(() => "")).toUpperCase();
+      // I12: Strict token-boundary class-code check + foreign-class rejection so e.g.
+      // `VT-C4K-JSA130 - Google Drive` NEVER matches `VT-C4K-JSA13`!
+      const rawPageTitle = await page.title().catch(() => "");
+      const foreignInParent = detectForeignClassCodeInDriveUploadFolderTitle(
+        rawPageTitle,
+        normalizedClassId
+      );
+      if (foreignInParent) {
+        const cleanParentTitle = extractDriveUploadFolderNameFromPageTitle(rawPageTitle);
+        throw new Error(
+          `[Wrong Class Drive Folder] Thư mục Google Drive hiện tại ('${cleanParentTitle}') thuộc hoặc chứa mã lớp khác ('${foreignInParent}'), không khớp duy nhất với lớp '${normalizedClassId}'. Đã dừng để tránh tạo, tải đè hoặc xóa nhầm tệp ở lớp khác.`
+        );
+      }
+
       classDriveFolderId = courseOrParentFolderId;
-      if (!pageTitle.includes(normalizedClassId)) {
+      if (!doesDriveUploadFolderTitleMatchClassId(rawPageTitle, normalizedClassId)) {
         classDriveFolderId = await findOrCreateDriveSubfolder(
           page,
           courseOrParentFolderId,
           normalizedClassId,
           startStopEpoch
         );
+        await ensureGoogleDriveFolderReadyAndAuthenticated(
+          page,
+          classDriveFolderId,
+          startStopEpoch
+        );
+        const resolvedClassTitle = await page.title().catch(() => "");
+        const foreignInResolved = detectForeignClassCodeInDriveUploadFolderTitle(
+          resolvedClassTitle,
+          normalizedClassId
+        );
+        if (foreignInResolved) {
+          const cleanResolvedTitle =
+            extractDriveUploadFolderNameFromPageTitle(resolvedClassTitle);
+          throw new Error(
+            `[Wrong Class Drive Folder] Thư mục lớp Google Drive ('${cleanResolvedTitle}') chứa mã lớp khác ('${foreignInResolved}'), không khớp duy nhất với lớp '${normalizedClassId}'. Đã dừng để tránh tải đè hoặc xóa nhầm tệp.`
+          );
+        }
       }
     } catch (preErr) {
       const preErrMsg = preErr instanceof Error ? preErr.message : String(preErr);
@@ -3026,65 +3930,194 @@ export class SpckDriveUploader {
     const page = await BrowserManager.getInstance().getPage();
     const effectiveUploadMode: SpckDriveUploadMode =
       options.uploadMode === "tree" ? "tree" : "zip_bundle";
+    const shouldSyncTargetSession = SpckDriveUploader.shouldSyncTargetSession(options);
 
     const classDriveFolderUrl = `https://drive.google.com/drive/folders/${classDriveFolderId}`;
-    const results: SpckDriveStudentResult[] = [];
+    const results: SpckDriveStudentResult[] = [...preRejected];
     let successCount = 0;
     let uploadedStudentsCount = 0;
     let skippedUnchangedCount = 0;
-    let failedCount = 0;
+    let failedCount = preRejected.length;
 
-    for (let i = 0; i < targetRecords.length; i++) {
+    for (let i = 0; i < targets.length; i++) {
       if (isEmergencyStopped(startStopEpoch)) {
         break;
       }
 
-      const record = targetRecords[i];
-      const stu = studentMap.get(record.studentId);
-      const fullName = stu?.fullName || record.studentId;
+      const target = targets[i];
+      const fullName = target.fullName;
 
-      const fastRes = SpckDriveUploader.checkFastSkipEligible(
-        record,
-        fullName,
-        options.forceReupload
-      );
+      const fastRes = SpckDriveUploader.checkFastSkipEligible(target, options.forceReupload);
       if (fastRes) {
-        SpckDriveUploader.syncStudentDriveLinkSessionsIfNeeded(
-          normalizedClassId,
-          record.studentId,
-          options
-        );
+        if (fastRes.driveFolderUrl) {
+          SpckDriveUploader.syncTargetSessionDriveLinkOnFastSkip(
+            normalizedClassId,
+            target,
+            fastRes.driveFolderUrl,
+            options
+          );
+        }
         successCount++;
         skippedUnchangedCount++;
         results.push(fastRes);
         continue;
       }
 
+      const pinnedFolderKey = normalizeLocalFolderKey(target.localFolderPath);
+      const pinnedSessionRow = target.sessionRow;
+      const pinnedSharedRow = target.sharedRow;
+      const assertLiveDbStillValid = (stage: string): void => {
+        assertDriveNotStopped(startStopEpoch);
+
+        // I16: Re-verify student is STILL active in this class
+        if (allStudentsInClass.length > 0) {
+          const liveStu = studentRepo.findOne(target.studentId, normalizedClassId);
+          if (!liveStu || Number(liveStu.isActive ?? 1) !== 1) {
+            throw new Error(
+              `[Student Deactivated] Học viên '${fullName}' đã ngừng hoạt động (isActive = 0) trong lớp ${normalizedClassId} tại bước '${stage}' — đã hủy dọn tệp cũ và không gắn link Google Drive.`
+            );
+          }
+        }
+
+        // I13: Re-verify target session row (if sessionNumber specified) is still confirmed,
+        // same folder, same draftVersion, and not revoked/edited concurrently.
+        if (options.sessionNumber) {
+          const liveSess = spckSessionRepo.findOne(
+            normalizedClassId,
+            target.studentId,
+            options.sessionNumber
+          );
+          if (pinnedSessionRow) {
+            if (!liveSess) {
+              throw new Error(
+                `Bản nháp Buổi ${options.sessionNumber} của '${fullName}' không còn tồn tại tại bước '${stage}' — đã hủy dọn tệp cũ và không gắn link.`
+              );
+            }
+            if (Number(liveSess.isConfirmedByTeacher ?? 0) !== 1) {
+              throw new Error(
+                `Giáo viên đã bỏ xác nhận ghép thư mục SPCK Buổi ${options.sessionNumber} của '${fullName}' trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+              );
+            }
+            if (normalizeLocalFolderKey(liveSess.localFolderPath) !== pinnedFolderKey) {
+              throw new Error(
+                `Thư mục SPCK Buổi ${options.sessionNumber} của '${fullName}' đã thay đổi trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+              );
+            }
+            if (Number(liveSess.draftVersion ?? 0) !== Number(pinnedSessionRow.draftVersion ?? 0)) {
+              throw new Error(
+                `Bản nháp Buổi ${options.sessionNumber} của '${fullName}' đã thay đổi phiên bản (${pinnedSessionRow.draftVersion} -> ${liveSess.draftVersion}) trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+              );
+            }
+            if (
+              liveSess.draftStatus === "SAVING" ||
+              String(liveSess.draftStatus || "") !== String(pinnedSessionRow.draftStatus || "")
+            ) {
+              throw new Error(
+                `Trạng thái bản nháp Buổi ${options.sessionNumber} của '${fullName}' đã thay đổi (${pinnedSessionRow.draftStatus} -> ${liveSess.draftStatus}) trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+              );
+            }
+          } else if (liveSess) {
+            throw new Error(
+              `Bản nháp Buổi ${options.sessionNumber} của '${fullName}' vừa được tạo mới đồng thời trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+            );
+          }
+        }
+
+        // Re-verify shared `spck_uploads` row when this upload operates on the shared folder
+        if (!target.isSessionFolderDivergentFromShared && pinnedSharedRow) {
+          const liveShared = spckUploadRepo.findOne(normalizedClassId, target.studentId);
+          if (!liveShared) {
+            throw new Error(
+              `Bản ghi SPCK của '${fullName}' không còn tồn tại trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+            );
+          }
+          if (Number(liveShared.isConfirmedByTeacher ?? 0) !== 1) {
+            throw new Error(
+              `Giáo viên đã bỏ xác nhận ghép thư mục SPCK của '${fullName}' trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+            );
+          }
+          if (
+            normalizeLocalFolderKey(liveShared.localFolderPath) !==
+            normalizeLocalFolderKey(pinnedSharedRow.localFolderPath)
+          ) {
+            throw new Error(
+              `Bản ghi SPCK của '${fullName}' đã thay đổi thư mục trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+            );
+          }
+          if (Number(liveShared.draftSeq ?? 0) !== Number(pinnedSharedRow.draftSeq ?? 0)) {
+            throw new Error(
+              `Bản ghi SPCK của '${fullName}' đã được cập nhật đồng thời (draftSeq ${pinnedSharedRow.draftSeq} -> ${liveShared.draftSeq}) trong lúc tải lên Google Drive — đã hủy dọn tệp cũ và không gắn link.`
+            );
+          }
+        }
+      };
+
+      const logStudentWarn = (warnMessage: string) => {
+        try {
+          jobLogRepo.add({
+            jobId,
+            jobType: "SPCK_DRIVE_UPLOAD",
+            classId: normalizedClassId,
+            studentId: target.studentId,
+            level: "WARN",
+            message: warnMessage,
+          });
+        } catch {
+          // Best-effort WARN log
+        }
+      };
+
       try {
-        if (!record.localFolderPath) {
+        if (!target.localFolderPath) {
           throw new Error(`Học viên '${fullName}' chưa có đường dẫn thư mục SPCK trên máy.`);
         }
-        if (Number(record.isConfirmedByTeacher) !== 1) {
+        if (Number(target.isConfirmedByTeacher) !== 1) {
           throw new Error(
             `Học viên '${fullName}' chưa được giáo viên xác nhận ghép thư mục SPCK.`
           );
         }
 
+        assertLiveDbStillValid("pre-student-folder");
+
         const normName = normalizeFolderTitle(fullName);
         const hasNameCollision = (nameOwners.get(normName)?.size || 0) > 1;
         const targetStudentFolderName = hasNameCollision
-          ? `${fullName} (${record.studentId})`
+          ? `${fullName} (${target.studentId})`
           : fullName;
+
+        // I12: Extract preferred saved Drive student folder IDs from `relatedLinksJson`
+        const preferredFolderIds = extractSavedDriveFolderIdsFromLinks(target.relatedLinksJson);
+        if (
+          preferredFolderIds.length === 0 &&
+          !target.isSessionFolderDivergentFromShared &&
+          target.sharedRow?.relatedLinksJson
+        ) {
+          preferredFolderIds.push(
+            ...extractSavedDriveFolderIdsFromLinks(target.sharedRow.relatedLinksJson)
+          );
+        }
+        const otherStudentNormalizedNames = new Set<string>();
+        for (const s of allStudentsInClass) {
+          if (s.studentId === target.studentId) continue;
+          const otherNorm = normalizeFolderTitle(s.fullName);
+          if (otherNorm && otherNorm !== normName) {
+            otherStudentNormalizedNames.add(otherNorm);
+          }
+        }
 
         const studentDriveFolderId = await findOrCreateDriveSubfolder(
           page,
           classDriveFolderId,
           targetStudentFolderName,
-          startStopEpoch
+          startStopEpoch,
+          {
+            preferredFolderIds,
+            otherStudentNormalizedNames,
+          }
         );
 
         const preUploadDigestInfo = computeStudentFolderContentDigest(
-          record.localFolderPath
+          target.localFolderPath
         );
         let uploadedFilesCount = 0;
         let zipFileName: string | undefined;
@@ -3095,23 +4128,33 @@ export class SpckDriveUploader {
           uploadedFilesCount = await uploadStudentDirectoryTreeToDrive(
             page,
             studentDriveFolderId,
-            record.localFolderPath,
-            record.studentId,
+            target.localFolderPath,
+            target.studentId,
             fullName,
             0,
             true,
             undefined,
             undefined,
-            { cleanDestinationBeforeUpload: true, startStopEpoch }
+            {
+              cleanDestinationBeforeUpload: true,
+              startStopEpoch,
+              assertLiveDbStillValid,
+              onWarnLog: logStudentWarn,
+            }
           );
         } else {
           const zipUploadRes = await uploadStudentZipBundleToDrive(
             page,
             studentDriveFolderId,
-            record.localFolderPath,
-            record.studentId,
+            target.localFolderPath,
+            target.studentId,
             fullName,
-            { sessionNumber: options.sessionNumber, startStopEpoch }
+            {
+              sessionNumber: options.sessionNumber,
+              startStopEpoch,
+              assertLiveDbStillValid,
+              onWarnLog: logStudentWarn,
+            }
           );
           uploadedFilesCount = zipUploadRes.uploadedFilesCount;
           zipFileName = zipUploadRes.zipFileName;
@@ -3122,38 +4165,8 @@ export class SpckDriveUploader {
         assertDriveNotStopped(startStopEpoch);
         const studentDriveUrl = `https://drive.google.com/drive/folders/${studentDriveFolderId}`;
 
-        // Read freshest DB record BEFORE merging links so links added concurrently are never lost
-        const latestDbRecord = spckUploadRepo.findOne(
-          normalizedClassId,
-          record.studentId
-        );
-        if (
-          !latestDbRecord ||
-          latestDbRecord.localFolderPath !== record.localFolderPath
-        ) {
-          throw new Error(
-            `Bản ghi SPCK của '${fullName}' đã thay đổi thư mục trong lúc tải lên Google Drive. Đã hủy cập nhật link.`
-          );
-        }
-
-        const existingLinks = parseJsonArraySafe<SpckRelatedLink>(
-          latestDbRecord.relatedLinksJson
-        );
-        const nonDriveLinks = existingLinks.filter(
-          (l) => !String(l.url || "").includes("drive.google.com/drive/folders/")
-        );
-        const updatedLinks: SpckRelatedLink[] = [
-          { name: `Link Google Drive SPCK (${fullName})`.slice(0, 80), url: studentDriveUrl },
-          ...nonDriveLinks,
-        ];
-        if (updatedLinks.length > MAX_SPCK_RELATED_LINKS) {
-          throw new Error(
-            `Không thể tự động thêm Link Google Drive cho '${fullName}' vì danh sách Đường dẫn liên quan đã đạt tối đa ${MAX_SPCK_RELATED_LINKS} link trên LMS. Vui lòng xóa bớt 1 link trước.`
-          );
-        }
-
         const postUploadDigestInfo = computeStudentFolderContentDigest(
-          record.localFolderPath
+          target.localFolderPath
         );
         const expectedUploadedDigest =
           packagedDigestFromUpload !== undefined
@@ -3168,73 +4181,136 @@ export class SpckDriveUploader {
             ? expectedUploadedDigest
             : "";
 
-        const nextRecord: SpckUploadRecord = {
-          ...latestDbRecord,
-          relatedLinksJson: JSON.stringify(updatedLinks),
-          lastPreppedFolderDigest: verifiedPreppedDigest,
-          lastDriveUploadedDigest: verifiedPreppedDigest,
-        };
+        // I11 / I13 / I16: Commit Drive link atomically inside BEGIN IMMEDIATE:
+        // - Re-verify live student active status, confirmation, folder path, and draftVersion/draftSeq.
+        // - Update `spck_uploads` ONLY when this upload matches `spck_uploads.localFolderPath`.
+        // - Update ONLY `options.sessionNumber`'s `relatedLinksJson` (via `saveSessionDraft` with
+        //   `expectedVersion` and `updateSharedPool: false`) — NEVER overwrite other sessions (`12`/`13`/`14`)!
+        runImmediateTransaction(getDb(), () => {
+          assertLiveDbStillValid("commit");
 
-        // Rule 4: Do NOT recompute contentHash here; if relatedLinksJson changed,
-        // spckUploadRepo.upsert automatically downgrades APPROVED/VERIFIED -> WAITING_APPROVAL
-        spckUploadRepo.upsert(nextRecord);
-
-        if (options.syncAllUnverifiedSessions) {
-          for (const slot of [12, 13, 14] as const) {
-            try {
-              const sessRow = spckSessionRepo.findOne(
-                normalizedClassId,
-                record.studentId,
-                slot
-              );
-              const allowForceTargetApproved =
-                options.allowDemoteApprovedSession === true &&
-                Boolean(options.sessionNumber) &&
-                slot === options.sessionNumber;
-              if (
-                !sessRow ||
-                sessRow.lastVerifiedAt ||
-                sessRow.draftStatus === "VERIFIED" ||
-                sessRow.draftStatus === "SAVING" ||
-                (!allowForceTargetApproved && sessRow.draftStatus === "APPROVED")
-              ) {
-                continue;
-              }
-              spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
-                normalizedClassId,
-                record.studentId,
-                slot
-              );
-            } catch {}
-          }
-        } else if (options.sessionNumber) {
-          try {
-            const sessRow = spckSessionRepo.findOne(
+          let nextSharedRecord: SpckUploadRecord | null = null;
+          if (!target.isSessionFolderDivergentFromShared) {
+            const latestDbRecord = spckUploadRepo.findOne(
               normalizedClassId,
-              record.studentId,
+              target.studentId
+            );
+            if (
+              !latestDbRecord ||
+              normalizeLocalFolderKey(latestDbRecord.localFolderPath) !== pinnedFolderKey
+            ) {
+              throw new Error(
+                `Bản ghi SPCK của '${fullName}' đã thay đổi thư mục trong lúc tải lên Google Drive. Đã hủy cập nhật link.`
+              );
+            }
+            const updatedSharedLinksJson = buildUpdatedDriveLinksJson(
+              latestDbRecord.relatedLinksJson,
+              fullName,
+              studentDriveUrl
+            );
+            nextSharedRecord = {
+              ...latestDbRecord,
+              relatedLinksJson: updatedSharedLinksJson,
+              lastPreppedFolderDigest: verifiedPreppedDigest,
+              lastDriveUploadedDigest: verifiedPreppedDigest,
+            };
+          }
+
+          let sessionUpdatePayload: {
+            sessionNumber: SpckSessionNumber;
+            expectedVersion: number;
+            relatedLinksJson: string;
+          } | null = null;
+
+          if (options.sessionNumber && shouldSyncTargetSession) {
+            const liveSess = spckSessionRepo.findOne(
+              normalizedClassId,
+              target.studentId,
               options.sessionNumber
             );
             if (
-              sessRow &&
-              !sessRow.lastVerifiedAt &&
-              sessRow.draftStatus !== "VERIFIED" &&
-              sessRow.draftStatus !== "SAVING" &&
-              !(options.allowDemoteApprovedSession === false && sessRow.draftStatus === "APPROVED")
+              liveSess &&
+              !liveSess.lastVerifiedAt &&
+              liveSess.draftStatus !== "VERIFIED" &&
+              liveSess.draftStatus !== "SAVING" &&
+              !(options.allowDemoteApprovedSession === false && liveSess.draftStatus === "APPROVED")
             ) {
-              spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
-                normalizedClassId,
-                record.studentId,
-                options.sessionNumber
+              const updatedSessLinksJson = buildUpdatedDriveLinksJson(
+                liveSess.relatedLinksJson,
+                fullName,
+                studentDriveUrl
+              );
+              sessionUpdatePayload = {
+                sessionNumber: options.sessionNumber,
+                expectedVersion: liveSess.draftVersion,
+                relatedLinksJson: updatedSessLinksJson,
+              };
+            }
+          }
+
+          if (nextSharedRecord) {
+            // Rule 4: Do NOT recompute contentHash here; if relatedLinksJson changed,
+            // spckUploadRepo.upsert automatically downgrades APPROVED/VERIFIED -> WAITING_APPROVAL
+            spckUploadRepo.upsert(nextSharedRecord);
+          }
+
+          if (sessionUpdatePayload) {
+            const savedSess = spckSessionRepo.saveSessionDraft({
+              classId: normalizedClassId,
+              studentId: target.studentId,
+              sessionNumber: sessionUpdatePayload.sessionNumber,
+              expectedVersion: sessionUpdatePayload.expectedVersion,
+              relatedLinksJson: sessionUpdatePayload.relatedLinksJson,
+              updateSharedPool: false,
+            });
+            if (savedSess.conflict) {
+              throw new Error(
+                `Bản nháp Buổi ${sessionUpdatePayload.sessionNumber} của '${fullName}' bị xung đột phiên bản khi gắn link Google Drive — đã hủy cập nhật.`
               );
             }
-          } catch {}
-        }
+          } else if (!options.sessionNumber && options.syncAllUnverifiedSessions) {
+            // Unscoped call with `syncAllUnverifiedSessions`: ONLY update unverified sessions
+            // that point to the SAME folder, and ONLY update `relatedLinksJson`.
+            for (const slot of [12, 13, 14] as const) {
+              const liveSess = spckSessionRepo.findOne(
+                normalizedClassId,
+                target.studentId,
+                slot
+              );
+              if (
+                !liveSess ||
+                liveSess.lastVerifiedAt ||
+                liveSess.draftStatus === "VERIFIED" ||
+                liveSess.draftStatus === "SAVING" ||
+                liveSess.draftStatus === "APPROVED"
+              ) {
+                continue;
+              }
+              if (normalizeLocalFolderKey(liveSess.localFolderPath) !== pinnedFolderKey) {
+                continue;
+              }
+              const updatedSlotLinksJson = buildUpdatedDriveLinksJson(
+                liveSess.relatedLinksJson,
+                fullName,
+                studentDriveUrl
+              );
+              spckSessionRepo.saveSessionDraft({
+                classId: normalizedClassId,
+                studentId: target.studentId,
+                sessionNumber: slot,
+                expectedVersion: liveSess.draftVersion,
+                relatedLinksJson: updatedSlotLinksJson,
+                updateSharedPool: false,
+              });
+            }
+          }
+        });
 
         jobLogRepo.add({
           jobId,
           jobType: "SPCK_DRIVE_UPLOAD",
           classId: normalizedClassId,
-          studentId: record.studentId,
+          studentId: target.studentId,
           level: "SUCCESS",
           message:
             effectiveUploadMode === "zip_bundle" && zipFileName
@@ -3255,7 +4331,7 @@ export class SpckDriveUploader {
         successCount++;
         uploadedStudentsCount++;
         results.push({
-          studentId: record.studentId,
+          studentId: target.studentId,
           fullName,
           status: "SUCCESS",
           driveFolderId: studentDriveFolderId,
@@ -3271,12 +4347,12 @@ export class SpckDriveUploader {
           jobId,
           jobType: "SPCK_DRIVE_UPLOAD",
           classId: normalizedClassId,
-          studentId: record.studentId,
+          studentId: target.studentId,
           level: "ERROR",
           message: `Lỗi tải SPCK của '${fullName}' lên Google Drive: ${errMsg}`,
         });
         results.push({
-          studentId: record.studentId,
+          studentId: target.studentId,
           fullName,
           status: "FAILED",
           uploadedFilesCount: 0,
@@ -3289,7 +4365,7 @@ export class SpckDriveUploader {
       classId: normalizedClassId,
       parentDriveFolderUrl: rawDriveUrl,
       classDriveFolderUrl,
-      totalRequested: targetRecords.length,
+      totalRequested: targets.length + preRejected.length,
       successCount,
       failedCount,
       uploadedStudentsCount,

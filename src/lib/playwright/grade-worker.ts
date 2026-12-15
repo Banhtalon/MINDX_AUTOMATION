@@ -50,6 +50,7 @@ export interface GradeWorkerOptions {
   lessonId?: string;
   lessonKind?: "CHECKPOINT" | "HOMEWORK";
   submissionId?: string; // Optional: save only 1 specific submission
+  submissionIds?: string[]; // Optional: save only specific submissions
   verifyOnly?: boolean; // Strictly read-only re-verification for PENDING_VERIFICATION (0 write mutations, 0 Playwright fallback)
   preferApiWrite?: boolean;
   forcePlaywright?: boolean;
@@ -152,6 +153,61 @@ export class HomeworkGradeWorker {
     }
 
     const sessionNumber = parseInt(sessionMatch[1], 10);
+
+    // [Audit v3.9.35 I17] Distinguish omitted submissionId/submissionIds (valid batch)
+    // from explicitly passed blank/null/whitespace/empty values -> fail closed with 0 writes.
+    const hasExplicitSubmissionId =
+      Object.prototype.hasOwnProperty.call(options, "submissionId") &&
+      options.submissionId !== undefined;
+    let normalizedSubmissionId: string | undefined;
+    if (hasExplicitSubmissionId) {
+      if (
+        typeof options.submissionId !== "string" ||
+        options.submissionId.trim().length === 0
+      ) {
+        const msg =
+          "[HomeworkGradeWorker] submissionId được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng thành chấm hàng loạt.";
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: msg,
+        });
+        throw new Error(msg);
+      }
+      normalizedSubmissionId = options.submissionId.trim();
+    }
+
+    const hasExplicitSubmissionIds =
+      Object.prototype.hasOwnProperty.call(options, "submissionIds") &&
+      options.submissionIds !== undefined;
+    let normalizedSubmissionIds: string[] | undefined;
+    if (hasExplicitSubmissionIds) {
+      if (
+        !Array.isArray(options.submissionIds) ||
+        options.submissionIds.length === 0 ||
+        options.submissionIds.some(
+          (id: unknown) => typeof id !== "string" || id.trim().length === 0
+        )
+      ) {
+        const msg =
+          "[HomeworkGradeWorker] submissionIds được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng thành chấm hàng loạt.";
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: msg,
+        });
+        throw new Error(msg);
+      }
+      normalizedSubmissionIds = Array.from(
+        new Set(options.submissionIds.map((id) => id.trim()))
+      );
+    }
 
     // 1. Pre-resolve target matrix column & isolate sibling columns (e.g. Homework 5 vs CP1 sharing _SESS_05)
     let colIndex = Math.max(0, sessionNumber - 1);
@@ -267,20 +323,40 @@ export class HomeworkGradeWorker {
 
     // 2. Load candidate submissions from SQLite (isolated strictly to target column)
     let candidates: HomeworkSubmissionRecord[] = [];
-    if (options.submissionId) {
-      if (otherColSubIds.has(options.submissionId)) {
+    const hasExplicitTargetFilter = Boolean(
+      normalizedSubmissionId || normalizedSubmissionIds
+    );
+    if (normalizedSubmissionId) {
+      if (otherColSubIds.has(normalizedSubmissionId)) {
         throw new Error(
-          `[Integrity Violation] submissionId '${options.submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
+          `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
         );
       }
-      const one = homeworkSubmissionRepo.findBySubmissionId(options.submissionId);
+      const one = homeworkSubmissionRepo.findBySubmissionId(normalizedSubmissionId);
       if (one) {
         if (one.classId !== classId || one.sessionId !== sessionId) {
           throw new Error(
-            `[Integrity Violation] submissionId '${options.submissionId}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
+            `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
           );
         }
         candidates = [one];
+      }
+    } else if (normalizedSubmissionIds) {
+      for (const sid of normalizedSubmissionIds) {
+        if (otherColSubIds.has(sid)) {
+          throw new Error(
+            `[Integrity Violation] submissionId '${sid}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
+          );
+        }
+        const one = homeworkSubmissionRepo.findBySubmissionId(sid);
+        if (one) {
+          if (one.classId !== classId || one.sessionId !== sessionId) {
+            throw new Error(
+              `[Integrity Violation] submissionId '${sid}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
+            );
+          }
+          candidates.push(one);
+        }
       }
     } else {
       candidates = homeworkSubmissionRepo
@@ -299,7 +375,7 @@ export class HomeworkGradeWorker {
     // student submits a new attempt (RE_SUBMITTED). Single-item push still checks live LMS modal directly.
     const skippedRedoLockedInBatch: HomeworkSubmissionRecord[] = [];
     const actionable =
-      options.submissionId || deferredMatrixError
+      hasExplicitTargetFilter || deferredMatrixError
         ? rawActionable
         : rawActionable.filter((r) => {
             const dec: "GRADE" | "REDO" = r.decision === "REDO" ? "REDO" : "GRADE";
@@ -327,6 +403,12 @@ export class HomeworkGradeWorker {
       (r) => r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash)
     );
 
+    const normalizedApiOptions: GradeWorkerOptions = {
+      ...options,
+      ...(normalizedSubmissionId !== undefined ? { submissionId: normalizedSubmissionId } : {}),
+      ...(normalizedSubmissionIds !== undefined ? { submissionIds: normalizedSubmissionIds } : {}),
+    };
+
     // Strictly read-only re-verification mode (P2-04): NEVER sends write mutations and NEVER launches Playwright!
     if (options.verifyOnly) {
       if (!hasPendingVerification) {
@@ -344,7 +426,7 @@ export class HomeworkGradeWorker {
         };
       }
       return await uploadHomeworkGradesViaApi({
-        ...options,
+        ...normalizedApiOptions,
         verifyOnly: true,
         preferApiWrite: true,
         forcePlaywright: false,
@@ -354,7 +436,7 @@ export class HomeworkGradeWorker {
     if (actionable.length === 0) {
       // Read-only re-verification for PENDING_VERIFICATION submissions via API only (never Playwright fallback)
       if (hasPendingVerification && isLmsApiWriteEnabled(options)) {
-        return await uploadHomeworkGradesViaApi(options);
+        return await uploadHomeworkGradesViaApi(normalizedApiOptions);
       }
       jobLogRepo.add({
         jobId,
@@ -385,7 +467,7 @@ export class HomeworkGradeWorker {
     // with 2-layer Read-after-Write, CAS guards, and safe Playwright fallback ONLY on pre-mutation setup errors
     if (isLmsApiWriteEnabled(options)) {
       try {
-        return await uploadHomeworkGradesViaApi(options);
+        return await uploadHomeworkGradesViaApi(normalizedApiOptions);
       } catch (apiErr) {
         if (!isRecoverableLmsApiWriteError(apiErr)) {
           const strictMsg = stripAnsiCodes(

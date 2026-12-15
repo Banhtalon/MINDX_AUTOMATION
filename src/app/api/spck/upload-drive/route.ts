@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { spckSessionRepo, type SpckSessionNumber } from "@/lib/db/sqlite";
+import { type SpckSessionNumber } from "@/lib/db/sqlite";
 import {
   DEFAULT_SPCK_DRIVE_FOLDER_URL,
   SpckDriveUploader,
@@ -21,11 +21,53 @@ export async function POST(req: Request) {
       rawSession === 12 || rawSession === 13 || rawSession === 14
         ? (rawSession as SpckSessionNumber)
         : undefined;
-    const studentIds: string[] | undefined = Array.isArray(body?.studentIds)
-      ? body.studentIds.map((id: any) => String(id).trim()).filter(Boolean)
-      : body?.studentId
-      ? [String(body.studentId).trim()]
-      : undefined;
+
+    // I17: Distinguish omitted studentIds (explicit whole-class upload) from an explicitly
+    // passed empty/whitespace/non-array `studentIds` or empty `studentId` (fail closed HTTP 400).
+    const hasExplicitStudentIds = body?.studentIds !== undefined;
+    const hasExplicitStudentId = body?.studentId !== undefined;
+    let studentIds: string[] | undefined;
+
+    if (hasExplicitStudentIds) {
+      if (!Array.isArray(body.studentIds)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Tham số danh sách học viên (studentIds) không hợp lệ (phải là mảng).",
+          },
+          { status: 400 }
+        );
+      }
+      const cleanedIds: string[] = Array.from(
+        new Set<string>(
+          body.studentIds.map((id: unknown) => String(id ?? "").trim()).filter(Boolean)
+        )
+      );
+      if (cleanedIds.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Danh sách học viên được chọn đang trống (0 học viên hợp lệ). Hệ thống đã chặn tải Google Drive lên toàn lớp.",
+          },
+          { status: 400 }
+        );
+      }
+      studentIds = cleanedIds;
+    } else if (hasExplicitStudentId) {
+      const cleanedSingleId = String(body.studentId ?? "").trim();
+      if (!cleanedSingleId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Mã học viên (studentId) đang trống. Hệ thống đã chặn tải Google Drive lên toàn lớp.",
+          },
+          { status: 400 }
+        );
+      }
+      studentIds = [cleanedSingleId];
+    }
 
     if (!classId) {
       return NextResponse.json(
@@ -38,46 +80,24 @@ export async function POST(req: Request) {
     }
 
     const uploadMode = body?.uploadMode === "tree" ? "tree" : "zip_bundle";
+    const syncActiveSession =
+      body?.syncActiveSession !== undefined
+        ? body.syncActiveSession === true
+        : body?.syncAllUnverifiedSessions === true;
 
+    // I11: Never fan out `syncActiveSession` into cross-session `syncAllUnverifiedSessions`
+    // or call `syncLatestSharedResourcesToSessionDraft` (which copies shared `localFolderPath`
+    // and `attachmentsJson` across sessions). `SpckDriveUploader` updates ONLY the target session's
+    // `relatedLinksJson` when `syncActiveSession` is true, preserving all other sessions 100%.
     const driveResult = await SpckDriveUploader.uploadClassSpckToGoogleDrive({
       classId,
       driveFolderUrl,
       studentIds,
       uploadMode,
       sessionNumber: activeSessionNumber,
-      syncAllUnverifiedSessions: body?.syncActiveSession === true,
+      syncActiveSession,
       forceReupload: body?.forceReupload === true,
     });
-
-    if (body?.syncActiveSession === true && activeSessionNumber) {
-      const succeededIds: string[] = (driveResult.results || [])
-        .filter((r: any) => r.status === "SUCCESS" || r.status === "UPLOADED")
-        .map((r: any) => String(r.studentId || ""))
-        .filter(Boolean);
-      const allowedSet =
-        studentIds && studentIds.length > 0 ? new Set(studentIds) : null;
-      const targetIds = allowedSet
-        ? succeededIds.filter((id) => allowedSet.has(id))
-        : succeededIds;
-      for (const sid of targetIds) {
-        try {
-          const sessRow = spckSessionRepo.findOne(classId, sid, activeSessionNumber);
-          if (
-            !sessRow ||
-            sessRow.lastVerifiedAt ||
-            sessRow.draftStatus === "VERIFIED" ||
-            sessRow.draftStatus === "SAVING"
-          ) {
-            continue;
-          }
-          spckSessionRepo.syncLatestSharedResourcesToSessionDraft(
-            classId,
-            sid,
-            activeSessionNumber
-          );
-        } catch {}
-      }
-    }
 
     const updatedRecords = buildEnrichedClassSpckRecords(classId, activeSessionNumber);
 
@@ -92,7 +112,10 @@ export async function POST(req: Request) {
       message.includes("được miễn") ||
       message.includes("Thiếu mã lớp") ||
       message.includes("không hợp lệ") ||
-      message.includes("chưa khớp với thư mục khóa học");
+      message.includes("chưa khớp với thư mục khóa học") ||
+      message.includes("Wrong Class Drive Folder") ||
+      message.includes("thuộc hoặc chứa mã lớp khác") ||
+      message.includes("Ambiguous Drive Folder");
     return NextResponse.json(
       {
         success: false,

@@ -279,18 +279,26 @@ export default function ClassroomManagerPage() {
           if (dirtySeqByStudentRef.current.size === 0) {
             applyServerState(json.data);
           } else {
-            const nextStudents = studentsRef.current.map((s) => {
-              const resEntry = resultMap.get(s.studentId);
+            const localById = new Map(studentsRef.current.map((st) => [st.studentId, st]));
+            const baseList =
+              Array.isArray(json.data?.students) && serverStudents.length > 0
+                ? serverStudents
+                : studentsRef.current;
+            const nextStudents = baseList.map((srv) => {
+              const resEntry = resultMap.get(srv.studentId);
               if (resEntry?.staleIgnored) {
-                return serverById.get(s.studentId) || s;
+                return serverById.get(srv.studentId) || srv;
               }
-              if (dirtySeqByStudentRef.current.has(s.studentId)) {
-                if (resEntry && !resEntry.staleIgnored && typeof resEntry.rowVer === "number") {
-                  return { ...s, rowVer: resEntry.rowVer };
+              if (dirtySeqByStudentRef.current.has(srv.studentId)) {
+                const local = localById.get(srv.studentId);
+                if (local) {
+                  if (resEntry && !resEntry.staleIgnored && typeof resEntry.rowVer === "number") {
+                    return { ...local, rowVer: resEntry.rowVer };
+                  }
+                  return local;
                 }
-                return s;
               }
-              return serverById.get(s.studentId) || s;
+              return serverById.get(srv.studentId) || srv;
             });
             studentsRef.current = nextStudents;
             setStudents(nextStudents);
@@ -489,14 +497,40 @@ export default function ClassroomManagerPage() {
   };
 
   const handleApplyToComments = async () => {
-    if (!classId || studentsRef.current.length === 0) return;
+    const reqClassId = classId;
+    const reqSessionNumber = sessionNumber;
+    if (!reqClassId || studentsRef.current.length === 0) return;
+    const visibleIdsBeforeFlush = studentsRef.current
+      .map((s) => s.studentId)
+      .sort()
+      .join("|");
     setIsApplying(true);
     setErrorBanner(null);
     try {
       const flushedOk = await flushPendingSaves();
-      if (!flushedOk) {
+      if (
+        activeScopeRef.current.classId !== reqClassId ||
+        activeScopeRef.current.sessionNumber !== reqSessionNumber
+      ) {
         return;
       }
+      if (!flushedOk) {
+        setIsSummaryOpen(false);
+        return;
+      }
+
+      const visibleIdsAfterFlush = studentsRef.current
+        .map((s) => s.studentId)
+        .sort()
+        .join("|");
+      if (visibleIdsAfterFlush !== visibleIdsBeforeFlush) {
+        setIsSummaryOpen(false);
+        setErrorBanner(
+          "Danh sách học viên của lớp vừa thay đổi trong lúc lưu. Hệ thống đã cập nhật danh sách mới nhất — vui lòng kiểm tra trước khi chuyển sang Nhận xét."
+        );
+        return;
+      }
+
       const payloadItems = studentsRef.current.map((s) => ({
         studentId: s.studentId,
         attendanceStatus: s.attendanceStatus,
@@ -512,20 +546,51 @@ export default function ClassroomManagerPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          classId,
-          sessionNumber,
+          classId: reqClassId,
+          sessionNumber: reqSessionNumber,
           items: payloadItems,
+          requireFullRoster: true,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
+      if (
+        activeScopeRef.current.classId !== reqClassId ||
+        activeScopeRef.current.sessionNumber !== reqSessionNumber
+      ) {
+        return;
+      }
       if (!res.ok || !json?.success) {
-        setErrorBanner(json?.error || "Không thể chuyển dữ liệu sang trang Nhận xét.");
+        const isConflictReload =
+          res.status === 409 ||
+          Boolean(json?.conflict) ||
+          Boolean(json?.rosterChanged) ||
+          Number(json?.staleIgnoredCount || 0) > 0;
+        const errMsg =
+          json?.error ||
+          (isConflictReload
+            ? "Dữ liệu giờ học hoặc danh sách lớp vừa thay đổi ở tab khác. Hệ thống đã tải lại bản mới nhất — vui lòng kiểm tra trước khi chuyển sang Nhận xét."
+            : "Không thể chuyển dữ liệu sang trang Nhận xét.");
+        setIsSummaryOpen(false);
+        if (isConflictReload) {
+          dirtySeqByStudentRef.current.clear();
+          await fetchState(reqClassId, reqSessionNumber);
+          if (
+            activeScopeRef.current.classId !== reqClassId ||
+            activeScopeRef.current.sessionNumber !== reqSessionNumber
+          ) {
+            return;
+          }
+        }
+        setErrorBanner(errMsg);
         return;
       }
       dirtySeqByStudentRef.current.clear();
       setIsSummaryOpen(false);
-      router.push(json.targetUrl || `/session-comments?classCode=${encodeURIComponent(classId)}`);
+      router.push(
+        json.targetUrl || `/session-comments?classCode=${encodeURIComponent(reqClassId)}`
+      );
     } catch (err: unknown) {
+      setIsSummaryOpen(false);
       setErrorBanner(err instanceof Error ? err.message : "Lỗi kết nối khi chuyển trang.");
     } finally {
       setIsApplying(false);

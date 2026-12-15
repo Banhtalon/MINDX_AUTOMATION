@@ -2948,7 +2948,10 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
     assertDriveThumbNotStopped(startStopEpoch);
     const stu = studentMap.get(rawRow.studentId);
     const fullName = stu?.fullName || rawRow.studentId;
-    const driveMatch = matchResult.matchedByStudentId.get(rawRow.studentId);
+    let driveMatch = matchResult.matchedByStudentId.get(rawRow.studentId);
+    let ambiguousPhotoReason = matchResult.ambiguousReasonByStudentId.get(rawRow.studentId);
+    let didLiveRootCheckForUnmatched = false;
+    let latestLiveDriveFilesForStudent = classFolderFiles;
     const preNetworkRow = preNetworkRowsByStudentId.get(rawRow.studentId);
     const preNetworkStuSessions = preNetworkSessionsByStudentId.get(rawRow.studentId);
     const preNetworkTargetSess =
@@ -3131,10 +3134,103 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         }
       }
 
-      // [F09 dupe-1/dupe-2] If Drive photo matching for this student was AMBIGUOUS (e.g. 2+
-      // equal-score duplicate files on Drive), skip cleanly BEFORE downloading or overwriting
-      // their existing thumbnail / draftVersion!
-      const ambiguousPhotoReason = matchResult.ambiguousReasonByStudentId.get(row.studentId);
+      // [I14] Before falling back to default MindX logo (which replaces & deletes `thumb_gdrive_*`
+      // on disk) when a student had neither a unique match nor ambiguity in Step 1, re-list the
+      // live Google Drive folder and re-run `matchDrivePhotosToStudents` against the live full
+      // roster so late-uploaded unique photos (`photo/late`) are applied and late-uploaded
+      // duplicate/ambiguous photos (`photo/ambiguous`) skip safely preserving the existing thumbnail!
+      if (!driveMatch && !ambiguousPhotoReason) {
+        const refreshFolderId =
+          matchedClassFolder?.id ||
+          (!resolvedFromRootFolder && rootDriveFolderId !== DEFAULT_SPCK_STUDENT_THUMBNAIL_FOLDER_ID
+            ? rootDriveFolderId
+            : "");
+        if (refreshFolderId) {
+          assertDriveThumbNotStopped(startStopEpoch);
+          didAsyncDriveIoAfterStep1 = true;
+          if (resolvedFromRootFolder) {
+            await assertLiveResolvedClassSubfolderStillValid();
+            didLiveRootCheckForUnmatched = true;
+          }
+          assertDriveThumbNotStopped(startStopEpoch);
+          const freshClassFolderFiles = await listDriveFolderWithFallback(
+            refreshFolderId,
+            normalizedClassId,
+            options._testDriveProvider
+          );
+          assertDriveThumbNotStopped(startStopEpoch);
+          const liveAllClassStudentsForRefresh = studentRepo.findByClass(normalizedClassId, false);
+          if (studentMap.has(row.studentId)) {
+            const liveRefreshStu = liveAllClassStudentsForRefresh.find(
+              (s) => s.studentId === row.studentId
+            );
+            if (!liveRefreshStu || Number(liveRefreshStu.isActive) === 0) {
+              throw new Error(
+                `Học viên '${fullName}' (${row.studentId}) đã nghỉ học hoặc không còn trong danh sách lớp hoạt động (đã hủy đồng bộ ảnh bìa).`
+              );
+            }
+            if (String(liveRefreshStu.fullName || "").trim() !== String(fullName || "").trim()) {
+              throw new Error(
+                `Họ tên học viên '${fullName}' (${row.studentId}) vừa thay đổi thành '${liveRefreshStu.fullName}' trong lúc kiểm tra lại Google Drive (đã hủy đồng bộ ảnh bìa).`
+              );
+            }
+          }
+          if (!matchedClassFolder && refreshFolderId === rootDriveFolderId) {
+            const hasLateImagesInDirectRoot = freshClassFolderFiles.some(
+              (e) =>
+                e &&
+                !e.isFolder &&
+                VALID_DRIVE_IMAGE_EXTS.has(path.extname(e.name).toLowerCase())
+            );
+            if (hasLateImagesInDirectRoot) {
+              matchedClassFolder = {
+                id: rootDriveFolderId,
+                name: normalizedClassId,
+                isFolder: true,
+              };
+            }
+          }
+          latestLiveDriveFilesForStudent = freshClassFolderFiles;
+          const liveUnmatchedReMatch = matchDrivePhotosToStudents(
+            freshClassFolderFiles,
+            liveAllClassStudentsForRefresh,
+            normalizedClassId
+          );
+          driveMatch = liveUnmatchedReMatch.matchedByStudentId.get(row.studentId);
+          ambiguousPhotoReason = liveUnmatchedReMatch.ambiguousReasonByStudentId.get(row.studentId);
+          if (!driveMatch && ambiguousPhotoReason && !warnings.includes(ambiguousPhotoReason)) {
+            warnings.push(ambiguousPhotoReason);
+          }
+          if (preNetworkRow) {
+            const liveRowAfterUnmatchedRelist = spckUploadRepo.findOne(
+              normalizedClassId,
+              row.studentId
+            );
+            const driftedDuringUnmatchedRelist =
+              !liveRowAfterUnmatchedRelist ||
+              normalizeSpckFolderKey(liveRowAfterUnmatchedRelist.localFolderPath) !==
+                normalizeSpckFolderKey(preNetworkRow.localFolderPath) ||
+              (typeof preNetworkRow.draftSeq === "number" &&
+                Number(liveRowAfterUnmatchedRelist.draftSeq ?? 0) !==
+                  Number(preNetworkRow.draftSeq)) ||
+              normalizeSpckFolderKey(liveRowAfterUnmatchedRelist.thumbnailPath) !==
+                normalizeSpckFolderKey(preNetworkRow.thumbnailPath) ||
+              (typeof preNetworkRow.isConfirmedByTeacher === "number" &&
+                Number(liveRowAfterUnmatchedRelist.isConfirmedByTeacher ?? 0) !==
+                  Number(preNetworkRow.isConfirmedByTeacher)) ||
+              hasSessionDriftedSinceEntry();
+            if (driftedDuringUnmatchedRelist) {
+              throw new Error(
+                "Bản ghi SPCK của học viên (thư mục/ảnh bìa/xác nhận/trạng thái duyệt) đã được giáo viên cập nhật trong lúc kiểm tra lại thư mục Google Drive (đã hủy đồng bộ để giữ nguyên lựa chọn của giáo viên)."
+              );
+            }
+          }
+        }
+      }
+
+      // [F09 dupe-1/dupe-2 + I14] If Drive photo matching for this student was AMBIGUOUS (e.g. 2+
+      // equal-score duplicate files on Drive — either initially or discovered on live re-list),
+      // skip cleanly BEFORE downloading or overwriting their existing thumbnail / draftVersion!
       if (!driveMatch && ambiguousPhotoReason) {
         results.push({
           studentId: row.studentId,
@@ -3307,8 +3403,9 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           }
         }
 
-        let latestVerifiedDriveFiles = classFolderFiles;
+        let latestVerifiedDriveFiles = latestLiveDriveFilesForStudent;
         let didLiveDriveRelist = false;
+        const activeDriveMatch = driveMatch;
         const assertLiveStudentActiveAndUniqueMatch = async (opts?: {
           relistDriveFolder?: boolean;
         }): Promise<void> => {
@@ -3360,16 +3457,16 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           }
 
           const freshFile = latestVerifiedDriveFiles.find(
-            (f) => f && !f.isFolder && f.id === driveMatch.file.id
+            (f) => f && !f.isFolder && f.id === activeDriveMatch.file.id
           );
           if (!freshFile) {
             throw new Error(
-              `Tệp ảnh '${driveMatch.file.name}' (ID: ${driveMatch.file.id}) không còn tồn tại trong thư mục Google Drive của lớp (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+              `Tệp ảnh '${activeDriveMatch.file.name}' (ID: ${activeDriveMatch.file.id}) không còn tồn tại trong thư mục Google Drive của lớp (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
             );
           }
-          if (freshFile.name !== driveMatch.file.name) {
+          if (freshFile.name !== activeDriveMatch.file.name) {
             throw new Error(
-              `Tệp ảnh Google Drive (ID: ${driveMatch.file.id}) vừa đổi tên từ '${driveMatch.file.name}' sang '${freshFile.name}' trong lúc tải ảnh bìa (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+              `Tệp ảnh Google Drive (ID: ${activeDriveMatch.file.id}) vừa đổi tên từ '${activeDriveMatch.file.name}' sang '${freshFile.name}' trong lúc tải ảnh bìa (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
             );
           }
 
@@ -3383,13 +3480,13 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
           if (
             liveAmbigReason ||
             !liveDriveMatch ||
-            liveDriveMatch.file.id !== driveMatch.file.id ||
-            liveDriveMatch.file.name !== driveMatch.file.name ||
-            liveDriveMatch.tier !== driveMatch.tier
+            liveDriveMatch.file.id !== activeDriveMatch.file.id ||
+            liveDriveMatch.file.name !== activeDriveMatch.file.name ||
+            liveDriveMatch.tier !== activeDriveMatch.tier
           ) {
             throw new Error(
               liveAmbigReason ||
-                `Danh sách tệp Google Drive hoặc danh sách học viên lớp vừa thay đổi trong lúc tải ảnh bìa khiến ảnh '${driveMatch.file.name}' không còn khớp duy nhất với '${fullName}' (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
+                `Danh sách tệp Google Drive hoặc danh sách học viên lớp vừa thay đổi trong lúc tải ảnh bìa khiến ảnh '${activeDriveMatch.file.name}' không còn khớp duy nhất với '${fullName}' (đã hủy ghi tệp và giữ nguyên ảnh bìa hiện tại).`
             );
           }
         };
@@ -3992,7 +4089,11 @@ async function syncClassStudentThumbnailsFromGoogleDriveInternal(
         };
 
         assertDriveThumbNotStopped(startStopEpoch);
-        if (resolvedFromRootFolder && didAsyncDriveIoAfterStep1) {
+        if (
+          resolvedFromRootFolder &&
+          didAsyncDriveIoAfterStep1 &&
+          !didLiveRootCheckForUnmatched
+        ) {
           await assertLiveResolvedClassSubfolderStillValid();
         }
         assertDriveThumbNotStopped(startStopEpoch);

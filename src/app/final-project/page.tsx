@@ -296,14 +296,30 @@ export default function FinalProjectPage() {
         }
       }
       setRows(mapped);
-      const assignedIds = mapped.map((r) => r.assignedStudentId).filter(Boolean);
+      const inactiveStudentIdSet = new Set(
+        (classStudents || [])
+          .filter(
+            (s) =>
+              s &&
+              s.isActive !== undefined &&
+              s.isActive !== null &&
+              Number(s.isActive) === 0 &&
+              Boolean(s.studentId)
+          )
+          .map((s) => s.studentId)
+      );
+      const assignedIds = mapped
+        .map((r) => r.assignedStudentId)
+        .filter((id) => Boolean(id) && !inactiveStudentIdSet.has(id));
       const targetSessKey = String(targetSess) as "12" | "13" | "14";
       const absentForTargetSet = new Set(
         targetSess === 14
           ? []
           : mapped
               .filter((r) => {
-                if (!r.assignedStudentId) return false;
+                if (!r.assignedStudentId || inactiveStudentIdSet.has(r.assignedStudentId)) {
+                  return false;
+                }
                 if (
                   r.sessionHistory?.sessions?.[targetSessKey]?.attendanceStatus ===
                   "ABSENT"
@@ -317,7 +333,11 @@ export default function FinalProjectPage() {
       );
       const unsubmittedForTargetIds = mapped
         .filter((r) => {
-          if (!r.assignedStudentId || absentForTargetSet.has(r.assignedStudentId)) {
+          if (
+            !r.assignedStudentId ||
+            inactiveStudentIdSet.has(r.assignedStudentId) ||
+            absentForTargetSet.has(r.assignedStudentId)
+          ) {
             return false;
           }
           const slot = getSessionSlotDisplay(r, targetSess);
@@ -328,6 +348,7 @@ export default function FinalProjectPage() {
         .filter(
           (r) =>
             r.assignedStudentId &&
+            !inactiveStudentIdSet.has(r.assignedStudentId) &&
             !absentForTargetSet.has(r.assignedStudentId) &&
             r.isConfirmedByTeacher &&
             (r.projectTitle || "").trim().length > 0 &&
@@ -346,7 +367,9 @@ export default function FinalProjectPage() {
             : readyIds.length > 0
             ? readyIds
             : nonAbsentAssignedIds
-          : prev.filter((id) => assignedIds.includes(id))
+          : prev.filter(
+              (id) => assignedIds.includes(id) && !inactiveStudentIdSet.has(id)
+            )
       );
     },
     []
@@ -1127,9 +1150,23 @@ export default function FinalProjectPage() {
           latestKnownDraftVersionByRow.set(rKey, item.draftVersion);
         }
       }
+      const inactiveAfterScanSet = new Set(
+        (typeof students !== "undefined" && Array.isArray(students) ? students : [])
+          .filter(
+            (s) =>
+              s &&
+              s.isActive !== undefined &&
+              s.isActive !== null &&
+              Number(s.isActive) === 0 &&
+              Boolean(s.studentId)
+          )
+          .map((s) => s.studentId)
+      );
       const unsubmittedAfterScan = scannedItems
         .filter((r) => {
-          if (!r.assignedStudentId) return false;
+          if (!r.assignedStudentId || inactiveAfterScanSet.has(r.assignedStudentId)) {
+            return false;
+          }
           const slot = getSessionSlotDisplay(r, selectedSessionNumber);
           return !slot.label.startsWith("Đã nộp ✓");
         })
@@ -1138,6 +1175,7 @@ export default function FinalProjectPage() {
         .filter(
           (r) =>
             r.assignedStudentId &&
+            !inactiveAfterScanSet.has(r.assignedStudentId) &&
             r.isConfirmedByTeacher &&
             r.projectTitle.trim().length > 0 &&
             r.projectTitle.trim().length <= 100 &&
@@ -1146,7 +1184,7 @@ export default function FinalProjectPage() {
         .map((r) => r.assignedStudentId);
       const assignedAfterScan = scannedItems
         .map((r) => r.assignedStudentId)
-        .filter(Boolean);
+        .filter((id) => Boolean(id) && !inactiveAfterScanSet.has(id));
       setSelectedStudentIds(
         selectedSessionNumber === 13
           ? unsubmittedAfterScan
@@ -2849,13 +2887,28 @@ export default function FinalProjectPage() {
     }
     const targetSessionNum = rawSessionNum as 12 | 13 | 14;
 
+    const inactiveTargetIdSet = new Set(
+      (typeof students !== "undefined" && Array.isArray(students) ? students : [])
+        .filter(
+          (s) =>
+            s &&
+            s.isActive !== undefined &&
+            s.isActive !== null &&
+            Number(s.isActive) === 0 &&
+            Boolean(s.studentId)
+        )
+        .map((s) => s.studentId)
+    );
     const normalizedTargetIds = Array.from(
       new Set((targetStudentIds || []).map((id) => String(id || "").trim()).filter(Boolean))
-    );
+    ).filter((id) => !inactiveTargetIdSet.has(id));
     if (!selectedClassId || normalizedTargetIds.length === 0) {
       setBannerMessage({
         type: "warning",
-        text: "Chưa có học viên hợp lệ nào được chọn để nộp SPCK.",
+        text:
+          (targetStudentIds || []).length > 0 && inactiveTargetIdSet.size > 0
+            ? "Các học viên được chọn đều đã ngừng hoạt động (nghỉ học/chuyển lớp) — không thể duyệt & nộp tự động."
+            : "Chưa có học viên hợp lệ nào được chọn để nộp SPCK.",
       });
       return;
     }
@@ -4086,11 +4139,26 @@ export default function FinalProjectPage() {
     }
   };
 
+  const inactiveStudentIdSetForSelection = new Set(
+    (students || [])
+      .filter(
+        (s) =>
+          s &&
+          s.isActive !== undefined &&
+          s.isActive !== null &&
+          Number(s.isActive) === 0 &&
+          Boolean(s.studentId)
+      )
+      .map((s) => s.studentId)
+  );
+
   const confirmedReadyStudentIds = useMemo(
     () =>
       rows
         .filter(
           (r) =>
+            r.assignedStudentId &&
+            !inactiveStudentIdSetForSelection.has(r.assignedStudentId) &&
             getRowReadinessSummary(
               r,
               duplicateStudentIds,
@@ -4099,22 +4167,33 @@ export default function FinalProjectPage() {
             ).ready
         )
         .map((r) => r.assignedStudentId),
-    [rows, duplicateStudentIds, duplicateFolderPaths, selectedClassId]
+    [rows, students, duplicateStudentIds, duplicateFolderPaths, selectedClassId]
   );
 
   const assignableStudentIds = useMemo(
     () =>
       Array.from(
-        new Set(rows.map((r) => r.assignedStudentId).filter(Boolean))
+        new Set(
+          rows
+            .map((r) => r.assignedStudentId)
+            .filter(
+              (id) => Boolean(id) && !inactiveStudentIdSetForSelection.has(id)
+            )
+        )
       ),
-    [rows]
+    [rows, students]
   );
 
   const unsubmittedForActiveSessionStudentIds = useMemo(
     () =>
       rows
         .filter((r) => {
-          if (!r.assignedStudentId) return false;
+          if (
+            !r.assignedStudentId ||
+            inactiveStudentIdSetForSelection.has(r.assignedStudentId)
+          ) {
+            return false;
+          }
           if (selectedSessionNumber === 12 || selectedSessionNumber === 13) {
             const activeSessKey = selectedSessionNumber === 12 ? "12" : "13";
             if (
@@ -4130,7 +4209,7 @@ export default function FinalProjectPage() {
           );
         })
         .map((r) => r.assignedStudentId),
-    [rows, selectedSessionNumber]
+    [rows, students, selectedSessionNumber]
   );
 
   const effectiveSelectedStudentIds = useMemo(() => {
@@ -4146,6 +4225,7 @@ export default function FinalProjectPage() {
               .filter(
                 (r) =>
                   r.assignedStudentId &&
+                  !inactiveStudentIdSetForSelection.has(r.assignedStudentId) &&
                   (r.sessionHistory?.sessions?.[
                     selectedSessionNumber === 12 ? "12" : "13"
                   ]?.attendanceStatus === "ABSENT" ||
@@ -4170,6 +4250,7 @@ export default function FinalProjectPage() {
     selectedSessionNumber,
     unsubmittedForActiveSessionStudentIds,
     rows,
+    students,
   ]);
 
   const isAnyOperationBusy =

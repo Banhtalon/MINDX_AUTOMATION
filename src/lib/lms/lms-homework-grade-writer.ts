@@ -211,6 +211,96 @@ function isSchemaMismatchFallbackError(err: unknown): boolean {
   );
 }
 
+function isDefinitePreExecHomeworkMutationRejection(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as Record<string, any>;
+  if (
+    e.hasData ||
+    e.partialData !== undefined ||
+    e.hasNestedExecutionError ||
+    e.hasPostWriteAmbiguity
+  ) {
+    return false;
+  }
+  const status = typeof e.httpStatus === "number" ? e.httpStatus : undefined;
+  if (status !== undefined && (status >= 500 || status < 200)) {
+    return false;
+  }
+  if (e.preExecAuthRejected === true) {
+    return true;
+  }
+  if (isSchemaMismatchFallbackError(err)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (
+    e.isJsonGraphqlError === true &&
+    (status === undefined || status === 200 || status === 400 || status === 404 || status === 405) &&
+    /Variable\s+["'`]\$?payload|got invalid value|Submission not found|not found|Cannot query field|Unknown type|Unknown argument/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveVerifiedExpectedStudentUid(params: {
+  stuId: string;
+  fullName: string;
+  cachedUid?: string | null;
+  liveSnap: LiveSubmissionsSnapshot;
+  preFlightSnap?: LiveSubmissionsSnapshot | null;
+}): { ok: true; expectedStudentUid: string } | { ok: false; reason: string } {
+  const stuId = String(params.stuId || "").trim();
+  const cachedUid = String(params.cachedUid || "").trim();
+  const liveRosterUid = String(params.liveSnap.studentUidByStudentId.get(stuId) || "").trim();
+  const preFlightRosterUid = String(
+    params.preFlightSnap?.studentUidByStudentId.get(stuId) || ""
+  ).trim();
+
+  if (cachedUid && liveRosterUid && cachedUid !== liveRosterUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${stuId}) -> studentUid='${cachedUid}', nhưng danh sách LMS trực tiếp trả về studentUid='${liveRosterUid}'. Đã chặn ghi điểm để đối soát lại danh sách lớp.`,
+    };
+  }
+  if (preFlightRosterUid && liveRosterUid && preFlightRosterUid !== liveRosterUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Danh sách học viên thay đổi giữa chừng cho '${params.fullName}' (${stuId}): studentUid đổi từ '${preFlightRosterUid}' sang '${liveRosterUid}'. Đã chặn ghi điểm.`,
+    };
+  }
+  if (cachedUid && preFlightRosterUid && cachedUid !== preFlightRosterUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${stuId}) -> studentUid='${cachedUid}', nhưng danh sách LMS trả về studentUid='${preFlightRosterUid}'. Đã chặn ghi điểm.`,
+    };
+  }
+
+  const expectedStudentUid = liveRosterUid || cachedUid || preFlightRosterUid;
+  if (!expectedStudentUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Không xác định được studentUid hợp lệ cho học viên '${params.fullName}' (${stuId}) từ danh sách lớp LMS hoặc bảng điểm cache. Đã chặn ghi điểm an toàn.`,
+    };
+  }
+
+  // Reverse conflict check: ensure no OTHER student in live LMS roster claims expectedStudentUid
+  for (const st of params.liveSnap.students) {
+    const otherId = String(st?.id ?? "").trim();
+    const otherUid = String(st?.studentUid ?? "").trim();
+    if (otherUid && otherUid === expectedStudentUid && otherId && otherId !== stuId) {
+      return {
+        ok: false,
+        reason: `[Identity Guard] Xung đột ánh xạ học viên trên danh sách LMS trực tiếp: studentUid='${expectedStudentUid}' hiện thuộc học viên '${otherId}', không khớp '${stuId}' ('${params.fullName}'). Đã chặn ghi điểm.`,
+      };
+    }
+  }
+
+  return { ok: true, expectedStudentUid };
+}
+
 function sanitizeErrorMessage(err: unknown, extraSecrets: string[]): string {
   const raw = err instanceof Error ? err.message : String(err || "Unknown error");
   return redactSecrets(stripAnsiCodes(raw), extraSecrets).trim();
@@ -424,10 +514,20 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
     };
   }
   const liveSub = liveMatches[0];
-  const expectedStudentUid =
-    params.expectedStudentUid?.trim() ||
-    liveSnap.studentUidByStudentId.get(stuId) ||
-    "";
+  const uidResolution = resolveVerifiedExpectedStudentUid({
+    stuId,
+    fullName: params.fullName,
+    cachedUid: params.expectedStudentUid,
+    liveSnap,
+  });
+  if (!uidResolution.ok) {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: uidResolution.reason,
+    };
+  }
+  const expectedStudentUid = uidResolution.expectedStudentUid;
 
   if (liveSub.classId && resolvedLmsClassId) {
     const liveCid = String(liveSub.classId).trim();
@@ -439,25 +539,39 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
       };
     }
   }
-  if (liveSub.lessonId && params.expectedLessonId) {
-    const liveLid = String(liveSub.lessonId).trim();
-    if (liveLid !== params.expectedLessonId) {
+  const expectedLessonIdClean = String(params.expectedLessonId || "").trim();
+  const hasOwnLessonIdProp = Object.prototype.hasOwnProperty.call(liveSub, "lessonId");
+  if (expectedLessonIdClean || hasOwnLessonIdProp) {
+    const liveLid = String(liveSub.lessonId ?? "").trim();
+    if (!liveLid) {
       return {
         ok: false,
         invalidated: false,
-        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc cột lessonId='${liveLid}', không khớp cột '${params.expectedLessonId}'.`,
+        reason: `[Identity Guard] Bài nộp '${subId}' của '${params.fullName}' trên MindX LMS thiếu trường lessonId — đã chặn lưu điểm.`,
+      };
+    }
+    if (expectedLessonIdClean && liveLid !== expectedLessonIdClean) {
+      return {
+        ok: false,
+        invalidated: false,
+        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc cột lessonId='${liveLid}', không khớp cột '${expectedLessonIdClean}'.`,
       };
     }
   }
-  if (liveSub.studentUid && expectedStudentUid) {
-    const liveUid = String(liveSub.studentUid).trim();
-    if (liveUid !== expectedStudentUid && liveUid !== stuId) {
-      return {
-        ok: false,
-        invalidated: false,
-        reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${params.fullName}'.`,
-      };
-    }
+  const liveUid = String(liveSub.studentUid ?? "").trim();
+  if (!liveUid) {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: `[Identity Guard] Bài nộp '${subId}' của '${params.fullName}' trên MindX LMS thiếu trường studentUid — đã chặn lưu điểm.`,
+    };
+  }
+  if (liveUid !== expectedStudentUid && liveUid !== stuId) {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${params.fullName}' (${expectedStudentUid}).`,
+    };
   }
 
   const liveStatus = String(liveSub.status || "").trim().toUpperCase();
@@ -467,6 +581,41 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
       invalidated: false,
       reason: `[Identity Guard] Bài nộp '${subId}' của '${params.fullName}' đang có trạng thái '${liveStatus || "TRỐNG"}' trên LMS — đã hủy lưu điểm.`,
     };
+  }
+
+  if (liveStatus === "MARKED") {
+    const recDecision: "GRADE" | "REDO" =
+      params.approvedRecord.decision === "REDO" ? "REDO" : "GRADE";
+    const recEffectiveScore =
+      typeof params.approvedRecord.teacherOverrideScore === "number" &&
+      Number.isFinite(params.approvedRecord.teacherOverrideScore)
+        ? params.approvedRecord.teacherOverrideScore
+        : Number(params.approvedRecord.calculatedScore ?? 0);
+    const recIntScore = Math.round(recEffectiveScore);
+    const recRendered = renderSafeFeedbackHtmlForLms(params.approvedRecord.feedbackHtml);
+    const noteReadable = isNoteReadableOnSnapshot(liveSnap, liveSub);
+    const noteMatches =
+      noteReadable &&
+      typeof liveSub.note === "string" &&
+      doesNormalizedNoteMatch({
+        actualRaw: liveSub.note,
+        expectedHtml: params.approvedRecord.feedbackHtml || "",
+        expectedPlainLines: recRendered.plainLines,
+        actualIsPlainEditorText: false,
+      });
+    const scoreMatches =
+      recDecision === "GRADE" && isStrictNumericScoreEqual(liveSub.score, recIntScore);
+    if (!scoreMatches || (noteReadable && !noteMatches)) {
+      return {
+        ok: false,
+        invalidated: false,
+        reason: `[LMS Conflict - Already Graded] Bài nộp '${subId}' của '${params.fullName}' đã được chấm trên MindX LMS (MARKED, score=${String(
+          liveSub.score
+        )}) khác với bản duyệt (${
+          recDecision === "GRADE" ? `${recIntScore}/100` : "REDO"
+        }). Đã hủy bấm Lưu để bảo toàn điểm hiện có trên LMS.`,
+      };
+    }
   }
 
   const versionDrift = detectLiveSubmissionVersionDrift({
@@ -573,6 +722,61 @@ export async function uploadHomeworkGradesViaApi(
 
   const sessionNumber = parseInt(sessionMatch[1], 10);
 
+  // [Audit v3.9.35 I17] Distinguish omitted submissionId/submissionIds (valid batch)
+  // from explicitly provided blank/null/whitespace/empty values -> fail closed with 0 writes.
+  const hasExplicitSubmissionId =
+    Object.prototype.hasOwnProperty.call(options, "submissionId") &&
+    options.submissionId !== undefined;
+  let normalizedSubmissionId: string | undefined;
+  if (hasExplicitSubmissionId) {
+    if (
+      typeof options.submissionId !== "string" ||
+      options.submissionId.trim().length === 0
+    ) {
+      const msg =
+        "[HomeworkGradeWorker] submissionId được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng thành chấm hàng loạt.";
+      jobLogRepo.add({
+        jobId,
+        jobType: "SAVE_HOMEWORK_GRADES",
+        classId,
+        sessionId,
+        level: "ERROR",
+        message: msg,
+      });
+      throw new LmsWriteStrictError(msg);
+    }
+    normalizedSubmissionId = options.submissionId.trim();
+  }
+
+  const hasExplicitSubmissionIds =
+    Object.prototype.hasOwnProperty.call(options, "submissionIds") &&
+    options.submissionIds !== undefined;
+  let normalizedSubmissionIds: string[] | undefined;
+  if (hasExplicitSubmissionIds) {
+    if (
+      !Array.isArray(options.submissionIds) ||
+      options.submissionIds.length === 0 ||
+      options.submissionIds.some(
+        (id: unknown) => typeof id !== "string" || id.trim().length === 0
+      )
+    ) {
+      const msg =
+        "[HomeworkGradeWorker] submissionIds được truyền nhưng rỗng/không hợp lệ — đã chặn để tránh tự động mở rộng thành chấm hàng loạt.";
+      jobLogRepo.add({
+        jobId,
+        jobType: "SAVE_HOMEWORK_GRADES",
+        classId,
+        sessionId,
+        level: "ERROR",
+        message: msg,
+      });
+      throw new LmsWriteStrictError(msg);
+    }
+    normalizedSubmissionIds = Array.from(
+      new Set(options.submissionIds.map((id) => id.trim()))
+    );
+  }
+
   // 1. Pre-resolve target matrix column & isolate sibling columns (e.g. Homework 5 vs CP1)
   let hasVerifiedLessonMapping = !options.lessonId;
   let expectedLessonId = options.lessonId ? String(options.lessonId).trim() : "";
@@ -668,22 +872,44 @@ export async function uploadHomeworkGradesViaApi(
 
   // 2. Load candidate submissions from SQLite (isolated strictly to target column)
   let candidates: HomeworkSubmissionRecord[] = [];
-  if (options.submissionId) {
-    if (otherColSubIds.has(options.submissionId)) {
+  const hasExplicitTargetFilter = Boolean(
+    normalizedSubmissionId || normalizedSubmissionIds
+  );
+  if (normalizedSubmissionId) {
+    if (otherColSubIds.has(normalizedSubmissionId)) {
       throw new LmsWriteStrictError(
-        `[Integrity Violation] submissionId '${options.submissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${
+        `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${
           expectedLessonId || sessionId
         }).`
       );
     }
-    const one = homeworkSubmissionRepo.findBySubmissionId(options.submissionId);
+    const one = homeworkSubmissionRepo.findBySubmissionId(normalizedSubmissionId);
     if (one) {
       if (one.classId !== classId || one.sessionId !== sessionId) {
         throw new LmsWriteStrictError(
-          `[Integrity Violation] submissionId '${options.submissionId}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
+          `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
         );
       }
       candidates = [one];
+    }
+  } else if (normalizedSubmissionIds) {
+    for (const sid of normalizedSubmissionIds) {
+      if (otherColSubIds.has(sid)) {
+        throw new LmsWriteStrictError(
+          `[Integrity Violation] submissionId '${sid}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${
+            expectedLessonId || sessionId
+          }).`
+        );
+      }
+      const one = homeworkSubmissionRepo.findBySubmissionId(sid);
+      if (one) {
+        if (one.classId !== classId || one.sessionId !== sessionId) {
+          throw new LmsWriteStrictError(
+            `[Integrity Violation] submissionId '${sid}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
+          );
+        }
+        candidates.push(one);
+      }
     }
   } else {
     candidates = homeworkSubmissionRepo
@@ -706,7 +932,7 @@ export async function uploadHomeworkGradesViaApi(
   // PENDING_VERIFICATION items are never skipped here because they only perform read-only re-verification.
   const skippedRedoLockedInBatch: HomeworkSubmissionRecord[] = [];
   const actionable =
-    options.submissionId || deferredMatrixError
+    hasExplicitTargetFilter || deferredMatrixError
       ? rawActionable
       : rawActionable.filter((r) => {
           if (r.status === "PENDING_VERIFICATION") {
@@ -836,6 +1062,7 @@ export async function uploadHomeworkGradesViaApi(
         ? freshRecord.teacherOverrideScore
         : Number(freshRecord.calculatedScore ?? 0);
     const decision: "GRADE" | "REDO" = freshRecord.decision === "REDO" ? "REDO" : "GRADE";
+    let ambiguousMutationFailure = false;
 
     try {
       if (options.lessonId && !hasVerifiedLessonMapping) {
@@ -960,11 +1187,17 @@ export async function uploadHomeworkGradesViaApi(
       const liveSub = liveMatches[0];
       const preFlightMatches = livePreFlight.submissionsById.get(subId) || [];
       const preFlightSub = preFlightMatches.length === 1 ? preFlightMatches[0] : null;
-      const expectedStudentUid =
-        matrixStudentUidById.get(stuId) ||
-        liveItemSnap.studentUidByStudentId.get(stuId) ||
-        livePreFlight.studentUidByStudentId.get(stuId) ||
-        "";
+      const uidResolution = resolveVerifiedExpectedStudentUid({
+        stuId,
+        fullName,
+        cachedUid: matrixStudentUidById.get(stuId),
+        liveSnap: liveItemSnap,
+        preFlightSnap: livePreFlight,
+      });
+      if (!uidResolution.ok) {
+        throw new Error(uidResolution.reason);
+      }
+      const expectedStudentUid = uidResolution.expectedStudentUid;
 
       if (liveSub.classId && resolvedLmsClassId) {
         const liveCid = String(liveSub.classId).trim();
@@ -974,21 +1207,27 @@ export async function uploadHomeworkGradesViaApi(
           );
         }
       }
-      if (liveSub.lessonId && expectedLessonId) {
-        const liveLid = String(liveSub.lessonId).trim();
-        if (liveLid !== expectedLessonId) {
-          throw new Error(
-            `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc cột lessonId='${liveLid}', không khớp cột '${expectedLessonId}'.`
-          );
-        }
+      const liveLid = String(liveSub.lessonId ?? "").trim();
+      if (!liveLid) {
+        throw new Error(
+          `[Identity Guard] Bài nộp '${subId}' của '${fullName}' trên MindX LMS thiếu trường lessonId — đã chặn lưu điểm.`
+        );
       }
-      if (liveSub.studentUid && expectedStudentUid) {
-        const liveUid = String(liveSub.studentUid).trim();
-        if (liveUid !== expectedStudentUid && liveUid !== stuId) {
-          throw new Error(
-            `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${fullName}'.`
-          );
-        }
+      if (expectedLessonId && liveLid !== expectedLessonId) {
+        throw new Error(
+          `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc cột lessonId='${liveLid}', không khớp cột '${expectedLessonId}'.`
+        );
+      }
+      const liveUid = String(liveSub.studentUid ?? "").trim();
+      if (!liveUid) {
+        throw new Error(
+          `[Identity Guard] Bài nộp '${subId}' của '${fullName}' trên MindX LMS thiếu trường studentUid — đã chặn lưu điểm.`
+        );
+      }
+      if (liveUid !== expectedStudentUid && liveUid !== stuId) {
+        throw new Error(
+          `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${fullName}' (${expectedStudentUid}).`
+        );
       }
 
       // Defense-in-depth Checkpoint REDO block using live lesson.type from LMS
@@ -1227,9 +1466,154 @@ export async function uploadHomeworkGradesViaApi(
         );
       }
 
+      // [Audit v3.9.35 I18] Pre-flight check when submission is ALREADY MARKED on LMS:
+      // - If live score + note ALREADY match the approved grade/note -> verify cleanly WITHOUT sending a duplicate MarkStudentSubmission!
+      // - If live score or note DIFFERS (e.g. teacher manually edited 90 -> 46, or already-graded with different score/note) ->
+      //   STOP with conflict, preserve live LMS score, send 0 MarkStudentSubmission mutations!
+      if (liveStatus === "MARKED") {
+        const liveScoreMatchesApproved =
+          decision === "GRADE" && isStrictNumericScoreEqual(liveSub.score, intScore);
+        const liveNoteReadable = isNoteReadableOnSnapshot(liveItemSnap, liveSub);
+        const liveNoteMatchesApproved =
+          liveNoteReadable &&
+          typeof liveSub.note === "string" &&
+          doesNormalizedNoteMatch({
+            actualRaw: liveSub.note,
+            expectedHtml: freshRecord.feedbackHtml || "",
+            expectedPlainLines: rendered.plainLines,
+            actualIsPlainEditorText: false,
+          });
+
+        if (liveScoreMatchesApproved && liveNoteReadable && liveNoteMatchesApproved) {
+          const alreadyMatchRecord = homeworkSubmissionRepo.findBySubmissionId(subId);
+          if (
+            !alreadyMatchRecord ||
+            (alreadyMatchRecord.status !== "APPROVED" && alreadyMatchRecord.status !== "FAILED") ||
+            !verifyHomeworkContentIntegrity(alreadyMatchRecord) ||
+            alreadyMatchRecord.contentHash !== approvedHash
+          ) {
+            throw new Error(
+              `Nội dung bài chấm '${subId}' đã bị chỉnh sửa trong lúc đối chiếu điểm đã lưu trên LMS. Giữ nguyên bản mới để duyệt lại.`
+            );
+          }
+          const alreadyVerifyUpdate = homeworkSubmissionRepo.markVerified(subId, approvedHash);
+          if (!alreadyVerifyUpdate || alreadyVerifyUpdate.changes !== 1) {
+            throw new Error(
+              `Không thể nâng trạng thái VERIFIED cho bài nộp '${subId}' do dữ liệu đã thay đổi.`
+            );
+          }
+          verifiedCount++;
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_HOMEWORK_GRADES",
+            classId,
+            sessionId,
+            studentId: stuId,
+            submissionId: subId,
+            level: "SUCCESS",
+            message: `[LMS API Write] Bài nộp '${subId}' của ${fullName} đã khớp sẵn điểm (${intScore}/100) & nhận xét trên LMS — nâng VERIFIED chỉ-đọc (0 mutation trùng).`,
+          });
+          results.push({
+            submissionId: subId,
+            studentId: stuId,
+            fullName,
+            decision,
+            effectiveScore: intScore,
+            success: true,
+            verified: true,
+          });
+          continue;
+        }
+
+        if (liveScoreMatchesApproved && !liveNoteReadable) {
+          const alreadyPendingMsg = `[Unverified Readback] Bài nộp '${subId}' của '${fullName}' đã ở trạng thái MARKED (${intScore}/100) trên LMS nhưng truy vấn (${liveItemSnap.queryVariant}) không đọc được nhận xét (note). Đã chuyển sang PENDING_VERIFICATION và chặn gửi lại mutation trùng.`;
+          const curForAlreadyPending = homeworkSubmissionRepo.findBySubmissionId(subId);
+          if (
+            curForAlreadyPending &&
+            (curForAlreadyPending.status === "APPROVED" ||
+              curForAlreadyPending.status === "FAILED") &&
+            verifyHomeworkContentIntegrity(curForAlreadyPending) &&
+            curForAlreadyPending.contentHash === approvedHash
+          ) {
+            homeworkSubmissionRepo.upsert({
+              ...curForAlreadyPending,
+              status: "PENDING_VERIFICATION",
+              contentHash: approvedHash,
+              verifiedAt: null,
+              errorMessage: alreadyPendingMsg,
+            });
+          }
+          pendingVerificationCount++;
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_HOMEWORK_GRADES",
+            classId,
+            sessionId,
+            studentId: stuId,
+            submissionId: subId,
+            level: "WARN",
+            message: `[LMS API Write] ${alreadyPendingMsg}`,
+          });
+          results.push({
+            submissionId: subId,
+            studentId: stuId,
+            fullName,
+            decision,
+            effectiveScore: intScore,
+            success: false,
+            verified: false,
+            pendingVerification: true,
+            error: alreadyPendingMsg,
+          });
+          continue;
+        }
+
+        const alreadyGradedConflictMsg = `[LMS Conflict - Already Graded] Bài nộp '${subId}' của '${fullName}' đã được chấm trên MindX LMS (MARKED, điểm hiện tại=${String(
+          liveSub.score
+        )}) khác với bản duyệt cục bộ (${
+          decision === "GRADE" ? `${intScore}/100` : "REDO"
+        }). Đã dừng lưu (0 mutation) để bảo toàn điểm trên LMS — vui lòng tải lại và kiểm tra trước khi chấm đè.`;
+        const curOnConflict = homeworkSubmissionRepo.findBySubmissionId(subId);
+        if (
+          curOnConflict &&
+          (curOnConflict.status === "APPROVED" || curOnConflict.status === "FAILED") &&
+          curOnConflict.contentHash === approvedHash
+        ) {
+          homeworkSubmissionRepo.upsert({
+            ...curOnConflict,
+            status: "WAITING_APPROVAL",
+            contentHash: "",
+            verifiedAt: null,
+            errorMessage: alreadyGradedConflictMsg,
+          });
+        }
+        failedCount++;
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          studentId: stuId,
+          submissionId: subId,
+          level: "WARN",
+          message: `[LMS API Write] ${alreadyGradedConflictMsg}`,
+        });
+        results.push({
+          submissionId: subId,
+          studentId: stuId,
+          fullName,
+          decision,
+          effectiveScore: intScore,
+          success: false,
+          verified: false,
+          error: alreadyGradedConflictMsg,
+        });
+        continue;
+      }
+
       // Live REDO-lock handling (parity with MindX LMS Modal disabled MARK radio)
       if (liveStatus === "REDO" && decision === "GRADE") {
-        if (!options.submissionId) {
+        if (!hasExplicitTargetFilter) {
           skippedRedoLockedCount++;
           jobLogRepo.add({
             jobId,
@@ -1340,12 +1724,18 @@ export async function uploadHomeworkGradesViaApi(
           });
         }
       } catch (mutErr) {
-        if (isQueueStoppedError(mutErr)) throw mutErr;
+        if (isQueueStoppedError(mutErr)) {
+          ambiguousMutationFailure = true;
+          throw mutErr;
+        }
         // ONLY fall back to Playwright when zero mutations have succeeded AND server explicitly rejected schema/404/405
         if (isFirstMutationAttempt && isSchemaMismatchFallbackError(mutErr)) {
           throw new Error(
             `[Schema Fallback] ${sanitizeErrorMessage(mutErr, extraSecrets)}`
           );
+        }
+        if (!isDefinitePreExecHomeworkMutationRejection(mutErr)) {
+          ambiguousMutationFailure = true;
         }
         throw mutErr;
       }
@@ -1354,6 +1744,7 @@ export async function uploadHomeworkGradesViaApi(
       const returnedSub =
         mutData?.studentHomework?.[expectedRootField] ?? mutData?.[expectedRootField];
       if (!returnedSub || typeof returnedSub !== "object") {
+        ambiguousMutationFailure = true;
         throw new Error(
           `GraphQL ${expectedOpName} thiếu dữ liệu xác nhận tại studentHomework.${expectedRootField}.`
         );
@@ -1363,15 +1754,16 @@ export async function uploadHomeworkGradesViaApi(
           `GraphQL ${expectedOpName} trả về id '${String(returnedSub.id)}' không khớp với '${subId}'.`
         );
       }
-      if (returnedSub.studentUid) {
-        const retUid = String(returnedSub.studentUid).trim();
-        const effectiveUid =
-          expectedStudentUid || (liveSub.studentUid ? String(liveSub.studentUid).trim() : "");
-        if (retUid !== stuId && (!effectiveUid || retUid !== effectiveUid)) {
-          throw new Error(
-            `GraphQL ${expectedOpName} trả về studentUid '${retUid}' không khớp học viên '${fullName}'.`
-          );
-        }
+      const retUid = String(returnedSub.studentUid ?? "").trim();
+      if (!retUid) {
+        throw new Error(
+          `GraphQL ${expectedOpName} thiếu trường studentUid trên phản hồi xác nhận cho '${fullName}'.`
+        );
+      }
+      if (retUid !== expectedStudentUid && retUid !== stuId) {
+        throw new Error(
+          `GraphQL ${expectedOpName} trả về studentUid '${retUid}' không khớp học viên '${fullName}' (${expectedStudentUid}).`
+        );
       }
       if (returnedSub.classId && resolvedLmsClassId) {
         const retCid = String(returnedSub.classId).trim();
@@ -1381,13 +1773,16 @@ export async function uploadHomeworkGradesViaApi(
           );
         }
       }
-      if (returnedSub.lessonId && expectedLessonId) {
-        const retLid = String(returnedSub.lessonId).trim();
-        if (retLid !== expectedLessonId) {
-          throw new Error(
-            `GraphQL ${expectedOpName} trả về lessonId '${retLid}' không khớp cột '${expectedLessonId}'.`
-          );
-        }
+      const retLid = String(returnedSub.lessonId ?? "").trim();
+      if (!retLid) {
+        throw new Error(
+          `GraphQL ${expectedOpName} thiếu trường lessonId trên phản hồi xác nhận cho '${fullName}'.`
+        );
+      }
+      if (expectedLessonId && retLid !== expectedLessonId) {
+        throw new Error(
+          `GraphQL ${expectedOpName} trả về lessonId '${retLid}' không khớp cột '${expectedLessonId}'.`
+        );
       }
       if (decision === "GRADE") {
         if (!isStrictNumericScoreEqual(returnedSub.score, intScore)) {
@@ -1546,10 +1941,17 @@ export async function uploadHomeworkGradesViaApi(
         );
       }
       const persistedSub = rbMatches[0];
-      const effectiveExpectedStudentUid =
-        expectedStudentUid ||
-        (returnedSub.studentUid ? String(returnedSub.studentUid).trim() : "") ||
-        (liveSub.studentUid ? String(liveSub.studentUid).trim() : "");
+      const rbUidResolution = resolveVerifiedExpectedStudentUid({
+        stuId,
+        fullName,
+        cachedUid: expectedStudentUid,
+        liveSnap: readbackSnap,
+        preFlightSnap: liveItemSnap,
+      });
+      if (!rbUidResolution.ok) {
+        throw new Error(`[Read-after-Write] ${rbUidResolution.reason}`);
+      }
+      const effectiveExpectedStudentUid = rbUidResolution.expectedStudentUid;
 
       if (persistedSub.classId && resolvedLmsClassId) {
         const retCid = String(persistedSub.classId).trim();
@@ -1559,21 +1961,27 @@ export async function uploadHomeworkGradesViaApi(
           );
         }
       }
-      if (persistedSub.studentUid && effectiveExpectedStudentUid) {
-        const retUid = String(persistedSub.studentUid).trim();
-        if (retUid !== effectiveExpectedStudentUid && retUid !== stuId) {
-          throw new Error(
-            `[Read-after-Write] studentUid '${retUid}' không khớp '${effectiveExpectedStudentUid}' của '${fullName}'.`
-          );
-        }
+      const persistedUid = String(persistedSub.studentUid ?? "").trim();
+      if (!persistedUid) {
+        throw new Error(
+          `[Read-after-Write] Bài nộp '${subId}' của '${fullName}' thiếu trường studentUid trên phản hồi đọc lại.`
+        );
       }
-      if (persistedSub.lessonId && expectedLessonId) {
-        const retLid = String(persistedSub.lessonId).trim();
-        if (retLid !== expectedLessonId) {
-          throw new Error(
-            `[Read-after-Write] lessonId '${retLid}' không khớp cột '${expectedLessonId}'.`
-          );
-        }
+      if (persistedUid !== effectiveExpectedStudentUid && persistedUid !== stuId) {
+        throw new Error(
+          `[Read-after-Write] studentUid '${persistedUid}' không khớp '${effectiveExpectedStudentUid}' của '${fullName}'.`
+        );
+      }
+      const persistedLid = String(persistedSub.lessonId ?? "").trim();
+      if (!persistedLid) {
+        throw new Error(
+          `[Read-after-Write] Bài nộp '${subId}' của '${fullName}' thiếu trường lessonId trên phản hồi đọc lại.`
+        );
+      }
+      if (expectedLessonId && persistedLid !== expectedLessonId) {
+        throw new Error(
+          `[Read-after-Write] lessonId '${persistedLid}' không khớp cột '${expectedLessonId}'.`
+        );
       }
 
       // Check version consistency on Read-after-Write when version fields are available (P1-01)
@@ -1759,6 +2167,24 @@ export async function uploadHomeworkGradesViaApi(
       });
     } catch (itemErr) {
       if (isQueueStoppedError(itemErr)) {
+        if (ambiguousMutationFailure) {
+          const curOnStop = homeworkSubmissionRepo.findBySubmissionId(subId);
+          if (
+            curOnStop &&
+            (curOnStop.status === "APPROVED" || curOnStop.status === "FAILED") &&
+            verifyHomeworkContentIntegrity(curOnStop) &&
+            curOnStop.contentHash === approvedHash
+          ) {
+            homeworkSubmissionRepo.upsert({
+              ...curOnStop,
+              status: "PENDING_VERIFICATION",
+              contentHash: approvedHash,
+              verifiedAt: null,
+              errorMessage:
+                "[Unverified Write] Đã dừng tác vụ ngay sau khi gửi lệnh chấm điểm lên LMS — chuyển sang PENDING_VERIFICATION để đối chiếu chỉ-đọc trước khi gửi lại.",
+            });
+          }
+        }
         break;
       }
       if (
@@ -1773,6 +2199,47 @@ export async function uploadHomeworkGradesViaApi(
       failedCount++;
       const errMsg = sanitizeErrorMessage(itemErr, extraSecrets);
       const currentInDb = homeworkSubmissionRepo.findBySubmissionId(subId);
+      if (ambiguousMutationFailure) {
+        const pendingErrMsg = `[Unverified Write] Lệnh chấm bài đã gửi lên LMS cho '${fullName}' (${subId}) nhưng phản hồi không rõ kết quả (${errMsg}). Đã chuyển sang PENDING_VERIFICATION để chặn gửi đè trùng; lần chạy sau sẽ tự đối chiếu chỉ-đọc trạng thái/điểm thực tế trên LMS.`;
+        if (
+          currentInDb &&
+          (currentInDb.status === "APPROVED" || currentInDb.status === "FAILED") &&
+          verifyHomeworkContentIntegrity(currentInDb) &&
+          currentInDb.contentHash === approvedHash
+        ) {
+          homeworkSubmissionRepo.upsert({
+            ...currentInDb,
+            status: "PENDING_VERIFICATION",
+            contentHash: approvedHash,
+            verifiedAt: null,
+            errorMessage: pendingErrMsg,
+          });
+        }
+        pendingVerificationCount++;
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          studentId: stuId,
+          submissionId: subId,
+          level: "WARN",
+          message: `[LMS API Write] ${pendingErrMsg}`,
+        });
+        results.push({
+          submissionId: subId,
+          studentId: stuId,
+          fullName,
+          decision,
+          effectiveScore: Math.round(effectiveScore),
+          success: false,
+          verified: false,
+          pendingVerification: true,
+          error: pendingErrMsg,
+        });
+        continue;
+      }
+
       if (
         currentInDb &&
         (currentInDb.status === "APPROVED" || currentInDb.status === "FAILED") &&

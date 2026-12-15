@@ -306,6 +306,7 @@ function initSchema(db: Database.Database) {
       bodyText TEXT NOT NULL DEFAULT '',
       summaryHtml TEXT NOT NULL DEFAULT '',
       isEditedByTeacher INTEGER NOT NULL DEFAULT 0,
+      draftVersion INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'DRAFT',
       contentHash TEXT NOT NULL DEFAULT '',
       verifiedAt TEXT DEFAULT NULL,
@@ -578,6 +579,17 @@ function initSchema(db: Database.Database) {
     }
     if (s14Cols.length > 0 && !s14Cols.some((c) => c.name === "awardRankGrade")) {
       db.exec(`ALTER TABLE spck_session14_evaluations ADD COLUMN awardRankGrade INTEGER DEFAULT NULL`);
+    }
+  } catch {}
+
+  try {
+    const s14SumCols = db
+      .prepare(`PRAGMA table_info(spck_session14_class_summaries)`)
+      .all() as Array<{ name: string }>;
+    if (s14SumCols.length > 0 && !s14SumCols.some((c) => c.name === "draftVersion")) {
+      db.exec(
+        `ALTER TABLE spck_session14_class_summaries ADD COLUMN draftVersion INTEGER NOT NULL DEFAULT 1`
+      );
     }
   } catch {}
 
@@ -6431,84 +6443,136 @@ export const spckSessionRepo = {
     classId: string,
     studentId: string,
     rawSessionNumber: unknown,
-    options?: { clearUnverifiedReceipt?: boolean }
-  ) {
+    options?: {
+      clearUnverifiedReceipt?: boolean;
+      expectedDraftVersion?: number;
+      expectedApprovedContentHash?: string;
+      expectedDraftStatus?: string;
+      expectRowMissing?: boolean;
+    }
+  ): { cleared: boolean; skippedDueToConcurrentChange: boolean } {
     const stageInfo = getSpckStageInfo(
       rawSessionNumber,
       "spckSessionRepo.clearSessionSubmissionHistory"
     );
     const db = getDb();
-    db.prepare(
-      `UPDATE spck_session_submissions
-       SET draftStatus = 'WAITING_APPROVAL',
-           approvedContentHash = '',
-           approvedSnapshotJson = '{}',
-           approvedAt = NULL,
-           lastAttemptStatus = NULL,
-           lastAttemptHash = '',
-           lastAttemptAt = NULL,
-           lastErrorMessage = NULL,
-           lastVerifiedHash = '',
-           lastVerifiedAt = NULL,
-           lastVerifiedLmsWorkId = NULL,
-           lastVerifiedSnapshotJson = '{}',
-           missingLegacySnapshot = 0,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
-    ).run(classId, studentId, stageInfo.sessionNumber);
+    const hasCasGuard = Boolean(
+      options &&
+        (options.expectedDraftVersion !== undefined ||
+          options.expectedApprovedContentHash !== undefined ||
+          options.expectedDraftStatus !== undefined ||
+          options.expectRowMissing === true)
+    );
 
-    const shared = spckUploadRepo.findOne(classId, studentId);
-    if (shared) {
-      const sessionMap = parseSpckSessionResults(shared.sessionResultsJson);
-      delete sessionMap[String(stageInfo.sessionNumber) as "12" | "13" | "14"];
-      const otherSlot =
-        shared.approvedSessionNumber &&
-        Number(shared.approvedSessionNumber) !== stageInfo.sessionNumber &&
-        isValidSpckSessionSlot(shared.approvedSessionNumber)
-          ? (Number(shared.approvedSessionNumber) as SpckSessionSlotNumber)
-          : undefined;
-      const otherSlotRow = otherSlot
-        ? this.findOne(classId, studentId, otherSlot)
-        : undefined;
-      const preserveOtherSessionShared = Boolean(
-        otherSlot &&
-          (shared.status === "APPROVED" ||
-            shared.status === "VERIFIED" ||
-            shared.status === "SAVING" ||
-            shared.status === "PENDING_VERIFICATION" ||
-            otherSlotRow?.draftStatus === "APPROVED" ||
-            otherSlotRow?.draftStatus === "VERIFIED")
-      );
-      if (preserveOtherSessionShared) {
-        db.prepare(
-          `UPDATE spck_uploads
-           SET sessionResultsJson = ?,
-               updatedAt = datetime('now', 'localtime')
-           WHERE classId = ? AND studentId = ?`
-        ).run(JSON.stringify(sessionMap), classId, studentId);
-      } else {
-        db.prepare(
-          `UPDATE spck_uploads
-           SET status = 'WAITING_APPROVAL',
-               contentHash = '',
-               verifiedAt = NULL,
-               errorMessage = NULL,
-               sessionResultsJson = ?,
-               approvedSessionNumber = CASE WHEN approvedSessionNumber = ? THEN NULL ELSE approvedSessionNumber END,
-               updatedAt = datetime('now', 'localtime')
-           WHERE classId = ? AND studentId = ?`
-        ).run(
-          JSON.stringify(sessionMap),
-          stageInfo.sessionNumber,
-          classId,
-          studentId
-        );
+    return runImmediateTransaction(db, () => {
+      const liveSess = this.findOne(classId, studentId, stageInfo.sessionNumber);
+      if (hasCasGuard) {
+        if (options?.expectRowMissing && liveSess) {
+          return { cleared: false, skippedDueToConcurrentChange: true };
+        }
+        if (liveSess) {
+          if (
+            options?.expectedDraftVersion !== undefined &&
+            Number(liveSess.draftVersion) !== Number(options.expectedDraftVersion)
+          ) {
+            return { cleared: false, skippedDueToConcurrentChange: true };
+          }
+          if (
+            options?.expectedApprovedContentHash !== undefined &&
+            String(liveSess.approvedContentHash || "") !==
+              String(options.expectedApprovedContentHash || "")
+          ) {
+            return { cleared: false, skippedDueToConcurrentChange: true };
+          }
+          if (
+            options?.expectedDraftStatus !== undefined &&
+            String(liveSess.draftStatus || "") !== String(options.expectedDraftStatus || "")
+          ) {
+            return { cleared: false, skippedDueToConcurrentChange: true };
+          }
+        }
       }
-    }
 
-    // [Finding #02] Never unconditionally wipe an UNVERIFIED durable receipt without explicit deletion proof!
-    spckLmsReceiptRepo.clearSession(classId, studentId, stageInfo.sessionNumber, {
-      preserveUnverified: options?.clearUnverifiedReceipt !== true,
+      if (liveSess) {
+        const updateRes = db
+          .prepare(
+            `UPDATE spck_session_submissions
+             SET draftStatus = 'WAITING_APPROVAL',
+                 approvedContentHash = '',
+                 approvedSnapshotJson = '{}',
+                 approvedAt = NULL,
+                 lastAttemptStatus = NULL,
+                 lastAttemptHash = '',
+                 lastAttemptAt = NULL,
+                 lastErrorMessage = NULL,
+                 lastVerifiedHash = '',
+                 lastVerifiedAt = NULL,
+                 lastVerifiedLmsWorkId = NULL,
+                 lastVerifiedSnapshotJson = '{}',
+                 missingLegacySnapshot = 0,
+                 updatedAt = datetime('now', 'localtime')
+             WHERE classId = ? AND studentId = ? AND sessionNumber = ? AND draftVersion = ?`
+          )
+          .run(classId, studentId, stageInfo.sessionNumber, liveSess.draftVersion);
+        if (hasCasGuard && updateRes.changes !== 1) {
+          return { cleared: false, skippedDueToConcurrentChange: true };
+        }
+      }
+
+      const shared = spckUploadRepo.findOne(classId, studentId);
+      if (shared) {
+        const sessionMap = parseSpckSessionResults(shared.sessionResultsJson);
+        delete sessionMap[String(stageInfo.sessionNumber) as "12" | "13" | "14"];
+        const otherSlot =
+          shared.approvedSessionNumber &&
+          Number(shared.approvedSessionNumber) !== stageInfo.sessionNumber &&
+          isValidSpckSessionSlot(shared.approvedSessionNumber)
+            ? (Number(shared.approvedSessionNumber) as SpckSessionSlotNumber)
+            : undefined;
+        const otherSlotRow = otherSlot
+          ? this.findOne(classId, studentId, otherSlot)
+          : undefined;
+        const preserveOtherSessionShared = Boolean(
+          otherSlot &&
+            (shared.status === "APPROVED" ||
+              shared.status === "VERIFIED" ||
+              shared.status === "SAVING" ||
+              shared.status === "PENDING_VERIFICATION" ||
+              otherSlotRow?.draftStatus === "APPROVED" ||
+              otherSlotRow?.draftStatus === "VERIFIED")
+        );
+        if (preserveOtherSessionShared) {
+          db.prepare(
+            `UPDATE spck_uploads
+             SET sessionResultsJson = ?,
+                 updatedAt = datetime('now', 'localtime')
+             WHERE classId = ? AND studentId = ?`
+          ).run(JSON.stringify(sessionMap), classId, studentId);
+        } else {
+          db.prepare(
+            `UPDATE spck_uploads
+             SET status = 'WAITING_APPROVAL',
+                 contentHash = '',
+                 verifiedAt = NULL,
+                 errorMessage = NULL,
+                 sessionResultsJson = ?,
+                 approvedSessionNumber = CASE WHEN approvedSessionNumber = ? THEN NULL ELSE approvedSessionNumber END,
+                 updatedAt = datetime('now', 'localtime')
+             WHERE classId = ? AND studentId = ?`
+          ).run(
+            JSON.stringify(sessionMap),
+            stageInfo.sessionNumber,
+            classId,
+            studentId
+          );
+        }
+      }
+
+      // [Finding #02] Never unconditionally wipe an UNVERIFIED durable receipt without explicit deletion proof!
+      spckLmsReceiptRepo.clearSession(classId, studentId, stageInfo.sessionNumber, {
+        preserveUnverified: options?.clearUnverifiedReceipt !== true,
+      });
+      return { cleared: true, skippedDueToConcurrentChange: false };
     });
   },
 
@@ -8645,20 +8709,37 @@ export const session14EvalRepo = {
   markFailed(
     classId: string,
     studentId: string,
-    errorMessage: string
+    errorMessage: string,
+    expectedCas?: { expectedHash?: string; expectedDraftVersion?: number }
   ): SpckSession14EvaluationRecord {
     const normalizedClassId = classId.trim().toUpperCase();
     const normalizedStudentId = studentId.trim();
-    this.getOrInit(normalizedClassId, normalizedStudentId);
     const db = getDb();
-    db.prepare(
-      `UPDATE spck_session14_evaluations
-       SET status = 'FAILED',
-           errorMessage = ?,
-           updatedAt = datetime('now', 'localtime')
-       WHERE classId = ? AND studentId = ?`
-    ).run(errorMessage, normalizedClassId, normalizedStudentId);
-    return this.findOne(normalizedClassId, normalizedStudentId)!;
+    return runImmediateTransaction(db, () => {
+      const current = this.getOrInit(normalizedClassId, normalizedStudentId);
+      if (expectedCas) {
+        if (
+          expectedCas.expectedDraftVersion !== undefined &&
+          Number(current.draftVersion) !== Number(expectedCas.expectedDraftVersion)
+        ) {
+          return current;
+        }
+        if (
+          expectedCas.expectedHash &&
+          computeSession14EvalHash(current) !== expectedCas.expectedHash
+        ) {
+          return current;
+        }
+      }
+      db.prepare(
+        `UPDATE spck_session14_evaluations
+         SET status = 'FAILED',
+             errorMessage = ?,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND draftVersion = ?`
+      ).run(errorMessage, normalizedClassId, normalizedStudentId, current.draftVersion);
+      return this.findOne(normalizedClassId, normalizedStudentId)!;
+    });
   },
 
   demoteToWaitingApproval(
@@ -8688,6 +8769,7 @@ export interface Session14ClassSummaryRecord {
   bodyText: string;
   summaryHtml: string;
   isEditedByTeacher: number;
+  draftVersion?: number;
   status: "DRAFT" | "APPROVED" | "VERIFIED" | "FAILED";
   contentHash: string;
   verifiedAt?: string | null;
@@ -8877,13 +8959,19 @@ export const session14ClassSummaryRepo = {
     const db = getDb();
     db.prepare(
       `INSERT INTO spck_session14_class_summaries (
-        classId, title, bodyText, summaryHtml, isEditedByTeacher, status, contentHash, verifiedAt, errorMessage, updatedAt
-      ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL, datetime('now', 'localtime'))
+        classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
+      ) VALUES (?, ?, ?, ?, 0, 1, ?, ?, ?, NULL, datetime('now', 'localtime'))
       ON CONFLICT(classId) DO UPDATE SET
         title = excluded.title,
         bodyText = excluded.bodyText,
         summaryHtml = excluded.summaryHtml,
         isEditedByTeacher = 0,
+        draftVersion = CASE
+          WHEN excluded.contentHash = spck_session14_class_summaries.contentHash
+           AND excluded.status = spck_session14_class_summaries.status
+          THEN spck_session14_class_summaries.draftVersion
+          ELSE spck_session14_class_summaries.draftVersion + 1
+        END,
         status = excluded.status,
         contentHash = excluded.contentHash,
         verifiedAt = excluded.verifiedAt,
@@ -8917,13 +9005,14 @@ export const session14ClassSummaryRepo = {
     const db = getDb();
     db.prepare(
       `INSERT INTO spck_session14_class_summaries (
-        classId, title, bodyText, summaryHtml, isEditedByTeacher, status, contentHash, verifiedAt, errorMessage, updatedAt
-      ) VALUES (?, ?, ?, ?, 1, ?, ?, NULL, NULL, datetime('now', 'localtime'))
+        classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
+      ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, NULL, NULL, datetime('now', 'localtime'))
       ON CONFLICT(classId) DO UPDATE SET
         title = excluded.title,
         bodyText = excluded.bodyText,
         summaryHtml = excluded.summaryHtml,
         isEditedByTeacher = 1,
+        draftVersion = spck_session14_class_summaries.draftVersion + 1,
         status = excluded.status,
         contentHash = excluded.contentHash,
         verifiedAt = CASE WHEN excluded.contentHash = spck_session14_class_summaries.contentHash AND spck_session14_class_summaries.status = 'VERIFIED' THEN spck_session14_class_summaries.verifiedAt ELSE NULL END,
@@ -8933,45 +9022,120 @@ export const session14ClassSummaryRepo = {
     return this.findOne(normalized)!;
   },
 
-  markVerified(classId: string, summaryHtml: string): Session14ClassSummaryRecord {
+  markVerified(
+    classId: string,
+    summaryHtml: string,
+    expectedCas?: { expectedContentHash?: string; expectedDraftVersion?: number }
+  ): Session14ClassSummaryRecord {
     const normalized = String(classId || "").trim().toUpperCase();
-    const existing = this.findOne(normalized);
-    const cleanHtml = String(summaryHtml || existing?.summaryHtml || "").trim();
-    const hash = calculateSha256(cleanHtml);
     const db = getDb();
-    db.prepare(
-      `INSERT INTO spck_session14_class_summaries (
-        classId, title, bodyText, summaryHtml, isEditedByTeacher, status, contentHash, verifiedAt, errorMessage, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, 'VERIFIED', ?, datetime('now', 'localtime'), NULL, datetime('now', 'localtime'))
-      ON CONFLICT(classId) DO UPDATE SET
-        summaryHtml = excluded.summaryHtml,
-        status = 'VERIFIED',
-        contentHash = excluded.contentHash,
-        verifiedAt = datetime('now', 'localtime'),
-        errorMessage = NULL,
-        updatedAt = datetime('now', 'localtime')`
-    ).run(
-      normalized,
-      existing?.title || "",
-      existing?.bodyText || "",
-      cleanHtml,
-      existing?.isEditedByTeacher ?? 0,
-      hash
-    );
-    return this.findOne(normalized)!;
+    return runImmediateTransaction(db, () => {
+      const existing = this.findOne(normalized);
+      const cleanHtml = String(summaryHtml || existing?.summaryHtml || "").trim();
+      const hash = calculateSha256(cleanHtml);
+
+      if (existing) {
+        const liveHtml = String(existing.summaryHtml || "").trim();
+        const liveHash = liveHtml ? calculateSha256(liveHtml) : "";
+        const storedHash = String(existing.contentHash || "").trim();
+        const liveVersion = Number(existing.draftVersion ?? 1);
+
+        if (liveHtml && (liveHash !== hash || (storedHash && storedHash !== hash))) {
+          throw new Error(
+            `[session14ClassSummaryRepo.markVerified] Tổng kết Buổi 14 của lớp ${normalized} đã bị chỉnh sửa đồng thời (hash mismatch). Đã chặn ghi đè bản mới bằng trạng thái VERIFIED cũ.`
+          );
+        }
+        if (
+          expectedCas?.expectedContentHash &&
+          (liveHash !== expectedCas.expectedContentHash ||
+            (storedHash && storedHash !== expectedCas.expectedContentHash))
+        ) {
+          throw new Error(
+            `[session14ClassSummaryRepo.markVerified] Sai lệch mã băm CAS tổng kết Buổi 14 của lớp ${normalized}. Đã chặn đánh dấu VERIFIED.`
+          );
+        }
+        if (
+          expectedCas?.expectedDraftVersion !== undefined &&
+          liveVersion !== Number(expectedCas.expectedDraftVersion)
+        ) {
+          throw new Error(
+            `[session14ClassSummaryRepo.markVerified] Sai lệch phiên bản CAS tổng kết Buổi 14 của lớp ${normalized} (expected v${expectedCas.expectedDraftVersion}, live v${liveVersion}). Đã chặn đánh dấu VERIFIED.`
+          );
+        }
+
+        const updRes = db
+          .prepare(
+            `UPDATE spck_session14_class_summaries
+             SET status = 'VERIFIED',
+                 draftVersion = draftVersion + 1,
+                 contentHash = ?,
+                 verifiedAt = datetime('now', 'localtime'),
+                 errorMessage = NULL,
+                 updatedAt = datetime('now', 'localtime')
+             WHERE classId = ? AND draftVersion = ?`
+          )
+          .run(hash, normalized, liveVersion);
+        if (updRes.changes !== 1) {
+          throw new Error(
+            `[session14ClassSummaryRepo.markVerified] Xung đột phiên bản đồng thời khi đánh dấu VERIFIED tổng kết Buổi 14 lớp ${normalized}.`
+          );
+        }
+        return this.findOne(normalized)!;
+      }
+
+      if (expectedCas?.expectedDraftVersion !== undefined) {
+        throw new Error(
+          `[session14ClassSummaryRepo.markVerified] Bản nháp tổng kết Buổi 14 lớp ${normalized} (v${expectedCas.expectedDraftVersion}) không còn tồn tại.`
+        );
+      }
+
+      db.prepare(
+        `INSERT INTO spck_session14_class_summaries (
+          classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
+        ) VALUES (?, '', '', ?, 0, 1, 'VERIFIED', ?, datetime('now', 'localtime'), NULL, datetime('now', 'localtime'))`
+      ).run(normalized, cleanHtml, hash);
+      return this.findOne(normalized)!;
+    });
   },
 
-  markFailed(classId: string, errorMessage: string): Session14ClassSummaryRecord | undefined {
+  markFailed(
+    classId: string,
+    errorMessage: string,
+    expectedCas?: { expectedContentHash?: string; expectedDraftVersion?: number }
+  ): Session14ClassSummaryRecord | undefined {
     const normalized = String(classId || "").trim().toUpperCase();
-    const existing = this.findOne(normalized);
-    if (!existing) return undefined;
     const db = getDb();
-    db.prepare(
-      `UPDATE spck_session14_class_summaries
-       SET status = 'FAILED', errorMessage = ?, updatedAt = datetime('now', 'localtime')
-       WHERE classId = ?`
-    ).run(errorMessage, normalized);
-    return this.findOne(normalized);
+    return runImmediateTransaction(db, () => {
+      const existing = this.findOne(normalized);
+      if (!existing) return undefined;
+      const liveHtml = String(existing.summaryHtml || "").trim();
+      const liveHash = liveHtml ? calculateSha256(liveHtml) : "";
+      const storedHash = String(existing.contentHash || "").trim();
+      const liveVersion = Number(existing.draftVersion ?? 1);
+
+      if (expectedCas) {
+        if (
+          expectedCas.expectedContentHash &&
+          (liveHash !== expectedCas.expectedContentHash ||
+            (storedHash && storedHash !== expectedCas.expectedContentHash))
+        ) {
+          return existing;
+        }
+        if (
+          expectedCas.expectedDraftVersion !== undefined &&
+          liveVersion !== Number(expectedCas.expectedDraftVersion)
+        ) {
+          return existing;
+        }
+      }
+
+      db.prepare(
+        `UPDATE spck_session14_class_summaries
+         SET status = 'FAILED', errorMessage = ?, updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND draftVersion = ?`
+      ).run(errorMessage, normalized, liveVersion);
+      return this.findOne(normalized);
+    });
   },
 };
 

@@ -593,6 +593,7 @@ async function main() {
       );
 
       let storedAreas: any[] = [];
+      let storedComment = "";
       let storedLetter: any = null;
       let capturedAreasCount = 0;
 
@@ -660,7 +661,7 @@ async function main() {
                     {
                       _id: "wsa_14_1",
                       status: "ATTENDED",
-                      comment: "",
+                      comment: storedComment,
                       student: { id: "stu_lego_1", fullName: "Mai Nhật Minh" },
                       commentByAreas: storedAreas,
                     },
@@ -687,6 +688,9 @@ async function main() {
         if (op === "UpdateSlotComment") {
           const areas = vars?.payload?.studentComment?.byAreas || [];
           storedAreas = areas;
+          if (typeof vars?.payload?.studentComment?.content === "string") {
+            storedComment = vars.payload.studentComment.content;
+          }
           capturedAreasCount = areas.filter((a: any) => a.type === "RATE").length;
           res.end(JSON.stringify({ data: { classes: { updateSlotComment: buildMockClass() } } }));
           return;

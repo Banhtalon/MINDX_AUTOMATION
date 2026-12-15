@@ -34,6 +34,20 @@ export async function POST(req: Request) {
       );
     }
 
+    if (body.requireFullRoster !== undefined && typeof body.requireFullRoster !== "boolean") {
+      return NextResponse.json(
+        { success: false, error: "Trường 'requireFullRoster' phải là kiểu boolean." },
+        { status: 400 }
+      );
+    }
+    const requireFullRoster = body.requireFullRoster === true;
+    if (requireFullRoster && body.items === undefined) {
+      return NextResponse.json(
+        { success: false, error: "Khi bật 'requireFullRoster', bắt buộc gửi kèm danh sách 'items'." },
+        { status: 400 }
+      );
+    }
+
     let upsertInputs: ClassroomSessionLogUpsertInput[] | undefined = undefined;
     if (body.items !== undefined) {
       const sessions = buildClassroomSessionsList(classId);
@@ -47,7 +61,11 @@ export async function POST(req: Request) {
       });
       if (!validation.ok) {
         return NextResponse.json(
-          { success: false, error: validation.error },
+          {
+            success: false,
+            error: validation.error,
+            ...(validation.rosterChanged ? { rosterChanged: true } : {}),
+          },
           { status: 400 }
         );
       }
@@ -58,7 +76,18 @@ export async function POST(req: Request) {
       classId,
       sessionNumber,
       upsertInputs,
+      requireFullRoster,
     });
+
+    if (result.conflict) {
+      return NextResponse.json(
+        {
+          success: false,
+          ...result,
+        },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({
       success: true,

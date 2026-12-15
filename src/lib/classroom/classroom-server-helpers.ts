@@ -90,7 +90,7 @@ export function validateAndNormalizeSaveItems(params: {
   rawItems: unknown;
 }):
   | { ok: true; upsertInputs: ClassroomSessionLogUpsertInput[]; statesByStudent: Map<string, ClassroomStudentState> }
-  | { ok: false; error: string } {
+  | { ok: false; error: string; rosterChanged?: boolean } {
   const { classId, sessionNumber, sessionId, rawItems } = params;
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { ok: false, error: "Danh sách 'items' phải là mảng không rỗng." };
@@ -105,6 +105,7 @@ export function validateAndNormalizeSaveItems(params: {
     };
   }
 
+  let allClassStudentIds: Set<string> | null = null;
   const upsertInputs: ClassroomSessionLogUpsertInput[] = [];
   const statesByStudent = new Map<string, ClassroomStudentState>();
   const seenStudents = new Set<string>();
@@ -116,6 +117,20 @@ export function validateAndNormalizeSaveItems(params: {
     const item = rawItem as Record<string, unknown>;
     const studentId = String(item.studentId ?? "").trim();
     if (!studentId || !studentMap.has(studentId)) {
+      if (studentId) {
+        if (!allClassStudentIds) {
+          allClassStudentIds = new Set(
+            listStudents(classId, { activeOnly: false }).map((s) => s.studentId.trim())
+          );
+        }
+        if (allClassStudentIds.has(studentId)) {
+          return {
+            ok: false,
+            rosterChanged: true,
+            error: `Học viên '${studentId}' đã ngừng theo học trong lớp ${classId}. Vui lòng tải lại danh sách mới nhất.`,
+          };
+        }
+      }
       return {
         ok: false,
         error: `Học viên '${studentId || "(trống)"}' không thuộc danh sách đang học của lớp ${classId}.`,
@@ -432,20 +447,44 @@ export function buildClassroomStatePayload(params: {
   };
 }
 
-export function applyClassroomLogsToSessionComments(params: {
-  classId: string;
-  sessionNumber: number;
-  upsertInputs?: ClassroomSessionLogUpsertInput[];
-}): {
+export interface ApplyClassroomLogsResult {
+  conflict: boolean;
+  conflictReason?: "stale" | "roster_changed" | "stale_and_roster_changed";
+  error?: string;
   targetUrl: string;
   sessionId: string;
   appliedCount: number;
   skippedVerifiedCount: number;
-} {
-  const { classId, sessionNumber, upsertInputs } = params;
-  const db = getDb();
+  staleIgnoredCount: number;
+  staleStudentIds: string[];
+  rosterChanged: boolean;
+  missingActiveStudentIds: string[];
+}
 
-  const runTx = () => {
+class ClassroomApplyConflictError extends Error {
+  readonly result: ApplyClassroomLogsResult;
+
+  constructor(result: ApplyClassroomLogsResult) {
+    super(result.error || "Xung đột phiên bản dữ liệu Quản lý Giờ học.");
+    this.name = "ClassroomApplyConflictError";
+    this.result = result;
+  }
+}
+
+export function applyClassroomLogsToSessionComments(params: {
+  classId: string;
+  sessionNumber: number;
+  upsertInputs?: ClassroomSessionLogUpsertInput[];
+  requireFullRoster?: boolean;
+}): ApplyClassroomLogsResult {
+  const { classId, sessionNumber, upsertInputs, requireFullRoster = false } = params;
+  const db = getDb();
+  const targetUrl =
+    sessionNumber === 14
+      ? `/final-project?classId=${encodeURIComponent(classId)}&sessionNumber=14&fromClassroom=1`
+      : `/session-comments?classId=${encodeURIComponent(classId)}&sessionNumber=${sessionNumber}&fromClassroom=1`;
+
+  const runTx = (): ApplyClassroomLogsResult => {
     const sessions = buildClassroomSessionsList(classId);
     const targetSessInfo = sessions.find((s) => s.sessionNumber === sessionNumber);
     const targetSessionId = targetSessInfo?.sessionId || `${classId}_SESS_${sessionNumber}`;
@@ -453,13 +492,128 @@ export function applyClassroomLogsToSessionComments(params: {
     const matchedClass = runningClasses.find(
       (c) => String(c.classCode || "").trim().toUpperCase() === classId
     );
+    const activeStudents = listStudents(classId, { activeOnly: true });
 
-    if (upsertInputs && upsertInputs.length > 0) {
-      classroomSessionLogRepo.upsertBatch(upsertInputs);
+    const hasExplicitItems = upsertInputs !== undefined;
+    if (hasExplicitItems && upsertInputs.length === 0) {
+      const allActiveIds = activeStudents.map((s) => s.studentId);
+      return {
+        conflict: Boolean(requireFullRoster) && allActiveIds.length > 0,
+        ...(Boolean(requireFullRoster) && allActiveIds.length > 0
+          ? {
+              conflictReason: "roster_changed" as const,
+              error: `Danh sách học viên của lớp hiện có ${allActiveIds.length} học viên đang học. Vui lòng tải lại danh sách trước khi áp dụng.`,
+            }
+          : {}),
+        targetUrl,
+        sessionId: targetSessionId,
+        appliedCount: 0,
+        skippedVerifiedCount: 0,
+        staleIgnoredCount: 0,
+        staleStudentIds: [],
+        rosterChanged: allActiveIds.length > 0,
+        missingActiveStudentIds: allActiveIds,
+      };
     }
+
+    let acceptedStudentIds: Set<string> | null = null;
+    let missingActiveStudentIds: string[] = [];
+
+    if (hasExplicitItems && upsertInputs.length > 0) {
+      const requestedStudentIds = new Set(upsertInputs.map((inp) => inp.studentId));
+      missingActiveStudentIds = activeStudents
+        .filter((s) => !requestedStudentIds.has(s.studentId))
+        .map((s) => s.studentId);
+
+      // Optimistic concurrency pre-check BEFORE mutating classroom_session_logs or session_feedbacks
+      const existingSessionLogs = classroomSessionLogRepo.findBySession(classId, sessionNumber);
+      const existingLogByStudent = new Map(existingSessionLogs.map((l) => [l.studentId, l]));
+      const preCheckedStaleIds: string[] = [];
+      for (const inp of upsertInputs) {
+        const expectedRowVer =
+          inp.expectedRowVer !== undefined &&
+          inp.expectedRowVer !== null &&
+          Number.isFinite(Number(inp.expectedRowVer))
+            ? Number(inp.expectedRowVer)
+            : null;
+        if (expectedRowVer !== null) {
+          const existing = existingLogByStudent.get(inp.studentId);
+          const currentRowVer = existing ? Number(existing.rowVer || 1) : 0;
+          if (expectedRowVer !== currentRowVer) {
+            preCheckedStaleIds.push(inp.studentId);
+          }
+        }
+      }
+
+      const hasStaleConflict = preCheckedStaleIds.length > 0;
+      const hasRosterConflict = Boolean(requireFullRoster) && missingActiveStudentIds.length > 0;
+      if (hasStaleConflict || hasRosterConflict) {
+        const conflictReason: ApplyClassroomLogsResult["conflictReason"] =
+          hasStaleConflict && hasRosterConflict
+            ? "stale_and_roster_changed"
+            : hasStaleConflict
+            ? "stale"
+            : "roster_changed";
+        const error =
+          conflictReason === "stale_and_roster_changed"
+            ? `Dữ liệu giờ học của ${preCheckedStaleIds.length} học viên đã cũ và danh sách lớp vừa có thêm ${missingActiveStudentIds.length} học viên mới. Vui lòng tải lại bản mới nhất trước khi chuyển sang Nhận xét.`
+            : conflictReason === "stale"
+            ? `Dữ liệu giờ học của ${preCheckedStaleIds.length} học viên đã được cập nhật mới hơn ở tab khác. Vui lòng tải lại bản mới nhất trước khi chuyển sang Nhận xét.`
+            : `Danh sách học viên của lớp vừa có thêm ${missingActiveStudentIds.length} học viên mới chưa hiển thị trên màn hình. Vui lòng tải lại danh sách mới nhất trước khi chuyển sang Nhận xét.`;
+        return {
+          conflict: true,
+          conflictReason,
+          error,
+          targetUrl,
+          sessionId: targetSessionId,
+          appliedCount: 0,
+          skippedVerifiedCount: 0,
+          staleIgnoredCount: preCheckedStaleIds.length,
+          staleStudentIds: preCheckedStaleIds,
+          rosterChanged: missingActiveStudentIds.length > 0,
+          missingActiveStudentIds,
+        };
+      }
+
+      const upsertResults = classroomSessionLogRepo.upsertBatch(upsertInputs);
+      const staleFromBatch = upsertResults.filter((r) => r.staleIgnored).map((r) => r.studentId);
+      if (staleFromBatch.length > 0) {
+        throw new ClassroomApplyConflictError({
+          conflict: true,
+          conflictReason: "stale",
+          error: `Dữ liệu giờ học của ${staleFromBatch.length} học viên đã được cập nhật mới hơn ở tab khác. Vui lòng tải lại bản mới nhất trước khi chuyển sang Nhận xét.`,
+          targetUrl,
+          sessionId: targetSessionId,
+          appliedCount: 0,
+          skippedVerifiedCount: 0,
+          staleIgnoredCount: staleFromBatch.length,
+          staleStudentIds: staleFromBatch,
+          rosterChanged: missingActiveStudentIds.length > 0,
+          missingActiveStudentIds,
+        });
+      }
+      acceptedStudentIds = new Set(
+        upsertResults.filter((r) => !r.staleIgnored).map((r) => r.studentId)
+      );
+    }
+
+    const preSyncSessionLogs = classroomSessionLogRepo.findBySession(classId, sessionNumber);
+    if (preSyncSessionLogs.length === 0) {
+      return {
+        conflict: false,
+        targetUrl,
+        sessionId: targetSessionId,
+        appliedCount: 0,
+        skippedVerifiedCount: 0,
+        staleIgnoredCount: 0,
+        staleStudentIds: [],
+        rosterChanged: missingActiveStudentIds.length > 0,
+        missingActiveStudentIds,
+      };
+    }
+
     syncSessionTop3MedalsInDb(classId, sessionNumber);
 
-    const activeStudents = listStudents(classId, { activeOnly: true });
     const sessionLogs = classroomSessionLogRepo.findBySession(classId, sessionNumber);
     const logByStudent = new Map(sessionLogs.map((l) => [l.studentId, l]));
     const allLogs = classroomSessionLogRepo.findByClassAllSessions(classId);
@@ -468,11 +622,47 @@ export function applyClassroomLogsToSessionComments(params: {
       allLogs
     );
     const accByStudent = new Map(courseAcc.map((c) => [c.studentId, c]));
+    const feedbackMap = new Map<string, { attendanceStatus?: string; status?: string }>(
+      sessionNumber <= 13
+        ? sessionFeedbackRepo
+            .findBySession(classId, targetSessionId)
+            .map((f) => [f.studentId, { attendanceStatus: f.attendanceStatus, status: f.status }])
+        : session14EvalRepo
+            .findByClass(classId)
+            .map((e) => [e.studentId, { status: e.status }])
+    );
     const reconciledRows = hydrateSessionStudentRows({
       activeStudents,
       logByStudent,
+      feedbackMap,
       accByStudent,
     });
+
+    // Restrict the apply loop strictly to in-scope students with an actual saved log:
+    // - Explicit `items`: only students included in the request and accepted without stale conflict.
+    // - Omitted `items` ("Nạp Nhật ký Giờ học"): only active students who actually have a saved log.
+    // Never synthesize default PRESENT / Quick Tags / notes for unlogged or out-of-scope students.
+    const targetRows = reconciledRows.filter((rowState) => {
+      if (!logByStudent.has(rowState.studentId)) return false;
+      if (acceptedStudentIds !== null) {
+        return acceptedStudentIds.has(rowState.studentId);
+      }
+      return true;
+    });
+
+    if (targetRows.length === 0) {
+      return {
+        conflict: false,
+        targetUrl,
+        sessionId: targetSessionId,
+        appliedCount: 0,
+        skippedVerifiedCount: 0,
+        staleIgnoredCount: 0,
+        staleStudentIds: [],
+        rosterChanged: missingActiveStudentIds.length > 0,
+        missingActiveStudentIds,
+      };
+    }
 
     const nowStamp = new Date().toISOString();
     let appliedCount = 0;
@@ -510,7 +700,7 @@ export function applyClassroomLogsToSessionComments(params: {
         });
       }
 
-      for (const rowState of reconciledRows) {
+      for (const rowState of targetRows) {
         const existingFb = sessionFeedbackRepo.findOne(classId, targetSessionId, rowState.studentId);
         if (existingFb?.status === "VERIFIED" || existingFb?.status === "SAVING") {
           skippedVerifiedCount += 1;
@@ -585,15 +775,20 @@ export function applyClassroomLogsToSessionComments(params: {
       }
 
       return {
-        targetUrl: `/session-comments?classId=${encodeURIComponent(classId)}&sessionNumber=${sessionNumber}&fromClassroom=1`,
+        conflict: false,
+        targetUrl,
         sessionId: targetSessionId,
         appliedCount,
         skippedVerifiedCount,
+        staleIgnoredCount: 0,
+        staleStudentIds: [],
+        rosterChanged: missingActiveStudentIds.length > 0,
+        missingActiveStudentIds,
       };
     }
 
     // Session 14 routes to /final-project Session 14 evaluation notes
-    for (const rowState of reconciledRows) {
+    for (const rowState of targetRows) {
       const existing14 = session14EvalRepo.findOne(classId, rowState.studentId);
       if (existing14?.status === "VERIFIED" || (existing14?.status as string) === "SAVING") {
         skippedVerifiedCount += 1;
@@ -646,15 +841,27 @@ export function applyClassroomLogsToSessionComments(params: {
     }
 
     return {
-      targetUrl: `/final-project?classId=${encodeURIComponent(classId)}&sessionNumber=14&fromClassroom=1`,
+      conflict: false,
+      targetUrl,
       sessionId: targetSessionId,
       appliedCount,
       skippedVerifiedCount,
+      staleIgnoredCount: 0,
+      staleStudentIds: [],
+      rosterChanged: missingActiveStudentIds.length > 0,
+      missingActiveStudentIds,
     };
   };
 
-  if (typeof (db as any).transaction === "function") {
-    return (db as any).transaction(runTx)();
+  try {
+    if (typeof (db as any).transaction === "function") {
+      return (db as any).transaction(runTx)();
+    }
+    return runTx();
+  } catch (err: unknown) {
+    if (err instanceof ClassroomApplyConflictError) {
+      return err.result;
+    }
+    throw err;
   }
-  return runTx();
 }
