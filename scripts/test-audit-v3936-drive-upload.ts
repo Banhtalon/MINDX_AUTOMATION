@@ -342,6 +342,43 @@ async function main(): Promise<void> {
         studentRepo.upsert({ classId: cid, studentId: "A", fullName: "Nguyen An", isActive: 0 });
       }
 
+      // K01: Seed an explicit session 14 receipt for OldFile12345678901 on scenarios that exercise
+      // pre-trash / mid-trash safety traps so cleanup legitimately enters the trash path.
+      if (
+        mode === "vanish-dispatch" ||
+        mode === "vanish-confirm" ||
+        mode === "renamed-dispatch" ||
+        mode === "renamed-confirm" ||
+        mode === "revoke" ||
+        mode === "deactivateDuringUpload" ||
+        mode === "ambiguous-saved"
+      ) {
+        const s14 = spckSessionRepo.findOne(cid, "A", 14)!;
+        spckSessionRepo.updateDriveUploadMeta(
+          cid,
+          "A",
+          14,
+          JSON.stringify({
+            version: 1,
+            classId: cid,
+            studentId: "A",
+            sessionNumber: 14,
+            parentDriveFolderId: PARENT,
+            classDriveFolderId: PARENT,
+            studentDriveFolderId: STU,
+            targetDriveFolderId: STU,
+            targetDriveFolderUrl: DRIVE_URL_PREFIX + STU,
+            uploadedFileIds: ["OldFile12345678901"],
+            uploadedFileNames: ["Old1.zip"],
+            uploadedFiles: [{ id: "OldFile12345678901", name: "Old1.zip" }],
+            localFolderPath: s14.localFolderPath,
+            folderDigest: "previous-content",
+            uploadMode: "zip_bundle",
+            uploadedAt: "2026-12-10T00:00:00.000Z",
+          })
+        );
+      }
+
       const snap = (sn: 12 | 13 | 14) => {
         const s = spckSessionRepo.findOne(cid, "A", sn)!;
         return {
@@ -607,6 +644,15 @@ async function main(): Promise<void> {
         ["revoke", 10],
       ] as const) {
         const r = await runScenario(m, idx);
+        if (m === "vanish-dispatch") {
+          assert.ok(r.events.some((e) => e[0] === "removedNew"), `${m}: removedNew event must trigger`);
+        }
+        if (m === "vanish-confirm") {
+          assert.ok(
+            r.events.some((e) => e[0] === "removedNewConfirm"),
+            `${m}: removedNewConfirm event must trigger`
+          );
+        }
         assert.equal(trashes(r.events).length, 0, `${m}: 0 trash allowed`);
         assert.equal(r.batch.successCount, 0, `${m}: must not report SUCCESS`);
         assert.equal(
@@ -622,6 +668,11 @@ async function main(): Promise<void> {
         ["renamed-confirm", 12],
       ] as const) {
         const r = await runScenario(m, idx);
+        const expectedRenameEv = m === "renamed-dispatch" ? "renamedOld" : "renamedOldConfirm";
+        assert.ok(
+          r.events.some((e) => e[0] === expectedRenameEv),
+          `${m}: ${expectedRenameEv} event must trigger`
+        );
         assert.equal(trashes(r.events).length, 0, `${m}: must NOT trash renamed Teacher notes.xlsx`);
         const warns = getDb()
           .prepare(`SELECT message FROM job_logs WHERE classId = ? AND level = 'WARN'`)

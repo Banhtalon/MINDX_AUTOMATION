@@ -117,7 +117,7 @@ export async function POST(req: Request) {
           bodyText,
           summaryHtml,
           approve: Boolean(body?.approve),
-          expectedVersion: parsedVer.expectedVersion,
+          expectedVersion: parsedVer.expectedVersion ?? 0,
         });
         return NextResponse.json({
           success: true,
@@ -164,7 +164,7 @@ export async function POST(req: Request) {
           bodyText: generated.bodyText,
           summaryHtml: generated.summaryHtml,
           forceOverwriteEdited: true,
-          expectedVersion: parsedVer.expectedVersion,
+          expectedVersion: parsedVer.expectedVersion ?? 0,
         });
         return NextResponse.json({
           success: true,

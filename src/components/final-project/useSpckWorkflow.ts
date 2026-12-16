@@ -986,7 +986,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         typeof rawSummary.draftVersion === "number" &&
         Number.isFinite(rawSummary.draftVersion) &&
         Number.isInteger(rawSummary.draftVersion) &&
-        rawSummary.draftVersion >= 1
+        rawSummary.draftVersion >= 0
           ? rawSummary.draftVersion
           : null;
 
@@ -1189,9 +1189,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           session14SummaryClassIdRef.current === reqClassId) &&
         typeof session14SummaryVersionRef.current === "number" &&
         Number.isInteger(session14SummaryVersionRef.current) &&
-        session14SummaryVersionRef.current >= 1
+        session14SummaryVersionRef.current >= 0
           ? session14SummaryVersionRef.current
-          : undefined;
+          : 0;
       const textToSave =
         overrideText !== undefined
           ? overrideText
@@ -1207,9 +1207,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             bodyText: textToSave,
             summaryHtml: compiledHtml,
             approve,
-            ...(knownVersion !== undefined
-              ? { expectedVersion: knownVersion }
-              : {}),
+            expectedVersion: knownVersion,
           }),
         });
         const data = await res.json().catch(() => null);
@@ -1355,9 +1353,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         session14SummaryClassIdRef.current === reqClassId) &&
       typeof session14SummaryVersionRef.current === "number" &&
       Number.isInteger(session14SummaryVersionRef.current) &&
-      session14SummaryVersionRef.current >= 1
+      session14SummaryVersionRef.current >= 0
         ? session14SummaryVersionRef.current
-        : undefined;
+        : 0;
 
     const isStillCurrentResetTarget = (): boolean => {
       const liveClass = String(latestSelectedClassIdRef.current || "")
@@ -1389,9 +1387,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         body: JSON.stringify({
           action: "reset_class_summary",
           classId: reqClassId,
-          ...(knownVersion !== undefined
-            ? { expectedVersion: knownVersion }
-            : {}),
+          expectedVersion: knownVersion,
         }),
       });
       const data = await res.json().catch(() => null);

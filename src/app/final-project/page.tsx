@@ -3508,7 +3508,7 @@ export default function FinalProjectPage() {
       if (activeUiClassId && activeUiClassId !== requestClassId) {
         return;
       }
-      if (!uploadData.success) {
+      if (!uploadRes.ok || (!uploadData.success && !uploadData.uploadResult)) {
         const uploadErrReason =
           uploadData.error || "Lỗi khi Auto-Upload SPCK lên LMS.";
         const retryableSkippedIds = Array.from(approveSkippedMap.entries())

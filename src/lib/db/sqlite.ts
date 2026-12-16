@@ -706,15 +706,6 @@ export const studentRepo = {
       | { fullName: string; lmsStudentId?: string | null }
       | undefined;
 
-    if (existing && /^STU_/i.test(record.studentId)) {
-      const norm = (s: string) => sharedStripDiacritics(String(s || "")).replace(/\s+/g, " ").trim();
-      if (norm(existing.fullName) !== norm(record.fullName)) {
-        throw new Error(
-          `[studentRepo] Chặn gán lại mã định danh tạm thời '${record.studentId}' của học viên '${existing.fullName}' sang học viên khác ('${record.fullName}') trong lớp ${record.classId}.`
-        );
-      }
-    }
-
     const cleanStudentId = String(record.studentId || "").trim();
     const explicitLmsId = String(record.lmsStudentId ?? "").trim();
     const derivedLmsId =
@@ -725,6 +716,25 @@ export const studentRepo = {
       throw new Error(
         `[studentRepo] Chặn gán lại mã LMS '${existingLmsId}' -> '${derivedLmsId}' cho học viên '${record.studentId}' ('${existing?.fullName || record.fullName}') trong lớp ${record.classId}.`
       );
+    }
+
+    // [K05 v3.9.38] Allow correcting fullName on an existing `STU_*` row ONLY when BOTH the stored
+    // `existingLmsId` and incoming `derivedLmsId` are non-empty and strictly identical (same immutable
+    // LMS student ID). Keep strict fail-closed name guard for unbound legacy `STU_*` rows or empty IDs.
+    const sameImmutableLmsId = Boolean(
+      existingLmsId &&
+        derivedLmsId &&
+        existingLmsId === derivedLmsId &&
+        String(record.fullName || "").trim().length > 0
+    );
+
+    if (existing && /^STU_/i.test(cleanStudentId) && !sameImmutableLmsId) {
+      const norm = (s: string) => sharedStripDiacritics(String(s || "")).replace(/\s+/g, " ").trim();
+      if (norm(existing.fullName) !== norm(record.fullName)) {
+        throw new Error(
+          `[studentRepo] Chặn gán lại mã định danh tạm thời '${record.studentId}' của học viên '${existing.fullName}' sang học viên khác ('${record.fullName}') trong lớp ${record.classId}.`
+        );
+      }
     }
 
     const effectiveLmsId = existingLmsId || derivedLmsId;

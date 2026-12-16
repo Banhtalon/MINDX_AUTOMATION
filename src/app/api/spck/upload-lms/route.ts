@@ -135,9 +135,23 @@ export async function POST(req: Request) {
     });
 
     const updatedRecords = buildEnrichedClassSpckRecords(classId, sessionNumber);
+    const failedUploadItems: Array<{ status?: string; errorMessage?: string }> = Array.isArray(
+      uploadResult?.results
+    )
+      ? uploadResult.results.filter((r: any) => r?.status === "FAILED")
+      : [];
+    const uploadSuccess =
+      Number(uploadResult?.failedCount || 0) === 0 && failedUploadItems.length === 0;
+    const uploadError = uploadSuccess
+      ? undefined
+      : String(
+          failedUploadItems[0]?.errorMessage ||
+            "Không thể nộp SPCK lên LMS cho toàn bộ học viên đã chọn."
+        );
 
     return NextResponse.json({
-      success: true,
+      success: uploadSuccess,
+      ...(uploadError ? { error: uploadError } : {}),
       uploadResult,
       records: updatedRecords,
     });

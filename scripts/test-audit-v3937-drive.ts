@@ -136,8 +136,8 @@ async function main(): Promise<void> {
 
     const sampleCtx = {
       currentSessionNumber: 12 as const,
-      thisSessionOwnedIds: new Set(["B12_OWNED_ID"]),
-      thisSessionOwnedNamesLower: new Set(["slide_b12.pptx"]),
+      thisSessionOwnedIds: new Set(["B12_OWNED_ID", "B12_RECEIPTED_ZIP_ID"]),
+      thisSessionOwnedNamesLower: new Set(["slide_b12.pptx", "nguyen_an_spck_b12_1212_160000.zip"]),
       otherSessionOwnedIds: new Set(["B14_OWNED_ID"]),
       otherSessionOwnedNamesLower: new Set(["demo_shared_name.mp4"]),
       newStandaloneMediaNamesLower: new Set<string>(),
@@ -197,8 +197,32 @@ async function main(): Promise<void> {
         { id: "OLD1", name: "Old1.zip", isFolder: false },
         sampleCtx
       ),
+      false,
+      "K01: NEVER trash un-receipted legacy/private .zip archive"
+    );
+    assert.equal(
+      shouldTrashPreExistingDriveItemForSession(
+        { id: "PRIVATE_ZIP", name: "Tai lieu rieng.zip", isFolder: false },
+        sampleCtx
+      ),
+      false,
+      "K01: NEVER trash private un-receipted .zip archive"
+    );
+    assert.equal(
+      shouldTrashPreExistingDriveItemForSession(
+        { id: "UNRECEIPTED_BOT_ZIP", name: "nguyen_an_SPCK_B12_1212_160000.zip", isFolder: false },
+        sampleCtx
+      ),
+      false,
+      "K01: NEVER trash .zip by filename/pattern alone without matching receipt ID"
+    );
+    assert.equal(
+      shouldTrashPreExistingDriveItemForSession(
+        { id: "B12_RECEIPTED_ZIP_ID", name: "nguyen_an_SPCK_B12_1212_160000.zip", isFolder: false },
+        sampleCtx
+      ),
       true,
-      "Trash legacy untagged .zip archive"
+      "K01: Trash .zip ONLY when its Drive file ID has an explicit receipt for THIS session"
     );
     console.log("  -> PASS [0].");
 
@@ -472,17 +496,43 @@ async function main(): Promise<void> {
     console.log("\n[2] Kiểm tra J02 & J04 trên thư mục chung (14->12->14, 12->14->12, bảo toàn Photos + Teacher notes.xlsx + buổi khác)...");
     {
       const cid = "VT-C4K-JSA91";
-      const { b12 } = seedStudent(cid);
+      const { b12, b14 } = seedStudent(cid);
       const PARENT = "ParentMin123456789012";
       const STU = "StuMin123456789012345";
+      const RECEIPTED_OLD_B14_ID = "ReceiptedB14Zip123456";
+      const RECEIPTED_OLD_B14_NAME = "nguyen_an_SPCK_B14_1210_150000.zip";
       const entries: Record<string, MockDriveEntry[]> = {
         [PARENT]: [{ id: STU, name: "Nguyen An", kind: "folder" }],
         [STU]: [
           { id: "OldLegacyZip123456789", name: "Old1.zip", kind: "file" },
+          { id: RECEIPTED_OLD_B14_ID, name: RECEIPTED_OLD_B14_NAME, kind: "file" },
           { id: "PrivateXls12345678901", name: "Teacher notes.xlsx", kind: "file" },
           { id: "PhotosDir123456789012", name: "Photos", kind: "folder" },
         ],
       };
+      spckSessionRepo.updateDriveUploadMeta(
+        cid,
+        "A",
+        14,
+        JSON.stringify({
+          version: 1,
+          classId: cid,
+          studentId: "A",
+          sessionNumber: 14,
+          parentDriveFolderId: PARENT,
+          classDriveFolderId: PARENT,
+          studentDriveFolderId: STU,
+          targetDriveFolderId: STU,
+          targetDriveFolderUrl: DRIVE_URL_PREFIX + STU,
+          uploadedFileIds: [RECEIPTED_OLD_B14_ID],
+          uploadedFileNames: [RECEIPTED_OLD_B14_NAME],
+          uploadedFiles: [{ id: RECEIPTED_OLD_B14_ID, name: RECEIPTED_OLD_B14_NAME }],
+          localFolderPath: b14.dir,
+          folderDigest: "previous-b14-digest",
+          uploadMode: "zip_bundle",
+          uploadedAt: "2026-12-10T00:00:00.000Z",
+        })
+      );
       const mock = await createDriveMock({
         supportsNewFolder: false,
         titles: { [PARENT]: cid, [STU]: "Nguyen An" },
@@ -503,21 +553,32 @@ async function main(): Promise<void> {
         return (await res.json()).driveResult;
       };
 
-      // Turn 1: Upload S14 -> trashes Old1.zip ONLY; preserves Teacher notes.xlsx & Photos!
+      // Turn 1: Upload S14 -> trashes ONLY receipted previous B14 ZIP; preserves un-receipted Old1.zip, Teacher notes.xlsx & Photos!
       const r1 = await callUpload(14);
       assert.equal(r1.successCount, 1);
       assert.equal(r1.uploadedStudentsCount, 1);
-      assert.ok(entries[STU].some((e) => /_SPCK_B14_/.test(e.name)), "B14 ZIP must exist");
-      assert.ok(!entries[STU].some((e) => e.name === "Old1.zip"), "Old1.zip should be trashed");
+      assert.ok(
+        entries[STU].some((e) => /_SPCK_B14_/.test(e.name) && e.id !== RECEIPTED_OLD_B14_ID),
+        "New B14 ZIP must exist"
+      );
+      assert.ok(
+        !entries[STU].some((e) => e.id === RECEIPTED_OLD_B14_ID),
+        "K01: Receipted previous B14 ZIP should be trashed"
+      );
+      assert.ok(
+        entries[STU].some((e) => e.id === "OldLegacyZip123456789" && e.name === "Old1.zip"),
+        "K01: Un-receipted Old1.zip MUST be preserved"
+      );
       assert.ok(entries[STU].some((e) => e.name === "Teacher notes.xlsx"), "J04: Teacher notes.xlsx preserved");
       assert.ok(entries[STU].some((e) => e.name === "Photos" && e.kind === "folder"), "J04: Photos folder preserved");
 
-      // Turn 2: Upload S12 -> MUST NOT trash B14 ZIP, Teacher notes.xlsx, or Photos!
+      // Turn 2: Upload S12 -> MUST NOT trash B14 ZIP, Old1.zip, Teacher notes.xlsx, or Photos!
       const r2 = await callUpload(12);
       assert.equal(r2.successCount, 1);
       assert.equal(r2.uploadedStudentsCount, 1);
       assert.ok(entries[STU].some((e) => /_SPCK_B14_/.test(e.name)), "J02: B14 ZIP MUST survive B12 upload");
       assert.ok(entries[STU].some((e) => /_SPCK_B12_/.test(e.name)), "J02: B12 ZIP must exist");
+      assert.ok(entries[STU].some((e) => e.name === "Old1.zip"), "K01: Un-receipted Old1.zip preserved on B12");
       assert.ok(entries[STU].some((e) => e.name === "Teacher notes.xlsx"));
       assert.ok(entries[STU].some((e) => e.name === "Photos"));
 
@@ -532,7 +593,7 @@ async function main(): Promise<void> {
       assert.ok(entries[STU].some((e) => /_SPCK_B12_/.test(e.name)));
 
       // Turn 4 (Reverse 12->14->12 check + editing B12):
-      // Unchanged S12 skips cleanly; then editing B12 replaces ONLY old B12, keeping B14!
+      // Unchanged S12 skips cleanly; then editing B12 replaces ONLY old B12, keeping B14 & Old1.zip!
       const r4Skip = await callUpload(12);
       assert.equal(r4Skip.skippedUnchangedCount, 1, "Reverse 12->14->12 unchanged S12 skips cleanly");
 
@@ -546,6 +607,7 @@ async function main(): Promise<void> {
       assert.ok(!entries[STU].some((e) => e.id === oldB12Id), "Old B12 ZIP v1 should be replaced");
       assert.ok(entries[STU].some((e) => /_SPCK_B12_/.test(e.name) && e.id !== oldB12Id), "New B12 ZIP v2 must exist");
       assert.ok(entries[STU].some((e) => e.id === b14Id), "J02: B14 ZIP MUST remain untouched when updating B12");
+      assert.ok(entries[STU].some((e) => e.name === "Old1.zip"), "K01: Un-receipted Old1.zip still preserved");
       assert.ok(entries[STU].some((e) => e.name === "Teacher notes.xlsx"));
       assert.ok(entries[STU].some((e) => e.name === "Photos"));
 
@@ -734,10 +796,35 @@ async function main(): Promise<void> {
       const { b14 } = seedStudent(cid);
       const PARENT = `ParentJ05_${idx}_12345678`;
       const STU = `StuJ05_${idx}_12345678901`;
+      const oldJ05Id = `OldJ05_${idx}_1234567890`;
       const entries: Record<string, MockDriveEntry[]> = {
         [PARENT]: [{ id: STU, name: "Nguyen An", kind: "folder" }],
-        [STU]: [{ id: `OldJ05_${idx}_1234567890`, name: "Old1.zip", kind: "file" }],
+        [STU]: [{ id: oldJ05Id, name: "Old1.zip", kind: "file" }],
       };
+      // K01: Seed valid B14 receipt for Old1.zip so cleanup is eligible and `before-trash` trap genuinely triggers.
+      spckSessionRepo.updateDriveUploadMeta(
+        cid,
+        "A",
+        14,
+        JSON.stringify({
+          version: 1,
+          classId: cid,
+          studentId: "A",
+          sessionNumber: 14,
+          parentDriveFolderId: PARENT,
+          classDriveFolderId: PARENT,
+          studentDriveFolderId: STU,
+          targetDriveFolderId: STU,
+          targetDriveFolderUrl: DRIVE_URL_PREFIX + STU,
+          uploadedFileIds: [oldJ05Id],
+          uploadedFileNames: ["Old1.zip"],
+          uploadedFiles: [{ id: oldJ05Id, name: "Old1.zip" }],
+          localFolderPath: b14.dir,
+          folderDigest: "previous-j05-digest",
+          uploadMode: "zip_bundle",
+          uploadedAt: "2026-12-10T00:00:00.000Z",
+        })
+      );
 
       const mock = await createDriveMock({
         supportsNewFolder: false,
@@ -774,6 +861,12 @@ async function main(): Promise<void> {
       const batch = data.driveResult;
       const trashes = mock.events.filter((e) => e[0] === "trash");
 
+      if (timing === "before-trash") {
+        assert.ok(
+          mock.events.some((e) => e[0] === "contextmenu"),
+          "J05 (before-trash): MUST actually open contextmenu on receipted Old1.zip"
+        );
+      }
       assert.equal(trashes.length, 0, `J05 (${timing}): MUST trash 0 old files`);
       assert.ok(entries[STU].some((e) => e.name === "Old1.zip"), `J05 (${timing}): Old1.zip MUST remain intact`);
       assert.equal(batch.successCount, 0, `J05 (${timing}): MUST NOT report SUCCESS`);

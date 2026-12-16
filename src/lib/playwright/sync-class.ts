@@ -939,6 +939,65 @@ function stripLmsHtmlToPlainText(rawHtml?: string | null): string {
   return stripLmsHtmlToDisplayLines(rawHtml);
 }
 
+function getBoundLmsStudentId(
+  record?: Pick<StudentRecord, "studentId" | "lmsStudentId"> | null
+): string {
+  if (!record) return "";
+  const explicit = String(record.lmsStudentId || "").trim();
+  if (explicit) return explicit;
+  const sid = String(record.studentId || "").trim();
+  return /^[0-9a-f]{24}$/i.test(sid) ? sid : "";
+}
+
+function buildExistingStudentIdentityIndex(existingStudents: StudentRecord[]) {
+  const existingById = new Map<string, StudentRecord>();
+  const existingByLmsId = new Map<string, StudentRecord>();
+  const existingLmsIdCounts = new Map<string, number>();
+  const existingBySlug = new Map<string, StudentRecord>();
+  const existingSlugCounts = new Map<string, number>();
+
+  for (const ex of existingStudents) {
+    existingById.set(ex.studentId, ex);
+    const boundLmsId = getBoundLmsStudentId(ex);
+    if (boundLmsId) {
+      existingLmsIdCounts.set(boundLmsId, (existingLmsIdCounts.get(boundLmsId) || 0) + 1);
+      if (!existingByLmsId.has(boundLmsId) || ex.studentId === boundLmsId) {
+        existingByLmsId.set(boundLmsId, ex);
+      }
+    }
+    const slug =
+      typeof toVietnameseUpperSlug === "function" ? toVietnameseUpperSlug(ex.fullName) : "";
+    if (slug) {
+      existingSlugCounts.set(slug, (existingSlugCounts.get(slug) || 0) + 1);
+      existingBySlug.set(slug, ex);
+    }
+  }
+
+  const canReuseExistingForCrmId = (
+    ex: StudentRecord | undefined,
+    crmId: string
+  ): boolean => {
+    if (!ex) return false;
+    const exLmsId = getBoundLmsStudentId(ex);
+    if (exLmsId) {
+      return Boolean(crmId) && exLmsId === crmId;
+    }
+    // [J01 P1 v3.9.37] Never auto-bind a legacy unbound SQLite row (`lmsStudentId === ""`) to an
+    // incoming LMS `crmId` by name alone (cannot prove the legacy row belonged to `crmId` rather
+    // than a departed same-name classmate). Only reuse unbound rows when `crmId` is also empty.
+    return !crmId;
+  };
+
+  return {
+    existingById,
+    existingByLmsId,
+    existingLmsIdCounts,
+    existingBySlug,
+    existingSlugCounts,
+    canReuseExistingForCrmId,
+  };
+}
+
 export class ClassSyncer {
   /**
    * Builds canonical `StudentRecord[]` from `GetClassById.students` while strictly preserving
@@ -955,54 +1014,29 @@ export class ClassSyncer {
         ? studentRepo.findByClass(classId, false) || []
         : [];
 
-    const existingById = new Map<string, StudentRecord>();
-    const existingByLmsId = new Map<string, StudentRecord>();
-    const existingLmsIdCounts = new Map<string, number>();
-    const existingBySlug = new Map<string, StudentRecord>();
-    const existingSlugCounts = new Map<string, number>();
+    const {
+      existingById,
+      existingByLmsId,
+      existingLmsIdCounts,
+      existingBySlug,
+      existingSlugCounts,
+      canReuseExistingForCrmId,
+    } = buildExistingStudentIdentityIndex(existingStudents);
 
-    const getBoundLmsId = (ex?: StudentRecord): string => {
-      if (!ex) return "";
-      const explicit = String(ex.lmsStudentId || "").trim();
-      if (explicit) return explicit;
-      const sid = String(ex.studentId || "").trim();
-      return /^[0-9a-f]{24}$/i.test(sid) ? sid : "";
-    };
-
-    const canReuseExistingForCrmId = (
-      ex: StudentRecord | undefined,
-      crmId: string
-    ): boolean => {
-      if (!ex) return false;
-      const exLmsId = getBoundLmsId(ex);
-      if (exLmsId) {
-        return Boolean(crmId) && exLmsId === crmId;
-      }
-      // [J01 P1 v3.9.37] Never auto-bind a legacy unbound SQLite row (`lmsStudentId === ""`) to an
-      // incoming LMS `crmId` by name alone (cannot prove the legacy row belonged to `crmId` rather
-      // than a departed same-name classmate). Only reuse unbound rows when `crmId` is also empty.
-      return !crmId;
-    };
-
-    for (const ex of existingStudents) {
-      existingById.set(ex.studentId, ex);
-      const boundLmsId = getBoundLmsId(ex);
-      if (boundLmsId) {
-        existingLmsIdCounts.set(boundLmsId, (existingLmsIdCounts.get(boundLmsId) || 0) + 1);
-        if (!existingByLmsId.has(boundLmsId) || ex.studentId === boundLmsId) {
-          existingByLmsId.set(boundLmsId, ex);
-        }
-      }
-      const slug = typeof toVietnameseUpperSlug === "function" ? toVietnameseUpperSlug(ex.fullName) : "";
-      if (slug) {
-        existingSlugCounts.set(slug, (existingSlugCounts.get(slug) || 0) + 1);
-        existingBySlug.set(slug, ex);
-      }
-    }
-
+    // [K04 v3.9.38] Detect duplicate non-empty `crmId` entries in `rawStudents` BEFORE constructing
+    // profiles or opening any SQLite transaction so anomalous LMS responses can never split one LMS
+    // student ID into two active local profiles.
     const crmSlugCounts = new Map<string, number>();
+    const crmIdSeenNames = new Map<string, string[]>();
     for (const cs of rawStudents) {
+      const crmId = String(cs?.student?.id || "").trim();
       const fullName = String(cs?.student?.fullName || "").trim();
+      if (!fullName && !crmId) continue;
+      if (crmId) {
+        const seenNames = crmIdSeenNames.get(crmId) || [];
+        seenNames.push(fullName || "(trống)");
+        crmIdSeenNames.set(crmId, seenNames);
+      }
       if (!fullName) continue;
       const slug = typeof toVietnameseUpperSlug === "function" ? toVietnameseUpperSlug(fullName) : "";
       if (slug) {
@@ -1010,7 +1044,16 @@ export class ClassSyncer {
       }
     }
 
+    for (const [dupCrmId, seenNames] of crmIdSeenNames.entries()) {
+      if (seenNames.length > 1) {
+        throw new Error(
+          `[Identity Guard] Phát hiện mã học viên LMS bị trùng '${dupCrmId}' (${seenNames.length} bản ghi: ${seenNames.join(", ")}) trong lớp ${classId}. Đã dừng đồng bộ trước giao dịch để tránh tạo nhiều hồ sơ hoạt động cùng một mã LMS.`
+        );
+      }
+    }
+
     const studentsMap = new Map<string, StudentRecord>();
+    const seenResolvedLmsIds = new Map<string, string>();
     let rowIdx = 0;
 
     for (const cs of rawStudents) {
@@ -1069,6 +1112,18 @@ export class ClassSyncer {
             `Xung đột định danh học viên '${fullName}' (${resolvedStudentId}) trong lớp ${classId}.`
           );
         }
+      }
+
+      const effectiveRecordLmsId =
+        crmId || (/^[0-9a-f]{24}$/i.test(resolvedStudentId) ? resolvedStudentId : "");
+      if (effectiveRecordLmsId) {
+        const prevOwnerSid = seenResolvedLmsIds.get(effectiveRecordLmsId);
+        if (prevOwnerSid && prevOwnerSid !== resolvedStudentId) {
+          throw new Error(
+            `[Identity Guard] Xung đột trùng mã LMS '${effectiveRecordLmsId}' giữa '${prevOwnerSid}' và '${resolvedStudentId}' trong lớp ${classId}.`
+          );
+        }
+        seenResolvedLmsIds.set(effectiveRecordLmsId, resolvedStudentId);
       }
 
       studentsMap.set(resolvedStudentId, {
@@ -1179,7 +1234,7 @@ export class ClassSyncer {
       classId,
       classCode,
       sessions,
-      students,
+      students: incomingStudents,
       latestActiveSessionId,
       classByIdGqlData,
       syncedLmsClassId,
@@ -1187,6 +1242,79 @@ export class ClassSyncer {
       preferLmsVerified,
       sourceLabel,
     } = params;
+
+    // [K03 v3.9.38] Reconcile DOM-scraped students lacking `lmsStudentId` against the authoritative
+    // `GetClassById.students` roster whenever available, so DOM fallback without explicit row IDs
+    // shares the exact same immutable identity resolver (handles both `dom-no-id` and `dom-replace`).
+    let students = incomingStudents;
+    const hasUnboundIncomingStudent = students.some((st) => !getBoundLmsStudentId(st));
+    const hasGqlRoster =
+      Array.isArray(classByIdGqlData?.students) && classByIdGqlData.students.length > 0;
+    let reconciledViaGql = false;
+    if (hasUnboundIncomingStudent && hasGqlRoster) {
+      const reconciledFromGql = this.buildStudentsFromGetClassById(classByIdGqlData, classId);
+      if (reconciledFromGql.length > 0) {
+        students = reconciledFromGql;
+        reconciledViaGql = true;
+      }
+    }
+
+    // [P1 K03 v3.9.38] Pure DOM fallback without authoritative GQL roster:
+    // Fail closed BEFORE opening any SQLite transaction if any unbound DOM row would (1) collide with
+    // multiple same-name profiles in DB, (2) revive an inactive bound student without proof of LMS ID,
+    // or (3) deactivate/split an existing student whose `studentId` differs (e.g., an active 24-hex row).
+    if (!reconciledViaGql && students.some((st) => !getBoundLmsStudentId(st))) {
+      const existingStudentsBeforeTx =
+        typeof studentRepo?.findByClass === "function"
+          ? studentRepo.findByClass(classId, false) || []
+          : [];
+      if (existingStudentsBeforeTx.length > 0) {
+        const existingIndex = buildExistingStudentIdentityIndex(existingStudentsBeforeTx);
+        for (const st of students) {
+          if (getBoundLmsStudentId(st)) continue;
+          const slug =
+            typeof toVietnameseUpperSlug === "function"
+              ? toVietnameseUpperSlug(st.fullName)
+              : "";
+          if (slug && (existingIndex.existingSlugCounts.get(slug) || 0) > 1) {
+            throw new Error(
+              `[Identity Guard] Phát hiện nhiều hồ sơ trùng tên '${st.fullName}' trong lớp ${classId} nhưng dữ liệu giao diện thiếu mã học viên LMS và không có danh sách API đối chiếu. Đã chặn lưu để tránh kích hoạt nhầm hồ sơ cũ.`
+            );
+          }
+          const existingSameId = existingIndex.existingById.get(st.studentId);
+          if (
+            existingSameId &&
+            getBoundLmsStudentId(existingSameId) &&
+            Number(existingSameId.isActive ?? 1) === 0
+          ) {
+            throw new Error(
+              `[Identity Guard] Chặn kích hoạt lại hồ sơ đã ngừng hoạt động '${existingSameId.studentId}' ('${existingSameId.fullName}', mã LMS '${getBoundLmsStudentId(existingSameId)}') trong lớp ${classId} khi dữ liệu giao diện thiếu mã học viên LMS.`
+            );
+          }
+          const existingSameSlug = slug ? existingIndex.existingBySlug.get(slug) : undefined;
+          if (existingSameSlug && existingSameSlug.studentId !== st.studentId) {
+            throw new Error(
+              `[Identity Guard] Phát hiện xung đột định danh cho học viên '${st.fullName}' trong lớp ${classId}: hồ sơ hiện có '${existingSameSlug.studentId}' khác mã tạm '${st.studentId}' nhưng dữ liệu giao diện thiếu mã LMS và không có danh sách API đối chiếu. Đã chặn lưu để tránh tách trùng hồ sơ.`
+            );
+          }
+        }
+      }
+    }
+
+    // [K04 v3.9.38] Defense-in-depth: fail closed BEFORE opening any SQLite transaction if the
+    // student batch contains two distinct local profiles claiming the same immutable LMS ID.
+    const seenBatchLmsIds = new Map<string, string>();
+    for (const st of students) {
+      const boundId = getBoundLmsStudentId(st);
+      if (!boundId) continue;
+      const prevSid = seenBatchLmsIds.get(boundId);
+      if (prevSid && prevSid !== st.studentId) {
+        throw new Error(
+          `[Identity Guard] Phát hiện mã học viên LMS bị trùng '${boundId}' giữa '${prevSid}' và '${st.studentId}' trong lớp ${classId}. Đã chặn giao dịch lưu SQLite.`
+        );
+      }
+      seenBatchLmsIds.set(boundId, st.studentId);
+    }
 
     if (
       syncedLmsClassId &&
@@ -1205,7 +1333,10 @@ export class ClassSyncer {
       }
       if (typeof (db as any)?.prepare === "function") {
         const validIds = new Set(students.map((st) => st.studentId));
-        const existing = studentRepo.findByClass(classId, false) || [];
+        const existing =
+          typeof studentRepo?.findByClass === "function"
+            ? studentRepo.findByClass(classId, false) || []
+            : [];
         const delStmt = (db as any).prepare(
           "DELETE FROM students WHERE classId = ? AND studentId = ?"
         );
@@ -1801,11 +1932,57 @@ export class ClassSyncer {
       return 0;
     }
 
+    const dbLmsIdByStudentId = new Map<string, string>();
+    const dbSlugCounts = new Map<string, number>();
+    try {
+      const dbStudentsStmt = db.prepare(
+        `SELECT studentId, fullName, lmsStudentId FROM students WHERE classId = ?`
+      );
+      const dbRows =
+        typeof dbStudentsStmt?.all === "function"
+          ? (dbStudentsStmt.all(classId) as Array<{
+              studentId: string;
+              fullName?: string;
+              lmsStudentId?: string | null;
+            }>)
+          : [];
+      for (const row of dbRows) {
+        const sid = String(row?.studentId || "").trim();
+        const lmsId = String(row?.lmsStudentId || "").trim();
+        if (sid && lmsId) {
+          dbLmsIdByStudentId.set(sid, lmsId);
+        }
+        const slug =
+          row?.fullName && typeof toVietnameseUpperSlug === "function"
+            ? toVietnameseUpperSlug(row.fullName)
+            : "";
+        if (slug) {
+          dbSlugCounts.set(slug, (dbSlugCounts.get(slug) || 0) + 1);
+        }
+      }
+    } catch {}
+
+    const resolveEffectiveBoundLmsId = (st?: StudentRecord): string => {
+      if (!st) return "";
+      const direct = getBoundLmsStudentId(st);
+      if (direct) return direct;
+      return dbLmsIdByStudentId.get(st.studentId) || "";
+    };
+
     const byId = new Map<string, StudentRecord>();
+    const byLmsId = new Map<string, StudentRecord>();
+    const lmsIdCounts = new Map<string, number>();
     const slugCounts = new Map<string, number>();
     const bySlug = new Map<string, StudentRecord>();
     for (const st of students) {
       byId.set(st.studentId, st);
+      const boundLmsId = resolveEffectiveBoundLmsId(st);
+      if (boundLmsId) {
+        lmsIdCounts.set(boundLmsId, (lmsIdCounts.get(boundLmsId) || 0) + 1);
+        if (!byLmsId.has(boundLmsId) || st.studentId === boundLmsId) {
+          byLmsId.set(boundLmsId, st);
+        }
+      }
       const slug = typeof toVietnameseUpperSlug === "function" ? toVietnameseUpperSlug(st.fullName) : "";
       if (slug) {
         slugCounts.set(slug, (slugCounts.get(slug) || 0) + 1);
@@ -1977,7 +2154,17 @@ export class ClassSyncer {
       const attendances = Array.isArray(slot.studentAttendance) ? slot.studentAttendance : [];
       if (attendances.length === 0) continue;
 
+      const attCrmIdCounts = new Map<string, number>();
+      for (const att of attendances) {
+        if (!att || typeof att !== "object") continue;
+        const cid = String(att?.student?.id || att?.studentId || "").trim();
+        if (cid) {
+          attCrmIdCounts.set(cid, (attCrmIdCounts.get(cid) || 0) + 1);
+        }
+      }
+
       let slotHasVerifiedStudent = false;
+      let slotHasActiveVerifiedStudent = false;
       const verifiedStudentIdsInSlot = new Set<string>();
       const explicitPresentOrLateStudentIdsInSlot = new Set<string>();
 
@@ -1989,9 +2176,37 @@ export class ClassSyncer {
           crmName && typeof toVietnameseUpperSlug === "function"
             ? toVietnameseUpperSlug(crmName)
             : "";
-        const matchedStudent =
-          (crmId ? byId.get(crmId) : undefined) ||
-          (normSlug && slugCounts.get(normSlug) === 1 ? bySlug.get(normSlug) : undefined);
+
+        let matchedStudent: StudentRecord | undefined;
+        if (crmId) {
+          // [K02 v3.9.38] When attendance carries an explicit LMS `crmId`, ONLY match via unique
+          // bound `lmsStudentId` or exact `studentId` (with no conflicting `lmsStudentId`), and
+          // refuse ambiguous duplicate `crmId` entries within the same slot.
+          // NEVER fall back to `bySlug` (name matching) when `crmId` is non-empty!
+          if ((attCrmIdCounts.get(crmId) || 0) > 1) {
+            continue;
+          }
+          if (lmsIdCounts.get(crmId) === 1 && byLmsId.has(crmId)) {
+            matchedStudent = byLmsId.get(crmId);
+          } else if ((lmsIdCounts.get(crmId) || 0) === 0 && byId.has(crmId)) {
+            const candidate = byId.get(crmId)!;
+            const candidateBoundLmsId = resolveEffectiveBoundLmsId(candidate);
+            if (!candidateBoundLmsId || candidateBoundLmsId === crmId) {
+              matchedStudent = candidate;
+            }
+          }
+          if (!matchedStudent) {
+            // Skip unknown or conflicting `crmId` cleanly (never infer ABSENT or leak into a same-name classmate)
+            continue;
+          }
+        } else if (normSlug && slugCounts.get(normSlug) === 1 && bySlug.has(normSlug)) {
+          // Allow name-only fallback ONLY when `crmId` is genuinely empty AND no same-name ambiguity exists in the class.
+          const candidate = bySlug.get(normSlug)!;
+          const totalClassSameNameCount = dbSlugCounts.get(normSlug) || 0;
+          if (totalClassSameNameCount <= 1) {
+            matchedStudent = candidate;
+          }
+        }
         if (!matchedStudent) continue;
 
         const studentId = matchedStudent.studentId;
@@ -2309,6 +2524,9 @@ export class ClassSyncer {
               hasUpdatedFinalText,
             });
             slotHasVerifiedStudent = true;
+            if (matchedStudent.isActive !== 0) {
+              slotHasActiveVerifiedStudent = true;
+            }
             verifiedStudentIdsInSlot.add(studentId);
           } else if (mergedCheckpointDataJson !== "{}") {
             const hasProtectedLocalAttendance = Boolean(
@@ -2424,6 +2642,9 @@ export class ClassSyncer {
                 hasUpdatedFinalText: 0,
               });
               slotHasVerifiedStudent = true;
+              if (matchedStudent.isActive !== 0) {
+                slotHasActiveVerifiedStudent = true;
+              }
               verifiedStudentIdsInSlot.add(studentId);
             }
           } else if (lmsAttendance !== "UNKNOWN" && lmsComment.length === 0) {
@@ -2539,7 +2760,7 @@ export class ClassSyncer {
       }
 
       if (slotHasVerifiedStudent) {
-        if (preferLmsVerified) {
+        if (preferLmsVerified && slotHasActiveVerifiedStudent) {
           for (const st of students) {
             if (
               !st.isActive ||
@@ -2701,7 +2922,14 @@ export class ClassSyncer {
    * Scrapes students list from Students tab with pagination support.
    */
   private static async scrapeStudents(page: Page, classId: string): Promise<StudentRecord[]> {
+    const normalizedClassId = String(classId || "").trim().toUpperCase();
+    const existingStudents =
+      typeof studentRepo?.findByClass === "function"
+        ? studentRepo.findByClass(normalizedClassId, false) || []
+        : [];
+    const existingIndex = buildExistingStudentIdentityIndex(existingStudents);
     const studentsMap = new Map<string, StudentRecord>();
+    const seenDomLmsIds = new Map<string, string>();
     const interceptor = createNetworkInterceptor(page);
 
     const drawer = page.locator('div[aria-labelledby="class-detail"], .MuiDrawer-paperAnchorRight').first();
@@ -2749,35 +2977,88 @@ export class ClassSyncer {
         // Extract student name (typically the prominent column)
         const fullName = lines[0] || `Học viên ${globalRowIndex}`;
 
-        // Extract student ID from data attributes, links, or monotonic globalRowIndex
-        let studentId =
+        // Extract explicit student ID from data attributes, links, or secondary code line
+        let explicitDomId =
           (await row.getAttribute("data-student-id").catch(() => null)) ||
           (await row.getAttribute("data-id").catch(() => null));
+        let explicitDomIdIsLms = Boolean(explicitDomId && String(explicitDomId).trim());
 
-        if (!studentId) {
+        if (!explicitDomId) {
           // Check link href (e.g. /students/12345) without hanging 30s if absent
           const link = row.locator("a[href*='student']").first();
           if ((await link.count().catch(() => 0)) > 0) {
             const href = await link.getAttribute("href", { timeout: 800 }).catch(() => null);
             const match = href?.match(/student[s]?\/([a-zA-Z0-9_-]+)/);
             if (match && match[1]) {
-              studentId = match[1];
+              explicitDomId = match[1];
+              explicitDomIdIsLms = true;
             }
           }
         }
 
-        if (!studentId) {
+        if (!explicitDomId) {
           // Check if any secondary line contains an explicit LMS UID (24-hex ObjectId) or student code
           const codeLine = lines
             .slice(1)
             .find((l) => /^[a-f0-9]{24}$/i.test(l) || /^(?:HV|MX|STU)[-_]?[A-Z0-9]{3,}$/i.test(l));
           if (codeLine) {
-            studentId = codeLine.trim();
+            explicitDomId = codeLine.trim();
+            explicitDomIdIsLms = /^[a-f0-9]{24}$/i.test(explicitDomId);
           }
         }
 
-        if (!studentId) {
+        const domId = String(explicitDomId || "").trim();
+        let studentId = "";
+        let boundLmsStudentId = "";
+
+        if (domId) {
+          // [K03 v3.9.38] Share the exact same identity resolver as `buildStudentsFromGetClassById`:
+          // reuse an existing local `STU_*` row when its immutable `lmsStudentId` uniquely matches
+          // `domId` (`dom-id`), and split cleanly when `domId` belongs to a different student (`dom-switch`).
+          if (
+            existingIndex.existingById.has(domId) &&
+            existingIndex.canReuseExistingForCrmId(
+              existingIndex.existingById.get(domId),
+              explicitDomIdIsLms ? domId : ""
+            )
+          ) {
+            studentId = domId;
+          } else if (
+            explicitDomIdIsLms &&
+            existingIndex.existingByLmsId.has(domId) &&
+            (existingIndex.existingLmsIdCounts.get(domId) || 0) === 1
+          ) {
+            studentId = existingIndex.existingByLmsId.get(domId)!.studentId;
+          } else if (
+            explicitDomIdIsLms &&
+            (existingIndex.existingLmsIdCounts.get(domId) || 0) > 1
+          ) {
+            throw new Error(
+              `[Identity Guard] Phát hiện nhiều hồ sơ cục bộ trùng mã LMS '${domId}' trong lớp ${classId}. Đã dừng quét giao diện để tránh tách/ghi nhầm hồ sơ.`
+            );
+          } else {
+            studentId = domId;
+          }
+
+          if (explicitDomIdIsLms) {
+            boundLmsStudentId = domId;
+            const prevSidForLmsId = seenDomLmsIds.get(boundLmsStudentId);
+            if (prevSidForLmsId) {
+              const prevRec = studentsMap.get(prevSidForLmsId);
+              const prevSlug = prevRec ? toVietnameseUpperSlug(prevRec.fullName) : "";
+              const currSlug = toVietnameseUpperSlug(fullName);
+              if (prevRec && prevSlug !== currSlug) {
+                throw new Error(
+                  `[Identity Guard] Phát hiện mã học viên LMS bị trùng '${boundLmsStudentId}' trên giao diện lớp ${classId} ('${prevRec.fullName}' và '${fullName}').`
+                );
+              }
+              continue;
+            }
+            seenDomLmsIds.set(boundLmsStudentId, studentId);
+          }
+        } else {
           // Build deterministic identity from normalized student name (order-independent across sync runs)
+          // Do NOT claim a bound `lmsStudentId` here because the DOM row provided no explicit ID.
           const normSlug = toVietnameseUpperSlug(fullName);
           if (!normSlug) {
             throw new Error(
@@ -2813,6 +3094,7 @@ export class ClassSyncer {
             classId,
             fullName,
             isActive,
+            ...(boundLmsStudentId ? { lmsStudentId: boundLmsStudentId } : {}),
           });
         }
       }

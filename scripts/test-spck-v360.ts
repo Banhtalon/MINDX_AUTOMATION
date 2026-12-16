@@ -943,6 +943,7 @@ async function runTests() {
           action: "save_class_summary",
           classId: awardCls,
           bodyText: "Bản tổng kết do thầy chỉnh sửa tay cho lớp JSB08.",
+          expectedVersion: impJson.classSummary.draftVersion,
         })
       );
       const editSumJson = await editSumRes.json();
@@ -950,14 +951,16 @@ async function runTests() {
       assert.strictEqual(editSumJson.classSummary.isEditedByTeacher, 1);
 
       // Re-importing scores MUST preserve teacher's edited classSummary
-      await s14ImportDemoPost(
+      const reImpRes = await s14ImportDemoPost(
         localJsonRequest("http://127.0.0.1:3000/api/spck/session14-eval/import-demo-scores", {
           classId: awardCls,
           sourcePathOrUrl: xlsxPath,
         })
       );
+      const reImpJson = await reImpRes.json();
+      const summaryAfterReImp = session14ClassSummaryRepo.findOne(awardCls);
       assert.ok(
-        session14ClassSummaryRepo.findOne(awardCls)?.bodyText.includes("do thầy chỉnh sửa tay"),
+        summaryAfterReImp?.bodyText.includes("do thầy chỉnh sửa tay"),
         "Nạp lại điểm BGK không được ghi đè bản Summary giáo viên đã tự chỉnh sửa!"
       );
 
@@ -966,6 +969,8 @@ async function runTests() {
         localJsonRequest("http://127.0.0.1:3000/api/spck/session14-eval", {
           action: "reset_class_summary",
           classId: awardCls,
+          expectedVersion:
+            reImpJson?.classSummary?.draftVersion ?? summaryAfterReImp?.draftVersion,
         })
       );
       const resetSumJson = await resetSumRes.json();
@@ -1095,11 +1100,17 @@ async function runTests() {
 
       // 2d) Partial Class Approval & Chromium Slot 14 Summary + Student Upload (`id="13"` unchecked + `UpdateSlotComment`)
       // Approve JSB_S1 while JSB_S8_MISS remains DRAFT/missing -> allowPartial succeeds for JSB_S1!
+      const jsbS1BeforeApprove = session14EvalRepo.findOne(awardCls, "JSB_S1");
+      const jsbS8BeforeApprove = session14EvalRepo.findOne(awardCls, "JSB_S8_MISS");
       const partialApproveRes = await s14EvalPost(
         localJsonRequest("http://127.0.0.1:3000/api/spck/session14-eval", {
           action: "approve",
           classId: awardCls,
           studentIds: ["JSB_S1", "JSB_S8_MISS"],
+          expectedVersions: {
+            JSB_S1: jsbS1BeforeApprove?.draftVersion,
+            JSB_S8_MISS: jsbS8BeforeApprove?.draftVersion ?? 1,
+          },
           allowPartial: true,
           isolatePerStudent: true,
         })

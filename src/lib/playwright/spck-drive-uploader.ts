@@ -628,7 +628,7 @@ export function parseSpckSessionDriveUploadMeta(
       return null;
     }
 
-    const uploadedFileIds = Array.isArray(parsed.uploadedFileIds)
+    const rawUploadedFileIds = Array.isArray(parsed.uploadedFileIds)
       ? parsed.uploadedFileIds
           .map((x: unknown) => String(x || "").trim())
           .filter(Boolean)
@@ -652,12 +652,15 @@ export function parseSpckSessionDriveUploadMeta(
           Boolean(x)
         );
     }
-    if (uploadedFiles.length === 0 && uploadedFileIds.length > 0) {
-      uploadedFiles = uploadedFileIds.map((id: string, idx: number) => ({
+    if (uploadedFiles.length === 0 && rawUploadedFileIds.length > 0) {
+      uploadedFiles = rawUploadedFileIds.map((id: string, idx: number) => ({
         id,
         name: uploadedFileNames[idx] || "",
       }));
     }
+    const uploadedFileIds = Array.from(
+      new Set([...rawUploadedFileIds, ...uploadedFiles.map((f) => f.id).filter(Boolean)])
+    );
 
     return {
       version: 1,
@@ -742,12 +745,14 @@ export interface SessionDriveCleanupContext {
 }
 
 /**
- * J02 + J04 strict session-scoped & private-safe Drive cleanup predicate for `zip_bundle` mode:
+ * J02 + J04 + K01 strict session-scoped & receipt-only Drive cleanup predicate for `zip_bundle` mode:
  * - NEVER trash folders (`Photos`, `Buổi 14`, etc.).
  * - NEVER trash files owned by ANOTHER session (DB metadata) or tagged with ANOTHER session number.
- * - NEVER trash unrelated private files (e.g. `Teacher notes.xlsx`, docs, images, etc.).
- * - DO trash ONLY files owned by THIS session, bot-generated ZIPs / same-session ZIPs for THIS session,
- *   legacy untagged `.zip` archives not owned by any other session, or same-name standalone media replacing our own.
+ * - NEVER trash ANY `.zip` file based on filename pattern, filename match, or untagged `.zip` heuristic:
+ *   a `.zip` file is trashed ONLY when its exact Google Drive file ID is explicitly recorded in THIS
+ *   session's receipt (`ctx.thisSessionOwnedIds.has(item.id)`).
+ * - NEVER trash unrelated private files (e.g. `Teacher notes.xlsx`, `Tai lieu rieng.zip`, un-receipted ZIPs, docs, images).
+ * - DO trash non-ZIP files explicitly owned by THIS session or same-name standalone media replacing our own.
  */
 export function shouldTrashPreExistingDriveItemForSession(
   item: { id: string; name: string; isFolder: boolean },
@@ -782,40 +787,23 @@ export function shouldTrashPreExistingDriveItemForSession(
     return false;
   }
 
-  // Rule 3: Trash items explicitly tracked in THIS session's `driveUploadMetaJson`
-  if (ctx.thisSessionOwnedIds.has(item.id)) {
+  // Rule 3 (K01 — Receipt-Only ZIP Cleanup):
+  // NEVER trash ANY `.zip` file by filename pattern, filename match (`thisSessionOwnedNamesLower`),
+  // or untagged `.zip` heuristic! Strictly require an explicit Drive file ID receipt saved in THIS
+  // session's `driveUploadMetaJson` (`ctx.thisSessionOwnedIds.has(item.id)`).
+  if (lower.endsWith(".zip")) {
+    return Boolean(item.id) && ctx.thisSessionOwnedIds.has(item.id);
+  }
+
+  // Rule 4: Trash non-ZIP items explicitly tracked in THIS session's `driveUploadMetaJson`
+  if (Boolean(item.id) && ctx.thisSessionOwnedIds.has(item.id)) {
     return true;
   }
   if (ctx.thisSessionOwnedNamesLower.has(lower)) {
     return true;
   }
 
-  // Rule 4: Trash bot-generated SPCK ZIPs matching THIS exact session (or unscoped bot ZIPs when unscoped)
-  const botSessionZipMatch = lower.match(/_spck_b(1[234])_\d{4}_\d{6}(?:_\d+)?\.zip$/i);
-  if (botSessionZipMatch) {
-    const zipSession = Number(botSessionZipMatch[1]);
-    return ctx.currentSessionNumber !== undefined && zipSession === ctx.currentSessionNumber;
-  }
-  if (/_spck_spck_\d{4}_\d{6}(?:_\d+)?\.zip$/i.test(lower)) {
-    return true;
-  }
-
-  // Rule 4b: Trash `.zip` files explicitly tagged ONLY with THIS exact session
-  if (
-    lower.endsWith(".zip") &&
-    ctx.currentSessionNumber !== undefined &&
-    detectedSessions.size === 1 &&
-    detectedSessions.has(ctx.currentSessionNumber)
-  ) {
-    return true;
-  }
-
-  // Rule 5: Trash legacy untagged `.zip` archives (e.g. `Old1.zip`) that have NO session tag and belong to no other session
-  if (lower.endsWith(".zip") && detectedSessions.size === 0) {
-    return true;
-  }
-
-  // Rule 6: Trash pre-existing standalone media file ONLY if it matches a standalone media filename being uploaded right now
+  // Rule 5: Trash pre-existing non-ZIP standalone media file ONLY if it matches a standalone media filename being uploaded right now
   if (ctx.newStandaloneMediaNamesLower && ctx.newStandaloneMediaNamesLower.size > 0) {
     const stripped = stripDriveDuplicateSuffix(lower);
     if (
@@ -826,7 +814,7 @@ export function shouldTrashPreExistingDriveItemForSession(
     }
   }
 
-  // Default: PROTECT all unrelated / private files (e.g. `Teacher notes.xlsx`, docs, sheets, photos)
+  // Default: PROTECT all unrelated / private files (e.g. `Teacher notes.xlsx`, `Tai lieu rieng.zip`, docs, sheets, photos)
   return false;
 }
 
@@ -850,14 +838,24 @@ function collectSessionDriveCleanupContext(
     const isSameTargetFolder = meta.targetDriveFolderId === targetDriveFolderId;
 
     if (isSameSession) {
-      if (isSameTargetFolder) {
+      const receiptMatchesOwner =
+        meta.classId === normalizedClassId &&
+        meta.studentId === studentId &&
+        meta.sessionNumber === slot;
+      if (isSameTargetFolder && receiptMatchesOwner) {
         for (const id of meta.uploadedFileIds) thisSessionOwnedIds.add(id);
+        for (const f of meta.uploadedFiles) {
+          if (f.id) thisSessionOwnedIds.add(f.id);
+        }
         for (const n of meta.uploadedFileNames) {
           thisSessionOwnedNamesLower.add(n.trim().toLowerCase());
         }
       }
     } else {
       for (const id of meta.uploadedFileIds) otherSessionOwnedIds.add(id);
+      for (const f of meta.uploadedFiles) {
+        if (f.id) otherSessionOwnedIds.add(f.id);
+      }
       if (isSameTargetFolder) {
         for (const n of meta.uploadedFileNames) {
           otherSessionOwnedNamesLower.add(n.trim().toLowerCase());
@@ -2767,9 +2765,11 @@ export async function uploadFilesIntoDriveFolder(
   const uploadedNewItems: Array<{ id: string; name: string }> = [];
   for (const item of latestItemsAfterUpload) {
     if (!item.isFolder && !preExistingFileIds.has(item.id)) {
-      uploadedNewItems.push({ id: item.id, name: item.name });
       const lower = item.name.toLowerCase();
       const stripped = stripDriveDuplicateSuffix(lower);
+      if (exactExpectedByLower.has(lower) || exactExpectedByLower.has(stripped)) {
+        uploadedNewItems.push({ id: item.id, name: item.name });
+      }
       newItemsWithDistinctIds.add(lower);
       if (!exactExpectedByLower.has(lower)) {
         newItemsWithDistinctIds.add(stripped);
@@ -4839,6 +4839,11 @@ export class SpckDriveUploader {
               assertLiveDbStillValid,
               onWarnLog: logStudentWarn,
             }
+          );
+          await ensureGoogleDriveFolderReadyAndAuthenticated(
+            page,
+            targetDriveFolderId,
+            startStopEpoch
           );
           const treeItems = await listDriveItemsResilient(
             page,
