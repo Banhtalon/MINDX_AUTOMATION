@@ -750,7 +750,7 @@ async function main() {
                   id: mappedCtx.resolvedLmsClassId,
                   name: cpClassCode,
                   students: [
-                    { student: { id: mappedCtx.resolvedLmsStudentId, fullName: "Nguyễn Quang Anh" } },
+                    { activeInClass: true, student: { id: mappedCtx.resolvedLmsStudentId, fullName: "Nguyễn Quang Anh" } },
                   ],
                   slots: [
                     {
@@ -758,7 +758,7 @@ async function main() {
                       index: 4,
                       studentAttendance: [
                         {
-                          _id: mappedCtx.resolvedLmsAttendanceId,
+                          ...(mode === "mixed-attendance" ? {} : { _id: mappedCtx.resolvedLmsAttendanceId }),
                           student: {
                             id: mappedCtx.resolvedLmsStudentId,
                             fullName: "Nguyễn Quang Anh",
@@ -967,18 +967,16 @@ async function main() {
         isSlotActive: true,
       });
       LmsHelpers.openClassDrawer = async () => {
-        if (mode !== "mixed-attendance") {
-          await page.evaluate(async () => {
-            await fetch("https://lms-api.mindx.edu.vn/graphql", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                operationName: "GetClassById",
-                variables: { id: "67a100000000000000000001" },
-              }),
-            });
+        await page.evaluate(async () => {
+          await fetch("https://lms-api.mindx.edu.vn/graphql", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              operationName: "GetClassById",
+              variables: { id: "67a100000000000000000001" },
+            }),
           });
-        }
+        });
       };
 
       const res = await CommentSaver.saveComments({

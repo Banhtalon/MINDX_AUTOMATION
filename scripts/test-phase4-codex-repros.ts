@@ -249,6 +249,48 @@ async function runTests() {
   console.log("3. Testing Findings #1, #2, #3, #5, #6: CommentSaver.saveComments...");
   const saveJs = transpileForVm("src/lib/playwright/save-comments.ts");
 
+  function wireMockGetClassByIdRoster(
+    pageObj: any,
+    classCode: string,
+    getStudents: () => Array<{ studentId: string; fullName: string; isActive?: number }>,
+    extraReturn?: any
+  ) {
+    const listeners: Array<(res: any) => void> = [];
+    pageObj.on = (ev: string, cb: (res: any) => void) => {
+      if (ev === "response") listeners.push(cb);
+    };
+    pageObj.off = (ev: string, cb: (res: any) => void) => {
+      if (ev === "response") {
+        const idx = listeners.indexOf(cb);
+        if (idx >= 0) listeners.splice(idx, 1);
+      }
+    };
+    return async () => {
+      const students = getStudents().map((s) => ({
+        activeInClass: Number(s.isActive ?? 1) !== 0,
+        student: { id: s.studentId, fullName: s.fullName },
+      }));
+      const mockRes = {
+        url: () => "https://lms-api.mindx.edu.vn/graphql",
+        status: () => 200,
+        request: () => ({
+          method: () => "POST",
+          postData: () => JSON.stringify({ operationName: "GetClassById", variables: {} }),
+        }),
+        json: async () => ({
+          data: {
+            classesById: {
+              name: classCode,
+              students,
+            },
+          },
+        }),
+      };
+      for (const listener of [...listeners]) listener(mockRes);
+      return extraReturn;
+    };
+  }
+
   async function runSaveScenario(opts: {
     apiOk: boolean;
     readbackText: string;
@@ -305,6 +347,12 @@ async function runTests() {
       screenshot: async () => {},
       locator: () => loc(),
     };
+    const openDrawerWithRoster = wireMockGetClassByIdRoster(
+      page,
+      opts.classCode ?? "CLASS_A",
+      () => [{ studentId: "S1", fullName: "Nguyễn An", isActive: 1 }],
+      { drawerLocator: loc() }
+    );
     const sandbox: any = {
       console,
       Date,
@@ -335,7 +383,7 @@ async function runTests() {
       }),
       LmsHelpers: {
         ensureLoggedIn: async () => {},
-        openClassDrawer: async () => ({ drawerLocator: loc() }),
+        openClassDrawer: openDrawerWithRoster,
         switchDrawerTab: async () => {},
         clickAndVerify: async () => {},
       },
@@ -689,6 +737,7 @@ async function runTests() {
       keyboard: { press: async () => {} },
       screenshot: async () => {},
     };
+    const openDrawerA02 = wireMockGetClassByIdRoster(pageA02, "CLASS_A", () => rosterSt);
     const sbA02: any = {
       console,
       Date,
@@ -706,7 +755,7 @@ async function runTests() {
       parseInt,
       BrowserManager: { getInstance: () => ({ getPage: async () => pageA02 }) },
       authService: { ensureAuthenticated: async () => {} },
-      LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+      LmsHelpers: { openClassDrawer: openDrawerA02, switchDrawerTab: async () => {} },
       SELECTORS: { tabs: { comments: "" } },
       jobLogRepo: { add() {} },
       verifyContentIntegrity: () => true,
@@ -1286,6 +1335,15 @@ async function runTests() {
       evaluate: async () => true,
       innerText: async () => "FIRST_30_CHARS_SAME_1234567890 EXPECTED TAIL",
     });
+    const pageR302: any = {
+      locator: locR302,
+      waitForTimeout: async () => {},
+      keyboard: { press: async () => {} },
+      screenshot: async () => {},
+    };
+    const openDrawerR302 = wireMockGetClassByIdRoster(pageR302, "CLASS_A", () => [
+      { studentId: "S1", fullName: "Nguyễn An", isActive: 1 },
+    ]);
     const sbR302: any = {
       console,
       Date,
@@ -1303,16 +1361,11 @@ async function runTests() {
       parseInt,
       BrowserManager: {
         getInstance: () => ({
-          getPage: async () => ({
-            locator: locR302,
-            waitForTimeout: async () => {},
-            keyboard: { press: async () => {} },
-            screenshot: async () => {},
-          }),
+          getPage: async () => pageR302,
         }),
       },
       authService: { ensureAuthenticated: async () => {} },
-      LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+      LmsHelpers: { openClassDrawer: openDrawerR302, switchDrawerTab: async () => {} },
       SELECTORS: { tabs: { comments: "" } },
       jobLogRepo: { add() {} },
       verifyContentIntegrity: () => true,
@@ -1770,6 +1823,15 @@ async function runTests() {
         evaluate: async () => true,
         innerText: async () => "FIRST_30_CHARS_SAME_1234567890 EXPECTED TAIL",
       });
+      const pageR402: any = {
+        locator: locR402,
+        waitForTimeout: async () => {},
+        keyboard: { press: async () => {} },
+        screenshot: async () => {},
+      };
+      const openDrawerR402 = wireMockGetClassByIdRoster(pageR402, "CLASS_A", () => [
+        { studentId: "S1", fullName: "Nguyễn An", isActive: 1 },
+      ]);
       const sbR402: any = {
         console,
         Date,
@@ -1787,16 +1849,11 @@ async function runTests() {
         parseInt,
         BrowserManager: {
           getInstance: () => ({
-            getPage: async () => ({
-              locator: locR402,
-              waitForTimeout: async () => {},
-              keyboard: { press: async () => {} },
-              screenshot: async () => {},
-            }),
+            getPage: async () => pageR402,
           }),
         },
         authService: { ensureAuthenticated: async () => {} },
-        LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+        LmsHelpers: { openClassDrawer: openDrawerR402, switchDrawerTab: async () => {} },
         SELECTORS: { tabs: { comments: "" } },
         jobLogRepo: { add() {} },
         verifyContentIntegrity: () => true,
@@ -3462,6 +3519,15 @@ async function runTests() {
               isActive: 0,
             });
 
+            const pageR1504: any = {
+              locator: () => makeLocator({ count: async () => 1 }),
+              waitForTimeout: async () => {},
+              keyboard: { press: async () => {} },
+              screenshot: async () => {},
+            };
+            const openDrawerR1504 = wireMockGetClassByIdRoster(pageR1504, cidR15, () =>
+              backendR1504.studentRepo.findByClass(cidR15, false)
+            );
             const sbSaveR1504: any = {
               console,
               Date,
@@ -3477,16 +3543,11 @@ async function runTests() {
               parseInt,
               BrowserManager: {
                 getInstance: () => ({
-                  getPage: async () => ({
-                    locator: () => makeLocator({ count: async () => 1 }),
-                    waitForTimeout: async () => {},
-                    keyboard: { press: async () => {} },
-                    screenshot: async () => {},
-                  }),
+                  getPage: async () => pageR1504,
                 }),
               },
               authService: { ensureAuthenticated: async () => {} },
-              LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+              LmsHelpers: { openClassDrawer: openDrawerR1504, switchDrawerTab: async () => {} },
               SELECTORS: { tabs: { comments: "" } },
               jobLogRepo: { add() {} },
               verifyContentIntegrity: (txt: string, hash: string) =>
@@ -4090,6 +4151,15 @@ async function runTests() {
                   },
                 });
 
+              const page1605: any = {
+                locator: (s: string) => loc1605(s),
+                waitForTimeout: async () => {},
+                keyboard: { press: async () => {} },
+                screenshot: async () => {},
+              };
+              const openDrawer1605 = wireMockGetClassByIdRoster(page1605, cidR15, () =>
+                backendR1605.studentRepo.findByClass(cidR15, false)
+              );
               const sbSave1605: any = {
                 console,
                 Date,
@@ -4105,16 +4175,11 @@ async function runTests() {
                 parseInt,
                 BrowserManager: {
                   getInstance: () => ({
-                    getPage: async () => ({
-                      locator: (s: string) => loc1605(s),
-                      waitForTimeout: async () => {},
-                      keyboard: { press: async () => {} },
-                      screenshot: async () => {},
-                    }),
+                    getPage: async () => page1605,
                   }),
                 },
                 authService: { ensureAuthenticated: async () => {} },
-                LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+                LmsHelpers: { openClassDrawer: openDrawer1605, switchDrawerTab: async () => {} },
                 SELECTORS: { tabs: { comments: [] } },
                 jobLogRepo: { add() {} },
                 verifyContentIntegrity: (txt: string, hash: string) =>
@@ -4653,6 +4718,15 @@ async function runTests() {
       evaluate: async () => true,
       innerText: async () => "FIRST_30_CHARS_SAME_1234567890 EXPECTED TAIL",
     });
+    const pageR503: any = {
+      locator: locR503,
+      waitForTimeout: async () => {},
+      keyboard: { press: async () => {} },
+      screenshot: async () => {},
+    };
+    const openDrawerR503 = wireMockGetClassByIdRoster(pageR503, "CLASS_A", () => [
+      { studentId: "S1", fullName: "Nguyễn An", isActive: 1 },
+    ]);
     const sbR503: any = {
       console,
       Date,
@@ -4670,16 +4744,11 @@ async function runTests() {
       parseInt,
       BrowserManager: {
         getInstance: () => ({
-          getPage: async () => ({
-            locator: locR503,
-            waitForTimeout: async () => {},
-            keyboard: { press: async () => {} },
-            screenshot: async () => {},
-          }),
+          getPage: async () => pageR503,
         }),
       },
       authService: { ensureAuthenticated: async () => {} },
-      LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
+      LmsHelpers: { openClassDrawer: openDrawerR503, switchDrawerTab: async () => {} },
       SELECTORS: { tabs: { comments: "" } },
       jobLogRepo: { add() {} },
       verifyContentIntegrity: () => true,

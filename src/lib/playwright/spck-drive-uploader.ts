@@ -3748,6 +3748,100 @@ export function listLocalStandaloneDriveMediaNames(localDirPath: string): string
   }
 }
 
+export interface StandaloneMediaReceiptMatchResult {
+  matched: boolean;
+  matchedByRequiredLower: Map<string, SpckSessionDriveUploadedFile>;
+  matchedReceiptIds: string[];
+  unmatchedRequiredLower: string[];
+}
+
+/**
+ * v3.9.41 (P2.1 · L03): Matches required standalone Drive media basenames
+ * (`.pptx`, `.ppt`, `.pdf`, `.mp4`, `.mov`, `.webm`) 1-to-1 against distinct non-ZIP
+ * receipt entries (`id` consumed AT MOST ONCE):
+ * - Pass 1 (Exact name priority): claims the first unconsumed entry with `cand.lower === req`.
+ * - Pass 2 (Normalized duplicate-suffix fallback): for still-unmatched `req`, claims the first
+ *   unconsumed entry with `cand.stripped === req` ONLY when `cand.lower !== req` and `cand.lower`
+ *   was neither claimed as nor reserved for another required file.
+ */
+export function matchRequiredStandaloneMediaToReceipt(
+  requiredMediaNames: Iterable<string>,
+  receiptFiles: ReadonlyArray<{ id: string; name: string }>
+): StandaloneMediaReceiptMatchResult {
+  const requiredList = Array.from(
+    new Set(
+      Array.from(requiredMediaNames)
+        .map((n) => String(n || "").trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  const requiredSet = new Set<string>(requiredList);
+
+  const candidates: Array<{
+    id: string;
+    name: string;
+    lower: string;
+    stripped: string;
+  }> = [];
+  const seenIds = new Set<string>();
+  for (const f of receiptFiles) {
+    const id = String(f?.id || "").trim();
+    const rawName = String(f?.name || "").trim();
+    const lower = rawName.toLowerCase();
+    if (!id || !lower || lower.endsWith(".zip") || seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+    candidates.push({
+      id,
+      name: rawName,
+      lower,
+      stripped: stripDriveDuplicateSuffix(lower),
+    });
+  }
+
+  const consumedIds = new Set<string>();
+  const claimedExactNames = new Set<string>();
+  const matchedByRequiredLower = new Map<string, SpckSessionDriveUploadedFile>();
+  const remainingAfterPass1: string[] = [];
+
+  for (const req of requiredList) {
+    const exactCand = candidates.find((c) => !consumedIds.has(c.id) && c.lower === req);
+    if (exactCand) {
+      consumedIds.add(exactCand.id);
+      claimedExactNames.add(exactCand.lower);
+      matchedByRequiredLower.set(req, { id: exactCand.id, name: exactCand.name });
+    } else {
+      remainingAfterPass1.push(req);
+    }
+  }
+
+  const unmatchedRequiredLower: string[] = [];
+  for (const req of remainingAfterPass1) {
+    const fallbackCand = candidates.find(
+      (c) =>
+        !consumedIds.has(c.id) &&
+        c.lower !== req &&
+        !claimedExactNames.has(c.lower) &&
+        !requiredSet.has(c.lower) &&
+        c.stripped === req
+    );
+    if (fallbackCand) {
+      consumedIds.add(fallbackCand.id);
+      matchedByRequiredLower.set(req, { id: fallbackCand.id, name: fallbackCand.name });
+    } else {
+      unmatchedRequiredLower.push(req);
+    }
+  }
+
+  return {
+    matched: unmatchedRequiredLower.length === 0,
+    matchedByRequiredLower,
+    matchedReceiptIds: Array.from(consumedIds),
+    unmatchedRequiredLower,
+  };
+}
+
 /**
  * Packages a student's SPCK project directory into 1 versioned `.zip` archive
  * (`<StudentSlug>_SPCK_B<Session>_<MMDD_HHmmss>.zip`) plus standalone Slide/Video files
@@ -4240,16 +4334,10 @@ export async function uploadStudentZipBundleToDrive(
       .slice(1)
       .map((p) => path.basename(p).toLowerCase());
 
-    const uploadedMediaItemByExpectedKey = new Map<string, { id: string; name: string }>();
-    for (const mediaNameLower of expectedMediaLowerNames) {
-      const matched = uploadedNewItems.find((it) => {
-        const l = it.name.toLowerCase();
-        return l === mediaNameLower || stripDriveDuplicateSuffix(l) === mediaNameLower;
-      });
-      if (matched) {
-        uploadedMediaItemByExpectedKey.set(mediaNameLower, matched);
-      }
-    }
+    const uploadedMediaItemByExpectedKey = matchRequiredStandaloneMediaToReceipt(
+      expectedMediaLowerNames,
+      uploadedNewItems
+    ).matchedByRequiredLower;
 
     const ambiguousMediaCleanNamesLower = new Set<string>();
     for (const key of ambiguousMediaByKey.keys()) {
@@ -4875,7 +4963,8 @@ export class SpckDriveUploader {
     }
     if (
       typeof savedMeta.expectedUploadCount === "number" &&
-      savedMeta.uploadedFiles.length < savedMeta.expectedUploadCount
+      (savedMeta.uploadedFiles.length < savedMeta.expectedUploadCount ||
+        savedMeta.uploadedFileIds.length < savedMeta.expectedUploadCount)
     ) {
       return null;
     }
@@ -4927,33 +5016,35 @@ export class SpckDriveUploader {
       return null;
     }
 
-    // v3.9.40 (L03 — drive/media-collision): Verify EVERY expected standalone media file in the
-    // local folder (and in `savedMeta.expectedStandaloneMediaNames`) is tracked with a non-empty
-    // filename in `savedMeta.uploadedFiles` (which will be verified live on Drive below).
+    // v3.9.40 / v3.9.41 (P2.1 · L03 — drive/media-collision & 1-to-1 distinct receipt ID matching):
+    // Verify EVERY expected standalone media file (`PPTX/PPT/PDF/MP4/MOV/WEBM`) in the local folder
+    // and in `savedMeta.expectedStandaloneMediaNames` maps 1-to-1 to a DISTINCT non-ZIP receipt
+    // entry ID (exact name first, normalized duplicate-suffix fallback second) so a single
+    // `slide (1).pdf` can NEVER satisfy both `slide.pdf` and `slide (1).pdf`.
+    let requiredStandaloneMediaLower: string[] = [];
+    let expectedMatchedStandaloneMediaIds = new Set<string>();
     if (effectiveUploadMode === "zip_bundle") {
       const localStandaloneMediaNames = listLocalStandaloneDriveMediaNames(target.localFolderPath);
       if (localStandaloneMediaNames === null) {
         return null;
       }
-      const requiredStandaloneMediaLower = new Set<string>([
-        ...localStandaloneMediaNames.map((n) => n.trim().toLowerCase()).filter(Boolean),
-        ...(savedMeta.expectedStandaloneMediaNames || [])
-          .map((n) => n.trim().toLowerCase())
-          .filter(Boolean),
-      ]);
-      if (requiredStandaloneMediaLower.size > 0) {
-        const receiptNonZipNamesLower = new Set<string>();
-        for (const f of savedMeta.uploadedFiles) {
-          const l = f.name.trim().toLowerCase();
-          if (!l || l.endsWith(".zip")) continue;
-          receiptNonZipNamesLower.add(l);
-          receiptNonZipNamesLower.add(stripDriveDuplicateSuffix(l));
+      requiredStandaloneMediaLower = Array.from(
+        new Set<string>([
+          ...localStandaloneMediaNames.map((n) => n.trim().toLowerCase()).filter(Boolean),
+          ...(savedMeta.expectedStandaloneMediaNames || [])
+            .map((n) => n.trim().toLowerCase())
+            .filter(Boolean),
+        ])
+      );
+      if (requiredStandaloneMediaLower.length > 0) {
+        const receiptMediaMatch = matchRequiredStandaloneMediaToReceipt(
+          requiredStandaloneMediaLower,
+          savedMeta.uploadedFiles
+        );
+        if (!receiptMediaMatch.matched) {
+          return null;
         }
-        for (const reqMedia of requiredStandaloneMediaLower) {
-          if (!receiptNonZipNamesLower.has(reqMedia)) {
-            return null;
-          }
-        }
+        expectedMatchedStandaloneMediaIds = new Set<string>(receiptMediaMatch.matchedReceiptIds);
       }
     }
 
@@ -4987,7 +5078,21 @@ export class SpckDriveUploader {
           live.name.trim().toLowerCase() === exp.name.trim().toLowerCase()
       )
     );
-    if (!allExpectedFilesStillPresent) {
+    const liveMatchedStandaloneMediaOk =
+      requiredStandaloneMediaLower.length === 0 ||
+      (() => {
+        const liveMatchedFiles = liveItems.filter(
+          (live) => !live.isFolder && expectedMatchedStandaloneMediaIds.has(live.id)
+        );
+        if (liveMatchedFiles.length < requiredStandaloneMediaLower.length) {
+          return false;
+        }
+        return matchRequiredStandaloneMediaToReceipt(
+          requiredStandaloneMediaLower,
+          liveMatchedFiles
+        ).matched;
+      })();
+    if (!allExpectedFilesStillPresent || !liveMatchedStandaloneMediaOk) {
       onWarnLog(
         `Tệp đã tải trước đó cho Buổi ${options.sessionNumber} của '${target.fullName}' không còn đủ trên Google Drive (${targetDriveFolderId}) — sẽ tự động tải lên lại.`
       );

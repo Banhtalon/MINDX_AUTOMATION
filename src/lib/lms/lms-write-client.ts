@@ -817,7 +817,20 @@ function findSlotBySessionNumber(classDoc: any, sessionNumber: number): any {
   // Detect 1-based vs 0-based `index` (supports 12/13/14-slot & sparse classes identically to Admin Center)
   const isOneBased = detectOneBasedLmsSlotIndex(slots);
   const targetIndex = isOneBased ? sessionNumber : sessionNumber - 1;
-  const byIndex = slots.find((s: any) => parseExplicitLmsSlotIndex(s) === targetIndex);
+  // [P1.3 · L11 v3.9.41] Enforce strict uniqueness on targetIndex so duplicate slots on LMS
+  // (in any ordering, 0-based or 1-based, full or sparse) ALWAYS fail closed with [Identity Guard].
+  const matchingSlots = slots.filter(
+    (s: any) => parseExplicitLmsSlotIndex(s) === targetIndex
+  );
+  if (matchingSlots.length > 1) {
+    const matchingIds = matchingSlots
+      .map((s: any) => String(s?._id || s?.id || "").trim() || "(không mã)")
+      .join(", ");
+    throw new LmsWriteStrictError(
+      `[Identity Guard] Phát hiện ${matchingSlots.length} buổi học trùng chỉ số Buổi #${sessionNumber} trên LMS (${matchingIds}). Đã chặn thao tác để tránh ghi nhầm buổi.`
+    );
+  }
+  const byIndex = matchingSlots[0];
   if (byIndex?._id) return byIndex;
   const hasExplicitIndices = slots.some((s: any) => parseExplicitLmsSlotIndex(s) !== null);
   if (!hasExplicitIndices) {
@@ -3202,12 +3215,12 @@ export async function upsertClassSpckViaApi(options: {
         }
       }
 
-      // [L11 v3.9.40] Final live pre-write roster & slot verification for subsequent students in
-      // multi-student batches (immediately after media uploads & FindAllStudentWorks, right before
-      // CreateStudentWork / UpdateStudentWork) so deactivation/removal/duplicate/slot-swap during
-      // uploads or list queries is blocked with 0 writes, while preserving 1 GetClassWriteContext
-      // call on 1-student batches and fast-fail on pre-upload.
-      if (queueIdx > 0 || anyMutationDispatched) {
+      // [L11 v3.9.40 + P1.3 v3.9.41] Final live pre-write roster & slot verification for EVERY
+      // student (including student 0) in multi-student batches (immediately after media uploads &
+      // FindAllStudentWorks, right before CreateStudentWork / UpdateStudentWork) so deactivation/
+      // removal/duplicate/slot-swap/duplicate-slot during uploads or list queries is blocked with
+      // 0 writes, while preserving exactly 1 GetClassWriteContext call on 1-student batches.
+      if (validQueue.length > 1 || anyMutationDispatched) {
         const preWriteClassDoc = await fetchClassWriteContext({
           classId: normalizedClassId,
           lmsClassId,

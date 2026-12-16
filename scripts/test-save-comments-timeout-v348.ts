@@ -120,6 +120,8 @@ async function main() {
     let currentMode: ServerScenarioMode = "spinner-grace-recovers";
     let activeClassCode = "VT-ROB-ARMI13";
     let serverSavedCommentsByStudent: Record<string, string> = {};
+    let initialDrawerLoadGetClassByIdCount = 0;
+    let postSaveBatchVerifyGetClassByIdCount = 0;
     let getClassByIdCallCount = 0;
     let updateSlotCommentCallCount = 0;
 
@@ -153,8 +155,21 @@ async function main() {
       const op = String(parsed?.operationName || "");
 
       if (op === "GetClassById") {
-        getClassByIdCallCount++;
+        const trigger = String(parsed?.variables?.trigger || "");
+        if (trigger === "drawer-initial-load") {
+          initialDrawerLoadGetClassByIdCount++;
+        } else {
+          postSaveBatchVerifyGetClassByIdCount++;
+          getClassByIdCallCount++;
+        }
         const roster = studentRepo.findByClass(activeClassCode, false);
+        const students = roster.map((st) => ({
+          activeInClass: true,
+          student: {
+            id: st.studentId,
+            fullName: st.fullName,
+          },
+        }));
         const studentAttendance = roster.map((st) => {
           const savedHtml = serverSavedCommentsByStudent[st.studentId] || "";
           const omitCrmId = currentMode === "duplicate-name-ambiguous";
@@ -180,6 +195,7 @@ async function main() {
               classesById: {
                 id: "66f000000000000000000013",
                 name: activeClassCode,
+                students,
                 slots: [
                   { index: 0, studentAttendance: [] },
                   { index: 1, studentAttendance: [] },
@@ -527,21 +543,26 @@ async function main() {
     authService.ensureAuthenticated = async () => {};
     LmsHelpers.switchDrawerTab = async () => {};
     LmsHelpers.openClassDrawer = async (_p: any, code: string) => {
-      // Simulate real MindX LMS Drawer reopen: show drawer and fire fresh GetClassById -> sync server comments into DOM!
+      // Simulate real MindX LMS Drawer open/reopen: always fire fresh GetClassById (emitting active
+      // roster on initial load, and syncing server comments into DOM on reopen).
       await page.evaluate(async (clsCode) => {
         const dr = document.getElementById("class-drawer");
-        const alreadyVisible = dr && dr.style.display !== "none";
+        const alreadyVisible = Boolean(dr && dr.style.display !== "none");
         if (dr) dr.style.display = "block";
+        const resp = await fetch("https://lms-api.mindx.edu.vn/graphql", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            operationName: "GetClassById",
+            variables: {
+              id: "66f000000000000000000013",
+              classCode: clsCode,
+              trigger: alreadyVisible ? "drawer-initial-load" : "drawer-reopen",
+            },
+          }),
+        });
+        const json = await resp.json();
         if (!alreadyVisible) {
-          const resp = await fetch("https://lms-api.mindx.edu.vn/graphql", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              operationName: "GetClassById",
-              variables: { id: "66f000000000000000000013", classCode: clsCode },
-            }),
-          });
-          const json = await resp.json();
           const attList = json?.data?.classesById?.slots?.[2]?.studentAttendance || [];
           for (const att of attList) {
             const sid = att?.student?.id;
@@ -945,6 +966,8 @@ async function main() {
     currentMode = "fast-batch-10";
     activeClassCode = "VT-C4K-PTI12";
     serverSavedCommentsByStudent = {};
+    initialDrawerLoadGetClassByIdCount = 0;
+    postSaveBatchVerifyGetClassByIdCount = 0;
     getClassByIdCallCount = 0;
     updateSlotCommentCallCount = 0;
 
@@ -975,6 +998,16 @@ async function main() {
     assert.equal(res08A.verifiedCount, 10, "SCT-08A: Cả 10/10 học viên phải đạt VERIFIED");
     assert.equal(res08A.failedCount, 0, "SCT-08A: Không có học viên thất bại");
     assert.equal(updateSlotCommentCallCount, 10, "SCT-08A: Phải gọi API Save đúng 10 lần");
+    assert.equal(
+      initialDrawerLoadGetClassByIdCount,
+      1,
+      "SCT-08A: Phải nhận đúng 1 GetClassById tải danh sách lớp khi mở drawer"
+    );
+    assert.equal(
+      postSaveBatchVerifyGetClassByIdCount,
+      1,
+      "SCT-08A: Chỉ gọi GetClassById đối chiếu gộp đúng 1 lần cuối lớp"
+    );
     assert.equal(getClassByIdCallCount, 1, "SCT-08A: Chỉ gọi GetClassById đối chiếu gộp đúng 1 lần cuối lớp");
     for (const st of batch10Students) {
       assert.equal(clicks08A[st.id], 1, `SCT-08A: ${st.id} chỉ bấm Save 1 lần`);
@@ -992,6 +1025,8 @@ async function main() {
     currentMode = "batch-server-mismatch";
     activeClassCode = "VT-C4K-PTI12_MM";
     serverSavedCommentsByStudent = {};
+    initialDrawerLoadGetClassByIdCount = 0;
+    postSaveBatchVerifyGetClassByIdCount = 0;
     getClassByIdCallCount = 0;
     updateSlotCommentCallCount = 0;
 
@@ -1026,6 +1061,16 @@ async function main() {
       sessionId: sct08BSess,
     });
 
+    assert.equal(
+      initialDrawerLoadGetClassByIdCount,
+      1,
+      "SCT-08B: Phải nhận đúng 1 GetClassById tải danh sách lớp khi mở drawer"
+    );
+    assert.equal(
+      postSaveBatchVerifyGetClassByIdCount,
+      1,
+      "SCT-08B: Gọi GetClassById đối chiếu gộp đúng 1 lần"
+    );
     assert.equal(getClassByIdCallCount, 1, "SCT-08B: Gọi GetClassById đối chiếu gộp đúng 1 lần");
     assert.equal(res08B.verifiedCount, 2, "SCT-08B: 2 học viên khớp phải đạt VERIFIED");
     assert.equal(res08B.failedCount, 1, "SCT-08B: 1 học viên lệch nội dung trên server phải fail-closed");

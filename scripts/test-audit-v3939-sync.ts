@@ -86,7 +86,11 @@ async function main() {
     atts: any[],
     dom?: any[],
     preferLmsVerified = true,
-    sessionNumber = 1
+    sessionNumber = 1,
+    extraLetters?: {
+      studentLetters?: any[];
+      studentLettersStatus?: "COMPLETE" | "INCOMPLETE" | "ERROR" | "UNAVAILABLE";
+    }
   ) => {
     const sessionId = `${classId}_SESS_${String(sessionNumber).padStart(2, "0")}`;
     const raw = {
@@ -120,6 +124,12 @@ async function main() {
       classByIdGqlData: raw,
       shouldSyncCompletion: true,
       preferLmsVerified,
+      ...(extraLetters?.studentLetters !== undefined
+        ? { studentLetters: extraLetters.studentLetters }
+        : {}),
+      ...(extraLetters?.studentLettersStatus !== undefined
+        ? { studentLettersStatus: extraLetters.studentLettersStatus }
+        : {}),
     });
   };
 
@@ -285,7 +295,26 @@ async function main() {
           att(ID_A, "Nguyễn An", "MATCHED-ID", "ATTENDED"),
           att("", "Nguyễn An", "NO-ID", "ABSENT"),
         ];
-        store(cls, [row(ID_A, "Nguyễn An")], reverse ? [...list].reverse() : list, undefined, true, sess);
+        const s14Letters =
+          sess === 14
+            ? {
+                studentLetters: [
+                  {
+                    id: `ltr-v3939-${cls}`,
+                    studentId: ID_A,
+                    status: "PENDING",
+                    content: "<p>MATCHED-ID</p><p>MATCHED-S</p><p>MATCHED-F</p>",
+                    macros: [
+                      { key: "@learnedFromMindx", value: "<p>MATCHED-ID</p>" },
+                      { key: "@suggestionsFromMindx", value: "<p>MATCHED-S</p>" },
+                      { key: "@futureDirection", value: "<p>MATCHED-F</p>" },
+                    ],
+                  },
+                ],
+                studentLettersStatus: "COMPLETE" as const,
+              }
+            : undefined;
+        store(cls, [row(ID_A, "Nguyễn An")], reverse ? [...list].reverse() : list, undefined, true, sess, s14Letters);
         const fbs = getFeedbacks(cls);
         const evals = getS14Evals(cls);
         assert.equal(fbs.length, 1, `${cls}: Exactly 1 feedback row`);

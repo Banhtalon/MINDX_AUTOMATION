@@ -7,6 +7,7 @@
  * - Clicks Save, verifies GraphQL HTTP 200 response + Read-after-Write DOM verification, and marks VERIFIED in SQLite.
  */
 
+import fs from "node:fs";
 import type { Page } from "playwright";
 import {
   LEGO_COMPETENCY_AREA_SPECS,
@@ -37,6 +38,10 @@ import {
   stripHtmlTagsToPlainText,
 } from "../lms/html-text-normalizer";
 export { stripHtmlTagsToPlainText };
+import {
+  lmsHttpClient,
+  resolveLmsTokenFilePath,
+} from "../lms/lms-http-client";
 import {
   isLmsApiWriteEnabled,
   isRecoverableLmsApiWriteError,
@@ -280,9 +285,37 @@ function hasMeaningfulValue(val: unknown): boolean {
   return false;
 }
 
+const MONGO_OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+
+function parseOptionalFiniteInt(raw: unknown): number | null {
+  if (raw === undefined || raw === null || typeof raw === "boolean") return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  const n = Number(raw);
+  return Number.isInteger(n) ? n : null;
+}
+
+function detectOneBasedSlotIndexArray(slots: Record<string, unknown>[]): boolean {
+  const indices = slots
+    .map((s) => parseOptionalFiniteInt(s.index ?? s.slotIndex))
+    .filter((n): n is number => n !== null);
+  if (indices.length === 0) return false;
+  if (indices.includes(0)) return false;
+  const maxIdx = Math.max(...indices);
+  const minIdx = Math.min(...indices);
+  if (maxIdx === 14) return true;
+  if (minIdx === 1 && maxIdx === slots.length) return true;
+  return false;
+}
+
 function extractRequestedSummaryAndSlotId(
   item: Record<string, unknown>
-): { summary?: string; slotId?: string; slotIndex?: number } {
+): {
+  summary?: string;
+  slotId?: string;
+  slotIndex?: number;
+  sessionNumber?: number;
+  classId?: string;
+} {
   const vars = isPlainRecord(item.variables) ? item.variables : null;
   if (!vars) return {};
   const payload = isPlainRecord(vars.payload) ? vars.payload : null;
@@ -305,7 +338,13 @@ function extractRequestedSummaryAndSlotId(
   }
 
   let slotId: string | undefined;
-  for (const c of [vars.slotId, payload?.slotId, input?.slotId, dataObj?.slotId]) {
+  for (const c of [
+    vars.slotId,
+    payload?.slotId,
+    input?.slotId,
+    dataObj?.slotId,
+    slotComment?.slotId,
+  ]) {
     if (typeof c === "string" && c.trim()) {
       slotId = c.trim();
       break;
@@ -313,14 +352,56 @@ function extractRequestedSummaryAndSlotId(
   }
 
   let slotIndex: number | undefined;
-  for (const c of [vars.slotIndex, payload?.slotIndex, input?.slotIndex]) {
-    if (typeof c === "number" && Number.isInteger(c) && c >= 0) {
-      slotIndex = c;
+  for (const c of [
+    vars.slotIndex,
+    payload?.slotIndex,
+    input?.slotIndex,
+    dataObj?.slotIndex,
+    slotComment?.slotIndex,
+  ]) {
+    const parsed = parseOptionalFiniteInt(c);
+    if (parsed !== null && parsed >= 0) {
+      slotIndex = parsed;
       break;
     }
   }
 
-  return { summary, slotId, slotIndex };
+  let sessionNumber: number | undefined;
+  for (const c of [
+    vars.sessionNumber,
+    payload?.sessionNumber,
+    input?.sessionNumber,
+    dataObj?.sessionNumber,
+    slotComment?.sessionNumber,
+  ]) {
+    const parsed = parseOptionalFiniteInt(c);
+    if (parsed !== null && parsed >= 1) {
+      sessionNumber = parsed;
+      break;
+    }
+  }
+
+  let classId: string | undefined;
+  for (const c of [
+    vars.classId,
+    payload?.classId,
+    input?.classId,
+    dataObj?.classId,
+    slotComment?.classId,
+  ]) {
+    if (typeof c === "string" && c.trim()) {
+      classId = c.trim();
+      break;
+    }
+  }
+
+  return { summary, slotId, slotIndex, sessionNumber, classId };
+}
+
+interface Slot14SummaryMutationValidationResult {
+  summaryTextConfirmedInResponse: boolean;
+  responseClassId?: string;
+  unverifiedClassId?: string;
 }
 
 function validateSlot14ClassSummaryMutationResponse(params: {
@@ -328,9 +409,17 @@ function validateSlot14ClassSummaryMutationResponse(params: {
   expectedPlain: string;
   expectedSlotId?: string;
   expectedSlotIndex?: number;
+  expectedRequestClassId?: string;
   classId: string;
-}): void {
-  const { resJson, expectedPlain, expectedSlotId, expectedSlotIndex, classId } = params;
+}): Slot14SummaryMutationValidationResult {
+  const {
+    resJson,
+    expectedPlain,
+    expectedSlotId,
+    expectedSlotIndex,
+    expectedRequestClassId,
+    classId,
+  } = params;
   if (!isPlainRecord(resJson)) {
     throw new Error(
       `Phản hồi mạng GraphQL UpdateSlotComment lớp ${classId} không phải đối tượng JSON hợp lệ.`
@@ -417,6 +506,182 @@ function validateSlot14ClassSummaryMutationResponse(params: {
     );
   }
 
+  const expectedClassCode = String(classId || "").trim().toUpperCase();
+  const expectedReqCid = String(expectedRequestClassId || "").trim();
+  const expectedReqCidUpper = expectedReqCid.toUpperCase();
+  let unverifiedClassId: string | undefined;
+  let responseClassId: string | undefined;
+
+  const assertClassIdentityMatches = (
+    obj: Record<string, unknown>,
+    sourceLabel: string,
+    opts: { checkGenericNameAndCode?: boolean; checkContainerId?: boolean } = {}
+  ): void => {
+    let confirmedByClassCode = false;
+    const checkCodeField = (field: string): void => {
+      const raw = obj[field];
+      if (raw === undefined || raw === null) return;
+      const clean = String(raw).trim();
+      if (!clean) return;
+      if (clean.toUpperCase() !== expectedClassCode) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${field}="${clean}") không khớp mã lớp đích "${expectedClassCode}".`
+        );
+      }
+      confirmedByClassCode = true;
+    };
+    checkCodeField("classCode");
+    checkCodeField("className");
+    if (opts.checkGenericNameAndCode) {
+      checkCodeField("code");
+      checkCodeField("name");
+    }
+
+    if (obj.classId !== undefined && obj.classId !== null) {
+      const rawCid = String(obj.classId).trim();
+      if (rawCid) {
+        const rawCidUpper = rawCid.toUpperCase();
+        if (expectedReqCid) {
+          if (rawCidUpper !== expectedReqCidUpper && rawCidUpper !== expectedClassCode) {
+            throw new Error(
+              `Phản hồi GraphQL ${picked.key} (${sourceLabel}.classId="${rawCid}") không khớp lớp đích "${expectedReqCid}" / "${expectedClassCode}".`
+            );
+          }
+        } else if (rawCidUpper !== expectedClassCode) {
+          if (MONGO_OBJECT_ID_RE.test(rawCid)) {
+            unverifiedClassId = rawCid;
+          } else {
+            throw new Error(
+              `Phản hồi GraphQL ${picked.key} (${sourceLabel}.classId="${rawCid}") không khớp lớp đích "${expectedClassCode}".`
+            );
+          }
+        }
+        if (!responseClassId) responseClassId = rawCid;
+      }
+    }
+
+    if (opts.checkContainerId) {
+      for (const idField of ["_id", "id"]) {
+        const rawId = obj[idField];
+        if (rawId === undefined || rawId === null) continue;
+        const cleanId = String(rawId).trim();
+        if (!cleanId) continue;
+        if (expectedReqCid) {
+          if (
+            cleanId.toUpperCase() !== expectedReqCidUpper &&
+            cleanId.toUpperCase() !== expectedClassCode
+          ) {
+            throw new Error(
+              `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${idField}="${cleanId}") không khớp mã lớp đích "${expectedReqCid}".`
+            );
+          }
+        } else if (MONGO_OBJECT_ID_RE.test(cleanId) && !confirmedByClassCode) {
+          if (!unverifiedClassId) {
+            unverifiedClassId = cleanId;
+          } else if (unverifiedClassId.toUpperCase() !== cleanId.toUpperCase()) {
+            throw new Error(
+              `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${idField}="${cleanId}") xung đột với ID lớp "${unverifiedClassId}".`
+            );
+          }
+        }
+        if (!responseClassId) responseClassId = cleanId;
+      }
+    }
+  };
+
+  const assertSlotMetadataMatchesTarget = (
+    slotObj: Record<string, unknown>,
+    sourceLabel: string,
+    opts: { isOneBased?: boolean; allowContainerId?: boolean } = {}
+  ): void => {
+    assertClassIdentityMatches(slotObj, sourceLabel);
+
+    const idFields = opts.allowContainerId ? ["slotId"] : ["_id", "id", "slotId"];
+    if (expectedSlotId) {
+      for (const idField of idFields) {
+        const rawId = slotObj[idField];
+        if (rawId === undefined || rawId === null) continue;
+        const cleanId = String(rawId).trim();
+        if (!cleanId) continue;
+        if (cleanId !== expectedSlotId) {
+          throw new Error(
+            `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${idField}="${cleanId}") không khớp mã buổi đích "${expectedSlotId}" của Buổi 14 lớp ${classId}.`
+          );
+        }
+      }
+    }
+
+    for (const numField of ["sessionNumber", "slotNumber", "number", "order"]) {
+      const rawVal = slotObj[numField];
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") continue;
+      const parsed = Number(rawVal);
+      if (!Number.isFinite(parsed) || parsed !== 14) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${numField}=${String(
+            rawVal
+          )}) không phải Buổi 14 của lớp ${classId}.`
+        );
+      }
+    }
+
+    for (const idxField of ["slotIndex", "index"]) {
+      const rawIdx = slotObj[idxField];
+      if (rawIdx === undefined || rawIdx === null || String(rawIdx).trim() === "") continue;
+      const parsedIdx = parseOptionalFiniteInt(rawIdx);
+      if (parsedIdx === null) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${idxField}=${String(
+            rawIdx
+          )}) không hợp lệ cho Buổi 14 lớp ${classId}.`
+        );
+      }
+      let allowedIndices: number[];
+      if (opts.isOneBased === true) {
+        allowedIndices = [14];
+      } else if (opts.isOneBased === false) {
+        allowedIndices = [expectedSlotIndex !== undefined ? expectedSlotIndex : 13];
+      } else if (expectedSlotIndex !== undefined) {
+        allowedIndices = expectedSlotIndex === 13 ? [13, 14] : [expectedSlotIndex];
+      } else {
+        allowedIndices = [13, 14];
+      }
+      if (!allowedIndices.includes(parsedIdx) || (parsedIdx !== 13 && parsedIdx !== 14)) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key} (${sourceLabel}.${idxField}=${parsedIdx}) không khớp chỉ số Buổi 14 của lớp ${classId}.`
+        );
+      }
+    }
+  };
+
+  const isClassContainer =
+    "slots" in mutationVal ||
+    "slot" in mutationVal ||
+    "class" in mutationVal ||
+    String(mutationVal.__typename || "").trim().toLowerCase() === "class";
+
+  assertClassIdentityMatches(mutationVal, "result", {
+    checkGenericNameAndCode:
+      "slots" in mutationVal ||
+      String(mutationVal.__typename || "").trim().toLowerCase() === "class",
+    checkContainerId:
+      "slots" in mutationVal ||
+      String(mutationVal.__typename || "").trim().toLowerCase() === "class",
+  });
+
+  if (isPlainRecord(mutationVal.class)) {
+    assertClassIdentityMatches(mutationVal.class, "class", {
+      checkGenericNameAndCode: true,
+      checkContainerId: true,
+    });
+  }
+
+  // Always check slot metadata on top-level mutationVal (skip top-level id/_id when mutationVal is a class wrapper)
+  assertSlotMetadataMatchesTarget(mutationVal, "result", {
+    allowContainerId: isClassContainer,
+  });
+
+  let summaryTextConfirmedInResponse = false;
+
   const assertSummaryFieldMatches = (rawSummary: unknown, sourceLabel: string): void => {
     if (typeof rawSummary !== "string") {
       throw new Error(
@@ -429,6 +694,7 @@ function validateSlot14ClassSummaryMutationResponse(params: {
         `Đối chiếu phản hồi GraphQL ${picked.key} (${sourceLabel}) lớp ${classId} thất bại: nội dung summary máy chủ trả về không khớp với bản đã gửi.`
       );
     }
+    summaryTextConfirmedInResponse = true;
   };
 
   if ("summary" in mutationVal) {
@@ -441,6 +707,7 @@ function validateSlot14ClassSummaryMutationResponse(params: {
         `Phản hồi GraphQL ${picked.key}.slot lớp ${classId} không hợp lệ.`
       );
     }
+    assertSlotMetadataMatchesTarget(mutationVal.slot, "slot");
     if ("summary" in mutationVal.slot) {
       assertSummaryFieldMatches(mutationVal.slot.summary, "slot.summary");
     }
@@ -452,49 +719,484 @@ function validateSlot14ClassSummaryMutationResponse(params: {
         `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} rỗng hoặc không hợp lệ.`
       );
     }
+    const slotRecords = mutationVal.slots.filter(isPlainRecord);
+    if (slotRecords.length === 0) {
+      throw new Error(
+        `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} không chứa phần tử buổi hợp lệ.`
+      );
+    }
+    const isOneBased = detectOneBasedSlotIndexArray(slotRecords);
+    const targetIdx =
+      expectedSlotIndex !== undefined
+        ? isOneBased && expectedSlotIndex === 13
+          ? 14
+          : expectedSlotIndex
+        : isOneBased
+        ? 14
+        : 13;
+
+    const byMeta = slotRecords.filter((s) => {
+      const hasSession14 =
+        parseOptionalFiniteInt(s.sessionNumber) === 14 ||
+        parseOptionalFiniteInt(s.slotNumber) === 14 ||
+        parseOptionalFiniteInt(s.number) === 14 ||
+        parseOptionalFiniteInt(s.order) === 14;
+      const hasTargetIdx =
+        parseOptionalFiniteInt(s.slotIndex) === targetIdx ||
+        parseOptionalFiniteInt(s.index) === targetIdx;
+      return hasSession14 || hasTargetIdx;
+    });
+    if (byMeta.length > 1) {
+      throw new Error(
+        `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} có nhiều hơn 1 bản ghi trùng Buổi 14.`
+      );
+    }
+
     let matchedSlots: Record<string, unknown>[] = [];
     if (expectedSlotId) {
-      matchedSlots = mutationVal.slots.filter(
-        (s): s is Record<string, unknown> =>
-          isPlainRecord(s) && String(s._id || s.id || "").trim() === expectedSlotId
+      matchedSlots = slotRecords.filter(
+        (s) => String(s._id || s.id || s.slotId || "").trim() === expectedSlotId
       );
       if (matchedSlots.length !== 1) {
         throw new Error(
           `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} không tìm thấy duy nhất buổi đích (${expectedSlotId}).`
         );
       }
-    } else {
-      const idx = expectedSlotIndex ?? 13;
-      const byMeta = mutationVal.slots.filter(
-        (s): s is Record<string, unknown> =>
-          isPlainRecord(s) &&
-          (Number(s.sessionNumber) === 14 ||
-            Number(s.number) === 14 ||
-            Number(s.order) === 14 ||
-            Number(s.slotIndex) === idx)
-      );
-      if (byMeta.length > 1) {
+      if (byMeta.length === 1 && byMeta[0] !== matchedSlots[0]) {
         throw new Error(
-          `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} có nhiều hơn 1 bản ghi trùng Buổi 14.`
+          `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} có mã buổi đích (${expectedSlotId}) không trùng với Buổi 14 duy nhất.`
         );
       }
+    } else {
       if (byMeta.length === 1) {
         matchedSlots = byMeta;
-      } else if (mutationVal.slots.length > idx && isPlainRecord(mutationVal.slots[idx])) {
-        matchedSlots = [mutationVal.slots[idx] as Record<string, unknown>];
-      } else if (mutationVal.slots.length === 1 && isPlainRecord(mutationVal.slots[0])) {
-        matchedSlots = [mutationVal.slots[0] as Record<string, unknown>];
+      } else if (mutationVal.slots.length > 13 && isPlainRecord(mutationVal.slots[13])) {
+        matchedSlots = [mutationVal.slots[13] as Record<string, unknown>];
       }
+      // [P1.2 · L06] NEVER fall back to mutationVal.slots[0] when slots.length === 1
+      // without an explicit Slot 14 identifier (blocks singleWrong / wrong-slot singletons).
       if (matchedSlots.length !== 1) {
         throw new Error(
           `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} không chứa bản ghi Buổi 14 hợp lệ.`
         );
       }
     }
+
+    assertSlotMetadataMatchesTarget(matchedSlots[0], "slots[14]", { isOneBased });
+
     if ("summary" in matchedSlots[0]) {
       assertSummaryFieldMatches(matchedSlots[0].summary, "slots[14].summary");
     }
   }
+
+  if (unverifiedClassId) {
+    // Opaque 24-hex classId in response could not be verified without expectedRequestClassId;
+    // require fresh LMS server readback to prove class identity + persisted Slot 14 summary.
+    summaryTextConfirmedInResponse = false;
+  }
+
+  return {
+    summaryTextConfirmedInResponse,
+    responseClassId,
+    unverifiedClassId,
+  };
+}
+
+const SLOT14_SUMMARY_READBACK_QUERY = `
+  query GetClassById($id: ID!) {
+    classesById(id: $id) {
+      id
+      name
+      slots {
+        _id
+        index
+        summary
+      }
+    }
+  }
+`;
+
+function verifySlot14SummaryFromFreshClassDoc(params: {
+  clsDoc: Record<string, unknown>;
+  classId: string;
+  expectedPlain: string;
+  expectedSlotId?: string;
+  expectedSlotIndex?: number;
+  expectedRequestClassId?: string;
+  unverifiedClassId?: string;
+}): void {
+  const {
+    clsDoc,
+    classId,
+    expectedPlain,
+    expectedSlotId,
+    expectedSlotIndex,
+    expectedRequestClassId,
+    unverifiedClassId,
+  } = params;
+
+  const expectedClassCode = String(classId || "").trim().toUpperCase();
+  const docClassCode = String(
+    clsDoc.name || clsDoc.code || clsDoc.classCode || clsDoc.className || ""
+  )
+    .trim()
+    .toUpperCase();
+  const docClassId = String(clsDoc.id || clsDoc._id || "").trim();
+
+  if (docClassCode && docClassCode !== expectedClassCode) {
+    throw new Error(
+      `[Read-after-Write] Đọc lại lớp từ LMS trả về sai mã lớp ("${docClassCode}" !== "${expectedClassCode}").`
+    );
+  }
+  if (expectedRequestClassId && docClassId) {
+    const reqCidUpper = expectedRequestClassId.trim().toUpperCase();
+    if (
+      docClassId.toUpperCase() !== reqCidUpper &&
+      docClassId.toUpperCase() !== expectedClassCode
+    ) {
+      throw new Error(
+        `[Read-after-Write] Đọc lại lớp từ LMS trả về sai ID lớp ("${docClassId}" !== "${expectedRequestClassId}").`
+      );
+    }
+  }
+  if (unverifiedClassId && docClassId) {
+    if (docClassId.toUpperCase() !== unverifiedClassId.trim().toUpperCase()) {
+      throw new Error(
+        `[Read-after-Write] Đọc lại lớp từ LMS trả về ID lớp "${docClassId}" không khớp classId "${unverifiedClassId}" trong phản hồi lưu.`
+      );
+    }
+  }
+  const classIdentityConfirmed =
+    docClassCode === expectedClassCode ||
+    Boolean(
+      expectedRequestClassId &&
+        docClassId &&
+        docClassId.toUpperCase() === expectedRequestClassId.trim().toUpperCase()
+    );
+  if (!classIdentityConfirmed) {
+    throw new Error(
+      `[Read-after-Write] Dữ liệu đọc lại từ LMS không xác nhận được đúng lớp đích "${expectedClassCode}".`
+    );
+  }
+
+  const rawSlots = Array.isArray(clsDoc.slots) ? clsDoc.slots : [];
+  const slotRecords = rawSlots.filter(isPlainRecord);
+  if (slotRecords.length === 0) {
+    throw new Error(
+      `[Read-after-Write] Dữ liệu đọc lại từ LMS cho lớp ${classId} không chứa danh sách slots hợp lệ.`
+    );
+  }
+
+  const isOneBased = detectOneBasedSlotIndexArray(slotRecords);
+  const targetIdx =
+    expectedSlotIndex !== undefined
+      ? isOneBased && expectedSlotIndex === 13
+        ? 14
+        : expectedSlotIndex
+      : isOneBased
+      ? 14
+      : 13;
+
+  const isSlot14Meta = (s: Record<string, unknown>): boolean =>
+    parseOptionalFiniteInt(s.sessionNumber) === 14 ||
+    parseOptionalFiniteInt(s.slotNumber) === 14 ||
+    parseOptionalFiniteInt(s.number) === 14 ||
+    parseOptionalFiniteInt(s.order) === 14 ||
+    parseOptionalFiniteInt(s.slotIndex) === targetIdx ||
+    parseOptionalFiniteInt(s.index) === targetIdx;
+
+  const metaMatchedSlots = slotRecords.filter(isSlot14Meta);
+  if (metaMatchedSlots.length > 1) {
+    throw new Error(
+      `[Read-after-Write] Dữ liệu đọc lại từ LMS lớp ${classId} có ${metaMatchedSlots.length} bản ghi trùng Buổi 14 (không duy nhất).`
+    );
+  }
+
+  let targetSlot: Record<string, unknown> | null = null;
+  if (expectedSlotId) {
+    const byId = slotRecords.filter(
+      (s) => String(s._id || s.id || s.slotId || "").trim() === expectedSlotId
+    );
+    if (byId.length !== 1) {
+      throw new Error(
+        `[Read-after-Write] Dữ liệu đọc lại từ LMS lớp ${classId} không tìm thấy duy nhất mã buổi đích "${expectedSlotId}".`
+      );
+    }
+    targetSlot = byId[0];
+    if (
+      metaMatchedSlots.length === 1 &&
+      metaMatchedSlots[0] !== targetSlot
+    ) {
+      throw new Error(
+        `[Read-after-Write] Mã buổi "${expectedSlotId}" không trùng với Buổi 14 duy nhất trên LMS lớp ${classId}.`
+      );
+    }
+  } else if (metaMatchedSlots.length === 1) {
+    targetSlot = metaMatchedSlots[0];
+  } else {
+    const hasAnyExplicitMeta = slotRecords.some(
+      (s) =>
+        parseOptionalFiniteInt(s.sessionNumber) !== null ||
+        parseOptionalFiniteInt(s.slotNumber) !== null ||
+        parseOptionalFiniteInt(s.number) !== null ||
+        parseOptionalFiniteInt(s.order) !== null ||
+        parseOptionalFiniteInt(s.slotIndex) !== null ||
+        parseOptionalFiniteInt(s.index) !== null
+    );
+    if (!hasAnyExplicitMeta && rawSlots.length >= 14 && isPlainRecord(rawSlots[13])) {
+      targetSlot = rawSlots[13] as Record<string, unknown>;
+    }
+  }
+
+  if (!targetSlot) {
+    throw new Error(
+      `[Read-after-Write] Không xác định được duy nhất Buổi 14 khi đọc lại từ LMS lớp ${classId}.`
+    );
+  }
+
+  for (const numField of ["sessionNumber", "slotNumber", "number", "order"]) {
+    const rawVal = targetSlot[numField];
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") continue;
+    const parsed = Number(rawVal);
+    if (!Number.isFinite(parsed) || parsed !== 14) {
+      throw new Error(
+        `[Read-after-Write] Buổi đọc lại từ LMS lớp ${classId} có ${numField}=${String(
+          rawVal
+        )} (không phải Buổi 14).`
+      );
+    }
+  }
+  for (const idxField of ["slotIndex", "index"]) {
+    const rawIdx = targetSlot[idxField];
+    if (rawIdx === undefined || rawIdx === null || String(rawIdx).trim() === "") continue;
+    const parsedIdx = parseOptionalFiniteInt(rawIdx);
+    if (parsedIdx !== targetIdx || (parsedIdx !== 13 && parsedIdx !== 14)) {
+      throw new Error(
+        `[Read-after-Write] Buổi đọc lại từ LMS lớp ${classId} có ${idxField}=${String(
+          rawIdx
+        )} không khớp chỉ số Buổi 14 (${targetIdx}).`
+      );
+    }
+  }
+
+  if (typeof targetSlot.summary !== "string") {
+    throw new Error(
+      `[Read-after-Write] Buổi 14 đọc lại từ LMS lớp ${classId} không chứa trường summary hợp lệ.`
+    );
+  }
+  const actualPlain = normalizePlainText(stripHtmlTagsToPlainText(targetSlot.summary));
+  if (!actualPlain || actualPlain !== expectedPlain) {
+    throw new Error(
+      `[Read-after-Write] Nội dung Summary Buổi 14 đọc lại từ LMS lớp ${classId} không khớp với bản đã gửi.`
+    );
+  }
+}
+
+function canSafelyUseLmsHttpClientReadback(saveResUrl: string): boolean {
+  const hasTestTransport = Boolean(
+    (globalThis as unknown as { __mindxLmsHttpTransportForTest?: unknown })
+      .__mindxLmsHttpTransportForTest
+  );
+  if (hasTestTransport) return true;
+  if (!saveResUrl || /\.invalid(?:\/|:|$)/i.test(saveResUrl)) return false;
+  try {
+    const tokenPath = resolveLmsTokenFilePath("TEACHER");
+    if (!tokenPath || !fs.existsSync(tokenPath)) return false;
+    const raw = JSON.parse(fs.readFileSync(tokenPath, "utf8"));
+    const idToken = String(raw?.idToken || "").trim();
+    const expMs = Number(raw?.expiresAtMs || 0);
+    return Boolean(idToken && Number.isFinite(expMs) && Date.now() < expMs - 5 * 60 * 1000);
+  } catch {
+    return false;
+  }
+}
+
+async function readBackAndVerifySlot14SummaryFromLms(params: {
+  page: Page;
+  saveRes: any;
+  classId: string;
+  expectedPlain: string;
+  expectedSlotId?: string;
+  expectedSlotIndex?: number;
+  expectedRequestClassId?: string;
+  responseClassId?: string;
+  unverifiedClassId?: string;
+  isLiveLms: boolean;
+}): Promise<void> {
+  const {
+    page,
+    saveRes,
+    classId,
+    expectedPlain,
+    expectedSlotId,
+    expectedSlotIndex,
+    expectedRequestClassId,
+    responseClassId,
+    unverifiedClassId,
+    isLiveLms,
+  } = params;
+
+  const saveResUrl =
+    saveRes && typeof saveRes.url === "function" ? String(saveRes.url() || "").trim() : "";
+  const reqObj = saveRes && typeof saveRes.request === "function" ? saveRes.request() : null;
+  const reqHeaders: Record<string, string> =
+    reqObj && typeof reqObj.headers === "function" ? reqObj.headers() || {} : {};
+  const authHeader = String(reqHeaders.authorization || reqHeaders.Authorization || "").trim();
+
+  const pageUrl =
+    typeof (page as any)?.url === "function" ? String((page as any).url() || "") : "";
+  const urlClassMatch = pageUrl.match(/\/classes?\/([a-f0-9]{24})\b/i);
+  const urlLmsClassId = urlClassMatch ? urlClassMatch[1] : "";
+
+  const candidateReadbackId =
+    expectedRequestClassId || unverifiedClassId || responseClassId || urlLmsClassId || classId;
+
+  let readbackFailureReason = "không có kênh đọc lại GetClassById khả dụng";
+
+  // Path 1: In-page GraphQL GetClassById against the exact mutation endpoint (uses live browser session & Playwright routes)
+  if (
+    isLiveLms &&
+    saveResUrl &&
+    /^https?:\/\//i.test(saveResUrl) &&
+    !/\.invalid(?:\/|:|$)/i.test(saveResUrl) &&
+    typeof (page as any)?.evaluate === "function"
+  ) {
+    let fetchedDoc: Record<string, unknown> | null = null;
+    try {
+      const evalRes = await (page as any).evaluate(
+        async (args: {
+          endpoint: string;
+          query: string;
+          id: string;
+          authHeader: string;
+        }) => {
+          if (typeof fetch !== "function") return { ok: false, reason: "no-fetch" };
+          const controller =
+            typeof AbortController === "function" ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+          try {
+            const headers: Record<string, string> = {
+              "content-type": "application/json",
+            };
+            if (args.authHeader) {
+              headers.authorization = args.authHeader;
+            }
+            const resp = await fetch(args.endpoint, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                operationName: "GetClassById",
+                variables: { id: args.id },
+                query: args.query,
+              }),
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            const json = await resp.json().catch(() => null);
+            return { ok: resp.ok, status: resp.status, json };
+          } catch (err: any) {
+            return { ok: false, reason: String(err?.message || err || "fetch-error") };
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        },
+        {
+          endpoint: saveResUrl,
+          query: SLOT14_SUMMARY_READBACK_QUERY,
+          id: candidateReadbackId,
+          authHeader,
+        }
+      );
+
+      if (
+        isPlainRecord(evalRes) &&
+        evalRes.ok === true &&
+        isPlainRecord(evalRes.json) &&
+        !(Array.isArray(evalRes.json.errors) && evalRes.json.errors.length > 0) &&
+        isPlainRecord(evalRes.json.data)
+      ) {
+        const d = evalRes.json.data;
+        const candidateDoc = d.classesById ?? d.class ?? d.getClassById ?? null;
+        if (isPlainRecord(candidateDoc)) {
+          fetchedDoc = candidateDoc;
+        }
+      } else if (isPlainRecord(evalRes) && evalRes.reason) {
+        readbackFailureReason = `in-page GetClassById: ${String(evalRes.reason)}`;
+      } else if (isPlainRecord(evalRes) && evalRes.status !== undefined) {
+        readbackFailureReason = `in-page GetClassById HTTP ${String(evalRes.status)}`;
+      }
+    } catch (err) {
+      readbackFailureReason =
+        err instanceof Error ? err.message : String(err || "in-page readback error");
+    }
+
+    if (fetchedDoc) {
+      verifySlot14SummaryFromFreshClassDoc({
+        clsDoc: fetchedDoc,
+        classId,
+        expectedPlain,
+        expectedSlotId,
+        expectedSlotIndex,
+        expectedRequestClassId,
+        unverifiedClassId,
+      });
+      return;
+    }
+  }
+
+  // Path 2: Safe non-interactive lmsHttpClient readback (ONLY when test transport or valid cached LMS token exists)
+  if (isLiveLms && canSafelyUseLmsHttpClientReadback(saveResUrl)) {
+    let fetchedDoc: Record<string, unknown> | null = null;
+    try {
+      let lmsClassIdToFetch =
+        (expectedRequestClassId && MONGO_OBJECT_ID_RE.test(expectedRequestClassId)
+          ? expectedRequestClassId
+          : "") ||
+        (unverifiedClassId && MONGO_OBJECT_ID_RE.test(unverifiedClassId)
+          ? unverifiedClassId
+          : "") ||
+        (responseClassId && MONGO_OBJECT_ID_RE.test(responseClassId) ? responseClassId : "") ||
+        urlLmsClassId;
+
+      if (!lmsClassIdToFetch) {
+        const foundCls = await lmsHttpClient.findClassByCode("TEACHER", classId);
+        lmsClassIdToFetch = String(foundCls?.id || foundCls?._id || "").trim();
+      }
+      if (lmsClassIdToFetch) {
+        const { clsPayload, error } = await lmsHttpClient.getClassById(
+          "TEACHER",
+          lmsClassIdToFetch,
+          { timeoutMs: 8000 }
+        );
+        if (isPlainRecord(clsPayload)) {
+          fetchedDoc = clsPayload;
+        } else if (error) {
+          readbackFailureReason = error;
+        }
+      } else {
+        readbackFailureReason = `không tìm thấy mã lớp LMS của ${classId} để đọc lại`;
+      }
+    } catch (err) {
+      readbackFailureReason =
+        err instanceof Error ? err.message : String(err || "lmsHttpClient readback error");
+    }
+
+    if (fetchedDoc) {
+      verifySlot14SummaryFromFreshClassDoc({
+        clsDoc: fetchedDoc,
+        classId,
+        expectedPlain,
+        expectedSlotId,
+        expectedSlotIndex,
+        expectedRequestClassId,
+        unverifiedClassId,
+      });
+      return;
+    }
+  }
+
+  throw new Error(
+    `[Read-after-Write] Phản hồi lưu Summary Buổi 14 lớp ${classId} chưa kèm nội dung summary xác nhận từ máy chủ và không thể đọc lại từ LMS để xác minh (${readbackFailureReason}).`
+  );
 }
 
 function verifyServerEvaluationPayload(
@@ -1296,21 +1998,45 @@ export class Session14EvalUploader {
     }
     await inlineEditor.waitFor({ state: "visible", timeout: 5000 });
 
-    // [L05] Re-check DB pin before modifying the editor
+    // [L05] Re-check DB pin before clicking/focusing the editor
+    assertStillPinned?.();
+
+    await inlineEditor.click({ force: true });
+    await page.waitForTimeout(isLiveLms ? 200 : 40);
+    await page.keyboard.press("Control+A").catch(() => {});
+
+    // [L05] Snapshot original editor HTML and re-check DB pin IMMEDIATELY BEFORE
+    // clearing so any Tab B edit before the clear boundary aborts with 0 DOM clears
+    // and 0 empty-autosave mutations.
+    const previousEditorHtml = await inlineEditor
+      .evaluate((ed: HTMLElement) => ed.innerHTML)
+      .catch(() => null);
     assertStillPinned?.();
 
     // [L06] Clear editor FIRST so any empty/clear autosave triggered by Backspace
     // cannot satisfy our waitForResponse listener.
-    await inlineEditor.click({ force: true });
-    await page.waitForTimeout(isLiveLms ? 200 : 40);
-    await page.keyboard.press("Control+A").catch(() => {});
     await page.keyboard.press("Backspace").catch(() => {});
     await page.waitForTimeout(isLiveLms ? 180 : 30);
 
-    // [L05] Re-check DB pin right before inserting final summary HTML
-    assertStillPinned?.();
+    // [L05] Re-check DB pin right before inserting final summary HTML; if DB drifted
+    // during the clear settle window, restore previousEditorHtml immediately so the
+    // page's debounce timer never persists an empty summary to LMS.
+    try {
+      assertStillPinned?.();
+    } catch (pinErr) {
+      if (typeof previousEditorHtml === "string") {
+        await inlineEditor
+          .evaluate((ed: HTMLElement, prevHtml: string) => {
+            ed.innerHTML = prevHtml;
+            ed.dispatchEvent(new Event("input", { bubbles: true }));
+            ed.dispatchEvent(new Event("change", { bubbles: true }));
+          }, previousEditorHtml)
+          .catch(() => {});
+      }
+      throw pinErr;
+    }
 
-    let matchedRequestMeta: { slotId?: string; slotIndex?: number } = {};
+    let matchedRequestMeta: { slotId?: string; slotIndex?: number; classId?: string } = {};
     const isMatchingSummarySaveMutation = (res: any): boolean => {
       try {
         const url = String(res.url() || "").toLowerCase();
@@ -1337,11 +2063,20 @@ export class Session14EvalUploader {
           if (!isSlotMutation) continue;
           const extracted = extractRequestedSummaryAndSlotId(item);
           if (typeof extracted.summary !== "string") continue;
+          if (extracted.sessionNumber !== undefined && extracted.sessionNumber !== 14) continue;
+          if (
+            extracted.slotIndex !== undefined &&
+            extracted.slotIndex !== 13 &&
+            extracted.slotIndex !== 14
+          ) {
+            continue;
+          }
           const reqPlain = normalizePlainText(stripHtmlTagsToPlainText(extracted.summary));
           if (reqPlain !== expectedPlain) continue;
           matchedRequestMeta = {
             slotId: extracted.slotId,
             slotIndex: extracted.slotIndex,
+            classId: extracted.classId,
           };
           return true;
         }
@@ -1396,13 +2131,31 @@ export class Session14EvalUploader {
         );
       }
       const resJson = await saveRes.json().catch(() => null);
-      validateSlot14ClassSummaryMutationResponse({
+      const validation = validateSlot14ClassSummaryMutationResponse({
         resJson,
         expectedPlain,
         expectedSlotId: matchedRequestMeta.slotId,
         expectedSlotIndex: matchedRequestMeta.slotIndex,
+        expectedRequestClassId: matchedRequestMeta.classId,
         classId,
       });
+
+      // [P1.2 · L06] Never accept an ack-only response ({ id }, { ok: true }, or slots without summary)
+      // using only local .ql-editor DOM text as proof of server persistence; require fresh LMS readback.
+      if (!validation.summaryTextConfirmedInResponse) {
+        await readBackAndVerifySlot14SummaryFromLms({
+          page,
+          saveRes,
+          classId,
+          expectedPlain,
+          expectedSlotId: matchedRequestMeta.slotId,
+          expectedSlotIndex: matchedRequestMeta.slotIndex,
+          expectedRequestClassId: matchedRequestMeta.classId,
+          responseClassId: validation.responseClassId,
+          unverifiedClassId: validation.unverifiedClassId,
+          isLiveLms,
+        });
+      }
     }
 
     await page.waitForTimeout(isLiveLms ? 600 : 60);

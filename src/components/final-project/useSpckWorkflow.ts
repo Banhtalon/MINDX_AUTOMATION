@@ -5041,6 +5041,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     classSummarySaved?: boolean;
     classSummaryFailed?: boolean;
     classSummaryErrorMessage?: string | null;
+    classSummaryConflict?: boolean;
+    classSummaryConflictMessage?: string | null;
   }> => {
     if (guardSessionWriteLocked("Duyệt & Nộp đánh giá Buổi 14")) {
       return {
@@ -5847,14 +5849,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           });
         });
       }
+      const conflictVersionLabel =
+        summaryConcurrentConflictVersion !== null
+          ? ` (v${summaryConcurrentConflictVersion})`
+          : "";
+      const buildSummaryConflictMessage = (uploadedPrevToLms: boolean): string | null =>
+        hasSummaryConcurrentConflict
+          ? uploadedPrevToLms
+            ? `Đã gửi bản trước lên LMS, nhưng máy chủ đang có phiên bản mới hơn${conflictVersionLabel} của Tổng kết lớp từ tab/phiên khác cần đối chiếu — đã giữ nguyên chữ đang xem, hãy tải lại trước khi sửa tiếp.`
+            : `Tổng kết lớp trên máy chủ đã có phiên bản mới hơn${conflictVersionLabel} từ tab/phiên khác cần đối chiếu — đã giữ nguyên chữ đang xem, hãy tải lại trước khi sửa tiếp.`
+          : null;
       if (!upRes.ok || (!upData?.success && !upData?.uploadResult)) {
         const errMsg =
           upData?.error ||
           `Lỗi khi đẩy đánh giá Buổi 14 lên LMS (HTTP ${upRes.status}).`;
+        const conflictMsgOnErr = buildSummaryConflictMessage(false);
         if (!options?.silentBanner) {
           setBannerMessage({
             type: "error",
-            text: errMsg,
+            text: conflictMsgOnErr ? `${errMsg} Lưu ý: ${conflictMsgOnErr}` : errMsg,
           });
         }
         return {
@@ -5866,8 +5879,16 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           ),
           errorMessage: errMsg,
           classSummarySaved: false,
-          classSummaryFailed: false,
-          classSummaryErrorMessage: null,
+          classSummaryFailed: Boolean(classSummaryFailed),
+          classSummaryErrorMessage: classSummaryFailed
+            ? String(
+                upData?.uploadResult?.classSummaryError ||
+                  upData?.error ||
+                  "Tổng kết lớp (Summary) chưa lưu được lên LMS."
+              ).trim()
+            : null,
+          classSummaryConflict: Boolean(hasSummaryConcurrentConflict),
+          classSummaryConflictMessage: conflictMsgOnErr,
         };
       }
       const verCount = upData.uploadResult?.verifiedCount || 0;
@@ -5917,10 +5938,21 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const summaryErrSuffix = classSummaryErrText
         ? ` (${classSummaryErrText})`
         : "";
+      const classSummarySaved =
+        !classSummaryFailed &&
+        upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
+        Boolean(
+          classSummaryVerified ||
+            upData.uploadResult?.classSummarySaved ||
+            upData.uploadResult?.summarySaved ||
+            Boolean(resolvedSummaryHtml)
+        );
+      const classSummaryConflictMessage = buildSummaryConflictMessage(classSummarySaved);
       const includeSummaryInSuccessBanner =
-        classSummaryVerified ||
-        (upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
-          Boolean(resolvedSummaryHtml));
+        !hasSummaryConcurrentConflict &&
+        (classSummaryVerified ||
+          (upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
+            Boolean(resolvedSummaryHtml)));
       const statusText =
         failCount > 0
           ? classSummaryFailed
@@ -5933,12 +5965,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           : `Đã đẩy & xác minh (Read-after-Write) đánh giá tổng kết + Điểm Demo${
               includeSummaryInSuccessBanner ? " + Summary Buổi 14" : ""
             } cho ${verCount}/${approvedIds.length} học viên lên LMS!`;
-      const summaryConflictSuffix = hasSummaryConcurrentConflict
-        ? ` Lưu ý: Tổng kết lớp trên máy chủ đã có phiên bản mới hơn${
-            summaryConcurrentConflictVersion !== null
-              ? ` (v${summaryConcurrentConflictVersion})`
-              : ""
-          } từ tab/phiên khác — đã giữ nguyên nội dung bạn đang xem, hãy tải lại trước khi sửa tiếp.`
+      const summaryConflictSuffix = classSummaryConflictMessage
+        ? ` Lưu ý: ${classSummaryConflictMessage}`
         : "";
       if (!options?.silentBanner) {
         setBannerMessage({
@@ -5971,20 +5999,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             ? classSummaryErrText ||
               "Tổng kết lớp (Summary) chưa lưu được lên LMS."
             : null,
-        classSummarySaved:
-          !classSummaryFailed &&
-          upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
-          Boolean(
-            classSummaryVerified ||
-              upData.uploadResult?.classSummarySaved ||
-              upData.uploadResult?.summarySaved ||
-              Boolean(resolvedSummaryHtml)
-          ),
+        classSummarySaved,
         classSummaryFailed: Boolean(classSummaryFailed),
         classSummaryErrorMessage: classSummaryFailed
           ? classSummaryErrText ||
             "Tổng kết lớp (Summary) chưa lưu được lên LMS."
           : null,
+        classSummaryConflict: Boolean(hasSummaryConcurrentConflict),
+        classSummaryConflictMessage,
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -7664,6 +7686,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let nextClassSummarySaved = false;
     let nextClassSummaryFailed = false;
     let nextClassSummaryError: string | null = null;
+    let nextClassSummaryConflict = false;
+    let nextClassSummaryConflictMessage: string | null = null;
     let tpResult: SpckTeachingProgressPushResultUI | null = null;
     let rcResult: SpckReportCardChainResultUI | null = null;
 
@@ -7715,7 +7739,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         nextClassSummarySaved = Boolean(evalRes.classSummarySaved);
         nextClassSummaryFailed = Boolean(evalRes.classSummaryFailed);
         nextClassSummaryError = evalRes.classSummaryErrorMessage ?? null;
+        nextClassSummaryConflict = Boolean(evalRes.classSummaryConflict);
+        nextClassSummaryConflictMessage = evalRes.classSummaryConflictMessage ?? null;
       }
+
+      const nextClassSummaryVerifiedClean =
+        nextClassSummarySaved && !nextClassSummaryConflict;
+      const comboEvalDisplayError =
+        nextEvalError || nextClassSummaryConflictMessage || null;
 
       const spckVerifiedNow = nextSpckSummary?.verifiedItems?.length || 0;
       const spckVerifiedTotal = spckVerifiedNow + alreadyVerifiedSpckCount;
@@ -7743,8 +7774,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           evalVerifiedStudentIds: nextEvalVerifiedIds,
           evalFailedCount: nextEvalFailed,
           evalRetryStudentIds: nextEvalRetryIds,
-          evalErrorMessage: nextEvalError,
-          classSummaryVerified: nextClassSummarySaved,
+          evalErrorMessage: comboEvalDisplayError,
+          classSummaryVerified: nextClassSummaryVerifiedClean,
         }));
         tpResult = await pushTeachingProgressInternal(reqClassId, 5);
         if (isStaleClass()) return;
@@ -7772,8 +7803,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         evalVerifiedStudentIds: nextEvalVerifiedIds,
         evalFailedCount: nextEvalFailed,
         evalRetryStudentIds: nextEvalRetryIds,
-        evalErrorMessage: nextEvalError,
-        classSummaryVerified: nextClassSummarySaved,
+        evalErrorMessage: comboEvalDisplayError,
+        classSummaryVerified: nextClassSummaryVerifiedClean,
         teachingProgressResult: tpResult,
         reportCardResult: rcResult,
       });
@@ -7782,10 +7813,13 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       const skippedUnreadyCount = Object.keys(unreadyReasons).length;
       const classSummaryUploadFailed =
         readyEvalIds.length > 0 && nextClassSummaryFailed;
+      const classSummaryUploadConflicted =
+        readyEvalIds.length > 0 && nextClassSummaryConflict;
       const hasAnyIssue =
         spckRetryCount > 0 ||
         nextEvalFailed > 0 ||
         classSummaryUploadFailed ||
+        classSummaryUploadConflicted ||
         skippedUnreadyCount > 0 ||
         tpResult?.status === "WARNING" ||
         rcResult?.status === "WARNING";
@@ -7799,20 +7833,27 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         );
       }
       const c2Label =
-        readyEvalIds.length === 0 || nextClassSummarySaved
+        readyEvalIds.length === 0 ||
+        (nextClassSummarySaved && !classSummaryUploadConflicted)
           ? "LMS Cột 2 (Đánh giá + Summary)"
           : "LMS Cột 2 (Đánh giá)";
       const summaryErrDetail = nextClassSummaryError || nextEvalError;
+      const summaryConflictClause = classSummaryUploadConflicted
+        ? ` — ⚠️ ${
+            nextClassSummaryConflictMessage ||
+            "Đã gửi bản trước lên LMS, nhưng máy chủ đang có phiên bản mới hơn của Tổng kết lớp từ tab/phiên khác cần đối chiếu — đã giữ nguyên chữ đang xem, hãy tải lại trước khi sửa tiếp."
+          }`
+        : "";
       msgParts.push(
         classSummaryUploadFailed
           ? `${c2Label}: ${evalVerifiedTotal} HV đã xác minh${
               nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
             } — Tổng kết lớp chưa lưu được lên LMS${
               summaryErrDetail ? ` (${summaryErrDetail})` : ""
-            }`
+            }${summaryConflictClause}`
           : `${c2Label}: ${evalVerifiedTotal} HV đã xác minh${
               nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
-            }`
+            }${summaryConflictClause}`
       );
       if (isSelectedClassSubstitute) {
         msgParts.push(
@@ -8018,10 +8059,16 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             : evalRes.verifiedCount;
         nextEvalRetryIds = mergedRetryIds;
         nextEvalFailed = mergedRetryIds.length;
-        nextClassSummaryVerified = Boolean(evalRes.classSummarySaved);
+        const nextClassSummaryConflict = Boolean(evalRes.classSummaryConflict);
+        const nextClassSummaryConflictMessage =
+          evalRes.classSummaryConflictMessage ?? null;
+        nextClassSummaryVerified =
+          Boolean(evalRes.classSummarySaved) && !nextClassSummaryConflict;
         nextEvalError =
           mergedRetryIds.length > 0 || Boolean(evalRes.classSummaryFailed)
             ? evalRes.errorMessage
+            : nextClassSummaryConflict
+            ? nextClassSummaryConflictMessage
             : null;
       }
 

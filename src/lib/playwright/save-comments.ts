@@ -3176,6 +3176,11 @@ export class CommentSaver {
       capturedIdentity.receivedAnyClassPayloadResponse = true;
       if (Array.isArray(clsPayload.students)) {
         receivedFreshRosterThisRun = true;
+      } else if (
+        Object.prototype.hasOwnProperty.call(clsPayload, "students") &&
+        clsPayload.students !== undefined
+      ) {
+        receivedFreshRosterThisRun = false;
       }
 
       // [v3.9.39 Audit Item 08 + Round 1 P1 + v3.9.40 L09/L10 + Round 2 P1 #2] Store latest merged live clsPayload:
@@ -3582,7 +3587,9 @@ export class CommentSaver {
         typeof page.waitForTimeout === "function"
       ) {
         const deadline = Date.now() + waitIfMissingRosterMs;
-        while (Date.now() < deadline) {
+        let waitIterations = 0;
+        while (Date.now() < deadline && waitIterations < 20) {
+          waitIterations++;
           if (pendingIdentityParses.size > 0) {
             const sliceMs = Math.max(20, Math.min(100, deadline - Date.now()));
             await Promise.race([
@@ -3648,8 +3655,12 @@ export class CommentSaver {
       const hasReceivedClassPayload =
         receivedAnyClassPayloadResponse || capturedIdentity.receivedAnyClassPayloadResponse;
 
-      // [L09 v3.9.40] Strict-roster (O4): fail closed BEFORE Save when GetClassById omitted
-      // `students` (`no-roster`) or returned `students: null` / non-array (`null-roster`).
+      // [L09 v3.9.40 + P2.3 v3.9.41] Strict-roster (O4): fail closed BEFORE Save on BOTH
+      // API-fallback AND direct Playwright (`MINDX_LMS_API_WRITE=false` / `forcePlaywright: true`)
+      // with ZERO exemptions when GetClassById omitted/invalidated `students` (`no-roster` /
+      // `null-roster`) OR when no FRESH live GetClassById payload with a valid `students` array
+      // arrived during THIS run (`receivedFreshRosterThisRun`), never reusing a stale prior-run
+      // roster cached on the singleton Playwright Page (`no-payload`).
       if (hasReceivedClassPayload && !Array.isArray(livePayload?.students)) {
         return {
           ok: false,
@@ -3658,23 +3669,14 @@ export class CommentSaver {
         };
       }
 
-      // [L09 v3.9.40 + Round 2 P1 #2] Strict-roster (O4): after falling back from Node LMS API
-      // to Playwright, require a FRESH live GetClassById payload with a valid `students` array
-      // received during THIS run (`receivedFreshRosterThisRun`), never reusing a stale prior-run
-      // roster cached on the singleton Playwright Page (`no-payload`).
-      if (
-        fellBackFromLmsApiWrite &&
-        (!receivedFreshRosterThisRun || !livePayload || !Array.isArray(livePayload.students))
-      ) {
+      if (!receivedFreshRosterThisRun || !livePayload || !Array.isArray(livePayload.students)) {
         return {
           ok: false,
           demoteToDraft: true,
-          reason: `[Active Guard] Không nhận được danh sách lớp (GetClassById) trên trình duyệt sau khi chuyển nhánh dự phòng. Đã chặn lưu nhận xét Buổi #${params.slotNum} và hạ về DRAFT để kiểm tra lại.`,
+          reason: `[Active Guard] Không nhận được danh sách lớp (GetClassById) tươi hợp lệ trên trình duyệt${
+            fellBackFromLmsApiWrite ? " sau khi chuyển nhánh dự phòng" : ""
+          }. Đã chặn lưu nhận xét Buổi #${params.slotNum} và hạ về DRAFT để kiểm tra lại.`,
         };
-      }
-
-      if (!livePayload || !Array.isArray(livePayload.students)) {
-        return { ok: true };
       }
       const { resolvedLmsId, mismatchReason } = resolveTargetLmsStudentIdForLiveGuard(
         params.targetStudentId,
@@ -5076,39 +5078,58 @@ export class CommentSaver {
         let saveMutationDispatched = false;
 
         try {
-          // [v3.9.39 Audit Item 08 + v3.9.40 L09/L10] Await captured GetClassById parses (with bounded
-          // wait after API fallback) and enforce strict live LMS roster (O4) & live Checkpoint LT/TH
+          // [v3.9.39 Audit Item 08 + v3.9.40 L09/L10 + v3.9.41 P2.3] Await captured GetClassById
+          // parses (bounded 400ms wait whenever fresh roster has not yet arrived on BOTH API-fallback
+          // and direct Playwright) and enforce strict live LMS roster (O4) & live Checkpoint LT/TH
           // payload guards (J07/K08) BEFORE opening or mutating the student's modal.
-          await flushPendingIdentityParses(fellBackFromLmsApiWrite ? 400 : 0);
+          await flushPendingIdentityParses(400);
           const preModalLiveRosterGuard = verifyLivePlaywrightRosterGuard({
             targetStudentId: record.studentId,
             targetStudentName: studentName,
             studentRow: student,
             slotNum: slotNumber,
           });
+          const preModalCommentText = approvedText.replace(
+            /^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i,
+            ""
+          );
           if (!preModalLiveRosterGuard.ok) {
-            const latestBeforeDemote = getLatestFeedbackRecord(record.studentId);
+            let combinedReason = preModalLiveRosterGuard.reason;
+            let shouldDemote = preModalLiveRosterGuard.demoteToDraft;
             if (
-              preModalLiveRosterGuard.demoteToDraft &&
-              latestBeforeDemote &&
-              latestBeforeDemote.status !== "DRAFT"
+              capturedIdentity.stickyNullSlotsLatched ||
+              capturedIdentity.stickyNullAttendanceSlots.has(slotNumber) ||
+              capturedIdentity.stickyCheckpointDriftBySlotAndStudent.size > 0
             ) {
+              const latchedCpGuard = await verifyLivePlaywrightCheckpointScoresGuard({
+                targetStudentId: record.studentId,
+                targetStudentName: studentName,
+                studentRow: student,
+                slotNum: slotNumber,
+                commentTextVal: preModalCommentText,
+                desiredCpDataVal: desiredCpData,
+                isCheckpointHint: false,
+                includeDom: false,
+              });
+              if (!latchedCpGuard.ok) {
+                combinedReason = `${preModalLiveRosterGuard.reason} | ${latchedCpGuard.reason}`;
+                shouldDemote = shouldDemote || latchedCpGuard.demoteToDraft;
+              }
+            }
+            const latestBeforeDemote = getLatestFeedbackRecord(record.studentId);
+            if (shouldDemote && latestBeforeDemote && latestBeforeDemote.status !== "DRAFT") {
               sessionFeedbackRepo.updateStatus(
                 classId,
                 sessionId,
                 record.studentId,
                 "DRAFT",
                 null,
-                preModalLiveRosterGuard.reason,
+                combinedReason,
                 approvedHash
               );
             }
-            throw new Error(preModalLiveRosterGuard.reason);
+            throw new Error(combinedReason);
           }
-          const preModalCommentText = approvedText.replace(
-            /^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i,
-            ""
-          );
           const preModalLiveCpGuard = await verifyLivePlaywrightCheckpointScoresGuard({
             targetStudentId: record.studentId,
             targetStudentName: studentName,

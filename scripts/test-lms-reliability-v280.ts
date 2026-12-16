@@ -124,13 +124,48 @@ async function runReliabilityTestsV280() {
         });
         return;
       }
+      const rawPostData = route.request().postData() || "";
+      let parsedReqBody: any = {};
+      try {
+        parsedReqBody = JSON.parse(rawPostData);
+      } catch {}
+      if (String(parsedReqBody?.operationName || "") === "GetClassById") {
+        const reqClassCode = String(parsedReqBody?.variables?.classCode || testClassId);
+        const roster = studentRepo.findByClass(reqClassCode, false);
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          headers: { "Access-Control-Allow-Origin": "*" },
+          body: JSON.stringify({
+            data: {
+              classesById: {
+                name: reqClassCode,
+                students: roster.map((st) => ({
+                  activeInClass: Number(st.isActive ?? 1) !== 0,
+                  student: { id: st.studentId, fullName: st.fullName },
+                })),
+                slots: [
+                  {
+                    index: 0,
+                    studentAttendance: roster.map((st) => ({
+                      status: "ATTENDED",
+                      student: { id: st.studentId, fullName: st.fullName },
+                    })),
+                  },
+                ],
+              },
+            },
+          }),
+        });
+        return;
+      }
       graphqlRequests++;
       if (graphqlMode === "abort-all" || (graphqlMode === "abort-first" && graphqlRequests === 1)) {
         await route.abort("failed");
         return;
       }
       confirmedApiResponses++;
-      const postData = route.request().postData() || "";
+      const postData = rawPostData;
       if (postData.includes("UpdateStudentWork") || postData.includes("CreateStudentWork")) {
         let parsedVars: any = {};
         try {
@@ -665,7 +700,18 @@ async function runReliabilityTestsV280() {
 
     bm.getPage = async () => page;
     authService.ensureAuthenticated = async () => {};
-    LmsHelpers.openClassDrawer = async () => {};
+    LmsHelpers.openClassDrawer = async (_p: any, clsCode: string) => {
+      await page.evaluate(async (code) => {
+        await fetch("https://lms-api.mindx.edu.vn/graphql", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            operationName: "GetClassById",
+            variables: { classCode: code },
+          }),
+        });
+      }, clsCode);
+    };
     LmsHelpers.switchDrawerTab = async () => {};
 
     const saveRes = await CommentSaver.saveComments({

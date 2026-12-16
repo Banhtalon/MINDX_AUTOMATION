@@ -1265,7 +1265,7 @@ async function main() {
               liveRoster.push({ ...liveRoster[1] });
             }
             const returnedSlotId =
-              batchMode === "other-slot" && getClassCtxCalls > 1
+              batchMode === "other-slot" && createCalls >= 1
                 ? "6c3940000000000000000099"
                 : activeSlotIdOverride;
             res.end(
@@ -1476,9 +1476,13 @@ async function main() {
         assert.equal(okBatch.createCalls, 2);
         assert.equal(okBatch.json.uploadResult?.verifiedCount, 2);
         assert.equal(okBatch.json.uploadResult?.failedCount, 0);
-        assert.equal(okBatch.getClassCtxCalls, 3, "2-student batch: 1 initial + 1 pre-upload + 1 final pre-write");
+        assert.equal(
+          okBatch.getClassCtxCalls,
+          4,
+          "2-student batch (v3.9.41 P1.3): 1 initial + 1 pre-write A + 1 pre-upload B + 1 final pre-write B"
+        );
 
-        // 2b) Fast pre-upload blocks: 0 wasted uploads for student 2, getClassCtxCalls === 2
+        // 2b) Fast pre-upload blocks: 0 wasted uploads for student 2, getClassCtxCalls === 3 (incl. student 0 pre-write)
         for (const fastMode of [
           "deactivate-other",
           "remove-other",
@@ -1489,7 +1493,11 @@ async function main() {
           assert.equal(out.json.success, false, `L11 ${fastMode}: top-level success must be false`);
           assert.equal(out.createCalls, 1, `L11 ${fastMode}: MUST write only student 1`);
           assert.equal(out.uploadFileCalls, 1, `L11 ${fastMode}: MUST skip student 2 media upload`);
-          assert.equal(out.getClassCtxCalls, 2, `L11 ${fastMode}: MUST fail fast at pre-upload check`);
+          assert.equal(
+            out.getClassCtxCalls,
+            3,
+            `L11 ${fastMode}: MUST fail fast at student 2 pre-upload check (1 initial + 1 pre-write A + 1 pre-upload B)`
+          );
           assert.equal(out.json.uploadResult?.verifiedCount, 1);
           assert.equal(out.json.uploadResult?.failedCount, 1);
           assert.deepEqual(out.writtenStudentIds, [stu1Lms]);
@@ -1502,7 +1510,11 @@ async function main() {
           assert.equal(out.createCalls, 1, `L11 ${duringMode}: MUST block CreateStudentWork for student 2`);
           assert.equal(out.json.uploadResult?.verifiedCount, 1);
           assert.equal(out.json.uploadResult?.failedCount, 1);
-          assert.equal(out.getClassCtxCalls, 3, `L11 ${duringMode}: MUST run final pre-write GetClassWriteContext`);
+          assert.equal(
+            out.getClassCtxCalls,
+            4,
+            `L11 ${duringMode}: MUST run final pre-write GetClassWriteContext (1 initial + 1 pre-write A + 1 pre-upload B + 1 pre-write B)`
+          );
           assert.deepEqual(out.writtenStudentIds, [stu1Lms]);
           assert.ok(
             out.events.some((e) => e.startsWith("inactive")),

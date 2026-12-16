@@ -722,20 +722,25 @@ export const LMS_FIND_TEACHER_SCHEDULE_QUERY = `
 `;
 
 export const LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY = `
-  query FindStudentLettersByClass($classId: String!) {
+  query FindStudentLettersByClass($classId: String!, $pageIndex: Int = 0, $itemsPerPage: Int = 100) {
     findStudentLettersPagination(
-      payload: { classId_equals: $classId, pageIndex: 0, itemsPerPage: 100 }
+      payload: { classId_equals: $classId, pageIndex: $pageIndex, itemsPerPage: $itemsPerPage }
     ) {
       data {
         id
+        classId
         studentId
         status
         content
         approvedContent
+        sourceContent
         macros {
           key
           value
         }
+      }
+      pagination {
+        total
       }
     }
   }

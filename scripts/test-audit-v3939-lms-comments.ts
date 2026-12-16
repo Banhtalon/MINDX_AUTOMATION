@@ -1158,7 +1158,8 @@ async function main() {
           assert.equal(createCalls, 1, `Item 10 ${mode}: MUST create only student 1 (0 writes for student 2)`);
           assert.equal(json.uploadResult?.verifiedCount, 1);
           assert.equal(json.uploadResult?.failedCount, 1);
-          assert.equal(getClassCtxCalls, 2, `Item 10 ${mode}: MUST refresh GetClassWriteContext before student 2`);
+          // [v3.9.41 P1.3] 2-student batch runs 1 initial + 1 pre-write student 0 + 1 pre-upload student 1 = 3 calls
+          assert.equal(getClassCtxCalls, 3, `Item 10 ${mode}: MUST refresh GetClassWriteContext before student 1 write & before student 2`);
           const failedItem = json.uploadResult?.results?.find((r: any) => r.status === "FAILED");
           assert.ok(failedItem, `Item 10 ${mode}: must have 1 FAILED item`);
           assert.match(String(failedItem.errorMessage || ""), /Active Guard/i);

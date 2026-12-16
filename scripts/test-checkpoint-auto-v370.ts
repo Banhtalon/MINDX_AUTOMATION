@@ -1075,11 +1075,21 @@ async function main() {
         return rowLoc;
       };
 
+      const mockResponseListeners: Array<(res: any) => void> = [];
       const mockPage: any = {
         locator: (sel: string) => makePageLoc(sel),
         keyboard: { press: async () => {}, insertText: async () => {} },
         waitForTimeout: async () => {},
         screenshot: async () => {},
+        on: (ev: string, cb: (res: any) => void) => {
+          if (ev === "response") mockResponseListeners.push(cb);
+        },
+        off: (ev: string, cb: (res: any) => void) => {
+          if (ev === "response") {
+            const idx = mockResponseListeners.indexOf(cb);
+            if (idx >= 0) mockResponseListeners.splice(idx, 1);
+          }
+        },
       };
 
       const sandbox: any = {
@@ -1105,7 +1115,41 @@ async function main() {
         BrowserManager: { getInstance: () => ({ getPage: async () => mockPage }) },
         authService: { ensureAuthenticated: async () => {} },
         LmsHelpers: {
-          openClassDrawer: async () => {},
+          openClassDrawer: async () => {
+            const mockRes = {
+              url: () => "https://lms-api.mindx.edu.vn/graphql",
+              status: () => 200,
+              request: () => ({
+                method: () => "POST",
+                postData: () => JSON.stringify({ operationName: "GetClassById", variables: {} }),
+              }),
+              json: async () => ({
+                data: {
+                  classesById: {
+                    name: "VT-CSA04-HB",
+                    students: [
+                      { activeInClass: true, student: { id: "ST_QA", fullName: "Nguyễn Quang Anh" } },
+                    ],
+                    slots: [
+                      {
+                        index: 4,
+                        studentAttendance: [
+                          {
+                            status: "ATTENDED",
+                            student: { id: "ST_QA", fullName: "Nguyễn Quang Anh" },
+                            commentByAreas: [
+                              { type: "CHECKPOINT", checkpoint: { checkpointScore: 4.5, practiceScore: 5.0 } },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            };
+            for (const listener of [...mockResponseListeners]) listener(mockRes);
+          },
           switchDrawerTab: async () => {},
           ensureCleanDialogAndToast: async () => {},
           ensureCommentsSlotReady: async () => {},
@@ -2041,6 +2085,22 @@ async function main() {
         };
         return rowLoc;
       };
+      const f02ResponseListeners: Array<(res: any) => void> = [];
+      const f02MockPage: any = {
+        locator: (s: string) => makeF02PageLoc(s),
+        keyboard: { press: async () => {}, insertText: async () => {} },
+        waitForTimeout: async () => {},
+        screenshot: async () => {},
+        on: (ev: string, cb: (res: any) => void) => {
+          if (ev === "response") f02ResponseListeners.push(cb);
+        },
+        off: (ev: string, cb: (res: any) => void) => {
+          if (ev === "response") {
+            const idx = f02ResponseListeners.indexOf(cb);
+            if (idx >= 0) f02ResponseListeners.splice(idx, 1);
+          }
+        },
+      };
       const f02Sandbox: any = {
         module: { exports: {} },
         exports: {},
@@ -2049,17 +2109,46 @@ async function main() {
         console, Promise, Set, Map, RegExp, Math, JSON, Date, Error, Array, Object, String, Number, Boolean, parseInt,
         BrowserManager: {
           getInstance: () => ({
-            getPage: async () => ({
-              locator: (s: string) => makeF02PageLoc(s),
-              keyboard: { press: async () => {}, insertText: async () => {} },
-              waitForTimeout: async () => {},
-              screenshot: async () => {},
-            }),
+            getPage: async () => f02MockPage,
           }),
         },
         authService: { ensureAuthenticated: async () => {} },
         LmsHelpers: {
-          openClassDrawer: async () => {},
+          openClassDrawer: async () => {
+            const mockRes = {
+              url: () => "https://lms-api.mindx.edu.vn/graphql",
+              status: () => 200,
+              request: () => ({
+                method: () => "POST",
+                postData: () => JSON.stringify({ operationName: "GetClassById", variables: {} }),
+              }),
+              json: async () => ({
+                data: {
+                  classesById: {
+                    name: "VT-CSA04-HB",
+                    students: [
+                      { activeInClass: true, student: { id: "ST_QA", fullName: "Nguyễn Quang Anh" } },
+                    ],
+                    slots: [
+                      {
+                        index: 4,
+                        studentAttendance: [
+                          {
+                            status: "ATTENDED",
+                            student: { id: "ST_QA", fullName: "Nguyễn Quang Anh" },
+                            commentByAreas: [
+                              { type: "CHECKPOINT", checkpoint: { checkpointScore: 4.5, practiceScore: 5.0 } },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            };
+            for (const listener of [...f02ResponseListeners]) listener(mockRes);
+          },
           switchDrawerTab: async () => {},
           ensureCleanDialogAndToast: async () => {},
           ensureCommentsSlotReady: async () => {},

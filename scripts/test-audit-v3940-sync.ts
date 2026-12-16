@@ -394,6 +394,7 @@ async function main() {
     }
 
     // L08 extra: fresh LMS sync MUST NOT invent boilerplate strings for missing suggestions/future
+    // and MUST NOT stamp a single legacy CONTENT area as VERIFIED (v3.9.41 P1.1 stricter guard)
     {
       const clsFresh = "VT-C4K-V3940-L08-NOBOILER";
       const aOneArea: any = att(ID_A, "Nguyễn An", "ONLY PART 1");
@@ -401,7 +402,12 @@ async function main() {
       store(clsFresh, [row(ID_A, "Nguyễn An")], [aOneArea], undefined, true, 14);
       const sid = getRoster(clsFresh)[0].studentId;
       const ev = session14EvalRepo.findOne(clsFresh, sid)!;
-      assert.equal(ev.status, "VERIFIED");
+      assert.equal(
+        ev.status,
+        "DRAFT",
+        "L08/P1.1: single CONTENT area without full 3-part letter must stay DRAFT, not VERIFIED"
+      );
+      assert.equal(ev.verifiedAt, null, "L08/P1.1: incomplete 1-part S14 letter must NOT have verifiedAt");
       assert.equal(ev.learnedFromMindx, "ONLY PART 1");
       assert.equal(ev.suggestionsFromMindx, "", "L08: must NOT fabricate boilerplate suggestionsFromMindx");
       assert.equal(ev.futureDirection, "", "L08: must NOT fabricate boilerplate futureDirection");

@@ -3110,35 +3110,315 @@ export class LmsHttpClient {
   }
 
   /**
-   * Fetches all Session 14 student letters (`findStudentLettersPagination`) for a class.
-   * Silently returns `{ letters: [] }` if schema/permission rejects so legacy flows never break.
+   * Fetches all Session 14 student letters (`findStudentLettersPagination`) for a class with
+   * full pagination, deduplication, GraphQL schema fallback, and strict completeness classification
+   * (`COMPLETE` | `INCOMPLETE` | `ERROR`).
    */
   public async findStudentLettersByClass(
     role: LmsAuthRole,
     lmsClassId: string,
-    options?: { timeoutMs?: number }
-  ): Promise<{ letters: any[]; error?: string }> {
+    options?: { timeoutMs?: number; itemsPerPage?: number; maxPages?: number }
+  ): Promise<{
+    letters: any[];
+    status: "COMPLETE" | "INCOMPLETE" | "ERROR";
+    complete: boolean;
+    total?: number;
+    error?: string;
+  }> {
     const cleanId = String(lmsClassId || "").trim();
-    if (!cleanId) return { letters: [] };
+    if (!cleanId) {
+      return {
+        letters: [],
+        status: "ERROR",
+        complete: false,
+        error: "Thiếu mã lớp LMS (lmsClassId) khi tải danh sách Thư từ MindX.",
+      };
+    }
+
+    const itemsPerPage = Math.max(
+      1,
+      Math.min(200, Math.floor(Number(options?.itemsPerPage) || 100))
+    );
+    const maxPages = Math.max(
+      1,
+      Math.min(50, Math.floor(Number(options?.maxPages) || 20))
+    );
+
+    const queryVariants = [
+      LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY,
+      `
+        query FindStudentLettersByClass($classId: String!, $pageIndex: Int = 0, $itemsPerPage: Int = 100) {
+          findStudentLettersPagination(
+            payload: { classId_equals: $classId, pageIndex: $pageIndex, itemsPerPage: $itemsPerPage }
+          ) {
+            data {
+              id
+              classId
+              studentId
+              status
+              content
+              approvedContent
+              sourceContent
+              macros {
+                key
+                value
+              }
+            }
+            total
+          }
+        }
+      `,
+      `
+        query FindStudentLettersByClass($classId: String!, $pageIndex: Int = 0, $itemsPerPage: Int = 100) {
+          findStudentLettersPagination(
+            payload: { classId_equals: $classId, pageIndex: $pageIndex, itemsPerPage: $itemsPerPage }
+          ) {
+            data {
+              id
+              classId
+              studentId
+              status
+              content
+              approvedContent
+              sourceContent
+              macros {
+                key
+                value
+              }
+            }
+          }
+        }
+      `,
+      `
+        query FindStudentLettersByClass($classId: String!, $pageIndex: Int = 0, $itemsPerPage: Int = 100) {
+          findStudentLettersPagination(
+            payload: { classId_equals: $classId, pageIndex: $pageIndex, itemsPerPage: $itemsPerPage }
+          ) {
+            data {
+              id
+              studentId
+              status
+              content
+              approvedContent
+              macros {
+                key
+                value
+              }
+            }
+          }
+        }
+      `,
+    ];
+
+    const isGraphqlSchemaFieldError = (errors?: any[]): boolean => {
+      if (!Array.isArray(errors) || errors.length === 0) return false;
+      const combined = errors.map((e) => String(e?.message || "")).join(" | ");
+      return /cannot query field|unknown field|unknown argument|did you mean|field .* doesn'?t exist|not defined by type|graphql_validation_failed/i.test(
+        combined
+      );
+    };
+
+    const extractLettersTotal = (conn: any): number | null => {
+      for (const raw of [
+        conn?.total,
+        conn?.pagination?.total,
+        conn?.totalCount,
+        conn?.count,
+      ]) {
+        if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") {
+          continue;
+        }
+        const n = Number(raw);
+        if (Number.isInteger(n) && n >= 0) return n;
+      }
+      return null;
+    };
+
+    const makeLetterDedupeKey = (letter: any): string => {
+      const id = String(letter?.id || letter?._id || "").trim();
+      if (id) return `id:${id}`;
+      const cid = String(letter?.classId || "").trim();
+      const sid = String(letter?.studentId || "").trim();
+      const st = String(letter?.status || "").trim();
+      const content = String(letter?.content || "").slice(0, 120);
+      const approved = String(letter?.approvedContent || "").slice(0, 120);
+      const macrosSig = Array.isArray(letter?.macros)
+        ? letter.macros
+            .map((m: any) => `${String(m?.key || "")}=${String(m?.value || "").slice(0, 40)}`)
+            .join(";")
+        : "";
+      return `fb:${cid}|${sid}|${st}|${content}|${approved}|${macrosSig}`;
+    };
+
+    const collected: any[] = [];
+    const seenKeys = new Set<string>();
+    let knownTotal: number | null = null;
+    let activeVariantIdx = 0;
+
     try {
-      const res = await this.gql<any>({
-        role,
-        query: LMS_FIND_STUDENT_LETTERS_BY_CLASS_QUERY,
-        variables: { classId: cleanId },
-        operationName: "FindStudentLettersByClass",
-        timeoutMs: options?.timeoutMs,
-      });
-      if (Array.isArray(res.errors) && res.errors.length > 0) {
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+        let res = await this.gql<any>({
+          role,
+          query: queryVariants[activeVariantIdx],
+          variables: {
+            classId: cleanId,
+            pageIndex,
+            itemsPerPage,
+          },
+          operationName: "FindStudentLettersByClass",
+          timeoutMs: options?.timeoutMs,
+        });
+
+        // On page 0, gracefully fall back across optional schema fields (`pagination.total`, `total`, `classId`, `sourceContent`)
+        // ONLY when the server returns a GraphQL schema validation error.
+        while (
+          pageIndex === 0 &&
+          activeVariantIdx + 1 < queryVariants.length &&
+          Array.isArray(res.errors) &&
+          res.errors.length > 0 &&
+          isGraphqlSchemaFieldError(res.errors)
+        ) {
+          activeVariantIdx++;
+          res = await this.gql<any>({
+            role,
+            query: queryVariants[activeVariantIdx],
+            variables: {
+              classId: cleanId,
+              pageIndex,
+              itemsPerPage,
+            },
+            operationName: "FindStudentLettersByClass",
+            timeoutMs: options?.timeoutMs,
+          });
+        }
+
+        if (Array.isArray(res.errors) && res.errors.length > 0) {
+          return {
+            letters: collected,
+            status: "ERROR",
+            complete: false,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+            error: String(
+              res.errors[0]?.message || "GraphQL findStudentLettersPagination error"
+            ),
+          };
+        }
+
+        if (typeof res.status === "number" && (res.status < 200 || res.status >= 300)) {
+          return {
+            letters: collected,
+            status: "ERROR",
+            complete: false,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+            error: `HTTP ${res.status} khi tải danh sách Thư từ MindX (findStudentLettersPagination).`,
+          };
+        }
+
+        const conn = res.data?.findStudentLettersPagination;
+        const pageList = conn?.data;
+        if (!conn || typeof conn !== "object" || !Array.isArray(pageList)) {
+          return {
+            letters: collected,
+            status: "ERROR",
+            complete: false,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+            error:
+              "Phản hồi danh sách Thư từ MindX (findStudentLettersPagination.data) từ LMS không hợp lệ.",
+          };
+        }
+
+        const pageTotal = extractLettersTotal(conn);
+        if (pageTotal !== null) {
+          knownTotal = knownTotal === null ? pageTotal : Math.max(knownTotal, pageTotal);
+        }
+
+        let addedOnThisPage = 0;
+        for (const item of pageList) {
+          if (!item || typeof item !== "object") continue;
+          const key = makeLetterDedupeKey(item);
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            collected.push(item);
+            addedOnThisPage++;
+          }
+        }
+
+        if (knownTotal !== null && collected.length >= knownTotal) {
+          return {
+            letters: collected,
+            status: "COMPLETE",
+            complete: true,
+            total: knownTotal,
+          };
+        }
+
+        if (pageList.length === 0) {
+          if (knownTotal !== null && collected.length < knownTotal) {
+            return {
+              letters: collected,
+              status: "INCOMPLETE",
+              complete: false,
+              total: knownTotal,
+              error: `Danh sách Thư từ MindX chưa đủ (${collected.length}/${knownTotal}) — trang ${pageIndex} trả rỗng sớm.`,
+            };
+          }
+          return {
+            letters: collected,
+            status: "COMPLETE",
+            complete: true,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+          };
+        }
+
+        if (pageIndex > 0 && addedOnThisPage === 0) {
+          return {
+            letters: collected,
+            status: "INCOMPLETE",
+            complete: false,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+            error: `Phân trang findStudentLettersPagination bị lặp dữ liệu tại trang ${pageIndex} (thu được ${collected.length}${knownTotal !== null ? `/${knownTotal}` : ""} thư).`,
+          };
+        }
+
+        if (pageList.length < itemsPerPage) {
+          if (knownTotal !== null && collected.length < knownTotal) {
+            // Server returned a smaller page cap than requested `itemsPerPage` while `total` indicates more pages.
+            continue;
+          }
+          return {
+            letters: collected,
+            status: "COMPLETE",
+            complete: true,
+            ...(knownTotal !== null ? { total: knownTotal } : {}),
+          };
+        }
+      }
+
+      if (knownTotal !== null && collected.length >= knownTotal) {
         return {
-          letters: [],
-          error: String(res.errors[0]?.message || "GraphQL findStudentLettersPagination error"),
+          letters: collected,
+          status: "COMPLETE",
+          complete: true,
+          total: knownTotal,
         };
       }
-      const list = res.data?.findStudentLettersPagination?.data;
-      return { letters: Array.isArray(list) ? list : [] };
+
+      return {
+        letters: collected,
+        status: "INCOMPLETE",
+        complete: false,
+        ...(knownTotal !== null ? { total: knownTotal } : {}),
+        error: `Phân trang findStudentLettersPagination chạm giới hạn ${maxPages} trang (thu được ${collected.length}${knownTotal !== null ? `/${knownTotal}` : ""} thư, chưa xác nhận đủ toàn lớp).`,
+      };
     } catch (err) {
       if (isQueueStoppedError(err)) throw err;
-      return { letters: [] };
+      return {
+        letters: collected,
+        status: "ERROR",
+        complete: false,
+        ...(knownTotal !== null ? { total: knownTotal } : {}),
+        error: err instanceof Error ? err.message : String(err || "Unknown error"),
+      };
     }
   }
 }

@@ -172,6 +172,7 @@ async function runCheckpointSimulation(opts: CheckpointSimOptions) {
     return obj;
   };
 
+  const responseListeners: Array<(res: any) => void> = [];
   const pageMock = {
     locator: (sel: string) => makeLoc(sel),
     waitForTimeout: async () => {},
@@ -180,6 +181,15 @@ async function runCheckpointSimulation(opts: CheckpointSimOptions) {
       insertText: async () => {},
     },
     screenshot: async () => {},
+    on: (ev: string, cb: (res: any) => void) => {
+      if (ev === "response") responseListeners.push(cb);
+    },
+    off: (ev: string, cb: (res: any) => void) => {
+      if (ev === "response") {
+        const idx = responseListeners.indexOf(cb);
+        if (idx >= 0) responseListeners.splice(idx, 1);
+      }
+    },
   };
 
   const sandbox: any = {
@@ -209,7 +219,38 @@ async function runCheckpointSimulation(opts: CheckpointSimOptions) {
       ensureAuthenticated: async () => {},
     },
     LmsHelpers: {
-      openClassDrawer: async () => {},
+      openClassDrawer: async () => {
+        const mockRes = {
+          url: () => "https://lms-api.mindx.edu.vn/graphql",
+          status: () => 200,
+          request: () => ({
+            method: () => "POST",
+            postData: () => JSON.stringify({ operationName: "GetClassById", variables: {} }),
+          }),
+          json: async () => ({
+            data: {
+              classesById: {
+                name: "VT-C4K-PTA12",
+                students: [
+                  { activeInClass: true, student: { id: "ST_PHUC_KIEN", fullName: "Nguyễn Phúc Kiên" } },
+                ],
+                slots: [
+                  {
+                    index: 4,
+                    studentAttendance: [
+                      {
+                        status: "ATTENDED",
+                        student: { id: "ST_PHUC_KIEN", fullName: "Nguyễn Phúc Kiên" },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        };
+        for (const listener of [...responseListeners]) listener(mockRes);
+      },
       switchDrawerTab: async () => {},
       ensureCleanDialogAndToast: async () => {},
       ensureCommentsSlotReady: async () => {},
