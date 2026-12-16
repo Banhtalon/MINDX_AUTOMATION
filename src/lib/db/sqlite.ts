@@ -729,7 +729,15 @@ export const studentRepo = {
     );
 
     if (existing && /^STU_/i.test(cleanStudentId) && !sameImmutableLmsId) {
-      const norm = (s: string) => sharedStripDiacritics(String(s || "")).replace(/\s+/g, " ").trim();
+      // [v3.9.39 Item 07d] Preserve Vietnamese diacritics when comparing names without a matching
+      // immutable LMS ID so distinct names sharing an ASCII slug (e.g. "Nguyễn Hòa" vs "Nguyễn Hoa")
+      // cannot silently overwrite each other.
+      const norm = (s: string) =>
+        String(s || "")
+          .normalize("NFC")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLocaleLowerCase("vi-VN");
       if (norm(existing.fullName) !== norm(record.fullName)) {
         throw new Error(
           `[studentRepo] Chặn gán lại mã định danh tạm thời '${record.studentId}' của học viên '${existing.fullName}' sang học viên khác ('${record.fullName}') trong lớp ${record.classId}.`

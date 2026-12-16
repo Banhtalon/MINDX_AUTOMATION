@@ -108,7 +108,25 @@ export async function POST(req: Request) {
       );
     }
 
-    const uploadMode = body?.uploadMode === "tree" ? "tree" : "zip_bundle";
+    // v3.9.39 Owner policy (Item 03): Disable `uploadMode="tree"` completely BEFORE creating
+    // any job or invoking `SpckDriveUploader`. Only `undefined`, `""`, or `"zip_bundle"` are allowed.
+    const rawUploadMode = (body as Record<string, unknown>).uploadMode;
+    if (
+      rawUploadMode !== undefined &&
+      rawUploadMode !== "" &&
+      rawUploadMode !== "zip_bundle"
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Chế độ tải thư mục rời (uploadMode='tree') đã bị vô hiệu hóa để bảo vệ dữ liệu học viên và tách đúng từng buổi trên Google Drive. Vui lòng sử dụng chế độ gói ZIP chuẩn (zip_bundle).",
+        },
+        { status: 400 }
+      );
+    }
+
+    const uploadMode = "zip_bundle" as const;
     const syncActiveSession =
       body?.syncActiveSession !== undefined
         ? body.syncActiveSession === true
@@ -141,6 +159,7 @@ export async function POST(req: Request) {
       message.includes("được miễn") ||
       message.includes("Thiếu mã lớp") ||
       message.includes("không hợp lệ") ||
+      message.includes("vô hiệu hóa") ||
       message.includes("chưa khớp với thư mục khóa học") ||
       message.includes("Wrong Class Drive Folder") ||
       message.includes("thuộc hoặc chứa mã lớp khác") ||

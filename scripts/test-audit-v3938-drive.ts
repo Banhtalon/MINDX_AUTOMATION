@@ -252,9 +252,10 @@ async function main(): Promise<void> {
       fileId: string;
       fileName: string;
       localFolderPath: string;
+      version?: 1 | 2;
     }) => {
       const receipt = {
-        version: 1,
+        version: params.version ?? 1,
         classId: params.cid,
         studentId: "A",
         sessionNumber: params.sessionNumber,
@@ -662,9 +663,9 @@ async function main(): Promise<void> {
     console.log("  -> PASS [2] 14->12->14 & 12->14->12 sequences.");
 
     // =========================================================================
-    // [3] Tree upload mode with subdirectory reliably persists targetDriveFolderId receipt IDs
+    // [3] v3.9.39 Owner policy (Item 03): `uploadMode="tree"` strictly rejected (0 browser/Drive/DB mutations)
     // =========================================================================
-    console.log("\n[3] Kiểm tra chế độ uploadMode='tree' có thư mục con vẫn ghi biên nhận uploadedFileIds đúng thư mục đích...");
+    console.log("\n[3] Kiểm tra chế độ uploadMode='tree' bị từ chối tuyệt đối (HTTP 400 + chặn trực tiếp, 0 trình duyệt/Drive/DB)...");
     {
       const cid = "VT-C4K-JSA84";
       const { b14 } = seedStudent(cid);
@@ -673,43 +674,50 @@ async function main(): Promise<void> {
       fs.writeFileSync(path.join(subDir, "sprite.txt"), "sprite-data\n", "utf8");
 
       const PARENT = "ParentTree12345678901";
-      const STU = "StuTree12345678901234";
-      const entries: Record<string, MockDriveEntry[]> = {
-        [PARENT]: [{ id: STU, name: "Nguyen An", kind: "folder" }],
-        [STU]: [],
+      let browserTouches = 0;
+      BrowserManager.prototype.getPage = async () => {
+        browserTouches += 1;
+        throw new Error("Browser must NOT be opened for disabled uploadMode='tree'");
       };
-      const mock = await createDriveMock({
-        supportsNewFolder: true,
-        titles: { [PARENT]: cid, [STU]: "Nguyen An" },
-        entries,
-      });
 
-      const treeRes = await SpckDriveUploader.uploadClassSpckToGoogleDrive({
-        classId: cid,
-        sessionNumber: 14,
-        driveFolderUrl: DRIVE_URL_PREFIX + PARENT,
-        studentIds: ["A"],
-        syncActiveSession: true,
-        uploadMode: "tree",
-      });
-      assert.equal(treeRes.successCount, 1);
-      const treeMeta = parseSpckSessionDriveUploadMeta(
-        spckSessionRepo.findOne(cid, "A", 14)?.driveUploadMetaJson
+      const httpRes = await uploadDrivePost(
+        makeReq("http://127.0.0.1:3000/api/spck/upload-drive", {
+          classId: cid,
+          sessionNumber: 14,
+          driveFolderUrl: DRIVE_URL_PREFIX + PARENT,
+          studentIds: ["A"],
+          syncActiveSession: true,
+          uploadMode: "tree",
+        })
       );
-      assert.ok(treeMeta, "tree mode receipt must be persisted");
-      assert.equal(treeMeta.uploadMode, "tree");
-      assert.equal(treeMeta.targetDriveFolderId, STU);
-      const rootMainFile = entries[STU].find((e) => e.name === "A-B14.py");
-      assert.ok(rootMainFile, "A-B14.py must exist in STU root");
-      assert.deepEqual(
-        treeMeta.uploadedFileIds,
-        [rootMainFile.id],
-        "tree mode receipt must capture root targetDriveFolderId file IDs even after uploading assets/"
+      assert.equal(httpRes.status, 400, "API route must reject uploadMode='tree' with HTTP 400");
+      const httpJson = await httpRes.json();
+      assert.equal(httpJson.success, false);
+      assert.match(String(httpJson.error || ""), /vô hiệu hóa|zip_bundle/i);
+
+      await assert.rejects(
+        () =>
+          SpckDriveUploader.uploadClassSpckToGoogleDrive({
+            classId: cid,
+            sessionNumber: 14,
+            driveFolderUrl: DRIVE_URL_PREFIX + PARENT,
+            studentIds: ["A"],
+            syncActiveSession: true,
+            uploadMode: "tree",
+          }),
+        /vô hiệu hóa|zip_bundle/i,
+        "Direct SpckDriveUploader.uploadClassSpckToGoogleDrive must fail closed on uploadMode='tree'"
       );
 
-      await mock.ctx.close();
+      assert.equal(browserTouches, 0, "0 browser opens on disabled uploadMode='tree'");
+      assert.equal(
+        parseSpckSessionDriveUploadMeta(spckSessionRepo.findOne(cid, "A", 14)?.driveUploadMetaJson),
+        null,
+        "0 receipt written on disabled uploadMode='tree'"
+      );
+      assert.equal(spckSessionRepo.findOne(cid, "A", 14)?.relatedLinksJson, "[]");
     }
-    console.log("  -> PASS [3] tree mode receipt persistence.");
+    console.log("  -> PASS [3] strict tree-mode rejection.");
 
     // =========================================================================
     // [4] Safety traps (`swap`, `vanish`, `renamed`) with valid receipt on RealZip
@@ -741,6 +749,7 @@ async function main(): Promise<void> {
         fileId: "RealZip1234567890123",
         fileName: "Old1.zip",
         localFolderPath: b14.dir,
+        version: 2,
       });
 
       const mock = await createDriveMock({

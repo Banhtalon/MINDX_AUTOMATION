@@ -807,7 +807,7 @@ async function main(): Promise<void> {
         "A",
         14,
         JSON.stringify({
-          version: 1,
+          version: 2,
           classId: cid,
           studentId: "A",
           sessionNumber: 14,

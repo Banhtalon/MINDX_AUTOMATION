@@ -616,6 +616,62 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   const session14SummaryEditSeqRef = useRef<number>(0);
   const session14SummaryOpSeqRef = useRef<number>(0);
   const session14SummaryVersionRef = useRef<number | null>(null);
+  const session14SummaryInFlightByClassRef = useRef<
+    Map<string, Promise<unknown>>
+  >(new Map());
+
+  const syncConfirmedSession14SummaryVersion = useCallback(
+    (
+      targetClassId: string,
+      candidateVersion: unknown,
+      responseClassId?: string
+    ) => {
+      const normTarget = String(targetClassId || "").trim().toUpperCase();
+      if (!normTarget) return;
+      if (
+        typeof candidateVersion !== "number" ||
+        !Number.isFinite(candidateVersion) ||
+        !Number.isInteger(candidateVersion) ||
+        candidateVersion < 1
+      ) {
+        return;
+      }
+      const respClass = String(responseClassId || "").trim().toUpperCase();
+      if (respClass && respClass !== normTarget) {
+        return;
+      }
+      const liveClass = String(latestSelectedClassIdRef.current || "")
+        .trim()
+        .toUpperCase();
+      const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+        .trim()
+        .toUpperCase();
+      const liveGlobalClass = String(
+        (globalThis as any).__s14LatestRenderedClassId || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (
+        (liveClass && liveClass !== normTarget) ||
+        (liveActiveUi && liveActiveUi !== normTarget) ||
+        (liveGlobalClass && liveGlobalClass !== normTarget)
+      ) {
+        return;
+      }
+      const prevVer =
+        session14SummaryClassIdRef.current === normTarget &&
+        typeof session14SummaryVersionRef.current === "number" &&
+        Number.isInteger(session14SummaryVersionRef.current)
+          ? session14SummaryVersionRef.current
+          : null;
+      session14SummaryClassIdRef.current = normTarget;
+      session14SummaryVersionRef.current =
+        prevVer !== null
+          ? Math.max(prevVer, candidateVersion)
+          : candidateVersion;
+    },
+    []
+  );
 
   const isCurrentPortalUiClassMatch = useCallback((expectedClassUpper: string): boolean => {
     const activeUi = String(latestGetActiveUiClassIdRef.current() || "")
@@ -1184,20 +1240,65 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
       const capturedEditSeq = session14SummaryEditSeqRef.current;
       const reqOpSeq = ++session14SummaryOpSeqRef.current;
-      const knownVersion =
-        (!session14SummaryClassIdRef.current ||
-          session14SummaryClassIdRef.current === reqClassId) &&
-        typeof session14SummaryVersionRef.current === "number" &&
-        Number.isInteger(session14SummaryVersionRef.current) &&
-        session14SummaryVersionRef.current >= 0
-          ? session14SummaryVersionRef.current
-          : 0;
       const textToSave =
         overrideText !== undefined
           ? overrideText
           : session14SummaryTextRef.current || session14ClassSummaryText;
       const compiledHtml = plainTextSummaryToHtml(textToSave);
+
+      const isSameActiveClassAndSession = (): boolean => {
+        const liveClass = String(latestSelectedClassIdRef.current || "")
+          .trim()
+          .toUpperCase();
+        const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+          .trim()
+          .toUpperCase();
+        const liveGlobalClass = String(
+          (globalThis as any).__s14LatestRenderedClassId || ""
+        )
+          .trim()
+          .toUpperCase();
+        const liveSession = latestSelectedSessionRef.current;
+        return (
+          liveClass === reqClassId &&
+          (!liveActiveUi || liveActiveUi === reqClassId) &&
+          (!liveGlobalClass || liveGlobalClass === reqClassId) &&
+          liveSession === reqSessionNumber
+        );
+      };
+
+      const inFlightMap = session14SummaryInFlightByClassRef.current;
+      const prevInFlight = inFlightMap.get(reqClassId);
+      let resolveTaskDone!: () => void;
+      const taskDone = new Promise<void>((resolve) => {
+        resolveTaskDone = resolve;
+      });
+      inFlightMap.set(reqClassId, taskDone);
+
       try {
+        if (prevInFlight) {
+          await prevInFlight.catch(() => undefined);
+          const stillCurrentBeforeFetch =
+            isSameActiveClassAndSession() &&
+            capturedEditSeq === session14SummaryEditSeqRef.current &&
+            reqOpSeq === session14SummaryOpSeqRef.current;
+          if (!stillCurrentBeforeFetch) {
+            return {
+              success: false,
+              stale: true,
+              error:
+                "Phản hồi lưu tổng kết lớp cũ đã bị bỏ qua do lớp/buổi hoặc nội dung vừa thay đổi.",
+            };
+          }
+        }
+        const knownVersion =
+          (!session14SummaryClassIdRef.current ||
+            session14SummaryClassIdRef.current === reqClassId) &&
+          typeof session14SummaryVersionRef.current === "number" &&
+          Number.isInteger(session14SummaryVersionRef.current) &&
+          session14SummaryVersionRef.current >= 0
+            ? session14SummaryVersionRef.current
+            : 0;
         const res = await fetch("/api/spck/session14-eval", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1211,23 +1312,27 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           }),
         });
         const data = await res.json().catch(() => null);
-        const liveClass = String(latestSelectedClassIdRef.current || "")
-          .trim()
-          .toUpperCase();
-        const liveActiveUi = String(latestGetActiveUiClassIdRef.current?.() || "")
-          .trim()
-          .toUpperCase();
-        const liveGlobalClass = String(
-          (globalThis as any).__s14LatestRenderedClassId || ""
+        const respClassId = String(
+          data?.classSummary?.classId || data?.classId || ""
         )
           .trim()
           .toUpperCase();
-        const liveSession = latestSelectedSessionRef.current;
-        const classMatches =
-          liveClass === reqClassId &&
-          (!liveActiveUi || liveActiveUi === reqClassId) &&
-          (!liveGlobalClass || liveGlobalClass === reqClassId) &&
-          liveSession === reqSessionNumber;
+        const classMatches = isSameActiveClassAndSession();
+        // Always advance confirmed server draftVersion for the active class on successful save,
+        // even when a newer local edit/reset superseded UI overwrite (prevents direct-reset self-409).
+        if (
+          classMatches &&
+          (!respClassId || respClassId === reqClassId) &&
+          res.ok &&
+          data?.success &&
+          data?.classSummary
+        ) {
+          syncConfirmedSession14SummaryVersion(
+            reqClassId,
+            data.classSummary.draftVersion,
+            respClassId
+          );
+        }
         const seqMatches =
           capturedEditSeq === session14SummaryEditSeqRef.current &&
           reqOpSeq === session14SummaryOpSeqRef.current;
@@ -1239,11 +1344,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               "Phản hồi lưu tổng kết lớp cũ đã bị bỏ qua do lớp/buổi hoặc nội dung vừa thay đổi.",
           };
         }
-        const respClassId = String(
-          data?.classSummary?.classId || data?.classId || ""
-        )
-          .trim()
-          .toUpperCase();
         if (respClassId && respClassId !== reqClassId) {
           return {
             success: false,
@@ -1296,14 +1396,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             : savedHtml;
         session14SummaryClassIdRef.current = reqClassId;
         session14SummaryRawHtmlRef.current = finalHtml;
-        if (
-          typeof data.classSummary.draftVersion === "number" &&
-          Number.isFinite(data.classSummary.draftVersion) &&
-          Number.isInteger(data.classSummary.draftVersion) &&
-          data.classSummary.draftVersion >= 1
-        ) {
-          session14SummaryVersionRef.current = data.classSummary.draftVersion;
-        }
+        syncConfirmedSession14SummaryVersion(
+          reqClassId,
+          data.classSummary.draftVersion,
+          respClassId
+        );
         session14DirtyRef.current = false;
         setSession14ClassSummaryRawHtml(finalHtml);
         setSession14ClassSummaryDirty(false);
@@ -1316,6 +1413,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               ? err.message
               : "Lỗi kết nối khi lưu tổng kết lớp Buổi 14.",
         };
+      } finally {
+        if (inFlightMap.get(reqClassId) === taskDone) {
+          inFlightMap.delete(reqClassId);
+        }
+        resolveTaskDone();
       }
     },
     [
@@ -1325,6 +1427,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       selectedSessionNumber,
       session14ClassSummaryText,
       setBannerMessage,
+      syncConfirmedSession14SummaryVersion,
     ]
   );
 
@@ -1348,16 +1451,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     if (!reqClassId) return;
     const reqEditSeq = ++session14SummaryEditSeqRef.current;
     const reqOpSeq = ++session14SummaryOpSeqRef.current;
-    const knownVersion =
-      (!session14SummaryClassIdRef.current ||
-        session14SummaryClassIdRef.current === reqClassId) &&
-      typeof session14SummaryVersionRef.current === "number" &&
-      Number.isInteger(session14SummaryVersionRef.current) &&
-      session14SummaryVersionRef.current >= 0
-        ? session14SummaryVersionRef.current
-        : 0;
 
-    const isStillCurrentResetTarget = (): boolean => {
+    const isSameActiveClassAndSession = (): boolean => {
       const liveClass = String(latestSelectedClassIdRef.current || "")
         .trim()
         .toUpperCase();
@@ -1374,62 +1469,108 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         liveClass === reqClassId &&
         (!liveActiveUi || liveActiveUi === reqClassId) &&
         (!liveGlobalClass || liveGlobalClass === reqClassId) &&
-        liveSession === reqSessionNumber &&
-        reqEditSeq === session14SummaryEditSeqRef.current &&
-        reqOpSeq === session14SummaryOpSeqRef.current
+        liveSession === reqSessionNumber
       );
     };
 
+    const isStillCurrentResetTarget = (): boolean =>
+      isSameActiveClassAndSession() &&
+      reqEditSeq === session14SummaryEditSeqRef.current &&
+      reqOpSeq === session14SummaryOpSeqRef.current;
+
+    const inFlightMap = session14SummaryInFlightByClassRef.current;
+    const prevInFlight = inFlightMap.get(reqClassId);
+    let resolveTaskDone!: () => void;
+    const taskDone = new Promise<void>((resolve) => {
+      resolveTaskDone = resolve;
+    });
+    inFlightMap.set(reqClassId, taskDone);
+
     try {
-      const res = await fetch("/api/spck/session14-eval", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "reset_class_summary",
-          classId: reqClassId,
-          expectedVersion: knownVersion,
-        }),
-      });
-      const data = await res.json().catch(() => null);
+      if (prevInFlight) {
+        await prevInFlight.catch(() => undefined);
+      }
       if (!isStillCurrentResetTarget()) {
         return;
       }
-      const respClassId = String(
-        data?.classSummary?.classId || data?.classId || ""
-      )
-        .trim()
-        .toUpperCase();
-      if (respClassId && respClassId !== reqClassId) {
-        return;
-      }
-      if (res.status === 409 || data?.conflict === true) {
-        // J11: Never overwrite the teacher's local editor text on 409 conflict!
-        const conflictMsg =
-          data?.error ||
-          "Tổng kết lớp Buổi 14 đã có phiên bản mới hơn trên máy chủ. Đã chặn đặt lại và giữ nguyên nội dung hiện tại để đối chiếu — vui lòng tải lại trước khi thao tác.";
-        setBannerMessage({
-          type: "error",
-          text: conflictMsg,
+      const knownVersion =
+        (!session14SummaryClassIdRef.current ||
+          session14SummaryClassIdRef.current === reqClassId) &&
+        typeof session14SummaryVersionRef.current === "number" &&
+        Number.isInteger(session14SummaryVersionRef.current) &&
+        session14SummaryVersionRef.current >= 0
+          ? session14SummaryVersionRef.current
+          : 0;
+
+      try {
+        const res = await fetch("/api/spck/session14-eval", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "reset_class_summary",
+            classId: reqClassId,
+            expectedVersion: knownVersion,
+          }),
         });
+        const data = await res.json().catch(() => null);
+        const respClassId = String(
+          data?.classSummary?.classId || data?.classId || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (
+          isSameActiveClassAndSession() &&
+          (!respClassId || respClassId === reqClassId) &&
+          res.ok &&
+          data?.success &&
+          data?.classSummary
+        ) {
+          syncConfirmedSession14SummaryVersion(
+            reqClassId,
+            data.classSummary.draftVersion,
+            respClassId
+          );
+        }
+        if (!isStillCurrentResetTarget()) {
+          return;
+        }
+        if (respClassId && respClassId !== reqClassId) {
+          return;
+        }
+        if (res.status === 409 || data?.conflict === true) {
+          // J11: Never overwrite the teacher's local editor text on 409 conflict!
+          const conflictMsg =
+            data?.error ||
+            "Tổng kết lớp Buổi 14 đã có phiên bản mới hơn trên máy chủ. Đã chặn đặt lại và giữ nguyên nội dung hiện tại để đối chiếu — vui lòng tải lại trước khi thao tác.";
+          setBannerMessage({
+            type: "error",
+            text: conflictMsg,
+          });
+          return;
+        }
+        if (res.ok && data?.success && data?.classSummary) {
+          hydrateClassSummaryFromPayload(data, reqClassId, session14Evals, {
+            forceRefresh: true,
+            autoShowBox: true,
+          });
+          return;
+        }
+      } catch {}
+      if (!isStillCurrentResetTarget()) {
         return;
       }
-      if (res.ok && data?.success && data?.classSummary) {
-        hydrateClassSummaryFromPayload(data, reqClassId, session14Evals, {
-          forceRefresh: true,
-          autoShowBox: true,
-        });
-        return;
+      const fallback = buildDefaultSession14ClassSummaryText(
+        reqClassId,
+        session14Evals,
+        activeStudentIdSet
+      );
+      handleUpdateSession14ClassSummaryText(fallback);
+    } finally {
+      if (inFlightMap.get(reqClassId) === taskDone) {
+        inFlightMap.delete(reqClassId);
       }
-    } catch {}
-    if (!isStillCurrentResetTarget()) {
-      return;
+      resolveTaskDone();
     }
-    const fallback = buildDefaultSession14ClassSummaryText(
-      reqClassId,
-      session14Evals,
-      activeStudentIdSet
-    );
-    handleUpdateSession14ClassSummaryText(fallback);
   }, [
     isSessionLoadLocked,
     classLoadError,
@@ -1440,6 +1581,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     hydrateClassSummaryFromPayload,
     handleUpdateSession14ClassSummaryText,
     setBannerMessage,
+    syncConfirmedSession14SummaryVersion,
   ]);
 
   const getEffectiveClassSummaryHtml = useCallback((): string => {
@@ -4897,6 +5039,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     retryStudentIds: string[];
     errorMessage: string | null;
     classSummarySaved?: boolean;
+    classSummaryFailed?: boolean;
+    classSummaryErrorMessage?: string | null;
   }> => {
     if (guardSessionWriteLocked("Duyệt & Nộp đánh giá Buổi 14")) {
       return {
@@ -5349,12 +5493,34 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         };
       }
 
+      const pendingSummaryMutation =
+        session14SummaryInFlightByClassRef.current.get(reqClassId);
+      if (pendingSummaryMutation) {
+        await pendingSummaryMutation.catch(() => undefined);
+        if (
+          String(latestSelectedClassIdRef.current || selectedClassId || "")
+            .trim()
+            .toUpperCase() !== reqClassId ||
+          (g.__s14LatestRenderedClassId &&
+            String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId)
+        ) {
+          return {
+            verifiedCount: 0,
+            verifiedStudentIds: [],
+            failedCount: 0,
+            retryStudentIds: [],
+            errorMessage: null,
+          };
+        }
+      }
+
       const resolvedSummaryHtml =
         persistedSummaryHtml !== undefined
           ? persistedSummaryHtml
           : options?.classSummaryHtml !== undefined
           ? options.classSummaryHtml
           : getEffectiveClassSummaryHtml();
+      const summaryEditSeqBeforeUpload = session14SummaryEditSeqRef.current;
 
       const upRes = await fetch("/api/spck/session14-eval/upload-lms", {
         method: "POST",
@@ -5395,6 +5561,66 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           retryStudentIds: [],
           errorMessage: null,
         };
+      }
+      const classSummaryFailed =
+        upData?.uploadResult?.classSummaryStatus === "FAILED";
+      const classSummaryVerified =
+        upData?.uploadResult?.classSummaryStatus === "VERIFIED" ||
+        upData?.uploadResult?.classSummaryVerified === true;
+
+      if (upData?.classSummary && typeof upData.classSummary === "object") {
+        const upSummaryClassId = String(
+          upData.classSummary.classId || upData?.classId || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (!upSummaryClassId || upSummaryClassId === reqClassId) {
+          const upSummaryVersion =
+            typeof upData.classSummary.draftVersion === "number" &&
+            Number.isFinite(upData.classSummary.draftVersion) &&
+            Number.isInteger(upData.classSummary.draftVersion) &&
+            upData.classSummary.draftVersion >= 1
+              ? upData.classSummary.draftVersion
+              : null;
+          if (upRes.ok && !classSummaryFailed && upSummaryVersion !== null) {
+            syncConfirmedSession14SummaryVersion(
+              reqClassId,
+              upSummaryVersion,
+              upSummaryClassId
+            );
+          }
+          if (summaryEditSeqBeforeUpload === session14SummaryEditSeqRef.current) {
+            session14SummaryClassIdRef.current = reqClassId;
+            if (
+              upRes.ok &&
+              !classSummaryFailed &&
+              classSummaryVerified &&
+              !session14DirtyRef.current
+            ) {
+              const upSummaryHtml =
+                typeof upData.classSummary.summaryHtml === "string"
+                  ? upData.classSummary.summaryHtml.trim()
+                  : "";
+              if (upSummaryHtml) {
+                const currentTextNorm = String(
+                  session14SummaryTextRef.current ||
+                    session14ClassSummaryText ||
+                    ""
+                )
+                  .replace(/\s+/g, " ")
+                  .trim();
+                const upPlainNorm = htmlSummaryToPlainText(upSummaryHtml)
+                  .replace(/\s+/g, " ")
+                  .trim();
+                if (!currentTextNorm || currentTextNorm === upPlainNorm) {
+                  session14SummaryRawHtmlRef.current = upSummaryHtml;
+                  setSession14ClassSummaryRawHtml(upSummaryHtml);
+                }
+              }
+              setSession14ClassSummaryDirty(false);
+            }
+          }
+        }
       }
       if (Array.isArray(upData.records) && upData.records.length > 0) {
         const validRecords = enrichEvalRecordsWithAwards(
@@ -5547,6 +5773,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             new Set([...approvedIds, ...preApproveFailedIds, ...approvalRejectedIds])
           ),
           errorMessage: errMsg,
+          classSummarySaved: false,
+          classSummaryFailed: false,
+          classSummaryErrorMessage: null,
         };
       }
       const verCount = upData.uploadResult?.verifiedCount || 0;
@@ -5581,24 +5810,45 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           )
         : null;
       const firstApproveErr = appData.errors?.[0]?.error;
+      const classSummaryErrText = classSummaryFailed
+        ? String(
+            upData.uploadResult?.classSummaryError ||
+              upData.error ||
+              "Không thể lưu Tổng kết lớp (Summary) lên LMS."
+          ).trim()
+        : "";
+      const studentErrSuffix = firstFailedItem
+        ? ` — ${firstFailedItem.fullName || firstFailedItem.studentId}: ${firstFailedItem.errorMessage}`
+        : firstApproveErr
+        ? ` — ${firstApproveErr}`
+        : "";
+      const summaryErrSuffix = classSummaryErrText
+        ? ` (${classSummaryErrText})`
+        : "";
+      const includeSummaryInSuccessBanner =
+        classSummaryVerified ||
+        (upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
+          Boolean(resolvedSummaryHtml));
       const statusText =
         failCount > 0
-          ? `Đã đẩy & xác minh ${verCount}/${ids.length} học viên lên LMS (${failCount} cần kiểm tra${
-              firstFailedItem
-                ? ` — ${firstFailedItem.fullName || firstFailedItem.studentId}: ${firstFailedItem.errorMessage}`
-                : firstApproveErr
-                ? ` — ${firstApproveErr}`
-                : ""
-            })`
-          : `Đã đẩy & xác minh (Read-after-Write) đánh giá tổng kết + Điểm Demo + Summary Buổi 14 cho ${verCount}/${approvedIds.length} học viên lên LMS!`;
+          ? classSummaryFailed
+            ? `Đã đẩy & xác minh ${verCount}/${ids.length} học viên lên LMS (${failCount} cần kiểm tra${studentErrSuffix}), nhưng Tổng kết lớp (Summary) chưa lưu được lên LMS${summaryErrSuffix}.`
+            : `Đã đẩy & xác minh ${verCount}/${ids.length} học viên lên LMS (${failCount} cần kiểm tra${studentErrSuffix})`
+          : classSummaryFailed
+          ? verCount > 0
+            ? `Đã đẩy & xác minh đánh giá tổng kết + Điểm Demo cho ${verCount}/${approvedIds.length} học viên lên LMS, nhưng Tổng kết lớp (Summary) chưa lưu được lên LMS${summaryErrSuffix}.`
+            : `Chưa xác minh được học viên nào (${verCount}/${approvedIds.length}) và Tổng kết lớp (Summary) chưa lưu được lên LMS${summaryErrSuffix}.`
+          : `Đã đẩy & xác minh (Read-after-Write) đánh giá tổng kết + Điểm Demo${
+              includeSummaryInSuccessBanner ? " + Summary Buổi 14" : ""
+            } cho ${verCount}/${approvedIds.length} học viên lên LMS!`;
       if (!options?.silentBanner) {
         setBannerMessage({
           type:
-            failCount === 0 && verCount > 0
+            !classSummaryFailed && failCount === 0 && verCount > 0
               ? "success"
               : verCount > 0
               ? "warning"
-              : failCount > 0
+              : failCount > 0 || classSummaryFailed
               ? "error"
               : "warning",
           text: statusText,
@@ -5613,15 +5863,26 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           failCount > 0
             ? firstFailedItem?.errorMessage ||
               firstApproveErr ||
+              classSummaryErrText ||
               "Một số học viên lỗi lưu Đánh giá Buổi 14."
+            : classSummaryFailed
+            ? classSummaryErrText ||
+              "Tổng kết lớp (Summary) chưa lưu được lên LMS."
             : null,
-        classSummarySaved: Boolean(
-          upData.uploadResult?.classSummaryStatus === "VERIFIED" ||
-            upData.uploadResult?.classSummarySaved ||
-            upData.uploadResult?.summarySaved ||
-            (upData.uploadResult?.classSummaryStatus !== "FAILED" &&
-              Boolean(resolvedSummaryHtml))
-        ),
+        classSummarySaved:
+          !classSummaryFailed &&
+          upData.uploadResult?.classSummaryStatus !== "SKIPPED" &&
+          Boolean(
+            classSummaryVerified ||
+              upData.uploadResult?.classSummarySaved ||
+              upData.uploadResult?.summarySaved ||
+              Boolean(resolvedSummaryHtml)
+          ),
+        classSummaryFailed: Boolean(classSummaryFailed),
+        classSummaryErrorMessage: classSummaryFailed
+          ? classSummaryErrText ||
+            "Tổng kết lớp (Summary) chưa lưu được lên LMS."
+          : null,
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -7299,6 +7560,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let nextEvalRetryIds: string[] = [];
     let nextEvalError: string | null = null;
     let nextClassSummarySaved = false;
+    let nextClassSummaryFailed = false;
+    let nextClassSummaryError: string | null = null;
     let tpResult: SpckTeachingProgressPushResultUI | null = null;
     let rcResult: SpckReportCardChainResultUI | null = null;
 
@@ -7348,6 +7611,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         nextEvalRetryIds = evalRes.retryStudentIds || [];
         nextEvalError = evalRes.errorMessage;
         nextClassSummarySaved = Boolean(evalRes.classSummarySaved);
+        nextClassSummaryFailed = Boolean(evalRes.classSummaryFailed);
+        nextClassSummaryError = evalRes.classSummaryErrorMessage ?? null;
       }
 
       const spckVerifiedNow = nextSpckSummary?.verifiedItems?.length || 0;
@@ -7413,9 +7678,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
       const spckRetryCount = nextSpckSummary?.retryStudentIds?.length || 0;
       const skippedUnreadyCount = Object.keys(unreadyReasons).length;
+      const classSummaryUploadFailed =
+        readyEvalIds.length > 0 && nextClassSummaryFailed;
       const hasAnyIssue =
         spckRetryCount > 0 ||
         nextEvalFailed > 0 ||
+        classSummaryUploadFailed ||
         skippedUnreadyCount > 0 ||
         tpResult?.status === "WARNING" ||
         rcResult?.status === "WARNING";
@@ -7428,10 +7696,21 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           }`
         );
       }
+      const c2Label =
+        readyEvalIds.length === 0 || nextClassSummarySaved
+          ? "LMS Cột 2 (Đánh giá + Summary)"
+          : "LMS Cột 2 (Đánh giá)";
+      const summaryErrDetail = nextClassSummaryError || nextEvalError;
       msgParts.push(
-        `LMS Cột 2 (Đánh giá + Summary): ${evalVerifiedTotal} HV đã xác minh${
-          nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
-        }`
+        classSummaryUploadFailed
+          ? `${c2Label}: ${evalVerifiedTotal} HV đã xác minh${
+              nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
+            } — Tổng kết lớp chưa lưu được lên LMS${
+              summaryErrDetail ? ` (${summaryErrDetail})` : ""
+            }`
+          : `${c2Label}: ${evalVerifiedTotal} HV đã xác minh${
+              nextEvalFailed > 0 ? ` (${nextEvalFailed} lỗi)` : ""
+            }`
       );
       if (isSelectedClassSubstitute) {
         msgParts.push(
@@ -7533,6 +7812,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     let nextEvalFailed = session14ComboStatus.evalFailedCount;
     let nextEvalRetryIds = [...session14ComboStatus.evalRetryStudentIds];
     let nextEvalError = session14ComboStatus.evalErrorMessage;
+    let nextClassSummaryVerified = session14ComboStatus.classSummaryVerified;
 
     try {
       if (partToRun === "spck_only") {
@@ -7636,7 +7916,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             : evalRes.verifiedCount;
         nextEvalRetryIds = mergedRetryIds;
         nextEvalFailed = mergedRetryIds.length;
-        nextEvalError = mergedRetryIds.length > 0 ? evalRes.errorMessage : null;
+        nextClassSummaryVerified = Boolean(evalRes.classSummarySaved);
+        nextEvalError =
+          mergedRetryIds.length > 0 || Boolean(evalRes.classSummaryFailed)
+            ? evalRes.errorMessage
+            : null;
       }
 
       setSession14ComboStatus((prev) => ({
@@ -7650,6 +7934,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         evalFailedCount: nextEvalFailed,
         evalRetryStudentIds: nextEvalRetryIds,
         evalErrorMessage: nextEvalError,
+        classSummaryVerified: nextClassSummaryVerified,
       }));
     } finally {
       if (!isStaleClass()) {

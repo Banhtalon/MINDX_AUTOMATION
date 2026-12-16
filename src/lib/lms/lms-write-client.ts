@@ -2867,14 +2867,20 @@ export async function upsertClassSpckViaApi(options: {
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
-  const classDoc = await fetchClassWriteContext({
+  let classDoc = await fetchClassWriteContext({
     classId: normalizedClassId,
     lmsClassId,
     graphqlEndpoint: options.graphqlEndpoint,
     authTokenOverride: options.authTokenOverride,
   });
-  const slot = findSlotBySessionNumber(classDoc, targetSessionNumber);
-  const slotId = String(slot._id);
+  let slot = findSlotBySessionNumber(classDoc, targetSessionNumber);
+  const initialSlotId = String(slot?._id || "").trim();
+  if (!initialSlotId) {
+    throw new LmsWriteStrictError(
+      `[Identity Guard] Buổi #${targetSessionNumber} của lớp ${normalizedClassId} không có mã slotId hợp lệ trên LMS.`
+    );
+  }
+  let slotId = initialSlotId;
 
   let anyMutationDispatched = false;
 
@@ -2885,7 +2891,8 @@ export async function upsertClassSpckViaApi(options: {
     "default-spck-thumbnail.png"
   );
 
-  for (const item of validQueue) {
+  for (let queueIdx = 0; queueIdx < validQueue.length; queueIdx++) {
+    const item = validQueue[queueIdx];
     ensureQueueNotStopped();
     const {
       record,
@@ -2942,6 +2949,28 @@ export async function upsertClassSpckViaApi(options: {
         throw new LmsWriteStrictError(
           `[Active Guard] Học viên '${fullName}' đã ngừng hoạt động cục bộ (isActive = 0). Đã chặn ghi SPCK lên LMS.`
         );
+      }
+      // [v3.9.39 Audit Item 10 — lms/batch] Re-verify live LMS roster & slot identity before subsequent
+      // students in a multi-student batch so mid-batch deactivation/removal is blocked with 0 writes.
+      if (queueIdx > 0 || anyMutationDispatched) {
+        const refreshedClassDoc = await fetchClassWriteContext({
+          classId: normalizedClassId,
+          lmsClassId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        const refreshedSlot = findSlotBySessionNumber(refreshedClassDoc, targetSessionNumber);
+        const refreshedSlotId = String(refreshedSlot?._id || "").trim();
+        if (!refreshedSlotId || refreshedSlotId !== initialSlotId) {
+          throw new LmsWriteStrictError(
+            `[Identity Guard] Mã buổi học (slotId) đọc lại trước khi ghi SPCK cho '${fullName}' ('${
+              refreshedSlotId || "(trống)"
+            }') không khớp mã buổi ban đầu ('${initialSlotId}').`
+          );
+        }
+        classDoc = refreshedClassDoc;
+        slot = refreshedSlot;
+        slotId = refreshedSlotId;
       }
       const lmsStudentId = resolveLmsStudentIdForRecord(
         record.studentId,
@@ -5548,9 +5577,9 @@ export async function uploadSession14EvalViaApi(options: {
   });
   const slot14 = findSlotBySessionNumber(classDoc, 14);
   const slot14Id = String(slot14._id);
-  const classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
-  const courseProcess = resolveClassCourseProcess(classDoc);
-  const courseProcessId =
+  let classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
+  let courseProcess = resolveClassCourseProcess(classDoc);
+  let courseProcessId =
     String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
     undefined;
 
@@ -5669,6 +5698,11 @@ export async function uploadSession14EvalViaApi(options: {
             graphqlEndpoint: options.graphqlEndpoint,
             authTokenOverride: options.authTokenOverride,
           });
+          classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+          courseProcess = resolveClassCourseProcess(classDoc);
+          courseProcessId =
+            String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+            courseProcessId;
           const reopenedSlot14 = findSlotBySessionNumber(classDoc, 14);
           if (String(reopenedSlot14?._id || "").trim() !== slot14Id) {
             throw new LmsWriteStrictError(
@@ -5795,6 +5829,7 @@ export async function uploadSession14EvalViaApi(options: {
   );
   const limits = getSession14DemoLimitsForClass(normalizedClassId);
   let anyStudentEvalMutated = false;
+  let needsClassDocRefreshForNextEval = false;
 
   for (const row of targetRows) {
     ensureQueueNotStopped();
@@ -5862,6 +5897,30 @@ export async function uploadSession14EvalViaApi(options: {
     const pinnedEvalDraftVersion = freshRow.draftVersion;
 
     try {
+      if (needsClassDocRefreshForNextEval) {
+        const refreshedEvalDoc = await fetchClassWriteContext({
+          classId: normalizedClassId,
+          lmsClassId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        const refreshedEvalSlot14 = findSlotBySessionNumber(refreshedEvalDoc, 14);
+        const refreshedEvalSlot14Id = String(refreshedEvalSlot14?._id || "").trim();
+        if (!refreshedEvalSlot14Id || refreshedEvalSlot14Id !== slot14Id) {
+          throw new LmsWriteStrictError(
+            `[Identity Guard] Mã buổi 14 đọc lại trước khi ghi đánh giá cho '${fullName}' ('${
+              refreshedEvalSlot14Id || "(trống)"
+            }') không khớp mã buổi ban đầu ('${slot14Id}').`
+          );
+        }
+        classDoc = refreshedEvalDoc;
+        classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+        courseProcess = resolveClassCourseProcess(classDoc);
+        courseProcessId =
+          String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+          courseProcessId;
+        needsClassDocRefreshForNextEval = false;
+      }
       const currentSlot14 = findSlotBySessionNumber(classDoc, 14);
       const lmsStudentId = resolveLmsStudentIdForRecord(
         row.studentId,
@@ -6272,6 +6331,7 @@ export async function uploadSession14EvalViaApi(options: {
           assertEvalStillPinnedApproved("ngay trước khi phát yêu cầu UpdateSlotComment"),
       });
       anyStudentEvalMutated = true;
+      needsClassDocRefreshForNextEval = true;
 
       // Step B2: `studentLetters` (with APPROVED lock guard).
       // Live MindX LMS `FindOneByCriteria` returns GraphQL error `{ message: "Not found" }`
@@ -6428,6 +6488,12 @@ export async function uploadSession14EvalViaApi(options: {
         graphqlEndpoint: options.graphqlEndpoint,
         authTokenOverride: options.authTokenOverride,
       });
+      classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+      courseProcess = resolveClassCourseProcess(classDoc);
+      courseProcessId =
+        String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+        courseProcessId;
+      needsClassDocRefreshForNextEval = false;
       assertStudentActiveInLiveClassRoster(
         lmsStudentId,
         fullName,
@@ -6888,7 +6954,9 @@ function collectCourseProcessAreaMetaMap(
       ? classDoc.courseProcesses
       : classDoc?.courseProcesses
         ? [classDoc.courseProcesses]
-        : [];
+        : classDoc?.course?.courseProcess
+          ? [classDoc.course.courseProcess]
+          : [];
 
   const registerArea = (entry: CourseAreaMeta) => {
     const key = entry.id.toLowerCase();
@@ -7820,12 +7888,12 @@ export async function uploadSessionCommentsViaApi(
     }
   }
 
-  const classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
-  const courseProcess = resolveClassCourseProcess(classDoc);
-  const courseProcessId =
+  let classSiteId = String(classDoc?.centre?.id || "").trim() || undefined;
+  let courseProcess = resolveClassCourseProcess(classDoc);
+  let courseProcessId =
     String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
     undefined;
-  const courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
+  let courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
 
   let summaryMutated = false;
   let anyStudentMutated = false;
@@ -8028,10 +8096,20 @@ export async function uploadSessionCommentsViaApi(
         );
       }
     }
+    // [v3.9.39 Audit Item 09 — lms/meta-area] Recompute courseAreaMetaMap (plus classSiteId & courseProcessId)
+    // from the refreshed post-meta classDoc so any newly added/updated courseProcess commentAreas
+    // (e.g., checkpointSessions.otherComments NUMBER areas) are recognized prior to writing.
+    classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+    courseProcess = resolveClassCourseProcess(classDoc);
+    courseProcessId =
+      String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+      courseProcessId;
+    courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
   }
 
   const results: SaveCommentItemResult[] = [];
   const hasStudentRepoCheck = typeof studentRepo.findOne === "function";
+  let needsClassDocRefreshForNext = false;
 
   for (const record of targetRecords) {
     ensureQueueNotStopped();
@@ -8129,6 +8207,60 @@ export async function uploadSessionCommentsViaApi(
     let studentMutated = false;
 
     try {
+      if (needsClassDocRefreshForNext) {
+        const refreshedBatchDoc = await fetchClassWriteContext({
+          classId,
+          lmsClassId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        const refreshedBatchSlot = findSlotBySessionNumber(refreshedBatchDoc, sessionNumber);
+        const refreshedBatchSlotId = String(refreshedBatchSlot?._id || "").trim();
+        if (!refreshedBatchSlotId || refreshedBatchSlotId !== expectedSlotId) {
+          throw new LmsWriteStrictError(
+            `[Identity Guard] Mã buổi học (slotId) đọc lại trước học viên tiếp theo ('${
+              refreshedBatchSlotId || "(trống)"
+            }') không khớp mã buổi ban đầu ('${expectedSlotId}').`
+          );
+        }
+        let nextBatchDoc = refreshedBatchDoc;
+        let nextBatchSlot = refreshedBatchSlot;
+        const nextRosterDocs: any[] = [nextBatchDoc];
+        if (isCheckpointSession || slotHasCheckpointOrCompetencyAreas(nextBatchSlot)) {
+          const enrichedBatch = await enrichCheckpointSlotDetailsIfNeeded({
+            classId,
+            lmsClassId,
+            sessionNumber,
+            slot: nextBatchSlot,
+            graphqlEndpoint: options.graphqlEndpoint,
+            authTokenOverride: options.authTokenOverride,
+          });
+          nextBatchSlot = enrichedBatch.slot;
+          if (enrichedBatch.latestClassDoc) {
+            nextBatchDoc = applyEnrichedRosterToClassDoc(nextBatchDoc, enrichedBatch.latestClassDoc);
+          }
+          if (enrichedBatch.observedClassDocs.length > 0) {
+            nextRosterDocs.push(...enrichedBatch.observedClassDocs);
+          }
+          if (String(nextBatchSlot?._id || "").trim() !== expectedSlotId) {
+            throw new LmsWriteStrictError(
+              `[Identity Guard] Mã buổi học (slotId) sau khi làm giàu Checkpoint ('${String(
+                nextBatchSlot?._id || "(trống)"
+              )}') không khớp mã buổi ban đầu ('${expectedSlotId}').`
+            );
+          }
+        }
+        classDoc = nextBatchDoc;
+        targetSlot = nextBatchSlot;
+        preWriteRosterDocs = nextRosterDocs;
+        classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+        courseProcess = resolveClassCourseProcess(classDoc);
+        courseProcessId =
+          String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+          courseProcessId;
+        courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
+        needsClassDocRefreshForNext = false;
+      }
       const lmsStudentId = resolveLmsStudentIdForRecord(
         record.studentId,
         fullName,
@@ -8816,6 +8948,7 @@ export async function uploadSessionCommentsViaApi(
       });
       studentMutated = true;
       anyStudentMutated = true;
+      needsClassDocRefreshForNext = true;
 
       // Mandatory Read-after-Write GraphQL Verification
       classDoc = await fetchClassWriteContext({
@@ -8864,6 +8997,13 @@ export async function uploadSessionCommentsViaApi(
       }
       targetSlot = verifiedSlot;
       preWriteRosterDocs = postWriteRosterDocs;
+      classSiteId = String(classDoc?.centre?.id || "").trim() || classSiteId;
+      courseProcess = resolveClassCourseProcess(classDoc);
+      courseProcessId =
+        String(classDoc?.courseProcessId || courseProcess?.id || courseProcess?._id || "").trim() ||
+        courseProcessId;
+      courseAreaMetaMap = collectCourseProcessAreaMetaMap(classDoc, sessionNumber);
+      needsClassDocRefreshForNext = false;
       for (const postRosterDoc of postWriteRosterDocs) {
         assertStudentActiveInLiveClassRoster(
           lmsStudentId,
