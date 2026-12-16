@@ -2027,6 +2027,10 @@ export interface SaveCommentsBatchResult {
   verifiedCount: number;
   failedCount: number;
   skippedVerifiedCount?: number;
+  metaFailed?: boolean;
+  metaSummaryVerified?: boolean;
+  metaHomeworkVerified?: boolean;
+  metaError?: string;
   results: SaveCommentItemResult[];
 }
 
@@ -2626,14 +2630,49 @@ export class CommentSaver {
 
     // 1. Fetch records to save from SQLite
     let candidateFeedbacks: SessionFeedbackRecord[] = [];
-    const hasExplicitTargetStudents = Boolean(studentId || normalizedStudentIds);
-    if (studentId) {
-      const fb = sessionFeedbackRepo.findOne(classId, sessionId, studentId);
-      if (fb) candidateFeedbacks = [fb];
-    } else if (normalizedStudentIds) {
-      for (const sid of normalizedStudentIds) {
+    const explicitTargetIds: string[] = studentId
+      ? [studentId]
+      : normalizedStudentIds
+        ? [...normalizedStudentIds]
+        : [];
+    const hasExplicitTargetStudents = explicitTargetIds.length > 0;
+    const missingOrUnactionableResults: SaveCommentItemResult[] = [];
+
+    if (hasExplicitTargetStudents) {
+      for (const sid of explicitTargetIds) {
         const fb = sessionFeedbackRepo.findOne(classId, sessionId, sid);
-        if (fb) candidateFeedbacks.push(fb);
+        const stu =
+          typeof studentRepo.findOne === "function"
+            ? studentRepo.findOne(sid, classId)
+            : undefined;
+        const displayName = stu?.fullName || sid;
+        if (!fb) {
+          missingOrUnactionableResults.push({
+            studentId: sid,
+            fullName: displayName,
+            success: false,
+            verified: false,
+            error: !stu
+              ? `Học viên '${sid}' không tồn tại trong lớp ${classCode} hoặc chưa có bản ghi nhận xét tại buổi ${sessionId}.`
+              : `Không tìm thấy bản ghi nhận xét của học viên '${displayName}' (${sid}) tại buổi ${sessionId}.`,
+          });
+          continue;
+        }
+        const isActionable =
+          fb.status === "APPROVED" ||
+          fb.status === "VERIFIED" ||
+          ((fb.status === "FAILED" || fb.status === "SAVING") && Boolean(fb.contentHash));
+        if (!isActionable) {
+          missingOrUnactionableResults.push({
+            studentId: sid,
+            fullName: displayName,
+            success: false,
+            verified: false,
+            error: `Nhận xét của học viên '${displayName}' (${sid}) đang ở trạng thái '${fb.status}' (chưa được duyệt hoặc thiếu mã băm hợp lệ) nên không thể lưu lên LMS.`,
+          });
+          continue;
+        }
+        candidateFeedbacks.push(fb);
       }
     } else {
       candidateFeedbacks = sessionFeedbackRepo.findBySession(classId, sessionId);
@@ -2682,7 +2721,19 @@ export class CommentSaver {
     }
 
     if (validRecords.length === 0) {
-      if (skippedVerifiedCount === 0) {
+      if (missingOrUnactionableResults.length > 0) {
+        for (const miss of missingOrUnactionableResults) {
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_COMMENTS",
+            classId,
+            sessionId,
+            studentId: miss.studentId,
+            level: "WARN",
+            message: miss.error || `Không thể lưu nhận xét cho học viên '${miss.studentId}'.`,
+          });
+        }
+      } else if (skippedVerifiedCount === 0) {
         jobLogRepo.add({
           jobId,
           jobType: "SAVE_COMMENTS",
@@ -2695,12 +2746,14 @@ export class CommentSaver {
       return {
         classCode,
         sessionId,
-        totalCandidates: candidateFeedbacks.length,
+        totalCandidates: hasExplicitTargetStudents
+          ? explicitTargetIds.length
+          : candidateFeedbacks.length,
         savedCount: 0,
         verifiedCount: 0,
-        failedCount: 0,
+        failedCount: missingOrUnactionableResults.length,
         skippedVerifiedCount,
-        results: [],
+        results: missingOrUnactionableResults,
       };
     }
 
@@ -2713,27 +2766,65 @@ export class CommentSaver {
           let aggVerified = 0;
           let aggFailed = 0;
           let aggSkipped = 0;
-          for (const sid of normalizedStudentIds) {
+          let aggMetaFailed = false;
+          let aggMetaSummaryVerified: boolean | undefined;
+          let aggMetaHomeworkVerified: boolean | undefined;
+          let aggMetaError: string | undefined;
+          const validIdsToProcess = validRecords.map((r) => r.studentId);
+          for (let idx = 0; idx < validIdsToProcess.length; idx++) {
+            const sid = validIdsToProcess[idx];
             const singleRes = await safeUploadSessionCommentsViaApi({
               ...options,
               studentId: sid,
+              ...(idx > 0
+                ? {
+                    topic: undefined,
+                    keyKnowledge: undefined,
+                    homeworkBrief: undefined,
+                    syncSlotMeta: false,
+                  }
+                : {}),
             });
             aggSaved += Number(singleRes.savedCount || 0);
             aggVerified += Number(singleRes.verifiedCount || 0);
             aggFailed += Number(singleRes.failedCount || 0);
             aggSkipped += Number(singleRes.skippedVerifiedCount || 0);
+            if (singleRes.metaFailed) {
+              aggMetaFailed = true;
+              if (!aggMetaError && singleRes.metaError) aggMetaError = singleRes.metaError;
+            }
+            if (singleRes.metaSummaryVerified !== undefined) {
+              aggMetaSummaryVerified = singleRes.metaSummaryVerified;
+            }
+            if (singleRes.metaHomeworkVerified !== undefined) {
+              aggMetaHomeworkVerified = singleRes.metaHomeworkVerified;
+            }
             if (Array.isArray(singleRes.results)) {
               aggResults.push(...singleRes.results);
             }
           }
+          if (missingOrUnactionableResults.length > 0) {
+            aggResults.push(...missingOrUnactionableResults);
+            aggFailed += missingOrUnactionableResults.length;
+          }
           return {
             classCode,
             sessionId,
-            totalCandidates: candidateFeedbacks.length,
+            totalCandidates: explicitTargetIds.length,
             savedCount: aggSaved,
             verifiedCount: aggVerified,
             failedCount: aggFailed,
             skippedVerifiedCount: aggSkipped,
+            ...(aggMetaFailed ||
+            aggMetaSummaryVerified !== undefined ||
+            aggMetaHomeworkVerified !== undefined
+              ? {
+                  metaFailed: aggMetaFailed,
+                  metaSummaryVerified: aggMetaSummaryVerified,
+                  metaHomeworkVerified: aggMetaHomeworkVerified,
+                  ...(aggMetaError ? { metaError: aggMetaError } : {}),
+                }
+              : {}),
             results: aggResults,
           };
         }
@@ -5619,6 +5710,10 @@ export class CommentSaver {
       }
     }
 
+    if (missingOrUnactionableResults.length > 0) {
+      results.push(...missingOrUnactionableResults);
+    }
+
     const savedCount = results.filter((r) => r.success).length;
     const verifiedCount = results.filter((r) => r.verified).length;
     const failedCount = results.filter((r) => !r.success).length;
@@ -5636,7 +5731,9 @@ export class CommentSaver {
     return {
       classCode,
       sessionId,
-      totalCandidates: validRecords.length,
+      totalCandidates: hasExplicitTargetStudents
+        ? explicitTargetIds.length
+        : validRecords.length,
       savedCount,
       verifiedCount,
       failedCount,

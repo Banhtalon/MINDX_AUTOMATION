@@ -107,8 +107,22 @@ export async function POST(req: Request) {
         sessionNumber,
         studentIds,
       });
+      const failedItems: Array<{ status?: string; errorMessage?: string }> = Array.isArray(
+        clearResult?.results
+      )
+        ? clearResult.results.filter((r: any) => r?.status === "FAILED")
+        : [];
+      const clearSuccess = !Boolean(clearResult?.aborted) && failedItems.length === 0;
+      const clearError = clearSuccess
+        ? undefined
+        : String(
+            clearResult?.abortedReason ||
+              failedItems[0]?.errorMessage ||
+              "Không thể xóa SPCK trên LMS cho toàn bộ học viên đã chọn."
+          );
       return NextResponse.json({
-        success: true,
+        success: clearSuccess,
+        ...(clearError ? { error: clearError } : {}),
         clearResult,
         records: buildEnrichedClassSpckRecords(classId, sessionNumber),
       });

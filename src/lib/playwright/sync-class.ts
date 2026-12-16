@@ -956,11 +956,43 @@ export class ClassSyncer {
         : [];
 
     const existingById = new Map<string, StudentRecord>();
+    const existingByLmsId = new Map<string, StudentRecord>();
+    const existingLmsIdCounts = new Map<string, number>();
     const existingBySlug = new Map<string, StudentRecord>();
     const existingSlugCounts = new Map<string, number>();
 
+    const getBoundLmsId = (ex?: StudentRecord): string => {
+      if (!ex) return "";
+      const explicit = String(ex.lmsStudentId || "").trim();
+      if (explicit) return explicit;
+      const sid = String(ex.studentId || "").trim();
+      return /^[0-9a-f]{24}$/i.test(sid) ? sid : "";
+    };
+
+    const canReuseExistingForCrmId = (
+      ex: StudentRecord | undefined,
+      crmId: string
+    ): boolean => {
+      if (!ex) return false;
+      const exLmsId = getBoundLmsId(ex);
+      if (exLmsId) {
+        return Boolean(crmId) && exLmsId === crmId;
+      }
+      // [J01 P1 v3.9.37] Never auto-bind a legacy unbound SQLite row (`lmsStudentId === ""`) to an
+      // incoming LMS `crmId` by name alone (cannot prove the legacy row belonged to `crmId` rather
+      // than a departed same-name classmate). Only reuse unbound rows when `crmId` is also empty.
+      return !crmId;
+    };
+
     for (const ex of existingStudents) {
       existingById.set(ex.studentId, ex);
+      const boundLmsId = getBoundLmsId(ex);
+      if (boundLmsId) {
+        existingLmsIdCounts.set(boundLmsId, (existingLmsIdCounts.get(boundLmsId) || 0) + 1);
+        if (!existingByLmsId.has(boundLmsId) || ex.studentId === boundLmsId) {
+          existingByLmsId.set(boundLmsId, ex);
+        }
+      }
       const slug = typeof toVietnameseUpperSlug === "function" ? toVietnameseUpperSlug(ex.fullName) : "";
       if (slug) {
         existingSlugCounts.set(slug, (existingSlugCounts.get(slug) || 0) + 1);
@@ -993,21 +1025,33 @@ export class ClassSyncer {
       const canonicalSlugId = normSlug ? `STU_${classId}_${normSlug}` : "";
 
       let resolvedStudentId = "";
-      if (crmId && existingById.has(crmId)) {
+      if (crmId && existingById.has(crmId) && canReuseExistingForCrmId(existingById.get(crmId), crmId)) {
         resolvedStudentId = crmId;
+      } else if (
+        crmId &&
+        existingByLmsId.has(crmId) &&
+        (existingLmsIdCounts.get(crmId) || 0) === 1
+      ) {
+        resolvedStudentId = existingByLmsId.get(crmId)!.studentId;
       } else if (
         canonicalSlugId &&
         existingById.has(canonicalSlugId) &&
-        (crmSlugCounts.get(normSlug) || 0) <= 1
+        (crmSlugCounts.get(normSlug) || 0) <= 1 &&
+        canReuseExistingForCrmId(existingById.get(canonicalSlugId), crmId)
       ) {
         resolvedStudentId = canonicalSlugId;
       } else if (
         normSlug &&
         existingSlugCounts.get(normSlug) === 1 &&
-        (crmSlugCounts.get(normSlug) || 0) <= 1
+        (crmSlugCounts.get(normSlug) || 0) <= 1 &&
+        canReuseExistingForCrmId(existingBySlug.get(normSlug), crmId)
       ) {
         resolvedStudentId = existingBySlug.get(normSlug)!.studentId;
-      } else if (canonicalSlugId && (crmSlugCounts.get(normSlug) || 0) === 1) {
+      } else if (
+        canonicalSlugId &&
+        !existingById.has(canonicalSlugId) &&
+        (crmSlugCounts.get(normSlug) || 0) === 1
+      ) {
         resolvedStudentId = canonicalSlugId;
       } else if (crmId) {
         resolvedStudentId = crmId;
@@ -1032,6 +1076,7 @@ export class ClassSyncer {
         classId,
         fullName,
         isActive,
+        ...(crmId ? { lmsStudentId: crmId } : {}),
       });
     }
 
@@ -1164,9 +1209,18 @@ export class ClassSyncer {
         const delStmt = (db as any).prepare(
           "DELETE FROM students WHERE classId = ? AND studentId = ?"
         );
+        const deactivateStmt = (db as any).prepare(
+          "UPDATE students SET isActive = 0, updatedAt = datetime('now', 'localtime') WHERE classId = ? AND studentId = ?"
+        );
         for (const ex of existing) {
-          if (!validIds.has(ex.studentId) && /^STU_.*_\d+$/.test(ex.studentId)) {
+          if (validIds.has(ex.studentId)) continue;
+          const hasBoundLmsId = Boolean(String(ex.lmsStudentId || "").trim());
+          if (!hasBoundLmsId && /^STU_.*_\d+$/.test(ex.studentId)) {
             delStmt.run(classId, ex.studentId);
+          } else if (students.length > 0 && Number(ex.isActive ?? 1) !== 0) {
+            // [J01 v3.9.37] Keep departed/replaced student rows & their immutable lmsStudentId intact,
+            // marking them inactive locally so stale approvals cannot target a replaced/departed student.
+            deactivateStmt.run(classId, ex.studentId);
           }
         }
       }

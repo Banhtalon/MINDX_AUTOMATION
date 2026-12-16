@@ -107,9 +107,11 @@ export async function POST(req: Request) {
     });
 
     const failedCount = Number(result.failedCount || 0);
-    const hasFailures = failedCount > 0;
+    const metaFailed = Boolean(result.metaFailed);
+    const hasFailures = failedCount > 0 || metaFailed;
     const firstFailureError = hasFailures
       ? result.results?.find((r) => !r.success && r.error)?.error ||
+        result.metaError ||
         `Lưu nhận xét lên LMS gặp ${failedCount} lỗi (đã xác thực ${result.verifiedCount}/${result.totalCandidates} học viên).`
       : undefined;
 

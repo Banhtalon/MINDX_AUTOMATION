@@ -105,6 +105,7 @@ function initSchema(db: Database.Database) {
       fullName TEXT NOT NULL,
       isActive INTEGER NOT NULL DEFAULT 1,
       avatarUrl TEXT DEFAULT '',
+      lmsStudentId TEXT NOT NULL DEFAULT '',
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(classId, studentId)
@@ -241,6 +242,7 @@ function initSchema(db: Database.Database) {
       lastVerifiedLmsWorkId TEXT DEFAULT NULL,
       lastVerifiedSnapshotJson TEXT DEFAULT '{}',
       missingLegacySnapshot INTEGER NOT NULL DEFAULT 0,
+      driveUploadMetaJson TEXT NOT NULL DEFAULT '{}',
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(classId, studentId, sessionNumber)
@@ -563,6 +565,25 @@ function initSchema(db: Database.Database) {
         `ALTER TABLE spck_uploads ADD COLUMN gxGamesLastVersion TEXT NOT NULL DEFAULT ''`
       );
     }
+    try {
+      const stuCols = db.prepare(`PRAGMA table_info(students)`).all() as Array<{ name: string }>;
+      if (stuCols.length > 0 && !stuCols.some((c) => c.name === "lmsStudentId")) {
+        db.exec(`ALTER TABLE students ADD COLUMN lmsStudentId TEXT NOT NULL DEFAULT ''`);
+        db.exec(
+          `UPDATE students SET lmsStudentId = studentId WHERE lmsStudentId = '' AND length(studentId) = 24 AND studentId NOT GLOB '*[^0-9a-fA-F]*'`
+        );
+      }
+    } catch {}
+    try {
+      const spckSessCols = db
+        .prepare(`PRAGMA table_info(spck_session_submissions)`)
+        .all() as Array<{ name: string }>;
+      if (spckSessCols.length > 0 && !spckSessCols.some((c) => c.name === "driveUploadMetaJson")) {
+        db.exec(
+          `ALTER TABLE spck_session_submissions ADD COLUMN driveUploadMetaJson TEXT NOT NULL DEFAULT '{}'`
+        );
+      }
+    } catch {}
     migrateSpckSessionSubmissions(db);
   } catch {}
 
@@ -673,14 +694,17 @@ export interface StudentRecord {
   fullName: string;
   isActive: number;
   avatarUrl?: string;
+  lmsStudentId?: string;
 }
 
 export const studentRepo = {
   upsert(record: StudentRecord) {
     const db = getDb();
     const existing = db
-      .prepare(`SELECT fullName FROM students WHERE classId = ? AND studentId = ?`)
-      .get(record.classId, record.studentId) as { fullName: string } | undefined;
+      .prepare(`SELECT fullName, lmsStudentId FROM students WHERE classId = ? AND studentId = ?`)
+      .get(record.classId, record.studentId) as
+      | { fullName: string; lmsStudentId?: string | null }
+      | undefined;
 
     if (existing && /^STU_/i.test(record.studentId)) {
       const norm = (s: string) => sharedStripDiacritics(String(s || "")).replace(/\s+/g, " ").trim();
@@ -691,13 +715,32 @@ export const studentRepo = {
       }
     }
 
+    const cleanStudentId = String(record.studentId || "").trim();
+    const explicitLmsId = String(record.lmsStudentId ?? "").trim();
+    const derivedLmsId =
+      explicitLmsId || (/^[0-9a-f]{24}$/i.test(cleanStudentId) ? cleanStudentId : "");
+    const existingLmsId = String(existing?.lmsStudentId ?? "").trim();
+
+    if (existingLmsId && derivedLmsId && existingLmsId !== derivedLmsId) {
+      throw new Error(
+        `[studentRepo] Chặn gán lại mã LMS '${existingLmsId}' -> '${derivedLmsId}' cho học viên '${record.studentId}' ('${existing?.fullName || record.fullName}') trong lớp ${record.classId}.`
+      );
+    }
+
+    const effectiveLmsId = existingLmsId || derivedLmsId;
+
     const stmt = db.prepare(`
-      INSERT INTO students (studentId, classId, fullName, isActive, avatarUrl, updatedAt)
-      VALUES (@studentId, @classId, @fullName, @isActive, @avatarUrl, datetime('now', 'localtime'))
+      INSERT INTO students (studentId, classId, fullName, isActive, avatarUrl, lmsStudentId, updatedAt)
+      VALUES (@studentId, @classId, @fullName, @isActive, @avatarUrl, @lmsStudentId, datetime('now', 'localtime'))
       ON CONFLICT(classId, studentId) DO UPDATE SET
         fullName = excluded.fullName,
         isActive = excluded.isActive,
         avatarUrl = excluded.avatarUrl,
+        lmsStudentId = CASE
+          WHEN TRIM(COALESCE(students.lmsStudentId, '')) <> '' THEN students.lmsStudentId
+          WHEN TRIM(COALESCE(excluded.lmsStudentId, '')) <> '' THEN excluded.lmsStudentId
+          ELSE students.lmsStudentId
+        END,
         updatedAt = datetime('now', 'localtime')
     `);
     return stmt.run({
@@ -706,6 +749,7 @@ export const studentRepo = {
       fullName: record.fullName,
       isActive: record.isActive ?? 1,
       avatarUrl: record.avatarUrl ?? "",
+      lmsStudentId: effectiveLmsId,
     });
   },
 
@@ -2618,6 +2662,7 @@ export interface SpckSessionSubmissionRecord {
   lastVerifiedLmsWorkId: string | null;
   lastVerifiedSnapshotJson: string;
   missingLegacySnapshot: number;
+  driveUploadMetaJson?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -5298,6 +5343,33 @@ export const spckSessionRepo = {
     return map;
   },
 
+  updateDriveUploadMeta(
+    classId: string,
+    studentId: string,
+    rawSessionNumber: unknown,
+    driveUploadMetaJson: string
+  ): SpckSessionSubmissionRecord {
+    const stageInfo = getSpckStageInfo(
+      rawSessionNumber,
+      "spckSessionRepo.updateDriveUploadMeta"
+    );
+    const db = getDb();
+    const safeJson =
+      typeof driveUploadMetaJson === "string" && driveUploadMetaJson.trim().length > 0
+        ? driveUploadMetaJson
+        : "{}";
+    return runImmediateTransaction(db, () => {
+      this.getOrInitSessionDraft(classId, studentId, stageInfo.sessionNumber);
+      db.prepare(
+        `UPDATE spck_session_submissions
+         SET driveUploadMetaJson = ?,
+             updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND studentId = ? AND sessionNumber = ?`
+      ).run(safeJson, classId, studentId, stageInfo.sessionNumber);
+      return this.findOne(classId, studentId, stageInfo.sessionNumber)!;
+    });
+  },
+
   peekOrBuildSessionDraftReadOnly(
     classId: string,
     studentId: string,
@@ -5450,6 +5522,7 @@ export const spckSessionRepo = {
       lastVerifiedLmsWorkId: null,
       lastVerifiedSnapshotJson: "{}",
       missingLegacySnapshot: 0,
+      driveUploadMetaJson: "{}",
     };
   },
 
@@ -5614,6 +5687,7 @@ export const spckSessionRepo = {
           lastVerifiedLmsWorkId: null,
           lastVerifiedSnapshotJson: "{}",
           missingLegacySnapshot: 0,
+          driveUploadMetaJson: "{}",
         };
 
       if (
@@ -5740,6 +5814,7 @@ export const spckSessionRepo = {
     teacherNote?: string;
     quickTagsJson?: string;
     draftStatus?: SpckSessionSubmissionRecord["draftStatus"];
+    driveUploadMetaJson?: string;
     updateSharedPool?: boolean;
   }): {
     success: boolean;
@@ -5815,6 +5890,10 @@ export const spckSessionRepo = {
         params.teacherNote !== undefined ? params.teacherNote : current.teacherNote;
       const nextTags =
         params.quickTagsJson !== undefined ? params.quickTagsJson : current.quickTagsJson;
+      const nextDriveUploadMetaJson =
+        params.driveUploadMetaJson !== undefined
+          ? params.driveUploadMetaJson
+          : (current.driveUploadMetaJson ?? "{}");
 
       const candidateHash = computeSpckSessionContentHash(
         {
@@ -5939,6 +6018,7 @@ export const spckSessionRepo = {
              teacherComment = ?,
              teacherNote = ?,
              quickTagsJson = ?,
+             driveUploadMetaJson = ?,
              draftVersion = ?,
              isDraftInitialized = 1,
              draftStatus = ?,
@@ -5963,6 +6043,7 @@ export const spckSessionRepo = {
         nextComment,
         nextNote,
         nextTags,
+        nextDriveUploadMetaJson,
         nextVersion,
         nextDraftStatus,
         nextApprovedHash,
@@ -8918,6 +8999,27 @@ export function computeSession14AwardRankingsPure(
     });
 }
 
+export class Session14SummaryVersionConflictError extends Error {
+  public readonly latestRecord: Session14ClassSummaryRecord | null;
+  public readonly expectedVersion: number;
+  public readonly actualVersion: number;
+
+  constructor(
+    message: string,
+    opts: {
+      latestRecord: Session14ClassSummaryRecord | null;
+      expectedVersion: number;
+      actualVersion: number;
+    }
+  ) {
+    super(message);
+    this.name = "Session14SummaryVersionConflictError";
+    this.latestRecord = opts.latestRecord;
+    this.expectedVersion = opts.expectedVersion;
+    this.actualVersion = opts.actualVersion;
+  }
+}
+
 export const session14ClassSummaryRepo = {
   findOne(classId: string): Session14ClassSummaryRecord | undefined {
     const normalized = String(classId || "").trim().toUpperCase();
@@ -8934,59 +9036,82 @@ export const session14ClassSummaryRepo = {
     bodyText: string;
     summaryHtml: string;
     forceOverwriteEdited?: boolean;
+    expectedVersion?: number;
   }): Session14ClassSummaryRecord {
     const normalized = String(params.classId || "").trim().toUpperCase();
-    const existing = this.findOne(normalized);
-    if (
-      existing &&
-      existing.isEditedByTeacher === 1 &&
-      !params.forceOverwriteEdited &&
-      String(existing.summaryHtml || "").trim().length > 0
-    ) {
-      return existing;
-    }
-
-    const cleanTitle = String(params.title || "").trim();
-    const cleanBody = String(params.bodyText || "").trim();
-    const cleanHtml = String(params.summaryHtml || "").trim();
-    const hash = calculateSha256(cleanHtml);
-    const keepVerified =
-      existing &&
-      existing.status === "VERIFIED" &&
-      existing.contentHash === hash &&
-      Boolean(existing.verifiedAt);
-
     const db = getDb();
-    db.prepare(
-      `INSERT INTO spck_session14_class_summaries (
-        classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
-      ) VALUES (?, ?, ?, ?, 0, 1, ?, ?, ?, NULL, datetime('now', 'localtime'))
-      ON CONFLICT(classId) DO UPDATE SET
-        title = excluded.title,
-        bodyText = excluded.bodyText,
-        summaryHtml = excluded.summaryHtml,
-        isEditedByTeacher = 0,
-        draftVersion = CASE
-          WHEN excluded.contentHash = spck_session14_class_summaries.contentHash
-           AND excluded.status = spck_session14_class_summaries.status
-          THEN spck_session14_class_summaries.draftVersion
-          ELSE spck_session14_class_summaries.draftVersion + 1
-        END,
-        status = excluded.status,
-        contentHash = excluded.contentHash,
-        verifiedAt = excluded.verifiedAt,
-        errorMessage = NULL,
-        updatedAt = datetime('now', 'localtime')`
-    ).run(
-      normalized,
-      cleanTitle,
-      cleanBody,
-      cleanHtml,
-      keepVerified ? "VERIFIED" : "DRAFT",
-      hash,
-      keepVerified ? existing?.verifiedAt ?? null : null
-    );
-    return this.findOne(normalized)!;
+    return runImmediateTransaction(db, () => {
+      const existing = this.findOne(normalized);
+      if (params.expectedVersion !== undefined) {
+        const expectedVer = Number(params.expectedVersion);
+        const actualVer = existing ? Number(existing.draftVersion ?? 1) : 0;
+        const versionMatches =
+          Number.isInteger(expectedVer) &&
+          expectedVer >= 0 &&
+          (existing ? actualVer === expectedVer : expectedVer === 0);
+        if (!versionMatches) {
+          throw new Session14SummaryVersionConflictError(
+            `[session14ClassSummaryRepo.saveAutoGenerated] Xung đột phiên bản tổng kết Buổi 14 lớp ${normalized} (expected v${params.expectedVersion}, actual v${actualVer}).`,
+            {
+              latestRecord: existing ?? null,
+              expectedVersion: expectedVer,
+              actualVersion: actualVer,
+            }
+          );
+        }
+      }
+
+      if (
+        existing &&
+        existing.isEditedByTeacher === 1 &&
+        !params.forceOverwriteEdited &&
+        String(existing.summaryHtml || "").trim().length > 0
+      ) {
+        return existing;
+      }
+
+      const cleanTitle = String(params.title || "").trim();
+      const cleanBody = String(params.bodyText || "").trim();
+      const cleanHtml = String(params.summaryHtml || "").trim();
+      const hash = calculateSha256(cleanHtml);
+      const keepVerified =
+        existing &&
+        existing.status === "VERIFIED" &&
+        existing.contentHash === hash &&
+        Boolean(existing.verifiedAt);
+
+      db.prepare(
+        `INSERT INTO spck_session14_class_summaries (
+          classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
+        ) VALUES (?, ?, ?, ?, 0, 1, ?, ?, ?, NULL, datetime('now', 'localtime'))
+        ON CONFLICT(classId) DO UPDATE SET
+          title = excluded.title,
+          bodyText = excluded.bodyText,
+          summaryHtml = excluded.summaryHtml,
+          isEditedByTeacher = 0,
+          draftVersion = CASE
+            WHEN excluded.contentHash = spck_session14_class_summaries.contentHash
+             AND excluded.status = spck_session14_class_summaries.status
+             AND spck_session14_class_summaries.isEditedByTeacher = 0
+            THEN spck_session14_class_summaries.draftVersion
+            ELSE spck_session14_class_summaries.draftVersion + 1
+          END,
+          status = excluded.status,
+          contentHash = excluded.contentHash,
+          verifiedAt = excluded.verifiedAt,
+          errorMessage = NULL,
+          updatedAt = datetime('now', 'localtime')`
+      ).run(
+        normalized,
+        cleanTitle,
+        cleanBody,
+        cleanHtml,
+        keepVerified ? "VERIFIED" : "DRAFT",
+        hash,
+        keepVerified ? existing?.verifiedAt ?? null : null
+      );
+      return this.findOne(normalized)!;
+    });
   },
 
   saveTeacherDraft(params: {
@@ -8995,6 +9120,7 @@ export const session14ClassSummaryRepo = {
     bodyText: string;
     summaryHtml: string;
     approve?: boolean;
+    expectedVersion?: number;
   }): Session14ClassSummaryRecord {
     const normalized = String(params.classId || "").trim().toUpperCase();
     const cleanTitle = String(params.title || "").trim();
@@ -9003,23 +9129,45 @@ export const session14ClassSummaryRepo = {
     const hash = calculateSha256(cleanHtml);
     const nextStatus = params.approve ? "APPROVED" : "DRAFT";
     const db = getDb();
-    db.prepare(
-      `INSERT INTO spck_session14_class_summaries (
-        classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
-      ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, NULL, NULL, datetime('now', 'localtime'))
-      ON CONFLICT(classId) DO UPDATE SET
-        title = excluded.title,
-        bodyText = excluded.bodyText,
-        summaryHtml = excluded.summaryHtml,
-        isEditedByTeacher = 1,
-        draftVersion = spck_session14_class_summaries.draftVersion + 1,
-        status = excluded.status,
-        contentHash = excluded.contentHash,
-        verifiedAt = CASE WHEN excluded.contentHash = spck_session14_class_summaries.contentHash AND spck_session14_class_summaries.status = 'VERIFIED' THEN spck_session14_class_summaries.verifiedAt ELSE NULL END,
-        errorMessage = NULL,
-        updatedAt = datetime('now', 'localtime')`
-    ).run(normalized, cleanTitle, cleanBody, cleanHtml, nextStatus, hash);
-    return this.findOne(normalized)!;
+    return runImmediateTransaction(db, () => {
+      if (params.expectedVersion !== undefined) {
+        const existing = this.findOne(normalized);
+        const expectedVer = Number(params.expectedVersion);
+        const actualVer = existing ? Number(existing.draftVersion ?? 1) : 0;
+        const versionMatches =
+          Number.isInteger(expectedVer) &&
+          expectedVer >= 0 &&
+          (existing ? actualVer === expectedVer : expectedVer === 0);
+        if (!versionMatches) {
+          throw new Session14SummaryVersionConflictError(
+            `[session14ClassSummaryRepo.saveTeacherDraft] Xung đột phiên bản tổng kết Buổi 14 lớp ${normalized} (expected v${params.expectedVersion}, actual v${actualVer}).`,
+            {
+              latestRecord: existing ?? null,
+              expectedVersion: expectedVer,
+              actualVersion: actualVer,
+            }
+          );
+        }
+      }
+
+      db.prepare(
+        `INSERT INTO spck_session14_class_summaries (
+          classId, title, bodyText, summaryHtml, isEditedByTeacher, draftVersion, status, contentHash, verifiedAt, errorMessage, updatedAt
+        ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, NULL, NULL, datetime('now', 'localtime'))
+        ON CONFLICT(classId) DO UPDATE SET
+          title = excluded.title,
+          bodyText = excluded.bodyText,
+          summaryHtml = excluded.summaryHtml,
+          isEditedByTeacher = 1,
+          draftVersion = spck_session14_class_summaries.draftVersion + 1,
+          status = excluded.status,
+          contentHash = excluded.contentHash,
+          verifiedAt = CASE WHEN excluded.contentHash = spck_session14_class_summaries.contentHash AND spck_session14_class_summaries.status = 'VERIFIED' THEN spck_session14_class_summaries.verifiedAt ELSE NULL END,
+          errorMessage = NULL,
+          updatedAt = datetime('now', 'localtime')`
+      ).run(normalized, cleanTitle, cleanBody, cleanHtml, nextStatus, hash);
+      return this.findOne(normalized)!;
+    });
   },
 
   markVerified(

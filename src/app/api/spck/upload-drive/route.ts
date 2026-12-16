@@ -13,14 +13,43 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json();
-    const classId = String(body?.classId || "").trim().toUpperCase();
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Dữ liệu yêu cầu tải Google Drive không hợp lệ.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const classId = String(body.classId || "").trim().toUpperCase();
     const driveFolderUrl =
-      String(body?.driveFolderUrl || "").trim() || DEFAULT_SPCK_DRIVE_FOLDER_URL;
-    const rawSession = Number(body?.sessionNumber);
-    const activeSessionNumber: SpckSessionNumber | undefined =
-      rawSession === 12 || rawSession === 13 || rawSession === 14
-        ? (rawSession as SpckSessionNumber)
-        : undefined;
+      String(body.driveFolderUrl || "").trim() || DEFAULT_SPCK_DRIVE_FOLDER_URL;
+
+    // J06: Distinguish omitted `sessionNumber` from explicitly passed invalid values
+    // (e.g. 15, 0, null, "", "abc", [12]) and reject with HTTP 400 BEFORE creating any Drive job.
+    const hasExplicitSessionNumber =
+      Object.prototype.hasOwnProperty.call(body, "sessionNumber") &&
+      body.sessionNumber !== undefined;
+    let activeSessionNumber: SpckSessionNumber | undefined;
+    if (hasExplicitSessionNumber) {
+      const rawVal = (body as Record<string, unknown>).sessionNumber;
+      const isValidNumericSession =
+        (typeof rawVal === "number" && Number.isInteger(rawVal)) ||
+        (typeof rawVal === "string" && /^\s*(?:12|13|14)\s*$/.test(rawVal));
+      const parsedSession = isValidNumericSession ? Number(rawVal) : NaN;
+      if (parsedSession !== 12 && parsedSession !== 13 && parsedSession !== 14) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Số buổi học (sessionNumber) không hợp lệ: '${String(rawVal)}'. Chỉ chấp nhận Buổi 12, 13 hoặc 14.`,
+          },
+          { status: 400 }
+        );
+      }
+      activeSessionNumber = parsedSession as SpckSessionNumber;
+    }
 
     // I17: Distinguish omitted studentIds (explicit whole-class upload) from an explicitly
     // passed empty/whitespace/non-array `studentIds` or empty `studentId` (fail closed HTTP 400).

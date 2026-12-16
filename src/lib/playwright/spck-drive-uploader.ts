@@ -570,6 +570,311 @@ function extractSavedDriveFolderIdsFromLinks(rawLinksJson?: string | null): stri
   return ids;
 }
 
+export interface SpckSessionDriveUploadedFile {
+  id: string;
+  name: string;
+}
+
+export interface SpckSessionDriveUploadMeta {
+  version: 1;
+  classId: string;
+  studentId: string;
+  sessionNumber: SpckSessionNumber;
+  parentDriveFolderId: string;
+  classDriveFolderId: string;
+  studentDriveFolderId: string;
+  targetDriveFolderId: string;
+  targetDriveFolderUrl: string;
+  uploadedFileIds: string[];
+  uploadedFileNames: string[];
+  uploadedFiles: SpckSessionDriveUploadedFile[];
+  localFolderPath: string;
+  folderDigest: string;
+  uploadMode: SpckDriveUploadMode;
+  uploadedAt: string;
+}
+
+export function parseSpckSessionDriveUploadMeta(
+  raw?: string | null
+): SpckSessionDriveUploadMeta | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "{}") return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const classId = String(parsed.classId || "").trim().toUpperCase();
+    const studentId = String(parsed.studentId || "").trim();
+    const sn = Number(parsed.sessionNumber);
+    if (!classId || !studentId || (sn !== 12 && sn !== 13 && sn !== 14)) return null;
+
+    const parentDriveFolderId = String(parsed.parentDriveFolderId || "").trim();
+    const classDriveFolderId = String(parsed.classDriveFolderId || "").trim();
+    const studentDriveFolderId = String(parsed.studentDriveFolderId || "").trim();
+    const targetDriveFolderId = String(parsed.targetDriveFolderId || "").trim();
+    const targetDriveFolderUrl = String(parsed.targetDriveFolderUrl || "").trim();
+    const localFolderPath = String(parsed.localFolderPath || "").trim();
+    const folderDigest = String(parsed.folderDigest || "").trim();
+    const uploadMode: SpckDriveUploadMode =
+      parsed.uploadMode === "tree" ? "tree" : "zip_bundle";
+    const uploadedAt = String(parsed.uploadedAt || "").trim();
+
+    if (
+      !parentDriveFolderId ||
+      !studentDriveFolderId ||
+      !targetDriveFolderId ||
+      !targetDriveFolderUrl
+    ) {
+      return null;
+    }
+
+    const uploadedFileIds = Array.isArray(parsed.uploadedFileIds)
+      ? parsed.uploadedFileIds
+          .map((x: unknown) => String(x || "").trim())
+          .filter(Boolean)
+      : [];
+    const uploadedFileNames = Array.isArray(parsed.uploadedFileNames)
+      ? parsed.uploadedFileNames
+          .map((x: unknown) => String(x || "").trim())
+          .filter(Boolean)
+      : [];
+
+    let uploadedFiles: SpckSessionDriveUploadedFile[] = [];
+    if (Array.isArray(parsed.uploadedFiles)) {
+      uploadedFiles = parsed.uploadedFiles
+        .map((f: unknown) => {
+          if (!f || typeof f !== "object") return null;
+          const id = String((f as any).id || "").trim();
+          const name = String((f as any).name || "").trim();
+          return id ? { id, name } : null;
+        })
+        .filter((x: SpckSessionDriveUploadedFile | null): x is SpckSessionDriveUploadedFile =>
+          Boolean(x)
+        );
+    }
+    if (uploadedFiles.length === 0 && uploadedFileIds.length > 0) {
+      uploadedFiles = uploadedFileIds.map((id: string, idx: number) => ({
+        id,
+        name: uploadedFileNames[idx] || "",
+      }));
+    }
+
+    return {
+      version: 1,
+      classId,
+      studentId,
+      sessionNumber: sn as SpckSessionNumber,
+      parentDriveFolderId,
+      classDriveFolderId: classDriveFolderId || parentDriveFolderId,
+      studentDriveFolderId,
+      targetDriveFolderId,
+      targetDriveFolderUrl,
+      uploadedFileIds,
+      uploadedFileNames,
+      uploadedFiles,
+      localFolderPath,
+      folderDigest,
+      uploadMode,
+      uploadedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts explicit SPCK session numbers (`12` | `13` | `14`) referenced in a Google Drive
+ * file or folder name (e.g. `Nguyen An - Buoi 14.zip`, `Nguyen_An_SPCK_B12_1215_170000.zip`,
+ * `Buổi 13`, `Session 12`), while ignoring course codes such as `JSB14` or `PTB12`.
+ */
+export function detectSessionNumbersInDriveName(rawName: string): Set<SpckSessionNumber> {
+  const found = new Set<SpckSessionNumber>();
+  const ascii = stripVietnameseDiacritics(String(rawName || "")).toLowerCase();
+  if (!ascii) return found;
+
+  const wordRe = /(?:^|[^a-z0-9])(?:buoi|session|sess)[\s._-]*(1[234])(?=$|[^0-9])/g;
+  for (const m of ascii.matchAll(wordRe)) {
+    const n = Number(m[1]);
+    if (n === 12 || n === 13 || n === 14) found.add(n);
+  }
+
+  const shortRe = /(?:^|[^a-z0-9])b(1[234])(?=$|[^a-z0-9])/g;
+  for (const m of ascii.matchAll(shortRe)) {
+    const n = Number(m[1]);
+    if (n === 12 || n === 13 || n === 14) found.add(n);
+  }
+
+  // Also detect explicit multi-session lists/ranges like "Buoi 12 + 14", "Buoi 12, 13", "B12-14"
+  const chainedRe =
+    /(?:^|[^a-z0-9])(?:buoi|session|sess|b)[\s._-]*(1[234](?:\s*[,+&/-]\s*1[234])+)(?=$|[^0-9])/g;
+  for (const m of ascii.matchAll(chainedRe)) {
+    for (const numMatch of m[1].matchAll(/1[234]/g)) {
+      const n = Number(numMatch[0]);
+      if (n === 12 || n === 13 || n === 14) found.add(n);
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Returns `true` when `folderName` is a dedicated session subfolder for `sessionNumber`
+ * (e.g. `Buổi 12`, `Buoi 12`, `Buoi12`, `B12`, `Session 12`) and mentions no other session.
+ */
+export function isSessionSubfolderNameForSlot(
+  folderName: string,
+  sessionNumber: SpckSessionNumber
+): boolean {
+  const norm = normalizeFolderTitle(folderName);
+  if (!norm) return false;
+  const detected = detectSessionNumbersInDriveName(folderName);
+  if (detected.size !== 1 || !detected.has(sessionNumber)) return false;
+  return new RegExp(`^(?:buoi|session|sess|b)\\s*${sessionNumber}(?:\\s|$)`).test(norm);
+}
+
+export interface SessionDriveCleanupContext {
+  currentSessionNumber?: SpckSessionNumber;
+  thisSessionOwnedIds: Set<string>;
+  thisSessionOwnedNamesLower: Set<string>;
+  otherSessionOwnedIds: Set<string>;
+  otherSessionOwnedNamesLower: Set<string>;
+  newStandaloneMediaNamesLower?: Set<string>;
+}
+
+/**
+ * J02 + J04 strict session-scoped & private-safe Drive cleanup predicate for `zip_bundle` mode:
+ * - NEVER trash folders (`Photos`, `Buổi 14`, etc.).
+ * - NEVER trash files owned by ANOTHER session (DB metadata) or tagged with ANOTHER session number.
+ * - NEVER trash unrelated private files (e.g. `Teacher notes.xlsx`, docs, images, etc.).
+ * - DO trash ONLY files owned by THIS session, bot-generated ZIPs / same-session ZIPs for THIS session,
+ *   legacy untagged `.zip` archives not owned by any other session, or same-name standalone media replacing our own.
+ */
+export function shouldTrashPreExistingDriveItemForSession(
+  item: { id: string; name: string; isFolder: boolean },
+  ctx: SessionDriveCleanupContext
+): boolean {
+  // Rule 0: NEVER trash pre-existing folders (e.g. `Photos`, `Buổi 14`)
+  if (item.isFolder) return false;
+
+  const lower = String(item.name || "").trim().toLowerCase();
+  if (!lower) return false;
+
+  // Rule 1: Hard protect any item tracked in another session's `driveUploadMetaJson`
+  if (ctx.otherSessionOwnedIds.has(item.id)) {
+    return false;
+  }
+  if (
+    ctx.otherSessionOwnedNamesLower.has(lower) &&
+    !ctx.thisSessionOwnedIds.has(item.id)
+  ) {
+    return false;
+  }
+
+  // Rule 2: Hard protect any file whose name explicitly tags a DIFFERENT session (or ANY session when unscoped)
+  const detectedSessions = detectSessionNumbersInDriveName(item.name);
+  if (ctx.currentSessionNumber !== undefined) {
+    for (const sn of detectedSessions) {
+      if (sn !== ctx.currentSessionNumber) {
+        return false;
+      }
+    }
+  } else if (detectedSessions.size > 0) {
+    return false;
+  }
+
+  // Rule 3: Trash items explicitly tracked in THIS session's `driveUploadMetaJson`
+  if (ctx.thisSessionOwnedIds.has(item.id)) {
+    return true;
+  }
+  if (ctx.thisSessionOwnedNamesLower.has(lower)) {
+    return true;
+  }
+
+  // Rule 4: Trash bot-generated SPCK ZIPs matching THIS exact session (or unscoped bot ZIPs when unscoped)
+  const botSessionZipMatch = lower.match(/_spck_b(1[234])_\d{4}_\d{6}(?:_\d+)?\.zip$/i);
+  if (botSessionZipMatch) {
+    const zipSession = Number(botSessionZipMatch[1]);
+    return ctx.currentSessionNumber !== undefined && zipSession === ctx.currentSessionNumber;
+  }
+  if (/_spck_spck_\d{4}_\d{6}(?:_\d+)?\.zip$/i.test(lower)) {
+    return true;
+  }
+
+  // Rule 4b: Trash `.zip` files explicitly tagged ONLY with THIS exact session
+  if (
+    lower.endsWith(".zip") &&
+    ctx.currentSessionNumber !== undefined &&
+    detectedSessions.size === 1 &&
+    detectedSessions.has(ctx.currentSessionNumber)
+  ) {
+    return true;
+  }
+
+  // Rule 5: Trash legacy untagged `.zip` archives (e.g. `Old1.zip`) that have NO session tag and belong to no other session
+  if (lower.endsWith(".zip") && detectedSessions.size === 0) {
+    return true;
+  }
+
+  // Rule 6: Trash pre-existing standalone media file ONLY if it matches a standalone media filename being uploaded right now
+  if (ctx.newStandaloneMediaNamesLower && ctx.newStandaloneMediaNamesLower.size > 0) {
+    const stripped = stripDriveDuplicateSuffix(lower);
+    if (
+      ctx.newStandaloneMediaNamesLower.has(lower) ||
+      ctx.newStandaloneMediaNamesLower.has(stripped)
+    ) {
+      return true;
+    }
+  }
+
+  // Default: PROTECT all unrelated / private files (e.g. `Teacher notes.xlsx`, docs, sheets, photos)
+  return false;
+}
+
+function collectSessionDriveCleanupContext(
+  normalizedClassId: string,
+  studentId: string,
+  currentSessionNumber: SpckSessionNumber | undefined,
+  targetDriveFolderId: string
+): SessionDriveCleanupContext {
+  const thisSessionOwnedIds = new Set<string>();
+  const thisSessionOwnedNamesLower = new Set<string>();
+  const otherSessionOwnedIds = new Set<string>();
+  const otherSessionOwnedNamesLower = new Set<string>();
+
+  const allSessions = spckSessionRepo.findByStudent(normalizedClassId, studentId);
+  for (const slot of [12, 13, 14] as const) {
+    const row = allSessions[String(slot) as "12" | "13" | "14"];
+    const meta = parseSpckSessionDriveUploadMeta(row?.driveUploadMetaJson);
+    if (!meta) continue;
+    const isSameSession = currentSessionNumber !== undefined && slot === currentSessionNumber;
+    const isSameTargetFolder = meta.targetDriveFolderId === targetDriveFolderId;
+
+    if (isSameSession) {
+      if (isSameTargetFolder) {
+        for (const id of meta.uploadedFileIds) thisSessionOwnedIds.add(id);
+        for (const n of meta.uploadedFileNames) {
+          thisSessionOwnedNamesLower.add(n.trim().toLowerCase());
+        }
+      }
+    } else {
+      for (const id of meta.uploadedFileIds) otherSessionOwnedIds.add(id);
+      if (isSameTargetFolder) {
+        for (const n of meta.uploadedFileNames) {
+          otherSessionOwnedNamesLower.add(n.trim().toLowerCase());
+        }
+      }
+    }
+  }
+
+  return {
+    currentSessionNumber,
+    thisSessionOwnedIds,
+    thisSessionOwnedNamesLower,
+    otherSessionOwnedIds,
+    otherSessionOwnedNamesLower,
+  };
+}
+
 /**
  * Prepares the list of direct files in a directory for upload to Google Drive (no synthetic .zip created).
  */
@@ -1415,6 +1720,197 @@ async function findOrCreateDriveSubfolder(
   );
 }
 
+/**
+ * J02: Resolves or creates a dedicated per-session subfolder (`Buổi 12` / `Buổi 13` / `Buổi 14`)
+ * inside `studentDriveFolderId` so each session is physically isolated on Google Drive.
+ * When the Drive UI does not expose a `"New folder"` / `"Thư mục mới"` menuitem (e.g., minimal
+ * test mocks that only render `File upload` + `Move to trash`), cleanly closes any menu and
+ * falls back to `studentDriveFolderId` (where strict session-scoped cleanup still protects
+ * other sessions and private items 100%).
+ */
+async function tryResolveOrCreateSessionSubfolder(
+  page: Page,
+  studentDriveFolderId: string,
+  sessionNumber: SpckSessionNumber,
+  startStopEpoch?: number,
+  options?: {
+    preferredSessionFolderIds?: string[];
+    assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
+  }
+): Promise<{
+  targetDriveFolderId: string;
+  usedSessionSubfolder: boolean;
+  sessionFolderName: string;
+}> {
+  assertDriveNotStopped(startStopEpoch);
+  await ensureGoogleDriveFolderReadyAndAuthenticated(page, studentDriveFolderId, startStopEpoch);
+
+  const existingItems = await listDriveItemsOnPage(page, studentDriveFolderId, true);
+  const preferredSet = new Set(
+    (options?.preferredSessionFolderIds || [])
+      .map((id) => String(id || "").trim())
+      .filter((id) => Boolean(id) && id !== studentDriveFolderId)
+  );
+
+  const matchingExisting = existingItems.filter(
+    (item) => item.isFolder && isSessionSubfolderNameForSlot(item.name, sessionNumber)
+  );
+  if (matchingExisting.length === 1) {
+    return {
+      targetDriveFolderId: matchingExisting[0].id,
+      usedSessionSubfolder: true,
+      sessionFolderName: matchingExisting[0].name,
+    };
+  }
+  if (matchingExisting.length > 1) {
+    const preferredMatches = matchingExisting.filter((item) => preferredSet.has(item.id));
+    if (preferredMatches.length === 1) {
+      return {
+        targetDriveFolderId: preferredMatches[0].id,
+        usedSessionSubfolder: true,
+        sessionFolderName: preferredMatches[0].name,
+      };
+    }
+    throw new Error(
+      `[Ambiguous Drive Folder] Phát hiện ${matchingExisting.length} thư mục con trùng tên cho Buổi ${sessionNumber} (${matchingExisting
+        .map((c) => `${c.name} [${c.id}]`)
+        .join(", ")}). Đã dừng để tránh ghi nhầm buổi.`
+    );
+  }
+
+  // Probe whether the Drive UI supports creating a new subfolder (`Thư mục mới` / `New folder`).
+  const newFolderMenuSelector =
+    '[role="menuitem"]:has-text("Thư mục mới"):visible, [role="menuitem"]:has-text("New folder"):visible';
+  const fileUploadMenuSelector =
+    '[role="menuitem"]:has-text("Tải tệp lên"):visible, [role="menuitem"]:has-text("File upload"):visible';
+  const newFolderMenuItem = page.locator(newFolderMenuSelector).first();
+  const fileUploadMenuItem = page.locator(fileUploadMenuSelector).first();
+
+  let hasNewFolderMenu = await newFolderMenuItem.isVisible().catch(() => false);
+  if (!hasNewFolderMenu) {
+    const uploadAlreadyVisible = await fileUploadMenuItem.isVisible().catch(() => false);
+    if (uploadAlreadyVisible) {
+      // Menu/controls are already exposed without a `New folder` option (e.g. minimal mock)
+      return {
+        targetDriveFolderId: studentDriveFolderId,
+        usedSessionSubfolder: false,
+        sessionFolderName: "",
+      };
+    }
+
+    // Close any stray open menu (e.g. row context menu) before clicking `+ Mới` / `+ New`
+    const strayMenu = page.locator('[role="menu"]:visible, [role="menuitem"]:visible').first();
+    if (await strayMenu.isVisible().catch(() => false)) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      await page.waitForTimeout(200);
+    }
+
+    const newBtn = page
+      .locator(
+        'button[guidedhelpid="new_menu_button"]:visible, button[aria-label="Mới"]:visible, button[aria-label="New"]:visible, [guidedhelpid="new_menu_button"]:visible'
+      )
+      .first();
+    if (await newBtn.isVisible().catch(() => false)) {
+      await newBtn.click({ timeout: 2500 }).catch(() => {});
+      await page.waitForTimeout(350);
+      hasNewFolderMenu = await newFolderMenuItem.isVisible().catch(() => false);
+      if (!hasNewFolderMenu && !(await fileUploadMenuItem.isVisible().catch(() => false))) {
+        await newFolderMenuItem.waitFor({ state: "visible", timeout: 1000 }).catch(() => {});
+        hasNewFolderMenu = await newFolderMenuItem.isVisible().catch(() => false);
+      }
+    }
+
+    if (!hasNewFolderMenu) {
+      await page.keyboard?.press?.("Escape").catch(() => {});
+      await page.waitForTimeout(150);
+      return {
+        targetDriveFolderId: studentDriveFolderId,
+        usedSessionSubfolder: false,
+        sessionFolderName: "",
+      };
+    }
+  }
+
+  // Drive UI supports creating a subfolder -> create `Buổi <sessionNumber>` cleanly!
+  const targetSessionFolderName = `Buổi ${sessionNumber}`;
+  const normTarget = normalizeFolderTitle(targetSessionFolderName);
+  assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("create-session-folder");
+
+  await newFolderMenuItem.click();
+  const activeNewFolderDialog = page
+    .locator('[role="dialog"]')
+    .filter({ hasText: /Thư mục mới|New folder/i })
+    .last();
+  await activeNewFolderDialog.waitFor({ state: "visible", timeout: 8000 });
+
+  const dialogInput = activeNewFolderDialog.locator('input[type="text"]').first();
+  await dialogInput.waitFor({ state: "visible", timeout: 8000 });
+  await dialogInput.click().catch(() => {});
+  await dialogInput.fill(targetSessionFolderName);
+  await page.waitForTimeout(200);
+
+  assertDriveNotStopped(startStopEpoch);
+  await options?.assertLiveDbStillValid?.("create-session-folder-submit");
+
+  const createBtn = activeNewFolderDialog
+    .locator('button:has-text("Tạo"), button:has-text("Create"), button[data-id="EBS5u"]')
+    .last();
+  if (await createBtn.isVisible().catch(() => false)) {
+    await createBtn.click();
+  } else {
+    await dialogInput.press("Enter");
+  }
+
+  const pollDeadline = Date.now() + 15_000;
+  while (Date.now() < pollDeadline) {
+    assertDriveNotStopped(startStopEpoch);
+    await page.waitForTimeout(800);
+    const afterItems = await listDriveItemsResilient(page, studentDriveFolderId, startStopEpoch);
+    const createdMatches = afterItems.filter(
+      (item) =>
+        item.id !== studentDriveFolderId &&
+        item.isFolder &&
+        (isSessionSubfolderNameForSlot(item.name, sessionNumber) ||
+          normalizeFolderTitle(item.name) === normTarget)
+    );
+    if (createdMatches.length === 1) {
+      return {
+        targetDriveFolderId: createdMatches[0].id,
+        usedSessionSubfolder: true,
+        sessionFolderName: createdMatches[0].name,
+      };
+    }
+    if (createdMatches.length > 1) {
+      throw new Error(
+        `[Ambiguous Drive Folder] Phát hiện ${createdMatches.length} thư mục '${targetSessionFolderName}' sau khi tạo mới trên Google Drive. Đã dừng để tránh ghi nhầm buổi.`
+      );
+    }
+  }
+
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+  await page.waitForTimeout(1500);
+  const reloadedItems = await listDriveItemsResilient(page, studentDriveFolderId, startStopEpoch);
+  const reloadedMatches = reloadedItems.filter(
+    (item) =>
+      item.id !== studentDriveFolderId &&
+      item.isFolder &&
+      (isSessionSubfolderNameForSlot(item.name, sessionNumber) ||
+        normalizeFolderTitle(item.name) === normTarget)
+  );
+  if (reloadedMatches.length === 1) {
+    return {
+      targetDriveFolderId: reloadedMatches[0].id,
+      usedSessionSubfolder: true,
+      sessionFolderName: reloadedMatches[0].name,
+    };
+  }
+
+  throw new Error(
+    `Không thể xác nhận thư mục buổi '${targetSessionFolderName}' sau khi tạo trên Google Drive.`
+  );
+}
+
 const DRIVE_UPLOAD_ERROR_SELECTOR =
   '[aria-label*="Tải lên không thành công"]:visible, [aria-label*="Upload failed"]:visible, [role="alert"]:has-text("Tải lên không thành công"):visible, [role="alert"]:has-text("Upload failed"):visible';
 
@@ -2040,6 +2536,7 @@ export async function uploadFilesIntoDriveFolder(
     uploadedNewItemsOut?: Array<{ id: string; name: string }>;
     assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
     onWarnLog?: (message: string) => void;
+    shouldTrashPreExistingFile?: (item: { id: string; name: string; isFolder: boolean }) => boolean;
   }
 ): Promise<number> {
   if (localFilePaths.length === 0 && !replaceAllStaleFiles) return 0;
@@ -2060,7 +2557,11 @@ export async function uploadFilesIntoDriveFolder(
 
   if (localFilePaths.length === 0) {
     const staleIdsWhenEmpty = replaceAllStaleFiles
-      ? preExistingFiles.map((item) => item.id)
+      ? preExistingFiles
+          .filter((item) =>
+            options?.shouldTrashPreExistingFile ? options.shouldTrashPreExistingFile(item) : true
+          )
+          .map((item) => item.id)
       : [];
     if (staleIdsWhenEmpty.length > 0) {
       if (deferredCleanupOut) {
@@ -2288,6 +2789,9 @@ export async function uploadFilesIntoDriveFolder(
   const preExistingById = new Map(preExistingFiles.map((f) => [f.id, f]));
   const staleOldIds: string[] = [];
   for (const oldFile of preExistingFiles) {
+    if (options?.shouldTrashPreExistingFile && !options.shouldTrashPreExistingFile(oldFile)) {
+      continue;
+    }
     const oldLower = oldFile.name.toLowerCase();
     const isTargetSameName = targetLowerNames.has(oldLower);
     const isOldDuplicateOfTarget =
@@ -3111,10 +3615,12 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
  * 1. Validates local folder & packed ZIP entries BEFORE touching Google Drive.
  * 2. Uploads the new versioned `.zip` archive (+ standalone Slide/Video files using collision-free
  *    temporary names when an older file shares the same name) FIRST into `targetDriveFolderId`.
- * 3. Verifies 100% upload completion (no active progress bar, no error alert, all new IDs visible in DOM).
- * 4. ONLY AFTER verified completion AND live Drive+DB re-checks before every trash dispatch/confirm (I13),
- *    moves superseded older `.zip` files, raw files, and legacy subfolders to Trash and renames temporary
- *    media items, followed by a final post-check on the target folder before returning.
+ * 3. Verifies 100% upload completion (no active progress bar, no error alert, all new IDs visible in DOM)
+ *    AND verifies local folder SHA-256 digest has NOT changed since packing (J05).
+ * 4. ONLY AFTER verified completion AND live Drive+DB+local-digest re-checks before every trash
+ *    dispatch/confirm (I13/J05), moves ONLY superseded files belonging to THIS session (never
+ *    other sessions' files, never private files, never pre-existing subfolders — J02/J04) to Trash,
+ *    followed by a final post-check returning exact live `uploadedDriveItems` (J03).
  */
 export async function uploadStudentZipBundleToDrive(
   page: Page,
@@ -3127,12 +3633,14 @@ export async function uploadStudentZipBundleToDrive(
     startStopEpoch?: number;
     assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
     onWarnLog?: (message: string) => void;
+    sessionCleanupContext?: SessionDriveCleanupContext;
   }
 ): Promise<{
   uploadedFilesCount: number;
   zipFileName: string;
   standaloneMediaCount: number;
   packagedDigest?: string;
+  uploadedDriveItems: SpckSessionDriveUploadedFile[];
 }> {
   const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
   assertDriveNotStopped(startStopEpoch);
@@ -3141,15 +3649,12 @@ export async function uploadStudentZipBundleToDrive(
   validateLocalDriveTreeBeforeUpload(safeDir, studentId, fullName, 0, startStopEpoch);
 
   await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
-  const preExistingItems = await listDriveItemsOnPage(page, targetDriveFolderId);
+  const preExistingItems = await listDriveItemsOnPage(page, targetDriveFolderId, true);
   const preExistingById = new Map(preExistingItems.map((item) => [item.id, item]));
   const preExistingItemIds = new Set(preExistingItems.map((item) => item.id));
   const preExistingNamesLower = new Set(
     preExistingItems.map((item) => item.name.toLowerCase())
   );
-  const preExistingFolderIds = preExistingItems
-    .filter((item) => item.isFolder)
-    .map((item) => item.id);
 
   const bundle = prepareStudentZipBundleAndStandaloneMediaForDrive(
     safeDir,
@@ -3169,6 +3674,57 @@ export async function uploadStudentZipBundleToDrive(
   const uploadedNewItems: Array<{ id: string; name: string }> = [];
 
   try {
+    // J05: Fail closed if local files changed even while packing the ZIP bundle.
+    if (!bundle.packagedDigest) {
+      throw new Error(
+        `[Local Folder Modified] Tệp trong thư mục bài làm của '${fullName}' đã thay đổi ngay trong lúc đóng gói — đã hủy tải lên Google Drive để giữ nguyên bài cũ. Vui lòng bấm tải lại để nộp phiên bản mới nhất.`
+      );
+    }
+
+    const assertLocalFolderUnchangedFromBundle = (stage: string): void => {
+      const liveDigestInfo = computeStudentFolderContentDigest(safeDir);
+      if (
+        !liveDigestInfo.readableDirectory ||
+        liveDigestInfo.filesCount <= 0 ||
+        !liveDigestInfo.digest ||
+        liveDigestInfo.digest !== bundle.packagedDigest
+      ) {
+        throw new Error(
+          `[Local Folder Modified] Tệp trong thư mục bài làm của '${fullName}' đã thay đổi sau khi đóng gói (tại bước '${stage}') — đã dừng trước khi xóa bài cũ trên Google Drive và không gắn link. Vui lòng bấm tải lại Google Drive để nộp phiên bản mới nhất.`
+        );
+      }
+    };
+
+    const assertLiveDbAndLocalValid = async (stage: string): Promise<void> => {
+      assertDriveNotStopped(startStopEpoch);
+      await options?.assertLiveDbStillValid?.(stage);
+      assertLocalFolderUnchangedFromBundle(stage);
+    };
+
+    const normalizedSessionSlot: SpckSessionNumber | undefined =
+      options?.sessionNumber === 12 ||
+      options?.sessionNumber === 13 ||
+      options?.sessionNumber === 14
+        ? options.sessionNumber
+        : undefined;
+
+    const newStandaloneMediaNamesLower = new Set<string>(
+      bundle.standaloneMediaPaths.map((p) => path.basename(p).trim().toLowerCase())
+    );
+    const effectiveCleanupCtx: SessionDriveCleanupContext = options?.sessionCleanupContext
+      ? {
+          ...options.sessionCleanupContext,
+          newStandaloneMediaNamesLower,
+        }
+      : {
+          currentSessionNumber: normalizedSessionSlot,
+          thisSessionOwnedIds: new Set<string>(),
+          thisSessionOwnedNamesLower: new Set<string>(),
+          otherSessionOwnedIds: new Set<string>(),
+          otherSessionOwnedNamesLower: new Set<string>(),
+          newStandaloneMediaNamesLower,
+        };
+
     await uploadFilesIntoDriveFolder(
       page,
       targetDriveFolderId,
@@ -3180,15 +3736,16 @@ export async function uploadStudentZipBundleToDrive(
         avoidInPlaceReplace: true,
         startStopEpoch,
         uploadedNewItemsOut: uploadedNewItems,
-        assertLiveDbStillValid: options?.assertLiveDbStillValid,
+        assertLiveDbStillValid: assertLiveDbAndLocalValid,
         onWarnLog: options?.onWarnLog,
+        shouldTrashPreExistingFile: (oldItem) =>
+          shouldTrashPreExistingDriveItemForSession(oldItem, effectiveCleanupCtx),
       }
     );
 
-    // I13 / I16: Immediately re-check stop state & live DB state (isActive, isConfirmedByTeacher,
-    // localFolderPath, draftVersion) right after upload and BEFORE touching ANY old item!
-    assertDriveNotStopped(startStopEpoch);
-    await options?.assertLiveDbStillValid?.("zip-post-upload");
+    // I13 / I16 / J05: Immediately re-check stop state, live DB state, AND local folder SHA-256
+    // right after upload and BEFORE touching ANY old item!
+    await assertLiveDbAndLocalValid("zip-post-upload");
 
     const zipNameLower = bundle.zipFileName.toLowerCase();
     const uploadedZipItem = uploadedNewItems.find((it) => {
@@ -3238,13 +3795,8 @@ export async function uploadStudentZipBundleToDrive(
       return true;
     };
 
-    if (preExistingFolderIds.length > 0) {
-      cleanupQueue.push({
-        folderId: targetDriveFolderId,
-        itemIds: preExistingFolderIds,
-      });
-    }
-
+    // J02 / J04: NEVER trash pre-existing subfolders (e.g. `Photos`, `Buổi 14`)!
+    // Only session-scoped files approved by `shouldTrashPreExistingDriveItemForSession` enter `cleanupQueue`.
     const trashedIds = new Set<string>();
     for (const batch of cleanupQueue) {
       if (batch.itemIds.length === 0) continue;
@@ -3253,10 +3805,16 @@ export async function uploadStudentZipBundleToDrive(
         if (trashedIds.has(staleId)) continue;
         assertDriveNotStopped(startStopEpoch);
         const expectedOld = preExistingById.get(staleId);
+        // Defense-in-depth: double-check cleanup policy before invoking moveDriveItemToTrash
+        if (
+          expectedOld &&
+          !shouldTrashPreExistingDriveItemForSession(expectedOld, effectiveCleanupCtx)
+        ) {
+          continue;
+        }
         const ok = await moveDriveItemToTrash(page, staleId, startStopEpoch, {
           assertBeforeTrash: async (phase) => {
-            assertDriveNotStopped(startStopEpoch);
-            await options?.assertLiveDbStillValid?.(`zip-trash-${phase}`);
+            await assertLiveDbAndLocalValid(`zip-trash-${phase}`);
             const curUrl = typeof page.url === "function" ? page.url() : "";
             if (curUrl && !isExactDriveFolderUrl(curUrl, batch.folderId)) {
               throw new Error(
@@ -3320,6 +3878,16 @@ export async function uploadStudentZipBundleToDrive(
       );
       const stagedRenameItems: Array<{ id: string; cleanName: string }> = [];
       for (const pendingRename of bundle.stagedMediaTempRenames) {
+        const cleanNameStillOccupied = postTrashItems.some(
+          (item) =>
+            !item.isFolder &&
+            preExistingItemIds.has(item.id) &&
+            !trashedIds.has(item.id) &&
+            item.name.trim().toLowerCase() === pendingRename.finalCleanName.trim().toLowerCase()
+        );
+        if (cleanNameStillOccupied) {
+          continue;
+        }
         const matchedNew = postTrashItems.find((item) => {
           if (item.isFolder || preExistingItemIds.has(item.id) || trashedIds.has(item.id)) {
             return false;
@@ -3349,17 +3917,15 @@ export async function uploadStudentZipBundleToDrive(
       if (batch.items.length === 0) continue;
       await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const dup of batch.items) {
-        assertDriveNotStopped(startStopEpoch);
-        await options?.assertLiveDbStillValid?.("zip-rename");
+        await assertLiveDbAndLocalValid("zip-rename");
         await renameDriveItemIfNeeded(page, dup.id, dup.cleanName);
       }
       await page.keyboard.press("Escape").catch(() => {});
       await page.waitForTimeout(250);
     }
 
-    // I13: Final post-check on target Drive folder before ever saving Drive links or reporting SUCCESS!
-    assertDriveNotStopped(startStopEpoch);
-    await options?.assertLiveDbStillValid?.("zip-final-post-check");
+    // I13 / J05: Final post-check on target Drive folder & local folder digest before returning SUCCESS!
+    await assertLiveDbAndLocalValid("zip-final-post-check");
     await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
     const finalItems = await listDriveItemsResilient(page, targetDriveFolderId, startStopEpoch);
     assertDriveNotStopped(startStopEpoch);
@@ -3369,11 +3935,17 @@ export async function uploadStudentZipBundleToDrive(
       );
     }
 
+    const uploadedNewIdSet = new Set(uploadedNewItems.map((it) => it.id));
+    const uploadedDriveItems: SpckSessionDriveUploadedFile[] = finalItems
+      .filter((item) => !item.isFolder && uploadedNewIdSet.has(item.id))
+      .map((item) => ({ id: item.id, name: item.name }));
+
     return {
       uploadedFilesCount: bundle.archivedFilesCount,
       zipFileName: bundle.zipFileName,
       standaloneMediaCount: bundle.standaloneMediaPaths.length,
       packagedDigest: bundle.packagedDigest,
+      uploadedDriveItems,
     };
   } finally {
     bundle.cleanup();
@@ -3602,8 +4174,8 @@ export class SpckDriveUploader {
   }
 
   /**
-   * I11: On fast-skip, ONLY attach the already-verified Drive link to the active
-   * `options.sessionNumber` draft if missing — NEVER overwrite other sessions'
+   * I11 / J03: On live-verified skip-unchanged, ONLY attach the verified Drive link to the active
+   * `options.sessionNumber` draft if missing or outdated — NEVER overwrite other sessions'
    * `localFolderPath`, `attachmentsJson`, `relatedLinksJson`, or `draftVersion`.
    */
   private static syncTargetSessionDriveLinkOnFastSkip(
@@ -3633,10 +4205,10 @@ export class SpckDriveUploader {
         return;
       }
       const sessLinks = parseJsonArraySafe<SpckRelatedLink>(sessRow.relatedLinksJson);
-      const hasDriveInSess = sessLinks.some((l) =>
-        String(l.url || "").includes("drive.google.com/drive/folders/")
+      const hasExactDriveInSess = sessLinks.some(
+        (l) => String(l.url || "").trim() === driveFolderUrl.trim()
       );
-      if (!hasDriveInSess) {
+      if (!hasExactDriveInSess) {
         const updatedSessLinksJson = buildUpdatedDriveLinksJson(
           sessRow.relatedLinksJson,
           target.fullName,
@@ -3656,41 +4228,126 @@ export class SpckDriveUploader {
     }
   }
 
-  private static checkFastSkipEligible(
-    target: DriveUploadTargetItem,
-    forceReupload?: boolean
-  ): SpckDriveStudentResult | null {
-    if (forceReupload === true) return null;
+  /**
+   * J03: Live-verified skip-unchanged guard.
+   * NEVER skips solely from local SQLite cache: requires an exact match across
+   * `(classId, studentId, sessionNumber, parentDriveFolderId, classDriveFolderId,
+   * studentDriveFolderId, targetDriveFolderId, uploadMode, localFolderPath, folderDigest)`
+   * AND performs a live Google Drive read on `targetDriveFolderId` confirming EVERY previously
+   * uploaded file for THIS session still exists on Drive!
+   * - If any expected remote file is missing -> returns `null` so the caller re-uploads cleanly.
+   * - If Google Drive cannot be read/verified -> throws (fails closed, never false `SUCCESS`).
+   */
+  private static async verifySessionSkipUnchangedOnLiveDrive(params: {
+    page: Page;
+    normalizedClassId: string;
+    target: DriveUploadTargetItem;
+    options: SpckDriveUploadOptions;
+    inputFolderId: string;
+    classDriveFolderId: string;
+    studentDriveFolderId: string;
+    targetDriveFolderId: string;
+    effectiveUploadMode: SpckDriveUploadMode;
+    pinnedFolderKey: string;
+    preUploadDigestInfo: ReturnType<typeof computeStudentFolderContentDigest>;
+    startStopEpoch: number;
+    assertLiveDbStillValid: (stage: string) => void;
+    onWarnLog: (message: string) => void;
+  }): Promise<SpckDriveStudentResult | null> {
+    const {
+      page,
+      normalizedClassId,
+      target,
+      options,
+      inputFolderId,
+      classDriveFolderId,
+      studentDriveFolderId,
+      targetDriveFolderId,
+      effectiveUploadMode,
+      pinnedFolderKey,
+      preUploadDigestInfo,
+      startStopEpoch,
+      assertLiveDbStillValid,
+      onWarnLog,
+    } = params;
+
+    if (options.forceReupload === true) return null;
+    if (!options.sessionNumber) return null;
     if (!target.localFolderPath || Number(target.isConfirmedByTeacher) !== 1) {
       return null;
     }
-    // Never reuse shared pool digest when this session owns a different localFolderPath
-    if (target.isSessionFolderDivergentFromShared || !target.sharedRow) {
+
+    const savedMeta = parseSpckSessionDriveUploadMeta(target.sessionRow?.driveUploadMetaJson);
+    if (!savedMeta) return null;
+
+    if (
+      savedMeta.classId !== normalizedClassId ||
+      savedMeta.studentId !== target.studentId ||
+      savedMeta.sessionNumber !== options.sessionNumber ||
+      savedMeta.parentDriveFolderId !== inputFolderId ||
+      savedMeta.classDriveFolderId !== classDriveFolderId ||
+      savedMeta.studentDriveFolderId !== studentDriveFolderId ||
+      savedMeta.targetDriveFolderId !== targetDriveFolderId ||
+      savedMeta.uploadMode !== effectiveUploadMode ||
+      normalizeLocalFolderKey(savedMeta.localFolderPath) !== pinnedFolderKey ||
+      savedMeta.uploadedFiles.length === 0
+    ) {
       return null;
     }
-    const existingLinks = parseJsonArraySafe<SpckRelatedLink>(target.relatedLinksJson);
-    const existingDriveLink = existingLinks.find((l) =>
-      String(l.url || "").includes("drive.google.com/drive/folders/")
+
+    if (
+      !preUploadDigestInfo.readableDirectory ||
+      preUploadDigestInfo.filesCount <= 0 ||
+      !preUploadDigestInfo.digest ||
+      savedMeta.folderDigest !== preUploadDigestInfo.digest
+    ) {
+      return null;
+    }
+
+    // Live Google Drive verification (fail-closed if Drive cannot be opened or read)
+    assertDriveNotStopped(startStopEpoch);
+    await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
+    const curUrl = typeof page.url === "function" ? page.url() : "";
+    if (curUrl && !isExactDriveFolderUrl(curUrl, targetDriveFolderId)) {
+      throw new Error(
+        `[Drive Unreadable] Không thể mở đúng thư mục Google Drive (${targetDriveFolderId}) để xác minh tệp Buổi ${options.sessionNumber} của '${target.fullName}'.`
+      );
+    }
+    const hasMainContainer = await page
+      .evaluate(() => Boolean(document.querySelector('[role="main"]')))
+      .catch(() => false);
+    if (!hasMainContainer) {
+      throw new Error(
+        `[Drive Unreadable] Không thể đọc danh sách tệp trong thư mục Google Drive (${targetDriveFolderId}) để xác minh Buổi ${options.sessionNumber} của '${target.fullName}'.`
+      );
+    }
+
+    const liveItems = await listDriveItemsOnPage(page, targetDriveFolderId, true);
+    assertDriveNotStopped(startStopEpoch);
+
+    const allExpectedFilesStillPresent = savedMeta.uploadedFiles.every((exp) =>
+      liveItems.some(
+        (live) =>
+          !live.isFolder &&
+          live.id === exp.id &&
+          (!exp.name || live.name.trim().toLowerCase() === exp.name.trim().toLowerCase())
+      )
     );
-    if (!existingDriveLink?.url) return null;
-
-    let existingFolderId = "";
-    try {
-      existingFolderId = extractDriveFolderId(existingDriveLink.url);
-    } catch {
-      return null;
-    }
-    if (!existingFolderId) return null;
-
-    const digestInfo = computeStudentFolderContentDigest(target.localFolderPath);
-    if (!digestInfo.readableDirectory || digestInfo.filesCount <= 0 || !digestInfo.digest) {
+    if (!allExpectedFilesStillPresent) {
+      onWarnLog(
+        `Tệp đã tải trước đó cho Buổi ${options.sessionNumber} của '${target.fullName}' không còn đủ trên Google Drive (${targetDriveFolderId}) — sẽ tự động tải lên lại.`
+      );
       return null;
     }
 
-    const knownUploadedDigest =
-      String(target.sharedRow.lastDriveUploadedDigest || "").trim() ||
-      String(target.sharedRow.lastPreppedFolderDigest || "").trim();
-    if (!knownUploadedDigest || knownUploadedDigest !== digestInfo.digest) {
+    // Re-check live DB & local digest immediately before accepting skip-unchanged
+    assertLiveDbStillValid("skip-verify");
+    const recheckDigest = computeStudentFolderContentDigest(target.localFolderPath);
+    if (
+      !recheckDigest.readableDirectory ||
+      recheckDigest.filesCount <= 0 ||
+      recheckDigest.digest !== savedMeta.folderDigest
+    ) {
       return null;
     }
 
@@ -3699,16 +4356,16 @@ export class SpckDriveUploader {
       fullName: target.fullName,
       status: "SUCCESS",
       skippedUnchanged: true,
-      driveFolderId: existingFolderId,
-      driveFolderUrl: existingDriveLink.url,
+      driveFolderId: targetDriveFolderId,
+      driveFolderUrl: savedMeta.targetDriveFolderUrl,
       uploadedFilesCount: 0,
     };
   }
 
   /**
    * Enqueues the Google Drive SPCK folder creation & upload job on SequentialTaskQueue.
-   * Fast-path (< 10ms): if every target student already has a valid Drive link and `!hasFileDrift`,
-   * returns immediately without touching Playwright or the browser queue.
+   * J03: Never blindly skips offline from SQLite cache — unchanged-file skipping is always
+   * verified live against Google Drive inside `executeDriveUploadJob`.
    */
   public static async uploadClassSpckToGoogleDrive(
     options: SpckDriveUploadOptions
@@ -3716,6 +4373,18 @@ export class SpckDriveUploader {
     const normalizedClassId = (options.classId || "").trim().toUpperCase();
     if (!normalizedClassId) {
       throw new Error("[SpckDriveUploader] Thiếu mã lớp (classId).");
+    }
+
+    // J06 defense-in-depth for direct callers
+    if (
+      options.sessionNumber !== undefined &&
+      options.sessionNumber !== 12 &&
+      options.sessionNumber !== 13 &&
+      options.sessionNumber !== 14
+    ) {
+      throw new Error(
+        `Số buổi học (sessionNumber) không hợp lệ: '${String(options.sessionNumber)}'. Chỉ chấp nhận Buổi 12, 13 hoặc 14.`
+      );
     }
 
     const rawDriveUrl = (options.driveFolderUrl || DEFAULT_SPCK_DRIVE_FOLDER_URL).trim();
@@ -3737,45 +4406,6 @@ export class SpckDriveUploader {
         failedStudentsCount: resolvedPre.preRejected.length,
         results: resolvedPre.preRejected,
       };
-    }
-
-    if (options.forceReupload !== true && resolvedPre.preRejected.length === 0) {
-      const fastSkippedResults: SpckDriveStudentResult[] = [];
-      let allEligible = true;
-      for (const target of resolvedPre.targets) {
-        const fastRes = SpckDriveUploader.checkFastSkipEligible(target, options.forceReupload);
-        if (!fastRes) {
-          allEligible = false;
-          break;
-        }
-        fastSkippedResults.push(fastRes);
-      }
-
-      if (allEligible && fastSkippedResults.length === resolvedPre.targets.length) {
-        for (let idx = 0; idx < resolvedPre.targets.length; idx++) {
-          const target = resolvedPre.targets[idx];
-          const fastRes = fastSkippedResults[idx];
-          if (fastRes.driveFolderUrl) {
-            SpckDriveUploader.syncTargetSessionDriveLinkOnFastSkip(
-              normalizedClassId,
-              target,
-              fastRes.driveFolderUrl,
-              options
-            );
-          }
-        }
-        return {
-          classId: normalizedClassId,
-          parentDriveFolderUrl: rawDriveUrl,
-          totalRequested: resolvedPre.targets.length,
-          successCount: fastSkippedResults.length,
-          failedCount: 0,
-          uploadedStudentsCount: 0,
-          skippedUnchangedCount: fastSkippedResults.length,
-          failedStudentsCount: 0,
-          results: fastSkippedResults,
-        };
-      }
     }
 
     const jobId = `UPLOAD_SPCK_DRIVE_${normalizedClassId}_${Date.now()}`;
@@ -3947,22 +4577,6 @@ export class SpckDriveUploader {
       const target = targets[i];
       const fullName = target.fullName;
 
-      const fastRes = SpckDriveUploader.checkFastSkipEligible(target, options.forceReupload);
-      if (fastRes) {
-        if (fastRes.driveFolderUrl) {
-          SpckDriveUploader.syncTargetSessionDriveLinkOnFastSkip(
-            normalizedClassId,
-            target,
-            fastRes.driveFolderUrl,
-            options
-          );
-        }
-        successCount++;
-        skippedUnchangedCount++;
-        results.push(fastRes);
-        continue;
-      }
-
       const pinnedFolderKey = normalizeLocalFolderKey(target.localFolderPath);
       const pinnedSessionRow = target.sessionRow;
       const pinnedSharedRow = target.sharedRow;
@@ -4085,17 +4699,39 @@ export class SpckDriveUploader {
           ? `${fullName} (${target.studentId})`
           : fullName;
 
-        // I12: Extract preferred saved Drive student folder IDs from `relatedLinksJson`
-        const preferredFolderIds = extractSavedDriveFolderIdsFromLinks(target.relatedLinksJson);
+        // I12 / J03: Extract preferred saved Drive student folder IDs from same-parent metadata & links
+        const preferredFolderIdSet = new Set<string>();
+        const allStudentSessions = spckSessionRepo.findByStudent(
+          normalizedClassId,
+          target.studentId
+        );
+        for (const slot of [12, 13, 14] as const) {
+          const meta = parseSpckSessionDriveUploadMeta(
+            allStudentSessions[String(slot) as "12" | "13" | "14"]?.driveUploadMetaJson
+          );
+          if (
+            meta &&
+            meta.parentDriveFolderId === inputFolderId &&
+            meta.classDriveFolderId === classDriveFolderId &&
+            meta.studentDriveFolderId
+          ) {
+            preferredFolderIdSet.add(meta.studentDriveFolderId);
+          }
+        }
+        for (const fid of extractSavedDriveFolderIdsFromLinks(target.relatedLinksJson)) {
+          preferredFolderIdSet.add(fid);
+        }
         if (
-          preferredFolderIds.length === 0 &&
+          preferredFolderIdSet.size === 0 &&
           !target.isSessionFolderDivergentFromShared &&
           target.sharedRow?.relatedLinksJson
         ) {
-          preferredFolderIds.push(
-            ...extractSavedDriveFolderIdsFromLinks(target.sharedRow.relatedLinksJson)
-          );
+          for (const fid of extractSavedDriveFolderIdsFromLinks(target.sharedRow.relatedLinksJson)) {
+            preferredFolderIdSet.add(fid);
+          }
         }
+        const preferredFolderIds = Array.from(preferredFolderIdSet);
+
         const otherStudentNormalizedNames = new Set<string>();
         for (const s of allStudentsInClass) {
           if (s.studentId === target.studentId) continue;
@@ -4116,18 +4752,80 @@ export class SpckDriveUploader {
           }
         );
 
+        // J02: In `zip_bundle` mode with an explicit `sessionNumber` (12/13/14), resolve or create
+        // a dedicated session subfolder (`Buổi 12` / `Buổi 13` / `Buổi 14`) inside `studentDriveFolderId`.
+        // Falls back cleanly to `studentDriveFolderId` when the Drive UI has no `New folder` option.
+        let targetDriveFolderId = studentDriveFolderId;
+        if (effectiveUploadMode === "zip_bundle" && options.sessionNumber) {
+          const savedSessMeta = parseSpckSessionDriveUploadMeta(
+            target.sessionRow?.driveUploadMetaJson
+          );
+          const preferredSessionFolderIds =
+            savedSessMeta &&
+            savedSessMeta.studentDriveFolderId === studentDriveFolderId &&
+            savedSessMeta.targetDriveFolderId !== studentDriveFolderId
+              ? [savedSessMeta.targetDriveFolderId]
+              : [];
+          const resolvedSessionSub = await tryResolveOrCreateSessionSubfolder(
+            page,
+            studentDriveFolderId,
+            options.sessionNumber,
+            startStopEpoch,
+            {
+              preferredSessionFolderIds,
+              assertLiveDbStillValid,
+            }
+          );
+          targetDriveFolderId = resolvedSessionSub.targetDriveFolderId;
+        }
+
         const preUploadDigestInfo = computeStudentFolderContentDigest(
           target.localFolderPath
         );
+
+        // J03: Live-verified skip-unchanged (ONLY after confirming parent, target folder, digest,
+        // and live remote presence of EVERY previously uploaded file for this session on Drive!)
+        const liveSkipRes = await SpckDriveUploader.verifySessionSkipUnchangedOnLiveDrive({
+          page,
+          normalizedClassId,
+          target,
+          options,
+          inputFolderId,
+          classDriveFolderId,
+          studentDriveFolderId,
+          targetDriveFolderId,
+          effectiveUploadMode,
+          pinnedFolderKey,
+          preUploadDigestInfo,
+          startStopEpoch,
+          assertLiveDbStillValid,
+          onWarnLog: logStudentWarn,
+        });
+        if (liveSkipRes) {
+          if (liveSkipRes.driveFolderUrl) {
+            SpckDriveUploader.syncTargetSessionDriveLinkOnFastSkip(
+              normalizedClassId,
+              target,
+              liveSkipRes.driveFolderUrl,
+              options
+            );
+          }
+          successCount++;
+          skippedUnchangedCount++;
+          results.push(liveSkipRes);
+          continue;
+        }
+
         let uploadedFilesCount = 0;
         let zipFileName: string | undefined;
         let standaloneMediaCount: number | undefined;
         let packagedDigestFromUpload: string | undefined;
+        let uploadedDriveItems: SpckSessionDriveUploadedFile[] = [];
 
         if (effectiveUploadMode === "tree") {
           uploadedFilesCount = await uploadStudentDirectoryTreeToDrive(
             page,
-            studentDriveFolderId,
+            targetDriveFolderId,
             target.localFolderPath,
             target.studentId,
             fullName,
@@ -4142,10 +4840,24 @@ export class SpckDriveUploader {
               onWarnLog: logStudentWarn,
             }
           );
+          const treeItems = await listDriveItemsResilient(
+            page,
+            targetDriveFolderId,
+            startStopEpoch
+          );
+          uploadedDriveItems = treeItems
+            .filter((it) => !it.isFolder)
+            .map((it) => ({ id: it.id, name: it.name }));
         } else {
+          const sessionCleanupContext = collectSessionDriveCleanupContext(
+            normalizedClassId,
+            target.studentId,
+            options.sessionNumber,
+            targetDriveFolderId
+          );
           const zipUploadRes = await uploadStudentZipBundleToDrive(
             page,
-            studentDriveFolderId,
+            targetDriveFolderId,
             target.localFolderPath,
             target.studentId,
             fullName,
@@ -4154,16 +4866,18 @@ export class SpckDriveUploader {
               startStopEpoch,
               assertLiveDbStillValid,
               onWarnLog: logStudentWarn,
+              sessionCleanupContext,
             }
           );
           uploadedFilesCount = zipUploadRes.uploadedFilesCount;
           zipFileName = zipUploadRes.zipFileName;
           standaloneMediaCount = zipUploadRes.standaloneMediaCount;
           packagedDigestFromUpload = zipUploadRes.packagedDigest;
+          uploadedDriveItems = zipUploadRes.uploadedDriveItems;
         }
 
         assertDriveNotStopped(startStopEpoch);
-        const studentDriveUrl = `https://drive.google.com/drive/folders/${studentDriveFolderId}`;
+        const targetDriveUrl = `https://drive.google.com/drive/folders/${targetDriveFolderId}`;
 
         const postUploadDigestInfo = computeStudentFolderContentDigest(
           target.localFolderPath
@@ -4174,18 +4888,44 @@ export class SpckDriveUploader {
             : (preUploadDigestInfo.filesCount ?? 1) > 0
             ? preUploadDigestInfo.digest
             : "";
-        const verifiedPreppedDigest =
-          expectedUploadedDigest &&
-          (postUploadDigestInfo.filesCount ?? 1) > 0 &&
-          postUploadDigestInfo.digest === expectedUploadedDigest
-            ? expectedUploadedDigest
-            : "";
+        // J05: Fail closed if local files changed before commit — never save Drive link or report SUCCESS for stale content.
+        if (
+          !expectedUploadedDigest ||
+          !postUploadDigestInfo.readableDirectory ||
+          postUploadDigestInfo.filesCount <= 0 ||
+          postUploadDigestInfo.digest !== expectedUploadedDigest
+        ) {
+          throw new Error(
+            `[Local Folder Modified] Tệp trong thư mục bài làm của '${fullName}' đã thay đổi trong lúc tải lên Google Drive — chưa gắn link và chưa ghi nhận thành công. Vui lòng bấm tải lại để nộp phiên bản mới nhất.`
+          );
+        }
+        const verifiedPreppedDigest = expectedUploadedDigest;
 
-        // I11 / I13 / I16: Commit Drive link atomically inside BEGIN IMMEDIATE:
+        const serializedDriveUploadMeta = options.sessionNumber
+          ? JSON.stringify({
+              version: 1,
+              classId: normalizedClassId,
+              studentId: target.studentId,
+              sessionNumber: options.sessionNumber,
+              parentDriveFolderId: inputFolderId,
+              classDriveFolderId,
+              studentDriveFolderId,
+              targetDriveFolderId,
+              targetDriveFolderUrl: targetDriveUrl,
+              uploadedFileIds: uploadedDriveItems.map((it) => it.id),
+              uploadedFileNames: uploadedDriveItems.map((it) => it.name),
+              uploadedFiles: uploadedDriveItems,
+              localFolderPath: target.localFolderPath,
+              folderDigest: verifiedPreppedDigest,
+              uploadMode: effectiveUploadMode,
+              uploadedAt: new Date().toISOString(),
+            } satisfies SpckSessionDriveUploadMeta)
+          : undefined;
+
+        // I11 / I13 / I16 / J02 / J03: Commit Drive link & per-session Drive metadata atomically inside BEGIN IMMEDIATE:
         // - Re-verify live student active status, confirmation, folder path, and draftVersion/draftSeq.
         // - Update `spck_uploads` ONLY when this upload matches `spck_uploads.localFolderPath`.
-        // - Update ONLY `options.sessionNumber`'s `relatedLinksJson` (via `saveSessionDraft` with
-        //   `expectedVersion` and `updateSharedPool: false`) — NEVER overwrite other sessions (`12`/`13`/`14`)!
+        // - Update ONLY `options.sessionNumber`'s `relatedLinksJson` & `driveUploadMetaJson` — NEVER overwrite other sessions!
         runImmediateTransaction(getDb(), () => {
           assertLiveDbStillValid("commit");
 
@@ -4206,7 +4946,7 @@ export class SpckDriveUploader {
             const updatedSharedLinksJson = buildUpdatedDriveLinksJson(
               latestDbRecord.relatedLinksJson,
               fullName,
-              studentDriveUrl
+              targetDriveUrl
             );
             nextSharedRecord = {
               ...latestDbRecord,
@@ -4238,7 +4978,7 @@ export class SpckDriveUploader {
               const updatedSessLinksJson = buildUpdatedDriveLinksJson(
                 liveSess.relatedLinksJson,
                 fullName,
-                studentDriveUrl
+                targetDriveUrl
               );
               sessionUpdatePayload = {
                 sessionNumber: options.sessionNumber,
@@ -4261,11 +5001,28 @@ export class SpckDriveUploader {
               sessionNumber: sessionUpdatePayload.sessionNumber,
               expectedVersion: sessionUpdatePayload.expectedVersion,
               relatedLinksJson: sessionUpdatePayload.relatedLinksJson,
+              driveUploadMetaJson: serializedDriveUploadMeta,
               updateSharedPool: false,
             });
             if (savedSess.conflict) {
               throw new Error(
                 `Bản nháp Buổi ${sessionUpdatePayload.sessionNumber} của '${fullName}' bị xung đột phiên bản khi gắn link Google Drive — đã hủy cập nhật.`
+              );
+            }
+          } else if (options.sessionNumber && serializedDriveUploadMeta) {
+            // Preserve `draftVersion`, `draftStatus`, and `relatedLinksJson` (e.g. `noSync` or
+            // already VERIFIED/APPROVED), while still tracking this session's uploaded Drive metadata.
+            const existingSessForMeta = spckSessionRepo.findOne(
+              normalizedClassId,
+              target.studentId,
+              options.sessionNumber
+            );
+            if (existingSessForMeta || shouldSyncTargetSession) {
+              spckSessionRepo.updateDriveUploadMeta(
+                normalizedClassId,
+                target.studentId,
+                options.sessionNumber,
+                serializedDriveUploadMeta
               );
             }
           } else if (!options.sessionNumber && options.syncAllUnverifiedSessions) {
@@ -4292,7 +5049,7 @@ export class SpckDriveUploader {
               const updatedSlotLinksJson = buildUpdatedDriveLinksJson(
                 liveSess.relatedLinksJson,
                 fullName,
-                studentDriveUrl
+                targetDriveUrl
               );
               spckSessionRepo.saveSessionDraft({
                 classId: normalizedClassId,
@@ -4316,12 +5073,14 @@ export class SpckDriveUploader {
             effectiveUploadMode === "zip_bundle" && zipFileName
               ? `Đã đóng gói '${zipFileName}' (${uploadedFilesCount} file${
                   standaloneMediaCount ? ` + ${standaloneMediaCount} Slide/Video lẻ` : ""
-                }) của '${fullName}' lên Google Drive (${studentDriveUrl}) và gắn vào Đường dẫn liên quan.`
-              : `Đã tải ${uploadedFilesCount} file SPCK của '${fullName}' lên Google Drive (${studentDriveUrl}) và gắn vào Đường dẫn liên quan.`,
+                }) của '${fullName}' lên Google Drive (${targetDriveUrl}) và gắn vào Đường dẫn liên quan.`
+              : `Đã tải ${uploadedFilesCount} file SPCK của '${fullName}' lên Google Drive (${targetDriveUrl}) và gắn vào Đường dẫn liên quan.`,
           detailsJson: JSON.stringify({
             studentDriveFolderId,
-            studentDriveUrl,
+            targetDriveFolderId,
+            targetDriveUrl,
             uploadedFilesCount,
+            uploadedFileIds: uploadedDriveItems.map((it) => it.id),
             uploadMode: effectiveUploadMode,
             zipFileName,
             standaloneMediaCount,
@@ -4334,8 +5093,8 @@ export class SpckDriveUploader {
           studentId: target.studentId,
           fullName,
           status: "SUCCESS",
-          driveFolderId: studentDriveFolderId,
-          driveFolderUrl: studentDriveUrl,
+          driveFolderId: targetDriveFolderId,
+          driveFolderUrl: targetDriveUrl,
           uploadedFilesCount,
           zipFileName,
           standaloneMediaCount,

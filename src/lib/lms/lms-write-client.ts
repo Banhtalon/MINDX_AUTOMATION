@@ -45,6 +45,7 @@ import {
 } from "../checkpoint/competency-specs";
 import {
   hasMatchingCheckpointLmsCompetency,
+  normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
   resolveCheckpointStageForSession,
 } from "../checkpoint/checkpoint-competency";
@@ -831,28 +832,65 @@ function resolveLmsStudentIdForRecord(
   localStudentId: string,
   fullName: string,
   classDoc: any,
-  slot?: any
+  slot?: any,
+  classId?: string
 ): string {
   const cleanLocal = String(localStudentId || "").trim();
+  const normalizedClassId = String(classId || "").trim().toUpperCase();
   const roster = Array.isArray(classDoc?.students) ? classDoc.students : [];
   const slotAttend = Array.isArray(slot?.studentAttendance) ? slot.studentAttendance : [];
 
-  for (const entry of roster) {
-    const sid = String(entry?.student?.id || "").trim();
-    if (sid && sid === cleanLocal) return sid;
-  }
-  for (const att of slotAttend) {
-    const sid = String(att?.student?.id || "").trim();
-    if (sid && sid === cleanLocal) return sid;
+  const hasLiveLmsId = (targetId: string): boolean => {
+    if (!targetId) return false;
+    for (const entry of roster) {
+      if (String(entry?.student?.id || "").trim() === targetId) return true;
+    }
+    for (const att of slotAttend) {
+      if (String(att?.student?.id || "").trim() === targetId) return true;
+    }
+    return false;
+  };
+
+  let storedBoundLmsId = "";
+  const otherBoundLmsIds = new Set<string>();
+  if (normalizedClassId) {
+    try {
+      const localRecord =
+        typeof studentRepo?.findOne === "function"
+          ? studentRepo.findOne(cleanLocal, normalizedClassId)
+          : undefined;
+      storedBoundLmsId = String(localRecord?.lmsStudentId || "").trim();
+      if (typeof studentRepo?.findByClass === "function") {
+        for (const s of studentRepo.findByClass(normalizedClassId, false) || []) {
+          if (String(s.studentId || "").trim() === cleanLocal) continue;
+          const otherBound =
+            String(s.lmsStudentId || "").trim() ||
+            (/^[a-f0-9]{24}$/i.test(String(s.studentId || "").trim())
+              ? String(s.studentId).trim()
+              : "");
+          if (otherBound) otherBoundLmsIds.add(otherBound);
+        }
+      }
+    } catch {}
   }
 
-  // [I01 v3.9.36] Once a record already holds a stable 24-hex LMS ObjectId, NEVER fall back
-  // to same-name lookup (which would hijack a same-name classmate when the original student left
-  // or transferred) and NEVER blindly return the missing ID without live roster/session presence.
-  if (/^[a-f0-9]{24}$/i.test(cleanLocal)) {
+  const boundLmsId =
+    storedBoundLmsId || (/^[a-f0-9]{24}$/i.test(cleanLocal) ? cleanLocal : "");
+
+  // [I01 v3.9.36 + J01 v3.9.37] Once a record holds a bound LMS ID (stored in `students.lmsStudentId`
+  // or a 24-hex ObjectId `studentId`), STRICTLY require THAT exact LMS ID to exist in the live
+  // class roster / slot attendance — NEVER fall back to same-name matching!
+  if (boundLmsId) {
+    if (hasLiveLmsId(boundLmsId)) {
+      return boundLmsId;
+    }
     throw new LmsWriteStrictError(
-      `[Identity Guard] Mã học viên LMS cố định '${cleanLocal}' ('${fullName}') không còn xuất hiện trong danh sách lớp/buổi hiện tại trên LMS. Đã dừng ghi/xóa — vui lòng đồng bộ lại danh sách lớp và duyệt lại.`
+      `[Identity Guard] Mã học viên LMS cố định '${boundLmsId}' ('${fullName}', mã cục bộ '${cleanLocal}') không còn xuất hiện trong danh sách lớp/buổi hiện tại trên LMS. Đã dừng ghi/xóa — vui lòng đồng bộ lại danh sách lớp và duyệt lại.`
     );
+  }
+
+  if (cleanLocal && hasLiveLmsId(cleanLocal)) {
+    return cleanLocal;
   }
 
   const targetNorm = normalizeVietnameseName(fullName);
@@ -879,7 +917,20 @@ function resolveLmsStudentIdForRecord(
   }
 
   if (candidates.size === 1) {
-    return Array.from(candidates.keys())[0];
+    const matchedSid = Array.from(candidates.keys())[0];
+    if (otherBoundLmsIds.has(matchedSid)) {
+      throw new LmsWriteStrictError(
+        `[Identity Guard] Mã LMS '${matchedSid}' của học viên '${fullName}' đã được gắn cố định cho một hồ sơ khác trong lớp ${normalizedClassId}. Đã chặn ghi/xóa theo tên trùng.`
+      );
+    }
+    // [J01 P1 v3.9.37] A pre-v3.9.37 unbound `STU_*` row (`!boundLmsId`) cannot prove ownership of
+    // a real 24-hex LMS ObjectId by name alone — refuse write/clear until synced & re-approved.
+    if (/^STU_/i.test(cleanLocal) && /^[a-f0-9]{24}$/i.test(matchedSid)) {
+      throw new LmsWriteStrictError(
+        `[Identity Guard] Hồ sơ cục bộ '${cleanLocal}' ('${fullName}') chưa được gắn mã LMS cố định nên không thể đối chiếu an toàn với mã LMS '${matchedSid}' chỉ theo họ tên. Đã dừng ghi/xóa — vui lòng đồng bộ lại danh sách lớp và duyệt lại.`
+      );
+    }
+    return matchedSid;
   }
   if (candidates.size > 1) {
     throw new LmsWriteStrictError(
@@ -1654,6 +1705,7 @@ function collectClearSessionStudentContext(params: {
   const mergedSet = new Set<string>(classDocLmsIds);
   const localSyncedSet = new Set<string>();
   const localNameByStudentId = new Map<string, string>();
+  const localBoundLmsIdByStudentId = new Map<string, string>();
   const filterSet =
     Array.isArray(params.filterStudentIds) && params.filterStudentIds.length > 0
       ? new Set(params.filterStudentIds.map((s) => String(s || "").trim()).filter(Boolean))
@@ -1666,6 +1718,11 @@ function collectClearSessionStudentContext(params: {
         mergedSet.add(sid);
         localSyncedSet.add(sid);
         if (s.fullName) localNameByStudentId.set(sid, s.fullName);
+        const boundLmsId = String(s.lmsStudentId || "").trim();
+        if (boundLmsId) {
+          localBoundLmsIdByStudentId.set(sid, boundLmsId);
+          mergedSet.add(boundLmsId);
+        }
       }
     }
   } catch {}
@@ -1673,12 +1730,20 @@ function collectClearSessionStudentContext(params: {
   const resolveExpectedLmsStudentIdForVerifiedWork = (localSid: string): string | undefined => {
     const clean = String(localSid || "").trim();
     if (!clean) return undefined;
+    const storedBound = localBoundLmsIdByStudentId.get(clean);
+    if (storedBound) return storedBound;
     if (classDocLmsIdSet.has(clean)) return clean;
     if (/^[a-f0-9]{24}$/i.test(clean)) return clean;
     try {
       const fullName = localNameByStudentId.get(clean);
       if (fullName) {
-        return resolveLmsStudentIdForRecord(clean, fullName, params.classDoc, params.slot);
+        return resolveLmsStudentIdForRecord(
+          clean,
+          fullName,
+          params.classDoc,
+          params.slot,
+          params.normalizedClassId
+        );
       }
     } catch {}
     if (!allRemoteAreHex24 && !/^LOCAL_SLUG_/i.test(clean)) {
@@ -2860,7 +2925,8 @@ export async function upsertClassSpckViaApi(options: {
         record.studentId,
         fullName,
         classDoc,
-        slot
+        slot,
+        normalizedClassId
       );
       if (isStudentInactiveInLiveClassDoc(lmsStudentId, classDoc)) {
         throw new LmsWriteStrictError(
@@ -4649,7 +4715,13 @@ export async function clearSessionSpckViaApi(options: {
     for (const sid of requestedStudentIds) {
       const fullName = rosterMap.get(sid) || sid;
       try {
-        const resolvedLmsSid = resolveLmsStudentIdForRecord(sid, fullName, classDoc, slot);
+        const resolvedLmsSid = resolveLmsStudentIdForRecord(
+          sid,
+          fullName,
+          classDoc,
+          slot,
+          normalizedClassId
+        );
         targetLmsStudentSet.add(resolvedLmsSid);
         validRequestedStudentIds.push(sid);
       } catch (idErr) {
@@ -5013,7 +5085,8 @@ export async function clearSessionSpckViaApi(options: {
         rcpt.studentId,
         rosterMap.get(rcpt.studentId) || rcpt.studentId,
         classDoc,
-        slot
+        slot,
+        normalizedClassId
       );
       return !deletedStudentIdSet.has(mappedLmsSid);
     } catch {
@@ -5771,21 +5844,25 @@ export async function uploadSession14EvalViaApi(options: {
         row.studentId,
         fullName,
         classDoc,
-        currentSlot14
+        currentSlot14,
+        normalizedClassId
       );
       if (isStudentInactiveInLiveClassDoc(lmsStudentId, classDoc)) {
         throw new LmsWriteStrictError(
           `[Active Guard] Học viên '${fullName}' (${lmsStudentId}) đang ở trạng thái ngừng hoạt động trên LMS (activeInClass = false). Đã chặn ghi đánh giá Buổi 14.`
         );
       }
-      const stuAtt = (currentSlot14?.studentAttendance || []).find(
+      const preAttMatches = (currentSlot14?.studentAttendance || []).filter(
         (a: any) => String(a?.student?.id || "").trim() === lmsStudentId
       );
-      if (!stuAtt?._id) {
+      if (preAttMatches.length !== 1 || !preAttMatches[0]?._id) {
         throw new LmsWriteStrictError(
-          `[Identity Guard] Không tìm thấy studentAttendanceId tại Buổi 14 cho học viên '${fullName}'.`
+          preAttMatches.length > 1
+            ? `[Identity Guard] Phát hiện ${preAttMatches.length} bản ghi điểm danh trùng nhau tại Buổi 14 cho học viên '${fullName}' (${lmsStudentId}). Đã chặn ghi đánh giá Buổi 14.`
+            : `[Identity Guard] Không tìm thấy studentAttendanceId tại Buổi 14 cho học viên '${fullName}'.`
         );
       }
+      const stuAtt = preAttMatches[0];
 
       const compScores = parseSession14CompetencyScores(freshRow.competencyJson);
       const demoScores = parseSession14DemoScores(freshRow.demoScoresJson, normalizedClassId);
@@ -6336,9 +6413,15 @@ export async function uploadSession14EvalViaApi(options: {
           )}') không khớp mã buổi đã ghi ('${slot14Id}') cho '${fullName}'.`
         );
       }
-      const verifiedStuAtt = (verifiedSlot14?.studentAttendance || []).find(
+      const verifiedStuAttMatches = (verifiedSlot14?.studentAttendance || []).filter(
         (a: any) => String(a?.student?.id || "").trim() === lmsStudentId
       );
+      if (verifiedStuAttMatches.length !== 1) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Mong đợi đúng 1 bản ghi điểm danh Buổi 14 cho '${fullName}' (${lmsStudentId}), nhưng đọc lại thấy ${verifiedStuAttMatches.length} bản ghi.`
+        );
+      }
+      const verifiedStuAtt = verifiedStuAttMatches[0];
       if (
         !verifiedStuAtt?._id ||
         String(verifiedStuAtt._id).trim() !== String(stuAtt._id).trim()
@@ -6369,14 +6452,16 @@ export async function uploadSession14EvalViaApi(options: {
 
       // Verify 5 Demo scores + total Demo grade (only when DEMO area is applicable on LMS)
       if (includeDemoArea) {
-        const verifiedDemoArea = verifiedAreas.find(
-          (a) => String(a?.type || "").toUpperCase() === "DEMO"
+        // [J13 v3.9.37] Require exact 1 DEMO area (reject missing or duplicate/extra DEMO areas)
+        const verifiedDemoAreas = verifiedAreas.filter(
+          (a) => a && typeof a === "object" && String(a?.type || "").toUpperCase() === "DEMO"
         );
-        if (!verifiedDemoArea) {
+        if (verifiedDemoAreas.length !== 1) {
           throw new LmsWriteStrictError(
-            `[Read-after-Write] Thiếu vùng điểm Demo khi đọc lại từ LMS cho '${fullName}'.`
+            `[Read-after-Write] Mong đợi đúng 1 vùng điểm Demo trên LMS cho '${fullName}', nhưng đọc lại thấy ${verifiedDemoAreas.length} vùng DEMO.`
           );
         }
+        const verifiedDemoArea = verifiedDemoAreas[0];
         // [I06 v3.9.36] Verify verifiedDemoArea.grade matches expected demoTotal (respecting 2dp/Float32 rounding)
         const rawDemoGrade = verifiedDemoArea?.grade;
         const hasValidDemoGrade =
@@ -6396,28 +6481,36 @@ export async function uploadSession14EvalViaApi(options: {
         const verifiedDemoQs: any[] = Array.isArray(verifiedDemoArea?.demoQuestions)
           ? verifiedDemoArea.demoQuestions
           : [];
-        if (verifiedDemoQs.length < 5) {
+        // [J13 v3.9.37] Require exact length (5) with 0 extras/duplicates!
+        if (verifiedDemoQs.length !== demoQuestionsPayload.length) {
           throw new LmsWriteStrictError(
-            `[Read-after-Write] Điểm Demo đọc lại từ LMS thiếu tiêu chí (${verifiedDemoQs.length}/5) cho '${fullName}'.`
+            `[Read-after-Write] Điểm Demo đọc lại từ LMS không đúng số tiêu chí (${verifiedDemoQs.length}/${demoQuestionsPayload.length}) cho '${fullName}'.`
           );
         }
-        // [I06 v3.9.36] Match all 5 demoQuestions strictly by `courseProcessDemoDetailId` (NO positional fallback!)
+        // [I06 v3.9.36 + J13 v3.9.37] Match all 5 demoQuestions strictly & uniquely by `courseProcessDemoDetailId` (or title)
         const matchedDemoIndices = new Set<number>();
-        for (let i = 0; i < 5; i++) {
+        for (let i = 0; i < demoQuestionsPayload.length; i++) {
           const expQ = demoQuestionsPayload[i];
           const expDetailId = String(expQ.courseProcessDemoDetailId || "").trim();
-          const matchedIdx = verifiedDemoQs.findIndex((q, qIdx) => {
-            if (matchedDemoIndices.has(qIdx)) return false;
-            if (expDetailId) {
-              return String(q?.courseProcessDemoDetailId || "").trim() === expDetailId;
-            }
-            return (
-              normalizeVietnameseName(String(q?.title || "")) ===
-              normalizeVietnameseName(expQ.title)
+          const candidateIndices: number[] = [];
+          for (let qIdx = 0; qIdx < verifiedDemoQs.length; qIdx++) {
+            const q = verifiedDemoQs[qIdx];
+            const isMatch = expDetailId
+              ? String(q?.courseProcessDemoDetailId || "").trim() === expDetailId
+              : normalizeVietnameseName(String(q?.title || "")) ===
+                normalizeVietnameseName(expQ.title);
+            if (isMatch) candidateIndices.push(qIdx);
+          }
+          if (candidateIndices.length !== 1 || matchedDemoIndices.has(candidateIndices[0])) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Tiêu chí điểm Demo '${expQ.title}'${
+                expDetailId ? ` (id=${expDetailId})` : ""
+              } đọc lại có ${candidateIndices.length} bản ghi khớp (yêu cầu duy nhất 1) cho '${fullName}'.`
             );
-          });
-          const actQ = matchedIdx >= 0 ? verifiedDemoQs[matchedIdx] : undefined;
-          if (matchedIdx >= 0) matchedDemoIndices.add(matchedIdx);
+          }
+          const matchedIdx = candidateIndices[0];
+          matchedDemoIndices.add(matchedIdx);
+          const actQ = verifiedDemoQs[matchedIdx];
           const rawScore = actQ?.score;
           const hasValidNumericScore =
             rawScore !== null &&
@@ -6425,25 +6518,51 @@ export async function uploadSession14EvalViaApi(options: {
             typeof rawScore !== "boolean" &&
             String(rawScore).trim() !== "" &&
             Number.isFinite(Number(rawScore));
-          if (
-            !actQ ||
-            !hasValidNumericScore ||
-            Math.abs(Number(rawScore) - Number(expQ.score)) > 1e-4
-          ) {
+          if (!hasValidNumericScore || Math.abs(Number(rawScore) - Number(expQ.score)) > 1e-4) {
             throw new LmsWriteStrictError(
               `[Read-after-Write] Điểm Demo '${expQ.title}'${
                 expDetailId ? ` (id=${expDetailId})` : ""
-              } đọc lại (${actQ?.score ?? "không tìm thấy tiêu chí khớp ID"}) không khớp bản đã duyệt (${expQ.score}) cho '${fullName}'.`
+              } đọc lại (${actQ?.score ?? "không hợp lệ"}) không khớp bản đã duyệt (${expQ.score}) cho '${fullName}'.`
             );
           }
         }
+        if (matchedDemoIndices.size !== verifiedDemoQs.length) {
+          throw new LmsWriteStrictError(
+            `[Read-after-Write] Phát hiện tiêu chí điểm Demo dư thừa hoặc trùng lặp trên LMS cho '${fullName}'.`
+          );
+        }
       }
 
-      // Verify 9 [ĐNL] ratings
+      // [J13 v3.9.37] Verify 9 [ĐNL] ratings with strict type === "RATE" and zero duplicate commentAreaIds
+      const verifiedRateAreas = verifiedAreas.filter(
+        (a) => a && typeof a === "object" && String(a?.type || "").toUpperCase() === "RATE"
+      );
+      const rateAreaIdCounts = new Map<string, number>();
+      for (const ra of verifiedRateAreas) {
+        const aid = String(ra?.commentAreaId || "").trim();
+        if (aid) {
+          rateAreaIdCounts.set(aid, (rateAreaIdCounts.get(aid) || 0) + 1);
+        }
+      }
+      for (const [aid, cnt] of rateAreaIdCounts.entries()) {
+        if (cnt > 1) {
+          throw new LmsWriteStrictError(
+            `[Read-after-Write] Phát hiện ${cnt} vùng điểm năng lực RATE trùng mã '${aid}' trên LMS cho '${fullName}'.`
+          );
+        }
+      }
+
       for (const chk of expectedRateChecks) {
-        const actArea = verifiedAreas.find(
-          (a) => String(a?.commentAreaId || "") === chk.areaId
+        const cleanAreaId = String(chk.areaId || "").trim();
+        const matchingRates = verifiedRateAreas.filter(
+          (a) => String(a?.commentAreaId || "").trim() === cleanAreaId
         );
+        if (matchingRates.length !== 1) {
+          throw new LmsWriteStrictError(
+            `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) mong đợi đúng 1 vùng loại RATE (id=${cleanAreaId}) nhưng đọc lại thấy ${matchingRates.length} vùng trên LMS cho '${fullName}'.`
+          );
+        }
+        const actArea = matchingRates[0];
         const rawRateGrade = actArea?.grade;
         const hasValidRate =
           rawRateGrade !== null &&
@@ -6451,7 +6570,7 @@ export async function uploadSession14EvalViaApi(options: {
           typeof rawRateGrade !== "boolean" &&
           String(rawRateGrade).trim() !== "" &&
           Number.isFinite(Number(rawRateGrade));
-        if (!actArea || !hasValidRate || Number(rawRateGrade) !== chk.grade) {
+        if (!hasValidRate || Number(rawRateGrade) !== chk.grade) {
           throw new LmsWriteStrictError(
             `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) chưa khớp trên LMS cho '${fullName}'.`
           );
@@ -7362,6 +7481,46 @@ export async function uploadSessionCommentsViaApi(
   }
 
   if (targetRecords.length === 0) {
+    if (studentId) {
+      const stu =
+        typeof studentRepo.findOne === "function"
+          ? studentRepo.findOne(studentId, classId)
+          : undefined;
+      const displayName = stu?.fullName || studentId;
+      const existingFb = candidateFeedbacks[0];
+      const missingErr = !existingFb
+        ? !stu
+          ? `Học viên '${studentId}' không tồn tại trong lớp ${classCode} hoặc chưa có bản ghi nhận xét tại buổi ${sessionId}.`
+          : `Không tìm thấy bản ghi nhận xét của học viên '${displayName}' (${studentId}) tại buổi ${sessionId}.`
+        : `Nhận xét của học viên '${displayName}' (${studentId}) đang ở trạng thái '${existingFb.status}' (chưa được duyệt hoặc thiếu mã băm hợp lệ) nên không thể lưu lên LMS.`;
+      jobLogRepo.add({
+        jobId,
+        jobType: "SAVE_COMMENTS",
+        classId,
+        sessionId,
+        studentId,
+        level: "WARN",
+        message: `[LMS API Write] ${missingErr}`,
+      });
+      return {
+        classCode,
+        sessionId,
+        totalCandidates: 1,
+        savedCount: 0,
+        verifiedCount: 0,
+        failedCount: 1,
+        skippedVerifiedCount,
+        results: [
+          {
+            studentId,
+            fullName: displayName,
+            success: false,
+            verified: false,
+            error: missingErr,
+          },
+        ],
+      };
+    }
     if (skippedVerifiedCount === 0) {
       jobLogRepo.add({
         jobId,
@@ -7399,6 +7558,12 @@ export async function uploadSessionCommentsViaApi(
   });
 
   let targetSlot = findSlotBySessionNumber(classDoc, sessionNumber);
+  const expectedSlotId = String(targetSlot?._id || "").trim();
+  if (!expectedSlotId) {
+    throw new LmsWriteStrictError(
+      `[Identity Guard] Buổi #${sessionNumber} của lớp ${classCode} không có mã slotId hợp lệ trên LMS.`
+    );
+  }
   const slotsArr = Array.isArray(classDoc?.slots) ? classDoc.slots : [];
   const hasOneBasedS14 =
     !slotsArr.some((s: any) => Number(s?.index) === 0) &&
@@ -7443,6 +7608,15 @@ export async function uploadSessionCommentsViaApi(
 
   let summaryMutated = false;
   let anyStudentMutated = false;
+  let refreshedClassDocAfterMeta = false;
+  let metaSummaryRequested = false;
+  let metaHomeworkRequested = false;
+  let metaSummaryExpectedPlain = "";
+  let metaHomeworkExpectedPlain = "";
+  let metaFailed = false;
+  let metaSummaryVerified: boolean | undefined;
+  let metaHomeworkVerified: boolean | undefined;
+  let metaError: string | undefined;
 
   // Optional Slot Summary / Homework sync when explicit metadata or syncSlotMeta is requested
   const hasExplicitSlotMeta =
@@ -7512,14 +7686,27 @@ export async function uploadSessionCommentsViaApi(
         ? `<p>${escapeHtmlText(resolvedHomeworkBrief)}</p>`
         : String(targetSlot.homework || "");
 
+      const expectedSummaryNorm =
+        summaryLines.length > 0 ? normalizeRawPlainTextForEval(summaryLines.join(" ")) : "";
+      const expectedHomeworkNorm = resolvedHomeworkBrief
+        ? normalizeRawPlainTextForEval(resolvedHomeworkBrief)
+        : "";
+
       const summaryChanged =
         summaryLines.length > 0 &&
-        normalizePlainTextForEval(String(targetSlot.summary || "")) !==
-          normalizeRawPlainTextForEval(summaryLines.join(" "));
+        normalizePlainTextForEval(String(targetSlot.summary || "")) !== expectedSummaryNorm;
       const homeworkChanged =
         Boolean(resolvedHomeworkBrief) &&
-        normalizePlainTextForEval(String(targetSlot.homework || "")) !==
-          normalizeRawPlainTextForEval(resolvedHomeworkBrief);
+        normalizePlainTextForEval(String(targetSlot.homework || "")) !== expectedHomeworkNorm;
+
+      if (summaryChanged) {
+        metaSummaryRequested = true;
+        metaSummaryExpectedPlain = expectedSummaryNorm;
+      }
+      if (homeworkChanged) {
+        metaHomeworkRequested = true;
+        metaHomeworkExpectedPlain = expectedHomeworkNorm;
+      }
 
       if (summaryChanged || homeworkChanged) {
         const trimmedSummary = nextSummaryHtml.trim();
@@ -7529,7 +7716,7 @@ export async function uploadSessionCommentsViaApi(
           variables: {
             payload: {
               classId: lmsClassId,
-              slotId: String(targetSlot._id),
+              slotId: expectedSlotId,
               ...(classSiteId ? { classSiteId } : {}),
               sessionNumber,
               ...(trimmedSummary ? { summary: trimmedSummary } : {}),
@@ -7544,18 +7731,32 @@ export async function uploadSessionCommentsViaApi(
         summaryMutated = true;
       }
     } catch (metaErr) {
-      if (!summaryMutated && !anyStudentMutated && isRecoverableLmsApiWriteError(metaErr)) {
+      const metaErrMsg = metaErr instanceof Error ? metaErr.message : String(metaErr);
+      const isGraphqlDomainRejection =
+        (Boolean((metaErr as any)?.isJsonGraphqlError) || /GraphQL lỗi/i.test(metaErrMsg)) &&
+        !(metaErr as any)?.preExecAuthRejected &&
+        !/401|403|UNAUTHENTICATED|FORBIDDEN|Unauthorized|timeout|ECONN|ENOTFOUND|network/i.test(
+          metaErrMsg
+        );
+      if (
+        !summaryMutated &&
+        !anyStudentMutated &&
+        !isGraphqlDomainRejection &&
+        isRecoverableLmsApiWriteError(metaErr)
+      ) {
         throw metaErr;
       }
+      metaFailed = true;
+      if (metaSummaryRequested) metaSummaryVerified = false;
+      if (metaHomeworkRequested) metaHomeworkVerified = false;
+      metaError = `Không thể cập nhật Nội dung buổi học / BTVN Buổi ${sessionNumber}: ${metaErrMsg}`;
       jobLogRepo.add({
         jobId,
         jobType: "SAVE_COMMENTS",
         classId,
         sessionId,
-        level: "WARN",
-        message: `[LMS API Write] Không thể cập nhật Summary/Homework Buổi ${sessionNumber}: ${
-          metaErr instanceof Error ? metaErr.message : String(metaErr)
-        }`,
+        level: "ERROR",
+        message: `[LMS API Write] ${metaError}`,
       });
     }
   }
@@ -7663,14 +7864,34 @@ export async function uploadSessionCommentsViaApi(
         record.studentId,
         fullName,
         classDoc,
-        targetSlot
+        targetSlot,
+        classId
       );
-      const stuAtt = (targetSlot?.studentAttendance || []).find(
+      // [J09 v3.9.37] Fail-closed BEFORE UpdateSlotComment when LMS live roster marks student inactive
+      if (isStudentInactiveInLiveClassDoc(lmsStudentId, classDoc)) {
+        throw new LmsWriteStrictError(
+          `[Active Guard] Học viên '${fullName}' (${lmsStudentId}) đang ở trạng thái ngừng hoạt động trên LMS (activeInClass = false). Đã chặn lưu nhận xét Buổi #${sessionNumber}.`
+        );
+      }
+      // [J08 v3.9.37] Require exact 1 studentAttendance row for lmsStudentId BEFORE sending UpdateSlotComment
+      const matchedAttendances = (targetSlot?.studentAttendance || []).filter(
         (a: any) => String(a?.student?.id || "").trim() === lmsStudentId
       );
-      if (!stuAtt?._id) {
+      if (matchedAttendances.length === 0) {
         throw new LmsWriteStrictError(
           `[Identity Guard] Không tìm thấy studentAttendanceId tại Buổi ${sessionNumber} cho học viên '${fullName}'.`
+        );
+      }
+      if (matchedAttendances.length > 1) {
+        throw new LmsWriteStrictError(
+          `[Identity Guard] Phát hiện ${matchedAttendances.length} bản ghi điểm danh trùng nhau tại Buổi ${sessionNumber} cho học viên '${fullName}' (${lmsStudentId}). Đã chặn gửi nhận xét để tránh ghi nhầm bản ghi.`
+        );
+      }
+      const stuAtt = matchedAttendances[0];
+      const expectedStuAttId = String(stuAtt?._id || "").trim();
+      if (!expectedStuAttId) {
+        throw new LmsWriteStrictError(
+          `[Identity Guard] Bản ghi điểm danh tại Buổi ${sessionNumber} cho học viên '${fullName}' thiếu mã studentAttendanceId.`
         );
       }
 
@@ -7699,6 +7920,185 @@ export async function uploadSessionCommentsViaApi(
             Boolean(a?.checkpoint)
           );
         });
+
+      // [J07 v3.9.37] Verify live LMS Checkpoint LT/TH scores against approved draft & header BEFORE UpdateSlotComment
+      if (isCheckpointStudent) {
+        let liveTheoryScore: number | null = null;
+        let livePracticeScore: number | null = null;
+        let hasLiveTheoryField = false;
+        let hasLivePracticeField = false;
+
+        for (const area of existingAreas) {
+          if (!area || typeof area !== "object") continue;
+          const areaType = String(area?.type || "").trim().toUpperCase();
+          const areaId = String(area?.commentAreaId || "").trim();
+          const meta = areaId ? courseAreaMetaMap.get(areaId.toLowerCase()) : undefined;
+          const areaTitle = String(
+            area?.commentArea?.name ||
+              area?.commentArea?.title ||
+              area?.name ||
+              area?.title ||
+              meta?.name ||
+              ""
+          );
+
+          if (area?.checkpoint && typeof area.checkpoint === "object") {
+            if (Object.prototype.hasOwnProperty.call(area.checkpoint, "checkpointScore")) {
+              hasLiveTheoryField = true;
+            }
+            if (Object.prototype.hasOwnProperty.call(area.checkpoint, "practiceScore")) {
+              hasLivePracticeField = true;
+            }
+            const rawLt = area.checkpoint.checkpointScore;
+            const rawTh = area.checkpoint.practiceScore;
+            if (rawLt !== undefined && rawLt !== null && String(rawLt).trim() !== "") {
+              const normLt = normalizeCheckpointAutoScaleTo5(rawLt);
+              if (normLt !== null) liveTheoryScore = normLt;
+            }
+            if (rawTh !== undefined && rawTh !== null && String(rawTh).trim() !== "") {
+              const normTh = normalizeCheckpointAutoScaleTo5(rawTh);
+              if (normTh !== null) livePracticeScore = normTh;
+            }
+          } else if (areaType === "CHECKPOINT" && area?.content) {
+            const ltMatch = String(area.content).match(
+              /Điểm\s*(?:trắc\s*nghiệm|lý\s*thuyết)\s*:\s*(\d+(?:[.,]\d+)?)/i
+            );
+            const thMatch = String(area.content).match(
+              /Điểm\s*thực\s*hành\s*:\s*(\d+(?:[.,]\d+)?)/i
+            );
+            if (ltMatch && liveTheoryScore === null) {
+              hasLiveTheoryField = true;
+              liveTheoryScore = normalizeCheckpointAutoScaleTo5(ltMatch[1]);
+            }
+            if (thMatch && livePracticeScore === null) {
+              hasLivePracticeField = true;
+              livePracticeScore = normalizeCheckpointAutoScaleTo5(thMatch[1]);
+            }
+          } else if (areaType === "NUMBER") {
+            const isTheoryNum = /lý\s*thuyết|trắc\s*nghiệm|theory/i.test(areaTitle);
+            const isPracticeNum = !isTheoryNum && /thực\s*hành|practice/i.test(areaTitle);
+            if (isTheoryNum) hasLiveTheoryField = true;
+            if (isPracticeNum) hasLivePracticeField = true;
+            const rawGrade = area?.grade;
+            if (rawGrade !== undefined && rawGrade !== null && String(rawGrade).trim() !== "") {
+              const normNum = normalizeCheckpointAutoScaleTo5(rawGrade);
+              if (normNum !== null) {
+                if (liveTheoryScore === null && isTheoryNum) {
+                  liveTheoryScore = normNum;
+                } else if (livePracticeScore === null && isPracticeNum) {
+                  livePracticeScore = normNum;
+                }
+              }
+            }
+          }
+        }
+
+        const headerLtMatch = commentText.match(
+          /Lý\s*thuyết\s*:?\s*\*{0,2}\s*(\d+(?:[.,]\d+)?)\s*(?:\/\s*5(?:\.0)?)?\s*\*{0,2}/i
+        );
+        const headerThMatch = commentText.match(
+          /Thực\s*hành\s*:?\s*\*{0,2}\s*(\d+(?:[.,]\d+)?)\s*(?:\/\s*5(?:\.0)?)?\s*\*{0,2}/i
+        );
+        const headerLtScore = headerLtMatch
+          ? normalizeCheckpointAutoScaleTo5(headerLtMatch[1])
+          : null;
+        const headerThScore = headerThMatch
+          ? normalizeCheckpointAutoScaleTo5(headerThMatch[1])
+          : null;
+        const headerLtExplicitPending =
+          !headerLtMatch &&
+          /Lý\s*thuyết\s*:?\s*\*{0,2}\s*(?:Chưa\s*(?:nhập|có\s*điểm)|--)\s*\*{0,2}/i.test(
+            commentText
+          );
+        const headerThExplicitPending =
+          !headerThMatch &&
+          /Thực\s*hành\s*:?\s*\*{0,2}\s*(?:Chưa\s*(?:nhập|có\s*điểm)|--)\s*\*{0,2}/i.test(
+            commentText
+          );
+
+        const expectedLtScores: number[] = [];
+        if (
+          typeof desiredCpData?.theoryScore === "number" &&
+          Number.isFinite(desiredCpData.theoryScore)
+        ) {
+          expectedLtScores.push(desiredCpData.theoryScore);
+        }
+        if (
+          headerLtScore !== null &&
+          !expectedLtScores.some((v) => Math.abs(v - headerLtScore) <= 0.001)
+        ) {
+          expectedLtScores.push(headerLtScore);
+        }
+
+        const expectedThScores: number[] = [];
+        if (
+          typeof desiredCpData?.practiceScore === "number" &&
+          Number.isFinite(desiredCpData.practiceScore)
+        ) {
+          expectedThScores.push(desiredCpData.practiceScore);
+        }
+        if (
+          headerThScore !== null &&
+          !expectedThScores.some((v) => Math.abs(v - headerThScore) <= 0.001)
+        ) {
+          expectedThScores.push(headerThScore);
+        }
+
+        const cpScoreMismatches: string[] = [];
+        if (liveTheoryScore !== null) {
+          for (const expLt of expectedLtScores) {
+            if (Math.abs(liveTheoryScore - expLt) > 0.011) {
+              cpScoreMismatches.push(
+                `Lý thuyết trên LMS hiện là ${liveTheoryScore.toFixed(1)}/5.0 nhưng bản đã duyệt ghi ${expLt.toFixed(1)}/5.0`
+              );
+            }
+          }
+          if (expectedLtScores.length === 0 && headerLtExplicitPending && liveTheoryScore > 0) {
+            cpScoreMismatches.push(
+              `Lý thuyết trên LMS hiện đã có điểm ${liveTheoryScore.toFixed(1)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
+            );
+          }
+        } else if (
+          hasLiveTheoryField &&
+          expectedLtScores.length > 0 &&
+          desiredCpData?.userEditedTheory !== true &&
+          desiredCpData?.slotTheoryScore !== null
+        ) {
+          cpScoreMismatches.push(
+            `Lý thuyết trên LMS hiện đã bị xóa/trống nhưng bản đã duyệt ghi ${expectedLtScores[0].toFixed(1)}/5.0`
+          );
+        }
+
+        if (livePracticeScore !== null) {
+          for (const expTh of expectedThScores) {
+            if (Math.abs(livePracticeScore - expTh) > 0.011) {
+              cpScoreMismatches.push(
+                `Thực hành trên LMS hiện là ${livePracticeScore.toFixed(1)}/5.0 nhưng bản đã duyệt ghi ${expTh.toFixed(1)}/5.0`
+              );
+            }
+          }
+          if (expectedThScores.length === 0 && headerThExplicitPending && livePracticeScore > 0) {
+            cpScoreMismatches.push(
+              `Thực hành trên LMS hiện đã có điểm ${livePracticeScore.toFixed(1)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
+            );
+          }
+        } else if (
+          hasLivePracticeField &&
+          expectedThScores.length > 0 &&
+          desiredCpData?.userEditedPractice !== true &&
+          desiredCpData?.slotPracticeScore !== null
+        ) {
+          cpScoreMismatches.push(
+            `Thực hành trên LMS hiện đã bị xóa/trống nhưng bản đã duyệt ghi ${expectedThScores[0].toFixed(1)}/5.0`
+          );
+        }
+
+        if (cpScoreMismatches.length > 0) {
+          throw new LmsWriteStrictError(
+            `[Integrity Guard] Điểm Kiểm tra Checkpoint của '${fullName}' trên LMS đã thay đổi (${cpScoreMismatches.join("; ")}). Đã dừng lưu nhận xét và 9 ô [ĐNL] (giữ nguyên điểm LT/TH trên LMS) — vui lòng đồng bộ lại điểm, tạo lại nhận xét + tính lại Điểm Năng lực [ĐNL] rồi duyệt lại.`
+          );
+        }
+      }
 
       let nextByAreas: Array<Record<string, unknown>> = [];
       let updatedGeneralAreaId: string | null = null;
@@ -8104,7 +8504,15 @@ export async function uploadSessionCommentsViaApi(
         graphqlEndpoint: options.graphqlEndpoint,
         authTokenOverride: options.authTokenOverride,
       });
+      refreshedClassDocAfterMeta = true;
       let verifiedSlot = findSlotBySessionNumber(classDoc, sessionNumber);
+      // [J08 v3.9.37] Verify exact slot._id on Read-after-Write BEFORE accepting slot or attendance!
+      const verifiedSlotId = String(verifiedSlot?._id || "").trim();
+      if (!verifiedSlotId || verifiedSlotId !== expectedSlotId) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Mã buổi học (slotId) đọc lại từ LMS ('${verifiedSlotId || "(trống)"}') không khớp mã buổi đã ghi ('${expectedSlotId}') cho '${fullName}'.`
+        );
+      }
       if (
         isCheckpointSession ||
         isCheckpointStudent ||
@@ -8119,13 +8527,29 @@ export async function uploadSessionCommentsViaApi(
           authTokenOverride: options.authTokenOverride,
         });
       }
+      if (String(verifiedSlot?._id || "").trim() !== expectedSlotId) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Mã buổi học (slotId) sau khi làm giàu Checkpoint ('${String(
+            verifiedSlot?._id || "(trống)"
+          )}') không khớp mã buổi đã ghi ('${expectedSlotId}') cho '${fullName}'.`
+        );
+      }
       targetSlot = verifiedSlot;
-      const verifiedStuAtt = (verifiedSlot?.studentAttendance || []).find(
+      const verifiedStuAttMatches = (verifiedSlot?.studentAttendance || []).filter(
         (a: any) => String(a?.student?.id || "").trim() === lmsStudentId
       );
-      if (!verifiedStuAtt) {
+      if (verifiedStuAttMatches.length !== 1) {
         throw new LmsWriteStrictError(
-          `[Read-after-Write] Không đọc lại được bản ghi nhận xét của '${fullName}' trên Buổi #${sessionNumber}.`
+          `[Read-after-Write] Mong đợi đúng 1 bản ghi điểm danh Buổi #${sessionNumber} cho '${fullName}' (${lmsStudentId}), nhưng đọc lại thấy ${verifiedStuAttMatches.length} bản ghi.`
+        );
+      }
+      const verifiedStuAtt = verifiedStuAttMatches[0];
+      const verifiedStuAttId = String(verifiedStuAtt?._id || "").trim();
+      if (!verifiedStuAttId || verifiedStuAttId !== expectedStuAttId) {
+        throw new LmsWriteStrictError(
+          `[Read-after-Write] Mã điểm danh (studentAttendanceId) đọc lại từ LMS ('${
+            verifiedStuAttId || "(trống)"
+          }') không khớp bản ghi đã gửi ('${expectedStuAttId}') cho '${fullName}'.`
         );
       }
 
@@ -8175,9 +8599,27 @@ export async function uploadSessionCommentsViaApi(
       }
 
       if (isCheckpointStudent) {
+        // [J13 v3.9.37] Require unique RATE areas (no duplicate commentAreaId or duplicate matched competency criteria)
+        const verifiedRateAreas = verifiedAreas.filter(
+          (a) => a && typeof a === "object" && String(a?.type || "").toUpperCase() === "RATE"
+        );
+        const cpRateIdCounts = new Map<string, number>();
+        for (const ra of verifiedRateAreas) {
+          const aid = String(ra?.commentAreaId || "").trim();
+          if (aid) {
+            cpRateIdCounts.set(aid, (cpRateIdCounts.get(aid) || 0) + 1);
+          }
+        }
+        for (const [aid, cnt] of cpRateIdCounts.entries()) {
+          if (cnt > 1) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Phát hiện ${cnt} vùng điểm năng lực RATE trùng mã '${aid}' khi đọc lại Checkpoint cho '${fullName}'.`
+            );
+          }
+        }
+
         for (const chk of expectedRateChecks) {
-          const actArea = verifiedAreas.find((a) => {
-            if (String(a?.type || "").toUpperCase() !== "RATE") return false;
+          const matchedRateAreas = verifiedRateAreas.filter((a) => {
             const aid = String(a?.commentAreaId || "").trim();
             if (chk.areaId && aid === chk.areaId) return true;
             const aName = String(
@@ -8185,6 +8627,12 @@ export async function uploadSessionCommentsViaApi(
             );
             return matchCompetencyKeyForArea(aid, aName) === chk.key;
           });
+          if (matchedRateAreas.length !== 1) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) mong đợi đúng 1 vùng loại RATE trên LMS nhưng đọc lại thấy ${matchedRateAreas.length} vùng cho '${fullName}'.`
+            );
+          }
+          const actArea = matchedRateAreas[0];
           const rawGrade = actArea?.grade;
           const hasValidGrade =
             rawGrade !== null &&
@@ -8192,7 +8640,7 @@ export async function uploadSessionCommentsViaApi(
             typeof rawGrade !== "boolean" &&
             String(rawGrade).trim() !== "" &&
             Number.isFinite(Number(rawGrade));
-          if (!actArea || !hasValidGrade || Number(rawGrade) !== chk.grade) {
+          if (!hasValidGrade || Number(rawGrade) !== chk.grade) {
             throw new LmsWriteStrictError(
               `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) đọc lại từ LMS không khớp cho '${fullName}'.`
             );
@@ -8355,6 +8803,78 @@ export async function uploadSessionCommentsViaApi(
     }
   }
 
+  // [J10 v3.9.37] Mandatory Read-after-Write verification for Slot Summary / Homework metadata.
+  // Never silently swallow dropped meta writes, and NEVER roll back already-verified student comments.
+  if ((metaSummaryRequested || metaHomeworkRequested) && !metaFailed) {
+    try {
+      if (!refreshedClassDocAfterMeta) {
+        classDoc = await fetchClassWriteContext({
+          classId,
+          lmsClassId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+      }
+      const verifiedMetaSlot = findSlotBySessionNumber(classDoc, sessionNumber);
+      const verifiedMetaSlotId = String(verifiedMetaSlot?._id || "").trim();
+      const slotIdOk = Boolean(verifiedMetaSlotId) && verifiedMetaSlotId === expectedSlotId;
+
+      if (metaSummaryRequested) {
+        const liveSummaryPlain = normalizePlainTextForEval(
+          String(verifiedMetaSlot?.summary || "")
+        );
+        metaSummaryVerified = slotIdOk && liveSummaryPlain === metaSummaryExpectedPlain;
+      }
+      if (metaHomeworkRequested) {
+        const liveHomeworkPlain = normalizePlainTextForEval(
+          String(verifiedMetaSlot?.homework || "")
+        );
+        metaHomeworkVerified = slotIdOk && liveHomeworkPlain === metaHomeworkExpectedPlain;
+      }
+
+      const metaMismatches: string[] = [];
+      if (!slotIdOk) {
+        metaMismatches.push(
+          `mã buổi đọc lại ('${verifiedMetaSlotId || "(trống)"}') khác mã đã gửi ('${expectedSlotId}')`
+        );
+      }
+      if (metaSummaryRequested && metaSummaryVerified === false) {
+        metaMismatches.push("Nội dung buổi học (Summary) trên LMS chưa lưu khớp bản đã gửi");
+      }
+      if (metaHomeworkRequested && metaHomeworkVerified === false) {
+        metaMismatches.push("Bài tập về nhà (Homework) trên LMS chưa lưu khớp bản đã gửi");
+      }
+
+      if (metaMismatches.length > 0) {
+        metaFailed = true;
+        metaError = `[Read-after-Write] Cập nhật thông tin Buổi #${sessionNumber} thất bại: ${metaMismatches.join("; ")}.`;
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_COMMENTS",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: `[LMS API Write] ${metaError}`,
+        });
+      }
+    } catch (metaVerifyErr) {
+      metaFailed = true;
+      if (metaSummaryRequested) metaSummaryVerified = false;
+      if (metaHomeworkRequested) metaHomeworkVerified = false;
+      metaError = `[Read-after-Write] Không thể đọc lại để xác minh Nội dung buổi học / BTVN Buổi #${sessionNumber}: ${
+        metaVerifyErr instanceof Error ? metaVerifyErr.message : String(metaVerifyErr)
+      }`;
+      jobLogRepo.add({
+        jobId,
+        jobType: "SAVE_COMMENTS",
+        classId,
+        sessionId,
+        level: "ERROR",
+        message: `[LMS API Write] ${metaError}`,
+      });
+    }
+  }
+
   const savedCount = results.filter((r) => r.success).length;
   const verifiedCount = results.filter((r) => r.verified).length;
   const failedCount = results.filter((r) => !r.success).length;
@@ -8377,6 +8897,14 @@ export async function uploadSessionCommentsViaApi(
     verifiedCount,
     failedCount,
     skippedVerifiedCount,
+    ...(metaSummaryRequested || metaHomeworkRequested || metaFailed
+      ? {
+          metaFailed,
+          ...(metaSummaryVerified !== undefined ? { metaSummaryVerified } : {}),
+          ...(metaHomeworkVerified !== undefined ? { metaHomeworkVerified } : {}),
+          ...(metaError ? { metaError } : {}),
+        }
+      : {}),
     results,
   };
 }

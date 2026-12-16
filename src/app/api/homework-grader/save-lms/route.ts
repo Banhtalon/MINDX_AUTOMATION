@@ -128,8 +128,15 @@ export async function POST(req: Request) {
       },
     });
 
+    const firstFailedError =
+      result.failedCount > 0
+        ? result.results.find((r) => !r.success && r.error)?.error ||
+          `Có ${result.failedCount} bài nộp lưu điểm lên LMS thất bại.`
+        : undefined;
+
     return NextResponse.json({
       success: result.failedCount === 0,
+      ...(firstFailedError ? { error: firstFailedError } : {}),
       data: result,
     });
   } catch (err: any) {

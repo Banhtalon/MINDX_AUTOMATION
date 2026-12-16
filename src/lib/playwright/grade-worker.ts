@@ -323,26 +323,20 @@ export class HomeworkGradeWorker {
 
     // 2. Load candidate submissions from SQLite (isolated strictly to target column)
     let candidates: HomeworkSubmissionRecord[] = [];
+    const missingRequestedIds: string[] = [];
     const hasExplicitTargetFilter = Boolean(
       normalizedSubmissionId || normalizedSubmissionIds
     );
-    if (normalizedSubmissionId) {
-      if (otherColSubIds.has(normalizedSubmissionId)) {
-        throw new Error(
-          `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
-        );
-      }
-      const one = homeworkSubmissionRepo.findBySubmissionId(normalizedSubmissionId);
-      if (one) {
-        if (one.classId !== classId || one.sessionId !== sessionId) {
-          throw new Error(
-            `[Integrity Violation] submissionId '${normalizedSubmissionId}' thuộc (${one.classId}, ${one.sessionId}), không thuộc (${classId}, ${sessionId}).`
-          );
-        }
-        candidates = [one];
-      }
-    } else if (normalizedSubmissionIds) {
-      for (const sid of normalizedSubmissionIds) {
+    const explicitRequestedIds: string[] = hasExplicitTargetFilter
+      ? Array.from(
+          new Set([
+            ...(normalizedSubmissionId ? [normalizedSubmissionId] : []),
+            ...(normalizedSubmissionIds || []),
+          ])
+        )
+      : [];
+    if (hasExplicitTargetFilter) {
+      for (const sid of explicitRequestedIds) {
         if (otherColSubIds.has(sid)) {
           throw new Error(
             `[Integrity Violation] submissionId '${sid}' thuộc cột bài tập khác trên bảng điểm LMS, không khớp cột đang chọn (${expectedLessonId || sessionId}).`
@@ -356,6 +350,8 @@ export class HomeworkGradeWorker {
             );
           }
           candidates.push(one);
+        } else {
+          missingRequestedIds.push(sid);
         }
       }
     } else {
@@ -363,6 +359,19 @@ export class HomeworkGradeWorker {
         .findBySession(classId, sessionId)
         .filter((r) => !otherColSubIds.has(r.submissionId));
     }
+
+    const missingRequestedResults: GradeWorkerItemResult[] = missingRequestedIds.map(
+      (missingId) => ({
+        submissionId: missingId,
+        studentId: "",
+        fullName: missingId,
+        decision: "GRADE",
+        effectiveScore: 0,
+        success: false,
+        verified: false,
+        error: `Không tìm thấy bài nộp '${missingId}' trong dữ liệu chấm bài cục bộ của buổi học ${sessionId}.`,
+      })
+    );
 
     const rawActionable = candidates.filter(
       (r) =>
@@ -412,17 +421,27 @@ export class HomeworkGradeWorker {
     // Strictly read-only re-verification mode (P2-04): NEVER sends write mutations and NEVER launches Playwright!
     if (options.verifyOnly) {
       if (!hasPendingVerification) {
+        if (missingRequestedResults.length > 0) {
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_HOMEWORK_GRADES",
+            classId,
+            sessionId,
+            level: "ERROR",
+            message: `Không tìm thấy ${missingRequestedIds.length} mã bài nộp được chỉ định trong dữ liệu cục bộ của buổi ${sessionId}: ${missingRequestedIds.join(", ")}.`,
+          });
+        }
         return {
           classId,
           classCode,
           sessionId,
-          totalCandidates: candidates.length,
+          totalCandidates: candidates.length + missingRequestedResults.length,
           savedCount: 0,
           verifiedCount: 0,
-          failedCount: 0,
+          failedCount: missingRequestedResults.length,
           pendingVerificationCount: 0,
           skippedRedoLockedCount: 0,
-          results: [],
+          results: missingRequestedResults,
         };
       }
       return await uploadHomeworkGradesViaApi({
@@ -438,28 +457,39 @@ export class HomeworkGradeWorker {
       if (hasPendingVerification && isLmsApiWriteEnabled(options)) {
         return await uploadHomeworkGradesViaApi(normalizedApiOptions);
       }
-      jobLogRepo.add({
-        jobId,
-        jobType: "SAVE_HOMEWORK_GRADES",
-        classId,
-        sessionId,
-        level: "WARN",
-        message:
-          skippedRedoLockedInBatch.length > 0
-            ? `Các bài chờ lưu đều đang bị MindX LMS khóa Chấm điểm vì ở trạng thái Yêu cầu làm lại (chờ học viên nộp lại).`
-            : "Không có bài nộp nào ở trạng thái ĐÃ DUYỆT (APPROVED) để lưu điểm lên LMS.",
-      });
+      if (missingRequestedResults.length > 0) {
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          level: "ERROR",
+          message: `Không tìm thấy ${missingRequestedIds.length} mã bài nộp được chỉ định trong dữ liệu cục bộ của buổi ${sessionId}: ${missingRequestedIds.join(", ")}.`,
+        });
+      } else {
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          level: "WARN",
+          message:
+            skippedRedoLockedInBatch.length > 0
+              ? `Các bài chờ lưu đều đang bị MindX LMS khóa Chấm điểm vì ở trạng thái Yêu cầu làm lại (chờ học viên nộp lại).`
+              : "Không có bài nộp nào ở trạng thái ĐÃ DUYỆT (APPROVED) để lưu điểm lên LMS.",
+        });
+      }
       return {
         classId,
         classCode,
         sessionId,
-        totalCandidates: candidates.length,
+        totalCandidates: candidates.length + missingRequestedResults.length,
         savedCount: 0,
         verifiedCount: 0,
-        failedCount: 0,
+        failedCount: missingRequestedResults.length,
         pendingVerificationCount: 0,
         skippedRedoLockedCount: skippedRedoLockedInBatch.length,
-        results: [],
+        results: missingRequestedResults,
       };
     }
 
@@ -3290,11 +3320,27 @@ export class HomeworkGradeWorker {
         }
       }
 
+      if (missingRequestedResults.length > 0) {
+        for (const mr of missingRequestedResults) {
+          jobLogRepo.add({
+            jobId,
+            jobType: "SAVE_HOMEWORK_GRADES",
+            classId,
+            sessionId,
+            submissionId: mr.submissionId,
+            level: "ERROR",
+            message: mr.error || `Không tìm thấy bài nộp '${mr.submissionId}'.`,
+          });
+        }
+        results.push(...missingRequestedResults);
+        failedCount += missingRequestedResults.length;
+      }
+
       return {
         classId,
         classCode,
         sessionId,
-        totalCandidates: actionable.length,
+        totalCandidates: actionable.length + missingRequestedResults.length,
         savedCount,
         verifiedCount,
         failedCount,

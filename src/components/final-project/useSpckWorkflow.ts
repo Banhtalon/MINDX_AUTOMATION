@@ -615,6 +615,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   const session14SummaryClassIdRef = useRef<string>("");
   const session14SummaryEditSeqRef = useRef<number>(0);
   const session14SummaryOpSeqRef = useRef<number>(0);
+  const session14SummaryVersionRef = useRef<number | null>(null);
 
   const isCurrentPortalUiClassMatch = useCallback((expectedClassUpper: string): boolean => {
     const activeUi = String(latestGetActiveUiClassIdRef.current() || "")
@@ -650,6 +651,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     session14SummaryClassIdRef.current = normClass;
     session14SummaryTextRef.current = "";
     session14SummaryRawHtmlRef.current = "";
+    session14SummaryVersionRef.current = null;
     session14DirtyRef.current = false;
     setSession14ClassSummaryText("");
     setSession14ClassSummaryRawHtml("");
@@ -978,6 +980,16 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         srvText = htmlSummaryToPlainText(srvHtml);
       }
 
+      const srvVersion =
+        rawSummary &&
+        typeof rawSummary === "object" &&
+        typeof rawSummary.draftVersion === "number" &&
+        Number.isFinite(rawSummary.draftVersion) &&
+        Number.isInteger(rawSummary.draftVersion) &&
+        rawSummary.draftVersion >= 1
+          ? rawSummary.draftVersion
+          : null;
+
       if (!session14DirtyRef.current || options?.forceRefresh) {
         if (srvText || srvHtml) {
           const resolvedText = srvText || htmlSummaryToPlainText(srvHtml);
@@ -985,6 +997,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           session14SummaryClassIdRef.current = normTargetClass;
           session14SummaryTextRef.current = resolvedText;
           session14SummaryRawHtmlRef.current = resolvedHtml;
+          session14SummaryVersionRef.current = srvVersion;
           setSession14ClassSummaryText(resolvedText);
           setSession14ClassSummaryRawHtml(resolvedHtml);
           if (options?.forceRefresh) {
@@ -1145,6 +1158,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     ): Promise<{
       success: boolean;
       stale?: boolean;
+      conflict?: boolean;
       summaryHtml?: string;
       error?: string;
     }> => {
@@ -1170,6 +1184,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       }
       const capturedEditSeq = session14SummaryEditSeqRef.current;
       const reqOpSeq = ++session14SummaryOpSeqRef.current;
+      const knownVersion =
+        (!session14SummaryClassIdRef.current ||
+          session14SummaryClassIdRef.current === reqClassId) &&
+        typeof session14SummaryVersionRef.current === "number" &&
+        Number.isInteger(session14SummaryVersionRef.current) &&
+        session14SummaryVersionRef.current >= 1
+          ? session14SummaryVersionRef.current
+          : undefined;
       const textToSave =
         overrideText !== undefined
           ? overrideText
@@ -1185,6 +1207,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             bodyText: textToSave,
             summaryHtml: compiledHtml,
             approve,
+            ...(knownVersion !== undefined
+              ? { expectedVersion: knownVersion }
+              : {}),
           }),
         });
         const data = await res.json().catch(() => null);
@@ -1228,6 +1253,32 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             error: `Phản hồi lưu tổng kết thuộc lớp khác (${respClassId} ≠ ${reqClassId}).`,
           };
         }
+        if (res.status === 409 || data?.conflict === true) {
+          // J11: Preserve the teacher's unsaved local editor text for comparison — never overwrite on 409!
+          const serverVerLabel =
+            typeof data?.currentVersion === "number"
+              ? ` (máy chủ đang ở v${data.currentVersion})`
+              : typeof data?.classSummary?.draftVersion === "number"
+              ? ` (máy chủ đang ở v${data.classSummary.draftVersion})`
+              : "";
+          const serverPreview =
+            typeof data?.classSummary?.bodyText === "string" &&
+            data.classSummary.bodyText.trim()
+              ? ` Bản mới trên máy chủ: "${data.classSummary.bodyText.trim().slice(0, 80)}${
+                  data.classSummary.bodyText.trim().length > 80 ? "…" : ""
+                }".`
+              : "";
+          const conflictMsg =
+            data?.error ||
+            `Xung đột phiên bản tổng kết lớp Buổi 14${serverVerLabel}: nội dung đã được cập nhật từ tab/phiên khác. Nội dung bạn đang soạn vẫn được giữ nguyên để đối chiếu — vui lòng tải lại trước khi lưu hoặc đẩy LMS.${serverPreview}`;
+          session14DirtyRef.current = true;
+          setSession14ClassSummaryDirty(true);
+          setBannerMessage({
+            type: "error",
+            text: conflictMsg,
+          });
+          return { success: false, conflict: true, error: conflictMsg };
+        }
         if (!res.ok || !data?.success || !data?.classSummary?.summaryHtml) {
           const errMsg =
             data?.error ||
@@ -1247,6 +1298,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             : savedHtml;
         session14SummaryClassIdRef.current = reqClassId;
         session14SummaryRawHtmlRef.current = finalHtml;
+        if (
+          typeof data.classSummary.draftVersion === "number" &&
+          Number.isFinite(data.classSummary.draftVersion) &&
+          Number.isInteger(data.classSummary.draftVersion) &&
+          data.classSummary.draftVersion >= 1
+        ) {
+          session14SummaryVersionRef.current = data.classSummary.draftVersion;
+        }
         session14DirtyRef.current = false;
         setSession14ClassSummaryRawHtml(finalHtml);
         setSession14ClassSummaryDirty(false);
@@ -1291,6 +1350,14 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     if (!reqClassId) return;
     const reqEditSeq = ++session14SummaryEditSeqRef.current;
     const reqOpSeq = ++session14SummaryOpSeqRef.current;
+    const knownVersion =
+      (!session14SummaryClassIdRef.current ||
+        session14SummaryClassIdRef.current === reqClassId) &&
+      typeof session14SummaryVersionRef.current === "number" &&
+      Number.isInteger(session14SummaryVersionRef.current) &&
+      session14SummaryVersionRef.current >= 1
+        ? session14SummaryVersionRef.current
+        : undefined;
 
     const isStillCurrentResetTarget = (): boolean => {
       const liveClass = String(latestSelectedClassIdRef.current || "")
@@ -1322,6 +1389,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         body: JSON.stringify({
           action: "reset_class_summary",
           classId: reqClassId,
+          ...(knownVersion !== undefined
+            ? { expectedVersion: knownVersion }
+            : {}),
         }),
       });
       const data = await res.json().catch(() => null);
@@ -1334,6 +1404,17 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         .trim()
         .toUpperCase();
       if (respClassId && respClassId !== reqClassId) {
+        return;
+      }
+      if (res.status === 409 || data?.conflict === true) {
+        // J11: Never overwrite the teacher's local editor text on 409 conflict!
+        const conflictMsg =
+          data?.error ||
+          "Tổng kết lớp Buổi 14 đã có phiên bản mới hơn trên máy chủ. Đã chặn đặt lại và giữ nguyên nội dung hiện tại để đối chiếu — vui lòng tải lại trước khi thao tác.";
+        setBannerMessage({
+          type: "error",
+          text: conflictMsg,
+        });
         return;
       }
       if (res.ok && data?.success && data?.classSummary) {
@@ -4957,8 +5038,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       for (const sid of candidateApproveIds) {
         const visibleItem = latestBeforeApprove.find((r) => r.studentId === sid);
         if (!visibleItem) {
-          flushedIds.push(sid);
-          continue;
+          // J12: Never ask the server to approve an unseen draft lacking a visible row / expectedVersion!
+          if (options?.allowPartialApproval && candidateApproveIds.length > 1) {
+            preApproveFailedIds.push(sid);
+            continue;
+          }
+          const errMsg = `Không tìm thấy bản nháp đánh giá Buổi 14 đang hiển thị của học viên ${sid} (thiếu phiên bản khóa). Đã dừng duyệt để tránh duyệt nhầm bản chưa xem — vui lòng tải lại danh sách.`;
+          if (!options?.silentBanner) {
+            setBannerMessage({
+              type: "error",
+              text: errMsg,
+            });
+          }
+          return {
+            verifiedCount: 0,
+            verifiedStudentIds: [],
+            failedCount: ids.length,
+            retryStudentIds: ids,
+            errorMessage: errMsg,
+          };
         }
         const saveKey = `${reqClassId}:${sid}`;
         const lastSrv = runtime?.lastServerSnapshots.get(saveKey);
@@ -5013,6 +5111,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           }
           if (typeof (flushRes as any).record?.draftVersion === "number") {
             expectedVersions[sid] = (flushRes as any).record.draftVersion;
+          } else if (typeof visibleItem.draftVersion === "number") {
+            expectedVersions[sid] = visibleItem.draftVersion;
           }
         } else if (typeof lastSrv?.draftVersion === "number") {
           expectedVersions[sid] = lastSrv.draftVersion;
