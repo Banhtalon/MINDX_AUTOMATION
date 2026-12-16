@@ -452,10 +452,12 @@ async function main(): Promise<void> {
 
     // =========================================================================
     // [2] Item 01 (`drive/legacy`): Poisoned v1 receipt refuses trashing foreign ZIP,
-    //     replaces ONLY genuine bot SPCK ZIP, and upgrades persisted receipt to version 2!
+    //     replaces ONLY genuine bot SPCK ZIP, refuses trashing live-renamed bot ZIP,
+    //     and upgrades persisted receipt to version 2!
     // =========================================================================
-    console.log("\n[2] Kiểm tra Item 01 (drive/legacy): biên nhận v1 nhiễm ConcurrentPrivate.zip chỉ xóa ZIP bot, giữ nguyên ZIP ngoại lai và nâng lên v2...");
+    console.log("\n[2] Kiểm tra Item 01 (drive/legacy): biên nhận v1 nhiễm ConcurrentPrivate.zip chỉ xóa ZIP bot, giữ nguyên ZIP ngoại lai / ZIP bị đổi tên và nâng lên v2...");
     {
+      // [2a] Poisoned v1 receipt: 1 genuine bot ZIP + 1 foreign `ConcurrentPrivate.zip`
       const cid = "VT-C4K-JSA92";
       const { dir } = seedStudent(cid);
       const PARENT = "ParentLegacy123456789";
@@ -467,12 +469,10 @@ async function main(): Promise<void> {
         [SLOT]: [
           { id: "BotZipV1_123456789012", name: "Nguyen_An_SPCK_B14_1210_150000.zip", kind: "file" },
           { id: "ConcurrentForeignZip123", name: "ConcurrentPrivate.zip", kind: "file" },
-          { id: "RenamedBotV1_12345678", name: "StudentBackup.zip", kind: "file" },
         ],
       };
 
-      // Simulate poisoned v3.9.37 v1 receipt containing BOTH bot ZIP, ConcurrentPrivate.zip,
-      // and an older bot ZIP later renamed to StudentBackup.zip
+      // Simulate poisoned v3.9.37 v1 receipt containing BOTH bot ZIP and ConcurrentPrivate.zip
       spckSessionRepo.updateDriveUploadMeta(
         cid,
         "A",
@@ -487,20 +487,14 @@ async function main(): Promise<void> {
           studentDriveFolderId: STU,
           targetDriveFolderId: SLOT,
           targetDriveFolderUrl: DRIVE_URL_PREFIX + SLOT,
-          uploadedFileIds: [
-            "BotZipV1_123456789012",
-            "ConcurrentForeignZip123",
-            "RenamedBotV1_12345678",
-          ],
+          uploadedFileIds: ["BotZipV1_123456789012", "ConcurrentForeignZip123"],
           uploadedFileNames: [
             "Nguyen_An_SPCK_B14_1210_150000.zip",
             "ConcurrentPrivate.zip",
-            "Nguyen_An_SPCK_B14_1209_140000.zip",
           ],
           uploadedFiles: [
             { id: "BotZipV1_123456789012", name: "Nguyen_An_SPCK_B14_1210_150000.zip" },
             { id: "ConcurrentForeignZip123", name: "ConcurrentPrivate.zip" },
-            { id: "RenamedBotV1_12345678", name: "Nguyen_An_SPCK_B14_1209_140000.zip" },
           ],
           localFolderPath: dir,
           folderDigest: "old-v37-digest",
@@ -539,10 +533,6 @@ async function main(): Promise<void> {
         entries[SLOT].some((e) => e.id === "ConcurrentForeignZip123" && e.name === "ConcurrentPrivate.zip"),
         "ConcurrentPrivate.zip MUST survive untouched"
       );
-      assert.ok(
-        entries[SLOT].some((e) => e.id === "RenamedBotV1_12345678" && e.name === "StudentBackup.zip"),
-        "Renamed non-bot ZIP from v1 receipt MUST survive untouched"
-      );
 
       const upgradedMeta = parseSpckSessionDriveUploadMeta(
         spckSessionRepo.findOne(cid, "A", 14)?.driveUploadMetaJson
@@ -553,8 +543,85 @@ async function main(): Promise<void> {
       assert.ok(!upgradedMeta.uploadedFileIds.includes("ConcurrentForeignZip123"));
 
       await mock.ctx.close();
+
+      // [2b] Single-ZIP legacy v1 receipt whose live file was renamed to `StudentBackup.zip`:
+      // MUST NOT be trashed and upgrades cleanly to version 2!
+      const cidRenamed = "VT-C4K-JSA92B";
+      const { dir: dirRenamed } = seedStudent(cidRenamed);
+      const PARENT_R = "ParentLegacyRen123456";
+      const STU_R = "StuLegacyRen123456789";
+      const SLOT_R = "SubLegacyRen14_123456";
+      const entriesRenamed: Record<string, MockDriveEntry[]> = {
+        [PARENT_R]: [{ id: STU_R, name: "Nguyen An", kind: "folder" }],
+        [STU_R]: [{ id: SLOT_R, name: "Buổi 14", kind: "folder" }],
+        [SLOT_R]: [
+          { id: "RenamedBotV1_12345678", name: "StudentBackup.zip", kind: "file" },
+        ],
+      };
+
+      spckSessionRepo.updateDriveUploadMeta(
+        cidRenamed,
+        "A",
+        14,
+        JSON.stringify({
+          version: 1,
+          classId: cidRenamed,
+          studentId: "A",
+          sessionNumber: 14,
+          parentDriveFolderId: PARENT_R,
+          classDriveFolderId: PARENT_R,
+          studentDriveFolderId: STU_R,
+          targetDriveFolderId: SLOT_R,
+          targetDriveFolderUrl: DRIVE_URL_PREFIX + SLOT_R,
+          uploadedFileIds: ["RenamedBotV1_12345678"],
+          uploadedFileNames: ["Nguyen_An_SPCK_B14_1209_140000.zip"],
+          uploadedFiles: [
+            { id: "RenamedBotV1_12345678", name: "Nguyen_An_SPCK_B14_1209_140000.zip" },
+          ],
+          localFolderPath: dirRenamed,
+          folderDigest: "old-v37-renamed-digest",
+          uploadMode: "zip_bundle",
+          uploadedAt: "2026-12-09T00:00:00.000Z",
+        })
+      );
+
+      const mockRenamed = await createDriveMock({
+        titles: { [PARENT_R]: cidRenamed, [STU_R]: "Nguyen An", [SLOT_R]: "Buổi 14" },
+        entries: entriesRenamed,
+      });
+
+      const resRenamed = await uploadDrivePost(
+        makeReq("http://127.0.0.1:3000/api/spck/upload-drive", {
+          classId: cidRenamed,
+          sessionNumber: 14,
+          driveFolderUrl: DRIVE_URL_PREFIX + PARENT_R,
+          studentIds: ["A"],
+          syncActiveSession: true,
+        })
+      );
+      assert.equal(resRenamed.status, 200);
+      assert.equal((await resRenamed.json()).driveResult.successCount, 1);
+      assert.equal(
+        mockRenamed.events.filter((e) => e[0] === "trash").length,
+        0,
+        "Renamed non-bot ZIP from v1 receipt MUST trigger 0 trashes"
+      );
+      assert.ok(
+        entriesRenamed[SLOT_R].some(
+          (e) => e.id === "RenamedBotV1_12345678" && e.name === "StudentBackup.zip"
+        ),
+        "Renamed non-bot ZIP from v1 receipt MUST survive untouched"
+      );
+      const upgradedRenamed = parseSpckSessionDriveUploadMeta(
+        spckSessionRepo.findOne(cidRenamed, "A", 14)?.driveUploadMetaJson
+      );
+      assert.ok(upgradedRenamed && upgradedRenamed.version === 2);
+      assert.equal(upgradedRenamed.uploadedFileIds.length, 1);
+      assert.ok(!upgradedRenamed.uploadedFileIds.includes("RenamedBotV1_12345678"));
+
+      await mockRenamed.ctx.close();
     }
-    console.log("  -> PASS [2] Item 01 (drive/legacy).");
+    console.log("  -> PASS [2] Item 01 (drive/legacy [2a] & [2b]).");
 
     // =========================================================================
     // [3] Item 02 (`drive/collision`): Same-second exact-filename ZIP collision
@@ -580,6 +647,8 @@ async function main(): Promise<void> {
         concurrentUploadFactory: (filename, uploadCount) =>
           uploadCount === 1
             ? { id: "ConcurrentForeignZip123", name: filename, kind: "file" }
+            : uploadCount === 4
+            ? { id: "ConcurrentForeignZipTurn5", name: filename, kind: "file" }
             : null,
       });
 
@@ -598,7 +667,7 @@ async function main(): Promise<void> {
         return (await res.json()).driveResult;
       };
 
-      // Turn 1: Same-second exact-filename collision occurs
+      // Turn 1: Same-second exact-filename collision on empty folder (no prior receipt, no cleanup)
       const r1 = await callUpload();
       assert.equal(r1.successCount, 1);
       const meta1 = parseSpckSessionDriveUploadMeta(
@@ -606,6 +675,8 @@ async function main(): Promise<void> {
       );
       assert.ok(meta1, "Receipt must exist after Turn 1");
       assert.equal(meta1.version, 2);
+      assert.equal(meta1.hadAmbiguousCollision, true, "L01/L03: Turn 1 collision must flag hadAmbiguousCollision");
+      assert.equal(meta1.expectedUploadCount, 1, "L03: Turn 1 must persist expectedUploadCount === 1");
       assert.deepEqual(
         meta1.uploadedFileIds,
         [],
@@ -661,9 +732,45 @@ async function main(): Promise<void> {
         "Item 02: ConcurrentForeignZip123 MUST survive Turn 4"
       );
 
+      const meta4BeforeTurn5 = parseSpckSessionDriveUploadMeta(
+        spckSessionRepo.findOne(cid, "A", 14)?.driveUploadMetaJson
+      );
+      assert.ok(meta4BeforeTurn5 && meta4BeforeTurn5.uploadedFileIds.length === 1);
+      const turn4ZipId = meta4BeforeTurn5.uploadedFileIds[0];
+
+      // Turn 5 (v3.9.40 L01 — existing receipted ZIP + same-second collision / ambiguous-vanish guard):
+      // MUST fail closed BEFORE trashing turn4ZipId: 0 trashes, old ZIP & old receipt preserved, FAILED!
+      fs.appendFileSync(fp, 'print("edited-turn5-collision")\n', "utf8");
+      const r5 = await callUpload();
+      assert.equal(r5.successCount, 0, "L01: Ambiguous collision over existing receipted ZIP MUST fail closed");
+      assert.equal(r5.failedCount, 1, "L01: Expected failedCount === 1 on ambiguous re-upload collision");
+      assert.equal(r5.results[0]?.status, "FAILED");
+      assert.match(
+        String(r5.results[0]?.errorMessage || ""),
+        /\[Ambiguous Drive Upload\]/,
+        "L01: Error message must clearly flag [Ambiguous Drive Upload]"
+      );
+      assert.equal(
+        mock.events.filter((e) => e[0] === "trash").length,
+        trashesAfterTurn4.length,
+        "L01: Must execute 0 additional trashes when replacement ZIP ID is ambiguous"
+      );
+      assert.ok(
+        entries[SLOT].some((e) => e.id === turn4ZipId),
+        "L01: Existing receipted ZIP (turn4ZipId) MUST survive untouched on ambiguous collision"
+      );
+      const metaAfterTurn5 = parseSpckSessionDriveUploadMeta(
+        spckSessionRepo.findOne(cid, "A", 14)?.driveUploadMetaJson
+      );
+      assert.deepEqual(
+        metaAfterTurn5?.uploadedFileIds,
+        [turn4ZipId],
+        "L01: Prior SQLite receipt MUST be preserved intact (never overwritten with [] or foreign ID)"
+      );
+
       await mock.ctx.close();
     }
-    console.log("  -> PASS [3] Item 02 (drive/collision).");
+    console.log("  -> PASS [3] Item 02 + L01 (drive/collision & ambiguous re-upload guard).");
 
     // =========================================================================
     // [4] Item 03 (`media` — Owner decision: keep Rule 5 same-name standalone PDF replacement)

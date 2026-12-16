@@ -949,6 +949,14 @@ function getBoundLmsStudentId(
   return /^[0-9a-f]{24}$/i.test(sid) ? sid : "";
 }
 
+function normalizeVietnameseExactName(val?: string | null): string {
+  return String(val || "")
+    .normalize("NFC")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLocaleLowerCase("vi-VN");
+}
+
 function buildExistingStudentIdentityIndex(existingStudents: StudentRecord[]) {
   const existingById = new Map<string, StudentRecord>();
   const existingByLmsId = new Map<string, StudentRecord>();
@@ -1302,15 +1310,62 @@ export class ClassSyncer {
         });
 
         const reconciledFromGql = this.buildStudentsFromGetClassById(classByIdGqlData, classId);
-        const reconciledBoundIds = new Set(
-          reconciledFromGql.map((st) => getBoundLmsStudentId(st)).filter(Boolean)
-        );
-        const droppedBoundIncomingIds = incomingStudents
-          .map((st) => getBoundLmsStudentId(st))
-          .filter((boundId) => boundId && !reconciledBoundIds.has(boundId));
+
+        // [L12 v3.9.40] Require 1-to-1 accounting for EVERY incoming DOM student (both bound AND
+        // unbound) in `reconciledFromGql` before trusting GQL to replace DOM rows so a truncated
+        // or mismatched GQL roster can never silently deactivate a visible student (`isActive: 0`).
+        const claimedGqlIndices = new Set<number>();
+        const droppedBoundIncomingIds: string[] = [];
+        for (const st of incomingStudents) {
+          const boundId = getBoundLmsStudentId(st);
+          if (!boundId) continue;
+          const matchIdx = reconciledFromGql.findIndex(
+            (gqlSt, idx) => !claimedGqlIndices.has(idx) && getBoundLmsStudentId(gqlSt) === boundId
+          );
+          if (matchIdx >= 0) {
+            claimedGqlIndices.add(matchIdx);
+          } else {
+            droppedBoundIncomingIds.push(boundId);
+          }
+        }
         if (droppedBoundIncomingIds.length > 0) {
           throw new Error(
             `[Identity Guard] Danh sách API lớp ${classId} bị thiếu học viên đã xác định mã LMS trên giao diện (${droppedBoundIncomingIds.join(", ")}). Đã dừng đồng bộ trước giao dịch để tránh vô hiệu hóa nhầm học viên.`
+          );
+        }
+
+        const droppedUnboundIncomingNames: string[] = [];
+        for (const st of incomingStudents) {
+          if (getBoundLmsStudentId(st)) continue;
+          const exactDomName = normalizeVietnameseExactName(st.fullName);
+          if (!exactDomName) {
+            droppedUnboundIncomingNames.push(st.studentId || "(trống)");
+            continue;
+          }
+          let matchIdx = reconciledFromGql.findIndex(
+            (gqlSt, idx) =>
+              !claimedGqlIndices.has(idx) &&
+              Number(gqlSt.isActive ?? 1) === Number(st.isActive ?? 1) &&
+              normalizeVietnameseExactName(gqlSt.fullName) === exactDomName
+          );
+          if (matchIdx < 0) {
+            matchIdx = reconciledFromGql.findIndex(
+              (gqlSt, idx) =>
+                !claimedGqlIndices.has(idx) &&
+                normalizeVietnameseExactName(gqlSt.fullName) === exactDomName
+            );
+          }
+          if (matchIdx >= 0) {
+            claimedGqlIndices.add(matchIdx);
+          } else {
+            droppedUnboundIncomingNames.push(
+              String(st.fullName || st.studentId || "(trống)").trim()
+            );
+          }
+        }
+        if (droppedUnboundIncomingNames.length > 0) {
+          throw new Error(
+            `[Identity Guard] Danh sách API lớp ${classId} bị thiếu hoặc không khớp học viên hiển thị trên giao diện chưa gắn mã LMS (${droppedUnboundIncomingNames.join(", ")}). Đã dừng đồng bộ trước giao dịch để tránh vô hiệu hóa nhầm học viên.`
           );
         }
 
@@ -2115,6 +2170,10 @@ export class ClassSyncer {
            WHEN @demoteApproved = 1 OR @demoteToApproved = 1 THEN NULL
            ELSE session_feedbacks.verifiedAt
          END,
+         errorMessage = CASE
+           WHEN @driftErrorMessage IS NOT NULL THEN @driftErrorMessage
+           ELSE session_feedbacks.errorMessage
+         END,
          versionMetaJson = CASE WHEN @bumpRowVer = 1 THEN @versionMetaJson ELSE session_feedbacks.versionMetaJson END,
          checkpointDataJson = @checkpointDataJson,
          updatedAt = datetime('now', 'localtime')`
@@ -2170,6 +2229,17 @@ export class ClassSyncer {
            updatedAt = datetime('now', 'localtime')
        WHERE classId = @classId AND sessionId = @sessionId AND studentId = @studentId AND status = 'VERIFIED'`
     );
+    // [L15 v3.9.40 — Owner Option 1] Demote VERIFIED -> DRAFT when LMS confirmed changed or cleared,
+    // keeping local `finalText` 100% untouched (never auto-overwrite or auto-push).
+    const demoteVerifiedDriftStmt = db.prepare(
+      `UPDATE session_feedbacks
+       SET attendanceStatus = CASE WHEN @attendanceStatus <> 'UNKNOWN' THEN @attendanceStatus ELSE attendanceStatus END,
+           status = 'DRAFT',
+           verifiedAt = NULL,
+           errorMessage = @errorMessage,
+           updatedAt = datetime('now', 'localtime')
+       WHERE classId = @classId AND sessionId = @sessionId AND studentId = @studentId AND status = 'VERIFIED'`
+    );
     const insertMissingContentAreaDraftStmt = db.prepare(
       `INSERT INTO session_feedbacks (
          classId, sessionId, studentId, attendanceStatus,
@@ -2181,6 +2251,38 @@ export class ClassSyncer {
          @finalText, '', 'DRAFT', NULL, @errorMessage, '{}', datetime('now', 'localtime')
        )`
     );
+
+    const hasOwn = (obj: unknown, key: string): boolean =>
+      Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key));
+
+    // [L15 v3.9.40] Distinguish confirmed empty LMS comment from incomplete/partial API payloads
+    // (where `comment` / `commentByAreas` are omitted, `undefined`, or `null`).
+    const isConfirmedEmptyLmsComment = (att: any): boolean => {
+      if (!att || typeof att !== "object") return false;
+      const hasCommentProp = hasOwn(att, "comment");
+      const hasAreasProp = hasOwn(att, "commentByAreas");
+      const commentIsEmptyString =
+        hasCommentProp &&
+        typeof att.comment === "string" &&
+        stripLmsHtmlToPlainText(att.comment).length === 0;
+
+      if (hasAreasProp) {
+        if (!Array.isArray(att.commentByAreas)) {
+          return false;
+        }
+        const allContentAreasValidAndEmpty = att.commentByAreas.every((a: any) => {
+          if (!a || typeof a !== "object") return false;
+          if (String(a.type || "").toUpperCase() !== "CONTENT") return true;
+          return (
+            typeof a.content === "string" && stripLmsHtmlToPlainText(a.content).length === 0
+          );
+        });
+        if (!allContentAreasValidAndEmpty) return false;
+        return !hasCommentProp || commentIsEmptyString;
+      }
+
+      return commentIsEmptyString;
+    };
 
     const isAttendanceManuallyLocked = (versionMetaJson?: string | null): boolean => {
       if (!versionMetaJson || typeof versionMetaJson !== "string") return false;
@@ -2226,6 +2328,7 @@ export class ClassSyncer {
 
       const attCrmIdCounts = new Map<string, number>();
       const idlessSlugCounts = new Map<string, number>();
+      const idlessAttExactNamesBySlug = new Map<string, Set<string>>();
       for (const att of attendances) {
         if (!att || typeof att !== "object") continue;
         const cid = String(att?.student?.id || att?.studentId || "").trim();
@@ -2239,6 +2342,12 @@ export class ClassSyncer {
               : "";
           if (attSlug) {
             idlessSlugCounts.set(attSlug, (idlessSlugCounts.get(attSlug) || 0) + 1);
+            const exact = normalizeVietnameseExactName(attName);
+            if (exact) {
+              const set = idlessAttExactNamesBySlug.get(attSlug) || new Set<string>();
+              set.add(exact);
+              idlessAttExactNamesBySlug.set(attSlug, set);
+            }
           }
         }
       }
@@ -2246,6 +2355,7 @@ export class ClassSyncer {
       const ambiguousAttendanceStudentIdsInSlot = new Set<string>();
       const explicitCrmMatchedStudentIdsInSlot = new Set<string>();
       const explicitCrmSlugsInSlot = new Set<string>();
+      const unknownCrmSlugsInSlot = new Set<string>();
 
       const resolveStudentByUniqueCrmId = (cid: string): StudentRecord | undefined => {
         if (!cid) return undefined;
@@ -2286,8 +2396,8 @@ export class ClassSyncer {
         }
       };
 
-      // [v3.9.39 Item 04 & 05] Pre-scan explicit-ID rows and duplicate ID-less rows in the slot
-      // so attendance matching is strictly order-independent and ambiguous rows never infer ABSENT.
+      // [v3.9.39 Item 04 & 05 + v3.9.40 L13 & L14] Pre-scan explicit-ID rows and ID-less rows in the slot
+      // so attendance matching is strictly order-independent and ambiguous/unmatched rows never infer ABSENT.
       for (const att of attendances) {
         if (!att || typeof att !== "object") continue;
         const cid = String(att?.student?.id || att?.studentId || "").trim();
@@ -2302,6 +2412,9 @@ export class ClassSyncer {
         }
         if ((attCrmIdCounts.get(cid) || 0) > 1) {
           markAmbiguousByCrmId(cid);
+          if (!resolveStudentByUniqueCrmId(cid) && attSlug) {
+            unknownCrmSlugsInSlot.add(attSlug);
+          }
           continue;
         }
         const matched = resolveStudentByUniqueCrmId(cid);
@@ -2314,6 +2427,23 @@ export class ClassSyncer {
           if (matchedSlug) {
             explicitCrmSlugsInSlot.add(matchedSlug);
           }
+        } else if (attSlug) {
+          unknownCrmSlugsInSlot.add(attSlug);
+        }
+      }
+
+      // [L13 v3.9.40] Exclude any student whose name slug matches an unknown/unmatched crmId row
+      // (single `unknown-id` or duplicated `duplicate-unknown`) from inferred ABSENT, unless explicitly
+      // matched by their own unique crmId in the same slot (strictly order-independent).
+      for (const unknownSlug of unknownCrmSlugsInSlot) {
+        for (const st of students) {
+          const stSlug =
+            st.fullName && typeof toVietnameseUpperSlug === "function"
+              ? toVietnameseUpperSlug(st.fullName)
+              : "";
+          if (stSlug === unknownSlug && !explicitCrmMatchedStudentIdsInSlot.has(st.studentId)) {
+            ambiguousAttendanceStudentIdsInSlot.add(st.studentId);
+          }
         }
       }
 
@@ -2323,13 +2453,23 @@ export class ClassSyncer {
           explicitCrmSlugsInSlot.has(idlessSlug) ||
           (slugCounts.get(idlessSlug) || 0) > 1 ||
           (dbSlugCounts.get(idlessSlug) || 0) > 1;
-        if (!isAmbiguousIdlessSlug) continue;
+        const idlessExactNames = idlessAttExactNamesBySlug.get(idlessSlug);
         for (const st of students) {
           const stSlug =
             st.fullName && typeof toVietnameseUpperSlug === "function"
               ? toVietnameseUpperSlug(st.fullName)
               : "";
-          if (stSlug === idlessSlug && !explicitCrmMatchedStudentIdsInSlot.has(st.studentId)) {
+          if (stSlug !== idlessSlug || explicitCrmMatchedStudentIdsInSlot.has(st.studentId)) {
+            continue;
+          }
+          // [L14 v3.9.40] If an ID-less attendance row shares the diacritic-stripped slug with `st`
+          // but fails exact Vietnamese diacritic match (e.g., "Nguyễn Hoa" vs "Nguyễn Hòa"), mark
+          // `st` ambiguous so it is NEITHER matched with the wrong comment NOR inferred ABSENT.
+          const stExact = normalizeVietnameseExactName(st.fullName);
+          const hasExactAccentMismatch =
+            Boolean(idlessExactNames && idlessExactNames.size > 0) &&
+            (!stExact || !idlessExactNames!.has(stExact));
+          if (isAmbiguousIdlessSlug || hasExactAccentMismatch) {
             ambiguousAttendanceStudentIdsInSlot.add(st.studentId);
           }
         }
@@ -2370,13 +2510,18 @@ export class ClassSyncer {
           slugCounts.get(normSlug) === 1 &&
           bySlug.has(normSlug)
         ) {
-          // [Item 05 v3.9.39] Allow name-only fallback ONLY when `crmId` is genuinely empty, no
-          // duplicate ID-less rows share this name in the slot, no explicit `crmId` row claims this
-          // student/name in the same slot (order-independent), and no same-name ambiguity exists in class.
+          // [Item 05 v3.9.39 + L14 v3.9.40] Allow name-only fallback ONLY when `crmId` is genuinely empty,
+          // no duplicate ID-less rows share this name in the slot, no explicit `crmId` row claims this
+          // student/name in the same slot (order-independent), no same-name ambiguity exists in class,
+          // AND exact Vietnamese diacritics match (`normalizeVietnameseExactName`).
           const candidate = bySlug.get(normSlug)!;
           const totalClassSameNameCount = dbSlugCounts.get(normSlug) || 0;
+          const exactAttName = normalizeVietnameseExactName(crmName);
+          const exactCandidateName = normalizeVietnameseExactName(candidate.fullName);
           if (
             totalClassSameNameCount <= 1 &&
+            exactAttName.length > 0 &&
+            exactAttName === exactCandidateName &&
             !explicitCrmMatchedStudentIdsInSlot.has(candidate.studentId) &&
             !ambiguousAttendanceStudentIdsInSlot.has(candidate.studentId)
           ) {
@@ -2606,11 +2751,33 @@ export class ClassSyncer {
             (existingFb?.status === "FAILED" || existingFb?.status === "APPROVED" || isOrphanedSaving) &&
             existingTextMatchesLms;
 
+          const verifiedTextDriftedFromLms = Boolean(
+            existingFb?.status === "VERIFIED" &&
+              hasExistingFinalText &&
+              lmsComment.length > 0 &&
+              !existingTextMatchesLms &&
+              !lmsAlreadyMatchesRefreshedCheckpoint
+          );
+          const verifiedClearedOnLms = Boolean(
+            existingFb?.status === "VERIFIED" &&
+              lmsComment.length === 0 &&
+              isConfirmedEmptyLmsComment(att) &&
+              lmsAttendance !== "ABSENT"
+          );
+          const verifiedDriftedFromLms = verifiedTextDriftedFromLms || verifiedClearedOnLms;
+          const cpDriftErrorMessage = verifiedTextDriftedFromLms
+            ? "Nhận xét trên LMS đã thay đổi khác với bản đã xác nhận — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại)."
+            : verifiedClearedOnLms
+              ? "Nhận xét trên LMS đang trống (đã bị xóa hoặc chưa lưu) — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại)."
+              : null;
+
           const canMarkVerified =
             (!localRequiresLmsCompetency || lmsHasMatchingCompetency) &&
             !cpNeedsDemotion &&
+            !verifiedDriftedFromLms &&
             (!existingFb ||
-              existingFb.status === "VERIFIED" ||
+              (existingFb.status === "VERIFIED" &&
+                (!hasExistingFinalText || existingTextMatchesLms)) ||
               lmsAlreadyMatchesRefreshedCheckpoint ||
               (!hasExistingFinalText &&
                 existingFb.status !== "APPROVED" &&
@@ -2638,14 +2805,15 @@ export class ClassSyncer {
                   })
                 )
               : "";
-          const nextApprovedSnapshotHash = cpNeedsDemotion
-            ? null
-            : willWriteVerified &&
-                nextCompetency &&
-                extractedCp.competencyScores &&
-                lmsCompetencyMatchesNext
-              ? refreshedCoreHash || existingCp?.approvedSnapshotHash || null
-              : existingCp?.approvedSnapshotHash ?? null;
+          const nextApprovedSnapshotHash =
+            cpNeedsDemotion || verifiedDriftedFromLms
+              ? null
+              : willWriteVerified &&
+                  nextCompetency &&
+                  extractedCp.competencyScores &&
+                  lmsCompetencyMatchesNext
+                ? refreshedCoreHash || existingCp?.approvedSnapshotHash || null
+                : existingCp?.approvedSnapshotHash ?? null;
 
           if (
             nextTheory !== null ||
@@ -2660,8 +2828,12 @@ export class ClassSyncer {
               ...(cpStageInfo.isLego ? { isLego: true } : {}),
               theoryScore: nextTheory,
               practiceScore: nextPractice,
-              slotTheoryScore: extractedCp.theoryScore,
-              slotPracticeScore: extractedCp.practiceScore,
+              slotTheoryScore: hasExplicitCommentByAreas
+                ? extractedCp.theoryScore
+                : existingCp?.slotTheoryScore ?? null,
+              slotPracticeScore: hasExplicitCommentByAreas
+                ? extractedCp.practiceScore
+                : existingCp?.slotPracticeScore ?? null,
               userEditedTheory: Boolean(existingCp?.userEditedTheory),
               userEditedPractice: Boolean(existingCp?.userEditedPractice),
               hasUngradedPractice:
@@ -2672,7 +2844,9 @@ export class ClassSyncer {
               competencyAverage: nextCompAvg,
               lmsCompetencyScores:
                 extractedCp.competencyScores ||
-                (localRequiresLmsCompetency ? null : existingCp?.lmsCompetencyScores || null),
+                (localRequiresLmsCompetency && hasExplicitCommentByAreas
+                  ? null
+                  : existingCp?.lmsCompetencyScores || null),
               processSummary: existingCp?.processSummary || null,
               source: existingCp?.source || (extractedCp.competencyScores ? "LMS_SYNC" : "AUTO_PROCESS"),
               userEditedCompetency: existingCp?.userEditedCompetency || false,
@@ -2683,9 +2857,11 @@ export class ClassSyncer {
           }
 
           const shouldDemoteVerifiedToApproved =
+            hasExplicitCommentByAreas &&
             localRequiresLmsCompetency &&
             !lmsHasMatchingCompetency &&
             !cpNeedsDemotion &&
+            !verifiedDriftedFromLms &&
             existingFb?.status === "VERIFIED";
 
           if (willWriteVerified) {
@@ -2735,8 +2911,21 @@ export class ClassSyncer {
               versionMetaJson: bumpedVersionMetaJson,
               bumpRowVer: cpNeedsDemotion ? 1 : 0,
               checkpointDataJson: mergedCheckpointDataJson,
-              demoteApproved: cpNeedsDemotion ? 1 : 0,
+              demoteApproved: cpNeedsDemotion || verifiedDriftedFromLms ? 1 : 0,
               demoteToApproved: shouldDemoteVerifiedToApproved ? 1 : 0,
+              driftErrorMessage: cpDriftErrorMessage,
+            });
+          } else if (verifiedDriftedFromLms) {
+            const effectiveAttendance =
+              isAttendanceManuallyLocked(existingFb?.versionMetaJson) || lmsAttendance === "ABSENT"
+                ? "UNKNOWN"
+                : lmsAttendance;
+            demoteVerifiedDriftStmt.run({
+              classId,
+              sessionId,
+              studentId,
+              attendanceStatus: effectiveAttendance,
+              errorMessage: cpDriftErrorMessage,
             });
           } else if (lmsAttendance !== "UNKNOWN" && lmsComment.length === 0) {
             if (
@@ -2803,58 +2992,99 @@ export class ClassSyncer {
               Boolean(existingFb) &&
               (existingFb?.status === "FAILED" || existingFb?.status === "APPROVED" || isOrphanedSaving) &&
               existingTextMatchesLms;
+            const verifiedTextDriftedFromLms = Boolean(
+              existingFb?.status === "VERIFIED" && hasExistingFinalText && !existingTextMatchesLms
+            );
 
-            // [Item 06 v3.9.39] NEVER mark an unuploaded local DRAFT/WAITING_APPROVAL/FAILED row as
-            // VERIFIED when its non-empty finalText differs from LMS comment; preserve the teacher's
-            // unsaved draft text and non-VERIFIED status so Dashboard does not falsely report done.
-            const canMarkVerified =
-              !existingFb ||
-              existingFb.status === "VERIFIED" ||
-              (!hasExistingFinalText &&
-                existingFb.status !== "APPROVED" &&
-                (existingFb.status !== "SAVING" || isOrphanedSaving)) ||
-              isExactMatchFailedOrApproved ||
-              (preferLmsVerified &&
-                existingFb.status !== "APPROVED" &&
-                (existingFb.status !== "SAVING" || isOrphanedSaving) &&
-                existingTextMatchesLms);
-
-            if (canMarkVerified) {
-              const effectiveText = String(existingFb?.finalText || "").trim() || lmsComment;
-              upsertFbVerifiedStmt.run({
+            if (verifiedTextDriftedFromLms) {
+              // [L15 v3.9.40 — Owner Option 1] LMS comment changed vs locally VERIFIED text:
+              // demote VERIFIED -> DRAFT while preserving local finalText 100% unchanged.
+              const effectiveAttendance =
+                isAttendanceManuallyLocked(existingFb!.versionMetaJson) || lmsAttendance === "ABSENT"
+                  ? "UNKNOWN"
+                  : lmsAttendance;
+              demoteVerifiedDriftStmt.run({
                 classId,
                 sessionId,
                 studentId,
-                attendanceStatus:
-                  lmsAttendance !== "UNKNOWN"
-                    ? lmsAttendance
-                    : existingFb?.attendanceStatus || "PRESENT",
-                finalText: effectiveText,
-                contentHash: computeHashSafe(effectiveText),
-                verifiedAt: existingFb?.verifiedAt || null,
-                checkpointDataJson: mergedCheckpointDataJson,
-                hasUpdatedFinalText: 0,
+                attendanceStatus: effectiveAttendance,
+                errorMessage:
+                  "Nhận xét trên LMS đã thay đổi khác với bản đã xác nhận — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại).",
               });
-              slotHasVerifiedStudent = true;
-              if (matchedStudent.isActive !== 0) {
-                slotHasActiveVerifiedStudent = true;
+            } else {
+              // [Item 06 v3.9.39] NEVER mark an unuploaded local DRAFT/WAITING_APPROVAL/FAILED row as
+              // VERIFIED when its non-empty finalText differs from LMS comment; preserve the teacher's
+              // unsaved draft text and non-VERIFIED status so Dashboard does not falsely report done.
+              const canMarkVerified =
+                !existingFb ||
+                (existingFb.status === "VERIFIED" &&
+                  (!hasExistingFinalText || existingTextMatchesLms)) ||
+                (!hasExistingFinalText &&
+                  existingFb.status !== "APPROVED" &&
+                  (existingFb.status !== "SAVING" || isOrphanedSaving)) ||
+                isExactMatchFailedOrApproved ||
+                (preferLmsVerified &&
+                  existingFb.status !== "APPROVED" &&
+                  (existingFb.status !== "SAVING" || isOrphanedSaving) &&
+                  existingTextMatchesLms);
+
+              if (canMarkVerified) {
+                const effectiveText = String(existingFb?.finalText || "").trim() || lmsComment;
+                upsertFbVerifiedStmt.run({
+                  classId,
+                  sessionId,
+                  studentId,
+                  attendanceStatus:
+                    lmsAttendance !== "UNKNOWN"
+                      ? lmsAttendance
+                      : existingFb?.attendanceStatus || "PRESENT",
+                  finalText: effectiveText,
+                  contentHash: computeHashSafe(effectiveText),
+                  verifiedAt: existingFb?.verifiedAt || null,
+                  checkpointDataJson: mergedCheckpointDataJson,
+                  hasUpdatedFinalText: 0,
+                });
+                slotHasVerifiedStudent = true;
+                if (matchedStudent.isActive !== 0) {
+                  slotHasActiveVerifiedStudent = true;
+                }
+                verifiedStudentIdsInSlot.add(studentId);
               }
-              verifiedStudentIdsInSlot.add(studentId);
             }
-          } else if (lmsAttendance !== "UNKNOWN" && lmsComment.length === 0) {
+          } else if (lmsComment.length === 0) {
             if (
-              !existingFb ||
-              (existingFb.status !== "APPROVED" &&
-                (existingFb.status !== "SAVING" || isOrphanedSaving) &&
-                existingFb.status !== "VERIFIED" &&
-                !isAttendanceManuallyLocked(existingFb.versionMetaJson))
+              existingFb?.status === "VERIFIED" &&
+              isConfirmedEmptyLmsComment(att) &&
+              lmsAttendance !== "ABSENT"
             ) {
-              upsertFbAttendanceOnlyStmt.run({
+              // [L15 v3.9.40 — Owner Option 1] LMS confirmed empty comment for a locally VERIFIED student:
+              // demote VERIFIED -> DRAFT while preserving local finalText 100% unchanged (never overwrite or auto-push).
+              const effectiveAttendance = isAttendanceManuallyLocked(existingFb.versionMetaJson)
+                ? "UNKNOWN"
+                : lmsAttendance;
+              demoteVerifiedDriftStmt.run({
                 classId,
                 sessionId,
                 studentId,
-                attendanceStatus: lmsAttendance,
+                attendanceStatus: effectiveAttendance,
+                errorMessage:
+                  "Nhận xét trên LMS đang trống (đã bị xóa hoặc chưa lưu) — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại).",
               });
+            } else if (lmsAttendance !== "UNKNOWN") {
+              if (
+                !existingFb ||
+                (existingFb.status !== "APPROVED" &&
+                  (existingFb.status !== "SAVING" || isOrphanedSaving) &&
+                  existingFb.status !== "VERIFIED" &&
+                  !isAttendanceManuallyLocked(existingFb.versionMetaJson))
+              ) {
+                upsertFbAttendanceOnlyStmt.run({
+                  classId,
+                  sessionId,
+                  studentId,
+                  attendanceStatus: lmsAttendance,
+                });
+              }
             }
           }
         }
@@ -2870,19 +3100,172 @@ export class ClassSyncer {
             const existingEval = _session14EvalRepo.findOne(classId, studentId);
             const evalStatus = String(existingEval?.status || "").trim();
             const existingLearned = String(existingEval?.learnedFromMindx || "").trim();
+            const existingSuggestions = String(existingEval?.suggestionsFromMindx || "").trim();
+            const existingFuture = String(existingEval?.futureDirection || "").trim();
+            const existingAwardRanking = String(existingEval?.awardRanking || "").trim();
+            const existingAwardRankGrade =
+              existingEval?.awardRankGrade !== null &&
+              existingEval?.awardRankGrade !== undefined &&
+              Number.isFinite(Number(existingEval.awardRankGrade))
+                ? Number(existingEval.awardRankGrade)
+                : null;
+            const existingDemoTotal = Number(existingEval?.demoTotalScore || 0);
+            const hasLocalDemoScore = Number.isFinite(existingDemoTotal) && existingDemoTotal > 0;
+            const existingDemoJudgeNote = String(existingEval?.demoJudgeNote || "").trim();
+
+            let existingCompScores: Record<string, number> | null = null;
+            let hasLocalCompetencyOverride = false;
+            if (existingEval) {
+              const compSrcRaw = String(existingEval.competencySourceJson || "").trim();
+              if (compSrcRaw && compSrcRaw !== "{}") {
+                hasLocalCompetencyOverride = true;
+              }
+              try {
+                const parsedComp = JSON.parse(String(existingEval.competencyJson || "{}"));
+                if (parsedComp && typeof parsedComp === "object") {
+                  const classCompKeys = safeGetCompetencyKeysSync(classId);
+                  const extracted: Record<string, number> = {};
+                  let allValid = true;
+                  for (const k of classCompKeys) {
+                    const v = Number((parsedComp as Record<string, unknown>)[k]);
+                    if (!Number.isFinite(v) || v < 1 || v > 5) {
+                      allValid = false;
+                      break;
+                    }
+                    extracted[k] = v;
+                    if (v !== 4) {
+                      hasLocalCompetencyOverride = true;
+                    }
+                  }
+                  if (allValid) {
+                    existingCompScores = extracted;
+                  }
+                }
+              } catch {}
+            }
+
+            // [L08 v3.9.40] Check ALL local evaluation fields before considering an existing row empty
+            // or verifying that local edits match LMS content.
+            const hasAnyExistingEvalContent = Boolean(
+              existingLearned ||
+                existingSuggestions ||
+                existingFuture ||
+                existingAwardRanking ||
+                existingAwardRankGrade !== null ||
+                hasLocalDemoScore ||
+                existingDemoJudgeNote ||
+                hasLocalCompetencyOverride
+            );
+
             const lmsLearnedCandidate = contentAreas[0] || lmsComment;
             const normExistingLearned = normalizeSyncCompare(existingLearned);
             const normLmsLearned = normalizeSyncCompare(lmsLearnedCandidate);
             const normLmsAll = normalizeSyncCompare(lmsComment);
-            const existingEvalMatchesLms =
+            const learnedMatchesLms =
               existingLearned.length > 0 &&
               normExistingLearned.length > 0 &&
               ((normLmsLearned.length > 0 && normExistingLearned === normLmsLearned) ||
-                (normLmsAll.length > 0 && normExistingLearned === normLmsAll));
+                (contentAreas.length <= 1 &&
+                  !existingSuggestions &&
+                  !existingFuture &&
+                  normLmsAll.length > 0 &&
+                  normExistingLearned === normLmsAll));
+
+            const suggestionsMatchesLms =
+              !existingSuggestions ||
+              (contentAreas.length >= 2 &&
+                normalizeSyncCompare(existingSuggestions) ===
+                  normalizeSyncCompare(contentAreas[1]));
+
+            const futureMatchesLms =
+              !existingFuture ||
+              (contentAreas.length >= 3 &&
+                normalizeSyncCompare(existingFuture) ===
+                  normalizeSyncCompare(contentAreas[2]));
+
+            const isAwardCandidateArea = (a: any): boolean => {
+              if (!a || typeof a !== "object") return false;
+              const t = String(a.type || "").toUpperCase();
+              return t !== "RATE" && t !== "DEMO" && t !== "CHECKPOINT";
+            };
+            const awardMatchesLms = (() => {
+              if (!existingAwardRanking && existingAwardRankGrade === null) return true;
+              const normAwardRanking = normalizeSyncCompare(existingAwardRanking).toLocaleLowerCase(
+                "vi-VN"
+              );
+              return areas.some((a: any) => {
+                if (!isAwardCandidateArea(a)) return false;
+                const hasRankText =
+                  !normAwardRanking ||
+                  normalizeSyncCompare(stripLmsHtmlToPlainText(a?.content))
+                    .toLocaleLowerCase("vi-VN")
+                    .includes(normAwardRanking);
+                const hasExplicitGrade =
+                  existingAwardRankGrade === null ||
+                  (a?.grade !== null &&
+                    a?.grade !== undefined &&
+                    a?.grade !== "" &&
+                    Number.isFinite(Number(a.grade)) &&
+                    Math.round(Number(a.grade)) === Math.round(existingAwardRankGrade));
+                return hasRankText && hasExplicitGrade;
+              });
+            })();
+
+            const demoMatchesLms =
+              !hasLocalDemoScore ||
+              areas.some((a: any) => {
+                if (!a || String(a?.type || "").toUpperCase() !== "DEMO") return false;
+                if (a.grade === null || a.grade === undefined || a.grade === "") return false;
+                const g = Number(a.grade);
+                return Number.isFinite(g) && Math.abs(g - existingDemoTotal) <= 0.02;
+              });
+
+            const demoJudgeNoteMatchesLms =
+              !existingDemoJudgeNote ||
+              (() => {
+                const normJudge = normalizeSyncCompare(existingDemoJudgeNote).toLocaleLowerCase(
+                  "vi-VN"
+                );
+                return (
+                  normLmsAll.toLocaleLowerCase("vi-VN").includes(normJudge) ||
+                  areas.some((a: any) =>
+                    normalizeSyncCompare(stripLmsHtmlToPlainText(a?.content))
+                      .toLocaleLowerCase("vi-VN")
+                      .includes(normJudge)
+                  )
+                );
+              })();
+
+            const compMatchesLms =
+              !hasLocalCompetencyOverride ||
+              (() => {
+                if (!existingCompScores) return false;
+                const extractedS14Cp = safeExtractLmsCheckpoint(areas, att.comment, {
+                  classCode: classId,
+                });
+                if (!extractedS14Cp?.competencyScores) return false;
+                const classCompKeys = safeGetCompetencyKeysSync(classId);
+                return classCompKeys.every(
+                  (k) => extractedS14Cp.competencyScores![k] === existingCompScores![k]
+                );
+              })();
+
+            const existingEvalMatchesLms =
+              hasAnyExistingEvalContent &&
+              learnedMatchesLms &&
+              suggestionsMatchesLms &&
+              futureMatchesLms &&
+              awardMatchesLms &&
+              demoMatchesLms &&
+              demoJudgeNoteMatchesLms &&
+              compMatchesLms;
+
             const canVerifyEval =
               !existingEval ||
               evalStatus === "VERIFIED" ||
-              (!existingLearned && evalStatus !== "SAVING" && evalStatus !== "APPROVED") ||
+              (!hasAnyExistingEvalContent &&
+                evalStatus !== "SAVING" &&
+                evalStatus !== "APPROVED") ||
               (preferLmsVerified &&
                 evalStatus !== "APPROVED" &&
                 evalStatus !== "SAVING" &&
@@ -2894,13 +3277,9 @@ export class ClassSyncer {
                 contentAreas[0] ||
                 lmsComment;
               const suggestions =
-                String(currentEval.suggestionsFromMindx || "").trim() ||
-                contentAreas[1] ||
-                "Con tiếp tục phát huy tinh thần học tập tốt.";
+                String(currentEval.suggestionsFromMindx || "").trim() || contentAreas[1] || "";
               const future =
-                String(currentEval.futureDirection || "").trim() ||
-                contentAreas[2] ||
-                "Tiếp tục hoàn thiện kỹ năng ở khóa học tiếp theo.";
+                String(currentEval.futureDirection || "").trim() || contentAreas[2] || "";
               const evalHash = _computeSession14EvalHash({
                 classId,
                 studentId,

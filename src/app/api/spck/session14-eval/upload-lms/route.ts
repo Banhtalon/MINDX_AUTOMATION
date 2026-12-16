@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
-import { buildEnrichedSession14EvalList } from "@/lib/db/sqlite";
-import { getEffectiveClassSession14Summary } from "@/lib/local-files/spck-demo-score-reader";
+import {
+  buildEnrichedSession14EvalList,
+  session14ClassSummaryRepo,
+} from "@/lib/db/sqlite";
+import {
+  buildClassSession14SummaryDraft,
+  getEffectiveClassSession14Summary,
+} from "@/lib/local-files/spck-demo-score-reader";
 import { Session14EvalUploader } from "@/lib/playwright/session14-eval-uploader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 
@@ -78,7 +84,13 @@ export async function POST(req: Request) {
     });
 
     const records = buildEnrichedSession14EvalList(classId);
-    const { classSummary, rankings } = getEffectiveClassSession14Summary(classId);
+    const existingClassSummary = session14ClassSummaryRepo.findOne(classId);
+    const { classSummary, rankings } = existingClassSummary
+      ? {
+          classSummary: existingClassSummary,
+          rankings: buildClassSession14SummaryDraft(classId).rankings,
+        }
+      : getEffectiveClassSession14Summary(classId);
 
     const summaryOk = uploadResult.classSummaryStatus !== "FAILED";
     return NextResponse.json({

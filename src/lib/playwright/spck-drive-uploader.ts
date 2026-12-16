@@ -592,6 +592,56 @@ export interface SpckSessionDriveUploadMeta {
   folderDigest: string;
   uploadMode: SpckDriveUploadMode;
   uploadedAt: string;
+  /** v3.9.40 (L03): Total expected files in this upload batch (1 ZIP + standalone media files). */
+  expectedUploadCount?: number;
+  /** v3.9.40 (L01/L03): True when any uploaded file hit a same-second filename collision on Drive. */
+  hadAmbiguousCollision?: boolean;
+  /** v3.9.40 (L03): Expected standalone media filenames uploaded alongside the ZIP bundle. */
+  expectedStandaloneMediaNames?: string[];
+}
+
+/**
+ * v3.9.40 (L02): Builds the exact sanitized student filename prefix used when naming MindX bot
+ * SPCK ZIP archives (`<StudentSlug>_SPCK_B<Session>_<MMDD_HHmmss>.zip`).
+ */
+export function buildStudentDriveZipSlug(fullName: string, studentId?: string): string {
+  const rawSlug = stripVietnameseDiacritics(fullName || studentId || "")
+    .replace(/[^a-zA-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40);
+  return rawSlug || String(studentId || "Student").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+export interface ParsedBotSpckBundleZipName {
+  slugLower: string;
+  sessionTagLower: string;
+  sessionNumber?: SpckSessionNumber;
+}
+
+/**
+ * v3.9.40 (L02): Parses a genuine MindX bot SPCK ZIP bundle filename into its student slug
+ * and optional session number (`12` | `13` | `14`), returning `null` for any non-bot filename.
+ */
+export function parseBotSpckBundleZipFileName(
+  fileName: string
+): ParsedBotSpckBundleZipName | null {
+  const trimmed = String(fileName || "").trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(
+    /^(.+?)_spck(?:_(b1[234]|spck))?_\d{4}_\d{6}(?:_\d+)?(?:\s*\(\d+\))?\.zip$/i
+  );
+  if (!match) return null;
+  const slugLower = match[1].toLowerCase();
+  const sessionTagLower = (match[2] || "").toLowerCase();
+  const sessionNumber: SpckSessionNumber | undefined =
+    sessionTagLower === "b12"
+      ? 12
+      : sessionTagLower === "b13"
+      ? 13
+      : sessionTagLower === "b14"
+      ? 14
+      : undefined;
+  return { slugLower, sessionTagLower, sessionNumber };
 }
 
 /**
@@ -602,11 +652,32 @@ export interface SpckSessionDriveUploadMeta {
  * Foreign ZIPs such as `ConcurrentPrivate.zip`, `Tai lieu rieng.zip`, or `Old1.zip` return `false`.
  */
 export function isBotSpckBundleZipFileName(fileName: string): boolean {
-  const trimmed = String(fileName || "").trim();
-  if (!trimmed) return false;
-  return /^.+_spck(?:_(?:b1[234]|spck))?_\d{4}_\d{6}(?:_\d+)?(?:\s*\(\d+\))?\.zip$/i.test(
-    trimmed
-  );
+  return parseBotSpckBundleZipFileName(fileName) !== null;
+}
+
+/**
+ * v3.9.40 (L02/L03): Verifies that `fileName` is a genuine MindX bot SPCK ZIP bundle AND
+ * matches `expectedStudentSlugLower` (when provided) AND `expectedSessionNumber` (when both
+ * the filename tag and expected session number are present).
+ */
+export function matchesBotSpckBundleZipForStudentAndSession(
+  fileName: string,
+  expectedStudentSlugLower?: string,
+  expectedSessionNumber?: SpckSessionNumber
+): boolean {
+  const parsed = parseBotSpckBundleZipFileName(fileName);
+  if (!parsed) return false;
+  if (expectedStudentSlugLower && parsed.slugLower !== expectedStudentSlugLower) {
+    return false;
+  }
+  if (
+    expectedSessionNumber !== undefined &&
+    parsed.sessionNumber !== undefined &&
+    parsed.sessionNumber !== expectedSessionNumber
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function parseSpckSessionDriveUploadMeta(
@@ -689,7 +760,23 @@ export function parseSpckSessionDriveUploadMeta(
       new Set([...rawUploadedFileIds, ...uploadedFiles.map((f) => f.id).filter(Boolean)])
     );
 
-    return {
+    const expectedUploadCount =
+      typeof parsed.expectedUploadCount === "number" &&
+      Number.isInteger(parsed.expectedUploadCount) &&
+      parsed.expectedUploadCount >= 0
+        ? parsed.expectedUploadCount
+        : undefined;
+    const hadAmbiguousCollision =
+      typeof parsed.hadAmbiguousCollision === "boolean"
+        ? parsed.hadAmbiguousCollision
+        : undefined;
+    const expectedStandaloneMediaNames = Array.isArray(parsed.expectedStandaloneMediaNames)
+      ? parsed.expectedStandaloneMediaNames
+          .map((x: unknown) => String(x || "").trim())
+          .filter(Boolean)
+      : undefined;
+
+    const result: SpckSessionDriveUploadMeta = {
       version,
       classId,
       studentId,
@@ -707,6 +794,16 @@ export function parseSpckSessionDriveUploadMeta(
       uploadMode,
       uploadedAt,
     };
+    if (expectedUploadCount !== undefined) {
+      result.expectedUploadCount = expectedUploadCount;
+    }
+    if (hadAmbiguousCollision !== undefined) {
+      result.hadAmbiguousCollision = hadAmbiguousCollision;
+    }
+    if (expectedStandaloneMediaNames !== undefined) {
+      result.expectedStandaloneMediaNames = expectedStandaloneMediaNames;
+    }
+    return result;
   } catch {
     return null;
   }
@@ -773,20 +870,26 @@ export interface SessionDriveCleanupContext {
   thisSessionReceiptVersion?: 1 | 2;
   /** v3.9.39 (Item 01): Map of Drive file ID -> recorded filename from THIS session's receipt. */
   thisSessionOwnedRecordedNamesById?: Map<string, string>;
+  /** v3.9.40 (L02): Expected lowercase sanitized student prefix for bot-generated SPCK ZIPs. */
+  expectedStudentSlugLower?: string;
+  /** v3.9.40 (L02): Drive file IDs in a legacy v1 receipt flagged as ambiguous (duplicate filename / multi-ZIP collision) and protected from trashing. */
+  thisSessionAmbiguousV1Ids?: Set<string>;
 }
 
 /**
- * J02 + J04 + K01 + v3.9.39 strict session-scoped & receipt-only Drive cleanup predicate for `zip_bundle` mode:
+ * J02 + J04 + K01 + v3.9.39 + v3.9.40 (L02) strict session-scoped & receipt-only Drive cleanup predicate for `zip_bundle` mode:
  * - NEVER trash folders (`Photos`, `Buổi 14`, etc.).
  * - NEVER trash files owned by ANOTHER session (DB metadata) or tagged with ANOTHER session number.
  * - NEVER trash ANY `.zip` file based on filename pattern, filename match, or untagged `.zip` heuristic:
  *   a `.zip` file is trashed ONLY when its exact Google Drive file ID is explicitly recorded in THIS
  *   session's receipt (`ctx.thisSessionOwnedIds.has(item.id)`).
- * - For legacy `version === 1` receipts (pre-v3.9.39, possibly poisoned by a concurrent foreign ZIP),
- *   ALSO require BOTH the recorded receipt filename (when present) AND live `item.name` to match
- *   `isBotSpckBundleZipFileName` before allowing trash.
+ * - For legacy `version === 1` receipts (pre-v3.9.39, possibly poisoned by concurrent foreign uploads):
+ *   * Protect all duplicate-filename / multi-ZIP ambiguous entries (`thisSessionAmbiguousV1Ids`).
+ *   * Require BOTH the recorded receipt filename AND live `item.name` to match `matchesBotSpckBundleZipForStudentAndSession`
+ *     (genuine bot SPCK ZIP pattern + matching student prefix when known + matching session number when tagged).
+ *   * NEVER trash non-ZIP items via Rule 4 from a legacy `version === 1` receipt (`Teacher Notes.xlsx`, unnamed `teacher.pdf`, etc.).
  * - NEVER trash unrelated private files (e.g. `Teacher notes.xlsx`, `Tai lieu rieng.zip`, un-receipted ZIPs, docs, images).
- * - DO trash non-ZIP files explicitly owned by THIS session or same-name standalone media replacing our own
+ * - DO trash non-ZIP files explicitly owned by THIS session in `version === 2` receipts, or same-name standalone media replacing our own
  *   (Rule 5 explicitly kept as-is per Owner decision v3.9.39).
  */
 export function shouldTrashPreExistingDriveItemForSession(
@@ -822,23 +925,39 @@ export function shouldTrashPreExistingDriveItemForSession(
     return false;
   }
 
-  // Rule 3 (K01 + v3.9.39 Item 01 — Receipt-Only ZIP Cleanup + Legacy v1 Foreign ZIP Guard):
+  // Rule 3 (K01 + v3.9.39 Item 01 + v3.9.40 L02 — Receipt-Only ZIP Cleanup + Legacy v1 Guard):
   // NEVER trash ANY `.zip` file by filename pattern, filename match (`thisSessionOwnedNamesLower`),
   // or untagged `.zip` heuristic! Strictly require an explicit Drive file ID receipt saved in THIS
   // session's `driveUploadMetaJson` (`ctx.thisSessionOwnedIds.has(item.id)`).
-  // For legacy `version === 1` receipts (written before v3.9.39), additionally require BOTH the
-  // recorded filename in the receipt (when present) AND the live `item.name` to match a genuine
-  // MindX bot SPCK ZIP pattern so a poisoned foreign ZIP (e.g. `ConcurrentPrivate.zip`) is NEVER trashed.
+  // For legacy `version === 1` receipts (written before v3.9.39), additionally protect ambiguous
+  // duplicate/multi-ZIP IDs and require BOTH the recorded filename (when present) AND live `item.name`
+  // to match a genuine MindX bot SPCK ZIP for this student & session.
   if (lower.endsWith(".zip")) {
     if (!item.id || !ctx.thisSessionOwnedIds.has(item.id)) {
       return false;
     }
     if (ctx.thisSessionReceiptVersion === 1) {
-      const recordedName = ctx.thisSessionOwnedRecordedNamesById?.get(item.id);
-      if (recordedName && !isBotSpckBundleZipFileName(recordedName)) {
+      if (ctx.thisSessionAmbiguousV1Ids?.has(item.id)) {
         return false;
       }
-      if (!isBotSpckBundleZipFileName(item.name)) {
+      const recordedName = ctx.thisSessionOwnedRecordedNamesById?.get(item.id);
+      if (
+        recordedName !== undefined &&
+        !matchesBotSpckBundleZipForStudentAndSession(
+          recordedName,
+          ctx.expectedStudentSlugLower,
+          ctx.currentSessionNumber
+        )
+      ) {
+        return false;
+      }
+      if (
+        !matchesBotSpckBundleZipForStudentAndSession(
+          item.name,
+          ctx.expectedStudentSlugLower,
+          ctx.currentSessionNumber
+        )
+      ) {
         return false;
       }
     }
@@ -846,11 +965,16 @@ export function shouldTrashPreExistingDriveItemForSession(
   }
 
   // Rule 4: Trash non-ZIP items explicitly tracked in THIS session's `driveUploadMetaJson`
-  if (Boolean(item.id) && ctx.thisSessionOwnedIds.has(item.id)) {
-    return true;
-  }
-  if (ctx.thisSessionOwnedNamesLower.has(lower)) {
-    return true;
+  // v3.9.40 (L02 — drive/legacy-doc, drive/legacy-unnamed): NEVER blindly trash non-ZIP items
+  // from a legacy `version === 1` receipt (which may have been poisoned with `Teacher Notes.xlsx`
+  // or unnamed `teacher.pdf`). Currently-uploaded standalone media is still replaced via Rule 5.
+  if (ctx.thisSessionReceiptVersion !== 1) {
+    if (Boolean(item.id) && ctx.thisSessionOwnedIds.has(item.id)) {
+      return true;
+    }
+    if (ctx.thisSessionOwnedNamesLower.has(lower)) {
+      return true;
+    }
   }
 
   // Rule 5 (Explicitly kept as-is per Owner decision v3.9.39 — Item 03 `media`):
@@ -870,17 +994,22 @@ export function shouldTrashPreExistingDriveItemForSession(
   return false;
 }
 
-function collectSessionDriveCleanupContext(
+export function collectSessionDriveCleanupContext(
   normalizedClassId: string,
   studentId: string,
   currentSessionNumber: SpckSessionNumber | undefined,
-  targetDriveFolderId: string
+  targetDriveFolderId: string,
+  studentFullName?: string
 ): SessionDriveCleanupContext {
   const thisSessionOwnedIds = new Set<string>();
   const thisSessionOwnedNamesLower = new Set<string>();
   const otherSessionOwnedIds = new Set<string>();
   const otherSessionOwnedNamesLower = new Set<string>();
   const thisSessionOwnedRecordedNamesById = new Map<string, string>();
+  const thisSessionAmbiguousV1Ids = new Set<string>();
+  const expectedStudentSlugLower = studentFullName
+    ? buildStudentDriveZipSlug(studentFullName, studentId).toLowerCase()
+    : undefined;
   let thisSessionReceiptVersion: 1 | 2 | undefined;
 
   const allSessions = spckSessionRepo.findByStudent(normalizedClassId, studentId);
@@ -900,7 +1029,7 @@ function collectSessionDriveCleanupContext(
         thisSessionReceiptVersion = meta.version;
         const recordedNameById = new Map<string, string>();
         for (const f of meta.uploadedFiles) {
-          if (f.id && f.name) {
+          if (f.id) {
             recordedNameById.set(f.id, f.name.trim());
           }
         }
@@ -908,7 +1037,7 @@ function collectSessionDriveCleanupContext(
           for (let idx = 0; idx < meta.uploadedFileIds.length; idx++) {
             const id = meta.uploadedFileIds[idx];
             const name = meta.uploadedFileNames[idx]?.trim() || "";
-            if (id && name && !recordedNameById.has(id)) {
+            if (id && name && !recordedNameById.get(id)) {
               recordedNameById.set(id, name);
             }
           }
@@ -918,33 +1047,88 @@ function collectSessionDriveCleanupContext(
           ...meta.uploadedFileIds,
           ...meta.uploadedFiles.map((f) => f.id).filter(Boolean),
         ]);
-        for (const id of candidateIds) {
-          const recordedName = recordedNameById.get(id) || "";
-          if (recordedName) {
-            thisSessionOwnedRecordedNamesById.set(id, recordedName);
-          }
-          // v3.9.39 (Item 01): For legacy v1 receipts, exclude any `.zip` whose recorded filename
-          // does not match MindX bot SPCK ZIP naming (e.g. `ConcurrentPrivate.zip`).
-          if (
-            meta.version === 1 &&
-            recordedName.toLowerCase().endsWith(".zip") &&
-            !isBotSpckBundleZipFileName(recordedName)
-          ) {
-            continue;
-          }
-          thisSessionOwnedIds.add(id);
-        }
 
-        for (const n of meta.uploadedFileNames) {
-          const cleanLower = n.trim().toLowerCase();
-          if (
-            meta.version === 1 &&
-            cleanLower.endsWith(".zip") &&
-            !isBotSpckBundleZipFileName(n)
-          ) {
-            continue;
+        if (meta.version === 1) {
+          // v3.9.40 (L02 — drive/legacy-pair & #84 Finding #4):
+          // (a) Detect duplicate filenames across distinct IDs in a legacy v1 receipt (e.g. a
+          //     same-second collision that saved both bot & foreign ZIPs under the exact same name).
+          // (b) Detect >1 distinct matching student+session bot ZIP IDs (even with different
+          //     timestamps) because a single `zip_bundle` upload only ever creates ONE `.zip`;
+          //     if one of the two was deleted on Drive, the lone survivor MUST still be protected!
+          //     (Non-matching foreign ZIPs such as `ConcurrentPrivate.zip` or `Other_Student_...zip`
+          //     are intentionally NOT counted here.)
+          const v1IdsByNormalizedName = new Map<string, Set<string>>();
+          const v1MatchingBotZipIds = new Set<string>();
+          for (const id of candidateIds) {
+            const recName = (recordedNameById.get(id) || "").trim();
+            if (!recName) continue;
+            const normKey = stripDriveDuplicateSuffix(recName.toLowerCase());
+            const idsForName = v1IdsByNormalizedName.get(normKey) || new Set<string>();
+            idsForName.add(id);
+            v1IdsByNormalizedName.set(normKey, idsForName);
+
+            if (
+              recName.toLowerCase().endsWith(".zip") &&
+              matchesBotSpckBundleZipForStudentAndSession(
+                recName,
+                expectedStudentSlugLower,
+                currentSessionNumber
+              )
+            ) {
+              v1MatchingBotZipIds.add(id);
+            }
           }
-          thisSessionOwnedNamesLower.add(cleanLower);
+          for (const idsForName of v1IdsByNormalizedName.values()) {
+            if (idsForName.size > 1) {
+              for (const dupId of idsForName) {
+                thisSessionAmbiguousV1Ids.add(dupId);
+              }
+            }
+          }
+          if (v1MatchingBotZipIds.size > 1) {
+            for (const botZipId of v1MatchingBotZipIds) {
+              thisSessionAmbiguousV1Ids.add(botZipId);
+            }
+          }
+
+          for (const id of candidateIds) {
+            const recordedName = (recordedNameById.get(id) || "").trim();
+            thisSessionOwnedRecordedNamesById.set(id, recordedName);
+            if (thisSessionAmbiguousV1Ids.has(id)) {
+              continue;
+            }
+            // Legacy v1 receipt: NEVER trash unnamed entries (`legacy-unnamed`), non-ZIP entries
+            // (`legacy-doc`), foreign ZIPs (`ConcurrentPrivate.zip`), or another student's/session's
+            // ZIP (`legacy-same`: `Other_Student_SPCK_B14_...zip`).
+            if (!recordedName || !recordedName.toLowerCase().endsWith(".zip")) {
+              continue;
+            }
+            if (
+              !matchesBotSpckBundleZipForStudentAndSession(
+                recordedName,
+                expectedStudentSlugLower,
+                currentSessionNumber
+              )
+            ) {
+              continue;
+            }
+            thisSessionOwnedIds.add(id);
+            thisSessionOwnedNamesLower.add(recordedName.toLowerCase());
+          }
+        } else {
+          for (const id of candidateIds) {
+            const recordedName = (recordedNameById.get(id) || "").trim();
+            if (recordedName) {
+              thisSessionOwnedRecordedNamesById.set(id, recordedName);
+            }
+            thisSessionOwnedIds.add(id);
+          }
+          for (const n of meta.uploadedFileNames) {
+            const cleanLower = n.trim().toLowerCase();
+            if (cleanLower) {
+              thisSessionOwnedNamesLower.add(cleanLower);
+            }
+          }
         }
       }
     } else {
@@ -968,6 +1152,8 @@ function collectSessionDriveCleanupContext(
     otherSessionOwnedNamesLower,
     thisSessionReceiptVersion,
     thisSessionOwnedRecordedNamesById,
+    expectedStudentSlugLower,
+    thisSessionAmbiguousV1Ids,
   };
 }
 
@@ -2630,6 +2816,11 @@ export async function uploadFilesIntoDriveFolder(
     avoidInPlaceReplace?: boolean;
     startStopEpoch?: number;
     uploadedNewItemsOut?: Array<{ id: string; name: string }>;
+    ambiguousUploadedNamesOut?: Array<{
+      expectedKey: string;
+      expectedDisplayName: string;
+      candidateIds: string[];
+    }>;
     assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
     onWarnLog?: (message: string) => void;
     shouldTrashPreExistingFile?: (item: { id: string; name: string; isFolder: boolean }) => boolean;
@@ -2885,6 +3076,7 @@ export async function uploadFilesIntoDriveFolder(
       }
     }
   }
+  const ambiguousExpectedKeys = new Set<string>();
   for (const [expectedKey, candidates] of matchedNewItemsByExpectedKey.entries()) {
     if (candidates.length === 1) {
       const only = candidates[0];
@@ -2900,11 +3092,18 @@ export async function uploadFilesIntoDriveFolder(
         });
       }
     } else if (candidates.length > 1) {
-      // v3.9.39 (Item 02 — drive/collision): Multiple new items appeared with the same expected
-      // filename during upload (same-second collision with a concurrent foreign upload).
-      // Never record ANY of the colliding IDs into `uploadedNewItems` / receipt so a foreign file
-      // is neither adopted nor trashed on a subsequent re-upload.
+      // v3.9.39 (Item 02 — drive/collision) & v3.9.40 (L01/L03): Multiple new items appeared with
+      // the same expected filename during upload (same-second collision with a concurrent foreign
+      // upload). Never record ANY of the colliding IDs into `uploadedNewItems` / receipt, and
+      // report the collision explicitly so callers fail closed before trashing pre-existing items
+      // and never skip-unchanged on incomplete receipts.
+      ambiguousExpectedKeys.add(expectedKey);
       const expectedDisplayName = exactExpectedByLower.get(expectedKey) || expectedKey;
+      options?.ambiguousUploadedNamesOut?.push({
+        expectedKey,
+        expectedDisplayName,
+        candidateIds: candidates.map((c) => c.id),
+      });
       options?.onWarnLog?.(
         `Phát hiện ${candidates.length} tệp mới trùng tên '${expectedDisplayName}' xuất hiện đồng thời trên Google Drive (${candidates
           .map((c) => c.id)
@@ -2923,11 +3122,15 @@ export async function uploadFilesIntoDriveFolder(
       continue;
     }
     const oldLower = oldFile.name.toLowerCase();
+    const oldStripped = stripDriveDuplicateSuffix(oldLower);
+    if (ambiguousExpectedKeys.has(oldLower) || ambiguousExpectedKeys.has(oldStripped)) {
+      continue;
+    }
     const isTargetSameName = targetLowerNames.has(oldLower);
     const isOldDuplicateOfTarget =
       !targetLowerNames.has(oldLower) &&
-      stripDriveDuplicateSuffix(oldLower) !== oldLower &&
-      targetLowerNames.has(stripDriveDuplicateSuffix(oldLower));
+      oldStripped !== oldLower &&
+      targetLowerNames.has(oldStripped);
     if (!isTargetSameName) {
       if (replaceAllStaleFiles || isOldDuplicateOfTarget) {
         staleOldIds.push(oldFile.id);
@@ -3446,6 +3649,105 @@ function resolveDriveZipStageBaseDir(safeStudentDir: string): string {
   return assertPathAllowed(path.join(process.cwd(), "temp_submissions", "_drive_zip_stage"));
 }
 
+interface CollectedLocalDriveFile {
+  absPath: string;
+  relPosixPath: string;
+  baseName: string;
+  extLower: string;
+  depth: number;
+  size: number;
+  mtimeMs: number;
+}
+
+function selectStandaloneMediaFromGenuineFiles(
+  genuineFiles: CollectedLocalDriveFile[]
+): CollectedLocalDriveFile[] {
+  const mediaCandidates = genuineFiles
+    .filter((f) => STANDALONE_DRIVE_MEDIA_EXTENSIONS.has(f.extLower))
+    .sort((a, b) => {
+      if (a.depth !== b.depth) return a.depth - b.depth;
+      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      return a.relPosixPath.localeCompare(b.relPosixPath, "en");
+    });
+
+  const selected: CollectedLocalDriveFile[] = [];
+  const usedStandaloneNamesLower = new Set<string>();
+  for (const cand of mediaCandidates) {
+    if (selected.length >= MAX_STANDALONE_DRIVE_MEDIA_FILES) break;
+    const key = cand.baseName.toLowerCase();
+    if (usedStandaloneNamesLower.has(key)) continue;
+    usedStandaloneNamesLower.add(key);
+    selected.push(cand);
+  }
+  return selected;
+}
+
+/**
+ * v3.9.40 (L03): Lists the exact standalone media basenames (`.pptx`, `.ppt`, `.pdf`, `.mp4`,
+ * `.mov`, `.webm`) that `prepareStudentZipBundleAndStandaloneMediaForDrive` selects for upload
+ * from `localDirPath`. Returns `null` if the directory cannot be safely read.
+ */
+export function listLocalStandaloneDriveMediaNames(localDirPath: string): string[] | null {
+  try {
+    const safeRootDir = assertPathAllowed(localDirPath);
+    if (!fs.existsSync(safeRootDir) || !fs.statSync(safeRootDir).isDirectory()) {
+      return null;
+    }
+
+    const genuineFiles: CollectedLocalDriveFile[] = [];
+    const walk = (dirPath: string, relPrefix: string, depth: number) => {
+      if (depth > MAX_DRIVE_TREE_DEPTH) return;
+      const entries = fs
+        .readdirSync(dirPath, { withFileTypes: true })
+        .filter((e) => !e.name.startsWith("."))
+        .sort((a, b) => a.name.localeCompare(b.name, "en"));
+
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (isBotOrSystemIgnoredDriveDir(entry.name)) continue;
+          const subAbs = assertPathAllowed(path.join(dirPath, entry.name));
+          let st: fs.Stats;
+          try {
+            st = fs.lstatSync(subAbs);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink()) continue;
+          const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          walk(subAbs, nextRel, depth + 1);
+          continue;
+        }
+
+        if (isBotOrSystemIgnoredDriveFile(entry.name)) continue;
+        const fileAbs = assertPathAllowed(path.join(dirPath, entry.name));
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(fileAbs);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) continue;
+
+        const relPosixPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        genuineFiles.push({
+          absPath: fileAbs,
+          relPosixPath,
+          baseName: entry.name,
+          extLower: path.extname(entry.name).toLowerCase(),
+          depth,
+          size: st.size,
+          mtimeMs: st.mtimeMs || 0,
+        });
+      }
+    };
+
+    walk(safeRootDir, "", 0);
+    return selectStandaloneMediaFromGenuineFiles(genuineFiles).map((f) => f.baseName);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Packages a student's SPCK project directory into 1 versioned `.zip` archive
  * (`<StudentSlug>_SPCK_B<Session>_<MMDD_HHmmss>.zip`) plus standalone Slide/Video files
@@ -3466,17 +3768,7 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
   validateLocalDriveTreeBeforeUpload(safeRootDir, studentId, fullName, 0);
   const digestBeforePack = computeStudentFolderContentDigest(safeRootDir);
 
-  interface CollectedGenuineFile {
-    absPath: string;
-    relPosixPath: string;
-    baseName: string;
-    extLower: string;
-    depth: number;
-    size: number;
-    mtimeMs: number;
-  }
-
-  const genuineFiles: CollectedGenuineFile[] = [];
+  const genuineFiles: CollectedLocalDriveFile[] = [];
   let totalInputBytes = 0;
 
   const walk = (dirPath: string, relPrefix: string, depth: number) => {
@@ -3549,29 +3841,13 @@ export function prepareStudentZipBundleAndStandaloneMediaForDrive(
 
   // Select standalone Slide (.pptx/.ppt/.pdf) and Video (.mp4/.mov/.webm) files,
   // preferring shallower depth first and newer mtime second, deduplicated by basename.
-  const mediaCandidates = genuineFiles
-    .filter((f) => STANDALONE_DRIVE_MEDIA_EXTENSIONS.has(f.extLower))
-    .sort((a, b) => {
-      if (a.depth !== b.depth) return a.depth - b.depth;
-      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-      return a.relPosixPath.localeCompare(b.relPosixPath, "en");
-    });
+  const selectedStandaloneMedia = selectStandaloneMediaFromGenuineFiles(genuineFiles);
+  const standaloneMediaPaths = selectedStandaloneMedia.map((cand) => cand.absPath);
+  const usedStandaloneNamesLower = new Set<string>(
+    selectedStandaloneMedia.map((cand) => cand.baseName.toLowerCase())
+  );
 
-  const standaloneMediaPaths: string[] = [];
-  const usedStandaloneNamesLower = new Set<string>();
-  for (const cand of mediaCandidates) {
-    if (standaloneMediaPaths.length >= MAX_STANDALONE_DRIVE_MEDIA_FILES) break;
-    const key = cand.baseName.toLowerCase();
-    if (usedStandaloneNamesLower.has(key)) continue;
-    usedStandaloneNamesLower.add(key);
-    standaloneMediaPaths.push(cand.absPath);
-  }
-
-  const rawSlug = stripVietnameseDiacritics(fullName || studentId)
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 40);
-  const studentSlug = rawSlug || String(studentId || "Student").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const studentSlug = buildStudentDriveZipSlug(fullName, studentId);
   const sessionLabel =
     options?.sessionNumber === 12 ||
     options?.sessionNumber === 13 ||
@@ -3764,6 +4040,7 @@ export async function uploadStudentZipBundleToDrive(
     assertLiveDbStillValid?: (stage: string) => Promise<void> | void;
     onWarnLog?: (message: string) => void;
     sessionCleanupContext?: SessionDriveCleanupContext;
+    hasPriorSessionReceipt?: boolean;
   }
 ): Promise<{
   uploadedFilesCount: number;
@@ -3771,6 +4048,9 @@ export async function uploadStudentZipBundleToDrive(
   standaloneMediaCount: number;
   packagedDigest?: string;
   uploadedDriveItems: SpckSessionDriveUploadedFile[];
+  expectedUploadCount: number;
+  hadAmbiguousCollision: boolean;
+  expectedStandaloneMediaNames: string[];
 }> {
   const startStopEpoch = options?.startStopEpoch ?? getCurrentDriveStopEpoch();
   assertDriveNotStopped(startStopEpoch);
@@ -3802,6 +4082,11 @@ export async function uploadStudentZipBundleToDrive(
     items: Array<{ id: string; cleanName: string }>;
   }> = [];
   const uploadedNewItems: Array<{ id: string; name: string }> = [];
+  const ambiguousUploadedNames: Array<{
+    expectedKey: string;
+    expectedDisplayName: string;
+    candidateIds: string[];
+  }> = [];
 
   try {
     // J05: Fail closed if local files changed even while packing the ZIP bundle.
@@ -3855,6 +4140,30 @@ export async function uploadStudentZipBundleToDrive(
           newStandaloneMediaNamesLower,
         };
 
+    // v3.9.40 (L02): Defense-in-depth for legacy `version === 1` receipts — a single `zip_bundle`
+    // upload only ever produces ONE `.zip`. If >1 live `.zip` items in `preExistingItems` remain
+    // eligible for trashing under a v1 receipt, treat the group as ambiguous and protect ALL of them.
+    if (effectiveCleanupCtx.thisSessionReceiptVersion === 1) {
+      const liveEligibleV1ZipItems = preExistingItems.filter(
+        (it) =>
+          !it.isFolder &&
+          it.name.trim().toLowerCase().endsWith(".zip") &&
+          shouldTrashPreExistingDriveItemForSession(it, effectiveCleanupCtx)
+      );
+      if (liveEligibleV1ZipItems.length > 1) {
+        const ambiguousSet = new Set<string>(effectiveCleanupCtx.thisSessionAmbiguousV1Ids || []);
+        for (const it of liveEligibleV1ZipItems) {
+          ambiguousSet.add(it.id);
+        }
+        effectiveCleanupCtx.thisSessionAmbiguousV1Ids = ambiguousSet;
+        options?.onWarnLog?.(
+          `Biên nhận cũ (v1) của '${fullName}' khớp ${liveEligibleV1ZipItems.length} tệp .zip đang tồn tại trên Google Drive (${liveEligibleV1ZipItems
+            .map((it) => `${it.name}#${it.id}`)
+            .join(", ")}) — đã bảo vệ toàn bộ tệp .zip cũ để tránh xóa nhầm tệp ngoại lai.`
+        );
+      }
+    }
+
     await uploadFilesIntoDriveFolder(
       page,
       targetDriveFolderId,
@@ -3866,6 +4175,7 @@ export async function uploadStudentZipBundleToDrive(
         avoidInPlaceReplace: true,
         startStopEpoch,
         uploadedNewItemsOut: uploadedNewItems,
+        ambiguousUploadedNamesOut: ambiguousUploadedNames,
         assertLiveDbStillValid: assertLiveDbAndLocalValid,
         onWarnLog: options?.onWarnLog,
         shouldTrashPreExistingFile: (oldItem) =>
@@ -3882,6 +4192,44 @@ export async function uploadStudentZipBundleToDrive(
       const l = it.name.toLowerCase();
       return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
     });
+    const ambiguousZipEntry = ambiguousUploadedNames.find((a) => a.expectedKey === zipNameLower);
+    const hasAmbiguousZipCollision = Boolean(ambiguousZipEntry);
+    const ambiguousMediaByKey = new Map(
+      ambiguousUploadedNames
+        .filter((a) => a.expectedKey !== zipNameLower)
+        .map((a) => [a.expectedKey, a])
+    );
+    const hasAmbiguousMediaCollision = ambiguousMediaByKey.size > 0;
+    const hadAmbiguousCollision = hasAmbiguousZipCollision || hasAmbiguousMediaCollision;
+
+    const hasPreExistingCleanup = cleanupQueue.some((batch) => batch.itemIds.length > 0);
+    const hasPriorReceipt = Boolean(
+      options?.hasPriorSessionReceipt ||
+        effectiveCleanupCtx.thisSessionReceiptVersion !== undefined ||
+        effectiveCleanupCtx.thisSessionOwnedIds.size > 0
+    );
+    const canAllowFirstTurnEmptyFolderCollision =
+      hasAmbiguousZipCollision && !hasPreExistingCleanup && !hasPriorReceipt;
+
+    // v3.9.40 (L01 — drive/ambiguous, drive/ambiguous-vanish):
+    // Require ONE uniquely confirmed new replacement ZIP ID (`uploadedZipItem`) before trashing
+    // ANY pre-existing item or overwriting ANY existing session receipt!
+    // Only a first-turn upload into an empty folder with no prior receipt and no cleanup queue
+    // (`!hasPreExistingCleanup && !hasPriorReceipt`) may record `uploadedFiles: []` +
+    // `hadAmbiguousCollision: true` without adopting any foreign ID.
+    if (!uploadedZipItem && !canAllowFirstTurnEmptyFolderCollision) {
+      if (hasAmbiguousZipCollision) {
+        throw new Error(
+          `[Ambiguous Drive Upload] Không thể xác định duy nhất ID tệp ZIP mới '${bundle.zipFileName}' do có tệp trùng tên xuất hiện đồng thời trên Google Drive (${ambiguousZipEntry!.candidateIds.join(
+            ", "
+          )}) — đã giữ nguyên bài cũ và biên nhận cũ, cần kiểm tra trực tiếp trên Drive.`
+        );
+      }
+      throw new Error(
+        `[New Drive Upload Missing] Không thể xác định duy nhất ID tệp ZIP mới '${bundle.zipFileName}' sau khi tải lên Google Drive — đã giữ nguyên bài cũ và biên nhận cũ.`
+      );
+    }
+
     const tempToFinalMediaMap = new Map<string, string>(
       (bundle.stagedMediaTempRenames || []).map((r) => [
         r.tempUploadNameLower,
@@ -3892,55 +4240,139 @@ export async function uploadStudentZipBundleToDrive(
       .slice(1)
       .map((p) => path.basename(p).toLowerCase());
 
+    const uploadedMediaItemByExpectedKey = new Map<string, { id: string; name: string }>();
+    for (const mediaNameLower of expectedMediaLowerNames) {
+      const matched = uploadedNewItems.find((it) => {
+        const l = it.name.toLowerCase();
+        return l === mediaNameLower || stripDriveDuplicateSuffix(l) === mediaNameLower;
+      });
+      if (matched) {
+        uploadedMediaItemByExpectedKey.set(mediaNameLower, matched);
+      }
+    }
+
+    const ambiguousMediaCleanNamesLower = new Set<string>();
+    for (const key of ambiguousMediaByKey.keys()) {
+      ambiguousMediaCleanNamesLower.add(key);
+      const mappedClean = tempToFinalMediaMap.get(key);
+      if (mappedClean) {
+        ambiguousMediaCleanNamesLower.add(mappedClean);
+      }
+    }
+
     const isExpectedReplacementBundlePresent = (
       liveItems: Array<{ id: string; name: string; isFolder: boolean }>,
-      allowFinalCleanMediaNames: boolean
+      allowFinalCleanMediaNames: boolean,
+      allowFirstTurnAmbiguousZip: boolean
     ): boolean => {
-      const zipPresent = liveItems.some((item) => {
-        if (item.isFolder || preExistingItemIds.has(item.id)) return false;
-        if (uploadedZipItem && item.id !== uploadedZipItem.id) return false;
-        const l = item.name.toLowerCase();
-        return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
-      });
+      let zipPresent = false;
+      if (uploadedZipItem) {
+        zipPresent = liveItems.some((item) => {
+          if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+          if (item.id !== uploadedZipItem.id) return false;
+          const l = item.name.toLowerCase();
+          return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
+        });
+      } else if (
+        allowFirstTurnAmbiguousZip &&
+        ambiguousZipEntry &&
+        ambiguousZipEntry.candidateIds.length > 1
+      ) {
+        // First-turn empty-folder collision only (NEVER allowed during pre-existing trash!):
+        // Require EVERY colliding candidate ID to still exist so a vanish-after-collision leaving
+        // only a foreign file still fails closed.
+        const liveZipIds = new Set(
+          liveItems
+            .filter((item) => {
+              if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+              const l = item.name.toLowerCase();
+              return l === zipNameLower || stripDriveDuplicateSuffix(l) === zipNameLower;
+            })
+            .map((item) => item.id)
+        );
+        zipPresent = ambiguousZipEntry.candidateIds.every((cid) => liveZipIds.has(cid));
+      }
       if (!zipPresent) return false;
 
       for (const mediaNameLower of expectedMediaLowerNames) {
         const finalCleanLower = tempToFinalMediaMap.get(mediaNameLower);
-        const mediaPresent = liveItems.some((item) => {
-          if (item.isFolder || preExistingItemIds.has(item.id)) return false;
-          const l = item.name.toLowerCase();
-          const stripped = stripDriveDuplicateSuffix(l);
-          if (l === mediaNameLower || stripped === mediaNameLower) return true;
-          if (
-            allowFinalCleanMediaNames &&
-            finalCleanLower &&
-            (l === finalCleanLower || stripped === finalCleanLower)
-          ) {
-            return true;
-          }
-          return false;
-        });
+        const uploadedMedia = uploadedMediaItemByExpectedKey.get(mediaNameLower);
+        const ambiguousMedia = ambiguousMediaByKey.get(mediaNameLower);
+        let mediaPresent = false;
+        if (uploadedMedia) {
+          mediaPresent = liveItems.some((item) => {
+            if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+            if (item.id !== uploadedMedia.id) return false;
+            const l = item.name.toLowerCase();
+            const stripped = stripDriveDuplicateSuffix(l);
+            if (l === mediaNameLower || stripped === mediaNameLower) return true;
+            if (
+              allowFinalCleanMediaNames &&
+              finalCleanLower &&
+              (l === finalCleanLower || stripped === finalCleanLower)
+            ) {
+              return true;
+            }
+            return false;
+          });
+        } else if (ambiguousMedia && ambiguousMedia.candidateIds.length > 1) {
+          const liveMediaIds = new Set(
+            liveItems
+              .filter((item) => {
+                if (item.isFolder || preExistingItemIds.has(item.id)) return false;
+                const l = item.name.toLowerCase();
+                const stripped = stripDriveDuplicateSuffix(l);
+                if (l === mediaNameLower || stripped === mediaNameLower) return true;
+                if (
+                  allowFinalCleanMediaNames &&
+                  finalCleanLower &&
+                  (l === finalCleanLower || stripped === finalCleanLower)
+                ) {
+                  return true;
+                }
+                return false;
+              })
+              .map((item) => item.id)
+          );
+          mediaPresent = ambiguousMedia.candidateIds.every((cid) => liveMediaIds.has(cid));
+        }
         if (!mediaPresent) return false;
       }
       return true;
     };
 
-    // J02 / J04: NEVER trash pre-existing subfolders (e.g. `Photos`, `Buổi 14`)!
-    // Only session-scoped files approved by `shouldTrashPreExistingDriveItemForSession` enter `cleanupQueue`.
+    // J02 / J04 / L01: NEVER trash pre-existing subfolders (e.g. `Photos`, `Buổi 14`)!
+    // Only session-scoped files approved by `shouldTrashPreExistingDriveItemForSession` enter `cleanupQueue`,
+    // and NEVER enter trash cleanup without a uniquely confirmed `uploadedZipItem`.
     const trashedIds = new Set<string>();
     for (const batch of cleanupQueue) {
       if (batch.itemIds.length === 0) continue;
+      if (!uploadedZipItem) {
+        throw new Error(
+          `[Ambiguous Drive Upload] Không thể xác định duy nhất ID tệp ZIP mới '${bundle.zipFileName}' do có tệp trùng tên xuất hiện đồng thời trên Google Drive — đã giữ nguyên bài cũ và biên nhận cũ, cần kiểm tra trực tiếp trên Drive.`
+        );
+      }
       await ensureGoogleDriveFolderReadyAndAuthenticated(page, batch.folderId, startStopEpoch);
       for (const staleId of batch.itemIds) {
         if (trashedIds.has(staleId)) continue;
         assertDriveNotStopped(startStopEpoch);
         const expectedOld = preExistingById.get(staleId);
-        // Defense-in-depth: double-check cleanup policy before invoking moveDriveItemToTrash
+        // Defense-in-depth: double-check cleanup policy and colliding media protection before trashing
         if (
           expectedOld &&
           !shouldTrashPreExistingDriveItemForSession(expectedOld, effectiveCleanupCtx)
         ) {
           continue;
+        }
+        if (expectedOld && !expectedOld.isFolder) {
+          const oldLower = expectedOld.name.trim().toLowerCase();
+          if (
+            !oldLower.endsWith(".zip") &&
+            (ambiguousMediaCleanNamesLower.has(oldLower) ||
+              ambiguousMediaCleanNamesLower.has(stripDriveDuplicateSuffix(oldLower)))
+          ) {
+            continue;
+          }
         }
         const ok = await moveDriveItemToTrash(page, staleId, startStopEpoch, {
           assertBeforeTrash: async (phase) => {
@@ -3960,8 +4392,8 @@ export async function uploadStudentZipBundleToDrive(
             );
             assertDriveNotStopped(startStopEpoch);
 
-            // (a) Verify newly uploaded replacement ZIP & media STILL exist before trashing old item (`drive/vanish`)
-            if (!isExpectedReplacementBundlePresent(liveItemsNow, false)) {
+            // (a) Verify newly uploaded replacement ZIP (exact unique ID!) & media STILL exist before trashing old item (`drive/vanish`, `drive/ambiguous-vanish`)
+            if (!isExpectedReplacementBundlePresent(liveItemsNow, false, false)) {
               throw new Error(
                 `[New Drive Upload Missing] Tệp ZIP mới '${bundle.zipFileName}' không còn tồn tại trong thư mục Google Drive trước bước ${
                   phase === "before-confirm" ? "xác nhận xóa" : "xóa"
@@ -4055,12 +4487,18 @@ export async function uploadStudentZipBundleToDrive(
       await page.waitForTimeout(250);
     }
 
-    // I13 / J05: Final post-check on target Drive folder & local folder digest before returning SUCCESS!
+    // I13 / J05 / L01: Final post-check on target Drive folder & local folder digest before returning SUCCESS!
     await assertLiveDbAndLocalValid("zip-final-post-check");
     await ensureGoogleDriveFolderReadyAndAuthenticated(page, targetDriveFolderId, startStopEpoch);
     const finalItems = await listDriveItemsResilient(page, targetDriveFolderId, startStopEpoch);
     assertDriveNotStopped(startStopEpoch);
-    if (!isExpectedReplacementBundlePresent(finalItems, true)) {
+    if (
+      !isExpectedReplacementBundlePresent(
+        finalItems,
+        true,
+        canAllowFirstTurnEmptyFolderCollision
+      )
+    ) {
       throw new Error(
         `[New Drive Upload Missing] Không xác nhận được tệp ZIP mới '${bundle.zipFileName}' còn tồn tại trong thư mục Google Drive ở bước hậu kiểm cuối — chưa gắn link và chưa ghi nhận thành công.`
       );
@@ -4077,6 +4515,9 @@ export async function uploadStudentZipBundleToDrive(
       standaloneMediaCount: bundle.standaloneMediaPaths.length,
       packagedDigest: bundle.packagedDigest,
       uploadedDriveItems,
+      expectedUploadCount: bundle.uploadFilePaths.length,
+      hadAmbiguousCollision,
+      expectedStandaloneMediaNames: bundle.standaloneMediaPaths.map((p) => path.basename(p)),
     };
   } finally {
     bundle.cleanup();
@@ -4422,13 +4863,59 @@ export class SpckDriveUploader {
       savedMeta.uploadMode !== effectiveUploadMode ||
       normalizeLocalFolderKey(savedMeta.localFolderPath) !== pinnedFolderKey ||
       savedMeta.uploadedFileIds.length === 0 ||
-      savedMeta.uploadedFiles.length === 0 ||
-      (effectiveUploadMode === "zip_bundle" &&
-        savedMeta.uploadedFiles.every(
-          (f) => Boolean(f.name) && !f.name.trim().toLowerCase().endsWith(".zip")
-        ))
+      savedMeta.uploadedFiles.length === 0
     ) {
       return null;
+    }
+
+    // v3.9.40 (L03 — drive/media-collision): NEVER skip when the previous upload had an
+    // ambiguous collision or fewer recorded Drive files than expected!
+    if (savedMeta.hadAmbiguousCollision === true) {
+      return null;
+    }
+    if (
+      typeof savedMeta.expectedUploadCount === "number" &&
+      savedMeta.uploadedFiles.length < savedMeta.expectedUploadCount
+    ) {
+      return null;
+    }
+    if (savedMeta.uploadedFiles.length < savedMeta.uploadedFileIds.length) {
+      return null;
+    }
+
+    // v3.9.40 (L03 — drive/legacy-unnamed): NEVER skip when any receipt entry has an empty filename!
+    if (savedMeta.uploadedFiles.some((f) => !f.name || !f.name.trim())) {
+      return null;
+    }
+
+    const expectedStudentSlugLower = target.fullName
+      ? buildStudentDriveZipSlug(target.fullName, target.studentId).toLowerCase()
+      : undefined;
+
+    if (effectiveUploadMode === "zip_bundle") {
+      const receiptZipFiles = savedMeta.uploadedFiles.filter((f) =>
+        f.name.trim().toLowerCase().endsWith(".zip")
+      );
+      if (receiptZipFiles.length === 0) {
+        return null;
+      }
+
+      // v3.9.40 (L03 — drive/legacy-private, drive/legacy-unnamed, drive/legacy-good):
+      // For legacy `version === 1` receipts, require at least 1 genuine MindX bot-named `.zip`
+      // matching this student & session (blocks `ConcurrentPrivate.zip` and another student's ZIP,
+      // while allowing `drive/legacy-good` to skip cleanly!).
+      if (savedMeta.version === 1) {
+        const hasGenuineBotZip = receiptZipFiles.some((f) =>
+          matchesBotSpckBundleZipForStudentAndSession(
+            f.name,
+            expectedStudentSlugLower,
+            options.sessionNumber
+          )
+        );
+        if (!hasGenuineBotZip) {
+          return null;
+        }
+      }
     }
 
     if (
@@ -4438,6 +4925,36 @@ export class SpckDriveUploader {
       savedMeta.folderDigest !== preUploadDigestInfo.digest
     ) {
       return null;
+    }
+
+    // v3.9.40 (L03 — drive/media-collision): Verify EVERY expected standalone media file in the
+    // local folder (and in `savedMeta.expectedStandaloneMediaNames`) is tracked with a non-empty
+    // filename in `savedMeta.uploadedFiles` (which will be verified live on Drive below).
+    if (effectiveUploadMode === "zip_bundle") {
+      const localStandaloneMediaNames = listLocalStandaloneDriveMediaNames(target.localFolderPath);
+      if (localStandaloneMediaNames === null) {
+        return null;
+      }
+      const requiredStandaloneMediaLower = new Set<string>([
+        ...localStandaloneMediaNames.map((n) => n.trim().toLowerCase()).filter(Boolean),
+        ...(savedMeta.expectedStandaloneMediaNames || [])
+          .map((n) => n.trim().toLowerCase())
+          .filter(Boolean),
+      ]);
+      if (requiredStandaloneMediaLower.size > 0) {
+        const receiptNonZipNamesLower = new Set<string>();
+        for (const f of savedMeta.uploadedFiles) {
+          const l = f.name.trim().toLowerCase();
+          if (!l || l.endsWith(".zip")) continue;
+          receiptNonZipNamesLower.add(l);
+          receiptNonZipNamesLower.add(stripDriveDuplicateSuffix(l));
+        }
+        for (const reqMedia of requiredStandaloneMediaLower) {
+          if (!receiptNonZipNamesLower.has(reqMedia)) {
+            return null;
+          }
+        }
+      }
     }
 
     // Live Google Drive verification (fail-closed if Drive cannot be opened or read)
@@ -4466,7 +4983,8 @@ export class SpckDriveUploader {
         (live) =>
           !live.isFolder &&
           live.id === exp.id &&
-          (!exp.name || live.name.trim().toLowerCase() === exp.name.trim().toLowerCase())
+          Boolean(exp.name.trim()) &&
+          live.name.trim().toLowerCase() === exp.name.trim().toLowerCase()
       )
     );
     if (!allExpectedFilesStillPresent) {
@@ -4963,11 +5481,15 @@ export class SpckDriveUploader {
           continue;
         }
 
+        const priorSessionReceipt = parseSpckSessionDriveUploadMeta(
+          target.sessionRow?.driveUploadMetaJson
+        );
         const sessionCleanupContext = collectSessionDriveCleanupContext(
           normalizedClassId,
           target.studentId,
           options.sessionNumber,
-          targetDriveFolderId
+          targetDriveFolderId,
+          fullName
         );
         const zipUploadRes = await uploadStudentZipBundleToDrive(
           page,
@@ -4981,6 +5503,7 @@ export class SpckDriveUploader {
             assertLiveDbStillValid,
             onWarnLog: logStudentWarn,
             sessionCleanupContext,
+            hasPriorSessionReceipt: Boolean(priorSessionReceipt),
           }
         );
         const uploadedFilesCount = zipUploadRes.uploadedFilesCount;
@@ -5033,6 +5556,9 @@ export class SpckDriveUploader {
               folderDigest: verifiedPreppedDigest,
               uploadMode: effectiveUploadMode,
               uploadedAt: new Date().toISOString(),
+              expectedUploadCount: zipUploadRes.expectedUploadCount,
+              hadAmbiguousCollision: zipUploadRes.hadAmbiguousCollision,
+              expectedStandaloneMediaNames: zipUploadRes.expectedStandaloneMediaNames,
             } satisfies SpckSessionDriveUploadMeta)
           : undefined;
 

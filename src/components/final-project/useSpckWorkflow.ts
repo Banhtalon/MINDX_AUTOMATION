@@ -5521,6 +5521,18 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           ? options.classSummaryHtml
           : getEffectiveClassSummaryHtml();
       const summaryEditSeqBeforeUpload = session14SummaryEditSeqRef.current;
+      const submittedSummaryPlainNorm = resolvedSummaryHtml
+        ? htmlSummaryToPlainText(resolvedSummaryHtml)
+            .replace(/\s+/g, " ")
+            .trim()
+        : "";
+      const preUploadSummaryVersion =
+        (!session14SummaryClassIdRef.current ||
+          session14SummaryClassIdRef.current === reqClassId) &&
+        typeof session14SummaryVersionRef.current === "number" &&
+        Number.isInteger(session14SummaryVersionRef.current)
+          ? session14SummaryVersionRef.current
+          : null;
 
       const upRes = await fetch("/api/spck/session14-eval/upload-lms", {
         method: "POST",
@@ -5562,11 +5574,19 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           errorMessage: null,
         };
       }
-      const classSummaryFailed =
-        upData?.uploadResult?.classSummaryStatus === "FAILED";
+      const classSummaryStatus = String(
+        upData?.uploadResult?.classSummaryStatus || ""
+      )
+        .trim()
+        .toUpperCase();
+      const classSummaryFailed = classSummaryStatus === "FAILED";
       const classSummaryVerified =
-        upData?.uploadResult?.classSummaryStatus === "VERIFIED" ||
-        upData?.uploadResult?.classSummaryVerified === true;
+        !classSummaryFailed &&
+        (classSummaryStatus === "VERIFIED" ||
+          (classSummaryStatus === "" &&
+            upData?.uploadResult?.classSummaryVerified === true));
+      let hasSummaryConcurrentConflict = false;
+      let summaryConcurrentConflictVersion: number | null = null;
 
       if (upData?.classSummary && typeof upData.classSummary === "object") {
         const upSummaryClassId = String(
@@ -5582,21 +5602,93 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             upData.classSummary.draftVersion >= 1
               ? upData.classSummary.draftVersion
               : null;
-          if (upRes.ok && !classSummaryFailed && upSummaryVersion !== null) {
+          const returnedStatus = String(upData.classSummary.status || "")
+            .trim()
+            .toUpperCase();
+          const returnedHtmlPlainNorm =
+            typeof upData.classSummary.summaryHtml === "string" &&
+            upData.classSummary.summaryHtml.trim()
+              ? htmlSummaryToPlainText(upData.classSummary.summaryHtml)
+                  .replace(/\s+/g, " ")
+                  .trim()
+              : "";
+          const rawBody =
+            typeof upData.classSummary.bodyText === "string"
+              ? upData.classSummary.bodyText.trim()
+              : "";
+          const rawTitle =
+            typeof upData.classSummary.title === "string"
+              ? upData.classSummary.title.trim()
+              : "";
+          const returnedRawBodyPlainNorm = rawBody
+            ? rawBody.replace(/\s+/g, " ").trim()
+            : "";
+          const returnedBodyWithTitlePlainNorm = rawBody
+            ? (rawTitle && !rawBody.includes(rawTitle)
+                ? `${rawTitle}\n${rawBody}`
+                : rawBody
+              )
+                .replace(/\s+/g, " ")
+                .trim()
+            : "";
+          const returnedBodyMatchesSubmitted = Boolean(
+            submittedSummaryPlainNorm &&
+              returnedRawBodyPlainNorm &&
+              (returnedRawBodyPlainNorm === submittedSummaryPlainNorm ||
+                returnedBodyWithTitlePlainNorm === submittedSummaryPlainNorm)
+          );
+          const hasReturnedContent = Boolean(
+            returnedHtmlPlainNorm || returnedRawBodyPlainNorm
+          );
+          const returnedContentMatchesSubmitted =
+            Boolean(submittedSummaryPlainNorm) &&
+            hasReturnedContent &&
+            (returnedHtmlPlainNorm
+              ? returnedHtmlPlainNorm === submittedSummaryPlainNorm &&
+                (!returnedRawBodyPlainNorm || returnedBodyMatchesSubmitted)
+              : returnedBodyMatchesSubmitted);
+
+          // [L04 v3.9.40] Only advance session14SummaryVersionRef when upload verified
+          // AND server returned a VERIFIED row whose content matches what this tab uploaded.
+          // Never adopt another tab's newer draft or a SKIPPED/FAILED version.
+          const canAdoptUploadedSummaryVersion =
+            upRes.ok &&
+            classSummaryVerified &&
+            !classSummaryFailed &&
+            returnedStatus === "VERIFIED" &&
+            returnedContentMatchesSubmitted;
+
+          const serverVersionMovedBeyondKnown =
+            upSummaryVersion !== null &&
+            preUploadSummaryVersion !== null &&
+            upSummaryVersion > preUploadSummaryVersion;
+          const serverContentDiffersFromSubmitted =
+            Boolean(submittedSummaryPlainNorm) &&
+            hasReturnedContent &&
+            !returnedContentMatchesSubmitted;
+
+          if (canAdoptUploadedSummaryVersion && upSummaryVersion !== null) {
             syncConfirmedSession14SummaryVersion(
               reqClassId,
               upSummaryVersion,
               upSummaryClassId
             );
+          } else if (
+            (upRes.ok &&
+              classSummaryVerified &&
+              !classSummaryFailed &&
+              (returnedStatus !== "VERIFIED" ||
+                serverContentDiffersFromSubmitted)) ||
+            serverVersionMovedBeyondKnown ||
+            serverContentDiffersFromSubmitted
+          ) {
+            hasSummaryConcurrentConflict = true;
+            summaryConcurrentConflictVersion = upSummaryVersion;
           }
+
           if (summaryEditSeqBeforeUpload === session14SummaryEditSeqRef.current) {
             session14SummaryClassIdRef.current = reqClassId;
-            if (
-              upRes.ok &&
-              !classSummaryFailed &&
-              classSummaryVerified &&
-              !session14DirtyRef.current
-            ) {
+            if (canAdoptUploadedSummaryVersion && !session14DirtyRef.current) {
               const upSummaryHtml =
                 typeof upData.classSummary.summaryHtml === "string"
                   ? upData.classSummary.summaryHtml.trim()
@@ -5841,17 +5933,27 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           : `Đã đẩy & xác minh (Read-after-Write) đánh giá tổng kết + Điểm Demo${
               includeSummaryInSuccessBanner ? " + Summary Buổi 14" : ""
             } cho ${verCount}/${approvedIds.length} học viên lên LMS!`;
+      const summaryConflictSuffix = hasSummaryConcurrentConflict
+        ? ` Lưu ý: Tổng kết lớp trên máy chủ đã có phiên bản mới hơn${
+            summaryConcurrentConflictVersion !== null
+              ? ` (v${summaryConcurrentConflictVersion})`
+              : ""
+          } từ tab/phiên khác — đã giữ nguyên nội dung bạn đang xem, hãy tải lại trước khi sửa tiếp.`
+        : "";
       if (!options?.silentBanner) {
         setBannerMessage({
           type:
-            !classSummaryFailed && failCount === 0 && verCount > 0
+            !classSummaryFailed &&
+            !hasSummaryConcurrentConflict &&
+            failCount === 0 &&
+            verCount > 0
               ? "success"
               : verCount > 0
               ? "warning"
               : failCount > 0 || classSummaryFailed
               ? "error"
               : "warning",
-          text: statusText,
+          text: `${statusText}${summaryConflictSuffix}`,
         });
       }
       return {

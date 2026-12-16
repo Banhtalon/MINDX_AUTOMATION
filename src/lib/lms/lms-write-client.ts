@@ -19,6 +19,7 @@ import path from "node:path";
 import AdmZip from "adm-zip";
 import { getDynamicLmsApiWriteEnvValue } from "../config";
 import { getCoursesSyllabus } from "../db/json-config";
+import { resolveSession14ClassSummaryUploadScope } from "../spck/session14-summary-scope";
 import {
   decodeHtmlEntitiesSinglePass,
   normalizeLmsCommentHtmlForCompare,
@@ -3201,6 +3202,50 @@ export async function upsertClassSpckViaApi(options: {
         }
       }
 
+      // [L11 v3.9.40] Final live pre-write roster & slot verification for subsequent students in
+      // multi-student batches (immediately after media uploads & FindAllStudentWorks, right before
+      // CreateStudentWork / UpdateStudentWork) so deactivation/removal/duplicate/slot-swap during
+      // uploads or list queries is blocked with 0 writes, while preserving 1 GetClassWriteContext
+      // call on 1-student batches and fast-fail on pre-upload.
+      if (queueIdx > 0 || anyMutationDispatched) {
+        const preWriteClassDoc = await fetchClassWriteContext({
+          classId: normalizedClassId,
+          lmsClassId,
+          graphqlEndpoint: options.graphqlEndpoint,
+          authTokenOverride: options.authTokenOverride,
+        });
+        const preWriteSlot = findSlotBySessionNumber(preWriteClassDoc, targetSessionNumber);
+        const preWriteSlotId = String(preWriteSlot?._id || "").trim();
+        if (!preWriteSlotId || preWriteSlotId !== initialSlotId) {
+          throw new LmsWriteStrictError(
+            `[Identity Guard] Mã buổi học (slotId) đọc lại ngay trước khi ghi SPCK cho '${fullName}' ('${
+              preWriteSlotId || "(trống)"
+            }') không khớp mã buổi ban đầu ('${initialSlotId}').`
+          );
+        }
+        const preWriteLmsStudentId = resolveLmsStudentIdForRecord(
+          record.studentId,
+          fullName,
+          preWriteClassDoc,
+          preWriteSlot,
+          normalizedClassId
+        );
+        if (preWriteLmsStudentId !== lmsStudentId) {
+          throw new LmsWriteStrictError(
+            `[Identity Guard] Mã học viên LMS của '${fullName}' đã thay đổi ngay trước khi ghi SPCK ('${lmsStudentId}' -> '${preWriteLmsStudentId}'). Đã chặn ghi SPCK lên LMS.`
+          );
+        }
+        assertStudentActiveInLiveClassRoster(
+          preWriteLmsStudentId,
+          fullName,
+          preWriteClassDoc,
+          "ghi SPCK lên LMS"
+        );
+        classDoc = preWriteClassDoc;
+        slot = preWriteSlot;
+        slotId = preWriteSlotId;
+      }
+
       const primaryWork = activeForStudentSession[0];
       const duplicateWorks = activeForStudentSession.slice(1);
       // [G05 v3.9.34] Immutable snapshot of every candidate duplicate work BEFORE UpdateStudentWork,
@@ -5541,12 +5586,16 @@ export async function uploadSession14EvalViaApi(options: {
 
   const explicitSummaryHtml =
     typeof options.classSummaryHtml === "string" ? options.classSummaryHtml.trim() : "";
-  // [I17 v3.9.36] NEVER upload class summary when `uploadClassSummary === false` (even if
-  // `classSummaryHtml` was supplied) or when explicit `studentIds` resolved to 0 matched students!
-  const hasExplicitZeroMatchedStudents =
-    hasExplicitStudentIdsParam && targetRows.length === 0;
-  const shouldUploadClassSummary =
-    options.uploadClassSummary === false || hasExplicitZeroMatchedStudents ? false : true;
+  // [I17 v3.9.36 + L07 v3.9.40] Share the exact Session 14 Class Summary scope decision helper
+  // with Playwright fallback (`session14-eval-uploader.ts`), preserving N1 while blocking
+  // `uploadClassSummary === false` (even with HTML) and zero-matched explicit `studentIds`.
+  const shouldUploadClassSummary = resolveSession14ClassSummaryUploadScope({
+    uploadClassSummary: options.uploadClassSummary,
+    explicitSummaryHtml,
+    hasExplicitStudentIdsParam,
+    targetRowsCount: targetRows.length,
+    isLiveLms: true,
+  });
 
   const summary: UploadSession14EvalSummary & { warnings?: string[] } = {
     classId: normalizedClassId,

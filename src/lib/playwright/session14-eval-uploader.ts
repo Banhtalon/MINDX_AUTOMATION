@@ -14,6 +14,7 @@ import {
 import {
   buildEnrichedSession14EvalList,
   calculateDemoTotalScore,
+  calculateSha256,
   computeSession14EvalHash,
   formatRoboticsAwardRankingHtmlForLms,
   getSession14DemoLimitsForClass,
@@ -43,6 +44,7 @@ import {
 } from "../lms/lms-write-client";
 import { taskQueue } from "../queue/task-queue";
 import { redactSecrets } from "../security/secret-redactor";
+import { resolveSession14ClassSummaryUploadScope } from "../spck/session14-summary-scope";
 import { authService } from "./auth";
 import { browserManager } from "./browser-manager";
 import { LmsHelpers } from "./lms-helpers";
@@ -256,6 +258,243 @@ export function resolveSession14QuillLayout(
 
 function normalizePlainText(raw: string): string {
   return normalizeRawPlainTextForEval(raw);
+}
+
+const SLOT_SUMMARY_MUTATION_KEY_RE =
+  /^(updateSlotComment|createSlotComment|saveSlotComment|updateSlotSummary|saveSlotSummary)$/i;
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function hasMeaningfulValue(val: unknown): boolean {
+  if (val === null || val === undefined || val === false) return false;
+  if (typeof val === "string") return val.trim().length > 0;
+  if (typeof val === "number") return Number.isFinite(val);
+  if (typeof val === "boolean") return val === true;
+  if (Array.isArray(val)) return val.length > 0;
+  if (isPlainRecord(val)) {
+    const keys = Object.keys(val).filter((k) => k !== "__typename");
+    return keys.some((k) => hasMeaningfulValue(val[k]));
+  }
+  return false;
+}
+
+function extractRequestedSummaryAndSlotId(
+  item: Record<string, unknown>
+): { summary?: string; slotId?: string; slotIndex?: number } {
+  const vars = isPlainRecord(item.variables) ? item.variables : null;
+  if (!vars) return {};
+  const payload = isPlainRecord(vars.payload) ? vars.payload : null;
+  const input = isPlainRecord(vars.input) ? vars.input : null;
+  const dataObj = isPlainRecord(vars.data) ? vars.data : null;
+  const slotComment = isPlainRecord(vars.slotComment) ? vars.slotComment : null;
+
+  let summary: string | undefined;
+  for (const c of [
+    vars.summary,
+    payload?.summary,
+    input?.summary,
+    dataObj?.summary,
+    slotComment?.summary,
+  ]) {
+    if (typeof c === "string") {
+      summary = c;
+      break;
+    }
+  }
+
+  let slotId: string | undefined;
+  for (const c of [vars.slotId, payload?.slotId, input?.slotId, dataObj?.slotId]) {
+    if (typeof c === "string" && c.trim()) {
+      slotId = c.trim();
+      break;
+    }
+  }
+
+  let slotIndex: number | undefined;
+  for (const c of [vars.slotIndex, payload?.slotIndex, input?.slotIndex]) {
+    if (typeof c === "number" && Number.isInteger(c) && c >= 0) {
+      slotIndex = c;
+      break;
+    }
+  }
+
+  return { summary, slotId, slotIndex };
+}
+
+function validateSlot14ClassSummaryMutationResponse(params: {
+  resJson: unknown;
+  expectedPlain: string;
+  expectedSlotId?: string;
+  expectedSlotIndex?: number;
+  classId: string;
+}): void {
+  const { resJson, expectedPlain, expectedSlotId, expectedSlotIndex, classId } = params;
+  if (!isPlainRecord(resJson)) {
+    throw new Error(
+      `Phản hồi mạng GraphQL UpdateSlotComment lớp ${classId} không phải đối tượng JSON hợp lệ.`
+    );
+  }
+  if (Array.isArray(resJson.errors) && resJson.errors.length > 0) {
+    const firstErr = isPlainRecord(resJson.errors[0]) ? resJson.errors[0] : null;
+    throw new Error(
+      `GraphQL trả về lỗi khi lưu ô Summary Buổi 14: ${String(
+        firstErr?.message || "GraphQL Error"
+      )}`
+    );
+  }
+  if (!isPlainRecord(resJson.data)) {
+    throw new Error(
+      `Phản hồi GraphQL UpdateSlotComment lớp ${classId} thiếu trường data hợp lệ.`
+    );
+  }
+
+  const dataObj = resJson.data;
+  const pickMutationResult = (
+    container: Record<string, unknown>
+  ): { found: boolean; key: string; value: unknown } => {
+    const nonMetaKeys = Object.keys(container).filter((k) => k !== "__typename");
+    const explicitKey = nonMetaKeys.find((k) => SLOT_SUMMARY_MUTATION_KEY_RE.test(k));
+    if (explicitKey) {
+      return { found: true, key: explicitKey, value: container[explicitKey] };
+    }
+    for (const wrapperKey of ["classes", "class", "slot", "slots"]) {
+      const nested = container[wrapperKey];
+      if (isPlainRecord(nested)) {
+        const nestedKeys = Object.keys(nested).filter((k) => k !== "__typename");
+        const nestedExplicit = nestedKeys.find((k) => SLOT_SUMMARY_MUTATION_KEY_RE.test(k));
+        if (nestedExplicit) {
+          return {
+            found: true,
+            key: `${wrapperKey}.${nestedExplicit}`,
+            value: nested[nestedExplicit],
+          };
+        }
+      }
+    }
+    if (nonMetaKeys.length > 0) {
+      const firstKey = nonMetaKeys[0];
+      return { found: true, key: firstKey, value: container[firstKey] };
+    }
+    return { found: false, key: "", value: undefined };
+  };
+
+  const picked = pickMutationResult(dataObj);
+  if (!picked.found) {
+    throw new Error(
+      `Phản hồi GraphQL UpdateSlotComment lớp ${classId} có data rỗng, không xác nhận lưu Summary.`
+    );
+  }
+
+  const mutationVal = picked.value;
+  if (!isPlainRecord(mutationVal)) {
+    throw new Error(
+      `Phản hồi GraphQL ${picked.key} lớp ${classId} trả về giá trị rỗng/không hợp lệ (${String(
+        mutationVal
+      )}), chưa xác nhận lưu Summary.`
+    );
+  }
+
+  const nonMetaKeys = Object.keys(mutationVal).filter((k) => k !== "__typename");
+  if (nonMetaKeys.length === 0 || !hasMeaningfulValue(mutationVal)) {
+    throw new Error(
+      `Phản hồi GraphQL ${picked.key} lớp ${classId} là đối tượng rỗng ({}), chưa xác nhận lưu Summary.`
+    );
+  }
+
+  if (mutationVal.ok === false || mutationVal.success === false) {
+    throw new Error(
+      `Phản hồi GraphQL ${picked.key} lớp ${classId} báo thất bại (ok/success = false).`
+    );
+  }
+  if (
+    (Array.isArray(mutationVal.errors) && mutationVal.errors.length > 0) ||
+    (Array.isArray(mutationVal.userErrors) && mutationVal.userErrors.length > 0)
+  ) {
+    throw new Error(
+      `Phản hồi GraphQL ${picked.key} lớp ${classId} chứa lỗi thực thi (errors/userErrors).`
+    );
+  }
+
+  const assertSummaryFieldMatches = (rawSummary: unknown, sourceLabel: string): void => {
+    if (typeof rawSummary !== "string") {
+      throw new Error(
+        `Phản hồi GraphQL ${picked.key} (${sourceLabel}) lớp ${classId} trả về trường summary không phải chuỗi hợp lệ.`
+      );
+    }
+    const returnedPlain = normalizePlainText(stripHtmlTagsToPlainText(rawSummary));
+    if (!returnedPlain || returnedPlain !== expectedPlain) {
+      throw new Error(
+        `Đối chiếu phản hồi GraphQL ${picked.key} (${sourceLabel}) lớp ${classId} thất bại: nội dung summary máy chủ trả về không khớp với bản đã gửi.`
+      );
+    }
+  };
+
+  if ("summary" in mutationVal) {
+    assertSummaryFieldMatches(mutationVal.summary, "summary");
+  }
+
+  if ("slot" in mutationVal) {
+    if (!isPlainRecord(mutationVal.slot)) {
+      throw new Error(
+        `Phản hồi GraphQL ${picked.key}.slot lớp ${classId} không hợp lệ.`
+      );
+    }
+    if ("summary" in mutationVal.slot) {
+      assertSummaryFieldMatches(mutationVal.slot.summary, "slot.summary");
+    }
+  }
+
+  if ("slots" in mutationVal) {
+    if (!Array.isArray(mutationVal.slots) || mutationVal.slots.length === 0) {
+      throw new Error(
+        `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} rỗng hoặc không hợp lệ.`
+      );
+    }
+    let matchedSlots: Record<string, unknown>[] = [];
+    if (expectedSlotId) {
+      matchedSlots = mutationVal.slots.filter(
+        (s): s is Record<string, unknown> =>
+          isPlainRecord(s) && String(s._id || s.id || "").trim() === expectedSlotId
+      );
+      if (matchedSlots.length !== 1) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} không tìm thấy duy nhất buổi đích (${expectedSlotId}).`
+        );
+      }
+    } else {
+      const idx = expectedSlotIndex ?? 13;
+      const byMeta = mutationVal.slots.filter(
+        (s): s is Record<string, unknown> =>
+          isPlainRecord(s) &&
+          (Number(s.sessionNumber) === 14 ||
+            Number(s.number) === 14 ||
+            Number(s.order) === 14 ||
+            Number(s.slotIndex) === idx)
+      );
+      if (byMeta.length > 1) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} có nhiều hơn 1 bản ghi trùng Buổi 14.`
+        );
+      }
+      if (byMeta.length === 1) {
+        matchedSlots = byMeta;
+      } else if (mutationVal.slots.length > idx && isPlainRecord(mutationVal.slots[idx])) {
+        matchedSlots = [mutationVal.slots[idx] as Record<string, unknown>];
+      } else if (mutationVal.slots.length === 1 && isPlainRecord(mutationVal.slots[0])) {
+        matchedSlots = [mutationVal.slots[0] as Record<string, unknown>];
+      }
+      if (matchedSlots.length !== 1) {
+        throw new Error(
+          `Phản hồi GraphQL ${picked.key}.slots lớp ${classId} không chứa bản ghi Buổi 14 hợp lệ.`
+        );
+      }
+    }
+    if ("summary" in matchedSlots[0]) {
+      assertSummaryFieldMatches(matchedSlots[0].summary, "slots[14].summary");
+    }
+  }
 }
 
 function verifyServerEvaluationPayload(
@@ -582,10 +821,13 @@ export class Session14EvalUploader {
     const isLiveLms = !options.customPage;
     const explicitSummaryHtml =
       typeof options.classSummaryHtml === "string" ? options.classSummaryHtml.trim() : "";
-    const shouldUploadClassSummary =
-      explicitSummaryHtml.length > 0 ||
-      options.uploadClassSummary === true ||
-      (isLiveLms && options.uploadClassSummary !== false);
+    const shouldUploadClassSummary = resolveSession14ClassSummaryUploadScope({
+      uploadClassSummary: options.uploadClassSummary,
+      explicitSummaryHtml,
+      hasExplicitStudentIdsParam,
+      targetRowsCount: targetRows.length,
+      isLiveLms,
+    });
 
     const summary: UploadSession14EvalSummary = {
       classId: normalizedClassId,
@@ -598,6 +840,104 @@ export class Session14EvalUploader {
     };
 
     if (targetRows.length === 0 && !shouldUploadClassSummary) {
+      return summary;
+    }
+
+    // [L05 v3.9.40] Pre-resolve Class Summary & enforce stale-start Integrity Guard BEFORE
+    // opening Playwright DOM or dispatching any mutation (0 events & 0 DB corruption on stale start).
+    type SummaryUploadPlan =
+      | { kind: "NONE" }
+      | { kind: "SKIPPED" }
+      | { kind: "STALE_ABORT"; errorMessage: string }
+      | {
+          kind: "UPLOAD";
+          resolvedSummaryHtml: string;
+          resolvedSummaryHash: string;
+          summaryRecForPin: ReturnType<typeof session14ClassSummaryRepo.findOne>;
+          pinnedSummaryVersion: number | undefined;
+          summaryCasOpts: {
+            expectedContentHash: string;
+            expectedDraftVersion?: number;
+          };
+        };
+
+    let summaryPlan: SummaryUploadPlan = { kind: "NONE" };
+    if (shouldUploadClassSummary) {
+      const initialSummaryRec = session14ClassSummaryRepo.findOne(normalizedClassId);
+      let resolvedSummaryHtml = explicitSummaryHtml;
+      let summaryRecForPin = initialSummaryRec;
+      if (!resolvedSummaryHtml) {
+        const effective = getEffectiveClassSession14Summary(normalizedClassId);
+        if (
+          options.uploadClassSummary === true ||
+          effective.classSummary.status !== "VERIFIED"
+        ) {
+          resolvedSummaryHtml = String(effective.classSummary.summaryHtml || "").trim();
+          summaryRecForPin = session14ClassSummaryRepo.findOne(normalizedClassId);
+        }
+      }
+
+      if (!resolvedSummaryHtml) {
+        summaryPlan = { kind: "SKIPPED" };
+        summary.classSummaryVerified = false;
+        summary.classSummaryStatus = "SKIPPED";
+      } else {
+        const resolvedSummaryHash = calculateSha256(resolvedSummaryHtml);
+        const resolvedPlainNorm = normalizePlainText(
+          stripHtmlTagsToPlainText(resolvedSummaryHtml)
+        );
+        let staleStartReason = "";
+
+        if (summaryRecForPin) {
+          const liveHtml = String(summaryRecForPin.summaryHtml || "").trim();
+          const liveHash = liveHtml ? calculateSha256(liveHtml) : "";
+          const storedHash = String(summaryRecForPin.contentHash || "").trim();
+          const livePlainNorm = normalizePlainText(
+            stripHtmlTagsToPlainText(liveHtml || String(summaryRecForPin.bodyText || ""))
+          );
+          if (
+            (liveHash && liveHash !== resolvedSummaryHash) ||
+            (storedHash && storedHash !== resolvedSummaryHash) ||
+            (livePlainNorm && resolvedPlainNorm && livePlainNorm !== resolvedPlainNorm)
+          ) {
+            staleStartReason =
+              "[Integrity Guard] Tổng kết lớp Buổi 14 đã bị thay đổi sang phiên bản mới hơn trước khi đẩy (Playwright). Đã dừng gửi để bảo vệ bản mới.";
+          }
+        }
+
+        if (staleStartReason) {
+          summaryPlan = { kind: "STALE_ABORT", errorMessage: staleStartReason };
+          summary.classSummaryVerified = false;
+          summary.classSummaryStatus = "FAILED";
+          summary.classSummaryError = staleStartReason;
+          jobLogRepo.add({
+            jobId,
+            jobType: "UPLOAD_SESSION14_EVAL",
+            classId: normalizedClassId,
+            sessionId: `${normalizedClassId}_SESS_14_EVAL`,
+            level: "WARN",
+            message: staleStartReason,
+          });
+        } else {
+          const pinnedSummaryVersion = summaryRecForPin?.draftVersion;
+          summaryPlan = {
+            kind: "UPLOAD",
+            resolvedSummaryHtml,
+            resolvedSummaryHash,
+            summaryRecForPin,
+            pinnedSummaryVersion,
+            summaryCasOpts: {
+              expectedContentHash: resolvedSummaryHash,
+              ...(pinnedSummaryVersion !== undefined
+                ? { expectedDraftVersion: pinnedSummaryVersion }
+                : {}),
+            },
+          };
+        }
+      }
+    }
+
+    if (targetRows.length === 0 && summaryPlan.kind !== "UPLOAD") {
       return summary;
     }
 
@@ -615,59 +955,115 @@ export class Session14EvalUploader {
     }
 
     // Step A: Upload & Verify Slot 14 Top Class Summary (`Summary` card on #tab-10, keeping checkbox id="13" unchecked)
-    if (shouldUploadClassSummary) {
-      let resolvedSummaryHtml = explicitSummaryHtml;
-      if (!resolvedSummaryHtml) {
-        const effective = getEffectiveClassSession14Summary(normalizedClassId);
-        if (
-          options.uploadClassSummary === true ||
-          effective.classSummary.status !== "VERIFIED"
-        ) {
-          resolvedSummaryHtml = String(effective.classSummary.summaryHtml || "").trim();
-        }
-      }
+    if (summaryPlan.kind === "UPLOAD") {
+      const {
+        resolvedSummaryHtml,
+        resolvedSummaryHash,
+        summaryRecForPin,
+        pinnedSummaryVersion,
+        summaryCasOpts,
+      } = summaryPlan;
 
-      if (!resolvedSummaryHtml) {
-        summary.classSummaryVerified = false;
-        summary.classSummaryStatus = "SKIPPED";
-      } else {
+      const assertSummaryStillPinned = (): void => {
+        const liveSum = session14ClassSummaryRepo.findOne(normalizedClassId);
+        if (summaryRecForPin) {
+          if (!liveSum) {
+            throw new Error(
+              `[Integrity Guard] Bản nháp Tổng kết lớp Buổi 14 của lớp '${normalizedClassId}' không còn tồn tại trước khi ghi LMS (Playwright).`
+            );
+          }
+          const liveHtml = String(liveSum.summaryHtml || "").trim();
+          const liveHash = liveHtml ? calculateSha256(liveHtml) : "";
+          const storedHash = String(liveSum.contentHash || "").trim();
+          if (
+            liveHash !== resolvedSummaryHash ||
+            (storedHash && storedHash !== resolvedSummaryHash) ||
+            (pinnedSummaryVersion !== undefined &&
+              Number(liveSum.draftVersion ?? 1) !== Number(pinnedSummaryVersion))
+          ) {
+            throw new Error(
+              `[Integrity Guard] Tổng kết lớp Buổi 14 đã bị thay đổi sang phiên bản mới hơn (v${
+                liveSum.draftVersion ?? 1
+              }) trước khi đẩy (Playwright). Đã dừng gửi để bảo vệ bản mới.`
+            );
+          }
+        } else if (liveSum) {
+          const liveHtml = String(liveSum.summaryHtml || "").trim();
+          const liveHash = liveHtml ? calculateSha256(liveHtml) : "";
+          if (liveHash && liveHash !== resolvedSummaryHash) {
+            throw new Error(
+              `[Integrity Guard] Tổng kết lớp Buổi 14 vừa có bản nháp mới khác nội dung trước khi ghi LMS (Playwright). Đã dừng gửi để bảo vệ bản mới.`
+            );
+          }
+        }
+      };
+
+      try {
+        assertSummaryStillPinned();
+        await this.uploadAndVerifySlot14ClassSummary({
+          page,
+          interceptor,
+          classId: normalizedClassId,
+          summaryHtml: resolvedSummaryHtml,
+          skipNavigation: Boolean(options.skipNavigation),
+          isLiveLms,
+          assertStillPinned: assertSummaryStillPinned,
+        });
+        session14ClassSummaryRepo.markVerified(
+          normalizedClassId,
+          resolvedSummaryHtml,
+          summaryCasOpts
+        );
+        summary.classSummaryVerified = true;
+        summary.classSummaryStatus = "VERIFIED";
+
+        jobLogRepo.add({
+          jobId,
+          jobType: "UPLOAD_SESSION14_EVAL",
+          classId: normalizedClassId,
+          sessionId: `${normalizedClassId}_SESS_14_EVAL`,
+          level: "SUCCESS",
+          message: `Đã điền & xác minh (Read-after-Write) ô Summary đầu trang Buổi 14 lớp ${normalizedClassId} (checkbox #14 giữ không tích).`,
+        });
+      } catch (sumErr) {
+        const rawErrMsg = sumErr instanceof Error ? sumErr.message : String(sumErr);
+        const liveAfterErr = session14ClassSummaryRepo.findOne(normalizedClassId);
+        const liveAfterHtml = String(liveAfterErr?.summaryHtml || "").trim();
+        const liveAfterHash = liveAfterHtml ? calculateSha256(liveAfterHtml) : "";
+        const concurrentDriftDetected = Boolean(
+          liveAfterErr &&
+            ((pinnedSummaryVersion !== undefined &&
+              Number(liveAfterErr.draftVersion ?? 1) !== Number(pinnedSummaryVersion)) ||
+              (liveAfterHash && liveAfterHash !== resolvedSummaryHash))
+        );
+        const sumErrMsg = concurrentDriftDetected
+          ? `[Reconciliation Required] Tổng kết lớp Buổi 14 đã chuyển sang phiên bản mới hơn (v${
+              liveAfterErr?.draftVersion ?? "?"
+            }) trong lúc đang đẩy lên LMS (Playwright). Đã bảo toàn bản mới trong máy — vui lòng đối chiếu lại nội dung trên LMS với bản mới nhất trước khi lưu lại. (${rawErrMsg})`
+          : rawErrMsg;
+
         try {
-          await this.uploadAndVerifySlot14ClassSummary({
-            page,
-            interceptor,
-            classId: normalizedClassId,
-            summaryHtml: resolvedSummaryHtml,
-            skipNavigation: Boolean(options.skipNavigation),
-            isLiveLms,
-          });
-          session14ClassSummaryRepo.markVerified(normalizedClassId, resolvedSummaryHtml);
-          summary.classSummaryVerified = true;
-          summary.classSummaryStatus = "VERIFIED";
-
-          jobLogRepo.add({
-            jobId,
-            jobType: "UPLOAD_SESSION14_EVAL",
-            classId: normalizedClassId,
-            sessionId: `${normalizedClassId}_SESS_14_EVAL`,
-            level: "SUCCESS",
-            message: `Đã điền & xác minh (Read-after-Write) ô Summary đầu trang Buổi 14 lớp ${normalizedClassId} (checkbox #14 giữ không tích).`,
-          });
-        } catch (sumErr) {
-          const sumErrMsg = sumErr instanceof Error ? sumErr.message : String(sumErr);
-          session14ClassSummaryRepo.markFailed(normalizedClassId, sumErrMsg);
-          summary.classSummaryVerified = false;
-          summary.classSummaryStatus = "FAILED";
-          summary.classSummaryError = sumErrMsg;
-
-          jobLogRepo.add({
-            jobId,
-            jobType: "UPLOAD_SESSION14_EVAL",
-            classId: normalizedClassId,
-            sessionId: `${normalizedClassId}_SESS_14_EVAL`,
-            level: "ERROR",
-            message: `Lỗi lưu ô Summary đầu trang Buổi 14 lớp ${normalizedClassId}: ${sumErrMsg}`,
-          });
+          session14ClassSummaryRepo.markFailed(
+            normalizedClassId,
+            sumErrMsg,
+            summaryCasOpts
+          );
+        } catch {
+          // CAS mismatch on markFailed -> preserve newer DB row untouched
         }
+
+        summary.classSummaryVerified = false;
+        summary.classSummaryStatus = "FAILED";
+        summary.classSummaryError = sumErrMsg;
+
+        jobLogRepo.add({
+          jobId,
+          jobType: "UPLOAD_SESSION14_EVAL",
+          classId: normalizedClassId,
+          sessionId: `${normalizedClassId}_SESS_14_EVAL`,
+          level: "ERROR",
+          message: `Lỗi lưu ô Summary đầu trang Buổi 14 lớp ${normalizedClassId}: ${sumErrMsg}`,
+        });
       }
     }
 
@@ -803,8 +1199,24 @@ export class Session14EvalUploader {
     summaryHtml: string;
     skipNavigation: boolean;
     isLiveLms: boolean;
+    assertStillPinned?: () => void;
   }): Promise<void> {
-    const { page, interceptor, classId, summaryHtml, skipNavigation, isLiveLms } = params;
+    const {
+      page,
+      interceptor,
+      classId,
+      summaryHtml,
+      skipNavigation,
+      isLiveLms,
+      assertStillPinned,
+    } = params;
+
+    const expectedPlain = normalizePlainText(stripHtmlTagsToPlainText(summaryHtml));
+    if (!expectedPlain) {
+      throw new Error(
+        `Nội dung ô Summary Buổi 14 lớp ${classId} trống sau khi chuẩn hóa.`
+      );
+    }
 
     if (!skipNavigation) {
       await LmsHelpers.ensureCleanDialogAndToast(page, interceptor);
@@ -884,7 +1296,22 @@ export class Session14EvalUploader {
     }
     await inlineEditor.waitFor({ state: "visible", timeout: 5000 });
 
-    const isSummarySaveMutation = (res: any): boolean => {
+    // [L05] Re-check DB pin before modifying the editor
+    assertStillPinned?.();
+
+    // [L06] Clear editor FIRST so any empty/clear autosave triggered by Backspace
+    // cannot satisfy our waitForResponse listener.
+    await inlineEditor.click({ force: true });
+    await page.waitForTimeout(isLiveLms ? 200 : 40);
+    await page.keyboard.press("Control+A").catch(() => {});
+    await page.keyboard.press("Backspace").catch(() => {});
+    await page.waitForTimeout(isLiveLms ? 180 : 30);
+
+    // [L05] Re-check DB pin right before inserting final summary HTML
+    assertStillPinned?.();
+
+    let matchedRequestMeta: { slotId?: string; slotIndex?: number } = {};
+    const isMatchingSummarySaveMutation = (res: any): boolean => {
       try {
         const url = String(res.url() || "").toLowerCase();
         if (!url.includes("graphql") && !url.includes("lms-api.mindx.edu.vn")) return false;
@@ -893,12 +1320,12 @@ export class Session14EvalUploader {
         if (!postData) return false;
         const parsed = JSON.parse(postData);
         const candidates = Array.isArray(parsed) ? parsed : [parsed];
-        return candidates.some((item) => {
-          if (!item || typeof item !== "object") return false;
+        for (const item of candidates) {
+          if (!isPlainRecord(item)) continue;
           const opName = String(item.operationName || "").trim();
           const queryStr = String(item.query || "").trim();
-          if (opName && /^(get|list|fetch|find|load|query)/i.test(opName)) return false;
-          if (/studentwork|studentEvaluation|updateStudentEvaluation/i.test(opName)) return false;
+          if (opName && /^(get|list|fetch|find|load|query)/i.test(opName)) continue;
+          if (/studentwork|studentEvaluation|updateStudentEvaluation/i.test(opName)) continue;
           const isSlotMutation =
             /^(UpdateSlotComment|CreateSlotComment|SaveSlotComment|UpdateSlotSummary|SaveSlotSummary)$/i.test(
               opName
@@ -907,8 +1334,18 @@ export class Session14EvalUploader {
               /(UpdateSlotComment|CreateSlotComment|SaveSlotComment|UpdateSlotSummary|slotComment|summary)/i.test(
                 queryStr
               ));
-          return isSlotMutation;
-        });
+          if (!isSlotMutation) continue;
+          const extracted = extractRequestedSummaryAndSlotId(item);
+          if (typeof extracted.summary !== "string") continue;
+          const reqPlain = normalizePlainText(stripHtmlTagsToPlainText(extracted.summary));
+          if (reqPlain !== expectedPlain) continue;
+          matchedRequestMeta = {
+            slotId: extracted.slotId,
+            slotIndex: extracted.slotIndex,
+          };
+          return true;
+        }
+        return false;
       } catch {
         return false;
       }
@@ -917,16 +1354,10 @@ export class Session14EvalUploader {
     const gqlSavePromise = skipNavigation
       ? Promise.resolve(null)
       : page
-          .waitForResponse((res) => isSummarySaveMutation(res), {
+          .waitForResponse((res) => isMatchingSummarySaveMutation(res), {
             timeout: isLiveLms ? 18000 : 8000,
           })
           .catch(() => null);
-
-    await inlineEditor.click({ force: true });
-    await page.waitForTimeout(isLiveLms ? 200 : 40);
-    await page.keyboard.press("Control+A").catch(() => {});
-    await page.keyboard.press("Backspace").catch(() => {});
-    await page.waitForTimeout(isLiveLms ? 150 : 30);
 
     await inlineEditor.evaluate((ed: HTMLElement, html: string) => {
       ed.focus();
@@ -955,7 +1386,7 @@ export class Session14EvalUploader {
     if (!skipNavigation) {
       if (!saveRes) {
         throw new Error(
-          `Không bắt được phản hồi mạng GraphQL UpdateSlotComment (HTTP 200) khi lưu ô Summary Buổi 14 lớp ${classId}.`
+          `Không bắt được phản hồi mạng GraphQL UpdateSlotComment khớp nội dung Summary (HTTP 200) khi lưu ô Summary Buổi 14 lớp ${classId}.`
         );
       }
       const status = saveRes.status();
@@ -965,13 +1396,13 @@ export class Session14EvalUploader {
         );
       }
       const resJson = await saveRes.json().catch(() => null);
-      if (Array.isArray(resJson?.errors) && resJson.errors.length > 0) {
-        throw new Error(
-          `GraphQL trả về lỗi khi lưu ô Summary Buổi 14: ${
-            resJson.errors[0]?.message || "GraphQL Error"
-          }`
-        );
-      }
+      validateSlot14ClassSummaryMutationResponse({
+        resJson,
+        expectedPlain,
+        expectedSlotId: matchedRequestMeta.slotId,
+        expectedSlotIndex: matchedRequestMeta.slotIndex,
+        classId,
+      });
     }
 
     await page.waitForTimeout(isLiveLms ? 600 : 60);
@@ -992,17 +1423,21 @@ export class Session14EvalUploader {
       }
     }
 
-    const readBackRaw = await sectionCard
+    const readBack = await sectionCard
       .evaluate((el: HTMLElement) => {
         const q = el.querySelector(".ql-editor") as HTMLElement | null;
-        if (q) return q.innerText || q.textContent || "";
-        return el.innerText || el.textContent || "";
+        if (q) {
+          return { hasQuill: true, text: q.innerText || q.textContent || "" };
+        }
+        return { hasQuill: false, text: el.innerText || el.textContent || "" };
       })
-      .catch(() => "");
+      .catch(() => ({ hasQuill: false, text: "" }));
 
-    const expectedPlain = normalizePlainText(stripHtmlTagsToPlainText(summaryHtml));
-    const actualPlain = normalizePlainText(readBackRaw);
-    if (!expectedPlain || !actualPlain.includes(expectedPlain)) {
+    const actualPlain = normalizePlainText(readBack.text);
+    const domMatches = readBack.hasQuill
+      ? actualPlain === expectedPlain
+      : actualPlain.includes(expectedPlain);
+    if (!expectedPlain || !domMatches) {
       throw new Error(
         `Đối chiếu Read-after-Write ô Summary Buổi 14 thất bại: Nội dung đọc lại trên DOM không khớp 100% với bản Summary đã lưu.`
       );

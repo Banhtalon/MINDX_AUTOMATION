@@ -2635,6 +2635,9 @@ async function main() {
               classesById: {
                 id: ptaLmsId,
                 name: codingId,
+                students: [
+                  { activeInClass: true, student: { id: "ST_01", fullName: "Nguyễn Thành Phong" } },
+                ],
                 slots: [
                   { index: 0, studentAttendance: [] },
                   { index: 1, studentAttendance: [] },
@@ -2701,7 +2704,15 @@ async function main() {
         return pwPage;
       };
       authService.ensureAuthenticated = async () => {};
-      LmsHelpers.openClassDrawer = async () => {};
+      LmsHelpers.openClassDrawer = async (p: any) => {
+        await p.evaluate(async (cid: string) => {
+          await fetch("https://lms-api.mindx.edu.vn/graphql", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ operationName: "GetClassById", variables: { id: cid } }),
+          });
+        }, ptaLmsId);
+      };
       LmsHelpers.switchDrawerTab = async () => {};
 
       mockState.failAllRequests = true;
