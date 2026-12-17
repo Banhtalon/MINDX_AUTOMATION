@@ -727,11 +727,13 @@ const LEGACY_VERBATIM_QUICK_TAG_HEADING_RE =
   /^(?:[^\p{L}\p{N}]+\s*)?(?:thao\s*tác\s*\/\s*cú\s*pháp\s+còn\s+chậm|tiếp\s+thu\s+chậm|lắp\s+ráp\s+cần\s+hỗ\s+trợ|lập\s+trình\s+cần\s+hỗ\s+trợ|cần\s+nhắc\s+tập\s+trung|lắp\s+ráp\s+còn\s+chậm\s*\/\s*nhầm\s+chốt|lập\s+trình\s*\/\s*đấu\s+mạch\s+còn\s+lúng\s+túng|cần\s+kèm\s+thêm)(?:\s*(?:[:–—-]|$|\.)|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập)/iu;
 
 const LEGACY_VERBATIM_DISTRACTION_TAG_HEADING_RE =
-  /^(?:[^\p{L}\p{N}]+\s*)?mất\s+tập\s+trung(?:\s*[:–—-]|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập)/iu;
+  /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*mất\s+tập\s+trung(?:\s*(?:[:–—-]|$|\.)|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập)|mất\s+tập\s+trung(?:\s*[.:–—-]?\s*$|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập|\s*[:–—-]\s*(?:con\s+)?đôi\s+lúc(?:\s+con)?\s+còn\s+phân\s+tâm\b))/iu;
 
 /**
  * Returns true ONLY when a `+ ` line in a legacy draft is an uncounted verbatim constructive Quick Tag
- * heading (e.g. `+ **Thao tác / Cú pháp còn chậm**: ...`), NEVER a real classroom violation or counted `(X lần)` issue.
+ * heading (e.g. `+ **Thao tác / Cú pháp còn chậm**: ...`, emoji-prefixed `+ **👀 Mất tập trung**: ...`,
+ * or exact legacy auto-injected/hint distraction tag phrases), NEVER a counted `(X lần)` violation or a
+ * custom uncounted teacher note like `+ **Mất tập trung**: hay quay ngang nhìn bạn trong giờ`.
  */
 export function isLegacyVerbatimQuickTagPlusLine(line: ExtractedPlusIssueLine): boolean {
   if (!line || line.count !== null) return false;

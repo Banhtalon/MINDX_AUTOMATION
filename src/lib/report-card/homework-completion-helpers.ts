@@ -60,6 +60,7 @@ export interface EvaluateZaloHomeworkCellOptions {
 export interface EvaluateZaloHomeworkCellResult {
   status: ZaloHomeworkCellStatus;
   reason: string;
+  needsReviewReason?: string;
   practiceDone: boolean;
   quizDone: boolean;
   missingQuiz?: boolean;
@@ -403,12 +404,23 @@ export function evaluateZaloHomeworkCellStatus(
     const redoTaskIndices = Array.from(redoSet).sort((a, b) => a - b);
     const unsubmittedTaskIndices = Array.from(unsubmittedSet).sort((a, b) => a - b);
     const needsReviewTaskIndices = Array.from(needsReviewSet).sort((a, b) => a - b);
+    const secondaryNeedsReviewReason =
+      needsReviewTaskIndices.length > 0
+        ? hasInProgressUnverified
+          ? "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED"
+          : hasUnverifiedNotSubmitted
+            ? "PRACTICE_TASK_UNVERIFIED_NOT_SUBMITTED"
+            : missingExpectedTaskIndices.length > 0
+              ? "MISSING_EXPECTED_PRACTICE_TASKS"
+              : "MIXED_TASK_NEEDS_REVIEW"
+        : undefined;
 
     // Order-invariant priority: REDO > IN_PROGRESS_UNVERIFIED / UNVERIFIED_NOT_SUBMITTED > EXPLICIT_NOT_SUBMITTED > MISSING_EXPECTED_PRACTICE_TASKS > Quiz check > DONE
     if (hasRedo) {
       return {
         status: "REDO_REQUESTED",
         reason: "PRACTICE_TASK_REDO_REQUESTED",
+        ...(secondaryNeedsReviewReason ? { needsReviewReason: secondaryNeedsReviewReason } : {}),
         practiceDone: false,
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
@@ -452,6 +464,7 @@ export function evaluateZaloHomeworkCellStatus(
           doneCount === 0
             ? "EXPLICIT_NOT_SUBMITTED"
             : "PARTIAL_PRACTICE_TASK_NOT_SUBMITTED",
+        ...(secondaryNeedsReviewReason ? { needsReviewReason: secondaryNeedsReviewReason } : {}),
         practiceDone: false,
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
@@ -510,7 +523,7 @@ export function evaluateZaloHomeworkCellStatus(
       practiceDone: false,
       quizDone,
       ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
-      ...(expectedTaskIndices.length > 0 ? { redoTaskIndices: expectedTaskIndices } : {}),
+      ...(expectedTaskIndices.length === 1 ? { redoTaskIndices: expectedTaskIndices } : {}),
     };
   }
 

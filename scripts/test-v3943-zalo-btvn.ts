@@ -1025,7 +1025,398 @@ async function main() {
     assert.equal(/trắc nghiệm|quiz/i.test(gqlLookup.part2Text), false);
 
     console.log("  -> [PASS] Suite 3: Full E2E BTVN lookup + mixed cells + Z-name + GQL pipeline.");
-    console.log("\n✅ TOÀN BỘ KIỂM THỬ v3.9.43 (ITEM 3 + ITEM 4) ĐẠT 100%!");
+
+    // =========================================================================
+    // SUITE 4 — ROUND 1 REGRESSION PROBES (B1, B2, B3, B4, B5, B9)
+    // =========================================================================
+    console.log("\n[4] Kiểm tra hồi quy Round 1 Probes (B1, B2, B3, B4, B5, B9)...");
+
+    // Probe B9: Cell-level REDO_REQUESTED with `practiceTasks.length === 0` & multi-task expected [1, 2]
+    // MUST NOT fabricate `redoTaskIndices: [1, 2]` (e.g. `gradedCountText: "1/2"` has 1 already graded!).
+    const b9MultiTaskRedo = evaluateZaloHomeworkCellStatus(
+      {
+        status: "REDO_REQUESTED",
+        observationKind: "EXPLICIT_STATUS",
+        gradedCountText: "1/2",
+        rawText: "Yêu cầu làm lại",
+      },
+      { expectedPracticeTasks: 2, expectedPracticeTaskIndices: [1, 2] }
+    );
+    assert.equal(b9MultiTaskRedo.status, "REDO_REQUESTED");
+    assert.equal(
+      b9MultiTaskRedo.redoTaskIndices,
+      undefined,
+      "[Probe B9] Cell-level REDO không có practiceTasks trên cột 2 bài TUYỆT ĐỐI không được chế redoTaskIndices=[1, 2]"
+    );
+    assert.equal(
+      formatBtvnStudentWithTasks("Hoàng Long", b9MultiTaskRedo.redoTaskIndices),
+      "Hoàng Long"
+    );
+
+    // Contrast: single-task column (`expectedPracticeTaskIndices: [1]`) CAN cleanly keep `[1]`
+    const b9SingleTaskRedo = evaluateZaloHomeworkCellStatus(
+      {
+        status: "REDO_REQUESTED",
+        observationKind: "EXPLICIT_STATUS",
+        rawText: "Yêu cầu làm lại",
+      },
+      { expectedPracticeTasks: 1, expectedPracticeTaskIndices: [1] }
+    );
+    assert.equal(b9SingleTaskRedo.status, "REDO_REQUESTED");
+    assert.deepEqual(b9SingleTaskRedo.redoTaskIndices, [1]);
+
+    // Helper for seeding single/multi-student probe classes cleanly
+    const seedProbeClass = (
+      probeClassId: string,
+      students: Array<{ studentId: string; fullName: string; isActive?: number }>,
+      rows: unknown[]
+    ) => {
+      for (const s of students) {
+        studentRepo.upsert({
+          studentId: s.studentId,
+          classId: probeClassId,
+          fullName: s.fullName,
+          isActive: s.isActive ?? 1,
+        });
+      }
+      getDb()
+        .prepare(
+          `INSERT INTO score_matrix_cache (classId, matrixJson, updatedAt)
+           VALUES (?, ?, datetime('now', 'localtime'))
+           ON CONFLICT(classId) DO UPDATE SET matrixJson = excluded.matrixJson, updatedAt = datetime('now', 'localtime')`
+        )
+        .run(
+          probeClassId,
+          JSON.stringify({
+            success: true,
+            columns: [
+              {
+                colIndex: 0,
+                columnId: "HW1",
+                title: "Homework 1",
+                sessionNumber: 1,
+                lessonType: "REVIEW_AND_PRACTICE",
+              },
+            ],
+            rows,
+            scrapedAt: "2026-12-17T08:00:00Z",
+          })
+        );
+    };
+
+    // Probe B1: Mixed cell T1=REDO + T2=IN_PROGRESS (unverified) — order-invariant!
+    const b1EvalFwd = evaluateZaloHomeworkCellStatus(
+      {
+        status: "REDO_REQUESTED",
+        observationKind: "EXPLICIT_STATUS",
+        practiceTasks: [
+          { taskIndex: 1, category: "PRACTICE_TASK1", status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+          { taskIndex: 2, category: "PRACTICE_TASK2", status: "NOT_SUBMITTED", rawLmsStatus: "IN_PROGRESS" },
+        ],
+      },
+      { expectedPracticeTasks: 2, expectedPracticeTaskIndices: [1, 2] }
+    );
+    const b1EvalRev = evaluateZaloHomeworkCellStatus(
+      {
+        status: "REDO_REQUESTED",
+        observationKind: "EXPLICIT_STATUS",
+        practiceTasks: [
+          { taskIndex: 2, category: "PRACTICE_TASK2", status: "NOT_SUBMITTED", rawLmsStatus: "IN_PROGRESS" },
+          { taskIndex: 1, category: "PRACTICE_TASK1", status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+        ],
+      },
+      { expectedPracticeTasks: 2, expectedPracticeTaskIndices: [1, 2] }
+    );
+    for (const ev of [b1EvalFwd, b1EvalRev]) {
+      assert.equal(ev.status, "REDO_REQUESTED");
+      assert.deepEqual(ev.redoTaskIndices, [1]);
+      assert.deepEqual(ev.needsReviewTaskIndices, [2]);
+      assert.equal(ev.needsReviewReason, "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED");
+    }
+
+    const b1Cls = "VT-C4K-JSA_PROBE_B1";
+    seedProbeClass(
+      b1Cls,
+      [{ studentId: "B1_S1", fullName: "Trần Hoàng Long" }],
+      [
+        {
+          studentId: "B1_S1",
+          fullName: "Trần Hoàng Long",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "REDO_REQUESTED",
+              observationKind: "EXPLICIT_STATUS",
+              expectedPracticeTaskCount: 2,
+              practiceTasks: [
+                { taskIndex: 1, status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+                { taskIndex: 2, status: "NOT_SUBMITTED", rawLmsStatus: "IN_PROGRESS" },
+              ],
+            },
+          },
+        },
+      ]
+    );
+    const b1Res = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b1Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    assert.equal(b1Res.status, "NEEDS_REVIEW", "[Probe B1] Mixed REDO + IN_PROGRESS phải trả NEEDS_REVIEW");
+    assert.equal(b1Res.needsTeacherConfirm, true, "[Probe B1] needsTeacherConfirm phải là true");
+    assert.deepEqual(b1Res.redoDisplayNames, ["Hoàng Long (bài 1)"]);
+    assert.equal(b1Res.needsReviewStudents.length, 1);
+    assert.equal(b1Res.needsReviewStudents[0].studentId, "B1_S1");
+    assert.equal(b1Res.needsReviewStudents[0].reason, "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED");
+    assert.deepEqual(b1Res.needsReviewStudents[0].taskIndices, [2]);
+    assert.equal(b1Res.part2Text.includes("bài 2"), false, "[Probe B1] Không được đẩy bài 2 chưa xác minh ra Zalo");
+
+    // Probe B2: Mixed cell T1=REDO + T2 missing from practiceTasks when class expects [1, 2]
+    const b2Cls = "VT-C4K-JSA_PROBE_B2";
+    seedProbeClass(
+      b2Cls,
+      [
+        { studentId: "B2_S1", fullName: "Trần Hoàng Long" },
+        { studentId: "B2_S2", fullName: "Vũ Bảo Châu" },
+      ],
+      [
+        {
+          studentId: "B2_S1",
+          fullName: "Trần Hoàng Long",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "REDO_REQUESTED",
+              observationKind: "EXPLICIT_STATUS",
+              practiceTasks: [
+                { taskIndex: 1, status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+              ],
+            },
+          },
+        },
+        {
+          studentId: "B2_S2",
+          fullName: "Vũ Bảo Châu",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
+              expectedPracticeTaskCount: 2,
+              practiceTasks: [
+                { taskIndex: 1, status: "GRADED", rawLmsStatus: "MARKED", score: 100 },
+                { taskIndex: 2, status: "GRADED", rawLmsStatus: "MARKED", score: 100 },
+              ],
+            },
+          },
+        },
+      ]
+    );
+    const b2Res = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b2Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    assert.equal(b2Res.status, "NEEDS_REVIEW", "[Probe B2] T1=REDO + thiếu T2 phải trả NEEDS_REVIEW");
+    assert.equal(b2Res.needsTeacherConfirm, true);
+    assert.deepEqual(b2Res.redoDisplayNames, ["Hoàng Long (bài 1)"]);
+    assert.equal(b2Res.needsReviewStudents.length, 1);
+    assert.equal(b2Res.needsReviewStudents[0].studentId, "B2_S1");
+    assert.equal(b2Res.needsReviewStudents[0].reason, "MISSING_EXPECTED_PRACTICE_TASKS");
+    assert.deepEqual(b2Res.needsReviewStudents[0].taskIndices, [2]);
+
+    // Probe B3: Mixed cell T1=EXPLICIT_NOT_SUBMITTED + T2 missing from practiceTasks when class expects [1, 2]
+    const b3Cls = "VT-C4K-JSA_PROBE_B3";
+    seedProbeClass(
+      b3Cls,
+      [
+        { studentId: "B3_S1", fullName: "Trần Hoàng Long" },
+        { studentId: "B3_S2", fullName: "Vũ Bảo Châu" },
+      ],
+      [
+        {
+          studentId: "B3_S1",
+          fullName: "Trần Hoàng Long",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              practiceTasks: [
+                { taskIndex: 1, status: "NOT_SUBMITTED", rawLmsStatus: "NOT_SUBMITTED" },
+              ],
+            },
+          },
+        },
+        {
+          studentId: "B3_S2",
+          fullName: "Vũ Bảo Châu",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
+              expectedPracticeTaskCount: 2,
+              practiceTasks: [
+                { taskIndex: 1, status: "GRADED", rawLmsStatus: "MARKED", score: 100 },
+                { taskIndex: 2, status: "GRADED", rawLmsStatus: "MARKED", score: 100 },
+              ],
+            },
+          },
+        },
+      ]
+    );
+    const b3Res = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b3Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    assert.equal(b3Res.status, "NEEDS_REVIEW", "[Probe B3] T1=EXPLICIT_NOT_SUBMITTED + thiếu T2 phải trả NEEDS_REVIEW");
+    assert.equal(b3Res.needsTeacherConfirm, true);
+    assert.deepEqual(b3Res.unsubmittedDisplayNames, ["Hoàng Long (bài 1)"]);
+    assert.equal(b3Res.needsReviewStudents.length, 1);
+    assert.equal(b3Res.needsReviewStudents[0].studentId, "B3_S1");
+    assert.equal(b3Res.needsReviewStudents[0].reason, "MISSING_EXPECTED_PRACTICE_TASKS");
+    assert.deepEqual(b3Res.needsReviewStudents[0].taskIndices, [2]);
+
+    // Probe B4: Duplicate identical full name with T1=REDO + T2=IN_PROGRESS (and NOT_SUBMITTED + T2 missing)
+    const b4Cls = "VT-C4K-JSA_PROBE_B4";
+    seedProbeClass(
+      b4Cls,
+      [
+        { studentId: "B4_DUP1", fullName: "Trần Quốc Bảo" },
+        { studentId: "B4_DUP2", fullName: "Trần Quốc Bảo" },
+      ],
+      [
+        {
+          studentId: "B4_DUP1",
+          fullName: "Trần Quốc Bảo",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "REDO_REQUESTED",
+              observationKind: "EXPLICIT_STATUS",
+              expectedPracticeTaskCount: 2,
+              practiceTasks: [
+                { taskIndex: 1, status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+                { taskIndex: 2, status: "NOT_SUBMITTED", rawLmsStatus: "IN_PROGRESS" },
+              ],
+            },
+          },
+        },
+        {
+          studentId: "B4_DUP2",
+          fullName: "Trần Quốc Bảo",
+          isActive: true,
+          cells: {
+            HW1: {
+              columnId: "HW1",
+              sessionNumber: 1,
+              status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              practiceTasks: [
+                { taskIndex: 1, status: "NOT_SUBMITTED", rawLmsStatus: "NOT_SUBMITTED" },
+              ],
+            },
+          },
+        },
+      ]
+    );
+    const b4Res = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b4Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    assert.equal(b4Res.status, "NEEDS_REVIEW");
+    assert.equal(b4Res.needsTeacherConfirm, true);
+    assert.deepEqual(b4Res.redoDisplayNames, []);
+    assert.deepEqual(b4Res.unsubmittedDisplayNames, []);
+    const b4Dup1 = b4Res.needsReviewStudents.find((s) => s.studentId === "B4_DUP1");
+    const b4Dup2 = b4Res.needsReviewStudents.find((s) => s.studentId === "B4_DUP2");
+    assert.ok(b4Dup1);
+    assert.equal(b4Dup1.reason, "DUPLICATE_FULL_NAME_IN_CLASS");
+    assert.deepEqual(b4Dup1.taskIndices, [1, 2], "[Probe B4] Trùng họ tên REDO+IN_PROGRESS phải gộp đủ taskIndices [1, 2]");
+    assert.ok(b4Dup2);
+    assert.equal(b4Dup2.reason, "DUPLICATE_FULL_NAME_IN_CLASS");
+    assert.deepEqual(b4Dup2.taskIndices, [1, 2], "[Probe B4] Trùng họ tên NOT_SUBMITTED+missing T2 phải gộp đủ taskIndices [1, 2]");
+
+    // Probe B5: Duplicate score rows for same LMS_S1 — Row 1 (T1=REDO, T2=MARKED) vs Row 2 (T1=REDO, T2=IN_PROGRESS)
+    // Order-invariant (`[Row1, Row2]` and `[Row2, Row1]`) -> DUPLICATE_ROW_CONFLICT!
+    const b5Cls = "VT-C4K-JSA_PROBE_B5";
+    const b5Row1 = {
+      studentId: "LMS_S1",
+      fullName: "Lê Minh Khôi",
+      isActive: true,
+      cells: {
+        HW1: {
+          columnId: "HW1",
+          sessionNumber: 1,
+          status: "REDO_REQUESTED",
+          observationKind: "EXPLICIT_STATUS",
+          expectedPracticeTaskCount: 2,
+          practiceTasks: [
+            { taskIndex: 1, status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+            { taskIndex: 2, status: "GRADED", rawLmsStatus: "MARKED", score: 90 },
+          ],
+        },
+      },
+    };
+    const b5Row2 = {
+      studentId: "LMS_S1",
+      fullName: "Lê Minh Khôi",
+      isActive: true,
+      cells: {
+        HW1: {
+          columnId: "HW1",
+          sessionNumber: 1,
+          status: "REDO_REQUESTED",
+          observationKind: "EXPLICIT_STATUS",
+          expectedPracticeTaskCount: 2,
+          practiceTasks: [
+            { taskIndex: 1, status: "REDO_REQUESTED", rawLmsStatus: "REDO" },
+            { taskIndex: 2, status: "NOT_SUBMITTED", rawLmsStatus: "IN_PROGRESS" },
+          ],
+        },
+      },
+    };
+    seedProbeClass(b5Cls, [{ studentId: "LMS_S1", fullName: "Lê Minh Khôi" }], [b5Row1, b5Row2]);
+    const b5Fwd = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b5Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    seedProbeClass(b5Cls, [{ studentId: "LMS_S1", fullName: "Lê Minh Khôi" }], [b5Row2, b5Row1]);
+    const b5Rev = await lookupPreviousSessionUnsubmittedBtvn({
+      classId: b5Cls,
+      sessionNumber: 2,
+      cacheOnly: true,
+    });
+    for (const [dir, out] of [
+      ["forward", b5Fwd],
+      ["reverse", b5Rev],
+    ] as const) {
+      assert.equal(out.status, "NEEDS_REVIEW", `[Probe B5 ${dir}] Phải trả NEEDS_REVIEW`);
+      assert.equal(out.needsTeacherConfirm, true, `[Probe B5 ${dir}] needsTeacherConfirm phải là true`);
+      assert.equal(out.needsReviewStudents.length, 1);
+      assert.equal(out.needsReviewStudents[0].reason, "DUPLICATE_ROW_CONFLICT", `[Probe B5 ${dir}] Phải bắt DUPLICATE_ROW_CONFLICT`);
+      assert.deepEqual(out.redoDisplayNames, [], `[Probe B5 ${dir}] Dòng trùng xung đột phải bị cách ly khỏi redoDisplayNames`);
+      assert.equal(out.part2Text, "", `[Probe B5 ${dir}] Không xuất Zalo cho dòng trùng xung đột`);
+    }
+
+    console.log("  -> [PASS] Suite 4: Round 1 Regression Probes (B1, B2, B3, B4, B5, B9).");
+    console.log("\n✅ TOÀN BỘ KIỂM THỬ v3.9.43 (ITEM 3 + ITEM 4 + PROBES B1-B5, B9) ĐẠT 100%!");
   } finally {
     try {
       closeDb();

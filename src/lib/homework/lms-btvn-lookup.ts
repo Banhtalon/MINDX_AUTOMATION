@@ -1276,7 +1276,9 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
           (item) =>
             `R:${(item.evalRes.redoTaskIndices || []).join(",")}|U:${(
               item.evalRes.unsubmittedTaskIndices || []
-            ).join(",")}`
+            ).join(",")}|N:${(item.evalRes.needsReviewTaskIndices || []).join(",")}|NR:${
+              item.evalRes.needsReviewReason || ""
+            }`
         )
       );
       if (
@@ -1306,6 +1308,7 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
           new Set([
             ...(evalRes.redoTaskIndices || []),
             ...(evalRes.unsubmittedTaskIndices || []),
+            ...(evalRes.needsReviewTaskIndices || []),
           ])
         ).sort((a, b) => a - b);
         pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText, combinedTasks);
@@ -1323,13 +1326,28 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
             formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.unsubmittedTaskIndices)
           );
         }
+        // Mixed cell with unverified/missing sibling task (e.g. Task 1 = REDO + Task 2 = IN_PROGRESS/missing):
+        // surface Task 2 in `needsReviewStudents` so `status: "NEEDS_REVIEW"` & `needsTeacherConfirm: true`!
+        if (evalRes.needsReviewTaskIndices && evalRes.needsReviewTaskIndices.length > 0) {
+          pushNeedsReview(
+            evalRes.needsReviewReason || "MIXED_TASK_NEEDS_REVIEW",
+            cell?.rawText,
+            evalRes.needsReviewTaskIndices
+          );
+        }
       }
     } else if (evalRes.status === "NOT_SUBMITTED") {
       if (nameMeta.hasDuplicateFullName) {
+        const combinedTasks = Array.from(
+          new Set([
+            ...(evalRes.unsubmittedTaskIndices || []),
+            ...(evalRes.needsReviewTaskIndices || []),
+          ])
+        ).sort((a, b) => a - b);
         pushNeedsReview(
           "DUPLICATE_FULL_NAME_IN_CLASS",
           cell?.rawText,
-          evalRes.unsubmittedTaskIndices
+          combinedTasks
         );
       } else {
         unsubmittedStudentIds.push(stu.studentId);
@@ -1337,6 +1355,15 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
         unsubmittedDisplayNames.push(
           formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.unsubmittedTaskIndices)
         );
+        // Mixed cell with missing/unverified sibling task (e.g. Task 1 = NOT_SUBMITTED + Task 2 missing):
+        // surface Task 2 in `needsReviewStudents` so `status: "NEEDS_REVIEW"` & `needsTeacherConfirm: true`!
+        if (evalRes.needsReviewTaskIndices && evalRes.needsReviewTaskIndices.length > 0) {
+          pushNeedsReview(
+            evalRes.needsReviewReason || "MIXED_TASK_NEEDS_REVIEW",
+            cell?.rawText,
+            evalRes.needsReviewTaskIndices
+          );
+        }
       }
     } else {
       pushNeedsReview(evalRes.reason, cell?.rawText, evalRes.needsReviewTaskIndices);

@@ -839,7 +839,272 @@ async function main() {
     assert.equal(dbAfterQf, dbBeforeQf, "[QT-07] generateQuickFixProposal tuyệt đối không ghi SQLite!");
     console.log("  -> PASS QT-07.");
 
-    console.log("\n✅ TẤT CẢ KIỂM THỬ v3.9.43 AI QUICK TAGS [QT-01..QT-07] ĐỀU PASS 100%!");
+    // =========================================================================
+    // [QT-08 / Probe A3-E2E] Explicit Uncounted Classroom Note `+ Mất tập trung: ...` Lock
+    // =========================================================================
+    console.log("\n[QT-08 / Probe A3-E2E] Kiểm tra khóa chặt ghi chú thực tế '+ Mất tập trung: ...' khi AI Quick Fix...");
+
+    // 1. Narrowed `isLegacyVerbatimQuickTagPlusLine` behavior
+    assert.equal(
+      isLegacyVerbatimQuickTagPlusLine(
+        extractPlusIssueLines("  + **Mất tập trung**: hay quay ngang nhìn bạn trong giờ.")[0]
+      ),
+      false,
+      "[A3-E2E] Ghi chú thực tế '+ **Mất tập trung**: hay quay ngang nhìn bạn trong giờ' KHÔNG được coi là legacy Quick Tag"
+    );
+    assert.equal(
+      isLegacyVerbatimQuickTagPlusLine(
+        extractPlusIssueLines("  + **👀 Mất tập trung**: con cần tập trung hơn.")[0]
+      ),
+      true,
+      "[A3-E2E] Thẻ cũ có emoji '👀 Mất tập trung' vẫn dọn được khi không đếm lần"
+    );
+    assert.equal(
+      isLegacyVerbatimQuickTagPlusLine(
+        extractPlusIssueLines(
+          "  + **Mất tập trung** ảnh hưởng trực tiếp đến tiến độ học tập trên lớp."
+        )[0]
+      ),
+      true,
+      "[A3-E2E] Dòng tự động chèn cũ 'Mất tập trung ảnh hưởng trực tiếp đến tiến độ học tập' vẫn dọn được khi không nằm trong lockedIssues"
+    );
+    assert.equal(
+      isLegacyVerbatimQuickTagPlusLine(
+        extractPlusIssueLines(
+          "  + **Mất tập trung**: con đôi lúc còn phân tâm khi nghe giảng."
+        )[0]
+      ),
+      true,
+      "[A3-E2E] Cụm hint cũ 'Mất tập trung: con đôi lúc còn phân tâm' vẫn dọn được khi không nằm trong lockedIssues"
+    );
+    assert.equal(
+      isLegacyVerbatimQuickTagPlusLine(extractPlusIssueLines("  + **Mất tập trung**.")[0]),
+      true,
+      "[A3-E2E] Nhãn trần 'Mất tập trung.' không có mô tả riêng vẫn dọn được khi không nằm trong lockedIssues"
+    );
+
+    const a3OriginalDraft = [
+      "- **Điểm mạnh của học viên:** Con hiểu tốt nguyên lý mạch Đićn và hoàn thành bài thực hành cơ bản.",
+      "",
+      "- **Điểm cần cải thiện:** Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn:",
+      "  + **Đi học muộn** nên vào lớp trễ nhịp khởi động.",
+      "  + **Mất tập trung**: hay quay ngang nhìn bạn trong giờ.",
+      "",
+      "- **Lời khuyên:** Nhờ ba mẹ nhắc con **đi học đúng giờ** và **tập trung theo dõi bài giảng**.",
+    ].join("\n");
+
+    const a3DroppedDistractionProposal = [
+      "- **Điểm mạnh của học viên:** Con hiểu tốt nguyên lý mạch Điện và hoàn thành bài thực hành cơ bản.",
+      "",
+      "- **Điểm cần cải thiện:** Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn:",
+      "  + **Đi học muộn** nên vào lớp trễ nhịp khởi động.",
+      "",
+      "- **Lời khuyên:** Nhờ ba mẹ nhắc con **đi học đúng giờ** và **tập trung theo dõi bài giảng**.",
+    ].join("\n");
+
+    const a3KeptBothProposal = [
+      "- **Điểm mạnh của học viên:** Con hiểu tốt nguyên lý mạch Điện và hoàn thành bài thực hành cơ bản.",
+      "",
+      "- **Điểm cần cải thiện:** Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn:",
+      "  + **Đi học muộn** nên vào lớp trễ nhịp khởi động.",
+      "  + **Mất tập trung**: hay quay ngang nhìn bạn trong giờ.",
+      "",
+      "- **Lời khuyên:** Nhờ ba mẹ nhắc con **đi học đúng giờ** và **tập trung theo dõi bài giảng**.",
+    ].join("\n");
+
+    // 2. Direct standalone `validateAiQuickFixProposal` (even with `lockedIssues: []`) MUST reject dropping `+ **Mất tập trung**: ...`
+    const a3DirectDropRes = validateAiQuickFixProposal({
+      originalText: a3OriginalDraft,
+      proposedText: a3DroppedDistractionProposal,
+      lockedIssues: [],
+      targetFullName: "Nguyễn Minh Khôi",
+    });
+    assert.equal(
+      a3DirectDropRes.valid,
+      false,
+      "[A3-E2E] validateAiQuickFixProposal độc lập PHẢI từ chối khi làm mất '+ **Mất tập trung**: hay quay ngang...'"
+    );
+    assert.ok(
+      a3DirectDropRes.codes.includes("DROPPED_ISSUE_BULLET"),
+      `[A3-E2E] Mã từ chối phải chứa DROPPED_ISSUE_BULLET (thực tế: ${a3DirectDropRes.codes.join(", ")})`
+    );
+
+    const a3DirectKeepRes = validateAiQuickFixProposal({
+      originalText: a3OriginalDraft,
+      proposedText: a3KeptBothProposal,
+      lockedIssues: [],
+      targetFullName: "Nguyễn Minh Khôi",
+    });
+    assert.equal(
+      a3DirectKeepRes.valid,
+      true,
+      `[A3-E2E] validateAiQuickFixProposal phải chấp nhận khi giữ đủ 2 lỗi (lý do nếu fail: ${a3DirectKeepRes.reasons.join("; ")})`
+    );
+
+    // 3. E2E `CommentGenerator.generateQuickFixProposal` (Probe A3-E2E + union guard on legacy auto-injected line)
+    const a3TeacherNote = "Cần chấn chỉnh:\n+ Đi học muộn\n+ Mất tập trung: hay quay ngang nhìn bạn trong giờ";
+    sessionFeedbackRepo.upsert({
+      classId,
+      sessionId,
+      studentId: "STU_QT1",
+      attendanceStatus: "LATE",
+      quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+      teacherNote: a3TeacherNote,
+      strengths: "ORIG_S",
+      improvements: "ORIG_I",
+      actionPlan: "ORIG_A",
+      finalText: a3OriginalDraft,
+      status: "DRAFT",
+      versionMetaJson: JSON.stringify({ rowVer: 2, fields: {} }),
+    });
+    const dbBeforeA3 = JSON.stringify(sessionFeedbackRepo.findOne(classId, sessionId, "STU_QT1"));
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      strengths:
+                        "Con hiểu tốt nguyên lý mạch Điện và hoàn thành bài thực hành cơ bản.",
+                      improvements:
+                        "Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn:\n  + **Đi học muộn** nên vào lớp trễ nhịp khởi động.",
+                      actionPlan:
+                        "Nhờ ba mẹ nhắc con **đi học đúng giờ** và **tập trung theo dõi bài giảng**.",
+                      formattedFullComment: a3DroppedDistractionProposal,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as any;
+
+    try {
+      const a3E2eDropRes = await CommentGenerator.generateQuickFixProposal({
+        classId,
+        classCode: classId,
+        sessionId,
+        sessionNumber: 4,
+        topic: "Cấu trúc điều kiện switch - case",
+        student: {
+          studentId: "STU_QT1",
+          fullName: "Nguyễn Minh Khôi",
+          isActive: true,
+          attendanceStatus: "LATE",
+          quickTags: ["✅ Tiếp thu tốt"],
+          teacherNote: a3TeacherNote,
+          currentCommentText: a3OriginalDraft,
+          expectedRowVer: 2,
+        },
+        allClassStudentNames: ["Nguyễn Minh Khôi", "Trần Gia Hân"],
+      });
+      assert.equal(a3E2eDropRes.success, false, "[A3-E2E] Quick Fix làm mất '+ **Mất tập trung**' PHẢI thất bại");
+      assert.equal(a3E2eDropRes.rejected, true, "[A3-E2E] Quick Fix làm mất '+ **Mất tập trung**' PHẢI bị từ chối");
+      assert.ok(
+        a3E2eDropRes.rejectedCodes?.includes("DROPPED_ISSUE_BULLET"),
+        `[A3-E2E] Phải trả mã DROPPED_ISSUE_BULLET (thực tế: ${JSON.stringify(a3E2eDropRes.rejectedCodes)})`
+      );
+
+      // Even if the old draft had legacy auto-injected wording alongside `+ **Đi học muộn**`,
+      // unioning `extractedFromNote.recordedIssues` MUST STILL lock `+ Mất tập trung: ...` from `teacherNote`!
+      const a3LegacyWordingDraft = a3OriginalDraft.replace(
+        "  + **Mất tập trung**: hay quay ngang nhìn bạn trong giờ.",
+        "  + **Mất tập trung** ảnh hưởng trực tiếp đến tiến độ học tập trên lớp."
+      );
+      const a3UnionLockRes = await CommentGenerator.generateQuickFixProposal({
+        classId,
+        classCode: classId,
+        sessionId,
+        sessionNumber: 4,
+        topic: "Cấu trúc điều kiện switch - case",
+        student: {
+          studentId: "STU_QT1",
+          fullName: "Nguyễn Minh Khôi",
+          isActive: true,
+          attendanceStatus: "LATE",
+          quickTags: ["✅ Tiếp thu tốt"],
+          teacherNote: a3TeacherNote,
+          currentCommentText: a3LegacyWordingDraft,
+          expectedRowVer: 2,
+        },
+        allClassStudentNames: ["Nguyễn Minh Khôi", "Trần Gia Hân"],
+      });
+      assert.equal(a3UnionLockRes.success, false, "[A3-E2E/Union] Union với teacherNote phải khóa kể cả khi draft dùng mẫu cũ");
+      assert.equal(a3UnionLockRes.rejected, true);
+      assert.ok(a3UnionLockRes.rejectedCodes?.includes("DROPPED_ISSUE_BULLET"));
+    } finally {
+      globalThis.fetch = origFetchBatch;
+    }
+
+    // Valid E2E proposal keeping BOTH issues must succeed!
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      strengths:
+                        "Con hiểu tốt nguyên lý mạch Điện và hoàn thành bài thực hành cơ bản.",
+                      improvements:
+                        "Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn:\n  + **Đi học muộn** nên vào lớp trễ nhịp khởi động.\n  + **Mất tập trung**: hay quay ngang nhìn bạn trong giờ.",
+                      actionPlan:
+                        "Nhờ ba mẹ nhắc con **đi học đúng giờ** và **tập trung theo dõi bài giảng**.",
+                      formattedFullComment: a3KeptBothProposal,
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as any;
+
+    try {
+      const a3E2eKeepRes = await CommentGenerator.generateQuickFixProposal({
+        classId,
+        classCode: classId,
+        sessionId,
+        sessionNumber: 4,
+        topic: "Cấu trúc điều kiện switch - case",
+        student: {
+          studentId: "STU_QT1",
+          fullName: "Nguyễn Minh Khôi",
+          isActive: true,
+          attendanceStatus: "LATE",
+          quickTags: ["✅ Tiếp thu tốt"],
+          teacherNote: a3TeacherNote,
+          currentCommentText: a3OriginalDraft,
+          expectedRowVer: 2,
+        },
+        allClassStudentNames: ["Nguyễn Minh Khôi", "Trần Gia Hân"],
+      });
+      assert.equal(
+        a3E2eKeepRes.success,
+        true,
+        `[A3-E2E] Quick Fix giữ đủ 2 lỗi và sửa Đićn->Điện phải thành công (rejected: ${a3E2eKeepRes.rejectedReason})`
+      );
+      assert.equal(a3E2eKeepRes.rejected, false);
+      assert.ok(a3E2eKeepRes.proposal?.formattedFullComment.includes("Mất tập trung"));
+      assert.ok(a3E2eKeepRes.proposal?.formattedFullComment.includes("Đi học muộn"));
+    } finally {
+      globalThis.fetch = origFetchBatch;
+    }
+
+    const dbAfterA3 = JSON.stringify(sessionFeedbackRepo.findOne(classId, sessionId, "STU_QT1"));
+    assert.equal(dbAfterA3, dbBeforeA3, "[A3-E2E] generateQuickFixProposal tuyệt đối không ghi SQLite!");
+    console.log("  -> PASS QT-08 / Probe A3-E2E.");
+
+    console.log("\n✅ TẤT CẢ KIỂM THỬ v3.9.43 AI QUICK TAGS [QT-01..QT-08 / A3-E2E] ĐỀU PASS 100%!");
   } finally {
     closeDb();
     try {

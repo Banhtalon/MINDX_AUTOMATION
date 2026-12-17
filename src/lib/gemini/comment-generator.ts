@@ -2673,10 +2673,26 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
       attendanceStatus,
       { isRoboticsClass, quickTagCategories: quickFixCategories }
     );
-    const lockedIssues: string[] =
-      realOriginalPlusLines.length > 0
-        ? realOriginalPlusLines.map((l) => l.plainLabel)
-        : extractedFromNote.recordedIssues;
+    const lockedIssues: string[] = [];
+    const seenExactLocked = new Set<string>();
+    for (const line of realOriginalPlusLines) {
+      const label = String(line.plainLabel || "").normalize("NFC").trim();
+      if (!label) continue;
+      const key = label.toLowerCase().replace(/\s+/g, " ");
+      if (!seenExactLocked.has(key)) {
+        seenExactLocked.add(key);
+        lockedIssues.push(label);
+      }
+    }
+    for (const noteIssue of extractedFromNote.recordedIssues) {
+      const label = String(noteIssue || "").normalize("NFC").trim();
+      if (!label) continue;
+      if (!isIssueAlreadyCovered(lockedIssues, label)) {
+        const key = label.toLowerCase().replace(/\s+/g, " ");
+        seenExactLocked.add(key);
+        lockedIssues.push(label);
+      }
+    }
 
     // Scrub ALL PII: target name, EVERY peer name, phone numbers, and emails (Q29)
     const targetAnonId = "STUDENT_01";
