@@ -17,6 +17,8 @@ export interface AuthOptions {
   skipNavigation?: boolean;
   /** Override SPA hydration poll attempts (500ms each). */
   maxPollAttempts?: number;
+  /** Skip the initial pre-login checkAuthStatus() call when caller (e.g. ensureAuthenticated) already checked. */
+  skipPreAuthCheck?: boolean;
 }
 
 export interface AuthStatusResult {
@@ -271,26 +273,92 @@ export function isLoginHostOrPath(rawUrl: string, targetHost: string): boolean {
   return hostname !== normalizedTargetHost;
 }
 
-type SsoLoginErrorCode = "USER_DISABLED" | "MFA_REQUIRED" | "WRONG_CREDENTIALS";
+type SsoLoginErrorCode =
+  | "USER_DISABLED"
+  | "MFA_REQUIRED"
+  | "WRONG_CREDENTIALS"
+  | "CAPTCHA_REQUIRED";
+
+function getAuthDebugScreenshotPath(system: "TEACHING" | "LMS"): string {
+  const filename = `debug_auth_${system}_failed.png`;
+  const overrideDir = process.env.MINDX_DEBUG_SCREENSHOT_DIR?.trim();
+  return overrideDir ? `${overrideDir.replace(/[\\/]+$/, "")}/${filename}` : `data/${filename}`;
+}
+
+function formatRedactedUrlHostPath(rawUrl: string, extraSecrets: string[] = []): string {
+  const { hostname, pathname } = parseUrlParts(rawUrl);
+  const hostPath = hostname
+    ? `${hostname}${pathname || "/"}`
+    : String(rawUrl || "").split("?")[0].split("#")[0];
+  return redactSecrets(hostPath || "<unknown>", extraSecrets);
+}
+
+async function saveAuthFailureScreenshotSafely(
+  page: any,
+  system: "TEACHING" | "LMS"
+): Promise<void> {
+  if (typeof page?.screenshot !== "function") return;
+  try {
+    await page.screenshot({ path: getAuthDebugScreenshotPath(system) });
+  } catch {
+    // ignore debug screenshot errors
+  }
+}
 
 async function detectSsoLoginError(page: {
   url: () => string;
   evaluate: <T>(fn: () => T) => Promise<T>;
+  locator?: (selector: string) => any;
 }): Promise<SsoLoginErrorCode | null> {
   try {
     const currentUrl = String(page.url() || "").toLowerCase();
-    if (!currentUrl.includes("/login") && !currentUrl.includes("base.mindx.edu.vn")) {
+    const isSsoOrLoginPage =
+      currentUrl.includes("/login") ||
+      currentUrl.includes("/signin") ||
+      currentUrl.includes("/auth") ||
+      currentUrl.includes("base.mindx.edu.vn") ||
+      currentUrl.includes("id.mindx.edu.vn") ||
+      currentUrl.includes("auth.") ||
+      currentUrl.includes("sso.");
+    if (!isSsoOrLoginPage) {
       return null;
     }
     const bodyText = await page.evaluate(() => document.body?.innerText || "").catch(() => "");
     if (/USER_DISABLED|userDisabled|bị khóa|vô hiệu hóa/i.test(bodyText)) {
       return "USER_DISABLED";
     }
-    if (/totp-enrollment-required|otpauth:\/\/totp|xác thực 2 lớp/i.test(bodyText)) {
+    if (
+      /totp-enrollment-required|otpauth:\/\/totp|xác thực 2 lớp|two[- ]factor|2fa\b|authenticator\s+code|mã\s+xác\s+thực\s+otp|nhập\s+mã\s+otp/i.test(
+        bodyText
+      )
+    ) {
       return "MFA_REQUIRED";
     }
-    if (/wrongLoginCredentials|INVALID_LOGIN_CREDENTIALS|sai mật khẩu|không chính xác/i.test(bodyText)) {
+    if (
+      /wrongLoginCredentials|INVALID_LOGIN_CREDENTIALS|invalid\s+(?:email|username|password|credentials)|incorrect\s+(?:email|username|password)|sai\s+(?:tài\s+khoản|email|tên\s+đăng\s+nhập|mật\s+khẩu)|không\s+chính\s+xác|tài\s+khoản\s+không\s+tồn\s+tại/i.test(
+        bodyText
+      )
+    ) {
       return "WRONG_CREDENTIALS";
+    }
+    if (
+      /verify\s+you\s+are\s+human|i'?m\s+not\s+a\s+robot|xác\s+minh\s+bạn\s+không\s+phải\s+robot|vui\s+lòng\s+xác\s+nhận\s+captcha|cloudflare\s+turnstile/i.test(
+        bodyText
+      )
+    ) {
+      return "CAPTCHA_REQUIRED";
+    }
+    if (typeof page.locator === "function") {
+      const captchaVisible = await page
+        .locator(
+          'iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com/captcha"], iframe[src*="challenges.cloudflare.com/turnstile"]'
+        )
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (captchaVisible) {
+        return "CAPTCHA_REQUIRED";
+      }
     }
     return null;
   } catch {
@@ -303,7 +371,10 @@ function formatSsoLoginErrorMessage(code: SsoLoginErrorCode, username: string): 
     return `Tài khoản LMS "${username}" đang bị vô hiệu hóa trên MindX SSO (USER_DISABLED). Vui lòng kiểm tra đúng tên miền tài khoản đang hoạt động (@mindx.com.vn / @mindx.edu.vn / @mindx.net.vn) trong .env.local.`;
   }
   if (code === "MFA_REQUIRED") {
-    return `Tài khoản LMS "${username}" yêu cầu xác thực 2 lớp (TOTP MFA), không thể tự động đăng nhập ngầm.`;
+    return `Tài khoản LMS "${username}" yêu cầu xác thực 2 lớp (TOTP MFA), không thể tự động đăng nhập ngầm (MFA_REQUIRED).`;
+  }
+  if (code === "CAPTCHA_REQUIRED") {
+    return `Trang đăng nhập LMS yêu cầu xác minh CAPTCHA cho "${username}", không thể tự động đăng nhập ngầm (CAPTCHA_REQUIRED). Vui lòng mở trình duyệt xác minh thủ công.`;
   }
   return `Sai tài khoản hoặc mật khẩu đăng nhập LMS cho "${username}" (wrongLoginCredentials). Vui lòng kiểm tra lại trong .env.local.`;
 }
@@ -697,15 +768,17 @@ export class AuthService {
     try {
       // If switching LMS role and saved snapshot exists in role cache, try restoring it first
       if (system === "LMS") {
-        const preStatus = await this.checkAuthStatus("LMS", { role });
-        if (preStatus.isAuthenticated) {
-          const snap = await this.captureMindxRoleSnapshot(role, username);
-          writeRoleStateSnapshot(snap);
-          return {
-            success: true,
-            message: `Đã đăng nhập sẵn trên LMS (${role})`,
-            detectedIdentity: preStatus.detectedIdentity,
-          };
+        if (!options?.skipPreAuthCheck) {
+          const preStatus = await this.checkAuthStatus("LMS", { role });
+          if (preStatus.isAuthenticated) {
+            const snap = await this.captureMindxRoleSnapshot(role, username);
+            writeRoleStateSnapshot(snap);
+            return {
+              success: true,
+              message: `Đã đăng nhập sẵn trên LMS (${role})`,
+              detectedIdentity: preStatus.detectedIdentity,
+            };
+          }
         }
 
         const roleState = readRoleStateFile();
@@ -753,7 +826,11 @@ export class AuthService {
         await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
         await page.waitForTimeout(1000);
 
-        const status = await this.checkAuthStatus(system, { role });
+        const status = await this.checkAuthStatus(system, {
+          role,
+          skipNavigation: true,
+          maxPollAttempts: system === "LMS" ? 4 : 6,
+        });
         if (status.isAuthenticated) {
           if (system === "LMS") {
             const snap = await this.captureMindxRoleSnapshot(role, username);
@@ -843,19 +920,19 @@ export class AuthService {
       };
 
       // Catch fast SSO toast errors (e.g. USER_DISABLED disappears after ~3s)
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(1000);
       const fastErr = await checkSsoErrorWithRetry();
       if (fastErr) return fastErr;
 
-      // Wait for SSO navigation / redirect and SPA hydration (up to ~55s worst-case) without aborting in-flight redirects
-      for (let attempt = 0; attempt < 15; attempt++) {
+      // Wait for SSO navigation / redirect and SPA hydration (~32-35s worst-case) without aborting in-flight redirects
+      for (let attempt = 0; attempt < 10; attempt++) {
         ensureQueueNotStopped();
-        await page.waitForTimeout(1800);
-        const allowSingleFallbackGoto = attempt === 10;
+        await page.waitForTimeout(1200);
+        const allowSingleFallbackGoto = attempt === 7;
         const postStatus = await this.checkAuthStatus(system, {
           role,
           skipNavigation: !allowSingleFallbackGoto,
-          maxPollAttempts: 4,
+          maxPollAttempts: 3,
         });
         if (postStatus.isAuthenticated) {
           if (system === "LMS") {
@@ -882,23 +959,36 @@ export class AuthService {
         if (loopErr) return loopErr;
       }
 
+      await saveAuthFailureScreenshotSafely(page, system);
+      const stuckLocation = formatRedactedUrlHostPath(
+        typeof page?.url === "function" ? page.url() : "",
+        [password]
+      );
       return {
         success: false,
-        message: `Đã gửi form đăng nhập ${system} nhưng chưa phát hiện phiên thành công. Vui lòng kiểm tra lại tài khoản.`,
+        message: redactSecrets(
+          `Đã gửi form đăng nhập ${system} nhưng chưa phát hiện phiên thành công (URL: ${stuckLocation}). Vui lòng kiểm tra lại tài khoản.`,
+          [password]
+        ),
       };
     } catch (err) {
-      const errMsg = sanitizeErrorMessage(err);
+      const errMsg = sanitizeErrorMessage(err, [password]);
       if (/QUEUE_STOPPED/i.test(errMsg)) {
         return {
           success: false,
           message: errMsg,
         };
       }
-      await page.screenshot({ path: `data/debug_auth_${system}_failed.png` }).catch(() => {});
+      await saveAuthFailureScreenshotSafely(page, system);
+      const failedLocation = formatRedactedUrlHostPath(
+        typeof page?.url === "function" ? page.url() : "",
+        [password]
+      );
       return {
         success: false,
         message: redactSecrets(
-          `Lỗi đăng nhập ${system} (URL: ${page.url()}): ${errMsg}`
+          `Lỗi đăng nhập ${system} (URL: ${failedLocation}): ${errMsg}`,
+          [password]
         ),
       };
     }
@@ -914,7 +1004,7 @@ export class AuthService {
     const role: LmsAuthRole = options?.role ?? "TEACHER";
     const status = await this.checkAuthStatus(system, { role });
     if (!status.isAuthenticated) {
-      const loginRes = await this.login(system, { role });
+      const loginRes = await this.login(system, { role, skipPreAuthCheck: true });
       if (!loginRes.success) {
         throw new Error(
           redactSecrets(`[Auth Error] Không thể xác thực ${system} (${role}): ${loginRes.message}`)
@@ -1083,7 +1173,7 @@ export class AuthService {
             invalidateRoleStateSnapshot("ADMIN");
             invalidateRoleStateSnapshot("TEACHER");
             await this.clearMindxAuthState().catch(() => {});
-            const reloginRes = await this.login("LMS", { role: "TEACHER" });
+            const reloginRes = await this.login("LMS", { role: "TEACHER", skipPreAuthCheck: true });
             if (!reloginRes.success) {
               throw new Error(reloginRes.message);
             }
@@ -1124,7 +1214,7 @@ export class AuthService {
       if (teacherCreds.username && teacherCreds.password) {
         try {
           ensureQueueNotStopped();
-          const reloginRes = await this.login("LMS", { role: "TEACHER" });
+          const reloginRes = await this.login("LMS", { role: "TEACHER", skipPreAuthCheck: true });
           if (!reloginRes.success) {
             throw new Error(reloginRes.message);
           }

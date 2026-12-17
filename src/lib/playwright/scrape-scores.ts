@@ -26,6 +26,8 @@ import {
 } from "../checkpoint/checkpoint-competency";
 import {
   isLmsApiReadEnabled as _isLmsApiReadEnabledSc,
+  isLmsAuthFailureError as _isLmsAuthFailureErrorSc,
+  isLmsTokenBootstrapRequiredError as _isLmsTokenBootstrapRequiredErrorSc,
   isQueueStoppedError as _isQueueStoppedErrorSc,
   lmsHttpClient as _lmsHttpClientSc,
 } from "../lms/lms-http-client";
@@ -142,6 +144,11 @@ export interface ClassScoreMatrixResult {
   scrapedAt: string;
   error?: string;
 }
+
+export type FastPureApiScrapeResult =
+  | { handled: true; result: ClassScoreMatrixResult; authError?: undefined }
+  | { handled: true; authError: string; result?: ClassScoreMatrixResult }
+  | { handled: false; reason?: string };
 
 export interface ExtractReportCardSnapshotParams {
   classId: string;
@@ -270,6 +277,22 @@ const safeIsQueueStoppedSc =
   typeof _isQueueStoppedErrorSc === "function"
     ? _isQueueStoppedErrorSc
     : (e: unknown) => /QUEUE_STOPPED/i.test(e instanceof Error ? e.message : String(e ?? ""));
+const safeIsLmsTokenBootstrapRequiredSc =
+  typeof _isLmsTokenBootstrapRequiredErrorSc === "function"
+    ? _isLmsTokenBootstrapRequiredErrorSc
+    : (e: unknown) =>
+        (e instanceof Error ? e.message : String(e ?? "")).includes("[Token Bootstrap Required]");
+const safeIsLmsAuthFailureSc =
+  typeof _isLmsAuthFailureErrorSc === "function"
+    ? _isLmsAuthFailureErrorSc
+    : (e: unknown) => {
+        if (!e || safeIsQueueStoppedSc(e) || safeIsLmsTokenBootstrapRequiredSc(e)) {
+          return false;
+        }
+        return /\[Auth Error\]|\[Auth Role Mismatch\]|\[Auth Restore Error\]|USER_DISABLED|MFA_REQUIRED|CAPTCHA_REQUIRED|wrongLoginCredentials|INVALID_LOGIN_CREDENTIALS|Chưa cấu hình tài khoản|Sai tài khoản hoặc mật khẩu|Không thể xác thực LMS|Lỗi đăng nhập LMS|Đã gửi form đăng nhập\s+(?:LMS|TEACHING)\s+nhưng chưa phát hiện phiên thành công|yêu cầu xác thực 2 lớp/i.test(
+          e instanceof Error ? e.message : String(e ?? "")
+        );
+      };
 const safeEnsureQueueNotStoppedSc =
   typeof _ensureQueueNotStoppedSc === "function" ? _ensureQueueNotStoppedSc : () => {};
 const safeRedactSecretsSc =
@@ -386,7 +409,8 @@ function resolveCheckpointLessonStage(lesson: {
 export class ScoreScraper {
   private static async fetchScorePayloadsViaApi(
     classCode: string,
-    isRobotics: boolean
+    isRobotics: boolean,
+    options?: { noPlaywrightBootstrap?: boolean }
   ): Promise<{
     lmsClassId: string;
     classByIdGqlData: any;
@@ -400,6 +424,82 @@ export class ScoreScraper {
       throw new Error("Bộ kết nối LMS API chưa sẵn sàng.");
     }
 
+    const apiCallOpts = options?.noPlaywrightBootstrap
+      ? { noPlaywrightBootstrap: true as const }
+      : undefined;
+
+    const callGetClassById = (id: string) =>
+      apiCallOpts
+        ? _lmsHttpClientSc.getClassById("TEACHER", id, apiCallOpts)
+        : _lmsHttpClientSc.getClassById("TEACHER", id);
+
+    const callFindSubmissionsByClass = (id: string) =>
+      apiCallOpts
+        ? _lmsHttpClientSc.findStudentSubmissionByClass("TEACHER", id, apiCallOpts)
+        : _lmsHttpClientSc.findStudentSubmissionByClass("TEACHER", id);
+
+    const callFindClassByCode = () =>
+      apiCallOpts
+        ? _lmsHttpClientSc.findClassByCode("TEACHER", classCode, undefined, apiCallOpts)
+        : _lmsHttpClientSc.findClassByCode("TEACHER", classCode);
+
+    const validateSubmissionPayload = (
+      subRes: { submissionGqlData: any | null; error?: string } | null | undefined,
+      expectedClassId: string
+    ): any => {
+      if (!subRes?.submissionGqlData) {
+        throw new Error(
+          subRes?.error ||
+            `Không tải được FindStudentSubmissionByClass qua API cho lớp ${classCode}.`
+        );
+      }
+      const gqlPayload = subRes.submissionGqlData;
+      const subClassCode = String(
+        gqlPayload?.classCode || gqlPayload?.class?.code || gqlPayload?.class?.name || ""
+      )
+        .trim()
+        .toUpperCase();
+      const subClassId = String(gqlPayload?.classId || gqlPayload?.class?.id || "").trim();
+      if (
+        (subClassCode && subClassCode !== classCode) ||
+        (subClassId && subClassId !== expectedClassId && subClassId.toUpperCase() !== classCode)
+      ) {
+        throw new Error(
+          `Dữ liệu FindStudentSubmissionByClass trả về thuộc lớp khác ('${subClassId || subClassCode}' !== '${expectedClassId}').`
+        );
+      }
+      if (Array.isArray(gqlPayload?.submissions)) {
+        const mismatchSub = gqlPayload.submissions.find((s: any) => {
+          const cid = String(s?.classId || "").trim();
+          return Boolean(cid) && cid !== expectedClassId && cid.toUpperCase() !== classCode;
+        });
+        if (mismatchSub) {
+          throw new Error(
+            `Phát hiện bài nộp thuộc lớp khác ('${mismatchSub.classId}' !== '${expectedClassId}') trong FindStudentSubmissionByClass.`
+          );
+        }
+      }
+      return gqlPayload;
+    };
+
+    const rethrowPriorityFailure = (
+      outcomes: Array<PromiseSettledResult<any>>
+    ): void => {
+      for (const o of outcomes) {
+        if (o.status === "rejected" && safeIsQueueStoppedSc(o.reason)) {
+          throw o.reason;
+        }
+      }
+      for (const o of outcomes) {
+        if (
+          o.status === "rejected" &&
+          (safeIsLmsAuthFailureSc(o.reason) || safeIsLmsTokenBootstrapRequiredSc(o.reason))
+        ) {
+          throw o.reason;
+        }
+      }
+    };
+
     let targetLmsId = "";
     const cached = safeResolveKnownLmsClassIdSc(classCode);
     if (
@@ -411,30 +511,80 @@ export class ScoreScraper {
     }
 
     let classByIdGqlData: any = null;
+    let prefetchedSubOutcome: PromiseSettledResult<{
+      submissionGqlData: any | null;
+      error?: string;
+    }> | null = null;
+    let prefetchedForLmsId = "";
+
     if (targetLmsId) {
-      const byCached = await _lmsHttpClientSc.getClassById("TEACHER", targetLmsId);
-      const cachedCode = String(
-        byCached.clsPayload?.name || byCached.clsPayload?.code || byCached.clsPayload?.classCode || ""
-      )
-        .trim()
-        .toUpperCase();
-      if (byCached.clsPayload && (!cachedCode || cachedCode === classCode)) {
-        classByIdGqlData = byCached.clsPayload;
+      if (!isRobotics && typeof _lmsHttpClientSc.findStudentSubmissionByClass === "function") {
+        // Fire GetClassById and FindStudentSubmissionByClass concurrently to halve pure-API latency!
+        const [classOutcome, subOutcome] = await Promise.allSettled([
+          callGetClassById(targetLmsId),
+          callFindSubmissionsByClass(targetLmsId),
+        ]);
+        rethrowPriorityFailure([classOutcome, subOutcome]);
+        if (classOutcome.status === "rejected") {
+          throw classOutcome.reason;
+        }
+        const byCached = classOutcome.value;
+        const cachedCode = String(
+          byCached.clsPayload?.name || byCached.clsPayload?.code || byCached.clsPayload?.classCode || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (byCached.clsPayload && (!cachedCode || cachedCode === classCode)) {
+          classByIdGqlData = byCached.clsPayload;
+          prefetchedSubOutcome = subOutcome;
+          prefetchedForLmsId = targetLmsId;
+        }
+        // If cached targetLmsId pointed to a stale/different classCode, discard BOTH payloads
+        // cleanly and fall back to findClassByCode below.
+      } else {
+        const byCached = await callGetClassById(targetLmsId);
+        const cachedCode = String(
+          byCached.clsPayload?.name || byCached.clsPayload?.code || byCached.clsPayload?.classCode || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (byCached.clsPayload && (!cachedCode || cachedCode === classCode)) {
+          classByIdGqlData = byCached.clsPayload;
+        }
       }
     }
 
     if (!classByIdGqlData) {
-      const foundCls = await _lmsHttpClientSc.findClassByCode("TEACHER", classCode);
+      const foundCls = await callFindClassByCode();
       const foundId = String(foundCls?.id ?? foundCls?._id ?? "").trim();
       if (!foundId) {
         throw new Error(`Không tìm thấy lớp ${classCode} qua API LMS.`);
       }
-      const byFound = await _lmsHttpClientSc.getClassById("TEACHER", foundId);
-      if (!byFound.clsPayload) {
-        throw new Error(byFound.error || `Không tải được GetClassById cho lớp ${classCode}.`);
+      if (!isRobotics && typeof _lmsHttpClientSc.findStudentSubmissionByClass === "function") {
+        const [classOutcome, subOutcome] = await Promise.allSettled([
+          callGetClassById(foundId),
+          callFindSubmissionsByClass(foundId),
+        ]);
+        rethrowPriorityFailure([classOutcome, subOutcome]);
+        if (classOutcome.status === "rejected") {
+          throw classOutcome.reason;
+        }
+        const byFound = classOutcome.value;
+        if (!byFound.clsPayload) {
+          throw new Error(byFound.error || `Không tải được GetClassById cho lớp ${classCode}.`);
+        }
+        classByIdGqlData = byFound.clsPayload;
+        targetLmsId = foundId;
+        prefetchedSubOutcome = subOutcome;
+        prefetchedForLmsId = foundId;
+      } else {
+        const byFound = await callGetClassById(foundId);
+        if (!byFound.clsPayload) {
+          throw new Error(byFound.error || `Không tải được GetClassById cho lớp ${classCode}.`);
+        }
+        classByIdGqlData = byFound.clsPayload;
+        targetLmsId = foundId;
       }
-      classByIdGqlData = byFound.clsPayload;
-      targetLmsId = foundId;
     }
 
     const payloadCode = String(
@@ -457,39 +607,15 @@ export class ScoreScraper {
 
     let submissionGqlData: any = null;
     if (!isRobotics) {
-      const subRes = await _lmsHttpClientSc.findStudentSubmissionByClass("TEACHER", resolvedId);
-      if (!subRes.submissionGqlData) {
-        throw new Error(
-          subRes.error || `Không tải được FindStudentSubmissionByClass qua API cho lớp ${classCode}.`
-        );
-      }
-      const gqlPayload = subRes.submissionGqlData;
-      const subClassCode = String(
-        gqlPayload?.classCode || gqlPayload?.class?.code || gqlPayload?.class?.name || ""
-      )
-        .trim()
-        .toUpperCase();
-      const subClassId = String(gqlPayload?.classId || gqlPayload?.class?.id || "").trim();
-      if (
-        (subClassCode && subClassCode !== classCode) ||
-        (subClassId && subClassId !== resolvedId && subClassId.toUpperCase() !== classCode)
-      ) {
-        throw new Error(
-          `Dữ liệu FindStudentSubmissionByClass trả về thuộc lớp khác ('${subClassId || subClassCode}' !== '${resolvedId}').`
-        );
-      }
-      if (Array.isArray(gqlPayload?.submissions)) {
-        const mismatchSub = gqlPayload.submissions.find((s: any) => {
-          const cid = String(s?.classId || "").trim();
-          return Boolean(cid) && cid !== resolvedId && cid.toUpperCase() !== classCode;
-        });
-        if (mismatchSub) {
-          throw new Error(
-            `Phát hiện bài nộp thuộc lớp khác ('${mismatchSub.classId}' !== '${resolvedId}') trong FindStudentSubmissionByClass.`
-          );
+      if (prefetchedSubOutcome && prefetchedForLmsId === resolvedId) {
+        if (prefetchedSubOutcome.status === "rejected") {
+          throw prefetchedSubOutcome.reason;
         }
+        submissionGqlData = validateSubmissionPayload(prefetchedSubOutcome.value, resolvedId);
+      } else {
+        const subRes = await callFindSubmissionsByClass(resolvedId);
+        submissionGqlData = validateSubmissionPayload(subRes, resolvedId);
       }
-      submissionGqlData = gqlPayload;
     }
 
     if (
@@ -511,6 +637,43 @@ export class ScoreScraper {
   }
 
   /**
+   * Lightweight pure-Node HTTP fast path (0 Playwright, 0 taskQueue wait) for callers like BTVN lookup:
+   * - Checks `isLmsApiReadEnabled()` and `lmsHttpClient.hasCachedOrRefreshableToken("TEACHER")` first.
+   * - If ready, executes `scrapeClassScores(classCode, { apiOnly: true, noPlaywrightBootstrap: true })`.
+   * - Returns `{ handled: true, result }` on success, `{ handled: true, authError }` on explicit LMS
+   *   auth failure, or `{ handled: false }` when callers should enqueue a full browser-capable scrape.
+   */
+  public static async tryFastPureApiScrapeClassScores(
+    rawClassCode: string
+  ): Promise<FastPureApiScrapeResult> {
+    safeEnsureQueueNotStoppedSc();
+    if (!safeIsLmsApiReadSc()) {
+      return { handled: false, reason: "LMS_API_READ_DISABLED" };
+    }
+    if (
+      typeof _lmsHttpClientSc?.hasCachedOrRefreshableToken !== "function" ||
+      !_lmsHttpClientSc.hasCachedOrRefreshableToken("TEACHER")
+    ) {
+      return { handled: false, reason: "NO_CACHED_TOKEN" };
+    }
+
+    const res = await this.scrapeClassScores(rawClassCode, {
+      apiOnly: true,
+      noPlaywrightBootstrap: true,
+    });
+    if (res.success) {
+      return { handled: true, result: res };
+    }
+    if (res.error && safeIsQueueStoppedSc(res.error)) {
+      throw new Error(res.error);
+    }
+    if (res.error && safeIsLmsAuthFailureSc(res.error)) {
+      return { handled: true, authError: res.error, result: res };
+    }
+    return { handled: false, reason: res.error || "API_FALLBACK_REQUIRED" };
+  }
+
+  /**
    * Scrapes the entire Homework / Submission score matrix AND the Teaching Report Card snapshot
    * (BTVN, Check-point 1, Check-point 2, Final DEMO) for a class on MindX LMS.
    * - Coding classes: Captures `GetClassById` + `FindStudentSubmissionByClass` (#tab-3), supporting dual practice tasks (`PRACTICE_TASK1` + `PRACTICE_TASK2`).
@@ -518,7 +681,11 @@ export class ScoreScraper {
    */
   public static async scrapeClassScores(
     rawClassCode: string,
-    options?: { forcePlaywright?: boolean; apiOnly?: boolean }
+    options?: {
+      forcePlaywright?: boolean;
+      apiOnly?: boolean;
+      noPlaywrightBootstrap?: boolean;
+    }
   ): Promise<ClassScoreMatrixResult> {
     const classCode = rawClassCode.trim().toUpperCase();
     const classId = classCode;
@@ -548,14 +715,18 @@ export class ScoreScraper {
 
       if (safeIsLmsApiReadSc({ forcePlaywright: options?.forcePlaywright })) {
         try {
-          const apiData = await this.fetchScorePayloadsViaApi(classCode, isRobotics);
+          const apiData = options?.noPlaywrightBootstrap
+            ? await this.fetchScorePayloadsViaApi(classCode, isRobotics, {
+                noPlaywrightBootstrap: true,
+              })
+            : await this.fetchScorePayloadsViaApi(classCode, isRobotics);
           lmsClassId = apiData.lmsClassId;
           classByIdGqlData = apiData.classByIdGqlData;
           submissionGqlData = apiData.submissionGqlData;
           sourceLabel = "API thuần";
           usedApiFastPath = true;
         } catch (apiErr: any) {
-          if (safeIsQueueStoppedSc(apiErr)) {
+          if (safeIsQueueStoppedSc(apiErr) || safeIsLmsAuthFailureSc(apiErr)) {
             throw apiErr;
           }
           lastApiErrMsg = safeRedactSecretsSc(apiErr);

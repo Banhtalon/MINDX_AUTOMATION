@@ -168,9 +168,39 @@ const globalForLmsHttp = globalThis as unknown as {
   >;
 };
 
+export const LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX = "[Token Bootstrap Required]";
+
 export function isQueueStoppedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return /QUEUE_STOPPED/i.test(msg);
+}
+
+export function isLmsTokenBootstrapRequiredError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return msg.includes(LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX);
+}
+
+/**
+ * Returns true when an error represents an explicit LMS login / SSO / credential / role-mismatch
+ * failure where falling back to Playwright would only repeat the exact same failing login loop.
+ * Strictly returns false for `QUEUE_STOPPED`, `[Token Bootstrap Required]`, transient network errors,
+ * or non-auth API/schema errors.
+ */
+export function isLmsAuthFailureError(err: unknown): boolean {
+  if (!err || isQueueStoppedError(err) || isLmsTokenBootstrapRequiredError(err)) {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (!msg.trim()) return false;
+  return (
+    /\[Auth Error\]|\[Auth Role Mismatch\]|\[Auth Restore Error\]/i.test(msg) ||
+    /\b(?:USER_DISABLED|MFA_REQUIRED|CAPTCHA_REQUIRED|wrongLoginCredentials|INVALID_LOGIN_CREDENTIALS)\b/i.test(
+      msg
+    ) ||
+    /Chưa cấu hình tài khoản|Sai tài khoản hoặc mật khẩu|Không thể xác thực LMS|Lỗi đăng nhập LMS|Đã gửi form đăng nhập\s+(?:LMS|TEACHING)\s+nhưng chưa phát hiện phiên thành công|yêu cầu xác thực 2 lớp/i.test(
+      msg
+    )
+  );
 }
 
 const TRANSIENT_LMS_NET_ERROR_CODES = new Set([
@@ -1714,16 +1744,24 @@ export class LmsHttpClient {
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
 
-    if (globalForLmsHttp.__mindxLmsBootstrapForTest) {
-      const mocked = await globalForLmsHttp.__mindxLmsBootstrapForTest(role);
-      writeCachedLmsToken(mocked);
-      return mocked;
-    }
-
     const bootstrapMap = this.getBootstrapMap();
     const existing = bootstrapMap.get(role);
     if (existing) {
       return await existing;
+    }
+
+    if (globalForLmsHttp.__mindxLmsBootstrapForTest) {
+      const testJob = (async () => {
+        const mocked = await globalForLmsHttp.__mindxLmsBootstrapForTest!(role);
+        writeCachedLmsToken(mocked);
+        return mocked;
+      })();
+      bootstrapMap.set(role, testJob);
+      try {
+        return await testJob;
+      } finally {
+        bootstrapMap.delete(role);
+      }
     }
 
     const expectedCreds = resolveLmsCredentialsForRole(role);
@@ -1890,12 +1928,28 @@ export class LmsHttpClient {
   }
 
   /**
+   * Pure local disk check (0 network, 0 Playwright) indicating whether a cached LMS Firebase
+   * token matching the configured role username is currently valid or refreshable via Google API.
+   */
+  public hasCachedOrRefreshableToken(role: LmsAuthRole): boolean {
+    const expectedCreds = resolveLmsCredentialsForRole(role);
+    const cached = readCachedLmsToken(role);
+    if (!cached) return false;
+    if (!doesTokenMatchExpectedUsername(cached, expectedCreds.username)) {
+      return false;
+    }
+    return isTokenWithinValidWindow(cached) || Boolean(cached.refreshToken && cached.firebaseApiKey);
+  }
+
+  /**
    * Returns a valid Firebase `idToken` for `TEACHER` or `ADMIN`, refreshing via Google API
    * when near expiry and bootstrapping via Playwright only when necessary.
+   * When `options?.noPlaywrightBootstrap` is `true`, NEVER opens Playwright and instead throws
+   * a lightweight `[Token Bootstrap Required]` error if no valid/refreshable token is available.
    */
   public async getValidTokenRecord(
     role: LmsAuthRole,
-    options?: { forceRefresh?: boolean }
+    options?: { forceRefresh?: boolean; noPlaywrightBootstrap?: boolean }
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(role);
@@ -1915,8 +1969,22 @@ export class LmsHttpClient {
         return await this.refreshFirebaseIdToken(role, cached);
       } catch (refreshErr) {
         if (isQueueStoppedError(refreshErr)) throw refreshErr;
+        if (options?.noPlaywrightBootstrap) {
+          if (isLmsAuthFailureError(refreshErr) || isTransientLmsNetworkError(refreshErr)) {
+            throw refreshErr;
+          }
+          throw new Error(
+            `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Không gia hạn được Firebase token LMS (${role}) ở chế độ thuần API; cần đăng nhập lại trong hàng đợi.`
+          );
+        }
         // Refresh token failed/revoked -> fall through to one-time Playwright SSO bootstrap
       }
+    }
+
+    if (options?.noPlaywrightBootstrap) {
+      throw new Error(
+        `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Chưa có Firebase token LMS (${role}) hợp lệ trên đĩa để chạy chế độ thuần API không trình duyệt.`
+      );
     }
 
     return await this.bootstrapFirebaseTokenViaPlaywright(role);
@@ -1926,7 +1994,7 @@ export class LmsHttpClient {
    * Executes a MindX LMS GraphQL request with automatic auth refresh/re-bootstrap:
    * - If LMS returns 401/403 or GraphQL auth error:
    *   1) Refresh via `refreshToken` once & retry once.
-   *   2) If still failing, bootstrap via Playwright once & retry once.
+   *   2) If still failing, bootstrap via Playwright once & retry once (unless `noPlaywrightBootstrap: true`).
    */
   public async gql<T = any>(params: {
     role: LmsAuthRole;
@@ -1934,12 +2002,15 @@ export class LmsHttpClient {
     variables?: Record<string, unknown>;
     operationName?: string;
     timeoutMs?: number;
+    noPlaywrightBootstrap?: boolean;
     beforeDispatch?: () => void;
     onBeforeTransportSend?: () => void;
   }): Promise<{ status: number; data: T | null; errors?: any[]; rawJson: any }> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(params.role);
-    let tokenRec = await this.getValidTokenRecord(params.role);
+    let tokenRec = await this.getValidTokenRecord(params.role, {
+      noPlaywrightBootstrap: params.noPlaywrightBootstrap,
+    });
     const activeSecrets = [
       expectedCreds.password,
       tokenRec.idToken,
@@ -2038,11 +2109,13 @@ export class LmsHttpClient {
       if (canRetryAuthOnAttempt(attempt)) {
         // Retry 1: Refresh via refreshToken once
         let refreshedOk = false;
+        let lastRefreshErr: unknown = null;
         if (tokenRec.refreshToken && tokenRec.firebaseApiKey) {
           try {
             tokenRec = await this.refreshFirebaseIdToken(params.role, tokenRec);
             refreshedOk = true;
           } catch (refreshErr) {
+            lastRefreshErr = refreshErr;
             if (isQueueStoppedError(refreshErr)) {
               if (lastAttemptWasPreExecAuthRejected && refreshErr && typeof refreshErr === "object") {
                 (refreshErr as any).preExecAuthRejected = true;
@@ -2059,6 +2132,7 @@ export class LmsHttpClient {
         }
 
         // Retry 2: If refresh failed or still returned auth error, bootstrap via Playwright once
+        // (unless `noPlaywrightBootstrap: true`, in which case NEVER open Playwright outside taskQueue).
         if (
           isMutationRequest
             ? (!refreshedOk
@@ -2067,6 +2141,25 @@ export class LmsHttpClient {
                   isDefinitePreExecAuthRejection(attempt.status, attempt.parsed))
             : (!refreshedOk || isLmsAuthErrorStatusOrMessage(attempt.status, attempt.parsed))
         ) {
+          if (params.noPlaywrightBootstrap) {
+            if (
+              !refreshedOk &&
+              lastRefreshErr &&
+              (isLmsAuthFailureError(lastRefreshErr) || isTransientLmsNetworkError(lastRefreshErr))
+            ) {
+              throw lastRefreshErr;
+            }
+            invalidateCachedLmsToken(params.role);
+            const bootReqErr: any = new Error(
+              `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Phiên Firebase LMS (${params.role}) cần đăng nhập lại qua trình duyệt trong hàng đợi.`
+            );
+            if (lastAttemptWasPreExecAuthRejected) {
+              bootReqErr.preExecAuthRejected = true;
+              bootReqErr.httpStatus = attempt.status;
+              bootReqErr.hasData = false;
+            }
+            throw bootReqErr;
+          }
           invalidateCachedLmsToken(params.role);
           try {
             tokenRec = await this.bootstrapFirebaseTokenViaPlaywright(params.role);
@@ -2152,7 +2245,13 @@ export class LmsHttpClient {
         rawJson: safeRawJson,
       };
     } catch (err) {
-      if (isQueueStoppedError(err) || (err as any)?.isStrictWriteError === true) throw err;
+      if (
+        isQueueStoppedError(err) ||
+        isLmsTokenBootstrapRequiredError(err) ||
+        (err as any)?.isStrictWriteError === true
+      ) {
+        throw err;
+      }
       const wrapped: any = new Error(
         redactSecrets(sanitizeErrorMessage(err, activeSecrets), activeSecrets)
       );
@@ -2178,7 +2277,11 @@ export class LmsHttpClient {
   public async listClasses(
     role: LmsAuthRole,
     payload: Record<string, unknown>,
-    options?: { allowMinimalFallback?: boolean; timeoutMs?: number }
+    options?: {
+      allowMinimalFallback?: boolean;
+      timeoutMs?: number;
+      noPlaywrightBootstrap?: boolean;
+    }
   ): Promise<{
     data: any[];
     total: number | null;
@@ -2190,6 +2293,7 @@ export class LmsHttpClient {
       variables: { payload },
       operationName: "LmsGetClasses",
       timeoutMs: options?.timeoutMs,
+      noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
     });
 
     if (
@@ -2202,6 +2306,7 @@ export class LmsHttpClient {
         variables: { payload },
         operationName: "LmsGetClassesMinimal",
         timeoutMs: options?.timeoutMs,
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
       });
     }
 
@@ -2225,7 +2330,8 @@ export class LmsHttpClient {
   public async findClassByCode(
     role: LmsAuthRole,
     rawClassCode: string,
-    searchCandidates?: string[]
+    searchCandidates?: string[],
+    options?: { timeoutMs?: number; noPlaywrightBootstrap?: boolean }
   ): Promise<any | null> {
     const normTarget = String(rawClassCode || "").trim().toUpperCase();
     if (!normTarget) return null;
@@ -2237,11 +2343,15 @@ export class LmsHttpClient {
 
     for (const cand of candidates) {
       ensureQueueNotStopped();
-      const res = await this.listClasses(role, {
-        filter_textSearch: cand,
-        pageIndex: 0,
-        itemsPerPage: 20,
-      });
+      const res = await this.listClasses(
+        role,
+        {
+          filter_textSearch: cand,
+          pageIndex: 0,
+          itemsPerPage: 20,
+        },
+        options
+      );
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         throw new Error(
           redactSecrets(
@@ -2261,7 +2371,11 @@ export class LmsHttpClient {
   public async getClassById(
     role: LmsAuthRole,
     lmsClassId: string,
-    options?: { allowClassFieldFallback?: boolean; timeoutMs?: number }
+    options?: {
+      allowClassFieldFallback?: boolean;
+      timeoutMs?: number;
+      noPlaywrightBootstrap?: boolean;
+    }
   ): Promise<{ clsPayload: any | null; error?: string }> {
     const cleanId = String(lmsClassId || "").trim();
     if (!cleanId) return { clsPayload: null, error: "Thiếu lmsClassId." };
@@ -2288,6 +2402,7 @@ export class LmsHttpClient {
         variables: { id: cleanId },
         operationName: opName,
         timeoutMs: options?.timeoutMs,
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
       });
       const payload =
         res.data?.classesById || res.data?.class || res.data?.getClassById || null;
@@ -2312,7 +2427,7 @@ export class LmsHttpClient {
   public async findStudentSubmissionByClass(
     role: LmsAuthRole,
     lmsClassId: string,
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; noPlaywrightBootstrap?: boolean }
   ): Promise<{ submissionGqlData: any | null; error?: string }> {
     const cleanId = String(lmsClassId || "").trim();
     if (!cleanId) return { submissionGqlData: null, error: "Thiếu lmsClassId." };
@@ -2324,6 +2439,7 @@ export class LmsHttpClient {
       variables: { payload: { classId: cleanId } },
       operationName: "FindStudentSubmissionByClass",
       timeoutMs: options?.timeoutMs,
+      noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
     });
 
     if (
@@ -2336,6 +2452,7 @@ export class LmsHttpClient {
         variables: { classId: cleanId },
         operationName: "FindStudentSubmissionByClassLegacy",
         timeoutMs: options?.timeoutMs,
+        noPlaywrightBootstrap: options?.noPlaywrightBootstrap,
       });
       if (
         (!Array.isArray(legacy.errors) || legacy.errors.length === 0) &&

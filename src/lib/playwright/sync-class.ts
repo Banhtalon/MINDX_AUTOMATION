@@ -39,6 +39,7 @@ import { stripLmsHtmlToDisplayLines } from "../lms/html-text-normalizer";
 import {
   lmsHttpClient as _lmsHttpClient,
   isLmsApiReadEnabled as _isLmsApiReadEnabled,
+  isLmsAuthFailureError as _isLmsAuthFailureErrorSync,
   isQueueStoppedError as _isQueueStoppedErrorSync,
   paceLmsBatchRequest as _paceLmsBatchRequestSync,
 } from "../lms/lms-http-client";
@@ -205,6 +206,17 @@ const safeIsQueueStoppedErrorSync =
   typeof _isQueueStoppedErrorSync === "function"
     ? _isQueueStoppedErrorSync
     : (e: unknown) => /QUEUE_STOPPED/i.test(e instanceof Error ? e.message : String(e ?? ""));
+const safeIsLmsAuthFailureErrorSync =
+  typeof _isLmsAuthFailureErrorSync === "function"
+    ? _isLmsAuthFailureErrorSync
+    : (e: unknown) => {
+        if (!e || safeIsQueueStoppedErrorSync(e)) return false;
+        const msg = e instanceof Error ? e.message : String(e ?? "");
+        if (msg.includes("[Token Bootstrap Required]")) return false;
+        return /\[Auth Error\]|\[Auth Role Mismatch\]|\[Auth Restore Error\]|USER_DISABLED|MFA_REQUIRED|CAPTCHA_REQUIRED|wrongLoginCredentials|INVALID_LOGIN_CREDENTIALS|Chưa cấu hình tài khoản|Sai tài khoản hoặc mật khẩu|Không thể xác thực LMS|Lỗi đăng nhập LMS|Đã gửi form đăng nhập\s+(?:LMS|TEACHING)\s+nhưng chưa phát hiện phiên thành công|yêu cầu xác thực 2 lớp/i.test(
+          msg
+        );
+      };
 const safePaceLmsBatchRequestSync =
   typeof _paceLmsBatchRequestSync === "function"
     ? _paceLmsBatchRequestSync
@@ -2181,7 +2193,11 @@ export class ClassSyncer {
           /\[Identity Guard\]/i.test(rawApiErrMsg) ||
           /\[studentRepo\]\s*Chặn gán lại mã/i.test(rawApiErrMsg) ||
           /Xung đột định danh học viên/i.test(rawApiErrMsg);
-        if (safeIsQueueStoppedErrorSync(apiErr) || isIdentityGuardErr) {
+        if (
+          safeIsQueueStoppedErrorSync(apiErr) ||
+          isIdentityGuardErr ||
+          safeIsLmsAuthFailureErrorSync(apiErr)
+        ) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
@@ -5093,7 +5109,7 @@ export class ClassSyncer {
       try {
         return await this.fetchRunningClassesViaApi(options, jobId);
       } catch (apiErr: any) {
-        if (safeIsQueueStoppedErrorSync(apiErr)) {
+        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
@@ -5986,14 +6002,16 @@ export class ClassSyncer {
           source: "LMS_LIVE",
         };
       } catch (apiErr: unknown) {
-        if (safeIsQueueStoppedErrorSync(apiErr)) {
+        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
             jobType: "SYNC_CLASS",
             classId: classCode,
             level: "ERROR",
-            message: `Đã dừng lấy ngày lớp ${classCode} do Stop Bot: ${stopMsg}`,
+            message: safeIsQueueStoppedErrorSync(apiErr)
+              ? `Đã dừng lấy ngày lớp ${classCode} do Stop Bot: ${stopMsg}`
+              : `Lỗi xác thực LMS khi lấy ngày lớp ${classCode}: ${stopMsg}`,
           });
           return {
             success: false,
@@ -6378,14 +6396,16 @@ export class ClassSyncer {
         }
         throw new Error(`Không tìm thấy ID lớp ${classCode} từ GraphQL classes.`);
       } catch (apiErr: unknown) {
-        if (safeIsQueueStoppedErrorSync(apiErr)) {
+        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
             jobType: "SYNC_CLASS",
             classId: classCode,
             level: "ERROR",
-            message: `Đã dừng lấy ID lớp ${classCode} do Stop Bot: ${stopMsg}`,
+            message: safeIsQueueStoppedErrorSync(apiErr)
+              ? `Đã dừng lấy ID lớp ${classCode} do Stop Bot: ${stopMsg}`
+              : `Lỗi xác thực LMS khi lấy ID lớp ${classCode}: ${stopMsg}`,
           });
           return {
             success: false,
