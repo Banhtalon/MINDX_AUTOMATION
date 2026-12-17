@@ -545,10 +545,10 @@ function resolveQuickTagPedagogicalMeta(
       /lập trình|code|💻/i.test(catName);
 
     for (const t of cat?.tags || []) {
-      const tLabel = String(t?.label || "").trim();
+      const tLabel = String(t?.label || "").normalize("NFC").trim();
       const tLabelLower = tLabel.toLowerCase();
       const tLabelStrippedLower = stripLeadingEmojiAndSymbols(tLabel).toLowerCase();
-      const tIdLower = String(t?.id || "").trim().toLowerCase();
+      const tIdLower = String(t?.id || "").normalize("NFC").trim().toLowerCase();
 
       const isHit =
         tLabelLower === rawLower ||
@@ -583,8 +583,8 @@ function resolveQuickTagPedagogicalMeta(
       role === "slow" ||
       role === "distracted" ||
       role === "improve";
-    const displayLabel = String(chosen?.label || cleanRaw).trim();
-    const rawHint = String(chosen?.hint || "").trim();
+    const displayLabel = String(chosen?.label || cleanRaw).normalize("NFC").trim();
+    const rawHint = String(chosen?.hint || "").normalize("NFC").trim();
     const pedagogicalHint = isConstructive
       ? sanitizeConstructiveHintText(rawHint, displayLabel) ||
         getFallbackConstructivePedagogicalHint(cleanLabel || displayLabel, isRoboticsClass)
@@ -652,7 +652,7 @@ const FREE_NOTE_ISSUE_HINTS: ReadonlyArray<{ regex: RegExp; label: string; ignor
     label: "Làm việc riêng trong giờ",
     ignoreIfPrecededBy: /(?:trò|làm|tạo|thiết\s*kế|xây\s*dựng|lập\s*trình|viết)\s*$/i,
   },
-  { regex: /(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại\s*tự\s*do)/i, label: "Tự ý rời khỏi chỗ ngồi" },
+  { regex: /(?:(?:tự\s*ý\s*)?(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại\s*tự\s*do))/i, label: "Tự ý rời khỏi chỗ ngồi" },
   { regex: /(?:lười|thiếu\s*nghiêm\s*túc|chưa\s*nghiêm\s*túc|chưa\s*chủ\s*động)/i, label: "Tốc độ và thái độ thực hành chưa nghiêm túc" },
 ];
 
@@ -790,7 +790,7 @@ export function extractRecordedIssuesForPrompt(
   attendanceStatus?: string,
   options?: ExtractRecordedIssuesOptions
 ): ExtractedStudentIssues {
-  const note = String(sanitizedTeacherNote || "").replace(/\r\n/g, "\n");
+  const note = String(sanitizedTeacherNote || "").normalize("NFC").replace(/\r\n/g, "\n");
   const explicitClassroomBullets: string[] = [];
 
   // 1. Parse multi-line heading ("Cần chấn chỉnh:" or "Cần lưu ý:") followed by "+ ..." lines
@@ -867,7 +867,8 @@ export function extractRecordedIssuesForPrompt(
   const categories = loadSafeRegularQuickTagCategories(options?.quickTagCategories);
 
   // 2. Resolve constructive Quick Tags strictly into pedagogical hints (NEVER push raw labels into `recordedIssues`!)
-  for (const rawTag of sanitizedQuickTags || []) {
+  for (const rawTagInput of sanitizedQuickTags || []) {
+    const rawTag = String(rawTagInput || "").normalize("NFC");
     const cleanTag = stripLeadingEmojiAndSymbols(rawTag);
     if (!cleanTag) continue;
     const meta = resolveQuickTagPedagogicalMeta(rawTag, categories, options?.isRoboticsClass);
@@ -2879,11 +2880,24 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
       };
     }
 
-    const activeWarnings: QcWarning[] =
+    // Server-side `initialQc.warnings` is authoritative: NEVER let untrusted client `input.qcWarnings`
+    // bypass `NO_TEXT_FIXABLE_WARNING` or inject forged warning payloads into Gemini prompts.
+    const activeWarnings: QcWarning[] = initialQc.warnings;
+    const serverTextFixableWarnings = activeWarnings.filter((w) => w.category === "TEXT_FIXABLE");
+    const requestedTextFixableCodes =
       Array.isArray(input.qcWarnings) && input.qcWarnings.length > 0
-        ? input.qcWarnings
-        : initialQc.warnings;
-    const textFixableWarnings = activeWarnings.filter((w) => w.category === "TEXT_FIXABLE");
+        ? new Set(
+            input.qcWarnings
+              .filter((w) => w && typeof w.code === "string" && w.category === "TEXT_FIXABLE")
+              .map((w) => w.code)
+          )
+        : null;
+    const matchedServerTextFixable =
+      requestedTextFixableCodes && requestedTextFixableCodes.size > 0
+        ? serverTextFixableWarnings.filter((w) => requestedTextFixableCodes.has(w.code))
+        : serverTextFixableWarnings;
+    const textFixableWarnings =
+      matchedServerTextFixable.length > 0 ? matchedServerTextFixable : serverTextFixableWarnings;
 
     if (textFixableWarnings.length === 0) {
       return {

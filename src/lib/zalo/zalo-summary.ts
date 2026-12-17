@@ -851,13 +851,25 @@ function doesHomeworkTextStateExplicitDeadline(cleanHomework: string): boolean {
   if (/hạn\s*nộp\s*:/iu.test(text)) {
     return true;
   }
-  // Z2c (v3.9.44): Match numeric dates with `/`, `-`, or `.` separators (e.g. 20/12/2026, 20-12-2026, 20.12.2026)
-  const hasDate = /\b(?:0?[1-9]|[12]\d|3[01])[\/\-.](?:0?[1-9]|1[0-2])(?:[\/\-.]\d{2,4})?\b/.test(
-    text
-  );
+  // Z2c (v3.9.44): Match numeric dates with `/` or `-` (e.g. 20/12/2026, 20-12-2026, 20/12, 20-12).
+  // For `.`-separated dates, require either a 3-part date with 2/4-digit year (`20.12.2026`)
+  // OR explicit `ngày 20.12` so bare decimal exercise numbers like `bài 1.2` NEVER suppress `⏰ Hạn nộp:`.
+  const hasSlashOrDashDate =
+    /(?<![\d/.-])\b(?:0?[1-9]|[12]\d|3[01])([\/\-])(?:0?[1-9]|1[0-2])(?:\1(?:\d{4}|\d{2}))?\b(?![\/\-]\d)/.test(
+      text
+    );
+  const hasThreePartDotDate =
+    /(?<![\d.])\b(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:\d{4}|\d{2})\b(?!\.\d)/.test(
+      text
+    );
+  const hasExplicitDayDotDate =
+    /(?:^|[^\p{L}\p{N}])ngày\s+(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])(?:\.(?:\d{4}|\d{2}))?\b(?!\.\d)/iu.test(
+      text
+    );
+  const hasDate = hasSlashOrDashDate || hasThreePartDotDate || hasExplicitDayDotDate;
   if (
     hasDate &&
-    /(?:hạn\s*nộp|nộp\s*(?:bài\s*)?(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|deadline|trước\s*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?)?(?:ngày\s*)?\d{1,2}[\/\-.]\d{1,2}|hoàn\s*thành\s*trước)/iu.test(
+    /(?:hạn\s*nộp|nộp\s*(?:bài\s*)?(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|deadline|trước\s*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?)?(?:(?:ngày\s*)?(?:0?[1-9]|[12]\d|3[01])[\/\-](?:0?[1-9]|1[0-2])|ngày\s+(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])|(?:ngày\s*)?(?:0?[1-9]|[12]\d|3[01])\.(?:0?[1-9]|1[0-2])\.(?:\d{4}|\d{2}))|hoàn\s*thành\s*trước)/iu.test(
       text
     )
   ) {

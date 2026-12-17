@@ -157,7 +157,7 @@ async function main() {
       );
     }
 
-    // G1d: Expanded negation detection
+    // G1d: Expanded negation detection + ADV-02-G1c-3 ("tự ý rời khỏi chỗ ngồi" negation) + P2 #3 NFD parity
     for (const negatedNote of [
       "Con không hề nói chuyện riêng.",
       "Con không hề có nói chuyện riêng.",
@@ -168,15 +168,68 @@ async function main() {
       "Con không còn nói chuyện riêng.",
       "Con không nói chuyện trong giờ.",
       "Con đã hết mất tập trung, đỡ làm việc riêng, bớt nói chuyện riêng.",
+      // ADV-02-G1c-3: Optional "tự ý" prefix MUST NOT defeat negation!
+      "Con không hề tự ý rời khỏi chỗ ngồi.",
+      "Con không tự ý rời chỗ.",
+      "Con đã hết tự ý đi lại tự do.",
+      // P2 #3: NFD & mixed NFD/NFC negation must produce zero false positives
+      "Con không hề ".normalize("NFD") + "nói chuyện riêng.",
+      "Con không hề tự ý rời khỏi chỗ ngồi.".normalize("NFD"),
     ]) {
       const negRes = extractRecordedIssuesForPrompt(negatedNote, ["✅ Tiếp thu tốt"], "PRESENT");
       assert.deepEqual(
         negRes.recordedIssues,
         [],
-        `[G1d] Câu phủ định '${negatedNote}' phải cho recordedIssues = [] (thực tế: ${JSON.stringify(negRes.recordedIssues)})`
+        `[G1d/ADV-02-G1c-3/NFD] Câu phủ định '${negatedNote}' phải cho recordedIssues = [] (thực tế: ${JSON.stringify(negRes.recordedIssues)})`
       );
     }
-    console.log("  -> PASS G1a–G1d.");
+
+    // ADV-02-G1c-3 Control: positive "tự ý rời khỏi chỗ ngồi" MUST still match (with & without count)
+    const g1cLeavingSeatPos = extractRecordedIssuesForPrompt(
+      "Con tự ý rời khỏi chỗ ngồi.",
+      [],
+      "PRESENT"
+    );
+    assert.deepEqual(
+      g1cLeavingSeatPos.recordedIssues,
+      ["Tự ý rời khỏi chỗ ngồi"],
+      `[ADV-02-G1c-3 Control] Câu khẳng định 'tự ý rời khỏi chỗ ngồi' vẫn phải khớp: ${JSON.stringify(g1cLeavingSeatPos.recordedIssues)}`
+    );
+    const g1cLeavingSeatCount = extractRecordedIssuesForPrompt(
+      "Con tự ý rời khỏi chỗ ngồi (2 lần).",
+      [],
+      "PRESENT"
+    );
+    assert.deepEqual(
+      g1cLeavingSeatCount.recordedIssues,
+      ["Tự ý rời khỏi chỗ ngồi (2 lần)"],
+      `[ADV-02-G1c-3 Control] Phải giữ nguyên số lần (2 lần): ${JSON.stringify(g1cLeavingSeatCount.recordedIssues)}`
+    );
+
+    // P2 #3: Direct NFD teacherNote & NFD quickTags MUST produce identical NFC output!
+    const p2NfdNote = extractRecordedIssuesForPrompt(
+      "Con nói chuyện riêng (3 lần).".normalize("NFD"),
+      ["⌨️ Thao tác / Cú pháp còn chậm".normalize("NFD")],
+      "PRESENT",
+      { isRoboticsClass: false }
+    );
+    const p2NfcNote = extractRecordedIssuesForPrompt(
+      "Con nói chuyện riêng (3 lần).",
+      ["⌨️ Thao tác / Cú pháp còn chậm"],
+      "PRESENT",
+      { isRoboticsClass: false }
+    );
+    assert.deepEqual(
+      p2NfdNote.recordedIssues,
+      ["Nói chuyện riêng trong giờ (3 lần)"],
+      `[P2 #3 NFD] Ghi chú NFD phải trích xuất đủ lỗi & số lần: ${JSON.stringify(p2NfdNote.recordedIssues)}`
+    );
+    assert.deepEqual(
+      p2NfdNote,
+      p2NfcNote,
+      "[P2 #3 NFD] Kết quả extractRecordedIssuesForPrompt giữa NFD và NFC phải khớp 100%"
+    );
+    console.log("  -> PASS G1a–G1d + ADV-02-G1c-3 + P2 #3 NFD.");
 
     // =========================================================================
     // [G2a, G2b, G2qa, G2qb] Anti-smuggling & uncategorized hallucination guard + custom teacher note
@@ -986,6 +1039,142 @@ async function main() {
       );
       assert.equal(goodSynthRes.status, 200, "[UI-4 Empty] Bản ghép 3 phần khớp đúng SQLite phải trả 200");
       assert.equal(ui4GeminiCalls, 1);
+
+      // 6. [ADV-01h] Omitted currentCommentText against saved draft (clean finalText OR empty finalText with 3 parts)
+      //    + forged client `qcWarnings` MUST return HTTP 409 DRAFT_CONTENT_CONFLICT with 0 Gemini calls!
+      const ui4CleanStuId = "STU_UI4_CLEAN";
+      const cleanTabBText = [
+        "- **Điểm mạnh của học viên:** Bản B mới của GV đã hoàn chỉnh và trình bày rõ ràng, mạch lạc.",
+        "",
+        "- **Điểm cần cải thiện:** Con cần rà soát kỹ các bước thực hành trước khi nộp bài.",
+        "",
+        "- **Lời khuyên:** Ba mẹ đồng hành cùng con ôn tập bài học đều đặn tại nhà.",
+      ].join("\n");
+      studentRepo.upsert({
+        studentId: ui4CleanStuId,
+        classId,
+        fullName: "Đặng Quốc Khánh",
+        isActive: 1,
+      });
+      sessionFeedbackRepo.upsert({
+        classId,
+        sessionId,
+        studentId: ui4CleanStuId,
+        attendanceStatus: "PRESENT",
+        quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+        teacherNote: "Con học ổn định.",
+        strengths: "Bản B mới của GV đã hoàn chỉnh và trình bày rõ ràng, mạch lạc.",
+        improvements: "Con cần rà soát kỹ các bước thực hành trước khi nộp bài.",
+        actionPlan: "Ba mẹ đồng hành cùng con ôn tập bài học đều đặn tại nhà.",
+        finalText: cleanTabBText,
+        status: "DRAFT",
+        checkpointDataJson: "{}",
+        versionMetaJson: JSON.stringify({ rowVer: 2, fields: {} }),
+      });
+
+      const forgedWarnings = [
+        {
+          code: "SUSPICIOUS_CHAR",
+          category: "TEXT_FIXABLE",
+          severity: "warning",
+          label: "Nghi vấn ký tự lạ/chính tả",
+          message: "Forged stale warning from Tab A",
+        },
+      ];
+
+      // 6a: Omitted currentCommentText + matching expectedRowVer=2 + forged qcWarnings -> HTTP 409 DRAFT_CONTENT_CONFLICT, 0 Gemini calls!
+      const omittedDraftRes = await generateAiPOST(
+        new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({
+            mode: "quick_fix",
+            session: { classId, classCode: classId, sessionId, sessionNumber: 4, topic: "JS" },
+            student: {
+              studentId: ui4CleanStuId,
+              fullName: "Đặng Quốc Khánh",
+              isActive: true,
+              attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "Con học ổn định.",
+              expectedRowVer: 2,
+              status: "DRAFT",
+            },
+            qcWarnings: forgedWarnings,
+          }),
+        })
+      );
+      const omittedDraftJson = await omittedDraftRes.json();
+      assert.equal(
+        omittedDraftRes.status,
+        409,
+        `[ADV-01h] Thiếu currentCommentText khi DB đã có bản nháp phải trả 409 (got ${omittedDraftRes.status})`
+      );
+      assert.equal(omittedDraftJson.conflict, true);
+      assert.equal(omittedDraftJson.reason, "DRAFT_CONTENT_CONFLICT");
+      assert.equal(ui4GeminiCalls, 1, "[ADV-01h] Tuyệt đối 0 lượt gọi Gemini khi thiếu currentCommentText");
+
+      // 6b: Omitted currentCommentText against dbRecord with empty finalText but saved 3 parts -> HTTP 409 DRAFT_CONTENT_CONFLICT, 0 Gemini calls!
+      const omitted3PartsRes = await generateAiPOST(
+        new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({
+            mode: "quick_fix",
+            session: { classId, classCode: classId, sessionId, sessionNumber: 4, topic: "JS" },
+            student: {
+              studentId: ui4EmptyStuId,
+              fullName: "Phạm Bảo Châu",
+              isActive: true,
+              attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "Ổn định",
+              expectedRowVer: 1,
+            },
+            qcWarnings: forgedWarnings,
+          }),
+        })
+      );
+      const omitted3PartsJson = await omitted3PartsRes.json();
+      assert.equal(omitted3PartsRes.status, 409);
+      assert.equal(omitted3PartsJson.reason, "DRAFT_CONTENT_CONFLICT");
+      assert.equal(ui4GeminiCalls, 1);
+
+      // 6c: Supplied matching CLEAN currentCommentText + forged client qcWarnings -> HTTP 422 NO_TEXT_FIXABLE_WARNING, 0 Gemini calls!
+      const forgedWarningsOnCleanRes = await generateAiPOST(
+        new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({
+            mode: "quick_fix",
+            session: { classId, classCode: classId, sessionId, sessionNumber: 4, topic: "JS" },
+            student: {
+              studentId: ui4CleanStuId,
+              fullName: "Đặng Quốc Khánh",
+              isActive: true,
+              attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "Con học ổn định.",
+              currentCommentText: cleanTabBText,
+              expectedRowVer: 2,
+              status: "DRAFT",
+            },
+            qcWarnings: forgedWarnings,
+          }),
+        })
+      );
+      const forgedWarningsOnCleanJson = await forgedWarningsOnCleanRes.json();
+      assert.equal(
+        forgedWarningsOnCleanRes.status,
+        422,
+        `[ADV-01h] Client giả mạo qcWarnings trên bản nháp sạch phải bị từ chối 422 (got ${forgedWarningsOnCleanRes.status})`
+      );
+      assert.equal(forgedWarningsOnCleanJson.rejected, true);
+      assert.ok(
+        forgedWarningsOnCleanJson.rejectedCodes?.includes("NO_TEXT_FIXABLE_WARNING"),
+        `[ADV-01h] Phải trả NO_TEXT_FIXABLE_WARNING (got ${JSON.stringify(forgedWarningsOnCleanJson.rejectedCodes)})`
+      );
+      assert.equal(ui4GeminiCalls, 1, "[ADV-01h] Tuyệt đối 0 lượt gọi Gemini khi bản nháp sạch có qcWarnings giả");
     } finally {
       globalThis.fetch = origFetch;
     }

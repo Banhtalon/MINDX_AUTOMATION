@@ -271,6 +271,11 @@ export async function POST(req: Request) {
         }
       }
 
+      const clientSuppliedDraftText =
+        typeof targetStudent.currentCommentText === "string" ||
+        typeof targetStudent.finalText === "string" ||
+        typeof body.currentCommentText === "string";
+
       const resolvedCommentText =
         typeof targetStudent.currentCommentText === "string"
           ? targetStudent.currentCommentText
@@ -347,10 +352,22 @@ export async function POST(req: Request) {
         };
 
         // (1) Comment draft text vs dbPins.expectedDraftTextHash
+        const dbFinalTrimmed = String(dbRecord.finalText || "").trim();
+        const dbHasSavedDraftContent = Boolean(
+          dbFinalTrimmed ||
+            String(dbRecord.strengths || "").trim() ||
+            String(dbRecord.improvements || "").trim() ||
+            String(dbRecord.actionPlan || "").trim()
+        );
+        if (!clientSuppliedDraftText && dbHasSavedDraftContent) {
+          return draftContentConflict(
+            "Thiếu nội dung nhận xét hiện tại so với bản đã lưu trên hệ thống. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh."
+          );
+        }
+
         const clientDraftHash = computeFeedbackTextContextHash(resolvedCommentText);
         const allowedDraftHashes = new Set<string>([dbPins.expectedDraftTextHash]);
 
-        const dbFinalTrimmed = String(dbRecord.finalText || "").trim();
         if (
           !dbFinalTrimmed &&
           (dbRecord.strengths || dbRecord.improvements || dbRecord.actionPlan)

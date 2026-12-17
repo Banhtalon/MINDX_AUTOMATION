@@ -1389,6 +1389,11 @@ async function main() {
         "Nộp trước 20-12-2026.",
         "Nộp trước 20.12.2026.",
         "Nộp trước 20/12/2026.",
+        "Nộp trước 20/12.",
+        "Nộp trước 20-12.",
+        "Nộp trước ngày 20.12.",
+        "Hoàn thành trước 20h ngày 20.12.",
+        "Làm bài 1.2 trước 20.12.2026.",
         "Hoàn thành trước 20h ngày 20-12-2026.",
       ]) {
         const z2c = buildAutoZaloBroadcastText({
@@ -1407,18 +1412,24 @@ async function main() {
         assert.ok(z2c.includes("30/12/2026"));
       }
 
-      // Control: regular homework brief without deadline STILL emits "⏰ Hạn nộp:"
-      const z2Control = buildAutoZaloBroadcastText({
-        classCode: coding,
-        sessionNumber: 3,
-        sessionDate: "16/12/2026",
-        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
-        currentHomeworkBrief: "Ôn tập mục 2.1 và 2.2 về vòng lặp.",
-      });
-      assert.ok(
-        z2Control.includes("⏰ Hạn nộp: Thứ Tư, ngày 23/12/2026"),
-        `Control brief without deadline MUST keep '⏰ Hạn nộp:'. Actual:\n${z2Control}`
-      );
+      // P2 #4 Control: Decimal exercise numbers ("bài 1.2", "phần 1.2", "mục 2.1 và 2.2") MUST NOT suppress "⏰ Hạn nộp:"!
+      for (const nonDeadlineDecimalBrief of [
+        "Ôn tập mục 2.1 và 2.2 về vòng lặp.",
+        "Làm bài 1.2 và hoàn thành trước buổi sau.",
+        "Làm phần 1.2, 2.3 và nộp bài trước buổi học tiếp theo.",
+      ]) {
+        const z2Control = buildAutoZaloBroadcastText({
+          classCode: coding,
+          sessionNumber: 3,
+          sessionDate: "16/12/2026",
+          sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+          currentHomeworkBrief: nonDeadlineDecimalBrief,
+        });
+        assert.ok(
+          z2Control.includes("⏰ Hạn nộp: Thứ Tư, ngày 23/12/2026"),
+          `P2 #4 ('${nonDeadlineDecimalBrief}') MUST keep '⏰ Hạn nộp:'. Actual:\n${z2Control}`
+        );
+      }
     }
 
     console.log("  -> [PASS] Suite 8: Z2a-c + Owner Decision #1 ('ổn định đầu giờ tốt').");
