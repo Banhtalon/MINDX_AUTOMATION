@@ -1051,6 +1051,26 @@ async function main() {
     );
     assert.equal(remoteHostRes.status, 403, "[ADVERSARIAL] Host không phải localhost phải bị chặn 403");
 
+    const scoreSyncOnlyCp = {
+      ...origCpData,
+      practiceScore: null, // SCORE_SYNC warning only, 0 TEXT_FIXABLE warnings!
+    };
+    sessionFeedbackRepo.upsert({
+      classId,
+      sessionId,
+      studentId: "STU_2",
+      attendanceStatus: "PRESENT",
+      quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+      teacherNote: "",
+      strengths: "Con hoàn thành đúng yêu cầu bài tập cơ bản.",
+      improvements: "Con có thể thử thêm một cách giải sáng tạo hơn.",
+      actionPlan: "Ba mẹ đồng hành cùng con ôn tập.",
+      finalText: cleanCodingComment,
+      status: "DRAFT",
+      checkpointDataJson: JSON.stringify(scoreSyncOnlyCp),
+      versionMetaJson: JSON.stringify({ rowVer: 1, fields: {} }),
+    });
+
     let geminiCallsForScoreSyncOnly = 0;
     const origFetchGuard = globalThis.fetch;
     globalThis.fetch = (async () => {
@@ -1073,15 +1093,15 @@ async function main() {
               isCheckpointSession: true,
             },
             student: {
-              studentId: "STU_1",
-              fullName: "Nguyễn Hoàng Anh",
+              studentId: "STU_2",
+              fullName: "Trần Minh Khôi",
               isActive: true,
               attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "",
               currentCommentText: cleanCodingComment,
-              checkpointData: {
-                ...origCpData,
-                practiceScore: null, // SCORE_SYNC warning only, 0 TEXT_FIXABLE warnings!
-              },
+              checkpointData: scoreSyncOnlyCp,
+              expectedRowVer: 1,
             },
           }),
         })

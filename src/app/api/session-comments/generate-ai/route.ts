@@ -1,9 +1,20 @@
 import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { CommentGenerator } from "@/lib/gemini/comment-generator";
-import { parseCheckpointDataJson } from "@/lib/checkpoint/checkpoint-competency";
+import {
+  calculateCompetencyAverageForClassPure,
+  formatCheckpointScoreHeaderLine,
+  isLegoRoboticsClassCodePure,
+  parseCheckpointDataJson,
+  upsertCheckpointHeaderIntoFinalText,
+} from "@/lib/checkpoint/checkpoint-competency";
+import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
+import { getCoursesSyllabus } from "@/lib/db/json-config";
 import {
   computeFeedbackContextPins,
+  computeFeedbackQuickTagsHash,
+  computeFeedbackTextContextHash,
+  extractCheckpointCoreSnapshotHash,
   sessionFeedbackRepo,
   studentRepo,
 } from "@/lib/db/sqlite";
@@ -284,6 +295,170 @@ export async function POST(req: Request) {
           : typeof parseCheckpointDataJson === "function"
             ? parseCheckpointDataJson(dbRecord?.checkpointDataJson)
             : null;
+
+      // UI-4 Server-Side Guard: Verify client-supplied draft text, teacherNote, quickTags, and checkpointData
+      // against authoritative SQLite `dbPins` BEFORE calling Gemini (NEVER stamp `dbPins` onto stale client text!).
+      if (dbRecord && dbPins) {
+        const buildConflictContextPin = () => ({
+          classId: normalizedClassId,
+          sessionId: normalizedSessionId,
+          studentId: String(targetStudent.studentId).trim(),
+          ...dbPins,
+          generatedAt: new Date().toISOString(),
+        });
+
+        const draftContentConflict = (detailError: string) =>
+          NextResponse.json(
+            {
+              success: false,
+              mode: "quick_fix",
+              conflict: true,
+              reason: "DRAFT_CONTENT_CONFLICT",
+              error: detailError,
+              contextPin: buildConflictContextPin(),
+            },
+            { status: 409 }
+          );
+
+        let cachedHydratedCp: ReturnType<typeof parseCheckpointDataJson> | undefined = undefined;
+        const getHydratedCpOnce = () => {
+          if (cachedHydratedCp !== undefined) return cachedHydratedCp;
+          if (typeof computeCheckpointDataForSession !== "function" || sessionNumber <= 0) {
+            cachedHydratedCp = null;
+            return null;
+          }
+          try {
+            const syllabusList =
+              typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+            const computed = computeCheckpointDataForSession({
+              classId: normalizedClassId,
+              sessionId: normalizedSessionId,
+              sessionNumber,
+              forceRecalculate: false,
+              persist: false,
+              syllabusList,
+            });
+            cachedHydratedCp =
+              computed?.byStudent?.[String(targetStudent.studentId).trim()] ?? null;
+          } catch {
+            cachedHydratedCp = null;
+          }
+          return cachedHydratedCp;
+        };
+
+        // (1) Comment draft text vs dbPins.expectedDraftTextHash
+        const clientDraftHash = computeFeedbackTextContextHash(resolvedCommentText);
+        const allowedDraftHashes = new Set<string>([dbPins.expectedDraftTextHash]);
+
+        const dbFinalTrimmed = String(dbRecord.finalText || "").trim();
+        if (
+          !dbFinalTrimmed &&
+          (dbRecord.strengths || dbRecord.improvements || dbRecord.actionPlan)
+        ) {
+          const synthesizedFrom3Parts = [
+            `- **Điểm mạnh của học viên:** ${dbRecord.strengths || ""}`,
+            "",
+            `- **Điểm cần cải thiện:** ${dbRecord.improvements || ""}`,
+            "",
+            `- **Lời khuyên:** ${dbRecord.actionPlan || ""}`,
+          ].join("\n");
+          allowedDraftHashes.add(computeFeedbackTextContextHash(synthesizedFrom3Parts));
+        }
+
+        if (
+          dbFinalTrimmed &&
+          !allowedDraftHashes.has(clientDraftHash) &&
+          /📊\s*\*\*Kết quả Checkpoint/i.test(dbFinalTrimmed)
+        ) {
+          const dbCpParsed =
+            typeof parseCheckpointDataJson === "function"
+              ? parseCheckpointDataJson(dbRecord.checkpointDataJson)
+              : null;
+          const cpForHeader = dbCpParsed || getHydratedCpOnce();
+          if (
+            cpForHeader &&
+            (cpForHeader.theoryScore !== null ||
+              cpForHeader.practiceScore !== null ||
+              cpForHeader.competencyAverage !== null)
+          ) {
+            const isLegoForHeader = Boolean(
+              cpForHeader.isLego ?? isLegoRoboticsClassCodePure(normalizedClassId)
+            );
+            const effectiveCompAvg =
+              isLegoForHeader && cpForHeader.competencyScores
+                ? calculateCompetencyAverageForClassPure(
+                    cpForHeader.competencyScores,
+                    normalizedClassId
+                  )
+                : cpForHeader.competencyAverage ?? null;
+            const refreshedHeader = formatCheckpointScoreHeaderLine({
+              cpStage: cpForHeader.cpStage,
+              theoryScore: cpForHeader.theoryScore,
+              practiceScore: cpForHeader.practiceScore,
+              competencyAverage: effectiveCompAvg,
+              isLego: isLegoForHeader,
+            });
+            if (refreshedHeader) {
+              const refreshedText = upsertCheckpointHeaderIntoFinalText(
+                dbRecord.finalText || "",
+                refreshedHeader
+              );
+              allowedDraftHashes.add(computeFeedbackTextContextHash(refreshedText));
+            }
+          }
+        }
+
+        if (!allowedDraftHashes.has(clientDraftHash)) {
+          return draftContentConflict(
+            "Nội dung nhận xét hiện tại không khớp với bản mới nhất đã lưu trên hệ thống (có thể đã thay đổi ở tab/phiên khác). Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh."
+          );
+        }
+
+        // (2) Teacher note vs dbPins.expectedTeacherNoteHash
+        const clientTeacherNoteHash = computeFeedbackTextContextHash(resolvedTeacherNote);
+        if (clientTeacherNoteHash !== dbPins.expectedTeacherNoteHash) {
+          return draftContentConflict(
+            "Ghi chú giáo viên hiện tại không khớp với bản mới nhất đã lưu trên hệ thống. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh."
+          );
+        }
+
+        // (3) Quick Tags vs dbPins.expectedQuickTagsHash
+        const clientQuickTagsHash = computeFeedbackQuickTagsHash(resolvedQuickTags);
+        if (clientQuickTagsHash !== dbPins.expectedQuickTagsHash) {
+          return draftContentConflict(
+            "Danh sách Quick Tags hiện tại không khớp với bản mới nhất đã lưu trên hệ thống. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh."
+          );
+        }
+
+        // (4) Checkpoint core data vs dbPins.expectedCheckpointCoreHash
+        const clientCheckpointCoreHash =
+          resolvedCheckpointData !== null && resolvedCheckpointData !== undefined
+            ? extractCheckpointCoreSnapshotHash(
+                JSON.stringify(resolvedCheckpointData),
+                normalizedClassId
+              )
+            : "";
+        if (clientCheckpointCoreHash !== dbPins.expectedCheckpointCoreHash) {
+          let matchesUnpersistedHydratedCp = false;
+          if (dbPins.expectedCheckpointCoreHash === "" && clientCheckpointCoreHash !== "") {
+            const hydratedCp = getHydratedCpOnce();
+            if (hydratedCp) {
+              const hydratedHash = extractCheckpointCoreSnapshotHash(
+                JSON.stringify(hydratedCp),
+                normalizedClassId
+              );
+              if (hydratedHash && hydratedHash === clientCheckpointCoreHash) {
+                matchesUnpersistedHydratedCp = true;
+              }
+            }
+          }
+          if (!matchesUnpersistedHydratedCp) {
+            return draftContentConflict(
+              "Dữ liệu điểm Checkpoint hiện tại không khớp với bản mới nhất đã lưu trên hệ thống. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh."
+            );
+          }
+        }
+      }
 
       const resolvedExpectedRowVer =
         typeof targetStudent.expectedRowVer === "number" &&

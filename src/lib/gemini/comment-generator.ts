@@ -397,6 +397,8 @@ export interface ExtractedStudentIssues {
   explicitClassroomBullets: string[];
   recordedIssues: string[];
   quickTagImprovementHints: string[];
+  selectedConstructiveTagLabels?: string[];
+  isRoboticsClass?: boolean;
   hasIssuesToCorrect: boolean;
 }
 
@@ -639,7 +641,11 @@ const CLASSROOM_ISSUE_RULES: readonly ClassroomIssueCategoryRule[] = [
 const FREE_NOTE_ISSUE_HINTS: ReadonlyArray<{ regex: RegExp; label: string; ignoreIfPrecededBy?: RegExp }> = [
   { regex: /(?:chưa\s*(?:làm|hoàn\s*thành|nộp)?\s*btvn|thiếu\s*btvn|quên\s*btvn|chưa\s*làm\s*bài\s*tập\s*về\s*nhà)/i, label: "Chưa hoàn thành BTVN trước buổi học" },
   { regex: /(?:đi\s*(?:học\s*)?muộn|đến\s*(?:lớp\s*)?muộn|trễ\s*giờ)/i, label: "Đi học muộn" },
-  { regex: /(?:nói\s*chuyện|trao\s*đổi\s*riêng)/i, label: "Nói chuyện riêng trong giờ" },
+  {
+    regex: /(?:(?:hay|mải)\s+nói\s*chuyện(?:\s*(?:riêng(?:\s+trong\s+giờ)?|trong\s*giờ|với\s*bạn))?|nói\s*chuyện\s*(?:riêng(?:\s+trong\s+giờ)?|trong\s*giờ|với\s*bạn)|trao\s*đổi\s*riêng(?:\s+trong\s+giờ)?)/i,
+    label: "Nói chuyện riêng trong giờ",
+    ignoreIfPrecededBy: /(?:nhân\s*vật|hai\s*nhân\s*vật|sprite)[^.!?,;:\n]*$/i,
+  },
   { regex: /(?:mất\s*tập\s*trung|không\s*chú\s*ý|xao\s*nhãng|thiếu\s*tập\s*trung)/i, label: "Mất tập trung khi nghe giảng" },
   {
     regex: /(?:làm\s*việc\s*riêng|việc\s*riêng|chơi\s*game)/i,
@@ -647,15 +653,31 @@ const FREE_NOTE_ISSUE_HINTS: ReadonlyArray<{ regex: RegExp; label: string; ignor
     ignoreIfPrecededBy: /(?:trò|làm|tạo|thiết\s*kế|xây\s*dựng|lập\s*trình|viết)\s*$/i,
   },
   { regex: /(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại\s*tự\s*do)/i, label: "Tự ý rời khỏi chỗ ngồi" },
-  { regex: /(?:lười|thiếu\s*nghiêm\s*túc|chưa\s*nghiêm\s*túc|chưa\s*chủ\s*động|làm\s*bài\s*chậm|lúng\s*túng)/i, label: "Tốc độ và thái độ thực hành chưa nghiêm túc" },
+  { regex: /(?:lười|thiếu\s*nghiêm\s*túc|chưa\s*nghiêm\s*túc|chưa\s*chủ\s*động)/i, label: "Tốc độ và thái độ thực hành chưa nghiêm túc" },
 ];
 
-function matchesUnnegatedIssueHint(
+const FREE_NOTE_NEGATION_BEFORE_RE =
+  /(?:^|\s)(?:không\s+hề(?:\s+có(?:\s+biểu\s+hiện)?)?|không\s+bao\s+giờ(?:\s+có)?|không\s+có(?:\s+biểu\s+hiện)?|không\s+còn(?:\s+bị)?|không(?:\s+bị)?|chẳng(?:\s+(?:hề|còn|bao\s+giờ|có))?|chưa\s+(?:từng|bao\s+giờ)(?:\s+(?:bị|có))?|chưa|đã\s+hết|hết|đỡ|bớt)\s*$/i;
+
+function extractExplicitIssueCount(rawText: string): number | null {
+  const m = String(rawText || "").match(/(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/i);
+  if (!m) return null;
+  const n = Number(m[1] ?? m[2]);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+function matchUnnegatedIssueHintWithCount(
   text: string,
   hint: { regex: RegExp; label: string; ignoreIfPrecededBy?: RegExp }
-): boolean {
-  const globalRegex = new RegExp(hint.regex.source, hint.regex.flags.includes("g") ? hint.regex.flags : `${hint.regex.flags}g`);
+): { matched: boolean; count: number | null } {
+  const globalRegex = new RegExp(
+    hint.regex.source,
+    hint.regex.flags.includes("g") ? hint.regex.flags : `${hint.regex.flags}g`
+  );
   let match: RegExpExecArray | null;
+  let matched = false;
+  let extractedCount: number | null = null;
+
   while ((match = globalRegex.exec(text)) !== null) {
     const beforeAll = text.slice(0, match.index);
     const clauseStart = Math.max(
@@ -666,13 +688,64 @@ function matchesUnnegatedIssueHint(
       beforeAll.lastIndexOf(":")
     );
     const beforeInClause = beforeAll.slice(clauseStart + 1);
-    const isNegated = /(?:^|\s)(?:không(?:\s+còn)?|chưa|đã\s+hết|hết|đỡ|bớt)\s*$/i.test(beforeInClause);
-    const isIgnoredContext = hint.ignoreIfPrecededBy ? hint.ignoreIfPrecededBy.test(beforeInClause) : false;
-    if (!isNegated && !isIgnoredContext) {
-      return true;
+    const isNegated = FREE_NOTE_NEGATION_BEFORE_RE.test(beforeInClause);
+    const isIgnoredContext = hint.ignoreIfPrecededBy
+      ? hint.ignoreIfPrecededBy.test(beforeInClause)
+      : false;
+    if (isNegated || isIgnoredContext) {
+      continue;
+    }
+
+    matched = true;
+    if (extractedCount === null) {
+      const afterAll = text.slice(match.index + match[0].length);
+      let cutIdx = afterAll.length;
+
+      const punctMatch = afterAll.match(/[\n.,;!?]/);
+      if (punctMatch && punctMatch.index !== undefined && punctMatch.index < cutIdx) {
+        cutIdx = punctMatch.index;
+      }
+      const colonIdx = afterAll.indexOf(":");
+      if (colonIdx !== -1 && colonIdx < cutIdx) {
+        const afterColon = afterAll.slice(colonIdx + 1);
+        if (!/^\s*\(?\s*\d+\s*lần\b/i.test(afterColon)) {
+          cutIdx = colonIdx;
+        }
+      }
+      const conjMatch = afterAll.match(
+        /\s+(?:và|nhưng|tuy\s+nhiên|còn|đồng\s+thời|bên\s+cạnh\s+đó|ngoài\s+ra)\s+/i
+      );
+      if (conjMatch && conjMatch.index !== undefined && conjMatch.index < cutIdx) {
+        cutIdx = conjMatch.index;
+      }
+
+      let afterSubClause = afterAll.slice(0, cutIdx);
+      for (const otherHint of FREE_NOTE_ISSUE_HINTS) {
+        if (otherHint.label === hint.label) continue;
+        const otherMatch = afterSubClause.match(otherHint.regex);
+        if (otherMatch && otherMatch.index !== undefined && otherMatch.index < afterSubClause.length) {
+          afterSubClause = afterSubClause.slice(0, otherMatch.index);
+        }
+      }
+
+      const afterCount = extractExplicitIssueCount(afterSubClause);
+      if (afterCount !== null) {
+        extractedCount = afterCount;
+      } else {
+        const beforeCountMatch = beforeInClause.match(
+          /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)\s*(?:về\s+|vì\s+|do\s+)?$/i
+        );
+        if (beforeCountMatch) {
+          const n = Number(beforeCountMatch[1] ?? beforeCountMatch[2]);
+          if (Number.isInteger(n) && n >= 1) {
+            extractedCount = n;
+          }
+        }
+      }
     }
   }
-  return false;
+
+  return { matched, count: extractedCount };
 }
 
 function cleanIssuePhraseText(raw: string): string {
@@ -790,6 +863,7 @@ export function extractRecordedIssuesForPrompt(
 
   const recordedIssues: string[] = [...explicitClassroomBullets];
   const quickTagImprovementHints: string[] = [];
+  const selectedConstructiveTagLabels: string[] = [];
   const categories = loadSafeRegularQuickTagCategories(options?.quickTagCategories);
 
   // 2. Resolve constructive Quick Tags strictly into pedagogical hints (NEVER push raw labels into `recordedIssues`!)
@@ -797,6 +871,19 @@ export function extractRecordedIssuesForPrompt(
     const cleanTag = stripLeadingEmojiAndSymbols(rawTag);
     if (!cleanTag) continue;
     const meta = resolveQuickTagPedagogicalMeta(rawTag, categories, options?.isRoboticsClass);
+    if (meta.isConstructive) {
+      const strippedDisplay = stripLeadingEmojiAndSymbols(meta.displayLabel);
+      for (const candidateLbl of [cleanTag, strippedDisplay]) {
+        if (
+          candidateLbl &&
+          !selectedConstructiveTagLabels.some(
+            (existing) => existing.toLowerCase() === candidateLbl.toLowerCase()
+          )
+        ) {
+          selectedConstructiveTagLabels.push(candidateLbl);
+        }
+      }
+    }
     if (meta.isConstructive && meta.pedagogicalHint) {
       const normalizedHint = meta.pedagogicalHint.trim();
       if (
@@ -822,8 +909,11 @@ export function extractRecordedIssuesForPrompt(
     .join("\n");
 
   for (const hint of FREE_NOTE_ISSUE_HINTS) {
-    if (matchesUnnegatedIssueHint(nonStructuredNote, hint) && !isIssueAlreadyCovered(recordedIssues, hint.label)) {
-      recordedIssues.push(hint.label);
+    const hintMatch = matchUnnegatedIssueHintWithCount(nonStructuredNote, hint);
+    if (hintMatch.matched && !isIssueAlreadyCovered(recordedIssues, hint.label)) {
+      const labelWithCount =
+        hintMatch.count !== null ? `${hint.label} (${hintMatch.count} lần)` : hint.label;
+      recordedIssues.push(labelWithCount);
     }
   }
 
@@ -831,6 +921,10 @@ export function extractRecordedIssuesForPrompt(
     explicitClassroomBullets,
     recordedIssues,
     quickTagImprovementHints,
+    selectedConstructiveTagLabels,
+    ...(typeof options?.isRoboticsClass === "boolean"
+      ? { isRoboticsClass: options.isRoboticsClass }
+      : {}),
     hasIssuesToCorrect: recordedIssues.length > 0,
   };
 }
@@ -929,9 +1023,9 @@ function softenHarshLeadLine(rawLeadLine: string): string {
 
 function bulletMatchesRequiredIssue(bulletLine: string, requiredIssue: string): boolean {
   const lowerLine = bulletLine.toLowerCase();
-  const matchedRule = CLASSROOM_ISSUE_RULES.find((r) => r.matchRegex.test(requiredIssue));
-  if (matchedRule) {
-    return matchedRule.matchRegex.test(lowerLine);
+  const matchedRules = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(requiredIssue));
+  if (matchedRules.length > 0) {
+    return matchedRules.every((r) => r.matchRegex.test(lowerLine));
   }
   const tokens = requiredIssue
     .toLowerCase()
@@ -940,8 +1034,26 @@ function bulletMatchesRequiredIssue(bulletLine: string, requiredIssue: string): 
     .split(/\s+/)
     .filter((t) => t.length >= 2 && t !== "lần");
   if (tokens.length === 0) return false;
-  const hitCount = tokens.filter((t) => lowerLine.includes(t)).length;
+  const lineTokenSet = new Set(
+    lowerLine
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .filter(Boolean)
+  );
+  const hitCount = tokens.filter((t) => lineTokenSet.has(t)).length;
   return hitCount >= Math.max(1, Math.ceil(tokens.length * 0.6));
+}
+
+function issuesReferToSameKind(issueA: string, issueB: string): boolean {
+  const rulesA = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(issueA)).map((r) => r.id);
+  const rulesB = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(issueB)).map((r) => r.id);
+  if (rulesA.length > 0 && rulesB.length > 0) {
+    return rulesA.some((id) => rulesB.includes(id));
+  }
+  if (rulesA.length === 0 && rulesB.length === 0) {
+    return bulletMatchesRequiredIssue(issueA, issueB) || bulletMatchesRequiredIssue(issueB, issueA);
+  }
+  return false;
 }
 
 function enforceCountOnBulletLine(bulletLine: string, requiredIssue: string): string {
@@ -964,6 +1076,9 @@ function enforceCountOnBulletLine(bulletLine: string, requiredIssue: string): st
   // Single-issue bullet line: enforce exact `(X lần)` deterministically
   if (/\(\s*\d+\s*lần\s*\)/i.test(bulletLine)) {
     return bulletLine.replace(/\(\s*\d+\s*lần\s*\)/gi, expectedToken);
+  }
+  if (/(?<![\d.,])\b\d+\s*lần\b/i.test(bulletLine)) {
+    return bulletLine.replace(/(?<![\d.,])\b\d+\s*lần\b/gi, expectedToken);
   }
   if (/(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|nhiều)\s+lần/i.test(bulletLine)) {
     return bulletLine.replace(
@@ -1099,9 +1214,56 @@ function formatConstructiveHintsAsNaturalProse(hints: string[]): string {
   return sentences.join(" ").trim();
 }
 
+interface ConstructiveTagTrackSpec {
+  track: "coding" | "robotics";
+  pattern: RegExp;
+  selectedLabelRe: RegExp;
+  hintRe: RegExp;
+}
+
+const CONSTRUCTIVE_TAG_TRACK_SPECS: readonly ConstructiveTagTrackSpec[] = [
+  {
+    track: "coding",
+    pattern: /^thao\s*tác\s*\/\s*cú\s*pháp\s+còn\s+chậm$/i,
+    selectedLabelRe: /thao\s*tác.*chậm|cú\s*pháp.*chậm|hay\s*nhầm\s*lệnh/i,
+    hintRe: /thao\s*tác|câu\s*lệnh|khối\s*lệnh|cú\s*pháp/i,
+  },
+  {
+    track: "coding",
+    pattern: /^(?:tiếp\s+thu\s+chậm|cần\s+kèm\s+thêm)$/i,
+    selectedLabelRe: /tiếp\s*thu\s*chậm|cần\s*kèm/i,
+    hintRe: /hướng\s*dẫn\s*từng\s*bước|nắm\s*bắt\s*khái\s*niệm|tiếp\s*thu/i,
+  },
+  {
+    track: "coding",
+    pattern: /^mất\s+tập\s+trung$/i,
+    selectedLabelRe: /mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|cần\s*tập\s*trung\s*hơn/i,
+    hintRe: /phân\s*tâm|chú\s*ý|tập\s*trung/i,
+  },
+  {
+    track: "robotics",
+    pattern: /^(?:lắp\s+ráp\s+cần\s+hỗ\s+trợ|lắp\s+ráp\s+còn\s+chậm\s*\/\s*nhầm\s+chốt)$/i,
+    selectedLabelRe: /lắp\s*ráp\s*(?:cần\s*hỗ\s*trợ|còn\s*chậm)|nhầm\s*chốt/i,
+    hintRe: /lắp\s*ráp|kết\s*cấu\s*cơ\s*khí|tìm\s*chi\s*tiết|nhầm\s*chốt/i,
+  },
+  {
+    track: "robotics",
+    pattern: /^(?:lập\s+trình\s+cần\s+hỗ\s+trợ|lập\s+trình\s*\/\s*đấu\s+mạch\s+còn\s+lúng\s+túng)$/i,
+    selectedLabelRe: /lập\s*trình\s*cần\s*hỗ\s*trợ|đấu\s*mạch.*lúng\s*túng/i,
+    hintRe: /luồng\s*lệnh\s*điều\s*khiển|động\s*cơ|cảm\s*biến|đấu\s*mạch|mô\s*hình/i,
+  },
+  {
+    track: "robotics",
+    pattern: /^cần\s+nhắc\s+tập\s+trung$/i,
+    selectedLabelRe: /cần\s*nhắc\s*tập\s*trung|mất\s*tập\s*trung/i,
+    hintRe: /phân\s*tâm|linh\s*kiện|tập\s*trung|nguyên\s*lý/i,
+  },
+];
+
 function extractConstructiveQuickTagBulletProse(
   bulletBody: string,
-  allowedHints: string[]
+  allowedHints: string[],
+  options?: { isRoboticsClass?: boolean; selectedConstructiveTagLabels?: string[] }
 ): string | null {
   const body = String(bulletBody || "").normalize("NFC").trim();
   if (!body) return null;
@@ -1112,8 +1274,41 @@ function extractConstructiveQuickTagBulletProse(
   const tagMatch = body.match(CONSTRUCTIVE_TAG_BULLET_START_RE);
   if (!tagMatch) return null;
 
-  const matchedTagLower = String(tagMatch[1] || "").toLowerCase();
-  if (/^mất\s+tập\s+trung$/i.test(matchedTagLower)) {
+  const matchedTagLower = String(tagMatch[1] || "").trim().toLowerCase();
+  const matchedSpec = CONSTRUCTIVE_TAG_TRACK_SPECS.find((spec) =>
+    spec.pattern.test(matchedTagLower)
+  );
+  if (matchedSpec) {
+    const selectedLabels = options?.selectedConstructiveTagLabels || [];
+    const isExplicitlySelected = selectedLabels.some((lbl) =>
+      matchedSpec.selectedLabelRe.test(String(lbl || "").normalize("NFC"))
+    );
+
+    // G5b: Strip off-track constructive Quick Tag bullets (e.g. Robotics tags in Coding class)
+    // unless that exact tag was actually selected by the teacher.
+    if (
+      options?.isRoboticsClass === false &&
+      matchedSpec.track === "robotics" &&
+      !isExplicitlySelected
+    ) {
+      return null;
+    }
+    if (
+      options?.isRoboticsClass === true &&
+      matchedSpec.track === "coding" &&
+      !isExplicitlySelected
+    ) {
+      return null;
+    }
+
+    if (selectedLabels.length > 0) {
+      if (!isExplicitlySelected) {
+        return null;
+      }
+    } else if (!allowedHints.some((h) => matchedSpec.hintRe.test(h))) {
+      return null;
+    }
+  } else if (/^mất\s+tập\s+trung$/i.test(matchedTagLower)) {
     const hasDistractionHint = allowedHints.some((h) => /phân\s*tâm|chú\s*ý|tập\s*trung/i.test(h));
     if (!hasDistractionHint) return null;
   }
@@ -1208,7 +1403,10 @@ export function normalizeCandidImprovementsWithPlusBullets(
 
       if (/^\+\s+/.test(trimmed)) {
         const body = trimmed.replace(/^\+\s+/, "").trim();
-        const constructiveProse = extractConstructiveQuickTagBulletProse(body, quickTagHints);
+        const constructiveProse = extractConstructiveQuickTagBulletProse(body, quickTagHints, {
+          isRoboticsClass: extracted.isRoboticsClass,
+          selectedConstructiveTagLabels: extracted.selectedConstructiveTagLabels,
+        });
         if (constructiveProse) {
           keptProseLines.push(constructiveProse);
         }
@@ -1263,55 +1461,107 @@ export function normalizeCandidImprovementsWithPlusBullets(
 
   const requiredBullets = extracted.recordedIssues;
   const recordedRuleIds = new Set<string>(
-    requiredBullets
-      .map((issue) => CLASSROOM_ISSUE_RULES.find((r) => r.matchRegex.test(issue))?.id)
-      .filter((id): id is string => Boolean(id))
+    requiredBullets.flatMap((issue) =>
+      CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(issue)).map((r) => r.id)
+    )
   );
 
-  // Remove any hallucinated discipline bullet OR raw constructive Quick Tag bullet not in `recordedIssues`
+  // Remove any hallucinated discipline bullet, combined multi-rule smuggling/swapped line (`G2b`, `G3c`),
+  // uncategorized invented `+ ` bullet (`G2a`), or raw/off-track constructive Quick Tag bullet (`G5b`).
   const foldedConstructiveProse: string[] = [];
-  const filteredBullets = bulletLines.filter((line) => {
+  const validCandidateBullets: string[] = [];
+  for (const line of bulletLines) {
     const body = line.replace(/^\s*\+\s+/, "").trim();
     const matchedRules = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(line));
-    const matchesRecorded =
-      matchedRules.length === 0
-        ? requiredBullets.some((issue) => bulletMatchesRequiredIssue(line, issue))
-        : matchedRules.some((r) => recordedRuleIds.has(r.id));
 
-    if (matchesRecorded) {
-      return true;
+    if (matchedRules.length === 0) {
+      // G2a: Keep uncategorized `+ ` line ONLY IF backed by `requiredBullets` (e.g. teacher custom note).
+      if (requiredBullets.some((issue) => bulletMatchesRequiredIssue(line, issue))) {
+        validCandidateBullets.push(line);
+        continue;
+      }
+      const unwrappedQuickTagProse = extractConstructiveQuickTagBulletProse(body, quickTagHints, {
+        isRoboticsClass: extracted.isRoboticsClass,
+        selectedConstructiveTagLabels: extracted.selectedConstructiveTagLabels,
+      });
+      if (unwrappedQuickTagProse) {
+        foldedConstructiveProse.push(unwrappedQuickTagProse);
+      }
+      continue;
+    }
+
+    // G2b + G3c: Every matched rule must be in `recordedRuleIds`, AND reject lines combining 2+
+    // distinct rule categories when no single `requiredBullet` itself spans all of those categories.
+    const allRulesRecorded = matchedRules.every((r) => recordedRuleIds.has(r.id));
+    const backedBySingleRequired =
+      matchedRules.length <= 1 ||
+      requiredBullets.some((issue) => matchedRules.every((r) => r.matchRegex.test(issue)));
+
+    if (allRulesRecorded && backedBySingleRequired) {
+      validCandidateBullets.push(line);
+      continue;
     }
 
     // If AI accidentally formatted a selected constructive Quick Tag as a `+ **Tag**: ...` bullet,
     // remove the `+ ` bullet and preserve its natural explanation in prose before the lead-in.
-    const unwrappedQuickTagProse = extractConstructiveQuickTagBulletProse(body, quickTagHints);
+    const unwrappedQuickTagProse = extractConstructiveQuickTagBulletProse(body, quickTagHints, {
+      isRoboticsClass: extracted.isRoboticsClass,
+      selectedConstructiveTagLabels: extracted.selectedConstructiveTagLabels,
+    });
     if (unwrappedQuickTagProse) {
       foldedConstructiveProse.push(unwrappedQuickTagProse);
-      return false;
     }
+  }
 
-    if (matchedRules.length === 0) {
-      return true;
-    }
-    return false;
-  });
-
-  // Zero-omission + deterministic `(X lần)` lock for EVERY recorded issue
+  // G3d + Zero-omission + deterministic `(X lần)` lock: emit at most ONE clean bullet per required issue
+  const filteredBullets: string[] = [];
+  const consumedCandidateIndices = new Set<number>();
   for (const requiredIssue of requiredBullets) {
-    const matchIdx = filteredBullets.findIndex((line) =>
-      bulletMatchesRequiredIssue(line, requiredIssue)
-    );
+    const matchingIndices: number[] = [];
+    for (let i = 0; i < validCandidateBullets.length; i++) {
+      if (consumedCandidateIndices.has(i)) continue;
+      if (bulletMatchesRequiredIssue(validCandidateBullets[i], requiredIssue)) {
+        matchingIndices.push(i);
+      }
+    }
 
-    if (matchIdx === -1) {
+    if (matchingIndices.length === 0) {
       const hasTimes = /\(\d+\s*lần\)/i.test(requiredIssue);
       const suffix = hasTimes
         ? " làm gián đoạn nhịp học và ảnh hưởng kết quả thực hành trên lớp."
         : " ảnh hưởng trực tiếp đến tiến độ học tập trên lớp.";
       filteredBullets.push(`  + **${requiredIssue}**${suffix}`);
     } else {
-      filteredBullets[matchIdx] = enforceCountOnBulletLine(
-        filteredBullets[matchIdx],
-        requiredIssue
+      const expectedCount = extractExplicitIssueCount(requiredIssue);
+      let chosenIdx = matchingIndices[0];
+      if (expectedCount !== null) {
+        const exactCountRe = new RegExp(`\\(\\s*${expectedCount}\\s*lần\\s*\\)`, "i");
+        const exactIdx = matchingIndices.find((idx) =>
+          exactCountRe.test(validCandidateBullets[idx])
+        );
+        if (exactIdx !== undefined) {
+          chosenIdx = exactIdx;
+        }
+      } else {
+        const uncountedIdx = matchingIndices.find(
+          (idx) => extractExplicitIssueCount(validCandidateBullets[idx]) === null
+        );
+        if (uncountedIdx !== undefined) {
+          chosenIdx = uncountedIdx;
+        }
+      }
+
+      const requiredRules = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(requiredIssue));
+      if (requiredRules.length > 0) {
+        for (const idx of matchingIndices) {
+          consumedCandidateIndices.add(idx);
+        }
+      } else {
+        consumedCandidateIndices.add(chosenIdx);
+      }
+
+      filteredBullets.push(
+        enforceCountOnBulletLine(validCandidateBullets[chosenIdx], requiredIssue)
       );
     }
   }
@@ -2309,6 +2559,8 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
           quickTagImprovementHints: (rawExtractedForStudent.quickTagImprovementHints || []).map(
             deanonymizeIssueText
           ),
+          selectedConstructiveTagLabels: rawExtractedForStudent.selectedConstructiveTagLabels,
+          isRoboticsClass: rawExtractedForStudent.isRoboticsClass ?? isRoboticsClass,
           hasIssuesToCorrect: rawExtractedForStudent.hasIssuesToCorrect,
         };
 
@@ -2343,6 +2595,7 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
         if (
           typeof getQuickTags === "function" &&
           (!fullComment.includes("- **Điểm mạnh của học viên:**") ||
+            !parsedFullComment.hasAllThreeBullets ||
             extractedForStudent.hasIssuesToCorrect ||
             normalizedImprovements !== rawCleanImprovements ||
             fullCommentHasRawQuickTagLabel ||
@@ -2673,6 +2926,39 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
       attendanceStatus,
       { isRoboticsClass, quickTagCategories: quickFixCategories }
     );
+
+    // G3b: Detect explicit numeric `(X lần)` count conflicts between draft and teacherNote BEFORE calling Gemini
+    const noteCountConflicts: string[] = [];
+    for (const draftLine of realOriginalPlusLines) {
+      const draftLabel = String(draftLine.plainLabel || "").normalize("NFC").trim();
+      if (!draftLabel) continue;
+      const draftCount = draftLine.count ?? extractExplicitIssueCount(draftLabel);
+      if (draftCount === null) continue;
+
+      for (const rawNoteIssue of extractedFromNote.recordedIssues) {
+        const noteLabel = String(rawNoteIssue || "").normalize("NFC").trim();
+        if (!noteLabel) continue;
+        const noteCount = extractExplicitIssueCount(noteLabel);
+        if (noteCount === null || noteCount === draftCount) continue;
+
+        if (issuesReferToSameKind(draftLabel, noteLabel)) {
+          noteCountConflicts.push(
+            `bản nháp "${draftLabel}" (${draftCount} lần) khác ghi chú "${noteLabel}" (${noteCount} lần)`
+          );
+        }
+      }
+    }
+    if (noteCountConflicts.length > 0) {
+      return {
+        success: false,
+        rejected: true,
+        rejectedReason: `Phát hiện xung đột số lần vi phạm giữa bản nháp và ghi chú giáo viên (${noteCountConflicts.join("; ")}). Thầy vui lòng đối chiếu và thống nhất lại số lần giữa bản nháp với ghi chú trước khi dùng ✨ AI sửa nhanh.`,
+        rejectedCodes: ["ISSUE_COUNT_CONFLICT_WITH_NOTE"],
+        remainingWarnings: activeWarnings,
+        contextPin,
+      };
+    }
+
     const lockedIssues: string[] = [];
     const seenExactLocked = new Set<string>();
     for (const line of realOriginalPlusLines) {

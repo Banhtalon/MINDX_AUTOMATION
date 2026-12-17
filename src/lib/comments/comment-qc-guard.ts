@@ -716,11 +716,35 @@ function classifyIssueCategory(text: string): string | null {
   return null;
 }
 
+function classifyAllIssueCategories(text: string): string[] {
+  const ids: string[] = [];
+  for (const rule of QC_ISSUE_CATEGORY_RULES) {
+    if (rule.matchRegex.test(text)) {
+      ids.push(rule.id);
+    }
+  }
+  return ids;
+}
+
 function parseIssueCount(text: string): number | null {
   const m = String(text || "").match(/\(\s*(\d+)\s*lần\s*\)/i);
   if (!m) return null;
   const n = Number(m[1]);
   return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+function extractAllIssueCounts(text: string): number[] {
+  const raw = String(text || "");
+  const counts: number[] = [];
+  const re = /(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const n = Number(m[1] ?? m[2]);
+    if (Number.isInteger(n) && n >= 1) {
+      counts.push(n);
+    }
+  }
+  return counts;
 }
 
 const LEGACY_VERBATIM_QUICK_TAG_HEADING_RE =
@@ -1159,7 +1183,11 @@ function issueMatchesLine(
   requiredCategory: string | null,
   candidateLine: ExtractedPlusIssueLine
 ): boolean {
-  if (requiredCategory && candidateLine.categoryId === requiredCategory) {
+  const candCategories = classifyAllIssueCategories(candidateLine.plainLabel);
+  if (
+    requiredCategory &&
+    (candidateLine.categoryId === requiredCategory || candCategories.includes(requiredCategory))
+  ) {
     return true;
   }
   const reqNorm = stripVietnameseForMatch(requiredPlain).replace(/\(\s*\d+\s*lan\s*\)/g, "").trim();
@@ -1175,7 +1203,13 @@ function issueMatchesLine(
     .split(/\s+/)
     .filter((t) => t.length >= 2 && !stopWords.has(t));
   if (reqTokens.length === 0) return false;
-  const hitCount = reqTokens.filter((t) => candNorm.includes(t)).length;
+  const candTokenSet = new Set(
+    candNorm
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean)
+  );
+  const hitCount = reqTokens.filter((t) => candTokenSet.has(t)).length;
   return hitCount >= Math.max(1, Math.ceil(reqTokens.length * 0.6));
 }
 
@@ -1349,7 +1383,12 @@ export function validateAiQuickFixProposal(
     isLegacyVerbatimQuickTagPlusLine(orig)
   );
 
-  const lockedItems: Array<{ label: string; count: number | null; categoryId: string | null }> = [];
+  const lockedItems: Array<{
+    label: string;
+    count: number | null;
+    categoryId: string | null;
+    categories: string[];
+  }> = [];
   for (const orig of originalPlusLines) {
     if (isLegacyVerbatimQuickTagPlusLine(orig)) {
       continue;
@@ -1358,6 +1397,7 @@ export function validateAiQuickFixProposal(
       label: orig.plainLabel,
       count: orig.count,
       categoryId: orig.categoryId,
+      categories: classifyAllIssueCategories(orig.plainLabel),
     });
   }
   for (const rawLocked of params.lockedIssues || []) {
@@ -1378,6 +1418,7 @@ export function validateAiQuickFixProposal(
         label: plain,
         count: parseIssueCount(plain),
         categoryId: cat,
+        categories: classifyAllIssueCategories(plain),
       });
     }
   }
@@ -1394,19 +1435,30 @@ export function validateAiQuickFixProposal(
       continue;
     }
 
+    const sameLockedCount = lockedItems.filter((item) =>
+      locked.categoryId ? item.categoryId === locked.categoryId : item.label === locked.label
+    ).length;
+    const allCountsAcrossMatching = matchingLines.flatMap((line) =>
+      extractAllIssueCounts(line.plainLabel)
+    );
+
     if (locked.count !== null) {
       const exactCountRe = new RegExp(`\\(\\s*${locked.count}\\s*lần\\s*\\)`, "i");
       const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
-      const hasWrongNumericCount = matchingLines.some(
-        (line) => line.count !== null && line.count !== locked.count
-      );
-      if (!hasExactCount || hasWrongNumericCount) {
+      const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
+      const hasExtraLineWithoutExactCount =
+        matchingLines.length > sameLockedCount &&
+        matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
+      if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
         addReject(
           "ALTERED_ISSUE_COUNT",
           `Đề xuất AI đã làm sai lệch số lần "(${locked.count} lần)" ở lỗi "${locked.label}".`
         );
       }
-    } else if (matchingLines.some((line) => line.count !== null)) {
+    } else if (
+      matchingLines.some((line) => line.count !== null) ||
+      allCountsAcrossMatching.length > 0
+    ) {
       addReject(
         "ALTERED_ISSUE_COUNT",
         `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
@@ -1420,21 +1472,62 @@ export function validateAiQuickFixProposal(
       issueMatchesLine(orig.plainLabel, orig.categoryId, cand)
     );
 
-  // Reject AI-invented discipline `+ ` lines when original had none (and no locked issues)
-  if (lockedItems.length === 0 && proposedPlusLines.length > 0) {
-    const inventedLines = proposedPlusLines.filter((cand) => !matchesLegacyOriginalQuickTag(cand));
-    if (inventedLines.length > 0) {
+  const isBackedByRealUncountedLockedNote = (cand: ExtractedPlusIssueLine): boolean =>
+    lockedItems.some(
+      (item) => item.count === null && issueMatchesLine(item.label, item.categoryId, cand)
+    );
+
+  const lockedCategories = new Set<string>();
+  for (const item of lockedItems) {
+    for (const catId of item.categories) {
+      lockedCategories.add(catId);
+    }
+  }
+
+  for (const cand of proposedPlusLines) {
+    // G5a: Reject uncounted verbatim Quick Tag `+ ` labels STILL present in proposed output
+    // (unless backed by a real uncounted classroom note in `lockedItems`).
+    if (isLegacyVerbatimQuickTagPlusLine(cand) && !isBackedByRealUncountedLockedNote(cand)) {
+      addReject(
+        "RETAINED_RAW_QUICK_TAG_LABEL",
+        `Đề xuất AI vẫn giữ nguyên nhãn Quick Tag thô "${cand.plainLabel}" dưới dạng dòng '+ ' thay vì diễn đạt tự nhiên.`
+      );
+      if (!matchesLegacyOriginalQuickTag(cand)) {
+        addReject(
+          "INVENTED_ISSUE_BULLET",
+          `Đề xuất AI đã tự bịa thêm dòng lỗi '+ ' không có trong dữ liệu gốc: "${cand.plainLabel}".`
+        );
+      }
+      continue;
+    }
+
+    // Reject AI-invented discipline `+ ` lines when original had none (and no locked issues)
+    if (lockedItems.length === 0) {
       addReject(
         "INVENTED_ISSUE_BULLET",
         "Đề xuất AI đã tự bịa thêm dòng lỗi '+ ' trong khi bản gốc không có lỗi vi phạm."
       );
+      continue;
     }
-  } else if (lockedItems.length > 0 && proposedPlusLines.length > 0) {
-    // Reject hallucinated discipline categories not present in lockedItems
-    const lockedCategories = new Set(lockedItems.map((i) => i.categoryId).filter(Boolean));
-    for (const cand of proposedPlusLines) {
-      if (matchesLegacyOriginalQuickTag(cand)) continue;
-      if (cand.categoryId && !lockedCategories.has(cand.categoryId)) {
+
+    // G2qb: Compute ALL matching categories on `cand` (not just first) so combined smuggling
+    // like `"nói chuyện riêng và chơi game"` is rejected cleanly.
+    const candCategories = classifyAllIssueCategories(cand.plainLabel);
+    if (candCategories.length > 0) {
+      const hasUnrecordedCategory = candCategories.some((catId) => !lockedCategories.has(catId));
+      if (hasUnrecordedCategory) {
+        addReject(
+          "INVENTED_ISSUE_BULLET",
+          `Đề xuất AI đã tự bịa thêm lỗi mới không có trong dữ liệu gốc: "${cand.plainLabel}".`
+        );
+      }
+    } else {
+      // G2qa: Uncategorized `+ ` line must match at least one item in `lockedItems`
+      // (keeps valid custom teacher notes like `+ Quên mang sạc máy tính`, rejects invented `+ Gian lận...`).
+      const matchesLockedCustomNote = lockedItems.some((item) =>
+        issueMatchesLine(item.label, item.categoryId, cand)
+      );
+      if (!matchesLockedCustomNote) {
         addReject(
           "INVENTED_ISSUE_BULLET",
           `Đề xuất AI đã tự bịa thêm lỗi mới không có trong dữ liệu gốc: "${cand.plainLabel}".`
