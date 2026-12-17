@@ -1456,28 +1456,42 @@ async function main() {
       { timeout: 15000 }
     );
     const zaloValFull = await page.locator("textarea").last().inputValue();
+    const cpStart = zaloValFull.indexOf("🎯 ĐÁNH GIÁ QUÁ TRÌNH");
     assert.ok(
-      zaloValFull.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
+      cpStart >= 0 && zaloValFull.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
       `Zalo UI thiếu phần Checkpoint (full coverage): ${zaloValFull}`
     );
+    const nextSectionMarkers = [
+      "📘 NỘI DUNG BUỔI HỌC",
+      "🌟 CẬP NHẬT TÌNH HÌNH CHUNG",
+      "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA",
+      "📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ",
+      "📸 HÌNH ẢNH & TÀI LIỆU",
+    ];
+    const nextMarkerIndexes = nextSectionMarkers
+      .map((marker) => zaloValFull.indexOf(marker, cpStart + 1))
+      .filter((idx) => idx > cpStart);
+    const cpEnd =
+      nextMarkerIndexes.length > 0 ? Math.min(...nextMarkerIndexes) : zaloValFull.length;
+    const cpSectionFull = zaloValFull.slice(cpStart, cpEnd);
     assert.ok(
-      zaloValFull.includes("Quang Anh"),
-      `Zalo UI (full coverage) phải tuyên dương plain-text Quang Anh. Actual:\n${zaloValFull}`
+      cpSectionFull.includes("Quang Anh"),
+      `Zalo UI khối Checkpoint (full coverage) phải tuyên dương plain-text Quang Anh. Actual:\n${cpSectionFull}`
+    );
+    assert.equal(
+      cpSectionFull.includes("Bảo Long"),
+      false,
+      `Khối Checkpoint không được tuyên dương học sinh vắng mặt / chưa có điểm KT. Actual:\n${cpSectionFull}`
+    );
+    assert.equal(
+      cpSectionFull.includes("Minh Thư"),
+      false,
+      `Khối Checkpoint không được tuyên dương học sinh điểm thấp. Actual:\n${cpSectionFull}`
     );
     assert.equal(
       /\*[^*]*Quang Anh[^*]*\*/.test(zaloValFull) || zaloValFull.includes("*Quang Anh*"),
       false,
       `Zalo UI (full coverage) không được bọc Markdown '*' quanh Quang Anh. Actual:\n${zaloValFull}`
-    );
-    assert.equal(
-      zaloValFull.includes("Bảo Long"),
-      false,
-      "Không tuyên dương học sinh vắng mặt / chưa có điểm KT"
-    );
-    assert.equal(
-      zaloValFull.includes("Minh Thư"),
-      false,
-      "Không tuyên dương học sinh điểm thấp"
     );
     assert.equal(
       /4\.5|5\.0|2\.0|2\.5/.test(zaloValFull),
