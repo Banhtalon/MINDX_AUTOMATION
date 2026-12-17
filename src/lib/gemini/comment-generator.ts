@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { getGeminiModel } from "./client";
 import {
+  computeFeedbackTextContextHash as _computeFeedbackTextContextHash,
   extractCheckpointCoreSnapshotHash as _extractCheckpointCoreSnapshotHash,
   sessionFeedbackRepo,
   studentRepo,
@@ -683,7 +684,13 @@ export interface QuickFixProposalResult {
 }
 
 function sha256Text(raw: string): string {
-  return crypto.createHash("sha256").update(String(raw || "").trim(), "utf8").digest("hex");
+  if (typeof _computeFeedbackTextContextHash === "function") {
+    return _computeFeedbackTextContextHash(raw);
+  }
+  return crypto
+    .createHash("sha256")
+    .update(String(raw || "").normalize("NFC").trim(), "utf8")
+    .digest("hex");
 }
 
 function parseGeminiJsonSafe<T = any>(rawText: string): T {
@@ -914,41 +921,50 @@ export class CommentGenerator {
     const callSeq = ++CommentGenerator.latestBatchSeq;
     const results: GeneratedCommentResult[] = [];
     const isRoboticsClass = safeIsRoboticsCg(normalizedClassCode);
-    const syllabusList =
-      typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+    const syllabusList = Array.isArray((session as any)?.syllabusList)
+      ? (session as any).syllabusList
+      : typeof getCoursesSyllabus === "function"
+        ? getCoursesSyllabus() || []
+        : [];
     const checkpointNums = safeResolveCpSessionsCg
       ? safeResolveCpSessionsCg(normalizedClassCode, syllabusList)
       : (() => {
           const isLegoClass = safeIsLegoCg(normalizedClassCode);
+          const segments = normalizedClassCode.split(/[^A-Z0-9]+/).filter(Boolean);
           const matchedCourse = [...syllabusList]
             .sort((a, b) => String(b.courseCode || "").length - String(a.courseCode || "").length)
             .find((c) => {
               const code = String(c?.courseCode || "").trim().toUpperCase();
-              if (!code || !normalizedClassCode.includes(code)) return false;
+              if (!code) return false;
               if (isLegoClass && !safeIsLegoCg(code)) return false;
-              return true;
+              if (normalizedClassCode === code) return true;
+              const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const segRegex = new RegExp(`^${escaped}(?:$|\\d+$)`);
+              if (segments.some((seg) => segRegex.test(seg))) return true;
+              const boundedRegex = new RegExp(`(?:^|[-_\\s])${escaped}(?:$|\\d|[-_\\s])`);
+              return boundedRegex.test(normalizedClassCode);
             });
-          const validCourseCheckpoints = Array.isArray(matchedCourse?.checkpointSessions)
-            ? matchedCourse.checkpointSessions
-                .map((n) => Number(n))
-                .filter((n) => Number.isInteger(n) && n >= 1 && n <= 13)
-            : [];
-          return validCourseCheckpoints.length > 0
-            ? Array.from(new Set(validCourseCheckpoints)).sort((a, b) => a - b)
-            : isLegoClass
-              ? [5, 9]
-              : isRoboticsClass
-                ? [4, 8]
-                : [5, 9];
+          if (matchedCourse && Array.isArray(matchedCourse.checkpointSessions)) {
+            const validCourseCheckpoints = matchedCourse.checkpointSessions
+              .map((n: unknown) => Number(n))
+              .filter((n: number) => Number.isInteger(n) && n >= 1 && n <= 13);
+            return Array.from(new Set<number>(validCourseCheckpoints)).sort((a, b) => a - b);
+          }
+          return isLegoClass
+            ? [5, 9]
+            : isRoboticsClass
+              ? [4, 8]
+              : [5, 9];
         })();
     const cpStageInfo = safeResolveCheckpointStageCg(
       normalizedClassCode,
-      session.sessionNumber
+      session.sessionNumber,
+      { syllabusList }
     );
     const isResolvedCheckpointSession =
       typeof session.isCheckpointSession === "boolean"
         ? session.isCheckpointSession
-        : checkpointNums.includes(Number(session.sessionNumber)) || cpStageInfo.isCheckpoint;
+        : checkpointNums.includes(Number(session.sessionNumber));
     let computedCheckpointByStudent: Record<string, CheckpointStudentData> = {};
     if (isResolvedCheckpointSession && safeComputeCheckpointSessionCg) {
       try {
@@ -958,6 +974,7 @@ export class CommentGenerator {
           sessionNumber: session.sessionNumber,
           forceRecalculate: false,
           persist: false,
+          syllabusList,
         }).byStudent;
       } catch {
         computedCheckpointByStudent = {};
@@ -2010,15 +2027,16 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
     const currentCommentText = String(student?.currentCommentText || "").normalize("NFC");
     const teacherNoteRaw = String(student?.teacherNote || "").normalize("NFC");
     const quickTagsRaw = Array.isArray(student?.quickTags)
-      ? student.quickTags.map((t) => String(t || "").trim()).filter(Boolean)
+      ? student.quickTags.map((t) => String(t || "").normalize("NFC").trim()).filter(Boolean)
       : [];
     const attendanceStatus = String(student?.attendanceStatus || "PRESENT").trim().toUpperCase();
 
     const cpData = (student?.checkpointData || null) as CheckpointDataWithOptionalSources | null;
-    const cpCoreHash =
-      cpData && safeExtractCheckpointCoreHashCg
-        ? safeExtractCheckpointCoreHashCg(JSON.stringify(cpData))
-        : null;
+    const cpCoreHash = safeExtractCheckpointCoreHashCg
+      ? cpData
+        ? safeExtractCheckpointCoreHashCg(JSON.stringify(cpData), normalizedClassId)
+        : ""
+      : null;
 
     const contextPin: QuickFixContextPin = {
       classId: normalizedClassId,

@@ -18,9 +18,14 @@ import {
   studentRepo,
   type SessionFeedbackRecord,
 } from "../db/sqlite";
+import { getCoursesSyllabus } from "../db/json-config";
 import {
+  COMPETENCY_KEYS,
+  LEGO_COMPETENCY_KEYS,
+  buildUniformCompetencySourceByKey,
   calculateCompetencyAverageForClassPure,
   computeStudentProcessCompetency,
+  deriveAggregateCompetencySource,
   formatCheckpointScoreHeaderLine,
   hasMatchingCheckpointLmsCompetency,
   isDedicatedCheckpointLessonPure,
@@ -28,8 +33,11 @@ import {
   reconcileCheckpointTestScores,
   resolveCheckpointColumnStagePure,
   resolveCheckpointStageForSession,
+  sanitizeCompetencySource,
+  sanitizeCompetencySourceByKey,
   scaleSubmissionScoreTo5,
   upsertCheckpointHeaderIntoFinalText,
+  type CheckpointCourseConfigLike,
   type CheckpointStudentData,
   type HomeworkHistoryInput,
   type PriorClassroomLogInput,
@@ -279,6 +287,7 @@ export interface ComputeCheckpointForSessionOptions {
   sessionNumber?: number;
   forceRecalculate?: boolean;
   persist?: boolean;
+  syllabusList?: readonly CheckpointCourseConfigLike[];
 }
 
 /**
@@ -305,7 +314,17 @@ export function computeCheckpointDataForSession(
     opts.sessionNumber ?? currentSess?.sessionNumber
   );
 
-  const stage = resolveCheckpointStageForSession(classId, sessionNumber);
+  const resolvedSyllabusList: readonly CheckpointCourseConfigLike[] = Array.isArray(
+    opts.syllabusList
+  )
+    ? opts.syllabusList
+    : typeof getCoursesSyllabus === "function"
+      ? getCoursesSyllabus() || []
+      : [];
+
+  const stage = resolveCheckpointStageForSession(classId, sessionNumber, {
+    syllabusList: resolvedSyllabusList,
+  });
   if (!stage.isCheckpoint || !stage.cpStage) {
     return {
       isCheckpoint: false,
@@ -454,6 +473,7 @@ export function computeCheckpointDataForSession(
       currentAttendanceStatus: currentFb?.attendanceStatus || "UNKNOWN",
       currentQuickTags: currentTags,
       existingLmsRatings: existingCp?.lmsCompetencyScores || null,
+      syllabusList: resolvedSyllabusList,
     });
 
     const preserveManualCompetency =
@@ -469,6 +489,17 @@ export function computeCheckpointDataForSession(
       hasUngradedPractice: reconciled.hasUngradedPractice,
     };
 
+    const activeKeys = stage.isLego ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
+    const preservedSourceByKey = preserveManualCompetency
+      ? sanitizeCompetencySourceByKey(existingCp?.competencySourceByKey, activeKeys) ??
+        buildUniformCompetencySourceByKey(activeKeys, "MANUAL_UI")
+      : undefined;
+    const preservedAggregateSource = preserveManualCompetency
+      ? sanitizeCompetencySource(existingCp?.competencySource) ??
+        deriveAggregateCompetencySource(preservedSourceByKey, activeKeys) ??
+        "MANUAL_UI"
+      : undefined;
+
     const finalCp: CheckpointStudentData = preserveManualCompetency
       ? {
           ...computed,
@@ -478,6 +509,8 @@ export function computeCheckpointDataForSession(
           competencyAverage: existingCp!.competencyScores
             ? calculateCompetencyAverageForClassPure(existingCp!.competencyScores, classId)
             : existingCp!.competencyAverage,
+          competencySourceByKey: preservedSourceByKey,
+          competencySource: preservedAggregateSource,
           source: "MANUAL_UI",
           userEditedCompetency: true,
           lmsSyncedAt: existingCp?.lmsSyncedAt ?? null,
@@ -494,9 +527,12 @@ export function computeCheckpointDataForSession(
     byStudent[studentId] = finalCp;
 
     if (opts.persist) {
-      const prevCoreHash = extractCheckpointCoreSnapshotHash(currentFb?.checkpointDataJson);
+      const prevCoreHash = extractCheckpointCoreSnapshotHash(
+        currentFb?.checkpointDataJson,
+        classId
+      );
       const nextJsonInitial = JSON.stringify(finalCp);
-      const nextCoreHash = extractCheckpointCoreSnapshotHash(nextJsonInitial);
+      const nextCoreHash = extractCheckpointCoreSnapshotHash(nextJsonInitial, classId);
       const coreScoresChanged = nextCoreHash !== prevCoreHash;
 
       if (coreScoresChanged) {

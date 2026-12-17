@@ -1547,6 +1547,354 @@ async function main() {
     }
     console.log("  -> PASS [6/6].");
 
+    // =========================================================================
+    // [7/7] P1 #3 Full V08/Q01 & V05-V07/V10 Wiring (checkpoint-sync, loader,
+    //       list, comment-generator, preserveManualCompetency & LEGO 7-key hash)
+    // =========================================================================
+    console.log("7. [P1 #3] Full V08/Q01 & V05-V07/V10 wiring across checkpoint-sync, loader, list & comment-generator...");
+    {
+      const cpSyncRoute = await import("../src/app/api/session-comments/checkpoint-sync/route");
+      const listRoute = await import("../src/app/api/session-comments/list/route");
+      const loaderMod = await import("../src/lib/checkpoint/checkpoint-history-loader");
+      const { CommentGenerator } = await import("../src/lib/gemini/comment-generator");
+      const { computeCheckpointDataForSession } = loaderMod;
+
+      // Seed VT-C4K-JSA15 (JSA custom [6, 10]) & VT-C4K-NOCP01 (NOCP custom [])
+      const jsaCls = "VT-C4K-JSA15";
+      const nocpCls = "VT-C4K-NOCP01";
+      for (let s = 1; s <= 10; s++) {
+        classSessionRepo.upsert({
+          classId: jsaCls,
+          className: jsaCls,
+          sessionId: `${jsaCls}_SESS_${String(s).padStart(2, "0")}`,
+          sessionNumber: s,
+          topic: `Buổi ${s}`,
+          date: `${String(s).padStart(2, "0")}/11/2026`,
+        });
+      }
+      studentRepo.upsert({
+        studentId: "STU_JSA_WIRING",
+        classId: jsaCls,
+        fullName: "Nguyễn Hải Đăng",
+        isActive: 1,
+      });
+      sessionFeedbackRepo.upsert({
+        classId: jsaCls,
+        sessionId: `${jsaCls}_SESS_01`,
+        studentId: "STU_JSA_WIRING",
+        attendanceStatus: "PRESENT",
+        quickTagsJson: JSON.stringify(["🌟 Xuất sắc, tư duy logic tốt"]),
+        status: "VERIFIED",
+        finalText: "Buổi 1 rất tốt.",
+      });
+      classSessionRepo.upsert({
+        classId: nocpCls,
+        className: nocpCls,
+        sessionId: `${nocpCls}_SESS_05`,
+        sessionNumber: 5,
+        topic: "Buổi 5 thường",
+        date: "05/11/2026",
+      });
+      studentRepo.upsert({
+        studentId: "STU_NOCP_1",
+        classId: nocpCls,
+        fullName: "Trần Thanh Mai",
+        isActive: 1,
+      });
+      sessionFeedbackRepo.upsert({
+        classId: nocpCls,
+        sessionId: `${nocpCls}_SESS_01`,
+        studentId: "STU_NOCP_1",
+        attendanceStatus: "PRESENT",
+        quickTagsJson: JSON.stringify(["🌟 Xuất sắc, tư duy logic tốt"]),
+        status: "VERIFIED",
+        finalText: "Buổi 1 tốt.",
+      });
+
+      // 7a. checkpoint-sync/route.ts: JSA S6 & S10 -> 200; JSA S5 & NOCP S5 -> 400!
+      const syncS6 = await cpSyncRoute.POST(
+        makeLocalReq("http://127.0.0.1:3000/api/session-comments/checkpoint-sync", {
+          classCode: jsaCls,
+          sessionId: `${jsaCls}_SESS_06`,
+          syncFromLms: false,
+          forceRecalculate: false,
+        })
+      );
+      const syncS6Json = await syncS6.json();
+      assert.equal(syncS6.status, 200, `JSA custom [6,10] checkpoint-sync S6 MUST return 200: ${JSON.stringify(syncS6Json)}`);
+      assert.equal(syncS6Json.cpStage, 1);
+      assert.ok(syncS6Json.byStudent?.["STU_JSA_WIRING"], "JSA S6 must compute STU_JSA_WIRING");
+
+      const syncS10 = await cpSyncRoute.POST(
+        makeLocalReq("http://127.0.0.1:3000/api/session-comments/checkpoint-sync", {
+          classCode: jsaCls,
+          sessionId: `${jsaCls}_SESS_10`,
+          syncFromLms: false,
+          forceRecalculate: false,
+        })
+      );
+      const syncS10Json = await syncS10.json();
+      assert.equal(syncS10.status, 200, "JSA custom [6,10] checkpoint-sync S10 MUST return 200");
+      assert.equal(syncS10Json.cpStage, 2);
+
+      const syncS5 = await cpSyncRoute.POST(
+        makeLocalReq("http://127.0.0.1:3000/api/session-comments/checkpoint-sync", {
+          classCode: jsaCls,
+          sessionId: `${jsaCls}_SESS_05`,
+          syncFromLms: false,
+        })
+      );
+      assert.equal(syncS5.status, 400, "JSA custom [6,10] checkpoint-sync S5 MUST return 400");
+
+      const syncNocp5 = await cpSyncRoute.POST(
+        makeLocalReq("http://127.0.0.1:3000/api/session-comments/checkpoint-sync", {
+          classCode: nocpCls,
+          sessionId: `${nocpCls}_SESS_05`,
+          syncFromLms: false,
+        })
+      );
+      assert.equal(syncNocp5.status, 400, "NOCP empty [] checkpoint-sync S5 MUST return 400");
+
+      // 7b. checkpoint-history-loader.ts & list/route.ts
+      const loaderS6 = computeCheckpointDataForSession({
+        classId: jsaCls,
+        sessionId: `${jsaCls}_SESS_06`,
+        sessionNumber: 6,
+        forceRecalculate: false,
+        persist: false,
+      });
+      assert.equal(loaderS6.isCheckpoint, true);
+      assert.equal(loaderS6.cpStage, 1);
+      assert.ok(loaderS6.byStudent["STU_JSA_WIRING"]);
+
+      const loaderS5 = computeCheckpointDataForSession({
+        classId: jsaCls,
+        sessionId: `${jsaCls}_SESS_05`,
+        sessionNumber: 5,
+        forceRecalculate: false,
+        persist: false,
+      });
+      assert.equal(loaderS5.isCheckpoint, false);
+      assert.deepEqual(loaderS5.byStudent, {});
+
+      const loaderNocp5 = computeCheckpointDataForSession({
+        classId: nocpCls,
+        sessionId: `${nocpCls}_SESS_05`,
+        sessionNumber: 5,
+        forceRecalculate: false,
+        persist: false,
+      });
+      assert.equal(loaderNocp5.isCheckpoint, false);
+
+      const listJsaS6 = await (
+        await listRoute.GET(
+          new Request(
+            `http://127.0.0.1:3000/api/session-comments/list?classId=${jsaCls}&sessionId=${jsaCls}_SESS_06`,
+            { headers: { host: "127.0.0.1:3000" } }
+          )
+        )
+      ).json();
+      assert.equal(listJsaS6?.data?.checkpointStageInfo?.isCheckpoint, true);
+      assert.equal(listJsaS6?.data?.checkpointStageInfo?.cpStage, 1);
+      assert.ok(listJsaS6?.data?.checkpointByStudent?.["STU_JSA_WIRING"]);
+
+      const listJsaS5 = await (
+        await listRoute.GET(
+          new Request(
+            `http://127.0.0.1:3000/api/session-comments/list?classId=${jsaCls}&sessionId=${jsaCls}_SESS_05`,
+            { headers: { host: "127.0.0.1:3000" } }
+          )
+        )
+      ).json();
+      assert.equal(listJsaS5?.data?.checkpointStageInfo?.isCheckpoint, false);
+      assert.deepEqual(listJsaS5?.data?.checkpointByStudent || {}, {});
+
+      // 7c. comment-generator.ts: JSA S5 & NOCP S5 with NO tags/note MUST return INSUFFICIENT_INFO (not forced Checkpoint!)
+      const batchJsaS5 = await CommentGenerator.generateBatchComments(
+        {
+          classId: jsaCls,
+          classCode: jsaCls,
+          sessionId: `${jsaCls}_SESS_05`,
+          sessionNumber: 5,
+          topic: "Buổi 5 ôn tập",
+        },
+        [
+          {
+            studentId: "STU_JSA_WIRING",
+            fullName: "Nguyễn Hải Đăng",
+            isActive: true,
+            attendanceStatus: "PRESENT",
+            quickTags: [],
+            teacherNote: "",
+          },
+        ]
+      );
+      assert.equal(
+        batchJsaS5[0]?.status,
+        "INSUFFICIENT_INFO",
+        "JSA custom [6,10] S5 without tags/note MUST return INSUFFICIENT_INFO (not forced as B5 Checkpoint!)"
+      );
+
+      const batchNocpS5 = await CommentGenerator.generateBatchComments(
+        {
+          classId: nocpCls,
+          classCode: nocpCls,
+          sessionId: `${nocpCls}_SESS_05`,
+          sessionNumber: 5,
+          topic: "Buổi 5 thường",
+        },
+        [
+          {
+            studentId: "STU_NOCP_1",
+            fullName: "Trần Thanh Mai",
+            isActive: true,
+            attendanceStatus: "PRESENT",
+            quickTags: [],
+            teacherNote: "",
+          },
+        ]
+      );
+      assert.equal(
+        batchNocpS5[0]?.status,
+        "INSUFFICIENT_INFO",
+        "NOCP empty [] S5 without tags/note MUST return INSUFFICIENT_INFO"
+      );
+
+      // 7d. preserveManualCompetency (V10): MUST preserve MIXED + MANUAL_UI competencySourceByKey!
+      const manualMixedSrcByKey = Object.fromEntries(
+        COMPETENCY_KEYS.map((k) => [k, k === "knowledgeInClass" ? "MANUAL_UI" : "LMS_CONFIRMED"])
+      );
+      const manualScores9 = { ...parseCompetencyScoresPure({}), knowledgeInClass: 2 };
+      sessionFeedbackRepo.upsert({
+        classId: jsaCls,
+        sessionId: `${jsaCls}_SESS_06`,
+        studentId: "STU_JSA_WIRING",
+        attendanceStatus: "PRESENT",
+        finalText: "Nhận xét nháp CP1",
+        status: "DRAFT",
+        checkpointDataJson: JSON.stringify({
+          cpStage: 1,
+          isRobotics: false,
+          theoryScore: 4,
+          practiceScore: 4,
+          competencyScores: manualScores9,
+          competencyAverage: 3.78,
+          competencySource: "MIXED",
+          competencySourceByKey: manualMixedSrcByKey,
+          userEditedCompetency: true,
+          source: "MANUAL_UI",
+        }),
+      });
+      const afterManualLoader = computeCheckpointDataForSession({
+        classId: jsaCls,
+        sessionId: `${jsaCls}_SESS_06`,
+        sessionNumber: 6,
+        forceRecalculate: false,
+        persist: true,
+      });
+      const preservedCp = afterManualLoader.byStudent["STU_JSA_WIRING"];
+      assert.equal(
+        preservedCp.competencySource,
+        "MIXED",
+        "V10: preserveManualCompetency MUST preserve competencySource='MIXED' (not overwrite to AUTO_SUGGESTED)"
+      );
+      assert.equal(
+        preservedCp.competencySourceByKey?.knowledgeInClass,
+        "MANUAL_UI",
+        "V10: preserveManualCompetency MUST preserve knowledgeInClass='MANUAL_UI'"
+      );
+      assert.equal(
+        preservedCp.competencySourceByKey?.skillCommunication,
+        "LMS_CONFIRMED",
+        "V10: preserveManualCompetency MUST preserve unmodified LMS_CONFIRMED keys"
+      );
+
+      // 7e. LEGO 7-key hash inside checkpoint-history-loader persist (V05-V07):
+      // Changing ONLY hidden 2 non-LEGO keys must NOT trigger coreScoresChanged or demote APPROVED!
+      const legoLoaderCls = "VT-C4K-ROB4B99";
+      const legoLoaderSess = `${legoLoaderCls}_SESS_05`;
+      classSessionRepo.upsert({
+        classId: legoLoaderCls,
+        className: legoLoaderCls,
+        sessionId: legoLoaderSess,
+        sessionNumber: 5,
+        topic: "Checkpoint 1 LEGO",
+        date: "05/11/2026",
+      });
+      studentRepo.upsert({
+        studentId: "STU_LEGO_LDR",
+        classId: legoLoaderCls,
+        fullName: "Phạm Gia Hưng",
+        isActive: 1,
+      });
+      const legoManualScores = {
+        knowledgeInClass: 5,
+        knowledgeSelfStudy: 1, // non-LEGO hidden key
+        skillCommunication: 4,
+        skillComputerUse: 4,
+        skillProblemSolving: 5,
+        skillCreativity: 4,
+        skillComputational: 5,
+        attitudeHomework: 1, // non-LEGO hidden key
+        attitudeInClass: 5,
+      };
+      const legoBasePayload = {
+        cpStage: 1 as const,
+        isRobotics: true,
+        isLego: true,
+        theoryScore: null,
+        practiceScore: null,
+        competencyScores: legoManualScores,
+        competencyAverage: calculateCompetencyAverageForClassPure(legoManualScores, legoLoaderCls),
+        competencySource: "MANUAL_UI" as const,
+        competencySourceByKey: Object.fromEntries(LEGO_COMPETENCY_KEYS.map((k) => [k, "MANUAL_UI"])),
+        userEditedCompetency: true,
+        source: "MANUAL_UI" as const,
+      };
+      const legoSnapHash = extractCheckpointCoreSnapshotHash(
+        JSON.stringify(legoBasePayload),
+        legoLoaderCls
+      );
+      const legoApprovedText =
+        "📊 **Kết quả Checkpoint 1:** Điểm năng lực **4.57/5.0**\n- **Điểm mạnh của học viên:** Tốt.";
+      sessionFeedbackRepo.upsert({
+        classId: legoLoaderCls,
+        sessionId: legoLoaderSess,
+        studentId: "STU_LEGO_LDR",
+        attendanceStatus: "PRESENT",
+        finalText: legoApprovedText,
+        contentHash: calculateSha256(legoApprovedText),
+        status: "APPROVED",
+        checkpointDataJson: JSON.stringify({
+          ...legoBasePayload,
+          approvedSnapshotHash: legoSnapHash,
+        }),
+      });
+      computeCheckpointDataForSession({
+        classId: legoLoaderCls,
+        sessionId: legoLoaderSess,
+        sessionNumber: 5,
+        forceRecalculate: false,
+        persist: true,
+      });
+      const legoRowAfterLoader = sessionFeedbackRepo.findOne(
+        legoLoaderCls,
+        legoLoaderSess,
+        "STU_LEGO_LDR"
+      )!;
+      assert.equal(
+        legoRowAfterLoader.status,
+        "APPROVED",
+        "V05-V07: LEGO 7-key hash in checkpoint-history-loader MUST NOT falsely demote APPROVED row"
+      );
+      assert.equal(
+        parseCheckpointDataJson(legoRowAfterLoader.checkpointDataJson)?.approvedSnapshotHash,
+        legoSnapHash,
+        "V05-V07: approvedSnapshotHash must remain intact"
+      );
+    }
+    console.log("  -> PASS [7/7].");
+
     console.log("\n✅ ALL v3.9.42 CORE CHECKPOINT, HASH, SCHEDULE, L15 ALERT & ATOMIC AI TESTS PASSED!");
   } finally {
     closeDb();

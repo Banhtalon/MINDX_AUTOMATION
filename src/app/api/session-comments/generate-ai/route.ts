@@ -2,7 +2,11 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { CommentGenerator } from "@/lib/gemini/comment-generator";
 import { parseCheckpointDataJson } from "@/lib/checkpoint/checkpoint-competency";
-import { sessionFeedbackRepo, studentRepo } from "@/lib/db/sqlite";
+import {
+  computeFeedbackContextPins,
+  sessionFeedbackRepo,
+  studentRepo,
+} from "@/lib/db/sqlite";
 
 function parseJsonArraySafe(raw?: string | null): string[] {
   if (!raw || typeof raw !== "string") return [];
@@ -151,6 +155,110 @@ export async function POST(req: Request) {
         typeof sessionFeedbackRepo?.findOne === "function"
           ? sessionFeedbackRepo.findOne(normalizedClassId, normalizedSessionId, targetStudent.studentId)
           : undefined;
+      const dbPins =
+        dbRecord && typeof computeFeedbackContextPins === "function"
+          ? computeFeedbackContextPins(dbRecord, normalizedClassId)
+          : null;
+
+      if (dbPins) {
+        const hasOwnTarget = (k: string) =>
+          Object.prototype.hasOwnProperty.call(targetStudent, k);
+        const hasClientExpectedRowVer =
+          typeof targetStudent.expectedRowVer === "number" &&
+          Number.isFinite(targetStudent.expectedRowVer);
+
+        if (dbPins.expectedStatus === "SAVING") {
+          return NextResponse.json(
+            {
+              success: false,
+              mode: "quick_fix",
+              conflict: true,
+              reason: "ROW_SAVING_CONFLICT",
+              error:
+                "Nhận xét của học viên đang được đẩy lên LMS. Vui lòng chờ hoàn tất trước khi dùng ✨ AI sửa nhanh.",
+            },
+            { status: 409 }
+          );
+        }
+
+        if (hasClientExpectedRowVer && targetStudent.expectedRowVer !== dbPins.expectedRowVer) {
+          return NextResponse.json(
+            {
+              success: false,
+              mode: "quick_fix",
+              conflict: true,
+              reason: "ROW_VERSION_CONFLICT",
+              error:
+                "Dữ liệu học viên vừa thay đổi ở tab/phiên khác. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh.",
+              contextPin: {
+                classId: normalizedClassId,
+                sessionId: normalizedSessionId,
+                studentId: String(targetStudent.studentId).trim(),
+                ...dbPins,
+                generatedAt: new Date().toISOString(),
+              },
+            },
+            { status: 409 }
+          );
+        }
+
+        if (hasClientExpectedRowVer) {
+          if (
+            typeof targetStudent.status === "string" &&
+            targetStudent.status.trim() &&
+            dbPins.expectedStatus &&
+            targetStudent.status.trim().toUpperCase() !== dbPins.expectedStatus
+          ) {
+            return NextResponse.json(
+              {
+                success: false,
+                mode: "quick_fix",
+                conflict: true,
+                reason: "STATUS_CONFLICT",
+                error:
+                  "Trạng thái nhận xét của học viên vừa thay đổi ở tab/phiên khác. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh.",
+              },
+              { status: 409 }
+            );
+          }
+
+          if (hasOwnTarget("reconciliationAlert")) {
+            const clientAlert = targetStudent.reconciliationAlert ?? null;
+            if (clientAlert !== dbPins.expectedReconciliationAlert) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  mode: "quick_fix",
+                  conflict: true,
+                  reason: "RECONCILIATION_ALERT_CONFLICT",
+                  reconciliationAlert: dbPins.expectedReconciliationAlert,
+                  error:
+                    "Cảnh báo đối chiếu LMS của học viên vừa thay đổi. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh.",
+                },
+                { status: 409 }
+              );
+            }
+          }
+
+          if (
+            typeof targetStudent.attendanceStatus === "string" &&
+            targetStudent.attendanceStatus.trim() &&
+            targetStudent.attendanceStatus.trim().toUpperCase() !== dbPins.expectedAttendanceStatus
+          ) {
+            return NextResponse.json(
+              {
+                success: false,
+                mode: "quick_fix",
+                conflict: true,
+                reason: "ATTENDANCE_CONFLICT",
+                error:
+                  "Trạng thái điểm danh của học viên vừa thay đổi ở tab/phiên khác. Vui lòng tải lại trước khi dùng ✨ AI sửa nhanh.",
+              },
+              { status: 409 }
+            );
+          }
+        }
+      }
 
       const resolvedCommentText =
         typeof targetStudent.currentCommentText === "string"
@@ -223,6 +331,23 @@ export async function POST(req: Request) {
         allClassStudentNames,
       });
 
+      const authoritativeContextPin = dbPins
+        ? {
+            ...proposalRes.contextPin,
+            classId: normalizedClassId,
+            sessionId: normalizedSessionId,
+            studentId: String(targetStudent.studentId).trim(),
+            expectedRowVer: dbPins.expectedRowVer,
+            expectedStatus: dbPins.expectedStatus,
+            expectedReconciliationAlert: dbPins.expectedReconciliationAlert,
+            expectedDraftTextHash: dbPins.expectedDraftTextHash,
+            expectedTeacherNoteHash: dbPins.expectedTeacherNoteHash,
+            expectedQuickTagsHash: dbPins.expectedQuickTagsHash,
+            expectedAttendanceStatus: dbPins.expectedAttendanceStatus,
+            expectedCheckpointCoreHash: dbPins.expectedCheckpointCoreHash,
+          }
+        : proposalRes.contextPin;
+
       if (!proposalRes.success) {
         return NextResponse.json(
           {
@@ -235,7 +360,7 @@ export async function POST(req: Request) {
             rejectedReason: proposalRes.rejectedReason,
             rejectedCodes: proposalRes.rejectedCodes,
             remainingWarnings: proposalRes.remainingWarnings,
-            contextPin: proposalRes.contextPin,
+            contextPin: authoritativeContextPin,
           },
           { status: 422 }
         );
@@ -246,7 +371,7 @@ export async function POST(req: Request) {
         mode: "quick_fix",
         proposal: proposalRes.proposal,
         remainingWarnings: proposalRes.remainingWarnings,
-        contextPin: proposalRes.contextPin,
+        contextPin: authoritativeContextPin,
       });
     }
 

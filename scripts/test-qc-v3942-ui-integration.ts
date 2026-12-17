@@ -1258,7 +1258,721 @@ async function main() {
     }
     console.log("  -> PASS SUITE 5.");
 
-    console.log("\n✅ TẤT CẢ 5 SUITE WAVE 2 UI + LIST API INTEGRATION (v3.9.42) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [SUITE 6] P1 #2 Real Quick-Fix (generate-ai -> save-draft applyAiProposal)
+    //           4+1 Reproduced 409 Flows Fixed + Concurrent 409 Guards Preserved
+    // =========================================================================
+    console.log(
+      "\n[SUITE 6] Kiểm tra P1 #2 Real Quick-Fix -> Atomic Apply (5 flows HTTP 200 + 409 guards)..."
+    );
+    {
+      (CommentGenerator as any).generateQuickFixProposal = origQuickFixFn;
+      const origGlobalFetch = globalThis.fetch;
+      let geminiCallCount = 0;
+      let nextGeminiReply: Record<string, string> = {};
+
+      const installGeminiMockFetch = () => {
+        globalThis.fetch = (async (input: any, init?: any) => {
+          const urlStr = typeof input === "string" ? input : String(input?.url || "");
+          if (urlStr.includes("generativelanguage.googleapis.com")) {
+            geminiCallCount++;
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [{ text: JSON.stringify(nextGeminiReply) }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          return origGlobalFetch(input, init);
+        }) as any;
+      };
+
+      const localHeaders = {
+        host: "127.0.0.1:3000",
+        "content-type": "application/json",
+      };
+
+      try {
+        installGeminiMockFetch();
+
+        // Seed coding class + checkpoint session for Flows 1, 2, 3, 5 & 409 checks
+        const qfCls = "VT-C4K-QF409";
+        const qfSess = `${qfCls}_SESS_05`;
+        for (let s = 1; s <= 5; s++) {
+          classSessionRepo.upsert({
+            classId: qfCls,
+            className: qfCls,
+            sessionId: `${qfCls}_SESS_${String(s).padStart(2, "0")}`,
+            sessionNumber: s,
+            topic: s === 5 ? "Checkpoint 1 - Python" : `Bài ${s}`,
+            date: `0${s}/12/2026`,
+          });
+        }
+        for (const [sid, fullName] of [
+          ["QF_S1", "Nguyễn Gia Bảo"],
+          ["QF_S2", "Trần Bảo Ngọc"],
+          ["QF_S3", "Lê Quang Huy"],
+          ["QF_S5", "Phạm Khánh An"],
+        ] as const) {
+          studentRepo.upsert({
+            studentId: sid,
+            classId: qfCls,
+            fullName,
+            isActive: 1,
+          });
+        }
+
+        // Seed prior history for QF_S3 so list GET hydrates checkpointData with persist: false
+        sessionFeedbackRepo.upsert({
+          classId: qfCls,
+          sessionId: `${qfCls}_SESS_01`,
+          studentId: "QF_S3",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["🌟 Xuất sắc, tư duy logic tốt"]),
+          status: "VERIFIED",
+          finalText: "Buổi 1 tốt.",
+        });
+
+        const cleanBody =
+          "- **Điểm mạnh của học viên:** Con hiểu tốt bài học **Python** và thao tác tự tin.\n\n- **Điểm cần cải thiện:** Con cần rà soát kỹ lỗi chính tả câu lệnh.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con ôn tập đều đặn.";
+
+        // Flow 1: Trailing whitespace in teacherNote ("Con học tốt ") & finalText ("...\n") + NFD vs NFC -> HTTP 200!
+        const flawed1 =
+          "- **Điểm mạnh của học viên:** Con hiểu tốt bài Đićn tử.\n\n- **Điểm cần cải thiện:** Con cần chú ý hơn.\n\n- **Lời khuyên:** Ba mẹ hỗ trợ con thêm.\n";
+        sessionFeedbackRepo.upsert({
+          classId: qfCls,
+          sessionId: qfSess,
+          studentId: "QF_S1",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+          teacherNote: "Con học tốt ".normalize("NFD"),
+          strengths: "Con hiểu tốt bài Đićn tử.",
+          improvements: "Con cần chú ý hơn.",
+          actionPlan: "Ba mẹ hỗ trợ con thêm.",
+          finalText: flawed1,
+          status: "DRAFT",
+          checkpointDataJson: "{}",
+          versionMetaJson: JSON.stringify({ rowVer: 2, fields: {} }),
+        });
+        nextGeminiReply = {
+          strengths: "Con hiểu tốt bài học **Python** và thao tác tự tin.",
+          improvements: "Con cần rà soát kỹ lỗi chính tả câu lệnh.",
+          actionPlan: "Ba mẹ đồng hành cùng con ôn tập đều đặn.",
+          formattedFullComment: cleanBody,
+        };
+        const gen1 = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: false,
+              },
+              student: {
+                studentId: "QF_S1",
+                fullName: "Nguyễn Gia Bảo",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                quickTags: ["✅ Tiếp thu tốt"],
+                teacherNote: "Con học tốt ",
+                currentCommentText: flawed1,
+                expectedRowVer: 2,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const gen1Json = await gen1.json();
+        assert.equal(gen1.status, 200, `Flow 1 generate-ai expected 200, got ${gen1.status}: ${JSON.stringify(gen1Json)}`);
+        const apply1 = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S1",
+              strengths: gen1Json.proposal.strengths,
+              improvements: gen1Json.proposal.improvements,
+              actionPlan: gen1Json.proposal.actionPlan,
+              finalText: gen1Json.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: gen1Json.contextPin.expectedRowVer,
+              contextPin: gen1Json.contextPin,
+            }),
+          })
+        );
+        const apply1Json = await apply1.json();
+        assert.equal(apply1.status, 200, `Flow 1 (trim/NFC) apply expected 200, got ${apply1.status}: ${JSON.stringify(apply1Json)}`);
+        assert.equal(apply1Json.applied, true);
+
+        // Flow 2: Empty finalText in SQLite while UI synthesizes 3-bullet currentCommentText -> HTTP 200!
+        sessionFeedbackRepo.upsert({
+          classId: qfCls,
+          sessionId: qfSess,
+          studentId: "QF_S2",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+          teacherNote: "Làm bài ổn",
+          strengths: "Con hiểu tốt Đićn tử.",
+          improvements: "Con cần cẩn thận hơn.",
+          actionPlan: "Ba mẹ nhắc con ôn bài.",
+          finalText: "",
+          status: "DRAFT",
+          checkpointDataJson: "{}",
+          versionMetaJson: JSON.stringify({ rowVer: 1, fields: {} }),
+        });
+        const synthesizedFrom3Bullets = [
+          "- **Điểm mạnh của học viên:** Con hiểu tốt Đićn tử.",
+          "",
+          "- **Điểm cần cải thiện:** Con cần cẩn thận hơn.",
+          "",
+          "- **Lời khuyên:** Ba mẹ nhắc con ôn bài.",
+        ].join("\n");
+        const gen2 = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: false,
+              },
+              student: {
+                studentId: "QF_S2",
+                fullName: "Trần Bảo Ngọc",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                quickTags: ["✅ Tiếp thu tốt"],
+                teacherNote: "Làm bài ổn",
+                currentCommentText: synthesizedFrom3Bullets,
+                expectedRowVer: 1,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const gen2Json = await gen2.json();
+        assert.equal(gen2.status, 200, `Flow 2 generate-ai expected 200: ${JSON.stringify(gen2Json)}`);
+        const apply2 = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S2",
+              strengths: gen2Json.proposal.strengths,
+              improvements: gen2Json.proposal.improvements,
+              actionPlan: gen2Json.proposal.actionPlan,
+              finalText: gen2Json.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: gen2Json.contextPin.expectedRowVer,
+              contextPin: gen2Json.contextPin,
+            }),
+          })
+        );
+        assert.equal(apply2.status, 200, `Flow 2 (empty SQLite finalText + 3-bullet synthesis) MUST return 200`);
+
+        // Flow 3: Unpersisted UI checkpointData hydrated by list (persist: false) while SQLite checkpointDataJson is "{}" -> HTTP 200!
+        const cpHeader3 =
+          "📊 **Kết quả Checkpoint 1:** Lý thuyết **Chưa nhập** | Thực hành **Chưa nhập** | Điểm năng lực **4.56/5.0**";
+        const flawed3 = `${cpHeader3}\n- **Điểm mạnh của học viên:** Con làm tốt bài Đićn tử.\n\n- **Điểm cần cải thiện:** Cần cẩn thận hơn.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con.`;
+        sessionFeedbackRepo.upsert({
+          classId: qfCls,
+          sessionId: qfSess,
+          studentId: "QF_S3",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["🌟 Xuất sắc, tư duy logic tốt"]),
+          teacherNote: "Ổn định",
+          strengths: "Con làm tốt bài Đićn tử.",
+          improvements: "Cần cẩn thận hơn.",
+          actionPlan: "Ba mẹ đồng hành cùng con.",
+          finalText: flawed3,
+          status: "DRAFT",
+          checkpointDataJson: "{}",
+          versionMetaJson: JSON.stringify({ rowVer: 1, fields: {} }),
+        });
+        const list3Res = await listGET(
+          new Request(
+            `http://127.0.0.1:3000/api/session-comments/list?classId=${qfCls}&sessionId=${qfSess}`,
+            { headers: { host: "127.0.0.1:3000" } }
+          )
+        );
+        const list3Json = await list3Res.json();
+        const hydratedCp3 = list3Json?.data?.checkpointByStudent?.["QF_S3"];
+        assert.ok(hydratedCp3?.competencyScores, "Flow 3 setup: list must hydrate unpersisted checkpointByStudent");
+        const gen3 = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: true,
+              },
+              student: {
+                studentId: "QF_S3",
+                fullName: "Lê Quang Huy",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                quickTags: ["🌟 Xuất sắc, tư duy logic tốt"],
+                teacherNote: "Ổn định",
+                currentCommentText: flawed3,
+                checkpointData: hydratedCp3,
+                expectedRowVer: 1,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const gen3Json = await gen3.json();
+        assert.equal(gen3.status, 200, `Flow 3 generate-ai expected 200: ${JSON.stringify(gen3Json)}`);
+        const apply3 = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S3",
+              strengths: gen3Json.proposal.strengths,
+              improvements: gen3Json.proposal.improvements,
+              actionPlan: gen3Json.proposal.actionPlan,
+              finalText: gen3Json.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: gen3Json.contextPin.expectedRowVer,
+              contextPin: gen3Json.contextPin,
+            }),
+          })
+        );
+        assert.equal(apply3.status, 200, "Flow 3 (unpersisted UI checkpointData vs SQLite '{}') MUST return 200");
+
+        // Flow 4: LEGO class (VT-C4K-ROB4B01) WITHOUT explicit isLego: true -> 7-key hash parity & HTTP 200!
+        const legoCls = "VT-C4K-ROB4B01";
+        const legoSess = `${legoCls}_SESS_05`;
+        classSessionRepo.upsert({
+          classId: legoCls,
+          className: legoCls,
+          sessionId: legoSess,
+          sessionNumber: 5,
+          topic: "Checkpoint 1 LEGO",
+          date: "05/12/2026",
+        });
+        studentRepo.upsert({
+          studentId: "LEGO_S1",
+          classId: legoCls,
+          fullName: "Hoàng Minh Khôi",
+          isActive: 1,
+        });
+        const legoCpNoFlag = {
+          cpStage: 1 as const,
+          isRobotics: true,
+          theoryScore: null,
+          practiceScore: null,
+          competencyScores: {
+            knowledgeInClass: 5,
+            knowledgeSelfStudy: 1, // ignored for LEGO 7-key hash
+            skillCommunication: 4,
+            skillComputerUse: 4,
+            skillProblemSolving: 5,
+            skillCreativity: 4,
+            skillComputational: 5,
+            attitudeHomework: 1, // ignored for LEGO 7-key hash
+            attitudeInClass: 5,
+          },
+          competencyAverage: 4.57,
+        };
+        const legoHeader = "📊 **Kết quả Checkpoint 1:** Điểm năng lực **4.57/5.0**";
+        const legoFlawed = `${legoHeader}\n- **Điểm mạnh của học viên:** Con lắp ráp Đićn tử rất sáng tạo.\n\n- **Điểm cần cải thiện:** Cần chú ý giữ linh kiện.\n\n- **Lời khuyên:** Ba mẹ khen ngợi con.`;
+        sessionFeedbackRepo.upsert({
+          classId: legoCls,
+          sessionId: legoSess,
+          studentId: "LEGO_S1",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["🔧 Lắp ráp đúng mẫu"]),
+          teacherNote: "Lắp nhanh",
+          finalText: legoFlawed,
+          status: "DRAFT",
+          checkpointDataJson: JSON.stringify(legoCpNoFlag),
+          versionMetaJson: JSON.stringify({ rowVer: 2, fields: {} }),
+        });
+        const directLegoProposal = await CommentGenerator.generateQuickFixProposal({
+          classId: legoCls,
+          classCode: legoCls,
+          sessionId: legoSess,
+          sessionNumber: 5,
+          topic: "Checkpoint 1 LEGO",
+          isCheckpointSession: true,
+          student: {
+            studentId: "LEGO_S1",
+            fullName: "Hoàng Minh Khôi",
+            isActive: true,
+            attendanceStatus: "PRESENT",
+            quickTags: ["🔧 Lắp ráp đúng mẫu"],
+            teacherNote: "Lắp nhanh",
+            currentCommentText: legoFlawed,
+            checkpointData: legoCpNoFlag,
+            expectedRowVer: 2,
+            status: "DRAFT",
+            reconciliationAlert: null,
+          },
+        });
+        assert.equal(directLegoProposal.success, true);
+        assert.equal(
+          directLegoProposal.contextPin.expectedCheckpointCoreHash,
+          sqliteMod.extractCheckpointCoreSnapshotHash(JSON.stringify(legoCpNoFlag), legoCls),
+          "Flow 4: CommentGenerator LEGO hash without explicit isLego flag MUST match sqlite 7-key LEGO hash"
+        );
+        const gen4 = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: legoCls,
+                classCode: legoCls,
+                sessionId: legoSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 LEGO",
+                isCheckpointSession: true,
+              },
+              student: {
+                studentId: "LEGO_S1",
+                fullName: "Hoàng Minh Khôi",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                quickTags: ["🔧 Lắp ráp đúng mẫu"],
+                teacherNote: "Lắp nhanh",
+                currentCommentText: legoFlawed,
+                checkpointData: legoCpNoFlag,
+                expectedRowVer: 2,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const gen4Json = await gen4.json();
+        assert.equal(gen4.status, 200);
+        const apply4 = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: legoCls,
+              sessionId: legoSess,
+              studentId: "LEGO_S1",
+              strengths: gen4Json.proposal.strengths,
+              improvements: gen4Json.proposal.improvements,
+              actionPlan: gen4Json.proposal.actionPlan,
+              finalText: gen4Json.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: gen4Json.contextPin.expectedRowVer,
+              contextPin: gen4Json.contextPin,
+            }),
+          })
+        );
+        assert.equal(apply4.status, 200, "Flow 4 (LEGO without explicit isLego flag) MUST return 200");
+
+        // Flow 5: In-memory CP header refresh on load (page.tsx:1545-1564: SQLite has 3.5/5.0, CP data has 4.0/5.0) -> UI Quick-Fix + Apply returns HTTP 200!
+        const oldHeader35 =
+          "📊 **Kết quả Checkpoint 1:** Lý thuyết **3.5/5.0** | Thực hành **4.5/5.0** | Điểm năng lực **4.11/5.0**";
+        const newHeader40 =
+          "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.0/5.0** | Thực hành **4.5/5.0** | Điểm năng lực **4.11/5.0**";
+        const cp40 = {
+          cpStage: 1 as const,
+          isRobotics: false,
+          theoryScore: 4.0,
+          practiceScore: 4.5,
+          competencyScores: {
+            knowledgeInClass: 4,
+            knowledgeSelfStudy: 4,
+            skillCommunication: 4,
+            skillComputerUse: 4,
+            skillProblemSolving: 4,
+            skillCreativity: 5,
+            skillComputational: 4,
+            attitudeHomework: 4,
+            attitudeInClass: 4,
+          },
+          competencyAverage: 4.11,
+          userEditedCompetency: true,
+          source: "MANUAL_UI" as const,
+        };
+        sessionFeedbackRepo.upsert({
+          classId: qfCls,
+          sessionId: qfSess,
+          studentId: "QF_S5",
+          attendanceStatus: "PRESENT",
+          quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+          teacherNote: "Tiến bộ ",
+          strengths: "Con hiểu Đićn tử tốt.",
+          improvements: "Con cần đọc kỹ đề.",
+          actionPlan: "Ba mẹ hỗ trợ con ôn tập.",
+          finalText: `${oldHeader35}\n- **Điểm mạnh của học viên:** Con hiểu Đićn tử tốt.\n\n- **Điểm cần cải thiện:** Con cần đọc kỹ đề.\n\n- **Lời khuyên:** Ba mẹ hỗ trợ con ôn tập.`,
+          status: "DRAFT",
+          checkpointDataJson: JSON.stringify(cp40),
+          versionMetaJson: JSON.stringify({ rowVer: 3, fields: {} }),
+        });
+
+        const { ctx: qfCtx, flush: qfFlush } = createSessionCommentsHarness({
+          fetchImpl: async (url: string, init?: any) => {
+            const full = url.startsWith("http") ? url : `http://127.0.0.1:3000${url}`;
+            if (full.includes("/api/session-comments/list")) {
+              return listGET(new Request(full, { headers: { host: "127.0.0.1:3000" } }));
+            }
+            if (full.includes("/api/session-comments/generate-ai")) {
+              return generateAiPOST(
+                new Request(full, {
+                  method: "POST",
+                  headers: { ...localHeaders, ...(init?.headers || {}) },
+                  body: init?.body,
+                })
+              );
+            }
+            if (full.includes("/api/session-comments/save-draft")) {
+              return saveDraftPOST(
+                new Request(full, {
+                  method: "POST",
+                  headers: { ...localHeaders, ...(init?.headers || {}) },
+                  body: init?.body,
+                })
+              );
+            }
+            return Response.json({ success: true, data: {} });
+          },
+        });
+        await qfFlush();
+        qfCtx.api.setClassCode(qfCls);
+        qfCtx.api.setClassId(qfCls);
+        qfCtx.api.setSelectedSessionId(qfSess);
+        await qfFlush();
+
+        const loadedS5 = qfCtx.api.students.find((s: any) => s.studentId === "QF_S5");
+        assert.ok(
+          loadedS5?.finalText?.startsWith(newHeader40),
+          "Flow 5 setup: page.tsx must refresh CP header in-memory to 4.0/5.0 on load"
+        );
+        const reqOk5 = await qfCtx.api.handleRequestAiQuickFix("QF_S5");
+        await qfFlush();
+        assert.equal(reqOk5, true, "Flow 5: handleRequestAiQuickFix must succeed");
+        const applyOk5 = await qfCtx.api.handleApplyQuickFixProposal("QF_S5");
+        await qfFlush();
+        assert.equal(
+          applyOk5,
+          true,
+          "Flow 5: handleApplyQuickFixProposal after in-memory CP header refresh MUST succeed (HTTP 200)"
+        );
+        const savedS5 = sessionFeedbackRepo.findOne(qfCls, qfSess, "QF_S5")!;
+        assert.ok(
+          String(savedS5.finalText || "").startsWith(newHeader40),
+          "Flow 5: persisted finalText must carry refreshed 4.0/5.0 header"
+        );
+
+        // Negative 409 Guards (ZERO weakening of Q06/Q27/Q28!)
+        // (a) Stale expectedRowVer on generate-ai -> HTTP 409 with 0 Gemini calls!
+        const geminiBeforeStale = geminiCallCount;
+        const staleGenRes = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: true,
+              },
+              student: {
+                studentId: "QF_S5",
+                fullName: "Phạm Khánh An",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                currentCommentText: savedS5.finalText,
+                expectedRowVer: 1, // stale (DB is now rowVer 4)
+                status: "DRAFT",
+              },
+            }),
+          })
+        );
+        assert.equal(staleGenRes.status, 409, "Stale expectedRowVer on generate-ai MUST return HTTP 409");
+        assert.equal(geminiCallCount, geminiBeforeStale, "Stale generate-ai MUST NOT call Gemini");
+
+        // (b) Concurrent Tab B edit between generate-ai and save-draft(applyAiProposal: true) -> HTTP 409!
+        const currentMetaS1 = JSON.parse(
+          sessionFeedbackRepo.findOne(qfCls, qfSess, "QF_S1")?.versionMetaJson || "{}"
+        );
+        const genBeforeTabB = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: false,
+              },
+              student: {
+                studentId: "QF_S1",
+                fullName: "Nguyễn Gia Bảo",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                currentCommentText: flawed1,
+                expectedRowVer: currentMetaS1.rowVer,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const genBeforeTabBJson = await genBeforeTabB.json();
+        assert.equal(genBeforeTabB.status, 200);
+        // Tab B edits teacherNote in SQLite
+        const tabBSave = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S1",
+              teacherNote: "Tab B vừa cập nhật ghi chú mới",
+            }),
+          })
+        );
+        assert.equal(tabBSave.status, 200);
+        const applyAfterTabB = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S1",
+              strengths: genBeforeTabBJson.proposal.strengths,
+              improvements: genBeforeTabBJson.proposal.improvements,
+              actionPlan: genBeforeTabBJson.proposal.actionPlan,
+              finalText: genBeforeTabBJson.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: genBeforeTabBJson.contextPin.expectedRowVer,
+              contextPin: genBeforeTabBJson.contextPin,
+            }),
+          })
+        );
+        assert.equal(
+          applyAfterTabB.status,
+          409,
+          "Concurrent Tab B edit between generate-ai and apply MUST return HTTP 409"
+        );
+
+        // (c) Background L15 reconciliationAlert drift between generate-ai and apply -> HTTP 409!
+        const metaBeforeL15 = JSON.parse(
+          sessionFeedbackRepo.findOne(qfCls, qfSess, "QF_S2")?.versionMetaJson || "{}"
+        );
+        const genBeforeL15 = await generateAiPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              mode: "quick_fix",
+              session: {
+                classId: qfCls,
+                classCode: qfCls,
+                sessionId: qfSess,
+                sessionNumber: 5,
+                topic: "Checkpoint 1 - Python",
+                isCheckpointSession: false,
+              },
+              student: {
+                studentId: "QF_S2",
+                fullName: "Trần Bảo Ngọc",
+                isActive: true,
+                attendanceStatus: "PRESENT",
+                currentCommentText: flawed1,
+                expectedRowVer: metaBeforeL15.rowVer,
+                status: "DRAFT",
+                reconciliationAlert: null,
+              },
+            }),
+          })
+        );
+        const genBeforeL15Json = await genBeforeL15.json();
+        assert.equal(genBeforeL15.status, 200);
+        getDb()
+          .prepare(
+            `UPDATE session_feedbacks SET reconciliationAlert = ? WHERE classId = ? AND sessionId = ? AND studentId = ?`
+          )
+          .run("Nhận xét trên LMS đã thay đổi bởi quản lý.", qfCls, qfSess, "QF_S2");
+        const applyAfterL15 = await saveDraftPOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/save-draft", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({
+              applyAiProposal: true,
+              classId: qfCls,
+              sessionId: qfSess,
+              studentId: "QF_S2",
+              strengths: genBeforeL15Json.proposal.strengths,
+              improvements: genBeforeL15Json.proposal.improvements,
+              actionPlan: genBeforeL15Json.proposal.actionPlan,
+              finalText: genBeforeL15Json.proposal.formattedFullComment,
+              status: "DRAFT",
+              expectedRowVer: genBeforeL15Json.contextPin.expectedRowVer,
+              contextPin: genBeforeL15Json.contextPin,
+            }),
+          })
+        );
+        assert.equal(
+          applyAfterL15.status,
+          409,
+          "Background L15 reconciliationAlert drift between generate-ai and apply MUST return HTTP 409"
+        );
+      } finally {
+        globalThis.fetch = origGlobalFetch;
+      }
+    }
+    console.log("  -> PASS SUITE 6.");
+
+    console.log("\n✅ TẤT CẢ 6 SUITE WAVE 2 UI + LIST API INTEGRATION (v3.9.42) ĐỀU PASS 100%!");
   } finally {
     (CommentGenerator as any).generateQuickFixProposal = origQuickFixFn;
     closeDb();

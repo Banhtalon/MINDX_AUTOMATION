@@ -4542,9 +4542,20 @@ export class CommentSaver {
           typeof getCoursesSyllabus === "function"
         ) {
           const syllabusList = getCoursesSyllabus() || [];
-          const matchedCourse = syllabusList.find((c) =>
-            classCode.toUpperCase().includes(String(c.courseCode || "").toUpperCase())
-          );
+          const upperClassCode = classCode.trim().toUpperCase();
+          const isClassLego = safeIsLegoRoboticsClassCode(upperClassCode);
+          const segments = upperClassCode.split(/[^A-Z0-9]+/).filter(Boolean);
+          const matchedCourse = [...syllabusList]
+            .sort((a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length)
+            .find((c) => {
+              const code = String(c?.courseCode || "").trim().toUpperCase();
+              if (!code) return false;
+              if (isClassLego && !safeIsLegoRoboticsClassCode(code)) return false;
+              if (upperClassCode === code) return true;
+              const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
+              return segments.some((seg) => tokenRe.test(seg));
+            });
           const matchedSess = matchedCourse?.sessions?.find((s) => s.sessionNumber === slotNumber);
           if (matchedSess) {
             if (!resolvedTopic && matchedSess.topic) {

@@ -352,6 +352,7 @@ function doesClassCodeMatchCourseCodePure(classCode: string, courseCode: string)
   const cleanClass = String(classCode || "").trim().toUpperCase();
   const cleanCourse = String(courseCode || "").trim().toUpperCase();
   if (!cleanClass || !cleanCourse) return false;
+  if (safeIsLegoZalo(cleanClass) && !safeIsLegoZalo(cleanCourse)) return false;
   if (cleanClass === cleanCourse) return true;
   const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
@@ -904,9 +905,9 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const sortedSyllabus = [...syllabusList].sort(
     (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
   );
-  const matchedCourse =
-    sortedSyllabus.find((c) => doesClassCodeMatchCourseCodePure(upperCode, c.courseCode)) ||
-    sortedSyllabus.find((c) => upperCode.includes(String(c.courseCode || "").toUpperCase()));
+  const matchedCourse = sortedSyllabus.find((c) =>
+    doesClassCodeMatchCourseCodePure(upperCode, c.courseCode)
+  );
   const currentSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === sessionNum);
   const nextSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === nextSessionNum);
 
@@ -963,7 +964,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const cpStageInfo = (safeResolveCheckpointStageZalo as any)(
     upperCode,
     sessionNum,
-    matchedCourse?.checkpointSessions
+    { syllabusList }
   );
 
   // Xây dựng các mục của Đoạn 2 (nếu có) và Đoạn 3 (nếu bật)

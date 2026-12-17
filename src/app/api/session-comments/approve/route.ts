@@ -472,6 +472,7 @@ function approveSingleItem(params: {
           sessionId,
           forceRecalculate: false,
           persist: false,
+          syllabusList: getSafeSyllabusListAp(),
         });
         const liveStudentCp = liveCpRes?.isCheckpoint ? liveCpRes.byStudent?.[studentId] || null : null;
         if (liveStudentCp) {

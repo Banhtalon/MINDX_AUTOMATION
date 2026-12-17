@@ -1173,15 +1173,19 @@ function extractApprovedSnapshotHashField(raw?: string | null): string {
   }
 }
 
+export function computeFeedbackTextContextHash(raw?: string | null): string {
+  return calculateSha256(String(raw ?? "").normalize("NFC").trim());
+}
+
 export function computeFeedbackQuickTagsHash(quickTagsOrJson: unknown): string {
   let arr: string[] = [];
   if (Array.isArray(quickTagsOrJson)) {
-    arr = quickTagsOrJson.map((x) => String(x ?? "").trim()).filter(Boolean);
+    arr = quickTagsOrJson.map((x) => String(x ?? "").normalize("NFC").trim()).filter(Boolean);
   } else if (typeof quickTagsOrJson === "string" && quickTagsOrJson.trim()) {
     try {
       const parsed = JSON.parse(quickTagsOrJson);
       if (Array.isArray(parsed)) {
-        arr = parsed.map((x) => String(x ?? "").trim()).filter(Boolean);
+        arr = parsed.map((x) => String(x ?? "").normalize("NFC").trim()).filter(Boolean);
       }
     } catch {
       arr = [];
@@ -1210,8 +1214,8 @@ export function computeFeedbackContextPins(
     expectedRowVer: meta.rowVer,
     expectedStatus: String(record?.status || "").trim().toUpperCase(),
     expectedReconciliationAlert: record?.reconciliationAlert ?? null,
-    expectedDraftTextHash: calculateSha256(String(record?.finalText ?? "")),
-    expectedTeacherNoteHash: calculateSha256(String(record?.teacherNote ?? "")),
+    expectedDraftTextHash: computeFeedbackTextContextHash(record?.finalText),
+    expectedTeacherNoteHash: computeFeedbackTextContextHash(record?.teacherNote),
     expectedQuickTagsHash: computeFeedbackQuickTagsHash(record?.quickTagsJson ?? "[]"),
     expectedAttendanceStatus: String(record?.attendanceStatus || "UNKNOWN").trim().toUpperCase(),
     expectedCheckpointCoreHash: extractCheckpointCoreSnapshotHash(
@@ -1502,7 +1506,7 @@ export const sessionFeedbackRepo = {
       }
 
       if (params.expectedDraftTextHash !== undefined && params.expectedDraftTextHash !== null) {
-        const actualDraftHash = calculateSha256(String(existing.finalText ?? ""));
+        const actualDraftHash = computeFeedbackTextContextHash(existing.finalText);
         if (actualDraftHash !== params.expectedDraftTextHash) {
           return {
             applied: false,
@@ -1515,7 +1519,7 @@ export const sessionFeedbackRepo = {
       }
 
       if (params.expectedTeacherNoteHash !== undefined && params.expectedTeacherNoteHash !== null) {
-        const actualNoteHash = calculateSha256(String(existing.teacherNote ?? ""));
+        const actualNoteHash = computeFeedbackTextContextHash(existing.teacherNote);
         if (actualNoteHash !== params.expectedTeacherNoteHash) {
           return {
             applied: false,

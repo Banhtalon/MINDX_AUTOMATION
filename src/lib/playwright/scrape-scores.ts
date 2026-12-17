@@ -1760,17 +1760,19 @@ export class ScoreScraper {
             const primaryRawLmsStatus = practiceSub?.status
               ? String(practiceSub.status).trim().toUpperCase()
               : "";
+            const colExpectedPracticeCount = colExpectedPracticeTasks.get(col.columnId) || 0;
             const expectedPracticeTaskCount = Math.max(
               practiceSubs.length,
-              colExpectedPracticeTasks.get(col.columnId) || 0
+              colExpectedPracticeCount
             );
             const hasQuizTask = Boolean(quizSub) || Boolean(colHasQuizTask.get(col.columnId));
             const studentLessonIds = Array.isArray(gqlSt?.lessonIds)
               ? gqlSt.lessonIds.map((idVal: unknown) => String(idVal || "").trim())
               : [];
             const isExplicitlyAssignedInApi =
-              Boolean(colHasAnySubmission.get(col.columnId)) ||
-              studentLessonIds.includes(col.columnId);
+              colExpectedPracticeCount > 0 &&
+              (Boolean(colHasAnySubmission.get(col.columnId)) ||
+                studentLessonIds.includes(col.columnId));
             const observationKind: ScoreCellObservationKind =
               practiceSubs.length > 0
                 ? status === "NOT_SUBMITTED"

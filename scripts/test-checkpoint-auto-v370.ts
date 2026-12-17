@@ -1402,22 +1402,88 @@ async function main() {
     await page.click('[data-testid="checkpoint-dnl-modal"] button:has-text("Đóng")');
     await page.waitForTimeout(300);
 
-    // Verify Zalo broadcast box includes Checkpoint overview & Quang Anh, zero scores
-    const zaloVal = await page.locator("textarea").last().inputValue();
+    // (a) Verify Zalo broadcast box outputs truthful incomplete-coverage placeholder while ST_EMPTY is UNKNOWN/unscored (T04)
+    const zaloValIncomplete = await page.locator("textarea").last().inputValue();
     assert.ok(
-      zaloVal.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
-      `Zalo UI thiếu phần Checkpoint: ${zaloVal}`
+      zaloValIncomplete.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
+      `Zalo UI thiếu phần Checkpoint (incomplete coverage): ${zaloValIncomplete}`
     );
     assert.ok(
-      /\*[^*]*Quang Anh[^*]*\*/.test(zaloVal),
-      `Zalo UI phải tuyên dương Quang Anh. Actual:\n${zaloVal}`
+      zaloValIncomplete.includes("Thầy sẽ cập nhật kết quả sau khi hoàn tất đối chiếu."),
+      `Zalo UI phải báo chưa hoàn tất đối chiếu khi ST_EMPTY còn UNKNOWN/chưa có điểm (T04). Actual:\n${zaloValIncomplete}`
     );
     assert.equal(
-      zaloVal.includes("Bảo Long"),
+      zaloValIncomplete.includes("Quang Anh"),
+      false,
+      `Không tuyên dương khi điểm Checkpoint chưa đủ toàn bộ học sinh eligible (T04). Actual:\n${zaloValIncomplete}`
+    );
+    assert.equal(
+      zaloValIncomplete.includes("Bảo Long"),
       false,
       "Không tuyên dương nhầm học sinh chưa có điểm KT & chưa có lịch sử quá trình"
     );
-    assert.equal(/4\.5|5\.0|2\.0/.test(zaloVal), false, "Zalo UI preview không được chứa điểm riêng của từng bạn!");
+    assert.equal(
+      /4\.5|5\.0|2\.0|2\.5/.test(zaloValIncomplete),
+      false,
+      "Zalo UI preview (incomplete) không được chứa điểm riêng của từng bạn!"
+    );
+
+    // (b) Mark ST_EMPTY as ABSENT -> full coverage -> plain-text praise of Quang Anh (0 '*' markdown, 0 Bảo Long, 0 leaked scores)
+    const markEmptyAbsentRes = await fetch(`${baseUrl}/api/session-comments/save-draft`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        classId: codingClassId,
+        sessionId: `${codingClassId}_SESS_05`,
+        studentId: "ST_EMPTY",
+        attendanceStatus: "ABSENT",
+      }),
+    });
+    assert.equal(
+      markEmptyAbsentRes.status,
+      200,
+      "V370-07(b): Đánh dấu ST_EMPTY ABSENT qua save-draft phải trả HTTP 200"
+    );
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.waitForSelector(`[data-testid="cp-score-badge-ST_QA"]`, { timeout: 30000 });
+    await page.waitForFunction(
+      () => {
+        const areas = document.querySelectorAll("textarea");
+        const last = areas[areas.length - 1] as HTMLTextAreaElement | undefined;
+        return Boolean(last && last.value.includes("Quang Anh"));
+      },
+      undefined,
+      { timeout: 15000 }
+    );
+    const zaloValFull = await page.locator("textarea").last().inputValue();
+    assert.ok(
+      zaloValFull.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
+      `Zalo UI thiếu phần Checkpoint (full coverage): ${zaloValFull}`
+    );
+    assert.ok(
+      zaloValFull.includes("Quang Anh"),
+      `Zalo UI (full coverage) phải tuyên dương plain-text Quang Anh. Actual:\n${zaloValFull}`
+    );
+    assert.equal(
+      /\*[^*]*Quang Anh[^*]*\*/.test(zaloValFull) || zaloValFull.includes("*Quang Anh*"),
+      false,
+      `Zalo UI (full coverage) không được bọc Markdown '*' quanh Quang Anh. Actual:\n${zaloValFull}`
+    );
+    assert.equal(
+      zaloValFull.includes("Bảo Long"),
+      false,
+      "Không tuyên dương học sinh vắng mặt / chưa có điểm KT"
+    );
+    assert.equal(
+      zaloValFull.includes("Minh Thư"),
+      false,
+      "Không tuyên dương học sinh điểm thấp"
+    );
+    assert.equal(
+      /4\.5|5\.0|2\.0|2\.5/.test(zaloValFull),
+      false,
+      "Zalo UI preview (full coverage) không được chứa điểm riêng của từng bạn!"
+    );
 
     assert.equal(pageErrors.length, 0, `Không được có lỗi JS trên trang: ${pageErrors.join("; ")}`);
     console.log("  -> PASS V370-07.");

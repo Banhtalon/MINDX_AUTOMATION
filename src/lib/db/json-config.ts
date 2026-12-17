@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { isLegoRoboticsClassCodePure } from "../checkpoint/competency-specs";
 import type { GradingCriterion, GradingRubric } from "../types";
 export type { GradingCriterion, GradingRubric };
 
@@ -102,6 +103,9 @@ export function doesClassCodeMatchCourseCode(
   const cleanClass = String(classCode || "").trim().toUpperCase();
   const cleanCourse = String(courseCode || "").trim().toUpperCase();
   if (!cleanClass || !cleanCourse) return false;
+  if (isLegoRoboticsClassCodePure(cleanClass) && !isLegoRoboticsClassCodePure(cleanCourse)) {
+    return false;
+  }
   if (cleanClass === cleanCourse) return true;
 
   const escapedCourse = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

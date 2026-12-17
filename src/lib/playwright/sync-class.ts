@@ -52,6 +52,7 @@ import {
   extractLmsCheckpointFromCommentByAreas,
   formatCheckpointScoreHeaderLine,
   getCompetencyKeysForClassPure,
+  isLegoRoboticsClassCodePure,
   isPlaceholderLmsComment,
   parseCheckpointDataJson,
   resolveCheckpointStageForSession,
@@ -81,6 +82,48 @@ const safeGetCompetencyKeysSync =
   typeof getCompetencyKeysForClassPure === "function"
     ? getCompetencyKeysForClassPure
     : () => [...safeCompetencyKeysSync];
+
+const safeIsLegoRoboticsSync = (code?: string | null): boolean => {
+  if (typeof isLegoRoboticsClassCodePure === "function") {
+    return isLegoRoboticsClassCodePure(code);
+  }
+  const clean = String(code || "").trim().toUpperCase();
+  if (!clean) return false;
+  return (
+    /(?:^|[-_\s])(?:KIND[-_\s]*ROB[A-Z0-9]*|ROB[46](?:[BAI][A-Z0-9]*|\+)?|LEGO[A-Z0-9]*|KIRO[A-Z0-9]*)(?=$|[-_\s])/i.test(
+      clean
+    ) || /(?:RBT|ROBOTICS)\s*[46]\+/i.test(clean)
+  );
+};
+
+function matchCourseSyllabusStrictSync<T extends { courseCode?: string }>(
+  classCodeRaw: string,
+  syllabusList: readonly T[]
+): T | undefined {
+  const cleanClass = String(classCodeRaw || "").trim().toUpperCase();
+  if (!cleanClass || !Array.isArray(syllabusList) || syllabusList.length === 0) {
+    return undefined;
+  }
+  const isClassLego = safeIsLegoRoboticsSync(cleanClass);
+  const sorted = [...syllabusList].sort(
+    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+  );
+  return sorted.find((c) => {
+    const cleanCourse = String(c?.courseCode || "").trim().toUpperCase();
+    if (!cleanCourse) return false;
+    if (isClassLego && !safeIsLegoRoboticsSync(cleanCourse)) return false;
+    if (typeof _doesClassCodeMatchCourseCode === "function") {
+      return _doesClassCodeMatchCourseCode(cleanClass, cleanCourse);
+    }
+    if (cleanClass === cleanCourse) return true;
+    const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
+    return cleanClass
+      .split(/[^A-Z0-9]+/)
+      .filter(Boolean)
+      .some((seg) => tokenRe.test(seg));
+  });
+}
 
 const safeResolveCheckpointStage =
   typeof resolveCheckpointStageForSession === "function"
@@ -1546,15 +1589,7 @@ export class ClassSyncer {
     const rawSlots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
 
     const syllabusList = getSafeSyllabusListSync();
-    const sortedSyllabus = [...syllabusList].sort(
-      (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
-    );
-    const matchedCourse =
-      sortedSyllabus.find((c) =>
-        typeof _doesClassCodeMatchCourseCode === "function"
-          ? _doesClassCodeMatchCourseCode(classCode, c.courseCode)
-          : classCode.includes(c.courseCode)
-      ) || sortedSyllabus.find((c) => classCode.includes(c.courseCode));
+    const matchedCourse = matchCourseSyllabusStrictSync(classCode, syllabusList);
 
     const nowMs = Date.now();
     const todayEndOfDayMs =
@@ -4435,9 +4470,9 @@ export class ClassSyncer {
     const isDrawerOpen = await drawer.isVisible().catch(() => false);
     const context = isDrawerOpen ? drawer : page;
 
-    // Match course syllabus by code in classCode
+    // Match course syllabus by strict course token & LEGO guard
     const syllabusList = typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() : [];
-    const matchedCourse = syllabusList.find((c) => classCode.toUpperCase().includes(c.courseCode));
+    const matchedCourse = matchCourseSyllabusStrictSync(classCode, syllabusList);
 
     const slotItems = context.locator('[id^="class-comments-slot-carousel-"]');
     let slotCount = await slotItems.count().catch(() => 0);

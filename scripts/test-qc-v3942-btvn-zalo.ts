@@ -5,11 +5,19 @@ import path from "node:path";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-qc-v3942-btvn-zalo-"));
 const tempConfigDir = path.join(tempDir, "config");
+const tempTokenDir = path.join(tempDir, "tokens");
+const tempLmsClassIdsPath = path.join(tempDir, "lms_class_ids.json");
 fs.mkdirSync(tempConfigDir, { recursive: true });
+fs.mkdirSync(tempTokenDir, { recursive: true });
 
 process.env.MINDX_DB_PATH = path.join(tempDir, "test.db");
 process.env.MINDX_DATA_DIR = tempDir;
 process.env.MINDX_CONFIG_DIR = tempConfigDir;
+process.env.MINDX_LMS_TOKEN_DIR = tempTokenDir;
+process.env.MINDX_LMS_CLASS_IDS_PATH = tempLmsClassIdsPath;
+process.env.MINDX_LMS_API_READ = "true";
+process.env.LMS_USERNAME = process.env.LMS_USERNAME || "teacher.quizonly@mindx.net.vn";
+process.env.LMS_PASSWORD = process.env.LMS_PASSWORD || "DummyPassword#QuizOnly";
 process.env.ALLOWED_LOCAL_DIRS = tempDir;
 if (!process.env.GEMINI_API_KEY) {
   process.env.GEMINI_API_KEY = "test_dummy_key_for_mock_ocr";
@@ -1150,7 +1158,351 @@ async function main() {
     }
     console.log("  -> [PASS] 3/3 API routes có 0 non-route export.");
 
-    console.log("\n✅ TOÀN BỘ KIỂM THỬ QC v3.9.42 (BTVN + ZALO + OCR + CONFIG) ĐẠT 100%!");
+    // =========================================================================
+    // 10. [P1 #4] Strict Syllabus Matching + LEGO Guard Against Live-Shaped `ROB` & `SB`
+    // =========================================================================
+    console.log("\n[10] Kiểm tra P1 #4 LEGO Guard & gỡ fallback .includes() trước ROB [4,8] + SB...");
+    {
+      const { doesClassCodeMatchCourseCode } = await import("../src/lib/db/json-config");
+      const { ClassSyncer } = await import("../src/lib/playwright/sync-class");
+
+      const liveShapedSyllabus = [
+        {
+          courseCode: "ROB",
+          courseName: "Robotics VEX Generic",
+          description: "VEX/IoT",
+          checkpointSessions: [4, 8],
+          studyMaterialsUrl: "https://drive.google.com/drive/folders/VEX-ROB-ONLY-URL",
+          studyMaterialsLabel: "Học liệu VEX ROB",
+          sessions: [
+            { sessionNumber: 1, topic: "BÀI 1: VEX ROBOTICS CƠ BẢN", keyKnowledge: ["VEX Motor"], homeworkBrief: "" },
+            { sessionNumber: 4, topic: "BÀI 4: CHECKPOINT 1 VEX", keyKnowledge: ["VEX CP1"], homeworkBrief: "" },
+            { sessionNumber: 5, topic: "BÀI 5: VEX CẢM BIẾN", keyKnowledge: ["VEX Sensor"], homeworkBrief: "" },
+          ],
+        },
+        {
+          courseCode: "SB",
+          courseName: "Scratch Basic",
+          description: "2-letter course code",
+          checkpointSessions: [5, 9],
+          studyMaterialsUrl: "https://drive.google.com/drive/folders/SB-ONLY-URL",
+          sessions: [
+            { sessionNumber: 1, topic: "BÀI 1: MIỄN DỊCH THẦN KỲ", keyKnowledge: ["Scratch"], homeworkBrief: "" },
+          ],
+        },
+      ];
+      saveCoursesSyllabus(liveShapedSyllabus);
+
+      const legoCodes = ["VT-C4K-ROB4B01", "VT-KIND-ROB01", "VT-ROB-LEGO01"];
+      for (const legoCode of legoCodes) {
+        assert.equal(
+          doesClassCodeMatchCourseCode(legoCode, "ROB"),
+          false,
+          `P1 #4: LEGO class '${legoCode}' MUST NOT match generic VEX 'ROB'`
+        );
+
+        const zaloB4 = buildAutoZaloBroadcastText({
+          classCode: legoCode,
+          sessionNumber: 4,
+          sessionDate: "04/12/2026",
+          sessions: [{ sessionNumber: 4, topic: "Lắp ráp mô hình buổi 4", date: "04/12/2026" }],
+          students: [{ studentId: "L1", fullName: "Nguyễn Minh Khôi", isActive: true, attendanceStatus: "PRESENT" }],
+          syllabusList: liveShapedSyllabus,
+          includePart3MediaReminder: true,
+        });
+        assert.equal(
+          zaloB4.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT"),
+          false,
+          `P1 #4: LEGO '${legoCode}' Buổi 4 MUST NOT have Checkpoint block (must not hijack ROB [4,8])`
+        );
+        assert.equal(
+          zaloB4.includes("VEX-ROB-ONLY-URL"),
+          false,
+          `P1 #4: LEGO '${legoCode}' MUST NOT inherit VEX ROB studyMaterialsUrl`
+        );
+        assert.equal(
+          zaloB4.includes("CHECKPOINT 1 VEX"),
+          false,
+          `P1 #4: LEGO '${legoCode}' MUST NOT inherit VEX ROB topic`
+        );
+
+        const zaloB5 = buildAutoZaloBroadcastText({
+          classCode: legoCode,
+          sessionNumber: 5,
+          sessionDate: "11/12/2026",
+          sessions: [{ sessionNumber: 5, topic: "Checkpoint 1 LEGO", date: "11/12/2026" }],
+          students: [{ studentId: "L1", fullName: "Nguyễn Minh Khôi", isActive: true, attendanceStatus: "PRESENT" }],
+          syllabusList: liveShapedSyllabus,
+          includePart3MediaReminder: true,
+        });
+        assert.equal(
+          zaloB5.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
+          true,
+          `P1 #4: LEGO '${legoCode}' Buổi 5 MUST have Checkpoint 1 block`
+        );
+        assert.equal(
+          zaloB5.includes("VEX-ROB-ONLY-URL"),
+          false,
+          `P1 #4: LEGO '${legoCode}' Buổi 5 MUST NOT inherit VEX ROB studyMaterialsUrl`
+        );
+
+        const builtSessions = ClassSyncer.buildSessionsFromGetClassById(
+          { slots: [{ index: 0, date: "2026-12-01T10:00:00.000Z" }] },
+          legoCode,
+          legoCode
+        );
+        assert.equal(
+          builtSessions.sessions[0]?.topic?.includes("VEX ROBOTICS CƠ BẢN"),
+          false,
+          `P1 #4: sync-class for LEGO '${legoCode}' MUST NOT inherit VEX ROB topic`
+        );
+      }
+
+      // Unmatched class containing 2-letter "SB" substring must NOT hijack SB syllabus!
+      assert.equal(
+        doesClassCodeMatchCourseCode("VT-C4K-NEWJSB01", "SB"),
+        false,
+        "P1 #4: VT-C4K-NEWJSB01 MUST NOT match 2-letter courseCode SB"
+      );
+      const zaloNewJsb = buildAutoZaloBroadcastText({
+        classCode: "VT-C4K-NEWJSB01",
+        sessionNumber: 1,
+        sessionDate: "01/12/2026",
+        sessions: [{ sessionNumber: 1, topic: "Buổi 1", date: "01/12/2026" }],
+        students: [{ studentId: "N1", fullName: "Lê Bảo An", isActive: true, attendanceStatus: "PRESENT" }],
+        syllabusList: liveShapedSyllabus,
+        includePart3MediaReminder: true,
+      });
+      assert.equal(
+        zaloNewJsb.includes("MIỄN DỊCH THẦN KỲ"),
+        false,
+        "P1 #4: VT-C4K-NEWJSB01 MUST NOT hijack SB topic"
+      );
+      assert.equal(
+        zaloNewJsb.includes("SB-ONLY-URL"),
+        false,
+        "P1 #4: VT-C4K-NEWJSB01 MUST NOT inherit SB studyMaterialsUrl"
+      );
+      const syncedNewJsb = ClassSyncer.buildSessionsFromGetClassById(
+        { slots: [{ index: 0, date: "2026-12-01T10:00:00.000Z" }] },
+        "VT-C4K-NEWJSB01",
+        "VT-C4K-NEWJSB01"
+      );
+      assert.equal(
+        syncedNewJsb.sessions[0]?.topic?.includes("MIỄN DỊCH THẦN KỲ"),
+        false,
+        "P1 #4: sync-class for VT-C4K-NEWJSB01 MUST NOT hijack SB topic"
+      );
+
+      // Control: non-LEGO Robotics class VT-ROB-ARMI-V389 STILL matches generic ROB [4, 8]!
+      assert.equal(doesClassCodeMatchCourseCode("VT-ROB-ARMI-V389", "ROB"), true);
+      const zaloVexB4 = buildAutoZaloBroadcastText({
+        classCode: "VT-ROB-ARMI-V389",
+        sessionNumber: 4,
+        sessionDate: "04/12/2026",
+        sessions: [{ sessionNumber: 4, topic: "Checkpoint 1 VEX", date: "04/12/2026" }],
+        students: [{ studentId: "V1", fullName: "Phạm Gia Huy", isActive: true, attendanceStatus: "PRESENT" }],
+        syllabusList: liveShapedSyllabus,
+      });
+      assert.equal(
+        zaloVexB4.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"),
+        true,
+        "Control: non-LEGO VT-ROB-ARMI-V389 MUST still have Checkpoint 1 on Buổi 4"
+      );
+    }
+    console.log("  -> [PASS] P1 #4 strict syllabus matcher + LEGO guard.");
+
+    // =========================================================================
+    // 11. [P2 #5] GraphQL API ScoreScraper Quiz-Only / 0-Practice-Task Columns (D04 Parity)
+    // =========================================================================
+    console.log("\n[11] Kiểm tra P2 #5 scrape-scores API Quiz-only (0 practice) -> EMPTY_CELL -> NEEDS_REVIEW...");
+    {
+      (ScoreScraper as any).scrapeClassScores = origScrapeClassScores;
+      const { setLmsHttpTransportForTest } = await import("../src/lib/lms/lms-http-client");
+      const { saveLmsClassIdMapping } = await import("../src/lib/db/json-config");
+
+      const quizCls = "VT-C4K-QUIZONLY01";
+      const quizLmsClassId = "67a111111111111111111199";
+      saveLmsClassIdMapping(quizCls, quizLmsClassId);
+      studentRepo.upsert({
+        studentId: "Q_STU_1",
+        classId: quizCls,
+        fullName: "Nguyễn Minh Anh",
+        isActive: 1,
+        lmsStudentId: "Q_STU_1",
+      });
+      studentRepo.upsert({
+        studentId: "Q_STU_2",
+        classId: quizCls,
+        fullName: "Trần Quốc Bảo",
+        isActive: 1,
+        lmsStudentId: "Q_STU_2",
+      });
+
+      const fakeJwtHeader = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+      const fakeJwtPayload = Buffer.from(
+        JSON.stringify({
+          sub: "teacher_quiz",
+          email: process.env.LMS_USERNAME,
+          exp: Math.floor(Date.now() / 1000) + 7200,
+        })
+      ).toString("base64url");
+      const fakeToken = `${fakeJwtHeader}.${fakeJwtPayload}.sig`;
+      fs.writeFileSync(
+        path.join(tempTokenDir, "lms_token_teacher.json"),
+        JSON.stringify({
+          role: "TEACHER",
+          username: process.env.LMS_USERNAME,
+          email: process.env.LMS_USERNAME,
+          userId: "uid_teacher_quiz",
+          firebaseApiKey: "AIzaDummyApiKeyQuiz",
+          idToken: fakeToken,
+          refreshToken: "refresh_teacher_quiz",
+          expiresAtMs: Date.now() + 3600_000,
+          updatedAt: new Date().toISOString(),
+        }),
+        "utf8"
+      );
+
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = JSON.parse(String(body || "{}"));
+        const op = String(parsed?.operationName || "");
+        if (op.includes("GetClassById")) {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  classesById: {
+                    id: quizLmsClassId,
+                    name: quizCls,
+                    course: { id: "c_quiz", name: "QUIZONLY" },
+                    students: [
+                      { activeInClass: true, student: { id: "Q_STU_1", fullName: "Nguyễn Minh Anh" } },
+                      { activeInClass: true, student: { id: "Q_STU_2", fullName: "Trần Quốc Bảo" } },
+                    ],
+                    slots: [{ _id: "qs1", index: 0, studentAttendance: [] }],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        if (op.includes("FindStudentSubmissionByClass")) {
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [
+                      {
+                        id: "L_QUIZ_ONLY",
+                        name: "Homework 1 (Quiz Only)",
+                        type: "REVIEW_AND_PRACTICE",
+                        isActive: true,
+                        displayOrder: 1,
+                      },
+                      {
+                        id: "L_WITH_PRACTICE",
+                        name: "Homework 2 (Practice)",
+                        type: "REVIEW_AND_PRACTICE",
+                        isActive: true,
+                        displayOrder: 2,
+                      },
+                    ],
+                    students: [
+                      {
+                        id: "Q_STU_1",
+                        studentUid: "Q_STU_1",
+                        displayName: "Nguyễn Minh Anh",
+                        lessonIds: ["L_QUIZ_ONLY", "L_WITH_PRACTICE"],
+                      },
+                      {
+                        id: "Q_STU_2",
+                        studentUid: "Q_STU_2",
+                        displayName: "Trần Quốc Bảo",
+                        lessonIds: ["L_QUIZ_ONLY", "L_WITH_PRACTICE"],
+                      },
+                    ],
+                    submissions: [
+                      {
+                        id: "sub_quiz_1",
+                        type: "QUIZ",
+                        category: "QUIZ",
+                        score: 95,
+                        status: "MARKED",
+                        submittedCount: 1,
+                        classId: quizLmsClassId,
+                        lessonId: "L_QUIZ_ONLY",
+                        studentUid: "Q_STU_1",
+                        content: {},
+                      },
+                      {
+                        id: "sub_prac_2",
+                        type: "UPLOAD_FILE",
+                        category: "PRACTICE_TASK1",
+                        score: 90,
+                        status: "MARKED",
+                        submittedCount: 1,
+                        classId: quizLmsClassId,
+                        lessonId: "L_WITH_PRACTICE",
+                        studentUid: "Q_STU_2",
+                        content: { attachments: ["bai2.py"] },
+                      },
+                    ],
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return {
+          status: 404,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ errors: [{ message: `Unexpected ${op}` }] }), "utf8"),
+        };
+      });
+
+      try {
+        const scraped = await ScoreScraper.scrapeClassScores(quizCls, { apiOnly: true });
+        assert.equal(scraped.success, true, `P2 #5 API scrape must succeed: ${scraped.error}`);
+        const row1 = scraped.rows.find((r) => r.studentId === "Q_STU_1");
+        assert.ok(row1, "Row for Q_STU_1 must exist");
+
+        const quizOnlyCell = row1.cells["L_QUIZ_ONLY"];
+        assert.equal(quizOnlyCell.quizScore, 95);
+        assert.equal(quizOnlyCell.hasQuizTask, true);
+        assert.equal(
+          quizOnlyCell.observationKind,
+          "EMPTY_CELL",
+          "P2 #5: Quiz-only column with 0 practice submissions across class MUST set observationKind='EMPTY_CELL' (D04 parity)"
+        );
+        assert.equal(
+          evaluateZaloHomeworkCellStatus(quizOnlyCell).status,
+          "NEEDS_REVIEW",
+          "P2 #5: Quiz-only cell MUST classify as NEEDS_REVIEW (never blamed under 'Những bạn chưa nộp bài')"
+        );
+
+        // Lesson 2 HAS a practice submission from Q_STU_2 -> Q_STU_1 MUST stay EXPLICIT_NOT_SUBMITTED -> NOT_SUBMITTED!
+        const practiceColCell = row1.cells["L_WITH_PRACTICE"];
+        assert.equal(
+          practiceColCell.observationKind,
+          "EXPLICIT_NOT_SUBMITTED",
+          "Control: Column with class practice evidence MUST keep EXPLICIT_NOT_SUBMITTED for non-submitter"
+        );
+        assert.equal(evaluateZaloHomeworkCellStatus(practiceColCell).status, "NOT_SUBMITTED");
+      } finally {
+        setLmsHttpTransportForTest(null);
+      }
+    }
+    console.log("  -> [PASS] P2 #5 Quiz-only API cell parity with D04.");
+
+    console.log("\n✅ TOÀN BỘ KIỂM THỬ QC v3.9.42 (BTVN + ZALO + OCR + CONFIG + R1 FIXES) ĐẠT 100%!");
   } finally {
     (taskQueue as any).enqueue = origEnqueue;
     (ScoreScraper as any).scrapeClassScores = origScrapeClassScores;

@@ -26,7 +26,10 @@ import { config } from "@/lib/config";
 import { normalizeLmsBaseOrigin } from "@/lib/lms/lms-class-url";
 import { resolveKnownLmsClassIdsMap } from "@/lib/lms/lms-class-id-store";
 import { isSaveCommentsSessionRunning } from "@/lib/queue/task-queue";
-import { resolveCheckpointStageForSession } from "@/lib/checkpoint/checkpoint-competency";
+import {
+  isLegoRoboticsClassCodePure,
+  resolveCheckpointStageForSession,
+} from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
 
 const safeFilterInheritableQuickTags =
@@ -106,6 +109,13 @@ function matchCourseForClassCodeStrict(
   if (!cleanClass || !Array.isArray(syllabusList) || syllabusList.length === 0) {
     return undefined;
   }
+  const isLegoSafe = (code: string): boolean =>
+    typeof isLegoRoboticsClassCodePure === "function"
+      ? isLegoRoboticsClassCodePure(code)
+      : /(?:^|[-_\s])(?:KIND[-_\s]*ROB[A-Z0-9]*|ROB[46](?:[BAI][A-Z0-9]*|\+)?|LEGO[A-Z0-9]*|KIRO[A-Z0-9]*)(?=$|[-_\s])/i.test(
+          code
+        ) || /(?:RBT|ROBOTICS)\s*[46]\+/i.test(code);
+  const isClassLego = isLegoSafe(cleanClass);
   const sorted = [...syllabusList].sort(
     (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
   );
@@ -124,7 +134,12 @@ function matchCourseForClassCodeStrict(
             .filter(Boolean)
             .some((seg) => re.test(seg));
         };
-  return sorted.find((c) => matcher(cleanClass, String(c?.courseCode || "")));
+  return sorted.find((c) => {
+    const courseCode = String(c?.courseCode || "").trim().toUpperCase();
+    if (!courseCode) return false;
+    if (isClassLego && !isLegoSafe(courseCode)) return false;
+    return matcher(cleanClass, courseCode);
+  });
 }
 
 function formatStartEndTimeSlot(startTime?: string | null, endTime?: string | null): string {
@@ -481,6 +496,7 @@ export async function GET(req: Request) {
             sessionNumber: curSessNum,
             forceRecalculate: false,
             persist: false,
+            syllabusList,
           });
           checkpointByStudent = cpResult.byStudent;
         } catch {

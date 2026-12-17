@@ -468,6 +468,9 @@ function doesClassCodeMatchCourseCodeUi(classCodeRaw: string, courseCodeRaw: str
   const cleanClass = String(classCodeRaw || "").trim().toUpperCase();
   const cleanCourse = String(courseCodeRaw || "").trim().toUpperCase();
   if (!cleanClass || !cleanCourse) return false;
+  if (isLegoRoboticsClassCodeSafe(cleanClass) && !isLegoRoboticsClassCodeSafe(cleanCourse)) {
+    return false;
+  }
   if (cleanClass === cleanCourse) return true;
   const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
@@ -481,10 +484,16 @@ function matchCourseForClassUi(
 ): SyllabusCourse | undefined {
   const upperCode = String(classCodeRaw || "").trim().toUpperCase();
   if (!upperCode || !Array.isArray(list) || list.length === 0) return undefined;
+  const isClassLego = isLegoRoboticsClassCodeSafe(upperCode);
   const sorted = [...list].sort(
     (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
   );
-  return sorted.find((c) => doesClassCodeMatchCourseCodeUi(upperCode, String(c?.courseCode || "")));
+  return sorted.find((c) => {
+    const courseCode = String(c?.courseCode || "").trim().toUpperCase();
+    if (!courseCode) return false;
+    if (isClassLego && !isLegoRoboticsClassCodeSafe(courseCode)) return false;
+    return doesClassCodeMatchCourseCodeUi(upperCode, courseCode);
+  });
 }
 
 function isGenericLessonTopicUi(raw?: string | null): boolean {
@@ -2236,8 +2245,8 @@ export default function SessionCommentsPage() {
         currentHomeworkBrief,
         replaceDefaultHomework: effReplaceDefaultHomework || undefined,
         nextSessionTimeSlot: derivedNextTimeSlot || undefined,
-        studyMaterialsUrl: courseMaterialsUrl || undefined,
-        studyMaterialsLabel: courseMaterialsLabel || undefined,
+        studyMaterialsUrl: courseMaterialsUrl,
+        studyMaterialsLabel: courseMaterialsLabel,
         syllabusList,
         part2Text: activePart2,
         includeCheckpointSummary: effCheckpointSummary,

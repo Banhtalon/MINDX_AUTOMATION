@@ -403,16 +403,9 @@ function matchCourseCheckpointsFromSyllabus(
     return true;
   };
 
-  let matched = sorted.find(
+  const matched = sorted.find(
     (c) => isEligibleCourse(c) && matchesCourseCodeForCheckpoint(upperCode, String(c.courseCode || ""))
   );
-  if (!matched) {
-    matched = sorted.find((c) => {
-      if (!isEligibleCourse(c)) return false;
-      const code = String(c?.courseCode || "").trim().toUpperCase();
-      return code.length >= 3 && upperCode.includes(code);
-    });
-  }
   if (matched && Array.isArray(matched.checkpointSessions)) {
     return sanitizeCheckpointSessionList(matched.checkpointSessions);
   }

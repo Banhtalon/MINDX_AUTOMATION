@@ -4,6 +4,7 @@ import { taskQueue } from "@/lib/queue/task-queue";
 import { ClassSyncer } from "@/lib/playwright/sync-class";
 import { ScoreScraper } from "@/lib/playwright/scrape-scores";
 import { classSessionRepo } from "@/lib/db/sqlite";
+import { getCoursesSyllabus } from "@/lib/db/json-config";
 import { resolveCheckpointStageForSession } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
 
@@ -86,7 +87,11 @@ export async function POST(req: Request) {
     }
 
     const sessionNumber = parseCheckpointSyncSessionNumber(classCode, sessionId);
-    const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber);
+    const syllabusList =
+      typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+    const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber, {
+      syllabusList,
+    });
     if (!stageInfo.isCheckpoint || !stageInfo.cpStage) {
       return NextResponse.json(
         {
@@ -135,6 +140,7 @@ export async function POST(req: Request) {
       sessionNumber,
       forceRecalculate,
       persist: true,
+      syllabusList,
     });
 
     if (!computed.isCheckpoint) {
