@@ -1,11 +1,19 @@
 import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
-import { classSessionRepo, studentRepo, sessionFeedbackRepo, getDb } from "@/lib/db/sqlite";
+import {
+  classSessionRepo,
+  studentRepo,
+  sessionFeedbackRepo,
+  getDb,
+  migrateLegacyReconciliationAlerts,
+  isLegacyL15DriftErrorMessage,
+} from "@/lib/db/sqlite";
 import {
   getQuickTags,
   getCoursesSyllabus,
   getZaloTemplates,
-  getRunningClasses,
+  doesClassCodeMatchCourseCode,
+  type CourseSyllabus,
   type RunningClassItem,
 } from "@/lib/db/json-config";
 import {
@@ -67,7 +75,7 @@ function parseClassroomTimestampMs(raw?: string | null): number | null {
 const safeResolveCheckpointStageList =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
-    : () => ({
+    : (_classCode?: string | null, _sessionNumber?: number | null, _cfg?: unknown) => ({
         isCheckpoint: false,
         isRobotics: false,
         cpStage: null,
@@ -77,6 +85,54 @@ const safeResolveCheckpointStageList =
       });
 const safeComputeCheckpointList =
   typeof computeCheckpointDataForSession === "function" ? computeCheckpointDataForSession : null;
+
+function isLegacyL15DriftSafe(msg?: string | null): boolean {
+  if (typeof isLegacyL15DriftErrorMessage === "function") {
+    return isLegacyL15DriftErrorMessage(msg);
+  }
+  const text = String(msg || "").trim();
+  if (!text) return false;
+  return (
+    /Nhận xét(?:\s+ngoài)?\s+trên\s+LMS\s+đã\s+thay\s+đổi/i.test(text) ||
+    /Nhận xét\s+trên\s+LMS\s+đang\s+trống/i.test(text)
+  );
+}
+
+function matchCourseForClassCodeStrict(
+  classCode: string | null | undefined,
+  syllabusList: CourseSyllabus[]
+): CourseSyllabus | undefined {
+  const cleanClass = String(classCode || "").trim().toUpperCase();
+  if (!cleanClass || !Array.isArray(syllabusList) || syllabusList.length === 0) {
+    return undefined;
+  }
+  const sorted = [...syllabusList].sort(
+    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+  );
+  const matcher =
+    typeof doesClassCodeMatchCourseCode === "function"
+      ? doesClassCodeMatchCourseCode
+      : (cls: string, crs: string) => {
+          const cCls = String(cls || "").trim().toUpperCase();
+          const cCrs = String(crs || "").trim().toUpperCase();
+          if (!cCls || !cCrs) return false;
+          if (cCls === cCrs) return true;
+          const escaped = cCrs.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(`^${escaped}(?:$|\\d+$)`);
+          return cCls
+            .split(/[^A-Z0-9]+/)
+            .filter(Boolean)
+            .some((seg) => re.test(seg));
+        };
+  return sorted.find((c) => matcher(cleanClass, String(c?.courseCode || "")));
+}
+
+function formatStartEndTimeSlot(startTime?: string | null, endTime?: string | null): string {
+  const s = String(startTime || "").trim();
+  const e = String(endTime || "").trim();
+  if (s && e) return `${s} - ${e}`;
+  return "";
+}
 
 function isSession14Category(cat: { category?: string; categoryName?: string; track?: string } | null | undefined): boolean {
   if (!cat) return false;
@@ -125,11 +181,22 @@ export async function GET(req: Request) {
     const sessionId = url.searchParams.get("sessionId");
 
     const includeInactive = url.searchParams.get("includeInactive") === "true";
-    const allSessions = classId ? classSessionRepo.findByClass(classId) : [];
+    const matchedRunning = classId
+      ? (runningClasses.find(
+          (c) => String(c?.classCode || "").trim().toUpperCase() === classId
+        ) as any)
+      : undefined;
+    const rawAllSessions = classId ? classSessionRepo.findByClass(classId) : [];
+    const allSessions = rawAllSessions.map((s: any) => ({
+      ...s,
+      lmsTopic: typeof s?.lmsTopic === "string" ? s.lmsTopic : "",
+      topicSource: typeof s?.topicSource === "string" ? s.topicSource : "",
+      lmsSlotId: typeof s?.lmsSlotId === "string" ? s.lmsSlotId : "",
+      scheduledDate: typeof s?.scheduledDate === "string" ? s.scheduledDate : "",
+      startTime: typeof s?.startTime === "string" ? s.startTime : "",
+      endTime: typeof s?.endTime === "string" ? s.endTime : "",
+    }));
     if (classId && allSessions.length > 0) {
-      const matchedRunning = runningClasses.find(
-        (c) => String(c?.classCode || "").trim().toUpperCase() === classId
-      ) as any;
       const curNum = Number(matchedRunning?.currentSessionNumber) || 0;
       const curDate = String(matchedRunning?.currentSessionDate || "").trim();
       if (curNum >= 1 && curDate) {
@@ -144,7 +211,29 @@ export async function GET(req: Request) {
         ? listStudents(classId, { activeOnly: !includeInactive })
         : studentRepo.findByClass(classId, !includeInactive)
       : [];
-    const feedbacks = classId && sessionId ? sessionFeedbackRepo.findBySession(classId, sessionId) : [];
+    if (classId && sessionId && typeof migrateLegacyReconciliationAlerts === "function") {
+      try {
+        migrateLegacyReconciliationAlerts();
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+    const rawFeedbacks =
+      classId && sessionId ? sessionFeedbackRepo.findBySession(classId, sessionId) : [];
+    const feedbacks = rawFeedbacks.map((fb: any) => {
+      const explicitAlert =
+        typeof fb?.reconciliationAlert === "string" && fb.reconciliationAlert.trim()
+          ? fb.reconciliationAlert
+          : null;
+      const legacyAlert =
+        !explicitAlert && fb?.status === "DRAFT" && isLegacyL15DriftSafe(fb?.errorMessage)
+          ? String(fb.errorMessage)
+          : null;
+      return {
+        ...fb,
+        reconciliationAlert: explicitAlert ?? legacyAlert ?? null,
+      };
+    });
 
     // Auto-heal orphaned "SAVING" records when no SAVE_COMMENTS task for this class/session is active
     if (
@@ -351,6 +440,25 @@ export async function GET(req: Request) {
         }))
     );
     const syllabusList = getCoursesSyllabus();
+    const matchedCourse = matchCourseForClassCodeStrict(classId, syllabusList);
+    const studyMaterialsUrl = matchedCourse?.studyMaterialsUrl
+      ? String(matchedCourse.studyMaterialsUrl).trim()
+      : "";
+    const studyMaterialsLabel = matchedCourse?.studyMaterialsLabel
+      ? String(matchedCourse.studyMaterialsLabel).trim()
+      : "";
+    const nextSessRow =
+      curSessNum > 0
+        ? allSessions.find((s) => Number(s.sessionNumber) === curSessNum + 1)
+        : undefined;
+    const resolvedTimeSlot =
+      String(matchedRunning?.timeSlot || "").trim() ||
+      formatStartEndTimeSlot(curSessRow?.startTime, curSessRow?.endTime) ||
+      formatStartEndTimeSlot(nextSessRow?.startTime, nextSessRow?.endTime) ||
+      allSessions
+        .map((s) => formatStartEndTimeSlot(s?.startTime, s?.endTime))
+        .find((slot) => Boolean(slot)) ||
+      "";
     const zaloTemplates = getZaloTemplates();
     const lmsClassIds =
       typeof resolveKnownLmsClassIdsMap === "function"
@@ -361,10 +469,10 @@ export async function GET(req: Request) {
         ? normalizeLmsBaseOrigin(typeof config !== "undefined" ? config?.lmsUrl : undefined)
         : "https://lms.mindx.edu.vn";
 
-    let checkpointStageInfo = safeResolveCheckpointStageList(classId, 0);
+    let checkpointStageInfo = safeResolveCheckpointStageList(classId, 0, { syllabusList });
     let checkpointByStudent: Record<string, any> = {};
     if (classId && sessionId) {
-      checkpointStageInfo = safeResolveCheckpointStageList(classId, curSessNum);
+      checkpointStageInfo = safeResolveCheckpointStageList(classId, curSessNum, { syllabusList });
       if (checkpointStageInfo.isCheckpoint && safeComputeCheckpointList) {
         try {
           const cpResult = safeComputeCheckpointList({
@@ -385,6 +493,9 @@ export async function GET(req: Request) {
       success: true,
       data: {
         resolvedClassId: classId || undefined,
+        timeSlot: resolvedTimeSlot,
+        studyMaterialsUrl,
+        studyMaterialsLabel,
         lmsBaseUrl,
         lmsClassIds,
         lmsClassId: classId ? lmsClassIds[classId] || undefined : undefined,

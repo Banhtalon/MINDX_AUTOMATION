@@ -749,7 +749,12 @@ async function main() {
   );
 
   const part2Text = buildBtvnPart2(["Nguyễn Thành Phong", "Lê Hoàng Bách"]);
-  assert.equal(part2Text.includes("*Thành Phong, Hoàng Bách*"), true);
+  assert.equal(part2Text.includes("Thành Phong, Hoàng Bách"), true);
+  assert.equal(
+    part2Text.includes("*Thành Phong"),
+    false,
+    "Không được chèn ký tự Markdown * thô vào danh sách tên Zalo"
+  );
   assert.equal(formatShortZaloName("Nguyễn Thành Phong"), "Thành Phong");
   assert.equal(addDaysToDdMmYyyy("12/04/2026", 7), "Chủ nhật, ngày 19/04/2026");
   console.log("   [PASS] S3.6: Zalo Summary Engine thống nhất 1 nguồn duy nhất đạt chuẩn 3 đoạn mới + Phần 2 BTVN.");

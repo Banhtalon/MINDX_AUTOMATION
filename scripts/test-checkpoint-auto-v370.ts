@@ -846,7 +846,8 @@ async function main() {
       syllabusList: getCoursesSyllabus(),
     });
     assert.ok(zaloCodingText.includes("🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT 1:"));
-    assert.ok(zaloCodingText.includes("*Quang Anh*"), "Phải tuyên dương tên rút gọn Quang Anh");
+    assert.ok(zaloCodingText.includes("Quang Anh"), "Phải tuyên dương tên rút gọn Quang Anh");
+    assert.equal(zaloCodingText.includes("*Quang Anh*"), false, "Không được chèn ký tự Markdown * thô vào tin nhắn Zalo");
     assert.equal(/4\.5|5\.0|2\.0|2\.5/.test(zaloCodingText), false, "CẤM in điểm Checkpoint của từng học sinh lên nhóm Zalo!");
     assert.equal(/Minh Thư/.test(zaloCodingText), false, "Không nêu tên học sinh điểm thấp trong mục tuyên dương");
     console.log("  -> PASS V370-05.");

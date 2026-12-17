@@ -293,6 +293,8 @@ async function main() {
               columnId: "COL_HW1",
               sessionNumber: 1,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -300,6 +302,8 @@ async function main() {
               columnId: "COL_CP4_MIS",
               sessionNumber: 4,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -307,6 +311,8 @@ async function main() {
               columnId: "COL_CP1",
               sessionNumber: 5,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -314,6 +320,7 @@ async function main() {
               columnId: "COL_HW5",
               sessionNumber: 5,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 90,
               maxScore: 100,
             },
@@ -328,6 +335,8 @@ async function main() {
               columnId: "COL_HW1",
               sessionNumber: 1,
               status: "REDO_REQUESTED",
+              observationKind: "EXPLICIT_STATUS",
+              rawText: "Yêu cầu làm lại",
               score: null,
               maxScore: 100,
             },
@@ -335,6 +344,8 @@ async function main() {
               columnId: "COL_CP4_MIS",
               sessionNumber: 4,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -342,6 +353,8 @@ async function main() {
               columnId: "COL_CP1",
               sessionNumber: 5,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -349,6 +362,8 @@ async function main() {
               columnId: "COL_HW5",
               sessionNumber: 5,
               status: "NOT_SUBMITTED",
+              observationKind: "EXPLICIT_NOT_SUBMITTED",
+              rawText: "Chưa nộp",
               score: null,
               maxScore: 100,
             },
@@ -363,6 +378,7 @@ async function main() {
               columnId: "COL_HW1",
               sessionNumber: 1,
               status: "SUBMITTED_UNGRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: null,
               maxScore: 100,
             },
@@ -370,6 +386,7 @@ async function main() {
               columnId: "COL_CP4_MIS",
               sessionNumber: 4,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 80,
               maxScore: 100,
             },
@@ -377,6 +394,7 @@ async function main() {
               columnId: "COL_CP1",
               sessionNumber: 5,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 80,
               maxScore: 100,
             },
@@ -384,6 +402,7 @@ async function main() {
               columnId: "COL_HW5",
               sessionNumber: 5,
               status: "SUBMITTED_UNGRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: null,
               maxScore: 100,
             },
@@ -398,6 +417,7 @@ async function main() {
               columnId: "COL_HW1",
               sessionNumber: 1,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 85,
               maxScore: 100,
             },
@@ -405,6 +425,7 @@ async function main() {
               columnId: "COL_CP4_MIS",
               sessionNumber: 4,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 95,
               maxScore: 100,
             },
@@ -412,6 +433,7 @@ async function main() {
               columnId: "COL_CP1",
               sessionNumber: 5,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 95,
               maxScore: 100,
             },
@@ -419,6 +441,7 @@ async function main() {
               columnId: "COL_HW5",
               sessionNumber: 5,
               status: "GRADED",
+              observationKind: "EXPLICIT_STATUS",
               score: 100,
               maxScore: 100,
             },
@@ -462,7 +485,7 @@ async function main() {
       ],
     });
 
-    // S1-01a: Coding sessionNumber=2 -> checks targetHomeworkSession=1
+    // S1-01a: Coding sessionNumber=2 -> checks targetHomeworkSession=1 (v3.9.42 separates unsubmitted vs redo)
     const btvnS2 = await lookupPreviousSessionUnsubmittedBtvn({
       classId: codingId,
       sessionNumber: 2,
@@ -470,10 +493,13 @@ async function main() {
     assert.equal(btvnS2.targetHomeworkSession, 1);
     assert.equal(btvnS2.source, "SCORE_MATRIX_CACHE");
     assert.equal(btvnS2.totalActiveStudents, 4, "Không được tính học viên isActive=0");
-    assert.deepEqual(btvnS2.unsubmittedStudentIds, ["ST_01", "ST_02"]);
-    assert.deepEqual(btvnS2.unsubmittedShortNames, ["Thành Phong", "Minh Khôi"]);
+    assert.deepEqual(btvnS2.unsubmittedStudentIds, ["ST_01"]);
+    assert.deepEqual(btvnS2.unsubmittedShortNames, ["Thành Phong"]);
+    assert.deepEqual(btvnS2.redoStudentIds, ["ST_02"]);
+    assert.deepEqual(btvnS2.redoDisplayNames, ["Minh Khôi"]);
     assert.ok(btvnS2.part2Text.includes("📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:"));
-    assert.ok(btvnS2.part2Text.includes("Thành Phong, Minh Khôi"));
+    assert.ok(btvnS2.part2Text.includes("Những bạn chưa nộp bài: Thành Phong"));
+    assert.ok(btvnS2.part2Text.includes("Những bạn cần bổ sung/hoàn thiện lại bài: Minh Khôi"));
     assert.equal(btvnS2.part2Text.includes("Văn Nghỉ"), false);
 
     // S1-01b: Coding sessionNumber=6 -> skips COL_CP1 (CHECKPOINT), uses COL_HW5 ("Homework 5 - Ôn tập Checkpoint 1")
@@ -520,10 +546,10 @@ async function main() {
           { colIndex: 0, columnId: "COL_HW3", lessonId: "COL_HW3", title: "Homework 3", sessionNumber: 3, lessonType: "REVIEW_AND_PRACTICE" },
         ],
         rows: [
-          { studentId: "ST_01", fullName: "Nguyễn Thành Phong", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "GRADED", score: 90, maxScore: 100 } } },
-          { studentId: "ST_02", fullName: "Trần Minh Khôi", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "NOT_SUBMITTED", score: null, maxScore: 100 } } },
-          { studentId: "ST_03", fullName: "Lê Hoàng Bách", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "GRADED", score: 100, maxScore: 100 } } },
-          { studentId: "ST_04", fullName: "Phạm Bảo Ngọc", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "SUBMITTED_UNGRADED", score: null, maxScore: 100 } } },
+          { studentId: "ST_01", fullName: "Nguyễn Thành Phong", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "GRADED", observationKind: "EXPLICIT_STATUS", score: 90, maxScore: 100 } } },
+          { studentId: "ST_02", fullName: "Trần Minh Khôi", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "NOT_SUBMITTED", observationKind: "EXPLICIT_NOT_SUBMITTED", rawText: "Chưa nộp", score: null, maxScore: 100 } } },
+          { studentId: "ST_03", fullName: "Lê Hoàng Bách", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "GRADED", observationKind: "EXPLICIT_STATUS", score: 100, maxScore: 100 } } },
+          { studentId: "ST_04", fullName: "Phạm Bảo Ngọc", isActive: true, cells: { COL_HW3: { columnId: "COL_HW3", sessionNumber: 3, status: "SUBMITTED_UNGRADED", observationKind: "EXPLICIT_STATUS", score: null, maxScore: 100 } } },
         ],
       };
     };
@@ -629,8 +655,8 @@ async function main() {
         { colIndex: 0, columnId: "GA_COL1", lessonId: "GA_COL1", title: "Homework 1", sessionNumber: 1, lessonType: "REVIEW_AND_PRACTICE" },
       ],
       rows: [
-        { studentId: "GA_01", fullName: "Lê Minh An", isActive: true, cells: { GA_COL1: { columnId: "GA_COL1", sessionNumber: 1, status: "SUBMITTED_UNGRADED", score: null, maxScore: 100 } } },
-        { studentId: "GA_02", fullName: "Vũ Gia Huy", isActive: true, cells: { GA_COL1: { columnId: "GA_COL1", sessionNumber: 1, status: "NOT_SUBMITTED", score: null, maxScore: 100 } } },
+        { studentId: "GA_01", fullName: "Lê Minh An", isActive: true, cells: { GA_COL1: { columnId: "GA_COL1", sessionNumber: 1, status: "SUBMITTED_UNGRADED", observationKind: "EXPLICIT_STATUS", score: null, maxScore: 100 } } },
+        { studentId: "GA_02", fullName: "Vũ Gia Huy", isActive: true, cells: { GA_COL1: { columnId: "GA_COL1", sessionNumber: 1, status: "NOT_SUBMITTED", observationKind: "EXPLICIT_NOT_SUBMITTED", rawText: "Chưa nộp", score: null, maxScore: 100 } } },
       ],
     });
     const f07Live = await lookupPreviousSessionUnsubmittedBtvn({ classId: ga39, sessionNumber: 2 });
@@ -638,13 +664,19 @@ async function main() {
     assert.deepEqual(f07Live.unsubmittedStudentIds, ["GA_02"], "F07: Học sinh SUBMITTED_UNGRADED không bị đổ oan chưa nộp");
     assert.equal(f07Live.part2Text.includes("Minh An"), false);
 
-    // Offline fallback when live scrape throws
+    // Offline fallback when live scrape throws (v3.9.42 R01/R02: inferred report-card gap moves to needsReviewStudents instead of falsely blaming unsubmitted)
     (ScoreScraper as any).scrapeClassScores = async () => {
       throw new Error("NETWORK_OFFLINE_STAGE1_TEST");
     };
     const gaRes = await lookupPreviousSessionUnsubmittedBtvn({ classId: ga39, sessionNumber: 2 });
     assert.equal(gaRes.source, "REPORT_CARD_SNAPSHOT");
-    assert.deepEqual(gaRes.unsubmittedStudentIds, ["GA_01"]);
+    assert.deepEqual(gaRes.unsubmittedStudentIds, []);
+    assert.deepEqual(
+      gaRes.needsReviewStudents.map((s) => s.studentId),
+      ["GA_01"],
+      "R01/R02: Thiếu điểm thực hành trên Report Card snapshot phải đưa vào needsReviewStudents thay vì tự gán chưa nộp"
+    );
+    assert.equal(gaRes.needsTeacherConfirm, true);
     await assert.rejects(
       () => lookupPreviousSessionUnsubmittedBtvn({ classId: ga39, sessionNumber: 2, forceLiveScrape: true }),
       (err: unknown) => err instanceof BtvnLookupError && err.code === "SCRAPE_FAILED",
@@ -668,6 +700,11 @@ async function main() {
       r2f02Res.unsubmittedStudentIds,
       [],
       "R2-F02: Học sinh đã có bài trong homework_submissions (_SESS_01) không được báo nhầm chưa nộp BTVN"
+    );
+    assert.deepEqual(
+      r2f02Res.needsReviewStudents,
+      [],
+      "R2-F02: Học sinh đã có bài APPROVED trong homework_submissions (_SESS_01) không còn ở needsReviewStudents"
     );
     (ScoreScraper as any).scrapeClassScores = origScrapeClassScores;
 
@@ -800,9 +837,12 @@ async function main() {
       const okJson = await okRes.json();
       assert.equal(okJson.success, true);
       assert.equal(okJson.data.targetHomeworkSession, 1);
-      assert.deepEqual(okJson.data.unsubmittedStudentIds, ["ST_01", "ST_02"]);
-      assert.deepEqual(okJson.data.unsubmittedShortNames, ["Thành Phong", "Minh Khôi"]);
-      assert.ok(String(okJson.data.part2Text || "").includes("Thành Phong, Minh Khôi"));
+      assert.deepEqual(okJson.data.unsubmittedStudentIds, ["ST_01"]);
+      assert.deepEqual(okJson.data.unsubmittedShortNames, ["Thành Phong"]);
+      assert.deepEqual(okJson.data.redoStudentIds, ["ST_02"]);
+      assert.deepEqual(okJson.data.redoDisplayNames, ["Minh Khôi"]);
+      assert.ok(String(okJson.data.part2Text || "").includes("Thành Phong"));
+      assert.ok(String(okJson.data.part2Text || "").includes("Minh Khôi"));
     }
 
     // S1-01h: Verify Classroom Manager state application preserves stars/medals & skips ABSENT

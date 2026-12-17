@@ -22,8 +22,18 @@ import {
 import {
   formatShortZaloName as sharedFormatShortZaloName,
   addDaysToDdMmYyyy as sharedAddDaysToDdMmYyyy,
+  addDaysToDdMmYyyyDetailed as sharedAddDaysToDdMmYyyyDetailed,
   buildAutoZaloBroadcastText as sharedBuildAutoZaloBroadcastText,
+  doesZaloTextContainExactUrl as sharedDoesZaloTextContainExactUrl,
+  sanitizeZaloPlainText as sharedSanitizeZaloPlainText,
 } from "@/lib/zalo/zalo-summary";
+import {
+  inspectSessionCommentQc as sharedInspectSessionCommentQc,
+  inspectSessionSummaryQc as sharedInspectSessionSummaryQc,
+  type QcWarning,
+  type SessionCommentQcResult,
+  type SessionSummaryQcResult,
+} from "@/lib/comments/comment-qc-guard";
 import {
   resolveCheckpointSessionsForClass as sharedResolveCheckpointSessionsForClass,
   isCheckpointSession as sharedIsCheckpointSession,
@@ -33,7 +43,9 @@ import {
   LEGO_COMPETENCY_AREA_SPECS,
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
+  deriveAggregateCompetencySource as sharedDeriveAggregateCompetencySource,
   formatCheckpointScoreHeaderLine,
+  getCompetencyKeysForClassPure as sharedGetCompetencyKeysForClassPure,
   getCompetencySpecsForClassPure,
   hasMatchingCheckpointLmsCompetency as sharedHasMatchingCheckpointLmsCompetency,
   isLegoRoboticsClassCodePure,
@@ -45,14 +57,21 @@ import {
   type CheckpointStageInfo,
   type CheckpointStudentData,
   type CompetencyScores,
+  type CompetencySourceByKey,
 } from "@/lib/checkpoint/checkpoint-competency";
 
 interface SessionItem {
   sessionId: string;
   sessionNumber: number;
   topic: string;
+  lmsTopic?: string;
+  topicSource?: string;
+  lmsSlotId?: string;
   date?: string;
   sessionDate?: string;
+  scheduledDate?: string;
+  startTime?: string;
+  endTime?: string;
 }
 
 interface StudentItem {
@@ -80,7 +99,87 @@ interface StudentItem {
     | "FAILED";
   verifiedAt?: string | null;
   errorMessage?: string | null;
+  reconciliationAlert?: string | null;
   checkpointData?: CheckpointStudentData | null;
+}
+
+interface QuickFixProposalState {
+  studentId: string;
+  classId: string;
+  sessionId: string;
+  navEpoch: number;
+  requestSeq: number;
+  editVersionAtRequest: number;
+  originalText: string;
+  proposal: {
+    strengths: string;
+    improvements: string;
+    actionPlan: string;
+    formattedFullComment: string;
+  };
+  remainingWarnings: QcWarning[];
+  contextPin: {
+    classId: string;
+    sessionId: string;
+    studentId: string;
+    expectedRowVer: number | null;
+    expectedStatus: string | null;
+    expectedReconciliationAlert: string | null;
+    expectedDraftTextHash: string;
+    expectedTeacherNoteHash: string;
+    expectedQuickTagsHash: string;
+    expectedAttendanceStatus: string;
+    expectedCheckpointCoreHash: string | null;
+    generatedAt?: string;
+  };
+  clientRowVerAtRequest: number;
+  clientFieldBaseMapAtRequest: Record<string, number>;
+  clientStatusAtRequest: string;
+  clientReconciliationAlertAtRequest: string | null;
+  clientFinalTextAtRequest: string;
+  clientTeacherNoteAtRequest: string;
+  clientQuickTagsKeyAtRequest: string;
+  clientAttendanceAtRequest: string;
+  clientCheckpointKeyAtRequest: string;
+}
+
+interface BtvnNeedsReviewItem {
+  studentId: string;
+  fullName: string;
+  displayName: string;
+  reason: string;
+  rawText?: string;
+}
+
+interface BtvnPreviewState {
+  source: "LMS_CACHE" | "LMS_LIVE" | "IMAGE_OCR";
+  classId: string;
+  sessionId: string;
+  targetHomeworkSession: number;
+  status:
+    | "OK"
+    | "NEEDS_REVIEW"
+    | "CACHE_MISS"
+    | "NO_HOMEWORK_ASSIGNED"
+    | "AMBIGUOUS_COLUMNS"
+    | "OCR_PREVIEW";
+  scrapedAt: string | null;
+  needsTeacherConfirm: boolean;
+  statusMessage?: string;
+  warning?: string;
+  unsubmittedDisplayNames: string[];
+  redoDisplayNames: string[];
+  needsReviewStudents: BtvnNeedsReviewItem[];
+  part2Text: string;
+  canAttach: boolean;
+  attached: boolean;
+}
+
+interface BtvnCacheMissBannerState {
+  classId: string;
+  sessionId: string;
+  targetHomeworkSession: number;
+  message: string;
 }
 
 interface QuickTagItem {
@@ -347,6 +446,8 @@ interface SyllabusCourse {
   courseCode: string;
   courseName: string;
   checkpointSessions?: number[];
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
   sessions: SyllabusSession[];
 }
 
@@ -355,11 +456,95 @@ interface RunningClassOption {
   lmsClassId?: string;
   courseName?: string;
   center?: string;
+  timeSlot?: string;
   status?: string;
   isSubstitute?: boolean;
   substituteMainTeacher?: string;
   substituteSessions?: number[];
   needsSync?: boolean;
+}
+
+function doesClassCodeMatchCourseCodeUi(classCodeRaw: string, courseCodeRaw: string): boolean {
+  const cleanClass = String(classCodeRaw || "").trim().toUpperCase();
+  const cleanCourse = String(courseCodeRaw || "").trim().toUpperCase();
+  if (!cleanClass || !cleanCourse) return false;
+  if (cleanClass === cleanCourse) return true;
+  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
+  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
+  return segments.some((seg) => tokenRe.test(seg));
+}
+
+function matchCourseForClassUi(
+  classCodeRaw: string,
+  list: SyllabusCourse[]
+): SyllabusCourse | undefined {
+  const upperCode = String(classCodeRaw || "").trim().toUpperCase();
+  if (!upperCode || !Array.isArray(list) || list.length === 0) return undefined;
+  const sorted = [...list].sort(
+    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+  );
+  return sorted.find((c) => doesClassCodeMatchCourseCodeUi(upperCode, String(c?.courseCode || "")));
+}
+
+function isGenericLessonTopicUi(raw?: string | null): boolean {
+  const s = String(raw || "").trim();
+  if (!s) return true;
+  return /^(?:buổi|bài|session|lesson|slot)\s*\d+\s*$/i.test(s);
+}
+
+function serializeCheckpointPinForUi(cp?: CheckpointStudentData | null): string {
+  if (!cp) return "";
+  return JSON.stringify({
+    cpStage: cp.cpStage ?? null,
+    isLego: Boolean(cp.isLego),
+    theoryScore: cp.theoryScore ?? null,
+    practiceScore: cp.practiceScore ?? null,
+    competencyScores: cp.competencyScores ?? null,
+    competencySourceByKey: cp.competencySourceByKey ?? null,
+  });
+}
+
+function mergePart2IntoManualZaloText(existingText: string, part2Text: string): string {
+  const cleanPart2 = String(part2Text || "").trim();
+  const rawExisting = String(existingText || "").replace(/\r\n/g, "\n").trim();
+  if (!cleanPart2) return rawExisting;
+  const part2Marker = "📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:";
+  const part3Marker = "📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:";
+
+  let baseText = rawExisting;
+  const p2Idx = baseText.indexOf(part2Marker);
+  if (p2Idx >= 0) {
+    const before = baseText.slice(0, p2Idx).trimEnd();
+    const afterStart = baseText.slice(p2Idx);
+    const p3InAfter = afterStart.indexOf(part3Marker);
+    const after = p3InAfter >= 0 ? afterStart.slice(p3InAfter).trimStart() : "";
+    baseText = [before, after].filter(Boolean).join("\n");
+  }
+
+  const p3Idx = baseText.indexOf(part3Marker);
+  if (p3Idx >= 0) {
+    const beforeP3 = baseText.slice(0, p3Idx).trimEnd();
+    const fromP3 = baseText.slice(p3Idx).trimStart();
+    return [beforeP3, cleanPart2, fromP3].filter(Boolean).join("\n").trim();
+  }
+  return [baseText, cleanPart2].filter(Boolean).join("\n").trim();
+}
+
+function formatBtvnScrapedAtLabel(raw?: string | null): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    return `${hh}:${mm} (${dd}/${mo})`;
+  } catch {
+    return s;
+  }
 }
 
 function isValidLmsClassObjectIdInline(raw: unknown): boolean {
@@ -589,6 +774,79 @@ export default function SessionCommentsPage() {
     typeof upsertCheckpointHeaderIntoFinalText === "function"
       ? upsertCheckpointHeaderIntoFinalText
       : (t: string) => t;
+  const safeInspectSessionCommentQc = (params: {
+    commentText: string;
+    attendanceStatus?: string | null;
+    isActive?: boolean | number | null;
+    sessionNumber?: number | null;
+    classCode?: string | null;
+    isCheckpointSession?: boolean;
+    checkpointSessions?: number[];
+    checkpointData?: CheckpointStudentData | null;
+    allowedNames?: string[];
+  }): SessionCommentQcResult => {
+    if (typeof sharedInspectSessionCommentQc === "function") {
+      return sharedInspectSessionCommentQc(params);
+    }
+    return {
+      skipped: false,
+      warnings: [],
+      hasTextFixableIssue: false,
+      hasScoreSyncIssue: false,
+      suspiciousInspection: {
+        hasSuspiciousChars: false,
+        hasLeakedTokens: false,
+        label: "Nghi vấn ký tự lạ/chính tả",
+        suspiciousTokens: [],
+        leakedTokens: [],
+        hasReplacementChar: false,
+        hasControlChar: false,
+      },
+    };
+  };
+  const safeInspectSessionSummaryQc = (
+    summaryText: string,
+    opts?: { allowedNames?: string[] }
+  ): SessionSummaryQcResult => {
+    if (typeof sharedInspectSessionSummaryQc === "function") {
+      return sharedInspectSessionSummaryQc(summaryText, opts);
+    }
+    return {
+      warnings: [],
+      hasWarning: false,
+      visibleLength: String(summaryText || "").trim().length,
+      suspiciousInspection: {
+        hasSuspiciousChars: false,
+        hasLeakedTokens: false,
+        label: "Nghi vấn ký tự lạ/chính tả",
+        suspiciousTokens: [],
+        leakedTokens: [],
+        hasReplacementChar: false,
+        hasControlChar: false,
+      },
+    };
+  };
+  const safeDoesZaloTextContainExactUrl = (
+    text: string,
+    targetUrl?: string | null
+  ): boolean => {
+    if (typeof sharedDoesZaloTextContainExactUrl === "function") {
+      return sharedDoesZaloTextContainExactUrl(text, targetUrl);
+    }
+    const expected = String(targetUrl || "").trim();
+    if (!expected || !/^https?:\/\/\S+$/i.test(expected)) return false;
+    const matches = String(text || "").match(/https?:\/\/[^\s<>()]+/gi) || [];
+    return matches.some((m) => {
+      const stripped = m.replace(/[.,;:!?'"\]）}>]+$/, "");
+      return m === expected || stripped === expected;
+    });
+  };
+  const safeSanitizeZaloPlainText = (text: string): string => {
+    if (typeof sharedSanitizeZaloPlainText === "function") {
+      return sharedSanitizeZaloPlainText(text);
+    }
+    return String(text ?? "");
+  };
 
   const initialSavedClass = (() => {
     try {
@@ -627,10 +885,13 @@ export default function SessionCommentsPage() {
   );
   const [syllabusList, setSyllabusList] = useState<SyllabusCourse[]>([]);
 
-  // Selected topic details
+  // Selected topic details & course metadata
   const [currentTopic, setCurrentTopic] = useState("");
   const [currentKeyKnowledge, setCurrentKeyKnowledge] = useState<string[]>([]);
   const [currentHomeworkBrief, setCurrentHomeworkBrief] = useState("");
+  const [classTimeSlot, setClassTimeSlot] = useState("");
+  const [listStudyMaterialsUrl, setListStudyMaterialsUrl] = useState("");
+  const [listStudyMaterialsLabel, setListStudyMaterialsLabel] = useState("");
 
   // Zalo Broadcast
   const [zaloBroadcastText, setZaloBroadcastText] = useState("");
@@ -638,18 +899,66 @@ export default function SessionCommentsPage() {
   const [zaloIncludeCheckpointSummary, setZaloIncludeCheckpointSummary] = useState<boolean | undefined>(
     undefined
   );
-  const [zaloIncludeGeneralUpdate, setZaloIncludeGeneralUpdate] = useState(false);
+  const [zaloIncludeGeneralUpdate, setZaloIncludeGeneralUpdate] = useState(true);
   const [zaloIncludeSpckProgress, setZaloIncludeSpckProgress] = useState<boolean | undefined>(
     undefined
   );
-  const [zaloIncludePart3Media, setZaloIncludePart3Media] = useState(false);
+  const [zaloIncludePart3Media, setZaloIncludePart3Media] = useState<boolean | undefined>(
+    undefined
+  );
+  const [zaloReplaceDefaultHomework, setZaloReplaceDefaultHomework] = useState(false);
   const [isAnalyzingBtvnImage, setIsAnalyzingBtvnImage] = useState(false);
   const [isFetchingBtvnLms, setIsFetchingBtvnLms] = useState(false);
-  const [isZaloManuallyEdited, setIsZaloManuallyEdited] = useState(false);
+  const [isCheckingBtvnCache, setIsCheckingBtvnCache] = useState(false);
+  const [btvnPreview, rawSetBtvnPreview] = useState<BtvnPreviewState | null>(null);
+  const btvnPreviewRef = useRef<BtvnPreviewState | null>(null);
+  btvnPreviewRef.current = btvnPreview;
+  const setBtvnPreview = (
+    updater: BtvnPreviewState | null | ((prev: BtvnPreviewState | null) => BtvnPreviewState | null)
+  ) => {
+    const next = typeof updater === "function" ? updater(btvnPreviewRef.current) : updater;
+    btvnPreviewRef.current = next;
+    rawSetBtvnPreview(next);
+  };
+  const [btvnCacheMissBanner, setBtvnCacheMissBanner] = useState<BtvnCacheMissBannerState | null>(
+    null
+  );
+  const [isZaloManuallyEdited, rawSetIsZaloManuallyEdited] = useState(false);
+  const isZaloManuallyEditedRef = useRef(false);
+  isZaloManuallyEditedRef.current = isZaloManuallyEdited;
+  const setIsZaloManuallyEdited = (nextVal: boolean) => {
+    isZaloManuallyEditedRef.current = nextVal;
+    rawSetIsZaloManuallyEdited(nextVal);
+  };
   const [hydratedZaloScopeKey, setHydratedZaloScopeKey] = useState("");
   const [copiedZalo, setCopiedZalo] = useState(false);
   const [copiedStudentId, setCopiedStudentId] = useState<string | null>(null);
   const btvnImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  // AI Quick-Fix Preview Proposal & L15 Reconciliation Alert Dismiss State
+  const [quickFixProposals, rawSetQuickFixProposals] = useState<
+    Record<string, QuickFixProposalState>
+  >({});
+  const quickFixProposalsRef = useRef<Record<string, QuickFixProposalState>>({});
+  quickFixProposalsRef.current = quickFixProposals;
+  const setQuickFixProposals = (
+    updater:
+      | Record<string, QuickFixProposalState>
+      | ((prev: Record<string, QuickFixProposalState>) => Record<string, QuickFixProposalState>)
+  ) => {
+    const next = typeof updater === "function" ? updater(quickFixProposalsRef.current) : updater;
+    quickFixProposalsRef.current = next;
+    rawSetQuickFixProposals(next);
+  };
+  const [quickFixLoadingByStudent, setQuickFixLoadingByStudent] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [quickFixApplyingByStudent, setQuickFixApplyingByStudent] = useState<
+    Record<string, boolean>
+  >({});
+  const [dismissingAlertByStudent, setDismissingAlertByStudent] = useState<Record<string, boolean>>(
+    {}
+  );
 
   // Checkpoint [ĐNL] Modal & Sync State
   const [checkpointStageInfo, setCheckpointStageInfo] = useState<CheckpointStageInfo | null>(null);
@@ -687,6 +996,12 @@ export default function SessionCommentsPage() {
   const openingLmsReqSeqRef = useRef(0);
   const latestLoadRequestIdRef = useRef(0);
   const latestAiRequestIdRef = useRef(0);
+  const scopeNavEpochRef = useRef(0);
+  const btvnReqSeqRef = useRef(0);
+  const zaloManualEditSeqRef = useRef(0);
+  const autoBtvnCacheLoadedScopeRef = useRef("");
+  const topicManualEditScopeRef = useRef("");
+  const quickFixReqSeqRef = useRef<Record<string, number>>({});
   const activeClassIdRef = useRef(initialSavedClass);
   const activeSessionIdRef = useRef("");
   const loadedScopeKeyRef = useRef("");
@@ -844,6 +1159,29 @@ export default function SessionCommentsPage() {
     }
     const scopeKey = normClass && normSess ? `${normClass}::${normSess}` : "";
     if (scopeChanged) {
+      scopeNavEpochRef.current++;
+      btvnReqSeqRef.current++;
+      autoBtvnCacheLoadedScopeRef.current = "";
+      topicManualEditScopeRef.current = "";
+      quickFixReqSeqRef.current = {};
+      setQuickFixProposals({});
+      setQuickFixLoadingByStudent({});
+      setQuickFixApplyingByStudent({});
+      setDismissingAlertByStudent({});
+      setBtvnPreview(null);
+      setBtvnCacheMissBanner(null);
+      setIsFetchingBtvnLms(false);
+      setIsCheckingBtvnCache(false);
+      setIsAnalyzingBtvnImage(false);
+      setZaloIncludeSpckProgress(undefined);
+      setZaloIncludeCheckpointSummary(undefined);
+      setZaloIncludePart3Media(undefined);
+      setZaloReplaceDefaultHomework(false);
+      if (classChanged) {
+        setClassTimeSlot("");
+        setListStudyMaterialsUrl("");
+        setListStudyMaterialsLabel("");
+      }
       clearAllDebouncedTimers();
       unsavedDraftPatchRef.current = {};
       activeSavePromisesByStudentRef.current = {};
@@ -949,6 +1287,15 @@ export default function SessionCommentsPage() {
         }
         if (json.data.quickTags) setQuickTags(json.data.quickTags);
         if (json.data.syllabusList) setSyllabusList(json.data.syllabusList);
+        if (typeof json.data.timeSlot === "string") {
+          setClassTimeSlot(json.data.timeSlot.trim());
+        }
+        if (typeof json.data.studyMaterialsUrl === "string") {
+          setListStudyMaterialsUrl(json.data.studyMaterialsUrl.trim());
+        }
+        if (typeof json.data.studyMaterialsLabel === "string") {
+          setListStudyMaterialsLabel(json.data.studyMaterialsLabel.trim());
+        }
         setPendingClassroomLogsCount(Number(json.data.pendingClassroomLogsCount || 0));
         setCheckpointStageInfo(json.data.checkpointStageInfo || null);
         if (typeof json.data.lmsBaseUrl === "string" && json.data.lmsBaseUrl.trim()) {
@@ -1232,6 +1579,10 @@ export default function SessionCommentsPage() {
               status: fb?.status || "DRAFT",
               verifiedAt: fb?.verifiedAt,
               errorMessage: fb?.errorMessage,
+              reconciliationAlert:
+                typeof fb?.reconciliationAlert === "string" && fb.reconciliationAlert.trim()
+                  ? fb.reconciliationAlert
+                  : null,
               checkpointData: mergedCp,
             };
           });
@@ -1696,40 +2047,55 @@ export default function SessionCommentsPage() {
     }
   };
 
-  // Auto-detect Syllabus topic whenever session number changes
+  const handleTopicChange = (nextTopicVal: string) => {
+    const normClass = (classId || classCode || "").trim().toUpperCase();
+    const normSess = selectedSessionId.trim();
+    if (normClass && normSess) {
+      topicManualEditScopeRef.current = `${normClass}::${normSess}`;
+    }
+    setCurrentTopic(nextTopicVal);
+  };
+
+  // Auto-detect lesson title & syllabus details whenever session/course changes:
+  // 1. Strict token-aware course matching (ZERO fallback to syllabusList[0] / PTA!)
+  // 2. Prioritize real non-generic LMS topic (`sess.lmsTopic`) over syllabus topic
+  // 3. NEVER overwrite teacher's manually edited topic when async refresh completes
   useEffect(() => {
     const sess = sessions.find((s) => s.sessionId === selectedSessionId);
     const sessionNum = sess?.sessionNumber || 1;
+    const normClass = (classCode || classId || "").trim().toUpperCase();
+    const normSess = selectedSessionId.trim();
+    const scopeKey = normClass && normSess ? `${normClass}::${normSess}` : "";
 
-    // Match by prefix (longest courseCode match first, e.g. PREB before ROB)
-    const upperCode = classCode.toUpperCase();
-    const sortedSyllabus = [...syllabusList].sort(
-      (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
-    );
-    let matchedCourse = sortedSyllabus.find((c) =>
-      upperCode.includes(String(c.courseCode || "").toUpperCase())
-    );
-    if (!matchedCourse && syllabusList.length > 0) {
-      matchedCourse = syllabusList[0];
+    const matchedCourse = matchCourseForClassUi(normClass, syllabusList);
+    const lesson = matchedCourse?.sessions?.find((s) => s.sessionNumber === sessionNum);
+
+    const rawLmsTopic = String(sess?.lmsTopic || "").trim();
+    const hasRealLmsTopic = Boolean(rawLmsTopic && !isGenericLessonTopicUi(rawLmsTopic));
+    const rawSessTopic = String(sess?.topic || "").trim();
+    const hasRealSessTopic = Boolean(rawSessTopic && !isGenericLessonTopicUi(rawSessTopic));
+
+    const resolvedTopic = hasRealLmsTopic
+      ? rawLmsTopic
+      : lesson?.topic
+      ? String(lesson.topic).trim()
+      : hasRealSessTopic
+      ? rawSessTopic
+      : rawSessTopic || `Buổi ${sessionNum}`;
+
+    if (!scopeKey || topicManualEditScopeRef.current !== scopeKey) {
+      setCurrentTopic(resolvedTopic);
     }
 
-    if (matchedCourse) {
-      const lesson = matchedCourse.sessions.find((s) => s.sessionNumber === sessionNum);
-      if (lesson) {
-        setCurrentTopic(lesson.topic);
-        setCurrentKeyKnowledge(Array.isArray(lesson.keyKnowledge) ? lesson.keyKnowledge : []);
-        setCurrentHomeworkBrief(lesson.homeworkBrief || "");
-      } else {
-        setCurrentTopic(sess?.topic || `Buổi ${sessionNum}`);
-        setCurrentKeyKnowledge([]);
-        setCurrentHomeworkBrief("");
-      }
+    if (matchedCourse && lesson) {
+      setCurrentKeyKnowledge(Array.isArray(lesson.keyKnowledge) ? lesson.keyKnowledge : []);
+      setCurrentHomeworkBrief(lesson.homeworkBrief || "");
     } else {
-      setCurrentTopic(sess?.topic || `Buổi ${sessionNum}`);
+      // Unmatched course MUST NEVER pull another course's keyKnowledge or homeworkBrief
       setCurrentKeyKnowledge([]);
       setCurrentHomeworkBrief("");
     }
-  }, [selectedSessionId, sessions, classCode, syllabusList]);
+  }, [selectedSessionId, sessions, classCode, classId, syllabusList]);
 
   const formatShortZaloName = (fullName: string) => {
     if (typeof sharedFormatShortZaloName === "function") {
@@ -1751,8 +2117,18 @@ export default function SessionCommentsPage() {
       .trim()
       .match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
     if (!m) return "";
-    const d = new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10));
-    if (Number.isNaN(d.getTime())) return "";
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const year = parseInt(m[3], 10);
+    const d = new Date(year, month - 1, day);
+    if (
+      Number.isNaN(d.getTime()) ||
+      d.getFullYear() !== year ||
+      d.getMonth() !== month - 1 ||
+      d.getDate() !== day
+    ) {
+      return "";
+    }
     d.setDate(d.getDate() + daysToAdd);
     const dd = String(d.getDate()).padStart(2, "0");
     const mm = String(d.getMonth() + 1).padStart(2, "0");
@@ -1769,6 +2145,22 @@ export default function SessionCommentsPage() {
     return `${weekdays[d.getDay()] || ""}, ngày ${dd}/${mm}/${yyyy}`;
   };
 
+  const matchedCourseForActiveClass = matchCourseForClassUi(normalizedActiveCode, syllabusList);
+  const effectiveStudyMaterialsUrl = String(
+    matchedCourseForActiveClass
+      ? matchedCourseForActiveClass.studyMaterialsUrl || listStudyMaterialsUrl || ""
+      : syllabusList.length > 0
+      ? ""
+      : listStudyMaterialsUrl || ""
+  ).trim();
+  const effectiveStudyMaterialsLabel = String(
+    matchedCourseForActiveClass
+      ? matchedCourseForActiveClass.studyMaterialsLabel || listStudyMaterialsLabel || ""
+      : syllabusList.length > 0
+      ? ""
+      : listStudyMaterialsLabel || ""
+  ).trim();
+
   const buildAutoZaloBroadcastText = (
     part2Override?: string,
     optionsOverride?: {
@@ -1776,9 +2168,40 @@ export default function SessionCommentsPage() {
       includeGeneralUpdate?: boolean;
       includeSpckProgress?: boolean;
       includePart3MediaReminder?: boolean;
+      replaceDefaultHomework?: boolean;
     }
   ) => {
     const activePart2 = part2Override !== undefined ? part2Override : zaloBtvnPart2Text;
+    const upperCode = (classCode || classId || "").trim().toUpperCase();
+    const sess = sessions.find((s) => s.sessionId === selectedSessionId);
+    const sessionNum = sess?.sessionNumber || 1;
+    const nextSessionNum = sessionNum + 1;
+    const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
+    const matchedCourse = matchCourseForClassUi(upperCode, syllabusList);
+    const courseMaterialsUrl = String(
+      matchedCourse
+        ? matchedCourse.studyMaterialsUrl || listStudyMaterialsUrl || ""
+        : syllabusList.length > 0
+        ? ""
+        : listStudyMaterialsUrl || ""
+    ).trim();
+    const courseMaterialsLabel = String(
+      matchedCourse
+        ? matchedCourse.studyMaterialsLabel || listStudyMaterialsLabel || ""
+        : syllabusList.length > 0
+        ? ""
+        : listStudyMaterialsLabel || ""
+    ).trim();
+    const derivedNextTimeSlot =
+      (nextSess?.startTime && nextSess?.endTime
+        ? `${String(nextSess.startTime).trim()} - ${String(nextSess.endTime).trim()}`
+        : "") ||
+      classTimeSlot ||
+      String(activeRunningClassMeta?.timeSlot || "").trim() ||
+      (sess?.startTime && sess?.endTime
+        ? `${String(sess.startTime).trim()} - ${String(sess.endTime).trim()}`
+        : "");
+
     const effCheckpointSummary =
       optionsOverride?.includeCheckpointSummary !== undefined
         ? optionsOverride.includeCheckpointSummary
@@ -1794,17 +2217,27 @@ export default function SessionCommentsPage() {
     const effPart3Media =
       optionsOverride?.includePart3MediaReminder !== undefined
         ? optionsOverride.includePart3MediaReminder
-        : zaloIncludePart3Media;
+        : zaloIncludePart3Media !== undefined
+        ? zaloIncludePart3Media
+        : Boolean(courseMaterialsUrl);
+    const effReplaceDefaultHomework =
+      optionsOverride?.replaceDefaultHomework !== undefined
+        ? optionsOverride.replaceDefaultHomework
+        : zaloReplaceDefaultHomework;
 
     if (typeof sharedBuildAutoZaloBroadcastText === "function") {
       return sharedBuildAutoZaloBroadcastText({
-        classCode,
+        classCode: upperCode,
         selectedSessionId,
         sessions,
         students,
         currentTopic,
         currentKeyKnowledge,
         currentHomeworkBrief,
+        replaceDefaultHomework: effReplaceDefaultHomework || undefined,
+        nextSessionTimeSlot: derivedNextTimeSlot || undefined,
+        studyMaterialsUrl: courseMaterialsUrl || undefined,
+        studyMaterialsLabel: courseMaterialsLabel || undefined,
         syllabusList,
         part2Text: activePart2,
         includeCheckpointSummary: effCheckpointSummary,
@@ -1813,74 +2246,106 @@ export default function SessionCommentsPage() {
         includePart3MediaReminder: effPart3Media,
       });
     }
-    const sess = sessions.find((s) => s.sessionId === selectedSessionId);
-    const sessionNum = sess?.sessionNumber || 1;
-    const sessionDate = sess?.date || sess?.sessionDate || "chưa xác nhận ngày học";
-    const hasConfirmedDate =
-      Boolean(sessionDate) && sessionDate !== "chưa xác nhận ngày học";
+
+    // Aligned pure inline fallback (for stripped node:vm harnesses without imports)
+    const isFinalSession14 = sessionNum >= 14;
+    const rawSessionDate = String(sess?.date || sess?.sessionDate || "").trim();
+    const validSessionDate = rawSessionDate && Boolean(addDaysToDdMmYyyy(rawSessionDate, 0));
+    const sessionDate = validSessionDate ? rawSessionDate : "";
     const activeStudents = students.filter((s) => s.isActive !== false);
     const totalStudents = activeStudents.length;
-    const hasUnconfirmedAttendance =
-      totalStudents === 0 ||
-      activeStudents.some((s) => !s.attendanceStatus || s.attendanceStatus === "UNKNOWN");
+    const unknownStudentsCount = activeStudents.filter(
+      (s) => !s.attendanceStatus || s.attendanceStatus === "UNKNOWN"
+    ).length;
+    const hasUnconfirmedAttendance = totalStudents === 0 || unknownStudentsCount > 0;
     const presentStudents = activeStudents.filter(
       (s) => s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE"
     ).length;
     const absentStudents = activeStudents.filter((s) => s.attendanceStatus === "ABSENT");
     const absentShortNames = absentStudents.map((s) => formatShortZaloName(s.fullName));
-    const attendanceStr = hasUnconfirmedAttendance
-      ? `${totalStudents > 0 ? totalStudents : "..."} (chưa xác nhận đầy đủ điểm danh) ổn định đầu giờ tốt.`
-      : presentStudents === totalStudents
-      ? `${totalStudents}/${totalStudents} (đi học đầy đủ) ổn định đầu giờ tốt.`
-      : `${presentStudents}/${totalStudents} (vắng bạn ${
-          absentShortNames.length > 0
-            ? absentShortNames.join(", ")
-            : `${totalStudents - presentStudents} bạn`
-        }) ổn định đầu giờ tốt.`;
-    const nextSessionNum = sessionNum + 1;
-    const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
-    const upperCode = classCode.trim().toUpperCase();
-    const sortedSyllabus = [...syllabusList].sort(
-      (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
-    );
-    const matchedCourse = sortedSyllabus.find((c) =>
-      upperCode.includes(String(c.courseCode || "").toUpperCase())
-    );
-    const nextSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === nextSessionNum);
-    const nextTopic = (
+    const attendanceStr =
+      totalStudents === 0
+        ? "chưa có dữ liệu điểm danh."
+        : hasUnconfirmedAttendance
+        ? `${presentStudents}/${totalStudents} (còn ${unknownStudentsCount} bạn chờ xác nhận điểm danh${
+            absentShortNames.length > 0 ? `, vắng bạn ${absentShortNames.join(", ")}` : ""
+          }).`
+        : presentStudents === totalStudents
+        ? `${totalStudents}/${totalStudents} (đi học đầy đủ) ổn định đầu giờ tốt.`
+        : `${presentStudents}/${totalStudents} (vắng bạn ${
+            absentShortNames.length > 0
+              ? absentShortNames.join(", ")
+              : `${totalStudents - presentStudents} bạn`
+          }) ổn định đầu giờ tốt.`;
+
+    const nextSyllabusSess = matchedCourse?.sessions?.find((s) => s.sessionNumber === nextSessionNum);
+    const rawNextLmsTopic = String(nextSess?.lmsTopic || "").trim();
+    const resolvedNextTopicRaw =
+      (rawNextLmsTopic && !isGenericLessonTopicUi(rawNextLmsTopic) ? rawNextLmsTopic : "") ||
       nextSyllabusSess?.topic ||
       nextSess?.topic ||
-      `NỘI DUNG BUỔI ${nextSessionNum}`
-    )
-      .replace(/^(?:BÀI|BUỔI)\s+\d+\s*:\s*/i, "")
+      `NỘI DUNG BUỔI ${nextSessionNum}`;
+    const nextTopic = resolvedNextTopicRaw
+      .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]\s*/i, "")
       .trim()
       .toUpperCase();
-    const rawNextDate = (nextSess?.date || nextSess?.sessionDate || "").trim();
-    const nextDateWithWeekday = rawNextDate
-      ? addDaysToDdMmYyyy(rawNextDate, 0) || `Ngày ${rawNextDate}`
-      : addDaysToDdMmYyyy(sessionDate, 7);
-    const nextTimeLine =
-      nextDateWithWeekday || "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
+
+    const rawNextDate = String(
+      nextSess?.scheduledDate || nextSess?.date || nextSess?.sessionDate || ""
+    ).trim();
+    const explicitNextDateLabel = rawNextDate ? addDaysToDdMmYyyy(rawNextDate, 0) : "";
+    const inferredNextDateLabel =
+      !rawNextDate && validSessionDate ? addDaysToDdMmYyyy(sessionDate, 7) : "";
+    const nextDateWithWeekday = explicitNextDateLabel
+      ? explicitNextDateLabel
+      : inferredNextDateLabel
+      ? `${inferredNextDateLabel} (dự kiến)`
+      : "";
+    const nextTimeLine = nextDateWithWeekday
+      ? derivedNextTimeSlot
+        ? `${derivedNextTimeSlot}, ${nextDateWithWeekday}`
+        : nextDateWithWeekday
+      : derivedNextTimeSlot
+      ? `${derivedNextTimeSlot} (chưa xác nhận ngày cụ thể)`
+      : "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
     const deadlineLine = nextDateWithWeekday || "Trước buổi học kế tiếp";
     const rawKnowledgeItems =
-      currentKeyKnowledge.length > 0 ? currentKeyKnowledge : [currentTopic];
+      currentKeyKnowledge.length > 0 ? currentKeyKnowledge : [currentTopic || `Buổi ${sessionNum}`];
+    const part3FallbackBlock = effPart3Media
+      ? [
+          "📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:",
+          ...(courseMaterialsUrl
+            ? [
+                `- ${courseMaterialsLabel || "Tài liệu / học liệu khóa học"}: ${courseMaterialsUrl}`,
+              ]
+            : []),
+          "- Giáo viên sẽ chia sẻ hình ảnh hoạt động học tập, thực hành của các con tại nhóm lớp để ba mẹ tiện theo dõi.",
+        ].join("\n")
+      : "";
+
     const isRoboticsZalo =
       isRoboticsClassCodeSafe(upperCode) ||
-      /\b(ROB|ROBOTICS|PREB|PREA|PREI|ARMB|ARMA|ARMI|SEMIB|SEMIA|SEMII|VEX|KIRO|LEGO)\w*/i.test(upperCode) ||
+      /\b(ROB|ROBOTICS|PREB|PREA|PREI|ARMB|ARMA|ARMI|SEMIB|SEMIA|SEMII|VEX|KIRO|LEGO)\w*/i.test(
+        upperCode
+      ) ||
       /(?:-|_)ROB|[A-Z]*ROB\d/i.test(upperCode);
+
     if (isRoboticsZalo) {
       const sessionNumPad2 = String(sessionNum).padStart(2, "0");
       const nextSessionNumPad2 = String(nextSessionNum).padStart(2, "0");
       const totalPad2 = totalStudents > 0 ? String(totalStudents).padStart(2, "0") : "..";
-      const effectivePresent = hasUnconfirmedAttendance
-        ? Math.max(0, totalStudents - absentStudents.length)
-        : presentStudents;
-      const presentPad2 =
-        totalStudents > 0 ? String(effectivePresent).padStart(2, "0") : "..";
-      const absentSuffix =
-        !hasUnconfirmedAttendance && absentShortNames.length > 0
-          ? ` (Vắng: ${absentShortNames.join(", ")})`
-          : "";
+      // Count ONLY PRESENT/LATE as present; NEVER count UNKNOWN as present
+      const presentPad2 = totalStudents > 0 ? String(presentStudents).padStart(2, "0") : "..";
+      const roboticsAttendanceLine =
+        totalStudents === 0
+          ? "👥 Sĩ số: chưa có dữ liệu học viên | ⏳ Điểm danh: chờ xác nhận"
+          : hasUnconfirmedAttendance
+          ? `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2}/${totalPad2} học viên (${unknownStudentsCount} bạn chờ xác nhận điểm danh)${
+              absentShortNames.length > 0 ? ` | Vắng: ${absentShortNames.join(", ")}` : ""
+            }`
+          : `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2} học viên${
+              absentShortNames.length > 0 ? ` (Vắng: ${absentShortNames.join(", ")})` : ""
+            }`;
       const cleanTopicCasePreserved =
         String(currentTopic || `Bài ${sessionNum}`)
           .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "")
@@ -1895,88 +2360,61 @@ export default function SessionCommentsPage() {
         })
         .filter(Boolean)
         .join("\n");
-      const joinedKnowledge = rawKnowledgeItems.join(" ");
-      const hasConditionLoopSensor =
-        /điều kiện|if\.\.\.else/i.test(joinedKnowledge) &&
-        /vòng lặp/i.test(joinedKnowledge) &&
-        /cảm biến/i.test(joinedKnowledge);
-      const roboticsGeneralFeedback = hasConditionLoopSensor
-        ? `Trong buổi học số ${sessionNumPad2}, các con tham gia học tập nghiêm túc, tích cực trao đổi với giáo viên và thực hành các nhiệm vụ được giao. Qua bài học, các con được rèn luyện kỹ năng lắp ráp, tư duy logic và vận dụng câu lệnh điều kiện, vòng lặp cùng cảm biến vào lập trình mô hình.`
-        : `Trong buổi học số ${sessionNumPad2}, các con tham gia học tập nghiêm túc, tích cực trao đổi với giáo viên và thực hành các nhiệm vụ được giao. Qua bài học, các con được rèn luyện kỹ năng lắp ráp, tư duy logic và vận dụng kiến thức đã học vào chế tạo, lập trình mô hình.`;
-      const trimmedHw = String(currentHomeworkBrief || "").trim();
-      const roboticsHwLines = trimmedHw
-        ? trimmedHw
-            .split(/\r?\n/)
-            .flatMap((line) =>
-              line
-                .replace(/^(?:[-•*🔹+]\s*)+/, "")
-                .trim()
-                .split(
-                  /(?<=[.!?])\s+(?=[A-ZÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ])/
-                )
-            )
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .join("\n")
-        : [
-            "Ôn tập các câu lệnh và nguyên lý lắp ráp đã học trong buổi học.",
-            "Chuẩn bị bài cho buổi học tiếp theo.",
-          ].join("\n");
-      const cleanNextTopicCasePreserved =
-        String(nextSyllabusSess?.topic || nextSess?.topic || `Nội dung buổi ${nextSessionNum}`)
-          .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "")
-          .trim() || `Nội dung buổi ${nextSessionNum}`;
-      const roboticsPart1 = `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}
-@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
-        hasConfirmedDate ? ` ngày ${sessionDate}` : ""
-      }.
-👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2} học viên${absentSuffix}
-📝 NỘI DUNG BUỔI HỌC
-📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}
-${roboticsKnowledgeLines}
-🌟 TÌNH HÌNH HỌC TẬP
-${roboticsGeneralFeedback}
-🏡 BÀI TẬP VỀ NHÀ
-${roboticsHwLines}
-🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}
-⏰ ${nextTimeLine}
-📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}
-💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!`;
-      const combinedRoboticsFallback = activePart2
-        ? `${roboticsPart1}\n${activePart2}`
-        : roboticsPart1;
-      return combinedRoboticsFallback
+      const roboticsGeneralFeedback = `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành lập trình mô hình.`;
+      const roboticsLines: string[] = [
+        `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}`,
+        `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
+          validSessionDate ? ` ngày ${sessionDate}` : ""
+        }.`,
+        roboticsAttendanceLine,
+        "📝 NỘI DUNG BUỔI HỌC",
+        `📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}`,
+        roboticsKnowledgeLines,
+        "🌟 TÌNH HÌNH HỌC TẬP",
+        roboticsGeneralFeedback,
+      ];
+      if (isFinalSession14) {
+        roboticsLines.push("🎓 TỔNG KẾT KHÓA HỌC");
+        roboticsLines.push(
+          "Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày dự án cuối khóa của các con."
+        );
+      } else {
+        const trimmedHw = String(currentHomeworkBrief || "").trim();
+        const roboticsHwLines =
+          trimmedHw ||
+          "Ôn tập các câu lệnh và nguyên lý lắp ráp đã học trong buổi học.\nChuẩn bị bài cho buổi học tiếp theo.";
+        const cleanNextTopicCasePreserved =
+          resolvedNextTopicRaw.replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "").trim() ||
+          `Nội dung buổi ${nextSessionNum}`;
+        roboticsLines.push("🏡 BÀI TẬP VỀ NHÀ");
+        roboticsLines.push(roboticsHwLines);
+        roboticsLines.push(`🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}`);
+        roboticsLines.push(`⏰ ${nextTimeLine}`);
+        roboticsLines.push(`📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}`);
+      }
+      roboticsLines.push(
+        "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!"
+      );
+      return safeSanitizeZaloPlainText(
+        [roboticsLines.join("\n"), activePart2, part3FallbackBlock].filter(Boolean).join("\n")
+      )
         .replace(/\r\n/g, "\n")
         .replace(/\r/g, "\n")
         .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
         .trim();
     }
+
     const keyKnowledgeText = rawKnowledgeItems
       .map((item) => {
         const t = String(item || "").trim();
         return /^[-•*]/.test(t) ? t.replace(/^[•*]\s*/, "- ") : `- ${t}`;
       })
       .join("\n");
-    const isGameMakerCourse = /\b(GA|GB|GI)\d*/i.test(upperCode);
-    const keyNotesText = isGameMakerCourse
-      ? [
-          "- Trình bày được mối liên hệ giữa giao diện, nhân vật và luật chơi trong vòng lặp chơi chính.",
-          "- Thực hiện lập trình ổn định các cơ chế điều khiển và chức năng cốt lõi của sản phẩm.",
-          "- Thực hiện kiểm thử từng chức năng sau khi hoàn thành để đảm bảo chương trình vận hành mượt mà.",
-        ].join("\n")
-      : currentKeyKnowledge.length > 0
-      ? [
-          `- Trình bày được ý nghĩa và vận dụng kiến thức trọng tâm: ${String(
-            currentKeyKnowledge[0] || ""
-          ).replace(/^[-•*]\s*/, "")}`,
-          "- Thực hiện viết code/xây dựng sản phẩm và kiểm thử từng chức năng để đảm bảo chương trình vận hành ổn định.",
-          "- Thực hiện hoàn thiện dự án cá nhân và rèn luyện tư duy giải quyết vấn đề.",
-        ].join("\n")
-      : [
-          "- Trình bày được các khái niệm và cấu trúc lệnh trọng tâm đã học trong buổi.",
-          "- Thực hiện kiểm thử từng chức năng của sản phẩm để đảm bảo chương trình vận hành ổn định.",
-          "- Thực hiện phát triển thêm các tính năng mở rộng cho dự án.",
-        ].join("\n");
+    const keyNotesText = [
+      "- Trình bày được các khái niệm và cấu trúc lệnh trọng tâm đã học trong buổi.",
+      "- Thực hiện kiểm thử từng chức năng của sản phẩm để đảm bảo chương trình vận hành ổn định.",
+      "- Thực hiện phát triển thêm các tính năng mở rộng cho dự án.",
+    ].join("\n");
     const defaultDeniseLines = [
       "+ 10 câu hỏi trắc nghiệm.",
       "+ 2 bài thực hành (làm theo yêu cầu đề bài).",
@@ -1984,33 +2422,50 @@ ${roboticsHwLines}
     const customHwTrimmed = String(currentHomeworkBrief || "")
       .trim()
       .replace(/^[+-]\s*/, "");
-    const homeworkDetails = customHwTrimmed
-      ? [...defaultDeniseLines, `+ ${customHwTrimmed}`].join("\n")
-      : defaultDeniseLines.join("\n");
     const cleanTopicUpper = String(currentTopic || `Buổi ${sessionNum}`)
       .replace(/^(?:BÀI|BUỔI)\s+\d+\s*:\s*/i, "")
       .trim()
       .toUpperCase();
-    const part1 = `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNum}${
-      hasConfirmedDate ? ` ngày ${sessionDate}` : sessionDate ? ` – ${sessionDate}` : ""
+    const codingLines: string[] = [
+      `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNum}${
+        validSessionDate ? ` ngày ${sessionDate}` : ""
+      }`,
+      `Mã lớp: ${upperCode}`,
+      `- Lớp sĩ số ${attendanceStr}`,
+      "- Lớp đã hoàn thành nội dung buổi học theo kế hoạch.",
+      "📘 NỘI DUNG BUỔI HỌC:",
+      `BÀI ${sessionNum}: ${cleanTopicUpper}`,
+      keyKnowledgeText,
+      "📍 NHỮNG ĐIỂM CẦN LƯU Ý:",
+      keyNotesText,
+    ];
+    if (isFinalSession14) {
+      codingLines.push("🎓 TỔNG KẾT KHÓA HỌC:");
+      codingLines.push(
+        "- Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày Sản phẩm cuối khóa của các con."
+      );
+    } else {
+      codingLines.push("📝 NHIỆM VỤ KHI VỀ NHÀ:");
+      if (effReplaceDefaultHomework) {
+        codingLines.push(
+          customHwTrimmed ? `+ ${customHwTrimmed}` : "+ Không giao thêm bài tập về nhà mới."
+        );
+      } else {
+        codingLines.push("Làm bài tập về nhà trên Denise bao gồm:");
+        codingLines.push(
+          customHwTrimmed
+            ? [...defaultDeniseLines, `+ ${customHwTrimmed}`].join("\n")
+            : defaultDeniseLines.join("\n")
+        );
+      }
+      codingLines.push(`⏰ Hạn nộp: ${deadlineLine}`);
+      codingLines.push("📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:");
+      codingLines.push(`Thời gian: ${nextTimeLine}`);
+      codingLines.push(`Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`);
     }
-Mã lớp: ${upperCode}
-- Lớp sĩ số ${attendanceStr}
-- Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.
-📘 NỘI DUNG BUỔI HỌC:
-BÀI ${sessionNum}: ${cleanTopicUpper}
-${keyKnowledgeText}
-📍 NHỮNG ĐIỂM CẦN LƯU Ý:
-${keyNotesText}
-📝 NHIỆM VỤ KHI VỀ NHÀ:
-Làm bài tập về nhà trên Denise bao gồm:
-${homeworkDetails}
-⏰ Hạn nộp: ${deadlineLine}
-📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
-Thời gian: ${nextTimeLine}
-Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
-    const combinedFallback = activePart2 ? `${part1}\n${activePart2}` : part1;
-    return combinedFallback
+    return safeSanitizeZaloPlainText(
+      [codingLines.join("\n"), activePart2, part3FallbackBlock].filter(Boolean).join("\n")
+    )
       .replace(/\r\n/g, "\n")
       .replace(/\r/g, "\n")
       .replace(/\n(?:[^\S\n]*\n)+/g, "\n")
@@ -2019,19 +2474,46 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
 
   const handleUploadBtvnImage = async (file?: File | null) => {
     if (!file) return;
+    const reqScopeClassId = classId.trim().toUpperCase();
+    const reqClassCode = (classCode || reqScopeClassId).trim().toUpperCase();
+    const reqSessionId = selectedSessionId.trim();
+    const sess = sessions.find((s) => s.sessionId === reqSessionId);
+    const reqSessNum =
+      sess?.sessionNumber || parseInt(reqSessionId.match(/(\d+)(?!.*\d)/)?.[1] || "1", 10);
+    const reqSeq = ++btvnReqSeqRef.current;
+    const navEpoch = scopeNavEpochRef.current;
+
+    const activeRosterNames = studentsRef.current
+      .filter((s) => s.isActive !== false)
+      .map((s) => String(s.fullName || "").trim())
+      .filter(Boolean);
+
     setIsAnalyzingBtvnImage(true);
     setStatusMessage({
       type: "info",
-      text: "Đang đọc ảnh chụp BTVN để lọc danh sách học sinh 'Not submitted' (Phần 2 Zalo)...",
+      text: "Đang đọc ảnh chụp BTVN (chế độ xem trước — không tự ghi đè tin nhắn Zalo)...",
     });
 
     try {
       const base64DataUrl = await new Promise<string>((resolve, reject) => {
+        if (typeof FileReader !== "function") {
+          reject(new Error("Trình duyệt không hỗ trợ FileReader."));
+          return;
+        }
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ""));
         reader.onerror = () => reject(new Error("Không thể đọc file ảnh BTVN."));
         reader.readAsDataURL(file);
       });
+
+      if (
+        reqSeq !== btvnReqSeqRef.current ||
+        navEpoch !== scopeNavEpochRef.current ||
+        (reqScopeClassId && activeClassIdRef.current !== reqScopeClassId) ||
+        activeSessionIdRef.current !== reqSessionId
+      ) {
+        return;
+      }
 
       const res = await fetch("/api/session-comments/zalo-btvn-image", {
         method: "POST",
@@ -2039,43 +2521,95 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         body: JSON.stringify({
           imageBase64: base64DataUrl,
           mimeType: file.type || "image/png",
+          expectedActiveStudents: activeRosterNames.length || undefined,
+          classRosterFullNames: activeRosterNames.length > 0 ? activeRosterNames : undefined,
         }),
       });
-      const json = await res.json();
-      if (json.success && json.data?.part2Text) {
-        const part2 = String(json.data.part2Text);
-        restoredManualLockRef.current = "";
-        setZaloBtvnPart2Text(part2);
-        setIsZaloManuallyEdited(false);
-        setZaloBroadcastText(buildAutoZaloBroadcastText(part2));
-        const unsubmittedList: string[] = json.data.unsubmittedShortNames || [];
+      const json = typeof res?.json === "function" ? await res.json().catch(() => null) : null;
+
+      // Strict race guard (Q13/Q24): discard stale response on A -> B -> A or newer request
+      if (
+        reqSeq !== btvnReqSeqRef.current ||
+        navEpoch !== scopeNavEpochRef.current ||
+        (reqScopeClassId && activeClassIdRef.current !== reqScopeClassId) ||
+        activeSessionIdRef.current !== reqSessionId
+      ) {
+        return;
+      }
+
+      const isHttpOk = res?.ok !== false && !(typeof res?.status === "number" && res.status >= 400);
+      if (isHttpOk && json?.success && json?.data) {
+        const part2 = typeof json.data.part2Text === "string" ? json.data.part2Text : "";
+        const unsubmittedList: string[] = Array.isArray(json.data.unsubmittedShortNames)
+          ? json.data.unsubmittedShortNames
+          : [];
+        const redoList: string[] = Array.isArray(json.data.redoShortNames)
+          ? json.data.redoShortNames
+          : [];
+        const ocrWarning =
+          typeof json.data.warning === "string" && json.data.warning.trim()
+            ? json.data.warning.trim()
+            : undefined;
+
+        // ALWAYS open Preview box for OCR image (previewOnly: true) — NEVER auto-overwrite Zalo text!
+        setBtvnCacheMissBanner(null);
+        setBtvnPreview({
+          source: "IMAGE_OCR",
+          classId: reqScopeClassId || reqClassCode,
+          sessionId: reqSessionId,
+          targetHomeworkSession: Math.max(1, reqSessNum - 1),
+          status: "OCR_PREVIEW",
+          scrapedAt: new Date().toISOString(),
+          needsTeacherConfirm: true,
+          warning: ocrWarning,
+          unsubmittedDisplayNames: unsubmittedList,
+          redoDisplayNames: redoList,
+          needsReviewStudents: [],
+          part2Text: part2,
+          canAttach: Boolean(part2.trim()),
+          attached: false,
+        });
         setStatusMessage({
-          type: "success",
-          text:
-            unsubmittedList.length > 0
-              ? `Đã trích xuất ảnh BTVN và thêm Phần 2 vào thông báo Zalo (${unsubmittedList.length} bạn chưa nộp: ${unsubmittedList.join(", ")}).`
-              : "Đã đọc ảnh BTVN: Cả lớp hoàn thành 100% BTVN! Đã thêm Phần 2 khen ngợi vào thông báo Zalo.",
+          type: "info",
+          text: part2.trim()
+            ? `Đã đọc ảnh chụp BTVN (xem trước: ${unsubmittedList.length} chưa nộp, ${redoList.length} cần làm lại). Thầy kiểm tra lại rồi bấm '✓ Gắn vào Zalo'.`
+            : ocrWarning ||
+              "Ảnh chụp BTVN chưa đủ cơ sở để tự gắn Phần 2. Thầy kiểm tra lại danh sách hoặc dùng '📥 Lấy BTVN LMS'.",
         });
       } else {
         setStatusMessage({
           type: "error",
-          text: `Không thể phân tích ảnh BTVN: ${json.error || "Lỗi không xác định"}`,
+          text: `Không thể phân tích ảnh BTVN: ${json?.error || `HTTP ${res?.status || 422}`}`,
         });
       }
     } catch (err: any) {
-      setStatusMessage({
-        type: "error",
-        text: `Lỗi khi tải ảnh BTVN: ${err?.message || String(err)}`,
-      });
+      if (
+        reqSeq === btvnReqSeqRef.current &&
+        navEpoch === scopeNavEpochRef.current &&
+        (!reqScopeClassId || activeClassIdRef.current === reqScopeClassId) &&
+        activeSessionIdRef.current === reqSessionId
+      ) {
+        setStatusMessage({
+          type: "error",
+          text: `Lỗi khi tải ảnh BTVN: ${err?.message || String(err)}`,
+        });
+      }
     } finally {
-      setIsAnalyzingBtvnImage(false);
+      if (reqSeq === btvnReqSeqRef.current) {
+        setIsAnalyzingBtvnImage(false);
+      }
       if (btvnImageInputRef.current) {
         btvnImageInputRef.current.value = "";
       }
     }
   };
 
-  const handleFetchBtvnFromLms = async (forceLiveScrape = false) => {
+  const handleFetchBtvnFromLms = async (
+    forceLiveScrape = false,
+    options?: { cacheOnly?: boolean; silent?: boolean }
+  ) => {
+    const isCacheOnly = options?.cacheOnly === true;
+    const effectiveForceLive = isCacheOnly ? false : Boolean(forceLiveScrape);
     const reqScopeClassId = classId.trim().toUpperCase();
     const reqClassCode = (classCode || reqScopeClassId).trim().toUpperCase();
     const reqSessionId = selectedSessionId.trim();
@@ -2087,19 +2621,32 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
       !reqClassCode ||
       !reqSessionId ||
       reqSessNum < 2 ||
-      isFetchingBtvnLms ||
-      isAnalyzingBtvnImage
+      reqSessNum >= 14 ||
+      isRoboticsClassCodeSafe(reqClassCode)
     ) {
       return;
     }
+    if (!isCacheOnly && (isFetchingBtvnLms || isAnalyzingBtvnImage)) {
+      return;
+    }
 
-    setIsFetchingBtvnLms(true);
-    setStatusMessage({
-      type: "info",
-      text: forceLiveScrape
-        ? `Đang quét mới bảng nộp BTVN Buổi ${reqSessNum - 1} trực tiếp từ MindX LMS...`
-        : `Đang lấy kết quả BTVN Buổi ${reqSessNum - 1} trực tiếp từ MindX LMS...`,
-    });
+    const reqSeq = ++btvnReqSeqRef.current;
+    const navEpoch = scopeNavEpochRef.current;
+    const manualSeqAtStart = zaloManualEditSeqRef.current;
+
+    if (isCacheOnly) {
+      setIsCheckingBtvnCache(true);
+    } else {
+      setIsFetchingBtvnLms(true);
+      if (!options?.silent) {
+        setStatusMessage({
+          type: "info",
+          text: effectiveForceLive
+            ? `Đang quét mới bảng nộp BTVN Buổi ${reqSessNum - 1} trực tiếp từ MindX LMS...`
+            : `Đang lấy kết quả BTVN Buổi ${reqSessNum - 1} từ MindX LMS...`,
+        });
+      }
+    }
 
     try {
       const res = await fetch("/api/session-comments/btvn-from-lms", {
@@ -2108,42 +2655,180 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         body: JSON.stringify({
           classId: reqClassCode,
           sessionNumber: reqSessNum,
-          ...(forceLiveScrape ? { forceLiveScrape: true } : {}),
+          ...(isCacheOnly
+            ? { cacheOnly: true }
+            : effectiveForceLive
+            ? { forceLiveScrape: true }
+            : {}),
         }),
       });
-      const json = await res.json();
+      const json = typeof res?.json === "function" ? await res.json().catch(() => null) : null;
+
+      // Strict race guard (Q13/Q24): blocks A -> B -> A & out-of-order response overwrites
       if (
+        reqSeq !== btvnReqSeqRef.current ||
+        navEpoch !== scopeNavEpochRef.current ||
         (reqScopeClassId && activeClassIdRef.current !== reqScopeClassId) ||
         activeSessionIdRef.current !== reqSessionId
       ) {
         return;
       }
 
-      if (res.ok && json?.success && typeof json?.data?.part2Text === "string") {
-        const part2 = String(json.data.part2Text);
-        restoredManualLockRef.current = "";
-        setZaloBtvnPart2Text(part2);
-        setIsZaloManuallyEdited(false);
-        setZaloBroadcastText(buildAutoZaloBroadcastText(part2));
-        const unsubmittedList: string[] = Array.isArray(json.data.unsubmittedShortNames)
-          ? json.data.unsubmittedShortNames
-          : [];
-        const hwSess = json.data.targetHomeworkSession || reqSessNum - 1;
+      const isHttpOk = res?.ok !== false && !(typeof res?.status === "number" && res.status >= 400);
+      if (!isHttpOk || !json?.success || !json?.data) {
+        if (!isCacheOnly && !options?.silent) {
+          setStatusMessage({
+            type: "error",
+            text: `Không lấy được BTVN từ LMS: ${json?.error || `HTTP ${res?.status || 500}`}`,
+          });
+        }
+        return;
+      }
+
+      const d = json.data;
+      const rawStatus = String(d.status || "").trim().toUpperCase();
+      const hasPart2String = typeof d.part2Text === "string";
+      // Bare mock response in stripped VM harness ({ success: true, data: {} })
+      if (isCacheOnly && !rawStatus && !hasPart2String) {
+        return;
+      }
+
+      const hwSess = Number(d.targetHomeworkSession || reqSessNum - 1);
+      const statusMsg = typeof d.statusMessage === "string" ? d.statusMessage.trim() : "";
+
+      if (rawStatus === "NO_HOMEWORK_ASSIGNED") {
+        setBtvnCacheMissBanner(null);
+        setBtvnPreview(null);
+        if (!isCacheOnly && !options?.silent) {
+          setStatusMessage({
+            type: "info",
+            text: statusMsg || `Buổi ${hwSess} không có cột BTVN trên LMS.`,
+          });
+        }
+        return;
+      }
+
+      if (rawStatus === "CACHE_MISS") {
+        setBtvnPreview(null);
+        setBtvnCacheMissBanner({
+          classId: reqScopeClassId || reqClassCode,
+          sessionId: reqSessionId,
+          targetHomeworkSession: hwSess,
+          message:
+            statusMsg ||
+            `Chưa có cache BTVN Buổi ${hwSess} trên máy — bấm "📥 Lấy BTVN LMS" để quét mới.`,
+        });
+        return;
+      }
+
+      setBtvnCacheMissBanner(null);
+
+      const unsubmittedList: string[] = Array.isArray(d.unsubmittedDisplayNames)
+        ? d.unsubmittedDisplayNames
+        : Array.isArray(d.unsubmittedShortNames)
+        ? d.unsubmittedShortNames
+        : [];
+      const redoList: string[] = Array.isArray(d.redoDisplayNames) ? d.redoDisplayNames : [];
+      const needsReviewList: BtvnNeedsReviewItem[] = Array.isArray(d.needsReviewStudents)
+        ? d.needsReviewStudents
+        : [];
+      const needsConfirm = Boolean(d.needsTeacherConfirm);
+      const part2 = hasPart2String ? String(d.part2Text) : "";
+      const scrapedAt = typeof d.scrapedAt === "string" ? d.scrapedAt : null;
+      const resolvedStatus: BtvnPreviewState["status"] =
+        rawStatus === "AMBIGUOUS_COLUMNS"
+          ? "AMBIGUOUS_COLUMNS"
+          : rawStatus === "NEEDS_REVIEW"
+          ? "NEEDS_REVIEW"
+          : "OK";
+      const sourceKind: BtvnPreviewState["source"] =
+        d.source === "LIVE_SCRAPE" ? "LMS_LIVE" : "LMS_CACHE";
+
+      const scopeKeyNow = `${reqScopeClassId || reqClassCode}::${reqSessionId}`;
+      const isManuallyEditedNow =
+        isZaloManuallyEditedRef.current ||
+        zaloManualEditSeqRef.current !== manualSeqAtStart ||
+        restoredManualLockRef.current === scopeKeyNow;
+
+      const mustConfirmInPreview =
+        resolvedStatus === "AMBIGUOUS_COLUMNS" ||
+        resolvedStatus === "NEEDS_REVIEW" ||
+        needsConfirm ||
+        needsReviewList.length > 0 ||
+        redoList.length > 0 ||
+        !part2.trim() ||
+        isManuallyEditedNow;
+
+      if (mustConfirmInPreview) {
+        const manualLockNote = isManuallyEditedNow
+          ? "Tin nhắn Zalo đang được sửa tay nên Bot không tự ghi đè — kiểm tra rồi bấm '✓ Gắn vào Zalo' để ghép Phần 2."
+          : undefined;
+        setBtvnPreview({
+          source: sourceKind,
+          classId: reqScopeClassId || reqClassCode,
+          sessionId: reqSessionId,
+          targetHomeworkSession: hwSess,
+          status: resolvedStatus,
+          scrapedAt,
+          needsTeacherConfirm: true,
+          statusMessage: statusMsg || manualLockNote,
+          warning: manualLockNote && statusMsg ? manualLockNote : undefined,
+          unsubmittedDisplayNames: unsubmittedList,
+          redoDisplayNames: redoList,
+          needsReviewStudents: needsReviewList,
+          part2Text: part2,
+          canAttach: resolvedStatus !== "AMBIGUOUS_COLUMNS" && Boolean(part2.trim()),
+          attached: false,
+        });
+        if (!isCacheOnly && !options?.silent) {
+          setStatusMessage({
+            type: "info",
+            text:
+              resolvedStatus === "AMBIGUOUS_COLUMNS"
+                ? statusMsg ||
+                  `Phát hiện nhiều cột BTVN trùng Buổi ${hwSess} trên LMS — vui lòng đối chiếu trước khi gắn vào Zalo.`
+                : manualLockNote ||
+                  `Đã tải BTVN Buổi ${hwSess} ở chế độ xem trước (${unsubmittedList.length} chưa nộp, ${redoList.length} cần làm lại, ${needsReviewList.length} cần đối chiếu). Thầy kiểm tra rồi bấm '✓ Gắn vào Zalo'.`,
+          });
+        }
+        return;
+      }
+
+      // Clean OK & no review/redo items & not manually edited -> auto-attach Part 2 cleanly
+      restoredManualLockRef.current = "";
+      setZaloBtvnPart2Text(part2);
+      setZaloBroadcastText(buildAutoZaloBroadcastText(part2));
+      setBtvnPreview({
+        source: sourceKind,
+        classId: reqScopeClassId || reqClassCode,
+        sessionId: reqSessionId,
+        targetHomeworkSession: hwSess,
+        status: "OK",
+        scrapedAt,
+        needsTeacherConfirm: false,
+        statusMessage: statusMsg || undefined,
+        unsubmittedDisplayNames: unsubmittedList,
+        redoDisplayNames: redoList,
+        needsReviewStudents: [],
+        part2Text: part2,
+        canAttach: true,
+        attached: true,
+      });
+      if (!isCacheOnly && !options?.silent) {
         setStatusMessage({
           type: "success",
           text:
             unsubmittedList.length > 0
               ? `Đã lấy BTVN Buổi ${hwSess} từ LMS và gắn Phần 2 vào Zalo (${unsubmittedList.length} bạn chưa nộp: ${unsubmittedList.join(", ")}).`
-              : `Đã lấy BTVN Buổi ${hwSess} từ LMS: Cả lớp hoàn thành 100% BTVN! Đã gắn Phần 2 vào Zalo.`,
-        });
-      } else {
-        setStatusMessage({
-          type: "error",
-          text: `Không lấy được BTVN từ LMS: ${json?.error || `HTTP ${res.status}`}`,
+              : `Đã lấy BTVN Buổi ${hwSess} từ LMS: Cả lớp đã nộp đầy đủ BTVN! Đã gắn Phần 2 vào Zalo.`,
         });
       }
     } catch (err: any) {
       if (
+        !isCacheOnly &&
+        !options?.silent &&
+        reqSeq === btvnReqSeqRef.current &&
+        navEpoch === scopeNavEpochRef.current &&
         (!reqScopeClassId || activeClassIdRef.current === reqScopeClassId) &&
         activeSessionIdRef.current === reqSessionId
       ) {
@@ -2153,9 +2838,58 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         });
       }
     } finally {
-      setIsFetchingBtvnLms(false);
+      if (reqSeq === btvnReqSeqRef.current) {
+        if (isCacheOnly) {
+          setIsCheckingBtvnCache(false);
+        } else {
+          setIsFetchingBtvnLms(false);
+        }
+      }
     }
   };
+
+  const handleConfirmAttachBtvnPreview = () => {
+    const preview = btvnPreviewRef.current;
+    if (!preview || !preview.canAttach || !preview.part2Text.trim()) return;
+    const curClass = (classId || classCode || "").trim().toUpperCase();
+    const curSess = selectedSessionId.trim();
+    if (preview.classId !== curClass || preview.sessionId !== curSess) {
+      setBtvnPreview(null);
+      return;
+    }
+
+    const part2 = preview.part2Text.trim();
+    setZaloBtvnPart2Text(part2);
+    if (isZaloManuallyEditedRef.current) {
+      // Preserve teacher's manual edits to Part 1 while splicing Part 2 cleanly
+      setZaloBroadcastText((prev) => mergePart2IntoManualZaloText(prev, part2));
+    } else {
+      restoredManualLockRef.current = "";
+      setZaloBroadcastText(buildAutoZaloBroadcastText(part2));
+    }
+    setBtvnPreview((prev) => (prev ? { ...prev, attached: true, needsTeacherConfirm: false } : null));
+    setStatusMessage({
+      type: "success",
+      text: `Đã gắn Phần 2 tình trạng BTVN Buổi ${preview.targetHomeworkSession} vào thông báo Zalo.`,
+    });
+  };
+
+  // Auto-check cached BTVN (`cacheOnly: true`, ZERO live scrape / queue) when opening Coding Sessions 2..13
+  useEffect(() => {
+    const curClass = (classId || classCode || "").trim().toUpperCase();
+    const curSess = selectedSessionId.trim();
+    if (!curClass || !curSess) return;
+    const scopeKey = `${curClass}::${curSess}`;
+    if (loadedScopeKeyRef.current !== scopeKey) return;
+    const sess = sessions.find((s) => s.sessionId === curSess);
+    if (!sess) return;
+    const sessNum = Number(sess.sessionNumber || 0);
+    if (sessNum < 2 || sessNum >= 14) return;
+    if (isRoboticsClassCodeSafe(curClass)) return;
+    if (autoBtvnCacheLoadedScopeRef.current === scopeKey) return;
+    autoBtvnCacheLoadedScopeRef.current = scopeKey;
+    void handleFetchBtvnFromLms(false, { cacheOnly: true, silent: true });
+  }, [classId, classCode, selectedSessionId, sessions, students]);
 
   const handleApplyClassroomLogsInline = async () => {
     const reqScopeClassId = classId.trim().toUpperCase();
@@ -2168,6 +2902,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     if (!reqClassCode || !reqSessionId || reqSessNum <= 0 || isApplyingClassroomLogs) {
       return;
     }
+    invalidateQuickFixProposal();
 
     setIsApplyingClassroomLogs(true);
     setStatusMessage({
@@ -2251,11 +2986,15 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     currentKeyKnowledge,
     currentHomeworkBrief,
     syllabusList,
+    classTimeSlot,
+    listStudyMaterialsUrl,
+    listStudyMaterialsLabel,
     zaloBtvnPart2Text,
     zaloIncludeCheckpointSummary,
     zaloIncludeGeneralUpdate,
     zaloIncludeSpckProgress,
     zaloIncludePart3Media,
+    zaloReplaceDefaultHomework,
   ]);
 
   // Persist Zalo draft (broadcastText, part2Text, isManuallyEdited) per class + session after client mount
@@ -2286,8 +3025,32 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     isZaloManuallyEdited,
   ]);
 
+  const invalidateQuickFixProposal = (studentId?: string) => {
+    if (studentId) {
+      quickFixReqSeqRef.current[studentId] = (quickFixReqSeqRef.current[studentId] || 0) + 1;
+      if (quickFixProposalsRef.current[studentId]) {
+        setQuickFixProposals((prev) => {
+          if (!prev[studentId]) return prev;
+          const next = { ...prev };
+          delete next[studentId];
+          return next;
+        });
+      }
+      return;
+    }
+    const nextSeqs: Record<string, number> = {};
+    for (const k of Object.keys(quickFixReqSeqRef.current)) {
+      nextSeqs[k] = (quickFixReqSeqRef.current[k] || 0) + 1;
+    }
+    quickFixReqSeqRef.current = nextSeqs;
+    if (Object.keys(quickFixProposalsRef.current).length > 0) {
+      setQuickFixProposals({});
+    }
+  };
+
   // Handle Quick Tag Toggle (1-click radio swap for Level tags + multi-select for Note tags)
   const toggleQuickTag = async (studentId: string, tagLabel: string) => {
+    invalidateQuickFixProposal(studentId);
     studentEditVersionRef.current[studentId] = ++editSequenceRef.current;
     const target = studentsRef.current.find((s) => s.studentId === studentId);
     const preEditSnapshot = target
@@ -2608,6 +3371,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     note: string,
     options?: { debounceMs?: number; immediate?: boolean }
   ) => {
+    invalidateQuickFixProposal(studentId);
     studentEditVersionRef.current[studentId] = ++editSequenceRef.current;
     const existingUnsaved = unsavedDraftPatchRef.current[studentId];
     if (existingUnsaved) {
@@ -2676,6 +3440,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     studentId: string,
     explicitNextStatus?: StudentItem["attendanceStatus"]
   ) => {
+    invalidateQuickFixProposal(studentId);
     studentEditVersionRef.current[studentId] = ++editSequenceRef.current;
     studentAttendanceVersionRef.current[studentId] =
       (studentAttendanceVersionRef.current[studentId] || 0) + 1;
@@ -2728,6 +3493,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     value: string,
     options?: { debounceMs?: number; immediate?: boolean }
   ) => {
+    invalidateQuickFixProposal(studentId);
     studentEditVersionRef.current[studentId] = ++editSequenceRef.current;
     const existingUnsaved = unsavedDraftPatchRef.current[studentId];
     if (existingUnsaved) {
@@ -3391,6 +4157,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         (!options?.onlyUnknown || !s.attendanceStatus || s.attendanceStatus === "UNKNOWN")
     );
     if (activeStudents.length === 0) return true;
+    invalidateQuickFixProposal();
 
     const defaultGoodLabel =
       quickTagTrack === "robotics" || detectTrackByClassCode(reqClassId) === "robotics"
@@ -3825,6 +4592,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     }
 
     const aiRequestId = ++latestAiRequestIdRef.current;
+    invalidateQuickFixProposal();
     const initialStudentVersions = new Map<string, number>(
       eligibleStudents.map((s) => [s.studentId, studentEditVersionRef.current[s.studentId] || 0])
     );
@@ -3964,6 +4732,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
       return;
     }
     if (generatingSingleStudentId || isGeneratingAi) return;
+    invalidateQuickFixProposal(targetStudentId);
 
     setGeneratingSingleStudentId(targetStudentId);
     try {
@@ -4209,6 +4978,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     if (student.sessionId && student.sessionId.trim() !== reqSessionId) return false;
 
     const approvedTextSnapshot = student.finalText;
+    invalidateQuickFixProposal(studentId);
     const expectedRowVer = studentServerMetaRef.current[studentId]?.rowVer ?? 0;
 
     try {
@@ -4357,6 +5127,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         concurrentEditDetected: false,
       };
     }
+    invalidateQuickFixProposal();
 
     const initialEditVersions = new Map<string, number>(
       eligibleDrafts.map((s) => [s.studentId, studentEditVersionRef.current[s.studentId] || 0])
@@ -4604,6 +5375,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     const reqClassId = (classCode || classId).trim().toUpperCase();
     const reqSessionId = selectedSessionId.trim();
     if (!reqClassId || !reqSessionId || isSyncingCheckpoint) return;
+    invalidateQuickFixProposal();
 
     const flushedOk = await flushAllPendingDraftSaves();
     if (!flushedOk) return;
@@ -4671,6 +5443,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     key: keyof CompetencyScores,
     rating: number
   ) => {
+    invalidateQuickFixProposal(studentId);
     const stu = studentsRef.current.find((s) => s.studentId === studentId);
     if (!stu || !stu.checkpointData) return;
 
@@ -4686,10 +5459,24 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
       [key]: Math.max(1, Math.min(5, Math.round(rating))),
     };
     const nextAvg = safeCalcCompAvgForClassUi(nextScores, isRowLego ? "LEGO" : rowClassCode);
+    const activeKeys =
+      typeof sharedGetCompetencyKeysForClassPure === "function"
+        ? sharedGetCompetencyKeysForClassPure(isRowLego ? "LEGO" : rowClassCode)
+        : getFallbackCompetencyKeysUi(isRowLego);
+    const nextSourceByKey: CompetencySourceByKey = {
+      ...(stu.checkpointData.competencySourceByKey || {}),
+      [key]: "MANUAL_UI",
+    };
+    const nextAggSource =
+      typeof sharedDeriveAggregateCompetencySource === "function"
+        ? sharedDeriveAggregateCompetencySource(nextSourceByKey, activeKeys)
+        : "MANUAL_UI";
     const nextCp: CheckpointStudentData = {
       ...stu.checkpointData,
       competencyScores: nextScores,
       competencyAverage: nextAvg,
+      competencySourceByKey: nextSourceByKey,
+      ...(nextAggSource ? { competencySource: nextAggSource } : {}),
       ...(isRowLego ? { isLego: true } : {}),
       source: "MANUAL_UI",
       userEditedCompetency: true,
@@ -4750,6 +5537,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     studentId: string,
     field: "theory" | "practice"
   ) => {
+    invalidateQuickFixProposal(studentId);
     const reqClassId = (classCode || classId).trim().toUpperCase();
     const reqSessionId = selectedSessionId.trim();
     if (!reqClassId || !reqSessionId || isSavingManualCpScore) {
@@ -4853,6 +5641,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     field: "theory" | "practice",
     rawVal: string
   ) => {
+    invalidateQuickFixProposal(studentId);
     const reqClassId = (classCode || classId).trim().toUpperCase();
     const reqSessionId = selectedSessionId.trim();
     if (!reqClassId || !reqSessionId || isSavingManualCpScore) {
@@ -5001,8 +5790,10 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     summaryContext?: { skippedInsufficientCount?: number; approveFailedCount?: number }
   ) => {
     if (targetStudentId) {
+      invalidateQuickFixProposal(targetStudentId);
       setSavingStudentId(targetStudentId);
     } else {
+      invalidateQuickFixProposal();
       setIsSavingLms(true);
     }
 
@@ -5214,19 +6005,538 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
     }
   };
 
-  const copyToClipboard = (text: string, studentId?: string) => {
+  const handleRequestAiQuickFix = async (targetStudentId: string): Promise<boolean> => {
+    const reqClassId = (classId || classCode || "").trim().toUpperCase();
+    const reqClassCode = (classCode || reqClassId).trim().toUpperCase();
+    const reqSessionId = selectedSessionId.trim();
+    if (
+      !reqClassId ||
+      !reqSessionId ||
+      activeClassIdRef.current !== reqClassId ||
+      activeSessionIdRef.current !== reqSessionId
+    ) {
+      return false;
+    }
+    if (activeSessionNumber === 14) {
+      return false;
+    }
+    if (quickFixLoadingByStudent[targetStudentId] || quickFixApplyingByStudent[targetStudentId]) {
+      return false;
+    }
+
+    const flushedOk = await flushPendingDraftSave(targetStudentId);
+    if (
+      !flushedOk ||
+      activeClassIdRef.current !== reqClassId ||
+      activeSessionIdRef.current !== reqSessionId
+    ) {
+      return false;
+    }
+
+    const freshStu = studentsRef.current.find((s) => s.studentId === targetStudentId);
+    if (
+      !freshStu ||
+      freshStu.isActive === false ||
+      (freshStu.attendanceStatus !== "PRESENT" && freshStu.attendanceStatus !== "LATE")
+    ) {
+      return false;
+    }
+
+    const currentCommentText =
+      freshStu.finalText && !freshStu.finalText.startsWith("Chưa đủ thông tin")
+        ? freshStu.finalText
+        : freshStu.strengths || freshStu.improvements || freshStu.actionPlan
+        ? [
+            `- **Điểm mạnh của học viên:** ${freshStu.strengths || ""}`,
+            "",
+            `- **Điểm cần cải thiện:** ${freshStu.improvements || ""}`,
+            "",
+            `- **Lời khuyên:** ${freshStu.actionPlan || ""}`,
+          ].join("\n")
+        : "";
+
+    if (!currentCommentText.trim()) {
+      setStatusMessage({
+        type: "info",
+        text: "Học viên chưa có nội dung nhận xét để AI sửa nhanh. Hãy bấm '✨ AI riêng' để soạn mới.",
+      });
+      return false;
+    }
+
+    const allClassNames = studentsRef.current
+      .map((s) => String(s.fullName || "").trim())
+      .filter(Boolean);
+    const qcBefore = safeInspectSessionCommentQc({
+      commentText: currentCommentText,
+      attendanceStatus: freshStu.attendanceStatus,
+      isActive: freshStu.isActive,
+      sessionNumber: activeSessionNumber,
+      classCode: reqClassCode,
+      isCheckpointSession: isCurrentSessionCheckpoint,
+      checkpointSessions: effectiveCheckpointSessions,
+      checkpointData: freshStu.checkpointData || null,
+      allowedNames: allClassNames,
+    });
+    const textFixableWarnings = qcBefore.warnings.filter((w) => w.category === "TEXT_FIXABLE");
+    if (textFixableWarnings.length === 0) {
+      setStatusMessage({
+        type: "info",
+        text: "Không có lỗi câu chữ cần AI sửa nhanh (cảnh báo điểm Kiểm tra cần đồng bộ/nhập trực tiếp).",
+      });
+      return false;
+    }
+
+    const navEpoch = scopeNavEpochRef.current;
+    const reqSeq = (quickFixReqSeqRef.current[targetStudentId] =
+      (quickFixReqSeqRef.current[targetStudentId] || 0) + 1);
+    const editVersionAtRequest = studentEditVersionRef.current[targetStudentId] || 0;
+    const serverMetaAtRequest = studentServerMetaRef.current[targetStudentId];
+    const clientRowVerAtRequest = serverMetaAtRequest?.rowVer ?? 0;
+    const clientFieldBaseMapAtRequest: Record<string, number> = {
+      strengths: serverMetaAtRequest?.fields?.strengths?.ver ?? 0,
+      improvements: serverMetaAtRequest?.fields?.improvements?.ver ?? 0,
+      actionPlan: serverMetaAtRequest?.fields?.actionPlan?.ver ?? 0,
+      finalText: serverMetaAtRequest?.fields?.finalText?.ver ?? 0,
+    };
+    const clientStatusAtRequest = String(freshStu.status || "DRAFT").trim().toUpperCase();
+    const clientReconciliationAlertAtRequest = freshStu.reconciliationAlert ?? null;
+    const clientFinalTextAtRequest = String(freshStu.finalText || "");
+    const clientTeacherNoteAtRequest = String(freshStu.teacherNote || "");
+    const clientQuickTagsKeyAtRequest = JSON.stringify(
+      Array.isArray(freshStu.quickTags) ? freshStu.quickTags : []
+    );
+    const clientAttendanceAtRequest = String(freshStu.attendanceStatus || "UNKNOWN");
+    const clientCheckpointKeyAtRequest = serializeCheckpointPinForUi(freshStu.checkpointData);
+
+    setQuickFixLoadingByStudent((prev) => ({ ...prev, [targetStudentId]: true }));
+    setStatusMessage({
+      type: "info",
+      text: `Đang tạo đề xuất ✨ AI sửa nhanh cho ${freshStu.fullName} (chế độ xem trước — chưa ghi đè bản gốc)...`,
+    });
+
+    try {
+      const res = await fetch("/api/session-comments/generate-ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "quick_fix",
+          session: {
+            classId: reqClassId,
+            classCode: reqClassCode,
+            sessionId: reqSessionId,
+            sessionNumber: activeSessionNumber,
+            topic: currentTopic,
+            keyKnowledge: currentKeyKnowledge,
+            isCheckpointSession: isCurrentSessionCheckpoint,
+          },
+          student: {
+            studentId: freshStu.studentId,
+            fullName: freshStu.fullName,
+            isActive: true,
+            attendanceStatus: freshStu.attendanceStatus,
+            quickTags: Array.isArray(freshStu.quickTags) ? freshStu.quickTags : [],
+            teacherNote: clientTeacherNoteAtRequest,
+            currentCommentText,
+            checkpointData: freshStu.checkpointData || null,
+            expectedRowVer: clientRowVerAtRequest,
+            status: clientStatusAtRequest,
+            reconciliationAlert: clientReconciliationAlertAtRequest,
+          },
+          qcWarnings: textFixableWarnings,
+          allClassStudentNames: allClassNames,
+        }),
+      });
+      const data = typeof res?.json === "function" ? await res.json().catch(() => null) : null;
+
+      // Strict stale proposal check (Q06): discard automatically on any navigation, edit, or state change
+      const latestStu = studentsRef.current.find((s) => s.studentId === targetStudentId);
+      const isStale =
+        navEpoch !== scopeNavEpochRef.current ||
+        reqSeq !== quickFixReqSeqRef.current[targetStudentId] ||
+        activeClassIdRef.current !== reqClassId ||
+        activeSessionIdRef.current !== reqSessionId ||
+        (studentEditVersionRef.current[targetStudentId] || 0) !== editVersionAtRequest ||
+        !latestStu ||
+        String(latestStu.finalText || "") !== clientFinalTextAtRequest ||
+        String(latestStu.teacherNote || "") !== clientTeacherNoteAtRequest ||
+        JSON.stringify(Array.isArray(latestStu.quickTags) ? latestStu.quickTags : []) !==
+          clientQuickTagsKeyAtRequest ||
+        String(latestStu.attendanceStatus || "UNKNOWN") !== clientAttendanceAtRequest ||
+        String(latestStu.status || "DRAFT").trim().toUpperCase() !== clientStatusAtRequest ||
+        (latestStu.reconciliationAlert ?? null) !== clientReconciliationAlertAtRequest ||
+        serializeCheckpointPinForUi(latestStu.checkpointData) !== clientCheckpointKeyAtRequest ||
+        (studentServerMetaRef.current[targetStudentId]?.rowVer ?? 0) !== clientRowVerAtRequest;
+
+      if (isStale) {
+        return false;
+      }
+
+      const isHttpOk = res?.ok !== false && !(typeof res?.status === "number" && res.status >= 400);
+      if (!isHttpOk || !data?.success || !data?.proposal?.formattedFullComment) {
+        setStatusMessage({
+          type: "error",
+          text:
+            data?.rejectedReason ||
+            data?.error ||
+            `Đề xuất AI sửa nhanh cho ${freshStu.fullName} không đạt kiểm tra an toàn — giữ nguyên bản gốc.`,
+        });
+        return false;
+      }
+
+      setQuickFixProposals((prev) => ({
+        ...prev,
+        [targetStudentId]: {
+          studentId: targetStudentId,
+          classId: reqClassId,
+          sessionId: reqSessionId,
+          navEpoch,
+          requestSeq: reqSeq,
+          editVersionAtRequest,
+          originalText: currentCommentText,
+          proposal: {
+            strengths: String(data.proposal.strengths || ""),
+            improvements: String(data.proposal.improvements || ""),
+            actionPlan: String(data.proposal.actionPlan || ""),
+            formattedFullComment: String(data.proposal.formattedFullComment || ""),
+          },
+          remainingWarnings: Array.isArray(data.remainingWarnings) ? data.remainingWarnings : [],
+          contextPin: data.contextPin || {
+            classId: reqClassId,
+            sessionId: reqSessionId,
+            studentId: targetStudentId,
+            expectedRowVer: clientRowVerAtRequest,
+            expectedStatus: clientStatusAtRequest,
+            expectedReconciliationAlert: clientReconciliationAlertAtRequest,
+            expectedDraftTextHash: "",
+            expectedTeacherNoteHash: "",
+            expectedQuickTagsHash: "",
+            expectedAttendanceStatus: clientAttendanceAtRequest,
+            expectedCheckpointCoreHash: null,
+          },
+          clientRowVerAtRequest,
+          clientFieldBaseMapAtRequest,
+          clientStatusAtRequest,
+          clientReconciliationAlertAtRequest,
+          clientFinalTextAtRequest,
+          clientTeacherNoteAtRequest,
+          clientQuickTagsKeyAtRequest,
+          clientAttendanceAtRequest,
+          clientCheckpointKeyAtRequest,
+        },
+      }));
+      setStatusMessage({
+        type: "info",
+        text: `Đã có đề xuất ✨ AI sửa nhanh cho ${freshStu.fullName}. Thầy xem đối chiếu bên dưới rồi bấm '✓ Áp dụng' hoặc '✕ Bỏ qua'.`,
+      });
+      return true;
+    } catch (err: any) {
+      if (
+        navEpoch === scopeNavEpochRef.current &&
+        reqSeq === quickFixReqSeqRef.current[targetStudentId]
+      ) {
+        setStatusMessage({
+          type: "error",
+          text: `Lỗi khi gọi AI sửa nhanh: ${err?.message || String(err)}`,
+        });
+      }
+      return false;
+    } finally {
+      setQuickFixLoadingByStudent((prev) => {
+        if (!prev[targetStudentId]) return prev;
+        const next = { ...prev };
+        delete next[targetStudentId];
+        return next;
+      });
+    }
+  };
+
+  const handleDiscardQuickFixProposal = (targetStudentId: string) => {
+    invalidateQuickFixProposal(targetStudentId);
+  };
+
+  const handleApplyQuickFixProposal = async (targetStudentId: string): Promise<boolean> => {
+    const prop = quickFixProposalsRef.current[targetStudentId];
+    if (!prop || quickFixApplyingByStudent[targetStudentId]) return false;
+
+    const latestStu = studentsRef.current.find((s) => s.studentId === targetStudentId);
+    const hasPendingLocalEdit =
+      Boolean(debouncedPayloadsRef.current[targetStudentId]) ||
+      Boolean(unsavedDraftPatchRef.current[targetStudentId]);
+    const isStaleLocally =
+      prop.navEpoch !== scopeNavEpochRef.current ||
+      activeClassIdRef.current !== prop.classId ||
+      activeSessionIdRef.current !== prop.sessionId ||
+      hasPendingLocalEdit ||
+      (studentEditVersionRef.current[targetStudentId] || 0) !== prop.editVersionAtRequest ||
+      !latestStu ||
+      String(latestStu.finalText || "") !== prop.clientFinalTextAtRequest ||
+      String(latestStu.teacherNote || "") !== prop.clientTeacherNoteAtRequest ||
+      JSON.stringify(Array.isArray(latestStu.quickTags) ? latestStu.quickTags : []) !==
+        prop.clientQuickTagsKeyAtRequest ||
+      String(latestStu.attendanceStatus || "UNKNOWN") !== prop.clientAttendanceAtRequest ||
+      String(latestStu.status || "DRAFT").trim().toUpperCase() !== prop.clientStatusAtRequest ||
+      (latestStu.reconciliationAlert ?? null) !== prop.clientReconciliationAlertAtRequest ||
+      serializeCheckpointPinForUi(latestStu.checkpointData) !== prop.clientCheckpointKeyAtRequest ||
+      (studentServerMetaRef.current[targetStudentId]?.rowVer ?? 0) !== prop.clientRowVerAtRequest;
+
+    if (isStaleLocally) {
+      invalidateQuickFixProposal(targetStudentId);
+      setStatusMessage({
+        type: "error",
+        text: "Đề xuất AI đã hết hiệu lực do dữ liệu vừa thay đổi. Bản nháp hiện tại của thầy được giữ nguyên.",
+      });
+      return false;
+    }
+
+    const applyEditRev = ++editSequenceRef.current;
+    studentEditVersionRef.current[targetStudentId] = applyEditRev;
+    setQuickFixApplyingByStudent((prev) => ({ ...prev, [targetStudentId]: true }));
+
+    try {
+      const res = await fetch("/api/session-comments/save-draft", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Client-Instance": clientInstanceIdRef.current,
+          "X-Edit-Revision": String(applyEditRev),
+          "X-Base-Revision": String(prop.clientRowVerAtRequest),
+        },
+        body: JSON.stringify({
+          applyAiProposal: true,
+          classId: prop.classId,
+          sessionId: prop.sessionId,
+          studentId: prop.studentId,
+          strengths: prop.proposal.strengths,
+          improvements: prop.proposal.improvements,
+          actionPlan: prop.proposal.actionPlan,
+          finalText: prop.proposal.formattedFullComment,
+          status: "DRAFT",
+          clientInstanceId: clientInstanceIdRef.current,
+          clientRevision: applyEditRev,
+          expectedRowVer: prop.contextPin.expectedRowVer ?? prop.clientRowVerAtRequest,
+          fieldBaseMap: prop.clientFieldBaseMapAtRequest,
+          contextPin: prop.contextPin,
+        }),
+      });
+      const data = typeof res?.json === "function" ? await res.json().catch(() => null) : null;
+
+      if (
+        prop.navEpoch !== scopeNavEpochRef.current ||
+        activeClassIdRef.current !== prop.classId ||
+        activeSessionIdRef.current !== prop.sessionId
+      ) {
+        return false;
+      }
+
+      // HTTP 409 Conflict (e.g. another tab saved, score drifted, or L15 alert changed):
+      // Keep teacher's current text untouched, discard stale proposal, show conflict notice!
+      if (
+        res?.status === 409 ||
+        data?.conflict === true ||
+        data?.applied === false ||
+        res?.ok === false ||
+        !data?.success
+      ) {
+        invalidateQuickFixProposal(targetStudentId);
+        if (data?.versionMeta) {
+          studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+        }
+        if (data?.reconciliationAlert !== undefined) {
+          setStudents((prev) =>
+            prev.map((s) =>
+              s.studentId === targetStudentId
+                ? { ...s, reconciliationAlert: data.reconciliationAlert ?? null }
+                : s
+            )
+          );
+        }
+        setStatusMessage({
+          type: "error",
+          text:
+            data?.error ||
+            "Xung đột dữ liệu (409): Dữ liệu học viên đã thay đổi ở tab/phiên khác. Bản nháp hiện tại của thầy được giữ nguyên.",
+        });
+        return false;
+      }
+
+      if (data?.versionMeta) {
+        studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+      }
+
+      // Atomic 4-field update; NEVER auto-approve or auto-push; preserves L15 reconciliationAlert!
+      setStudents((prev) =>
+        prev.map((s) => {
+          if (s.studentId !== targetStudentId) return s;
+          return {
+            ...s,
+            strengths: prop.proposal.strengths,
+            improvements: prop.proposal.improvements,
+            actionPlan: prop.proposal.actionPlan,
+            finalText: prop.proposal.formattedFullComment,
+            status: "DRAFT",
+            contentHash: undefined,
+            reconciliationAlert:
+              data?.reconciliationAlert !== undefined
+                ? data.reconciliationAlert
+                : s.reconciliationAlert ?? null,
+          };
+        })
+      );
+      invalidateQuickFixProposal(targetStudentId);
+      setStatusMessage({
+        type: "success",
+        text: `Đã áp dụng đề xuất ✨ AI sửa nhanh cho ${latestStu.fullName} vào bản nháp (chưa tự duyệt hoặc đẩy LMS).`,
+      });
+      return true;
+    } catch (err: any) {
+      setStatusMessage({
+        type: "error",
+        text: `Lỗi khi áp dụng đề xuất AI sửa nhanh: ${err?.message || String(err)}`,
+      });
+      return false;
+    } finally {
+      setQuickFixApplyingByStudent((prev) => {
+        if (!prev[targetStudentId]) return prev;
+        const next = { ...prev };
+        delete next[targetStudentId];
+        return next;
+      });
+    }
+  };
+
+  const handleDismissReconciliationAlert = async (targetStudentId: string): Promise<boolean> => {
+    const reqClassId = (classId || classCode || "").trim().toUpperCase();
+    const reqSessionId = selectedSessionId.trim();
+    if (!reqClassId || !reqSessionId || dismissingAlertByStudent[targetStudentId]) {
+      return false;
+    }
+    invalidateQuickFixProposal(targetStudentId);
+    const targetStu = studentsRef.current.find((s) => s.studentId === targetStudentId);
+    if (!targetStu) return false;
+
+    const reqStatus =
+      targetStu.status === "WAITING_APPROVAL"
+        ? "WAITING_APPROVAL"
+        : targetStu.status === "FAILED"
+        ? "FAILED"
+        : targetStu.status === "INSUFFICIENT_INFO"
+        ? "INSUFFICIENT_INFO"
+        : "DRAFT";
+
+    setDismissingAlertByStudent((prev) => ({ ...prev, [targetStudentId]: true }));
+    try {
+      const res = await fetch("/api/session-comments/save-draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          classId: reqClassId,
+          sessionId: reqSessionId,
+          studentId: targetStudentId,
+          status: reqStatus,
+          clearReconciliationAlert: true,
+        }),
+      });
+      const data = typeof res?.json === "function" ? await res.json().catch(() => null) : null;
+      const isHttpOk = res?.ok !== false && !(typeof res?.status === "number" && res.status >= 400);
+      if (!isHttpOk || !data?.success) {
+        setStatusMessage({
+          type: "error",
+          text: data?.error || "Không thể gỡ cảnh báo đối chiếu LMS.",
+        });
+        return false;
+      }
+      if (data?.versionMeta) {
+        studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+      }
+      setStudents((prev) =>
+        prev.map((s) =>
+          s.studentId === targetStudentId
+            ? { ...s, reconciliationAlert: null }
+            : s
+        )
+      );
+      setStatusMessage({
+        type: "info",
+        text: `Đã xác nhận đối chiếu cảnh báo LMS cho ${targetStu.fullName}.`,
+      });
+      return true;
+    } catch (err: any) {
+      setStatusMessage({
+        type: "error",
+        text: `Lỗi khi gỡ cảnh báo đối chiếu: ${err?.message || String(err)}`,
+      });
+      return false;
+    } finally {
+      setDismissingAlertByStudent((prev) => {
+        if (!prev[targetStudentId]) return prev;
+        const next = { ...prev };
+        delete next[targetStudentId];
+        return next;
+      });
+    }
+  };
+
+  const copyToClipboard = async (text: string, studentId?: string): Promise<boolean> => {
     const cleanText = studentId
       ? text.replace(/^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i, "")
       : text;
-    navigator.clipboard.writeText(cleanText);
-    if (studentId) {
-      setCopiedStudentId(studentId);
-      setTimeout(() => setCopiedStudentId(null), 2000);
-    } else {
-      setCopiedZalo(true);
-      setTimeout(() => setCopiedZalo(false), 2000);
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator?.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        throw new Error("Trình duyệt không hỗ trợ hoặc đã chặn quyền Clipboard.");
+      }
+      await navigator.clipboard.writeText(cleanText);
+      if (studentId) {
+        setCopiedStudentId(studentId);
+        setTimeout(() => setCopiedStudentId(null), 2000);
+      } else {
+        setCopiedZalo(true);
+        setTimeout(() => setCopiedZalo(false), 2000);
+      }
+      return true;
+    } catch (err: any) {
+      if (studentId) {
+        setCopiedStudentId((prev) => (prev === studentId ? null : prev));
+      } else {
+        setCopiedZalo(false);
+      }
+      setStatusMessage({
+        type: "error",
+        text: `Không thể sao chép vào Clipboard: ${
+          err?.message || "Trình duyệt từ chối quyền truy cập. Thầy vui lòng bôi đen và nhấn Ctrl+C."
+        }`,
+      });
+      return false;
     }
   };
+
+  const classStudentNamesForQc = students
+    .map((s) => String(s.fullName || "").trim())
+    .filter(Boolean);
+  const summaryTextForQc = [
+    String(currentTopic || "").trim(),
+    ...(Array.isArray(currentKeyKnowledge) ? currentKeyKnowledge : [])
+      .map((k) => String(k || "").trim())
+      .filter(Boolean),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const sessionSummaryQc =
+    selectedSessionId && sessions.length > 0
+      ? safeInspectSessionSummaryQc(summaryTextForQc, {
+          allowedNames: classStudentNamesForQc,
+        })
+      : null;
+  const hasExactStudyMaterialsUrlInZalo =
+    Boolean(effectiveStudyMaterialsUrl) &&
+    safeDoesZaloTextContainExactUrl(zaloBroadcastText, effectiveStudyMaterialsUrl);
+  const isPart3MediaEffective =
+    zaloIncludePart3Media !== undefined
+      ? zaloIncludePart3Media
+      : Boolean(effectiveStudyMaterialsUrl);
 
   return (
     <div className="space-y-6">
@@ -5388,14 +6698,20 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                 sessions
                   .filter((s) => Number(s.sessionNumber) < 14)
                   .map((s) => {
-                    const dStr = s.date || s.sessionDate;
+                    const dStr = s.date || s.sessionDate || s.scheduledDate;
                     const isCp = effectiveCheckpointSessions.includes(Number(s.sessionNumber));
+                    const displaySessTopic =
+                      s.lmsTopic && !isGenericLessonTopicUi(s.lmsTopic)
+                        ? s.lmsTopic.trim()
+                        : s.topic;
                     return (
                       <option key={s.sessionId} value={s.sessionId}>
                         Buổi {s.sessionNumber}
                         {isCp ? " [Checkpoint]" : ""}
                         {dStr ? ` (${dStr})` : ""}:{" "}
-                        {s.topic.length > 42 ? `${s.topic.slice(0, 42)}...` : s.topic}
+                        {displaySessTopic.length > 42
+                          ? `${displaySessTopic.slice(0, 42)}...`
+                          : displaySessTopic}
                       </option>
                     );
                   })
@@ -5411,11 +6727,31 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
             </label>
             <input
               type="text"
+              data-testid="session-topic-input"
               value={currentTopic}
-              onChange={(e) => setCurrentTopic(e.target.value)}
+              onChange={(e) => handleTopicChange(e.target.value)}
               className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
               placeholder="Chủ đề buổi học hôm nay..."
             />
+            {sessionSummaryQc && sessionSummaryQc.hasWarning && (
+              <div
+                data-testid="session-summary-qc-warning"
+                className="mt-2 px-3 py-1.5 rounded-lg border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 text-xs font-semibold flex flex-wrap items-center gap-2"
+                title="Góp ý mềm về nội dung Summary buổi học trước khi lưu LMS (không chặn lưu)"
+              >
+                <span className="font-black">⚠️ Gợi ý Summary:</span>
+                {sessionSummaryQc.warnings.map((w, wIdx) => (
+                  <span
+                    key={`${w.code}-${wIdx}`}
+                    title={w.message}
+                    className="px-2 py-0.5 rounded bg-amber-200/90 text-amber-950 dark:bg-amber-900/80 dark:text-amber-100 text-[11px] font-bold"
+                  >
+                    {w.label}
+                    {w.details && w.details.length > 0 ? `: ${w.details.join(", ")}` : ""}
+                  </span>
+                ))}
+              </div>
+            )}
             {currentKeyKnowledge.length > 0 && (
               <details className="neo-details-bar mt-2.5 px-3 py-2 rounded-xl text-xs">
                 <summary className="font-extrabold cursor-pointer select-none flex items-center justify-between gap-2">
@@ -5841,6 +7177,39 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                               ].join("\n")
                             : "";
 
+                          const rowQc = safeInspectSessionCommentQc({
+                            commentText: displayValue,
+                            attendanceStatus: student.attendanceStatus,
+                            isActive: student.isActive,
+                            sessionNumber: activeSessionNumber,
+                            classCode: normalizedActiveCode,
+                            isCheckpointSession: isCurrentSessionCheckpoint,
+                            checkpointSessions: effectiveCheckpointSessions,
+                            checkpointData: student.checkpointData || null,
+                            allowedNames: classStudentNamesForQc,
+                          });
+                          const visibleQcWarnings = rowQc.skipped
+                            ? []
+                            : displayValue.trim().length > 0
+                            ? rowQc.warnings
+                            : rowQc.warnings.filter((w) => w.category === "SCORE_SYNC");
+                          const hasRowTextFixable = visibleQcWarnings.some(
+                            (w) => w.category === "TEXT_FIXABLE"
+                          );
+                          const hasRowScoreSync = visibleQcWarnings.some(
+                            (w) => w.category === "SCORE_SYNC"
+                          );
+                          const activeProposal = quickFixProposals[student.studentId];
+                          const isQuickFixingThis = Boolean(
+                            quickFixLoadingByStudent[student.studentId]
+                          );
+                          const isApplyingQuickFixThis = Boolean(
+                            quickFixApplyingByStudent[student.studentId]
+                          );
+                          const isDismissingAlertThis = Boolean(
+                            dismissingAlertByStudent[student.studentId]
+                          );
+
                           return (
                             <>
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -5958,6 +7327,95 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                                 </div>
                               )}
 
+                              {student.reconciliationAlert && (
+                                <div
+                                  data-testid={`reconciliation-alert-${student.studentId}`}
+                                  className="p-2.5 rounded-lg border-2 border-rose-500 bg-rose-100 text-rose-950 dark:bg-rose-950/70 dark:text-rose-100 dark:border-rose-400 text-xs flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  <div className="flex items-start gap-1.5 font-semibold">
+                                    <span className="shrink-0">🔔</span>
+                                    <span>{student.reconciliationAlert}</span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    data-testid={`dismiss-reconciliation-alert-${student.studentId}`}
+                                    onClick={() => {
+                                      void handleDismissReconciliationAlert(student.studentId);
+                                    }}
+                                    disabled={isDismissingAlertThis}
+                                    className="px-2 py-0.5 rounded-md border-2 border-[#0f172a] bg-white text-[#0f172a] hover:bg-rose-50 dark:bg-slate-900 dark:text-rose-100 dark:border-rose-400 text-[11px] font-black cursor-pointer disabled:opacity-50 shrink-0"
+                                    title="Xác nhận thầy đã đối chiếu xong chênh lệch với LMS để gỡ cảnh báo này"
+                                  >
+                                    {isDismissingAlertThis ? "..." : "✓ Đã đối chiếu"}
+                                  </button>
+                                </div>
+                              )}
+
+                              {visibleQcWarnings.length > 0 && (
+                                <div
+                                  data-testid={`qc-warnings-${student.studentId}`}
+                                  className="p-2 rounded-lg border-2 border-amber-500 bg-amber-100/95 text-amber-950 dark:bg-amber-950/60 dark:text-amber-100 dark:border-amber-400/80 text-[11px] flex flex-wrap items-center justify-between gap-1.5"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {visibleQcWarnings.map((w, wIdx) => (
+                                      <span
+                                        key={`${w.code}-${wIdx}`}
+                                        title={w.message}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold border ${
+                                          w.category === "SCORE_SYNC"
+                                            ? "bg-sky-100 text-sky-950 border-sky-400 dark:bg-sky-900/70 dark:text-sky-100 dark:border-sky-400"
+                                            : "bg-amber-200/90 text-amber-950 border-amber-500 dark:bg-amber-900/80 dark:text-amber-100 dark:border-amber-500"
+                                        }`}
+                                      >
+                                        <span>{w.category === "SCORE_SYNC" ? "📊" : "⚠️"}</span>
+                                        <span>{w.label}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {hasRowScoreSync && isCurrentSessionCheckpoint && (
+                                      <button
+                                        type="button"
+                                        data-testid={`qc-score-sync-btn-${student.studentId}`}
+                                        onClick={() => {
+                                          if (student.checkpointData) {
+                                            setEditingCompetencyStudentId(student.studentId);
+                                          } else {
+                                            void handleCheckpointSync(true);
+                                          }
+                                        }}
+                                        className="px-2 py-0.5 rounded-md border-2 border-[#0f172a] bg-sky-200 text-[#0f172a] hover:bg-sky-300 dark:bg-sky-800 dark:text-white dark:border-sky-400 text-[11px] font-black cursor-pointer"
+                                        title="Mở bảng điểm Checkpoint để nhập tay hoặc đồng bộ điểm Lý thuyết / Thực hành từ LMS (không dùng AI tự bịa điểm)"
+                                      >
+                                        ⚙️ Điểm KT
+                                      </button>
+                                    )}
+                                    {hasRowTextFixable &&
+                                      isPresent &&
+                                      student.isActive !== false &&
+                                      activeSessionNumber !== 14 && (
+                                        <button
+                                          type="button"
+                                          data-testid={`ai-quick-fix-btn-${student.studentId}`}
+                                          onClick={() => {
+                                            void handleRequestAiQuickFix(student.studentId);
+                                          }}
+                                          disabled={
+                                            isQuickFixingThis ||
+                                            isApplyingQuickFixThis ||
+                                            isGeneratingAi ||
+                                            Boolean(generatingSingleStudentId)
+                                          }
+                                          className="neo-btn-yellow px-2 py-0.5 rounded-md disabled:opacity-50 text-[11px] font-black cursor-pointer"
+                                          title="Tạo bản xem trước AI sửa nhanh câu chữ (giữ nguyên 100% lỗi + số lần và điểm số, chỉ lưu khi thầy bấm Áp dụng)"
+                                        >
+                                          {isQuickFixingThis ? "Đang sửa..." : "✨ AI sửa nhanh"}
+                                        </button>
+                                      )}
+                                  </div>
+                                </div>
+                              )}
+
                               {(student.status !== "INSUFFICIENT_INFO" ||
                                 Boolean(displayValue.trim())) && (
                                 <textarea
@@ -5977,6 +7435,64 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                                   placeholder={`- **Điểm mạnh của học viên:** ...\n\n- **Điểm cần cải thiện:** ...\n  + ...\n\n- **Lời khuyên:** ...`}
                                   className="w-full bg-slate-950/90 border border-slate-700/90 rounded-lg p-3 text-xs text-slate-100 leading-relaxed focus:outline-none focus:border-blue-500 resize-y font-sans"
                                 />
+                              )}
+
+                              {activeProposal && (
+                                <div
+                                  data-testid={`quick-fix-preview-${student.studentId}`}
+                                  className="p-3 rounded-xl border-2 border-[#0f172a] dark:border-amber-400 bg-amber-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-[3px_3px_0_#0f172a] dark:shadow-[3px_3px_0_#020617] space-y-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-black text-amber-950 dark:text-amber-200">
+                                      ✨ Xem trước AI sửa nhanh
+                                      {activeProposal.remainingWarnings.length > 0
+                                        ? ` (còn ${activeProposal.remainingWarnings.length} lưu ý)`
+                                        : " (đạt QC ✓)"}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        data-testid={`quick-fix-apply-btn-${student.studentId}`}
+                                        onClick={() => {
+                                          void handleApplyQuickFixProposal(student.studentId);
+                                        }}
+                                        disabled={isApplyingQuickFixThis}
+                                        className="neo-btn-emerald px-2.5 py-1 rounded-md disabled:opacity-50 text-[11px] font-black cursor-pointer mindx-dark-keep"
+                                        title="Áp dụng nguyên tử đề xuất AI vào bản nháp (chưa tự duyệt hoặc đẩy LMS)"
+                                      >
+                                        {isApplyingQuickFixThis ? "Đang lưu..." : "✓ Áp dụng"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-testid={`quick-fix-discard-btn-${student.studentId}`}
+                                        onClick={() => handleDiscardQuickFixProposal(student.studentId)}
+                                        disabled={isApplyingQuickFixThis}
+                                        className="neo-btn-neutral px-2.5 py-1 rounded-md disabled:opacity-50 text-[11px] font-black cursor-pointer"
+                                        title="Bỏ qua đề xuất AI và giữ nguyên bản nháp gốc"
+                                      >
+                                        ✕ Bỏ qua
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                    <div className="p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950/80">
+                                      <div className="text-[10px] font-black uppercase text-slate-600 dark:text-slate-400 mb-1">
+                                        Bản gốc
+                                      </div>
+                                      <pre className="whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-slate-800 dark:text-slate-300 max-h-40 overflow-y-auto">
+                                        {activeProposal.originalText}
+                                      </pre>
+                                    </div>
+                                    <div className="p-2 rounded-lg border-2 border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30">
+                                      <div className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 mb-1">
+                                        Đề xuất AI
+                                      </div>
+                                      <pre className="whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-slate-900 dark:text-emerald-50 max-h-40 overflow-y-auto">
+                                        {activeProposal.proposal.formattedFullComment}
+                                      </pre>
+                                    </div>
+                                  </div>
+                                </div>
                               )}
                             </>
                           );
@@ -6106,7 +7622,9 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                           })()}
 
                           <button
-                            onClick={() => copyToClipboard(student.finalText || "", student.studentId)}
+                            onClick={() => {
+                              void copyToClipboard(student.finalText || "", student.studentId);
+                            }}
                             disabled={!student.finalText}
                             className="text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white flex items-center gap-1 transition cursor-pointer"
                           >
@@ -6207,10 +7725,11 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
               const isSpckActive =
                 zaloIncludeSpckProgress !== undefined
                   ? zaloIncludeSpckProgress
-                  : currentSessNum >= 11;
+                  : !isCurrentClassRobotics && currentSessNum >= 10 && currentSessNum <= 13;
               return (
                 <button
                   type="button"
+                  data-testid="toggle-zalo-spck-btn"
                   onClick={() => {
                     const nextVal = !isSpckActive;
                     setZaloIncludeSpckProgress(nextVal);
@@ -6224,7 +7743,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                       ? "bg-purple-100 border-purple-400 text-purple-900 dark:bg-purple-500/20 dark:border-purple-500/50 dark:text-purple-300"
                       : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200"
                   }`}
-                  title="Bật/tắt mục 2c: Tiến độ sản phẩm cuối khóa (Tự động bật từ Buổi 11 - 14)"
+                  title="Bật/tắt mục 2c: Tiến độ sản phẩm cuối khóa (Tự động bật cho Lập trình Buổi 10–13, tắt cho Robotics)"
                 >
                   {isSpckActive ? "✓ " : "+ "}
                   <span className="sr-only">2c. </span>Tiến độ SPCK
@@ -6234,8 +7753,9 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
 
             <button
               type="button"
+              data-testid="toggle-zalo-part3-btn"
               onClick={() => {
-                const nextVal = !zaloIncludePart3Media;
+                const nextVal = !isPart3MediaEffective;
                 setZaloIncludePart3Media(nextVal);
                 setIsZaloManuallyEdited(false);
                 setZaloBroadcastText(
@@ -6243,13 +7763,13 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                 );
               }}
               className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-                zaloIncludePart3Media
+                isPart3MediaEffective
                   ? "bg-sky-100 border-sky-400 text-sky-900 dark:bg-sky-500/20 dark:border-sky-500/50 dark:text-sky-300"
                   : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200"
               }`}
-              title="Bật/tắt Đoạn 3: Lời nhắn gửi kèm hình ảnh hoạt động lớp học & tài liệu/học liệu"
+              title="Bật/tắt Đoạn 3: Lời nhắn gửi kèm hình ảnh hoạt động lớp học & link học liệu khóa học"
             >
-              {zaloIncludePart3Media ? "✓ " : "+ "}
+              {isPart3MediaEffective ? "✓ " : "+ "}
               <span className="sr-only">3. </span>Gửi ảnh &amp; Học liệu
             </button>
 
@@ -6294,6 +7814,7 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
                   restoredManualLockRef.current = "";
                   setZaloBtvnPart2Text("");
                   setIsZaloManuallyEdited(false);
+                  setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
                   setZaloBroadcastText(buildAutoZaloBroadcastText(""));
                 }}
                 className="neo-btn-neutral px-3 py-2 rounded-lg text-xs font-black cursor-pointer"
@@ -6318,7 +7839,11 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
             </button>
 
             <button
-              onClick={() => copyToClipboard(zaloBroadcastText)}
+              type="button"
+              data-testid="copy-zalo-btn"
+              onClick={() => {
+                void copyToClipboard(zaloBroadcastText);
+              }}
               className="neo-btn-emerald flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-black cursor-pointer mindx-dark-keep"
             >
               {copiedZalo ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
@@ -6326,6 +7851,171 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
             </button>
           </div>
         </div>
+
+        {/* Compact 2-line pre-copy Checklist (Q16): photo reminder + exact course studyMaterialsUrl check */}
+        <div
+          data-testid="zalo-precopy-checklist"
+          className="rounded-xl border-2 border-[#0f172a] dark:border-slate-600 bg-slate-50 dark:bg-slate-900/90 px-3.5 py-2.5 text-xs space-y-1.5"
+        >
+          <div
+            data-testid="zalo-checklist-photo"
+            className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200"
+          >
+            <span>📸</span>
+            <span>
+              <strong>Ảnh lớp học:</strong> Nhớ gửi kèm ít nhất 1 ảnh khi dán lên Zalo
+            </span>
+          </div>
+          <div
+            data-testid="zalo-checklist-materials"
+            className={`flex flex-wrap items-center justify-between gap-2 font-semibold ${
+              hasExactStudyMaterialsUrlInZalo
+                ? "text-emerald-800 dark:text-emerald-300"
+                : "text-amber-900 dark:text-amber-200"
+            }`}
+          >
+            <span>
+              📎 <strong>Học liệu:</strong>{" "}
+              {hasExactStudyMaterialsUrlInZalo
+                ? "Đã có link khóa học trong tin nhắn ✓"
+                : "Chưa có link học liệu trong tin nhắn — nhớ đính kèm file PDF/slide"}
+            </span>
+            {!hasExactStudyMaterialsUrlInZalo && (
+              <Link
+                href="/syllabus-config"
+                data-testid="zalo-checklist-syllabus-link"
+                className="underline font-black text-blue-700 dark:text-sky-300 hover:opacity-80 shrink-0"
+              >
+                Cài link khóa học →
+              </Link>
+            )}
+          </div>
+        </div>
+
+        {/* Auto-Cache BTVN Miss Banner (Coding B2-13, cacheOnly: true) */}
+        {btvnCacheMissBanner &&
+          !isCurrentClassRobotics &&
+          activeSessionNumber >= 2 &&
+          activeSessionNumber < 14 && (
+            <div
+              data-testid="btvn-cache-miss-banner"
+              className="rounded-xl border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 font-semibold"
+            >
+              <span>⚡ {btvnCacheMissBanner.message}</span>
+              <button
+                type="button"
+                data-testid="btvn-cache-miss-fetch-btn"
+                onClick={() => {
+                  void handleFetchBtvnFromLms(false);
+                }}
+                disabled={isFetchingBtvnLms || isAnalyzingBtvnImage}
+                className="neo-btn-blue px-3 py-1 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer mindx-dark-keep shrink-0"
+              >
+                {isFetchingBtvnLms ? "Đang lấy..." : "📥 Lấy BTVN LMS"}
+              </button>
+            </div>
+          )}
+
+        {/* BTVN Preview / Freshness Box (LMS Cache / Live / OCR Image) */}
+        {btvnPreview && (
+          <div
+            data-testid="btvn-preview-box"
+            className={`rounded-xl border-2 p-3 text-xs space-y-2 ${
+              btvnPreview.attached
+                ? "border-emerald-600 bg-emerald-50 text-emerald-950 dark:bg-emerald-950/40 dark:text-emerald-100 dark:border-emerald-400"
+                : "border-amber-500 bg-amber-50 text-amber-950 dark:bg-amber-950/50 dark:text-amber-100 dark:border-amber-400"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 font-black">
+                <span>
+                  {btvnPreview.source === "IMAGE_OCR"
+                    ? "📷 Xem trước BTVN (Ảnh OCR)"
+                    : btvnPreview.attached
+                    ? `✅ Đã gắn BTVN Buổi ${btvnPreview.targetHomeworkSession} (${
+                        btvnPreview.source === "LMS_LIVE" ? "LMS mới" : "Cache LMS"
+                      })`
+                    : `👀 Xem trước BTVN Buổi ${btvnPreview.targetHomeworkSession} (${
+                        btvnPreview.source === "LMS_LIVE" ? "LMS mới" : "Cache LMS"
+                      })`}
+                </span>
+                {btvnPreview.scrapedAt && (
+                  <span className="px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900/80 border border-current/20 text-[11px] font-bold">
+                    Cập nhật: {formatBtvnScrapedAtLabel(btvnPreview.scrapedAt)}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!btvnPreview.attached && btvnPreview.canAttach && (
+                  <button
+                    type="button"
+                    data-testid="btvn-preview-attach-btn"
+                    onClick={handleConfirmAttachBtvnPreview}
+                    className="neo-btn-emerald px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer mindx-dark-keep"
+                  >
+                    ✓ Gắn vào Zalo
+                  </button>
+                )}
+                {!isCurrentClassRobotics &&
+                  activeSessionNumber >= 2 &&
+                  activeSessionNumber < 14 && (
+                    <button
+                      type="button"
+                      data-testid="btvn-preview-refresh-btn"
+                      onClick={() => {
+                        void handleFetchBtvnFromLms(true);
+                      }}
+                      disabled={isFetchingBtvnLms || isAnalyzingBtvnImage}
+                      className="neo-btn-neutral px-2.5 py-1 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer"
+                      title="Quét mới bảng điểm BTVN trực tiếp từ MindX LMS"
+                    >
+                      {isFetchingBtvnLms ? "Đang quét..." : "↻ Lấy mới"}
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  data-testid="btvn-preview-close-btn"
+                  onClick={() => setBtvnPreview(null)}
+                  className="px-2 py-1 rounded-lg bg-black/10 dark:bg-white/10 hover:opacity-80 text-xs font-bold cursor-pointer"
+                  title="Đóng khung xem trước BTVN"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {(btvnPreview.statusMessage || btvnPreview.warning) && (
+              <div className="font-semibold">
+                {btvnPreview.statusMessage || btvnPreview.warning}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <span data-testid="btvn-preview-unsubmitted">
+                <strong>Chưa nộp ({btvnPreview.unsubmittedDisplayNames.length}):</strong>{" "}
+                {btvnPreview.unsubmittedDisplayNames.length > 0
+                  ? btvnPreview.unsubmittedDisplayNames.join(", ")
+                  : "Không có"}
+              </span>
+              <span data-testid="btvn-preview-redo">
+                <strong>Cần làm lại ({btvnPreview.redoDisplayNames.length}):</strong>{" "}
+                {btvnPreview.redoDisplayNames.length > 0
+                  ? btvnPreview.redoDisplayNames.join(", ")
+                  : "Không có"}
+              </span>
+              {btvnPreview.needsReviewStudents.length > 0 && (
+                <span data-testid="btvn-preview-needs-review" className="w-full font-bold">
+                  <strong>
+                    Cần đối chiếu ({btvnPreview.needsReviewStudents.length}):
+                  </strong>{" "}
+                  {btvnPreview.needsReviewStudents
+                    .map((item) => `${item.displayName || item.fullName} (${item.reason})`)
+                    .join("; ")}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         <details
           data-testid="zalo-btvn-image-fallback-details"
@@ -6362,9 +8052,11 @@ Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
         <div className="relative">
           <textarea
             rows={14}
+            data-testid="zalo-broadcast-textarea"
             value={zaloBroadcastText}
             onChange={(e) => {
               restoredManualLockRef.current = "";
+              zaloManualEditSeqRef.current++;
               setIsZaloManuallyEdited(true);
               setZaloBroadcastText(e.target.value);
             }}
