@@ -76,7 +76,7 @@ export interface ScoreColumnInfo {
 export interface PracticeTaskSubmissionSummary {
   submissionId: string;
   category: string;
-  taskIndex: number;
+  taskIndex?: number;
   status: ScoreCellStatus;
   score: number | null;
   attachments: string[];
@@ -107,6 +107,7 @@ export interface StudentScoreCell {
   observationKind?: ScoreCellObservationKind;
   expectedPracticeTaskCount?: number;
   hasQuizTask?: boolean;
+  needsReviewReason?: string;
   rawText: string;
 }
 
@@ -171,6 +172,32 @@ export interface ExtractReportCardSnapshotParams {
 export function isLmsSubmittedStatus(rawStatus: unknown): boolean {
   const st = String(rawStatus || "").trim().toUpperCase();
   return st === "SUBMITTED" || st === "RE_SUBMITTED" || st === "RESUBMITTED";
+}
+
+function isExplicitLmsNotSubmittedStatus(rawStatus: unknown): boolean {
+  const st = String(rawStatus || "").trim().toUpperCase();
+  return (
+    st === "NOT_SUBMITTED" ||
+    st === "UNSUBMITTED" ||
+    st === "NO_SUBMISSION" ||
+    st === "ASSIGNED" ||
+    st === "NEW"
+  );
+}
+
+function getPracticeSubmissionDistinctKey(sub: any, fallbackIdx: number): string {
+  const rawCat = String(sub?.category || "").trim().toUpperCase();
+  if (rawCat && /(\d+)$/.test(rawCat)) {
+    return rawCat;
+  }
+  if (rawCat && rawCat !== "PRACTICE") {
+    return rawCat;
+  }
+  const subId = String(sub?.id || "").trim();
+  if (subId) {
+    return `ID:${subId}`;
+  }
+  return `ANON_${fallbackIdx}`;
 }
 
 function safeRound2Val(val: number): number {
@@ -332,6 +359,7 @@ function isPracticeSubmissionItem(sub: any): boolean {
     cat === "PRACTICE_TASK1" ||
     cat === "PRACTICE_TASK2" ||
     cat.startsWith("PRACTICE") ||
+    cat.startsWith("TASK") ||
     tp === "UPLOAD_FILE" ||
     tp === "SCRATCH" ||
     subTp === "PRACTICE"
@@ -1215,6 +1243,7 @@ export class ScoreScraper {
     classCode: string;
     lmsClassId?: string;
     submissionGqlData: any;
+    classByIdGqlData?: any;
   }): Promise<ClassScoreMatrixResult> {
     return this.processAndPersistScrapedGqlData({
       jobId: `quick_matrix_${params.classCode}_${Date.now()}`,
@@ -1222,7 +1251,7 @@ export class ScoreScraper {
       classCode: params.classCode,
       isRobotics: false,
       lmsClassId: params.lmsClassId,
-      classByIdGqlData: null,
+      classByIdGqlData: params.classByIdGqlData ?? null,
       submissionGqlData: params.submissionGqlData,
       isDrawerDomVerified: false,
       skipPersistence: true,
@@ -1601,8 +1630,60 @@ export class ScoreScraper {
           gqlNameCounts.set(norm, (gqlNameCounts.get(norm) || 0) + 1);
         }
 
+        // B2 (v3.9.44): Build active student UID set (prioritizing live CRM activeInClass over stale local DB)
+        // so inactive-only submissions never fabricate active-class practice assignment.
+        const activeStudentUidSet = new Set<string>();
+        for (const gqlSt of gqlStudents) {
+          const cId = String(gqlSt.id || "").trim();
+          const sUid = String(gqlSt.studentUid || gqlSt.id || "").trim();
+          const disp = String(gqlSt.displayName || "").trim();
+          const normDisp = normalizeName(disp);
+          const crmInfo =
+            (cId ? crmStudentById.get(cId) : undefined) ||
+            (sUid ? crmStudentById.get(sUid) : undefined);
+          let matchedLocal =
+            (sUid ? studentByIdMap.get(sUid) : undefined) ||
+            (cId ? studentByIdMap.get(cId) : undefined);
+          if (!matchedLocal && crmInfo) {
+            const normCrm = normalizeName(crmInfo.fullName);
+            if (existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1) {
+              matchedLocal = studentByNameMap.get(normCrm);
+            }
+          }
+          if (
+            !matchedLocal &&
+            !crmInfo &&
+            gqlNameCounts.get(normDisp) === 1 &&
+            existingNameCounts.get(normDisp) === 1
+          ) {
+            matchedLocal = studentByNameMap.get(normDisp);
+          }
+          const matchedNorm = matchedLocal ? normalizeName(matchedLocal.fullName) : "";
+          const resolvedCrm =
+            crmInfo ||
+            (matchedLocal?.lmsStudentId ? crmStudentById.get(matchedLocal.lmsStudentId) : undefined) ||
+            (matchedLocal?.studentId ? crmStudentById.get(matchedLocal.studentId) : undefined) ||
+            (matchedNorm &&
+            existingNameCounts.get(matchedNorm) === 1 &&
+            crmNameCounts.get(matchedNorm) === 1
+              ? crmStudentByNormName.get(matchedNorm)
+              : undefined);
+          const isStActive = resolvedCrm
+            ? resolvedCrm.activeInClass
+            : matchedLocal
+            ? matchedLocal.isActive !== 0
+            : true;
+          if (isStActive) {
+            if (sUid) activeStudentUidSet.add(sUid);
+            if (cId) activeStudentUidSet.add(cId);
+          }
+        }
+
         const colExpectedPracticeTasks = new Map<string, number>();
+        const colExpectedActivePracticeTasks = new Map<string, number>();
+        const colHasActivePracticeSubmission = new Map<string, boolean>();
         const colHasQuizTask = new Map<string, boolean>();
+        const colHasActiveQuizTask = new Map<string, boolean>();
         const colHasAnySubmission = new Map<string, boolean>();
         for (const col of columns) {
           const colSubs = allSubmissions.filter(
@@ -1616,25 +1697,74 @@ export class ScoreScraper {
               sub?.submissionType === "QUIZ"
           );
           colHasQuizTask.set(col.columnId, hasQuiz);
+          const hasActiveQuiz = colSubs.some((sub) => {
+            const isQ =
+              sub?.category === "QUIZ" ||
+              sub?.type === "QUIZ" ||
+              sub?.submissionType === "QUIZ";
+            if (!isQ) return false;
+            const suid = String(sub?.studentUid || "").trim();
+            return Boolean(suid && activeStudentUidSet.has(suid));
+          });
+          colHasActiveQuizTask.set(col.columnId, hasActiveQuiz);
 
-          const practiceCountByStudent = new Map<string, number>();
+          const practiceKeysByStudent = new Map<string, Set<string>>();
+          const activePracticeKeysByStudent = new Map<string, Set<string>>();
           const distinctPracticeCategories = new Set<string>();
-          for (const sub of colSubs) {
+          const distinctActivePracticeCategories = new Set<string>();
+          let hasActivePractice = false;
+
+          for (let subIdx = 0; subIdx < colSubs.length; subIdx++) {
+            const sub = colSubs[subIdx];
             if (!isPracticeSubmissionItem(sub)) continue;
             const suid = String(sub?.studentUid || "").trim();
+            const distinctKey = getPracticeSubmissionDistinctKey(sub, subIdx);
+            const rawCat = String(sub?.category || "").trim().toUpperCase();
             if (suid) {
-              practiceCountByStudent.set(suid, (practiceCountByStudent.get(suid) || 0) + 1);
+              let stuKeys = practiceKeysByStudent.get(suid);
+              if (!stuKeys) {
+                stuKeys = new Set<string>();
+                practiceKeysByStudent.set(suid, stuKeys);
+              }
+              stuKeys.add(distinctKey);
             }
-            const cat = String(sub?.category || "").trim().toUpperCase();
-            if (cat) distinctPracticeCategories.add(cat);
+            if (rawCat) distinctPracticeCategories.add(rawCat);
+
+            if (suid && activeStudentUidSet.has(suid)) {
+              hasActivePractice = true;
+              let activeStuKeys = activePracticeKeysByStudent.get(suid);
+              if (!activeStuKeys) {
+                activeStuKeys = new Set<string>();
+                activePracticeKeysByStudent.set(suid, activeStuKeys);
+              }
+              activeStuKeys.add(distinctKey);
+              if (rawCat) distinctActivePracticeCategories.add(rawCat);
+            }
           }
+
+          colHasActivePracticeSubmission.set(col.columnId, hasActivePractice);
+
           let maxPracticeForStudent = 0;
-          for (const cnt of practiceCountByStudent.values()) {
-            if (cnt > maxPracticeForStudent) maxPracticeForStudent = cnt;
+          for (const keySet of practiceKeysByStudent.values()) {
+            if (keySet.size > maxPracticeForStudent) maxPracticeForStudent = keySet.size;
           }
           const expectedCount = Math.max(maxPracticeForStudent, distinctPracticeCategories.size);
           if (expectedCount > 0) {
             colExpectedPracticeTasks.set(col.columnId, expectedCount);
+          }
+
+          let maxActivePracticeForStudent = 0;
+          for (const keySet of activePracticeKeysByStudent.values()) {
+            if (keySet.size > maxActivePracticeForStudent) {
+              maxActivePracticeForStudent = keySet.size;
+            }
+          }
+          const expectedActiveCount = Math.max(
+            maxActivePracticeForStudent,
+            distinctActivePracticeCategories.size
+          );
+          if (expectedActiveCount > 0) {
+            colExpectedActivePracticeTasks.set(col.columnId, expectedActiveCount);
           }
         }
 
@@ -1645,7 +1775,9 @@ export class ScoreScraper {
           const crmId = String(gqlSt.id || "").trim();
           const studentUid = String(gqlSt.studentUid || gqlSt.id || "").trim();
           const normName = normalizeName(displayName);
-          const crmStudent = crmId ? crmStudentById.get(crmId) : undefined;
+          const crmStudent =
+            (crmId ? crmStudentById.get(crmId) : undefined) ||
+            (studentUid ? crmStudentById.get(studentUid) : undefined);
           const normCrmName = crmStudent ? normalizeName(crmStudent.fullName) : "";
 
           // 1. Prefer exact local ID match
@@ -1724,10 +1856,26 @@ export class ScoreScraper {
           }
           usedStudentIds.add(studentId);
 
-          const isActive = matchedStudent
+          // B1 (v3.9.44): Live CRM activeInClass from GetClassById is source of truth (L12)
+          // over stale local DB `matchedStudent.isActive`!
+          const matchedNormName = matchedStudent ? normalizeName(matchedStudent.fullName) : "";
+          const resolvedCrmStudent =
+            crmStudent ||
+            (matchedStudent?.lmsStudentId
+              ? crmStudentById.get(matchedStudent.lmsStudentId)
+              : undefined) ||
+            (matchedStudent?.studentId
+              ? crmStudentById.get(matchedStudent.studentId)
+              : undefined) ||
+            (matchedNormName &&
+            existingNameCounts.get(matchedNormName) === 1 &&
+            crmNameCounts.get(matchedNormName) === 1
+              ? crmStudentByNormName.get(matchedNormName)
+              : undefined);
+          const isActive = resolvedCrmStudent
+            ? resolvedCrmStudent.activeInClass
+            : matchedStudent
             ? Boolean(matchedStudent.isActive)
-            : crmStudent
-            ? crmStudent.activeInClass
             : true;
 
           const cells: Record<string, StudentScoreCell> = {};
@@ -1791,7 +1939,12 @@ export class ScoreScraper {
             let rawText = "Chưa nộp";
 
             if (practiceSubs.length > 0) {
-              const totalTasks = practiceSubs.length;
+              const distinctTaskKeys = new Set<string>();
+              const markedTaskKeys = new Set<string>();
+              for (let pIdx = 0; pIdx < practiceSubs.length; pIdx++) {
+                distinctTaskKeys.add(getPracticeSubmissionDistinctKey(practiceSubs[pIdx], pIdx));
+              }
+              const totalTasks = distinctTaskKeys.size || practiceSubs.length;
               const markedPracticeSubs: any[] = [];
               let hasRedo = false;
               let hasSubmittedUngraded = false;
@@ -1814,6 +1967,7 @@ export class ScoreScraper {
                     );
                   }
                   markedPracticeSubs.push(pSub);
+                  markedTaskKeys.add(getPracticeSubmissionDistinctKey(pSub, pIdx));
                   const pCat = String(pSub.category || "").toUpperCase();
                   if (pCat === "PRACTICE_TASK2" || (pIdx === 1 && practiceTask2Score === undefined)) {
                     practiceTask2Score = pSub.score;
@@ -1837,7 +1991,7 @@ export class ScoreScraper {
                   0
                 );
                 score = safeRound2Val(sumMarked / markedPracticeSubs.length);
-                gradedCountText = `${markedPracticeSubs.length}/${totalTasks}`;
+                gradedCountText = `${Math.min(markedTaskKeys.size, totalTasks)}/${totalTasks}`;
                 rawText = `Đã chấm (${score}/100)`;
               } else if (hasRedo) {
                 status = "REDO_REQUESTED";
@@ -1861,8 +2015,14 @@ export class ScoreScraper {
             const mergedAttachments: string[] = [];
             const mergedNotes: string[] = [];
             const practiceTasks: PracticeTaskSubmissionSummary[] = [];
+            const distinctStudentPracticeKeys = new Set<string>();
+            let hasExplicitNotSubmittedTask = false;
+            let hasInProgressUnverifiedTask = false;
+            let hasUnknownOrConflictingTaskStatus = false;
+
             for (let pIdx = 0; pIdx < practiceSubs.length; pIdx++) {
               const pSub = practiceSubs[pIdx];
+              distinctStudentPracticeKeys.add(getPracticeSubmissionDistinctKey(pSub, pIdx));
               const taskAttachments: string[] = [];
               if (Array.isArray(pSub?.content?.attachments)) {
                 for (const att of pSub.content.attachments) {
@@ -1879,13 +2039,15 @@ export class ScoreScraper {
                 mergedNotes.push(taskNote);
               }
               if (pSub && typeof pSub === "object") {
-                const pStatus = String(pSub.status || "").toUpperCase();
+                const pStatus = String(pSub.status || "").trim().toUpperCase();
                 const isTaskSubmitted =
                   (pSub.submittedCount ?? 0) > 0 ||
-                  Boolean(pSub.submittedAt) ||
+                  Boolean(String(pSub.submittedAt || "").trim()) ||
                   taskAttachments.length > 0;
                 let taskStatus: ScoreCellStatus = "NOT_SUBMITTED";
                 let taskScore: number | null = null;
+                let effectiveRawLmsStatus = pStatus;
+
                 if (pStatus === "MARKED") {
                   taskStatus = "GRADED";
                   taskScore = typeof pSub.score === "number" ? pSub.score : null;
@@ -1897,10 +2059,30 @@ export class ScoreScraper {
                   (pStatus === "IN_PROGRESS" && isTaskSubmitted)
                 ) {
                   taskStatus = "SUBMITTED_UNGRADED";
+                } else if (pStatus === "IN_PROGRESS") {
+                  hasInProgressUnverifiedTask = true;
+                } else if (isExplicitLmsNotSubmittedStatus(pStatus)) {
+                  if (isTaskSubmitted) {
+                    hasUnknownOrConflictingTaskStatus = true;
+                  } else {
+                    hasExplicitNotSubmittedTask = true;
+                  }
+                } else {
+                  // B2 (v3.9.44): Missing (`""` / null) or unrecognized LMS status (e.g. `"PENDING"`)
+                  // MUST NOT be treated as explicit NOT_SUBMITTED!
+                  effectiveRawLmsStatus = pStatus || "MISSING_STATUS";
+                  hasUnknownOrConflictingTaskStatus = true;
                 }
-                const catStr = String(pSub.category || "").trim().toUpperCase() || `PRACTICE_TASK${pIdx + 1}`;
-                const catNumMatch = catStr.match(/(\d+)$/);
-                const taskIndex = catNumMatch ? parseInt(catNumMatch[1], 10) : pIdx + 1;
+
+                // B4 (v3.9.44): Only assign positive taskIndex when category explicitly carries a number;
+                // never fabricate `PRACTICE_TASK1` / `taskIndex: 1` for unnumbered or null categories.
+                const rawCat = String(pSub.category || "").trim().toUpperCase();
+                const catNumMatch = rawCat ? rawCat.match(/(\d+)$/) : null;
+                const parsedTaskIndex = catNumMatch ? parseInt(catNumMatch[1], 10) : NaN;
+                const taskIndex =
+                  Number.isInteger(parsedTaskIndex) && parsedTaskIndex > 0
+                    ? parsedTaskIndex
+                    : undefined;
                 const rawSubmittedCount =
                   typeof pSub.submittedCount === "number" &&
                   Number.isInteger(pSub.submittedCount) &&
@@ -1909,15 +2091,15 @@ export class ScoreScraper {
                     : null;
                 practiceTasks.push({
                   submissionId: pSub.id ? String(pSub.id) : `${col.columnId}_task_${pIdx + 1}`,
-                  category: catStr,
-                  taskIndex,
+                  category: rawCat || "",
+                  ...(taskIndex !== undefined ? { taskIndex } : {}),
                   status: taskStatus,
                   score: taskScore,
                   attachments: taskAttachments,
                   teacherNote: taskNote,
                   submittedAt: String(pSub.submittedAt || ""),
                   ...(rawSubmittedCount !== null ? { submittedCount: rawSubmittedCount } : {}),
-                  ...(pStatus ? { rawLmsStatus: pStatus } : {}),
+                  ...(effectiveRawLmsStatus ? { rawLmsStatus: effectiveRawLmsStatus } : {}),
                 });
               }
             }
@@ -1928,30 +2110,61 @@ export class ScoreScraper {
               practiceSub.submittedCount >= 0
                 ? practiceSub.submittedCount
                 : null;
-            const primaryRawLmsStatus = practiceSub?.status
-              ? String(practiceSub.status).trim().toUpperCase()
+            const primaryRawLmsStatus = practiceSub
+              ? String(practiceSub.status || "").trim().toUpperCase() ||
+                (hasUnknownOrConflictingTaskStatus ? "MISSING_STATUS" : "")
               : "";
-            const colExpectedPracticeCount = colExpectedPracticeTasks.get(col.columnId) || 0;
-            const expectedPracticeTaskCount = Math.max(
-              practiceSubs.length,
-              colExpectedPracticeCount
-            );
-            const hasQuizTask = Boolean(quizSub) || Boolean(colHasQuizTask.get(col.columnId));
             const studentLessonIds = Array.isArray(gqlSt?.lessonIds)
               ? gqlSt.lessonIds.map((idVal: unknown) => String(idVal || "").trim())
               : [];
-            const isExplicitlyAssignedInApi =
-              colExpectedPracticeCount > 0 &&
-              (Boolean(colHasAnySubmission.get(col.columnId)) ||
-                studentLessonIds.includes(col.columnId));
-            const observationKind: ScoreCellObservationKind =
-              practiceSubs.length > 0
-                ? status === "NOT_SUBMITTED"
-                  ? "EXPLICIT_NOT_SUBMITTED"
-                  : "EXPLICIT_STATUS"
-                : isExplicitlyAssignedInApi
+            const colExpectedPracticeCount = isActive
+              ? colExpectedActivePracticeTasks.get(col.columnId) ||
+                (studentLessonIds.includes(col.columnId)
+                  ? colExpectedPracticeTasks.get(col.columnId) || 0
+                  : 0)
+              : colExpectedPracticeTasks.get(col.columnId) || 0;
+            const expectedPracticeTaskCount = Math.max(
+              distinctStudentPracticeKeys.size,
+              colExpectedPracticeCount
+            );
+            const hasQuizTask =
+              Boolean(quizSub) ||
+              Boolean(
+                isActive
+                  ? colHasActiveQuizTask.get(col.columnId)
+                  : colHasQuizTask.get(col.columnId)
+              );
+            const isExplicitlyAssignedInApi = isActive
+              ? colExpectedPracticeCount > 0 &&
+                (Boolean(colHasActivePracticeSubmission.get(col.columnId)) ||
+                  studentLessonIds.includes(col.columnId))
+              : colExpectedPracticeCount > 0 &&
+                (Boolean(colHasAnySubmission.get(col.columnId)) ||
+                  studentLessonIds.includes(col.columnId));
+
+            let observationKind: ScoreCellObservationKind;
+            let cellNeedsReviewReason: string | undefined;
+            if (practiceSubs.length > 0) {
+              if (hasUnknownOrConflictingTaskStatus) {
+                observationKind = "UNRECOGNIZED_TEXT";
+                cellNeedsReviewReason = "UNKNOWN_OR_CONFLICTING_SUBMISSION_STATUS";
+              } else if (status === "NOT_SUBMITTED") {
+                if (hasInProgressUnverifiedTask && !hasExplicitNotSubmittedTask) {
+                  observationKind = "EXPLICIT_STATUS";
+                } else if (hasExplicitNotSubmittedTask) {
+                  observationKind = "EXPLICIT_NOT_SUBMITTED";
+                } else {
+                  observationKind = "UNRECOGNIZED_TEXT";
+                  cellNeedsReviewReason = "UNKNOWN_OR_CONFLICTING_SUBMISSION_STATUS";
+                }
+              } else {
+                observationKind = "EXPLICIT_STATUS";
+              }
+            } else {
+              observationKind = isExplicitlyAssignedInApi
                 ? "EXPLICIT_NOT_SUBMITTED"
                 : "EMPTY_CELL";
+            }
 
             const cell: StudentScoreCell = {
               columnId: col.columnId,
@@ -1974,6 +2187,7 @@ export class ScoreScraper {
               observationKind,
               ...(expectedPracticeTaskCount > 0 ? { expectedPracticeTaskCount } : {}),
               hasQuizTask,
+              ...(cellNeedsReviewReason ? { needsReviewReason: cellNeedsReviewReason } : {}),
               rawText,
             };
 
@@ -2837,10 +3051,10 @@ export class ScoreScraper {
           studentUid ||
           crmId ||
           (normSlug ? `STU_${cleanClassId}_${normSlug.toUpperCase()}` : `STU_${cleanClassId}_${idx + 1}`);
-        const isActive = matchedExisting
-          ? Boolean(matchedExisting.isActive)
-          : crmInfo
+        const isActive = crmInfo
           ? crmInfo.activeInClass
+          : matchedExisting
+          ? Boolean(matchedExisting.isActive)
           : true;
 
         registerCandidate({
@@ -2893,7 +3107,7 @@ export class ScoreScraper {
             matchedExisting && !seenStudentIds.has(matchedExisting.studentId)
               ? matchedExisting.studentId
               : crmInfo.id;
-          const isActive = matchedExisting ? Boolean(matchedExisting.isActive) : crmInfo.activeInClass;
+          const isActive = crmInfo.activeInClass;
           registerCandidate({
             studentId,
             studentUid: studentId,
@@ -2915,7 +3129,7 @@ export class ScoreScraper {
           studentUid: st.studentId,
           crmStudentId: crmInfo?.id,
           fullName: st.fullName.trim(),
-          isActive: Boolean(st.isActive),
+          isActive: crmInfo ? crmInfo.activeInClass : Boolean(st.isActive),
         });
       }
     } else if (crmById.size > 0) {
@@ -2943,7 +3157,7 @@ export class ScoreScraper {
           matchedExisting && !seenStudentIds.has(matchedExisting.studentId)
             ? matchedExisting.studentId
             : crmInfo.id;
-        const isActive = matchedExisting ? Boolean(matchedExisting.isActive) : crmInfo.activeInClass;
+        const isActive = crmInfo.activeInClass;
         registerCandidate({
           studentId,
           studentUid: studentId,

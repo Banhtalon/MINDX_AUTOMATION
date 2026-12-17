@@ -1158,13 +1158,16 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     }
   }
 
-  // Determine column-level Quiz presence and expected practice tasks/indices across valid matched rows
+  // Determine column-level Quiz presence and expected practice tasks/indices across valid active rows
   let classHasQuizForColumn = false;
   let classExpectedPracticeTasks = 0;
   const classObservedPracticeTaskIndices = new Set<number>();
+  let classHasAnyUnnumberedPracticeTask = false;
   for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
     if (quarantinedRowIndices.has(rIdx)) continue;
-    const cell = allRows[rIdx]?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+    const row = allRows[rIdx];
+    if (row?.isActive === false) continue;
+    const cell = row?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
     if (!cell) continue;
     if (
       cell.hasQuizTask === true ||
@@ -1173,15 +1176,21 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
       classHasQuizForColumn = true;
     }
     const tasks = Array.isArray(cell.practiceTasks) ? cell.practiceTasks : [];
+    const rowDistinctTaskKeys = new Set<string>();
     for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
-      const idxVal = extractPracticeTaskIndex(tasks[tIdx], tIdx + 1);
+      const idxVal = extractPracticeTaskIndex(tasks[tIdx]);
       if (idxVal !== null) {
         classObservedPracticeTaskIndices.add(idxVal);
+        rowDistinctTaskKeys.add(`IDX:${idxVal}`);
+      } else {
+        classHasAnyUnnumberedPracticeTask = true;
+        const subId = tasks[tIdx]?.submissionId ? String(tasks[tIdx].submissionId).trim() : "";
+        rowDistinctTaskKeys.add(subId ? `SUB:${subId}` : `UNNUM:${tIdx}`);
       }
     }
     const exp = Math.max(
       typeof cell.expectedPracticeTaskCount === "number" ? cell.expectedPracticeTaskCount : 0,
-      tasks.length,
+      rowDistinctTaskKeys.size,
       classObservedPracticeTaskIndices.size
     );
     if (exp > classExpectedPracticeTasks) {
@@ -1190,7 +1199,11 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
   }
 
   const classExpectedPracticeTaskIndicesSet = new Set<number>(classObservedPracticeTaskIndices);
-  if (classExpectedPracticeTaskIndicesSet.size < classExpectedPracticeTasks) {
+  if (
+    !classHasAnyUnnumberedPracticeTask &&
+    (classObservedPracticeTaskIndices.size > 0 || classExpectedPracticeTasks >= 2) &&
+    classExpectedPracticeTaskIndicesSet.size < classExpectedPracticeTasks
+  ) {
     for (let k = 1; k <= classExpectedPracticeTasks; k++) {
       if (classExpectedPracticeTaskIndicesSet.size >= classExpectedPracticeTasks) break;
       classExpectedPracticeTaskIndicesSet.add(k);
@@ -1366,8 +1379,71 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
         }
       }
     } else {
-      pushNeedsReview(evalRes.reason, cell?.rawText, evalRes.needsReviewTaskIndices);
+      // B5 (v3.9.44): On mixed NEEDS_REVIEW cells (e.g. Task 1 = explicit NOT_SUBMITTED + Task 2 = IN_PROGRESS),
+      // ALWAYS push to needsReviewStudents (keeping status="NEEDS_REVIEW" & needsTeacherConfirm=true),
+      // AND also surface any confirmed numbered unsubmitted/redo task(s) in teacher preview lists (never uncertain tasks!).
+      if (nameMeta.hasDuplicateFullName) {
+        const combinedTasks = Array.from(
+          new Set([
+            ...(evalRes.redoTaskIndices || []),
+            ...(evalRes.unsubmittedTaskIndices || []),
+            ...(evalRes.needsReviewTaskIndices || []),
+          ])
+        ).sort((a, b) => a - b);
+        pushNeedsReview(
+          (evalRes.redoTaskIndices && evalRes.redoTaskIndices.length > 0) ||
+            (evalRes.unsubmittedTaskIndices && evalRes.unsubmittedTaskIndices.length > 0)
+            ? "DUPLICATE_FULL_NAME_IN_CLASS"
+            : evalRes.reason,
+          cell?.rawText,
+          combinedTasks
+        );
+      } else {
+        if (evalRes.redoTaskIndices && evalRes.redoTaskIndices.length > 0) {
+          redoStudentIds.push(stu.studentId);
+          redoRawNames.push(stu.fullName);
+          redoDisplayNames.push(
+            formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.redoTaskIndices)
+          );
+        }
+        if (evalRes.unsubmittedTaskIndices && evalRes.unsubmittedTaskIndices.length > 0) {
+          unsubmittedStudentIds.push(stu.studentId);
+          unsubmittedRawNames.push(stu.fullName);
+          unsubmittedDisplayNames.push(
+            formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.unsubmittedTaskIndices)
+          );
+        }
+        pushNeedsReview(evalRes.reason, cell?.rawText, evalRes.needsReviewTaskIndices);
+      }
     }
+  }
+
+  // B1 (v3.9.44): Bidirectional DB <-> LMS roster check.
+  // Any non-quarantined active LMS row that did NOT match any student in local `roster`
+  // (e.g. newly added active student on LMS not yet synced to SQLite) MUST trigger NEEDS_REVIEW
+  // so "Cả lớp đã nộp đầy đủ" is strictly BLOCKED until teacher syncs/reconciles!
+  const extraActiveSeenKeys = new Set<string>();
+  for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
+    if (quarantinedRowIndices.has(rIdx)) continue;
+    const row = allRows[rIdx];
+    if (!row || row.isActive === false) continue;
+    const matchedStuSet = rowToStudentIds.get(rIdx);
+    if (matchedStuSet && matchedStuSet.size > 0) continue;
+
+    const extraSid = String(row.studentId || row.studentUid || `LMS_EXTRA_ROW_${rIdx + 1}`).trim();
+    const extraFullName = String(row.fullName || extraSid).trim();
+    const dedupeKey = `${extraSid}||${normalizeVietnameseExact(extraFullName)}`;
+    if (extraActiveSeenKeys.has(dedupeKey)) continue;
+    extraActiveSeenKeys.add(dedupeKey);
+
+    const extraCell = row.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+    needsReviewStudents.push({
+      studentId: extraSid,
+      fullName: extraFullName,
+      displayName: formatShortZaloName(extraFullName) || extraFullName,
+      reason: "EXTRA_ACTIVE_STUDENT_ON_LMS",
+      ...(extraCell?.rawText !== undefined ? { rawText: extraCell.rawText } : {}),
+    });
   }
 
   const needsTeacherConfirm =
@@ -1442,6 +1518,7 @@ export interface ParsedBtvnImageOcrResult {
   unsubmittedShortNames: string[];
   redoRawNames: string[];
   redoShortNames: string[];
+  needsReviewStudents?: BtvnNeedsReviewStudent[];
   totalStudentsInImage: number;
   hasTruncationOrCutOff: boolean;
   part2Text: string;
@@ -1449,11 +1526,15 @@ export interface ParsedBtvnImageOcrResult {
 }
 
 /**
- * Strictly validates Gemini Vision OCR JSON output for BTVN screenshots (`I01-I03`, `Q23`).
+ * Strictly validates Gemini Vision OCR JSON output for BTVN screenshots (`I01-I03`, `Q23`, v3.9.44 OCR roster guard).
  * - Always returns `previewOnly: true`, `verifiedFullClass: false`, `canClaimAllSubmitted: false`.
  * - NEVER outputs "100% hoàn thành" when JSON is empty `{}`, `totalStudentsInImage <= 0`,
  *   truncated, or coverage is unverified (AI-counted rows can never confirm full class roster!).
  * - Separates `redoRawNames` from `unsubmittedRawNames`.
+ * - When `classRosterFullNames` is provided, strictly validates every OCR name against the class roster:
+ *   duplicate full names (`DUPLICATE_FULL_NAME_IN_CLASS`), ambiguous short names (`AMBIGUOUS_SHORT_NAME_IN_CLASS`),
+ *   and off-roster names (`NOT_ON_CLASS_ROSTER`) are moved to `needsReviewStudents` and excluded from
+ *   `unsubmittedShortNames`, `redoShortNames`, and `part2Text`.
  */
 export function parseBtvnImageOcrResponse(
   rawText: string,
@@ -1483,6 +1564,7 @@ export function parseBtvnImageOcrResponse(
       unsubmittedShortNames: [],
       redoRawNames: [],
       redoShortNames: [],
+      needsReviewStudents: [],
       totalStudentsInImage: 0,
       hasTruncationOrCutOff: true,
       part2Text: "",
@@ -1503,6 +1585,7 @@ export function parseBtvnImageOcrResponse(
       unsubmittedShortNames: [],
       redoRawNames: [],
       redoShortNames: [],
+      needsReviewStudents: [],
       totalStudentsInImage: 0,
       hasTruncationOrCutOff: true,
       part2Text: "",
@@ -1530,6 +1613,7 @@ export function parseBtvnImageOcrResponse(
       unsubmittedShortNames: [],
       redoRawNames: [],
       redoShortNames: [],
+      needsReviewStudents: [],
       totalStudentsInImage: 0,
       hasTruncationOrCutOff: true,
       part2Text: "",
@@ -1552,22 +1636,128 @@ export function parseBtvnImageOcrResponse(
   const hasTruncationOrCutOff =
     parsed.hasTruncationOrCutOff === true || parsed.isTableComplete === false;
 
-  const rosterPool =
-    Array.isArray(options?.classRosterFullNames) && options!.classRosterFullNames!.length > 0
-      ? options!.classRosterFullNames!
-      : [...unsubmittedRawNames, ...redoRawNames];
+  const providedRoster = Array.isArray(options?.classRosterFullNames)
+    ? options!.classRosterFullNames!
+        .map((n) => String(n ?? "").normalize("NFC").trim())
+        .filter(Boolean)
+    : [];
+  const hasClassRoster = providedRoster.length > 0;
 
-  const disambiguated = disambiguateZaloNames(rosterPool);
-  const displayByExact = new Map<string, string>();
-  for (const d of disambiguated) {
-    const k = normalizeVietnameseExact(d.fullName);
-    if (k && !displayByExact.has(k)) displayByExact.set(k, d.displayName);
+  const needsReviewStudents: BtvnNeedsReviewStudent[] = [];
+  let unsubmittedShortNames: string[] = [];
+  let redoShortNames: string[] = [];
+
+  if (hasClassRoster) {
+    const disambiguatedRoster = disambiguateZaloNames(providedRoster);
+    const rosterByExactFull = new Map<
+      string,
+      Array<{ fullName: string; displayName: string; hasDuplicateFullName: boolean }>
+    >();
+    const rosterByExactShort = new Map<
+      string,
+      Array<{ fullName: string; displayName: string; hasDuplicateFullName: boolean }>
+    >();
+
+    for (const d of disambiguatedRoster) {
+      const fullKey = normalizeVietnameseExact(d.fullName);
+      if (fullKey) {
+        const list = rosterByExactFull.get(fullKey) || [];
+        list.push(d);
+        rosterByExactFull.set(fullKey, list);
+      }
+      const shortKey = normalizeVietnameseExact(d.shortName);
+      if (shortKey) {
+        const list = rosterByExactShort.get(shortKey) || [];
+        list.push(d);
+        rosterByExactShort.set(shortKey, list);
+      }
+    }
+
+    const reviewSeen = new Set<string>();
+    const resolveOcrListAgainstRoster = (names: string[], prefix: "UNSUBMITTED" | "REDO"): string[] => {
+      const accepted: string[] = [];
+      for (let idx = 0; idx < names.length; idx++) {
+        const rawName = names[idx];
+        const ocrKey = normalizeVietnameseExact(rawName);
+        if (!ocrKey) continue;
+
+        const exactFullMatches = rosterByExactFull.get(ocrKey) || [];
+        if (exactFullMatches.length === 1 && !exactFullMatches[0].hasDuplicateFullName) {
+          if (!accepted.includes(exactFullMatches[0].displayName)) {
+            accepted.push(exactFullMatches[0].displayName);
+          }
+          continue;
+        }
+        if (exactFullMatches.length > 0) {
+          const dedupe = `${ocrKey}||DUPLICATE_FULL_NAME_IN_CLASS`;
+          if (!reviewSeen.has(dedupe)) {
+            reviewSeen.add(dedupe);
+            needsReviewStudents.push({
+              studentId: `OCR_${prefix}_${idx + 1}`,
+              fullName: rawName,
+              displayName: rawName,
+              reason: "DUPLICATE_FULL_NAME_IN_CLASS",
+              rawText: rawName,
+            });
+          }
+          continue;
+        }
+
+        const exactShortMatches = rosterByExactShort.get(ocrKey) || [];
+        if (exactShortMatches.length === 1 && !exactShortMatches[0].hasDuplicateFullName) {
+          if (!accepted.includes(exactShortMatches[0].displayName)) {
+            accepted.push(exactShortMatches[0].displayName);
+          }
+          continue;
+        }
+        if (exactShortMatches.length > 1) {
+          const allDupFull = exactShortMatches.every((m) => m.hasDuplicateFullName);
+          const reason = allDupFull ? "DUPLICATE_FULL_NAME_IN_CLASS" : "AMBIGUOUS_SHORT_NAME_IN_CLASS";
+          const dedupe = `${ocrKey}||${reason}`;
+          if (!reviewSeen.has(dedupe)) {
+            reviewSeen.add(dedupe);
+            needsReviewStudents.push({
+              studentId: `OCR_${prefix}_${idx + 1}`,
+              fullName: rawName,
+              displayName: formatShortZaloName(rawName) || rawName,
+              reason,
+              rawText: rawName,
+            });
+          }
+          continue;
+        }
+
+        const dedupe = `${ocrKey}||NOT_ON_CLASS_ROSTER`;
+        if (!reviewSeen.has(dedupe)) {
+          reviewSeen.add(dedupe);
+          needsReviewStudents.push({
+            studentId: `OCR_${prefix}_${idx + 1}`,
+            fullName: rawName,
+            displayName: formatShortZaloName(rawName) || rawName,
+            reason: "NOT_ON_CLASS_ROSTER",
+            rawText: rawName,
+          });
+        }
+      }
+      return accepted;
+    };
+
+    unsubmittedShortNames = resolveOcrListAgainstRoster(unsubmittedRawNames, "UNSUBMITTED");
+    redoShortNames = resolveOcrListAgainstRoster(redoRawNames, "REDO");
+  } else {
+    const rosterPool = [...unsubmittedRawNames, ...redoRawNames];
+    const disambiguated = disambiguateZaloNames(rosterPool);
+    const displayByExact = new Map<string, string>();
+    for (const d of disambiguated) {
+      const k = normalizeVietnameseExact(d.fullName);
+      if (k && !displayByExact.has(k)) displayByExact.set(k, d.displayName);
+    }
+    const mapDisplay = (names: string[]): string[] =>
+      names.map((n) => displayByExact.get(normalizeVietnameseExact(n)) || formatShortZaloName(n));
+
+    unsubmittedShortNames = mapDisplay(unsubmittedRawNames);
+    redoShortNames = mapDisplay(redoRawNames);
   }
-  const mapDisplay = (names: string[]): string[] =>
-    names.map((n) => displayByExact.get(normalizeVietnameseExact(n)) || formatShortZaloName(n));
-
-  const unsubmittedShortNames = mapDisplay(unsubmittedRawNames);
-  const redoShortNames = mapDisplay(redoRawNames);
 
   const expectedActive =
     typeof options?.expectedActiveStudents === "number" &&
@@ -1585,7 +1775,12 @@ export function parseBtvnImageOcrResponse(
       `Ảnh OCR chỉ nhận diện ${totalStudentsInImage}/${expectedActive} học viên đang theo học trong lớp.`
     );
   }
-  if (unsubmittedRawNames.length === 0 && redoRawNames.length === 0) {
+  if (needsReviewStudents.length > 0) {
+    warnings.push(
+      `Có ${needsReviewStudents.length} tên từ ảnh OCR bị trùng họ tên trong lớp hoặc không khớp danh sách lớp nên đã được tách sang mục cần đối chiếu.`
+    );
+  }
+  if (unsubmittedShortNames.length === 0 && redoShortNames.length === 0) {
     warnings.push(
       `Ảnh OCR nhận diện ${totalStudentsInImage} học viên nhưng không thể tự xác minh đủ sĩ số cả lớp từ ảnh chụp. Giáo viên vui lòng tự kiểm tra trước khi xác nhận cả lớp đã nộp đủ.`
     );
@@ -1595,7 +1790,7 @@ export function parseBtvnImageOcrResponse(
     );
   }
 
-  // NEVER auto-generate "100% hoàn thành" from OCR! Only generate preview Part 2 when there are actual unsubmitted/redo names.
+  // NEVER auto-generate "100% hoàn thành" from OCR! Only generate preview Part 2 when there are verified unsubmitted/redo names.
   const part2Text =
     unsubmittedShortNames.length > 0 || redoShortNames.length > 0
       ? buildBtvnPart2({
@@ -1615,6 +1810,7 @@ export function parseBtvnImageOcrResponse(
     unsubmittedShortNames,
     redoRawNames,
     redoShortNames,
+    needsReviewStudents,
     totalStudentsInImage,
     hasTruncationOrCutOff,
     part2Text,

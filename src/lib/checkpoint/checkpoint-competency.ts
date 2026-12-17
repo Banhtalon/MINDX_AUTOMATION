@@ -1654,9 +1654,23 @@ export function buildCheckpointZaloSummaryBlock(params: {
       : "vận dụng tư duy thuật toán và thực hành viết code";
 
   const activeStudents = (params.students || []).filter((s) => s.isActive !== false);
+  // Z1c (Owner Locked Decision v3.9.44): "PHẢI ĐIỂM DANH MỚI ĐC THI. NÊN PHẢI ĐIỂM DANH XONG"
+  // Any active student with UNKNOWN / missing / unconfirmed attendance blocks Checkpoint praise
+  // and forces the truthful pending-reconciliation placeholder.
+  const unknownAttendanceStudents = activeStudents.filter((st) => {
+    const attUpper = String(st.attendanceStatus || "").trim().toUpperCase();
+    return (
+      !attUpper ||
+      attUpper === "UNKNOWN" ||
+      (attUpper !== "PRESENT" &&
+        attUpper !== "LATE" &&
+        attUpper !== "ABSENT" &&
+        attUpper !== "EXCUSED")
+    );
+  });
   const eligibleStudents = activeStudents.filter((st) => {
     const attUpper = String(st.attendanceStatus || "").trim().toUpperCase();
-    return attUpper !== "ABSENT" && attUpper !== "EXCUSED";
+    return attUpper === "PRESENT" || attUpper === "LATE";
   });
 
   const cleanDisplayName = (raw: string): string =>
@@ -1692,22 +1706,33 @@ export function buildCheckpointZaloSummaryBlock(params: {
         : shortName;
 
     const cp = st.checkpointData;
-    const lt = cp?.theoryScore ?? null;
-    const th = cp?.practiceScore ?? null;
-    const dnl = cp?.competencyAverage ?? null;
+    const lt =
+      typeof cp?.theoryScore === "number" && Number.isFinite(cp.theoryScore)
+        ? cp.theoryScore
+        : null;
+    const th =
+      typeof cp?.practiceScore === "number" && Number.isFinite(cp.practiceScore)
+        ? cp.practiceScore
+        : null;
+    const dnl =
+      typeof cp?.competencyAverage === "number" && Number.isFinite(cp.competencyAverage)
+        ? cp.competencyAverage
+        : null;
     const medals = cp?.processSummary?.totalMedals || 0;
     const stars = cp?.processSummary?.totalStars || 0;
     const isLegoStudent = Boolean(params.isLego || cp?.isLego || isLegoClass);
 
-    const examParts: number[] = [];
-    if (lt !== null) examParts.push(lt);
-    if (th !== null) examParts.push(th);
-    const hasExamScores = examParts.length > 0;
-    if (!hasExamScores && !(isLegoStudent && dnl !== null)) continue;
+    // Z1a/Z1b (v3.9.44): Non-LEGO Checkpoint requires BOTH LT and TH (preserving 0 as valid score).
+    // LEGO Checkpoint uses 7-criterion competency average (dnl !== null), no LT/TH required.
+    const hasExamScores = lt !== null && th !== null;
+    if (isLegoStudent) {
+      if (dnl === null) continue;
+    } else {
+      if (!hasExamScores) continue;
+    }
 
-    const examAvg = hasExamScores
-      ? examParts.reduce((sum, x) => sum + x, 0) / examParts.length
-      : null;
+    const examParts: number[] = hasExamScores ? [lt!, th!] : [];
+    const examAvg = hasExamScores ? (lt! + th!) / 2 : null;
     const allParts = [...examParts];
     if (dnl !== null) allParts.push(dnl);
     const combined = allParts.reduce((sum, x) => sum + x, 0) / allParts.length;
@@ -1754,7 +1779,9 @@ export function buildCheckpointZaloSummaryBlock(params: {
   }
 
   const isScoreCoverageComplete =
-    eligibleStudents.length > 0 && scoredStudents.length === eligibleStudents.length;
+    unknownAttendanceStudents.length === 0 &&
+    eligibleStudents.length > 0 &&
+    scoredStudents.length === eligibleStudents.length;
 
   if (!isScoreCoverageComplete) {
     return [

@@ -830,25 +830,46 @@ function formatRoboticsHomeworkLines(rawHomework: string): string {
   return (sentences.length > 0 ? sentences : [singleLine]).join("\n");
 }
 
+function isExplicitNoHomeworkInstruction(cleanHomework: string): boolean {
+  if (!cleanHomework) return false;
+  return /^(?:không\s+(?:giao|có)\s+(?:bài|btvn)|nghỉ\s+bài|miễn\s+bài)/iu.test(
+    cleanHomework.normalize("NFC").trim()
+  );
+}
+
 function isExplicitReplacementHomework(cleanHomework: string): boolean {
   if (!cleanHomework) return false;
-  return /^(?:chỉ(?:\s|$|[.,;:!?])|không\s+(?:giao|có)\s+(?:bài|btvn)|nghỉ\s+bài|miễn\s+bài|thay\s+bằng(?:\s|$))/iu.test(
-    cleanHomework.normalize("NFC")
+  return (
+    isExplicitNoHomeworkInstruction(cleanHomework) ||
+    /^(?:chỉ(?:\s|$|[.,;:!?])|thay\s+bằng(?:\s|$))/iu.test(cleanHomework.normalize("NFC").trim())
   );
 }
 
 function doesHomeworkTextStateExplicitDeadline(cleanHomework: string): boolean {
   if (!cleanHomework) return false;
-  const hasDate = /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/.test(cleanHomework);
+  const text = cleanHomework.normalize("NFC").trim();
+  if (/hạn\s*nộp\s*:/iu.test(text)) {
+    return true;
+  }
+  // Z2c (v3.9.44): Match numeric dates with `/`, `-`, or `.` separators (e.g. 20/12/2026, 20-12-2026, 20.12.2026)
+  const hasDate = /\b(?:0?[1-9]|[12]\d|3[01])[\/\-.](?:0?[1-9]|1[0-2])(?:[\/\-.]\d{2,4})?\b/.test(
+    text
+  );
   if (
     hasDate &&
-    /(?:hạn\s*nộp|nộp\s*(?:bài\s*)?(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|deadline|trước\s*(?:ngày\s*)?\d{1,2}\/\d{1,2}|hoàn\s*thành\s*trước)/i.test(
-      cleanHomework
+    /(?:hạn\s*nộp|nộp\s*(?:bài\s*)?(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|deadline|trước\s*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?)?(?:ngày\s*)?\d{1,2}[\/\-.]\d{1,2}|hoàn\s*thành\s*trước)/iu.test(
+      text
     )
   ) {
     return true;
   }
-  if (/hạn\s*nộp\s*:/i.test(cleanHomework)) {
+  // Z2b (v3.9.44): Match explicit weekday / clock-time / relative-day deadlines without numeric date
+  // (e.g. "Nộp trước 20h tối thứ Sáu.", "nộp trước thứ 7", "trước chủ nhật", "trước 21h tối nay")
+  if (
+    /(?:hạn\s*nộp|deadline|(?:nộp(?:\s+bài)?|hoàn\s*thành)\s*(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|trước)\s*(?:(?:lúc|vào|ngày|đến|muộn\s*nhất|chậm\s*nhất)\s*)*(?:(?:\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})\s*)?(?:(?:sáng|trưa|chiều|tối|đêm)\s+)?(?:thứ\s*(?:[2-7]|hai|ba|tư|bốn|năm|sáu|bảy|bẩy)(?![\p{L}\p{N}])|chủ\s*nhật(?![\p{L}\p{N}])|cn(?![\p{L}\p{N}])|t[2-7](?![\p{L}\p{N}])|tối\s*nay|hôm\s*nay|ngày\s*mai|tối\s*mai|sáng\s*mai|chiều\s*mai|cuối\s*tuần)|\d{1,2}\s*(?:h\d{0,2}|g\d{0,2}|giờ(?:\s*\d{1,2})?|:\d{2})(?:\s*(?:sáng|trưa|chiều|tối|đêm))?(?:\s*(?:nay|mai|hôm\s*nay|ngày\s*mai|tối\s*nay|tối\s*mai))?)/iu.test(
+      text
+    )
+  ) {
     return true;
   }
   return false;
@@ -1264,10 +1285,14 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       codingPart1Lines.push(combinedHwLines.join("\n"));
     }
 
+    // Z2a (v3.9.44): Omit `⏰ Hạn nộp:` completely when explicitly no homework is assigned.
+    const isNoHomeworkAssigned =
+      isExplicitNoHomeworkInstruction(customHwJoined) ||
+      (shouldReplaceDenise && customHwLines.length === 0);
     const customHasExplicitDeadline = doesHomeworkTextStateExplicitDeadline(customHwJoined);
     if (params.homeworkDeadlineOverride) {
       codingPart1Lines.push(`⏰ Hạn nộp: ${params.homeworkDeadlineOverride}`);
-    } else if (!customHasExplicitDeadline) {
+    } else if (!isNoHomeworkAssigned && !customHasExplicitDeadline) {
       const deadlineLine = params.isNextSessionCancelledOrPostponed
         ? "Trước buổi học kế tiếp (theo lịch học bù sẽ thông báo sau)"
         : nextDateDisplayLabel || "Trước buổi học kế tiếp";

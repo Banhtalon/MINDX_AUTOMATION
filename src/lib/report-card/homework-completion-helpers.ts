@@ -210,13 +210,13 @@ function normalizePositiveTaskIndices(indices?: number[] | null): number[] {
 }
 
 /**
- * Extracts a 1-based practice task index from a practice task entry:
- * prefers explicit positive integer `taskIndex`, else trailing digits of `category`
- * (e.g. `PRACTICE_TASK2` -> `2`), else optional positive `fallbackIndex`.
+ * Extracts a 1-based practice task index ONLY from explicit positive integer `taskIndex`
+ * or trailing digits of `category` (e.g. `PRACTICE_TASK2` -> `2`, `TASK_1` -> `1`).
+ * Never fabricates a task number from array position when unnumbered/null (`B4` — v3.9.44).
  */
 export function extractPracticeTaskIndex(
   task?: Pick<ZaloHomeworkTaskInput, "taskIndex" | "category"> | null,
-  fallbackIndex?: number
+  _fallbackIndex?: number
 ): number | null {
   if (
     task &&
@@ -235,13 +235,6 @@ export function extractPracticeTaskIndex(
         return parsed;
       }
     }
-  }
-  if (
-    typeof fallbackIndex === "number" &&
-    Number.isInteger(fallbackIndex) &&
-    fallbackIndex > 0
-  ) {
-    return fallbackIndex;
   }
   return null;
 }
@@ -318,6 +311,25 @@ export function evaluateZaloHomeworkCellStatus(
   const explicitExpectedIndices = normalizePositiveTaskIndices(
     options?.expectedPracticeTaskIndices
   );
+
+  // Count distinct practice task keys so duplicate entries for the same taskIndex (B3)
+  // do NOT inflate expectedTasks!
+  const distinctObservedKeys = new Set<string>();
+  let hasAnyUnnumberedPracticeTask = false;
+  let hasAnyNumberedPracticeTask = false;
+  for (let idx = 0; idx < practiceTasks.length; idx++) {
+    const t = practiceTasks[idx];
+    const explicitIdx = extractPracticeTaskIndex(t);
+    if (explicitIdx !== null) {
+      hasAnyNumberedPracticeTask = true;
+      distinctObservedKeys.add(`IDX:${explicitIdx}`);
+    } else {
+      hasAnyUnnumberedPracticeTask = true;
+      const subId = t?.submissionId ? String(t.submissionId).trim() : "";
+      distinctObservedKeys.add(subId ? `SUB:${subId}` : `UNNUM:${idx}`);
+    }
+  }
+
   const expectedTasks = Math.max(
     typeof options?.expectedPracticeTasks === "number" && Number.isFinite(options.expectedPracticeTasks)
       ? Math.floor(options.expectedPracticeTasks)
@@ -325,13 +337,17 @@ export function evaluateZaloHomeworkCellStatus(
     typeof cell.expectedPracticeTaskCount === "number" && Number.isFinite(cell.expectedPracticeTaskCount)
       ? Math.floor(cell.expectedPracticeTaskCount)
       : 0,
-    practiceTasks.length,
-    ratio ? ratio.total : 0,
+    distinctObservedKeys.size,
+    ratio && practiceTasks.length === distinctObservedKeys.size ? ratio.total : 0,
     explicitExpectedIndices.length
   );
 
   const expectedTaskIndicesSet = new Set<number>(explicitExpectedIndices);
-  if (expectedTaskIndicesSet.size < expectedTasks) {
+  if (
+    !hasAnyUnnumberedPracticeTask &&
+    (explicitExpectedIndices.length > 0 || hasAnyNumberedPracticeTask) &&
+    expectedTaskIndicesSet.size < expectedTasks
+  ) {
     for (let k = 1; k <= expectedTasks; k++) {
       if (expectedTaskIndicesSet.size >= expectedTasks) break;
       expectedTaskIndicesSet.add(k);
@@ -340,52 +356,139 @@ export function evaluateZaloHomeworkCellStatus(
   const expectedTaskIndices = Array.from(expectedTaskIndicesSet).sort((a, b) => a - b);
 
   if (practiceTasks.length > 0) {
-    let hasRedo = false;
+    let hasUnnumberedRedo = false;
+    let hasUnnumberedExplicitNotSubmitted = false;
     let hasInProgressUnverified = false;
-    let hasExplicitNotSubmitted = false;
     let hasUnverifiedNotSubmitted = false;
-    let doneCount = 0;
+    let hasConflictingSubmissionEvidence = false;
+    let doneUnnumberedCount = 0;
 
     const observedTaskIndices = new Set<number>();
+    const doneNumberedIndices = new Set<number>();
     const redoSet = new Set<number>();
     const unsubmittedSet = new Set<number>();
     const needsReviewSet = new Set<number>();
+    const bucketsByTaskIndex = new Map<number, Set<string>>();
+    const bucketsBySubId = new Map<string, Set<string>>();
+
+    const recordTaskBucket = (tIdx: number | null, subId: string, bucket: string) => {
+      if (tIdx !== null) {
+        let bSet = bucketsByTaskIndex.get(tIdx);
+        if (!bSet) {
+          bSet = new Set<string>();
+          bucketsByTaskIndex.set(tIdx, bSet);
+        }
+        bSet.add(bucket);
+      } else if (subId) {
+        let sSet = bucketsBySubId.get(subId);
+        if (!sSet) {
+          sSet = new Set<string>();
+          bucketsBySubId.set(subId, sSet);
+        }
+        sSet.add(bucket);
+      }
+    };
 
     for (let idx = 0; idx < practiceTasks.length; idx++) {
       const task = practiceTasks[idx];
-      const taskIndex = extractPracticeTaskIndex(task, idx + 1) ?? idx + 1;
-      observedTaskIndices.add(taskIndex);
+      const taskIndex = extractPracticeTaskIndex(task);
+      const subId = task?.submissionId ? String(task.submissionId).trim() : "";
+      if (taskIndex !== null) {
+        observedTaskIndices.add(taskIndex);
+      }
 
       const tStatus = String(task?.status || "").trim().toUpperCase();
       const tRaw = String(task?.rawLmsStatus || "").trim().toUpperCase();
       const tEvidence = hasSubmissionEvidence(task || {});
+      const isExplicitNotSubRaw =
+        tRaw === "NOT_SUBMITTED" ||
+        tRaw === "UNSUBMITTED" ||
+        tRaw === "NO_SUBMISSION" ||
+        tRaw === "ASSIGNED" ||
+        tRaw === "NEW";
+      const isKnownTaskRaw =
+        tRaw === "" ||
+        tRaw === "MARKED" ||
+        tRaw === "REDO" ||
+        tRaw === "SUBMITTED" ||
+        tRaw === "RE_SUBMITTED" ||
+        tRaw === "RESUBMITTED" ||
+        tRaw === "IN_PROGRESS" ||
+        isExplicitNotSubRaw;
 
       if (tStatus === "REDO_REQUESTED" || tRaw === "REDO") {
-        hasRedo = true;
-        redoSet.add(taskIndex);
-      } else if (tRaw === "IN_PROGRESS" && !tEvidence) {
-        hasInProgressUnverified = true;
-        needsReviewSet.add(taskIndex);
-      } else if (tStatus === "GRADED" || tStatus === "SUBMITTED_UNGRADED") {
-        doneCount++;
-      } else if (tStatus === "NOT_SUBMITTED") {
-        if (
-          tRaw === "NOT_SUBMITTED" ||
-          tRaw === "UNSUBMITTED" ||
-          tRaw === "NO_SUBMISSION" ||
-          obsKind === "EXPLICIT_NOT_SUBMITTED"
-        ) {
-          hasExplicitNotSubmitted = true;
-          unsubmittedSet.add(taskIndex);
+        recordTaskBucket(taskIndex, subId, "REDO");
+        if (taskIndex !== null) {
+          redoSet.add(taskIndex);
         } else {
+          hasUnnumberedRedo = true;
+        }
+      } else if (tRaw === "IN_PROGRESS" && !tEvidence) {
+        recordTaskBucket(taskIndex, subId, "IN_PROGRESS_UNVERIFIED");
+        hasInProgressUnverified = true;
+        if (taskIndex !== null) needsReviewSet.add(taskIndex);
+      } else if (
+        tEvidence &&
+        (tStatus === "NOT_SUBMITTED" || tRaw === "MISSING_STATUS" || !isKnownTaskRaw)
+      ) {
+        // B2 (v3.9.44): Submission evidence conflicts with NOT_SUBMITTED or unknown/missing status
+        recordTaskBucket(taskIndex, subId, "CONFLICTING_EVIDENCE");
+        hasConflictingSubmissionEvidence = true;
+        if (taskIndex !== null) needsReviewSet.add(taskIndex);
+      } else if (tStatus === "GRADED" || tStatus === "SUBMITTED_UNGRADED") {
+        recordTaskBucket(taskIndex, subId, "DONE");
+        if (taskIndex !== null) {
+          doneNumberedIndices.add(taskIndex);
+        } else {
+          doneUnnumberedCount++;
+        }
+      } else if (tStatus === "NOT_SUBMITTED") {
+        if (isExplicitNotSubRaw || (tRaw === "" && obsKind === "EXPLICIT_NOT_SUBMITTED")) {
+          recordTaskBucket(taskIndex, subId, "NOT_SUBMITTED");
+          if (taskIndex !== null) {
+            unsubmittedSet.add(taskIndex);
+          } else {
+            hasUnnumberedExplicitNotSubmitted = true;
+          }
+        } else {
+          recordTaskBucket(taskIndex, subId, "UNVERIFIED");
           hasUnverifiedNotSubmitted = true;
-          needsReviewSet.add(taskIndex);
+          if (taskIndex !== null) needsReviewSet.add(taskIndex);
         }
       } else {
+        recordTaskBucket(taskIndex, subId, "UNVERIFIED");
         hasUnverifiedNotSubmitted = true;
-        needsReviewSet.add(taskIndex);
+        if (taskIndex !== null) needsReviewSet.add(taskIndex);
       }
     }
+
+    // B3 (v3.9.44): Detect duplicate entries sharing the same explicit taskIndex (or same submissionId)
+    // with contradictory outcome buckets (order-invariant!). Quarantine completely into needsReviewSet.
+    const duplicateConflictSet = new Set<number>();
+    for (const [tIdx, buckets] of bucketsByTaskIndex.entries()) {
+      if (buckets.size > 1) {
+        duplicateConflictSet.add(tIdx);
+      }
+    }
+    let hasUnnumberedDuplicateConflict = false;
+    for (const buckets of bucketsBySubId.values()) {
+      if (buckets.size > 1) {
+        hasUnnumberedDuplicateConflict = true;
+      }
+    }
+    for (const dupIdx of duplicateConflictSet) {
+      redoSet.delete(dupIdx);
+      unsubmittedSet.delete(dupIdx);
+      doneNumberedIndices.delete(dupIdx);
+      needsReviewSet.add(dupIdx);
+    }
+
+    const hasDuplicateTaskConflict =
+      duplicateConflictSet.size > 0 || hasUnnumberedDuplicateConflict;
+    const hasRedo = redoSet.size > 0 || hasUnnumberedRedo;
+    const hasExplicitNotSubmitted =
+      unsubmittedSet.size > 0 || hasUnnumberedExplicitNotSubmitted;
+    const doneCount = doneNumberedIndices.size + doneUnnumberedCount;
 
     // Track any expected practice task slots missing from observed `practiceTasks`
     const missingExpectedTaskIndices: number[] = [];
@@ -405,17 +508,50 @@ export function evaluateZaloHomeworkCellStatus(
     const unsubmittedTaskIndices = Array.from(unsubmittedSet).sort((a, b) => a - b);
     const needsReviewTaskIndices = Array.from(needsReviewSet).sort((a, b) => a - b);
     const secondaryNeedsReviewReason =
-      needsReviewTaskIndices.length > 0
-        ? hasInProgressUnverified
-          ? "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED"
-          : hasUnverifiedNotSubmitted
-            ? "PRACTICE_TASK_UNVERIFIED_NOT_SUBMITTED"
-            : missingExpectedTaskIndices.length > 0
-              ? "MISSING_EXPECTED_PRACTICE_TASKS"
-              : "MIXED_TASK_NEEDS_REVIEW"
+      needsReviewTaskIndices.length > 0 || hasDuplicateTaskConflict || hasConflictingSubmissionEvidence
+        ? hasDuplicateTaskConflict
+          ? "DUPLICATE_TASK_CONFLICT"
+          : hasConflictingSubmissionEvidence
+            ? "CONFLICTING_SUBMISSION_EVIDENCE"
+            : hasInProgressUnverified
+              ? "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED"
+              : hasUnverifiedNotSubmitted
+                ? "PRACTICE_TASK_UNVERIFIED_NOT_SUBMITTED"
+                : missingExpectedTaskIndices.length > 0
+                  ? "MISSING_EXPECTED_PRACTICE_TASKS"
+                  : "MIXED_TASK_NEEDS_REVIEW"
         : undefined;
 
-    // Order-invariant priority: REDO > IN_PROGRESS_UNVERIFIED / UNVERIFIED_NOT_SUBMITTED > EXPLICIT_NOT_SUBMITTED > MISSING_EXPECTED_PRACTICE_TASKS > Quiz check > DONE
+    // Order-invariant priority:
+    // DUPLICATE_TASK_CONFLICT > CONFLICTING_SUBMISSION_EVIDENCE > REDO > IN_PROGRESS_UNVERIFIED / UNVERIFIED_NOT_SUBMITTED > EXPLICIT_NOT_SUBMITTED > MISSING_EXPECTED_PRACTICE_TASKS > Quiz check > DONE
+    if (hasDuplicateTaskConflict) {
+      return {
+        status: "NEEDS_REVIEW",
+        reason: "DUPLICATE_TASK_CONFLICT",
+        practiceDone: false,
+        quizDone,
+        incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
+        expectedPracticeTasks: expectedTasks,
+        ...(redoTaskIndices.length > 0 ? { redoTaskIndices } : {}),
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
+      };
+    }
+
+    if (hasConflictingSubmissionEvidence) {
+      return {
+        status: "NEEDS_REVIEW",
+        reason: "CONFLICTING_SUBMISSION_EVIDENCE",
+        practiceDone: false,
+        quizDone,
+        incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
+        expectedPracticeTasks: expectedTasks,
+        ...(redoTaskIndices.length > 0 ? { redoTaskIndices } : {}),
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
+      };
+    }
+
     if (hasRedo) {
       return {
         status: "REDO_REQUESTED",
@@ -439,6 +575,7 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(redoTaskIndices.length > 0 ? { redoTaskIndices } : {}),
         ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
         ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
@@ -452,6 +589,7 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(redoTaskIndices.length > 0 ? { redoTaskIndices } : {}),
         ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
         ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
@@ -568,6 +706,34 @@ export function evaluateZaloHomeworkCellStatus(
   }
 
   if (statusUp === "NOT_SUBMITTED") {
+    const cellHasEvidence = hasSubmissionEvidence(cell);
+    const isCellExplicitNotSubRaw =
+      rawLmsUp === "" ||
+      rawLmsUp === "NOT_SUBMITTED" ||
+      rawLmsUp === "UNSUBMITTED" ||
+      rawLmsUp === "NO_SUBMISSION" ||
+      rawLmsUp === "ASSIGNED" ||
+      rawLmsUp === "NEW";
+    if (cellHasEvidence) {
+      return {
+        status: "NEEDS_REVIEW",
+        reason: "CONFLICTING_SUBMISSION_EVIDENCE",
+        practiceDone: false,
+        quizDone,
+        ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+        ...(expectedTaskIndices.length > 0 ? { needsReviewTaskIndices: expectedTaskIndices } : {}),
+      };
+    }
+    if (!isCellExplicitNotSubRaw) {
+      return {
+        status: "NEEDS_REVIEW",
+        reason: "UNKNOWN_CELL_STATUS",
+        practiceDone: false,
+        quizDone,
+        ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+        ...(expectedTaskIndices.length > 0 ? { needsReviewTaskIndices: expectedTaskIndices } : {}),
+      };
+    }
     if (obsKind === "EXPLICIT_NOT_SUBMITTED") {
       return {
         status: "NOT_SUBMITTED",

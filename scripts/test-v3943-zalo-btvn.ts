@@ -282,7 +282,7 @@ async function main() {
 
     assert.equal(extractPracticeTaskIndex({ taskIndex: 2, category: "PRACTICE_TASK1" }, 1), 2);
     assert.equal(extractPracticeTaskIndex({ category: "PRACTICE_TASK2" }, 1), 2);
-    assert.equal(extractPracticeTaskIndex({ category: "PRACTICE" }, 3), 3);
+    assert.equal(extractPracticeTaskIndex({ category: "PRACTICE" }, 3), null);
 
     // 2a. Single-task redo (order-invariant)
     const redoForward = evaluateZaloHomeworkCellStatus(
