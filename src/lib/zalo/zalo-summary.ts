@@ -461,6 +461,16 @@ export function buildBtvnPart2(input: string[] | BuildBtvnPart2Input): string {
   const preformattedNames = isArr ? false : Boolean(input?.preformattedNames);
   const classRosterFullNames = isArr ? undefined : input?.classRosterFullNames;
 
+  const splitPracticeTaskSuffix = (
+    raw: string
+  ): { baseName: string; taskSuffix: string } => {
+    const m = raw.match(/^(.*?)\s*(\(bài\s+\d+(?:,\s*bài\s+\d+)*\))$/iu);
+    if (m && m[1].trim()) {
+      return { baseName: m[1].trim(), taskSuffix: m[2].trim() };
+    }
+    return { baseName: raw, taskSuffix: "" };
+  };
+
   const formatList = (names: string[], referencePool: string[]): string[] => {
     const cleanInput = (names || [])
       .map((n) => sanitizeZaloPlainText(String(n || "")).trim())
@@ -469,7 +479,9 @@ export function buildBtvnPart2(input: string[] | BuildBtvnPart2Input): string {
     if (preformattedNames) {
       return Array.from(new Set(cleanInput));
     }
-    const pool = referencePool.length > 0 ? referencePool : cleanInput;
+    const pool = (referencePool.length > 0 ? referencePool : cleanInput).map(
+      (n) => splitPracticeTaskSuffix(sanitizeZaloPlainText(String(n || "")).trim()).baseName
+    );
     const disambiguated = disambiguateZaloNames(pool);
     const displayByExactFull = new Map<string, string>();
     for (const entry of disambiguated) {
@@ -481,8 +493,10 @@ export function buildBtvnPart2(input: string[] | BuildBtvnPart2Input): string {
     const out: string[] = [];
     const seen = new Set<string>();
     for (const rawName of cleanInput) {
-      const k = normalizeExactViNameKey(rawName);
-      const formatted = displayByExactFull.get(k) || formatShortZaloName(rawName);
+      const { baseName, taskSuffix } = splitPracticeTaskSuffix(rawName);
+      const k = normalizeExactViNameKey(baseName);
+      const shortBase = displayByExactFull.get(k) || formatShortZaloName(baseName);
+      const formatted = taskSuffix ? `${shortBase} ${taskSuffix}` : shortBase;
       if (formatted && !seen.has(formatted)) {
         seen.add(formatted);
         out.push(formatted);
@@ -494,7 +508,17 @@ export function buildBtvnPart2(input: string[] | BuildBtvnPart2Input): string {
   const disambiguationPool =
     Array.isArray(classRosterFullNames) && classRosterFullNames.length > 0
       ? classRosterFullNames
-      : [...rawUnsubmitted, ...rawRedo];
+      : Array.from(
+          new Map(
+            [...rawUnsubmitted, ...rawRedo]
+              .map(
+                (n) =>
+                  splitPracticeTaskSuffix(sanitizeZaloPlainText(String(n || "")).trim()).baseName
+              )
+              .filter(Boolean)
+              .map((base) => [normalizeExactViNameKey(base), base] as const)
+          ).values()
+        );
 
   const unsubmittedNames = formatList(rawUnsubmitted, disambiguationPool);
   const redoNames = formatList(rawRedo, disambiguationPool);
@@ -740,7 +764,6 @@ export function compactZaloBlankLines(text: string): string {
 export const DEFAULT_STANDARD_ZALO_TEMPLATE = `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số {{sessionNumber}} ngày {{sessionDate}}
 Mã lớp: {{className}}
 - Lớp sĩ số {{attendanceCount}}
-- {{generalFeedback}}
 📘 NỘI DUNG BUỔI HỌC:
 BÀI {{sessionNumber}}: {{lessonTopic}}
 {{keyKnowledge}}
@@ -760,8 +783,6 @@ export const DEFAULT_ROBOTICS_ZALO_TEMPLATE = `📢 TỔNG KẾT BUỔI HỌC S�
 📝 NỘI DUNG BUỔI HỌC
 📚 Bài {{sessionNumber}}: {{lessonTopicCasePreserved}}
 {{roboticsKeyKnowledge}}
-🌟 TÌNH HÌNH HỌC TẬP
-{{roboticsGeneralFeedback}}
 🏡 BÀI TẬP VỀ NHÀ
 {{roboticsHomeworkLines}}
 🗓 BUỔI HỌC TIẾP THEO – BUỔI {{nextSessionNumberPad2}}
@@ -891,13 +912,6 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const absentDisplayNames = absentStudents
     .map((s) => displayNameByExactFull.get(normalizeExactViNameKey(s.fullName)) || formatShortZaloName(s.fullName))
     .filter(Boolean);
-
-  const hasTagOrNoteEvidence = activeStudents.some(
-    (s) =>
-      (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE") &&
-      ((Array.isArray(s.quickTags) && s.quickTags.some((t) => Boolean(String(t || "").trim()))) ||
-        Boolean(String(s.teacherNote || "").trim()))
-  );
 
   const nextSessionNum = sessionNum + 1;
   const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
@@ -1062,24 +1076,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       .filter(Boolean)
       .join("\n");
 
-    const joinedKnowledge = effectiveKnowledge.join(" ");
-    const hasConditionLoopSensor =
-      /điều kiện|if\.\.\.else/i.test(joinedKnowledge) &&
-      /vòng lặp/i.test(joinedKnowledge) &&
-      /cảm biến/i.test(joinedKnowledge);
-
-    let roboticsGeneralFeedback: string;
-    if (params.generalFeedbackOverride) {
-      roboticsGeneralFeedback = params.generalFeedbackOverride;
-    } else if (!hasTagOrNoteEvidence) {
-      roboticsGeneralFeedback = hasConditionLoopSensor
-        ? `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành câu lệnh điều kiện, vòng lặp cùng cảm biến trên mô hình.`
-        : `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành lập trình mô hình.`;
-    } else {
-      roboticsGeneralFeedback = hasConditionLoopSensor
-        ? `Trong buổi học số ${sessionNumPad2}, các con tích cực tham gia học tập và thực hành các nhiệm vụ được giao, rèn luyện kỹ năng lắp ráp, tư duy logic cùng câu lệnh điều kiện, vòng lặp và cảm biến.`
-        : `Trong buổi học số ${sessionNumPad2}, các con tích cực tham gia học tập và thực hành các nhiệm vụ được giao, rèn luyện kỹ năng lắp ráp, tư duy logic và lập trình mô hình.`;
-    }
+    const explicitRoboticsGeneralFeedback = String(params.generalFeedbackOverride || "").trim();
 
     const roboticsPart1Lines: string[] = [
       `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}`,
@@ -1090,8 +1087,9 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       "📝 NỘI DUNG BUỔI HỌC",
       `📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}`,
       roboticsKnowledgeLines,
-      "🌟 TÌNH HÌNH HỌC TẬP",
-      roboticsGeneralFeedback,
+      ...(explicitRoboticsGeneralFeedback
+        ? ["🌟 TÌNH HÌNH HỌC TẬP", explicitRoboticsGeneralFeedback]
+        : []),
     ];
 
     if (isFinalSession14) {
@@ -1179,15 +1177,9 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     }) ổn định đầu giờ tốt.`;
   }
 
-  let generalFeedbackLine: string;
-  if (params.generalFeedbackOverride) {
-    generalFeedbackLine = params.generalFeedbackOverride;
-  } else if (!hasTagOrNoteEvidence) {
-    generalFeedbackLine = "Lớp đã hoàn thành nội dung buổi học theo kế hoạch.";
-  } else {
-    generalFeedbackLine =
-      "Các con tham gia học tập tích cực và hoàn thành các nội dung thực hành theo kế hoạch buổi học.";
-  }
+  const explicitCodingGeneralFeedback = stripLeadingBulletOnly(
+    String(params.generalFeedbackOverride || "")
+  );
 
   const keyKnowledgeText = effectiveKnowledge
     .map((item) => normalizeZaloDashBullet(String(item || "")))
@@ -1213,7 +1205,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     }`,
     `Mã lớp: ${upperCode}`,
     `- Lớp sĩ số ${attendanceStr}`,
-    `- ${stripLeadingBulletOnly(generalFeedbackLine)}`,
+    ...(explicitCodingGeneralFeedback ? [`- ${explicitCodingGeneralFeedback}`] : []),
     "📘 NỘI DUNG BUỔI HỌC:",
     `BÀI ${sessionNum}: ${cleanTopicHeading}`,
     keyKnowledgeText,

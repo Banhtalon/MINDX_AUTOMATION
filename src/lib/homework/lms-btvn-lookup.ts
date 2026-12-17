@@ -12,6 +12,8 @@ import { resolveCheckpointColumnStagePure } from "@/lib/checkpoint/checkpoint-co
 import { isDedicatedCheckpointColumn } from "@/lib/checkpoint/checkpoint-column-resolver";
 import {
   evaluateZaloHomeworkCellStatus,
+  extractPracticeTaskIndex,
+  formatBtvnStudentWithTasks,
   type ZaloHomeworkCellInput,
 } from "@/lib/report-card/homework-completion-helpers";
 import {
@@ -54,6 +56,7 @@ export interface BtvnNeedsReviewStudent {
   displayName: string;
   reason: string;
   rawText?: string;
+  taskIndices?: number[];
 }
 
 export interface LookupPreviousSessionUnsubmittedBtvnParams {
@@ -1112,9 +1115,10 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     }
   }
 
-  // Determine column-level Quiz presence and expected practice tasks across valid matched rows
+  // Determine column-level Quiz presence and expected practice tasks/indices across valid matched rows
   let classHasQuizForColumn = false;
   let classExpectedPracticeTasks = 0;
+  const classObservedPracticeTaskIndices = new Set<number>();
   for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
     if (quarantinedRowIndices.has(rIdx)) continue;
     const cell = allRows[rIdx]?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
@@ -1125,14 +1129,41 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     ) {
       classHasQuizForColumn = true;
     }
+    const tasks = Array.isArray(cell.practiceTasks) ? cell.practiceTasks : [];
+    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+      const idxVal = extractPracticeTaskIndex(tasks[tIdx], tIdx + 1);
+      if (idxVal !== null) {
+        classObservedPracticeTaskIndices.add(idxVal);
+      }
+    }
     const exp = Math.max(
       typeof cell.expectedPracticeTaskCount === "number" ? cell.expectedPracticeTaskCount : 0,
-      Array.isArray(cell.practiceTasks) ? cell.practiceTasks.length : 0
+      tasks.length,
+      classObservedPracticeTaskIndices.size
     );
     if (exp > classExpectedPracticeTasks) {
       classExpectedPracticeTasks = exp;
     }
   }
+
+  const classExpectedPracticeTaskIndicesSet = new Set<number>(classObservedPracticeTaskIndices);
+  if (classExpectedPracticeTaskIndicesSet.size < classExpectedPracticeTasks) {
+    for (let k = 1; k <= classExpectedPracticeTasks; k++) {
+      if (classExpectedPracticeTaskIndicesSet.size >= classExpectedPracticeTasks) break;
+      classExpectedPracticeTaskIndicesSet.add(k);
+    }
+  }
+  const classExpectedPracticeTaskIndices = Array.from(classExpectedPracticeTaskIndicesSet).sort(
+    (a, b) => a - b
+  );
+  const evalOptions = {
+    requireQuiz: classHasQuizForColumn,
+    expectedPracticeTasks: classExpectedPracticeTasks || undefined,
+    expectedPracticeTaskIndices:
+      classExpectedPracticeTaskIndices.length > 0
+        ? classExpectedPracticeTaskIndices
+        : undefined,
+  };
 
   const doneStudentIds: string[] = [];
   const redoStudentIds: string[] = [];
@@ -1151,13 +1182,14 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
       hasDuplicateFullName: false,
     };
 
-    const pushNeedsReview = (reason: string, rawText?: string) => {
+    const pushNeedsReview = (reason: string, rawText?: string, taskIndices?: number[]) => {
       needsReviewStudents.push({
         studentId: stu.studentId,
         fullName: stu.fullName,
         displayName: nameMeta.displayName,
         reason,
         ...(rawText !== undefined ? { rawText } : {}),
+        ...(taskIndices && taskIndices.length > 0 ? { taskIndices } : {}),
       });
     };
 
@@ -1189,19 +1221,25 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
         const c = r?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
         return {
           cell: c,
-          evalRes: evaluateZaloHomeworkCellStatus(c, {
-            requireQuiz: classHasQuizForColumn,
-            expectedPracticeTasks: classExpectedPracticeTasks || undefined,
-          }),
+          evalRes: evaluateZaloHomeworkCellStatus(c, evalOptions),
         };
       });
       const distinctStatuses = new Set(evaluatedList.map((item) => item.evalRes.status));
       const distinctRawStatuses = new Set(
         evaluatedList.map((item) => String(item.cell?.status || "").trim().toUpperCase())
       );
+      const distinctTaskSigs = new Set(
+        evaluatedList.map(
+          (item) =>
+            `R:${(item.evalRes.redoTaskIndices || []).join(",")}|U:${(
+              item.evalRes.unsubmittedTaskIndices || []
+            ).join(",")}`
+        )
+      );
       if (
         distinctStatuses.size > 1 ||
         distinctRawStatuses.size > 1 ||
+        distinctTaskSigs.size > 1 ||
         evaluatedList.some((item) => item.evalRes.status === "NEEDS_REVIEW")
       ) {
         pushNeedsReview("DUPLICATE_ROW_CONFLICT");
@@ -1215,31 +1253,50 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
       sawLegacyUnmarkedCell = true;
     }
 
-    const evalRes = evaluateZaloHomeworkCellStatus(cell, {
-      requireQuiz: classHasQuizForColumn,
-      expectedPracticeTasks: classExpectedPracticeTasks || undefined,
-    });
+    const evalRes = evaluateZaloHomeworkCellStatus(cell, evalOptions);
 
     if (evalRes.status === "DONE") {
       doneStudentIds.push(stu.studentId);
     } else if (evalRes.status === "REDO_REQUESTED") {
       if (nameMeta.hasDuplicateFullName) {
-        pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText);
+        const combinedTasks = Array.from(
+          new Set([
+            ...(evalRes.redoTaskIndices || []),
+            ...(evalRes.unsubmittedTaskIndices || []),
+          ])
+        ).sort((a, b) => a - b);
+        pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText, combinedTasks);
       } else {
         redoStudentIds.push(stu.studentId);
         redoRawNames.push(stu.fullName);
-        redoDisplayNames.push(nameMeta.displayName);
+        redoDisplayNames.push(
+          formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.redoTaskIndices)
+        );
+        // Mixed cell (e.g. Task 1 = REDO + Task 2 = EXPLICIT_NOT_SUBMITTED): report BOTH cleanly!
+        if (evalRes.unsubmittedTaskIndices && evalRes.unsubmittedTaskIndices.length > 0) {
+          unsubmittedStudentIds.push(stu.studentId);
+          unsubmittedRawNames.push(stu.fullName);
+          unsubmittedDisplayNames.push(
+            formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.unsubmittedTaskIndices)
+          );
+        }
       }
     } else if (evalRes.status === "NOT_SUBMITTED") {
       if (nameMeta.hasDuplicateFullName) {
-        pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText);
+        pushNeedsReview(
+          "DUPLICATE_FULL_NAME_IN_CLASS",
+          cell?.rawText,
+          evalRes.unsubmittedTaskIndices
+        );
       } else {
         unsubmittedStudentIds.push(stu.studentId);
         unsubmittedRawNames.push(stu.fullName);
-        unsubmittedDisplayNames.push(nameMeta.displayName);
+        unsubmittedDisplayNames.push(
+          formatBtvnStudentWithTasks(nameMeta.displayName, evalRes.unsubmittedTaskIndices)
+        );
       }
     } else {
-      pushNeedsReview(evalRes.reason, cell?.rawText);
+      pushNeedsReview(evalRes.reason, cell?.rawText, evalRes.needsReviewTaskIndices);
     }
   }
 

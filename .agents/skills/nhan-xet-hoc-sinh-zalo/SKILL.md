@@ -45,7 +45,7 @@ Khi xử lý yêu cầu, hãy xác định mã khóa học trong dữ liệu đ�
   - **Không chèn dòng trống cách quãng (`\n\n`) giữa các mục:** chỉ xuống dòng đơn (`\n`) nối liền gọn gàng giữa các khối (vì mỗi mục đã có biểu tượng emoji tách ý rõ ràng).
   - Không sử dụng bảng (table), không sử dụng heading Markdown dạng `#`, `##`, `###`.
   - Đường dẫn (link) học liệu của khóa học (nếu được cấu hình) phải để nguyên dạng URL trần (ví dụ: `https://...`) để Zalo tự nhận diện.
-  - **Trung thực 100% theo dữ liệu thực tế:** Không đếm học viên `UNKNOWN` (chưa điểm danh) thành hiện diện (kể cả lớp Robotics); khi lớp trống hoặc chưa có dữ liệu thẻ/điểm danh, dùng câu trung tính đúng sự thật (*"Lớp đã hoàn thành nội dung buổi học theo kế hoạch."*) thay vì tự bịa lời khen.
+  - **Trung thực 100% theo dữ liệu thực tế & bỏ câu nhận xét chung mặc định ở Đoạn 1:** Không đếm học viên `UNKNOWN` (chưa điểm danh) thành hiện diện (kể cả lớp Robotics); bỏ hoàn toàn câu nhận xét chung chung mặc định ở Đoạn 1 cho mọi lớp (cả Lập trình lẫn Robotics — chuyển thẳng sang nội dung bài học/BTVN để tránh trùng lặp với mục `🌟 CẬP NHẬT TÌNH HÌNH CHUNG:` ở Đoạn 2). Khi bật `🌟 CẬP NHẬT TÌNH HÌNH CHUNG:` mà lớp trống hoặc chưa có dữ liệu thẻ/điểm danh, dùng câu trung tính đúng sự thật (*"Lớp đã hoàn thành nội dung học tập buổi [N] theo kế hoạch."*) thay vì tự bịa lời khen.
   - Kết quả cuối cùng chỉ xuất ra duy nhất nội dung thông báo có thể copy trực tiếp vào Zalo, tuyệt đối không giải thích hay trò chuyện thêm ở đầu hoặc cuối câu trả lời.
 
 ### 3. Quy Tắc Bố Cục 3 Đoạn Đầu Ra (Bắt Buộc Tuân Thủ)
@@ -59,7 +59,7 @@ Bao gồm các mục ngắn gọn, đủ ý theo đúng thứ tự sau:
    - `Mã lớp: [Mã lớp]`
 2. **a. Tình hình điểm danh, chuyên cần:**
    - `- Lớp sĩ số [Sĩ số] (vắng bạn [Tên] có phép/không phép - nếu đủ thì ghi đi học đầy đủ) ổn định đầu giờ tốt.`
-   - `- Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.`
+   - *(Không chèn dòng nhận xét chung chung mặc định sau dòng sĩ số; chuyển thẳng sang `📘 NỘI DUNG BUỔI HỌC:`. Đối với lớp Robotics cũng bỏ khối `🌟 TÌNH HÌNH HỌC TẬP` mặc định ở Đoạn 1 để không trùng lặp với `🌟 CẬP NHẬT TÌNH HÌNH CHUNG:` ở Đoạn 2.)*
 3. **b. Nội dung bài học & Những điểm cần lưu ý:**
    - `📘 NỘI DUNG BUỔI HỌC:`
    - Dòng tiêu đề bài học: `BÀI [N+1]: [TÊN BÀI HỌC IN HOA]`
@@ -80,9 +80,10 @@ Bao gồm các mục ngắn gọn, đủ ý theo đúng thứ tự sau:
 1. **a. Cập nhật tình hình chung (`🌟 CẬP NHẬT TÌNH HÌNH CHUNG` - tùy chọn):**
    - Ghi nhận tinh thần học tập tích cực (theo thẻ thực tế) và định hướng hỗ trợ chung. **Tuyệt đối không nêu tên học sinh gắn với khuyết điểm, thao tác chậm hay mất tập trung** trên nhóm Zalo phụ huynh; không tự bịa lời khen hay câu *"giáo viên đã kịp thời nhắc nhở"* khi chưa có dữ liệu thẻ/ghi chú.
 2. **b. Tình trạng bài tập về nhà (`📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ` - xuất khi có dữ liệu LMS đạt chuẩn hoặc giáo viên xác nhận từ ảnh BTVN):**
-   - Tách bạch rõ **2 nhóm riêng biệt**:
+   - Tách bạch rõ **2 nhóm riêng biệt** và **kèm số bài thực hành cụ thể** khi có dữ liệu từng bài từ LMS (VD: `Hoàng Long (bài 1)`, `Minh Quân (bài 1, bài 2)`):
      * `- Những bạn chưa nộp bài: ...` (chỉ khi xác nhận tường minh chưa nộp, không suy diễn từ ô trống/`—`/chữ lạ/cache thiếu dấu vết)
-     * `- Những bạn cần bổ sung/hoàn thiện lại bài: ...` (học viên có bài thực hành `REDO` hoặc bị yêu cầu làm lại)
+     * `- Những bạn cần bổ sung/hoàn thiện lại bài: ...` (học viên có bài thực hành `REDO` hoặc bị yêu cầu làm lại; nếu cùng 1 học sinh có bài 1 cần làm lại và bài 2 chưa nộp thì liệt kê đúng `Tên (bài 1)` ở nhóm làm lại và `Tên (bài 2)` ở nhóm chưa nộp)
+   - **Chỉ ghi số bài thực hành (`bài 1`, `bài 2`...), tuyệt đối KHÔNG ghi thêm `, trắc nghiệm` hay `Quiz`** để giữ tin nhắn ngắn gọn. Khi dữ liệu không có chi tiết số bài (VD chỉ có văn bản bảng tổng hợp), chỉ ghi tên học sinh sạch không thêm `()`.
    - Quy tắc hiển thị tên: dùng **Tên đệm + Tên** khi duy nhất trong lớp; nếu 2 bạn trùng tên rút gọn (VD: `Nguyễn Minh An` & `Lê Minh An`) thì ghi đầy đủ **Họ và tên**; nếu trùng cả họ tên đầy đủ thì đưa sang danh sách đối chiếu riêng cho giáo viên (**tuyệt đối không công khai mã học viên** trên Zalo).
    - Khi cả lớp đã nộp đầy đủ (và không còn học viên cần đối chiếu), dùng câu trung thực: *"Cả lớp đã nộp đầy đủ bài tập về nhà buổi trước, rất đáng khen ngợi!"* (chỉ thêm *"và đúng hạn"* khi có xác nhận thời điểm nộp thực tế; không dùng dấu `*`/`**` thô).
 3. **c. Tiến độ sản phẩm cuối khóa (`🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK)` - mặc định bật cho Lập trình Buổi 10–13, mặc định tắt cho Robotics):**
@@ -108,7 +109,6 @@ Bao gồm các mục ngắn gọn, đủ ý theo đúng thứ tự sau:
 @All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số [N+1] ngày [Ngày + 7 ngày]
 Mã lớp: [Mã lớp]
 - Lớp sĩ số [Sĩ số] ([thông tin vắng mặt nếu có]) ổn định đầu giờ tốt.
-- Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.
 📘 NỘI DUNG BUỔI HỌC:
 BÀI [N+1]: [TÊN CHỦ ĐỀ BUỔI N+1]
 - Tìm hiểu về [Nội dung kiến thức / chủ đề bài học].
@@ -139,8 +139,6 @@ Nội dung bài học: BUỔI [N+2]: [TÊN CHỦ ĐỀ BUỔI N+2]
 🔹 [Hoạt động lắp ráp mô hình theo mẫu 2].
 🔹 [Hoạt động sử dụng thẻ lệnh điều kiện / vòng lặp để lập trình mô hình 3].
 🔹 [Hoạt động kết hợp điều chỉnh cấu trúc vật lý với lập trình 4].
-🌟 TÌNH HÌNH HỌC TẬP
-Trong buổi học số [NN], các con tham gia học tập nghiêm túc, tích cực trao đổi với giáo viên và thực hành các nhiệm vụ được giao. Qua bài học, các con được rèn luyện kỹ năng lắp ráp, tư duy logic và vận dụng câu lệnh điều kiện, vòng lặp cùng cảm biến vào lập trình mô hình.
 🏡 BÀI TẬP VỀ NHÀ
 Ôn tập các câu lệnh đã học trong buổi học.
 Ghi nhớ cách sử dụng các thẻ lệnh và cấu trúc lập trình đã học để chuẩn bị cho buổi học tiếp theo.
@@ -153,8 +151,8 @@ Ghi nhớ cách sử dụng các thẻ lệnh và cấu trúc lập trình đã 
 
 📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:
 Em xin phép cập nhật tình trạng làm bài của các con:
-- Những bạn chưa nộp bài: [Tên học sinh 1], [Tên học sinh 2]
-- Những bạn cần bổ sung/hoàn thiện lại bài: [Tên học sinh 3]
+- Những bạn chưa nộp bài: [Tên học sinh 1] (bài 1, bài 2), [Tên học sinh 2] (bài 2)
+- Những bạn cần bổ sung/hoàn thiện lại bài: [Tên học sinh 3] (bài 1)
 Phụ huynh nhắc nhở các con hoàn thành đầy đủ bài tập và ôn tập bài cũ thật kỹ để củng cố kiến thức, chuẩn bị tốt cho các nội dung học tập ở buổi tiếp theo.
 Em xin cảm ơn Quý phụ huynh!
 

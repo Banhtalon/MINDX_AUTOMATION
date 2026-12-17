@@ -54,6 +54,7 @@ export interface ZaloHomeworkCellInput extends HomeworkCellInput {
 export interface EvaluateZaloHomeworkCellOptions {
   requireQuiz?: boolean;
   expectedPracticeTasks?: number;
+  expectedPracticeTaskIndices?: number[];
 }
 
 export interface EvaluateZaloHomeworkCellResult {
@@ -64,6 +65,9 @@ export interface EvaluateZaloHomeworkCellResult {
   missingQuiz?: boolean;
   incompleteTaskCount?: number;
   expectedPracticeTasks?: number;
+  redoTaskIndices?: number[];
+  unsubmittedTaskIndices?: number[];
+  needsReviewTaskIndices?: number[];
 }
 
 /**
@@ -193,12 +197,79 @@ function hasSubmissionEvidence(item: {
   );
 }
 
+function normalizePositiveTaskIndices(indices?: number[] | null): number[] {
+  if (!Array.isArray(indices) || indices.length === 0) return [];
+  const unique = new Set<number>();
+  for (const val of indices) {
+    if (typeof val === "number" && Number.isInteger(val) && val > 0) {
+      unique.add(val);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a - b);
+}
+
 /**
- * Strict Zalo BTVN cell evaluator (v3.9.42 — V01-V04, D01-D07, R01-R03).
+ * Extracts a 1-based practice task index from a practice task entry:
+ * prefers explicit positive integer `taskIndex`, else trailing digits of `category`
+ * (e.g. `PRACTICE_TASK2` -> `2`), else optional positive `fallbackIndex`.
+ */
+export function extractPracticeTaskIndex(
+  task?: Pick<ZaloHomeworkTaskInput, "taskIndex" | "category"> | null,
+  fallbackIndex?: number
+): number | null {
+  if (
+    task &&
+    typeof task.taskIndex === "number" &&
+    Number.isInteger(task.taskIndex) &&
+    task.taskIndex > 0
+  ) {
+    return task.taskIndex;
+  }
+  const cat = String(task?.category || "").trim().toUpperCase();
+  if (cat) {
+    const m = cat.match(/(\d+)$/);
+    if (m) {
+      const parsed = parseInt(m[1], 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  if (
+    typeof fallbackIndex === "number" &&
+    Number.isInteger(fallbackIndex) &&
+    fallbackIndex > 0
+  ) {
+    return fallbackIndex;
+  }
+  return null;
+}
+
+/**
+ * Formats a public Zalo student display name with practice task numbers ONLY
+ * (never appends Quiz / trắc nghiệm text):
+ * - `[1]` -> `Hoàng Long (bài 1)`
+ * - `[2, 1, 2]` -> `Minh Quân (bài 1, bài 2)`
+ * - `[]` / `undefined` -> `Hoàng Long` (clean, no `()`)
+ */
+export function formatBtvnStudentWithTasks(
+  displayName: string,
+  taskIndices?: number[]
+): string {
+  const cleanName = String(displayName || "").normalize("NFC").trim();
+  if (!cleanName) return "";
+  const nums = normalizePositiveTaskIndices(taskIndices);
+  if (nums.length === 0) return cleanName;
+  return `${cleanName} (${nums.map((n) => `bài ${n}`).join(", ")})`;
+}
+
+/**
+ * Strict Zalo BTVN cell evaluator (v3.9.42 / v3.9.43 — V01-V04, D01-D07, R01-R03).
  * Never alters report-card scoring (`resolveHomeworkCompletionState`).
  * Distinguishes:
  *  - "DONE": ALL required practice tasks are GRADED/SUBMITTED_UNGRADED (and quizDone if requireQuiz === true).
- *  - "REDO_REQUESTED": ANY required practice task (or cell) is REDO_REQUESTED (strictly order-invariant).
+ *  - "REDO_REQUESTED": ANY required practice task (or cell) is REDO_REQUESTED (strictly order-invariant);
+ *    also populates `unsubmittedTaskIndices` if another task in the same cell is explicitly NOT_SUBMITTED.
  *  - "NOT_SUBMITTED": ONLY when explicitly observed as not submitted (never blank/dash/unrecognized/report-card inferred/legacy missing observationKind).
  *  - "NEEDS_REVIEW": ambiguous, empty, unrecognized, report-card inferred, IN_PROGRESS without submission evidence, missing tasks, or missing required quiz.
  */
@@ -243,16 +314,29 @@ export function evaluateZaloHomeworkCellStatus(
 
   const ratio = parseGradedRatio(cell.gradedCountText);
   const practiceTasks = Array.isArray(cell.practiceTasks) ? cell.practiceTasks : [];
+  const explicitExpectedIndices = normalizePositiveTaskIndices(
+    options?.expectedPracticeTaskIndices
+  );
   const expectedTasks = Math.max(
     typeof options?.expectedPracticeTasks === "number" && Number.isFinite(options.expectedPracticeTasks)
-      ? options.expectedPracticeTasks
+      ? Math.floor(options.expectedPracticeTasks)
       : 0,
     typeof cell.expectedPracticeTaskCount === "number" && Number.isFinite(cell.expectedPracticeTaskCount)
-      ? cell.expectedPracticeTaskCount
+      ? Math.floor(cell.expectedPracticeTaskCount)
       : 0,
     practiceTasks.length,
-    ratio ? ratio.total : 0
+    ratio ? ratio.total : 0,
+    explicitExpectedIndices.length
   );
+
+  const expectedTaskIndicesSet = new Set<number>(explicitExpectedIndices);
+  if (expectedTaskIndicesSet.size < expectedTasks) {
+    for (let k = 1; k <= expectedTasks; k++) {
+      if (expectedTaskIndicesSet.size >= expectedTasks) break;
+      expectedTaskIndicesSet.add(k);
+    }
+  }
+  const expectedTaskIndices = Array.from(expectedTaskIndicesSet).sort((a, b) => a - b);
 
   if (practiceTasks.length > 0) {
     let hasRedo = false;
@@ -261,15 +345,26 @@ export function evaluateZaloHomeworkCellStatus(
     let hasUnverifiedNotSubmitted = false;
     let doneCount = 0;
 
-    for (const task of practiceTasks) {
+    const observedTaskIndices = new Set<number>();
+    const redoSet = new Set<number>();
+    const unsubmittedSet = new Set<number>();
+    const needsReviewSet = new Set<number>();
+
+    for (let idx = 0; idx < practiceTasks.length; idx++) {
+      const task = practiceTasks[idx];
+      const taskIndex = extractPracticeTaskIndex(task, idx + 1) ?? idx + 1;
+      observedTaskIndices.add(taskIndex);
+
       const tStatus = String(task?.status || "").trim().toUpperCase();
       const tRaw = String(task?.rawLmsStatus || "").trim().toUpperCase();
       const tEvidence = hasSubmissionEvidence(task || {});
 
       if (tStatus === "REDO_REQUESTED" || tRaw === "REDO") {
         hasRedo = true;
+        redoSet.add(taskIndex);
       } else if (tRaw === "IN_PROGRESS" && !tEvidence) {
         hasInProgressUnverified = true;
+        needsReviewSet.add(taskIndex);
       } else if (tStatus === "GRADED" || tStatus === "SUBMITTED_UNGRADED") {
         doneCount++;
       } else if (tStatus === "NOT_SUBMITTED") {
@@ -280,15 +375,36 @@ export function evaluateZaloHomeworkCellStatus(
           obsKind === "EXPLICIT_NOT_SUBMITTED"
         ) {
           hasExplicitNotSubmitted = true;
+          unsubmittedSet.add(taskIndex);
         } else {
           hasUnverifiedNotSubmitted = true;
+          needsReviewSet.add(taskIndex);
         }
       } else {
         hasUnverifiedNotSubmitted = true;
+        needsReviewSet.add(taskIndex);
       }
     }
 
-    // Order-invariant priority: REDO > IN_PROGRESS_UNVERIFIED / missing tasks > NOT_SUBMITTED > Quiz check > DONE
+    // Track any expected practice task slots missing from observed `practiceTasks`
+    const missingExpectedTaskIndices: number[] = [];
+    for (const expIdx of expectedTaskIndices) {
+      if (!observedTaskIndices.has(expIdx)) {
+        missingExpectedTaskIndices.push(expIdx);
+        needsReviewSet.add(expIdx);
+      }
+    }
+
+    // Ensure the same task index never contradicts itself between REDO and NOT_SUBMITTED
+    for (const rIdx of redoSet) {
+      unsubmittedSet.delete(rIdx);
+    }
+
+    const redoTaskIndices = Array.from(redoSet).sort((a, b) => a - b);
+    const unsubmittedTaskIndices = Array.from(unsubmittedSet).sort((a, b) => a - b);
+    const needsReviewTaskIndices = Array.from(needsReviewSet).sort((a, b) => a - b);
+
+    // Order-invariant priority: REDO > IN_PROGRESS_UNVERIFIED / UNVERIFIED_NOT_SUBMITTED > EXPLICIT_NOT_SUBMITTED > MISSING_EXPECTED_PRACTICE_TASKS > Quiz check > DONE
     if (hasRedo) {
       return {
         status: "REDO_REQUESTED",
@@ -297,6 +413,9 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(redoTaskIndices.length > 0 ? { redoTaskIndices } : {}),
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
     }
 
@@ -308,6 +427,8 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
     }
 
@@ -319,6 +440,8 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
     }
 
@@ -333,17 +456,26 @@ export function evaluateZaloHomeworkCellStatus(
         quizDone,
         incompleteTaskCount: Math.max(1, expectedTasks - doneCount),
         expectedPracticeTasks: expectedTasks,
+        ...(unsubmittedTaskIndices.length > 0 ? { unsubmittedTaskIndices } : {}),
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
     }
 
-    if (expectedTasks > 0 && doneCount < expectedTasks) {
+    if (
+      (expectedTasks > 0 && doneCount < expectedTasks) ||
+      missingExpectedTaskIndices.length > 0
+    ) {
       return {
         status: "NEEDS_REVIEW",
         reason: "MISSING_EXPECTED_PRACTICE_TASKS",
         practiceDone: false,
         quizDone,
-        incompleteTaskCount: expectedTasks - doneCount,
+        incompleteTaskCount: Math.max(
+          expectedTasks - doneCount,
+          missingExpectedTaskIndices.length
+        ),
         expectedPracticeTasks: expectedTasks,
+        ...(needsReviewTaskIndices.length > 0 ? { needsReviewTaskIndices } : {}),
       };
     }
 
@@ -377,6 +509,8 @@ export function evaluateZaloHomeworkCellStatus(
       reason: "CELL_REDO_REQUESTED",
       practiceDone: false,
       quizDone,
+      ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+      ...(expectedTaskIndices.length > 0 ? { redoTaskIndices: expectedTaskIndices } : {}),
     };
   }
 
@@ -386,6 +520,8 @@ export function evaluateZaloHomeworkCellStatus(
       reason: "IN_PROGRESS_UNVERIFIED",
       practiceDone: false,
       quizDone,
+      ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+      ...(expectedTaskIndices.length > 0 ? { needsReviewTaskIndices: expectedTaskIndices } : {}),
     };
   }
 
@@ -425,6 +561,10 @@ export function evaluateZaloHomeworkCellStatus(
         reason: "EXPLICIT_NOT_SUBMITTED",
         practiceDone: false,
         quizDone,
+        ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+        ...(expectedTaskIndices.length > 0
+          ? { unsubmittedTaskIndices: expectedTaskIndices }
+          : {}),
       };
     }
     // Legacy cache cell missing observationKind (or ambiguous) -> NEVER blindly blame as NOT_SUBMITTED!
@@ -433,6 +573,8 @@ export function evaluateZaloHomeworkCellStatus(
       reason: "LEGACY_OR_UNVERIFIED_NOT_SUBMITTED",
       practiceDone: false,
       quizDone,
+      ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+      ...(expectedTaskIndices.length > 0 ? { needsReviewTaskIndices: expectedTaskIndices } : {}),
     };
   }
 

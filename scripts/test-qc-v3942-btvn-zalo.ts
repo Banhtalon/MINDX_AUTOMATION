@@ -762,7 +762,7 @@ async function main() {
       isActive: true,
     });
 
-    // T01: Empty roster -> neutral attendance & feedback (NO invented praise), +7d marked (dự kiến)
+    // T01: Empty roster -> neutral attendance (NO invented praise, NO generic Part 1 feedback line per v3.9.43), +7d marked (dự kiến)
     const t01 = buildAutoZaloBroadcastText({
       classCode: coding,
       sessionNumber: 2,
@@ -773,7 +773,13 @@ async function main() {
     });
     assert.equal(t01.includes("Các con nhớ bài tốt"), false, "T01: Cấm bịa lời khen khi lớp trống");
     assert.equal(t01.includes("ổn định đầu giờ tốt"), false, "T01: Cấm bịa 'ổn định đầu giờ tốt' khi chưa có sĩ số");
-    assert.ok(t01.includes("Lớp đã hoàn thành nội dung buổi học theo kế hoạch."));
+    assert.ok(t01.includes("chưa có dữ liệu điểm danh."));
+    assert.equal(
+      t01.includes("Lớp đã hoàn thành nội dung buổi học theo kế hoạch."),
+      false,
+      "T01 (v3.9.43): Bỏ câu nhận xét chung mặc định ở Đoạn 1 cho mọi lớp"
+    );
+    assert.equal(t01.includes("Các con tham gia học tập tích cực"), false);
     assert.ok(t01.includes("Thứ Tư, ngày 23/12/2026 (dự kiến)"));
 
     // T02: Robotics attendance with UNKNOWN -> NEVER counts UNKNOWN as present!
