@@ -77,6 +77,7 @@ Quy tắc:
             unsubmittedShortNames: [],
             redoRawNames: [],
             redoShortNames: [],
+            needsReviewStudents: [],
             totalStudentsInImage: 0,
             hasTruncationOrCutOff: true,
             part2Text: "",
@@ -97,6 +98,9 @@ Quy tắc:
         unsubmittedShortNames: ocr.unsubmittedShortNames,
         redoRawNames: ocr.redoRawNames,
         redoShortNames: ocr.redoShortNames,
+        needsReviewStudents: Array.isArray(ocr.needsReviewStudents)
+          ? ocr.needsReviewStudents
+          : [],
         totalStudentsInImage: ocr.totalStudentsInImage,
         hasTruncationOrCutOff: ocr.hasTruncationOrCutOff,
         part2Text: ocr.part2Text,

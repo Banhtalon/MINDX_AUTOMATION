@@ -28,6 +28,18 @@
  * - Suite 6 (OCR `needsReviewStudents` display):
  *     - `handleUploadBtvnImage` reads `json.data.needsReviewStudents` and renders duplicate full names / off-roster
  *       OCR items in real JSX `[data-testid="btvn-preview-needs-review"]` without auto-overwriting Zalo text.
+ * - Suite 7 (Full Combined E2E `UI-4` Two-Tab SQLite Test):
+ *     - Two real rendered `session-comments/page.tsx` tabs (Tab A & Tab B) + real `list` + real `generate-ai`
+ *       (`mode: "quick_fix"`) + real `save-draft` (`applyAiProposal: true`) + real SQLite DB in `os.tmpdir()`:
+ *       Tab A requests quick-fix (`rowVer: 1`) -> Tab B saves `"Bản B mới của GV"` (`rowVer: 2`) -> Tab A applies
+ *       -> real `HTTP 409` -> Tab A retries quick-fix WITHOUT reloading -> STILL blocked cleanly (both client guard
+ *       and server-side `generate-ai` 409 `ROW_VERSION_CONFLICT` / `DRAFT_CONTENT_CONFLICT` with 0 Gemini calls)
+ *       -> `"Bản B mới của GV"` in SQLite is 100% preserved -> after Tab A reloads fresh server data (`rowVer: 2`
+ *       + Tab B's text), quick-fix + apply succeeds cleanly (`rowVer: 3`).
+ * - Suite 8 (OCR Route `POST /api/session-comments/zalo-btvn-image` E2E):
+ *     - Verifies route exports ONLY `POST` (0 non-route exports), confirms `data.needsReviewStudents` carries
+ *       `DUPLICATE_FULL_NAME_IN_CLASS` and `NOT_ON_CLASS_ROSTER` while `data.part2Text` excludes them, and verifies
+ *       live wiring from `page.tsx` `handleUploadBtvnImage` -> real route -> `[data-testid="btvn-preview-needs-review"]`.
  */
 
 import assert from "node:assert/strict";
@@ -147,8 +159,11 @@ async function main() {
   process.env.ALLOWED_LOCAL_DIRS = tmpRoot;
   process.env.MINDX_ALLOWED_EXTRA_PATHS = tmpRoot;
   process.env.MINDX_ALLOW_TEST_HOSTS = "1";
-  process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || "TEST_DUMMY_V3944_KEY";
+  if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === "your_gemini_api_key_here") {
+    process.env.GEMINI_API_KEY = "TEST_DUMMY_V3944_KEY";
+  }
 
+  const { GoogleGenerativeAI } = await import("@google/generative-ai");
   const sqliteMod = await import("../src/lib/db/sqlite");
   const jsonConfigMod = await import("../src/lib/db/json-config");
   const zaloMod = await import("../src/lib/zalo/zalo-summary");
@@ -159,6 +174,8 @@ async function main() {
   const { GET: listGET } = await import("../src/app/api/session-comments/list/route");
   const { POST: saveDraftPOST } = await import("../src/app/api/session-comments/save-draft/route");
   const { POST: generateAiPOST } = await import("../src/app/api/session-comments/generate-ai/route");
+  const zaloBtvnImageRouteMod = await import("../src/app/api/session-comments/zalo-btvn-image/route");
+  const { POST: zaloBtvnImagePOST } = zaloBtvnImageRouteMod;
   const { CommentGenerator } = await import("../src/lib/gemini/comment-generator");
 
   const { classSessionRepo, closeDb, sessionFeedbackRepo, studentRepo } = sqliteMod;
@@ -1440,6 +1457,574 @@ async function main() {
     }
     console.log("  -> PASS SUITE 6.");
 
+    // =========================================================================
+    // [SUITE 7] Full Combined E2E `UI-4` Two-Tab SQLite Test
+    // =========================================================================
+    console.log(
+      "\n[SUITE 7] Kiểm tra Full Combined E2E UI-4 (2 Tab thật + generate-ai + save-draft + SQLite trong os.tmpdir())..."
+    );
+    {
+      const e2eStudentId = "ST_UI4_E2E";
+      studentRepo.upsert({
+        studentId: e2eStudentId,
+        classId: cls,
+        fullName: "Lê Hoàng Nam",
+        isActive: 1,
+      });
+
+      const tabAInitialText =
+        "- **Điểm mạnh của học viên:** Bản A ban đầu - con hiểu tốt bài Đićn tử.\n\n- **Điểm cần cải thiện:** Cần rà soát kỹ câu lệnh.\n\n- **Lời khuyên:** Ba mẹ đồng hành cùng con ôn bài.";
+      const tabBUpdatedText =
+        "- **Điểm mạnh của học viên:** Bản B mới của GV - con nắm vững bài Đićn tử và thực hành tốt.\n\n- **Điểm cần cải thiện:** Con chú ý kiểm tra kỹ cú pháp.\n\n- **Lời khuyên:** Ba mẹ khen ngợi sự cố gắng của con.";
+
+      sessionFeedbackRepo.upsert({
+        classId: cls,
+        sessionId: sess2,
+        studentId: e2eStudentId,
+        attendanceStatus: "PRESENT",
+        quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+        teacherNote: "Ghi chú ban đầu",
+        strengths: "Bản A ban đầu - con hiểu tốt bài Đićn tử.",
+        improvements: "Cần rà soát kỹ câu lệnh.",
+        actionPlan: "Ba mẹ đồng hành cùng con ôn bài.",
+        finalText: tabAInitialText,
+        status: "DRAFT",
+        versionMetaJson: JSON.stringify({
+          rowVer: 1,
+          fields: {
+            teacherNote: { ver: 1, cid: "seed_e2e", rev: 1 },
+            strengths: { ver: 1, cid: "seed_e2e", rev: 1 },
+            improvements: { ver: 1, cid: "seed_e2e", rev: 1 },
+            actionPlan: { ver: 1, cid: "seed_e2e", rev: 1 },
+            finalText: { ver: 1, cid: "seed_e2e", rev: 1 },
+          },
+        }),
+      });
+
+      let geminiQuickFixCalls = 0;
+      (CommentGenerator as any).generateQuickFixProposal = async (params: any) => {
+        geminiQuickFixCalls += 1;
+        const srcText = String(params?.student?.currentCommentText || "");
+        const cleanedFull = srcText.replace(/Đićn tử/g, "Python");
+        const strengthsMatch = cleanedFull.match(
+          /Điểm mạnh của học viên:\*\*\s*([^\n]+)/
+        );
+        const improvementsMatch = cleanedFull.match(
+          /Điểm cần cải thiện:\*\*\s*([^\n]+)/
+        );
+        const actionMatch = cleanedFull.match(/Lời khuyên:\*\*\s*([^\n]+)/);
+        return {
+          success: true,
+          proposal: {
+            strengths: strengthsMatch?.[1]?.trim() || cleanedFull,
+            improvements: improvementsMatch?.[1]?.trim() || "Con chú ý kiểm tra kỹ cú pháp.",
+            actionPlan: actionMatch?.[1]?.trim() || "Ba mẹ đồng hành cùng con.",
+            formattedFullComment: cleanedFull,
+          },
+          remainingWarnings: [],
+        };
+      };
+
+      const tabAGenerateAiLog: Array<{ status: number; body: any; response: any }> = [];
+      const tabASaveDraftLog: Array<{ status: number; body: any; response: any }> = [];
+      const tabBSaveDraftLog: Array<{ status: number; body: any; response: any }> = [];
+
+      const makeRealApiFetch = (
+        tag: "tabA" | "tabB"
+      ): ((url: string, init?: any) => Promise<any>) => {
+        return async (url: string, init?: any) => {
+          const full = url.startsWith("http") ? url : `http://127.0.0.1:3000${url}`;
+          if (full.includes("/api/session-comments/list")) {
+            return listGET(new Request(full, { headers: { host: "127.0.0.1:3000" } }));
+          }
+          if (full.includes("/api/session-comments/generate-ai")) {
+            const parsedReqBody = JSON.parse(init?.body || "{}");
+            const res = await generateAiPOST(
+              new Request(full, {
+                method: "POST",
+                headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+                body: init?.body,
+              })
+            );
+            const resClone = res.clone();
+            const resJson = await resClone.json().catch(() => null);
+            if (tag === "tabA") {
+              tabAGenerateAiLog.push({ status: res.status, body: parsedReqBody, response: resJson });
+            }
+            return res;
+          }
+          if (full.includes("/api/session-comments/save-draft")) {
+            const parsedReqBody = JSON.parse(init?.body || "{}");
+            const res = await saveDraftPOST(
+              new Request(full, {
+                method: "POST",
+                headers: {
+                  host: "127.0.0.1:3000",
+                  "content-type": "application/json",
+                  ...(init?.headers || {}),
+                },
+                body: init?.body,
+              })
+            );
+            const resClone = res.clone();
+            const resJson = await resClone.json().catch(() => null);
+            if (tag === "tabA") {
+              tabASaveDraftLog.push({ status: res.status, body: parsedReqBody, response: resJson });
+            } else {
+              tabBSaveDraftLog.push({ status: res.status, body: parsedReqBody, response: resJson });
+            }
+            return res;
+          }
+          if (full.includes("/api/session-comments/btvn-from-lms")) {
+            return Response.json({
+              success: true,
+              data: { status: "NO_HOMEWORK_ASSIGNED", targetHomeworkSession: 1, part2Text: "" },
+            });
+          }
+          return Response.json({ success: true, data: {} });
+        };
+      };
+
+      const tabA = createRenderedPageHarness({ fetchImpl: makeRealApiFetch("tabA") });
+      const tabB = createRenderedPageHarness({ fetchImpl: makeRealApiFetch("tabB") });
+
+      await tabA.flush();
+      tabA.getApi().setClassCode(cls);
+      tabA.getApi().setClassId(cls);
+      tabA.getApi().setSelectedSessionId(sess2);
+      await tabA.flush();
+
+      await tabB.flush();
+      tabB.getApi().setClassCode(cls);
+      tabB.getApi().setClassId(cls);
+      tabB.getApi().setSelectedSessionId(sess2);
+      await tabB.flush();
+
+      assert.equal(tabA.getApi().studentServerMetaRef.current[e2eStudentId]?.rowVer, 1);
+      assert.equal(tabB.getApi().studentServerMetaRef.current[e2eStudentId]?.rowVer, 1);
+      assert.equal(
+        tabA.getApi().students.find((s: any) => s.studentId === e2eStudentId)?.finalText,
+        tabAInitialText
+      );
+      assert.equal(
+        tabB.getApi().students.find((s: any) => s.studentId === e2eStudentId)?.finalText,
+        tabAInitialText
+      );
+
+      // Step 1: Tab A requests Quick-Fix at rowVer: 1 -> real generate-ai returns HTTP 200
+      const tabAReq1 = await tabA.getApi().handleRequestAiQuickFix(e2eStudentId);
+      await tabA.flush();
+      assert.equal(tabAReq1, true, "Suite 7 Step 1: Tab A initial quick-fix request must succeed");
+      assert.equal(tabAGenerateAiLog.length, 1);
+      assert.equal(tabAGenerateAiLog[0].status, 200);
+      assert.equal(tabAGenerateAiLog[0].body.student.expectedRowVer, 1);
+      assert.equal(geminiQuickFixCalls, 1);
+
+      // Step 2: Tab B edits & saves "Bản B mới của GV" via real page.tsx handler + real save-draft -> rowVer: 2
+      tabB.getApi().handleTextEdit(e2eStudentId, "finalText", tabBUpdatedText, { debounceMs: 0 });
+      await tabB.flush();
+      const tabBFlushed = await tabB.getApi().flushPendingDraftSave(e2eStudentId);
+      await tabB.flush();
+      assert.equal(tabBFlushed, true, "Suite 7 Step 2: Tab B save-draft must succeed");
+      const lastTabBSave = tabBSaveDraftLog[tabBSaveDraftLog.length - 1];
+      assert.equal(lastTabBSave?.status, 200);
+      assert.equal(lastTabBSave?.response?.versionMeta?.rowVer, 2);
+
+      const dbAfterTabB = sessionFeedbackRepo.findOne(cls, sess2, e2eStudentId)!;
+      assert.equal(dbAfterTabB.finalText, tabBUpdatedText);
+      assert.ok(dbAfterTabB.finalText.includes("Bản B mới của GV"));
+      assert.equal(JSON.parse(dbAfterTabB.versionMetaJson || "{}").rowVer, 2);
+
+      // Step 3: Tab A clicks Apply -> real save-draft(applyAiProposal: true) returns HTTP 409!
+      const tabAApply409 = await tabA.getApi().handleApplyQuickFixProposal(e2eStudentId);
+      await tabA.flush();
+      assert.equal(tabAApply409, false, "Suite 7 Step 3: Tab A apply after Tab B save MUST fail");
+      assert.equal(tabASaveDraftLog.length, 1);
+      assert.equal(tabASaveDraftLog[0].body.applyAiProposal, true);
+      assert.equal(
+        tabASaveDraftLog[0].status,
+        409,
+        "Suite 7 Step 3: Real save-draft(applyAiProposal: true) MUST return HTTP 409"
+      );
+      assert.equal(tabA.getApi().studentServerMetaRef.current[e2eStudentId]?.rowVer, 1);
+      assert.equal(tabA.getApi().quickFixServerConflictRef.current[e2eStudentId], true);
+      assert.equal(
+        tabA.getApi().students.find((s: any) => s.studentId === e2eStudentId)?.finalText,
+        tabAInitialText,
+        "Suite 7 Step 3: Tab A on-screen draft must remain untouched after 409"
+      );
+
+      // Step 4a: Tab A retries Quick-Fix WITHOUT reloading -> blocked cleanly by client guard!
+      const tabARetryWithoutReload = await tabA.getApi().handleRequestAiQuickFix(e2eStudentId);
+      await tabA.flush();
+      assert.equal(
+        tabARetryWithoutReload,
+        false,
+        "Suite 7 Step 4a: Tab A retry quick-fix without reload MUST be blocked cleanly"
+      );
+      assert.equal(
+        tabAGenerateAiLog.length,
+        1,
+        "Suite 7 Step 4a: Client guard must block unreloaded retry without issuing a forged generate-ai request"
+      );
+      assert.equal(geminiQuickFixCalls, 1);
+
+      // Step 4b: Defense-in-depth server check — real POST /api/session-comments/generate-ai rejects BOTH
+      // stale expectedRowVer=1 (ROW_VERSION_CONFLICT) AND forged expectedRowVer=2 with Tab A's stale text
+      // (DRAFT_CONTENT_CONFLICT) with HTTP 409 and ZERO Gemini calls!
+      const staleRowVerServerRes = await generateAiPOST(
+        new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            mode: "quick_fix",
+            session: {
+              classId: cls,
+              classCode: cls,
+              sessionId: sess2,
+              sessionNumber: 2,
+              topic: "Cấu trúc rẽ nhánh if-else",
+              isCheckpointSession: false,
+            },
+            student: {
+              studentId: e2eStudentId,
+              fullName: "Lê Hoàng Nam",
+              isActive: true,
+              attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "Ghi chú ban đầu",
+              currentCommentText: tabAInitialText,
+              expectedRowVer: 1,
+              status: "DRAFT",
+            },
+          }),
+        })
+      );
+      assert.equal(staleRowVerServerRes.status, 409);
+      const staleRowVerJson = await staleRowVerServerRes.json();
+      assert.equal(staleRowVerJson.conflict, true);
+      assert.equal(staleRowVerJson.reason, "ROW_VERSION_CONFLICT");
+
+      const forgedRowVer2ServerRes = await generateAiPOST(
+        new Request("http://127.0.0.1:3000/api/session-comments/generate-ai", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            mode: "quick_fix",
+            session: {
+              classId: cls,
+              classCode: cls,
+              sessionId: sess2,
+              sessionNumber: 2,
+              topic: "Cấu trúc rẽ nhánh if-else",
+              isCheckpointSession: false,
+            },
+            student: {
+              studentId: e2eStudentId,
+              fullName: "Lê Hoàng Nam",
+              isActive: true,
+              attendanceStatus: "PRESENT",
+              quickTags: ["✅ Tiếp thu tốt"],
+              teacherNote: "Ghi chú ban đầu",
+              currentCommentText: tabAInitialText,
+              expectedRowVer: 2, // Forged Tab B rowVer paired with Tab A's stale text!
+              status: "DRAFT",
+            },
+          }),
+        })
+      );
+      assert.equal(forgedRowVer2ServerRes.status, 409);
+      const forgedRowVer2Json = await forgedRowVer2ServerRes.json();
+      assert.equal(forgedRowVer2Json.conflict, true);
+      assert.equal(forgedRowVer2Json.reason, "DRAFT_CONTENT_CONFLICT");
+      assert.equal(
+        geminiQuickFixCalls,
+        1,
+        "Suite 7 Step 4b: Server 409 rejections MUST incur 0 Gemini calls"
+      );
+
+      // Confirm "Bản B mới của GV" in SQLite is 100% preserved!
+      const dbStillTabB = sessionFeedbackRepo.findOne(cls, sess2, e2eStudentId)!;
+      assert.equal(
+        dbStillTabB.finalText,
+        tabBUpdatedText,
+        "Suite 7: SQLite MUST 100% preserve Tab B's 'Bản B mới của GV' before Tab A reloads!"
+      );
+      assert.equal(JSON.parse(dbStillTabB.versionMetaJson || "{}").rowVer, 2);
+
+      // Step 5: Tab A reloads fresh server data (rowVer: 2 + Tab B's text) -> quick-fix & apply succeed cleanly!
+      await tabA.getApi().loadClassData(cls, sess2);
+      await tabA.flush();
+      assert.equal(tabA.getApi().studentServerMetaRef.current[e2eStudentId]?.rowVer, 2);
+      assert.equal(Boolean(tabA.getApi().quickFixServerConflictRef.current[e2eStudentId]), false);
+      assert.equal(
+        tabA.getApi().students.find((s: any) => s.studentId === e2eStudentId)?.finalText,
+        tabBUpdatedText
+      );
+
+      const tabAReqAfterReload = await tabA.getApi().handleRequestAiQuickFix(e2eStudentId);
+      await tabA.flush();
+      assert.equal(
+        tabAReqAfterReload,
+        true,
+        "Suite 7 Step 5: Tab A quick-fix after reloading fresh server data MUST succeed"
+      );
+      assert.equal(tabAGenerateAiLog.length, 2);
+      assert.equal(tabAGenerateAiLog[1].status, 200);
+      assert.equal(tabAGenerateAiLog[1].body.student.expectedRowVer, 2);
+      assert.equal(geminiQuickFixCalls, 2);
+      assert.ok(
+        String(tabA.getApi().quickFixProposals[e2eStudentId]?.proposal?.formattedFullComment || "").includes(
+          "Bản B mới của GV"
+        ),
+        "Suite 7 Step 5: Quick-fix proposal after reload MUST be computed on Tab B's fresh text"
+      );
+
+      const tabAApplyAfterReload = await tabA.getApi().handleApplyQuickFixProposal(e2eStudentId);
+      await tabA.flush();
+      assert.equal(
+        tabAApplyAfterReload,
+        true,
+        "Suite 7 Step 5: Tab A apply after reloading fresh server data MUST succeed"
+      );
+      assert.equal(tabASaveDraftLog.length, 2);
+      assert.equal(tabASaveDraftLog[1].status, 200);
+      assert.equal(tabASaveDraftLog[1].response?.versionMeta?.rowVer, 3);
+
+      const dbFinal = sessionFeedbackRepo.findOne(cls, sess2, e2eStudentId)!;
+      const dbFinalText = String(dbFinal.finalText || "");
+      assert.ok(
+        dbFinalText.includes("Bản B mới của GV"),
+        "Suite 7 Step 5: SQLite final text MUST preserve Tab B's content after clean quick-fix"
+      );
+      assert.ok(
+        dbFinalText.includes("Python") && !dbFinalText.includes("Đićn tử"),
+        "Suite 7 Step 5: SQLite final text MUST contain the cleaned quick-fix text"
+      );
+      assert.equal(JSON.parse(dbFinal.versionMetaJson || "{}").rowVer, 3);
+    }
+    console.log("  -> PASS SUITE 7.");
+
+    // =========================================================================
+    // [SUITE 8] OCR Route `POST /api/session-comments/zalo-btvn-image` E2E Check
+    // =========================================================================
+    console.log(
+      "\n[SUITE 8] Kiểm tra E2E route POST /api/session-comments/zalo-btvn-image (needsReviewStudents + loại khỏi part2Text + hiển thị live JSX)..."
+    );
+    {
+      // 8a: Verify route file exports ONLY `POST` (0 non-route exports)
+      assert.deepEqual(
+        Object.keys(zaloBtvnImageRouteMod).sort(),
+        ["POST"],
+        "zalo-btvn-image/route.ts MUST export ONLY POST (0 non-route exports)"
+      );
+
+      const origGetGenModelProto = GoogleGenerativeAI.prototype.getGenerativeModel;
+      let mockOcrResponse = "{}";
+      (GoogleGenerativeAI.prototype as any).getGenerativeModel = () => ({
+        generateContent: async () => ({
+          response: { text: () => mockOcrResponse },
+        }),
+      });
+
+      try {
+        // 8b: Direct E2E HTTP 200 check with DUPLICATE_FULL_NAME_IN_CLASS + NOT_ON_CLASS_ROSTER + valid student
+        mockOcrResponse = JSON.stringify({
+          totalStudentsInImage: 5,
+          unsubmittedStudents: ["Trần Minh An", "Mai Ngọc Anh", "Lê Gia Huy"],
+          redoStudents: ["Phạm Ngoại Lai"],
+          isTableComplete: true,
+          hasTruncationOrCutOff: false,
+        });
+
+        const routeRes = await zaloBtvnImagePOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/zalo-btvn-image", {
+            method: "POST",
+            headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+            body: JSON.stringify({
+              imageBase64: "data:image/png;base64,iVBORw0KGgo=",
+              mimeType: "image/png",
+              expectedActiveStudents: 3,
+              classRosterFullNames: ["Trần Minh An", "Trần Minh An", "Lê Gia Huy"],
+            }),
+          })
+        );
+        assert.equal(routeRes.status, 200);
+        const routeJson = await routeRes.json();
+        assert.equal(routeJson.success, true);
+        assert.equal(routeJson.data.previewOnly, true);
+        assert.equal(routeJson.data.verifiedFullClass, false);
+        assert.equal(routeJson.data.canClaimAllSubmitted, false);
+        assert.deepEqual(routeJson.data.unsubmittedShortNames, ["Gia Huy"]);
+        assert.deepEqual(routeJson.data.redoShortNames, []);
+
+        assert.ok(
+          Array.isArray(routeJson.data.needsReviewStudents),
+          "Suite 8: route JSON data.needsReviewStudents MUST be an array"
+        );
+        assert.equal(
+          routeJson.data.needsReviewStudents.length,
+          3,
+          `Expected 3 needsReviewStudents (1 duplicate + 2 off-roster), got: ${JSON.stringify(routeJson.data.needsReviewStudents)}`
+        );
+        assert.ok(
+          routeJson.data.needsReviewStudents.some(
+            (s: any) =>
+              s.fullName === "Trần Minh An" && s.reason === "DUPLICATE_FULL_NAME_IN_CLASS"
+          ),
+          "Suite 8: data.needsReviewStudents MUST carry DUPLICATE_FULL_NAME_IN_CLASS"
+        );
+        assert.ok(
+          routeJson.data.needsReviewStudents.some(
+            (s: any) => s.fullName === "Mai Ngọc Anh" && s.reason === "NOT_ON_CLASS_ROSTER"
+          ),
+          "Suite 8: data.needsReviewStudents MUST carry NOT_ON_CLASS_ROSTER (unsubmitted)"
+        );
+        assert.ok(
+          routeJson.data.needsReviewStudents.some(
+            (s: any) => s.fullName === "Phạm Ngoại Lai" && s.reason === "NOT_ON_CLASS_ROSTER"
+          ),
+          "Suite 8: data.needsReviewStudents MUST carry NOT_ON_CLASS_ROSTER (redo)"
+        );
+
+        const part2 = String(routeJson.data.part2Text || "");
+        assert.ok(part2.includes("Gia Huy"), `Verified student Gia Huy must remain in part2Text:\n${part2}`);
+        assert.equal(
+          part2.includes("Minh An"),
+          false,
+          `Suite 8: data.part2Text MUST exclude DUPLICATE_FULL_NAME_IN_CLASS:\n${part2}`
+        );
+        assert.equal(
+          part2.includes("Ngọc Anh"),
+          false,
+          `Suite 8: data.part2Text MUST exclude NOT_ON_CLASS_ROSTER (unsubmitted):\n${part2}`
+        );
+        assert.equal(
+          part2.includes("Ngoại Lai"),
+          false,
+          `Suite 8: data.part2Text MUST exclude NOT_ON_CLASS_ROSTER (redo):\n${part2}`
+        );
+
+        // 8c: Invalid/empty OCR response -> HTTP 422 still returns needsReviewStudents: []
+        mockOcrResponse = "{}";
+        const invalidRes = await zaloBtvnImagePOST(
+          new Request("http://127.0.0.1:3000/api/session-comments/zalo-btvn-image", {
+            method: "POST",
+            headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+            body: JSON.stringify({
+              imageBase64: "data:image/png;base64,iVBORw0KGgo=",
+              mimeType: "image/png",
+              classRosterFullNames: ["Trần Minh An", "Trần Minh An", "Lê Gia Huy"],
+            }),
+          })
+        );
+        assert.equal(invalidRes.status, 422);
+        const invalidJson = await invalidRes.json();
+        assert.equal(invalidJson.success, false);
+        assert.deepEqual(invalidJson.data.needsReviewStudents, []);
+        assert.equal(invalidJson.data.part2Text, "");
+
+        // 8d: Live UI -> Real OCR route wiring check (`handleUploadBtvnImage` -> real `zaloBtvnImagePOST` -> live JSX)
+        const ocrCls = "VT-C4K-PTA44_OCR";
+        const ocrSess3 = `${ocrCls}_SESS_03`;
+        classSessionRepo.upsert({
+          classId: ocrCls,
+          className: ocrCls,
+          sessionId: ocrSess3,
+          sessionNumber: 3,
+          topic: "Vòng lặp For trong Python",
+          date: "17/12/2026",
+        });
+        for (const [sid, fullName] of [
+          ["OCR_DUP_1", "Trần Minh An"],
+          ["OCR_DUP_2", "Trần Minh An"],
+          ["OCR_OK_1", "Lê Gia Huy"],
+        ] as const) {
+          studentRepo.upsert({
+            studentId: sid,
+            classId: ocrCls,
+            fullName,
+            isActive: 1,
+          });
+        }
+
+        mockOcrResponse = JSON.stringify({
+          totalStudentsInImage: 4,
+          unsubmittedStudents: ["Trần Minh An", "Mai Ngọc Anh", "Lê Gia Huy"],
+          redoStudents: [],
+          isTableComplete: true,
+          hasTruncationOrCutOff: false,
+        });
+
+        const ocrUiHarness = createRenderedPageHarness({
+          fetchImpl: async (url: string, init?: any) => {
+            const full = url.startsWith("http") ? url : `http://127.0.0.1:3000${url}`;
+            if (full.includes("/api/session-comments/list")) {
+              return listGET(new Request(full, { headers: { host: "127.0.0.1:3000" } }));
+            }
+            if (full.includes("/api/session-comments/btvn-from-lms")) {
+              return Response.json({
+                success: true,
+                data: { status: "NO_HOMEWORK_ASSIGNED", targetHomeworkSession: 2, part2Text: "" },
+              });
+            }
+            if (full.includes("/api/session-comments/zalo-btvn-image")) {
+              return zaloBtvnImagePOST(
+                new Request(full, {
+                  method: "POST",
+                  headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+                  body: init?.body,
+                })
+              );
+            }
+            return Response.json({ success: true, data: {} });
+          },
+        });
+
+        await ocrUiHarness.flush();
+        ocrUiHarness.getApi().setClassCode(ocrCls);
+        ocrUiHarness.getApi().setClassId(ocrCls);
+        ocrUiHarness.getApi().setSelectedSessionId(ocrSess3);
+        await ocrUiHarness.flush();
+
+        const beforeZalo = String(
+          findByTestId(ocrUiHarness.getTree(), "zalo-broadcast-textarea")?.props.value || ""
+        );
+        await ocrUiHarness.getApi().handleUploadBtvnImage({ type: "image/png" } as any);
+        await ocrUiHarness.flush();
+
+        assert.equal(
+          findByTestId(ocrUiHarness.getTree(), "zalo-broadcast-textarea")?.props.value,
+          beforeZalo,
+          "Suite 8d: Live OCR route must NEVER auto-overwrite Zalo textarea"
+        );
+        const liveNeedsReview = findByTestId(ocrUiHarness.getTree(), "btvn-preview-needs-review");
+        assert.ok(
+          liveNeedsReview,
+          "Suite 8d: Live OCR route needsReviewStudents MUST render in [data-testid='btvn-preview-needs-review']"
+        );
+        const liveText = getTextContent(liveNeedsReview);
+        assert.ok(
+          liveText.includes("DUPLICATE_FULL_NAME_IN_CLASS") &&
+            liveText.includes("Trần Minh An"),
+          `Suite 8d: Live JSX must show duplicate full name, got: ${liveText}`
+        );
+        assert.ok(
+          liveText.includes("NOT_ON_CLASS_ROSTER") && liveText.includes("Ngọc Anh"),
+          `Suite 8d: Live JSX must show off-roster OCR name, got: ${liveText}`
+        );
+        const liveUnsubText = getTextContent(
+          findByTestId(ocrUiHarness.getTree(), "btvn-preview-unsubmitted")
+        );
+        assert.ok(liveUnsubText.includes("Gia Huy"));
+        assert.equal(liveUnsubText.includes("Minh An"), false);
+        assert.equal(liveUnsubText.includes("Ngọc Anh"), false);
+      } finally {
+        GoogleGenerativeAI.prototype.getGenerativeModel = origGetGenModelProto;
+      }
+    }
+    console.log("  -> PASS SUITE 8.");
+
     // Verify all 7 protected files SHA-256 unchanged
     for (const item of baselineHashes) {
       assert.equal(
@@ -1449,7 +2034,7 @@ async function main() {
       );
     }
 
-    console.log("\n✅ TẤT CẢ 6 SUITE KIỂM THỬ v3.9.44 UI GUARDS ĐẠT 100%!");
+    console.log("\n✅ TẤT CẢ 8 SUITE KIỂM THỬ v3.9.44 UI GUARDS ĐẠT 100%!");
   } finally {
     (CommentGenerator as any).generateQuickFixProposal = origQuickFixFn;
     try {
