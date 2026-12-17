@@ -1005,7 +1005,86 @@ async function main() {
     );
     console.log("  ✅ [T6] PASS: authService bỏ tiền kiểm tra lặp, lưu ảnh debug, che URL query & thoát nhanh CAPTCHA");
 
-    console.log("\n✅ TẤT CẢ 6/6 NHÓM KIỂM THỬ v3.9.43 (FAST PURE-API BTVN & NO DOUBLE AUTH) ĐỀU PASS 100%!");
+    // -------------------------------------------------------------------------
+    // [T7] v3.9.45: LMS /admin/dashboard MUI v5 detection (zero-height wrapper + visible nth child)
+    // -------------------------------------------------------------------------
+    console.log("[T7] Kiểm tra nhận diện LMS /admin/dashboard khi phần tử đầu có height=0 và MUI v5 shell hiển thị...");
+    const { SELECTORS } = await import("../src/lib/playwright/selectors");
+    assert.ok(
+      SELECTORS.auth.lms.loggedInIndicator.includes(".MuiDrawer-paper") &&
+        SELECTORS.auth.lms.loggedInIndicator.includes(".MuiAppBar-root") &&
+        SELECTORS.auth.lms.loggedInIndicator.includes(".MuiAvatar-root") &&
+        SELECTORS.auth.lms.loggedInIndicator.includes(".MuiSimpleTreeView-root"),
+      "SELECTORS.auth.lms.loggedInIndicator phải bao gồm các thành phần hiển thị thật của MUI v5 LMS"
+    );
+
+    const teacherJwt = makeUnsignedJwt({ email: "teacher.v3943@mindx.net.vn", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const makeDashboardMockPage = (opts: { visibleSecondPwd?: boolean }) => ({
+      url: () => "https://lms.mindx.edu.vn/admin/dashboard",
+      goto: async () => {},
+      waitForTimeout: async () => {},
+      evaluate: async () => ({ localStorage: {}, domIdentityHint: "" }),
+      context: () => ({
+        cookies: async () => [{ name: "session", value: teacherJwt, domain: ".mindx.edu.vn" }],
+      }),
+      locator: (selector: string) => {
+        if (selector.includes("password")) {
+          if (opts.visibleSecondPwd) {
+            return {
+              first: () => ({ isVisible: async () => false }),
+              count: async () => 2,
+              nth: (i: number) => ({ isVisible: async () => i === 1 }),
+            };
+          }
+          return {
+            first: () => ({ isVisible: async () => false }),
+            count: async () => 0,
+            nth: () => ({ isVisible: async () => false }),
+          };
+        }
+        // Simulate zero-height hidden match at index 0 + visible .MuiDrawer-paper at index 1
+        const matchesMuiV5 =
+          selector.includes(".MuiDrawer-paper") ||
+          selector.includes(".MuiAppBar-root") ||
+          selector.includes(".MuiAvatar-root") ||
+          selector.includes('[role="tree"]');
+        return {
+          first: () => ({ isVisible: async () => false }),
+          count: async () => (matchesMuiV5 ? 2 : 0),
+          nth: (i: number) => ({ isVisible: async () => matchesMuiV5 && i === 1 }),
+        };
+      },
+    });
+
+    (authService as any).checkAuthStatus = origCheckAuthStatus;
+    bmInstance.getPage = async () => makeDashboardMockPage({ visibleSecondPwd: false });
+    const dashboardStatus = await authService.checkAuthStatus("LMS", {
+      role: "TEACHER",
+      skipNavigation: true,
+      maxPollAttempts: 2,
+    });
+    assert.equal(
+      dashboardStatus.isAuthenticated,
+      true,
+      "LMS /admin/dashboard với MUI v5 shell hiển thị ở phần tử thứ 2 phải xác thực thành công"
+    );
+    assert.equal(dashboardStatus.detectedIdentity, "teacher.v3943@mindx.net.vn");
+
+    // Negative control: hidden first password input + visible second password input MUST fail auth
+    bmInstance.getPage = async () => makeDashboardMockPage({ visibleSecondPwd: true });
+    const pwdConflictStatus = await authService.checkAuthStatus("LMS", {
+      role: "TEACHER",
+      skipNavigation: true,
+      maxPollAttempts: 2,
+    });
+    assert.equal(
+      pwdConflictStatus.isAuthenticated,
+      false,
+      "Trang có ô mật khẩu hiển thị ở phần tử thứ 2 phải luôn trả về isAuthenticated: false"
+    );
+    console.log("  ✅ [T7] PASS: Nhận diện chuẩn MUI v5 /admin/dashboard & duyệt mọi phần tử hiển thị không bị kẹt height=0");
+
+    console.log("\n✅ TẤT CẢ 7/7 NHÓM KIỂM THỬ v3.9.43+v3.9.45 (FAST PURE-API BTVN & LMS AUTH) ĐỀU PASS 100%!");
   } finally {
     bmInstance.getPage = origGetPage;
     (authService as any).ensureAuthenticated = origEnsureAuth;

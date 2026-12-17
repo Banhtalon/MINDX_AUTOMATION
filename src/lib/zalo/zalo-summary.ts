@@ -92,6 +92,13 @@ export interface BuildAutoZaloBroadcastParams {
   /** True when the next session is postponed/cancelled/rescheduled */
   isNextSessionCancelledOrPostponed?: boolean;
   nextSessionTopicOverride?: string;
+  /**
+   * Optional explicit deadline override for Coding homework.
+   * Precedence (v3.9.45):
+   * 1. Explicitly no homework assigned -> always omits `⏰ Hạn nộp:` (even if override is passed).
+   * 2. Non-empty override -> emits `⏰ Hạn nộp: <override>` unless the exact override string is already stated in custom homework text.
+   * 3. Default next-session deadline -> emitted only when custom homework does not already state an explicit deadline.
+   */
   homeworkDeadlineOverride?: string;
   syllabusList?: ZaloSyllabusCourseInput[];
   part2Text?: string;
@@ -1297,18 +1304,42 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       codingPart1Lines.push(combinedHwLines.join("\n"));
     }
 
-    // Z2a (v3.9.44): Omit `⏰ Hạn nộp:` completely when explicitly no homework is assigned.
+    // Z2a/Z2c/Z2d (v3.9.45): Explicit 3-tier precedence for `⏰ Hạn nộp:`:
+    // 1. Explicitly no homework assigned -> ALWAYS omit `⏰ Hạn nộp:` (even if homeworkDeadlineOverride is supplied).
+    // 2. Non-empty homeworkDeadlineOverride -> honor explicit override UNLESS custom homework text already contains that exact string.
+    // 3. Otherwise -> emit default next-session deadline only when custom homework does not already state an explicit deadline.
     const isNoHomeworkAssigned =
       isExplicitNoHomeworkInstruction(customHwJoined) ||
       (shouldReplaceDenise && customHwLines.length === 0);
     const customHasExplicitDeadline = doesHomeworkTextStateExplicitDeadline(customHwJoined);
-    if (params.homeworkDeadlineOverride) {
-      codingPart1Lines.push(`⏰ Hạn nộp: ${params.homeworkDeadlineOverride}`);
-    } else if (!isNoHomeworkAssigned && !customHasExplicitDeadline) {
-      const deadlineLine = params.isNextSessionCancelledOrPostponed
-        ? "Trước buổi học kế tiếp (theo lịch học bù sẽ thông báo sau)"
-        : nextDateDisplayLabel || "Trước buổi học kế tiếp";
-      codingPart1Lines.push(`⏰ Hạn nộp: ${deadlineLine}`);
+    const normalizedDeadlineOverride = String(params.homeworkDeadlineOverride || "")
+      .normalize("NFC")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!isNoHomeworkAssigned) {
+      if (normalizedDeadlineOverride) {
+        const normalizedCustomLower = customHwJoined
+          .normalize("NFC")
+          .replace(/\s+/g, " ")
+          .toLowerCase();
+        const normalizedOverrideLower = normalizedDeadlineOverride.toLowerCase();
+        const escapedOverride = normalizedOverrideLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const startGuard = /^[\p{L}\p{N}]/u.test(normalizedOverrideLower)
+          ? "(?<![\\p{L}\\p{N}/\\-])(?<!\\d\\.)(?<!\\d:)"
+          : "";
+        const endGuard = /[\p{L}\p{N}]$/u.test(normalizedOverrideLower)
+          ? "(?![\\p{L}\\p{N}/\\-])(?!\\.\\d)(?!:\\d)"
+          : "";
+        const exactOverridePattern = new RegExp(`${startGuard}${escapedOverride}${endGuard}`, "u");
+        if (!exactOverridePattern.test(normalizedCustomLower)) {
+          codingPart1Lines.push(`⏰ Hạn nộp: ${normalizedDeadlineOverride}`);
+        }
+      } else if (!customHasExplicitDeadline) {
+        const deadlineLine = params.isNextSessionCancelledOrPostponed
+          ? "Trước buổi học kế tiếp (theo lịch học bù sẽ thông báo sau)"
+          : nextDateDisplayLabel || "Trước buổi học kế tiếp";
+        codingPart1Lines.push(`⏰ Hạn nộp: ${deadlineLine}`);
+      }
     }
 
     const nextTopicHeading =

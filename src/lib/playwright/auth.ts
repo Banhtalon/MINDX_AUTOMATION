@@ -410,6 +410,30 @@ export function extractIdentityFromMindxCookies(cookies: Cookie[]): string {
   return "";
 }
 
+async function isAnyMatchingLocatorVisible(
+  page: { locator: (selector: string) => any },
+  selector: string,
+  maxElementsToCheck: number = 10
+): Promise<boolean> {
+  try {
+    const loc = page.locator(selector);
+    if (!loc) return false;
+    const firstVisible = await loc.first().isVisible().catch(() => false);
+    if (firstVisible) return true;
+    if (typeof loc.count === "function" && typeof loc.nth === "function") {
+      const total = await loc.count().catch(() => 0);
+      const limit = Math.min(total, maxElementsToCheck);
+      for (let idx = 1; idx < limit; idx++) {
+        const visible = await loc.nth(idx).isVisible().catch(() => false);
+        if (visible) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export class AuthService {
   /**
    * Captures current MindX localStorage on lms.mindx.edu.vn safely (esbuild __name safe).
@@ -595,11 +619,7 @@ export class AuthService {
       const currentParts = parseUrlParts(currentUrl);
 
       // If already sitting on a visible login form for this flow, return false immediately
-      const initialHasPwd = await page
-        .locator(pwdSelector)
-        .first()
-        .isVisible()
-        .catch(() => false);
+      const initialHasPwd = await isAnyMatchingLocatorVisible(page, pwdSelector);
       if (initialHasPwd && currentParts.hostname) {
         const isRelevantLoginHost =
           system === "LMS"
@@ -631,39 +651,24 @@ export class AuthService {
         const activeUrl = page.url();
         const { hostname } = parseUrlParts(activeUrl);
 
-        const hasPasswordInput = await page
-          .locator(pwdSelector)
-          .first()
-          .isVisible()
-          .catch(() => false);
+        const hasPasswordInput = await isAnyMatchingLocatorVisible(page, pwdSelector);
 
         if (hasPasswordInput || isLoginHostOrPath(activeUrl, targetHost)) {
           return { system, isAuthenticated: false, currentUrl: activeUrl, username, role };
         }
 
-        const hasIndicator = await page
-          .locator(indicatorSelector)
-          .first()
-          .isVisible()
-          .catch(() => false);
+        const hasIndicator = await isAnyMatchingLocatorVisible(page, indicatorSelector);
 
-        const hasAppContent = await page
-          .locator(
-            'table, nav, aside, .MuiDrawer-docked, [data-testid="sidebar"], .ant-layout-sider, .ant-menu, a[href*="class"], .class-card, .avatar, [data-testid="user-profile"], button:has-text("Đăng xuất")'
-          )
-          .first()
-          .isVisible()
-          .catch(() => false);
+        const hasAppContent = await isAnyMatchingLocatorVisible(
+          page,
+          'table, nav, aside, .MuiDrawer-paper, .MuiDrawer-paperAnchorDockedLeft, .MuiAppBar-root, .MuiAvatar-root, [data-testid="sidebar"] .MuiDrawer-paper, .MuiSimpleTreeView-root, [role="tree"], .ant-layout-sider, .ant-menu, a[href*="class"], .class-card, .avatar, [data-testid="user-profile"], button:has-text("Đăng xuất")'
+        );
 
         if (hostname === targetHost && (hasIndicator || hasAppContent) && !hasPasswordInput) {
           // Wait briefly to confirm no in-flight client-side redirect to base.mindx.edu.vn/login
           await page.waitForTimeout(500);
           const confirmUrl = page.url();
-          const confirmHasPwd = await page
-            .locator(pwdSelector)
-            .first()
-            .isVisible()
-            .catch(() => false);
+          const confirmHasPwd = await isAnyMatchingLocatorVisible(page, pwdSelector);
           if (!confirmHasPwd && !isLoginHostOrPath(confirmUrl, targetHost)) {
             let detectedIdentity = "";
             if (system === "LMS") {
@@ -813,11 +818,7 @@ export class AuthService {
       const { hostname: currentHost } = parseUrlParts(currentUrl);
       const targetHost = parseUrlParts(targetUrl).hostname;
       const isAlreadyOnRelevantLoginForm =
-        (await page
-          .locator(passwordSelector)
-          .first()
-          .isVisible()
-          .catch(() => false)) &&
+        (await isAnyMatchingLocatorVisible(page, passwordSelector)) &&
         (system === "LMS"
           ? isMindxAuthDomain(currentHost)
           : currentHost === targetHost);

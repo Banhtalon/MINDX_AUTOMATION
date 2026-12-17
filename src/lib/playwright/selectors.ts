@@ -16,7 +16,8 @@ export const SELECTORS = {
       usernameInput: 'input[name="username"], input[name="email"], input[type="email"], input[placeholder*="tài khoản" i], input[placeholder*="email" i], input[placeholder*="tên đăng nhập" i], input[placeholder*="username" i], input[id*="username" i], input[id*="email" i], input:not([type="password"]):not([type="hidden"]):not([type="checkbox"])',
       passwordInput: 'input[name="password"], input[type="password"]',
       submitButton: 'button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in"), button[type="submit"]:has-text("Đăng nhập"), form button[type="submit"]',
-      loggedInIndicator: '.avatar, .header-user, .user-name, [data-testid="user-profile"], button:has-text("Đăng xuất"), a[href*="logout"], .ant-layout-sider, .ant-menu, a[href*="class"]',
+      loggedInIndicator:
+        '.MuiDrawer-paper, .MuiDrawer-paperAnchorDockedLeft, .MuiAppBar-root, .MuiAvatar-root, .MuiSimpleTreeView-root, .avatar, .header-user, .user-name, [data-testid="user-profile"], button:has-text("Đăng xuất"), a[href*="logout"], .ant-layout-sider, .ant-menu, a[href*="class"]',
     },
   },
 

@@ -1430,10 +1430,135 @@ async function main() {
           `P2 #4 ('${nonDeadlineDecimalBrief}') MUST keep '⏰ Hạn nộp:'. Actual:\n${z2Control}`
         );
       }
+      // Z2d (v3.9.45): Explicit 3-tier precedence for homeworkDeadlineOverride
+      // 1. Explicitly no homework -> ALWAYS omit `⏰ Hạn nộp:` EVEN when homeworkDeadlineOverride is supplied
+      const z2dNoHwOverride = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Không giao bài tập về nhà.",
+        homeworkDeadlineOverride: "Thứ 4, ngày 24/12/2026",
+      });
+      assert.equal(
+        z2dNoHwOverride.includes("⏰ Hạn nộp:"),
+        false,
+        `Z2d-1 (no homework + override): MUST omit '⏰ Hạn nộp:'. Actual:\n${z2dNoHwOverride}`
+      );
+
+      const z2dEmptyReplaceOverride = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "",
+        replaceDefaultHomework: true,
+        homeworkDeadlineOverride: "Thứ 4, ngày 24/12/2026",
+      });
+      assert.equal(
+        z2dEmptyReplaceOverride.includes("⏰ Hạn nộp:"),
+        false,
+        `Z2d-1b (empty replaceDefaultHomework + override): MUST omit '⏰ Hạn nộp:'. Actual:\n${z2dEmptyReplaceOverride}`
+      );
+
+      // 2. Non-empty override with a DIFFERENT deadline overrides an older/default deadline in custom homework
+      const z2dDifferentOverride = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Hoàn thành bài thực hành trước 20/12/2026.",
+        homeworkDeadlineOverride: "Thứ 4, ngày 24/12/2026",
+      });
+      assert.ok(
+        z2dDifferentOverride.includes("⏰ Hạn nộp: Thứ 4, ngày 24/12/2026"),
+        `Z2d-2 (explicit different override): MUST honor homeworkDeadlineOverride. Actual:\n${z2dDifferentOverride}`
+      );
+
+      // 3. Custom homework ALREADY stating the exact same override string (incl. NFD/NFC & whitespace) -> no duplicate line
+      const z2dDuplicateOverride = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Hoàn thành bài tập thực hành (hạn: Thứ 4, ngày 24/12/2026).".normalize("NFD"),
+        homeworkDeadlineOverride: "  Thứ 4,   ngày 24/12/2026  ",
+      });
+      assert.equal(
+        z2dDuplicateOverride.includes("⏰ Hạn nộp:"),
+        false,
+        `Z2d-3 (same override already in custom text): MUST NOT emit duplicate '⏰ Hạn nộp:'. Actual:\n${z2dDuplicateOverride}`
+      );
+
+      // 3b. Partial date/time substring collisions MUST NOT suppress homeworkDeadlineOverride (boundary-aware)
+      for (const [brief, override] of [
+        ["Hoàn thành bài tập trước 24/12/2026.", "4/12/2026"],
+        ["Xem lại bài học ngày 15/12/2026.", "5/12/2026"],
+        ["Nộp bài trước 20/12/2025.", "20/12"],
+        ["Nộp bài trước 20.12.2025.", "20.12"],
+        ["Nộp bài trước 20-12-2025.", "20-12"],
+        ["Xem lại slide buổi 18h hôm nay.", "8h"],
+        ["Xem lại tài liệu lúc 18:30.", "30"],
+      ] as const) {
+        const z2dBoundary = buildAutoZaloBroadcastText({
+          classCode: coding,
+          sessionNumber: 3,
+          sessionDate: "16/12/2026",
+          sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+          currentHomeworkBrief: brief,
+          homeworkDeadlineOverride: override,
+        });
+        assert.ok(
+          z2dBoundary.includes(`⏰ Hạn nộp: ${override}`),
+          `Z2d-3b ('${brief}' + '${override}'): partial substring collision MUST NOT drop override. Actual:\n${z2dBoundary}`
+        );
+      }
+
+      // 3c. NFD homeworkDeadlineOverride MUST be emitted normalized as NFC
+      const z2dNfdOverride = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Ôn tập vòng lặp.",
+        homeworkDeadlineOverride: "Thứ 4, ngày 24/12/2026".normalize("NFD"),
+      });
+      assert.ok(
+        z2dNfdOverride.includes("⏰ Hạn nộp: Thứ 4, ngày 24/12/2026"),
+        `Z2d-3c: NFD override MUST be normalized to NFC on output. Actual:\n${z2dNfdOverride}`
+      );
+
+      // 4. Whitespace-only homeworkDeadlineOverride is ignored cleanly (falls back to normal rules, never prints empty deadline)
+      const z2dBlankOverrideNormal = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Ôn tập vòng lặp.",
+        homeworkDeadlineOverride: "   ",
+      });
+      assert.ok(
+        z2dBlankOverrideNormal.includes("⏰ Hạn nộp: Thứ Tư, ngày 23/12/2026"),
+        `Z2d-4a (blank override on normal hw): MUST fall back to default deadline. Actual:\n${z2dBlankOverrideNormal}`
+      );
+
+      const z2dBlankOverrideExplicit = buildAutoZaloBroadcastText({
+        classCode: coding,
+        sessionNumber: 3,
+        sessionDate: "16/12/2026",
+        sessions: [{ sessionNumber: 4, date: "23/12/2026" }],
+        currentHomeworkBrief: "Nộp trước 20/12/2026.",
+        homeworkDeadlineOverride: "   ",
+      });
+      assert.equal(
+        z2dBlankOverrideExplicit.includes("⏰ Hạn nộp:"),
+        false,
+        `Z2d-4b (blank override + explicit custom date): MUST omit '⏰ Hạn nộp:'. Actual:\n${z2dBlankOverrideExplicit}`
+      );
     }
 
-    console.log("  -> [PASS] Suite 8: Z2a-c + Owner Decision #1 ('ổn định đầu giờ tốt').");
-    console.log("\n✅ TOÀN BỘ KIỂM THỬ CÔ LẬP v3.9.44 (B1–B5 + OCR + Z1a-c + Z2a-c) ĐẠT 100%!");
+    console.log("  -> [PASS] Suite 8: Z2a-d (incl. homeworkDeadlineOverride precedence) + Owner Decision #1 ('ổn định đầu giờ tốt').");
+    console.log("\n✅ TOÀN BỘ KIỂM THỬ CÔ LẬP v3.9.44+v3.9.45 (B1–B5 + OCR + Z1a-c + Z2a-d) ĐẠT 100%!");
   } finally {
     setLmsHttpTransportForTest(null);
     try {
