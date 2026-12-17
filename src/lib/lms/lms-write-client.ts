@@ -41,6 +41,7 @@ import {
   getCompetencyKeysForClassPure,
   isLegoRoboticsClassCodePure,
   matchesCompetencyAreaIdPure,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
   type CompetencyScores,
 } from "../checkpoint/competency-specs";
@@ -81,6 +82,7 @@ import {
   studentRepo,
   syncVerifiedCheckpointToReportCardSnapshot,
   validateSpckTitleLength,
+  verifyCheckpointSnapshotHash,
   verifyContentIntegrity,
   verifySession14EvalIntegrity,
   verifySpckContentIntegrity,
@@ -7703,6 +7705,26 @@ async function enrichCheckpointSlotDetailsIfNeeded(params: {
   return { slot: params.slot, latestClassDoc, observedClassDocs };
 }
 
+function getSafeSyllabusListWrite() {
+  try {
+    return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+  } catch {
+    return [];
+  }
+}
+
+function doesCpSnapshotHashMatchWrite(
+  raw: string | null | undefined,
+  expectedHash: string | null | undefined,
+  classHint: string
+): boolean {
+  if (!expectedHash) return true;
+  if (typeof verifyCheckpointSnapshotHash === "function") {
+    return verifyCheckpointSnapshotHash(raw, expectedHash, classHint);
+  }
+  return extractCheckpointCoreSnapshotHash(raw, classHint) === expectedHash;
+}
+
 export function isVerifiedFeedbackStillCurrent(
   record: SessionFeedbackRecord,
   classCode: string,
@@ -7714,12 +7736,14 @@ export function isVerifiedFeedbackStillCurrent(
   }
   const cpParsed = parseCheckpointDataJson(record.checkpointDataJson);
   if (cpParsed?.approvedSnapshotHash) {
-    const currentCoreHash = extractCheckpointCoreSnapshotHash(record.checkpointDataJson);
-    if (currentCoreHash !== cpParsed.approvedSnapshotHash) {
+    const classHint = cpParsed.isLego ? "LEGO" : classCode;
+    if (!doesCpSnapshotHashMatchWrite(record.checkpointDataJson, cpParsed.approvedSnapshotHash, classHint)) {
       return false;
     }
   }
-  const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber);
+  const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber, {
+    syllabusList: getSafeSyllabusListWrite(),
+  });
   if (stageInfo.isCheckpoint || Boolean(cpParsed?.competencyScores)) {
     if (!hasMatchingCheckpointLmsCompetency(cpParsed, classCode)) {
       return false;
@@ -7921,7 +7945,9 @@ export async function uploadSessionCommentsViaApi(
     );
   }
 
-  const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber);
+  const stageInfo = resolveCheckpointStageForSession(classCode, sessionNumber, {
+    syllabusList: getSafeSyllabusListWrite(),
+  });
   const isCheckpointSession = stageInfo.isCheckpoint;
   const isLegoClass = Boolean(
     stageInfo.isLego ||
@@ -8221,10 +8247,14 @@ export async function uploadSessionCommentsViaApi(
     }
 
     const desiredCpData = parseCheckpointDataJson(preSaveRecord.checkpointDataJson);
+    const cpHashClassHint = isLegoClass || desiredCpData?.isLego ? "LEGO" : classCode;
     const cpSnapshotMatches =
       !desiredCpData?.approvedSnapshotHash ||
-      extractCheckpointCoreSnapshotHash(preSaveRecord.checkpointDataJson) ===
-        desiredCpData.approvedSnapshotHash;
+      doesCpSnapshotHashMatchWrite(
+        preSaveRecord.checkpointDataJson,
+        desiredCpData.approvedSnapshotHash,
+        cpHashClassHint
+      );
     const isHashIntact =
       (preSaveRecord.status === "APPROVED" ||
         preSaveRecord.status === "VERIFIED" ||
@@ -8969,8 +8999,11 @@ export async function uploadSessionCommentsViaApi(
       const latestCpDrift = Boolean(
         desiredCpData?.approvedSnapshotHash &&
           latestBeforeWrite &&
-          extractCheckpointCoreSnapshotHash(latestBeforeWrite.checkpointDataJson) !==
-            desiredCpData.approvedSnapshotHash
+          !doesCpSnapshotHashMatchWrite(
+            latestBeforeWrite.checkpointDataJson,
+            desiredCpData.approvedSnapshotHash,
+            cpHashClassHint
+          )
       );
       if (
         latestBeforeWrite &&
@@ -8978,8 +9011,11 @@ export async function uploadSessionCommentsViaApi(
           (latestBeforeWrite.finalText || "") !== approvedText ||
           latestCpDrift ||
           (latestCpBeforeWrite?.approvedSnapshotHash &&
-            extractCheckpointCoreSnapshotHash(latestBeforeWrite.checkpointDataJson) !==
-              latestCpBeforeWrite.approvedSnapshotHash) ||
+            !doesCpSnapshotHashMatchWrite(
+              latestBeforeWrite.checkpointDataJson,
+              latestCpBeforeWrite.approvedSnapshotHash,
+              cpHashClassHint
+            )) ||
           latestBeforeWrite.status === "DRAFT")
       ) {
         throw new LmsWriteStrictError(
@@ -9223,8 +9259,11 @@ export async function uploadSessionCommentsViaApi(
             (postCasRec.finalText || "") !== approvedText ||
             postCasRec.status === "DRAFT" ||
             (postCasCp?.approvedSnapshotHash &&
-              extractCheckpointCoreSnapshotHash(postCasRec.checkpointDataJson) !==
-                postCasCp.approvedSnapshotHash))
+              !doesCpSnapshotHashMatchWrite(
+                postCasRec.checkpointDataJson,
+                postCasCp.approvedSnapshotHash,
+                cpHashClassHint
+              )))
       );
       if (postCasDrift) {
         if (postCasRec && postCasRec.status !== "DRAFT") {
@@ -9255,12 +9294,15 @@ export async function uploadSessionCommentsViaApi(
         desiredCpData?.competencyScores &&
         typeof (sessionFeedbackRepo as any).markCheckpointLmsCompetencyVerified === "function"
       ) {
-        const canonical9Scores = parseCompetencyScoresPure(desiredCpData.competencyScores);
+        const canonicalScores = parseCompetencyScoresForClassPure(
+          desiredCpData.competencyScores,
+          cpHashClassHint
+        );
         (sessionFeedbackRepo as any).markCheckpointLmsCompetencyVerified(
           classId,
           sessionId,
           record.studentId,
-          canonical9Scores,
+          canonicalScores,
           verifiedAt,
           approvedHash
         );

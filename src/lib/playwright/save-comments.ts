@@ -10,6 +10,7 @@ import {
   jobLogRepo,
   verifyContentIntegrity,
   extractCheckpointCoreSnapshotHash,
+  verifyCheckpointSnapshotHash,
   syncVerifiedCheckpointToReportCardSnapshot,
   type SessionFeedbackRecord,
 } from "../db/sqlite";
@@ -24,6 +25,7 @@ import {
   isLegoRoboticsClassCodePure,
   normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
   type CompetencyScores,
@@ -75,7 +77,18 @@ const safeNormalizeCheckpointAutoScaleTo5 = (raw: unknown): number | null => {
 const safeParseCheckpointDataJson =
   typeof parseCheckpointDataJson === "function" ? parseCheckpointDataJson : () => null;
 const safeParseCompScoresSc =
-  typeof parseCompetencyScoresPure === "function" ? parseCompetencyScoresPure : (x: any) => x;
+  typeof parseCompetencyScoresForClassPure === "function"
+    ? parseCompetencyScoresForClassPure
+    : typeof parseCompetencyScoresPure === "function"
+      ? (raw: unknown) => parseCompetencyScoresPure(raw)
+      : (x: any) => x;
+const getSafeSyllabusListSc = () => {
+  try {
+    return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+  } catch {
+    return [];
+  }
+};
 const safeResolveCheckpointStageSc =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
@@ -94,6 +107,20 @@ const safeExtractCheckpointHash =
   typeof extractCheckpointCoreSnapshotHash === "function"
     ? extractCheckpointCoreSnapshotHash
     : null;
+const safeVerifyCheckpointHashSc = (
+  raw: string | null | undefined,
+  expectedHash: string | null | undefined,
+  classHint: string
+): boolean => {
+  if (!expectedHash) return true;
+  if (typeof verifyCheckpointSnapshotHash === "function") {
+    return verifyCheckpointSnapshotHash(raw, expectedHash, classHint);
+  }
+  if (safeExtractCheckpointHash) {
+    return safeExtractCheckpointHash(raw, classHint) === expectedHash;
+  }
+  return true;
+};
 const safeIsLmsApiWriteEnabledSc =
   typeof isLmsApiWriteEnabled === "function" ? isLmsApiWriteEnabled : () => false;
 const safeUploadSessionCommentsViaApi =
@@ -2858,7 +2885,9 @@ export class CommentSaver {
     );
 
     const parsedSessionNum = parseInt(sessionMatch[1], 10);
-    const stageForSkipCheck = safeResolveCheckpointStageSc(classCode, parsedSessionNum);
+    const stageForSkipCheck = safeResolveCheckpointStageSc(classCode, parsedSessionNum, {
+      syllabusList: getSafeSyllabusListSc(),
+    });
     let skippedVerifiedCount = 0;
     const validRecords = rawValidRecords.filter((r) => {
       if (hasExplicitTargetStudents) return true;
@@ -2867,8 +2896,11 @@ export class CommentSaver {
       const cpParsed = safeParseCheckpointDataJson(r.checkpointDataJson);
       const cpSnapshotDrift = Boolean(
         cpParsed?.approvedSnapshotHash &&
-          safeExtractCheckpointHash &&
-          safeExtractCheckpointHash(r.checkpointDataJson) !== cpParsed.approvedSnapshotHash
+          !safeVerifyCheckpointHashSc(
+            r.checkpointDataJson,
+            cpParsed.approvedSnapshotHash,
+            cpParsed.isLego ? "LEGO" : classCode
+          )
       );
       if (cpSnapshotDrift) return true;
       if (stageForSkipCheck.isCheckpoint || Boolean(cpParsed?.competencyScores)) {
@@ -3911,7 +3943,9 @@ export class CommentSaver {
       dialogLoc?: any;
       includeDom: boolean;
     }): Promise<{ ok: true } | { ok: false; demoteToDraft: boolean; reason: string }> => {
-      const stageInfoSc = safeResolveCheckpointStageSc(classCode, params.slotNum);
+      const stageInfoSc = safeResolveCheckpointStageSc(classCode, params.slotNum, {
+        syllabusList: getSafeSyllabusListSc(),
+      });
       const headerLtMatch = params.commentTextVal.match(
         /Lý\s*thuyết\s*:?\s*\*{0,2}\s*(\d+(?:[.,]\d+)?)\s*(?:\/\s*5(?:\.0)?)?\s*\*{0,2}/i
       );
@@ -4788,9 +4822,11 @@ export class CommentSaver {
         const latestCpParsed = safeParseCheckpointDataJson(latestRec?.checkpointDataJson);
         const cpSnapshotDrift = Boolean(
           latestCpParsed?.approvedSnapshotHash &&
-            safeExtractCheckpointHash &&
-            safeExtractCheckpointHash(latestRec?.checkpointDataJson) !==
-              latestCpParsed.approvedSnapshotHash
+            !safeVerifyCheckpointHashSc(
+              latestRec?.checkpointDataJson,
+              latestCpParsed.approvedSnapshotHash,
+              latestCpParsed.isLego ? "LEGO" : classCode
+            )
         );
 
         if (
@@ -5028,11 +5064,14 @@ export class CommentSaver {
         // IRON RULE 4: Hash Drift Protection (text + checkpointDataJson snapshot)
         const desiredCpData = safeParseCheckpointDataJson(preSaveRecord.checkpointDataJson);
         const desiredCompetencyScores = desiredCpData?.competencyScores ?? null;
+        const cpHashClassHintSc = desiredCpData?.isLego ? "LEGO" : classCode;
         const cpSnapshotMatches =
           !desiredCpData?.approvedSnapshotHash ||
-          !safeExtractCheckpointHash ||
-          safeExtractCheckpointHash(preSaveRecord.checkpointDataJson) ===
-            desiredCpData.approvedSnapshotHash;
+          safeVerifyCheckpointHashSc(
+            preSaveRecord.checkpointDataJson,
+            desiredCpData.approvedSnapshotHash,
+            cpHashClassHintSc
+          );
         const isHashIntact =
           (preSaveRecord.status === "APPROVED" ||
             preSaveRecord.status === "VERIFIED" ||
@@ -5625,10 +5664,12 @@ export class CommentSaver {
           const preClickCpParsed = safeParseCheckpointDataJson(preClickRecord?.checkpointDataJson);
           const preClickCpDrift = Boolean(
             desiredCpData?.approvedSnapshotHash &&
-              safeExtractCheckpointHash &&
               preClickRecord &&
-              safeExtractCheckpointHash(preClickRecord.checkpointDataJson) !==
-                desiredCpData.approvedSnapshotHash
+              !safeVerifyCheckpointHashSc(
+                preClickRecord.checkpointDataJson,
+                desiredCpData.approvedSnapshotHash,
+                cpHashClassHintSc
+              )
           );
           if (
             preClickRecord &&
@@ -5636,9 +5677,11 @@ export class CommentSaver {
               (preClickRecord.finalText || "") !== approvedText ||
               preClickCpDrift ||
               (preClickCpParsed?.approvedSnapshotHash &&
-                safeExtractCheckpointHash &&
-                safeExtractCheckpointHash(preClickRecord.checkpointDataJson) !==
-                  preClickCpParsed.approvedSnapshotHash) ||
+                !safeVerifyCheckpointHashSc(
+                  preClickRecord.checkpointDataJson,
+                  preClickCpParsed.approvedSnapshotHash,
+                  preClickCpParsed.isLego ? "LEGO" : cpHashClassHintSc
+                )) ||
               preClickRecord.status === "DRAFT")
           ) {
             throw new Error(
@@ -6131,7 +6174,7 @@ export class CommentSaver {
               classId,
               sessionId,
               record.studentId,
-              safeParseCompScoresSc(desiredCompetencyScores),
+              safeParseCompScoresSc(desiredCompetencyScores, cpHashClassHintSc),
               verifiedAt,
               approvedHash
             );
@@ -6847,7 +6890,7 @@ export class CommentSaver {
                 classId,
                 sessionId,
                 rec.studentId,
-                safeParseCompScoresSc(recDesiredComp),
+                safeParseCompScoresSc(recDesiredComp, recCpData?.isLego ? "LEGO" : classCode),
                 verifiedAt,
                 approvedHash
               );

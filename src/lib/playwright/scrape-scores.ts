@@ -55,6 +55,13 @@ export type ScoreCellStatus =
   | "NOT_SUBMITTED"
   | "REDO_REQUESTED";
 
+export type ScoreCellObservationKind =
+  | "EXPLICIT_NOT_SUBMITTED"
+  | "EMPTY_CELL"
+  | "UNRECOGNIZED_TEXT"
+  | "EXPLICIT_STATUS"
+  | "INFERRED_FROM_REPORT_CARD";
+
 export interface ScoreColumnInfo {
   colIndex: number;
   columnId: string;
@@ -95,6 +102,9 @@ export interface StudentScoreCell {
   submittedCount?: number | null;
   rawLmsStatus?: string;
   gradedCountText?: string; // e.g., "1/1", "1/2", "2/2" or "0/1"
+  observationKind?: ScoreCellObservationKind;
+  expectedPracticeTaskCount?: number;
+  hasQuizTask?: boolean;
   rawText: string;
 }
 
@@ -1206,6 +1216,7 @@ export class ScoreScraper {
               quizScore: quiz100,
               maxScore: 100,
               gradedCountText: isGraded ? "1/1" : undefined,
+              observationKind: isGraded ? "EXPLICIT_STATUS" : "EMPTY_CELL",
               rawText: isGraded ? `Đã chấm (${score100}/100)` : "Chưa chấm",
             };
           };
@@ -1417,6 +1428,43 @@ export class ScoreScraper {
         for (const gqlSt of gqlStudents) {
           const norm = normalizeName(String(gqlSt.displayName || ""));
           gqlNameCounts.set(norm, (gqlNameCounts.get(norm) || 0) + 1);
+        }
+
+        const colExpectedPracticeTasks = new Map<string, number>();
+        const colHasQuizTask = new Map<string, boolean>();
+        const colHasAnySubmission = new Map<string, boolean>();
+        for (const col of columns) {
+          const colSubs = allSubmissions.filter(
+            (sub) => String(sub?.lessonId || "") === col.columnId
+          );
+          colHasAnySubmission.set(col.columnId, colSubs.length > 0);
+          const hasQuiz = colSubs.some(
+            (sub) =>
+              sub?.category === "QUIZ" ||
+              sub?.type === "QUIZ" ||
+              sub?.submissionType === "QUIZ"
+          );
+          colHasQuizTask.set(col.columnId, hasQuiz);
+
+          const practiceCountByStudent = new Map<string, number>();
+          const distinctPracticeCategories = new Set<string>();
+          for (const sub of colSubs) {
+            if (!isPracticeSubmissionItem(sub)) continue;
+            const suid = String(sub?.studentUid || "").trim();
+            if (suid) {
+              practiceCountByStudent.set(suid, (practiceCountByStudent.get(suid) || 0) + 1);
+            }
+            const cat = String(sub?.category || "").trim().toUpperCase();
+            if (cat) distinctPracticeCategories.add(cat);
+          }
+          let maxPracticeForStudent = 0;
+          for (const cnt of practiceCountByStudent.values()) {
+            if (cnt > maxPracticeForStudent) maxPracticeForStudent = cnt;
+          }
+          const expectedCount = Math.max(maxPracticeForStudent, distinctPracticeCategories.size);
+          if (expectedCount > 0) {
+            colExpectedPracticeTasks.set(col.columnId, expectedCount);
+          }
         }
 
         const usedStudentIds = new Set<string>();
@@ -1659,7 +1707,7 @@ export class ScoreScraper {
               if (taskNote) {
                 mergedNotes.push(taskNote);
               }
-              if (pSub?.id) {
+              if (pSub && typeof pSub === "object") {
                 const pStatus = String(pSub.status || "").toUpperCase();
                 const isTaskSubmitted =
                   (pSub.submittedCount ?? 0) > 0 ||
@@ -1689,7 +1737,7 @@ export class ScoreScraper {
                     ? pSub.submittedCount
                     : null;
                 practiceTasks.push({
-                  submissionId: String(pSub.id),
+                  submissionId: pSub.id ? String(pSub.id) : `${col.columnId}_task_${pIdx + 1}`,
                   category: catStr,
                   taskIndex,
                   status: taskStatus,
@@ -1712,6 +1760,25 @@ export class ScoreScraper {
             const primaryRawLmsStatus = practiceSub?.status
               ? String(practiceSub.status).trim().toUpperCase()
               : "";
+            const expectedPracticeTaskCount = Math.max(
+              practiceSubs.length,
+              colExpectedPracticeTasks.get(col.columnId) || 0
+            );
+            const hasQuizTask = Boolean(quizSub) || Boolean(colHasQuizTask.get(col.columnId));
+            const studentLessonIds = Array.isArray(gqlSt?.lessonIds)
+              ? gqlSt.lessonIds.map((idVal: unknown) => String(idVal || "").trim())
+              : [];
+            const isExplicitlyAssignedInApi =
+              Boolean(colHasAnySubmission.get(col.columnId)) ||
+              studentLessonIds.includes(col.columnId);
+            const observationKind: ScoreCellObservationKind =
+              practiceSubs.length > 0
+                ? status === "NOT_SUBMITTED"
+                  ? "EXPLICIT_NOT_SUBMITTED"
+                  : "EXPLICIT_STATUS"
+                : isExplicitlyAssignedInApi
+                ? "EXPLICIT_NOT_SUBMITTED"
+                : "EMPTY_CELL";
 
             const cell: StudentScoreCell = {
               columnId: col.columnId,
@@ -1731,6 +1798,9 @@ export class ScoreScraper {
               ...(primarySubmittedCount !== null ? { submittedCount: primarySubmittedCount } : {}),
               ...(primaryRawLmsStatus ? { rawLmsStatus: primaryRawLmsStatus } : {}),
               gradedCountText,
+              observationKind,
+              ...(expectedPracticeTaskCount > 0 ? { expectedPracticeTaskCount } : {}),
+              hasQuizTask,
               rawText,
             };
 
@@ -3378,13 +3448,25 @@ export class ScoreScraper {
       ? rawClean.replace(quizRegex, " ").replace(/\s+/g, " ").trim()
       : rawClean;
     const lower = clean.toLowerCase();
+    const hasQuizTask = quizScore !== undefined || /\bquiz\b/i.test(rawClean);
 
-    // 1. NOT_SUBMITTED (or Quiz-only cell with no practice submission)
+    // 1a. EMPTY_CELL (empty string, dash placeholder, or Quiz-only cell with blank practice part)
+    if (!clean || clean === "-" || clean === "--" || clean === "—" || clean === "–") {
+      return {
+        columnId,
+        sessionNumber,
+        status: "NOT_SUBMITTED",
+        score: null,
+        ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EMPTY_CELL",
+        maxScore: 100,
+        rawText: rawClean,
+      };
+    }
+
+    // 1b. EXPLICIT_NOT_SUBMITTED
     if (
-      !clean ||
-      clean === "-" ||
-      clean === "--" ||
-      clean === "—" ||
       (lower.includes("chưa nộp") && !lower.includes("chưa nộp lại")) ||
       lower.includes("not submitted") ||
       lower.includes("no submission") ||
@@ -3396,8 +3478,10 @@ export class ScoreScraper {
         status: "NOT_SUBMITTED",
         score: null,
         ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EXPLICIT_NOT_SUBMITTED",
         maxScore: 100,
-        rawText: rawClean || "Chưa nộp",
+        rawText: rawClean,
       };
     }
 
@@ -3418,6 +3502,8 @@ export class ScoreScraper {
         status: "REDO_REQUESTED",
         score: null,
         ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EXPLICIT_STATUS",
         maxScore: 100,
         rawText: rawClean,
       };
@@ -3430,12 +3516,14 @@ export class ScoreScraper {
       : undefined;
     const textWithoutSubmissionRatio = clean.replace(/\(\d+\s*\/\s*[1-9]\)/g, " ");
 
-    // 3. SUBMITTED_UNGRADED (explicit "chưa chấm" / "ungraded" / "resubmitted" / "re_submitted" / "nộp lại" or submission ratio (0/1) takes priority over any trailing 0/100 text)
+    // 3. SUBMITTED_UNGRADED (explicit "chưa chấm" / "ungraded" / "đã nộp" / "submitted" / "resubmitted" / "nộp lại" or submission ratio (0/1))
     if (
       lower.includes("chưa chấm") ||
       lower.includes("ungraded") ||
       lower.includes("not marked") ||
       lower.includes("unmarked") ||
+      lower.includes("đã nộp") ||
+      /\bsubmitted\b/.test(lower) ||
       /\bre[-_]?submitted\b/.test(lower) ||
       lower.includes("nộp lại") ||
       (submissionRatioMatch &&
@@ -3451,6 +3539,8 @@ export class ScoreScraper {
         status: "SUBMITTED_UNGRADED",
         score: null,
         ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EXPLICIT_STATUS",
         maxScore: 100,
         gradedCountText: gradedRatioText,
         rawText: rawClean,
@@ -3468,6 +3558,8 @@ export class ScoreScraper {
         status: "GRADED",
         score: parseFloat(scoreFractionMatch[1]),
         ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EXPLICIT_STATUS",
         maxScore: parseFloat(scoreFractionMatch[2]),
         gradedCountText: gradedRatioText,
         rawText: rawClean,
@@ -3493,18 +3585,24 @@ export class ScoreScraper {
         status: "GRADED",
         score: parseFloat(standaloneScore[1]),
         ...(quizScore !== undefined ? { quizScore } : {}),
+        ...(hasQuizTask ? { hasQuizTask: true } : {}),
+        observationKind: "EXPLICIT_STATUS",
         maxScore: 100,
         gradedCountText: gradedRatioText,
         rawText: rawClean,
       };
     }
 
+    // 6. UNRECOGNIZED_TEXT (e.g. "Đang tải…", "Loading...", transient UI text):
+    // NEVER classify unrecognized DOM strings as SUBMITTED_UNGRADED!
     return {
       columnId,
       sessionNumber,
-      status: "SUBMITTED_UNGRADED",
+      status: "NOT_SUBMITTED",
       score: null,
       ...(quizScore !== undefined ? { quizScore } : {}),
+      ...(hasQuizTask ? { hasQuizTask: true } : {}),
+      observationKind: "UNRECOGNIZED_TEXT",
       maxScore: 100,
       rawText: rawClean,
     };

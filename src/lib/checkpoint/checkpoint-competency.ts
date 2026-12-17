@@ -25,7 +25,9 @@ import {
   isLegoRoboticsClassCodePure,
   isRoboticsClassCodePure,
   matchesCompetencyAreaIdPure,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
+  parseStrictCompetencyRating,
   type AnyCompetencyAreaSpec,
   type CompetencyAreaSpec,
   type CompetencyScores,
@@ -55,12 +57,126 @@ export {
   isLegoRoboticsClassCodePure,
   isRoboticsClassCodePure,
   matchesCompetencyAreaIdPure,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
+  parseStrictCompetencyRating,
   type AnyCompetencyAreaSpec,
   type CompetencyAreaSpec,
   type CompetencyScores,
   type LegoCompetencyAreaSpec,
 };
+
+export type CompetencyCriterionSource =
+  | "LMS_CONFIRMED"
+  | "AUTO_SUGGESTED"
+  | "MANUAL_UI"
+  | "UNKNOWN";
+
+export type CompetencyAggregateSource = CompetencyCriterionSource | "MIXED";
+
+export type CompetencySourceByKey = Partial<
+  Record<keyof CompetencyScores, CompetencyCriterionSource>
+>;
+
+export interface CheckpointCourseConfigLike {
+  courseCode?: string | null;
+  checkpointSessions?: readonly number[] | null;
+}
+
+export type CheckpointConfigInput =
+  | readonly number[]
+  | readonly CheckpointCourseConfigLike[]
+  | {
+      checkpointSessions?: readonly number[] | null;
+      syllabusList?: readonly CheckpointCourseConfigLike[] | null;
+    }
+  | null
+  | undefined;
+
+const VALID_CRITERION_SOURCES = new Set<CompetencyCriterionSource>([
+  "LMS_CONFIRMED",
+  "AUTO_SUGGESTED",
+  "MANUAL_UI",
+  "UNKNOWN",
+]);
+
+const VALID_AGGREGATE_SOURCES = new Set<CompetencyAggregateSource>([
+  "LMS_CONFIRMED",
+  "AUTO_SUGGESTED",
+  "MANUAL_UI",
+  "MIXED",
+  "UNKNOWN",
+]);
+
+export function sanitizeCompetencyCriterionSource(
+  raw: unknown
+): CompetencyCriterionSource | undefined {
+  if (typeof raw !== "string") return undefined;
+  const upper = raw.trim().toUpperCase() as CompetencyCriterionSource;
+  return VALID_CRITERION_SOURCES.has(upper) ? upper : undefined;
+}
+
+export function sanitizeCompetencySource(
+  raw: unknown
+): CompetencyAggregateSource | undefined {
+  if (typeof raw !== "string") return undefined;
+  const upper = raw.trim().toUpperCase() as CompetencyAggregateSource;
+  return VALID_AGGREGATE_SOURCES.has(upper) ? upper : undefined;
+}
+
+export function buildUniformCompetencySourceByKey(
+  keys: ReadonlyArray<keyof CompetencyScores>,
+  source: CompetencyCriterionSource
+): CompetencySourceByKey {
+  const out: CompetencySourceByKey = {};
+  for (const k of keys) {
+    out[k] = source;
+  }
+  return out;
+}
+
+export function sanitizeCompetencySourceByKey(
+  raw: unknown,
+  allowedKeys: ReadonlyArray<keyof CompetencyScores>
+): CompetencySourceByKey | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const srcObj = raw as Record<string, unknown>;
+  const out: CompetencySourceByKey = {};
+  let count = 0;
+  for (const key of allowedKeys) {
+    const clean = sanitizeCompetencyCriterionSource(srcObj[key]);
+    if (clean) {
+      out[key] = clean;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+export function deriveAggregateCompetencySource(
+  byKey: CompetencySourceByKey | undefined,
+  activeKeys: ReadonlyArray<keyof CompetencyScores>
+): CompetencyAggregateSource | undefined {
+  if (!byKey) return undefined;
+  const distinct = new Set<CompetencyCriterionSource>();
+  let covered = 0;
+  for (const key of activeKeys) {
+    const src = byKey[key];
+    if (src) {
+      distinct.add(src);
+      covered++;
+    }
+  }
+  if (covered === 0) return undefined;
+  if (distinct.size === 1) {
+    const only = Array.from(distinct)[0];
+    if (covered === activeKeys.length || only === "UNKNOWN") {
+      return only;
+    }
+    return "MIXED";
+  }
+  return "MIXED";
+}
 
 export interface CheckpointStageInfo {
   isCheckpoint: boolean;
@@ -123,6 +239,10 @@ export interface CheckpointStudentData {
   competencyAverage: number | null;
   /** 9 ô [ĐNL] đang lưu trên LMS (nếu đã đồng bộ về) */
   lmsCompetencyScores?: CompetencyScores | null;
+  /** Nguồn sao [ĐNL] theo từng tiêu chí (7 khóa LEGO hoặc 9 khóa thường) */
+  competencySourceByKey?: CompetencySourceByKey;
+  /** Nguồn sao [ĐNL] tổng hợp của bảng điểm năng lực */
+  competencySource?: CompetencyAggregateSource;
   processSummary?: CheckpointProcessSummary | null;
   source?: "AUTO_PROCESS" | "LMS_SYNC" | "MANUAL_UI";
   userEditedCompetency?: boolean;
@@ -168,26 +288,148 @@ export interface ComputeStudentProcessCompetencyInput {
   currentAttendanceStatus?: string;
   currentQuickTags?: string[];
   existingLmsRatings?: CompetencyScores | null;
+  customCheckpoints?: CheckpointConfigInput;
+  syllabusList?: readonly CheckpointCourseConfigLike[];
 }
 
 export const CODING_CHECKPOINT_SESSIONS = [5, 9] as const;
 export const ROBOTICS_CHECKPOINT_SESSIONS = [4, 8] as const;
 export const LEGO_CHECKPOINT_SESSIONS = [5, 9] as const;
 
+const ROBOTICS_TRACK_FALLBACK_RE = /(?:rob|pre[bai]|arm[bai]|semi[bai]|vex|kiro|lego)/i;
+
+function sanitizeCheckpointSessionList(raw: readonly unknown[]): number[] {
+  const validNums: number[] = [];
+  for (const item of raw) {
+    if (item === null || item === undefined || typeof item === "boolean" || item === "") continue;
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 1 && n <= 13) {
+      validNums.push(n);
+    }
+  }
+  return Array.from(new Set(validNums)).sort((a, b) => a - b);
+}
+
+function matchesCourseCodeForCheckpoint(classCode: string, courseCode: string): boolean {
+  const cleanClass = String(classCode || "").trim().toUpperCase();
+  const cleanCourse = String(courseCode || "").trim().toUpperCase();
+  if (!cleanClass || !cleanCourse) return false;
+  if (cleanClass === cleanCourse) return true;
+  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
+  const segRegex = new RegExp(`^${escaped}(?:$|\\d+$)`);
+  if (segments.some((seg) => segRegex.test(seg))) return true;
+  const boundedRegex = new RegExp(`(?:^|[-_\\s])${escaped}(?:$|\\d|[-_\\s])`);
+  return boundedRegex.test(cleanClass);
+}
+
+export function resolveCheckpointSessionsForClassPure(
+  classCode?: string | null,
+  configInput?: CheckpointConfigInput
+): number[] {
+  const raw = String(classCode || "").trim();
+  const upperCode = raw.toUpperCase();
+  const lowerCode = raw.toLowerCase();
+  const isLego = isLegoRoboticsClassCodePure(upperCode);
+  const isRobotics =
+    isLego ||
+    lowerCode === "robotics" ||
+    isRoboticsClassCodePure(upperCode) ||
+    ROBOTICS_TRACK_FALLBACK_RE.test(lowerCode);
+
+  const defaultCheckpoints = isLego
+    ? [...LEGO_CHECKPOINT_SESSIONS]
+    : isRobotics
+      ? [...ROBOTICS_CHECKPOINT_SESSIONS]
+      : [...CODING_CHECKPOINT_SESSIONS];
+
+  if (configInput !== undefined && configInput !== null) {
+    if (Array.isArray(configInput)) {
+      // Bare empty array `[]` or array of numbers => explicit customCheckpoints list (empty [] means 0 checkpoints)
+      const isCourseConfigArray =
+        configInput.length > 0 &&
+        configInput.some(
+          (item) => item && typeof item === "object" && !Array.isArray(item) && "courseCode" in item
+        );
+      if (!isCourseConfigArray) {
+        return sanitizeCheckpointSessionList(configInput);
+      }
+      if (upperCode) {
+        const matched = matchCourseCheckpointsFromSyllabus(
+          upperCode,
+          isLego,
+          configInput as readonly CheckpointCourseConfigLike[]
+        );
+        if (matched !== null) return matched;
+      }
+      return defaultCheckpoints;
+    }
+
+    if (typeof configInput === "object") {
+      const cfgObj = configInput as {
+        checkpointSessions?: readonly number[] | null;
+        syllabusList?: readonly CheckpointCourseConfigLike[] | null;
+      };
+      if (Array.isArray(cfgObj.checkpointSessions)) {
+        return sanitizeCheckpointSessionList(cfgObj.checkpointSessions);
+      }
+      if (Array.isArray(cfgObj.syllabusList) && cfgObj.syllabusList.length > 0 && upperCode) {
+        const matched = matchCourseCheckpointsFromSyllabus(
+          upperCode,
+          isLego,
+          cfgObj.syllabusList
+        );
+        if (matched !== null) return matched;
+      }
+    }
+  }
+
+  return defaultCheckpoints;
+}
+
+function matchCourseCheckpointsFromSyllabus(
+  upperCode: string,
+  isLegoClass: boolean,
+  syllabusList: readonly CheckpointCourseConfigLike[]
+): number[] | null {
+  const sorted = [...syllabusList].sort(
+    (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+  );
+  const isEligibleCourse = (c: CheckpointCourseConfigLike): boolean => {
+    const code = String(c?.courseCode || "").trim().toUpperCase();
+    if (!code) return false;
+    // Generic `ROB` in courses_syllabus.json uses [4, 8] (VEX/IoT); do not override LEGO [5, 9]
+    if (isLegoClass && !isLegoRoboticsClassCodePure(code)) return false;
+    return true;
+  };
+
+  let matched = sorted.find(
+    (c) => isEligibleCourse(c) && matchesCourseCodeForCheckpoint(upperCode, String(c.courseCode || ""))
+  );
+  if (!matched) {
+    matched = sorted.find((c) => {
+      if (!isEligibleCourse(c)) return false;
+      const code = String(c?.courseCode || "").trim().toUpperCase();
+      return code.length >= 3 && upperCode.includes(code);
+    });
+  }
+  if (matched && Array.isArray(matched.checkpointSessions)) {
+    return sanitizeCheckpointSessionList(matched.checkpointSessions);
+  }
+  return null;
+}
+
 export function resolveCheckpointStageForSession(
   classCode?: string | null,
-  sessionNumber?: number | null
+  sessionNumber?: number | null,
+  customCheckpointsOrConfig?: CheckpointConfigInput
 ): CheckpointStageInfo {
   const isLego = isLegoRoboticsClassCodePure(classCode);
   const isRobotics = isLego || isRoboticsClassCodePure(classCode);
   const num = Number(sessionNumber || 0);
-  const checkpoints = isLego
-    ? LEGO_CHECKPOINT_SESSIONS
-    : isRobotics
-      ? ROBOTICS_CHECKPOINT_SESSIONS
-      : CODING_CHECKPOINT_SESSIONS;
+  const checkpoints = resolveCheckpointSessionsForClassPure(classCode, customCheckpointsOrConfig);
 
-  if (num === checkpoints[0]) {
+  if (checkpoints.length >= 1 && num === checkpoints[0]) {
     return {
       isCheckpoint: true,
       isRobotics,
@@ -198,7 +440,7 @@ export function resolveCheckpointStageForSession(
       previousCpSession: null,
     };
   }
-  if (num === checkpoints[1]) {
+  if (checkpoints.length >= 2 && num === checkpoints[1]) {
     return {
       isCheckpoint: true,
       isRobotics,
@@ -312,10 +554,10 @@ export function resolveCheckpointColumnStagePure(lesson: {
 }
 
 export interface ReconcileCheckpointTestScoresInput {
-  slotTheory: number | null | undefined;
-  slotPractice: number | null | undefined;
-  subTheory: number | null | undefined;
-  subPractice: number | null | undefined;
+  slotTheory?: number | null | undefined;
+  slotPractice?: number | null | undefined;
+  subTheory?: number | null | undefined;
+  subPractice?: number | null | undefined;
   subPracticeStatus?: string | null;
   subPracticeHasAttachments?: boolean;
   manualTheory?: number | null;
@@ -503,6 +745,7 @@ export interface ExtractedLmsCheckpointAreas {
   practiceScore: number | null;
   competencyScores: CompetencyScores | null;
   competencyAverage: number | null;
+  competencySourceByKey?: CompetencySourceByKey;
   hasAnyRate: boolean;
   contentText: string;
 }
@@ -521,9 +764,9 @@ export function extractLmsCheckpointFromCommentByAreas(
 
   for (const area of areas) {
     const spec = matchAreaSpecFromLmsItem(area);
-    const grade = Number(area?.grade);
-    if (spec && Number.isFinite(grade) && grade >= 1 && grade <= 5) {
-      ratePartial[spec.key] = clampCompetencyRating(grade);
+    const grade = parseStrictCompetencyRating(area?.grade);
+    if (spec && grade !== null) {
+      ratePartial[spec.key] = grade;
       if (spec.isLegoSpec) {
         matchedLegoIdOrLabelCount++;
       }
@@ -542,8 +785,12 @@ export function extractLmsCheckpointFromCommentByAreas(
   );
   const distinctRateCount = distinctRateKeys.length;
   const competencyScores = hasCompleteCompetencyScoresForClassPure(ratePartial, classHint)
-    ? parseCompetencyScoresPure(ratePartial)
+    ? parseCompetencyScoresForClassPure(ratePartial, classHint)
     : null;
+  const competencySourceByKey: CompetencySourceByKey | undefined =
+    distinctRateCount > 0
+      ? buildUniformCompetencySourceByKey(distinctRateKeys, "LMS_CONFIRMED")
+      : undefined;
   const competencyAverage = competencyScores
     ? calculateCompetencyAverageForClassPure(competencyScores, classHint)
     : distinctRateCount > 0
@@ -609,6 +856,7 @@ export function extractLmsCheckpointFromCommentByAreas(
     practiceScore,
     competencyScores,
     competencyAverage,
+    ...(competencySourceByKey ? { competencySourceByKey } : {}),
     hasAnyRate: distinctRateCount > 0,
     contentText,
   };
@@ -707,8 +955,9 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
 
     const isLego = Boolean(parsed.isLego);
     const classHint = isLego ? "LEGO" : undefined;
+    const activeKeys = isLego ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
     const compScores = hasCompleteCompetencyScoresForClassPure(parsed.competencyScores, classHint)
-      ? parseCompetencyScoresPure(parsed.competencyScores)
+      ? parseCompetencyScoresForClassPure(parsed.competencyScores, classHint)
       : null;
     const compAvg = compScores
       ? calculateCompetencyAverageForClassPure(compScores, classHint)
@@ -717,8 +966,24 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
         : null;
 
     const lmsComp = hasCompleteCompetencyScoresForClassPure(parsed.lmsCompetencyScores, classHint)
-      ? parseCompetencyScoresPure(parsed.lmsCompetencyScores)
+      ? parseCompetencyScoresForClassPure(parsed.lmsCompetencyScores, classHint)
       : null;
+
+    const parsedCompSourceByKey = sanitizeCompetencySourceByKey(
+      parsed.competencySourceByKey,
+      activeKeys
+    );
+    const parsedCompSource = sanitizeCompetencySource(parsed.competencySource);
+    const resolvedCompSourceByKey =
+      parsedCompSourceByKey ??
+      (parsedCompSource && parsedCompSource !== "MIXED" && compScores
+        ? buildUniformCompetencySourceByKey(activeKeys, parsedCompSource)
+        : undefined);
+    const resolvedCompSource =
+      parsedCompSource ??
+      (resolvedCompSourceByKey
+        ? deriveAggregateCompetencySource(resolvedCompSourceByKey, activeKeys)
+        : undefined);
 
     const normTheory = normalizeCheckpointAutoScaleTo5(parsed.theoryScore);
     const normPractice = normalizeCheckpointAutoScaleTo5(parsed.practiceScore);
@@ -750,6 +1015,8 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
       competencyScores: compScores,
       competencyAverage: compAvg,
       lmsCompetencyScores: lmsComp,
+      ...(resolvedCompSourceByKey ? { competencySourceByKey: resolvedCompSourceByKey } : {}),
+      ...(resolvedCompSource ? { competencySource: resolvedCompSource } : {}),
       processSummary: sanitizeProcessSummary(parsed.processSummary),
       source:
         parsed.source === "MANUAL_UI" || parsed.source === "LMS_SYNC"
@@ -766,9 +1033,66 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
   }
 }
 
+function resolveSingleCheckpointCompetencySources(
+  cp: CheckpointStudentData,
+  activeKeys: ReadonlyArray<keyof CompetencyScores>
+): {
+  byKey?: CompetencySourceByKey;
+  aggregate?: CompetencyAggregateSource;
+} {
+  if (!cp.competencyScores) {
+    return {};
+  }
+  const explicitByKey = sanitizeCompetencySourceByKey(cp.competencySourceByKey, activeKeys);
+  const explicitAgg = sanitizeCompetencySource(cp.competencySource);
+  const fallbackCriterionSourceForKey = (k: keyof CompetencyScores): CompetencyCriterionSource => {
+    if (explicitAgg && explicitAgg !== "MIXED") {
+      if (explicitAgg === "LMS_CONFIRMED" && !cp.lmsCompetencyScores) {
+        return "UNKNOWN";
+      }
+      return explicitAgg;
+    }
+    if (cp.userEditedCompetency || cp.source === "MANUAL_UI") {
+      return "MANUAL_UI";
+    }
+    if (cp.source === "LMS_SYNC") {
+      if (
+        cp.lmsCompetencyScores &&
+        cp.competencyScores &&
+        cp.lmsCompetencyScores[k] === cp.competencyScores[k]
+      ) {
+        return "LMS_CONFIRMED";
+      }
+      return "UNKNOWN";
+    }
+    if (cp.source === "AUTO_PROCESS") {
+      return "AUTO_SUGGESTED";
+    }
+    return "UNKNOWN";
+  };
+
+  const out: CompetencySourceByKey = {};
+  for (const key of activeKeys) {
+    const rawKeySource = explicitByKey?.[key];
+    if (rawKeySource === "LMS_CONFIRMED" && !cp.lmsCompetencyScores) {
+      out[key] = "UNKNOWN";
+    } else {
+      out[key] = rawKeySource ?? fallbackCriterionSourceForKey(key);
+    }
+  }
+  const agg =
+    (explicitByKey
+      ? deriveAggregateCompetencySource(out, activeKeys)
+      : explicitAgg === "LMS_CONFIRMED" && !cp.lmsCompetencyScores
+        ? "UNKNOWN"
+        : explicitAgg) ?? deriveAggregateCompetencySource(out, activeKeys);
+  return { byKey: out, aggregate: agg };
+}
+
 /**
  * Hợp nhất dữ liệu Checkpoint đã lưu (vd: bản ghi sync từ LMS chỉ có LT/TH) với bản tự tính từ lịch sử,
- * để không bị che khuất 9 ô [ĐNL] hoặc `processSummary`.
+ * để không bị che khuất 9 ô [ĐNL] hoặc `processSummary`, đồng thời bảo toàn nguồn sao từng tiêu chí
+ * (không gán nhầm sao tự gợi ý từ `AUTO_PROCESS` thành `LMS_CONFIRMED`).
  */
 export function mergeCheckpointStudentData(
   primary?: CheckpointStudentData | null,
@@ -779,10 +1103,31 @@ export function mergeCheckpointStudentData(
   if (!fallbackComputed) return primary;
 
   const isLego = Boolean(primary.isLego ?? fallbackComputed.isLego);
-  const mergedCompScores = primary.competencyScores || fallbackComputed.competencyScores || null;
+  const classHint = isLego ? "LEGO" : undefined;
+  const activeKeys = isLego ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
+  const primaryHasComp = Boolean(primary.competencyScores);
+  const rawMergedCompScores = primary.competencyScores || fallbackComputed.competencyScores || null;
+  const mergedCompScores =
+    rawMergedCompScores && hasCompleteCompetencyScoresForClassPure(rawMergedCompScores, classHint)
+      ? parseCompetencyScoresForClassPure(rawMergedCompScores, classHint)
+      : rawMergedCompScores;
   const mergedCompAvg = mergedCompScores
-    ? calculateCompetencyAverageForClassPure(mergedCompScores, isLego ? "LEGO" : undefined)
+    ? calculateCompetencyAverageForClassPure(mergedCompScores, classHint)
     : primary.competencyAverage ?? fallbackComputed.competencyAverage ?? null;
+
+  const mergedLmsComp = primary.lmsCompetencyScores || fallbackComputed.lmsCompetencyScores || null;
+  const resolvedSources = primaryHasComp
+    ? resolveSingleCheckpointCompetencySources(primary, activeKeys)
+    : fallbackComputed.competencyScores
+      ? resolveSingleCheckpointCompetencySources(fallbackComputed, activeKeys)
+      : {};
+  const mergedSource: CheckpointStudentData["source"] =
+    !primaryHasComp &&
+    Boolean(fallbackComputed.competencyScores) &&
+    primary.source === "LMS_SYNC" &&
+    !primary.lmsCompetencyScores
+      ? fallbackComputed.source || "AUTO_PROCESS"
+      : primary.source ?? fallbackComputed.source;
 
   const primaryEditedTheory = Boolean(primary.userEditedTheory);
   const primaryEditedPractice = Boolean(primary.userEditedPractice);
@@ -849,7 +1194,10 @@ export function mergeCheckpointStudentData(
     hasUngradedPractice: mergedHasUngradedPractice,
     competencyScores: mergedCompScores,
     competencyAverage: mergedCompAvg,
-    lmsCompetencyScores: primary.lmsCompetencyScores || fallbackComputed.lmsCompetencyScores || null,
+    lmsCompetencyScores: mergedLmsComp,
+    ...(resolvedSources.byKey ? { competencySourceByKey: resolvedSources.byKey } : {}),
+    ...(resolvedSources.aggregate ? { competencySource: resolvedSources.aggregate } : {}),
+    source: mergedSource,
     processSummary: primary.processSummary || fallbackComputed.processSummary || null,
     approvedSnapshotHash: primary.approvedSnapshotHash ?? fallbackComputed.approvedSnapshotHash ?? null,
   };
@@ -931,7 +1279,12 @@ function clamp1to5Float(val: number): number {
 export function computeStudentProcessCompetency(
   input: ComputeStudentProcessCompetencyInput
 ): CheckpointStudentData {
-  const stage = resolveCheckpointStageForSession(input.classCode, input.sessionNumber);
+  const stage = resolveCheckpointStageForSession(
+    input.classCode,
+    input.sessionNumber,
+    input.customCheckpoints ??
+      (input.syllabusList ? { syllabusList: input.syllabusList } : undefined)
+  );
   const cpStage: 1 | 2 = stage.cpStage || 1;
   const isRobotics = stage.isRobotics;
   const isLego = Boolean(stage.isLego);
@@ -1152,17 +1505,21 @@ export function computeStudentProcessCompetency(
     }
   }
 
-  const finalScores: CompetencyScores = parseCompetencyScoresPure({
-    knowledgeSelfStudy: Math.round(processScore.knowledgeSelfStudy),
-    knowledgeInClass: Math.round(processScore.knowledgeInClass),
-    skillCommunication: Math.round(processScore.skillCommunication),
-    skillComputerUse: Math.round(processScore.skillComputerUse),
-    skillProblemSolving: Math.round(processScore.skillProblemSolving),
-    skillCreativity: Math.round(processScore.skillCreativity),
-    skillComputational: Math.round(processScore.skillComputational),
-    attitudeHomework: Math.round(processScore.attitudeHomework),
-    attitudeInClass: Math.round(processScore.attitudeInClass),
-  });
+  const activeKeys = isLego ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
+  const finalScores: CompetencyScores = parseCompetencyScoresForClassPure(
+    {
+      knowledgeSelfStudy: Math.round(processScore.knowledgeSelfStudy),
+      knowledgeInClass: Math.round(processScore.knowledgeInClass),
+      skillCommunication: Math.round(processScore.skillCommunication),
+      skillComputerUse: Math.round(processScore.skillComputerUse),
+      skillProblemSolving: Math.round(processScore.skillProblemSolving),
+      skillCreativity: Math.round(processScore.skillCreativity),
+      skillComputational: Math.round(processScore.skillComputational),
+      attitudeHomework: Math.round(processScore.attitudeHomework),
+      attitudeInClass: Math.round(processScore.attitudeInClass),
+    },
+    input.classCode
+  );
 
   const competencyAverage = calculateCompetencyAverageForClassPure(finalScores, input.classCode);
 
@@ -1184,6 +1541,8 @@ export function computeStudentProcessCompetency(
     competencyScores: finalScores,
     competencyAverage,
     lmsCompetencyScores: input.existingLmsRatings || null,
+    competencySourceByKey: buildUniformCompetencySourceByKey(activeKeys, "AUTO_SUGGESTED"),
+    competencySource: "AUTO_SUGGESTED",
     processSummary: {
       stageStartSession: stage.stageStartSession,
       stageEndSession: stage.stageEndSession,
@@ -1273,6 +1632,7 @@ export interface CheckpointZaloStudentInput {
   fullName: string;
   isActive?: boolean;
   attendanceStatus?: string;
+  status?: string;
   quickTags?: string[];
   checkpointData?: CheckpointStudentData | null;
 }
@@ -1280,12 +1640,15 @@ export interface CheckpointZaloStudentInput {
 /**
  * Tạo mục Tổng kết quá trình & Checkpoint cho nhóm Zalo phụ huynh:
  * - TUYỆT ĐỐI KHÔNG liệt kê điểm Checkpoint cụ thể theo tên từng học sinh.
- * - Nêu tổng quan quá trình học giai đoạn, mức độ nắm bài chung của lớp và tuyên dương các bạn nổi bật / tiến bộ.
+ * - Trung thực theo độ phủ thực tế: khi danh sách trống hoặc chưa chấm đủ học viên tham dự, dùng câu mốc trung thực
+ *   (không khẳng định "đã cập nhật đầy đủ" hay khen tổng thể cả lớp từ dữ liệu thiếu).
+ * - Không bọc dấu `*` Markdown thô quanh tên học viên.
  */
 export function buildCheckpointZaloSummaryBlock(params: {
   cpStage: 1 | 2;
   isRobotics: boolean;
   isLego?: boolean;
+  allCommentsVerified?: boolean;
   students: CheckpointZaloStudentInput[];
 }): string {
   const isLegoClass = Boolean(
@@ -1298,9 +1661,20 @@ export function buildCheckpointZaloSummaryBlock(params: {
       : "vận dụng tư duy thuật toán và thực hành viết code";
 
   const activeStudents = (params.students || []).filter((s) => s.isActive !== false);
+  const eligibleStudents = activeStudents.filter((st) => {
+    const attUpper = String(st.attendanceStatus || "").trim().toUpperCase();
+    return attUpper !== "ABSENT" && attUpper !== "EXCUSED";
+  });
+
+  const cleanDisplayName = (raw: string): string =>
+    String(raw || "")
+      .replace(/\*+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
   const shortNameFreq = new Map<string, number>();
   for (const st of activeStudents) {
-    const sn = formatShortZaloName(st.fullName);
+    const sn = cleanDisplayName(formatShortZaloName(st.fullName));
     if (sn) shortNameFreq.set(sn, (shortNameFreq.get(sn) || 0) + 1);
   }
 
@@ -1316,16 +1690,12 @@ export function buildCheckpointZaloSummaryBlock(params: {
     improvedFromCp1: boolean;
   }> = [];
 
-  for (const st of activeStudents) {
-    const attUpper = String(st.attendanceStatus || "").trim().toUpperCase();
-    // Học sinh Vắng / Nghỉ phép ở buổi Checkpoint không được xét vào danh sách hoàn thành nổi bật Checkpoint
-    if (attUpper === "ABSENT" || attUpper === "EXCUSED") continue;
-
-    const shortName = formatShortZaloName(st.fullName);
+  for (const st of eligibleStudents) {
+    const shortName = cleanDisplayName(formatShortZaloName(st.fullName));
     if (!shortName) continue;
     const displayName =
       (shortNameFreq.get(shortName) || 0) > 1
-        ? String(st.fullName || shortName).trim()
+        ? cleanDisplayName(String(st.fullName || shortName))
         : shortName;
 
     const cp = st.checkpointData;
@@ -1390,6 +1760,22 @@ export function buildCheckpointZaloSummaryBlock(params: {
     });
   }
 
+  const isScoreCoverageComplete =
+    eligibleStudents.length > 0 && scoredStudents.length === eligibleStudents.length;
+
+  if (!isScoreCoverageComplete) {
+    return [
+      `🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT ${params.cpStage}:`,
+      `- Buổi hôm nay có nội dung đánh giá Checkpoint ${params.cpStage}. Thầy sẽ cập nhật kết quả sau khi hoàn tất đối chiếu.`,
+    ].join("\n");
+  }
+
+  const allEligibleCommentsVerified =
+    params.allCommentsVerified === true ||
+    eligibleStudents.every(
+      (st) => String(st.status || "").trim().toUpperCase() === "VERIFIED"
+    );
+
   // Xếp hạng nội bộ để chọn bạn tuyên dương (KHÔNG in điểm số ra ngoài!)
   // Bắt buộc có điểm kiểm tra Checkpoint (hoặc điểm năng lực 7 sao với LEGO) đạt ngưỡng tốt
   const standoutCandidates = [...scoredStudents]
@@ -1433,26 +1819,20 @@ export function buildCheckpointZaloSummaryBlock(params: {
   ).length;
 
   const avgClassScore =
-    scoredStudents.length > 0
-      ? scoredStudents.reduce((sum, s) => sum + s.combined, 0) / scoredStudents.length
-      : null;
+    scoredStudents.reduce((sum, s) => sum + s.combined, 0) / scoredStudents.length;
 
   const overviewSentence =
-    avgClassScore === null
+    avgClassScore >= 4.0
       ? isLegoClass
-        ? `- Lớp đã hoàn thành chặng đánh giá định kỳ Checkpoint ${params.cpStage} nhằm đánh giá năng lực học tập quá trình và khả năng ${domainPractice} sau ${stageLabel}.`
-        : `- Lớp đã hoàn thành bài kiểm tra định kỳ Checkpoint ${params.cpStage} nhằm đánh giá kiến thức lý thuyết và khả năng ${domainPractice} sau ${stageLabel}.`
-      : avgClassScore >= 4.0
+        ? `- Qua quá trình học tập ${stageLabel} và kết quả đánh giá năng lực Checkpoint ${params.cpStage}, tập thể lớp nhìn chung nắm vững kỹ năng trọng tâm, có tinh thần tự giác và thể hiện tốt phần ${domainPractice}.`
+        : `- Qua quá trình học tập ${stageLabel} và kết quả Checkpoint ${params.cpStage}, tập thể lớp nhìn chung nắm vững kiến thức trọng tâm, có tinh thần tự giác và thể hiện tốt phần ${domainPractice}.`
+      : avgClassScore >= 3.4
         ? isLegoClass
-          ? `- Qua quá trình học tập ${stageLabel} và kết quả đánh giá năng lực Checkpoint ${params.cpStage}, tập thể lớp nhìn chung nắm vững kỹ năng trọng tâm, có tinh thần tự giác và thể hiện tốt phần ${domainPractice}.`
-          : `- Qua quá trình học tập ${stageLabel} và kết quả Checkpoint ${params.cpStage}, tập thể lớp nhìn chung nắm vững kiến thức trọng tâm, có tinh thần tự giác và thể hiện tốt phần ${domainPractice}.`
-        : avgClassScore >= 3.4
-          ? isLegoClass
-            ? `- Qua quá trình học tập ${stageLabel} và chặng đánh giá năng lực Checkpoint ${params.cpStage}, đa số các con đã làm quen chắc chắn kỹ năng cốt lõi và hoàn thành các yêu cầu ${domainPractice} ở mức khá.`
-            : `- Qua quá trình học tập ${stageLabel} và bài đánh giá Checkpoint ${params.cpStage}, đa số các con đã tiếp cận được kiến thức cốt lõi và hoàn thành các yêu cầu ${domainPractice} ở mức khá.`
-          : isLegoClass
-            ? `- Qua quá trình theo dõi ${stageLabel} và chặng đánh giá Checkpoint ${params.cpStage}, các con đã nỗ lực tham gia thực hành; một số kỹ năng nền tảng và thao tác ${domainPractice} sẽ tiếp tục được giáo viên ôn tập, củng cố thêm ở chặng tới.`
-            : `- Qua quá trình theo dõi ${stageLabel} và bài đánh giá Checkpoint ${params.cpStage}, các con đã nỗ lực hoàn thành bài kiểm tra; một số nội dung kiến thức nền và kỹ năng ${domainPractice} sẽ tiếp tục được giáo viên ôn tập, củng cố thêm ở chặng tới.`;
+          ? `- Qua quá trình học tập ${stageLabel} và chặng đánh giá năng lực Checkpoint ${params.cpStage}, đa số các con đã làm quen chắc chắn kỹ năng cốt lõi và hoàn thành các yêu cầu ${domainPractice} ở mức khá.`
+          : `- Qua quá trình học tập ${stageLabel} và bài đánh giá Checkpoint ${params.cpStage}, đa số các con đã tiếp cận được kiến thức cốt lõi và hoàn thành các yêu cầu ${domainPractice} ở mức khá.`
+        : isLegoClass
+          ? `- Qua quá trình theo dõi ${stageLabel} và chặng đánh giá Checkpoint ${params.cpStage}, các con đã tham gia thực hành đánh giá; một số kỹ năng nền tảng và thao tác ${domainPractice} sẽ tiếp tục được giáo viên ôn tập, củng cố thêm ở chặng tới.`
+          : `- Qua quá trình theo dõi ${stageLabel} và bài đánh giá Checkpoint ${params.cpStage}, các con đã tham gia bài đánh giá; một số nội dung kiến thức nền và kỹ năng ${domainPractice} sẽ tiếp tục được giáo viên ôn tập, củng cố thêm ở chặng tới.`;
 
   const lines: string[] = [
     `🎯 ĐÁNH GIÁ QUÁ TRÌNH & TỔNG KẾT CHECKPOINT ${params.cpStage}:`,
@@ -1462,22 +1842,28 @@ export function buildCheckpointZaloSummaryBlock(params: {
   if (standoutNames.length > 0) {
     lines.push(
       isLegoClass
-        ? `- Tuyên dương các bạn duy trì phong độ học tập tích cực, kỹ năng thực hành vững và hoàn thành nổi bật chặng đánh giá Checkpoint ${params.cpStage}: *${standoutNames.join(", ")}*.`
-        : `- Tuyên dương các bạn duy trì phong độ học tập tích cực, nền tảng kiến thức vững và hoàn thành nổi bật bài đánh giá Checkpoint ${params.cpStage}: *${standoutNames.join(", ")}*.`
+        ? `- Tuyên dương các bạn duy trì phong độ học tập tích cực, kỹ năng thực hành vững và hoàn thành nổi bật chặng đánh giá Checkpoint ${params.cpStage}: ${standoutNames.join(", ")}.`
+        : `- Tuyên dương các bạn duy trì phong độ học tập tích cực, nền tảng kiến thức vững và hoàn thành nổi bật bài đánh giá Checkpoint ${params.cpStage}: ${standoutNames.join(", ")}.`
     );
   }
   if (improvedNames.length > 0) {
     lines.push(
-      `- Ghi nhận sự bứt phá và tiến bộ rõ rệt so với giai đoạn trước của các bạn: *${improvedNames.join(", ")}*.`
+      `- Ghi nhận sự bứt phá và tiến bộ rõ rệt so với giai đoạn trước của các bạn: ${improvedNames.join(", ")}.`
     );
   }
   if (needSupportCount > 0) {
     lines.push(
-      "- Với những nội dung thực hành còn vướng mắc, giáo viên đã trao đổi trực tiếp hướng dẫn từng bước và sẽ tiếp tục kèm sát các con trong các buổi học tiếp theo (chi tiết kết quả cá nhân đã được cập nhật riêng tới từng phụ huynh trên hệ thống)."
+      allEligibleCommentsVerified
+        ? "- Với những nội dung thực hành còn vướng mắc, giáo viên sẽ tiếp tục ôn tập và hỗ trợ thêm cho các con trong các buổi học tiếp theo (chi tiết nhận xét cá nhân đã được cập nhật riêng tới từng phụ huynh trên hệ thống)."
+        : "- Với những nội dung thực hành còn vướng mắc, giáo viên sẽ tiếp tục ôn tập và hỗ trợ thêm cho các con trong các buổi học tiếp theo. Thầy sẽ hoàn tất đối chiếu và cập nhật nhận xét chi tiết tới từng phụ huynh trên hệ thống."
+    );
+  } else if (allEligibleCommentsVerified) {
+    lines.push(
+      "- Chi tiết nhận xét quá trình và mức độ đạt được của từng học viên đã được giáo viên cập nhật trên hệ thống để ba mẹ tiện theo dõi đồng hành cùng con."
     );
   } else {
     lines.push(
-      "- Chi tiết nhận xét quá trình và mức độ đạt được của từng học viên đã được giáo viên cập nhật đầy đủ để ba mẹ tiện theo dõi đồng hành cùng con."
+      "- Thầy sẽ hoàn tất đối chiếu và cập nhật nhận xét chi tiết của từng học viên trên hệ thống để ba mẹ tiện theo dõi đồng hành cùng con."
     );
   }
 

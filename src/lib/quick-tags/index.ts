@@ -3,6 +3,13 @@ import {
   isLegoRoboticsClassCodePure,
   isRoboticsClassCodePure,
 } from "../checkpoint/competency-specs";
+import {
+  resolveCheckpointSessionsForClassPure,
+  resolveCheckpointStageForSession,
+  type CheckpointConfigInput,
+} from "../checkpoint/checkpoint-competency";
+
+export { resolveCheckpointStageForSession };
 
 export type QuickTagTrack = "coding" | "robotics" | "session14" | "common";
 export type QuickTagRole =
@@ -45,35 +52,25 @@ export function getDefaultCheckpointSessions(classCodeOrTrack: string): number[]
 
 export function resolveCheckpointSessionsForClass(
   classCode: string,
-  syllabusList?: Array<Pick<CourseSyllabus, "courseCode" | "checkpointSessions">>
+  syllabusList?: Array<Pick<CourseSyllabus, "courseCode" | "checkpointSessions">> | CheckpointConfigInput
 ): number[] {
-  const upperCode = String(classCode || "").trim().toUpperCase();
-  const isLegoClass = isLegoRoboticsClassCodePure(upperCode);
-  if (Array.isArray(syllabusList) && syllabusList.length > 0 && upperCode) {
-    const sorted = [...syllabusList].sort(
-      (a, b) => String(b.courseCode || "").length - String(a.courseCode || "").length
-    );
-    const matched = sorted.find((c) => {
-      const code = String(c.courseCode || "").trim().toUpperCase();
-      if (!code || !upperCode.includes(code)) return false;
-      // Generic `ROB` in courses_syllabus.json uses [4, 8] (VEX/IoT); do not override LEGO [5, 9]
-      if (isLegoClass && !isLegoRoboticsClassCodePure(code)) return false;
-      return true;
-    });
-    if (matched && Array.isArray(matched.checkpointSessions)) {
-      const validNums = matched.checkpointSessions
-        .map((n) => Number(n))
-        .filter((n) => Number.isInteger(n) && n >= 1 && n <= 13);
-      return Array.from(new Set(validNums)).sort((a, b) => a - b);
+  if (Array.isArray(syllabusList)) {
+    const isNumberList =
+      syllabusList.length > 0 && syllabusList.every((x) => typeof x === "number");
+    if (isNumberList) {
+      return resolveCheckpointSessionsForClassPure(classCode, syllabusList as number[]);
     }
+    return resolveCheckpointSessionsForClassPure(classCode, {
+      syllabusList: syllabusList as Array<Pick<CourseSyllabus, "courseCode" | "checkpointSessions">>,
+    });
   }
-  return getDefaultCheckpointSessions(upperCode);
+  return resolveCheckpointSessionsForClassPure(classCode, syllabusList);
 }
 
 export function isCheckpointSession(
   classCode: string,
   sessionNumber: number,
-  syllabusList?: Array<Pick<CourseSyllabus, "courseCode" | "checkpointSessions">>
+  syllabusList?: Array<Pick<CourseSyllabus, "courseCode" | "checkpointSessions">> | CheckpointConfigInput
 ): boolean {
   const num = Number(sessionNumber);
   if (!Number.isInteger(num) || num < 1 || num >= 14) return false;

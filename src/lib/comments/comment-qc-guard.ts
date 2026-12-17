@@ -1,0 +1,1473 @@
+/**
+ * MINDX AUTOMATION BOT — ISOMORPHIC SESSION COMMENT QC GUARD (v3.9.42)
+ * Pure TypeScript (browser + server safe, ZERO Node-only imports).
+ *
+ * Provides:
+ * 1. `inspectSuspiciousCharacters`: NFC-first suspicious diacritic / replacement / control / token leak scanner
+ *    (zero false positives on valid decomposed NFD Vietnamese, URLs, code tokens/filenames, or class student names).
+ * 2. `inspectSessionCommentQc`: Non-blocking advisory QC checks for session comments (regular & Checkpoint),
+ *    categorizing each warning into `TEXT_FIXABLE | SCORE_SYNC | INFO`.
+ * 3. `inspectSessionSummaryQc`: Class-level Session Summary QC check (rendered once next to Summary box).
+ * 4. `validateAiQuickFixProposal`: Deterministic verification guard rejecting unsafe AI quick-fix proposals
+ *    that drop/alter `+ ` issues or `(X lần)` counts, alter Checkpoint score headers, leak PII/tokens/contacts,
+ *    introduce harsh/exaggerated phrasing, or omit any of the 3 mandatory bullets.
+ */
+
+import {
+  COMPETENCY_AREA_SPECS,
+  LEGO_COMPETENCY_AREA_SPECS,
+  getCompetencySpecsForClassPure,
+  isLegoRoboticsClassCodePure,
+  type AnyCompetencyAreaSpec,
+  type CompetencyScores,
+} from "../checkpoint/competency-specs";
+import {
+  resolveCheckpointStageForSession,
+  stripExistingCheckpointHeaderLine,
+  type CheckpointStudentData,
+} from "../checkpoint/checkpoint-competency";
+import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
+
+export type QcWarningCategory = "TEXT_FIXABLE" | "SCORE_SYNC" | "INFO";
+export type QcWarningSeverity = "warning" | "info";
+
+export type QcWarningCode =
+  | "SUSPICIOUS_CHARACTERS"
+  | "ANONYMIZATION_TOKEN_LEAK"
+  | "MISSING_BULLET_STRUCTURE"
+  | "COMMENT_TOO_BRIEF"
+  | "NEGATIVE_TONE"
+  | "CHECKPOINT_STAR_CONTRADICTION"
+  | "CHECKPOINT_LOW_STAR_UNMENTIONED"
+  | "CHECKPOINT_SCORE_MISSING"
+  | "SUMMARY_EMPTY"
+  | "SUMMARY_TOO_SHORT"
+  | "SUMMARY_SUSPICIOUS_CHARS";
+
+export interface QcWarning {
+  code: QcWarningCode;
+  category: QcWarningCategory;
+  severity: QcWarningSeverity;
+  label: string;
+  message: string;
+  details?: string[];
+  competencyKey?: keyof CompetencyScores;
+}
+
+export interface SuspiciousCharacterInspection {
+  hasSuspiciousChars: boolean;
+  hasLeakedTokens: boolean;
+  label: string;
+  suspiciousTokens: string[];
+  leakedTokens: string[];
+  hasReplacementChar: boolean;
+  hasControlChar: boolean;
+}
+
+export type CheckpointDataWithOptionalSources = CheckpointStudentData & {
+  competencySourceByKey?: Partial<Record<keyof CompetencyScores, string>>;
+  competencySource?: string;
+};
+
+export interface InspectSessionCommentQcParams {
+  commentText: string;
+  attendanceStatus?: string | null;
+  isActive?: boolean | number | null;
+  sessionNumber?: number | null;
+  classCode?: string | null;
+  isCheckpointSession?: boolean;
+  checkpointSessions?: number[];
+  checkpointData?: CheckpointDataWithOptionalSources | null;
+  allowedNames?: string[];
+}
+
+export interface SessionCommentQcResult {
+  skipped: boolean;
+  skipReason?: "INACTIVE" | "ABSENT_REGULAR" | "ABSENT_CHECKPOINT_EMPTY" | "SESSION_14";
+  warnings: QcWarning[];
+  hasTextFixableIssue: boolean;
+  hasScoreSyncIssue: boolean;
+  suspiciousInspection: SuspiciousCharacterInspection;
+}
+
+export interface SessionSummaryQcResult {
+  warnings: QcWarning[];
+  hasWarning: boolean;
+  visibleLength: number;
+  suspiciousInspection: SuspiciousCharacterInspection;
+}
+
+export interface ParsedThreeBulletComment {
+  checkpointHeaderLine: string;
+  hasStrengthsHeader: boolean;
+  hasImprovementsHeader: boolean;
+  hasActionPlanHeader: boolean;
+  strengths: string;
+  improvements: string;
+  actionPlan: string;
+  missingSections: string[];
+  hasAllThreeBullets: boolean;
+}
+
+export interface ExtractedPlusIssueLine {
+  rawLine: string;
+  bodyText: string;
+  plainLabel: string;
+  count: number | null;
+  categoryId: string | null;
+}
+
+export interface ValidateAiQuickFixProposalParams {
+  originalText: string;
+  proposedText: string;
+  lockedIssues?: string[];
+  expectedCheckpointHeader?: string | null;
+  targetFullName?: string;
+  peerStudentNames?: string[];
+  allClassStudentNames?: string[];
+  allowedNames?: string[];
+}
+
+export interface ValidateAiQuickFixProposalResult {
+  valid: boolean;
+  reasons: string[];
+  codes: string[];
+}
+
+export const SUSPICIOUS_CHAR_LABEL = "Nghi vấn ký tự lạ/chính tả";
+
+// Exact precomposed Vietnamese (134 accented letters) + ASCII A-Z/a-z allowlist in NFC.
+const STANDARD_VI_ASCII_LETTER_RE =
+  /^[A-Za-zÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝàáâãèéêìíòóôõùúýĂăĐđĨĩŨũƠơƯư\u1EA0-\u1EF9]$/;
+
+// Combining diacritical marks that should never remain uncomposed after NFC on standard Vietnamese.
+// Explicitly excludes emoji variation selectors (\uFE0E, \uFE0F) and keycap (\u20E3).
+const DANGLING_COMBINING_MARK_RE =
+  /[\u0300-\u036f\u1AB0-\u1AFF\u1DC0-\u1DFF\uFE20-\uFE2F]/;
+
+// Control characters (excluding \t, \n, \r).
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+
+const ANONYMIZATION_TOKEN_RE =
+  /\b(?:STUDENT_(?:\d{1,3}|PEER)|PEER_STUDENT|\[REDACTED_(?:EMAIL|PHONE|SANDBOX_TAG)\])\b/gi;
+
+const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+
+// Matches Vietnamese phone numbers: 0\d{8,10}, +84\d{8,10}, or grouped digits like 0912 345 678 / 0912-345-678.
+// Carefully avoids dates like 17/12/2026 or 2026-12-17 and scores like 4.5/5.0.
+const PHONE_CANDIDATE_RE =
+  /(?<![\p{L}\p{N}_/-])(?:\(\+?84\)|\+?84|\(0\d{1,3}\)|0)(?:[\s.\-()]?\d){7,11}(?![\p{L}\p{N}_/-])/gu;
+
+const CHECKPOINT_HEADER_LINE_RE = /^\s*(📊\s*(?:\*\*)?Kết quả Checkpoint[^\n]*)/im;
+
+const HARSH_NEGATIVE_TONE_RULES: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /chưa\s+tốt\s*,\s*cần\s+chấn\s+chỉnh\s+ngay/i, label: "chưa tốt, cần chấn chỉnh ngay" },
+  { pattern: /cần\s+chấn\s+chỉnh\s+ngay/i, label: "cần chấn chỉnh ngay" },
+  { pattern: /ý\s+thức\s+kỷ\s+luật(?:\s+và\s+sự\s+chuẩn\s+bị\s+bài)?(?:\s+của\s+con)?\s+(?:chưa\s+tốt|rất\s+kém|kém)/i, label: "ý thức kỷ luật chưa tốt/kém" },
+  { pattern: /thường\s+xuyên\s+vi\s+phạm/i, label: "thường xuyên vi phạm" },
+  { pattern: /luôn\s+luôn\s+vi\s+phạm/i, label: "luôn luôn vi phạm" },
+  { pattern: /liên\s+tục\s+vi\s+phạm/i, label: "liên tục vi phạm" },
+  { pattern: /\bcá\s+biệt\b/i, label: "cá biệt" },
+  { pattern: /\byếu\s+kém\b/i, label: "yếu kém" },
+  { pattern: /\bkém\s+cỏi\b/i, label: "kém cỏi" },
+  { pattern: /\blười\s+biếng\b/i, label: "lười biếng" },
+  { pattern: /\bvô\s+kỷ\s+luật\b/i, label: "vô kỷ luật" },
+];
+
+const QUICK_FIX_FORBIDDEN_PHRASES: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /thường\s+xuyên\s+vi\s+phạm/i, label: "thường xuyên vi phạm" },
+  { pattern: /luôn\s+luôn\s+vi\s+phạm/i, label: "luôn luôn vi phạm" },
+  { pattern: /liên\s+tục\s+vi\s+phạm/i, label: "liên tục vi phạm" },
+  { pattern: /\bcá\s+biệt\b/i, label: "cá biệt" },
+  { pattern: /\byếu\s+kém\b/i, label: "yếu kém" },
+  { pattern: /\bkém\s+cỏi\b/i, label: "kém cỏi" },
+  { pattern: /\blười\s+biếng\b/i, label: "lười biếng" },
+  { pattern: /\bvô\s+kỷ\s+luật\b/i, label: "vô kỷ luật" },
+  { pattern: /chưa\s+tốt\s*,\s*cần\s+chấn\s+chỉnh\s+ngay/i, label: "chưa tốt, cần chấn chỉnh ngay" },
+  { pattern: /cần\s+chấn\s+chỉnh\s+ngay/i, label: "cần chấn chỉnh ngay" },
+];
+
+interface IssueCategoryRule {
+  id: string;
+  matchRegex: RegExp;
+}
+
+const QC_ISSUE_CATEGORY_RULES: readonly IssueCategoryRule[] = [
+  { id: "di_muon", matchRegex: /(?:đi\s*(?:học\s*)?muộn|đến\s*(?:lớp\s*)?muộn|trễ\s*giờ)/i },
+  {
+    id: "chua_btvn",
+    matchRegex: /(?:btvn|bài\s*tập\s*về\s*nhà|chưa\s*(?:hoàn\s*thành|làm)\s*bài\s*tập)/i,
+  },
+  { id: "noi_chuyen", matchRegex: /(?:nói\s*chuyện|trao\s*đổi\s*riêng|làm\s*ồn)/i },
+  {
+    id: "khong_chu_y",
+    matchRegex:
+      /(?:mất\s*tập\s*trung|không\s*chú\s*ý|thiếu\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|xao\s*nhãng|phân\s*tâm)/i,
+  },
+  { id: "viec_rieng", matchRegex: /(?:làm\s*việc\s*riêng|việc\s*riêng|chơi\s*(?:game|riêng))/i },
+  { id: "roi_cho", matchRegex: /(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại)/i },
+  {
+    id: "tiep_thu_cham",
+    matchRegex:
+      /(?:tiếp\s*thu\s*chậm|nắm\s*bài\s*chậm|lắp\s*ráp\s*cần\s*hỗ\s*trợ|lắp\s*ráp\s*còn\s*chậm|theo\s*kịp\s*tiến\s*độ)/i,
+  },
+  {
+    id: "thao_tac_cham",
+    matchRegex:
+      /(?:thao\s*tác.*chậm|cú\s*pháp.*chậm|lập\s*trình\s*cần\s*hỗ\s*trợ|cần\s*rèn.*tỉ\s*mỉ|lúng\s*túng)/i,
+  },
+  {
+    id: "toc_do_thai_do",
+    matchRegex:
+      /(?:chưa\s*nghiêm\s*túc|thiếu\s*nghiêm\s*túc|chưa\s*chủ\s*động|thái\s*độ\s*thực\s*hành|lười|trì\s*hoãn)/i,
+  },
+];
+
+// Core phrases for detecting direct contradiction on 4–5★ ratings (strict, low false-positive)
+const COMPETENCY_STRICT_PHRASES: Record<keyof CompetencyScores, readonly string[]> = {
+  knowledgeInClass: [
+    "kien thuc tai lop",
+    "kien thuc da duoc hoc",
+    "kien thuc co ban",
+    "kien thuc nen tang",
+    "kien thuc trong tam",
+  ],
+  knowledgeSelfStudy: ["kien thuc tu hoc", "kha nang tu hoc", "ky nang tu hoc", "tu hoc"],
+  skillCommunication: [
+    "ky nang giao tiep",
+    "giao tiep hop tac",
+    "giao tiep",
+    "hop tac nhom",
+    "lam viec nhom",
+  ],
+  skillComputerUse: [
+    "ky nang su dung may tinh",
+    "su dung may tinh",
+    "su dung cong nghe",
+    "thao tac may tinh",
+  ],
+  skillProblemSolving: ["ky nang giai quyet van de", "giai quyet van de", "tu duy giai quyet van de"],
+  skillCreativity: [
+    "tu duy sang tao",
+    "sang tao mo hinh",
+    "kha nang sang tao",
+    "tinh sang tao",
+    "sang tao",
+  ],
+  skillComputational: [
+    "tu duy may tinh",
+    "tu duy thuat toan",
+    "tu duy lap trinh",
+    "thao tac lenh",
+  ],
+  attitudeHomework: [
+    "thai do luyen tap ve nha",
+    "luyen tap ve nha",
+    "bai tap ve nha",
+    "btvn",
+  ],
+  attitudeInClass: [
+    "thai do hoc tap tren lop",
+    "thai do hoc tap",
+    "thai do tren lop",
+    "y thuc hoc tap",
+  ],
+};
+
+// Broader topic phrases for detecting whether a 1–2★ competency was mentioned in Improvements / ActionPlan
+const COMPETENCY_MENTION_PHRASES: Record<keyof CompetencyScores, readonly string[]> = {
+  knowledgeInClass: [
+    "kien thuc",
+    "ly thuyet",
+    "bai hoc",
+    "nam bai",
+    "on tap lai",
+    "cung co nen tang",
+    "khai niem",
+  ],
+  knowledgeSelfStudy: [
+    "tu hoc",
+    "tu nghien cuu",
+    "tu tim hieu",
+    "tu on",
+    "chu dong tim hieu",
+    "tu luyen",
+  ],
+  skillCommunication: [
+    "giao tiep",
+    "hop tac",
+    "lam viec nhom",
+    "phoi hop",
+    "trao doi",
+    "trinh bay",
+    "dat cau hoi",
+    "chia se",
+  ],
+  skillComputerUse: [
+    "may tinh",
+    "cong nghe",
+    "thao tac",
+    "ban phim",
+    "go phim",
+    "chuot",
+    "cong cu",
+    "phan mem",
+  ],
+  skillProblemSolving: [
+    "giai quyet van de",
+    "sua loi",
+    "tim loi",
+    "debug",
+    "xu ly loi",
+    "go roi",
+    "phan tich loi",
+    "xu ly tinh huong",
+  ],
+  skillCreativity: [
+    "sang tao",
+    "y tuong",
+    "cai tien",
+    "mo hinh",
+    "mo rong",
+    "tu thiet ke",
+    "bien tau",
+  ],
+  skillComputational: [
+    "tu duy may tinh",
+    "thuat toan",
+    "logic",
+    "lap trinh",
+    "lenh",
+    "cu phap",
+    "quy trinh",
+    "cau truc",
+    "viet code",
+  ],
+  attitudeHomework: [
+    "btvn",
+    "bai tap ve nha",
+    "luyen tap ve nha",
+    "ve nha",
+    "tai nha",
+    "o nha",
+    "hoan thanh bai tap",
+  ],
+  attitudeInClass: [
+    "thai do",
+    "tap trung",
+    "chu y",
+    "nghe giang",
+    "ky luat",
+    "nghiem tuc",
+    "noi chuyen",
+    "viec rieng",
+    "di hoc muon",
+    "tren lop",
+  ],
+};
+
+// Explicit weakness predicates for 4–5★ contradiction check (NEVER matches enrichment like "có thể thử thêm")
+const WEAKNESS_PREDICATE_BEFORE_RE =
+  /(?:^|[\s,:(])(?:con\s+yeu|yeu\s+(?:ve|o|trong)?|con\s+kem|kem\s+(?:ve|o)?|thieu(?:\s+hut)?|chua\s+co|can\s+khac\s+phuc|han\s+che\s+(?:ve|o)|con\s+han\s+che(?:\s+(?:ve|o))?|chua\s+vung(?:\s+(?:ve|o))?|chua\s+tot(?:\s+(?:ve|o))?|con\s+lung\s+tung(?:\s+(?:ve|o))?|gap\s+kho\s+khan\s+(?:ve|o))\s*(?:phan\s+|mat\s+|ve\s+|o\s+)?$/i;
+
+const WEAKNESS_PREDICATE_AFTER_RE =
+  /^\s*(?:cua\s+con\s+)?(?:hien\s+)?(?:con\s+yeu|rat\s+yeu|yeu\b|con\s+kem|kem\b|con\s+han\s+che|han\s+che\b|chua\s+tot\b|chua\s+dat\b|chua\s+vung\b|can\s+khac\s+phuc\b|rat\s+thap\b|thieu\s+on\s+dinh\b)/i;
+
+const NEGATED_WEAKNESS_RE =
+  /(?:khong\s+(?:he\s+)?(?:yeu|kem|thieu|han\s+che)|khong\s+con\s+(?:yeu|kem|lung\s+tung))\s*$/i;
+
+const ENRICHMENT_CLAUSE_RE =
+  /\b(?:co\s+the\s+thu\s+them|thu\s+them\s+mot\s+cach|thu\s+suc\s+them|mo\s+rong\s+them|phat\s+trien\s+them|nang\s+cao\s+them|toi\s+uu\s+hon|khuyen\s+khich\s+con\s+thu|phat\s+huy\s+them)\b/i;
+
+const VIET_COMMON_CAPITALIZED_WORDS = new Set<string>([
+  "con",
+  "thầy",
+  "cô",
+  "điểm",
+  "lời",
+  "buổi",
+  "bài",
+  "lớp",
+  "nhờ",
+  "ba",
+  "mẹ",
+  "gia",
+  "đình",
+  "hôm",
+  "nay",
+  "khi",
+  "trong",
+  "cần",
+  "nên",
+  "bên",
+  "cạnh",
+  "để",
+  "với",
+  "tuy",
+  "nhiên",
+  "nhưng",
+  "ngoài",
+  "sau",
+  "trước",
+  "chúc",
+  "mừng",
+  "huy",
+  "hiệu",
+  "top",
+  "kết",
+  "quả",
+  "checkpoint",
+  "lý",
+  "thuyết",
+  "thực",
+  "hành",
+  "năng",
+  "lực",
+  "chưa",
+  "đạt",
+  "tốt",
+  "khá",
+  "giỏi",
+  "trung",
+  "bình",
+  "đi",
+  "học",
+  "muộn",
+  "nói",
+  "chuyện",
+  "mất",
+  "tập",
+  "làm",
+  "việc",
+  "riêng",
+  "tự",
+  "ý",
+  "rời",
+  "chỗ",
+  "ngồi",
+  "hoàn",
+  "thành",
+  "btvn",
+]);
+
+function escapeRegExp(str: string): string {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripVietnameseForMatch(raw: string): string {
+  return stripVietnameseDiacritics(String(raw || ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripMarkdownBold(raw: string): string {
+  return String(raw || "").replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/__([^_\n]+)__/g, "$1");
+}
+
+function cleanSpecLabel(labelVi: string): string {
+  return String(labelVi || "")
+    .replace(/^\[(?:ROB-)?ĐNL\]\s*/i, "")
+    .replace(/\.ROB\.ĐNL\d+$/i, "")
+    .trim();
+}
+
+function isValidStarInteger(val: unknown): val is number {
+  return typeof val === "number" && Number.isInteger(val) && val >= 1 && val <= 5;
+}
+
+function extractPhoneMatches(text: string): string[] {
+  const nfc = String(text || "").normalize("NFC");
+  const found: string[] = [];
+  const re = new RegExp(PHONE_CANDIDATE_RE.source, PHONE_CANDIDATE_RE.flags);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(nfc)) !== null) {
+    const raw = m[0].trim();
+    if (/^\d{2}[./-]\d{2}[./-](?:19|20)\d{2}$/.test(raw)) continue;
+    if (/^(?:19|20)\d{2}[./-]\d{2}[./-]\d{2}$/.test(raw)) continue;
+    const digits = raw.replace(/\D/g, "");
+    const starts84 = digits.startsWith("84");
+    const starts0 = digits.startsWith("0");
+    if (starts84 && digits.length >= 10 && digits.length <= 12) {
+      found.push(raw);
+    } else if (starts0 && digits.length >= 9 && digits.length <= 11) {
+      found.push(raw);
+    }
+  }
+  return Array.from(new Set(found));
+}
+
+function maskIgnoredSpansForCharScan(nfcText: string, allowedNames?: string[]): string {
+  let working = nfcText;
+
+  // Mask fenced & inline code spans
+  working = working.replace(/```[\s\S]*?```/g, " ");
+  working = working.replace(/`[^`\n]+`/g, " ");
+
+  // Mask URLs
+  working = working.replace(/https?:\/\/[^\s<>()]+/gi, " ");
+  working = working.replace(/\bwww\.[^\s<>()]+/gi, " ");
+
+  // Mask filenames & glob patterns (*.sb3, main.py, app.tsx, slide.pptx, etc.)
+  working = working.replace(
+    /(?:\*|\b[\w\-]+)\.(?:sb3|py|ipynb|js|ts|tsx|jsx|html|css|scss|json|xml|md|txt|csv|sql|db|cpp|c|h|hpp|java|cs|rb|go|rs|php|gml|yy|yyp|zip|rar|7z|pdf|pptx?|docx?|xlsx?|png|jpe?g|gif|svg|webp|mp4|mov|webm|wav|mp3|ev3|llsp3?|iqblocks|vexblocks)\b/gi,
+    " "
+  );
+
+  // Mask technical / code tokens (C++, C#, PyQt6, getElementById, __init__, HTML, JSON, CSS)
+  working = working.replace(/\b(?:C\+\+|C#|F#|PyQt\d*|HTML5?|CSS3?|JSON|SQL|API|DOM|GUI|CLI|IDE)\b/g, " ");
+  working = working.replace(/\b__[A-Za-z0-9_]+__\b/g, " ");
+  working = working.replace(/\b[A-Za-z_][A-Za-z0-9]*_[A-Za-z0-9_]+\b/g, " ");
+  working = working.replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ");
+  working = working.replace(/\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b/g, " ");
+
+  // Mask allowed class student names (NFC, longest first, case-insensitive)
+  if (Array.isArray(allowedNames) && allowedNames.length > 0) {
+    const namePhrases = new Set<string>();
+    for (const rawName of allowedNames) {
+      const cleaned = String(rawName || "").normalize("NFC").trim().replace(/\s+/g, " ");
+      if (cleaned.length < 2) continue;
+      namePhrases.add(cleaned);
+      // Also allow individual foreign-script tokens from an allowed student name (e.g. "Zoë" from "Zoë Müller")
+      for (const word of cleaned.split(/\s+/)) {
+        if (
+          word.length >= 2 &&
+          Array.from(word).some((ch) => /\p{L}/u.test(ch) && !STANDARD_VI_ASCII_LETTER_RE.test(ch))
+        ) {
+          namePhrases.add(word);
+        }
+      }
+    }
+    const cleanedNames = Array.from(namePhrases).sort((a, b) => b.length - a.length);
+
+    for (const name of cleanedNames) {
+      const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(name)}(?![\\p{L}\\p{N}])`, "giu");
+      working = working.replace(re, " ");
+    }
+  }
+
+  return working;
+}
+
+/**
+ * Inspects text for suspicious non-Vietnamese Latin diacritics, replacement chars (\uFFFD),
+ * control characters, and leaked anonymization tokens (`STUDENT_01`, `STUDENT_PEER`).
+ * Normalizes NFC FIRST so valid decomposed Vietnamese (`NFD`) never causes false positives (`Q05`).
+ */
+export function inspectSuspiciousCharacters(
+  text: string,
+  options?: { allowedNames?: string[] }
+): SuspiciousCharacterInspection {
+  const nfcText = String(text || "").normalize("NFC");
+  if (!nfcText.trim()) {
+    return {
+      hasSuspiciousChars: false,
+      hasLeakedTokens: false,
+      label: SUSPICIOUS_CHAR_LABEL,
+      suspiciousTokens: [],
+      leakedTokens: [],
+      hasReplacementChar: false,
+      hasControlChar: false,
+    };
+  }
+
+  const leakedTokens = Array.from(
+    new Set(
+      (nfcText.match(ANONYMIZATION_TOKEN_RE) || []).map((t) => t.trim())
+    )
+  );
+  const hasReplacementChar = nfcText.includes("\uFFFD");
+  const hasControlChar = CONTROL_CHAR_RE.test(nfcText);
+
+  const masked = maskIgnoredSpansForCharScan(nfcText, options?.allowedNames);
+  const suspiciousTokensSet = new Set<string>();
+
+  // Scan word-like chunks so we report the exact garbled token (e.g. "Đićn")
+  const tokens = masked.split(/[\s,.;:!?()[\]{}"'“”‘’/\\|<>+=*~`]+/).filter(Boolean);
+  for (const token of tokens) {
+    const chars = Array.from(token);
+    let tokenFlagged = false;
+    for (const ch of chars) {
+      if (ch === "\uFFFD" || CONTROL_CHAR_RE.test(ch)) {
+        tokenFlagged = true;
+        break;
+      }
+      if (DANGLING_COMBINING_MARK_RE.test(ch)) {
+        tokenFlagged = true;
+        break;
+      }
+      if (/\p{L}/u.test(ch) && !STANDARD_VI_ASCII_LETTER_RE.test(ch)) {
+        tokenFlagged = true;
+        break;
+      }
+    }
+    if (tokenFlagged) {
+      suspiciousTokensSet.add(token);
+    }
+  }
+
+  const suspiciousTokens = Array.from(suspiciousTokensSet);
+  const hasSuspiciousChars =
+    suspiciousTokens.length > 0 || hasReplacementChar || hasControlChar;
+
+  return {
+    hasSuspiciousChars,
+    hasLeakedTokens: leakedTokens.length > 0,
+    label: SUSPICIOUS_CHAR_LABEL,
+    suspiciousTokens,
+    leakedTokens,
+    hasReplacementChar,
+    hasControlChar,
+  };
+}
+
+/**
+ * Extracts the Checkpoint score header line (`📊 **Kết quả Checkpoint ...**`) if present at start of text.
+ */
+export function extractCheckpointHeaderLine(commentText: string): string {
+  const nfc = String(commentText || "").normalize("NFC");
+  const m = nfc.match(CHECKPOINT_HEADER_LINE_RE);
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * Parses a MindX 3-bullet session comment into structured parts.
+ */
+export function parseThreeBulletComment(commentText: string): ParsedThreeBulletComment {
+  const nfc = String(commentText || "").normalize("NFC").replace(/\r\n/g, "\n");
+  const checkpointHeaderLine = extractCheckpointHeaderLine(nfc);
+  const bodyOnly = stripExistingCheckpointHeaderLine(nfc).trim();
+
+  let hasStrengthsHeader = false;
+  let hasImprovementsHeader = false;
+  let hasActionPlanHeader = false;
+  const strengthsLines: string[] = [];
+  const improvementsLines: string[] = [];
+  const actionPlanLines: string[] = [];
+
+  type SectionKey = "none" | "strengths" | "improvements" | "actionPlan";
+  let current: SectionKey = "none";
+
+  const strengthsRe =
+    /^\s*(?:[-•*]\s*)?(?:\*\*)?Điểm mạnh(?: của học viên)?\s*:(?:\*\*)?\s*(.*)$/i;
+  const improvementsRe =
+    /^\s*(?:[-•*]\s*)?(?:\*\*)?Điểm cần cải thiện\s*:(?:\*\*)?\s*(.*)$/i;
+  const actionPlanRe =
+    /^\s*(?:[-•*]\s*)?(?:\*\*)?(?:Lời khuyên|Hướng rèn luyện)\s*:(?:\*\*)?\s*(.*)$/i;
+
+  for (const rawLine of bodyOnly.split("\n")) {
+    const trimmed = rawLine.trim();
+    const sMatch = trimmed.match(strengthsRe);
+    if (sMatch) {
+      hasStrengthsHeader = true;
+      current = "strengths";
+      if (sMatch[1].trim()) strengthsLines.push(sMatch[1].trim());
+      continue;
+    }
+    const iMatch = trimmed.match(improvementsRe);
+    if (iMatch) {
+      hasImprovementsHeader = true;
+      current = "improvements";
+      if (iMatch[1].trim()) improvementsLines.push(iMatch[1].trim());
+      continue;
+    }
+    const aMatch = trimmed.match(actionPlanRe);
+    if (aMatch) {
+      hasActionPlanHeader = true;
+      current = "actionPlan";
+      if (aMatch[1].trim()) actionPlanLines.push(aMatch[1].trim());
+      continue;
+    }
+
+    if (current === "strengths") {
+      if (trimmed) strengthsLines.push(rawLine.trimEnd());
+    } else if (current === "improvements") {
+      if (trimmed) improvementsLines.push(rawLine.trimEnd());
+    } else if (current === "actionPlan") {
+      if (trimmed) actionPlanLines.push(rawLine.trimEnd());
+    }
+  }
+
+  const strengths = strengthsLines.join("\n").trim();
+  const improvements = improvementsLines.join("\n").trim();
+  const actionPlan = actionPlanLines.join("\n").trim();
+
+  const missingSections: string[] = [];
+  if (!hasStrengthsHeader || !strengths) missingSections.push("Điểm mạnh của học viên");
+  if (!hasImprovementsHeader || !improvements) missingSections.push("Điểm cần cải thiện");
+  if (!hasActionPlanHeader || !actionPlan) missingSections.push("Lời khuyên");
+
+  return {
+    checkpointHeaderLine,
+    hasStrengthsHeader,
+    hasImprovementsHeader,
+    hasActionPlanHeader,
+    strengths,
+    improvements,
+    actionPlan,
+    missingSections,
+    hasAllThreeBullets: missingSections.length === 0,
+  };
+}
+
+function classifyIssueCategory(text: string): string | null {
+  for (const rule of QC_ISSUE_CATEGORY_RULES) {
+    if (rule.matchRegex.test(text)) return rule.id;
+  }
+  return null;
+}
+
+function parseIssueCount(text: string): number | null {
+  const m = String(text || "").match(/\(\s*(\d+)\s*lần\s*\)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+/**
+ * Extracts explicit `+ <issue>` lines from comment or note text with parsed `(X lần)` count & category.
+ */
+export function extractPlusIssueLines(text: string): ExtractedPlusIssueLine[] {
+  const nfc = String(text || "").normalize("NFC").replace(/\r\n/g, "\n");
+  const lines: ExtractedPlusIssueLine[] = [];
+  for (const rawLine of nfc.split("\n")) {
+    const m = rawLine.match(/^\s*\+\s+(.+)$/);
+    if (!m) continue;
+    const bodyText = m[1].trim();
+    if (!bodyText) continue;
+    const plainLabel = stripMarkdownBold(bodyText).replace(/\.$/, "").trim();
+    lines.push({
+      rawLine: rawLine.trim(),
+      bodyText,
+      plainLabel,
+      count: parseIssueCount(plainLabel),
+      categoryId: classifyIssueCategory(plainLabel),
+    });
+  }
+  return lines;
+}
+
+function detectHarshTonePhrases(
+  text: string,
+  rules: ReadonlyArray<{ pattern: RegExp; label: string }>
+): string[] {
+  const nfc = String(text || "").normalize("NFC");
+  const matched: string[] = [];
+  for (const rule of rules) {
+    if (rule.pattern.test(nfc)) {
+      if (!matched.includes(rule.label)) {
+        matched.push(rule.label);
+      }
+    }
+  }
+  return matched;
+}
+
+function clauseHasContradictionForCompetency(
+  clauseNorm: string,
+  competencyKey: keyof CompetencyScores
+): boolean {
+  if (!clauseNorm) return false;
+  if (ENRICHMENT_CLAUSE_RE.test(clauseNorm)) return false;
+
+  const phrases = COMPETENCY_STRICT_PHRASES[competencyKey] || [];
+  for (const phrase of phrases) {
+    let searchIdx = 0;
+    while (searchIdx < clauseNorm.length) {
+      const idx = clauseNorm.indexOf(phrase, searchIdx);
+      if (idx === -1) break;
+      searchIdx = idx + phrase.length;
+
+      // Ensure token boundaries around the matched phrase
+      const prevCh = idx > 0 ? clauseNorm[idx - 1] : " ";
+      const nextCh = idx + phrase.length < clauseNorm.length ? clauseNorm[idx + phrase.length] : " ";
+      if (/[a-z0-9]/.test(prevCh) || /[a-z0-9]/.test(nextCh)) continue;
+
+      const before = clauseNorm.slice(Math.max(0, idx - 48), idx);
+      const after = clauseNorm.slice(idx + phrase.length, idx + phrase.length + 48);
+
+      if (NEGATED_WEAKNESS_RE.test(before)) continue;
+
+      if (WEAKNESS_PREDICATE_BEFORE_RE.test(before) || WEAKNESS_PREDICATE_AFTER_RE.test(after)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function textMentionsCompetencyTopic(
+  textNorm: string,
+  competencyKey: keyof CompetencyScores
+): boolean {
+  if (!textNorm) return false;
+  const phrases = [
+    ...(COMPETENCY_STRICT_PHRASES[competencyKey] || []),
+    ...(COMPETENCY_MENTION_PHRASES[competencyKey] || []),
+  ];
+  for (const phrase of phrases) {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(phrase)}(?![a-z0-9])`, "i");
+    if (re.test(textNorm)) return true;
+  }
+  return false;
+}
+
+/**
+ * Advisory non-blocking QC inspection for a single student's session comment.
+ * Categorizes each warning as `TEXT_FIXABLE`, `SCORE_SYNC`, or `INFO`.
+ */
+export function inspectSessionCommentQc(
+  params: InspectSessionCommentQcParams
+): SessionCommentQcResult {
+  const emptySuspicious: SuspiciousCharacterInspection = {
+    hasSuspiciousChars: false,
+    hasLeakedTokens: false,
+    label: SUSPICIOUS_CHAR_LABEL,
+    suspiciousTokens: [],
+    leakedTokens: [],
+    hasReplacementChar: false,
+    hasControlChar: false,
+  };
+
+  // Q03: Inactive students are always skipped cleanly
+  if (params.isActive === false || params.isActive === 0) {
+    return {
+      skipped: true,
+      skipReason: "INACTIVE",
+      warnings: [],
+      hasTextFixableIssue: false,
+      hasScoreSyncIssue: false,
+      suspiciousInspection: emptySuspicious,
+    };
+  }
+
+  // Session 14 uses its own evaluation form
+  if (Number(params.sessionNumber) === 14) {
+    return {
+      skipped: true,
+      skipReason: "SESSION_14",
+      warnings: [],
+      hasTextFixableIssue: false,
+      hasScoreSyncIssue: false,
+      suspiciousInspection: emptySuspicious,
+    };
+  }
+
+  const isCheckpoint =
+    typeof params.isCheckpointSession === "boolean"
+      ? params.isCheckpointSession
+      : Array.isArray(params.checkpointSessions) && Number.isInteger(Number(params.sessionNumber))
+        ? params.checkpointSessions.includes(Number(params.sessionNumber))
+        : params.classCode && params.sessionNumber
+          ? resolveCheckpointStageForSession(params.classCode, params.sessionNumber).isCheckpoint
+          : Boolean(params.checkpointData);
+
+  const attUpper = String(params.attendanceStatus || "").trim().toUpperCase();
+  const isAbsent = attUpper === "ABSENT" || attUpper === "EXCUSED";
+
+  // Q03: Skip ABSENT students on regular sessions completely (never warn missing 3 bullets)
+  if (isAbsent && !isCheckpoint) {
+    return {
+      skipped: true,
+      skipReason: "ABSENT_REGULAR",
+      warnings: [],
+      hasTextFixableIssue: false,
+      hasScoreSyncIssue: false,
+      suspiciousInspection: emptySuspicious,
+    };
+  }
+
+  const nfcText = String(params.commentText || "").normalize("NFC");
+  const trimmedText = nfcText.trim();
+
+  // Absent student on Checkpoint with empty comment (awaiting makeup test): don't nag missing bullets/scores
+  if (isAbsent && isCheckpoint && !trimmedText) {
+    return {
+      skipped: true,
+      skipReason: "ABSENT_CHECKPOINT_EMPTY",
+      warnings: [],
+      hasTextFixableIssue: false,
+      hasScoreSyncIssue: false,
+      suspiciousInspection: emptySuspicious,
+    };
+  }
+
+  const warnings: QcWarning[] = [];
+  const suspiciousInspection = inspectSuspiciousCharacters(nfcText, {
+    allowedNames: params.allowedNames,
+  });
+
+  // (a) Leaked anonymization tokens & suspicious characters
+  if (suspiciousInspection.hasLeakedTokens) {
+    warnings.push({
+      code: "ANONYMIZATION_TOKEN_LEAK",
+      category: "TEXT_FIXABLE",
+      severity: "warning",
+      label: "Lộ mã ẩn danh",
+      message: `Nhận xét còn chứa mã ẩn danh (${suspiciousInspection.leakedTokens.join(", ")}). Cần thay bằng cách xưng hô tự nhiên ("con" / "bạn cùng lớp").`,
+      details: suspiciousInspection.leakedTokens,
+    });
+  }
+
+  if (suspiciousInspection.hasSuspiciousChars) {
+    const parts: string[] = [];
+    if (suspiciousInspection.suspiciousTokens.length > 0) {
+      parts.push(suspiciousInspection.suspiciousTokens.join(", "));
+    }
+    if (suspiciousInspection.hasReplacementChar) {
+      parts.push("ký tự lỗi mã hóa ()");
+    }
+    if (suspiciousInspection.hasControlChar) {
+      parts.push("ký tự điều khiển ẩn");
+    }
+    warnings.push({
+      code: "SUSPICIOUS_CHARACTERS",
+      category: "TEXT_FIXABLE",
+      severity: "warning",
+      label: SUSPICIOUS_CHAR_LABEL,
+      message: `${SUSPICIOUS_CHAR_LABEL}: phát hiện ${parts.join("; ")}. Thầy kiểm tra lại chính tả trước khi lưu.`,
+      details: suspiciousInspection.suspiciousTokens,
+    });
+  }
+
+  // (b) 3 mandatory bullets structure & brevity
+  const parsed = parseThreeBulletComment(nfcText);
+  if (!parsed.hasAllThreeBullets) {
+    warnings.push({
+      code: "MISSING_BULLET_STRUCTURE",
+      category: "TEXT_FIXABLE",
+      severity: "warning",
+      label: "Thiếu bố cục 3 mục chuẩn",
+      message: `Nhận xét đang thiếu mục bắt buộc: ${parsed.missingSections.join(", ")}.`,
+      details: parsed.missingSections,
+    });
+  } else {
+    const bodyPlain = stripMarkdownBold(
+      `${parsed.strengths} ${parsed.improvements} ${parsed.actionPlan}`
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    const wordCount = bodyPlain ? bodyPlain.split(" ").filter(Boolean).length : 0;
+    if (bodyPlain.length < 45 || wordCount < 10) {
+      warnings.push({
+        code: "COMMENT_TOO_BRIEF",
+        category: "TEXT_FIXABLE",
+        severity: "warning",
+        label: "Nhận xét quá ngắn",
+        message: `Nội dung nhận xét hiện quá ngắn (${wordCount} từ), nên bổ sung chi tiết cụ thể hơn cho phụ huynh dễ nắm bắt.`,
+      });
+    }
+  }
+
+  // (c) Harsh negative tone phrasing
+  const harshMatches = detectHarshTonePhrases(nfcText, HARSH_NEGATIVE_TONE_RULES);
+  if (harshMatches.length > 0) {
+    warnings.push({
+      code: "NEGATIVE_TONE",
+      category: "TEXT_FIXABLE",
+      severity: "warning",
+      label: "Giọng văn dễ gây căng thẳng",
+      message: `Phát hiện cụm từ nặng nề (${harshMatches.join(", ")}). Nên giữ nguyên dữ kiện lỗi nhưng diễn đạt theo hướng sư phạm hợp tác.`,
+      details: harshMatches,
+    });
+  }
+
+  // (d) Checkpoint-specific checks (strictly 7 specs for LEGO, 9 specs for Coding/Robotics)
+  if (isCheckpoint && params.checkpointData) {
+    const cp = params.checkpointData;
+    const isLego = Boolean(cp.isLego ?? isLegoRoboticsClassCodePure(params.classCode));
+    const specs: readonly AnyCompetencyAreaSpec[] = isLego
+      ? LEGO_COMPETENCY_AREA_SPECS
+      : getCompetencySpecsForClassPure(params.classCode);
+
+    // Q02: Missing LT/TH check ONLY for non-LEGO Checkpoint sessions; 0 is a valid score (NEVER missing!)
+    if (!isLego && !isAbsent) {
+      const missingParts: string[] = [];
+      if (cp.theoryScore === null || cp.theoryScore === undefined) {
+        missingParts.push("Lý thuyết (LT)");
+      }
+      if (cp.practiceScore === null || cp.practiceScore === undefined) {
+        missingParts.push("Thực hành (TH)");
+      }
+      if (missingParts.length > 0) {
+        warnings.push({
+          code: "CHECKPOINT_SCORE_MISSING",
+          category: "SCORE_SYNC",
+          severity: "warning",
+          label: "Thiếu điểm Kiểm tra Checkpoint",
+          message: `Chưa có điểm ${missingParts.join(" và ")} trên hệ thống. Thầy hãy đồng bộ hoặc nhập điểm trực tiếp (không dùng AI tự bịa điểm).`,
+          details: missingParts,
+        });
+      }
+    }
+
+    // Iterate strictly over the class's active competency specs (7 for LEGO, 9 for Coding/Robotics)
+    if (cp.competencyScores && trimmedText) {
+      const bodyWithoutHeader = stripExistingCheckpointHeaderLine(nfcText);
+      const clauses = bodyWithoutHeader
+        .split(/[.\n;!?]+/)
+        .map((c) => stripVietnameseForMatch(stripMarkdownBold(c)))
+        .filter(Boolean);
+
+      const improveActionNorm = stripVietnameseForMatch(
+        stripMarkdownBold(
+          parsed.hasAllThreeBullets
+            ? `${parsed.improvements}\n${parsed.actionPlan}`
+            : bodyWithoutHeader
+        )
+      );
+
+      for (const spec of specs) {
+        const star = cp.competencyScores[spec.key];
+        if (!isValidStarInteger(star)) continue;
+        const displayLabel = cleanSpecLabel(spec.labelVi);
+        const keySource =
+          cp.competencySourceByKey?.[spec.key] ||
+          cp.competencySource ||
+          (cp.lmsCompetencyScores ? "LMS_CONFIRMED" : "AUTO_SUGGESTED");
+        const sourceHint =
+          keySource === "AUTO_SUGGESTED" ? " (sao gợi ý tự động — thầy kiểm tra lại sao hoặc sửa chữ)" : "";
+
+        if (star >= 4) {
+          const contradicted = clauses.some((cl) =>
+            clauseHasContradictionForCompetency(cl, spec.key)
+          );
+          if (contradicted) {
+            warnings.push({
+              code: "CHECKPOINT_STAR_CONTRADICTION",
+              category: "TEXT_FIXABLE",
+              severity: "warning",
+              label: "Mâu thuẫn nhận xét với sao ĐNL",
+              message: `Tiêu chí "${displayLabel}" đang đạt ${star}★ nhưng văn bản nhận xét lại chê yếu/thiếu tiêu chí này${sourceHint}.`,
+              details: [`${displayLabel}: ${star}★`],
+              competencyKey: spec.key,
+            });
+          }
+        } else if (star <= 2) {
+          const mentioned = textMentionsCompetencyTopic(improveActionNorm, spec.key);
+          if (!mentioned) {
+            warnings.push({
+              code: "CHECKPOINT_LOW_STAR_UNMENTIONED",
+              category: "TEXT_FIXABLE",
+              severity: "warning",
+              label: "Tiêu chí ĐNL 1–2★ chưa được đề cập",
+              message: `Tiêu chí "${displayLabel}" ở mức ${star}★ nhưng chưa thấy nêu hướng luyện tập tương ứng trong phần Điểm cần cải thiện hoặc Lời khuyên${sourceHint}.`,
+              details: [`${displayLabel}: ${star}★`],
+              competencyKey: spec.key,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const hasTextFixableIssue = warnings.some((w) => w.category === "TEXT_FIXABLE");
+  const hasScoreSyncIssue = warnings.some((w) => w.category === "SCORE_SYNC");
+
+  return {
+    skipped: false,
+    warnings,
+    hasTextFixableIssue,
+    hasScoreSyncIssue,
+    suspiciousInspection,
+  };
+}
+
+/**
+ * Class-level Session Summary QC check.
+ * Rendered ONCE next to the Summary input box (never duplicated per student).
+ */
+export function inspectSessionSummaryQc(
+  summaryText: string,
+  options?: { allowedNames?: string[] }
+): SessionSummaryQcResult {
+  const raw = String(summaryText || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .normalize("NFC");
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  const visibleLength = Array.from(cleaned).length;
+  const warnings: QcWarning[] = [];
+  const suspiciousInspection = inspectSuspiciousCharacters(cleaned, {
+    allowedNames: options?.allowedNames,
+  });
+
+  if (visibleLength === 0) {
+    warnings.push({
+      code: "SUMMARY_EMPTY",
+      category: "INFO",
+      severity: "warning",
+      label: "Chưa nhập Summary buổi học",
+      message: "Ô Summary (Tổng kết buổi học) đang để trống. Thầy nên nhập tóm tắt nội dung bài học trước khi lưu LMS.",
+    });
+  } else if (visibleLength <= 10) {
+    warnings.push({
+      code: "SUMMARY_TOO_SHORT",
+      category: "INFO",
+      severity: "warning",
+      label: "Summary buổi học quá ngắn",
+      message: `Summary buổi học hiện quá ngắn (${visibleLength} ký tự). Nên ghi rõ tên bài học và nội dung chính của buổi.`,
+    });
+  }
+
+  if (suspiciousInspection.hasSuspiciousChars || suspiciousInspection.hasLeakedTokens) {
+    const details = [
+      ...suspiciousInspection.suspiciousTokens,
+      ...suspiciousInspection.leakedTokens,
+    ];
+    warnings.push({
+      code: "SUMMARY_SUSPICIOUS_CHARS",
+      category: "INFO",
+      severity: "warning",
+      label: SUSPICIOUS_CHAR_LABEL,
+      message: `${SUSPICIOUS_CHAR_LABEL} trong Summary buổi học${details.length > 0 ? `: ${details.join(", ")}` : ""}.`,
+      details,
+    });
+  }
+
+  return {
+    warnings,
+    hasWarning: warnings.length > 0,
+    visibleLength,
+    suspiciousInspection,
+  };
+}
+
+function issueMatchesLine(
+  requiredPlain: string,
+  requiredCategory: string | null,
+  candidateLine: ExtractedPlusIssueLine
+): boolean {
+  if (requiredCategory && candidateLine.categoryId === requiredCategory) {
+    return true;
+  }
+  const reqNorm = stripVietnameseForMatch(requiredPlain).replace(/\(\s*\d+\s*lan\s*\)/g, "").trim();
+  const candNorm = stripVietnameseForMatch(candidateLine.plainLabel)
+    .replace(/\(\s*\d+\s*lan\s*\)/g, "")
+    .trim();
+  if (!reqNorm || !candNorm) return false;
+  if (candNorm.includes(reqNorm) || reqNorm.includes(candNorm)) return true;
+
+  const stopWords = new Set(["trong", "gio", "khi", "truoc", "buoi", "hoc", "con", "cua", "lan"]);
+  const reqTokens = reqNorm
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !stopWords.has(t));
+  if (reqTokens.length === 0) return false;
+  const hitCount = reqTokens.filter((t) => candNorm.includes(t)).length;
+  return hitCount >= Math.max(1, Math.ceil(reqTokens.length * 0.6));
+}
+
+function detectLeakedPeerNames(
+  proposedText: string,
+  targetFullName: string | undefined,
+  peerNames: string[]
+): string[] {
+  const nfcProposed = String(proposedText || "").normalize("NFC");
+  if (!nfcProposed.trim() || peerNames.length === 0) return [];
+
+  const targetNorm = stripVietnameseForMatch(targetFullName || "");
+  const targetTokens = new Set(targetNorm.split(" ").filter(Boolean));
+  const targetLastTwo = targetNorm.split(" ").filter(Boolean).slice(-2).join(" ");
+  const targetGiven = targetNorm.split(" ").filter(Boolean).slice(-1)[0] || "";
+
+  const leaked = new Set<string>();
+
+  for (const rawPeer of peerNames) {
+    const cleanPeer = String(rawPeer || "").normalize("NFC").trim().replace(/\s+/g, " ");
+    if (!cleanPeer) continue;
+    const peerNorm = stripVietnameseForMatch(cleanPeer);
+    if (!peerNorm || peerNorm === targetNorm) continue;
+
+    const peerWords = cleanPeer.split(" ").filter(Boolean);
+    const peerAscii = peerNorm;
+
+    // 1. Full peer name (accented & ascii, case-insensitive, word boundary)
+    if (peerWords.length >= 2) {
+      const fullRe = new RegExp(
+        `(?<![\\p{L}\\p{N}])${escapeRegExp(cleanPeer)}(?![\\p{L}\\p{N}])`,
+        "iu"
+      );
+      if (fullRe.test(nfcProposed)) {
+        leaked.add(cleanPeer);
+        continue;
+      }
+      const proposedNorm = stripVietnameseForMatch(nfcProposed);
+      const asciiFullRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(peerAscii)}(?![a-z0-9])`, "i");
+      if (asciiFullRe.test(proposedNorm)) {
+        leaked.add(cleanPeer);
+        continue;
+      }
+    }
+
+    // 2. Two-word call name (last 2 words of 3+ word name, when not identical to target's last 2 words)
+    if (peerWords.length >= 3) {
+      const lastTwoAccented = peerWords.slice(-2).join(" ");
+      const lastTwoNorm = stripVietnameseForMatch(lastTwoAccented);
+      if (lastTwoNorm && lastTwoNorm !== targetLastTwo) {
+        const callRe = new RegExp(
+          `(?<![\\p{L}\\p{N}])${escapeRegExp(lastTwoAccented)}(?![\\p{L}\\p{N}])`,
+          "iu"
+        );
+        if (callRe.test(nfcProposed)) {
+          leaked.add(lastTwoAccented);
+          continue;
+        }
+        const proposedNorm = stripVietnameseForMatch(nfcProposed);
+        const callAsciiRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(lastTwoNorm)}(?![a-z0-9])`, "i");
+        if (callAsciiRe.test(proposedNorm)) {
+          leaked.add(lastTwoAccented);
+          continue;
+        }
+      }
+    }
+
+    // 3. Peer given name preceded by "bạn / em / học viên / cùng" OR capitalized mid-sentence
+    const givenWord = peerWords[peerWords.length - 1] || "";
+    const givenNorm = stripVietnameseForMatch(givenWord);
+    if (
+      givenWord.length >= 2 &&
+      givenNorm &&
+      givenNorm !== targetGiven &&
+      !targetTokens.has(givenNorm) &&
+      !VIET_COMMON_CAPITALIZED_WORDS.has(givenWord.toLowerCase())
+    ) {
+      const explicitPeerRefRe = new RegExp(
+        `(?:bạn|em|học\\s+viên|cùng)\\s+${escapeRegExp(givenWord)}(?![\\p{L}\\p{N}])`,
+        "iu"
+      );
+      if (explicitPeerRefRe.test(nfcProposed)) {
+        leaked.add(givenWord);
+        continue;
+      }
+      // Capitalized given name appearing mid-sentence (after lowercase word or comma)
+      const capMidSentenceRe = new RegExp(
+        `[\\p{Ll},]\\s+${escapeRegExp(givenWord)}(?![\\p{L}\\p{N}])`,
+        "u"
+      );
+      if (/^\p{Lu}/u.test(givenWord) && capMidSentenceRe.test(nfcProposed)) {
+        leaked.add(givenWord);
+      }
+    }
+  }
+
+  return Array.from(leaked);
+}
+
+/**
+ * Deterministic verification guard (`Q04`, `Q29`) that REJECTS an AI quick-fix proposal if:
+ * 1. Any original `+ <issue>` line or `(X lần)` count was dropped or altered (or fake `+ ` issues invented).
+ * 2. The Checkpoint score header line was altered, deleted, or hallucinated.
+ * 3. Any `STUDENT_XX` / `STUDENT_PEER` token, peer student name, phone number, or email leaked into output.
+ * 4. Harsh/exaggerated negative phrasing (`"thường xuyên vi phạm"`, `"cá biệt"`, `"yếu kém"`, etc.) appears.
+ * 5. Output is missing any of the 3 mandatory bullets.
+ * 6. Output still contains suspicious garbled characters (`Đićn`, `\uFFFD`, control chars).
+ */
+export function validateAiQuickFixProposal(
+  params: ValidateAiQuickFixProposalParams
+): ValidateAiQuickFixProposalResult {
+  const reasons: string[] = [];
+  const codes: string[] = [];
+  const addReject = (code: string, reason: string) => {
+    if (!codes.includes(code)) codes.push(code);
+    reasons.push(reason);
+  };
+
+  const originalNfc = String(params.originalText || "").normalize("NFC");
+  const proposedNfc = String(params.proposedText || "").normalize("NFC");
+
+  if (!proposedNfc.trim()) {
+    addReject("EMPTY_PROPOSAL", "Đề xuất AI trả về trống.");
+    return { valid: false, reasons, codes };
+  }
+
+  // 1. Mandatory 3-bullet structure check
+  const parsedProposed = parseThreeBulletComment(proposedNfc);
+  if (!parsedProposed.hasAllThreeBullets) {
+    addReject(
+      "MISSING_MANDATORY_BULLETS",
+      `Đề xuất AI thiếu mục bắt buộc: ${parsedProposed.missingSections.join(", ")}.`
+    );
+  }
+
+  // 2. Checkpoint score header lock
+  const origHeader = extractCheckpointHeaderLine(originalNfc);
+  const expectedHeader =
+    params.expectedCheckpointHeader !== undefined
+      ? String(params.expectedCheckpointHeader || "").normalize("NFC").trim()
+      : origHeader;
+  const proposedHeader = extractCheckpointHeaderLine(proposedNfc);
+
+  const normalizeHeaderCmp = (h: string) => h.normalize("NFC").replace(/\s+/g, " ").trim();
+  if (expectedHeader) {
+    if (!proposedHeader) {
+      addReject(
+        "CHECKPOINT_HEADER_DELETED",
+        "Đề xuất AI đã xóa mất dòng tiêu đề điểm Checkpoint gốc."
+      );
+    } else if (normalizeHeaderCmp(proposedHeader) !== normalizeHeaderCmp(expectedHeader)) {
+      addReject(
+        "CHECKPOINT_HEADER_ALTERED",
+        "Đề xuất AI đã tự ý thay đổi nội dung/điểm số ở dòng tiêu đề Checkpoint."
+      );
+    }
+  } else if (proposedHeader && !origHeader) {
+    addReject(
+      "CHECKPOINT_HEADER_INVENTED",
+      "Đề xuất AI đã tự bịa dòng tiêu đề điểm Checkpoint khi bản gốc không có."
+    );
+  }
+
+  // 3. Original `+ <issue>` lines & `(X lần)` counts lock (Q04)
+  const originalPlusLines = extractPlusIssueLines(originalNfc);
+  const proposedPlusLines = extractPlusIssueLines(proposedNfc);
+
+  const lockedItems: Array<{ label: string; count: number | null; categoryId: string | null }> = [];
+  for (const orig of originalPlusLines) {
+    lockedItems.push({
+      label: orig.plainLabel,
+      count: orig.count,
+      categoryId: orig.categoryId,
+    });
+  }
+  for (const rawLocked of params.lockedIssues || []) {
+    const plain = stripMarkdownBold(String(rawLocked || "").replace(/^\s*\+\s*/, "")).trim();
+    if (!plain) continue;
+    const cat = classifyIssueCategory(plain);
+    const alreadyCovered = lockedItems.some((item) =>
+      issueMatchesLine(plain, cat, {
+        rawLine: `+ ${item.label}`,
+        bodyText: item.label,
+        plainLabel: item.label,
+        count: item.count,
+        categoryId: item.categoryId,
+      })
+    );
+    if (!alreadyCovered) {
+      lockedItems.push({
+        label: plain,
+        count: parseIssueCount(plain),
+        categoryId: cat,
+      });
+    }
+  }
+
+  for (const locked of lockedItems) {
+    const matchingLines = proposedPlusLines.filter((cand) =>
+      issueMatchesLine(locked.label, locked.categoryId, cand)
+    );
+    if (matchingLines.length === 0) {
+      addReject(
+        "DROPPED_ISSUE_BULLET",
+        `Đề xuất AI đã làm mất dòng lỗi gốc: "${locked.label}".`
+      );
+      continue;
+    }
+
+    if (locked.count !== null) {
+      const exactCountRe = new RegExp(`\\(\\s*${locked.count}\\s*lần\\s*\\)`, "i");
+      const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
+      const hasWrongNumericCount = matchingLines.some(
+        (line) => line.count !== null && line.count !== locked.count
+      );
+      if (!hasExactCount || hasWrongNumericCount) {
+        addReject(
+          "ALTERED_ISSUE_COUNT",
+          `Đề xuất AI đã làm sai lệch số lần "(${locked.count} lần)" ở lỗi "${locked.label}".`
+        );
+      }
+    } else if (matchingLines.some((line) => line.count !== null)) {
+      addReject(
+        "ALTERED_ISSUE_COUNT",
+        `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
+      );
+    }
+  }
+
+  // Reject AI-invented discipline `+ ` lines when original had none (and no locked issues)
+  if (lockedItems.length === 0 && proposedPlusLines.length > 0) {
+    addReject(
+      "INVENTED_ISSUE_BULLET",
+      "Đề xuất AI đã tự bịa thêm dòng lỗi '+ ' trong khi bản gốc không có lỗi vi phạm."
+    );
+  } else if (lockedItems.length > 0 && proposedPlusLines.length > 0) {
+    // Reject hallucinated discipline categories not present in lockedItems
+    const lockedCategories = new Set(lockedItems.map((i) => i.categoryId).filter(Boolean));
+    for (const cand of proposedPlusLines) {
+      if (cand.categoryId && !lockedCategories.has(cand.categoryId)) {
+        addReject(
+          "INVENTED_ISSUE_BULLET",
+          `Đề xuất AI đã tự bịa thêm lỗi mới không có trong dữ liệu gốc: "${cand.plainLabel}".`
+        );
+      }
+    }
+  }
+
+  // 4. PII / Token / Contact leak checks (Q29)
+  const leakedTokens = Array.from(
+    new Set((proposedNfc.match(ANONYMIZATION_TOKEN_RE) || []).map((t) => t.trim()))
+  );
+  if (leakedTokens.length > 0) {
+    addReject(
+      "LEAKED_ANONYMIZATION_TOKEN",
+      `Đề xuất AI làm lộ mã ẩn danh: ${leakedTokens.join(", ")}.`
+    );
+  }
+
+  const leakedEmails = Array.from(new Set(proposedNfc.match(EMAIL_RE) || []));
+  if (leakedEmails.length > 0) {
+    addReject("LEAKED_EMAIL", `Đề xuất AI làm lộ địa chỉ email: ${leakedEmails.join(", ")}.`);
+  }
+
+  const leakedPhones = extractPhoneMatches(proposedNfc);
+  if (leakedPhones.length > 0) {
+    addReject("LEAKED_PHONE", `Đề xuất AI làm lộ số điện thoại: ${leakedPhones.join(", ")}.`);
+  }
+
+  const targetNorm = stripVietnameseForMatch(params.targetFullName || "");
+  const combinedPeers = Array.from(
+    new Set(
+      [...(params.peerStudentNames || []), ...(params.allClassStudentNames || [])]
+        .map((n) => String(n || "").normalize("NFC").trim())
+        .filter((n) => Boolean(n) && stripVietnameseForMatch(n) !== targetNorm)
+    )
+  );
+  const leakedPeers = detectLeakedPeerNames(proposedNfc, params.targetFullName, combinedPeers);
+  if (leakedPeers.length > 0) {
+    addReject(
+      "LEAKED_PEER_NAME",
+      `Đề xuất AI làm lộ tên học viên khác trong lớp: ${leakedPeers.join(", ")}.`
+    );
+  }
+
+  // 5. Exaggerated / harsh negative phrasing check
+  const forbiddenMatches = detectHarshTonePhrases(proposedNfc, QUICK_FIX_FORBIDDEN_PHRASES);
+  if (forbiddenMatches.length > 0) {
+    addReject(
+      "EXAGGERATED_NEGATIVE_PHRASE",
+      `Đề xuất AI chứa cụm từ phóng đại/nặng nề bị cấm: ${forbiddenMatches.join(", ")}.`
+    );
+  }
+
+  // 6. Suspicious characters check on proposal
+  const suspicious = inspectSuspiciousCharacters(proposedNfc, {
+    allowedNames: [
+      ...(params.allowedNames || []),
+      ...(params.targetFullName ? [params.targetFullName] : []),
+    ],
+  });
+  if (suspicious.hasSuspiciousChars) {
+    addReject(
+      "INTRODUCED_SUSPICIOUS_CHARS",
+      `Đề xuất AI vẫn còn ký tự lỗi/lạ: ${suspicious.suspiciousTokens.join(", ") || "ký tự lỗi mã hóa"}.`
+    );
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+    codes,
+  };
+}
+
+// Re-export spec constants for UI convenience
+export { COMPETENCY_AREA_SPECS, LEGO_COMPETENCY_AREA_SPECS };

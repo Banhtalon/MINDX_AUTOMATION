@@ -91,6 +91,12 @@ function initSchema(db: Database.Database) {
       sessionNumber INTEGER NOT NULL,
       topic TEXT DEFAULT '',
       date TEXT DEFAULT '',
+      lmsTopic TEXT DEFAULT '',
+      topicSource TEXT DEFAULT '',
+      lmsSlotId TEXT DEFAULT '',
+      scheduledDate TEXT DEFAULT '',
+      startTime TEXT DEFAULT '',
+      endTime TEXT DEFAULT '',
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(classId, sessionId)
@@ -129,6 +135,7 @@ function initSchema(db: Database.Database) {
       status TEXT NOT NULL DEFAULT 'DRAFT',
       verifiedAt TEXT DEFAULT NULL,
       errorMessage TEXT DEFAULT NULL,
+      reconciliationAlert TEXT DEFAULT NULL,
       versionMetaJson TEXT DEFAULT '{}',
       checkpointDataJson TEXT DEFAULT '{}',
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -490,12 +497,40 @@ function initSchema(db: Database.Database) {
   `);
 
   try {
+    const csCols = db.prepare(`PRAGMA table_info(classes_sessions)`).all() as Array<{ name: string }>;
+    if (csCols.length > 0) {
+      if (!csCols.some((c) => c.name === "lmsTopic")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN lmsTopic TEXT DEFAULT ''`);
+      }
+      if (!csCols.some((c) => c.name === "topicSource")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN topicSource TEXT DEFAULT ''`);
+      }
+      if (!csCols.some((c) => c.name === "lmsSlotId")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN lmsSlotId TEXT DEFAULT ''`);
+      }
+      if (!csCols.some((c) => c.name === "scheduledDate")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN scheduledDate TEXT DEFAULT ''`);
+      }
+      if (!csCols.some((c) => c.name === "startTime")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN startTime TEXT DEFAULT ''`);
+      }
+      if (!csCols.some((c) => c.name === "endTime")) {
+        db.exec(`ALTER TABLE classes_sessions ADD COLUMN endTime TEXT DEFAULT ''`);
+      }
+    }
+  } catch {}
+
+  try {
     const cols = db.prepare(`PRAGMA table_info(session_feedbacks)`).all() as Array<{ name: string }>;
     if (cols.length > 0 && !cols.some((c) => c.name === "versionMetaJson")) {
       db.exec(`ALTER TABLE session_feedbacks ADD COLUMN versionMetaJson TEXT DEFAULT '{}'`);
     }
     if (cols.length > 0 && !cols.some((c) => c.name === "checkpointDataJson")) {
       db.exec(`ALTER TABLE session_feedbacks ADD COLUMN checkpointDataJson TEXT DEFAULT '{}'`);
+    }
+    if (cols.length > 0 && !cols.some((c) => c.name === "reconciliationAlert")) {
+      db.exec(`ALTER TABLE session_feedbacks ADD COLUMN reconciliationAlert TEXT DEFAULT NULL`);
+      migrateLegacyReconciliationAlerts(db);
     }
   } catch {}
 
@@ -654,19 +689,68 @@ export interface ClassSessionRecord {
   sessionNumber: number;
   topic?: string;
   date?: string;
+  lmsTopic?: string;
+  topicSource?: string;
+  lmsSlotId?: string;
+  scheduledDate?: string;
+  startTime?: string;
+  endTime?: string;
+  /** Explicit flag to clear stale `date` when a future/rescheduled/cancelled session has no past attendance */
+  clearDate?: boolean;
+  /** Explicit flag to clear stale `scheduledDate` when a session is cancelled/unscheduled */
+  clearScheduledDate?: boolean;
 }
 
 export const classSessionRepo = {
   upsert(record: ClassSessionRecord) {
     const db = getDb();
+    const cleanDate = String(record.date ?? "").trim();
+    const legacyFutureDate = String((record as any)?._scheduledFutureDate ?? "").trim();
+    const hasScheduledDateInput =
+      record.clearScheduledDate === true ||
+      record.scheduledDate !== undefined ||
+      legacyFutureDate.length > 0;
+    const cleanScheduledDate =
+      record.clearScheduledDate === true
+        ? ""
+        : record.scheduledDate !== undefined
+          ? String(record.scheduledDate ?? "").trim()
+          : legacyFutureDate;
+
+    const hasStartTimeInput = record.startTime !== undefined;
+    const hasEndTimeInput = record.endTime !== undefined;
+    const hasLmsTopicInput = record.lmsTopic !== undefined;
+    const hasTopicSourceInput = record.topicSource !== undefined;
+    const hasLmsSlotIdInput = record.lmsSlotId !== undefined;
+
     const stmt = db.prepare(`
-      INSERT INTO classes_sessions (classId, className, sessionId, sessionNumber, topic, date, updatedAt)
-      VALUES (@classId, @className, @sessionId, @sessionNumber, @topic, @date, datetime('now', 'localtime'))
+      INSERT INTO classes_sessions (
+        classId, className, sessionId, sessionNumber, topic, date,
+        lmsTopic, topicSource, lmsSlotId, scheduledDate, startTime, endTime, updatedAt
+      )
+      VALUES (
+        @classId, @className, @sessionId, @sessionNumber, @topic, @date,
+        @lmsTopic, @topicSource, @lmsSlotId, @scheduledDate, @startTime, @endTime, datetime('now', 'localtime')
+      )
       ON CONFLICT(classId, sessionId) DO UPDATE SET
         className = excluded.className,
         sessionNumber = excluded.sessionNumber,
         topic = excluded.topic,
-        date = CASE WHEN TRIM(COALESCE(excluded.date, '')) <> '' THEN excluded.date ELSE classes_sessions.date END,
+        date = CASE
+          WHEN @clearDate = 1 THEN ''
+          WHEN TRIM(COALESCE(excluded.date, '')) <> '' THEN excluded.date
+          ELSE classes_sessions.date
+        END,
+        lmsTopic = CASE WHEN @hasLmsTopicInput = 1 THEN excluded.lmsTopic ELSE classes_sessions.lmsTopic END,
+        topicSource = CASE WHEN @hasTopicSourceInput = 1 THEN excluded.topicSource ELSE classes_sessions.topicSource END,
+        lmsSlotId = CASE WHEN @hasLmsSlotIdInput = 1 THEN excluded.lmsSlotId ELSE classes_sessions.lmsSlotId END,
+        scheduledDate = CASE
+          WHEN @clearScheduledDate = 1 THEN ''
+          WHEN @hasScheduledDateInput = 1 THEN excluded.scheduledDate
+          ELSE classes_sessions.scheduledDate
+        END,
+        startTime = CASE WHEN @hasStartTimeInput = 1 THEN excluded.startTime ELSE classes_sessions.startTime END,
+        endTime = CASE WHEN @hasEndTimeInput = 1 THEN excluded.endTime ELSE classes_sessions.endTime END,
         updatedAt = datetime('now', 'localtime')
     `);
     return stmt.run({
@@ -675,7 +759,21 @@ export const classSessionRepo = {
       sessionId: record.sessionId,
       sessionNumber: record.sessionNumber,
       topic: record.topic ?? "",
-      date: String(record.date ?? "").trim() || String((record as any)?._scheduledFutureDate ?? "").trim(),
+      date: record.clearDate === true ? "" : cleanDate,
+      lmsTopic: hasLmsTopicInput ? String(record.lmsTopic ?? "").trim() : "",
+      topicSource: hasTopicSourceInput ? String(record.topicSource ?? "").trim() : "",
+      lmsSlotId: hasLmsSlotIdInput ? String(record.lmsSlotId ?? "").trim() : "",
+      scheduledDate: cleanScheduledDate,
+      startTime: hasStartTimeInput ? String(record.startTime ?? "").trim() : "",
+      endTime: hasEndTimeInput ? String(record.endTime ?? "").trim() : "",
+      clearDate: record.clearDate === true ? 1 : 0,
+      clearScheduledDate: record.clearScheduledDate === true ? 1 : 0,
+      hasScheduledDateInput: hasScheduledDateInput ? 1 : 0,
+      hasStartTimeInput: hasStartTimeInput ? 1 : 0,
+      hasEndTimeInput: hasEndTimeInput ? 1 : 0,
+      hasLmsTopicInput: hasLmsTopicInput ? 1 : 0,
+      hasTopicSourceInput: hasTopicSourceInput ? 1 : 0,
+      hasLmsSlotIdInput: hasLmsSlotIdInput ? 1 : 0,
     });
   },
 
@@ -837,11 +935,110 @@ export interface SessionFeedbackRecord {
   status: "INSUFFICIENT_INFO" | "DRAFT" | "APPROVED" | "SAVING" | "VERIFIED" | "FAILED";
   verifiedAt?: string | null;
   errorMessage?: string | null;
+  reconciliationAlert?: string | null;
+  /** Explicit teacher-triggered dismissal of `reconciliationAlert` */
+  clearReconciliationAlert?: boolean;
   versionMetaJson?: string;
   checkpointDataJson?: string;
 }
 
-function extractCheckpointCoreFields(raw?: string | null): {
+export function isLegacyL15DriftErrorMessage(msg?: string | null): boolean {
+  const text = String(msg || "").trim();
+  if (!text) return false;
+  return (
+    /Nhận xét(?:\s+ngoài)?\s+trên\s+LMS\s+đã\s+thay\s+đổi/i.test(text) ||
+    /Nhận xét\s+trên\s+LMS\s+đang\s+trống/i.test(text)
+  );
+}
+
+export function migrateLegacyReconciliationAlerts(dbOverride?: Database.Database): number {
+  const db = dbOverride || getDb();
+  const rows = db
+    .prepare(
+      `SELECT classId, sessionId, studentId, errorMessage
+       FROM session_feedbacks
+       WHERE reconciliationAlert IS NULL
+         AND status = 'DRAFT'
+         AND errorMessage IS NOT NULL
+         AND TRIM(errorMessage) <> ''`
+    )
+    .all() as Array<{
+    classId: string;
+    sessionId: string;
+    studentId: string;
+    errorMessage: string;
+  }>;
+  if (rows.length === 0) return 0;
+  const upd = db.prepare(
+    `UPDATE session_feedbacks
+     SET reconciliationAlert = ?
+     WHERE classId = ? AND sessionId = ? AND studentId = ? AND reconciliationAlert IS NULL`
+  );
+  let migrated = 0;
+  for (const r of rows) {
+    if (isLegacyL15DriftErrorMessage(r.errorMessage)) {
+      const info = upd.run(r.errorMessage, r.classId, r.sessionId, r.studentId);
+      migrated += info.changes;
+    }
+  }
+  return migrated;
+}
+
+export interface ExtractCheckpointCoreOptions {
+  isLego?: boolean;
+  classId?: string | null;
+}
+
+function parseStrictCheckpointStarInt(rawVal: unknown): number | null {
+  if (rawVal === null || rawVal === undefined || typeof rawVal === "boolean") return null;
+  if (typeof rawVal === "number") {
+    return Number.isInteger(rawVal) && rawVal >= 1 && rawVal <= 5 ? rawVal : null;
+  }
+  if (typeof rawVal === "string") {
+    const trimmed = rawVal.trim();
+    if (!trimmed) return null;
+    const val = Number(trimmed);
+    return Number.isInteger(val) && val >= 1 && val <= 5 ? val : null;
+  }
+  return null;
+}
+
+function parseStrictCheckpointTestScore(v: unknown): number | null {
+  if (v === null || v === undefined || typeof v === "boolean" || v === "") return null;
+  const cleaned = typeof v === "string" ? v.replace(",", ".").trim() : v;
+  if (cleaned === "") return null;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n) || n < 0) return null;
+  const scaled = n > 10 && n <= 100 ? n / 20 : n > 5 && n <= 10 ? n / 2 : n;
+  if (scaled > 5) return null;
+  return Math.round(Math.max(0, Math.min(5, scaled)) * 10) / 10;
+}
+
+function resolveExtractCheckpointIsLego(
+  parsedObj: Record<string, unknown>,
+  classIdOrOpts?: string | ExtractCheckpointCoreOptions | null
+): boolean {
+  if (classIdOrOpts && typeof classIdOrOpts === "object") {
+    if (typeof classIdOrOpts.isLego === "boolean") {
+      return classIdOrOpts.isLego;
+    }
+    if (classIdOrOpts.classId && isLegoRoboticsClassCode(classIdOrOpts.classId)) {
+      return true;
+    }
+    return Boolean(parsedObj.isLego);
+  }
+  if (typeof classIdOrOpts === "string" && isLegoRoboticsClassCode(classIdOrOpts)) {
+    return true;
+  }
+  return Boolean(parsedObj.isLego);
+}
+
+export function extractCheckpointCoreFields(
+  raw?: string | null,
+  classIdOrOpts?: string | ExtractCheckpointCoreOptions | null
+): {
+  schemaVersion: 2;
+  isLego: boolean;
   cpStage: 1 | 2 | null;
   theoryScore: number | null;
   practiceScore: number | null;
@@ -851,17 +1048,11 @@ function extractCheckpointCoreFields(raw?: string | null): {
   try {
     const p = JSON.parse(raw);
     if (!p || typeof p !== "object" || Array.isArray(p)) return null;
+    const isLego = resolveExtractCheckpointIsLego(p as Record<string, unknown>, classIdOrOpts);
     const cpStage = p.cpStage === 2 ? 2 : p.cpStage === 1 ? 1 : null;
-    const normScore = (v: unknown): number | null => {
-      if (v === null || v === undefined || v === "") return null;
-      const n = Number(v);
-      if (!Number.isFinite(n) || n < 0) return null;
-      const scaled = n > 10 && n <= 100 ? n / 20 : n > 5 && n <= 10 ? n / 2 : n;
-      if (scaled > 5) return null;
-      return Math.round(Math.max(0, Math.min(5, scaled)) * 10) / 10;
-    };
-    const theoryScore = normScore(p.theoryScore);
-    const practiceScore = normScore(p.practiceScore);
+    const theoryScore = parseStrictCheckpointTestScore(p.theoryScore);
+    const practiceScore = parseStrictCheckpointTestScore(p.practiceScore);
+    const activeKeys = isLego ? LEGO_COMPETENCY_KEYS : SESSION14_COMPETENCY_KEYS;
     let competencyScores: Record<string, number> | null = null;
     if (
       p.competencyScores &&
@@ -870,9 +1061,9 @@ function extractCheckpointCoreFields(raw?: string | null): {
     ) {
       const canonicalComp: Record<string, number> = {};
       let allValid = true;
-      for (const k of SESSION14_COMPETENCY_KEYS) {
-        const val = Number((p.competencyScores as Record<string, unknown>)[k]);
-        if (!Number.isInteger(val) || val < 1 || val > 5) {
+      for (const k of activeKeys) {
+        const val = parseStrictCheckpointStarInt((p.competencyScores as Record<string, unknown>)[k]);
+        if (val === null) {
           allValid = false;
           break;
         }
@@ -888,16 +1079,88 @@ function extractCheckpointCoreFields(raw?: string | null): {
     ) {
       return null;
     }
-    return { cpStage, theoryScore, practiceScore, competencyScores };
+    return { schemaVersion: 2, isLego, cpStage, theoryScore, practiceScore, competencyScores };
   } catch {
     return null;
   }
 }
 
-export function extractCheckpointCoreSnapshotHash(raw?: string | null): string {
-  const core = extractCheckpointCoreFields(raw);
+export function extractCheckpointCoreSnapshotHash(
+  raw?: string | null,
+  classIdOrOpts?: string | ExtractCheckpointCoreOptions | null
+): string {
+  const core = extractCheckpointCoreFields(raw, classIdOrOpts);
   if (!core) return "";
   return calculateSha256(JSON.stringify(core));
+}
+
+export function extractLegacyV1CheckpointCoreSnapshotHash(raw?: string | null): string {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== "object" || Array.isArray(p)) return "";
+    const cpStage = p.cpStage === 2 ? 2 : p.cpStage === 1 ? 1 : null;
+    const theoryScore = parseStrictCheckpointTestScore(p.theoryScore);
+    const practiceScore = parseStrictCheckpointTestScore(p.practiceScore);
+    let competencyScores: Record<string, number> | null = null;
+    if (
+      p.competencyScores &&
+      typeof p.competencyScores === "object" &&
+      !Array.isArray(p.competencyScores)
+    ) {
+      const canonicalComp: Record<string, number> = {};
+      let allValid = true;
+      for (const k of SESSION14_COMPETENCY_KEYS) {
+        const val = parseStrictCheckpointStarInt((p.competencyScores as Record<string, unknown>)[k]);
+        if (val === null) {
+          allValid = false;
+          break;
+        }
+        canonicalComp[k] = val;
+      }
+      if (allValid) competencyScores = canonicalComp;
+    }
+    if (
+      cpStage === null &&
+      theoryScore === null &&
+      practiceScore === null &&
+      competencyScores === null
+    ) {
+      return "";
+    }
+    return calculateSha256(
+      JSON.stringify({ cpStage, theoryScore, practiceScore, competencyScores })
+    );
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Verifies a stored `approvedSnapshotHash` against `raw` (`checkpointDataJson`).
+ * - Matches canonical v2 hash (`schemaVersion: 2`, `isLego`, 7 LEGO keys or 9 standard keys).
+ * - Safe backward-compatible migration for legacy v1 hashes:
+ *   * Non-LEGO rows (`isLego === false`): accepts legacy v1 hash ONLY when provably equivalent
+ *     (all 9 stars hashed identically, or both v1 and v2 have `competencyScores === null`).
+ *   * LEGO rows (`isLego === true`): NEVER accepts legacy v1 hashes (v1 dropped 7-key LEGO stars
+ *     to `null` or lacked `isLego` isolation -> invalidate approval safely while preserving teacher text).
+ */
+export function verifyCheckpointSnapshotHash(
+  raw?: string | null,
+  expectedHash?: string | null,
+  classIdOrOpts?: string | ExtractCheckpointCoreOptions | null
+): boolean {
+  const expected = String(expectedHash || "").trim();
+  if (!expected) return false;
+  const v2Core = extractCheckpointCoreFields(raw, classIdOrOpts);
+  if (!v2Core) return false;
+  const v2Hash = calculateSha256(JSON.stringify(v2Core));
+  if (v2Hash === expected) return true;
+  if (v2Core.isLego) {
+    return false;
+  }
+  const legacyV1Hash = extractLegacyV1CheckpointCoreSnapshotHash(raw);
+  return Boolean(legacyV1Hash && legacyV1Hash === expected);
 }
 
 function extractApprovedSnapshotHashField(raw?: string | null): string {
@@ -910,6 +1173,85 @@ function extractApprovedSnapshotHashField(raw?: string | null): string {
   }
 }
 
+export function computeFeedbackQuickTagsHash(quickTagsOrJson: unknown): string {
+  let arr: string[] = [];
+  if (Array.isArray(quickTagsOrJson)) {
+    arr = quickTagsOrJson.map((x) => String(x ?? "").trim()).filter(Boolean);
+  } else if (typeof quickTagsOrJson === "string" && quickTagsOrJson.trim()) {
+    try {
+      const parsed = JSON.parse(quickTagsOrJson);
+      if (Array.isArray(parsed)) {
+        arr = parsed.map((x) => String(x ?? "").trim()).filter(Boolean);
+      }
+    } catch {
+      arr = [];
+    }
+  }
+  return calculateSha256(JSON.stringify(arr));
+}
+
+export interface FeedbackContextPins {
+  expectedRowVer: number;
+  expectedStatus: string;
+  expectedReconciliationAlert: string | null;
+  expectedDraftTextHash: string;
+  expectedTeacherNoteHash: string;
+  expectedQuickTagsHash: string;
+  expectedAttendanceStatus: string;
+  expectedCheckpointCoreHash: string;
+}
+
+export function computeFeedbackContextPins(
+  record: Partial<SessionFeedbackRecord> | null | undefined,
+  classId?: string | null
+): FeedbackContextPins {
+  const meta = parseFeedbackVersionMeta(record?.versionMetaJson);
+  return {
+    expectedRowVer: meta.rowVer,
+    expectedStatus: String(record?.status || "").trim().toUpperCase(),
+    expectedReconciliationAlert: record?.reconciliationAlert ?? null,
+    expectedDraftTextHash: calculateSha256(String(record?.finalText ?? "")),
+    expectedTeacherNoteHash: calculateSha256(String(record?.teacherNote ?? "")),
+    expectedQuickTagsHash: computeFeedbackQuickTagsHash(record?.quickTagsJson ?? "[]"),
+    expectedAttendanceStatus: String(record?.attendanceStatus || "UNKNOWN").trim().toUpperCase(),
+    expectedCheckpointCoreHash: extractCheckpointCoreSnapshotHash(
+      record?.checkpointDataJson,
+      classId || record?.classId
+    ),
+  };
+}
+
+export interface ApplyAiProposalAtomicParams {
+  classId: string;
+  sessionId: string;
+  studentId: string;
+  strengths: string;
+  improvements: string;
+  actionPlan: string;
+  finalText: string;
+  status?: "DRAFT" | "WAITING_APPROVAL";
+  clientInstanceId?: string;
+  clientRev?: number;
+  expectedRowVer?: number | null;
+  expectedStatus?: string | null;
+  expectedReconciliationAlert?: string | null;
+  expectedDraftTextHash?: string | null;
+  expectedTeacherNoteHash?: string | null;
+  expectedQuickTagsHash?: string | null;
+  expectedAttendanceStatus?: string | null;
+  expectedCheckpointCoreHash?: string | null;
+  fieldBaseMap?: Record<string, number> | null;
+}
+
+export interface ApplyAiProposalAtomicResult {
+  applied: boolean;
+  conflict?: boolean;
+  reason?: string;
+  versionMeta?: FeedbackVersionMeta;
+  reconciliationAlert?: string | null;
+  record?: SessionFeedbackRecord;
+}
+
 export const sessionFeedbackRepo = {
   upsert(record: SessionFeedbackRecord) {
     const db = getDb();
@@ -917,7 +1259,9 @@ export const sessionFeedbackRepo = {
     // Check for content modification on previously APPROVED / VERIFIED records
     const existing = db
       .prepare(
-        `SELECT status, contentHash, finalText, attendanceStatus, versionMetaJson, checkpointDataJson FROM session_feedbacks WHERE classId = ? AND sessionId = ? AND studentId = ?`
+        `SELECT status, contentHash, finalText, attendanceStatus, reconciliationAlert, versionMetaJson, checkpointDataJson
+         FROM session_feedbacks
+         WHERE classId = ? AND sessionId = ? AND studentId = ?`
       )
       .get(record.classId, record.sessionId, record.studentId) as
       | {
@@ -925,6 +1269,7 @@ export const sessionFeedbackRepo = {
           contentHash: string;
           finalText: string;
           attendanceStatus: string;
+          reconciliationAlert?: string | null;
           versionMetaJson?: string;
           checkpointDataJson?: string;
         }
@@ -939,8 +1284,14 @@ export const sessionFeedbackRepo = {
 
     if (existing) {
       const textChanged = (record.finalText ?? "") !== existing.finalText;
-      const prevCoreHash = extractCheckpointCoreSnapshotHash(existing.checkpointDataJson);
-      const nextCoreHash = extractCheckpointCoreSnapshotHash(targetCheckpointDataJson);
+      const prevCoreHash = extractCheckpointCoreSnapshotHash(
+        existing.checkpointDataJson,
+        record.classId
+      );
+      const nextCoreHash = extractCheckpointCoreSnapshotHash(
+        targetCheckpointDataJson,
+        record.classId
+      );
       const cpChanged = record.checkpointDataJson !== undefined && nextCoreHash !== prevCoreHash;
       if (textChanged || cpChanged) {
         const newHash = calculateSha256(record.finalText ?? "");
@@ -952,7 +1303,11 @@ export const sessionFeedbackRepo = {
             record.status === "APPROVED" &&
             record.contentHash === newHash &&
             (!nextCoreHash ||
-              (nextApprovedSnap === nextCoreHash &&
+              (verifyCheckpointSnapshotHash(
+                targetCheckpointDataJson,
+                nextApprovedSnap,
+                record.classId
+              ) &&
                 (nextApprovedSnap !== prevApprovedSnap || !cpChanged)));
           if (record.contentHash !== newHash || (cpChanged && !isExplicitCheckpointReapproval)) {
             targetStatus = "DRAFT";
@@ -971,16 +1326,27 @@ export const sessionFeedbackRepo = {
       });
     }
 
+    let targetReconciliationAlert: string | null = existing?.reconciliationAlert ?? null;
+    if (record.clearReconciliationAlert === true || targetStatus === "VERIFIED") {
+      targetReconciliationAlert = null;
+    } else if (
+      record.reconciliationAlert !== undefined &&
+      record.reconciliationAlert !== null &&
+      String(record.reconciliationAlert).trim() !== ""
+    ) {
+      targetReconciliationAlert = String(record.reconciliationAlert);
+    }
+
     const stmt = db.prepare(`
       INSERT INTO session_feedbacks (
         classId, sessionId, studentId, attendanceStatus,
         quickTagsJson, teacherNote, strengths, improvements, actionPlan,
-        finalText, contentHash, status, verifiedAt, errorMessage, versionMetaJson, checkpointDataJson, updatedAt
+        finalText, contentHash, status, verifiedAt, errorMessage, reconciliationAlert, versionMetaJson, checkpointDataJson, updatedAt
       )
       VALUES (
         @classId, @sessionId, @studentId, @attendanceStatus,
         @quickTagsJson, @teacherNote, @strengths, @improvements, @actionPlan,
-        @finalText, @contentHash, @status, @verifiedAt, @errorMessage, @versionMetaJson, @checkpointDataJson, datetime('now', 'localtime')
+        @finalText, @contentHash, @status, @verifiedAt, @errorMessage, @reconciliationAlert, @versionMetaJson, @checkpointDataJson, datetime('now', 'localtime')
       )
       ON CONFLICT(classId, sessionId, studentId) DO UPDATE SET
         attendanceStatus = excluded.attendanceStatus,
@@ -994,6 +1360,7 @@ export const sessionFeedbackRepo = {
         status = excluded.status,
         verifiedAt = excluded.verifiedAt,
         errorMessage = excluded.errorMessage,
+        reconciliationAlert = excluded.reconciliationAlert,
         versionMetaJson = excluded.versionMetaJson,
         checkpointDataJson = excluded.checkpointDataJson,
         updatedAt = datetime('now', 'localtime')
@@ -1013,9 +1380,283 @@ export const sessionFeedbackRepo = {
       status: targetStatus,
       verifiedAt: record.verifiedAt ?? null,
       errorMessage: record.errorMessage ?? null,
+      reconciliationAlert: targetReconciliationAlert,
       versionMetaJson: targetVersionMetaJson,
       checkpointDataJson: targetCheckpointDataJson,
     });
+  },
+
+  applyAiProposalAtomic(params: ApplyAiProposalAtomicParams): ApplyAiProposalAtomicResult {
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(
+          `SELECT * FROM session_feedbacks
+           WHERE classId = ? AND sessionId = ? AND studentId = ?`
+        )
+        .get(params.classId, params.sessionId, params.studentId) as
+        | SessionFeedbackRecord
+        | undefined;
+
+      if (!existing) {
+        return {
+          applied: false,
+          conflict: true,
+          reason: "ROW_NOT_FOUND",
+        };
+      }
+
+      const meta = parseFeedbackVersionMeta(existing.versionMetaJson);
+      const currentStatus = String(existing.status || "").trim().toUpperCase();
+      if (currentStatus === "SAVING") {
+        return {
+          applied: false,
+          conflict: true,
+          reason: "ROW_SAVING_CONFLICT",
+          versionMeta: meta,
+          reconciliationAlert: existing.reconciliationAlert ?? null,
+        };
+      }
+
+      if (
+        params.expectedRowVer !== undefined &&
+        params.expectedRowVer !== null &&
+        meta.rowVer !== params.expectedRowVer
+      ) {
+        return {
+          applied: false,
+          conflict: true,
+          reason: "ROW_VERSION_CONFLICT",
+          versionMeta: meta,
+          reconciliationAlert: existing.reconciliationAlert ?? null,
+        };
+      }
+
+      const targetFields = ["strengths", "improvements", "actionPlan", "finalText"] as const;
+      if (params.fieldBaseMap && typeof params.fieldBaseMap === "object") {
+        const checkedKeys = new Set<string>([
+          ...targetFields,
+          ...Object.keys(params.fieldBaseMap),
+        ]);
+        for (const f of checkedKeys) {
+          const baseVer = params.fieldBaseMap[f];
+          if (baseVer === undefined || baseVer === null) continue;
+          const curVer = meta.fields[f]?.ver || 0;
+          if (Number(baseVer) < curVer) {
+            return {
+              applied: false,
+              conflict: true,
+              reason: `FIELD_VERSION_CONFLICT:${f}`,
+              versionMeta: meta,
+              reconciliationAlert: existing.reconciliationAlert ?? null,
+            };
+          }
+        }
+      }
+
+      const clientInstanceId = String(params.clientInstanceId || "").trim();
+      const clientRev =
+        typeof params.clientRev === "number" && Number.isFinite(params.clientRev) && params.clientRev > 0
+          ? params.clientRev
+          : 0;
+      if (clientInstanceId && clientRev > 0) {
+        for (const f of targetFields) {
+          const cur = meta.fields[f];
+          if (cur && cur.cid === clientInstanceId && clientRev < cur.rev) {
+            return {
+              applied: false,
+              conflict: true,
+              reason: `STALE_CLIENT_REVISION:${f}`,
+              versionMeta: meta,
+              reconciliationAlert: existing.reconciliationAlert ?? null,
+            };
+          }
+        }
+      }
+
+      if (params.expectedStatus !== undefined && params.expectedStatus !== null) {
+        const expStatus = String(params.expectedStatus).trim().toUpperCase();
+        if (currentStatus !== expStatus) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "STATUS_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      if (params.expectedReconciliationAlert !== undefined) {
+        const curAlert = existing.reconciliationAlert ?? null;
+        const expAlert = params.expectedReconciliationAlert ?? null;
+        if (curAlert !== expAlert) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "RECONCILIATION_ALERT_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: curAlert,
+          };
+        }
+      }
+
+      if (params.expectedDraftTextHash !== undefined && params.expectedDraftTextHash !== null) {
+        const actualDraftHash = calculateSha256(String(existing.finalText ?? ""));
+        if (actualDraftHash !== params.expectedDraftTextHash) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "DRAFT_TEXT_HASH_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      if (params.expectedTeacherNoteHash !== undefined && params.expectedTeacherNoteHash !== null) {
+        const actualNoteHash = calculateSha256(String(existing.teacherNote ?? ""));
+        if (actualNoteHash !== params.expectedTeacherNoteHash) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "TEACHER_NOTE_HASH_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      if (params.expectedQuickTagsHash !== undefined && params.expectedQuickTagsHash !== null) {
+        const actualTagsHash = computeFeedbackQuickTagsHash(existing.quickTagsJson ?? "[]");
+        if (actualTagsHash !== params.expectedQuickTagsHash) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "QUICK_TAGS_HASH_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      if (
+        params.expectedAttendanceStatus !== undefined &&
+        params.expectedAttendanceStatus !== null
+      ) {
+        const curAtt = String(existing.attendanceStatus || "UNKNOWN").trim().toUpperCase();
+        const expAtt = String(params.expectedAttendanceStatus).trim().toUpperCase();
+        if (curAtt !== expAtt) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "ATTENDANCE_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      if (
+        params.expectedCheckpointCoreHash !== undefined &&
+        params.expectedCheckpointCoreHash !== null
+      ) {
+        const actualCpCoreHash = extractCheckpointCoreSnapshotHash(
+          existing.checkpointDataJson,
+          params.classId
+        );
+        if (actualCpCoreHash !== params.expectedCheckpointCoreHash) {
+          return {
+            applied: false,
+            conflict: true,
+            reason: "CHECKPOINT_CORE_HASH_CONFLICT",
+            versionMeta: meta,
+            reconciliationAlert: existing.reconciliationAlert ?? null,
+          };
+        }
+      }
+
+      const nextMeta: FeedbackVersionMeta = {
+        rowVer: (meta.rowVer || 0) + 1,
+        fields: { ...meta.fields },
+      };
+      for (const f of targetFields) {
+        const cur = meta.fields[f] || { ver: 0, cid: "", rev: 0 };
+        nextMeta.fields[f] = {
+          ver: cur.ver + 1,
+          cid: clientInstanceId || cur.cid || "ai_quick_fix",
+          rev: clientRev > 0 ? clientRev : cur.rev,
+        };
+      }
+      const nextVersionMetaJson = JSON.stringify(nextMeta);
+      const nextStatus = params.status === "WAITING_APPROVAL" ? "WAITING_APPROVAL" : "DRAFT";
+
+      const updateRes = db
+        .prepare(
+          `UPDATE session_feedbacks
+           SET strengths = @strengths,
+               improvements = @improvements,
+               actionPlan = @actionPlan,
+               finalText = @finalText,
+               contentHash = '',
+               status = @status,
+               verifiedAt = NULL,
+               versionMetaJson = @versionMetaJson,
+               updatedAt = datetime('now', 'localtime')
+           WHERE classId = @classId
+             AND sessionId = @sessionId
+             AND studentId = @studentId
+             AND COALESCE(versionMetaJson, '') = @expectedVersionMetaJson`
+        )
+        .run({
+          classId: params.classId,
+          sessionId: params.sessionId,
+          studentId: params.studentId,
+          strengths: params.strengths,
+          improvements: params.improvements,
+          actionPlan: params.actionPlan,
+          finalText: params.finalText,
+          status: nextStatus,
+          versionMetaJson: nextVersionMetaJson,
+          expectedVersionMetaJson: existing.versionMetaJson ?? "",
+        });
+
+      if (updateRes.changes === 0) {
+        return {
+          applied: false,
+          conflict: true,
+          reason: "ATOMIC_CAS_FAILED",
+          versionMeta: meta,
+          reconciliationAlert: existing.reconciliationAlert ?? null,
+        };
+      }
+
+      const updatedRow = db
+        .prepare(
+          `SELECT * FROM session_feedbacks
+           WHERE classId = ? AND sessionId = ? AND studentId = ?`
+        )
+        .get(params.classId, params.sessionId, params.studentId) as SessionFeedbackRecord;
+
+      return {
+        applied: true,
+        conflict: false,
+        versionMeta: nextMeta,
+        reconciliationAlert: updatedRow?.reconciliationAlert ?? null,
+        record: updatedRow,
+      };
+    });
+  },
+
+  clearReconciliationAlert(classId: string, sessionId: string, studentId: string) {
+    const db = getDb();
+    return db
+      .prepare(
+        `UPDATE session_feedbacks
+         SET reconciliationAlert = NULL, updatedAt = datetime('now', 'localtime')
+         WHERE classId = ? AND sessionId = ? AND studentId = ?`
+      )
+      .run(classId, sessionId, studentId);
   },
 
   approveConditional(params: {
@@ -1089,10 +1730,13 @@ export const sessionFeedbackRepo = {
         ) {
           return { approved: false, conflict: true, reason: "FINAL_TEXT_DRIFT", versionMeta: meta };
         }
-        const existingCore = extractCheckpointCoreFields(existing.checkpointDataJson);
+        const existingCore = extractCheckpointCoreFields(
+          existing.checkpointDataJson,
+          params.classId
+        );
         const incomingCore =
           params.checkpointDataJson !== undefined
-            ? extractCheckpointCoreFields(params.checkpointDataJson)
+            ? extractCheckpointCoreFields(params.checkpointDataJson, params.classId)
             : existingCore;
         const existingCpCoreHash = existingCore ? calculateSha256(JSON.stringify(existingCore)) : "";
         const incomingCpCoreHash = incomingCore ? calculateSha256(JSON.stringify(incomingCore)) : "";
@@ -1238,11 +1882,12 @@ export const sessionFeedbackRepo = {
     expectedContentHash?: string | null
   ) {
     const db = getDb();
+    const clearAlertSql = status === "VERIFIED" ? ", reconciliationAlert = NULL" : "";
     if (expectedContentHash !== undefined && expectedContentHash !== null) {
       return db
         .prepare(`
           UPDATE session_feedbacks
-          SET status = ?, verifiedAt = ?, errorMessage = ?, updatedAt = datetime('now', 'localtime')
+          SET status = ?, verifiedAt = ?, errorMessage = ?${clearAlertSql}, updatedAt = datetime('now', 'localtime')
           WHERE classId = ? AND sessionId = ? AND studentId = ? AND contentHash = ?
         `)
         .run(
@@ -1258,7 +1903,7 @@ export const sessionFeedbackRepo = {
     return db
       .prepare(`
         UPDATE session_feedbacks
-        SET status = ?, verifiedAt = ?, errorMessage = ?, updatedAt = datetime('now', 'localtime')
+        SET status = ?, verifiedAt = ?, errorMessage = ?${clearAlertSql}, updatedAt = datetime('now', 'localtime')
         WHERE classId = ? AND sessionId = ? AND studentId = ?
       `)
       .run(status, verifiedAt ?? null, errorMessage ?? null, classId, sessionId, studentId);
@@ -1270,7 +1915,7 @@ export const sessionFeedbackRepo = {
       return db
         .prepare(`
           UPDATE session_feedbacks
-          SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime'), errorMessage = NULL, updatedAt = datetime('now', 'localtime')
+          SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime'), errorMessage = NULL, reconciliationAlert = NULL, updatedAt = datetime('now', 'localtime')
           WHERE classId = ? AND sessionId = ? AND studentId = ? AND contentHash = ?
         `)
         .run(classId, sessionId, studentId, expectedContentHash);
@@ -1278,7 +1923,7 @@ export const sessionFeedbackRepo = {
     return db
       .prepare(`
         UPDATE session_feedbacks
-        SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime'), errorMessage = NULL, updatedAt = datetime('now', 'localtime')
+        SET status = 'VERIFIED', verifiedAt = datetime('now', 'localtime'), errorMessage = NULL, reconciliationAlert = NULL, updatedAt = datetime('now', 'localtime')
         WHERE classId = ? AND sessionId = ? AND studentId = ?
       `)
       .run(classId, sessionId, studentId);
@@ -1294,14 +1939,6 @@ export const sessionFeedbackRepo = {
   ): boolean {
     if (!verifiedScores || typeof verifiedScores !== "object" || Array.isArray(verifiedScores)) {
       return false;
-    }
-    const canonicalVerified: Record<string, number> = {};
-    for (const k of SESSION14_COMPETENCY_KEYS) {
-      const rawVal = (verifiedScores as Record<string, unknown>)[k];
-      if (typeof rawVal !== "number" || !Number.isInteger(rawVal) || rawVal < 1 || rawVal > 5) {
-        return false;
-      }
-      canonicalVerified[k] = rawVal;
     }
 
     const db = getDb();
@@ -1338,16 +1975,32 @@ export const sessionFeedbackRepo = {
       }
     }
 
+    const isLego = Boolean(parsedCp.isLego) || isLegoRoboticsClassCode(classId);
+    const requiredKeys = isLego ? LEGO_COMPETENCY_KEYS : SESSION14_COMPETENCY_KEYS;
+    const canonicalVerified: Record<string, number> = {};
+    const verifiedSourceByKey: Record<string, "LMS_CONFIRMED"> = {};
+    for (const k of requiredKeys) {
+      const rawVal = (verifiedScores as Record<string, unknown>)[k];
+      if (typeof rawVal !== "number" || !Number.isInteger(rawVal) || rawVal < 1 || rawVal > 5) {
+        return false;
+      }
+      canonicalVerified[k] = rawVal;
+      verifiedSourceByKey[k] = "LMS_CONFIRMED";
+    }
+
     const nextCpJson = JSON.stringify({
       ...parsedCp,
+      ...(isLego ? { isLego: true } : {}),
       lmsCompetencyScores: canonicalVerified,
+      competencySourceByKey: verifiedSourceByKey,
+      competencySource: "LMS_CONFIRMED",
       lmsSyncedAt: verifiedAt || new Date().toISOString(),
     });
 
     const res = db
       .prepare(
         `UPDATE session_feedbacks
-         SET checkpointDataJson = ?, updatedAt = datetime('now', 'localtime')
+         SET checkpointDataJson = ?, reconciliationAlert = NULL, updatedAt = datetime('now', 'localtime')
          WHERE classId = ? AND sessionId = ? AND studentId = ?
            AND status = 'VERIFIED'
            AND COALESCE(contentHash, '') = ?

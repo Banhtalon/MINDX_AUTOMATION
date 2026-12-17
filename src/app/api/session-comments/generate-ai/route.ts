@@ -1,7 +1,32 @@
 import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { CommentGenerator } from "@/lib/gemini/comment-generator";
-import { studentRepo } from "@/lib/db/sqlite";
+import { parseCheckpointDataJson } from "@/lib/checkpoint/checkpoint-competency";
+import { sessionFeedbackRepo, studentRepo } from "@/lib/db/sqlite";
+
+function parseJsonArraySafe(raw?: string | null): string[] {
+  if (!raw || typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseRowVerSafe(raw?: string | null): number {
+  if (!raw || typeof raw !== "string") return 0;
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.rowVer === "number" && Number.isFinite(parsed.rowVer)
+      ? parsed.rowVer
+      : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -9,11 +34,11 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json();
-    const { session, students } = body;
+    const { mode, session, students } = body || {};
 
-    if (!session || !students || !Array.isArray(students)) {
+    if (!session || typeof session !== "object") {
       return NextResponse.json(
-        { success: false, error: "Dữ liệu buổi học hoặc danh sách học viên không hợp lệ." },
+        { success: false, error: "Dữ liệu buổi học không hợp lệ." },
         { status: 400 }
       );
     }
@@ -62,6 +87,176 @@ export async function POST(req: Request) {
       classCode: normalizedClassCode,
       sessionId: normalizedSessionId,
     };
+
+    // Quick-Fix preview mode: pure preview proposal, ZERO SQLite writes!
+    if (mode === "quick_fix") {
+      const targetStudent =
+        body.student && typeof body.student === "object"
+          ? body.student
+          : Array.isArray(students) && students.length === 1
+            ? students[0]
+            : null;
+
+      if (!targetStudent || !targetStudent.studentId) {
+        return NextResponse.json(
+          { success: false, error: "Thiếu thông tin học viên cần AI sửa nhanh." },
+          { status: 400 }
+        );
+      }
+
+      const sessionNumber = Number(normalizedSession.sessionNumber || 0);
+      if (sessionNumber === 14) {
+        return NextResponse.json(
+          { success: false, error: "Buổi 14 sử dụng biểu mẫu đánh giá riêng, không hỗ trợ AI sửa nhanh ở đây." },
+          { status: 400 }
+        );
+      }
+
+      if (targetStudent.isActive === false || targetStudent.isActive === 0) {
+        return NextResponse.json(
+          { success: false, error: "Học viên đã ngừng học, không áp dụng AI sửa nhanh." },
+          { status: 400 }
+        );
+      }
+
+      const dbStudent =
+        typeof studentRepo?.findOne === "function"
+          ? studentRepo.findOne(targetStudent.studentId, normalizedClassId)
+          : undefined;
+      if (!dbStudent || dbStudent.isActive !== 1) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Không tìm thấy học viên đang học '${targetStudent.studentId}' trong lớp '${normalizedClassId}'.`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const dbClassRoster =
+        typeof studentRepo?.findByClass === "function"
+          ? studentRepo.findByClass(normalizedClassId, false) || []
+          : [];
+      const allClassStudentNames = Array.from(
+        new Set(
+          [
+            ...dbClassRoster.map((st) => String(st?.fullName || "").trim()),
+            ...(Array.isArray(body.allClassStudentNames) ? body.allClassStudentNames : []),
+            String(targetStudent.fullName || dbStudent.fullName || "").trim(),
+          ].filter(Boolean)
+        )
+      );
+
+      const dbRecord =
+        typeof sessionFeedbackRepo?.findOne === "function"
+          ? sessionFeedbackRepo.findOne(normalizedClassId, normalizedSessionId, targetStudent.studentId)
+          : undefined;
+
+      const resolvedCommentText =
+        typeof targetStudent.currentCommentText === "string"
+          ? targetStudent.currentCommentText
+          : typeof targetStudent.finalText === "string"
+            ? targetStudent.finalText
+            : typeof body.currentCommentText === "string"
+              ? body.currentCommentText
+              : dbRecord?.finalText ?? "";
+
+      const resolvedTeacherNote =
+        typeof targetStudent.teacherNote === "string"
+          ? targetStudent.teacherNote
+          : dbRecord?.teacherNote ?? "";
+
+      const resolvedQuickTags = Array.isArray(targetStudent.quickTags)
+        ? targetStudent.quickTags
+        : parseJsonArraySafe(dbRecord?.quickTagsJson);
+
+      const resolvedCheckpointData =
+        targetStudent.checkpointData !== undefined
+          ? targetStudent.checkpointData
+          : typeof parseCheckpointDataJson === "function"
+            ? parseCheckpointDataJson(dbRecord?.checkpointDataJson)
+            : null;
+
+      const resolvedExpectedRowVer =
+        typeof targetStudent.expectedRowVer === "number" &&
+        Number.isFinite(targetStudent.expectedRowVer)
+          ? targetStudent.expectedRowVer
+          : dbRecord
+            ? parseRowVerSafe(dbRecord.versionMetaJson)
+            : 0;
+
+      const resolvedReconciliationAlert =
+        typeof targetStudent.reconciliationAlert === "string"
+          ? targetStudent.reconciliationAlert
+          : typeof (dbRecord as any)?.reconciliationAlert === "string"
+            ? (dbRecord as any).reconciliationAlert
+            : null;
+
+      const proposalRes = await CommentGenerator.generateQuickFixProposal({
+        classId: normalizedClassId,
+        classCode: normalizedClassCode,
+        sessionId: normalizedSessionId,
+        sessionNumber,
+        topic: String(normalizedSession.topic || ""),
+        keyKnowledge: Array.isArray(normalizedSession.keyKnowledge)
+          ? normalizedSession.keyKnowledge
+          : undefined,
+        isCheckpointSession:
+          typeof normalizedSession.isCheckpointSession === "boolean"
+            ? normalizedSession.isCheckpointSession
+            : undefined,
+        student: {
+          studentId: targetStudent.studentId,
+          fullName: String(targetStudent.fullName || dbStudent.fullName || ""),
+          isActive: true,
+          attendanceStatus:
+            targetStudent.attendanceStatus || (dbRecord?.attendanceStatus as any) || "PRESENT",
+          quickTags: resolvedQuickTags,
+          teacherNote: resolvedTeacherNote,
+          currentCommentText: resolvedCommentText,
+          checkpointData: resolvedCheckpointData,
+          expectedRowVer: resolvedExpectedRowVer,
+          status: targetStudent.status ?? dbRecord?.status ?? "DRAFT",
+          reconciliationAlert: resolvedReconciliationAlert,
+        },
+        qcWarnings: Array.isArray(body.qcWarnings) ? body.qcWarnings : undefined,
+        allClassStudentNames,
+      });
+
+      if (!proposalRes.success) {
+        return NextResponse.json(
+          {
+            success: false,
+            mode: "quick_fix",
+            rejected: Boolean(proposalRes.rejected),
+            error:
+              proposalRes.rejectedReason ||
+              "Đề xuất AI sửa nhanh không đạt kiểm tra an toàn, giữ nguyên nhận xét gốc.",
+            rejectedReason: proposalRes.rejectedReason,
+            rejectedCodes: proposalRes.rejectedCodes,
+            remainingWarnings: proposalRes.remainingWarnings,
+            contextPin: proposalRes.contextPin,
+          },
+          { status: 422 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        mode: "quick_fix",
+        proposal: proposalRes.proposal,
+        remainingWarnings: proposalRes.remainingWarnings,
+        contextPin: proposalRes.contextPin,
+      });
+    }
+
+    // Default batch generation mode (100% backward-compatible)
+    if (!students || !Array.isArray(students)) {
+      return NextResponse.json(
+        { success: false, error: "Dữ liệu buổi học hoặc danh sách học viên không hợp lệ." },
+        { status: 400 }
+      );
+    }
 
     const eligibleStudents = students.filter((st: any) => {
       if (!st || !st.studentId) return false;

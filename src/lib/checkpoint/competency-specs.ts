@@ -141,13 +141,40 @@ export const DEFAULT_COMPETENCY_SCORES: CompetencyScores = {
   attitudeInClass: 4,
 };
 
+function parseStrictCompetencyNumber(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === "boolean") {
+    return null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+export function parseStrictCompetencyRating(value: unknown): number | null {
+  const num = parseStrictCompetencyNumber(value);
+  if (num === null || !Number.isInteger(num) || num < 1 || num > 5) {
+    return null;
+  }
+  return num;
+}
+
 export function clampCompetencyRating(value: unknown, fallback = 4): number {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return fallback;
+  const num = parseStrictCompetencyNumber(value);
+  if (num === null) return fallback;
   return Math.max(1, Math.min(5, Math.round(num)));
 }
 
-export function parseCompetencyScoresPure(raw: unknown): CompetencyScores {
+export function parseCompetencyScoresPure(
+  raw: unknown,
+  classId?: string | null
+): CompetencyScores {
   const obj =
     typeof raw === "string"
       ? (() => {
@@ -157,9 +184,17 @@ export function parseCompetencyScoresPure(raw: unknown): CompetencyScores {
             return {};
           }
         })()
-      : raw && typeof raw === "object"
+      : raw && typeof raw === "object" && !Array.isArray(raw)
         ? (raw as Record<string, unknown>)
         : {};
+  const isLego = Boolean(classId && isLegoRoboticsClassCodePure(classId));
+  if (isLego) {
+    const legoResult: Partial<CompetencyScores> = {};
+    for (const key of LEGO_COMPETENCY_KEYS) {
+      legoResult[key] = clampCompetencyRating((obj as Record<string, unknown>)?.[key], 4);
+    }
+    return legoResult as CompetencyScores;
+  }
   const result = { ...DEFAULT_COMPETENCY_SCORES };
   for (const key of COMPETENCY_KEYS) {
     result[key] = clampCompetencyRating((obj as Record<string, unknown>)?.[key], 4);
@@ -167,13 +202,17 @@ export function parseCompetencyScoresPure(raw: unknown): CompetencyScores {
   return result;
 }
 
+export function parseCompetencyScoresForClassPure(
+  raw: unknown,
+  classId?: string | null
+): CompetencyScores {
+  return parseCompetencyScoresPure(raw, classId);
+}
+
 export function hasCompleteCompetencyScores(raw: unknown): raw is CompetencyScores {
-  if (!raw || typeof raw !== "object") return false;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
-  return COMPETENCY_KEYS.every((key) => {
-    const val = Number(obj[key]);
-    return Number.isInteger(val) && val >= 1 && val <= 5;
-  });
+  return COMPETENCY_KEYS.every((key) => parseStrictCompetencyRating(obj[key]) !== null);
 }
 
 export function calculateCompetencyAveragePure(scores: CompetencyScores): number {
@@ -295,12 +334,11 @@ export function hasCompleteCompetencyScoresForClassPure(
   raw: unknown,
   classId?: string | null
 ): raw is CompetencyScores {
-  if (!raw || typeof raw !== "object") return false;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
-  return getCompetencyKeysForClassPure(classId).every((key) => {
-    const val = Number(obj[key]);
-    return Number.isInteger(val) && val >= 1 && val <= 5;
-  });
+  return getCompetencyKeysForClassPure(classId).every(
+    (key) => parseStrictCompetencyRating(obj[key]) !== null
+  );
 }
 
 export function calculateCompetencyAverageForClassPure(

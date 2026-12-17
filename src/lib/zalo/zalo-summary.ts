@@ -22,11 +22,16 @@ const safeIsLegoZalo =
   typeof isLegoRoboticsClassCodePure === "function" ? isLegoRoboticsClassCodePure : () => false;
 
 export interface ZaloSessionItemInput {
-  sessionId: string;
+  sessionId?: string;
   sessionNumber: number;
-  topic: string;
+  topic?: string;
+  lmsTopic?: string;
+  topicSource?: string;
   date?: string;
   sessionDate?: string;
+  scheduledDate?: string;
+  startTime?: string;
+  endTime?: string;
 }
 
 export interface ZaloStudentItemInput {
@@ -49,7 +54,21 @@ export interface ZaloSyllabusSessionInput {
 export interface ZaloSyllabusCourseInput {
   courseCode: string;
   courseName?: string;
+  checkpointSessions?: number[];
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
   sessions: ZaloSyllabusSessionInput[];
+}
+
+export interface BuildBtvnPart2Input {
+  unsubmittedNames?: string[];
+  redoNames?: string[];
+  hasConfirmedDeadlineTiming?: boolean;
+  totalExpectedStudents?: number;
+  /** Set true when names are already formatted/disambiguated by caller */
+  preformattedNames?: boolean;
+  /** Optional class roster full names used to disambiguate colliding short names */
+  classRosterFullNames?: string[];
 }
 
 export interface BuildAutoZaloBroadcastParams {
@@ -64,24 +83,34 @@ export interface BuildAutoZaloBroadcastParams {
   currentTopic?: string;
   currentKeyKnowledge?: string[];
   currentHomeworkBrief?: string;
+  /** Explicitly replace default Denise 10+2 homework block with currentHomeworkBrief */
+  replaceDefaultHomework?: boolean;
   keyNotesOverride?: string[];
   nextSessionTimeOverride?: string;
+  /** Optional time slot for next session, e.g. "18:00 - 20:00" */
+  nextSessionTimeSlot?: string;
+  /** True when the next session is postponed/cancelled/rescheduled */
+  isNextSessionCancelledOrPostponed?: boolean;
   nextSessionTopicOverride?: string;
   homeworkDeadlineOverride?: string;
   syllabusList?: ZaloSyllabusCourseInput[];
   part2Text?: string;
-  /** Bật/tắt mục Tổng kết quá trình & Checkpoint (Mặc định tự động bật ở B4/B8 Robotics và B5/B9 Coding; không liệt kê điểm từng bạn) */
+  /** Bật/tắt mục Tổng kết quá trình & Checkpoint (Mặc định tự động bật ở buổi Checkpoint của khóa; không liệt kê điểm từng bạn) */
   includeCheckpointSummary?: boolean;
   checkpointSummaryOverride?: string;
-  /** Bật/tắt mục 2c: Tiến độ sản phẩm cuối khóa (Mặc định tự động bật khi buổi >= 11) */
+  /** Bật/tắt mục 2c: Tiến độ sản phẩm cuối khóa (Mặc định tự động bật cho Coding Buổi 10–13, tắt cho Robotics) */
   includeSpckProgress?: boolean;
   spckProgressOverride?: string;
   /** Bật/tắt mục 2a: Cập nhật tình hình chung nâng cao */
   includeGeneralUpdate?: boolean;
   generalUpdateOverride?: string;
-  /** Bật/tắt Đoạn 3: Lời nhắc gửi hình ảnh hoạt động & tài liệu học tập (Mặc định bật) */
+  /** Bật/tắt Đoạn 3: Hình ảnh hoạt động & tài liệu học tập */
   includePart3MediaReminder?: boolean;
   part3TextOverride?: string;
+  /** Link học liệu/tài liệu của khóa học để nhúng nguyên văn vào Đoạn 3 */
+  studyMaterialsUrl?: string;
+  /** Nhãn hiển thị tùy chọn cho link học liệu */
+  studyMaterialsLabel?: string;
 }
 
 /**
@@ -90,6 +119,7 @@ export interface BuildAutoZaloBroadcastParams {
  */
 export function formatShortZaloName(fullName: string): string {
   const words = String(fullName || "")
+    .normalize("NFC")
     .trim()
     .split(/\s+/)
     .filter(Boolean);
@@ -98,9 +128,241 @@ export function formatShortZaloName(fullName: string): string {
 
 export const formatShortStudentName = formatShortZaloName;
 
+function normalizeExactViNameKey(name: string): string {
+  return String(name || "")
+    .normalize("NFC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase("vi-VN");
+}
+
+export interface DisambiguatedZaloNameEntry {
+  fullName: string;
+  shortName: string;
+  displayName: string;
+  hasDuplicateShortName: boolean;
+  hasDuplicateFullName: boolean;
+}
+
+/**
+ * Resolves safe public Zalo display names for a class roster:
+ * - Unique short name -> short name ("Minh An")
+ * - Colliding short name across distinct full names -> full name ("Nguyễn Minh An", "Lê Minh An")
+ * - Identical full names -> flagged with `hasDuplicateFullName: true` (caller moves to needsReview, never exposes studentId!)
+ */
+export function disambiguateZaloNames(
+  fullNames: string[]
+): DisambiguatedZaloNameEntry[] {
+  const cleaned = (fullNames || []).map((n) => String(n || "").normalize("NFC").trim());
+  const fullCounts = new Map<string, number>();
+  const shortCounts = new Map<string, number>();
+
+  for (const full of cleaned) {
+    if (!full) continue;
+    const fk = normalizeExactViNameKey(full);
+    const sk = normalizeExactViNameKey(formatShortZaloName(full));
+    if (fk) fullCounts.set(fk, (fullCounts.get(fk) || 0) + 1);
+    if (sk) shortCounts.set(sk, (shortCounts.get(sk) || 0) + 1);
+  }
+
+  return cleaned.map((full) => {
+    const shortName = formatShortZaloName(full);
+    const fk = normalizeExactViNameKey(full);
+    const sk = normalizeExactViNameKey(shortName);
+    const hasDuplicateFullName = Boolean(fk && (fullCounts.get(fk) || 0) > 1);
+    const hasDuplicateShortName = Boolean(sk && (shortCounts.get(sk) || 0) > 1);
+    const displayName = hasDuplicateShortName ? full : shortName;
+    return {
+      fullName: full,
+      shortName,
+      displayName,
+      hasDuplicateShortName,
+      hasDuplicateFullName,
+    };
+  });
+}
+
+function isValidHttpUrl(raw?: string | null): boolean {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function canonicalizeExactUrlForCompare(raw?: string | null): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const pathPart = u.pathname === "/" && !u.search && !u.hash ? "" : u.pathname;
+    return `${u.protocol}//${u.host}${pathPart}${u.search}${u.hash}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether `text` contains the exact `targetUrl` as a standalone URL token
+ * (never substring `.includes()` matching, preserves case-sensitive path/query/hash).
+ */
+export function doesZaloTextContainExactUrl(
+  text: string,
+  targetUrl?: string | null
+): boolean {
+  const expectedCanon = canonicalizeExactUrlForCompare(targetUrl);
+  if (!expectedCanon) return false;
+  const expectedTrimmed = String(targetUrl || "").trim();
+  const matches = String(text || "").match(/https?:\/\/[^\s<>()]+/gi);
+  if (!matches || matches.length === 0) return false;
+
+  for (const rawToken of matches) {
+    if (rawToken === expectedTrimmed) return true;
+    const strippedPunct = rawToken.replace(/[.,;:!?'"\]）}>]+$/, "");
+    if (strippedPunct === expectedTrimmed) return true;
+    const canonRaw = canonicalizeExactUrlForCompare(rawToken);
+    if (canonRaw && canonRaw === expectedCanon) return true;
+    const canonStripped = canonicalizeExactUrlForCompare(strippedPunct);
+    if (canonStripped && canonStripped === expectedCanon) return true;
+  }
+  return false;
+}
+
+/**
+ * Safely strips Markdown emphasis (`**text**`, `*text*`, `__text__`) for plain-text Zalo
+ * while 100% preserving:
+ * - case-sensitive URLs (`https://example.org/a*b?x=Y`)
+ * - glob patterns (`*.sb3`, `*.py`)
+ * - math/multiplication expressions (`a * b`, `x ** 2`)
+ * - Python dunder identifiers (`__init__`, `__name__`)
+ * - camelCase/mixed-case identifiers (`getElementById`)
+ */
+export function sanitizeZaloPlainText(text: string): string {
+  const input = String(text ?? "");
+  if (!input) return "";
+
+  const protectedSpans: string[] = [];
+  const protect = (match: string): string => {
+    const idx = protectedSpans.length;
+    protectedSpans.push(match);
+    return `\uE000ZALOPROT${idx}\uE001`;
+  };
+
+  let working = input;
+  // 1. Protect URLs first (including URLs containing `*` or `_` or mixed-case query params)
+  working = working.replace(/https?:\/\/[^\s<>()]+/gi, protect);
+  // 2. Protect Python/JS dunder identifiers like __init__, __main__, __proto__
+  working = working.replace(/\b__[A-Za-z_][A-Za-z0-9_]*__\b/g, protect);
+  // 3. Protect glob patterns like *.sb3, *.py, **/*.ts
+  working = working.replace(
+    /(?:^|(?<=[\s(\["'`,;:+\-]))\*+(?:\/\*+)*\.[A-Za-z0-9_]+(?=$|[\s)\]"'`,;:.!?])/g,
+    protect
+  );
+
+  // Strip Markdown bold **...** (never matches `x ** 2` because spaces touch **)
+  working = working.replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, "$1");
+  // Strip Markdown bold __...__ (dunders already protected above)
+  working = working.replace(
+    /(?<![\p{L}\p{N}_])__(?!\s)([^_\n]+?)(?<!\s)__(?![\p{L}\p{N}_])/gu,
+    "$1"
+  );
+  // Strip Markdown italic *...* (never matches `a * b`, `a*b`, `*.py`, `x ** 2`)
+  working = working.replace(
+    /(?<![\p{L}\p{N}_*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\p{L}\p{N}_*])/gu,
+    "$1"
+  );
+
+  // Restore protected spans verbatim
+  return working.replace(/\uE000ZALOPROT(\d+)\uE001/g, (_full, idxStr) => {
+    const idx = Number(idxStr);
+    return protectedSpans[idx] ?? "";
+  });
+}
+
+function stripLeadingBulletOnly(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .replace(/^(?:(?:[-•🔹+]|\*(?=\s))\s*)+/, "")
+    .trim();
+}
+
+function normalizeZaloDashBullet(raw: string): string {
+  const t = String(raw || "").trim();
+  if (!t) return "";
+  if (/^-\s+/.test(t)) return t;
+  if (/^(?:•|\*)\s+/.test(t)) {
+    return `- ${t.replace(/^(?:•|\*)\s+/, "").trim()}`;
+  }
+  return `- ${t}`;
+}
+
+function stripSessionPrefixFromTopic(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]\s*/i, "")
+    .trim();
+}
+
+/**
+ * Uppercases Vietnamese/plain topic words for Coding Zalo headings while preserving
+ * case-sensitive URLs, globs (`*.py`, `*.sb3`), dunders (`__init__`), filenames,
+ * and mixed-case technical identifiers (`getElementById`, `PyQt6`, `GameMaker`).
+ */
+function uppercaseTopicPreservingTechnicalTokens(rawTopic: string): string {
+  const cleaned = stripSessionPrefixFromTopic(rawTopic);
+  if (!cleaned) return "";
+
+  const protectedSpans: string[] = [];
+  const protect = (match: string): string => {
+    const idx = protectedSpans.length;
+    protectedSpans.push(match);
+    return `\uE000TOP${idx}\uE001`;
+  };
+
+  let working = cleaned;
+  working = working.replace(/https?:\/\/[^\s<>()]+/gi, protect);
+  working = working.replace(/\b__[A-Za-z_][A-Za-z0-9_]*__\b/g, protect);
+  working = working.replace(
+    /(?:^|(?<=[\s(\["'`,;:+\-]))\*+(?:\/\*+)*\.[A-Za-z0-9_]+(?=$|[\s)\]"'`,;:.!?])/g,
+    protect
+  );
+  // Protect mixed-case technical tokens (camelCase/PascalCase like getElementById, PyQt6, innerHTML, GameMaker)
+  working = working.replace(
+    /\b(?:[a-z]+[A-Z][A-Za-z0-9_]*|[A-Z][a-z]+[A-Z][A-Za-z0-9_]*)\b/g,
+    protect
+  );
+  // Protect code/asset filenames like index.html, main.py, app.tsx, game.sb3
+  working = working.replace(
+    /\b[A-Za-z0-9_-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|htm|css|scss|json|xml|yaml|yml|sql|sb3|gmz|yyz|cpp|c|h|cs|java|ino|md|txt|csv|pdf|pptx|ppt|png|jpg|jpeg|mp4|mov|webm|zip)\b/gi,
+    protect
+  );
+
+  const upper = working.toLocaleUpperCase("vi-VN");
+  return upper.replace(/\uE000TOP(\d+)\uE001/g, (_full, idxStr) => {
+    const idx = Number(idxStr);
+    return protectedSpans[idx] ?? "";
+  });
+}
+
+function doesClassCodeMatchCourseCodePure(classCode: string, courseCode: string): boolean {
+  const cleanClass = String(classCode || "").trim().toUpperCase();
+  const cleanCourse = String(courseCode || "").trim().toUpperCase();
+  if (!cleanClass || !cleanCourse) return false;
+  if (cleanClass === cleanCourse) return true;
+  const escaped = cleanCourse.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp(`^${escaped}(?:$|\\d+$)`);
+  const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
+  return segments.some((seg) => tokenRe.test(seg));
+}
+
 /**
  * Nguyên tắc Tịnh tiến Thời gian: Cộng thêm số ngày (mặc định +7 ngày) từ mốc dd/mm/yyyy
  * và trả về Thứ trong tuần kèm ngày dd/mm/yyyy.
+ * Từ chối tuyệt đối ngày không tồn tại trên lịch thực (VD: 31/02/2027 -> null).
  */
 export function addDaysToDdMmYyyyDetailed(
   dateStr?: string,
@@ -111,8 +373,22 @@ export function addDaysToDdMmYyyyDetailed(
     .trim()
     .match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (!m) return null;
-  const d = new Date(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10));
-  if (Number.isNaN(d.getTime())) return null;
+
+  const day = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const year = parseInt(m[3], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const d = new Date(year, month - 1, day);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day
+  ) {
+    return null;
+  }
+
   d.setDate(d.getDate() + daysToAdd);
 
   const dd = String(d.getDate()).padStart(2, "0");
@@ -157,9 +433,7 @@ export function buildCourseKeyNotes(
   }
 
   if (Array.isArray(keyKnowledge) && keyKnowledge.length > 0 && String(keyKnowledge[0] || "").trim()) {
-    const cleanFirst = String(keyKnowledge[0] || "")
-      .replace(/^[-•+*]\s*/, "")
-      .trim();
+    const cleanFirst = stripLeadingBulletOnly(String(keyKnowledge[0] || ""));
     return [
       `- Trình bày được ý nghĩa và vận dụng kiến thức trọng tâm: ${cleanFirst}`,
       "- Thực hiện viết code/xây dựng sản phẩm và kiểm thử từng chức năng để đảm bảo chương trình vận hành ổn định.",
@@ -175,77 +449,174 @@ export function buildCourseKeyNotes(
 }
 
 /**
- * Xây dựng Phần 2b (Nhận xét tình trạng làm BTVN) - xuất khi có tải ảnh BTVN hoặc danh sách học sinh chưa nộp.
+ * Xây dựng Phần 2b (Nhận xét tình trạng làm BTVN) — thuần văn bản Zalo (0 ký tự `*`/`**`).
+ * Hỗ trợ cả chữ ký cũ `string[]` lẫn đối tượng cấu trúc `{ unsubmittedNames, redoNames, hasConfirmedDeadlineTiming, totalExpectedStudents }`.
  */
-export function buildBtvnPart2(unsubmittedRawNames: string[]): string {
-  const shortNames = (unsubmittedRawNames || [])
-    .map((n) => formatShortZaloName(n))
-    .filter(Boolean);
+export function buildBtvnPart2(input: string[] | BuildBtvnPart2Input): string {
+  const isArr = Array.isArray(input);
+  const rawUnsubmitted = isArr ? input : input?.unsubmittedNames || [];
+  const rawRedo = isArr ? [] : input?.redoNames || [];
+  const hasConfirmedDeadlineTiming = isArr ? false : Boolean(input?.hasConfirmedDeadlineTiming);
+  const preformattedNames = isArr ? false : Boolean(input?.preformattedNames);
+  const classRosterFullNames = isArr ? undefined : input?.classRosterFullNames;
 
-  if (shortNames.length === 0) {
+  const formatList = (names: string[], referencePool: string[]): string[] => {
+    const cleanInput = (names || [])
+      .map((n) => sanitizeZaloPlainText(String(n || "")).trim())
+      .filter(Boolean);
+    if (cleanInput.length === 0) return [];
+    if (preformattedNames) {
+      return Array.from(new Set(cleanInput));
+    }
+    const pool = referencePool.length > 0 ? referencePool : cleanInput;
+    const disambiguated = disambiguateZaloNames(pool);
+    const displayByExactFull = new Map<string, string>();
+    for (const entry of disambiguated) {
+      const k = normalizeExactViNameKey(entry.fullName);
+      if (k && !displayByExactFull.has(k)) {
+        displayByExactFull.set(k, entry.displayName);
+      }
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const rawName of cleanInput) {
+      const k = normalizeExactViNameKey(rawName);
+      const formatted = displayByExactFull.get(k) || formatShortZaloName(rawName);
+      if (formatted && !seen.has(formatted)) {
+        seen.add(formatted);
+        out.push(formatted);
+      }
+    }
+    return out;
+  };
+
+  const disambiguationPool =
+    Array.isArray(classRosterFullNames) && classRosterFullNames.length > 0
+      ? classRosterFullNames
+      : [...rawUnsubmitted, ...rawRedo];
+
+  const unsubmittedNames = formatList(rawUnsubmitted, disambiguationPool);
+  const redoNames = formatList(rawRedo, disambiguationPool);
+
+  if (unsubmittedNames.length === 0 && redoNames.length === 0) {
+    const completionSentence = hasConfirmedDeadlineTiming
+      ? "Em xin phép cập nhật tình trạng làm bài của các con: Cả lớp đã nộp đầy đủ bài tập về nhà buổi trước và đúng hạn, rất đáng khen ngợi!"
+      : "Em xin phép cập nhật tình trạng làm bài của các con: Cả lớp đã nộp đầy đủ bài tập về nhà buổi trước, rất đáng khen ngợi!";
     return [
       "📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:",
-      "Em xin phép cập nhật tình trạng làm bài của các con: Cả lớp đã hoàn thành **100% bài tập về nhà** đầy đủ và đúng hạn, rất đáng khen ngợi!",
+      completionSentence,
       "Phụ huynh tiếp tục khích lệ các con duy trì tinh thần tự giác ôn tập bài cũ để chuẩn bị tốt cho các nội dung học tập ở buổi tiếp theo.",
       "Em xin cảm ơn Quý phụ huynh!",
     ].join("\n");
   }
 
-  return [
+  const lines: string[] = [
     "📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:",
-    `Em xin phép cập nhật tình trạng làm bài của các con. Những bạn sau **chưa hoàn thành** bài cần bổ sung gấp: *${shortNames.join(", ")}*`,
-    "Phụ huynh nhắc nhở các con hoàn thành đầy đủ bài tập và ôn tập bài cũ thật kỹ để củng cố kiến thức, chuẩn bị tốt cho các nội dung học tập ở buổi tiếp theo.",
-    "Em xin cảm ơn Quý phụ huynh!",
-  ].join("\n");
+    "Em xin phép cập nhật tình trạng làm bài của các con:",
+  ];
+  if (unsubmittedNames.length > 0) {
+    lines.push(`- Những bạn chưa nộp bài: ${unsubmittedNames.join(", ")}`);
+  }
+  if (redoNames.length > 0) {
+    lines.push(`- Những bạn cần bổ sung/hoàn thiện lại bài: ${redoNames.join(", ")}`);
+  }
+  lines.push(
+    "Phụ huynh nhắc nhở các con hoàn thành đầy đủ bài tập và ôn tập bài cũ thật kỹ để củng cố kiến thức, chuẩn bị tốt cho các nội dung học tập ở buổi tiếp theo."
+  );
+  lines.push("Em xin cảm ơn Quý phụ huynh!");
+
+  return lines.join("\n");
 }
 
 /**
- * Xây dựng mục 2a: Cập nhật tình hình chung (ghi nhận sự tiến bộ / cần hỗ trợ kèm phương án xử lý).
+ * Xây dựng mục 2a: Cập nhật tình hình chung (trung thực theo dữ liệu thật; tuyệt đối KHÔNG nêu tên học sinh gắn khuyết điểm/mất tập trung và KHÔNG bịa lời khen hay hành động giáo viên khi thiếu dữ liệu).
  */
 export function buildGeneralClassUpdateSection(
   students: ZaloStudentItemInput[],
   sessionNumber: number,
   overrideText?: string
 ): string {
-  const custom = String(overrideText || "").trim();
+  const custom = sanitizeZaloPlainText(String(overrideText || "")).trim();
   if (custom) {
-    return `🌟 CẬP NHẬT TÌNH HÌNH CHUNG:\n- ${custom.replace(/^[-•*]\s*/, "")}`;
+    return `🌟 CẬP NHẬT TÌNH HÌNH CHUNG:\n- ${stripLeadingBulletOnly(custom)}`;
   }
 
-  const activePresent = (students || []).filter(
-    (s) => s.isActive !== false && s.attendanceStatus !== "ABSENT"
+  const activeStudents = (students || []).filter((s) => s.isActive !== false);
+  const confirmedPresent = activeStudents.filter(
+    (s) => s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE"
   );
-  const supportNames: string[] = [];
-  const distractedNames: string[] = [];
 
-  for (const st of activePresent) {
-    const tagsJoined = Array.isArray(st.quickTags) ? st.quickTags.join(" ").toLowerCase() : "";
-    const shortName = formatShortZaloName(st.fullName);
-    if (!shortName) continue;
-    if (/tiếp thu chậm|thao tác.*chậm|cần hỗ trợ|lúng túng|cần kèm|trung bình|chưa kịp/i.test(tagsJoined)) {
-      supportNames.push(shortName);
-    } else if (/mất tập trung|xao nhãng|nói chuyện riêng|cần nhắc tập trung/i.test(tagsJoined)) {
-      distractedNames.push(shortName);
+  const disambiguatedRoster = disambiguateZaloNames(activeStudents.map((s) => s.fullName));
+  const displayInfoByExactName = new Map<string, DisambiguatedZaloNameEntry>();
+  for (const entry of disambiguatedRoster) {
+    const k = normalizeExactViNameKey(entry.fullName);
+    if (k) displayInfoByExactName.set(k, entry);
+  }
+
+  let hasAnyTagOrNote = false;
+  let supportCount = 0;
+  let distractedCount = 0;
+  const praiseNames: string[] = [];
+
+  for (const st of confirmedPresent) {
+    const tags = Array.isArray(st.quickTags)
+      ? st.quickTags.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    const note = String(st.teacherNote || "").trim();
+    if (tags.length > 0 || note) {
+      hasAnyTagOrNote = true;
+    }
+    const tagsJoined = tags.join(" ").toLowerCase();
+    const hasSupport =
+      /tiếp thu chậm|thao tác.*chậm|cần hỗ trợ|lúng túng|cần kèm|trung bình|chưa kịp/i.test(
+        tagsJoined
+      );
+    const hasDistracted =
+      /mất tập trung|xao nhãng|nói chuyện riêng|cần nhắc tập trung/i.test(tagsJoined);
+    const hasStrongPositive =
+      /tiếp thu nhanh|xuất sắc|tích cực|năng nổ|sáng tạo|tự giác|top\s*3|chủ động|hoàn thành tốt/i.test(
+        tagsJoined
+      );
+
+    if (hasSupport) supportCount++;
+    if (hasDistracted) distractedCount++;
+    if (hasStrongPositive && !hasSupport && !hasDistracted) {
+      const k = normalizeExactViNameKey(st.fullName);
+      const entry = displayInfoByExactName.get(k);
+      if (entry && !entry.hasDuplicateFullName && entry.displayName) {
+        if (!praiseNames.includes(entry.displayName)) {
+          praiseNames.push(entry.displayName);
+        }
+      }
     }
   }
 
-  const lines: string[] = [
-    "- Đa số các con nắm bắt tốt kiến thức trọng tâm, chủ động thực hành và hoàn thành nhiệm vụ học tập trên lớp.",
-  ];
+  if (confirmedPresent.length === 0 || !hasAnyTagOrNote) {
+    return [
+      "🌟 CẬP NHẬT TÌNH HÌNH CHUNG:",
+      `- Lớp đã hoàn thành nội dung học tập buổi ${sessionNumber} theo kế hoạch.`,
+    ].join("\n");
+  }
 
-  if (supportNames.length > 0) {
+  const lines: string[] = [];
+  if (praiseNames.length > 0) {
     lines.push(
-      `- Một số bạn thao tác còn hơi chậm (*${supportNames.join(", ")}*), giáo viên đã trực tiếp kèm sát tại lớp và hướng dẫn chia nhỏ từng bước để các con theo kịp tiến độ.`
+      `- Ghi nhận tinh thần học tập tích cực trong buổi học của các bạn: ${praiseNames.join(", ")}.`
+    );
+  } else {
+    lines.push(
+      `- Lớp đã hoàn thành các nội dung học tập và thực hành buổi ${sessionNumber} theo kế hoạch.`
     );
   }
-  if (distractedNames.length > 0) {
+
+  if (supportCount > 0) {
     lines.push(
-      `- Một số bạn đôi lúc còn xao nhãng (*${distractedNames.join(", ")}*), giáo viên đã kịp thời nhắc nhở và đặt câu hỏi tương tác để giúp các con tập trung hơn vào bài học.`
+      "- Một số phần thao tác thực hành cần thêm thời gian luyện tập; phụ huynh khích lệ các con ôn lại các bước cơ bản tại nhà để làm bài tự tin hơn."
     );
   }
-  if (supportNames.length === 0 && distractedNames.length === 0 && sessionNumber >= 5) {
+  if (distractedCount > 0) {
     lines.push(
-      "- Các con có sự tiến bộ rõ rệt về kỹ năng thao tác cũng như khả năng tự kiểm tra và xử lý lỗi trong quá trình làm bài."
+      "- Lớp cần duy trì sự tập trung đều hơn trong giờ thực hành để bám sát tiến độ bài học."
     );
   }
 
@@ -253,76 +624,104 @@ export function buildGeneralClassUpdateSection(
 }
 
 /**
- * Xây dựng mục 2c: Tiến độ sản phẩm cuối khóa (SPCK) dành cho lớp trong giai đoạn dự án (Buổi 11 - 14).
+ * Xây dựng mục 2c: Tiến độ sản phẩm cuối khóa (SPCK) theo mục tiêu lộ trình thực tế (không tự bịa tỷ lệ %).
  */
 export function buildSpckProgressSection(
   sessionNumber: number,
   overrideText?: string
 ): string {
-  const custom = String(overrideText || "").trim();
+  const custom = sanitizeZaloPlainText(String(overrideText || "")).trim();
   if (custom) {
-    return `🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):\n- ${custom.replace(/^[-•*]\s*/, "")}`;
+    return `🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):\n- ${stripLeadingBulletOnly(custom)}`;
   }
 
+  if (sessionNumber === 10) {
+    return [
+      "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
+      "- Mục tiêu lộ trình buổi 10: Các con bắt đầu định hình ý tưởng, chọn chủ đề và lập kế hoạch cho Sản phẩm cuối khóa.",
+      "- Ba mẹ khích lệ các con suy nghĩ thêm ý tưởng và chuẩn bị nội dung cần thiết cho dự án cá nhân.",
+    ].join("\n");
+  }
   if (sessionNumber === 11) {
     return [
       "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
-      "- Lớp đang bắt đầu giai đoạn lên ý tưởng, xác định chủ đề và chuẩn bị tài nguyên cho Sản phẩm cuối khóa (đạt khoảng 20% tiến độ).",
-      "- Ba mẹ nhắc các con suy nghĩ thêm ý tưởng và chuẩn bị đầy đủ hình ảnh/nội dung cho dự án của mình.",
+      "- Mục tiêu lộ trình buổi 11: Các con hoàn thiện ý tưởng, phác thảo cấu trúc và chuẩn bị tài nguyên cho Sản phẩm cuối khóa.",
+      "- Ba mẹ nhắc các con chuẩn bị đầy đủ hình ảnh và nội dung để triển khai xây dựng dự án ở buổi tiếp theo.",
     ].join("\n");
   }
   if (sessionNumber === 12) {
     return [
       "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
-      "- Các con đang triển khai xây dựng giao diện và lập trình các chức năng cốt lõi Giai đoạn 1 của Sản phẩm cuối khóa (đạt khoảng 50% - 60% tiến độ).",
-      "- Về nhà các con tiếp tục hoàn thiện thêm các tính năng chính để chuẩn bị ghép nối và chạy thử ở buổi tiếp theo.",
+      "- Mục tiêu lộ trình buổi 12: Các con triển khai xây dựng giao diện và lập trình các chức năng cốt lõi (Giai đoạn 1) của Sản phẩm cuối khóa.",
+      "- Về nhà các con tiếp tục hoàn thiện các tính năng chính để chuẩn bị kiểm thử và mở rộng ở buổi tiếp theo.",
     ].join("\n");
   }
   if (sessionNumber === 13) {
     return [
       "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
-      "- Lớp đang hoàn thiện Giai đoạn 2 của Sản phẩm cuối khóa, kiểm thử lỗi sản phẩm và chuẩn bị slide/kịch bản thuyết trình (đạt khoảng 80% - 90% tiến độ).",
+      "- Mục tiêu lộ trình buổi 13: Các con hoàn thiện các chức năng còn lại (Giai đoạn 2), kiểm thử lỗi sản phẩm và chuẩn bị slide/kịch bản thuyết trình.",
       "- Ba mẹ khích lệ các con luyện tập trước phần trình bày ở nhà để thật tự tin trong buổi Bảo vệ dự án cuối khóa (Demo Day) tuần tới.",
     ].join("\n");
   }
   if (sessionNumber >= 14) {
     return [
       "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
-      "- Các con đã hoàn thành 100% Sản phẩm cuối khóa và tham gia thuyết trình bảo vệ dự án trong buổi tổng kết khóa học.",
+      "- Các con tham gia tổng kết và thuyết trình giới thiệu Sản phẩm cuối khóa trong buổi Demo Day.",
     ].join("\n");
   }
 
   return [
     "🚀 TIẾN ĐỘ SẢN PHẨM CUỐI KHÓA (SPCK):",
-    `- Các con đang tích cực thực hiện và hoàn thiện dần các hạng mục của Sản phẩm cuối khóa theo lộ trình buổi ${sessionNumber}.`,
+    `- Các con thực hiện các hạng mục của Sản phẩm cuối khóa theo lộ trình buổi ${sessionNumber}.`,
   ].join("\n");
 }
 
 /**
- * Xây dựng Đoạn 3: Lời nhắc gửi hình ảnh hoạt động lớp học & tài liệu/học liệu.
+ * Xây dựng Đoạn 3: Hình ảnh hoạt động & tài liệu/học liệu (không tự khẳng định "được gửi kèm ngay bên dưới" khi chưa có tệp đính kèm; nhúng đúng URL học liệu khóa học khi có).
  */
 export function buildPart3MediaAndMaterialsSection(
   isRobotics: boolean,
-  overrideText?: string
+  overrideText?: string,
+  options?: {
+    studyMaterialsUrl?: string;
+    studyMaterialsLabel?: string;
+  }
 ): string {
-  const custom = String(overrideText || "").trim();
+  const custom = sanitizeZaloPlainText(String(overrideText || "")).trim();
   if (custom) {
     return custom;
   }
 
-  if (isRobotics) {
-    return [
-      "📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:",
-      "- Hình ảnh mô hình lắp ráp, các hoạt động tích cực và khoảnh khắc giáo viên hỗ trợ các con trong giờ học được gửi kèm ngay bên dưới.",
-      "- Tài liệu / học liệu tóm tắt kiến thức buổi học được đính kèm để Quý Phụ huynh và các con tiện ôn tập tại nhà.",
-    ].join("\n");
-  }
+  const rawUrl = String(options?.studyMaterialsUrl || "").trim();
+  const validUrl = isValidHttpUrl(rawUrl) ? rawUrl : "";
+  const label =
+    sanitizeZaloPlainText(String(options?.studyMaterialsLabel || "")).trim() ||
+    "Tài liệu / học liệu khóa học";
 
-  return [
-    "📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:",
-    "- Giáo viên xin gửi kèm bên dưới một số hình ảnh hoạt động học tập tích cực, khoảnh khắc thầy trò cùng trao đổi và hỗ trợ các con thực hành trên lớp.",
-    "- Tài liệu / học liệu và nội dung trọng tâm của buổi học được gửi kèm để ba mẹ và các con tiện theo dõi, ôn tập tại nhà.",
-  ].join("\n");
+  const lines: string[] = ["📸 HÌNH ẢNH & TÀI LIỆU BUỔI HỌC:"];
+  if (validUrl) {
+    lines.push(`- ${label}: ${validUrl}`);
+  }
+  if (isRobotics) {
+    lines.push(
+      "- Giáo viên sẽ chia sẻ hình ảnh hoạt động lắp ráp, thực hành của các con tại nhóm lớp để Quý Phụ huynh tiện theo dõi."
+    );
+    if (!validUrl) {
+      lines.push(
+        "- Quý Phụ huynh và các con xem lại nội dung tóm tắt kiến thức buổi học để ôn tập tại nhà."
+      );
+    }
+  } else {
+    lines.push(
+      "- Giáo viên sẽ chia sẻ hình ảnh hoạt động học tập, thực hành của các con tại nhóm lớp để ba mẹ tiện theo dõi."
+    );
+    if (!validUrl) {
+      lines.push(
+        "- Ba mẹ và các con xem lại nội dung trọng tâm buổi học để thuận tiện ôn tập tại nhà."
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -394,7 +793,7 @@ function formatRoboticsHomeworkLines(rawHomework: string): string {
   }
   const existingLines = trimmed
     .split(/\r?\n/)
-    .map((l) => l.replace(/^(?:[-•*🔹+]\s*)+/, "").trim())
+    .map((l) => stripLeadingBulletOnly(l))
     .filter(Boolean);
   if (existingLines.length > 1) {
     return existingLines.join("\n");
@@ -409,11 +808,34 @@ function formatRoboticsHomeworkLines(rawHomework: string): string {
   return (sentences.length > 0 ? sentences : [singleLine]).join("\n");
 }
 
+function isExplicitReplacementHomework(cleanHomework: string): boolean {
+  if (!cleanHomework) return false;
+  return /^(?:chỉ(?:\s|$|[.,;:!?])|không\s+(?:giao|có)\s+(?:bài|btvn)|nghỉ\s+bài|miễn\s+bài|thay\s+bằng(?:\s|$))/iu.test(
+    cleanHomework.normalize("NFC")
+  );
+}
+
+function doesHomeworkTextStateExplicitDeadline(cleanHomework: string): boolean {
+  if (!cleanHomework) return false;
+  const hasDate = /\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/.test(cleanHomework);
+  if (
+    hasDate &&
+    /(?:hạn\s*nộp|nộp\s*(?:bài\s*)?(?:trước|muộn\s*nhất|chậm\s*nhất|vào|đến)|deadline|trước\s*(?:ngày\s*)?\d{1,2}\/\d{1,2}|hoàn\s*thành\s*trước)/i.test(
+      cleanHomework
+    )
+  ) {
+    return true;
+  }
+  if (/hạn\s*nộp\s*:/i.test(cleanHomework)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Xây dựng nội dung Thông báo Zalo Tổng kết Buổi học theo quy chuẩn 3 đoạn mới:
- * - Đoạn 1: Câu mở đầu chuẩn + (a) Điểm danh, chuyên cần + (b) Nội dung bài học + (c) Yêu cầu/dặn dò sau buổi học + (d) Thời gian & tiêu đề buổi học kế tiếp.
- * - Đoạn 2: (a) Cập nhật tình hình chung (tùy chọn) + (b) Tình trạng BTVN (khi có ảnh BTVN) + (c) Tiến độ SPCK (tự động ở buổi >= 11 hoặc khi bật).
- * - Đoạn 3: Gửi hình ảnh hoạt động & tài liệu/học liệu (tùy chọn).
+ * Xây dựng nội dung Thông báo Zalo Tổng kết Buổi học theo quy chuẩn 3 đoạn v3.9.42:
+ * - Trung thực 100% theo dữ liệu thực tế (không bịa lời khen, không đếm UNKNOWN thành hiện diện, không bịa % SPCK, không tạo Buổi 15, không dùng ngày sai lịch).
+ * - Loại bỏ Markdown emphasis (`*`/`**`) an toàn nhưng bảo toàn nguyên vẹn `*.sb3`, `*.py`, `a * b`, `x ** 2`, `__init__`, `getElementById` và URL.
  */
 export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams): string {
   const sessions = Array.isArray(params.sessions) ? params.sessions : [];
@@ -430,21 +852,51 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     typeof params.sessionNumber === "number" && params.sessionNumber > 0
       ? params.sessionNumber
       : sess?.sessionNumber || 1;
-  const sessionDate =
-    params.sessionDate || sess?.date || sess?.sessionDate || "chưa xác nhận ngày học";
-  const hasConfirmedDate =
-    Boolean(sessionDate) && sessionDate !== "chưa xác nhận ngày học";
+  const isFinalSession14 = sessionNum >= 14;
+
+  const rawSessionDateInput = (
+    params.sessionDate ||
+    sess?.date ||
+    sess?.sessionDate ||
+    ""
+  ).trim();
+  const parsedCurrentSessionDate = rawSessionDateInput
+    ? addDaysToDdMmYyyyDetailed(rawSessionDateInput, 0)
+    : null;
+  const sessionDate = parsedCurrentSessionDate
+    ? rawSessionDateInput
+    : rawSessionDateInput && rawSessionDateInput !== "chưa xác nhận ngày học"
+    ? ""
+    : "chưa xác nhận ngày học";
+  const hasConfirmedDate = Boolean(parsedCurrentSessionDate);
 
   const activeStudents = students.filter((s) => s.isActive !== false);
   const totalStudents = activeStudents.length;
-  const hasUnconfirmedAttendance =
-    totalStudents === 0 ||
-    activeStudents.some((s) => !s.attendanceStatus || s.attendanceStatus === "UNKNOWN");
+  const unknownStudentsCount = activeStudents.filter(
+    (s) => !s.attendanceStatus || s.attendanceStatus === "UNKNOWN"
+  ).length;
+  const hasUnconfirmedAttendance = totalStudents === 0 || unknownStudentsCount > 0;
   const presentStudents = activeStudents.filter(
     (s) => s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE"
   ).length;
   const absentStudents = activeStudents.filter((s) => s.attendanceStatus === "ABSENT");
-  const absentShortNames = absentStudents.map((s) => formatShortZaloName(s.fullName));
+
+  const disambiguatedRoster = disambiguateZaloNames(activeStudents.map((s) => s.fullName));
+  const displayNameByExactFull = new Map<string, string>();
+  for (const entry of disambiguatedRoster) {
+    const k = normalizeExactViNameKey(entry.fullName);
+    if (k) displayNameByExactFull.set(k, entry.displayName);
+  }
+  const absentDisplayNames = absentStudents
+    .map((s) => displayNameByExactFull.get(normalizeExactViNameKey(s.fullName)) || formatShortZaloName(s.fullName))
+    .filter(Boolean);
+
+  const hasTagOrNoteEvidence = activeStudents.some(
+    (s) =>
+      (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE") &&
+      ((Array.isArray(s.quickTags) && s.quickTags.some((t) => Boolean(String(t || "").trim()))) ||
+        Boolean(String(s.teacherNote || "").trim()))
+  );
 
   const nextSessionNum = sessionNum + 1;
   const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
@@ -452,14 +904,18 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const sortedSyllabus = [...syllabusList].sort(
     (a, b) => (b.courseCode?.length || 0) - (a.courseCode?.length || 0)
   );
-  const matchedCourse = sortedSyllabus.find((c) =>
-    upperCode.includes(String(c.courseCode || "").toUpperCase())
-  );
+  const matchedCourse =
+    sortedSyllabus.find((c) => doesClassCodeMatchCourseCodePure(upperCode, c.courseCode)) ||
+    sortedSyllabus.find((c) => upperCode.includes(String(c.courseCode || "").toUpperCase()));
   const currentSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === sessionNum);
   const nextSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === nextSessionNum);
 
   const effectiveTopic =
-    params.currentTopic || currentSyllabusSess?.topic || sess?.topic || `Buổi ${sessionNum}`;
+    params.currentTopic ||
+    (sess?.lmsTopic && sess.lmsTopic.trim()) ||
+    currentSyllabusSess?.topic ||
+    sess?.topic ||
+    `Buổi ${sessionNum}`;
   const effectiveKnowledge =
     currentKeyKnowledge.length > 0
       ? currentKeyKnowledge
@@ -468,10 +924,35 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       ? currentSyllabusSess!.keyKnowledge!
       : [effectiveTopic];
 
-  const rawNextDate = (nextSess?.date || nextSess?.sessionDate || "").trim();
-  const nextDateWithWeekday = rawNextDate
-    ? addDaysToDdMmYyyy(rawNextDate, 0) || `Ngày ${rawNextDate}`
-    : addDaysToDdMmYyyy(sessionDate, 7);
+  // Resolve next session date strictly (reject invalid dates like 31/02/2027; mark +7d inferred dates with (dự kiến))
+  const rawNextDateCandidate = (
+    nextSess?.scheduledDate ||
+    nextSess?.date ||
+    nextSess?.sessionDate ||
+    ""
+  ).trim();
+  const hasExplicitNextDateInput = Boolean(rawNextDateCandidate);
+  const validatedExplicitNextDate = hasExplicitNextDateInput
+    ? addDaysToDdMmYyyyDetailed(rawNextDateCandidate, 0)
+    : null;
+  const inferredNextDate =
+    !hasExplicitNextDateInput && hasConfirmedDate
+      ? addDaysToDdMmYyyyDetailed(sessionDate, 7)
+      : null;
+
+  const nextDateDisplayLabel = validatedExplicitNextDate
+    ? validatedExplicitNextDate.fullLabel
+    : inferredNextDate
+    ? `${inferredNextDate.fullLabel} (dự kiến)`
+    : "";
+
+  const derivedNextSlotFromSession =
+    nextSess?.startTime && nextSess?.endTime
+      ? `${String(nextSess.startTime).trim()} - ${String(nextSess.endTime).trim()}`
+      : "";
+  const effectiveNextTimeSlot = String(
+    params.nextSessionTimeSlot || derivedNextSlotFromSession || ""
+  ).trim();
 
   const rawHw =
     params.currentHomeworkBrief !== undefined
@@ -479,15 +960,19 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       : currentSyllabusSess?.homeworkBrief || "";
 
   const isRobotics = isRoboticsClassForZalo(upperCode);
-  const cpStageInfo = safeResolveCheckpointStageZalo(upperCode, sessionNum);
+  const cpStageInfo = (safeResolveCheckpointStageZalo as any)(
+    upperCode,
+    sessionNum,
+    matchedCourse?.checkpointSessions
+  );
 
   // Xây dựng các mục của Đoạn 2 (nếu có) và Đoạn 3 (nếu bật)
   const section2Blocks: string[] = [];
   const shouldIncludeCheckpointSummary =
     params.includeCheckpointSummary !== undefined
       ? Boolean(params.includeCheckpointSummary)
-      : cpStageInfo.isCheckpoint;
-  if (shouldIncludeCheckpointSummary && cpStageInfo.cpStage && safeBuildCheckpointZaloBlock) {
+      : Boolean(cpStageInfo?.isCheckpoint);
+  if (shouldIncludeCheckpointSummary && cpStageInfo?.cpStage && safeBuildCheckpointZaloBlock) {
     const customCp = String(params.checkpointSummaryOverride || "").trim();
     section2Blocks.push(
       customCp ||
@@ -507,7 +992,7 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const shouldIncludeSpck =
     params.includeSpckProgress !== undefined
       ? Boolean(params.includeSpckProgress)
-      : sessionNum >= 11;
+      : !isRobotics && sessionNum >= 10 && sessionNum <= 13;
   if (shouldIncludeSpck) {
     section2Blocks.push(
       buildSpckProgressSection(sessionNum, params.spckProgressOverride)
@@ -518,40 +1003,59 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     section2Blocks.push(activePart2);
   }
 
+  const effectiveStudyMaterialsUrl = String(
+    params.studyMaterialsUrl !== undefined
+      ? params.studyMaterialsUrl
+      : matchedCourse?.studyMaterialsUrl || ""
+  ).trim();
+  const effectiveStudyMaterialsLabel = String(
+    params.studyMaterialsLabel !== undefined
+      ? params.studyMaterialsLabel
+      : matchedCourse?.studyMaterialsLabel || ""
+  ).trim();
+
   const section3Block =
     params.includePart3MediaReminder === true
-      ? buildPart3MediaAndMaterialsSection(isRobotics, params.part3TextOverride)
+      ? buildPart3MediaAndMaterialsSection(isRobotics, params.part3TextOverride, {
+          studyMaterialsUrl: effectiveStudyMaterialsUrl,
+          studyMaterialsLabel: effectiveStudyMaterialsLabel,
+        })
       : "";
 
-  // Nhánh 1: Mẫu Thông báo Zalo chuyên biệt cho lớp Robotics (VT-ROB-..., PREB/PREA/PREI, ARMB/ARMA/ARMI, SEMIB/SEMIA/SEMII)
+  // =========================================================================
+  // Nhánh 1: Mẫu Thông báo Zalo chuyên biệt cho lớp Robotics / LEGO
+  // =========================================================================
   if (isRobotics) {
     const sessionNumPad2 = String(sessionNum).padStart(2, "0");
     const nextSessionNumPad2 = String(nextSessionNum).padStart(2, "0");
     const totalPad2 = totalStudents > 0 ? String(totalStudents).padStart(2, "0") : "..";
-    const effectivePresentCount = hasUnconfirmedAttendance
-      ? Math.max(0, totalStudents - absentStudents.length)
-      : presentStudents;
+    // STRICT T02 FIX: count ONLY PRESENT/LATE as present; NEVER count UNKNOWN as present!
+    const effectivePresentCount = presentStudents;
     const presentPad2 =
       totalStudents > 0 ? String(effectivePresentCount).padStart(2, "0") : "..";
-    const absentSuffix =
-      !hasUnconfirmedAttendance && absentShortNames.length > 0
-        ? ` (Vắng: ${absentShortNames.join(", ")})`
-        : "";
-    const roboticsAttendanceLine = params.attendanceCountOverride
-      ? `👥 ${params.attendanceCountOverride}`
-      : `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2} học viên${absentSuffix}`;
+
+    let roboticsAttendanceLine: string;
+    if (params.attendanceCountOverride) {
+      roboticsAttendanceLine = `👥 ${params.attendanceCountOverride}`;
+    } else if (totalStudents === 0) {
+      roboticsAttendanceLine = "👥 Sĩ số: chưa có dữ liệu học viên | ⏳ Điểm danh: chờ xác nhận";
+    } else if (hasUnconfirmedAttendance) {
+      const absentPart =
+        absentDisplayNames.length > 0 ? ` | Vắng: ${absentDisplayNames.join(", ")}` : "";
+      roboticsAttendanceLine = `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2}/${totalPad2} học viên (${unknownStudentsCount} bạn chờ xác nhận điểm danh)${absentPart}`;
+    } else {
+      const absentSuffix =
+        absentDisplayNames.length > 0 ? ` (Vắng: ${absentDisplayNames.join(", ")})` : "";
+      roboticsAttendanceLine = `👥 Sĩ số: ${totalPad2} học viên | ✅ Hiện diện: ${presentPad2} học viên${absentSuffix}`;
+    }
 
     const cleanTopicCasePreserved =
-      String(effectiveTopic || `Bài ${sessionNum}`)
-        .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "")
-        .trim() || `Bài học buổi ${sessionNum}`;
+      stripSessionPrefixFromTopic(String(effectiveTopic || `Bài ${sessionNum}`)) ||
+      `Bài học buổi ${sessionNum}`;
 
     const roboticsKnowledgeLines = effectiveKnowledge
       .map((item) => {
-        const cleanItem = String(item || "")
-          .trim()
-          .replace(/^(?:[-•*🔹+]\s*)+/, "")
-          .trim();
+        const cleanItem = stripLeadingBulletOnly(String(item || ""));
         return cleanItem ? `🔹 ${cleanItem}` : "";
       })
       .filter(Boolean)
@@ -563,96 +1067,130 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
       /vòng lặp/i.test(joinedKnowledge) &&
       /cảm biến/i.test(joinedKnowledge);
 
-    const roboticsGeneralFeedback =
-      params.generalFeedbackOverride ||
-      (hasConditionLoopSensor
-        ? `Trong buổi học số ${sessionNumPad2}, các con tham gia học tập nghiêm túc, tích cực trao đổi với giáo viên và thực hành các nhiệm vụ được giao. Qua bài học, các con được rèn luyện kỹ năng lắp ráp, tư duy logic và vận dụng câu lệnh điều kiện, vòng lặp cùng cảm biến vào lập trình mô hình.`
-        : `Trong buổi học số ${sessionNumPad2}, các con tham gia học tập nghiêm túc, tích cực trao đổi với giáo viên và thực hành các nhiệm vụ được giao. Qua bài học, các con được rèn luyện kỹ năng lắp ráp, tư duy logic và vận dụng kiến thức đã học vào chế tạo, lập trình mô hình.`);
+    let roboticsGeneralFeedback: string;
+    if (params.generalFeedbackOverride) {
+      roboticsGeneralFeedback = params.generalFeedbackOverride;
+    } else if (!hasTagOrNoteEvidence) {
+      roboticsGeneralFeedback = hasConditionLoopSensor
+        ? `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành câu lệnh điều kiện, vòng lặp cùng cảm biến trên mô hình.`
+        : `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành lập trình mô hình.`;
+    } else {
+      roboticsGeneralFeedback = hasConditionLoopSensor
+        ? `Trong buổi học số ${sessionNumPad2}, các con tích cực tham gia học tập và thực hành các nhiệm vụ được giao, rèn luyện kỹ năng lắp ráp, tư duy logic cùng câu lệnh điều kiện, vòng lặp và cảm biến.`
+        : `Trong buổi học số ${sessionNumPad2}, các con tích cực tham gia học tập và thực hành các nhiệm vụ được giao, rèn luyện kỹ năng lắp ráp, tư duy logic và lập trình mô hình.`;
+    }
 
-    const roboticsHomeworkBlock = formatRoboticsHomeworkLines(rawHw);
+    const roboticsPart1Lines: string[] = [
+      `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}`,
+      `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
+        hasConfirmedDate ? ` ngày ${sessionDate}` : ""
+      }.`,
+      roboticsAttendanceLine,
+      "📝 NỘI DUNG BUỔI HỌC",
+      `📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}`,
+      roboticsKnowledgeLines,
+      "🌟 TÌNH HÌNH HỌC TẬP",
+      roboticsGeneralFeedback,
+    ];
 
-    const cleanNextTopicCasePreserved =
-      String(
-        params.nextSessionTopicOverride ||
-          nextSyllabusSess?.topic ||
-          nextSess?.topic ||
-          `Nội dung buổi ${nextSessionNum}`
-      )
-        .replace(/^(?:BÀI|BUỔI)\s+\d+\s*[-:–.]*\s*/i, "")
-        .trim() || `Nội dung buổi ${nextSessionNum}`;
+    if (isFinalSession14) {
+      const explicitCustomHw14 =
+        params.currentHomeworkBrief !== undefined
+          ? String(params.currentHomeworkBrief || "").trim()
+          : "";
+      if (explicitCustomHw14) {
+        roboticsPart1Lines.push("🏡 DẶN DÒ SAU KHÓA HỌC");
+        roboticsPart1Lines.push(formatRoboticsHomeworkLines(explicitCustomHw14));
+      }
+      roboticsPart1Lines.push("🎓 TỔNG KẾT KHÓA HỌC");
+      roboticsPart1Lines.push(
+        "Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày dự án cuối khóa của các con."
+      );
+      roboticsPart1Lines.push(
+        "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành, tin tưởng và ủng hộ các con trong suốt khóa học!"
+      );
+    } else {
+      const roboticsHomeworkBlock = formatRoboticsHomeworkLines(rawHw);
+      const cleanNextTopicCasePreserved =
+        stripSessionPrefixFromTopic(
+          String(
+            params.nextSessionTopicOverride ||
+              (nextSess?.lmsTopic && nextSess.lmsTopic.trim()) ||
+              nextSyllabusSess?.topic ||
+              nextSess?.topic ||
+              `Nội dung buổi ${nextSessionNum}`
+          )
+        ) || `Nội dung buổi ${nextSessionNum}`;
 
-    const roboticsNextTimeLine =
-      params.nextSessionTimeOverride ||
-      (nextDateWithWeekday
-        ? nextDateWithWeekday
-        : "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)");
+      let roboticsNextTimeLine: string;
+      if (params.nextSessionTimeOverride) {
+        roboticsNextTimeLine = params.nextSessionTimeOverride;
+      } else if (params.isNextSessionCancelledOrPostponed) {
+        roboticsNextTimeLine =
+          "Buổi học kế tiếp đang được điều chỉnh/tạm hoãn (giáo viên sẽ thông báo lịch học bù cụ thể sau).";
+      } else if (nextDateDisplayLabel) {
+        roboticsNextTimeLine = effectiveNextTimeSlot
+          ? `${effectiveNextTimeSlot} | ${nextDateDisplayLabel}`
+          : nextDateDisplayLabel;
+      } else if (effectiveNextTimeSlot) {
+        roboticsNextTimeLine = `${effectiveNextTimeSlot} (chưa xác nhận ngày cụ thể)`;
+      } else {
+        roboticsNextTimeLine = "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
+      }
 
-    const roboticsPart1 = `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}
-@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
-      hasConfirmedDate ? ` ngày ${sessionDate}` : ""
-    }.
-${roboticsAttendanceLine}
-📝 NỘI DUNG BUỔI HỌC
-📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}
-${roboticsKnowledgeLines}
-🌟 TÌNH HÌNH HỌC TẬP
-${roboticsGeneralFeedback}
-🏡 BÀI TẬP VỀ NHÀ
-${roboticsHomeworkBlock}
-🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}
-⏰ ${roboticsNextTimeLine}
-📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}
-💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!`;
+      roboticsPart1Lines.push("🏡 BÀI TẬP VỀ NHÀ");
+      roboticsPart1Lines.push(roboticsHomeworkBlock);
+      roboticsPart1Lines.push(`🗓 BUỔI HỌC TIẾP THEO – BUỔI ${nextSessionNumPad2}`);
+      roboticsPart1Lines.push(`⏰ ${roboticsNextTimeLine}`);
+      roboticsPart1Lines.push(
+        `📚 Nội dung: Bài ${nextSessionNum} – ${cleanNextTopicCasePreserved}`
+      );
+      roboticsPart1Lines.push(
+        "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành và hỗ trợ các con trong quá trình học tập!"
+      );
+    }
 
-    return compactZaloBlankLines(
-      [roboticsPart1, ...section2Blocks, section3Block]
-        .filter(Boolean)
-        .join("\n")
-    );
+    const rawCombined = [roboticsPart1Lines.join("\n"), ...section2Blocks, section3Block]
+      .filter(Boolean)
+      .join("\n");
+    return compactZaloBlankLines(sanitizeZaloPlainText(rawCombined));
   }
 
-  // Nhánh 2: Mẫu Thông báo Zalo chuẩn mới cho lớp Lập trình (Coding)
-  // Thứ tự Đoạn 1: Câu mở đầu chuẩn -> (a) Điểm danh -> (b) Nội dung bài học & Lưu ý -> (c) Yêu cầu/Dặn dò BTVN -> (d) Thời gian & Tiêu đề buổi học kế tiếp
-  const attendanceStr = params.attendanceCountOverride
-    ? params.attendanceCountOverride
-    : hasUnconfirmedAttendance
-    ? `${totalStudents > 0 ? totalStudents : "..."} (chưa xác nhận đầy đủ điểm danh) ổn định đầu giờ tốt.`
-    : presentStudents === totalStudents
-    ? `${totalStudents}/${totalStudents} (đi học đầy đủ) ổn định đầu giờ tốt.`
-    : `${presentStudents}/${totalStudents} (vắng bạn ${
-        absentShortNames.length > 0
-          ? absentShortNames.join(", ")
-          : `${totalStudents - presentStudents} bạn`
-      }) ổn định đầu giờ tốt.`;
+  // =========================================================================
+  // Nhánh 2: Mẫu Thông báo Zalo chuẩn cho lớp Lập trình (Coding)
+  // =========================================================================
+  let attendanceStr: string;
+  if (params.attendanceCountOverride) {
+    attendanceStr = params.attendanceCountOverride;
+  } else if (totalStudents === 0) {
+    attendanceStr = "chưa có dữ liệu điểm danh.";
+  } else if (hasUnconfirmedAttendance) {
+    const absentPart =
+      absentDisplayNames.length > 0 ? `, vắng bạn ${absentDisplayNames.join(", ")}` : "";
+    attendanceStr = `${presentStudents}/${totalStudents} (còn ${unknownStudentsCount} bạn chờ xác nhận điểm danh${absentPart}).`;
+  } else if (presentStudents === totalStudents) {
+    attendanceStr = `${totalStudents}/${totalStudents} (đi học đầy đủ) ổn định đầu giờ tốt.`;
+  } else {
+    attendanceStr = `${presentStudents}/${totalStudents} (vắng bạn ${
+      absentDisplayNames.length > 0
+        ? absentDisplayNames.join(", ")
+        : `${totalStudents - presentStudents} bạn`
+    }) ổn định đầu giờ tốt.`;
+  }
 
-  const generalFeedbackLine =
-    params.generalFeedbackOverride ||
-    "Các con nhớ bài tốt, tự giác trong quá trình học và năng nổ phát biểu, xây dựng bài trong buổi học.";
-
-  const nextTopic = (
-    params.nextSessionTopicOverride ||
-    nextSyllabusSess?.topic ||
-    nextSess?.topic ||
-    `NỘI DUNG BUỔI ${nextSessionNum}`
-  )
-    .replace(/^(?:BÀI|BUỔI)\s+\d+\s*:\s*/i, "")
-    .trim()
-    .toUpperCase();
-
-  const nextTimeLine =
-    params.nextSessionTimeOverride ||
-    (nextDateWithWeekday
-      ? nextDateWithWeekday
-      : "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)");
-  const deadlineLine =
-    params.homeworkDeadlineOverride ||
-    (nextDateWithWeekday ? nextDateWithWeekday : "Trước buổi học kế tiếp");
+  let generalFeedbackLine: string;
+  if (params.generalFeedbackOverride) {
+    generalFeedbackLine = params.generalFeedbackOverride;
+  } else if (!hasTagOrNoteEvidence) {
+    generalFeedbackLine = "Lớp đã hoàn thành nội dung buổi học theo kế hoạch.";
+  } else {
+    generalFeedbackLine =
+      "Các con tham gia học tập tích cực và hoàn thành các nội dung thực hành theo kế hoạch buổi học.";
+  }
 
   const keyKnowledgeText = effectiveKnowledge
-    .map((item) => {
-      const t = String(item || "").trim();
-      return /^[-•*]/.test(t) ? t.replace(/^[•*]\s*/, "- ") : `- ${t}`;
-    })
+    .map((item) => normalizeZaloDashBullet(String(item || "")))
+    .filter(Boolean)
     .join("\n");
 
   const rawKeyNotes =
@@ -660,51 +1198,123 @@ ${roboticsHomeworkBlock}
       ? params.keyNotesOverride
       : buildCourseKeyNotes(upperCode, currentKeyKnowledge);
   const keyNotesText = rawKeyNotes
-    .map((line) => {
-      const trimmed = String(line || "").trim();
-      return /^[-•*]/.test(trimmed) ? trimmed.replace(/^[•*]\s*/, "- ") : `- ${trimmed}`;
-    })
+    .map((line) => normalizeZaloDashBullet(String(line || "")))
+    .filter(Boolean)
     .join("\n");
 
-  const defaultDeniseLines = [
-    "+ 10 câu hỏi trắc nghiệm.",
-    "+ 2 bài thực hành (làm theo yêu cầu đề bài).",
+  const cleanTopicHeading =
+    uppercaseTopicPreservingTechnicalTokens(String(effectiveTopic || `Buổi ${sessionNum}`)) ||
+    `BUỔI ${sessionNum}`;
+
+  const codingPart1Lines: string[] = [
+    `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNum}${
+      hasConfirmedDate ? ` ngày ${sessionDate}` : ""
+    }`,
+    `Mã lớp: ${upperCode}`,
+    `- Lớp sĩ số ${attendanceStr}`,
+    `- ${stripLeadingBulletOnly(generalFeedbackLine)}`,
+    "📘 NỘI DUNG BUỔI HỌC:",
+    `BÀI ${sessionNum}: ${cleanTopicHeading}`,
+    keyKnowledgeText,
+    "📍 NHỮNG ĐIỂM CẦN LƯU Ý:",
+    keyNotesText,
   ];
-  const customHwTrimmed = String(rawHw || "")
-    .trim()
-    .replace(/^[+-]\s*/, "");
-  const homeworkDetails = customHwTrimmed
-    ? [...defaultDeniseLines, `+ ${customHwTrimmed}`].join("\n")
-    : defaultDeniseLines.join("\n");
 
-  const cleanTopicUpper = String(effectiveTopic || `Buổi ${sessionNum}`)
-    .replace(/^(?:BÀI|BUỔI)\s+\d+\s*:\s*/i, "")
-    .trim()
-    .toUpperCase();
+  if (isFinalSession14) {
+    const explicitCustomHw14 =
+      params.currentHomeworkBrief !== undefined
+        ? String(params.currentHomeworkBrief || "").trim()
+        : "";
+    if (explicitCustomHw14) {
+      const hw14Lines = explicitCustomHw14
+        .split(/\r?\n/)
+        .map((l) => stripLeadingBulletOnly(l))
+        .filter(Boolean)
+        .map((l) => `+ ${l}`);
+      if (hw14Lines.length > 0) {
+        codingPart1Lines.push("📝 DẶN DÒ SAU KHÓA HỌC:");
+        codingPart1Lines.push(hw14Lines.join("\n"));
+      }
+    }
+    codingPart1Lines.push("🎓 TỔNG KẾT KHÓA HỌC:");
+    codingPart1Lines.push(
+      "- Buổi học số 14 khép lại hành trình khóa học với phần tổng kết và trình bày Sản phẩm cuối khóa của các con."
+    );
+    codingPart1Lines.push(
+      "💖 Giáo viên chân thành cảm ơn Quý Phụ huynh đã luôn đồng hành, tin tưởng và ủng hộ các con trong suốt khóa học!"
+    );
+  } else {
+    const defaultDeniseLines = [
+      "+ 10 câu hỏi trắc nghiệm.",
+      "+ 2 bài thực hành (làm theo yêu cầu đề bài).",
+    ];
+    const customHwLines = String(rawHw || "")
+      .split(/\r?\n/)
+      .map((l) => stripLeadingBulletOnly(l))
+      .filter(Boolean);
+    const customHwJoined = customHwLines.join("\n");
+    const shouldReplaceDenise =
+      params.replaceDefaultHomework === true ||
+      isExplicitReplacementHomework(customHwJoined);
 
-  const part1 = `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNum}${
-    hasConfirmedDate ? ` ngày ${sessionDate}` : sessionDate ? ` – ${sessionDate}` : ""
+    codingPart1Lines.push("📝 NHIỆM VỤ KHI VỀ NHÀ:");
+    if (shouldReplaceDenise && customHwLines.length > 0) {
+      codingPart1Lines.push(customHwLines.map((l) => `+ ${l}`).join("\n"));
+    } else if (shouldReplaceDenise && customHwLines.length === 0) {
+      codingPart1Lines.push("+ Không giao thêm bài tập về nhà mới.");
+    } else {
+      codingPart1Lines.push("Làm bài tập về nhà trên Denise bao gồm:");
+      const combinedHwLines =
+        customHwLines.length > 0
+          ? [...defaultDeniseLines, ...customHwLines.map((l) => `+ ${l}`)]
+          : defaultDeniseLines;
+      codingPart1Lines.push(combinedHwLines.join("\n"));
+    }
+
+    const customHasExplicitDeadline = doesHomeworkTextStateExplicitDeadline(customHwJoined);
+    if (params.homeworkDeadlineOverride) {
+      codingPart1Lines.push(`⏰ Hạn nộp: ${params.homeworkDeadlineOverride}`);
+    } else if (!customHasExplicitDeadline) {
+      const deadlineLine = params.isNextSessionCancelledOrPostponed
+        ? "Trước buổi học kế tiếp (theo lịch học bù sẽ thông báo sau)"
+        : nextDateDisplayLabel || "Trước buổi học kế tiếp";
+      codingPart1Lines.push(`⏰ Hạn nộp: ${deadlineLine}`);
+    }
+
+    const nextTopicHeading =
+      uppercaseTopicPreservingTechnicalTokens(
+        String(
+          params.nextSessionTopicOverride ||
+            (nextSess?.lmsTopic && nextSess.lmsTopic.trim()) ||
+            nextSyllabusSess?.topic ||
+            nextSess?.topic ||
+            `NỘI DUNG BUỔI ${nextSessionNum}`
+        )
+      ) || `NỘI DUNG BUỔI ${nextSessionNum}`;
+
+    let nextTimeLine: string;
+    if (params.nextSessionTimeOverride) {
+      nextTimeLine = params.nextSessionTimeOverride;
+    } else if (params.isNextSessionCancelledOrPostponed) {
+      nextTimeLine =
+        "Buổi học kế tiếp đang được điều chỉnh/tạm hoãn (giáo viên sẽ thông báo lịch học bù cụ thể sau).";
+    } else if (nextDateDisplayLabel) {
+      nextTimeLine = effectiveNextTimeSlot
+        ? `${effectiveNextTimeSlot}, ${nextDateDisplayLabel}`
+        : nextDateDisplayLabel;
+    } else if (effectiveNextTimeSlot) {
+      nextTimeLine = `${effectiveNextTimeSlot} (chưa xác nhận ngày cụ thể)`;
+    } else {
+      nextTimeLine = "Theo lịch học cố định của lớp (chưa xác nhận ngày cụ thể)";
+    }
+
+    codingPart1Lines.push("📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:");
+    codingPart1Lines.push(`Thời gian: ${nextTimeLine}`);
+    codingPart1Lines.push(`Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopicHeading}`);
   }
-Mã lớp: ${upperCode}
-- Lớp sĩ số ${attendanceStr}
-- ${generalFeedbackLine.replace(/^[-•*]\s*/, "")}
-📘 NỘI DUNG BUỔI HỌC:
-BÀI ${sessionNum}: ${cleanTopicUpper}
-${keyKnowledgeText}
-📍 NHỮNG ĐIỂM CẦN LƯU Ý:
-${keyNotesText}
-📝 NHIỆM VỤ KHI VỀ NHÀ:
-Làm bài tập về nhà trên Denise bao gồm:
-${homeworkDetails}
-⏰ Hạn nộp: ${deadlineLine}
-📌 NỘI DUNG BUỔI HỌC KẾ TIẾP:
-Thời gian: ${nextTimeLine}
-Nội dung bài học: BUỔI ${nextSessionNum}: ${nextTopic}`;
 
-  return compactZaloBlankLines(
-    [part1, ...section2Blocks, section3Block]
-      .filter(Boolean)
-      .join("\n")
-  );
+  const rawCombined = [codingPart1Lines.join("\n"), ...section2Blocks, section3Block]
+    .filter(Boolean)
+    .join("\n");
+  return compactZaloBlankLines(sanitizeZaloPlainText(rawCombined));
 }
-

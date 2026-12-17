@@ -20,6 +20,7 @@ import {
 } from "@/lib/spck/spck-quick-tags";
 import {
   collectConflictingFolderOwnerLabels,
+  computeSpckQcSoftWarnings,
   formatSpckDuplicateFolderWarningText,
 } from "@/lib/spck/spck-ui-helpers";
 import {
@@ -228,6 +229,44 @@ export function StudentRow({
     }
     return dupes;
   }, [students]);
+
+  const visibleQcSoftWarnings = useMemo(() => {
+    if (
+      isSpckExemptClass ||
+      isAbsentStudent ||
+      activeSlot.state === "ABSENT_EXEMPT"
+    ) {
+      return [];
+    }
+    return computeSpckQcSoftWarnings(
+      {
+        folderPath: row.folderPath,
+        teacherComment: row.teacherComment,
+        attachments: row.attachments,
+        screenshots: row.screenshots,
+        relatedLinksText: row.relatedLinksText,
+        youtubeUrlsText: row.youtubeUrlsText,
+        thumbnailPath: row.thumbnailPath,
+      },
+      {
+        selectedSessionNumber,
+        classId: selectedClassId,
+      }
+    ).warnings;
+  }, [
+    isSpckExemptClass,
+    isAbsentStudent,
+    activeSlot.state,
+    row.folderPath,
+    row.teacherComment,
+    row.attachments,
+    row.screenshots,
+    row.relatedLinksText,
+    row.youtubeUrlsText,
+    row.thumbnailPath,
+    selectedSessionNumber,
+    selectedClassId,
+  ]);
 
   const thumbInsp = row.thumbnailInspection;
   const [thumbLoadFailed, setThumbLoadFailed] = useState(false);
@@ -727,6 +766,31 @@ export function StudentRow({
               >
                 🔄 Tài nguyên mới
               </span>
+            )}
+
+            {visibleQcSoftWarnings.length > 0 && (
+              <button
+                type="button"
+                data-testid={`spck-qc-soft-warning-pill-${row.assignedStudentId || idx}`}
+                onClick={() => {
+                  if (selectedSessionNumber === 14) {
+                    setRowActiveTab(row.assignedStudentId, "spck");
+                  }
+                  if (!isExpanded) {
+                    toggleExpandRow(rowKey, legacyExpandedKey);
+                  }
+                }}
+                title={visibleQcSoftWarnings
+                  .map((w) => `• ${w.message}`)
+                  .join("\n")}
+                className="spck-pill-warning px-2 py-0.5 rounded font-semibold text-[10px] inline-flex items-center gap-1 cursor-pointer max-w-full"
+              >
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                <span className="truncate">
+                  Gợi ý QC ({visibleQcSoftWarnings.length}):{" "}
+                  {visibleQcSoftWarnings[0].message}
+                </span>
+              </button>
             )}
           </div>
 
@@ -1685,6 +1749,24 @@ export function StudentRow({
                   placeholder={getStageMeta(selectedSessionNumber).commentHint}
                   className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed disabled:opacity-50"
                 />
+                {visibleQcSoftWarnings.length > 0 && (
+                  <div
+                    data-testid={`spck-qc-soft-warning-list-${row.assignedStudentId || idx}`}
+                    className="mt-2 spck-pill-warning p-2.5 rounded-lg text-xs space-y-1"
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Gợi ý kiểm tra nhanh QC (không chặn nộp):</span>
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                      {visibleQcSoftWarnings.map((w) => (
+                        <li key={w.code} data-qc-kind={w.kind}>
+                          {w.message}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
             </div>
           </div>

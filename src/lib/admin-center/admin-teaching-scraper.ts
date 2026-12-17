@@ -94,12 +94,27 @@ export interface AdminTeachingCampusSnapshot {
 
 export { decodeHtmlEntitiesSinglePass };
 
+function decodeTeachingHtmlEntitiesSinglePass(raw: string): string {
+  return String(raw || "").replace(
+    /&(?:nbsp|amp|lt|gt|quot|apos|ndash|mdash|minus|#\d+|#x[0-9a-f]+);/gi,
+    (entity) => {
+      const lower = entity.toLowerCase();
+      if (lower === "&ndash;") return "–";
+      if (lower === "&mdash;") return "—";
+      if (lower === "&minus;") return "−";
+      return decodeHtmlEntitiesSinglePass(entity);
+    }
+  );
+}
+
 function decodeHtmlEntities(raw: string): string {
-  return decodeHtmlEntitiesSinglePass(raw).replace(/\s+/g, " ").trim();
+  return decodeTeachingHtmlEntitiesSinglePass(raw).replace(/\s+/g, " ").trim();
 }
 
 function stripHtmlTags(raw: string): string {
-  return decodeHtmlEntities(String(raw || "").replace(/<[^>]+>/g, " "));
+  return decodeHtmlEntities(
+    String(raw || "").replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, " ")
+  );
 }
 
 function parseAttributesRaw(tagOpen: string): Record<string, string> {
@@ -109,7 +124,7 @@ function parseAttributesRaw(tagOpen: string): Record<string, string> {
   while ((m = attrRegex.exec(tagOpen)) !== null) {
     const key = m[1].toLowerCase();
     const val = m[2] ?? m[3] ?? m[4] ?? "";
-    attrs[key] = decodeHtmlEntitiesSinglePass(val);
+    attrs[key] = decodeTeachingHtmlEntitiesSinglePass(val);
   }
   return attrs;
 }
@@ -124,10 +139,13 @@ function parseAttributes(tagOpen: string): Record<string, string> {
 }
 
 export function cleanTeacherPlaceholder(raw: string): string {
-  const clean = String(raw || "").replace(/\s+/g, " ").trim();
+  const clean = String(raw || "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!clean) return "";
   if (
-    /^(?:không\s*có|không|none|n\/a|chưa\s*có|chưa\s*phân\s*công|[-—–]+)$/i.test(
+    /^(?:không\s*có|không|none|null|n\/a|n\.a\.?|chưa\s*có|chưa\s*phân\s*công|[-—–―−]+(?:\s*[-—–―−]+)*)$/i.test(
       clean
     )
   ) {
@@ -153,6 +171,159 @@ function normalizeSpecialEvent(raw: string): string {
   return clean;
 }
 
+function findHtmlTagEnd(src: string, tagStart: number, limit: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = tagStart + 1; i < limit; i++) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function extractBalancedElementRange(
+  src: string,
+  tagName: string,
+  startIndex: number,
+  hardEndLimit: number
+): { outerEnd: number; innerStart: number; innerEnd: number } | null {
+  const limit = Math.min(src.length, hardEndLimit);
+  const firstTagEnd = findHtmlTagEnd(src, startIndex, limit);
+  if (firstTagEnd < 0) return null;
+  if (src[firstTagEnd - 1] === "/") {
+    return {
+      outerEnd: firstTagEnd + 1,
+      innerStart: firstTagEnd + 1,
+      innerEnd: firstTagEnd + 1,
+    };
+  }
+  const tagRe = new RegExp(`<\\/?${tagName}(?=\\s|>|\\/)`, "gi");
+  tagRe.lastIndex = firstTagEnd + 1;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(src)) !== null) {
+    if (m.index >= limit) break;
+    const tagEnd = findHtmlTagEnd(src, m.index, limit);
+    if (tagEnd < 0) break;
+    const isClose = m[0].startsWith("</");
+    const isSelfClosing = !isClose && src[tagEnd - 1] === "/";
+    if (!isClose && !isSelfClosing) {
+      depth++;
+    } else if (isClose) {
+      depth--;
+      if (depth <= 0) {
+        return {
+          outerEnd: tagEnd + 1,
+          innerStart: firstTagEnd + 1,
+          innerEnd: m.index,
+        };
+      }
+    }
+    tagRe.lastIndex = tagEnd + 1;
+  }
+  return null;
+}
+
+function extractBalancedDivChunk(
+  src: string,
+  startIndex: number,
+  hardEndLimit: number
+): string {
+  const range = extractBalancedElementRange(src, "div", startIndex, hardEndLimit);
+  if (range) {
+    return src.slice(startIndex, range.outerEnd);
+  }
+  return src.slice(startIndex, Math.min(src.length, hardEndLimit));
+}
+
+function trimTrailingScheduleFieldNoise(raw: string): string {
+  return String(raw || "")
+    .replace(
+      /\s*(?:Giờ\s*học\s*:|Sĩ\s*số|GV\s*chính|GV\s*:|🕒|[|\n])[\s\S]*$/i,
+      ""
+    )
+    .trim();
+}
+
+function extractStructuredScheduleField(
+  cardHtml: string,
+  labelOnlyRe: RegExp,
+  inlineLabelValueRe: RegExp
+): { found: boolean; value: string } {
+  // Pass 1: Paired label + value sibling tags (e.g. D+ 1.2 <span class="detail-label">Trợ giảng:</span><span class="detail-value">...</span>)
+  const labelOpenRe = /<(span|strong|b|label|dt)\b/gi;
+  let lm: RegExpExecArray | null;
+  while ((lm = labelOpenRe.exec(cardHtml)) !== null) {
+    const labelTag = lm[1].toLowerCase();
+    const labelRange = extractBalancedElementRange(
+      cardHtml,
+      labelTag,
+      lm.index,
+      cardHtml.length
+    );
+    if (!labelRange) continue;
+    const labelText = stripHtmlTags(
+      cardHtml.slice(labelRange.innerStart, labelRange.innerEnd)
+    );
+    if (!labelOnlyRe.test(labelText)) continue;
+
+    const afterLabel = cardHtml.slice(labelRange.outerEnd);
+    const valOpenMatch = afterLabel.match(
+      /^\s*(?:[:\-]\s*)?<(span|div|dd|p|strong|b|small|em|a)\b/i
+    );
+    if (valOpenMatch) {
+      const valTag = valOpenMatch[1].toLowerCase();
+      const valStart =
+        labelRange.outerEnd + valOpenMatch[0].lastIndexOf("<");
+      const valRange = extractBalancedElementRange(
+        cardHtml,
+        valTag,
+        valStart,
+        cardHtml.length
+      );
+      if (valRange) {
+        const valText = trimTrailingScheduleFieldNoise(
+          stripHtmlTags(cardHtml.slice(valRange.innerStart, valRange.innerEnd))
+        );
+        return { found: true, value: valText };
+      }
+    }
+  }
+
+  // Pass 2: Legacy leaf block elements (e.g. <div>Trợ giảng: TA Một</div> or <div class="detail-item">...</div>)
+  const leafBlockRe = /<(div|p|li)\b[^>]*>((?:(?!<\/?\1\b)[\s\S])*?)<\/\1>/gi;
+  let bm: RegExpExecArray | null;
+  while ((bm = leafBlockRe.exec(cardHtml)) !== null) {
+    const blockText = stripHtmlTags(bm[2]);
+    const inlineMatch = blockText.match(inlineLabelValueRe);
+    if (inlineMatch) {
+      return {
+        found: true,
+        value: trimTrailingScheduleFieldNoise(inlineMatch[1] || ""),
+      };
+    }
+  }
+
+  return { found: false, value: "" };
+}
+
+function normalizeScheduleTimeSlot(raw: string): string {
+  const clean = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const withSeconds = clean.match(
+    /^(\d{1,2}[:h]\d{2}):\d{2}\s*[-–—−]\s*(\d{1,2}[:h]\d{2}):\d{2}$/i
+  );
+  if (withSeconds) {
+    return `${withSeconds[1]} - ${withSeconds[2]}`;
+  }
+  return clean;
+}
+
 /**
  * Parses `index.php` weekly schedule cards (`div.regular-class`).
  */
@@ -160,10 +331,11 @@ export function parseTeachingWeeklyScheduleHtml(
   html: string
 ): TeachingScheduleClassEntry[] {
   const out: TeachingScheduleClassEntry[] = [];
-  const src = String(html || "");
-  if (!src) return out;
+  const src = stripScriptAndStyleBlocks(html).replace(/<!--[\s\S]*?-->/g, " ");
+  if (!src.trim()) return out;
 
-  const openDivRegex = /<div\b[^>]*class\s*=\s*["'][^"']*\bregular-class\b[^"']*["'][^>]*>/gi;
+  const openDivRegex =
+    /<div\b[^>]*class\s*=\s*["'][^"']*\bregular-class\b[^"']*["'][^>]*>/gi;
   const matches: Array<{ index: number; tag: string }> = [];
   let m: RegExpExecArray | null;
   while ((m = openDivRegex.exec(src)) !== null) {
@@ -172,8 +344,11 @@ export function parseTeachingWeeklyScheduleHtml(
 
   for (let i = 0; i < matches.length; i++) {
     const start = matches[i].index;
-    const end = i + 1 < matches.length ? matches[i + 1].index : Math.min(src.length, start + 3500);
-    const chunk = src.slice(start, end);
+    const hardEndLimit =
+      i + 1 < matches.length
+        ? matches[i + 1].index
+        : Math.min(src.length, start + 6000);
+    const chunk = extractBalancedDivChunk(src, start, hardEndLimit);
     const attrs = parseAttributes(matches[i].tag);
     const plain = stripHtmlTags(chunk);
 
@@ -189,31 +364,48 @@ export function parseTeachingWeeklyScheduleHtml(
       (plain.match(/Buổi\s*[:#]?\s*(\d{1,2})/i)?.[1] ?? "0");
     const sessionNumber = Number.parseInt(String(rawSession), 10) || 0;
 
-    const instructor = (
-      attrs["data-instructor"] ||
-      attrs["data-teacher"] ||
-      plain.match(/GV\s*[:\-]\s*([^|\n,]+)/i)?.[1] ||
-      ""
-    ).trim();
+    const attrInstructor = cleanTeacherPlaceholder(
+      attrs["data-instructor"] || attrs["data-teacher"] || ""
+    );
+    const structuredInstructor = attrInstructor
+      ? { found: true, value: attrInstructor }
+      : extractStructuredScheduleField(
+          chunk,
+          /^(?:[^\p{L}\p{N}]*)?(?:GV\s*chính|Giảng\s*viên\s*chính|Giảng\s*viên|GV)\s*[:\-]?$/iu,
+          /^(?:[^\p{L}\p{N}]*)?(?:GV\s*chính|Giảng\s*viên\s*chính|Giảng\s*viên|GV)\s*[:\-]\s*([\s\S]*)$/iu
+        );
+    const rawInstructor = structuredInstructor.found
+      ? structuredInstructor.value
+      : plain.match(
+          /\b(?:GV\s*chính|GV)\s*[:\-]\s*([^|\n,]*?)(?=\s*(?:Trợ\s*giảng\s*[:\-]|TA\s*[:\-]|Giờ\s*học\s*:|Sĩ\s*số|🕒|[|\n,]|$))/i
+        )?.[1] || "";
+    const instructor = cleanTeacherPlaceholder(rawInstructor);
 
-    const divTaRaw = chunk.match(
-      /<div\b[^>]*>\s*(?:Trợ\s*giảng|TA)\s*[:\-]\s*([^<]+)<\/div>/i
-    )?.[1];
-    const rawTa =
-      attrs["data-ta"] ||
-      attrs["data-assistant"] ||
-      (divTaRaw ? decodeHtmlEntitiesSinglePass(divTaRaw) : "") ||
-      plain.match(
-        /\b(?:Trợ\s*giảng|TA)\s*[:\-]\s*([^|\n,]+?)(?=\s*(?:Sĩ\s*số|GV\s*chính|GV\s*:|🕒|$))/i
-      )?.[1] ||
-      "";
+    const attrTaClean = cleanTeacherPlaceholder(
+      attrs["data-ta"] || attrs["data-assistant"] || attrs["data-ast-instructor"] || ""
+    );
+    const structuredTa = attrTaClean
+      ? { found: true, value: attrTaClean }
+      : extractStructuredScheduleField(
+          chunk,
+          /^(?:[^\p{L}\p{N}]*)?(?:Trợ\s*giảng|TA)\s*[:\-]?$/iu,
+          /^(?:[^\p{L}\p{N}]*)?(?:Trợ\s*giảng|TA)\s*[:\-]\s*([\s\S]*)$/iu
+        );
+    const rawTa = structuredTa.found
+      ? structuredTa.value
+      : plain.match(
+          /\b(?:Trợ\s*giảng|TA)\s*[:\-]\s*([^|\n,]*?)(?=\s*(?:Giờ\s*học\s*:|Sĩ\s*số|GV\s*chính|GV\s*:|🕒|[|\n,]|$))/i
+        )?.[1] || "";
     const assistantTeacher = cleanTeacherPlaceholder(rawTa);
 
     const timeMatch = plain.match(
-      /\b(\d{1,2}[:h]\d{2})(?::\d{2})?\s*[-–]\s*(\d{1,2}[:h]\d{2})(?::\d{2})?\b/i
+      /\b(\d{1,2}[:h]\d{2})(?::\d{2})?\s*[-–—−]\s*(\d{1,2}[:h]\d{2})(?::\d{2})?\b/i
     );
     const parsedTime = timeMatch ? `${timeMatch[1]} - ${timeMatch[2]}` : "";
-    const timeSlot = (attrs["data-time"] || attrs["data-time-slot"] || parsedTime).trim();
+    const attrTime = normalizeScheduleTimeSlot(
+      attrs["data-time"] || attrs["data-time-slot"] || ""
+    );
+    const timeSlot = (attrTime || parsedTime).trim();
 
     out.push({
       classCode,

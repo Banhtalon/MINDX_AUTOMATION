@@ -12,11 +12,13 @@ import {
   calculateSha256 as _calculateSha256,
   computeSession14EvalHash as _computeSession14EvalHash,
   extractCheckpointCoreSnapshotHash as _extractCheckpointCoreSnapshotHash,
+  verifyCheckpointSnapshotHash as _verifyCheckpointSnapshotHash,
   session14EvalRepo as _session14EvalRepo,
   type ClassSessionRecord,
   type StudentRecord,
 } from "../db/sqlite";
 import {
+  doesClassCodeMatchCourseCode as _doesClassCodeMatchCourseCode,
   getCoursesSyllabus,
   getRunningClasses,
   saveRunningClasses,
@@ -46,6 +48,7 @@ import { toVietnameseUpperSlug as _toVietnameseUpperSlug } from "../utils/vietna
 import { isSaveCommentsSessionRunning } from "../queue/task-queue";
 import {
   COMPETENCY_KEYS,
+  buildUniformCompetencySourceByKey,
   extractLmsCheckpointFromCommentByAreas,
   formatCheckpointScoreHeaderLine,
   getCompetencyKeysForClassPure,
@@ -110,6 +113,21 @@ const safeExtractCpCoreHash =
   typeof _extractCheckpointCoreSnapshotHash === "function"
     ? _extractCheckpointCoreSnapshotHash
     : null;
+const safeVerifyCpSnapshotHash =
+  typeof _verifyCheckpointSnapshotHash === "function"
+    ? _verifyCheckpointSnapshotHash
+    : null;
+const safeBuildUniformCompSourceByKey =
+  typeof buildUniformCompetencySourceByKey === "function"
+    ? buildUniformCompetencySourceByKey
+    : null;
+const getSafeSyllabusListSync = () => {
+  try {
+    return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+  } catch {
+    return [];
+  }
+};
 
 const toVietnameseUpperSlug =
   typeof _toVietnameseUpperSlug === "function"
@@ -286,6 +304,151 @@ export function formatMsToDdMmYyyy(ms: number): string {
 }
 
 /**
+ * Converts an LMS slot timestamp (UTC ISO string, offset ISO string, epoch ms/s, or plain `HH:MM(:SS)`)
+ * into Vietnam (UTC+7) `HH:MM`, converting UTC to UTC+7 **exactly once** regardless of host OS timezone.
+ */
+export function formatLmsTimeToVnHHMM(raw: unknown): string {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return "";
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const vnDate = new Date(ms + 7 * 60 * 60 * 1000);
+    return `${String(vnDate.getUTCHours()).padStart(2, "0")}:${String(
+      vnDate.getUTCMinutes()
+    ).padStart(2, "0")}`;
+  }
+  const text = String(raw).trim();
+  if (!text) return "";
+
+  const plainMatch = text.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (plainMatch) {
+    const h = Number(plainMatch[1]);
+    const m = Number(plainMatch[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    }
+    return "";
+  }
+
+  if (/^\d{10,13}$/.test(text)) {
+    const num = Number(text);
+    const ms = num > 1e12 ? num : num * 1000;
+    const vnDate = new Date(ms + 7 * 60 * 60 * 1000);
+    return `${String(vnDate.getUTCHours()).padStart(2, "0")}:${String(
+      vnDate.getUTCMinutes()
+    ).padStart(2, "0")}`;
+  }
+
+  if (/^\d{4}-\d{1,2}-\d{1,2}[T\s]\d{1,2}:\d{2}/.test(text)) {
+    if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+      const localTimeMatch = text.match(/[T\s](\d{1,2}):(\d{2})/);
+      if (localTimeMatch) {
+        const h = Number(localTimeMatch[1]);
+        const m = Number(localTimeMatch[2]);
+        if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+          return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+        }
+      }
+      return "";
+    }
+    const ts = Date.parse(text);
+    if (Number.isFinite(ts)) {
+      const vnDate = new Date(ts + 7 * 60 * 60 * 1000);
+      return `${String(vnDate.getUTCHours()).padStart(2, "0")}:${String(
+        vnDate.getUTCMinutes()
+      ).padStart(2, "0")}`;
+    }
+  }
+
+  return "";
+}
+
+/**
+ * Formats an LMS slot date into Vietnam (UTC+7) `DD/MM/YYYY` when given an ISO timestamp with explicit
+ * timezone or epoch timestamp, avoiding UTC-date off-by-one drift near midnight.
+ */
+export function formatSlotDateToVnDdMmYyyy(
+  rawDate: unknown,
+  fallbackEndOfDayMs?: number | null
+): string {
+  if (typeof rawDate === "number" && Number.isFinite(rawDate) && rawDate > 0) {
+    const ms = rawDate > 1e12 ? rawDate : rawDate * 1000;
+    const vnDate = new Date(ms + 7 * 60 * 60 * 1000);
+    const y = vnDate.getUTCFullYear();
+    if (y >= 2020 && y <= 2100) {
+      return `${String(vnDate.getUTCDate()).padStart(2, "0")}/${String(
+        vnDate.getUTCMonth() + 1
+      ).padStart(2, "0")}/${y}`;
+    }
+  }
+  const text = String(rawDate ?? "").trim();
+  if (/^\d{10,13}$/.test(text)) {
+    const num = Number(text);
+    const ms = num > 1e12 ? num : num * 1000;
+    const vnDate = new Date(ms + 7 * 60 * 60 * 1000);
+    const y = vnDate.getUTCFullYear();
+    if (y >= 2020 && y <= 2100) {
+      return `${String(vnDate.getUTCDate()).padStart(2, "0")}/${String(
+        vnDate.getUTCMonth() + 1
+      ).padStart(2, "0")}/${y}`;
+    }
+  }
+  if (/^\d{4}-\d{1,2}-\d{1,2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const ts = Date.parse(text);
+    if (Number.isFinite(ts)) {
+      const vnDate = new Date(ts + 7 * 60 * 60 * 1000);
+      const y = vnDate.getUTCFullYear();
+      if (y >= 2020 && y <= 2100) {
+        return `${String(vnDate.getUTCDate()).padStart(2, "0")}/${String(
+          vnDate.getUTCMonth() + 1
+        ).padStart(2, "0")}/${y}`;
+      }
+    }
+  }
+  if (typeof fallbackEndOfDayMs === "number" && Number.isFinite(fallbackEndOfDayMs)) {
+    return formatMsToDdMmYyyy(fallbackEndOfDayMs);
+  }
+  return "";
+}
+
+/**
+ * Extracts a real non-summary lesson title from an LMS slot object (if MindX LMS provides one).
+ * Strictly ignores prose fields (`summary`, `homework`) and rejects generic placeholder labels.
+ */
+export function extractRealLmsSlotTopic(sl: any): string {
+  if (!sl || typeof sl !== "object") return "";
+  const candidates = [
+    sl.title,
+    sl.topic,
+    sl.name,
+    sl.lessonName,
+    sl.lesson?.title,
+    sl.lesson?.name,
+    sl.slotTitle,
+    sl.sessionTitle,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const clean = raw
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean || clean.length > 200) continue;
+    if (/^(?:slot|buổi|session)\s*#?\d+\s*$/i.test(clean)) continue;
+    return clean;
+  }
+  return "";
+}
+
+function slotHasAttendedStudent(sl: any): boolean {
+  const atts = Array.isArray(sl?.studentAttendance) ? sl.studentAttendance : [];
+  return atts.some((a: any) => {
+    const st = String(a?.status || "").trim().toUpperCase();
+    return st === "ATTENDED" || st === "PRESENT" || st === "LATE";
+  });
+}
+
+/**
  * Parses either an ISO datetime string (e.g. `2026-11-07T10:00:00.000Z` from `GetClassById.slots`)
  * or a standard class date string (`DD/MM/YYYY`, `YYYY-MM-DD`, etc.) into local end-of-day (`23:59:59.999`).
  */
@@ -351,12 +514,44 @@ export function enrichClassSessionsWithScheduleDates(params: {
   const todayEndOfDayMs = parseClassDateToEndOfDayMs(todayDmy) ?? nowMs;
 
   const slotEndMsBySession = new Map<number, number>();
+  const slotMetaBySession = new Map<
+    number,
+    {
+      rawSlotDate: unknown;
+      lmsSlotId: string;
+      startTime: string;
+      endTime: string;
+      lmsTopic: string;
+      hasAttended: boolean;
+      isExplicitlyUnscheduled: boolean;
+    }
+  >();
   if (Array.isArray(slots)) {
     for (let idx = 0; idx < slots.length; idx++) {
       const sl = slots[idx];
       if (!sl || typeof sl !== "object") continue;
       const sessNum = typeof sl.index === "number" ? sl.index + 1 : idx + 1;
       const rawSlotDate = sl.startTime || sl.date || sl.startDate;
+      const lmsSlotId = String(sl._id || sl.id || "").trim();
+      const startTime = formatLmsTimeToVnHHMM(sl.startTime);
+      const endTime = formatLmsTimeToVnHHMM(sl.endTime);
+      const lmsTopic = extractRealLmsSlotTopic(sl);
+      const hasAttended = slotHasAttendedStudent(sl);
+      const statusUpper = String(sl.status || "").trim().toUpperCase();
+      const isCancelled = /CANCEL|POSTPONE|RESCHEDULE/.test(statusUpper);
+      const isExplicitlyUnscheduled =
+        isCancelled ||
+        ((sl.date === null || sl.date === "") && (sl.startTime === null || sl.startTime === ""));
+
+      slotMetaBySession.set(sessNum, {
+        rawSlotDate,
+        lmsSlotId,
+        startTime,
+        endTime,
+        lmsTopic,
+        hasAttended,
+        isExplicitlyUnscheduled,
+      });
       if (!rawSlotDate) continue;
       const ms = parseSlotOrClassDateToEndOfDayMs(String(rawSlotDate));
       if (ms !== null) {
@@ -365,12 +560,40 @@ export function enrichClassSessionsWithScheduleDates(params: {
     }
   }
 
-  // 1. Fill dates for any session where GetClassById.slots provides a date <= todayEndOfDayMs
+  // 1. Fill attended dates (<= todayEndOfDayMs), separate future `scheduledDate`, and attach VN `startTime`/`endTime`/`lmsTopic`/`lmsSlotId`
   for (const s of sessions) {
     const sessNum = Number(s.sessionNumber) || 0;
     const slotMs = slotEndMsBySession.get(sessNum);
-    if (slotMs !== undefined && slotMs <= todayEndOfDayMs && !s.date) {
-      s.date = formatMsToDdMmYyyy(slotMs);
+    const meta = slotMetaBySession.get(sessNum);
+    if (meta) {
+      if (meta.lmsSlotId && !s.lmsSlotId) s.lmsSlotId = meta.lmsSlotId;
+      if (meta.startTime && !s.startTime) s.startTime = meta.startTime;
+      if (meta.endTime && !s.endTime) s.endTime = meta.endTime;
+      if (meta.lmsTopic && !s.lmsTopic) {
+        s.lmsTopic = meta.lmsTopic;
+        s.topicSource = "LMS";
+      }
+    }
+    if (slotMs !== undefined) {
+      const formattedDmy = formatSlotDateToVnDdMmYyyy(meta?.rawSlotDate, slotMs);
+      if (slotMs <= todayEndOfDayMs) {
+        if (!s.date) {
+          s.date = formattedDmy;
+        }
+        if (!s.scheduledDate) {
+          s.scheduledDate = formattedDmy;
+        }
+      } else {
+        // Future schedule MUST go into `scheduledDate`, NEVER into attended `date`!
+        s.scheduledDate = formattedDmy;
+        if (!s.date && !meta?.hasAttended) {
+          s.clearDate = true;
+        }
+      }
+    } else if (meta?.isExplicitlyUnscheduled && !meta.hasAttended) {
+      if (!s.date) s.clearDate = true;
+      s.scheduledDate = "";
+      s.clearScheduledDate = true;
     }
   }
 
@@ -425,15 +648,16 @@ export function enrichClassSessionsWithScheduleDates(params: {
       } else if (sessNum > anchorNum) {
         const explicitSlotMs = slotEndMsBySession.get(sessNum);
         if (explicitSlotMs !== undefined) {
+          const meta = slotMetaBySession.get(sessNum);
+          const formattedDmy = formatSlotDateToVnDdMmYyyy(meta?.rawSlotDate, explicitSlotMs);
           if (explicitSlotMs <= todayEndOfDayMs && !s.date) {
-            s.date = formatMsToDdMmYyyy(explicitSlotMs);
+            s.date = formattedDmy;
+            if (!s.scheduledDate) s.scheduledDate = formattedDmy;
           } else if (explicitSlotMs > todayEndOfDayMs) {
-            Object.defineProperty(s, "_scheduledFutureDate", {
-              value: formatMsToDdMmYyyy(explicitSlotMs),
-              enumerable: false,
-              configurable: true,
-              writable: true,
-            });
+            s.scheduledDate = formattedDmy;
+            if (!s.date && !meta?.hasAttended) {
+              s.clearDate = true;
+            }
           }
           continue;
         }
@@ -1321,8 +1545,16 @@ export class ClassSyncer {
     const classCode = String(rawClassCode || classId).trim().toUpperCase();
     const rawSlots: any[] = Array.isArray(clsPayload?.slots) ? clsPayload.slots : [];
 
-    const syllabusList = typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() : [];
-    const matchedCourse = syllabusList.find((c) => classCode.includes(c.courseCode));
+    const syllabusList = getSafeSyllabusListSync();
+    const sortedSyllabus = [...syllabusList].sort(
+      (a, b) => String(b?.courseCode || "").length - String(a?.courseCode || "").length
+    );
+    const matchedCourse =
+      sortedSyllabus.find((c) =>
+        typeof _doesClassCodeMatchCourseCode === "function"
+          ? _doesClassCodeMatchCourseCode(classCode, c.courseCode)
+          : classCode.includes(c.courseCode)
+      ) || sortedSyllabus.find((c) => classCode.includes(c.courseCode));
 
     const nowMs = Date.now();
     const todayEndOfDayMs =
@@ -1338,8 +1570,21 @@ export class ClassSyncer {
       const sessionId = `${classId}_SESS_${String(sessionNumber).padStart(2, "0")}`;
       const rawDate = sl.date || sl.startTime || sl.startDate;
       const slotMs = rawDate ? parseSlotOrClassDateToEndOfDayMs(String(rawDate)) : null;
-      const sessionDate =
-        slotMs !== null && slotMs <= todayEndOfDayMs ? formatMsToDdMmYyyy(slotMs) : "";
+      const formattedDmy = slotMs !== null ? formatSlotDateToVnDdMmYyyy(rawDate, slotMs) : "";
+      const isFutureSlot = slotMs !== null && slotMs > todayEndOfDayMs;
+      const sessionDate = slotMs !== null && slotMs <= todayEndOfDayMs ? formattedDmy : "";
+      const scheduledDate = formattedDmy;
+      const hasAttended = slotHasAttendedStudent(sl);
+      const statusUpper = String(sl.status || "").trim().toUpperCase();
+      const isUnscheduledOrCancelled =
+        slotMs === null &&
+        (/CANCEL|POSTPONE|RESCHEDULE/.test(statusUpper) ||
+          ((sl.date === null || sl.date === "") && (sl.startTime === null || sl.startTime === "")));
+
+      const lmsSlotId = String(sl._id || sl.id || "").trim();
+      const startTime = formatLmsTimeToVnHHMM(sl.startTime);
+      const endTime = formatLmsTimeToVnHHMM(sl.endTime);
+      const lmsTopic = extractRealLmsSlotTopic(sl);
 
       const syllabusSession = matchedCourse?.sessions.find(
         (s) => s.sessionNumber === sessionNumber
@@ -1347,6 +1592,7 @@ export class ClassSyncer {
       const topic =
         syllabusSession?.topic ||
         `Buổi ${sessionNumber}: Bài học theo giáo trình ${classCode}`;
+      const topicSource = lmsTopic ? "LMS" : syllabusSession?.topic ? "SYLLABUS" : "";
 
       bySessionNum.set(sessionNumber, {
         classId,
@@ -1355,6 +1601,14 @@ export class ClassSyncer {
         sessionNumber,
         topic,
         date: sessionDate,
+        lmsTopic,
+        topicSource,
+        lmsSlotId,
+        scheduledDate,
+        startTime,
+        endTime,
+        ...((isFutureSlot || isUnscheduledOrCancelled) && !hasAttended ? { clearDate: true } : {}),
+        ...(isUnscheduledOrCancelled && !hasAttended ? { clearScheduledDate: true } : {}),
       });
     }
 
@@ -2401,8 +2655,9 @@ export class ClassSyncer {
         .replace(/^-\s*(?:Đánh giá chung|General assessment|Nhận xét chung)\s*:\s*/i, "")
         .trim();
 
+    const syllabusListForSync = getSafeSyllabusListSync();
     const selectFbStmt = db.prepare(
-      `SELECT status, finalText, contentHash, attendanceStatus, verifiedAt, versionMetaJson, checkpointDataJson
+      `SELECT status, finalText, contentHash, attendanceStatus, verifiedAt, reconciliationAlert, versionMetaJson, checkpointDataJson
        FROM session_feedbacks
        WHERE classId = ? AND sessionId = ? AND studentId = ?`
     );
@@ -2410,11 +2665,11 @@ export class ClassSyncer {
       `INSERT INTO session_feedbacks (
          classId, sessionId, studentId, attendanceStatus,
          quickTagsJson, teacherNote, strengths, improvements, actionPlan,
-         finalText, contentHash, status, verifiedAt, errorMessage, versionMetaJson, checkpointDataJson, updatedAt
+         finalText, contentHash, status, verifiedAt, errorMessage, reconciliationAlert, versionMetaJson, checkpointDataJson, updatedAt
        ) VALUES (
          @classId, @sessionId, @studentId, @attendanceStatus,
          '[]', '', '', '', '',
-         '', '', 'DRAFT', NULL, NULL, @versionMetaJson, @checkpointDataJson, datetime('now', 'localtime')
+         '', '', 'DRAFT', NULL, NULL, NULL, @versionMetaJson, @checkpointDataJson, datetime('now', 'localtime')
        )
        ON CONFLICT(classId, sessionId, studentId) DO UPDATE SET
          attendanceStatus = CASE WHEN excluded.attendanceStatus <> 'UNKNOWN' THEN excluded.attendanceStatus ELSE session_feedbacks.attendanceStatus END,
@@ -2436,6 +2691,10 @@ export class ClassSyncer {
            WHEN @driftErrorMessage IS NOT NULL THEN @driftErrorMessage
            ELSE session_feedbacks.errorMessage
          END,
+         reconciliationAlert = CASE
+           WHEN @driftErrorMessage IS NOT NULL THEN @driftErrorMessage
+           ELSE session_feedbacks.reconciliationAlert
+         END,
          versionMetaJson = CASE WHEN @bumpRowVer = 1 THEN @versionMetaJson ELSE session_feedbacks.versionMetaJson END,
          checkpointDataJson = @checkpointDataJson,
          updatedAt = datetime('now', 'localtime')`
@@ -2444,11 +2703,11 @@ export class ClassSyncer {
       `INSERT INTO session_feedbacks (
          classId, sessionId, studentId, attendanceStatus,
          quickTagsJson, teacherNote, strengths, improvements, actionPlan,
-         finalText, contentHash, status, verifiedAt, errorMessage, checkpointDataJson, updatedAt
+         finalText, contentHash, status, verifiedAt, errorMessage, reconciliationAlert, checkpointDataJson, updatedAt
        ) VALUES (
          @classId, @sessionId, @studentId, @attendanceStatus,
          '[]', '', '', '', '',
-         @finalText, @contentHash, 'VERIFIED', COALESCE(@verifiedAt, datetime('now', 'localtime')), NULL, @checkpointDataJson, datetime('now', 'localtime')
+         @finalText, @contentHash, 'VERIFIED', COALESCE(@verifiedAt, datetime('now', 'localtime')), NULL, NULL, @checkpointDataJson, datetime('now', 'localtime')
        )
        ON CONFLICT(classId, sessionId, studentId) DO UPDATE SET
          attendanceStatus = excluded.attendanceStatus,
@@ -2461,6 +2720,7 @@ export class ClassSyncer {
          status = 'VERIFIED',
          verifiedAt = COALESCE(session_feedbacks.verifiedAt, datetime('now', 'localtime')),
          errorMessage = NULL,
+         reconciliationAlert = NULL,
          checkpointDataJson = CASE WHEN TRIM(COALESCE(excluded.checkpointDataJson, '')) NOT IN ('', '{}') THEN excluded.checkpointDataJson ELSE session_feedbacks.checkpointDataJson END,
          updatedAt = datetime('now', 'localtime')`
     );
@@ -2491,8 +2751,9 @@ export class ClassSyncer {
            updatedAt = datetime('now', 'localtime')
        WHERE classId = @classId AND sessionId = @sessionId AND studentId = @studentId AND status = 'VERIFIED'`
     );
-    // [L15 v3.9.40 + P2.4 v3.9.41 — Owner Option 1] Demote VERIFIED -> DRAFT when LMS confirmed changed or cleared,
-    // invalidating stale `contentHash` while keeping local `finalText` 100% untouched (never auto-overwrite or auto-push).
+    // [L15 v3.9.40 + P2.4 v3.9.41 — Owner Option 1 + v3.9.42 Dedicated reconciliationAlert]
+    // Demote VERIFIED -> DRAFT when LMS confirmed changed or cleared, invalidating stale `contentHash`
+    // while keeping local `finalText` 100% untouched and persisting a dedicated `reconciliationAlert`.
     const demoteVerifiedDriftStmt = db.prepare(
       `UPDATE session_feedbacks
        SET attendanceStatus = CASE WHEN @attendanceStatus <> 'UNKNOWN' THEN @attendanceStatus ELSE attendanceStatus END,
@@ -2500,6 +2761,7 @@ export class ClassSyncer {
            contentHash = '',
            verifiedAt = NULL,
            errorMessage = @errorMessage,
+           reconciliationAlert = @errorMessage,
            updatedAt = datetime('now', 'localtime')
        WHERE classId = @classId AND sessionId = @sessionId AND studentId = @studentId AND status = 'VERIFIED'`
     );
@@ -3473,7 +3735,9 @@ export class ClassSyncer {
             }
           | undefined;
 
-        const cpStageInfo = safeResolveCheckpointStage(classId, sessionNumber);
+        const cpStageInfo = safeResolveCheckpointStage(classId, sessionNumber, {
+          syllabusList: syllabusListForSync,
+        });
         const lmsMissingInnerContentArea =
           sessionNumber >= 1 &&
           sessionNumber <= 13 &&
@@ -3701,12 +3965,23 @@ export class ClassSyncer {
               ? safeExtractCpCoreHash(
                   JSON.stringify({
                     cpStage: cpStageInfo.cpStage,
+                    ...(cpStageInfo.isLego ? { isLego: true } : {}),
                     theoryScore: nextTheory,
                     practiceScore: nextPractice,
                     competencyScores: nextCompetency,
-                  })
+                  }),
+                  classId
                 )
               : "";
+          const existingApprovedSnapValid = Boolean(
+            existingCp?.approvedSnapshotHash &&
+              (!safeVerifyCpSnapshotHash ||
+                safeVerifyCpSnapshotHash(
+                  existingFb?.checkpointDataJson,
+                  existingCp.approvedSnapshotHash,
+                  classId
+                ))
+          );
           const nextApprovedSnapshotHash =
             cpNeedsDemotion || verifiedDriftedFromLms
               ? null
@@ -3714,8 +3989,27 @@ export class ClassSyncer {
                   nextCompetency &&
                   extractedCp.competencyScores &&
                   lmsCompetencyMatchesNext
-                ? refreshedCoreHash || existingCp?.approvedSnapshotHash || null
-                : existingCp?.approvedSnapshotHash ?? null;
+                ? refreshedCoreHash || (existingApprovedSnapValid ? existingCp?.approvedSnapshotHash : null) || null
+                : existingApprovedSnapValid
+                  ? existingCp?.approvedSnapshotHash ?? null
+                  : null;
+
+          const lmsConfirmedSources =
+            safeBuildUniformCompSourceByKey && nextCompetency
+              ? safeBuildUniformCompSourceByKey(classCompKeys, "LMS_CONFIRMED")
+              : undefined;
+          const syncedAdoptsLmsComp = Boolean(
+            nextCompetency &&
+              extractedCp.competencyScores &&
+              lmsCompetencyMatchesNext &&
+              (willWriteVerified || !existingCp?.competencyScores)
+          );
+          const nextCompSourceByKey = syncedAdoptsLmsComp
+            ? lmsConfirmedSources
+            : existingCp?.competencySourceByKey;
+          const nextCompSource = syncedAdoptsLmsComp
+            ? "LMS_CONFIRMED"
+            : existingCp?.competencySource;
 
           if (
             nextTheory !== null ||
@@ -3749,6 +4043,8 @@ export class ClassSyncer {
                 (localRequiresLmsCompetency && hasExplicitCommentByAreas
                   ? null
                   : existingCp?.lmsCompetencyScores || null),
+              ...(nextCompSourceByKey ? { competencySourceByKey: nextCompSourceByKey } : {}),
+              ...(nextCompSource ? { competencySource: nextCompSource } : {}),
               processSummary: existingCp?.processSummary || null,
               source: existingCp?.source || (extractedCp.competencyScores ? "LMS_SYNC" : "AUTO_PROCESS"),
               userEditedCompetency: existingCp?.userEditedCompetency || false,

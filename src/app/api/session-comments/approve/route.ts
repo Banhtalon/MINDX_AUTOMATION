@@ -6,6 +6,7 @@ import {
   calculateSha256,
   extractCheckpointCoreSnapshotHash,
 } from "@/lib/db/sqlite";
+import { getCoursesSyllabus } from "@/lib/db/json-config";
 import {
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
@@ -16,6 +17,7 @@ import {
   mergeCheckpointStudentData,
   normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
   upsertCheckpointHeaderIntoFinalText,
@@ -35,7 +37,18 @@ const safeMergeCpDataAp =
     ? mergeCheckpointStudentData
     : (a: any, b: any) => a ?? b ?? null;
 const safeParseCompScoresAp =
-  typeof parseCompetencyScoresPure === "function" ? parseCompetencyScoresPure : (x: any) => x;
+  typeof parseCompetencyScoresForClassPure === "function"
+    ? parseCompetencyScoresForClassPure
+    : typeof parseCompetencyScoresPure === "function"
+      ? (raw: unknown) => parseCompetencyScoresPure(raw)
+      : (x: any) => x;
+const getSafeSyllabusListAp = () => {
+  try {
+    return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+  } catch {
+    return [];
+  }
+};
 const safeCalcCompAvgAp =
   typeof calculateCompetencyAverageForClassPure === "function"
     ? calculateCompetencyAverageForClassPure
@@ -279,7 +292,9 @@ function approveSingleItem(params: {
     const existingCp = safeParseCpDataAp(existing?.checkpointDataJson);
     const sessMatch = sessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i);
     const inferredStage = sessMatch
-      ? safeResolveCpStageAp(classId, Number(sessMatch[1])).cpStage
+      ? safeResolveCpStageAp(classId, Number(sessMatch[1]), {
+          syllabusList: getSafeSyllabusListAp(),
+        }).cpStage
       : null;
     const resolvedStage =
       rawCheckpointData.cpStage === 1 || rawCheckpointData.cpStage === 2
@@ -316,11 +331,12 @@ function approveSingleItem(params: {
     const isLegoRow = Boolean(
       rawCheckpointData.isLego ?? existingCp?.isLego ?? safeIsLegoAp(classId)
     );
+    const legoClassHint = isLegoRow ? "LEGO" : classId;
     const nextCompScores = rawCheckpointData.competencyScores
-      ? safeParseCompScoresAp(rawCheckpointData.competencyScores)
+      ? safeParseCompScoresAp(rawCheckpointData.competencyScores, legoClassHint)
       : existingCp?.competencyScores ?? null;
     const nextCompAvg = nextCompScores
-      ? safeCalcCompAvgAp(nextCompScores, isLegoRow ? "LEGO" : classId)
+      ? safeCalcCompAvgAp(nextCompScores, legoClassHint)
       : existingCp?.competencyAverage ?? null;
     const nextTheoryScore =
       rawCheckpointData.theoryScore === null
@@ -377,6 +393,16 @@ function approveSingleItem(params: {
       competencyAverage: nextCompAvg,
       lmsCompetencyScores:
         rawCheckpointData.lmsCompetencyScores || existingCp?.lmsCompetencyScores || null,
+      ...(rawCheckpointData.competencySourceByKey !== undefined
+        ? { competencySourceByKey: rawCheckpointData.competencySourceByKey }
+        : existingCp?.competencySourceByKey !== undefined
+          ? { competencySourceByKey: existingCp.competencySourceByKey }
+          : {}),
+      ...(rawCheckpointData.competencySource !== undefined
+        ? { competencySource: rawCheckpointData.competencySource }
+        : existingCp?.competencySource !== undefined
+          ? { competencySource: existingCp.competencySource }
+          : {}),
       processSummary: rawCheckpointData.processSummary || existingCp?.processSummary || null,
       lmsSyncedAt: rawCheckpointData.lmsSyncedAt || existingCp?.lmsSyncedAt || null,
       computedAt: rawCheckpointData.computedAt || existingCp?.computedAt || null,
@@ -387,18 +413,19 @@ function approveSingleItem(params: {
       ...canonicalCp,
       approvedSnapshotHash:
         typeof extractCheckpointCoreSnapshotHash === "function"
-          ? extractCheckpointCoreSnapshotHash(draftCpJson)
+          ? extractCheckpointCoreSnapshotHash(draftCpJson, legoClassHint)
           : calculateSha256(draftCpJson),
     });
   } else if (existing?.checkpointDataJson && existing.checkpointDataJson !== "{}") {
     const existingCp = safeParseCpDataAp(existing.checkpointDataJson);
     if (existingCp) {
       const normalizedJson = JSON.stringify(existingCp);
+      const existingClassHint = existingCp.isLego ? "LEGO" : classId;
       nextCheckpointDataJson = JSON.stringify({
         ...existingCp,
         approvedSnapshotHash:
           typeof extractCheckpointCoreSnapshotHash === "function"
-            ? extractCheckpointCoreSnapshotHash(normalizedJson)
+            ? extractCheckpointCoreSnapshotHash(normalizedJson, existingClassHint)
             : calculateSha256(normalizedJson),
       });
     }
@@ -435,9 +462,9 @@ function approveSingleItem(params: {
     typeof extractCheckpointCoreSnapshotHash === "function"
   ) {
     const existingCpCoreHash = existing.checkpointDataJson
-      ? extractCheckpointCoreSnapshotHash(existing.checkpointDataJson)
+      ? extractCheckpointCoreSnapshotHash(existing.checkpointDataJson, classId)
       : "";
-    const incomingCpCoreHash = extractCheckpointCoreSnapshotHash(nextCheckpointDataJson);
+    const incomingCpCoreHash = extractCheckpointCoreSnapshotHash(nextCheckpointDataJson, classId);
     if (existingCpCoreHash && incomingCpCoreHash && existingCpCoreHash !== incomingCpCoreHash) {
       try {
         const liveCpRes = safeComputeCheckpointAp({
@@ -451,9 +478,12 @@ function approveSingleItem(params: {
           const existingCpParsed = safeParseCpDataAp(existing.checkpointDataJson);
           const liveMergedCp = safeMergeCpDataAp(existingCpParsed, liveStudentCp);
           const liveMergedHash = liveMergedCp
-            ? extractCheckpointCoreSnapshotHash(JSON.stringify(liveMergedCp))
+            ? extractCheckpointCoreSnapshotHash(JSON.stringify(liveMergedCp), classId)
             : "";
-          const liveDirectHash = extractCheckpointCoreSnapshotHash(JSON.stringify(liveStudentCp));
+          const liveDirectHash = extractCheckpointCoreSnapshotHash(
+            JSON.stringify(liveStudentCp),
+            classId
+          );
           const matchedCp =
             liveMergedHash === incomingCpCoreHash
               ? liveMergedCp

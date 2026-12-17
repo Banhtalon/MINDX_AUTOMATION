@@ -23,6 +23,8 @@ interface CourseSyllabusItem {
   courseName: string;
   description: string;
   checkpointSessions?: number[];
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
   sessions: CourseSessionItem[];
 }
 
@@ -296,6 +298,14 @@ export default function SyllabusConfigPage() {
                           {course.courseCode}
                         </span>
                         <div className="flex items-center gap-1.5">
+                          {course.studyMaterialsUrl && (
+                            <span
+                              title={course.studyMaterialsUrl}
+                              className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950/80 border border-emerald-700 text-emerald-300"
+                            >
+                              🔗 Học liệu
+                            </span>
+                          )}
                           {course.checkpointSessions && course.checkpointSessions.length > 0 && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold mindx-badge-amber">
                               ⚡ CP: {course.checkpointSessions.join(", ")}
@@ -412,6 +422,53 @@ export default function SyllabusConfigPage() {
                         }}
                         className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs leading-relaxed resize-y"
                       />
+                    </div>
+
+                    {/* Study Materials URL & Optional Display Label (Zalo) */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-400 mb-1">
+                          Link tài liệu / Drive học liệu (Zalo)
+                        </label>
+                        <input
+                          type="url"
+                          value={activeCourse.studyMaterialsUrl || ""}
+                          placeholder="https://drive.google.com/drive/folders/..."
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCourses((prev) =>
+                              prev.map((c, i) =>
+                                i === selectedCourseIdx
+                                  ? { ...c, studyMaterialsUrl: val }
+                                  : c
+                              )
+                            );
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-medium"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-400 mb-1">
+                          Nhãn hiển thị (tùy chọn)
+                        </label>
+                        <input
+                          type="text"
+                          value={activeCourse.studyMaterialsLabel || ""}
+                          placeholder="VD: Thư mục học liệu & bài mẫu khóa học"
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCourses((prev) =>
+                              prev.map((c, i) =>
+                                i === selectedCourseIdx
+                                  ? { ...c, studyMaterialsLabel: val }
+                                  : c
+                              )
+                            );
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs font-medium"
+                        />
+                      </div>
                     </div>
 
                     {/* Checkpoint Sessions Selector */}

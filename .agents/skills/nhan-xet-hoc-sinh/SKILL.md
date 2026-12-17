@@ -32,10 +32,15 @@ Kỹ năng này giúp soạn thảo các mẫu nhận xét tình hình học t�
   6. `🧩 Lập trình cần hỗ trợ` (`role: "improve"`)
   7. `👀 Cần nhắc tập trung` (`role: "distracted"`)
 
-- **Quy tắc Buổi Kiểm tra / Checkpoint (Lập trình: Buổi 5 & 9; Robotics: Buổi 4 & 8 — `v3.7.0`):**
-  - Giáo viên vẫn trực tiếp chấm điểm Lý thuyết (LT) và Thực hành (TH) (thang `0..5.0`) trên MindX LMS. Bot tự động tổng hợp dữ liệu quá trình của từng giai đoạn (`prior session_feedbacks`, Sao/Huy hiệu/Lỗi từ `classroom_session_logs`, BTVN từ `score_matrix_cache`/`class_report_cards` đối với lớp Lập trình — tự bỏ qua sạch cho lớp Robotics, và điểm LT/TH trên LMS) để tự tính đủ `9` tiêu chí Điểm Năng lực `[ĐNL]` (`1..5`).
-  - Nhận xét văn bản vẫn giữ nguyên cấu trúc 3 gạch đầu dòng chuẩn mực bên dưới (lồng ghép đánh giá quá trình học tập của chặng + nhận định điểm LT/TH/9 `[ĐNL]` vào nhận xét buổi kiểm tra), và TypeScript tự gắn thêm **1 dòng điểm tổng kết Checkpoint riêng** ở đầu ô nhận xét (`📊 **Kết quả Checkpoint [1/2]:** Lý thuyết **X.X/5.0** | Thực hành **Y.Y/5.0** | Điểm năng lực **Z.ZZ/5.0**`).
-  - Khi đẩy lên LMS, Bot **CHỈ điền ô `"Đánh giá chung *"` (`.ql-editor`) và tự tích đúng `9` nhóm radio `[ĐNL]` (`1..5`)** kèm đối chiếu `Read-after-Write` (`DOM` + GraphQL); **tuyệt đối không chạm, click hay sửa đổi các ô số Điểm LT/TH (`<input type="number">`), các radio/checkbox câu hỏi bài kiểm tra, hay các ô `<textarea>` nhận xét năng lực**.
+- **Quy tắc Buổi Kiểm tra / Checkpoint (Lập trình: Buổi 5 & 9; Robotics thường: Buổi 4 & 8; LEGO: Buổi 5 & 9 — `v3.9.42`):**
+  - Giáo viên vẫn trực tiếp chấm điểm Lý thuyết (LT) và Thực hành (TH) (thang `0..5.0`) trên MindX LMS đối với lớp Lập trình & Robotics thường (**riêng lớp LEGO không có LT/TH — TUYỆT ĐỐI KHÔNG nhắc tới hay cảnh báo thiếu LT/TH**). Bot tổng hợp dữ liệu quá trình của từng giai đoạn để tính đủ **`9` tiêu chí `[ĐNL]`** (Lập trình / Robotics thường) hoặc **`7` tiêu chí `[ĐNL]`** (LEGO) kèm nguồn sao từng tiêu chí (`LMS_CONFIRMED`, `MANUAL_UI`, `AUTO_SUGGESTED`).
+  - Nhận xét văn bản giữ nguyên cấu trúc 3 gạch đầu dòng chuẩn mực bên dưới (bám sát chi tiết từng tiêu chí trong `competencyBreakdown`), và TypeScript tự gắn thêm **1 dòng điểm tổng kết Checkpoint riêng** ở đầu ô nhận xét (`📊 **Kết quả Checkpoint [1/2]:** Lý thuyết **X.X/5.0** | Thực hành **Y.Y/5.0** | Điểm năng lực **Z.ZZ/5.0**`, hoặc với LEGO: `📊 **Kết quả Checkpoint [1/2]:** Điểm năng lực **Z.ZZ/5.0**`).
+  - **Quy tắc nhất quán giữa sao `[ĐNL]` và câu chữ:**
+    + **`4–5★` (`high_4_5`):** Ghi nhận đúng thế mạnh; được phép gợi ý thử thách/mở rộng nhẹ nhàng (*"Con có thể thử thêm một cách giải..."*), **TUYỆT ĐỐI CẤM chê yếu, thiếu hoặc cần khắc phục chính tiêu chí đang đạt 4–5★**.
+    + **`3★` (`medium_3`):** Nêu khách quan phần con đã làm được và gợi ý bước rèn luyện tiếp theo, không tự bịa khuyết điểm.
+    + **`1–2★` (`low_1_2`):** Bắt buộc đề cập mang tính xây dựng kèm hành động luyện tập cụ thể ở mục `Điểm cần cải thiện` / `Lời khuyên`; **CẤM quy kết sao `[ĐNL]` thấp thành lỗi vi phạm kỷ luật**.
+    + **Tách bạch 2 loại sao:** Không nhầm lẫn giữa **Sao thưởng / Huy hiệu Top 3 trong giờ học** với **Sao đánh giá năng lực `[ĐNL]` (1–5★)**.
+  - Khi đẩy lên LMS, Bot **CHỈ điền ô `"Đánh giá chung *"` (`.ql-editor`) và tự tích đúng `7` (LEGO) hoặc `9` (lớp thường) nhóm radio `[ĐNL]` (`1..5`)** kèm đối chiếu `Read-after-Write` (`DOM` + GraphQL); **tuyệt đối không chạm, click hay sửa đổi các ô số Điểm LT/TH (`<input type="number">`), các radio/checkbox câu hỏi bài kiểm tra, hay các ô `<textarea>` nhận xét năng lực**.
 
 ## Quy Trình Thực Hiện
 
@@ -50,12 +55,12 @@ Kỹ năng này giúp soạn thảo các mẫu nhận xét tình hình học t�
    - **Cấp độ 4 - Trung bình:** Có sự cố gắng và thái độ hợp tác tốt nhưng tốc độ tiếp thu và thao tác thực hành còn chậm, cần thầy hướng dẫn từng bước để hoàn thành sản phẩm (có `slow` hoặc `improve`, không có `distracted`).
    - **Cấp độ 5 - Trung bình, mất tập trung:** Chưa nắm chắc kiến thức cơ bản của buổi học do chưa thực sự tập trung lắng nghe khi thầy giảng giải, cần sự sát sao nhiều hơn để theo kịp tiến độ (có cả `slow` và `distracted`, hoặc chỉ có `distracted`).
 
-3. **Áp dụng cấu trúc 3 gạch đầu dòng kèm in đậm bắt buộc cho mỗi nhận xét (Mẫu 1 — Thẳng thắn & Tách dòng `+ `):**
+3. **Áp dụng cấu trúc 3 gạch đầu dòng kèm in đậm bắt buộc cho mỗi nhận xét (Mẫu 1 — Thẳng thắn, Sư phạm hợp tác & Khóa cứng dòng lỗi `+ `):**
    - `- **Điểm mạnh của học viên:**` Ghi nhận trung thực kỹ năng đạt được, thái độ tích cực, số Sao hoặc danh hiệu **Huy hiệu Top 3 học viên xuất sắc nhất lớp** (nếu có). Tuyệt đối không khen vống với học sinh `0 sao` vi phạm nhiều lỗi, và không đưa lỗi vi phạm vào mục Điểm mạnh.
    - `- **Điểm cần cải thiện:**`
-     + **Khi học sinh CÓ lỗi vi phạm / đi muộn / thiếu BTVN / cần khắc phục:** Sử dụng **văn phong thẳng thắn, trực diện, nghiêm túc** (cấm nói giảm nói tránh kiểu *"đôi lúc phân tâm"*, *"hơi vội vàng"*, *"gặp chút lúng túng"*). Mở đầu bằng 1 câu dẫn thẳng thắn kết thúc bằng dấu `:`, sau đó **xuống dòng (`\n`) liệt kê ĐẦY ĐỦ 100% từng vấn đề bằng dấu `+ `** (`\n  + **...**` kèm số lần `(X lần)` nếu có và hệ quả học tập).
-     + **Khi học sinh ngoan (`0` lỗi):** Góp ý ngắn gọn 1 câu phát triển kỹ năng nâng cao tự nhiên, không tự bịa dòng `+ ` vi phạm.
-   - `- **Lời khuyên:**` Đề nghị giải pháp phối hợp cụ thể, sát sao tương ứng trực tiếp với các lỗi hoặc mục tiêu của con cho ba mẹ tại nhà. In đậm hành động cụ thể gợi ý cho con/ba mẹ.
+     + **Khi học sinh CÓ lỗi vi phạm / đi muộn / thiếu BTVN / cần khắc phục:** Giữ **100% sự thật khách quan và đầy đủ từng lỗi** (không nói giảm nói tránh hay bỏ sót lỗi, **khóa cứng danh sách `+ ` và chính xác số lần `(X lần)` từ dữ liệu gốc**), nhưng dùng **câu dẫn/kết sư phạm hợp tác, tôn trọng phụ huynh** (ví dụ: *"Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:"*), sau đó **xuống dòng (`\n`) liệt kê ĐẦY ĐỦ 100% từng vấn đề bằng dấu `+ `** (`\n  + **...**` giữ nguyên `(X lần)` nếu có và hệ quả học tập). Cấm dùng câu dẫn nặng nề hoặc phóng đại như *"ý thức kỷ luật chưa tốt, cần chấn chỉnh ngay"*, *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"luôn luôn vi phạm"*.
+     + **Khi học sinh ngoan (`0` lỗi):** Góp ý ngắn gọn 1 câu phát triển kỹ năng nâng cao tự nhiên, **tuyệt đối không tự bịa dòng `+ ` vi phạm**. Ghi chú tự do mơ hồ của giáo viên giữ nguyên chừng mực để thầy xác nhận, không tự suy diễn sự kiện.
+   - `- **Lời khuyên:**` Đề nghị giải pháp phối hợp cụ thể, hợp tác, sát sao tương ứng trực tiếp với các lỗi hoặc mục tiêu của con cho ba mẹ tại nhà. In đậm hành động cụ thể gợi ý cho con/ba mẹ.
 
 4. **Đảm bảo hình thức, độ dài, văn phong và chống trùng lặp:**
    - **Độ dài:** Khoảng 100 đến 300 từ cho mỗi mẫu nhận xét.
@@ -79,5 +84,6 @@ Mỗi mẫu nhận xét bắt buộc tuân thủ bố cục 3 gạch đầu dòn
 ## Lưu Ý Quan Trọng
 
 - Tách bạch hoàn toàn phần ghi nhận ở `Điểm mạnh` khỏi phần phản ánh lỗi ở `Điểm cần cải thiện` (không bào chữa lỗi trong mục Điểm mạnh, không khen giả tạo khi học sinh `0 sao` và vi phạm nhiều).
-- Không dùng từ ngữ miệt thị nhân cách (như "yếu kém", "lười biếng", "cá biệt"), nhưng phải nêu **thẳng thắn, đầy đủ 100% các lỗi thực tế** (đi học muộn, chưa làm BTVN, nói chuyện riêng, mất tập trung, làm việc riêng, rời khỏi chỗ ngồi) bằng danh sách xuống dòng `+ `, không nói giảm nói tránh hay bỏ sót lỗi.
-- Tuyệt đối không bỏ sót bất kỳ cấp độ nào trong 5 cấp độ hoặc thiếu cấu trúc 3 gạch đầu dòng in đậm.
+- Không dùng từ ngữ miệt thị nhân cách hoặc phóng đại nặng nề (như `"yếu kém"`, `"lười biếng"`, `"cá biệt"`, `"thường xuyên vi phạm"`, `"luôn luôn vi phạm"`, `"chưa tốt, cần chấn chỉnh ngay"`), nhưng phải nêu **thẳng thắn, đầy đủ 100% các lỗi thực tế** (đi học muộn, chưa làm BTVN, nói chuyện riêng, mất tập trung, làm việc riêng, rời khỏi chỗ ngồi) bằng danh sách xuống dòng `+ ` và giữ nguyên chính xác số lần `(X lần)`.
+- **Bảo vệ PII & AI Sửa Nhanh (`v3.9.42`):** Trước khi gọi Gemini (cả sinh hàng loạt lẫn `mode: "quick_fix"`), luôn ẩn danh tên học sinh mục tiêu, toàn bộ tên bạn cùng lớp, số điện thoại và email. Đề xuất AI sửa nhanh luôn chỉ trả về bản xem trước (không tự ghi đè SQLite) và tự động bị từ chối nếu làm mất dòng `+ `, đổi số lần `(X lần)`, sửa/xóa dòng điểm Checkpoint, làm lộ mã `STUDENT_XX`/tên bạn khác/SĐT/email, thêm câu phóng đại tiêu cực hoặc thiếu bất kỳ mục nào trong 3 gạch đầu dòng.
+- Tuyệt đối không bỏ sót bất kỳ cấp độ nào trong 5 cấp độ hoặc thiếu cấu trúc 3 gạch đầu dòng in đậm. Học viên vắng buổi thường hoặc đã nghỉ (`isActive = 0`) không bị nhắc thiếu 3 mục.

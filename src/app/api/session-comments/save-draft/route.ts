@@ -6,16 +6,25 @@ import {
   studentRepo,
   syncCheckpointScoresIntoExistingReportCard,
 } from "@/lib/db/sqlite";
+import { getCoursesSyllabus } from "@/lib/db/json-config";
 import {
+  COMPETENCY_KEYS,
+  LEGO_COMPETENCY_KEYS,
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
+  deriveAggregateCompetencySource,
   hasCompleteCompetencyScores,
   hasCompleteCompetencyScoresForClassPure,
   isLegoRoboticsClassCodePure,
   normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
+  parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
+  sanitizeCompetencyCriterionSource,
+  sanitizeCompetencySource,
+  sanitizeCompetencySourceByKey,
+  type CompetencySourceByKey,
 } from "@/lib/checkpoint/checkpoint-competency";
 
 const safeHasCompleteCompSd =
@@ -27,7 +36,18 @@ const safeHasCompleteCompSd =
 const safeParseCpDataSd =
   typeof parseCheckpointDataJson === "function" ? parseCheckpointDataJson : () => null;
 const safeParseCompScoresSd =
-  typeof parseCompetencyScoresPure === "function" ? parseCompetencyScoresPure : (x: any) => x;
+  typeof parseCompetencyScoresForClassPure === "function"
+    ? parseCompetencyScoresForClassPure
+    : typeof parseCompetencyScoresPure === "function"
+      ? (raw: unknown) => parseCompetencyScoresPure(raw)
+      : (x: any) => x;
+const getSafeSyllabusListSd = () => {
+  try {
+    return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+  } catch {
+    return [];
+  }
+};
 const safeCalcCompAvgSd =
   typeof calculateCompetencyAverageForClassPure === "function"
     ? calculateCompetencyAverageForClassPure
@@ -105,6 +125,7 @@ function saveSingleDraftItem(params: {
   defaultBaseRowVer: number | null;
   defaultFieldBaseMap: Record<string, number>;
   defaultExplicitFields: string[];
+  defaultApplyAiProposal?: boolean;
 }): {
   statusHttp: number;
   studentId: string;
@@ -119,6 +140,7 @@ function saveSingleDraftItem(params: {
     defaultBaseRowVer,
     defaultFieldBaseMap,
     defaultExplicitFields,
+    defaultApplyAiProposal,
   } = params;
 
   const rawClassId = item?.classId ?? defaultClassId;
@@ -134,7 +156,9 @@ function saveSingleDraftItem(params: {
     finalText,
     status,
     checkpointData,
+    clearReconciliationAlert,
   } = item || {};
+  const isApplyAiProposal = Boolean(item?.applyAiProposal ?? defaultApplyAiProposal);
 
   const classId = typeof rawClassId === "string" ? rawClassId.trim().toUpperCase() : "";
   const sessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
@@ -175,6 +199,167 @@ function saveSingleDraftItem(params: {
         success: false,
         studentId,
         error: `Học viên '${studentId}' không tồn tại trong lớp '${classId}' hoặc đã nghỉ học.`,
+      },
+    };
+  }
+
+  // Atomic AI Quick-Fix Proposal apply mode (all-or-nothing 4-field update inside SQLite IMMEDIATE tx;
+  // preserves L15 reconciliationAlert and rejects any stale context pin with HTTP 409 Conflict).
+  if (isApplyAiProposal) {
+    for (const [fieldName, fieldVal] of [
+      ["strengths", strengths],
+      ["improvements", improvements],
+      ["actionPlan", actionPlan],
+      ["finalText", finalText],
+    ] as const) {
+      if (typeof fieldVal !== "string") {
+        return {
+          statusHttp: 400,
+          studentId,
+          body: {
+            success: false,
+            studentId,
+            error: `Chế độ áp dụng đề xuất AI yêu cầu đầy đủ chuỗi '${fieldName}' hợp lệ.`,
+          },
+        };
+      }
+    }
+    if (!String(finalText || "").trim()) {
+      return {
+        statusHttp: 400,
+        studentId,
+        body: {
+          success: false,
+          studentId,
+          error: "Nội dung 'finalText' trong đề xuất AI không được để trống.",
+        },
+      };
+    }
+
+    const pinSource =
+      item?.contextPin && typeof item.contextPin === "object" && !Array.isArray(item.contextPin)
+        ? item.contextPin
+        : {};
+    const hasOwn = (obj: any, k: string) =>
+      Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, k));
+
+    const pickPin = <T = unknown>(key: string): { provided: boolean; value: T | undefined } => {
+      if (hasOwn(item, key)) return { provided: true, value: item[key] };
+      if (hasOwn(pinSource, key)) return { provided: true, value: pinSource[key] };
+      return { provided: false, value: undefined };
+    };
+
+    const rawExpectedRowVer = pickPin<unknown>("expectedRowVer");
+    const parsedExpectedRowVer =
+      rawExpectedRowVer.provided &&
+      rawExpectedRowVer.value !== null &&
+      rawExpectedRowVer.value !== undefined &&
+      rawExpectedRowVer.value !== ""
+        ? Number(rawExpectedRowVer.value)
+        : defaultBaseRowVer !== null
+          ? defaultBaseRowVer
+          : NaN;
+    const expectedRowVer =
+      Number.isFinite(parsedExpectedRowVer) && parsedExpectedRowVer >= 0
+        ? parsedExpectedRowVer
+        : undefined;
+
+    const clientInstanceId =
+      typeof item?.clientInstanceId === "string" && item.clientInstanceId.trim()
+        ? item.clientInstanceId.trim()
+        : defaultClientInstanceId;
+    const itemParsedRev = Number(item?.clientRevision ?? item?.rev ?? NaN);
+    const clientRev =
+      Number.isFinite(itemParsedRev) && itemParsedRev > 0 ? itemParsedRev : defaultClientRev;
+
+    const fieldBaseMap: Record<string, number> =
+      item?.fieldBaseMap && typeof item.fieldBaseMap === "object"
+        ? { ...defaultFieldBaseMap, ...item.fieldBaseMap }
+        : pinSource?.fieldBaseMap && typeof pinSource.fieldBaseMap === "object"
+          ? { ...defaultFieldBaseMap, ...pinSource.fieldBaseMap }
+          : typeof item?.fbase === "string" && item.fbase
+            ? { ...defaultFieldBaseMap, ...parseFbaseMap(item.fbase) }
+            : defaultFieldBaseMap;
+
+    const expStatus = pickPin<string | null>("expectedStatus");
+    const expAlert = pickPin<string | null>("expectedReconciliationAlert");
+    const expDraftHash = pickPin<string | null>("expectedDraftTextHash");
+    const expNoteHash = pickPin<string | null>("expectedTeacherNoteHash");
+    const expTagsHash = pickPin<string | null>("expectedQuickTagsHash");
+    const expAtt = pickPin<string | null>("expectedAttendanceStatus");
+    const expCpHash = pickPin<string | null>("expectedCheckpointCoreHash");
+
+    const atomicStatus =
+      String(status || "").trim().toUpperCase() === "WAITING_APPROVAL"
+        ? "WAITING_APPROVAL"
+        : "DRAFT";
+
+    const atomicRes = (sessionFeedbackRepo as any).applyAiProposalAtomic({
+      classId,
+      sessionId,
+      studentId,
+      strengths,
+      improvements,
+      actionPlan,
+      finalText,
+      status: atomicStatus,
+      clientInstanceId,
+      clientRev,
+      ...(expectedRowVer !== undefined ? { expectedRowVer } : {}),
+      ...(Object.keys(fieldBaseMap).length > 0 ? { fieldBaseMap } : {}),
+      ...(expStatus.provided && expStatus.value !== undefined
+        ? { expectedStatus: expStatus.value }
+        : {}),
+      ...(expAlert.provided ? { expectedReconciliationAlert: expAlert.value ?? null } : {}),
+      ...(expDraftHash.provided && expDraftHash.value !== undefined
+        ? { expectedDraftTextHash: expDraftHash.value }
+        : {}),
+      ...(expNoteHash.provided && expNoteHash.value !== undefined
+        ? { expectedTeacherNoteHash: expNoteHash.value }
+        : {}),
+      ...(expTagsHash.provided && expTagsHash.value !== undefined
+        ? { expectedQuickTagsHash: expTagsHash.value }
+        : {}),
+      ...(expAtt.provided && expAtt.value !== undefined
+        ? { expectedAttendanceStatus: expAtt.value }
+        : {}),
+      ...(expCpHash.provided && expCpHash.value !== undefined
+        ? { expectedCheckpointCoreHash: expCpHash.value }
+        : {}),
+    });
+
+    if (!atomicRes?.applied) {
+      return {
+        statusHttp: 409,
+        studentId,
+        body: {
+          success: false,
+          applied: false,
+          conflict: true,
+          reason: atomicRes?.reason || "CONFLICT",
+          studentId,
+          versionMeta: atomicRes?.versionMeta,
+          reconciliationAlert: atomicRes?.reconciliationAlert ?? null,
+          error:
+            "Đề xuất AI đã hết hiệu lực do dữ liệu buổi học vừa thay đổi. Bản nháp hiện tại của giáo viên được giữ nguyên (0 ghi dở dang).",
+        },
+      };
+    }
+
+    return {
+      statusHttp: 200,
+      studentId,
+      body: {
+        success: true,
+        applied: true,
+        atomic: true,
+        studentId,
+        acceptedFields: ["strengths", "improvements", "actionPlan", "finalText"],
+        staleFields: [],
+        partialStale: false,
+        versionMeta: atomicRes.versionMeta,
+        reconciliationAlert: atomicRes.reconciliationAlert ?? null,
+        message: "Đã áp dụng đề xuất AI nguyên tử (trọn 4 mục) vào SQLite.",
       },
     };
   }
@@ -510,7 +695,9 @@ function saveSingleDraftItem(params: {
     const existingCp = prevCpBeforeSave;
     const sessMatch = sessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i);
     const inferredStage = sessMatch
-      ? safeResolveCpStageSd(classId, Number(sessMatch[1])).cpStage
+      ? safeResolveCpStageSd(classId, Number(sessMatch[1]), {
+          syllabusList: getSafeSyllabusListSd(),
+        }).cpStage
       : null;
     const resolvedStage =
       checkpointData.cpStage === 1 || checkpointData.cpStage === 2
@@ -519,12 +706,64 @@ function saveSingleDraftItem(params: {
     const isLegoRow = Boolean(
       checkpointData.isLego ?? existingCp?.isLego ?? safeIsLegoSd(classId)
     );
+    const legoClassHint = isLegoRow ? "LEGO" : classId;
+    const activeCompKeys = isLegoRow ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
     const nextCompScores = checkpointData.competencyScores
-      ? safeParseCompScoresSd(checkpointData.competencyScores)
+      ? safeParseCompScoresSd(checkpointData.competencyScores, legoClassHint)
       : existingCp?.competencyScores ?? null;
     const nextCompAvg = nextCompScores
-      ? safeCalcCompAvgSd(nextCompScores, isLegoRow ? "LEGO" : classId)
+      ? safeCalcCompAvgSd(nextCompScores, legoClassHint)
       : existingCp?.competencyAverage ?? null;
+
+    let nextCompSourceByKey: CompetencySourceByKey | undefined = existingCp?.competencySourceByKey;
+    let nextCompSource = existingCp?.competencySource;
+    if (checkpointData.competencyScores && nextCompScores) {
+      const incomingByKey =
+        typeof sanitizeCompetencySourceByKey === "function"
+          ? sanitizeCompetencySourceByKey(checkpointData.competencySourceByKey, activeCompKeys)
+          : undefined;
+      const incomingAgg =
+        typeof sanitizeCompetencySource === "function"
+          ? sanitizeCompetencySource(checkpointData.competencySource)
+          : undefined;
+      const builtByKey: CompetencySourceByKey = {};
+      for (const k of activeCompKeys) {
+        const prevVal = existingCp?.competencyScores?.[k];
+        const nextVal = nextCompScores[k];
+        const explicitKeySrc =
+          incomingByKey?.[k] ||
+          (typeof sanitizeCompetencyCriterionSource === "function"
+            ? sanitizeCompetencyCriterionSource(checkpointData.competencySourceByKey?.[k])
+            : undefined);
+        if (explicitKeySrc) {
+          builtByKey[k] = explicitKeySrc;
+        } else if (existingCp?.competencyScores && prevVal !== nextVal) {
+          builtByKey[k] = "MANUAL_UI";
+        } else if (existingCp?.competencySourceByKey?.[k]) {
+          builtByKey[k] = existingCp.competencySourceByKey[k];
+        } else if (incomingAgg && incomingAgg !== "MIXED") {
+          builtByKey[k] = incomingAgg;
+        } else {
+          builtByKey[k] = "MANUAL_UI";
+        }
+      }
+      nextCompSourceByKey = builtByKey;
+      nextCompSource =
+        typeof deriveAggregateCompetencySource === "function"
+          ? deriveAggregateCompetencySource(builtByKey, activeCompKeys)
+          : incomingAgg || "MANUAL_UI";
+    } else if (checkpointData.competencySourceByKey !== undefined || checkpointData.competencySource !== undefined) {
+      const incomingByKey =
+        typeof sanitizeCompetencySourceByKey === "function"
+          ? sanitizeCompetencySourceByKey(checkpointData.competencySourceByKey, activeCompKeys)
+          : undefined;
+      if (incomingByKey) nextCompSourceByKey = incomingByKey;
+      const incomingAgg =
+        typeof sanitizeCompetencySource === "function"
+          ? sanitizeCompetencySource(checkpointData.competencySource)
+          : undefined;
+      if (incomingAgg) nextCompSource = incomingAgg;
+    }
     const mergedDraftCp = {
       ...(existingCp || {}),
       ...checkpointData,
@@ -578,6 +817,8 @@ function saveSingleDraftItem(params: {
       competencyAverage: nextCompAvg,
       lmsCompetencyScores:
         checkpointData.lmsCompetencyScores || existingCp?.lmsCompetencyScores || null,
+      ...(nextCompSourceByKey ? { competencySourceByKey: nextCompSourceByKey } : {}),
+      ...(nextCompSource ? { competencySource: nextCompSource } : {}),
       processSummary: checkpointData.processSummary || existingCp?.processSummary || null,
       lmsSyncedAt: checkpointData.lmsSyncedAt || existingCp?.lmsSyncedAt || null,
       computedAt: checkpointData.computedAt || existingCp?.computedAt || null,
@@ -625,6 +866,7 @@ function saveSingleDraftItem(params: {
     status: effectiveStatus as any,
     versionMetaJson: JSON.stringify(meta),
     checkpointDataJson: nextCheckpointDataJson,
+    ...(clearReconciliationAlert === true ? { clearReconciliationAlert: true } : {}),
   });
 
   if (
@@ -695,6 +937,9 @@ function saveSingleDraftItem(params: {
     } catch {}
   }
 
+  const persistedReconciliationAlert =
+    clearReconciliationAlert === true ? null : (existing as any)?.reconciliationAlert ?? null;
+
   return {
     statusHttp: 200,
     studentId,
@@ -706,6 +951,7 @@ function saveSingleDraftItem(params: {
       ...(staleFields.length > 0 ? { partialStale: true } : {}),
       message: "Đã lưu nháp tức thì vào SQLite.",
       versionMeta: meta,
+      reconciliationAlert: persistedReconciliationAlert,
     },
   };
 }
@@ -782,6 +1028,7 @@ export async function POST(req: Request) {
       let failedCount = 0;
       let staleCount = 0;
       let firstError = "";
+      let firstFailureStatus = 400;
 
       for (const rawItem of batchItems) {
         let itemRes: {
@@ -799,6 +1046,7 @@ export async function POST(req: Request) {
             defaultBaseRowVer,
             defaultFieldBaseMap,
             defaultExplicitFields,
+            defaultApplyAiProposal: Boolean(body?.applyAiProposal),
           });
         } catch (itemErr: any) {
           const fallbackStudentId =
@@ -826,6 +1074,7 @@ export async function POST(req: Request) {
           failedCount++;
           if (!firstError && itemRes.body.error) {
             firstError = itemRes.body.error;
+            firstFailureStatus = itemRes.statusHttp || 400;
           }
         }
       }
@@ -842,7 +1091,7 @@ export async function POST(req: Request) {
             results,
             versionMetaByStudent,
           },
-          { status: failedCount === 0 ? 200 : 400 }
+          { status: failedCount === 0 ? 200 : firstFailureStatus }
         );
       }
 
@@ -859,7 +1108,7 @@ export async function POST(req: Request) {
             ? { error: firstError || "Một số học viên không thể lưu nháp." }
             : { message: `Đã lưu nháp hàng loạt cho ${savedCount}/${batchItems.length} học viên.` }),
         },
-        { status: failedCount === 0 ? 200 : 400 }
+        { status: failedCount === 0 ? 200 : firstFailureStatus }
       );
     }
 
@@ -872,6 +1121,7 @@ export async function POST(req: Request) {
       defaultBaseRowVer,
       defaultFieldBaseMap,
       defaultExplicitFields,
+      defaultApplyAiProposal: Boolean(body?.applyAiProposal),
     });
 
     return NextResponse.json(singleRes.body, { status: singleRes.statusHttp });

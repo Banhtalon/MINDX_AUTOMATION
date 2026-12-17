@@ -77,6 +77,8 @@ export interface CourseSyllabus {
   courseName: string;
   description: string;
   checkpointSessions?: number[];
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
   sessions: CourseSession[];
 }
 

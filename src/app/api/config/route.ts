@@ -339,11 +339,79 @@ export async function POST(req: Request) {
           checkpointSessions = getDefaultCheckpointSessions(courseCode);
         }
 
+        if (
+          rawCourse.studyMaterialsUrl !== undefined &&
+          rawCourse.studyMaterialsUrl !== null &&
+          typeof rawCourse.studyMaterialsUrl !== "string"
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Link tài liệu / học liệu (studyMaterialsUrl) của khóa '${courseCode}' phải là chuỗi ký tự hợp lệ.`,
+            },
+            { status: 400 }
+          );
+        }
+        const studyMaterialsUrl =
+          typeof rawCourse.studyMaterialsUrl === "string"
+            ? rawCourse.studyMaterialsUrl.trim()
+            : "";
+        if (studyMaterialsUrl) {
+          let isValidMaterialUrl = false;
+          if (!/\s/.test(studyMaterialsUrl)) {
+            try {
+              const parsedUrl = new URL(studyMaterialsUrl);
+              isValidMaterialUrl =
+                parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:";
+            } catch {
+              isValidMaterialUrl = false;
+            }
+          }
+          if (!isValidMaterialUrl) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: `Link tài liệu / học liệu của khóa '${courseCode}' phải là đường dẫn http:// hoặc https:// hợp lệ.`,
+              },
+              { status: 400 }
+            );
+          }
+        }
+
+        if (
+          rawCourse.studyMaterialsLabel !== undefined &&
+          rawCourse.studyMaterialsLabel !== null &&
+          typeof rawCourse.studyMaterialsLabel !== "string"
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Nhãn hiển thị tài liệu (studyMaterialsLabel) của khóa '${courseCode}' phải là chuỗi ký tự hợp lệ.`,
+            },
+            { status: 400 }
+          );
+        }
+        const studyMaterialsLabel =
+          typeof rawCourse.studyMaterialsLabel === "string"
+            ? rawCourse.studyMaterialsLabel.trim()
+            : "";
+        if (studyMaterialsLabel.length > 200) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Nhãn hiển thị tài liệu của khóa '${courseCode}' không được vượt quá 200 ký tự.`,
+            },
+            { status: 400 }
+          );
+        }
+
         normalizedCourses.push({
           courseCode,
           courseName,
           description,
           checkpointSessions,
+          ...(studyMaterialsUrl ? { studyMaterialsUrl } : {}),
+          ...(studyMaterialsLabel ? { studyMaterialsLabel } : {}),
           sessions,
         });
       }
@@ -386,8 +454,21 @@ export async function POST(req: Request) {
                   JSON.stringify(base.checkpointSessions ?? []) &&
                 JSON.stringify(inc.checkpointSessions ?? []) ===
                   JSON.stringify(base.checkpointSessions ?? []);
+              const revertedMaterialsUrl =
+                (curr.studyMaterialsUrl ?? "") !== (base.studyMaterialsUrl ?? "") &&
+                (inc.studyMaterialsUrl ?? "") === (base.studyMaterialsUrl ?? "");
+              const revertedMaterialsLabel =
+                (curr.studyMaterialsLabel ?? "") !== (base.studyMaterialsLabel ?? "") &&
+                (inc.studyMaterialsLabel ?? "") === (base.studyMaterialsLabel ?? "");
 
-              if (revertedName || revertedDesc || revertedSessions || revertedCheckpoints) {
+              if (
+                revertedName ||
+                revertedDesc ||
+                revertedSessions ||
+                revertedCheckpoints ||
+                revertedMaterialsUrl ||
+                revertedMaterialsLabel
+              ) {
                 return NextResponse.json(
                   {
                     success: false,

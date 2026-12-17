@@ -1703,6 +1703,373 @@ export function getRowReadinessSummary(
   };
 }
 
+export type SpckQcSoftWarningKind =
+  | "COMMENT_SHORT"
+  | "COMMENT_PLACEHOLDER"
+  | "COMMENT_GARBLED"
+  | "RESOURCE_MISSING"
+  | "RESOURCE_UNSCANNED"
+  | "YOUTUBE_INVALID";
+
+export interface SpckQcSoftWarningItem {
+  code: string;
+  message: string;
+  kind: SpckQcSoftWarningKind;
+}
+
+export interface SpckQcSoftWarningsResult {
+  warnings: SpckQcSoftWarningItem[];
+}
+
+export type SpckQcSoftWarningRowInput = Partial<
+  Pick<
+    ScannedFolderUIItem,
+    | "folderPath"
+    | "teacherComment"
+    | "attachments"
+    | "screenshots"
+    | "relatedLinksText"
+    | "youtubeUrlsText"
+    | "thumbnailPath"
+  >
+>;
+
+export function isRoboticsClassUi(classId?: string | null): boolean {
+  if (isLegoRoboticsClassUi(classId)) return true;
+  const s = String(classId || "").trim().toUpperCase();
+  if (!s) return false;
+  return /(?:^|[-_\s])(ROB|ROBO|ROBOT|ROBOTICS|PREB|PREA|PREI|ARM|ARMA|ARMB|ARMI|SEM|SEMA|SEMB|SEMI|EV3|VEX|SPIKE|WEDO|ARDUINO)[A-Z0-9]*\b/i.test(
+    s
+  );
+}
+
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+/**
+ * Validates YouTube video URL syntax strictly against real YouTube domains and video paths.
+ * Note: syntax validation only — does NOT check remote video reachability/availability.
+ */
+export function isValidYoutubeVideoUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.port) {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === "youtu.be") {
+    const match = parsed.pathname.match(/^\/([A-Za-z0-9_-]{11})\/?$/);
+    return Boolean(match && YOUTUBE_VIDEO_ID_RE.test(match[1]));
+  }
+  if (
+    host === "youtube.com" ||
+    host === "www.youtube.com" ||
+    host === "m.youtube.com"
+  ) {
+    const path = parsed.pathname;
+    if (path === "/watch" || path === "/watch/") {
+      const v = parsed.searchParams.get("v") || "";
+      return YOUTUBE_VIDEO_ID_RE.test(v);
+    }
+    const segMatch = path.match(
+      /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})\/?$/
+    );
+    return Boolean(segMatch && YOUTUBE_VIDEO_ID_RE.test(segMatch[1]));
+  }
+  return false;
+}
+
+const SPCK_TAG_TAIL = `(?:\\s(?:[^>"']|"[^"]*"|'[^']*')*|\\/)?>`;
+const SPCK_HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const SPCK_BR_TAG_RE = new RegExp(`<br${SPCK_TAG_TAIL}`, "gi");
+const SPCK_BLOCK_TAG_RE = new RegExp(
+  `<\\/?(?:p|div|li|ul|ol|tr|h[1-6]|blockquote|section|article)${SPCK_TAG_TAIL}`,
+  "gi"
+);
+const SPCK_INLINE_TAG_RE = new RegExp(
+  `<\\/?(?:strong|b|em|i|u|s|strike|del|ins|mark|sub|sup|code|small|span|a|font|kbd|abbr|var|samp|cite|q|time|label|bdi|bdo|wbr)${SPCK_TAG_TAIL}`,
+  "gi"
+);
+const SPCK_OTHER_HTML_TAG_RE = new RegExp(
+  `<\\/?[a-z][a-z0-9:-]*${SPCK_TAG_TAIL}`,
+  "gi"
+);
+const SPCK_INVISIBLE_CHARS_RE = /[\u200B-\u200D\u2060\uFEFF\u00AD]/g;
+const SPCK_CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const SPCK_CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+const SPCK_PLACEHOLDER_TOKEN_RE =
+  /^(?:n\/a|none|null|tbd|todo|chưa\s*có(?:\s*nhận\s*xét)?|không\s*có(?:\s*nhận\s*xét)?|placeholder|updating|đang\s*cập\s*nhật|test)\.?$/iu;
+const SPCK_LEAKED_STUDENT_TOKEN_RE = /\bSTUDENT_\d{1,3}\b/i;
+const SPCK_VALID_VIETNAMESE_EXT_A_B = new Set([
+  "\u0102",
+  "\u0103",
+  "\u0110",
+  "\u0111",
+  "\u0128",
+  "\u0129",
+  "\u0168",
+  "\u0169",
+  "\u01A0",
+  "\u01A1",
+  "\u01AF",
+  "\u01B0",
+]);
+const SPCK_FOREIGN_LATIN1_RE = /[æÆøØþÞðÐßñÑçÇäÄöÖüÜåÅÿŸîÎûÛëËïÏ]/;
+const SPCK_COMBINING_MARK_RE = /[\u0300-\u036F]/;
+const SPCK_URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>()]+/gi;
+const SPCK_INLINE_CODE_RE = /`[^`\n]+`/g;
+const SPCK_MIN_VISIBLE_COMMENT_CHARS = 20;
+
+function decodeSpckHtmlEntitiesSinglePass(raw: string): string {
+  return String(raw || "").replace(
+    /&(?:nbsp|amp|lt|gt|quot|apos|ndash|mdash|#\d+|#x[0-9a-f]+);/gi,
+    (entity) => {
+      const lower = entity.toLowerCase();
+      if (lower === "&nbsp;") return " ";
+      if (lower === "&amp;") return "&";
+      if (lower === "&lt;") return "<";
+      if (lower === "&gt;") return ">";
+      if (lower === "&quot;") return '"';
+      if (lower === "&apos;") return "'";
+      if (lower === "&ndash;") return "–";
+      if (lower === "&mdash;") return "—";
+      if (lower.startsWith("&#x")) {
+        const code = parseInt(lower.slice(3, -1), 16);
+        if (code === 0x09 || code === 0x0a || code === 0x0d || code === 0xa0) {
+          return " ";
+        }
+        return Number.isFinite(code) &&
+          code >= 0x20 &&
+          code <= 0x10ffff &&
+          (code < 0xd800 || code > 0xdfff)
+          ? String.fromCodePoint(code)
+          : entity;
+      }
+      if (lower.startsWith("&#")) {
+        const code = parseInt(lower.slice(2, -1), 10);
+        if (code === 9 || code === 10 || code === 13 || code === 160) {
+          return " ";
+        }
+        return Number.isFinite(code) &&
+          code >= 0x20 &&
+          code <= 0x10ffff &&
+          (code < 0xd800 || code > 0xdfff)
+          ? String.fromCodePoint(code)
+          : entity;
+      }
+      return entity;
+    }
+  );
+}
+
+function stripSpckCommentHtmlBeforeWhitespaceCollapse(rawComment: string): string {
+  return decodeSpckHtmlEntitiesSinglePass(
+    String(rawComment || "")
+      .replace(SPCK_HTML_COMMENT_RE, "")
+      .replace(SPCK_BR_TAG_RE, "\n")
+      .replace(SPCK_BLOCK_TAG_RE, "\n")
+      .replace(SPCK_INLINE_TAG_RE, "")
+      .replace(SPCK_OTHER_HTML_TAG_RE, " ")
+  );
+}
+
+/**
+ * Extracts user-visible plain text from an SPCK teacher comment:
+ * strips HTML tags, decodes HTML entities single-pass, removes invisible Unicode
+ * format chars & control chars, collapses whitespace, trims, and NFC-normalizes.
+ */
+export function extractVisibleSpckCommentPlainText(rawComment: string): string {
+  return stripSpckCommentHtmlBeforeWhitespaceCollapse(rawComment)
+    .replace(SPCK_INVISIBLE_CHARS_RE, "")
+    .replace(SPCK_CONTROL_CHAR_GLOBAL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .normalize("NFC");
+}
+
+function detectSpckCommentGarbledMessage(
+  rawDecodedNfc: string,
+  visibleNfc: string
+): string | null {
+  if (rawDecodedNfc.includes("\uFFFD") || SPCK_CONTROL_CHAR_RE.test(rawDecodedNfc)) {
+    return "Nhận xét chứa ký tự lỗi mã hóa hoặc ký tự điều khiển bất thường, cần rà soát lại.";
+  }
+  if (SPCK_LEAKED_STUDENT_TOKEN_RE.test(visibleNfc)) {
+    return "Nhận xét còn sót mã ẩn danh học viên (STUDENT_XX), cần sửa trước khi nộp.";
+  }
+  const withoutUrlsAndCode = visibleNfc
+    .replace(SPCK_URL_RE, " ")
+    .replace(SPCK_INLINE_CODE_RE, " ");
+  for (const ch of Array.from(withoutUrlsAndCode)) {
+    const cp = ch.codePointAt(0) || 0;
+    const isForeignExtLatin =
+      cp >= 0x0100 && cp <= 0x024f && !SPCK_VALID_VIETNAMESE_EXT_A_B.has(ch);
+    if (
+      isForeignExtLatin ||
+      SPCK_FOREIGN_LATIN1_RE.test(ch) ||
+      SPCK_COMBINING_MARK_RE.test(ch)
+    ) {
+      return `Nhận xét có dấu hiệu lỗi dấu/ký tự ngoại lai bất thường ("${ch}"), nên kiểm tra lại chính tả tiếng Việt.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes non-blocking soft QC warnings for an SPCK student row (B12-B14).
+ * Reads STRICTLY `row.teacherComment` (never Session 14 letter preview) and
+ * never alters `getRowReadinessSummary(...).ready` or `missingReasons`.
+ */
+export function computeSpckQcSoftWarnings(
+  row: SpckQcSoftWarningRowInput,
+  options: {
+    selectedSessionNumber: number;
+    classId?: string | null;
+  }
+): SpckQcSoftWarningsResult {
+  const warnings: SpckQcSoftWarningItem[] = [];
+  const rawComment = String(row?.teacherComment ?? "");
+  const rawDecodedNfc = stripSpckCommentHtmlBeforeWhitespaceCollapse(rawComment).normalize(
+    "NFC"
+  );
+  const visibleComment = extractVisibleSpckCommentPlainText(rawComment);
+  const visibleLen = Array.from(visibleComment).length;
+
+  // 1. Comment quality soft warnings (strictly from row.teacherComment)
+  if (visibleLen === 0) {
+    warnings.push({
+      code: "SPCK_COMMENT_EMPTY",
+      kind: "COMMENT_SHORT",
+      message:
+        "Nhận xét SPCK buổi này đang trống (hoặc chỉ chứa HTML/khoảng trắng ẩn), cần bổ sung nhận xét cụ thể.",
+    });
+  } else {
+    const isPunctuationOnly = !/[\p{L}\p{N}]/u.test(visibleComment);
+    const isPlaceholderToken = SPCK_PLACEHOLDER_TOKEN_RE.test(visibleComment);
+    if (isPunctuationOnly || isPlaceholderToken) {
+      warnings.push({
+        code: "SPCK_COMMENT_PLACEHOLDER",
+        kind: "COMMENT_PLACEHOLDER",
+        message:
+          "Nhận xét SPCK hiện chỉ là ký tự/từ giữ chỗ (VD: \".\", \"-\", \"...\"), nên viết nhận xét đầy đủ.",
+      });
+    } else if (visibleLen < SPCK_MIN_VISIBLE_COMMENT_CHARS) {
+      warnings.push({
+        code: "SPCK_COMMENT_SHORT",
+        kind: "COMMENT_SHORT",
+        message: `Nhận xét SPCK hơi ngắn (${visibleLen}/${SPCK_MIN_VISIBLE_COMMENT_CHARS} ký tự), nên bổ sung thêm chi tiết về sản phẩm.`,
+      });
+    }
+
+    const garbledMessage = detectSpckCommentGarbledMessage(
+      rawDecodedNfc,
+      visibleComment
+    );
+    if (garbledMessage) {
+      warnings.push({
+        code: "SPCK_COMMENT_GARBLED",
+        kind: "COMMENT_GARBLED",
+        message: garbledMessage,
+      });
+    }
+  }
+
+  // 2. YouTube URL syntax validation (syntax only; never claims remote reachability)
+  const parsedYt = parseYoutubeUrlsFromText(row?.youtubeUrlsText || "");
+  const validYt = parsedYt.filter((u) => isValidYoutubeVideoUrl(u));
+  const invalidYt = parsedYt.filter((u) => !isValidYoutubeVideoUrl(u));
+  if (invalidYt.length > 0) {
+    warnings.push({
+      code: "SPCK_YOUTUBE_INVALID",
+      kind: "YOUTUBE_INVALID",
+      message:
+        invalidYt.length === 1
+          ? `Link YouTube chưa đúng cú pháp URL video hợp lệ ("${invalidYt[0].slice(
+              0,
+              48
+            )}"). Hãy dùng youtube.com/watch?v=..., youtu.be/... hoặc youtube.com/shorts/...`
+          : `Có ${invalidYt.length} dòng YouTube chưa đúng cú pháp URL video hợp lệ (youtube.com/watch?v=..., youtu.be/... hoặc /shorts/...).`,
+    });
+  }
+
+  // 3. Session-aware resource hints (B12-B14), distinguishing unscanned vs missing vs N/A (LEGO/Robotics)
+  const sessNum = Number(options?.selectedSessionNumber || 0);
+  const isSpckSession = sessNum === 12 || sessNum === 13 || sessNum === 14;
+  if (isSpckSession) {
+    const isRobotics = isRoboticsClassUi(options?.classId);
+    const hasFolderPath = Boolean(String(row?.folderPath || "").trim());
+    const attachmentCount = Array.isArray(row?.attachments)
+      ? row.attachments.length
+      : 0;
+    const screenshotCount = Array.isArray(row?.screenshots)
+      ? row.screenshots.length
+      : 0;
+    const parsedLinks = parseRelatedLinksFromText(row?.relatedLinksText || "");
+    const hasValidRelatedLink = parsedLinks.some((l) =>
+      /^https?:\/\//i.test(String(l.url || "").trim())
+    );
+    const thumbPath = String(row?.thumbnailPath || "").trim();
+    const hasRealThumbnail =
+      Boolean(thumbPath) &&
+      !thumbPath.toLowerCase().includes("default-spck-thumbnail");
+
+    if (isRobotics) {
+      // LEGO / Robotics classes do not require code attachments; only hint if model photo/video media is missing.
+      if (
+        !hasRealThumbnail &&
+        screenshotCount === 0 &&
+        validYt.length === 0 &&
+        !hasValidRelatedLink
+      ) {
+        warnings.push({
+          code: "SPCK_ROBOTICS_MEDIA_MISSING",
+          kind: "RESOURCE_MISSING",
+          message:
+            "Lớp Robotics/LEGO chưa có ảnh mô hình hoặc video demo thực tế (đang chỉ dùng ảnh Logo mặc định).",
+        });
+      }
+    } else {
+      // Coding classes (B12-14): distinguish unscanned folder vs scanned folder with 0 attachments & no product link.
+      if (!hasFolderPath) {
+        if (attachmentCount === 0 && !hasValidRelatedLink) {
+          warnings.push({
+            code: "SPCK_RESOURCE_UNSCANNED",
+            kind: "RESOURCE_UNSCANNED",
+            message:
+              "Chưa quét/gán thư mục SPCK cho học viên (chưa xác định được tệp đính kèm sản phẩm).",
+          });
+        }
+      } else if (attachmentCount === 0 && !hasValidRelatedLink) {
+        warnings.push({
+          code: "SPCK_CODING_ATTACHMENTS_MISSING",
+          kind: "RESOURCE_MISSING",
+          message: `Thư mục dự án đã quét nhưng chưa có tệp đính kèm/mã nguồn (0 file) cho Buổi ${sessNum}.`,
+        });
+      }
+    }
+
+    // Buổi 14 (Demo Day): soft hint when no valid YouTube demo link is provided (avoid duplicate if YOUTUBE_INVALID already fired)
+    if (sessNum === 14 && validYt.length === 0 && invalidYt.length === 0) {
+      warnings.push({
+        code: "SPCK_B14_YOUTUBE_MISSING",
+        kind: "RESOURCE_MISSING",
+        message:
+          "Buổi 14 (Demo Day) chưa có link YouTube video thuyết trình/demo hợp lệ.",
+      });
+    }
+  }
+
+  return { warnings };
+}
+
 export interface SpckListScopeValidationResult {
   valid: boolean;
   error?: string;
@@ -2375,6 +2742,7 @@ const spckUiHelpersBundle = {
   DEMO_SCORE_ITEMS_ROBOTICS_UI,
   DEMO_SCORE_ITEMS_LEGO_ROBOTICS_UI,
   isLegoRoboticsClassUi,
+  isRoboticsClassUi,
   isGameMakerGxClassUi,
   getCompetencyItemsForClassUi,
   extractSession14TagLabelsFromConfig,
@@ -2390,6 +2758,9 @@ const spckUiHelpersBundle = {
   parseRelatedLinksFromText,
   parseYoutubeUrlsFromText,
   getRowReadinessSummary,
+  isValidYoutubeVideoUrl,
+  extractVisibleSpckCommentPlainText,
+  computeSpckQcSoftWarnings,
   validateSpckListResponseScope,
   buildRowFromDbRecord,
   getDemoScoreItemsForClassUi,

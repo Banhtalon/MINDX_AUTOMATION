@@ -1,7 +1,24 @@
+import crypto from "node:crypto";
 import { getGeminiModel } from "./client";
-import { sessionFeedbackRepo, studentRepo, type SessionFeedbackRecord } from "../db/sqlite";
+import {
+  extractCheckpointCoreSnapshotHash as _extractCheckpointCoreSnapshotHash,
+  sessionFeedbackRepo,
+  studentRepo,
+  type SessionFeedbackRecord,
+} from "../db/sqlite";
 import { getCoursesSyllabus, getQuickTags } from "../db/json-config";
-import { createRosterNameScrubber as _createRosterNameScrubber } from "../ai/pii-anonymizer";
+import {
+  anonymize as _anonymizePii,
+  createRosterNameScrubber as _createRosterNameScrubber,
+} from "../ai/pii-anonymizer";
+import { stripVietnameseDiacritics as _stripVietnameseDiacritics } from "../utils/vietnamese-match";
+import {
+  COMPETENCY_AREA_SPECS,
+  LEGO_COMPETENCY_AREA_SPECS,
+  getCompetencySpecsForClassPure,
+  type AnyCompetencyAreaSpec,
+  type CompetencyScores,
+} from "../checkpoint/competency-specs";
 import {
   formatCheckpointScoreHeaderLine,
   isLegoRoboticsClassCodePure,
@@ -15,6 +32,15 @@ import {
 } from "../checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "../checkpoint/checkpoint-history-loader";
 import { resolveCheckpointSessionsForClass } from "../quick-tags";
+import {
+  extractCheckpointHeaderLine,
+  extractPlusIssueLines,
+  inspectSessionCommentQc,
+  parseThreeBulletComment,
+  validateAiQuickFixProposal,
+  type CheckpointDataWithOptionalSources,
+  type QcWarning,
+} from "../comments/comment-qc-guard";
 const safeResolveCheckpointStageCg =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
@@ -53,6 +79,185 @@ const sharedCreateRosterNameScrubber =
   typeof _createRosterNameScrubber === "function"
     ? _createRosterNameScrubber
     : (console as any).__mindxPiiAnonymizer?.createRosterNameScrubber;
+const sharedAnonymizePii =
+  typeof _anonymizePii === "function"
+    ? _anonymizePii
+    : (console as any).__mindxPiiAnonymizer?.anonymize;
+const safeExtractCheckpointCoreHashCg =
+  typeof _extractCheckpointCoreSnapshotHash === "function"
+    ? _extractCheckpointCoreSnapshotHash
+    : null;
+const safeGetCompetencySpecsCg =
+  typeof getCompetencySpecsForClassPure === "function"
+    ? getCompetencySpecsForClassPure
+    : (classId?: string | null) =>
+        safeIsLegoCg(classId) ? LEGO_COMPETENCY_AREA_SPECS : COMPETENCY_AREA_SPECS;
+
+const STRICT_EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const STRICT_PHONE_RE =
+  /(?<![\p{L}\p{N}_/-])(?:\(\+?84\)|\+?84|\(0\d{1,3}\)|0)(?:[\s.\-()]?\d){7,11}(?![\p{L}\p{N}_/-])/gu;
+
+export function redactContactInfoStrict(rawText: string): string {
+  if (!rawText) return "";
+  let out = String(rawText).normalize("NFC");
+  out = out.replace(STRICT_EMAIL_RE, "[REDACTED_EMAIL]");
+  out = out.replace(STRICT_PHONE_RE, (match) => {
+    const trimmed = match.trim();
+    if (/^\d{2}[./-]\d{2}[./-](?:19|20)\d{2}$/.test(trimmed)) return match;
+    if (/^(?:19|20)\d{2}[./-]\d{2}[./-]\d{2}$/.test(trimmed)) return match;
+    const digits = trimmed.replace(/\D/g, "");
+    const starts84 = digits.startsWith("84");
+    const starts0 = digits.startsWith("0");
+    if ((starts84 && digits.length >= 10 && digits.length <= 12) || (starts0 && digits.length >= 9 && digits.length <= 11)) {
+      return "[REDACTED_PHONE]";
+    }
+    return match;
+  });
+  return out;
+}
+
+function normalizeNameKeyForCompare(raw: string): string {
+  const fn =
+    typeof _stripVietnameseDiacritics === "function"
+      ? _stripVietnameseDiacritics
+      : (console as any).__mindxVietnameseMatch?.stripVietnameseDiacritics;
+  if (typeof fn === "function") {
+    return fn(String(raw || ""))
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return String(raw || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Scrubs target student's name (mapped to `targetAnonId`), EVERY peer student's full & short names
+ * in the class (mapped to `STUDENT_PEER`), phone numbers (`0\d{8,10}`, `\+84\d{8,10}`), and emails
+ * before sending ANY prompt (batch generation OR AI quick-fix) to Gemini (`Q05`, `Q29`).
+ */
+export function scrubPeerNamesAndContacts(
+  text: string,
+  targetFullName: string,
+  targetAnonId: string,
+  allClassStudentNames: string[] = []
+): string {
+  if (!text) return "";
+  const contactRedacted = redactContactInfoStrict(text);
+  const cleanTarget = String(targetFullName || "").normalize("NFC").trim().replace(/\s+/g, " ");
+  const targetKey = normalizeNameKeyForCompare(cleanTarget);
+  const safeAnonId = String(targetAnonId || "STUDENT_01").trim() || "STUDENT_01";
+
+  const peerNames: string[] = [];
+  const seenPeer = new Set<string>();
+  for (const rawName of allClassStudentNames || []) {
+    const clean = String(rawName || "").normalize("NFC").trim().replace(/\s+/g, " ");
+    if (!clean) continue;
+    const key = normalizeNameKeyForCompare(clean);
+    if (!key || key === targetKey || seenPeer.has(key)) continue;
+    seenPeer.add(key);
+    peerNames.push(clean);
+  }
+
+  if (typeof sharedAnonymizePii === "function") {
+    return sharedAnonymizePii(contactRedacted, {
+      ...(cleanTarget ? { targetFullName: cleanTarget, targetToken: safeAnonId } : {}),
+      peerNames,
+      peerToken: "STUDENT_PEER",
+      redactContactInfo: true,
+      matchJoinedFileNames: true,
+    }).text;
+  }
+
+  if (typeof sharedCreateRosterNameScrubber === "function") {
+    const scrubber = sharedCreateRosterNameScrubber({
+      rosterEntries: cleanTarget ? [{ fullName: cleanTarget, token: safeAnonId }] : [],
+      peerNames,
+      peerToken: "STUDENT_PEER",
+    });
+    return scrubber(contactRedacted, cleanTarget, safeAnonId);
+  }
+
+  return contactRedacted;
+}
+
+export interface CheckpointCompetencyBreakdownItem {
+  key: keyof CompetencyScores;
+  labelVi: string;
+  rating: number | null;
+  band: "high_4_5" | "medium_3" | "low_1_2" | "unknown";
+  source: string;
+}
+
+/**
+ * Builds the full 7 (LEGO) or 9 (Coding/Robotics) `[ĐNL]` competency breakdown strictly from
+ * `getCompetencySpecsForClassPure` (never iterating raw object keys).
+ */
+export function buildCheckpointCompetencyBreakdown(
+  cpData: CheckpointDataWithOptionalSources,
+  classCode: string,
+  isRoboticsClass: boolean
+): CheckpointCompetencyBreakdownItem[] {
+  const isLegoCp = Boolean(cpData?.isLego ?? safeIsLegoCg(classCode));
+  const specs: readonly AnyCompetencyAreaSpec[] = isLegoCp
+    ? LEGO_COMPETENCY_AREA_SPECS
+    : safeGetCompetencySpecsCg(classCode);
+
+  const sourceByKey =
+    cpData?.competencySourceByKey && typeof cpData.competencySourceByKey === "object"
+      ? cpData.competencySourceByKey
+      : undefined;
+
+  const fallbackSource: string =
+    typeof cpData?.competencySource === "string" && cpData.competencySource.trim()
+      ? cpData.competencySource.trim()
+      : cpData?.lmsCompetencyScores
+        ? "LMS_CONFIRMED"
+        : cpData?.source === "MANUAL_UI"
+          ? "MANUAL_UI"
+          : cpData?.source === "LMS_SYNC" && cpData?.lmsCompetencyScores
+            ? "LMS_CONFIRMED"
+            : "AUTO_SUGGESTED";
+
+  return specs.map((spec) => {
+    const rawVal = cpData?.competencyScores?.[spec.key];
+    const rating =
+      typeof rawVal === "number" && Number.isInteger(rawVal) && rawVal >= 1 && rawVal <= 5
+        ? rawVal
+        : null;
+    const band: CheckpointCompetencyBreakdownItem["band"] =
+      rating === null
+        ? "unknown"
+        : rating >= 4
+          ? "high_4_5"
+          : rating === 3
+            ? "medium_3"
+            : "low_1_2";
+
+    const lmsVal = cpData?.lmsCompetencyScores?.[spec.key];
+    const hasMatchingLmsVal =
+      typeof lmsVal === "number" && Number.isInteger(lmsVal) && lmsVal === rating;
+
+    const source =
+      (sourceByKey && typeof sourceByKey[spec.key] === "string" && sourceByKey[spec.key]?.trim()) ||
+      (hasMatchingLmsVal ? "LMS_CONFIRMED" : fallbackSource);
+
+    const labelVi =
+      !isLegoCp && isRoboticsClass && "roboticsLabelVi" in spec && spec.roboticsLabelVi
+        ? spec.roboticsLabelVi
+        : spec.labelVi;
+
+    return {
+      key: spec.key,
+      labelVi,
+      rating,
+      band,
+      source,
+    };
+  });
+}
 
 export interface StudentCommentInput {
   studentId: string;
@@ -420,10 +625,148 @@ export function extractRecordedIssuesForPrompt(
   };
 }
 
+export interface QuickFixProposalStudentInput {
+  studentId: string;
+  fullName: string;
+  isActive?: boolean | number;
+  attendanceStatus?: "PRESENT" | "ABSENT" | "LATE" | "UNKNOWN";
+  quickTags?: string[];
+  teacherNote?: string;
+  currentCommentText: string;
+  checkpointData?: CheckpointDataWithOptionalSources | null;
+  expectedRowVer?: number | null;
+  status?: string | null;
+  reconciliationAlert?: string | null;
+}
+
+export interface QuickFixProposalInput {
+  classId: string;
+  classCode?: string;
+  sessionId: string;
+  sessionNumber: number;
+  topic: string;
+  keyKnowledge?: string[];
+  isCheckpointSession?: boolean;
+  student: QuickFixProposalStudentInput;
+  qcWarnings?: QcWarning[];
+  allClassStudentNames?: string[];
+}
+
+export interface QuickFixContextPin {
+  classId: string;
+  sessionId: string;
+  studentId: string;
+  expectedRowVer: number | null;
+  expectedStatus: string | null;
+  expectedReconciliationAlert: string | null;
+  expectedDraftTextHash: string;
+  expectedTeacherNoteHash: string;
+  expectedQuickTagsHash: string;
+  expectedAttendanceStatus: string;
+  expectedCheckpointCoreHash: string | null;
+  generatedAt: string;
+}
+
+export interface QuickFixProposalResult {
+  success: boolean;
+  rejected?: boolean;
+  rejectedReason?: string;
+  rejectedCodes?: string[];
+  proposal?: {
+    strengths: string;
+    improvements: string;
+    actionPlan: string;
+    formattedFullComment: string;
+  };
+  remainingWarnings: QcWarning[];
+  contextPin: QuickFixContextPin;
+}
+
+function sha256Text(raw: string): string {
+  return crypto.createHash("sha256").update(String(raw || "").trim(), "utf8").digest("hex");
+}
+
+function parseGeminiJsonSafe<T = any>(rawText: string): T {
+  const trimmed = String(rawText || "").trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(unfenced) as T;
+}
+
+const COLLABORATIVE_DEFAULT_LEAD_LINE =
+  "Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:";
+
+function softenHarshLeadLine(rawLeadLine: string): string {
+  const lead = String(rawLeadLine || "").normalize("NFC").trim();
+  if (!lead) return COLLABORATIVE_DEFAULT_LEAD_LINE;
+  if (
+    /chưa\s+tốt\s*,\s*cần\s+chấn\s+chỉnh\s+ngay|ý\s+thức\s+kỷ\s+luật(?:\s+và\s+sự\s+chuẩn\s+bị\s+bài)?(?:\s+của\s+con)?\s+(?:chưa\s+tốt|rất\s+kém|kém)|thường\s+xuyên\s+vi\s+phạm|luôn\s+luôn\s+vi\s+phạm|\bcá\s+biệt\b|\byếu\s+kém\b|\blười\s+biếng\b/i.test(
+      lead
+    )
+  ) {
+    return COLLABORATIVE_DEFAULT_LEAD_LINE;
+  }
+  return lead.replace(/cần\s+chấn\s+chỉnh\s+ngay/gi, "cần sớm khắc phục");
+}
+
+function bulletMatchesRequiredIssue(bulletLine: string, requiredIssue: string): boolean {
+  const lowerLine = bulletLine.toLowerCase();
+  const matchedRule = CLASSROOM_ISSUE_RULES.find((r) => r.matchRegex.test(requiredIssue));
+  if (matchedRule) {
+    return matchedRule.matchRegex.test(lowerLine);
+  }
+  const tokens = requiredIssue
+    .toLowerCase()
+    .replace(/\(\s*\d+\s*lần\s*\)/gi, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && t !== "lần");
+  if (tokens.length === 0) return false;
+  const hitCount = tokens.filter((t) => lowerLine.includes(t)).length;
+  return hitCount >= Math.max(1, Math.ceil(tokens.length * 0.6));
+}
+
+function enforceCountOnBulletLine(bulletLine: string, requiredIssue: string): string {
+  const expectedMatch = requiredIssue.match(/\(\s*(\d+)\s*lần\s*\)/i);
+  if (!expectedMatch) {
+    return bulletLine;
+  }
+  const expectedCount = Number(expectedMatch[1]);
+  const expectedToken = `(${expectedCount} lần)`;
+  const exactCountRe = new RegExp(`\\(\\s*${expectedCount}\\s*lần\\s*\\)`, "i");
+
+  // Count how many distinct issue rules appear on this bullet line (handles legacy combined lines cleanly)
+  const matchedRulesOnLine = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(bulletLine));
+  if (matchedRulesOnLine.length > 1) {
+    if (exactCountRe.test(bulletLine)) return bulletLine;
+    // Multi-issue line missing exact count for this issue -> keep safe by ensuring count is present
+    return `${bulletLine.replace(/\.$/, "")} ${expectedToken}.`;
+  }
+
+  // Single-issue bullet line: enforce exact `(X lần)` deterministically
+  if (/\(\s*\d+\s*lần\s*\)/i.test(bulletLine)) {
+    return bulletLine.replace(/\(\s*\d+\s*lần\s*\)/gi, expectedToken);
+  }
+  if (/(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|nhiều)\s+lần/i.test(bulletLine)) {
+    return bulletLine.replace(
+      /\b(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|nhiều)\s+lần\b/i,
+      expectedToken
+    );
+  }
+  // Insert `(X lần)` inside the leading bold phrase if present, else right after `+ ` label
+  if (/^\s*\+\s+\*\*[^*]+\*\*/.test(bulletLine)) {
+    return bulletLine.replace(/^(\s*\+\s+\*\*[^*]+?)(\*\*)/, `$1 ${expectedToken}$2`);
+  }
+  return `${bulletLine.replace(/\.$/, "")} ${expectedToken}.`;
+}
+
 /**
  * Normalizes AI-generated `improvements` into Sample 1 format:
- * - Candid lead sentence ending with `:` followed by separate `\n  + ` sub-bullet lines.
- * - Guarantees 0 omitted recorded issues while leaving spotless (`hasIssuesToCorrect === false`) students untouched.
+ * - Collaborative pedagogical lead sentence ending with `:` followed by separate `\n  + ` sub-bullet lines.
+ * - Guarantees 0 omitted recorded issues AND preserves exact `(X lần)` counts deterministically from `recordedIssues`.
+ * - Strictly strips any AI-invented `+ ` bullets when `hasIssuesToCorrect === false` or when inventing unrecorded violations.
  */
 export function normalizeCandidImprovementsWithPlusBullets(
   rawImprovements: string,
@@ -435,11 +778,25 @@ export function normalizeCandidImprovementsWithPlusBullets(
     .trim();
 
   if (!extracted.hasIssuesToCorrect) {
-    return cleaned;
+    // Never let AI invent `+ ` violation sub-bullets for spotless students (`Q04`)
+    const hasInventedPlusLines = /(?:^|\n)\s*\+\s+/.test(cleaned);
+    if (!hasInventedPlusLines) {
+      return cleaned;
+    }
+    const keptNonPlusLines = cleaned
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^\+\s+/.test(l))
+      .map((l) => l.replace(/:$/, ".").trim());
+    const joined = keptNonPlusLines.join(" ").trim();
+    return (
+      joined ||
+      "Con có thể thử sức thêm các bài tập mở rộng để tăng độ thuần thục và tự tin khi thực hành."
+    );
   }
 
   // Split inline "+ ..." fragments onto their own indented sub-bullet lines
-  let working = cleaned
+  const working = cleaned
     .replace(/([:.;?!])\s+\+\s+(?=\*\*|\p{L})/gu, "$1\n  + ")
     .replace(/\s+\+\s+(?=\*\*)/g, "\n  + ");
 
@@ -464,41 +821,43 @@ export function normalizeCandidImprovementsWithPlusBullets(
     }
   }
 
-  if (!leadLine) {
-    leadLine =
-      "Trong buổi học hôm nay, thái độ học tập và sự chuẩn bị bài của con còn các điểm cần chấn chỉnh ngay:";
-  }
+  leadLine = softenHarshLeadLine(leadLine);
 
-  const combinedBulletText = bulletLines.join("\n").toLowerCase();
-
-  // Zero-omission guarantee: check EVERY recordedIssues entry (explicit bullets + Quick Tags + free notes) against `+ ` sub-bullets
   const requiredBullets = extracted.recordedIssues;
+  const recordedRuleIds = new Set<string>(
+    requiredBullets
+      .map((issue) => CLASSROOM_ISSUE_RULES.find((r) => r.matchRegex.test(issue))?.id)
+      .filter((id): id is string => Boolean(id))
+  );
 
+  // Remove any hallucinated discipline bullet whose rule category is NOT in `recordedIssues`
+  const filteredBullets = bulletLines.filter((line) => {
+    const matchedRules = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(line));
+    if (matchedRules.length === 0) return true;
+    return matchedRules.some((r) => recordedRuleIds.has(r.id));
+  });
+
+  // Zero-omission + deterministic `(X lần)` lock for EVERY recorded issue
   for (const requiredIssue of requiredBullets) {
-    const matchedRule = CLASSROOM_ISSUE_RULES.find((r) => r.matchRegex.test(requiredIssue));
-    const alreadyPresentInBullets = matchedRule
-      ? matchedRule.matchRegex.test(combinedBulletText)
-      : (() => {
-          const tokens = requiredIssue
-            .toLowerCase()
-            .replace(/[^\p{L}\p{N}\s]/gu, " ")
-            .split(/\s+/)
-            .filter((t) => t.length >= 2 && t !== "lần");
-          if (tokens.length === 0) return false;
-          const hitCount = tokens.filter((t) => combinedBulletText.includes(t)).length;
-          return hitCount >= Math.max(1, Math.ceil(tokens.length * 0.6));
-        })();
+    const matchIdx = filteredBullets.findIndex((line) =>
+      bulletMatchesRequiredIssue(line, requiredIssue)
+    );
 
-    if (!alreadyPresentInBullets) {
+    if (matchIdx === -1) {
       const hasTimes = /\(\d+\s*lần\)/i.test(requiredIssue);
       const suffix = hasTimes
         ? " làm gián đoạn nhịp học và ảnh hưởng kết quả thực hành trên lớp."
         : " ảnh hưởng trực tiếp đến tiến độ học tập trên lớp.";
-      bulletLines.push(`  + **${requiredIssue}**${suffix}`);
+      filteredBullets.push(`  + **${requiredIssue}**${suffix}`);
+    } else {
+      filteredBullets[matchIdx] = enforceCountOnBulletLine(
+        filteredBullets[matchIdx],
+        requiredIssue
+      );
     }
   }
 
-  if (bulletLines.length === 0) {
+  if (filteredBullets.length === 0) {
     return leadLine;
   }
 
@@ -506,7 +865,7 @@ export function normalizeCandidImprovementsWithPlusBullets(
     leadLine = leadLine.replace(/[.。!?;]+$/, "").trim() + ":";
   }
 
-  return `${leadLine}\n${bulletLines.join("\n")}`;
+  return `${leadLine}\n${filteredBullets.join("\n")}`;
 }
 
 export class CommentGenerator {
@@ -554,6 +913,34 @@ export class CommentGenerator {
 
     const callSeq = ++CommentGenerator.latestBatchSeq;
     const results: GeneratedCommentResult[] = [];
+    const isRoboticsClass = safeIsRoboticsCg(normalizedClassCode);
+    const syllabusList =
+      typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+    const checkpointNums = safeResolveCpSessionsCg
+      ? safeResolveCpSessionsCg(normalizedClassCode, syllabusList)
+      : (() => {
+          const isLegoClass = safeIsLegoCg(normalizedClassCode);
+          const matchedCourse = [...syllabusList]
+            .sort((a, b) => String(b.courseCode || "").length - String(a.courseCode || "").length)
+            .find((c) => {
+              const code = String(c?.courseCode || "").trim().toUpperCase();
+              if (!code || !normalizedClassCode.includes(code)) return false;
+              if (isLegoClass && !safeIsLegoCg(code)) return false;
+              return true;
+            });
+          const validCourseCheckpoints = Array.isArray(matchedCourse?.checkpointSessions)
+            ? matchedCourse.checkpointSessions
+                .map((n) => Number(n))
+                .filter((n) => Number.isInteger(n) && n >= 1 && n <= 13)
+            : [];
+          return validCourseCheckpoints.length > 0
+            ? Array.from(new Set(validCourseCheckpoints)).sort((a, b) => a - b)
+            : isLegoClass
+              ? [5, 9]
+              : isRoboticsClass
+                ? [4, 8]
+                : [5, 9];
+        })();
     const cpStageInfo = safeResolveCheckpointStageCg(
       normalizedClassCode,
       session.sessionNumber
@@ -561,7 +948,7 @@ export class CommentGenerator {
     const isResolvedCheckpointSession =
       typeof session.isCheckpointSession === "boolean"
         ? session.isCheckpointSession
-        : cpStageInfo.isCheckpoint;
+        : checkpointNums.includes(Number(session.sessionNumber)) || cpStageInfo.isCheckpoint;
     let computedCheckpointByStudent: Record<string, CheckpointStudentData> = {};
     if (isResolvedCheckpointSession && safeComputeCheckpointSessionCg) {
       try {
@@ -830,13 +1217,13 @@ export class CommentGenerator {
         peerNames.push(dbSt.fullName);
       }
     }
-    const scrubStudentNames = sharedCreateRosterNameScrubber({
+    const rawRosterScrubber = sharedCreateRosterNameScrubber({
       rosterEntries,
       peerNames,
       peerToken: "STUDENT_PEER",
     });
-
-    const isRoboticsClass = safeIsRoboticsCg(normalizedClassCode);
+    const scrubStudentNames = (rawText: string, selfName?: string, selfAnonId?: string): string =>
+      rawRosterScrubber(redactContactInfoStrict(rawText), selfName, selfAnonId);
 
     const legacyAliasMap: Record<string, string> = {
       "🤖 lắp ráp & lập trình tốt": "🔧 lắp ráp đúng mẫu",
@@ -1009,37 +1396,8 @@ export class CommentGenerator {
       return "Cấp độ 2 - Khá (Mức độ: Nắm được kiến thức trọng tâm, hoàn thành yêu cầu thực hành của buổi học, có thể rèn thêm độ thuần thục hoặc phần nâng cao)";
     };
 
-    const syllabusList =
-      typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
-    const checkpointNums = safeResolveCpSessionsCg
-      ? safeResolveCpSessionsCg(normalizedClassCode, syllabusList)
-      : (() => {
-          const isLegoClass = safeIsLegoCg(normalizedClassCode);
-          const matchedCourse = [...syllabusList]
-            .sort((a, b) => String(b.courseCode || "").length - String(a.courseCode || "").length)
-            .find((c) => {
-              const code = String(c?.courseCode || "").trim().toUpperCase();
-              if (!code || !normalizedClassCode.includes(code)) return false;
-              if (isLegoClass && !safeIsLegoCg(code)) return false;
-              return true;
-            });
-          const validCourseCheckpoints = Array.isArray(matchedCourse?.checkpointSessions)
-            ? matchedCourse.checkpointSessions
-                .map((n) => Number(n))
-                .filter((n) => Number.isInteger(n) && n >= 1 && n <= 13)
-            : [];
-          return validCourseCheckpoints.length > 0
-            ? Array.from(new Set(validCourseCheckpoints)).sort((a, b) => a - b)
-            : isLegoClass
-              ? [5, 9]
-              : isRoboticsClass
-                ? [4, 8]
-                : [5, 9];
-        })();
-    const isCheckpoint =
-      typeof session.isCheckpointSession === "boolean"
-        ? session.isCheckpointSession
-        : checkpointNums.includes(Number(session.sessionNumber));
+    const isCheckpoint = isResolvedCheckpointSession;
+    const isLegoClass = safeIsLegoCg(normalizedClassCode);
 
     const sanitizedTopic = scrubStudentNames(session.topic || "", "", "STUDENT_PEER");
     const sanitizedKnowledgeItems =
@@ -1113,14 +1471,26 @@ export class CommentGenerator {
         ? "Chỉ ghi nhận trung thực, ngắn gọn 1 thao tác cơ bản con thực hiện được khi có thầy hướng dẫn trực tiếp; CẤM khen vống ('rất nỗ lực', 'hào hứng') và CẤM đưa lỗi vi phạm ('mặc dù đi muộn/phân tâm...') vào mục Điểm mạnh."
         : "Ghi nhận đúng thực lực các điểm tích cực và phần bài học con hoàn thành tốt trên lớp; KHÔNG trộn lỗi vi phạm vào mục Điểm mạnh.";
 
-      const cpData = c.checkpointData;
+      const cpData = c.checkpointData as CheckpointDataWithOptionalSources | null | undefined;
+      const isStudentLegoCp = Boolean(cpData?.isLego ?? isLegoClass);
+      const competencyBreakdown =
+        isCheckpoint && cpData
+          ? buildCheckpointCompetencyBreakdown(cpData, normalizedClassCode, isRoboticsClass)
+          : [];
       const anonymizedCheckpoint =
         isCheckpoint && cpData
           ? {
               cpStage: cpData.cpStage,
-              theoryScoreScale5: cpData.theoryScore,
-              practiceScoreScale5: cpData.practiceScore,
+              isLego: isStudentLegoCp,
+              ...(isStudentLegoCp
+                ? {}
+                : {
+                    theoryScoreScale5: cpData.theoryScore,
+                    practiceScoreScale5: cpData.practiceScore,
+                  }),
               competencyAverageScale5: cpData.competencyAverage,
+              competencyCount: competencyBreakdown.length,
+              competencyBreakdown,
               processStats: cpData.processSummary
                 ? {
                     stageWindow: `Buổi ${cpData.processSummary.stageStartSession}–${cpData.processSummary.stageEndSession}`,
@@ -1142,8 +1512,12 @@ export class CommentGenerator {
                     previousCheckpoint: cpData.processSummary.previousCheckpoint
                       ? {
                           sessionNumber: Number(cpData.processSummary.previousCheckpoint.sessionNumber || 0),
-                          theoryScore: cpData.processSummary.previousCheckpoint.theoryScore ?? null,
-                          practiceScore: cpData.processSummary.previousCheckpoint.practiceScore ?? null,
+                          ...(isStudentLegoCp
+                            ? {}
+                            : {
+                                theoryScore: cpData.processSummary.previousCheckpoint.theoryScore ?? null,
+                                practiceScore: cpData.processSummary.previousCheckpoint.practiceScore ?? null,
+                              }),
                           competencyAverage:
                             cpData.processSummary.previousCheckpoint.competencyAverage ?? null,
                         }
@@ -1172,11 +1546,22 @@ export class CommentGenerator {
     });
 
     const checkpointNotice = isCheckpoint
-      ? `\n- Loại buổi học: Buổi Kiểm tra Định kỳ (Checkpoint) — Hệ thống đã tự động ghép dòng tổng kết điểm \`📊 Kết quả Checkpoint ...\` ở ngay phía trên nhận xét. Bạn TUYỆT ĐỐI KHÔNG tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\` và KHÔNG tự bịa điểm số ngoài dữ liệu trong \`checkpointAssessment\`. Hãy kết hợp chặt chẽ cả: (1) kết quả làm bài Checkpoint hôm nay (Lý thuyết, Thực hành, Điểm năng lực trung bình trong \`checkpointAssessment\`) VÀ (2) đánh giá nhìn lại quá trình học nhiều buổi trước đó trong \`checkpointAssessment.processStats\` (chuyên cần, số sao/huy hiệu, thói quen làm bài nếu có, và so sánh tiến bộ so với Checkpoint trước nếu có) để viết 3 gạch đầu dòng vừa ghi nhận đúng thực lực vừa định hướng ôn tập rõ ràng.`
+      ? `\n- Loại buổi học: Buổi Kiểm tra Định kỳ (Checkpoint${isLegoClass ? " — Hệ LEGO 7 tiêu chí ĐNL, KHÔNG có điểm Lý thuyết/Thực hành" : " — 9 tiêu chí ĐNL"}) — Hệ thống đã tự động ghép dòng tổng kết điểm \`📊 Kết quả Checkpoint ...\` ở ngay phía trên nhận xét. Bạn TUYỆT ĐỐI KHÔNG tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\` và KHÔNG tự bịa điểm số ngoài dữ liệu trong \`checkpointAssessment\`.
+  + **QUY TẮC BẮT BUỘC VỀ ĐIỂM NĂNG LỰC \`competencyBreakdown\` (${isLegoClass ? "7 tiêu chí LEGO" : "9 tiêu chí ĐNL"}):**
+    * \`band = "high_4_5"\` (4–5★): Ghi nhận đúng thế mạnh; ĐƯỢC PHÉP gợi ý mở rộng/nâng cao nhẹ nhàng (VD: *"Con có thể thử thêm một cách giải hoặc mở rộng ý tưởng"*), **TUYỆT ĐỐI CẤM chê yếu, thiếu hoặc cần khắc phục chính tiêu chí đang đạt 4–5★**.
+    * \`band = "medium_3"\` (3★): Nêu phần con đã làm được + bước rèn luyện kế tiếp, **KHÔNG tự bịa khuyết điểm nghiêm trọng**.
+    * \`band = "low_1_2"\` (1–2★): BẮT BUỘC đề cập mang tính xây dựng ở \`Điểm cần cải thiện\` / \`Lời khuyên\` kèm hành động luyện tập cụ thể.
+    * **CẤM quy kết sao \`[ĐNL]\` thấp (1–2★) thành lỗi vi phạm kỷ luật** (chỉ liệt kê lỗi kỷ luật khi có trong \`recordedIssues\`).
+    * **Tách bạch 2 loại Sao:** Phân biệt rạch ròi **Sao thưởng / Huy hiệu Top 3 trong giờ học** (\`processStats.totalStars\` / \`teacherNote\`) với **Sao đánh giá năng lực \`[ĐNL]\` (1–5★)** (\`competencyBreakdown\`).
+    * Chú ý trường \`source\` (\`LMS_CONFIRMED\` / \`MANUAL_UI\` vs \`AUTO_SUGGESTED\`): với tiêu chí đang là \`AUTO_SUGGESTED\`, diễn đạt khách quan chừng mực để thầy dễ rà soát; ghi chú mơ hồ không tự suy diễn sự kiện.${
+      isLegoClass
+        ? "\n    * **RIÊNG LỚP LEGO (\`isLego: true\`):** TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hay điểm Thực hành (TH); chỉ nhận xét theo 7 tiêu chí ĐNL và quá trình học."
+        : "\n    * Kết hợp hài hòa điểm Lý thuyết, Thực hành (nếu khác `null`; nếu `null` tuyệt đối không tự bịa điểm), chi tiết 9 tiêu chí `[ĐNL]` và quá trình học nhiều buổi trước trong `checkpointAssessment.processStats`."
+    }`
       : "";
 
     const prompt = `
-Bạn là Giảng viên Công nghệ & Lập trình tại MindX Technology School (áp dụng kỹ năng chuẩn: nhan-xet-hoc-sinh — Văn phong Mẫu 1 thẳng thắn & tách từng dòng lỗi bằng dấu "+ ").
+Bạn là Giảng viên Công nghệ & Lập trình tại MindX Technology School (áp dụng kỹ năng chuẩn: nhan-xet-hoc-sinh — Văn phong Mẫu 1 thẳng thắn, sư phạm hợp tác & tách từng dòng lỗi bằng dấu "+ ").
 Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của từng học sinh sau buổi học để gửi phụ huynh qua Zalo/LMS, dựa trên Cấp độ học sinh (matchedLevel), Quick Tags, Ghi chú thực tế (\`teacherNote\`) và danh sách \`recordedIssues\`.
 
 ### THÔNG TIN BUỔI HỌC:
@@ -1187,19 +1572,19 @@ Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của t�
 ### QUY TẮC BẮT BUỘC (SKILL: NHAN-XET-HOC-SINH — MẪU 1):
 1. **Xác định ngữ cảnh & Đúng thực lực học sinh:**
    - Lồng ghép trực tiếp chủ đề bài học và kiến thức trọng tâm ở trên vào nhận xét.
-   - Bám sát \`matchedLevel\`, \`quickTags\`, \`teacherNote\` và \`strengthsFocusRule\` của từng học sinh. TUYỆT ĐỐI KHÔNG bịa đặt thông tin trái ngược với thẻ/ghi chú đã chọn.
+   - Bám sát \`matchedLevel\`, \`quickTags\`, \`teacherNote\` và \`strengthsFocusRule\` của từng học sinh. TUYỆT ĐỐI KHÔNG bịa đặt thông tin trái ngược với thẻ/ghi chú đã chọn; với ghi chú mơ hồ của giáo viên thì giữ nguyên chừng mực để thầy xác nhận, không tự suy diễn sự kiện.
    - **Điểm mạnh tách bạch hoàn toàn khỏi lỗi:** Tuyệt đối KHÔNG khen vống học sinh không có sao/vi phạm nhiều ("rất nỗ lực", "hào hứng"), và KHÔNG đưa lỗi ("mặc dù đi muộn...", "dù có lúc phân tâm...") vào mục Điểm mạnh.
    - Nếu trong \`teacherNote\` có ghi nhận **Huy hiệu Top 3 học viên xuất sắc nhất lớp** và số sao, hãy nêu rõ thành tích xứng đáng này trong mục Điểm mạnh.
-2. **Xưng hô & Văn phong thẳng thắn (Mẫu 1):**
+2. **Xưng hô & Văn phong Mẫu 1 thẳng thắn, sư phạm hợp tác:**
    - Xưng **"thầy"**, gọi học sinh là **"con"**, gọi phụ huynh là **"ba mẹ"** hoặc **"gia đình"**.
-   - **TUYỆT ĐỐI KHÔNG ghi tên học sinh hoặc mã \`STUDENT_XX\` ở đầu nhận xét** (bắt đầu trực tiếp bằng gạch đầu dòng \`- **Điểm mạnh của học viên:**\`). Trong nội dung cũng gọi học sinh là **"con"**, không chèn mã \`STUDENT_XX\`.
-   - **Với học sinh CÓ lỗi hoặc vấn đề cần khắc phục (\`hasIssuesToCorrect = true\`):** Giọng văn phần \`Điểm cần cải thiện\` BẮT BUỘC **thẳng thắn, trực diện, nghiêm túc** để phụ huynh nắm rõ thực trạng; **CẤM nói giảm nói tránh** (cấm dùng: "hơi vội vàng", "đôi lúc bị phân tâm", "gặp chút lúng túng", "ảnh hưởng nhỏ"). Đồng thời giữ thái độ lịch sự sư phạm, không dùng từ miệt thị nhân cách ("yếu kém", "lười biếng", "cá biệt").
+   - **TUYỆT ĐỐI KHÔNG ghi tên học sinh, tên bạn cùng lớp hoặc mã \`STUDENT_XX\`/\`STUDENT_PEER\` ở đầu hoặc trong nội dung nhận xét** (bắt đầu trực tiếp bằng gạch đầu dòng \`- **Điểm mạnh của học viên:**\`, gọi học sinh là **"con"**).
+   - **Với học sinh CÓ lỗi hoặc vấn đề cần khắc phục (\`hasIssuesToCorrect = true\`):** Giữ nguyên 100% sự thật khách quan và đầy đủ từng lỗi trong \`recordedIssues\` (không nói giảm nói tránh hay bỏ sót lỗi, không đổi số lần \`(X lần)\`), nhưng dùng **câu dẫn/kết sư phạm hợp tác, tôn trọng gia đình**. **CẤM dùng cụm từ nặng nề hoặc phóng đại/miệt thị** như *"ý thức kỷ luật chưa tốt, cần chấn chỉnh ngay"*, *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"luôn luôn vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"*.
 3. **Cấu trúc 3 gạch đầu dòng & Liệt kê lỗi theo từng dòng \`+ \` (Độ dài 100 - 300 từ/học sinh):**
    - \`strengths\` (Nội dung phần **Điểm mạnh của học viên**): Tuân theo đúng \`strengthsFocusRule\`. Có **in đậm** (\`**...**\`) kỹ năng, kiến thức trọng tâm hoặc thành tích Sao/Huy hiệu Top 3 con đạt được.
    - \`improvements\` (Nội dung phần **Điểm cần cải thiện**):
-     + **Khi \`hasIssuesToCorrect = true\` (BẮT BUỘC THEO MẪU 1):** Mở đầu bằng **1 câu dẫn thẳng thắn** kết thúc bằng dấu \`:\` (ví dụ: *"Hôm nay ý thức kỷ luật và sự chuẩn bị bài của con chưa tốt, thầy xin phản ánh thẳng thắn để gia đình nắm rõ:"* hoặc *"Bên cạnh khả năng tiếp thu tốt, con vẫn còn các lỗi sau cần chấn chỉnh ngay:"*), sau đó **XUỐNG DÒNG (\`\\n\`) liệt kê ĐẦY ĐỦ 100% TỪNG MỤC trong \`recordedIssues\`**, mỗi vấn đề 1 dòng riêng bắt đầu bằng \`  + \`, có \`**in đậm**\` tên lỗi, giữ nguyên số lần \`(X lần)\` nếu có và nêu ngắn gọn hệ quả đối với việc học. **TUYỆT ĐỐI KHÔNG gộp trên 1 dòng và KHÔNG BỎ SÓT bất kỳ lỗi nào** (như lỗi làm việc riêng, rời chỗ, nói chuyện, đi muộn, chưa BTVN).
-     + **Khi \`hasIssuesToCorrect = false\` (học sinh ngoan, không có lỗi):** Viết 1 câu tự nhiên góp ý nâng cao kỹ năng code/lắp ráp tiếp theo, KHÔNG tự bịa gạch đầu dòng \`+ \` vi phạm.
-   - \`actionPlan\` (Nội dung phần **Lời khuyên**): Đề nghị cụ thể, thiết thực tương ứng trực tiếp với các vấn đề vừa nêu để ba mẹ phối hợp sát sao cùng con tại nhà. Có **in đậm** (\`**...**\`) hành động trọng tâm.
+     + **Khi \`hasIssuesToCorrect = true\` (BẮT BUỘC THEO MẪU 1):** Mở đầu bằng **1 câu dẫn thẳng thắn, mang tính đồng hành sư phạm** kết thúc bằng dấu \`:\` (ví dụ: *"Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:"* hoặc *"Bên cạnh phần bài đã làm được, thầy trao đổi thẳng thắn một số điểm con cần khắc phục để học tập hiệu quả hơn:"*), sau đó **XUỐNG DÒNG (\`\\n\`) liệt kê ĐẦY ĐỦ 100% TỪNG MỤC trong \`recordedIssues\`**, mỗi vấn đề 1 dòng riêng bắt đầu bằng \`  + \`, có \`**in đậm**\` tên lỗi, **GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`** nếu có và nêu ngắn gọn ảnh hưởng tới việc học. **TUYỆT ĐỐI KHÔNG gộp trên 1 dòng, KHÔNG đổi số lần, KHÔNG tự bịa lỗi mới và KHÔNG BỎ SÓT bất kỳ lỗi nào**.
+     + **Khi \`hasIssuesToCorrect = false\` (học sinh ngoan, không có lỗi):** Viết 1 câu tự nhiên góp ý nâng cao kỹ năng code/lắp ráp tiếp theo, **TUYỆT ĐỐI KHÔNG tự bịa gạch đầu dòng \`+ \` vi phạm**.
+   - \`actionPlan\` (Nội dung phần **Lời khuyên**): Đề nghị cụ thể, hợp tác, thiết thực tương ứng trực tiếp với các vấn đề vừa nêu để ba mẹ đồng hành cùng con tại nhà. Có **in đậm** (\`**...**\`) hành động trọng tâm.
    - \`formattedFullComment\`: Trình bày trọn vẹn đúng bố cục 3 phần cách nhau bởi 1 dòng trống (KHÔNG có tên học sinh ở đầu, giữ nguyên các dòng \`\\n  + \` trong \`{improvements}\` nếu có):
 - **Điểm mạnh của học viên:** {strengths}
 
@@ -1208,7 +1593,7 @@ Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của t�
 - **Lời khuyên:** {actionPlan}
 4. **QUY TẮC CHỐNG TRÙNG LẶP & ĐA DẠNG HÓA DIỄN ĐẠT (BẮT BUỘC TUYỆT ĐỐI):**
    - **Cấm tuyệt đối copy-paste hoặc dùng chung khung câu mở đầu giữa các học sinh:** Kể cả khi nhiều học sinh cùng \`matchedLevel\` và cùng \`quickTags\`, mỗi học sinh BẮT BUỘC phải có câu mở đầu, cách diễn đạt khác nhau theo \`narrativeAngle\`, \`focusKnowledgeAspect\` và \`antiDuplicateDirective\`.
-   - **Cấm chép nguyên văn cụm gợi ý dài trong \`quickTags\` hoặc \`matchedLevel\`**; riêng phần \`recordedIssues\` (khi \`hasIssuesToCorrect = true\`) phải nêu đủ 100% từng lỗi theo dòng \`+ \`.
+   - **Cấm chép nguyên văn cụm gợi ý dài trong \`quickTags\` hoặc \`matchedLevel\`**; riêng phần \`recordedIssues\` (khi \`hasIssuesToCorrect = true\`) phải nêu đủ 100% từng lỗi theo dòng \`+ \` và giữ nguyên chính xác số lần \`(X lần)\`.
 
 ### DANH SÁCH DỮ LIỆU ĐÁNH GIÁ (ANONYMIZED STUDENTS):
 ${JSON.stringify(anonymousRoster, null, 2)}
@@ -1220,9 +1605,9 @@ Trả về duy nhất 1 JSON object chuẩn theo schema sau (nếu \`hasIssuesTo
     {
       "anonymousId": "STUDENT_01",
       "strengths": "...",
-      "improvements": "Câu dẫn thẳng thắn:\\n  + **Lỗi 1...**\\n  + **Lỗi 2...**",
+      "improvements": "Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:\\n  + **Lỗi 1...**\\n  + **Lỗi 2...**",
       "actionPlan": "...",
-      "formattedFullComment": "- **Điểm mạnh của học viên:** ...\\n\\n- **Điểm cần cải thiện:** Câu dẫn thẳng thắn:\\n  + **Lỗi 1...**\\n  + **Lỗi 2...**\\n\\n- **Lời khuyên:** ..."
+      "formattedFullComment": "- **Điểm mạnh của học viên:** ...\\n\\n- **Điểm cần cải thiện:** Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:\\n  + **Lỗi 1...**\\n  + **Lỗi 2...**\\n\\n- **Lời khuyên:** ..."
     }
   ]
 }
@@ -1304,8 +1689,9 @@ Trả về duy nhất 1 JSON object chuẩn theo schema sau (nếu \`hasIssuesTo
 Bạn là Giảng viên tại MindX Technology School. Một số nhận xét vừa tạo cho lớp ${session.classCode} (Buổi ${session.sessionNumber} — Chủ đề: ${sanitizedTopic}) đang bị trùng lặp câu chữ hoặc giống cấu trúc câu với học viên khác trong cùng buổi.
 Hãy VIẾT LẠI hoàn toàn mới nhận xét cho các học viên trong danh sách "HỌC VIÊN CẦN VIẾT LẠI" dưới đây sao cho:
 1. Giữ nguyên mức đánh giá (\`matchedLevel\`), ý nghĩa thẻ (\`quickTags\`), ghi chú (\`teacherNote\`), \`strengthsFocusRule\`, xưng "thầy" - gọi "con" - "ba mẹ", và bố cục 3 gạch đầu dòng in đậm (\`- **Điểm mạnh của học viên:**\`, \`- **Điểm cần cải thiện:**\`, \`- **Lời khuyên:**\`, không có tên học sinh ở đầu).
-2. Với học viên có \`hasIssuesToCorrect = true\`: giữ văn phong **thẳng thắn, trực diện** theo Mẫu 1 (1 câu dẫn kết thúc bằng \`:\`, xuống dòng \`\\n  + \` liệt kê ĐẦY ĐỦ 100% \`recordedIssues\`, KHÔNG nói giảm nói tránh và KHÔNG trộn lỗi vào mục Điểm mạnh).
-3. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).
+2. Với học viên có \`hasIssuesToCorrect = true\`: giữ văn phong **thẳng thắn, sư phạm hợp tác** theo Mẫu 1 (1 câu dẫn hợp tác kết thúc bằng \`:\`, xuống dòng \`\\n  + \` liệt kê ĐẦY ĐỦ 100% \`recordedIssues\`, GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`, KHÔNG dùng cụm từ nặng nề như *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"* và KHÔNG trộn lỗi vào mục Điểm mạnh). Với \`hasIssuesToCorrect = false\`: cấm bịa dòng \`+ \` vi phạm.
+3. Nếu là buổi Checkpoint: bám sát \`checkpointAssessment.competencyBreakdown\` (${isLegoClass ? "7 tiêu chí LEGO, TUYỆT ĐỐI KHÔNG nhắc LT/TH" : "9 tiêu chí ĐNL"}): cấm chê yếu tiêu chí \`4–5★\`, bắt buộc nêu hướng luyện tập cho \`1–2★\`, cấm quy kết sao thấp thành lỗi kỷ luật, không tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\`.
+4. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).
 
 ### CÁC NHẬN XÉT ĐÃ DÙNG (CẤM LẶP LẠI CẤU TRÚC CÂU):
 ${JSON.stringify(referenceComments, null, 2)}
@@ -1390,9 +1776,11 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
           continue;
         }
 
-        // De-anonymize text: replace anonymousId with displayName
+        // De-anonymize text: replace anonymousId with displayName and peer token with neutral reference
         const replaceAnon = (str: string) =>
-          str.replace(new RegExp(item.anonymousId, "g"), displayName);
+          str
+            .replace(new RegExp(item.anonymousId, "g"), displayName)
+            .replace(/\b(?:STUDENT_PEER|PEER_STUDENT)\b/g, "bạn cùng lớp");
 
         strengths = replaceAnon(strengths);
         improvements = replaceAnon(improvements);
@@ -1449,7 +1837,8 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
         if (
           typeof getQuickTags === "function" &&
           (!fullComment.includes("- **Điểm mạnh của học viên:**") ||
-            extractedForStudent.hasIssuesToCorrect)
+            extractedForStudent.hasIssuesToCorrect ||
+            normalizedImprovements !== rawCleanImprovements)
         ) {
           fullComment = [
             `- **Điểm mạnh của học viên:** ${cleanStrengths}`,
@@ -1602,5 +1991,409 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
     }
 
     return results;
+  }
+
+  /**
+   * Pure preview AI Quick-Fix proposal generator (`Q04`, `Q29`).
+   * NEVER writes to SQLite! Returns a validated preview proposal or a structured rejection
+   * leaving the teacher's original text 100% intact.
+   */
+  public static async generateQuickFixProposal(
+    input: QuickFixProposalInput
+  ): Promise<QuickFixProposalResult> {
+    const normalizedClassId = String(input?.classId || "").trim().toUpperCase();
+    const normalizedClassCode = String(input?.classCode || normalizedClassId).trim().toUpperCase();
+    const normalizedSessionId = String(input?.sessionId || "").trim();
+    const sessionNumber = Number(input?.sessionNumber || 0);
+    const student = input?.student;
+
+    const currentCommentText = String(student?.currentCommentText || "").normalize("NFC");
+    const teacherNoteRaw = String(student?.teacherNote || "").normalize("NFC");
+    const quickTagsRaw = Array.isArray(student?.quickTags)
+      ? student.quickTags.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    const attendanceStatus = String(student?.attendanceStatus || "PRESENT").trim().toUpperCase();
+
+    const cpData = (student?.checkpointData || null) as CheckpointDataWithOptionalSources | null;
+    const cpCoreHash =
+      cpData && safeExtractCheckpointCoreHashCg
+        ? safeExtractCheckpointCoreHashCg(JSON.stringify(cpData))
+        : null;
+
+    const contextPin: QuickFixContextPin = {
+      classId: normalizedClassId,
+      sessionId: normalizedSessionId,
+      studentId: String(student?.studentId || "").trim(),
+      expectedRowVer:
+        typeof student?.expectedRowVer === "number" && Number.isFinite(student.expectedRowVer)
+          ? student.expectedRowVer
+          : null,
+      expectedStatus: student?.status ? String(student.status) : null,
+      expectedReconciliationAlert:
+        typeof student?.reconciliationAlert === "string" ? student.reconciliationAlert : null,
+      expectedDraftTextHash: sha256Text(currentCommentText),
+      expectedTeacherNoteHash: sha256Text(teacherNoteRaw),
+      expectedQuickTagsHash: sha256Text(JSON.stringify(quickTagsRaw)),
+      expectedAttendanceStatus: attendanceStatus,
+      expectedCheckpointCoreHash: cpCoreHash,
+      generatedAt: new Date().toISOString(),
+    };
+
+    if (!normalizedClassId || !normalizedSessionId || !student?.studentId) {
+      return {
+        success: false,
+        rejected: true,
+        rejectedReason: "Thiếu thông tin lớp, buổi học hoặc học viên để tạo đề xuất AI sửa nhanh.",
+        rejectedCodes: ["INVALID_INPUT"],
+        remainingWarnings: [],
+        contextPin,
+      };
+    }
+
+    const isRoboticsClass = safeIsRoboticsCg(normalizedClassCode);
+    const isLegoClass = Boolean(cpData?.isLego ?? safeIsLegoCg(normalizedClassCode));
+    const syllabusList =
+      typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
+    const checkpointNums = safeResolveCpSessionsCg
+      ? safeResolveCpSessionsCg(normalizedClassCode, syllabusList)
+      : isLegoClass
+        ? [5, 9]
+        : isRoboticsClass
+          ? [4, 8]
+          : [5, 9];
+    const isCheckpoint =
+      typeof input.isCheckpointSession === "boolean"
+        ? input.isCheckpointSession
+        : checkpointNums.includes(sessionNumber);
+
+    // Gather all class student names (caller-provided + DB roster) for thorough peer scrubbing (Q29)
+    const dbRosterNames: string[] =
+      typeof studentRepo?.findByClass === "function"
+        ? (studentRepo.findByClass(normalizedClassId, false) || [])
+            .map((st) => String(st?.fullName || "").trim())
+            .filter(Boolean)
+        : [];
+    const allClassStudentNames = Array.from(
+      new Set(
+        [
+          ...(input.allClassStudentNames || []),
+          ...dbRosterNames,
+          String(student.fullName || "").trim(),
+        ]
+          .map((n) => String(n || "").normalize("NFC").trim())
+          .filter(Boolean)
+      )
+    );
+    const targetNameKey = normalizeNameKeyForCompare(student.fullName || "");
+    const peerStudentNames = allClassStudentNames.filter(
+      (n) => normalizeNameKeyForCompare(n) !== targetNameKey
+    );
+
+    const initialQc = inspectSessionCommentQc({
+      commentText: currentCommentText,
+      attendanceStatus,
+      isActive: student.isActive,
+      sessionNumber,
+      classCode: normalizedClassCode,
+      isCheckpointSession: isCheckpoint,
+      checkpointSessions: checkpointNums,
+      checkpointData: cpData,
+      allowedNames: allClassStudentNames,
+    });
+
+    if (initialQc.skipped) {
+      return {
+        success: false,
+        rejected: true,
+        rejectedReason:
+          initialQc.skipReason === "INACTIVE"
+            ? "Học viên đã ngừng học, không áp dụng AI sửa nhanh."
+            : initialQc.skipReason === "SESSION_14"
+              ? "Buổi 14 sử dụng biểu mẫu đánh giá riêng."
+              : "Học viên vắng buổi học thường không cần sửa nhận xét.",
+        rejectedCodes: ["SKIPPED_STUDENT"],
+        remainingWarnings: [],
+        contextPin,
+      };
+    }
+
+    const activeWarnings: QcWarning[] =
+      Array.isArray(input.qcWarnings) && input.qcWarnings.length > 0
+        ? input.qcWarnings
+        : initialQc.warnings;
+    const textFixableWarnings = activeWarnings.filter((w) => w.category === "TEXT_FIXABLE");
+
+    if (textFixableWarnings.length === 0) {
+      return {
+        success: false,
+        rejected: true,
+        rejectedReason:
+          "Không có lỗi câu chữ cần AI sửa nhanh (các cảnh báo đồng bộ điểm/sao cần xử lý ở bảng điểm).",
+        rejectedCodes: ["NO_TEXT_FIXABLE_WARNING"],
+        remainingWarnings: activeWarnings,
+        contextPin,
+      };
+    }
+
+    // Lock deterministic facts BEFORE calling Gemini
+    const existingHeaderLine = extractCheckpointHeaderLine(currentCommentText);
+    const expectedCheckpointHeader = existingHeaderLine
+      ? existingHeaderLine
+      : isCheckpoint &&
+          cpData &&
+          (cpData.theoryScore !== null ||
+            cpData.practiceScore !== null ||
+            cpData.competencyAverage !== null)
+        ? safeFormatCheckpointHeaderCg({
+            cpStage: cpData.cpStage,
+            theoryScore: cpData.theoryScore,
+            practiceScore: cpData.practiceScore,
+            competencyAverage: cpData.competencyAverage,
+            isLego: isLegoClass,
+          })
+        : "";
+
+    const originalPlusLines = extractPlusIssueLines(currentCommentText);
+    const extractedFromNote = extractRecordedIssuesForPrompt(
+      teacherNoteRaw,
+      quickTagsRaw,
+      attendanceStatus
+    );
+    const lockedIssues: string[] =
+      originalPlusLines.length > 0
+        ? originalPlusLines.map((l) => l.plainLabel)
+        : extractedFromNote.recordedIssues;
+
+    // Scrub ALL PII: target name, EVERY peer name, phone numbers, and emails (Q29)
+    const targetAnonId = "STUDENT_01";
+    const scrub = (raw: string) =>
+      scrubPeerNamesAndContacts(raw, student.fullName || "", targetAnonId, allClassStudentNames);
+
+    const scrubbedCurrentComment = scrub(stripExistingCheckpointHeaderLine(currentCommentText));
+    const scrubbedTeacherNote = scrub(teacherNoteRaw);
+    const scrubbedQuickTags = quickTagsRaw.map(scrub);
+    const scrubbedTopic = scrub(input.topic || "");
+    const scrubbedKeyKnowledge = (input.keyKnowledge || []).map((k) => scrub(String(k || ""))).filter(Boolean);
+    const scrubbedLockedIssues = lockedIssues.map(scrub);
+    const scrubbedWarnings = textFixableWarnings.map((w) => ({
+      code: w.code,
+      label: w.label,
+      message: scrub(w.message),
+      ...(w.details ? { details: w.details.map(scrub) } : {}),
+      ...(w.competencyKey ? { competencyKey: w.competencyKey } : {}),
+    }));
+
+    const competencyBreakdown =
+      isCheckpoint && cpData
+        ? buildCheckpointCompetencyBreakdown(cpData, normalizedClassCode, isRoboticsClass)
+        : undefined;
+
+    const quickFixPayload = {
+      anonymousId: targetAnonId,
+      classCode: normalizedClassCode,
+      sessionNumber,
+      track: isRoboticsClass ? "Robotics" : "Lập trình",
+      isCheckpoint,
+      isLego: isLegoClass,
+      topic: scrubbedTopic,
+      keyKnowledge: scrubbedKeyKnowledge,
+      attendanceStatus,
+      quickTags: scrubbedQuickTags,
+      teacherNote: scrubbedTeacherNote,
+      currentCommentBody: scrubbedCurrentComment,
+      warningsToFix: scrubbedWarnings,
+      lockedIssues: scrubbedLockedIssues,
+      ...(competencyBreakdown ? { competencyBreakdown } : {}),
+    };
+
+    const quickFixPrompt = `
+Bạn là Trợ lý Biên tập Sư phạm tại MindX Technology School.
+Nhiệm vụ: CHỈ sửa các lỗi câu chữ được liệt kê trong \`warningsToFix\` của bản nhận xét \`currentCommentBody\`, giữ nguyên 100% sự thật và dữ kiện gốc.
+
+### QUY TẮC CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ HỆ THỐNG TỪ CHỐI):
+1. **GIỮ NGUYÊN 100% CÁC DÒNG LỖI \`+ \` VÀ SỐ LẦN \`(X lần)\`:**
+   - Với MỌI mục trong \`lockedIssues\`, BẮT BUỘC giữ đầy đủ từng dòng \`  + **...**\` trong phần \`improvements\` và giữ CHÍNH XÁC số lần \`(X lần)\` (tuyệt đối KHÔNG bỏ bớt lỗi, KHÔNG đổi \`(2 lần)\` thành \`(1 lần)\` hay đổi sang chữ).
+   - Nếu \`lockedIssues\` rỗng: TUYỆT ĐỐI KHÔNG tự bịa thêm dòng \`+ \` vi phạm.
+2. **GIỮ NGUYÊN BỐ CỤC 3 MỤC BẮT BUỘC:**
+   - \`- **Điểm mạnh của học viên:**\`
+   - \`- **Điểm cần cải thiện:**\`
+   - \`- **Lời khuyên:**\`
+   - Xưng **"thầy"**, gọi học sinh là **"con"**, gọi phụ huynh là **"ba mẹ"** hoặc **"gia đình"**.
+   - KHÔNG tự viết dòng tiêu đề điểm \`📊 Kết quả Checkpoint...\` (hệ thống tự ghép lại chính xác dòng điểm gốc).
+3. **VĂN PHONG SƯ PHẠM HỢP TÁC — CẤM TỪ NẶNG NỀ / PHÓNG ĐẠI:**
+   - Sửa câu dẫn/kết cứng nhắc thành giọng văn thẳng thắn nhưng tôn trọng, hợp tác (VD: *"Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:"*).
+   - TUYỆT ĐỐI CẤM dùng: *"thường xuyên vi phạm"*, *"luôn luôn vi phạm"*, *"liên tục vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"*, *"vô kỷ luật"*, *"cần chấn chỉnh ngay"*.
+4. **AN TOÀN DỮ LIỆU & CHÍNH TẢ:**
+   - Sửa sạch ký tự lỗi/lạ (như \`Đićn\` -> \`Điện\`), xóa sạch mọi mã \`STUDENT_01\`/\`STUDENT_PEER\` (thay bằng "con" hoặc "bạn cùng lớp").
+   - TUYỆT ĐỐI KHÔNG nhắc tên bất kỳ bạn học nào, số điện thoại hay địa chỉ email.
+5. **QUY TẮC CHECKPOINT (NẾU \`isCheckpoint = true\`):**
+   - Tiêu chí \`high_4_5\` (4–5★): cho phép gợi ý nâng cao nhẹ nhàng, CẤM chê yếu/thiếu/cần khắc phục tiêu chí đó.
+   - Tiêu chí \`low_1_2\` (1–2★): bổ sung gợi ý luyện tập cụ thể ở \`Điểm cần cải thiện\` hoặc \`Lời khuyên\` (KHÔNG quy kết thành lỗi kỷ luật).
+   - Nếu \`isLego = true\`: TUYỆT ĐỐI KHÔNG nhắc tới điểm Lý thuyết (LT) hoặc Thực hành (TH).
+
+### DỮ LIỆU CẦN SỬA (ĐÃ ẨN DANH):
+${JSON.stringify(quickFixPayload, null, 2)}
+
+### ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (JSON DUY NHẤT):
+{
+  "strengths": "...",
+  "improvements": "...",
+  "actionPlan": "...",
+  "formattedFullComment": "- **Điểm mạnh của học viên:** ...\\n\\n- **Điểm cần cải thiện:** ...\\n\\n- **Lời khuyên:** ..."
+}
+`.trim();
+
+    try {
+      const model = getGeminiModel();
+      const response = await model.generateContent(quickFixPrompt);
+      const rawText = response?.response?.text?.() || "";
+      const parsedAi = parseGeminiJsonSafe<{
+        strengths?: string;
+        improvements?: string;
+        actionPlan?: string;
+        formattedFullComment?: string;
+      }>(rawText);
+
+      const rawFull = String(parsedAi?.formattedFullComment || "").normalize("NFC").trim();
+      const rawAiHeader = extractCheckpointHeaderLine(rawFull);
+      const parsedFromRawFull = parseThreeBulletComment(rawFull);
+
+      const cleanStrengths = String(parsedAi?.strengths || parsedFromRawFull.strengths || "")
+        .normalize("NFC")
+        .replace(/^[-•*]\s*(?:\*\*)?Điểm mạnh(?: của học viên)?\s*:(?:\*\*)?\s*/i, "")
+        .trim();
+      const cleanImprovements = String(
+        parsedAi?.improvements || parsedFromRawFull.improvements || ""
+      )
+        .normalize("NFC")
+        .replace(/^[-•*]\s*(?:\*\*)?Điểm cần cải thiện\s*:(?:\*\*)?\s*/i, "")
+        .trim();
+      const cleanActionPlan = String(parsedAi?.actionPlan || parsedFromRawFull.actionPlan || "")
+        .normalize("NFC")
+        .replace(/^[-•*]\s*(?:\*\*)?(?:Lời khuyên|Hướng rèn luyện)\s*:(?:\*\*)?\s*/i, "")
+        .trim();
+
+      // Reconstruct cleanly from the 3 sections ONLY when all 3 sections exist;
+      // NEVER silently re-inject dropped issues or mutate counts so `validateAiQuickFixProposal` rejects bad AI output!
+      let candidateBody = "";
+      if (cleanStrengths && cleanImprovements && cleanActionPlan) {
+        candidateBody = [
+          `- **Điểm mạnh của học viên:** ${cleanStrengths}`,
+          "",
+          `- **Điểm cần cải thiện:** ${cleanImprovements}`,
+          "",
+          `- **Lời khuyên:** ${cleanActionPlan}`,
+        ].join("\n");
+      } else {
+        candidateBody = stripExistingCheckpointHeaderLine(rawFull);
+      }
+
+      // If AI explicitly emitted a Checkpoint header in `formattedFullComment`, preserve it for validation
+      // so any score tampering by AI is REJECTED instead of silently hidden; otherwise prepend locked header.
+      let candidateFullComment = candidateBody;
+      if (rawAiHeader) {
+        candidateFullComment = `${rawAiHeader}\n${candidateBody}`.trim();
+      } else if (expectedCheckpointHeader) {
+        candidateFullComment = safeUpsertCheckpointHeaderCg(
+          candidateBody,
+          expectedCheckpointHeader
+        );
+      }
+
+      // Run strict deterministic verification on the proposal (Q04, Q29)
+      const validation = validateAiQuickFixProposal({
+        originalText: currentCommentText,
+        proposedText: candidateFullComment,
+        lockedIssues,
+        expectedCheckpointHeader: expectedCheckpointHeader || null,
+        targetFullName: student.fullName,
+        peerStudentNames,
+        allClassStudentNames,
+        allowedNames: allClassStudentNames,
+      });
+
+      // Also verify raw `formattedFullComment` did not smuggle PII / tokens / phones / emails / harsh phrases
+      if (validation.valid && rawFull) {
+        const rawFullAudit = validateAiQuickFixProposal({
+          originalText: currentCommentText,
+          proposedText: expectedCheckpointHeader && !rawAiHeader
+            ? safeUpsertCheckpointHeaderCg(rawFull, expectedCheckpointHeader)
+            : rawFull,
+          lockedIssues,
+          expectedCheckpointHeader: expectedCheckpointHeader || null,
+          targetFullName: student.fullName,
+          peerStudentNames,
+          allClassStudentNames,
+          allowedNames: allClassStudentNames,
+        });
+        const piiOrToneFailureCodes = rawFullAudit.codes.filter((c) =>
+          [
+            "LEAKED_PEER_NAME",
+            "LEAKED_ANONYMIZATION_TOKEN",
+            "LEAKED_PHONE",
+            "LEAKED_EMAIL",
+            "EXAGGERATED_NEGATIVE_PHRASE",
+            "CHECKPOINT_HEADER_ALTERED",
+            "CHECKPOINT_HEADER_INVENTED",
+          ].includes(c)
+        );
+        if (piiOrToneFailureCodes.length > 0) {
+          return {
+            success: false,
+            rejected: true,
+            rejectedReason: rawFullAudit.reasons.join(" "),
+            rejectedCodes: piiOrToneFailureCodes,
+            remainingWarnings: activeWarnings,
+            contextPin,
+          };
+        }
+      }
+
+      if (!validation.valid) {
+        return {
+          success: false,
+          rejected: true,
+          rejectedReason: validation.reasons.join(" "),
+          rejectedCodes: validation.codes,
+          remainingWarnings: activeWarnings,
+          contextPin,
+        };
+      }
+
+      const afterQc = inspectSessionCommentQc({
+        commentText: candidateFullComment,
+        attendanceStatus,
+        isActive: student.isActive,
+        sessionNumber,
+        classCode: normalizedClassCode,
+        isCheckpointSession: isCheckpoint,
+        checkpointSessions: checkpointNums,
+        checkpointData: cpData,
+        allowedNames: allClassStudentNames,
+      });
+
+      return {
+        success: true,
+        rejected: false,
+        proposal: {
+          strengths: cleanStrengths,
+          improvements: cleanImprovements,
+          actionPlan: cleanActionPlan,
+          formattedFullComment: candidateFullComment,
+        },
+        remainingWarnings: afterQc.warnings,
+        contextPin,
+      };
+    } catch (err: any) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        success: false,
+        rejected: true,
+        rejectedReason: `Không thể tạo đề xuất AI sửa nhanh: ${errMsg}`,
+        rejectedCodes: ["AI_CALL_FAILED"],
+        remainingWarnings: activeWarnings,
+        contextPin,
+      };
+    }
   }
 }

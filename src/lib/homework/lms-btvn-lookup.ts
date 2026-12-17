@@ -11,8 +11,8 @@ import {
 import { resolveCheckpointColumnStagePure } from "@/lib/checkpoint/checkpoint-competency";
 import { isDedicatedCheckpointColumn } from "@/lib/checkpoint/checkpoint-column-resolver";
 import {
-  resolveHomeworkCompletionState,
-  type HomeworkCellInput,
+  evaluateZaloHomeworkCellStatus,
+  type ZaloHomeworkCellInput,
 } from "@/lib/report-card/homework-completion-helpers";
 import {
   ScoreScraper,
@@ -21,8 +21,11 @@ import {
 } from "@/lib/playwright/scrape-scores";
 import { isQueueStoppedError } from "@/lib/lms/lms-http-client";
 import { taskQueue } from "@/lib/queue/task-queue";
-import { buildBtvnPart2, formatShortZaloName } from "@/lib/zalo/zalo-summary";
-import { normalizeVietnameseName } from "@/lib/utils/vietnamese-match";
+import {
+  buildBtvnPart2,
+  disambiguateZaloNames,
+  formatShortZaloName,
+} from "@/lib/zalo/zalo-summary";
 
 const VALID_CLASS_ID_REGEX = /^[A-Z0-9_-]{2,64}$/;
 
@@ -38,23 +41,50 @@ export class BtvnLookupError extends Error {
   }
 }
 
+export type BtvnLookupStatus =
+  | "OK"
+  | "NEEDS_REVIEW"
+  | "CACHE_MISS"
+  | "NO_HOMEWORK_ASSIGNED"
+  | "AMBIGUOUS_COLUMNS";
+
+export interface BtvnNeedsReviewStudent {
+  studentId: string;
+  fullName: string;
+  displayName: string;
+  reason: string;
+  rawText?: string;
+}
+
 export interface LookupPreviousSessionUnsubmittedBtvnParams {
   classId: string;
   sessionNumber: number;
   forceLiveScrape?: boolean;
+  cacheOnly?: boolean;
 }
 
 export interface LookupPreviousSessionUnsubmittedBtvnResult {
   classId: string;
   sessionNumber: number;
   targetHomeworkSession: number;
+  status: BtvnLookupStatus;
+  cacheHit: boolean;
+  needsTeacherConfirm: boolean;
+  statusMessage?: string;
   columnId: string;
   columnTitle: string;
-  source: "SCORE_MATRIX_CACHE" | "REPORT_CARD_SNAPSHOT" | "LIVE_SCRAPE";
+  source: "SCORE_MATRIX_CACHE" | "REPORT_CARD_SNAPSHOT" | "LIVE_SCRAPE" | "NONE";
   totalActiveStudents: number;
+  doneStudentIds: string[];
+  redoStudentIds: string[];
+  redoRawNames: string[];
+  redoDisplayNames: string[];
   unsubmittedStudentIds: string[];
   unsubmittedRawNames: string[];
+  unsubmittedDisplayNames: string[];
+  /** Legacy alias kept in sync with unsubmittedDisplayNames */
   unsubmittedShortNames: string[];
+  needsReviewStudents: BtvnNeedsReviewStudent[];
   part2Text: string;
   scrapedAt: string | null;
 }
@@ -63,10 +93,32 @@ export interface ParsedBtvnLookupRequest {
   classId: string;
   sessionNumber: number;
   forceLiveScrape: boolean;
+  cacheOnly: boolean;
+}
+
+/**
+ * Exact Vietnamese name normalization preserving diacritics & tone marks
+ * (NFC + single space + vi-VN lowercase). Keeps "Nguyễn Hòa" !== "Nguyễn Hoa".
+ */
+function normalizeVietnameseExact(name: string): string {
+  return String(name || "")
+    .normalize("NFC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase("vi-VN");
+}
+
+function parseTimestampMs(raw?: string | null): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 /**
  * Validates and normalizes JSON request body fields shared by BTVN lookup endpoints.
+ * Rejects HTTP 400 (`CONFLICTING_FLAGS`) BEFORE queue if BOTH `cacheOnly === true` AND `forceLiveScrape === true`.
  */
 export function parseBtvnLookupRequestBody(
   body: Record<string, unknown>
@@ -125,10 +177,30 @@ export function parseBtvnLookupRequestBody(
     );
   }
 
+  if (body.cacheOnly !== undefined && typeof body.cacheOnly !== "boolean") {
+    throw new BtvnLookupError(
+      "Trường 'cacheOnly' phải là boolean (true/false).",
+      400,
+      "INVALID_CACHE_FLAG"
+    );
+  }
+
+  const forceLiveScrape = body.forceLiveScrape === true;
+  const cacheOnly = body.cacheOnly === true;
+
+  if (cacheOnly && forceLiveScrape) {
+    throw new BtvnLookupError(
+      "Không thể bật đồng thời 'cacheOnly' và 'forceLiveScrape'.",
+      400,
+      "CONFLICTING_FLAGS"
+    );
+  }
+
   return {
     classId: resolvedClassId,
     sessionNumber: parsedSession,
-    forceLiveScrape: body.forceLiveScrape === true,
+    forceLiveScrape,
+    cacheOnly,
   };
 }
 
@@ -164,14 +236,28 @@ function isExcludedCheckpointOrFinalColumn(col: {
   return isDedicatedCheckpointColumn(col as ScoreColumnInfo);
 }
 
-interface ResolvedMatrixSource {
+export interface ResolvedMatrixSource {
   columns: ScoreColumnInfo[];
   rows: StudentScoreRow[];
   source: "SCORE_MATRIX_CACHE" | "REPORT_CARD_SNAPSHOT" | "LIVE_SCRAPE";
   scrapedAt: string | null;
 }
 
-function buildMatrixFromReportCardSnapshot(
+interface LocalSubmissionEntry {
+  id?: number;
+  decision?: string;
+  status?: string;
+  score?: number;
+  timestampMs: number | null;
+}
+
+/**
+ * Builds an offline score matrix candidate from `class_report_cards` snapshot.
+ * - Marks cells without `practiceRaw` and without local submission as `INFERRED_FROM_REPORT_CARD` (`R01`, `R02`).
+ * - When `practiceRaw` exists alongside a local `REDO` submission without timestamp proof of a newer resubmission,
+ *   marks `needsReviewReason` + `INFERRED_FROM_REPORT_CARD` (`R03`).
+ */
+export function buildMatrixFromReportCardSnapshot(
   cleanClassId: string,
   targetHomeworkSession: number
 ): ResolvedMatrixSource | null {
@@ -198,12 +284,31 @@ function buildMatrixFromReportCardSnapshot(
     lessonType: "REVIEW_AND_PRACTICE",
   }));
 
-  const targetCol = columns.find(
+  const targetCols = columns.filter(
     (c) => !isExcludedCheckpointOrFinalColumn(c) && Number(c.sessionNumber) === targetHomeworkSession
   );
-  if (!targetCol) {
-    return null;
+  if (targetCols.length !== 1) {
+    const stubRows: StudentScoreRow[] = snap.students.map((stu) => ({
+      studentId: stu.studentId,
+      studentUid: stu.studentUid,
+      fullName: stu.fullName,
+      isActive: stu.isActive !== false,
+      cells: {},
+      averageScore: null,
+      averageQuizScore: null,
+      gradedCount: 0,
+      submittedUngradedCount: 0,
+      notSubmittedCount: 0,
+      redoCount: 0,
+    }));
+    return {
+      columns,
+      rows: stubRows,
+      source: "REPORT_CARD_SNAPSHOT",
+      scrapedAt: snap.scrapedAt || rc.updatedAt || null,
+    };
   }
+  const targetCol = targetCols[0];
 
   const candidateSessionIds = new Set<string>([
     `${cleanClassId}_SESS_${String(targetHomeworkSession).padStart(2, "0")}`,
@@ -222,82 +327,149 @@ function buildMatrixFromReportCardSnapshot(
     // Best-effort lookup of class session IDs
   }
 
-  const subByStudentId = new Map<
-    string,
-    { id?: number; decision?: string; status?: string; score?: number }
-  >();
-  const rankSubmissionEntry = (entry: { decision?: string; status?: string }): number => {
-    if (entry.status === "VERIFIED") return 4;
-    if (entry.status === "APPROVED") return 3;
-    if (entry.decision !== "REDO") return 2;
-    return 1;
-  };
+  const subsByStudentId = new Map<string, LocalSubmissionEntry[]>();
   try {
     for (const sid of candidateSessionIds) {
       const subs = homeworkSubmissionRepo.findBySession(cleanClassId, sid);
       for (const sub of subs) {
         if (!sub?.studentId) continue;
-        const prev = subByStudentId.get(sub.studentId);
-        const nextEntry = {
+        const tsRaw =
+          (sub as any).verifiedAt || (sub as any).updatedAt || (sub as any).createdAt || null;
+        const entry: LocalSubmissionEntry = {
           id: sub.id,
           decision: sub.decision,
           status: sub.status,
           score: sub.teacherOverrideScore ?? sub.calculatedScore,
+          timestampMs: parseTimestampMs(tsRaw),
         };
-        if (
-          !prev ||
-          rankSubmissionEntry(nextEntry) > rankSubmissionEntry(prev) ||
-          (rankSubmissionEntry(nextEntry) === rankSubmissionEntry(prev) &&
-            (nextEntry.id ?? 0) >= (prev.id ?? 0))
-        ) {
-          subByStudentId.set(sub.studentId, nextEntry);
-        }
+        const arr = subsByStudentId.get(sub.studentId) || [];
+        arr.push(entry);
+        subsByStudentId.set(sub.studentId, arr);
       }
     }
   } catch {
     // Best-effort overlay from downloaded homework_submissions
   }
 
+  const rankSubmissionEntry = (entry: { decision?: string; status?: string }): number => {
+    if (entry.status === "VERIFIED") return 4;
+    if (entry.status === "APPROVED") return 3;
+    if (entry.decision !== "REDO") return 2;
+    return 1;
+  };
+
   const rows: StudentScoreRow[] = snap.students.map((stu) => {
     const cells: Record<string, any> = {};
-    if (targetCol) {
-      const rawEntry = stu.btvnScores?.[targetHomeworkSession];
-      const hasPracticeScore =
-        typeof rawEntry?.practiceRaw === "number" && Number.isFinite(rawEntry.practiceRaw);
-      const localSub = subByStudentId.get(stu.studentId);
+    const rawEntry = stu.btvnScores?.[targetHomeworkSession];
+    const hasPracticeScore =
+      typeof rawEntry?.practiceRaw === "number" && Number.isFinite(rawEntry.practiceRaw);
+    const quizScoreVal =
+      typeof rawEntry?.theoryRaw === "number" && Number.isFinite(rawEntry.theoryRaw)
+        ? rawEntry.theoryRaw
+        : null;
 
-      let status: "GRADED" | "SUBMITTED_UNGRADED" | "NOT_SUBMITTED" | "REDO_REQUESTED" =
-        "NOT_SUBMITTED";
-      let score: number | null = null;
+    const studentSubs = subsByStudentId.get(stu.studentId) || [];
+    let bestLocalSub: LocalSubmissionEntry | undefined;
+    let latestRedoSub: LocalSubmissionEntry | undefined;
+    let latestNonRedoSub: LocalSubmissionEntry | undefined;
 
-      if (hasPracticeScore) {
-        status = "GRADED";
-        score = rawEntry!.practiceRaw!;
-      } else if (localSub) {
-        if (localSub.decision === "REDO") {
-          status = "REDO_REQUESTED";
-        } else if (localSub.status === "VERIFIED" || localSub.status === "APPROVED") {
-          status = "GRADED";
-          score = typeof localSub.score === "number" ? localSub.score : 0;
-        } else {
-          status = "SUBMITTED_UNGRADED";
+    for (const entry of studentSubs) {
+      if (
+        !bestLocalSub ||
+        rankSubmissionEntry(entry) > rankSubmissionEntry(bestLocalSub) ||
+        (rankSubmissionEntry(entry) === rankSubmissionEntry(bestLocalSub) &&
+          (entry.id ?? 0) >= (bestLocalSub.id ?? 0))
+      ) {
+        bestLocalSub = entry;
+      }
+      if (entry.decision === "REDO") {
+        if (
+          !latestRedoSub ||
+          (entry.timestampMs ?? -1) > (latestRedoSub.timestampMs ?? -1) ||
+          ((entry.timestampMs ?? -1) === (latestRedoSub.timestampMs ?? -1) &&
+            (entry.id ?? 0) >= (latestRedoSub.id ?? 0))
+        ) {
+          latestRedoSub = entry;
+        }
+      } else {
+        if (
+          !latestNonRedoSub ||
+          (entry.timestampMs ?? -1) > (latestNonRedoSub.timestampMs ?? -1) ||
+          ((entry.timestampMs ?? -1) === (latestNonRedoSub.timestampMs ?? -1) &&
+            (entry.id ?? 0) >= (latestNonRedoSub.id ?? 0))
+        ) {
+          latestNonRedoSub = entry;
         }
       }
-
-      cells[targetCol.columnId] = {
-        columnId: targetCol.columnId,
-        lessonId: targetCol.lessonId,
-        sessionNumber: targetHomeworkSession,
-        status,
-        score,
-        quizScore:
-          typeof rawEntry?.theoryRaw === "number" && Number.isFinite(rawEntry.theoryRaw)
-            ? rawEntry.theoryRaw
-            : null,
-        maxScore: rawEntry?.practiceMax || 100,
-        rawText: status,
-      };
     }
+
+    let status: "GRADED" | "SUBMITTED_UNGRADED" | "NOT_SUBMITTED" | "REDO_REQUESTED" =
+      "NOT_SUBMITTED";
+    let score: number | null = null;
+    let observationKind:
+      | "EXPLICIT_STATUS"
+      | "INFERRED_FROM_REPORT_CARD" = "INFERRED_FROM_REPORT_CARD";
+    let needsReviewReason: string | undefined;
+    let rawText = "INFERRED_FROM_REPORT_CARD";
+
+    if (hasPracticeScore) {
+      const hasConflictingLocalRedo =
+        Boolean(latestRedoSub) &&
+        !(
+          latestNonRedoSub &&
+          latestNonRedoSub.timestampMs !== null &&
+          latestRedoSub!.timestampMs !== null &&
+          latestNonRedoSub.timestampMs > latestRedoSub!.timestampMs
+        );
+
+      if (hasConflictingLocalRedo) {
+        status = "GRADED";
+        score = rawEntry!.practiceRaw!;
+        observationKind = "INFERRED_FROM_REPORT_CARD";
+        needsReviewReason = "REPORT_CARD_SCORE_CONFLICTS_WITH_LOCAL_REDO";
+        rawText = "NEEDS_REVIEW_GRADE_PLUS_LOCAL_REDO";
+      } else {
+        status = "GRADED";
+        score = rawEntry!.practiceRaw!;
+        observationKind = "EXPLICIT_STATUS";
+        rawText = "GRADED";
+      }
+    } else if (bestLocalSub) {
+      if (bestLocalSub.decision === "REDO") {
+        status = "REDO_REQUESTED";
+        observationKind = "EXPLICIT_STATUS";
+        rawText = "REDO_REQUESTED";
+      } else if (bestLocalSub.status === "VERIFIED" || bestLocalSub.status === "APPROVED") {
+        status = "GRADED";
+        score = typeof bestLocalSub.score === "number" ? bestLocalSub.score : 0;
+        observationKind = "EXPLICIT_STATUS";
+        rawText = "GRADED";
+      } else {
+        status = "SUBMITTED_UNGRADED";
+        observationKind = "EXPLICIT_STATUS";
+        rawText = "SUBMITTED_UNGRADED";
+      }
+    } else {
+      // R01 / R02: No practiceRaw and no local submission -> NEVER infer EXPLICIT_NOT_SUBMITTED!
+      status = "NOT_SUBMITTED";
+      score = null;
+      observationKind = "INFERRED_FROM_REPORT_CARD";
+      rawText = "INFERRED_FROM_REPORT_CARD";
+    }
+
+    cells[targetCol.columnId] = {
+      columnId: targetCol.columnId,
+      lessonId: targetCol.lessonId,
+      sessionNumber: targetHomeworkSession,
+      status,
+      score,
+      quizScore: quizScoreVal,
+      ...(quizScoreVal !== null ? { hasQuizTask: true } : {}),
+      maxScore: rawEntry?.practiceMax || 100,
+      observationKind,
+      ...(needsReviewReason ? { needsReviewReason } : {}),
+      rawText,
+    };
 
     return {
       studentId: stu.studentId,
@@ -332,64 +504,252 @@ function doesMatrixCoverActiveRoster(
   }
 
   const rowIds = new Set<string>();
-  const rowNameCounts = new Map<string, number>();
+  const idlessRowExactNameCounts = new Map<string, number>();
   for (const r of rows) {
-    if (r?.studentId) rowIds.add(String(r.studentId).trim());
-    if (r?.studentUid) rowIds.add(String(r.studentUid).trim());
-    const norm = normalizeVietnameseName(r?.fullName || "");
-    if (norm) {
-      rowNameCounts.set(norm, (rowNameCounts.get(norm) || 0) + 1);
+    const rSid = String(r?.studentId || "").trim();
+    const rUid = String(r?.studentUid || "").trim();
+    if (rSid) rowIds.add(rSid);
+    if (rUid) rowIds.add(rUid);
+    if (!rSid && !rUid) {
+      const exact = normalizeVietnameseExact(r?.fullName || "");
+      if (exact) {
+        idlessRowExactNameCounts.set(exact, (idlessRowExactNameCounts.get(exact) || 0) + 1);
+      }
     }
   }
 
-  const activeNameCounts = new Map<string, number>();
+  const activeExactNameCounts = new Map<string, number>();
   for (const stu of activeDbStudents) {
-    const norm = normalizeVietnameseName(stu.fullName || "");
-    if (norm) {
-      activeNameCounts.set(norm, (activeNameCounts.get(norm) || 0) + 1);
+    const exact = normalizeVietnameseExact(stu.fullName || "");
+    if (exact) {
+      activeExactNameCounts.set(exact, (activeExactNameCounts.get(exact) || 0) + 1);
     }
   }
 
   return activeDbStudents.every((stu) => {
-    if (rowIds.has(stu.studentId)) return true;
-    const norm = normalizeVietnameseName(stu.fullName || "");
-    return Boolean(norm && activeNameCounts.get(norm) === 1 && rowNameCounts.get(norm) === 1);
+    const sid = String(stu.studentId || "").trim();
+    const lmsId = String((stu as any).lmsStudentId || "").trim();
+    if (sid && rowIds.has(sid)) return true;
+    if (lmsId && rowIds.has(lmsId)) return true;
+    const exact = normalizeVietnameseExact(stu.fullName || "");
+    return Boolean(
+      exact &&
+        activeExactNameCounts.get(exact) === 1 &&
+        idlessRowExactNameCounts.get(exact) === 1
+    );
   });
+}
+
+function isConfirmedNoHomeworkColumn(
+  columns: ScoreColumnInfo[],
+  rows: StudentScoreRow[],
+  targetHomeworkSession: number,
+  activeDbStudents: StudentRecord[]
+): boolean {
+  if (!Array.isArray(columns) || columns.length === 0) return false;
+  if (!doesMatrixCoverActiveRoster(rows, activeDbStudents)) return false;
+
+  const hasMatchingHomework = columns.some(
+    (col) =>
+      !isExcludedCheckpointOrFinalColumn(col) &&
+      Number(col?.sessionNumber) === targetHomeworkSession
+  );
+  if (hasMatchingHomework) return false;
+
+  const hasCheckpointAtTarget = columns.some(
+    (col) =>
+      isExcludedCheckpointOrFinalColumn(col) &&
+      Number(col?.sessionNumber) === targetHomeworkSession
+  );
+  const hasLaterHomeworkSession = columns.some(
+    (col) =>
+      !isExcludedCheckpointOrFinalColumn(col) &&
+      Number(col?.sessionNumber) > targetHomeworkSession
+  );
+  return hasCheckpointAtTarget || hasLaterHomeworkSession;
+}
+
+function getScoreMatrixCacheCandidate(cleanClassId: string): ResolvedMatrixSource | null {
+  const cachedMatrix = scoreMatrixRepo.findByClass(cleanClassId);
+  const matrix = cachedMatrix?.matrix;
+  if (!matrix || !Array.isArray(matrix.columns) || !Array.isArray(matrix.rows)) {
+    return null;
+  }
+  if (matrix.columns.length === 0 || matrix.rows.length === 0) {
+    return null;
+  }
+  return {
+    columns: matrix.columns as ScoreColumnInfo[],
+    rows: matrix.rows as StudentScoreRow[],
+    source: "SCORE_MATRIX_CACHE",
+    scrapedAt: matrix.scrapedAt || cachedMatrix?.updatedAt || null,
+  };
+}
+
+function hasAnyInferredReportCardCell(
+  source: ResolvedMatrixSource,
+  targetHomeworkSession: number
+): boolean {
+  const targetCol = source.columns.find(
+    (c) => !isExcludedCheckpointOrFinalColumn(c) && Number(c.sessionNumber) === targetHomeworkSession
+  );
+  if (!targetCol) return true;
+  return source.rows.some((row) => {
+    const cell = row.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+    return (
+      !cell ||
+      cell.observationKind === "INFERRED_FROM_REPORT_CARD" ||
+      Boolean(cell.needsReviewReason)
+    );
+  });
+}
+
+function buildEmptyStructuredResult(params: {
+  classId: string;
+  sessionNumber: number;
+  targetHomeworkSession: number;
+  status: BtvnLookupStatus;
+  cacheHit: boolean;
+  needsTeacherConfirm: boolean;
+  statusMessage: string;
+  source: "SCORE_MATRIX_CACHE" | "REPORT_CARD_SNAPSHOT" | "LIVE_SCRAPE" | "NONE";
+  totalActiveStudents: number;
+  columnId?: string;
+  columnTitle?: string;
+  scrapedAt?: string | null;
+}): LookupPreviousSessionUnsubmittedBtvnResult {
+  return {
+    classId: params.classId,
+    sessionNumber: params.sessionNumber,
+    targetHomeworkSession: params.targetHomeworkSession,
+    status: params.status,
+    cacheHit: params.cacheHit,
+    needsTeacherConfirm: params.needsTeacherConfirm,
+    statusMessage: params.statusMessage,
+    columnId: params.columnId || "",
+    columnTitle: params.columnTitle || "",
+    source: params.source,
+    totalActiveStudents: params.totalActiveStudents,
+    doneStudentIds: [],
+    redoStudentIds: [],
+    redoRawNames: [],
+    redoDisplayNames: [],
+    unsubmittedStudentIds: [],
+    unsubmittedRawNames: [],
+    unsubmittedDisplayNames: [],
+    unsubmittedShortNames: [],
+    needsReviewStudents: [],
+    part2Text: "",
+    scrapedAt: params.scrapedAt ?? null,
+  };
+}
+
+interface MatrixResolutionOutcome {
+  matrixData: ResolvedMatrixSource | null;
+  earlyStatus?: "CACHE_MISS" | "NO_HOMEWORK_ASSIGNED";
+  earlySource?: "SCORE_MATRIX_CACHE" | "REPORT_CARD_SNAPSHOT" | "LIVE_SCRAPE" | "NONE";
+  earlyScrapedAt?: string | null;
+  earlyMessage?: string;
 }
 
 async function resolveMatrixSource(
   cleanClassId: string,
   targetHomeworkSession: number,
   forceLiveScrape: boolean,
+  cacheOnly: boolean,
   activeDbStudents: StudentRecord[]
-): Promise<ResolvedMatrixSource> {
-  if (!forceLiveScrape) {
-    const cachedMatrix = scoreMatrixRepo.findByClass(cleanClassId);
-    const matrix = cachedMatrix?.matrix;
-    const hasValidStructure =
-      Boolean(matrix) &&
-      Array.isArray(matrix.columns) &&
-      matrix.columns.length > 0 &&
-      Array.isArray(matrix.rows) &&
-      matrix.rows.length > 0;
+): Promise<MatrixResolutionOutcome> {
+  const smCand = forceLiveScrape ? null : getScoreMatrixCacheCandidate(cleanClassId);
+  const rcCand = forceLiveScrape
+    ? null
+    : buildMatrixFromReportCardSnapshot(cleanClassId, targetHomeworkSession);
 
-    if (hasValidStructure) {
-      const cols = matrix.columns as ScoreColumnInfo[];
-      const rows = matrix.rows as StudentScoreRow[];
-      const hasTargetHomeworkColumn = cols.some(
-        (col) =>
-          !isExcludedCheckpointOrFinalColumn(col) &&
-          Number(col?.sessionNumber) === targetHomeworkSession
-      );
-      if (hasTargetHomeworkColumn && doesMatrixCoverActiveRoster(rows, activeDbStudents)) {
+  const isTargetReady = (cand: ResolvedMatrixSource | null): boolean => {
+    if (!cand || cand.columns.length === 0) return false;
+    const matching = cand.columns.filter(
+      (col) =>
+        !isExcludedCheckpointOrFinalColumn(col) &&
+        Number(col?.sessionNumber) === targetHomeworkSession
+    );
+    if (matching.length > 1) return true; // Let caller detect AMBIGUOUS_COLUMNS!
+    if (matching.length === 0) return false;
+    return doesMatrixCoverActiveRoster(cand.rows, activeDbStudents);
+  };
+
+  const smReady = isTargetReady(smCand);
+  const rcReady = isTargetReady(rcCand);
+  const smTs = parseTimestampMs(smCand?.scrapedAt);
+  const rcTs = parseTimestampMs(rcCand?.scrapedAt);
+
+  // Pick the fresher offline candidate when both exist (`M07` fix!)
+  const pickFresherReady = (): ResolvedMatrixSource | null => {
+    if (smReady && rcReady) {
+      if (rcTs !== null && (smTs === null || rcTs > smTs)) {
+        return rcCand!;
+      }
+      return smCand!;
+    }
+    if (smReady) return smCand!;
+    if (rcReady) return rcCand!;
+    return null;
+  };
+
+  // STRICT `cacheOnly === true`: STOP BEFORE `taskQueue.enqueue(...)` (0 queue calls, 0 LMS scrape!)
+  if (cacheOnly) {
+    const fresher = pickFresherReady();
+    if (fresher) {
+      return { matrixData: fresher };
+    }
+
+    // Check if an existing full cache explicitly confirms NO homework column for targetHomeworkSession (`Q22`)
+    const fullCheckCandidates = [smCand, rcCand].filter((c): c is ResolvedMatrixSource =>
+      Boolean(c && c.columns.length > 0)
+    );
+    for (const cand of fullCheckCandidates) {
+      if (
+        isConfirmedNoHomeworkColumn(
+          cand.columns,
+          cand.rows,
+          targetHomeworkSession,
+          activeDbStudents
+        )
+      ) {
         return {
-          columns: cols,
-          rows,
-          source: "SCORE_MATRIX_CACHE",
-          scrapedAt: matrix.scrapedAt || cachedMatrix?.updatedAt || null,
+          matrixData: null,
+          earlyStatus: "NO_HOMEWORK_ASSIGNED",
+          earlySource: cand.source,
+          earlyScrapedAt: cand.scrapedAt,
+          earlyMessage: `Buổi ${targetHomeworkSession} của lớp ${cleanClassId} được xác nhận không có cột BTVN trên LMS.`,
         };
       }
     }
+
+    return {
+      matrixData: null,
+      earlyStatus: "CACHE_MISS",
+      earlySource: "NONE",
+      earlyScrapedAt: null,
+      earlyMessage: `Chưa có dữ liệu BTVN Buổi ${targetHomeworkSession} đạt chuẩn trong bộ nhớ đệm cho lớp ${cleanClassId}. Hãy bấm "Lấy mới từ LMS" để cập nhật.`,
+    };
+  }
+
+  // Online mode (`!cacheOnly`):
+  if (!forceLiveScrape) {
+    if (smReady && rcReady) {
+      // Compare timestamps: if report card snapshot is strictly newer than score matrix cache (`M07`)
+      if (rcTs !== null && (smTs === null || rcTs > smTs)) {
+        // If report card has complete explicit statuses (no inferred blind spots), return it directly
+        if (!hasAnyInferredReportCardCell(rcCand!, targetHomeworkSession)) {
+          return { matrixData: rcCand! };
+        }
+        // Otherwise try live scrape below and fall back to fresher rcCand!
+      } else {
+        return { matrixData: smCand! };
+      }
+    } else if (smReady) {
+      return { matrixData: smCand! };
+    }
+    // If only rcReady exists (no scoreMatrixCache), prefer live scrape first (F07) and fall back to rcCand if offline.
   }
 
   let liveScrapeError: unknown = null;
@@ -404,10 +764,12 @@ async function resolveMatrixSource(
 
     if (scrapeRes && scrapeRes.success) {
       return {
-        columns: scrapeRes.columns || [],
-        rows: scrapeRes.rows || [],
-        source: "LIVE_SCRAPE",
-        scrapedAt: scrapeRes.scrapedAt || new Date().toISOString(),
+        matrixData: {
+          columns: scrapeRes.columns || [],
+          rows: scrapeRes.rows || [],
+          source: "LIVE_SCRAPE",
+          scrapedAt: scrapeRes.scrapedAt || new Date().toISOString(),
+        },
       };
     }
 
@@ -421,11 +783,11 @@ async function resolveMatrixSource(
     liveScrapeError = err;
   }
 
-  // Only fall back to class_report_cards offline snapshot when !forceLiveScrape and live scrape failed.
+  // STRICT `forceLiveScrape === true`: NEVER silently fall back to stale cache! (`M05`)
   if (!forceLiveScrape) {
-    const fromReportCard = buildMatrixFromReportCardSnapshot(cleanClassId, targetHomeworkSession);
-    if (fromReportCard) {
-      return fromReportCard;
+    const fresherFallback = pickFresherReady();
+    if (fresherFallback) {
+      return { matrixData: fresherFallback };
     }
   }
 
@@ -436,9 +798,16 @@ async function resolveMatrixSource(
   throw new BtvnLookupError(errMsg, 502, "SCRAPE_FAILED");
 }
 
+interface RosterStudentItem {
+  studentId: string;
+  lmsStudentId?: string;
+  fullName: string;
+}
+
 /**
- * Looks up active students who have NOT submitted practice homework for
- * `targetHomeworkSession = sessionNumber - 1` from MindX LMS (pure Node HTTP <1s or cached matrix).
+ * Looks up active students' homework status for `targetHomeworkSession = sessionNumber - 1`
+ * with strict 1-to-1 matching, order-invariant duplicate conflict detection, multi-task
+ * practice verification (`V01-V04`), name disambiguation (`Z-name`), and offline `cacheOnly` support (`R04`).
  */
 export async function lookupPreviousSessionUnsubmittedBtvn(
   params: LookupPreviousSessionUnsubmittedBtvnParams
@@ -449,6 +818,16 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
       "Thiếu hoặc sai định dạng mã lớp (classId).",
       400,
       "INVALID_CLASS_ID"
+    );
+  }
+
+  const forceLiveScrape = Boolean(params?.forceLiveScrape);
+  const cacheOnly = Boolean(params?.cacheOnly);
+  if (cacheOnly && forceLiveScrape) {
+    throw new BtvnLookupError(
+      "Không thể bật đồng thời 'cacheOnly' và 'forceLiveScrape'.",
+      400,
+      "CONFLICTING_FLAGS"
     );
   }
 
@@ -484,7 +863,6 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
   }
 
   const targetHomeworkSession = sessionNumber - 1;
-  const forceLiveScrape = Boolean(params?.forceLiveScrape);
 
   const allDbStudents = studentRepo.findByClass(cleanClassId, false);
   const activeDbStudents = studentRepo.findByClass(cleanClassId, true);
@@ -496,13 +874,32 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     );
   }
 
-  const matrixData = await resolveMatrixSource(
+  const resolved = await resolveMatrixSource(
     cleanClassId,
     targetHomeworkSession,
     forceLiveScrape,
+    cacheOnly,
     activeDbStudents
   );
 
+  if (!resolved.matrixData) {
+    return buildEmptyStructuredResult({
+      classId: cleanClassId,
+      sessionNumber,
+      targetHomeworkSession,
+      status: resolved.earlyStatus || "CACHE_MISS",
+      cacheHit: resolved.earlyStatus === "NO_HOMEWORK_ASSIGNED",
+      needsTeacherConfirm: resolved.earlyStatus !== "NO_HOMEWORK_ASSIGNED",
+      statusMessage:
+        resolved.earlyMessage ||
+        `Chưa có dữ liệu BTVN Buổi ${targetHomeworkSession} trong bộ nhớ đệm.`,
+      source: resolved.earlySource || "NONE",
+      totalActiveStudents: activeDbStudents.length,
+      scrapedAt: resolved.earlyScrapedAt ?? null,
+    });
+  }
+
+  const matrixData = resolved.matrixData;
   const homeworkColumns = (matrixData.columns || []).filter(
     (col) => !isExcludedCheckpointOrFinalColumn(col)
   );
@@ -510,7 +907,49 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     (col) => Number(col?.sessionNumber) === targetHomeworkSession
   );
 
+  // Reject ambiguous multi-column matches (NEVER blindly pick matchingColumns[0]!)
+  if (matchingColumns.length > 1) {
+    return buildEmptyStructuredResult({
+      classId: cleanClassId,
+      sessionNumber,
+      targetHomeworkSession,
+      status: "AMBIGUOUS_COLUMNS",
+      cacheHit: matrixData.source !== "LIVE_SCRAPE",
+      needsTeacherConfirm: true,
+      statusMessage: `Phát hiện ${matchingColumns.length} cột BTVN cùng thuộc Buổi ${targetHomeworkSession} (${matchingColumns
+        .map((c) => c.title)
+        .join(", ")}). Không thể tự chọn cột, vui lòng kiểm tra trực tiếp trên LMS.`,
+      source: matrixData.source,
+      totalActiveStudents: activeDbStudents.length || (matrixData.rows || []).filter((r) => r.isActive !== false).length,
+      columnId: "",
+      columnTitle: matchingColumns.map((c) => c.title).join(" | "),
+      scrapedAt: matrixData.scrapedAt,
+    });
+  }
+
   if (matchingColumns.length === 0) {
+    if (
+      cacheOnly &&
+      isConfirmedNoHomeworkColumn(
+        matrixData.columns || [],
+        matrixData.rows || [],
+        targetHomeworkSession,
+        activeDbStudents
+      )
+    ) {
+      return buildEmptyStructuredResult({
+        classId: cleanClassId,
+        sessionNumber,
+        targetHomeworkSession,
+        status: "NO_HOMEWORK_ASSIGNED",
+        cacheHit: true,
+        needsTeacherConfirm: false,
+        statusMessage: `Buổi ${targetHomeworkSession} của lớp ${cleanClassId} không có cột BTVN trên LMS.`,
+        source: matrixData.source,
+        totalActiveStudents: activeDbStudents.length,
+        scrapedAt: matrixData.scrapedAt,
+      });
+    }
     throw new BtvnLookupError(
       `Lớp ${cleanClassId} chưa có cột BTVN cho Buổi ${targetHomeworkSession} trên LMS (buổi này chỉ có cột Checkpoint hoặc chưa mở bài tập).`,
       400,
@@ -520,16 +959,25 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
 
   const targetCol = matchingColumns[0];
 
-  let roster: Array<{ studentId: string; fullName: string }> = [];
+  let roster: RosterStudentItem[] = [];
   if (allDbStudents.length > 0) {
     roster = activeDbStudents.map((s: StudentRecord) => ({
-      studentId: s.studentId,
-      fullName: s.fullName,
+      studentId: String(s.studentId || "").trim(),
+      lmsStudentId: String((s as any).lmsStudentId || "").trim() || undefined,
+      fullName: String(s.fullName || "").trim(),
     }));
   } else {
-    roster = (matrixData.rows || [])
-      .filter((r) => r.isActive !== false)
-      .map((r) => ({ studentId: r.studentId, fullName: r.fullName }));
+    const seenFallbackIds = new Set<string>();
+    for (const r of matrixData.rows || []) {
+      if (r.isActive === false) continue;
+      const sid = String(r.studentId || "").trim();
+      if (sid && seenFallbackIds.has(sid)) continue;
+      if (sid) seenFallbackIds.add(sid);
+      roster.push({
+        studentId: sid,
+        fullName: String(r.fullName || "").trim(),
+      });
+    }
     if (roster.length === 0) {
       throw new BtvnLookupError(
         `Lớp ${cleanClassId} chưa có danh sách học viên đang theo học.`,
@@ -539,72 +987,510 @@ export async function lookupPreviousSessionUnsubmittedBtvn(
     }
   }
 
-  const rowById = new Map<string, StudentScoreRow>();
-  const rowNameCounts = new Map<string, number>();
-  const rowByUniqueNormName = new Map<string, StudentScoreRow>();
-
-  for (const row of matrixData.rows || []) {
-    const sid = String(row?.studentId || "").trim();
-    const suid = String(row?.studentUid || "").trim();
-    if (sid) rowById.set(sid, row);
-    if (suid && !rowById.has(suid)) rowById.set(suid, row);
-
-    const norm = normalizeVietnameseName(row?.fullName || "");
-    if (norm) {
-      rowNameCounts.set(norm, (rowNameCounts.get(norm) || 0) + 1);
-    }
+  // Name disambiguation across the full active class roster (`Z-name`)
+  const disambiguatedEntries = disambiguateZaloNames(roster.map((s) => s.fullName));
+  const disambiguationByRosterIdx = new Map<
+    number,
+    { displayName: string; hasDuplicateFullName: boolean }
+  >();
+  for (let i = 0; i < roster.length; i++) {
+    const entry = disambiguatedEntries[i];
+    disambiguationByRosterIdx.set(i, {
+      displayName: entry?.displayName || formatShortZaloName(roster[i].fullName),
+      hasDuplicateFullName: Boolean(entry?.hasDuplicateFullName),
+    });
   }
 
-  const rosterNameCounts = new Map<string, number>();
+  // =========================================================================
+  // STRICT 1-TO-1 ORDER-INVARIANT ROSTER MATCHING (`M01-M06`)
+  // =========================================================================
+  const rosterById = new Map<string, RosterStudentItem>();
+  const rosterByExactName = new Map<string, RosterStudentItem[]>();
+
   for (const stu of roster) {
-    const norm = normalizeVietnameseName(stu.fullName);
-    if (norm) {
-      rosterNameCounts.set(norm, (rosterNameCounts.get(norm) || 0) + 1);
+    if (stu.studentId) rosterById.set(stu.studentId, stu);
+    if (stu.lmsStudentId && !rosterById.has(stu.lmsStudentId)) {
+      rosterById.set(stu.lmsStudentId, stu);
+    }
+    const exact = normalizeVietnameseExact(stu.fullName);
+    if (exact) {
+      const list = rosterByExactName.get(exact) || [];
+      list.push(stu);
+      rosterByExactName.set(exact, list);
     }
   }
 
-  for (const row of matrixData.rows || []) {
-    const norm = normalizeVietnameseName(row?.fullName || "");
-    if (norm && rowNameCounts.get(norm) === 1 && rosterNameCounts.get(norm) === 1) {
-      rowByUniqueNormName.set(norm, row);
+  const allRows = Array.isArray(matrixData.rows) ? matrixData.rows : [];
+  const conflictedStudentReason = new Map<string, string>();
+  const rowToStudentIds = new Map<number, Set<string>>();
+  const studentToRowIndices = new Map<string, number[]>();
+  const quarantinedRowIndices = new Set<number>();
+
+  const linkRowToStudent = (rIdx: number, stuId: string) => {
+    let rSet = rowToStudentIds.get(rIdx);
+    if (!rSet) {
+      rSet = new Set<string>();
+      rowToStudentIds.set(rIdx, rSet);
+    }
+    rSet.add(stuId);
+
+    let sArr = studentToRowIndices.get(stuId);
+    if (!sArr) {
+      sArr = [];
+      studentToRowIndices.set(stuId, sArr);
+    }
+    if (!sArr.includes(rIdx)) {
+      sArr.push(rIdx);
+    }
+  };
+
+  // Count ID-less rows by exact Vietnamese diacritics name (for safe 1-to-1 ID-less fallback ONLY)
+  const idlessRowsByExactName = new Map<string, number[]>();
+
+  for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
+    const row = allRows[rIdx];
+    const rowSid = String(row?.studentId || "").trim();
+    const rowUid = String(row?.studentUid || "").trim();
+    const rowExactName = normalizeVietnameseExact(row?.fullName || "");
+
+    const sidMatch = rowSid ? rosterById.get(rowSid) : undefined;
+    const uidMatch = rowUid ? rosterById.get(rowUid) : undefined;
+
+    // M06: Single row carries IDs belonging to TWO DIFFERENT roster students -> quarantine row, flag BOTH!
+    if (sidMatch && uidMatch && sidMatch.studentId !== uidMatch.studentId) {
+      quarantinedRowIndices.add(rIdx);
+      conflictedStudentReason.set(sidMatch.studentId, "ROW_ID_COLLISION");
+      conflictedStudentReason.set(uidMatch.studentId, "ROW_ID_COLLISION");
+      continue;
+    }
+
+    // M03: Row has an explicit different studentId (e.g. 'S2') while studentUid matches roster 'S1'
+    if (!sidMatch && uidMatch && rowSid && rowSid !== uidMatch.studentId && rowSid !== uidMatch.lmsStudentId) {
+      const uidExactName = normalizeVietnameseExact(uidMatch.fullName);
+      if (!rowExactName || rowExactName !== uidExactName) {
+        quarantinedRowIndices.add(rIdx);
+        conflictedStudentReason.set(uidMatch.studentId, "ROW_ID_NAME_MISMATCH");
+        continue;
+      }
+    }
+
+    if (sidMatch) {
+      linkRowToStudent(rIdx, sidMatch.studentId);
+      continue;
+    }
+    if (uidMatch) {
+      linkRowToStudent(rIdx, uidMatch.studentId);
+      continue;
+    }
+
+    // NEVER fall back to name matching when row has an explicit ID (e.g. S02 vs roster S01)!
+    if (!rowSid && !rowUid && rowExactName) {
+      const idlessArr = idlessRowsByExactName.get(rowExactName) || [];
+      idlessArr.push(rIdx);
+      idlessRowsByExactName.set(rowExactName, idlessArr);
     }
   }
 
+  // Phase 2: ID-less exact diacritic 1-to-1 fallback (NFC + vi-VN lowercase; blocks Nguyễn Hòa vs Nguyễn Hoa)
+  for (const [exactName, rIndices] of idlessRowsByExactName.entries()) {
+    if (rIndices.length !== 1) continue;
+    const rosterMatches = rosterByExactName.get(exactName) || [];
+    if (rosterMatches.length !== 1) continue;
+    const stu = rosterMatches[0];
+    if (conflictedStudentReason.has(stu.studentId)) continue;
+    if ((studentToRowIndices.get(stu.studentId) || []).length > 0) continue;
+    linkRowToStudent(rIndices[0], stu.studentId);
+  }
+
+  // Phase 3: Enforce 1-to-1 invariant (no row may ever match 2 different students)
+  for (const [rIdx, stuIdSet] of rowToStudentIds.entries()) {
+    if (stuIdSet.size > 1) {
+      quarantinedRowIndices.add(rIdx);
+      for (const stuId of stuIdSet) {
+        conflictedStudentReason.set(stuId, "ONE_ROW_MULTIPLE_STUDENTS");
+      }
+    }
+  }
+
+  // Determine column-level Quiz presence and expected practice tasks across valid matched rows
+  let classHasQuizForColumn = false;
+  let classExpectedPracticeTasks = 0;
+  for (let rIdx = 0; rIdx < allRows.length; rIdx++) {
+    if (quarantinedRowIndices.has(rIdx)) continue;
+    const cell = allRows[rIdx]?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+    if (!cell) continue;
+    if (
+      cell.hasQuizTask === true ||
+      (typeof cell.quizScore === "number" && Number.isFinite(cell.quizScore))
+    ) {
+      classHasQuizForColumn = true;
+    }
+    const exp = Math.max(
+      typeof cell.expectedPracticeTaskCount === "number" ? cell.expectedPracticeTaskCount : 0,
+      Array.isArray(cell.practiceTasks) ? cell.practiceTasks.length : 0
+    );
+    if (exp > classExpectedPracticeTasks) {
+      classExpectedPracticeTasks = exp;
+    }
+  }
+
+  const doneStudentIds: string[] = [];
+  const redoStudentIds: string[] = [];
+  const redoRawNames: string[] = [];
+  const redoDisplayNames: string[] = [];
   const unsubmittedStudentIds: string[] = [];
   const unsubmittedRawNames: string[] = [];
+  const unsubmittedDisplayNames: string[] = [];
+  const needsReviewStudents: BtvnNeedsReviewStudent[] = [];
+  let sawLegacyUnmarkedCell = false;
 
-  for (const stu of roster) {
-    const normName = normalizeVietnameseName(stu.fullName);
-    const matchedRow =
-      rowById.get(stu.studentId) ||
-      (normName ? rowByUniqueNormName.get(normName) : undefined);
+  for (let i = 0; i < roster.length; i++) {
+    const stu = roster[i];
+    const nameMeta = disambiguationByRosterIdx.get(i) || {
+      displayName: formatShortZaloName(stu.fullName),
+      hasDuplicateFullName: false,
+    };
 
-    const cell: HomeworkCellInput | undefined = matchedRow?.cells?.[targetCol.columnId];
-    const { practiceDone } = resolveHomeworkCompletionState(cell);
+    const pushNeedsReview = (reason: string, rawText?: string) => {
+      needsReviewStudents.push({
+        studentId: stu.studentId,
+        fullName: stu.fullName,
+        displayName: nameMeta.displayName,
+        reason,
+        ...(rawText !== undefined ? { rawText } : {}),
+      });
+    };
 
-    if (!practiceDone) {
-      unsubmittedStudentIds.push(stu.studentId);
-      unsubmittedRawNames.push(stu.fullName);
+    const conflictReason = conflictedStudentReason.get(stu.studentId);
+    if (conflictReason) {
+      pushNeedsReview(conflictReason);
+      continue;
+    }
+
+    const rowIndices = (studentToRowIndices.get(stu.studentId) || []).filter(
+      (idx) => !quarantinedRowIndices.has(idx)
+    );
+    if (rowIndices.length === 0) {
+      pushNeedsReview("MISSING_SCORE_ROW");
+      continue;
+    }
+
+    const matchedRows = rowIndices.map((idx) => allRows[idx]);
+
+    // M04: Reject inactive score row contradicting active roster
+    if (matchedRows.some((r) => r?.isActive === false)) {
+      pushNeedsReview("INACTIVE_ROW_CONTRADICTS_ACTIVE_ROSTER");
+      continue;
+    }
+
+    // M01 / M02: Order-invariant duplicate row detection for same student ID
+    if (matchedRows.length > 1) {
+      const evaluatedList = matchedRows.map((r) => {
+        const c = r?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+        return {
+          cell: c,
+          evalRes: evaluateZaloHomeworkCellStatus(c, {
+            requireQuiz: classHasQuizForColumn,
+            expectedPracticeTasks: classExpectedPracticeTasks || undefined,
+          }),
+        };
+      });
+      const distinctStatuses = new Set(evaluatedList.map((item) => item.evalRes.status));
+      const distinctRawStatuses = new Set(
+        evaluatedList.map((item) => String(item.cell?.status || "").trim().toUpperCase())
+      );
+      if (
+        distinctStatuses.size > 1 ||
+        distinctRawStatuses.size > 1 ||
+        evaluatedList.some((item) => item.evalRes.status === "NEEDS_REVIEW")
+      ) {
+        pushNeedsReview("DUPLICATE_ROW_CONFLICT");
+        continue;
+      }
+    }
+
+    const chosenRow = matchedRows[0];
+    const cell = chosenRow?.cells?.[targetCol.columnId] as ZaloHomeworkCellInput | undefined;
+    if (cell && !cell.observationKind) {
+      sawLegacyUnmarkedCell = true;
+    }
+
+    const evalRes = evaluateZaloHomeworkCellStatus(cell, {
+      requireQuiz: classHasQuizForColumn,
+      expectedPracticeTasks: classExpectedPracticeTasks || undefined,
+    });
+
+    if (evalRes.status === "DONE") {
+      doneStudentIds.push(stu.studentId);
+    } else if (evalRes.status === "REDO_REQUESTED") {
+      if (nameMeta.hasDuplicateFullName) {
+        pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText);
+      } else {
+        redoStudentIds.push(stu.studentId);
+        redoRawNames.push(stu.fullName);
+        redoDisplayNames.push(nameMeta.displayName);
+      }
+    } else if (evalRes.status === "NOT_SUBMITTED") {
+      if (nameMeta.hasDuplicateFullName) {
+        pushNeedsReview("DUPLICATE_FULL_NAME_IN_CLASS", cell?.rawText);
+      } else {
+        unsubmittedStudentIds.push(stu.studentId);
+        unsubmittedRawNames.push(stu.fullName);
+        unsubmittedDisplayNames.push(nameMeta.displayName);
+      }
+    } else {
+      pushNeedsReview(evalRes.reason, cell?.rawText);
     }
   }
 
-  const unsubmittedShortNames = unsubmittedRawNames
-    .map((name) => formatShortZaloName(name))
-    .filter(Boolean);
-  const part2Text = buildBtvnPart2(unsubmittedRawNames);
+  const needsTeacherConfirm =
+    needsReviewStudents.length > 0 ||
+    sawLegacyUnmarkedCell ||
+    matrixData.source === "REPORT_CARD_SNAPSHOT";
+
+  const finalStatus: BtvnLookupStatus =
+    needsReviewStudents.length > 0 ? "NEEDS_REVIEW" : "OK";
+
+  // NEVER generate a 100%-submitted claim when ANY student is in needsReviewStudents!
+  let part2Text = "";
+  if (unsubmittedDisplayNames.length > 0 || redoDisplayNames.length > 0) {
+    part2Text = buildBtvnPart2({
+      unsubmittedNames: unsubmittedDisplayNames,
+      redoNames: redoDisplayNames,
+      hasConfirmedDeadlineTiming: false,
+      totalExpectedStudents: roster.length,
+      preformattedNames: true,
+    });
+  } else if (
+    needsReviewStudents.length === 0 &&
+    doneStudentIds.length === roster.length &&
+    roster.length > 0
+  ) {
+    part2Text = buildBtvnPart2({
+      unsubmittedNames: [],
+      redoNames: [],
+      hasConfirmedDeadlineTiming: false,
+      totalExpectedStudents: roster.length,
+      preformattedNames: true,
+    });
+  }
 
   return {
     classId: cleanClassId,
     sessionNumber,
     targetHomeworkSession,
+    status: finalStatus,
+    cacheHit: matrixData.source !== "LIVE_SCRAPE",
+    needsTeacherConfirm,
     columnId: String(targetCol.columnId),
     columnTitle: String(targetCol.title || `Homework ${targetHomeworkSession}`),
     source: matrixData.source,
     totalActiveStudents: roster.length,
+    doneStudentIds,
+    redoStudentIds,
+    redoRawNames,
+    redoDisplayNames,
     unsubmittedStudentIds,
     unsubmittedRawNames,
-    unsubmittedShortNames,
+    unsubmittedDisplayNames,
+    unsubmittedShortNames: [...unsubmittedDisplayNames],
+    needsReviewStudents,
     part2Text,
     scrapedAt: matrixData.scrapedAt,
+  };
+}
+
+// =========================================================================
+// SAFE BTVN IMAGE OCR PARSER (`I01-I03`, `Q23`)
+// =========================================================================
+
+export interface ParsedBtvnImageOcrResult {
+  valid: boolean;
+  code?: string;
+  error?: string;
+  previewOnly: true;
+  verifiedFullClass: false;
+  canClaimAllSubmitted: false;
+  unsubmittedRawNames: string[];
+  unsubmittedShortNames: string[];
+  redoRawNames: string[];
+  redoShortNames: string[];
+  totalStudentsInImage: number;
+  hasTruncationOrCutOff: boolean;
+  part2Text: string;
+  warning: string;
+}
+
+/**
+ * Strictly validates Gemini Vision OCR JSON output for BTVN screenshots (`I01-I03`, `Q23`).
+ * - Always returns `previewOnly: true`, `verifiedFullClass: false`, `canClaimAllSubmitted: false`.
+ * - NEVER outputs "100% hoàn thành" when JSON is empty `{}`, `totalStudentsInImage <= 0`,
+ *   truncated, or coverage is unverified (AI-counted rows can never confirm full class roster!).
+ * - Separates `redoRawNames` from `unsubmittedRawNames`.
+ */
+export function parseBtvnImageOcrResponse(
+  rawText: string,
+  options?: {
+    expectedActiveStudents?: number;
+    classRosterFullNames?: string[];
+  }
+): ParsedBtvnImageOcrResult {
+  const cleanedRaw = String(rawText || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(cleanedRaw);
+  } catch {
+    return {
+      valid: false,
+      code: "OCR_INVALID_JSON",
+      error: "AI không trả về dữ liệu JSON hợp lệ khi đọc ảnh BTVN.",
+      previewOnly: true,
+      verifiedFullClass: false,
+      canClaimAllSubmitted: false,
+      unsubmittedRawNames: [],
+      unsubmittedShortNames: [],
+      redoRawNames: [],
+      redoShortNames: [],
+      totalStudentsInImage: 0,
+      hasTruncationOrCutOff: true,
+      part2Text: "",
+      warning:
+        "Không đọc được cấu trúc danh sách từ ảnh BTVN. Tuyệt đối không tự kết luận cả lớp đã hoàn thành 100%.",
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      valid: false,
+      code: "OCR_EMPTY_OR_INVALID",
+      error: "Phản hồi OCR ảnh BTVN rỗng hoặc sai cấu trúc đối tượng.",
+      previewOnly: true,
+      verifiedFullClass: false,
+      canClaimAllSubmitted: false,
+      unsubmittedRawNames: [],
+      unsubmittedShortNames: [],
+      redoRawNames: [],
+      redoShortNames: [],
+      totalStudentsInImage: 0,
+      hasTruncationOrCutOff: true,
+      part2Text: "",
+      warning:
+        "Ảnh BTVN không chứa dữ liệu danh sách hợp lệ. Vui lòng chụp rõ đầy đủ bảng hoặc lấy trực tiếp từ LMS.",
+    };
+  }
+
+  const rawTotal = parsed.totalStudentsInImage;
+  const totalStudentsInImage =
+    typeof rawTotal === "number" && Number.isInteger(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+  const hasExplicitUnsubArray = Array.isArray(parsed.unsubmittedStudents);
+  const hasExplicitRedoArray = Array.isArray(parsed.redoStudents);
+
+  if (totalStudentsInImage <= 0 || !hasExplicitUnsubArray) {
+    return {
+      valid: false,
+      code: "OCR_EMPTY_OR_INVALID",
+      error:
+        "Không nhận diện được sĩ số hợp lệ hoặc thiếu trường 'unsubmittedStudents' từ ảnh chụp BTVN.",
+      previewOnly: true,
+      verifiedFullClass: false,
+      canClaimAllSubmitted: false,
+      unsubmittedRawNames: [],
+      unsubmittedShortNames: [],
+      redoRawNames: [],
+      redoShortNames: [],
+      totalStudentsInImage: 0,
+      hasTruncationOrCutOff: true,
+      part2Text: "",
+      warning:
+        "Không thể xác nhận danh sách học viên từ ảnh chụp BTVN (dữ liệu trống hoặc thiếu sĩ số). Không tự kết luận cả lớp đã hoàn thành 100%.",
+    };
+  }
+
+  const cleanNames = (arr: unknown[]): string[] =>
+    Array.from(
+      new Set(
+        arr
+          .map((n) => String(n ?? "").normalize("NFC").trim())
+          .filter(Boolean)
+      )
+    );
+
+  const unsubmittedRawNames = cleanNames(parsed.unsubmittedStudents);
+  const redoRawNames = hasExplicitRedoArray ? cleanNames(parsed.redoStudents) : [];
+  const hasTruncationOrCutOff =
+    parsed.hasTruncationOrCutOff === true || parsed.isTableComplete === false;
+
+  const rosterPool =
+    Array.isArray(options?.classRosterFullNames) && options!.classRosterFullNames!.length > 0
+      ? options!.classRosterFullNames!
+      : [...unsubmittedRawNames, ...redoRawNames];
+
+  const disambiguated = disambiguateZaloNames(rosterPool);
+  const displayByExact = new Map<string, string>();
+  for (const d of disambiguated) {
+    const k = normalizeVietnameseExact(d.fullName);
+    if (k && !displayByExact.has(k)) displayByExact.set(k, d.displayName);
+  }
+  const mapDisplay = (names: string[]): string[] =>
+    names.map((n) => displayByExact.get(normalizeVietnameseExact(n)) || formatShortZaloName(n));
+
+  const unsubmittedShortNames = mapDisplay(unsubmittedRawNames);
+  const redoShortNames = mapDisplay(redoRawNames);
+
+  const expectedActive =
+    typeof options?.expectedActiveStudents === "number" &&
+    Number.isInteger(options.expectedActiveStudents) &&
+    options.expectedActiveStudents > 0
+      ? options.expectedActiveStudents
+      : null;
+
+  const warnings: string[] = [];
+  if (hasTruncationOrCutOff) {
+    warnings.push("Ảnh chụp có dấu hiệu bị cắt hoặc chưa hiển thị hết bảng danh sách học viên.");
+  }
+  if (expectedActive !== null && totalStudentsInImage < expectedActive) {
+    warnings.push(
+      `Ảnh OCR chỉ nhận diện ${totalStudentsInImage}/${expectedActive} học viên đang theo học trong lớp.`
+    );
+  }
+  if (unsubmittedRawNames.length === 0 && redoRawNames.length === 0) {
+    warnings.push(
+      `Ảnh OCR nhận diện ${totalStudentsInImage} học viên nhưng không thể tự xác minh đủ sĩ số cả lớp từ ảnh chụp. Giáo viên vui lòng tự kiểm tra trước khi xác nhận cả lớp đã nộp đủ.`
+    );
+  } else {
+    warnings.push(
+      `Kết quả OCR chỉ mang tính xem trước (${totalStudentsInImage} học viên trong ảnh); giáo viên vui lòng đối chiếu lại tên trước khi gắn vào Zalo.`
+    );
+  }
+
+  // NEVER auto-generate "100% hoàn thành" from OCR! Only generate preview Part 2 when there are actual unsubmitted/redo names.
+  const part2Text =
+    unsubmittedShortNames.length > 0 || redoShortNames.length > 0
+      ? buildBtvnPart2({
+          unsubmittedNames: unsubmittedShortNames,
+          redoNames: redoShortNames,
+          hasConfirmedDeadlineTiming: false,
+          preformattedNames: true,
+        })
+      : "";
+
+  return {
+    valid: true,
+    previewOnly: true,
+    verifiedFullClass: false,
+    canClaimAllSubmitted: false,
+    unsubmittedRawNames,
+    unsubmittedShortNames,
+    redoRawNames,
+    redoShortNames,
+    totalStudentsInImage,
+    hasTruncationOrCutOff,
+    part2Text,
+    warning: warnings.join(" "),
   };
 }
