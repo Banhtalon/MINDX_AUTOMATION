@@ -1833,6 +1833,12 @@ async function main() {
         assert.equal(geminiCallCount, geminiBeforeStale, "Stale generate-ai MUST NOT call Gemini");
 
         // (b) Concurrent Tab B edit between generate-ai and save-draft(applyAiProposal: true) -> HTTP 409!
+        // Sync QF_S1 SQLite draft back to `flawed1` before requesting a fresh quick-fix (v3.9.44 UI-4 draft-content guard)
+        getDb()
+          .prepare(
+            `UPDATE session_feedbacks SET finalText = ? WHERE classId = ? AND sessionId = ? AND studentId = ?`
+          )
+          .run(flawed1, qfCls, qfSess, "QF_S1");
         const currentMetaS1 = JSON.parse(
           sessionFeedbackRepo.findOne(qfCls, qfSess, "QF_S1")?.versionMetaJson || "{}"
         );
@@ -1905,6 +1911,12 @@ async function main() {
         );
 
         // (c) Background L15 reconciliationAlert drift between generate-ai and apply -> HTTP 409!
+        // Sync QF_S2 SQLite draft back to `flawed1` before requesting a fresh quick-fix (v3.9.44 UI-4 draft-content guard)
+        getDb()
+          .prepare(
+            `UPDATE session_feedbacks SET finalText = ? WHERE classId = ? AND sessionId = ? AND studentId = ?`
+          )
+          .run(flawed1, qfCls, qfSess, "QF_S2");
         const metaBeforeL15 = JSON.parse(
           sessionFeedbackRepo.findOne(qfCls, qfSess, "QF_S2")?.versionMetaJson || "{}"
         );

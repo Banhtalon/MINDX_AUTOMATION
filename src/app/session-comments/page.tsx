@@ -541,6 +541,51 @@ function mergePart2IntoManualZaloText(existingText: string, part2Text: string): 
   return [baseText, cleanPart2].filter(Boolean).join("\n").trim();
 }
 
+function removePart2FromManualZaloText(
+  fullText: string,
+  previousPart2?: string
+): { text: string; removed: boolean } {
+  const rawFull = String(fullText || "");
+  const normFull = rawFull.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normPrev = String(previousPart2 || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+
+  if (normPrev) {
+    const exactIdx = normFull.indexOf(normPrev);
+    if (exactIdx >= 0) {
+      const before = normFull.slice(0, exactIdx).trimEnd();
+      const after = normFull.slice(exactIdx + normPrev.length).trimStart();
+      const joined = [before, after]
+        .filter(Boolean)
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      return { text: joined, removed: true };
+    }
+  }
+
+  const part2Marker = "📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:";
+  const p2Idx = normFull.indexOf(part2Marker);
+  if (p2Idx >= 0) {
+    const before = normFull.slice(0, p2Idx).trimEnd();
+    const fromHeading = normFull.slice(p2Idx);
+    const nextHeadingRe =
+      /\n[ \t]*(?=(?:📸\s*HÌNH ẢNH|🚀\s*TIẾN ĐỘ|🌟\s*CẬP NHẬT|🎯\s*ĐÁNH GIÁ))/u;
+    const nextMatch = nextHeadingRe.exec(fromHeading);
+    const after = nextMatch ? fromHeading.slice(nextMatch.index + 1).trimStart() : "";
+    const joined = [before, after]
+      .filter(Boolean)
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    return { text: joined, removed: true };
+  }
+
+  return { text: rawFull, removed: false };
+}
+
 function formatBtvnScrapedAtLabel(raw?: string | null): string {
   const s = String(raw || "").trim();
   if (!s) return "";
@@ -928,8 +973,22 @@ export default function SessionCommentsPage() {
   const [listStudyMaterialsLabel, setListStudyMaterialsLabel] = useState("");
 
   // Zalo Broadcast
-  const [zaloBroadcastText, setZaloBroadcastText] = useState("");
-  const [zaloBtvnPart2Text, setZaloBtvnPart2Text] = useState("");
+  const [zaloBroadcastText, rawSetZaloBroadcastText] = useState("");
+  const zaloBroadcastTextRef = useRef("");
+  zaloBroadcastTextRef.current = zaloBroadcastText;
+  const setZaloBroadcastText = (updater: string | ((prev: string) => string)) => {
+    const next = typeof updater === "function" ? updater(zaloBroadcastTextRef.current) : updater;
+    zaloBroadcastTextRef.current = next;
+    rawSetZaloBroadcastText(next);
+  };
+  const [zaloBtvnPart2Text, rawSetZaloBtvnPart2Text] = useState("");
+  const zaloBtvnPart2TextRef = useRef("");
+  zaloBtvnPart2TextRef.current = zaloBtvnPart2Text;
+  const setZaloBtvnPart2Text = (updater: string | ((prev: string) => string)) => {
+    const next = typeof updater === "function" ? updater(zaloBtvnPart2TextRef.current) : updater;
+    zaloBtvnPart2TextRef.current = next;
+    rawSetZaloBtvnPart2Text(next);
+  };
   const [zaloIncludeCheckpointSummary, setZaloIncludeCheckpointSummary] = useState<boolean | undefined>(
     undefined
   );
@@ -957,6 +1016,7 @@ export default function SessionCommentsPage() {
   const [btvnCacheMissBanner, setBtvnCacheMissBanner] = useState<BtvnCacheMissBannerState | null>(
     null
   );
+  const [btvnStaleCopyWarning, setBtvnStaleCopyWarning] = useState<string | null>(null);
   const [isZaloManuallyEdited, rawSetIsZaloManuallyEdited] = useState(false);
   const isZaloManuallyEditedRef = useRef(false);
   isZaloManuallyEditedRef.current = isZaloManuallyEdited;
@@ -1036,6 +1096,7 @@ export default function SessionCommentsPage() {
   const autoBtvnCacheLoadedScopeRef = useRef("");
   const topicManualEditScopeRef = useRef("");
   const quickFixReqSeqRef = useRef<Record<string, number>>({});
+  const quickFixServerConflictRef = useRef<Record<string, boolean>>({});
   const activeClassIdRef = useRef(initialSavedClass);
   const activeSessionIdRef = useRef("");
   const loadedScopeKeyRef = useRef("");
@@ -1198,12 +1259,14 @@ export default function SessionCommentsPage() {
       autoBtvnCacheLoadedScopeRef.current = "";
       topicManualEditScopeRef.current = "";
       quickFixReqSeqRef.current = {};
+      quickFixServerConflictRef.current = {};
       setQuickFixProposals({});
       setQuickFixLoadingByStudent({});
       setQuickFixApplyingByStudent({});
       setDismissingAlertByStudent({});
       setBtvnPreview(null);
       setBtvnCacheMissBanner(null);
+      setBtvnStaleCopyWarning(null);
       setIsFetchingBtvnLms(false);
       setIsCheckingBtvnCache(false);
       setIsAnalyzingBtvnImage(false);
@@ -1483,6 +1546,7 @@ export default function SessionCommentsPage() {
             string,
             { rowVer: number; fields: Record<string, { ver: number; cid: string; rev: number }> }
           > = {};
+          const refreshedFromServerIds = new Set<string>();
 
           const merged: StudentItem[] = activeRawStudents.map((st: any) => {
             const fb = feedbackMap.get(st.studentId);
@@ -1553,6 +1617,7 @@ export default function SessionCommentsPage() {
                 }
               }
             }
+            refreshedFromServerIds.add(st.studentId);
             const rawMergedCp = safeMergeCpDataUi(
               safeParseCpDataUi(fb?.checkpointDataJson),
               checkpointByStudent[st.studentId] || null
@@ -1660,6 +1725,13 @@ export default function SessionCommentsPage() {
           loadedScopeKeyRef.current = `${effectiveClassId}::${effectiveSessionId}`;
           studentAttendanceVersionRef.current = {};
           studentServerMetaRef.current = nextServerMeta;
+          if (!options?.preserveLocalUnsavedEdits) {
+            quickFixServerConflictRef.current = {};
+          } else {
+            for (const sid of refreshedFromServerIds) {
+              delete quickFixServerConflictRef.current[sid];
+            }
+          }
           setStudents(merged);
         }
       }
@@ -2576,6 +2648,9 @@ export default function SessionCommentsPage() {
         const redoList: string[] = Array.isArray(json.data.redoShortNames)
           ? json.data.redoShortNames
           : [];
+        const needsReviewList: BtvnNeedsReviewItem[] = Array.isArray(json.data.needsReviewStudents)
+          ? json.data.needsReviewStudents
+          : [];
         const ocrWarning =
           typeof json.data.warning === "string" && json.data.warning.trim()
             ? json.data.warning.trim()
@@ -2594,7 +2669,7 @@ export default function SessionCommentsPage() {
           warning: ocrWarning,
           unsubmittedDisplayNames: unsubmittedList,
           redoDisplayNames: redoList,
-          needsReviewStudents: [],
+          needsReviewStudents: needsReviewList,
           part2Text: part2,
           canAttach: Boolean(part2.trim()),
           attached: false,
@@ -2602,7 +2677,9 @@ export default function SessionCommentsPage() {
         setStatusMessage({
           type: "info",
           text: part2.trim()
-            ? `Đã đọc ảnh chụp BTVN (xem trước: ${unsubmittedList.length} chưa nộp, ${redoList.length} cần làm lại). Thầy kiểm tra lại rồi bấm '✓ Gắn vào Zalo'.`
+            ? `Đã đọc ảnh chụp BTVN (xem trước: ${unsubmittedList.length} chưa nộp, ${redoList.length} cần làm lại${
+                needsReviewList.length > 0 ? `, ${needsReviewList.length} cần đối chiếu` : ""
+              }). Thầy kiểm tra lại rồi bấm '✓ Gắn vào Zalo'.`
             : ocrWarning ||
               "Ảnh chụp BTVN chưa đủ cơ sở để tự gắn Phần 2. Thầy kiểm tra lại danh sách hoặc dùng '📥 Lấy BTVN LMS'.",
         });
@@ -2725,10 +2802,30 @@ export default function SessionCommentsPage() {
 
       const hwSess = Number(d.targetHomeworkSession || reqSessNum - 1);
       const statusMsg = typeof d.statusMessage === "string" ? d.statusMessage.trim() : "";
+      const scopeKeyNow = `${reqScopeClassId || reqClassCode}::${reqSessionId}`;
+      const isManuallyEditedNow =
+        isZaloManuallyEditedRef.current ||
+        zaloManualEditSeqRef.current !== manualSeqAtStart ||
+        restoredManualLockRef.current === scopeKeyNow;
+      const hasExistingPart2InEditor =
+        Boolean(zaloBtvnPart2TextRef.current.trim()) ||
+        zaloBroadcastTextRef.current.includes("📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:");
 
       if (rawStatus === "NO_HOMEWORK_ASSIGNED") {
         setBtvnCacheMissBanner(null);
         setBtvnPreview(null);
+        if (!isManuallyEditedNow) {
+          restoredManualLockRef.current = "";
+          setZaloBtvnPart2Text("");
+          setZaloBroadcastText(buildAutoZaloBroadcastText(""));
+          setBtvnStaleCopyWarning(null);
+        } else if (hasExistingPart2InEditor) {
+          setBtvnStaleCopyWarning(
+            `⚠️ Buổi ${hwSess} không có cột BTVN trên LMS — mục BTVN cũ trong khung soạn Zalo không còn hiệu lực. Thầy vui lòng rà soát hoặc bấm "✕ Bỏ Phần 2" trước khi bấm Copy Zalo.`
+          );
+        } else {
+          setBtvnStaleCopyWarning(null);
+        }
         if (!isCacheOnly && !options?.silent) {
           setStatusMessage({
             type: "info",
@@ -2774,12 +2871,6 @@ export default function SessionCommentsPage() {
       const sourceKind: BtvnPreviewState["source"] =
         d.source === "LIVE_SCRAPE" ? "LMS_LIVE" : "LMS_CACHE";
 
-      const scopeKeyNow = `${reqScopeClassId || reqClassCode}::${reqSessionId}`;
-      const isManuallyEditedNow =
-        isZaloManuallyEditedRef.current ||
-        zaloManualEditSeqRef.current !== manualSeqAtStart ||
-        restoredManualLockRef.current === scopeKeyNow;
-
       const mustConfirmInPreview =
         resolvedStatus === "AMBIGUOUS_COLUMNS" ||
         resolvedStatus === "NEEDS_REVIEW" ||
@@ -2789,7 +2880,38 @@ export default function SessionCommentsPage() {
         !part2.trim() ||
         isManuallyEditedNow;
 
+      const isAmbiguousOrUnverifiedEmpty =
+        resolvedStatus === "AMBIGUOUS_COLUMNS" || (mustConfirmInPreview && !part2.trim());
+
       if (mustConfirmInPreview) {
+        if (isAmbiguousOrUnverifiedEmpty) {
+          if (!isManuallyEditedNow) {
+            restoredManualLockRef.current = "";
+            setZaloBtvnPart2Text("");
+            setZaloBroadcastText(buildAutoZaloBroadcastText(""));
+            setBtvnStaleCopyWarning(null);
+          } else {
+            setBtvnStaleCopyWarning(
+              resolvedStatus === "AMBIGUOUS_COLUMNS"
+                ? `⚠️ Quét BTVN Buổi ${hwSess} phát hiện nhiều cột BTVN trùng lặp (chưa xác minh được danh sách). Thầy vui lòng rà soát hoặc bấm "✕ Bỏ Phần 2" trước khi bấm Copy Zalo.`
+                : `⚠️ Quét BTVN Buổi ${hwSess} trả về dữ liệu chưa đủ cơ sở xác minh. Thầy vui lòng rà soát hoặc xóa phần BTVN cũ trong khung soạn Zalo trước khi bấm Copy Zalo.`
+            );
+          }
+        } else if (!isManuallyEditedNow && hasExistingPart2InEditor) {
+          restoredManualLockRef.current = "";
+          setZaloBtvnPart2Text("");
+          setZaloBroadcastText(buildAutoZaloBroadcastText(""));
+          setBtvnStaleCopyWarning(null);
+        } else if (
+          isManuallyEditedNow &&
+          hasExistingPart2InEditor &&
+          part2.trim() !== zaloBtvnPart2TextRef.current.trim()
+        ) {
+          setBtvnStaleCopyWarning(
+            `⚠️ Kết quả BTVN Buổi ${hwSess} mới nhất đã thay đổi và đang chờ đối chiếu. Thầy vui lòng rà soát mục BTVN cũ trong khung soạn Zalo trước khi bấm Copy Zalo.`
+          );
+        }
+
         const manualLockNote = isManuallyEditedNow
           ? "Tin nhắn Zalo đang được sửa tay nên Bot không tự ghi đè — kiểm tra rồi bấm '✓ Gắn vào Zalo' để ghép Phần 2."
           : undefined;
@@ -2826,6 +2948,7 @@ export default function SessionCommentsPage() {
 
       // Clean OK & no review/redo items & not manually edited -> auto-attach Part 2 cleanly
       restoredManualLockRef.current = "";
+      setBtvnStaleCopyWarning(null);
       setZaloBtvnPart2Text(part2);
       setZaloBroadcastText(buildAutoZaloBroadcastText(part2));
       setBtvnPreview({
@@ -2896,6 +3019,7 @@ export default function SessionCommentsPage() {
     }
 
     const part2 = preview.part2Text.trim();
+    setBtvnStaleCopyWarning(null);
     setZaloBtvnPart2Text(part2);
     if (isZaloManuallyEditedRef.current) {
       // Preserve teacher's manual edits to Part 1 while splicing Part 2 cleanly
@@ -2909,6 +3033,44 @@ export default function SessionCommentsPage() {
       type: "success",
       text: `Đã gắn Phần 2 tình trạng BTVN Buổi ${preview.targetHomeworkSession} vào thông báo Zalo.`,
     });
+  };
+
+  const handleClearZaloPart2 = () => {
+    const isManualNow = isZaloManuallyEditedRef.current || isZaloManuallyEdited;
+    if (isManualNow) {
+      const removal = removePart2FromManualZaloText(
+        zaloBroadcastTextRef.current,
+        zaloBtvnPart2TextRef.current
+      );
+      if (removal.removed) {
+        setZaloBroadcastText(removal.text);
+        setZaloBtvnPart2Text("");
+        setBtvnStaleCopyWarning(null);
+        setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
+        setIsZaloManuallyEdited(true);
+        zaloManualEditSeqRef.current++;
+        setStatusMessage({
+          type: "info",
+          text: "Đã gỡ Phần 2 tình trạng BTVN và giữ nguyên nội dung Phần 1 thầy đã chỉnh sửa.",
+        });
+      } else {
+        setZaloBtvnPart2Text("");
+        setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
+        setIsZaloManuallyEdited(true);
+        setStatusMessage({
+          type: "info",
+          text: "Đã giữ nguyên nội dung thầy đã sửa tay (không nhận diện được ranh giới Phần 2 chuẩn). Thầy vui lòng xóa thủ công các dòng BTVN còn sót trong khung soạn Zalo nếu có.",
+        });
+      }
+      return;
+    }
+
+    restoredManualLockRef.current = "";
+    setZaloBtvnPart2Text("");
+    setBtvnStaleCopyWarning(null);
+    setIsZaloManuallyEdited(false);
+    setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
+    setZaloBroadcastText(buildAutoZaloBroadcastText(""));
   };
 
   // Restore persisted collapse state for Session & Topic card after mount (SSR- & VM-safe)
@@ -6075,6 +6237,13 @@ export default function SessionCommentsPage() {
     if (quickFixLoadingByStudent[targetStudentId] || quickFixApplyingByStudent[targetStudentId]) {
       return false;
     }
+    if (quickFixServerConflictRef.current[targetStudentId]) {
+      setStatusMessage({
+        type: "error",
+        text: "Xung đột dữ liệu (409): Dữ liệu học viên đã được cập nhật ở tab/phiên khác. Bản nháp hiện tại của thầy vẫn được giữ nguyên — vui lòng bấm 'Đồng bộ' hoặc tải lại dữ liệu trước khi thử ✨ AI sửa nhanh lại.",
+      });
+      return false;
+    }
 
     const flushedOk = await flushPendingDraftSave(targetStudentId);
     if (
@@ -6310,6 +6479,15 @@ export default function SessionCommentsPage() {
     const prop = quickFixProposalsRef.current[targetStudentId];
     if (!prop || quickFixApplyingByStudent[targetStudentId]) return false;
 
+    if (quickFixServerConflictRef.current[targetStudentId]) {
+      invalidateQuickFixProposal(targetStudentId);
+      setStatusMessage({
+        type: "error",
+        text: "Xung đột dữ liệu (409): Dữ liệu học viên đã được cập nhật ở tab/phiên khác. Bản nháp hiện tại của thầy vẫn được giữ nguyên — vui lòng bấm 'Đồng bộ' hoặc tải lại dữ liệu trước khi thử ✨ AI sửa nhanh lại.",
+      });
+      return false;
+    }
+
     const latestStu = studentsRef.current.find((s) => s.studentId === targetStudentId);
     const hasPendingLocalEdit =
       Boolean(debouncedPayloadsRef.current[targetStudentId]) ||
@@ -6381,17 +6559,20 @@ export default function SessionCommentsPage() {
       }
 
       // HTTP 409 Conflict (e.g. another tab saved, score drifted, or L15 alert changed):
-      // Keep teacher's current text untouched, discard stale proposal, show conflict notice!
-      if (
+      // Keep teacher's current text untouched, discard stale proposal, pin studentServerMetaRef at Tab A's loaded version!
+      const isConflict =
         res?.status === 409 ||
         data?.conflict === true ||
-        data?.applied === false ||
+        data?.applied === false;
+      if (
+        isConflict ||
         res?.ok === false ||
         !data?.success
       ) {
         invalidateQuickFixProposal(targetStudentId);
-        if (data?.versionMeta) {
-          studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+        if (isConflict) {
+          // UI-4: NEVER overwrite studentServerMetaRef with Tab B's newer rowVer while Tab A still holds stale text on screen!
+          quickFixServerConflictRef.current[targetStudentId] = true;
         }
         if (data?.reconciliationAlert !== undefined) {
           setStudents((prev) =>
@@ -6404,16 +6585,38 @@ export default function SessionCommentsPage() {
         }
         setStatusMessage({
           type: "error",
-          text:
-            data?.error ||
-            "Xung đột dữ liệu (409): Dữ liệu học viên đã thay đổi ở tab/phiên khác. Bản nháp hiện tại của thầy được giữ nguyên.",
+          text: isConflict
+            ? "Xung đột dữ liệu (409): Dữ liệu học viên đã được cập nhật ở tab/phiên khác. Bản nháp hiện tại của thầy vẫn được giữ nguyên — vui lòng bấm 'Đồng bộ' hoặc tải lại dữ liệu trước khi thử ✨ AI sửa nhanh lại."
+            : data?.error ||
+              "Không thể áp dụng đề xuất AI sửa nhanh. Bản nháp hiện tại của thầy được giữ nguyên.",
         });
         return false;
       }
 
       if (data?.versionMeta) {
-        studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+        const prevMeta = studentServerMetaRef.current[targetStudentId];
+        const curRowVer = prevMeta?.rowVer ?? 0;
+        const incomingRowVer =
+          typeof data.versionMeta.rowVer === "number" && Number.isFinite(data.versionMeta.rowVer)
+            ? data.versionMeta.rowVer
+            : curRowVer;
+        if (incomingRowVer >= curRowVer) {
+          studentServerMetaRef.current[targetStudentId] = data.versionMeta;
+        }
       }
+
+      // UI-2: Re-check edit version after async apply fetch resolves!
+      // If teacher typed new text while `✓ Áp dụng` was in flight, preserve their newer text!
+      if ((studentEditVersionRef.current[targetStudentId] || 0) !== applyEditRev) {
+        invalidateQuickFixProposal(targetStudentId);
+        setStatusMessage({
+          type: "info",
+          text: `Đã giữ nguyên nội dung thầy vừa sửa mới cho ${latestStu.fullName} (không ghi đè bằng đề xuất AI cũ) và đang tự động lưu bản nháp mới nhất.`,
+        });
+        return false;
+      }
+
+      delete quickFixServerConflictRef.current[targetStudentId];
 
       // Atomic 4-field update; NEVER auto-approve or auto-push; preserves L15 reconciliationAlert!
       setStudents((prev) =>
@@ -7926,19 +8129,13 @@ export default function SessionCommentsPage() {
               }}
             />
 
-            {zaloBtvnPart2Text && (
+            {(zaloBtvnPart2Text || zaloBroadcastText.includes("📊 TÌNH TRẠNG BÀI TẬP VỀ NHÀ:")) && (
               <button
                 type="button"
                 data-testid="clear-zalo-part2-btn"
-                onClick={() => {
-                  restoredManualLockRef.current = "";
-                  setZaloBtvnPart2Text("");
-                  setIsZaloManuallyEdited(false);
-                  setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
-                  setZaloBroadcastText(buildAutoZaloBroadcastText(""));
-                }}
+                onClick={handleClearZaloPart2}
                 className="neo-btn-neutral px-3 py-2 rounded-lg text-xs font-black cursor-pointer"
-                title="Xóa Phần 2 tình trạng BTVN khỏi thông báo Zalo"
+                title="Xóa Phần 2 tình trạng BTVN khỏi thông báo Zalo (giữ nguyên Phần 1 đã sửa tay)"
               >
                 ✕ Bỏ Phần 2
               </button>
@@ -7949,8 +8146,14 @@ export default function SessionCommentsPage() {
               data-testid="reset-zalo-template-btn"
               onClick={() => {
                 restoredManualLockRef.current = "";
+                const hadStaleWarning = Boolean(btvnStaleCopyWarning);
+                if (hadStaleWarning) {
+                  setZaloBtvnPart2Text("");
+                  setBtvnStaleCopyWarning(null);
+                  setBtvnPreview((prev) => (prev ? { ...prev, attached: false } : null));
+                }
                 setIsZaloManuallyEdited(false);
-                setZaloBroadcastText(buildAutoZaloBroadcastText());
+                setZaloBroadcastText(buildAutoZaloBroadcastText(hadStaleWarning ? "" : undefined));
               }}
               className="neo-btn-neutral px-3 py-2 rounded-lg text-xs font-black cursor-pointer"
               title="Đặt lại nội dung thông báo Zalo theo mẫu tự động của buổi học"
@@ -8130,7 +8333,7 @@ export default function SessionCommentsPage() {
                   </strong>{" "}
                   {btvnPreview.needsReviewStudents
                     .map((item) => {
-                      const label = item.displayName || item.fullName;
+                      const label = item.displayName || item.fullName || item.rawText || "";
                       const taskPrefix =
                         Array.isArray(item.taskIndices) && item.taskIndices.length > 0
                           ? `${item.taskIndices.map((n) => `bài ${n}`).join(", ")} - `
@@ -8175,6 +8378,16 @@ export default function SessionCommentsPage() {
             </span>
           </div>
         </details>
+
+        {btvnStaleCopyWarning && (
+          <div
+            data-testid="zalo-stale-btvn-warning"
+            role="alert"
+            className="rounded-xl border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 px-3.5 py-2.5 text-xs font-semibold flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>{btvnStaleCopyWarning}</span>
+          </div>
+        )}
 
         <div className="relative">
           <textarea
