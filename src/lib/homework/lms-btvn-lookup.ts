@@ -21,7 +21,7 @@ import {
   type ScoreColumnInfo,
   type StudentScoreRow,
 } from "@/lib/playwright/scrape-scores";
-import { isQueueStoppedError } from "@/lib/lms/lms-http-client";
+import { isLmsAuthFailureError, isQueueStoppedError } from "@/lib/lms/lms-http-client";
 import { taskQueue } from "@/lib/queue/task-queue";
 import {
   buildBtvnPart2,
@@ -755,6 +755,41 @@ async function resolveMatrixSource(
     // If only rcReady exists (no scoreMatrixCache), prefer live scrape first (F07) and fall back to rcCand if offline.
   }
 
+  // Fast pure-API bypass (v3.9.43 Item 5): attempt direct GraphQL scrape (~1s) before Playwright `taskQueue`.
+  // Strictly unreachable when `cacheOnly === true` (which returned early above with 0 HTTP / 0 queue calls).
+  if (typeof (ScoreScraper as any).tryFastPureApiScrapeClassScores === "function") {
+    try {
+      const fastRes = await ScoreScraper.tryFastPureApiScrapeClassScores(cleanClassId);
+      if (fastRes?.handled) {
+        if (fastRes.result?.success) {
+          return {
+            matrixData: {
+              columns: fastRes.result.columns || [],
+              rows: fastRes.result.rows || [],
+              source: "LIVE_SCRAPE",
+              scrapedAt: fastRes.result.scrapedAt || new Date().toISOString(),
+            },
+          };
+        }
+        if (fastRes.authError) {
+          throw new BtvnLookupError(fastRes.authError, 401, "LMS_AUTH_ERROR");
+        }
+      }
+    } catch (err: unknown) {
+      if (err instanceof BtvnLookupError || isQueueStoppedError(err)) {
+        throw err;
+      }
+      if (isLmsAuthFailureError(err)) {
+        throw new BtvnLookupError(
+          err instanceof Error ? err.message : String(err),
+          401,
+          "LMS_AUTH_ERROR"
+        );
+      }
+      // Non-auth error from fast pure-API path -> fall through cleanly to taskQueue below
+    }
+  }
+
   let liveScrapeError: unknown = null;
   try {
     const scrapeRes = await taskQueue.enqueue({
@@ -784,6 +819,14 @@ async function resolveMatrixSource(
       throw err;
     }
     liveScrapeError = err;
+  }
+
+  if (isLmsAuthFailureError(liveScrapeError)) {
+    const authErrMsg =
+      liveScrapeError instanceof Error
+        ? liveScrapeError.message
+        : `Lỗi xác thực LMS khi lấy BTVN lớp ${cleanClassId}.`;
+    throw new BtvnLookupError(authErrMsg, 401, "LMS_AUTH_ERROR");
   }
 
   // STRICT `forceLiveScrape === true`: NEVER silently fall back to stale cache! (`M05`)

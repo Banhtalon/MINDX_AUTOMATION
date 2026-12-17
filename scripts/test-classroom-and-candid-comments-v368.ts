@@ -455,20 +455,40 @@ async function main() {
       "[V368-03] AI bỏ sót Làm việc riêng -> chốt chặn tự bổ sung đủ 100%"
     );
 
-    // Mixed Finding 3 check: explicit note ("Đi học muộn") + Quick Tag ("👀 Mất tập trung") where AI wrote only Đi học muộn bullet
+    // Mixed check (v3.9.43): explicit note ("Đi học muộn") stays in recordedIssues, while constructive Quick Tag ("👀 Mất tập trung") maps to pedagogical quickTagImprovementHints (never raw "+ **Mất tập trung**")
     const mixedExtracted = extractRecordedIssuesForPrompt(
       "Cần chấn chỉnh:\n+ Đi học muộn",
       ["👀 Mất tập trung"],
       "LATE"
     );
-    assert.equal(mixedExtracted.recordedIssues.length, 2);
+    assert.equal(mixedExtracted.explicitClassroomBullets.length, 1);
+    assert.deepEqual(mixedExtracted.recordedIssues, ["Đi học muộn"]);
+    assert.equal(mixedExtracted.hasIssuesToCorrect, true);
+    assert.equal(
+      mixedExtracted.quickTagImprovementHints.length,
+      1,
+      "[V368-03] Thẻ góp ý 👀 Mất tập trung phải đi qua quickTagImprovementHints"
+    );
+    assert.equal(
+      mixedExtracted.quickTagImprovementHints[0].toLowerCase().includes("mất tập trung"),
+      false,
+      "[V368-03] quickTagImprovementHints không được dán nguyên văn nhãn nút 'Mất tập trung'"
+    );
     const mixedFixed = normalizeCandidImprovementsWithPlusBullets(
       "Con cần rút kinh nghiệm buổi sau:\n  + **Đi học muộn** nên bắt nhịp chậm.",
       mixedExtracted
     );
     assert.ok(
-      mixedFixed.includes("Đi học muộn") && mixedFixed.includes("\n  + **Mất tập trung**"),
-      `[V368-03] Mixed note + Quick Tag không được bỏ sót thẻ Mất tập trung:\n${mixedFixed}`
+      mixedFixed.includes("Đi học muộn") && !mixedFixed.includes("\n  + **Mất tập trung**"),
+      `[V368-03] Mixed note + Quick Tag phải khóa lỗi kỷ luật thật 'Đi học muộn' và không tự bịa dòng '+ **Mất tập trung**':\n${mixedFixed}`
+    );
+    const mixedRepaired = normalizeCandidImprovementsWithPlusBullets(
+      "Con cần chủ động hơn trong buổi học tới.",
+      mixedExtracted
+    );
+    assert.ok(
+      mixedRepaired.includes("\n  + **Đi học muộn**"),
+      `[V368-03] AI bỏ sót lỗi kỷ luật thật 'Đi học muộn' vẫn phải bị chốt chặn bổ sung:\n${mixedRepaired}`
     );
 
     // End-to-end CommentGenerator with mocked Gemini fetch verifying PII + Mẫu 1 post-guard

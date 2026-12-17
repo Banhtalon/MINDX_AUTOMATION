@@ -149,6 +149,7 @@ interface BtvnNeedsReviewItem {
   displayName: string;
   reason: string;
   rawText?: string;
+  taskIndices?: number[];
 }
 
 interface BtvnPreviewState {
@@ -685,6 +686,29 @@ function needsStudentCheckpointLmsTick(
   );
 }
 
+const SESSION_PANEL_COLLAPSED_STORAGE_KEY = "mindx_sc_session_panel_collapsed";
+
+function readStoredSessionPanelCollapsed(): boolean {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return false;
+    }
+    const raw = window.localStorage.getItem(SESSION_PANEL_COLLAPSED_STORAGE_KEY);
+    return raw === "1" || raw === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredSessionPanelCollapsed(collapsed: boolean): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return;
+    }
+    window.localStorage.setItem(SESSION_PANEL_COLLAPSED_STORAGE_KEY, collapsed ? "true" : "false");
+  } catch {}
+}
+
 function buildZaloDraftStorageKey(code: string, sessId: string): string {
   const c = String(code || "").trim().toUpperCase();
   const s = String(sessId || "").trim();
@@ -895,6 +919,7 @@ export default function SessionCommentsPage() {
   const [syllabusList, setSyllabusList] = useState<SyllabusCourse[]>([]);
 
   // Selected topic details & course metadata
+  const [isSessionPanelCollapsed, setIsSessionPanelCollapsed] = useState(false);
   const [currentTopic, setCurrentTopic] = useState("");
   const [currentKeyKnowledge, setCurrentKeyKnowledge] = useState<string[]>([]);
   const [currentHomeworkBrief, setCurrentHomeworkBrief] = useState("");
@@ -2369,7 +2394,6 @@ export default function SessionCommentsPage() {
         })
         .filter(Boolean)
         .join("\n");
-      const roboticsGeneralFeedback = `Trong buổi học số ${sessionNumPad2}, lớp đã hoàn thành nội dung bài học theo kế hoạch về lắp ráp, tư duy logic và thực hành lập trình mô hình.`;
       const roboticsLines: string[] = [
         `📢 TỔNG KẾT BUỔI HỌC SỐ ${sessionNumPad2} – ${upperCode}`,
         `@All Kính gửi quý phụ huynh, giáo viên xin phép tổng kết sau buổi học số ${sessionNumPad2}${
@@ -2379,8 +2403,6 @@ export default function SessionCommentsPage() {
         "📝 NỘI DUNG BUỔI HỌC",
         `📚 Bài ${sessionNum}: ${cleanTopicCasePreserved}`,
         roboticsKnowledgeLines,
-        "🌟 TÌNH HÌNH HỌC TẬP",
-        roboticsGeneralFeedback,
       ];
       if (isFinalSession14) {
         roboticsLines.push("🎓 TỔNG KẾT KHÓA HỌC");
@@ -2441,7 +2463,6 @@ export default function SessionCommentsPage() {
       }`,
       `Mã lớp: ${upperCode}`,
       `- Lớp sĩ số ${attendanceStr}`,
-      "- Lớp đã hoàn thành nội dung buổi học theo kế hoạch.",
       "📘 NỘI DUNG BUỔI HỌC:",
       `BÀI ${sessionNum}: ${cleanTopicUpper}`,
       keyKnowledgeText,
@@ -2824,11 +2845,18 @@ export default function SessionCommentsPage() {
         attached: true,
       });
       if (!isCacheOnly && !options?.silent) {
+        const toastParts: string[] = [];
+        if (unsubmittedList.length > 0) {
+          toastParts.push(`${unsubmittedList.length} bạn chưa nộp: ${unsubmittedList.join(", ")}`);
+        }
+        if (redoList.length > 0) {
+          toastParts.push(`${redoList.length} bạn cần làm lại: ${redoList.join(", ")}`);
+        }
         setStatusMessage({
           type: "success",
           text:
-            unsubmittedList.length > 0
-              ? `Đã lấy BTVN Buổi ${hwSess} từ LMS và gắn Phần 2 vào Zalo (${unsubmittedList.length} bạn chưa nộp: ${unsubmittedList.join(", ")}).`
+            toastParts.length > 0
+              ? `Đã lấy BTVN Buổi ${hwSess} từ LMS và gắn Phần 2 vào Zalo (${toastParts.join("; ")}).`
               : `Đã lấy BTVN Buổi ${hwSess} từ LMS: Cả lớp đã nộp đầy đủ BTVN! Đã gắn Phần 2 vào Zalo.`,
         });
       }
@@ -2880,6 +2908,21 @@ export default function SessionCommentsPage() {
     setStatusMessage({
       type: "success",
       text: `Đã gắn Phần 2 tình trạng BTVN Buổi ${preview.targetHomeworkSession} vào thông báo Zalo.`,
+    });
+  };
+
+  // Restore persisted collapse state for Session & Topic card after mount (SSR- & VM-safe)
+  useEffect(() => {
+    if (readStoredSessionPanelCollapsed()) {
+      setIsSessionPanelCollapsed(true);
+    }
+  }, []);
+
+  const handleToggleSessionPanelCollapsed = () => {
+    setIsSessionPanelCollapsed((prev) => {
+      const next = !prev;
+      writeStoredSessionPanelCollapsed(next);
+      return next;
     });
   };
 
@@ -6542,6 +6585,8 @@ export default function SessionCommentsPage() {
   const hasExactStudyMaterialsUrlInZalo =
     Boolean(effectiveStudyMaterialsUrl) &&
     safeDoesZaloTextContainExactUrl(zaloBroadcastText, effectiveStudyMaterialsUrl);
+  const activeSessionDate =
+    activeSessionObj?.date || activeSessionObj?.sessionDate || activeSessionObj?.scheduledDate || "";
   const isPart3MediaEffective =
     zaloIncludePart3Media !== undefined
       ? zaloIncludePart3Media
@@ -6636,7 +6681,11 @@ export default function SessionCommentsPage() {
       </div>
 
       {/* 2. Session & Syllabus Selection Card */}
-      <div className="neo-section-card p-4 sm:p-5 rounded-2xl">
+      <div
+        className={`neo-section-card ${
+          isSessionPanelCollapsed ? "px-4 py-3 sm:px-5" : "p-4 sm:p-5"
+        } rounded-2xl`}
+      >
         {/* Status notification toast */}
         {statusMessage && (
           <div
@@ -6693,98 +6742,160 @@ export default function SessionCommentsPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">
-              Chọn Buổi học
-            </label>
-            <select
-              value={selectedSessionId}
-              onChange={(e) => setSelectedSessionId(e.target.value)}
-              className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
-            >
-              {sessions.length > 0 ? (
-                sessions
-                  .filter((s) => Number(s.sessionNumber) < 14)
-                  .map((s) => {
-                    const dStr = s.date || s.sessionDate || s.scheduledDate;
-                    const isCp = effectiveCheckpointSessions.includes(Number(s.sessionNumber));
-                    const displaySessTopic =
-                      s.lmsTopic && !isGenericLessonTopicUi(s.lmsTopic)
-                        ? s.lmsTopic.trim()
-                        : s.topic;
-                    return (
-                      <option key={s.sessionId} value={s.sessionId}>
-                        Buổi {s.sessionNumber}
-                        {isCp ? " [Checkpoint]" : ""}
-                        {dStr ? ` (${dStr})` : ""}:{" "}
-                        {displaySessTopic.length > 42
-                          ? `${displaySessTopic.slice(0, 42)}...`
-                          : displaySessTopic}
-                      </option>
-                    );
-                  })
-              ) : (
-                <option value="">(Chưa đồng bộ buổi học từ LMS)</option>
+        {isSessionPanelCollapsed ? (
+          <div
+            data-testid="collapsed-session-summary-bar"
+            className="flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border-2 border-[#0f172a] dark:border-slate-500 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-black shrink-0">
+                📅{" "}
+                {sessions.length > 0 || selectedSessionId
+                  ? `Buổi ${activeSessionNumber}${activeSessionDate ? ` (${activeSessionDate})` : ""}`
+                  : "Chưa chọn buổi học"}
+              </span>
+              {isCurrentSessionCheckpoint && (
+                <span className="px-2 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-amber-400 bg-amber-200 text-amber-950 dark:bg-amber-950 dark:text-amber-100 text-[11px] font-black shrink-0">
+                  [Checkpoint]
+                </span>
               )}
-            </select>
+              {currentTopic.trim() && (
+                <span
+                  className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate"
+                  title={currentTopic.trim()}
+                >
+                  — {currentTopic.trim()}
+                </span>
+              )}
+              {sessionSummaryQc && sessionSummaryQc.hasWarning && (
+                <span
+                  data-testid="collapsed-session-summary-qc-badge"
+                  title={sessionSummaryQc.warnings.map((w) => w.message || w.label).join(" • ")}
+                  className="px-2 py-0.5 rounded-md border-2 border-amber-600 bg-amber-100 text-amber-950 dark:bg-amber-950/90 dark:text-amber-100 dark:border-amber-400 text-[11px] font-black shrink-0"
+                >
+                  ⚠️ Gợi ý Summary
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="toggle-session-panel-btn"
+              aria-expanded={false}
+              onClick={handleToggleSessionPanelCollapsed}
+              title="Mở rộng khung chọn Buổi học & Chủ đề buổi học"
+              className="neo-btn-neutral px-3 py-1.5 rounded-lg text-xs font-black cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Hiện chọn buổi ▾
+            </button>
           </div>
-
-          <div className="md:col-span-2">
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">
-              Chủ đề buổi học
-            </label>
-            <input
-              type="text"
-              data-testid="session-topic-input"
-              value={currentTopic}
-              onChange={(e) => handleTopicChange(e.target.value)}
-              className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
-              placeholder="Chủ đề buổi học hôm nay..."
-            />
-            {sessionSummaryQc && sessionSummaryQc.hasWarning && (
-              <div
-                data-testid="session-summary-qc-warning"
-                className="mt-2 px-3 py-1.5 rounded-lg border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 text-xs font-semibold flex flex-wrap items-center gap-2"
-                title="Góp ý mềm về nội dung Summary buổi học trước khi lưu LMS (không chặn lưu)"
-              >
-                <span className="font-black">⚠️ Gợi ý Summary:</span>
-                {sessionSummaryQc.warnings.map((w, wIdx) => (
-                  <span
-                    key={`${w.code}-${wIdx}`}
-                    title={w.message}
-                    className="px-2 py-0.5 rounded bg-amber-200/90 text-amber-950 dark:bg-amber-900/80 dark:text-amber-100 text-[11px] font-bold"
-                  >
-                    {w.label}
-                    {w.details && w.details.length > 0 ? `: ${w.details.join(", ")}` : ""}
-                  </span>
-                ))}
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <div className="min-h-[28px] flex items-center mb-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                  Chọn Buổi học
+                </label>
               </div>
-            )}
-            {currentKeyKnowledge.length > 0 && (
-              <details className="neo-details-bar mt-2.5 px-3 py-2 rounded-xl text-xs">
-                <summary className="font-extrabold cursor-pointer select-none flex items-center justify-between gap-2">
-                  <span>
-                    📚 Nội dung buổi {activeSessionNumber} &amp; BTVN ({currentKeyKnowledge.length} ý)
-                  </span>
-                  <span className="text-[11px] font-bold opacity-80">Xem chi tiết ▾</span>
-                </summary>
-                <div className="mt-2 pt-2 border-t border-amber-500/30 space-y-1">
-                  <ul className="list-disc list-inside space-y-0.5">
-                    {currentKeyKnowledge.map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                  {currentHomeworkBrief && (
-                    <div className="pt-1">
-                      <span className="font-bold">BTVN:</span> {currentHomeworkBrief}
-                    </div>
-                  )}
+              <select
+                value={selectedSessionId}
+                onChange={(e) => setSelectedSessionId(e.target.value)}
+                className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+              >
+                {sessions.length > 0 ? (
+                  sessions
+                    .filter((s) => Number(s.sessionNumber) < 14)
+                    .map((s) => {
+                      const dStr = s.date || s.sessionDate || s.scheduledDate;
+                      const isCp = effectiveCheckpointSessions.includes(Number(s.sessionNumber));
+                      const displaySessTopic =
+                        s.lmsTopic && !isGenericLessonTopicUi(s.lmsTopic)
+                          ? s.lmsTopic.trim()
+                          : s.topic;
+                      return (
+                        <option key={s.sessionId} value={s.sessionId}>
+                          Buổi {s.sessionNumber}
+                          {isCp ? " [Checkpoint]" : ""}
+                          {dStr ? ` (${dStr})` : ""}:{" "}
+                          {displaySessTopic.length > 42
+                            ? `${displaySessTopic.slice(0, 42)}...`
+                            : displaySessTopic}
+                        </option>
+                      );
+                    })
+                ) : (
+                  <option value="">(Chưa đồng bộ buổi học từ LMS)</option>
+                )}
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <div className="min-h-[28px] flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                  Chủ đề buổi học
+                </label>
+                <button
+                  type="button"
+                  data-testid="toggle-session-panel-btn"
+                  aria-expanded={true}
+                  onClick={handleToggleSessionPanelCollapsed}
+                  title="Thu gọn khung chọn Buổi học & Chủ đề buổi học để có thêm không gian chấm nhận xét"
+                  className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Ẩn chọn buổi ▴
+                </button>
+              </div>
+              <input
+                type="text"
+                data-testid="session-topic-input"
+                value={currentTopic}
+                onChange={(e) => handleTopicChange(e.target.value)}
+                className="w-full bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-slate-600 rounded-xl px-3 py-2 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                placeholder="Chủ đề buổi học hôm nay..."
+              />
+              {sessionSummaryQc && sessionSummaryQc.hasWarning && (
+                <div
+                  data-testid="session-summary-qc-warning"
+                  className="mt-2 px-3 py-1.5 rounded-lg border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 text-xs font-semibold flex flex-wrap items-center gap-2"
+                  title="Góp ý mềm về nội dung Summary buổi học trước khi lưu LMS (không chặn lưu)"
+                >
+                  <span className="font-black">⚠️ Gợi ý Summary:</span>
+                  {sessionSummaryQc.warnings.map((w, wIdx) => (
+                    <span
+                      key={`${w.code}-${wIdx}`}
+                      title={w.message}
+                      className="px-2 py-0.5 rounded bg-amber-200/90 text-amber-950 dark:bg-amber-900/80 dark:text-amber-100 text-[11px] font-bold"
+                    >
+                      {w.label}
+                      {w.details && w.details.length > 0 ? `: ${w.details.join(", ")}` : ""}
+                    </span>
+                  ))}
                 </div>
-              </details>
-            )}
+              )}
+              {currentKeyKnowledge.length > 0 && (
+                <details className="neo-details-bar mt-2.5 px-3 py-2 rounded-xl text-xs">
+                  <summary className="font-extrabold cursor-pointer select-none flex items-center justify-between gap-2">
+                    <span>
+                      📚 Nội dung buổi {activeSessionNumber} &amp; BTVN ({currentKeyKnowledge.length} ý)
+                    </span>
+                    <span className="text-[11px] font-bold opacity-80">Xem chi tiết ▾</span>
+                  </summary>
+                  <div className="mt-2 pt-2 border-t border-amber-500/30 space-y-1">
+                    <ul className="list-disc list-inside space-y-0.5">
+                      {currentKeyKnowledge.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                    {currentHomeworkBrief && (
+                      <div className="pt-1">
+                        <span className="font-bold">BTVN:</span> {currentHomeworkBrief}
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Checkpoint Session Banner (3.3 & v3.7.0 Auto [ĐNL] + Process Comment) */}
         {isCurrentSessionCheckpoint && (() => {
@@ -8018,7 +8129,14 @@ export default function SessionCommentsPage() {
                     Cần đối chiếu ({btvnPreview.needsReviewStudents.length}):
                   </strong>{" "}
                   {btvnPreview.needsReviewStudents
-                    .map((item) => `${item.displayName || item.fullName} (${item.reason})`)
+                    .map((item) => {
+                      const label = item.displayName || item.fullName;
+                      const taskPrefix =
+                        Array.isArray(item.taskIndices) && item.taskIndices.length > 0
+                          ? `${item.taskIndices.map((n) => `bài ${n}`).join(", ")} - `
+                          : "";
+                      return `${label} (${taskPrefix}${item.reason})`;
+                    })
                     .join("; ")}
                 </span>
               )}
