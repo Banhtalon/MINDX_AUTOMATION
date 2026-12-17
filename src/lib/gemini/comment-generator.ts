@@ -37,6 +37,7 @@ import {
   extractCheckpointHeaderLine,
   extractPlusIssueLines,
   inspectSessionCommentQc,
+  isLegacyVerbatimQuickTagPlusLine,
   parseThreeBulletComment,
   validateAiQuickFixProposal,
   type CheckpointDataWithOptionalSources,
@@ -395,7 +396,212 @@ const NARRATIVE_ANGLES: string[] = [
 export interface ExtractedStudentIssues {
   explicitClassroomBullets: string[];
   recordedIssues: string[];
+  quickTagImprovementHints: string[];
   hasIssuesToCorrect: boolean;
+}
+
+export interface ExtractRecordedIssuesOptions {
+  isRoboticsClass?: boolean;
+  quickTagCategories?: any[];
+}
+
+export interface StripQuickTagLabelsOptions {
+  recordedIssues?: string[];
+  quickTagImprovementHints?: string[];
+}
+
+const LEGACY_QUICK_TAG_ALIAS_MAP: Record<string, string> = {
+  "🤖 lắp ráp & lập trình tốt": "🔧 lắp ráp đúng mẫu",
+  "lắp ráp & lập trình tốt": "lắp ráp đúng mẫu",
+  "rob_lap_rap_code_tot": "rob_lap_rap_dung_mau",
+  "🤝 phối hợp nhóm & giữ kit tốt": "🤝 hợp tác nhóm tốt",
+  "phối hợp nhóm & giữ kit tốt": "hợp tác nhóm tốt",
+  "rob_nhom_giu_kit_tot": "rob_hop_tac_nhom_tot",
+  "🔩 lắp ráp còn chậm / nhầm chốt": "🔩 lắp ráp cần hỗ trợ",
+  "lắp ráp còn chậm / nhầm chốt": "lắp ráp cần hỗ trợ",
+  "rob_lap_cham_nham_chot": "rob_lap_rap_can_ho_tro",
+  "🔌 lập trình / đấu mạch còn lúng túng": "🧩 lập trình cần hỗ trợ",
+  "lập trình / đấu mạch còn lúng túng": "lập trình cần hỗ trợ",
+  "rob_code_mach_lung_tung": "rob_lap_trinh_can_ho_tro",
+  "rob_mat_tap_trung": "rob_can_nhac_tap_trung",
+  "rob_hang_hai": "rob_hop_tac_nhom_tot",
+};
+
+const CONSTRUCTIVE_QUICK_TAG_FALLBACK_REGEX =
+  /tiếp\s*thu\s*chậm|mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung|thao\s*tác.*chậm|cú\s*pháp\s*còn\s*chậm|lắp\s*ráp\s*cần\s*hỗ\s*trợ|lắp\s*ráp\s*còn\s*chậm|nhầm\s*chốt|lập\s*trình\s*cần\s*hỗ\s*trợ|đấu\s*mạch.*lúng\s*túng|lúng\s*túng|hay\s*nhầm\s*lệnh|cần\s*kèm|cần\s*tập\s*trung\s*hơn|còn\s*chậm/i;
+
+function isSession14QuickTagCategoryObj(cat: any): boolean {
+  const track = String(cat?.track || "").trim().toLowerCase();
+  const key = String(cat?.category || "").trim().toLowerCase();
+  const name = String(cat?.categoryName || "").trim().toLowerCase();
+  return (
+    track === "session14" ||
+    track === "spck" ||
+    key.startsWith("spck_") ||
+    key.includes("session14") ||
+    /buổi\s*14|spck/i.test(name)
+  );
+}
+
+function getFallbackConstructivePedagogicalHint(cleanTag: string, isRoboticsClass?: boolean): string {
+  const lower = String(cleanTag || "").normalize("NFC").toLowerCase().trim();
+  if (/thao\s*tác.*chậm|cú\s*pháp.*chậm|hay\s*nhầm\s*lệnh/i.test(lower)) {
+    return "Hiểu được ý tưởng bài học nhưng thao tác triển khai câu lệnh, sắp xếp khối lệnh hoặc rà soát cú pháp chi tiết còn chậm, cần luyện thêm để quen tay hơn";
+  }
+  if (/tiếp\s*thu\s*chậm|cần\s*kèm/i.test(lower)) {
+    return "Có tinh thần cố gắng nhưng cần thêm thời gian và sự hướng dẫn từng bước để nắm bắt khái niệm mới hoặc chuyển hóa yêu cầu đề bài thành các bước thực hành";
+  }
+  if (/lắp\s*ráp\s*(?:cần\s*hỗ\s*trợ|còn\s*chậm)|nhầm\s*chốt/i.test(lower)) {
+    return "Có cố gắng thực hành nhưng thao tác tìm chi tiết, định hướng vị trí gắn hoặc hoàn thiện kết cấu cơ khí còn cần thầy hỗ trợ và hướng dẫn từng chặng";
+  }
+  if (/lập\s*trình\s*cần\s*hỗ\s*trợ|đấu\s*mạch.*lúng\s*túng|lúng\s*túng/i.test(lower)) {
+    return "Cần thầy gợi ý thêm khi thiết lập luồng lệnh điều khiển, chọn thông số hoạt động hoặc kiểm tra kết nối giữa bộ não, động cơ và cảm biến của mô hình";
+  }
+  if (/cần\s*nhắc\s*tập\s*trung/i.test(lower) || (isRoboticsClass && /mất\s*tập\s*trung|cần\s*tập\s*trung\s*hơn/i.test(lower))) {
+    return "Đôi lúc còn phân tâm trong lúc nghe hướng dẫn nguyên lý hoặc dễ bị cuốn vào việc thử linh kiện riêng, cần thầy nhắc nhở để bám sát tiến độ chung";
+  }
+  if (/mất\s*tập\s*trung|cần\s*tập\s*trung\s*hơn/i.test(lower)) {
+    return "Đôi lúc còn phân tâm hoặc gián đoạn sự chú ý khi nghe giảng và thực hành, cần thầy nhắc nhở để giữ nhịp độ theo kịp các bước của bài học";
+  }
+  return "Cần thêm thời gian luyện tập và rà soát cẩn thận các bước thực hành gắn với nội dung trọng tâm của buổi học";
+}
+
+function escapeRegExpForQuickTag(raw: string): string {
+  return String(raw || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function sanitizeConstructiveHintText(rawHint: string, rawTagLabel: string): string {
+  let hint = String(rawHint || "").normalize("NFC").trim();
+  const cleanLabel = stripLeadingEmojiAndSymbols(rawTagLabel);
+  if (hint && cleanLabel) {
+    const labelPrefixRe = new RegExp(
+      `^(?:[^\\p{L}\\p{N}]+\\s*)?(?:\\*\\*)?${escapeRegExpForQuickTag(cleanLabel)}(?:\\*\\*)?\\s*[:–—-]\\s*`,
+      "iu"
+    );
+    hint = hint.replace(labelPrefixRe, "").trim();
+  }
+  if (hint) {
+    hint = hint.charAt(0).toUpperCase() + hint.slice(1);
+  }
+  return hint;
+}
+
+interface ResolvedQuickTagMeta {
+  isConstructive: boolean;
+  displayLabel: string;
+  pedagogicalHint: string;
+}
+
+function loadSafeRegularQuickTagCategories(overrideCategories?: any[]): any[] {
+  if (Array.isArray(overrideCategories)) {
+    return overrideCategories.filter((cat) => !isSession14QuickTagCategoryObj(cat));
+  }
+  if (typeof getQuickTags !== "function") return [];
+  try {
+    const raw = getQuickTags() || [];
+    return Array.isArray(raw) ? raw.filter((cat) => !isSession14QuickTagCategoryObj(cat)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function resolveQuickTagPedagogicalMeta(
+  rawTag: string,
+  categories: any[],
+  isRoboticsClass?: boolean
+): ResolvedQuickTagMeta {
+  const cleanRaw = String(rawTag || "").normalize("NFC").trim();
+  const cleanLabel = stripLeadingEmojiAndSymbols(cleanRaw);
+  const rawLower = cleanRaw.toLowerCase();
+  const cleanLabelLower = cleanLabel.toLowerCase();
+
+  const aliasedRawLower =
+    isRoboticsClass === true && (rawLower === "👀 mất tập trung" || cleanLabelLower === "mất tập trung")
+      ? "👀 cần nhắc tập trung"
+      : LEGACY_QUICK_TAG_ALIAS_MAP[rawLower] || rawLower;
+  const aliasedCleanLower =
+    isRoboticsClass === true && cleanLabelLower === "mất tập trung"
+      ? "cần nhắc tập trung"
+      : LEGACY_QUICK_TAG_ALIAS_MAP[cleanLabelLower] || stripLeadingEmojiAndSymbols(aliasedRawLower).toLowerCase();
+
+  let matchedTag: any = null;
+  let fallbackMatchedTag: any = null;
+
+  for (const cat of categories || []) {
+    const catTrack = String((cat as any)?.track || "").toLowerCase();
+    const catKey = String(cat?.category || "").toLowerCase();
+    const catName = String(cat?.categoryName || "").toLowerCase();
+    const isRobCat =
+      catTrack === "robotics" ||
+      catKey.includes("robot") ||
+      catKey.startsWith("rob_") ||
+      /robot|lắp ráp|🤖/i.test(catName);
+    const isCodeCat =
+      catTrack === "coding" ||
+      catKey.includes("coding") ||
+      catKey === "execution" ||
+      /lập trình|code|💻/i.test(catName);
+
+    for (const t of cat?.tags || []) {
+      const tLabel = String(t?.label || "").trim();
+      const tLabelLower = tLabel.toLowerCase();
+      const tLabelStrippedLower = stripLeadingEmojiAndSymbols(tLabel).toLowerCase();
+      const tIdLower = String(t?.id || "").trim().toLowerCase();
+
+      const isHit =
+        tLabelLower === rawLower ||
+        tIdLower === rawLower ||
+        tLabelLower === aliasedRawLower ||
+        tIdLower === aliasedRawLower ||
+        (cleanLabelLower.length > 0 &&
+          (tLabelStrippedLower === cleanLabelLower || tLabelStrippedLower === aliasedCleanLower));
+
+      if (!isHit) continue;
+
+      if (
+        (isRoboticsClass === true && isRobCat) ||
+        (isRoboticsClass === false && isCodeCat)
+      ) {
+        matchedTag = t;
+        break;
+      }
+      if (!fallbackMatchedTag) {
+        fallbackMatchedTag = t;
+      }
+    }
+    if (matchedTag) break;
+  }
+
+  const chosen = matchedTag || fallbackMatchedTag;
+  if (chosen) {
+    const sentiment = String(chosen?.sentiment || "").trim().toLowerCase();
+    const role = String(chosen?.role || "").trim().toLowerCase();
+    const isConstructive =
+      sentiment === "constructive" ||
+      role === "slow" ||
+      role === "distracted" ||
+      role === "improve";
+    const displayLabel = String(chosen?.label || cleanRaw).trim();
+    const rawHint = String(chosen?.hint || "").trim();
+    const pedagogicalHint = isConstructive
+      ? sanitizeConstructiveHintText(rawHint, displayLabel) ||
+        getFallbackConstructivePedagogicalHint(cleanLabel || displayLabel, isRoboticsClass)
+      : rawHint;
+    return {
+      isConstructive,
+      displayLabel,
+      pedagogicalHint,
+    };
+  }
+
+  const isConstructiveFallback = CONSTRUCTIVE_QUICK_TAG_FALLBACK_REGEX.test(cleanLabelLower);
+  return {
+    isConstructive: isConstructiveFallback,
+    displayLabel: cleanRaw,
+    pedagogicalHint: isConstructiveFallback
+      ? getFallbackConstructivePedagogicalHint(cleanLabel, isRoboticsClass)
+      : "",
+  };
 }
 
 interface ClassroomIssueCategoryRule {
@@ -501,12 +707,15 @@ function isIssueAlreadyCovered(issueList: string[], candidateText: string): bool
 
 /**
  * Extracts explicit classroom issues (both v3.6.8 multi-line `+ ` format and legacy `Cần lưu ý:` comma format),
- * attendance LATE status, and constructive Quick Tags from scrubbed inputs.
+ * attendance LATE status, and free-text teacher note issues into `recordedIssues`.
+ * Constructive Quick Tags are NEVER pushed into `recordedIssues`; instead they are resolved to natural
+ * Vietnamese pedagogical meanings in `quickTagImprovementHints` (without raw button labels).
  */
 export function extractRecordedIssuesForPrompt(
   sanitizedTeacherNote: string,
   sanitizedQuickTags: string[],
-  attendanceStatus?: string
+  attendanceStatus?: string,
+  options?: ExtractRecordedIssuesOptions
 ): ExtractedStudentIssues {
   const note = String(sanitizedTeacherNote || "").replace(/\r\n/g, "\n");
   const explicitClassroomBullets: string[] = [];
@@ -580,25 +789,24 @@ export function extractRecordedIssuesForPrompt(
   }
 
   const recordedIssues: string[] = [...explicitClassroomBullets];
-  const hasSpecificDistractionBullet = explicitClassroomBullets.some((b) =>
-    /(?:nói\s*chuyện|không\s*chú\s*ý|mất\s*tập\s*trung|việc\s*riêng|rời\s*(?:khỏi\s*)?chỗ)/i.test(b)
-  );
+  const quickTagImprovementHints: string[] = [];
+  const categories = loadSafeRegularQuickTagCategories(options?.quickTagCategories);
 
-  // 2. Scan Quick Tags with constructive/improvement signals
+  // 2. Resolve constructive Quick Tags strictly into pedagogical hints (NEVER push raw labels into `recordedIssues`!)
   for (const rawTag of sanitizedQuickTags || []) {
     const cleanTag = stripLeadingEmojiAndSymbols(rawTag);
     if (!cleanTag) continue;
-    const lower = cleanTag.toLowerCase();
-    const isAggregateDistractionTag = /^(?:mất\s*tập\s*trung|cần\s*nhắc\s*tập\s*trung)$/i.test(cleanTag);
-    if (isAggregateDistractionTag && hasSpecificDistractionBullet) {
-      continue;
-    }
-    const isIssueTag =
-      /tiếp thu chậm|mất tập trung|cần nhắc tập trung|thao tác.*chậm|cú pháp còn chậm|lắp ráp cần hỗ trợ|lập trình cần hỗ trợ|cần kèm|cần tập trung hơn|còn chậm/i.test(
-        lower
-      );
-    if (isIssueTag && !isIssueAlreadyCovered(recordedIssues, cleanTag)) {
-      recordedIssues.push(cleanTag);
+    const meta = resolveQuickTagPedagogicalMeta(rawTag, categories, options?.isRoboticsClass);
+    if (meta.isConstructive && meta.pedagogicalHint) {
+      const normalizedHint = meta.pedagogicalHint.trim();
+      if (
+        normalizedHint &&
+        !quickTagImprovementHints.some(
+          (existing) => existing.toLowerCase() === normalizedHint.toLowerCase()
+        )
+      ) {
+        quickTagImprovementHints.push(normalizedHint);
+      }
     }
   }
 
@@ -622,6 +830,7 @@ export function extractRecordedIssuesForPrompt(
   return {
     explicitClassroomBullets,
     recordedIssues,
+    quickTagImprovementHints,
     hasIssuesToCorrect: recordedIssues.length > 0,
   };
 }
@@ -769,11 +978,196 @@ function enforceCountOnBulletLine(bulletLine: string, requiredIssue: string): st
   return `${bulletLine.replace(/\.$/, "")} ${expectedToken}.`;
 }
 
+const RAW_CONSTRUCTIVE_TAG_CORE_PATTERN =
+  "(?:thao\\s*tác\\s*\\/\\s*cú\\s*pháp\\s+còn\\s+chậm|tiếp\\s+thu\\s+chậm|mất\\s+tập\\s+trung|lắp\\s+ráp\\s+cần\\s+hỗ\\s+trợ|lập\\s+trình\\s+cần\\s+hỗ\\s+trợ|cần\\s+nhắc\\s+tập\\s+trung|lắp\\s+ráp\\s+còn\\s+chậm\\s*\\/\\s*nhầm\\s+chốt|lập\\s+trình\\s*\\/\\s*đấu\\s+mạch\\s+còn\\s+lúng\\s+túng|cần\\s+kèm\\s+thêm)";
+
+const LEADING_QUICK_TAG_HEADING_RE = new RegExp(
+  `^(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?(?:\\*\\*\\s*)?(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?${RAW_CONSTRUCTIVE_TAG_CORE_PATTERN}(?:\\s*\\*\\*\\s*[:–—-]|\\s*[:–—-]\\s*\\*\\*|\\s*[:–—-])\\s*`,
+  "iu"
+);
+
+const BARE_ONLY_QUICK_TAG_LINE_RE = new RegExp(
+  `^(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?(?:\\*\\*\\s*)?(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?${RAW_CONSTRUCTIVE_TAG_CORE_PATTERN}(?:\\s*\\*\\*)?\\s*[.:–—-]?\\s*$`,
+  "iu"
+);
+
+const INLINE_QUICK_TAG_HEADING_RE = new RegExp(
+  `([.,;:!?]\\s+)(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?(?:\\*\\*\\s*)?(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?${RAW_CONSTRUCTIVE_TAG_CORE_PATTERN}(?:\\s*\\*\\*\\s*[:–—-]|\\s*[:–—-]\\s*\\*\\*|\\s*[:–—-])\\s*`,
+  "giu"
+);
+
+const CONSTRUCTIVE_TAG_BULLET_START_RE = new RegExp(
+  `^(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?(?:\\*\\*\\s*)?(?:[\\p{Extended_Pictographic}\\uFE0F]+\\s*)?(thao\\s*tác\\s*\\/\\s*cú\\s*pháp\\s+còn\\s+chậm|tiếp\\s+thu\\s+chậm|mất\\s+tập\\s+trung|lắp\\s+ráp\\s+cần\\s+hỗ\\s+trợ|lập\\s+trình\\s+cần\\s+hỗ\\s+trợ|cần\\s+nhắc\\s+tập\\s+trung|lắp\\s+ráp\\s+còn\\s+chậm\\s*\\/\\s*nhầm\\s+chốt|lập\\s+trình\\s*\\/\\s*đấu\\s+mạch\\s+còn\\s+lúng\\s+túng|cần\\s+kèm\\s+thêm)(?:\\s*\\*\\*)?(?=\\s*(?:[:–—-]|$|\\.))`,
+  "iu"
+);
+
+const BOILERPLATE_DISCIPLINE_LEAD_IN_RE =
+  /(?:thầy\s+(?:xin\s+)?(?:trao\s+đổi|phản\s+ánh)\s+thẳng\s+thắn|một\s+số\s+(?:thói\s+quen|điểm|vấn\s+đề)\s+con\s+cần\s+(?:khắc\s+phục|lưu\s+ý|chấn\s+chỉnh)|ý\s+thức\s+kỷ\s+luật|^(?:con\s+cần\s+(?:lưu\s+ý|khắc\s+phục|chấn\s+chỉnh|cải\s+thiện|rút\s+kinh\s+nghiệm)|thầy\s+(?:có\s+vài\s+góp\s+ý|lưu\s+ý\s+thêm|trao\s+đổi\s+thêm)|một\s+số\s+điểm\s+con\s+cần\s+cải\s+thiện)[^.!?\n]*):?$/i;
+
+function capitalizeFirstChar(str: string): string {
+  const trimmed = String(str || "").trim();
+  if (!trimmed) return "";
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+function replaceInlineVerbatimButtonLabels(line: string): string {
+  let out = line;
+
+  const replaceWithCase = (regex: RegExp, replacementLower: string) => {
+    out = out.replace(regex, (...args) => {
+      const offset = args[args.length - 2] as number;
+      const fullStr = args[args.length - 1] as string;
+      const before = fullStr.slice(0, offset).trimEnd();
+      const atSentenceStart = before.length === 0 || /[.!?:\n]$/.test(before);
+      return atSentenceStart ? capitalizeFirstChar(replacementLower) : replacementLower;
+    });
+  };
+
+  // Verbatim slash button labels (with or without bold/emoji)
+  replaceWithCase(
+    /(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:\*\*\s*)?thao\s*tác\s*\/\s*cú\s*pháp\s+còn\s+chậm(?:\s*\*\*)?/giu,
+    "thao tác và cú pháp còn chậm"
+  );
+  replaceWithCase(
+    /(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:\*\*\s*)?lắp\s*ráp\s+còn\s+chậm\s*\/\s*nhầm\s+chốt(?:\s*\*\*)?/giu,
+    "thao tác lắp ráp còn chậm và dễ nhầm chi tiết"
+  );
+  replaceWithCase(
+    /(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:\*\*\s*)?lập\s*trình\s*\/\s*đấu\s*mạch\s+còn\s+lúng\s+túng(?:\s*\*\*)?/giu,
+    "phần lập trình và kết nối mạch còn lúng túng"
+  );
+
+  // Explicitly bolded or emoji-prefixed non-slash constructive Quick Tag button labels
+  replaceWithCase(
+    /(?:\*\*\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?lắp\s*ráp\s+cần\s+hỗ\s+trợ\s*\*\*|[\p{Extended_Pictographic}\uFE0F]+\s*lắp\s*ráp\s+cần\s+hỗ\s+trợ)/giu,
+    "cần thêm hỗ trợ khi lắp ráp"
+  );
+  replaceWithCase(
+    /(?:\*\*\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?lập\s*trình\s+cần\s+hỗ\s+trợ\s*\*\*|[\p{Extended_Pictographic}\uFE0F]+\s*lập\s*trình\s+cần\s+hỗ\s+trợ)/giu,
+    "cần thêm hỗ trợ khi lập trình"
+  );
+  replaceWithCase(
+    /(?:\*\*\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?cần\s*nhắc\s+tập\s+trung\s*\*\*|[\p{Extended_Pictographic}\uFE0F]+\s*cần\s*nhắc\s+tập\s+trung)/giu,
+    "cần được nhắc để duy trì sự tập trung"
+  );
+  replaceWithCase(
+    /(?:\*\*\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?tiếp\s*thu\s+chậm\s*\*\*|[\p{Extended_Pictographic}\uFE0F]+\s*tiếp\s*thu\s+chậm)/giu,
+    "nhịp độ tiếp thu kiến thức mới còn chậm"
+  );
+  replaceWithCase(
+    /(?:\*\*\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?mất\s*tập\s+trung\s*\*\*|[\p{Extended_Pictographic}\uFE0F]+\s*mất\s*tập\s+trung)/giu,
+    "mất tập trung"
+  );
+
+  return out;
+}
+
+function cleanSingleLineQuickTagLabels(rawLine: string): string {
+  let line = String(rawLine || "").normalize("NFC").trim();
+  if (!line) return "";
+  if (BARE_ONLY_QUICK_TAG_LINE_RE.test(line)) {
+    return "";
+  }
+  const hadLeadingHeading = LEADING_QUICK_TAG_HEADING_RE.test(line);
+  if (hadLeadingHeading) {
+    line = line.replace(LEADING_QUICK_TAG_HEADING_RE, "").trim();
+    if (line) {
+      line = capitalizeFirstChar(line);
+    }
+  }
+  line = line.replace(INLINE_QUICK_TAG_HEADING_RE, (_m, sep: string) => sep);
+  // Capitalize right after sentence-ending punctuation if heading was stripped mid-paragraph
+  line = line.replace(/([.!?]\s+)(\p{Ll})/gu, (_m, sep: string, ch: string) => `${sep}${ch.toUpperCase()}`);
+  line = replaceInlineVerbatimButtonLabels(line);
+  line = line.replace(/\s{2,}/g, " ").trim();
+  return line;
+}
+
+function formatConstructiveHintsAsNaturalProse(hints: string[]): string {
+  const sentences: string[] = [];
+  for (const rawHint of hints || []) {
+    const clean = String(rawHint || "").normalize("NFC").trim().replace(/\.+$/, "");
+    if (!clean) continue;
+    let sentence = clean;
+    if (/^Đôi\s+lúc\s+còn\s+/i.test(sentence)) {
+      sentence = sentence.replace(/^Đôi\s+lúc\s+còn\s+/i, "Đôi lúc con còn ");
+    } else if (!/^(?:Con|Khi|Trong|Ở|Đôi\s+lúc)\b/i.test(sentence)) {
+      sentence = `Con ${sentence.charAt(0).toLowerCase()}${sentence.slice(1)}`;
+    }
+    sentences.push(`${sentence}.`);
+  }
+  return sentences.join(" ").trim();
+}
+
+function extractConstructiveQuickTagBulletProse(
+  bulletBody: string,
+  allowedHints: string[]
+): string | null {
+  const body = String(bulletBody || "").normalize("NFC").trim();
+  if (!body) return null;
+  // Never treat counted `(X lần)` violations as constructive Quick Tags
+  if (/\(\s*\d+\s*lần\s*\)/i.test(body)) return null;
+  if (!allowedHints || allowedHints.length === 0) return null;
+
+  const tagMatch = body.match(CONSTRUCTIVE_TAG_BULLET_START_RE);
+  if (!tagMatch) return null;
+
+  const matchedTagLower = String(tagMatch[1] || "").toLowerCase();
+  if (/^mất\s+tập\s+trung$/i.test(matchedTagLower)) {
+    const hasDistractionHint = allowedHints.some((h) => /phân\s*tâm|chú\s*ý|tập\s*trung/i.test(h));
+    if (!hasDistractionHint) return null;
+  }
+
+  const unwrapped = cleanSingleLineQuickTagLabels(body);
+  if (!unwrapped) return "";
+  return /[.!?]$/.test(unwrapped) ? unwrapped : `${unwrapped}.`;
+}
+
+/**
+ * Cleans accidental verbatim constructive Quick Tag headings/labels (e.g. `**Thao tác / Cú pháp còn chậm**: ...`,
+ * `**Tiếp thu chậm**: ...`, `**Mất tập trung**: ...`) from `improvements` while preserving natural explanatory
+ * sentences AND leaving explicit locked classroom violation `+ ` lines untouched.
+ */
+export function stripVerbatimQuickTagLabelsFromImprovements(
+  rawText: string,
+  options?: StripQuickTagLabelsOptions
+): string {
+  const nfc = String(rawText || "").normalize("NFC").replace(/\r\n/g, "\n").trim();
+  if (!nfc) return "";
+  const recordedIssues = options?.recordedIssues || [];
+
+  const cleanedLines: string[] = [];
+  for (const rawLine of nfc.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    // Never touch explicit `+ ` lines that match a locked classroom violation
+    if (/^\+\s+/.test(trimmed)) {
+      const isLockedClassroomBullet =
+        recordedIssues.length > 0 &&
+        recordedIssues.some((issue) => bulletMatchesRequiredIssue(trimmed, issue));
+      if (isLockedClassroomBullet) {
+        cleanedLines.push(rawLine.trimEnd());
+        continue;
+      }
+    }
+
+    const cleanedLine = cleanSingleLineQuickTagLabels(trimmed);
+    if (cleanedLine) {
+      cleanedLines.push(cleanedLine);
+    }
+  }
+
+  return cleanedLines.join("\n").trim();
+}
+
 /**
  * Normalizes AI-generated `improvements` into Sample 1 format:
- * - Collaborative pedagogical lead sentence ending with `:` followed by separate `\n  + ` sub-bullet lines.
- * - Guarantees 0 omitted recorded issues AND preserves exact `(X lần)` counts deterministically from `recordedIssues`.
- * - Strictly strips any AI-invented `+ ` bullets when `hasIssuesToCorrect === false` or when inventing unrecorded violations.
+ * - When `hasIssuesToCorrect === true` (real explicit classroom/discipline issues exist):
+ *   Collaborative pedagogical lead sentence ending with `:` followed by separate `\n  + ` sub-bullet lines.
+ *   Guarantees 0 omitted recorded issues AND preserves exact `(X lần)` counts deterministically from `recordedIssues`.
+ * - When `hasIssuesToCorrect === false` (spotless or constructive Quick Tags only):
+ *   Outputs natural prose without discipline lead-ins, without raw Quick Tag labels, and with 0 invented `+ ` bullets (`Q04`).
  */
 export function normalizeCandidImprovementsWithPlusBullets(
   rawImprovements: string,
@@ -783,29 +1177,64 @@ export function normalizeCandidImprovementsWithPlusBullets(
     .replace(/^[-•*]\s*\*\*Điểm cần cải thiện:\*\*\s*/i, "")
     .replace(/\r\n/g, "\n")
     .trim();
-
-  if (!extracted.hasIssuesToCorrect) {
-    // Never let AI invent `+ ` violation sub-bullets for spotless students (`Q04`)
-    const hasInventedPlusLines = /(?:^|\n)\s*\+\s+/.test(cleaned);
-    if (!hasInventedPlusLines) {
-      return cleaned;
-    }
-    const keptNonPlusLines = cleaned
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0 && !/^\+\s+/.test(l))
-      .map((l) => l.replace(/:$/, ".").trim());
-    const joined = keptNonPlusLines.join(" ").trim();
-    return (
-      joined ||
-      "Con có thể thử sức thêm các bài tập mở rộng để tăng độ thuần thục và tự tin khi thực hành."
-    );
-  }
+  const quickTagHints = extracted.quickTagImprovementHints || [];
 
   // Split inline "+ ..." fragments onto their own indented sub-bullet lines
   const working = cleaned
-    .replace(/([:.;?!])\s+\+\s+(?=\*\*|\p{L})/gu, "$1\n  + ")
+    .replace(/([:.;?!])\s+\+\s+(?=\*\*|\p{L}|[\p{Extended_Pictographic}])/gu, "$1\n  + ")
     .replace(/\s+\+\s+(?=\*\*)/g, "\n  + ");
+
+  if (!extracted.hasIssuesToCorrect) {
+    // Never let AI emit discipline lead-ins, raw Quick Tag headings, or invented `+ ` violation bullets (`Q04`)
+    const hasPlusLines = /(?:^|\n)\s*\+\s+/.test(working);
+    if (!hasPlusLines) {
+      const stripped = stripVerbatimQuickTagLabelsFromImprovements(cleaned, {
+        recordedIssues: [],
+        quickTagImprovementHints: quickTagHints,
+      });
+      if (stripped) {
+        return stripped;
+      }
+      if (quickTagHints.length > 0) {
+        return formatConstructiveHintsAsNaturalProse(quickTagHints);
+      }
+      return "Con có thể thử sức thêm các bài tập mở rộng để tăng độ thuần thục và tự tin khi thực hành.";
+    }
+
+    const keptProseLines: string[] = [];
+    for (const rawLine of working.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+
+      if (/^\+\s+/.test(trimmed)) {
+        const body = trimmed.replace(/^\+\s+/, "").trim();
+        const constructiveProse = extractConstructiveQuickTagBulletProse(body, quickTagHints);
+        if (constructiveProse) {
+          keptProseLines.push(constructiveProse);
+        }
+        // Any non-matching / counted / hallucinated `+ ` bullet is strictly stripped (`Q04`)
+        continue;
+      }
+
+      if (BOILERPLATE_DISCIPLINE_LEAD_IN_RE.test(trimmed)) {
+        continue;
+      }
+
+      const cleanedLine = cleanSingleLineQuickTagLabels(trimmed).replace(/:$/, ".").trim();
+      if (cleanedLine && cleanedLine !== ".") {
+        keptProseLines.push(cleanedLine);
+      }
+    }
+
+    const joined = keptProseLines.join(" ").replace(/\s{2,}/g, " ").trim();
+    if (joined) {
+      return joined;
+    }
+    if (quickTagHints.length > 0) {
+      return formatConstructiveHintsAsNaturalProse(quickTagHints);
+    }
+    return "Con có thể thử sức thêm các bài tập mở rộng để tăng độ thuần thục và tự tin khi thực hành.";
+  }
 
   const rawLines = working
     .split("\n")
@@ -828,7 +1257,9 @@ export function normalizeCandidImprovementsWithPlusBullets(
     }
   }
 
-  leadLine = softenHarshLeadLine(leadLine);
+  leadLine = softenHarshLeadLine(
+    cleanSingleLineQuickTagLabels(leadLine) || leadLine
+  );
 
   const requiredBullets = extracted.recordedIssues;
   const recordedRuleIds = new Set<string>(
@@ -837,11 +1268,32 @@ export function normalizeCandidImprovementsWithPlusBullets(
       .filter((id): id is string => Boolean(id))
   );
 
-  // Remove any hallucinated discipline bullet whose rule category is NOT in `recordedIssues`
+  // Remove any hallucinated discipline bullet OR raw constructive Quick Tag bullet not in `recordedIssues`
+  const foldedConstructiveProse: string[] = [];
   const filteredBullets = bulletLines.filter((line) => {
+    const body = line.replace(/^\s*\+\s+/, "").trim();
     const matchedRules = CLASSROOM_ISSUE_RULES.filter((r) => r.matchRegex.test(line));
-    if (matchedRules.length === 0) return true;
-    return matchedRules.some((r) => recordedRuleIds.has(r.id));
+    const matchesRecorded =
+      matchedRules.length === 0
+        ? requiredBullets.some((issue) => bulletMatchesRequiredIssue(line, issue))
+        : matchedRules.some((r) => recordedRuleIds.has(r.id));
+
+    if (matchesRecorded) {
+      return true;
+    }
+
+    // If AI accidentally formatted a selected constructive Quick Tag as a `+ **Tag**: ...` bullet,
+    // remove the `+ ` bullet and preserve its natural explanation in prose before the lead-in.
+    const unwrappedQuickTagProse = extractConstructiveQuickTagBulletProse(body, quickTagHints);
+    if (unwrappedQuickTagProse) {
+      foldedConstructiveProse.push(unwrappedQuickTagProse);
+      return false;
+    }
+
+    if (matchedRules.length === 0) {
+      return true;
+    }
+    return false;
   });
 
   // Zero-omission + deterministic `(X lần)` lock for EVERY recorded issue
@@ -861,6 +1313,15 @@ export function normalizeCandidImprovementsWithPlusBullets(
         filteredBullets[matchIdx],
         requiredIssue
       );
+    }
+  }
+
+  if (foldedConstructiveProse.length > 0) {
+    const uniqueFolded = foldedConstructiveProse.filter(
+      (s) => !leadLine.toLowerCase().includes(s.toLowerCase().replace(/\.$/, ""))
+    );
+    if (uniqueFolded.length > 0) {
+      leadLine = `${uniqueFolded.join(" ")} ${leadLine}`.trim();
     }
   }
 
@@ -1471,9 +1932,17 @@ export class CommentGenerator {
       const extracted = extractRecordedIssuesForPrompt(
         scrubbedTeacherNote,
         scrubbedTagLabels,
-        c.input.attendanceStatus
+        c.input.attendanceStatus,
+        { isRoboticsClass, quickTagCategories: configuredCategories }
       );
       c.extractedIssues = extracted;
+
+      const positiveQuickTagsForPrompt = c.regularQuickTags
+        .filter((t) => !resolveQuickTagPedagogicalMeta(t, configuredCategories, isRoboticsClass).isConstructive)
+        .map((t) => scrubStudentNames(resolveTagWithHint(t), c.input.fullName, c.anonymousId));
+      const improvementFocusHintsForPrompt = extracted.quickTagImprovementHints.map((h) =>
+        scrubStudentNames(h, c.input.fullName, c.anonymousId)
+      );
 
       const hasTop3MedalInNote = /Huy hiệu Top 3/i.test(scrubbedTeacherNote);
       const hasZeroPositiveWithViolations =
@@ -1519,9 +1988,11 @@ export class CommentGenerator {
                     topStrengthTags: (cpData.processSummary.topStrengthTags || []).map((t) =>
                       scrubStudentNames(t, c.input.fullName, c.anonymousId)
                     ),
-                    topImprovementTags: (cpData.processSummary.topImprovementTags || []).map((t) =>
-                      scrubStudentNames(t, c.input.fullName, c.anonymousId)
-                    ),
+                    topImprovementTags: (cpData.processSummary.topImprovementTags || []).map((t) => {
+                      const meta = resolveQuickTagPedagogicalMeta(t, configuredCategories, isRoboticsClass);
+                      const naturalFocus = meta.isConstructive && meta.pedagogicalHint ? meta.pedagogicalHint : t;
+                      return scrubStudentNames(naturalFocus, c.input.fullName, c.anonymousId);
+                    }),
                     homeworkCompletionPct:
                       cpData.processSummary.homeworkSummary?.completionRatePct ?? null,
                     homeworkAvgScore100:
@@ -1547,9 +2018,8 @@ export class CommentGenerator {
       return {
         anonymousId: c.anonymousId,
         matchedLevel,
-        quickTags: c.regularQuickTags.map((t) =>
-          scrubStudentNames(resolveTagWithHint(t), c.input.fullName, c.anonymousId)
-        ),
+        quickTags: positiveQuickTagsForPrompt,
+        improvementFocusHints: improvementFocusHintsForPrompt,
         teacherNote: scrubbedTeacherNote,
         attendance: c.input.attendanceStatus || "PRESENT",
         recordedIssues: extracted.recordedIssues,
@@ -1579,7 +2049,7 @@ export class CommentGenerator {
 
     const prompt = `
 Bạn là Giảng viên Công nghệ & Lập trình tại MindX Technology School (áp dụng kỹ năng chuẩn: nhan-xet-hoc-sinh — Văn phong Mẫu 1 thẳng thắn, sư phạm hợp tác & tách từng dòng lỗi bằng dấu "+ ").
-Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của từng học sinh sau buổi học để gửi phụ huynh qua Zalo/LMS, dựa trên Cấp độ học sinh (matchedLevel), Quick Tags, Ghi chú thực tế (\`teacherNote\`) và danh sách \`recordedIssues\`.
+Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của từng học sinh sau buổi học để gửi phụ huynh qua Zalo/LMS, dựa trên Cấp độ học sinh (\`matchedLevel\`), thẻ thế mạnh (\`quickTags\`), gợi ý trọng tâm cải thiện (\`improvementFocusHints\`), ghi chú thực tế (\`teacherNote\`) và danh sách lỗi kỷ luật/nề nếp thực tế (\`recordedIssues\`).
 
 ### THÔNG TIN BUỔI HỌC:
 - Lớp: ${session.classCode} (Buổi ${session.sessionNumber}) — Hướng chuyên môn: ${isRoboticsClass ? "Lắp ráp & Lập trình Robotics" : "Lập trình & Công nghệ"}${checkpointNotice}
@@ -1589,28 +2059,31 @@ Nhiệm vụ của bạn là soạn nhận xét tình hình học tập của t�
 ### QUY TẮC BẮT BUỘC (SKILL: NHAN-XET-HOC-SINH — MẪU 1):
 1. **Xác định ngữ cảnh & Đúng thực lực học sinh:**
    - Lồng ghép trực tiếp chủ đề bài học và kiến thức trọng tâm ở trên vào nhận xét.
-   - Bám sát \`matchedLevel\`, \`quickTags\`, \`teacherNote\` và \`strengthsFocusRule\` của từng học sinh. TUYỆT ĐỐI KHÔNG bịa đặt thông tin trái ngược với thẻ/ghi chú đã chọn; với ghi chú mơ hồ của giáo viên thì giữ nguyên chừng mực để thầy xác nhận, không tự suy diễn sự kiện.
+   - Bám sát \`matchedLevel\`, \`quickTags\`, \`improvementFocusHints\`, \`teacherNote\` và \`strengthsFocusRule\` của từng học sinh. TUYỆT ĐỐI KHÔNG bịa đặt thông tin trái ngược với thẻ/ghi chú đã chọn; với ghi chú mơ hồ của giáo viên thì giữ nguyên chừng mực để thầy xác nhận, không tự suy diễn sự kiện.
    - **Điểm mạnh tách bạch hoàn toàn khỏi lỗi:** Tuyệt đối KHÔNG khen vống học sinh không có sao/vi phạm nhiều ("rất nỗ lực", "hào hứng"), và KHÔNG đưa lỗi ("mặc dù đi muộn...", "dù có lúc phân tâm...") vào mục Điểm mạnh.
    - Nếu trong \`teacherNote\` có ghi nhận **Huy hiệu Top 3 học viên xuất sắc nhất lớp** và số sao, hãy nêu rõ thành tích xứng đáng này trong mục Điểm mạnh.
 2. **Xưng hô & Văn phong Mẫu 1 thẳng thắn, sư phạm hợp tác:**
    - Xưng **"thầy"**, gọi học sinh là **"con"**, gọi phụ huynh là **"ba mẹ"** hoặc **"gia đình"**.
    - **TUYỆT ĐỐI KHÔNG ghi tên học sinh, tên bạn cùng lớp hoặc mã \`STUDENT_XX\`/\`STUDENT_PEER\` ở đầu hoặc trong nội dung nhận xét** (bắt đầu trực tiếp bằng gạch đầu dòng \`- **Điểm mạnh của học viên:**\`, gọi học sinh là **"con"**).
-   - **Với học sinh CÓ lỗi hoặc vấn đề cần khắc phục (\`hasIssuesToCorrect = true\`):** Giữ nguyên 100% sự thật khách quan và đầy đủ từng lỗi trong \`recordedIssues\` (không nói giảm nói tránh hay bỏ sót lỗi, không đổi số lần \`(X lần)\`), nhưng dùng **câu dẫn/kết sư phạm hợp tác, tôn trọng gia đình**. **CẤM dùng cụm từ nặng nề hoặc phóng đại/miệt thị** như *"ý thức kỷ luật chưa tốt, cần chấn chỉnh ngay"*, *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"luôn luôn vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"*.
+   - **Với học sinh CÓ lỗi kỷ luật/nề nếp thực tế (\`hasIssuesToCorrect = true\`):** Giữ nguyên 100% sự thật khách quan và đầy đủ từng lỗi trong \`recordedIssues\` (không nói giảm nói tránh hay bỏ sót lỗi, không đổi số lần \`(X lần)\`), nhưng dùng **câu dẫn/kết sư phạm hợp tác, tôn trọng gia đình**. **CẤM dùng cụm từ nặng nề hoặc phóng đại/miệt thị** như *"ý thức kỷ luật chưa tốt, cần chấn chỉnh ngay"*, *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"luôn luôn vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"*.
 3. **Cấu trúc 3 gạch đầu dòng & Liệt kê lỗi theo từng dòng \`+ \` (Độ dài 100 - 300 từ/học sinh):**
    - \`strengths\` (Nội dung phần **Điểm mạnh của học viên**): Tuân theo đúng \`strengthsFocusRule\`. Có **in đậm** (\`**...**\`) kỹ năng, kiến thức trọng tâm hoặc thành tích Sao/Huy hiệu Top 3 con đạt được.
    - \`improvements\` (Nội dung phần **Điểm cần cải thiện**):
-     + **Khi \`hasIssuesToCorrect = true\` (BẮT BUỘC THEO MẪU 1):** Mở đầu bằng **1 câu dẫn thẳng thắn, mang tính đồng hành sư phạm** kết thúc bằng dấu \`:\` (ví dụ: *"Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:"* hoặc *"Bên cạnh phần bài đã làm được, thầy trao đổi thẳng thắn một số điểm con cần khắc phục để học tập hiệu quả hơn:"*), sau đó **XUỐNG DÒNG (\`\\n\`) liệt kê ĐẦY ĐỦ 100% TỪNG MỤC trong \`recordedIssues\`**, mỗi vấn đề 1 dòng riêng bắt đầu bằng \`  + \`, có \`**in đậm**\` tên lỗi, **GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`** nếu có và nêu ngắn gọn ảnh hưởng tới việc học. **TUYỆT ĐỐI KHÔNG gộp trên 1 dòng, KHÔNG đổi số lần, KHÔNG tự bịa lỗi mới và KHÔNG BỎ SÓT bất kỳ lỗi nào**.
-     + **Khi \`hasIssuesToCorrect = false\` (học sinh ngoan, không có lỗi):** Viết 1 câu tự nhiên góp ý nâng cao kỹ năng code/lắp ráp tiếp theo, **TUYỆT ĐỐI KHÔNG tự bịa gạch đầu dòng \`+ \` vi phạm**.
+     + **QUY TẮC BẮT BUỘC CHỐNG CHÉP NGUYÊN VĂN QUICK TAG:** **TUYỆT ĐỐI KHÔNG đưa nguyên văn tên các Quick Tag** (như *"Thao tác / Cú pháp còn chậm"*, *"Tiếp thu chậm"*, *"Mất tập trung"*, *"Lắp ráp cần hỗ trợ"*, *"Lập trình cần hỗ trợ"*, *"Cần nhắc tập trung"*) vào nội dung nhận xét hoặc biến chúng thành tiêu đề \`+ **...**:\`. Thay vào đó, với các gợi ý trong \`improvementFocusHints\`, hãy **diễn đạt tự nhiên bằng văn xuôi các ý/biểu hiện học tập liên quan gắn trực tiếp với chủ đề và kiến thức trọng tâm buổi học** (VD: thay vì viết \`+ **Thao tác / Cú pháp còn chậm**: ...\`, hãy viết tự nhiên như *"Khi triển khai cấu trúc điều kiện switch - case, con đã nắm được ý tưởng nhưng thao tác gõ lệnh và sắp xếp các nhánh điều kiện còn khá chậm, cần luyện thêm để quen tay và hạn chế lỗi cú pháp."*).
+     + **Khi \`hasIssuesToCorrect = true\` (có lỗi kỷ luật/nề nếp thực tế trong \`recordedIssues\` — BẮT BUỘC THEO MẪU 1):** Nếu học viên đồng thời có \`improvementFocusHints\`, có thể lồng ghép tự nhiên 1 câu góp ý chuyên môn (KHÔNG viết dạng \`+ \` và KHÔNG dán tên Quick Tag) trước câu dẫn lỗi; sau đó mở đầu bằng **1 câu dẫn thẳng thắn, mang tính đồng hành sư phạm** kết thúc bằng dấu \`:\` (ví dụ: *"Để con học tập hiệu quả và tiến bộ rõ rệt hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:"* hoặc *"Bên cạnh phần bài đã làm được, thầy trao đổi thẳng thắn một số điểm con cần khắc phục để học tập hiệu quả hơn:"*), rồi **XUỐNG DÒNG (\`\\n\`) liệt kê ĐẦY ĐỦ 100% TỪNG MỤC trong \`recordedIssues\`**, mỗi vấn đề 1 dòng riêng bắt đầu bằng \`  + \`, có \`**in đậm**\` tên lỗi, **GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`** nếu có và nêu ngắn gọn ảnh hưởng tới việc học. **TUYỆT ĐỐI KHÔNG gộp trên 1 dòng, KHÔNG đổi số lần, KHÔNG tự bịa lỗi mới, KHÔNG đưa tên Quick Tag vào danh sách \`+ \` và KHÔNG BỎ SÓT bất kỳ lỗi nào trong \`recordedIssues\`**.
+     + **Khi \`hasIssuesToCorrect = false\` (không có lỗi kỷ luật/nề nếp trong \`recordedIssues\`):**
+       * Nếu có \`improvementFocusHints\`: viết 1–2 câu văn xuôi tự nhiên diễn đạt các ý cần rèn luyện đó gắn trực tiếp với chủ đề và kiến thức trọng tâm buổi học — **KHÔNG dùng câu dẫn kỷ luật, KHÔNG chép tên Quick Tag, TUYỆT ĐỐI KHÔNG dùng gạch đầu dòng \`+ \`**!
+       * Nếu \`improvementFocusHints\` cũng rỗng (học sinh ngoan, hoàn thành tốt): viết 1 câu tự nhiên góp ý nâng cao kỹ năng code/lắp ráp tiếp theo, **TUYỆT ĐỐI KHÔNG tự bịa gạch đầu dòng \`+ \` vi phạm**.
    - \`actionPlan\` (Nội dung phần **Lời khuyên**): Đề nghị cụ thể, hợp tác, thiết thực tương ứng trực tiếp với các vấn đề vừa nêu để ba mẹ đồng hành cùng con tại nhà. Có **in đậm** (\`**...**\`) hành động trọng tâm.
-   - \`formattedFullComment\`: Trình bày trọn vẹn đúng bố cục 3 phần cách nhau bởi 1 dòng trống (KHÔNG có tên học sinh ở đầu, giữ nguyên các dòng \`\\n  + \` trong \`{improvements}\` nếu có):
+   - \`formattedFullComment\`: Trình bày trọn vẹn đúng bố cục 3 phần cách nhau bởi 1 dòng trống (KHÔNG có tên học sinh ở đầu, giữ nguyên các dòng \`\\n  + \` trong \`{improvements}\` nếu \`hasIssuesToCorrect = true\`):
 - **Điểm mạnh của học viên:** {strengths}
 
 - **Điểm cần cải thiện:** {improvements}
 
 - **Lời khuyên:** {actionPlan}
 4. **QUY TẮC CHỐNG TRÙNG LẶP & ĐA DẠNG HÓA DIỄN ĐẠT (BẮT BUỘC TUYỆT ĐỐI):**
-   - **Cấm tuyệt đối copy-paste hoặc dùng chung khung câu mở đầu giữa các học sinh:** Kể cả khi nhiều học sinh cùng \`matchedLevel\` và cùng \`quickTags\`, mỗi học sinh BẮT BUỘC phải có câu mở đầu, cách diễn đạt khác nhau theo \`narrativeAngle\`, \`focusKnowledgeAspect\` và \`antiDuplicateDirective\`.
-   - **Cấm chép nguyên văn cụm gợi ý dài trong \`quickTags\` hoặc \`matchedLevel\`**; riêng phần \`recordedIssues\` (khi \`hasIssuesToCorrect = true\`) phải nêu đủ 100% từng lỗi theo dòng \`+ \` và giữ nguyên chính xác số lần \`(X lần)\`.
+   - **Cấm tuyệt đối copy-paste hoặc dùng chung khung câu mở đầu giữa các học sinh:** Kể cả khi nhiều học sinh cùng \`matchedLevel\` và cùng \`quickTags\`/\`improvementFocusHints\`, mỗi học sinh BẮT BUỘC phải có câu mở đầu, cách diễn đạt khác nhau theo \`narrativeAngle\`, \`focusKnowledgeAspect\` và \`antiDuplicateDirective\`.
+   - **Cấm chép nguyên văn tên Quick Tag hoặc cụm gợi ý dài trong \`quickTags\`, \`improvementFocusHints\` hay \`matchedLevel\`**; riêng phần \`recordedIssues\` (khi \`hasIssuesToCorrect = true\`) phải nêu đủ 100% từng lỗi theo dòng \`+ \` và giữ nguyên chính xác số lần \`(X lần)\`.
 
 ### DANH SÁCH DỮ LIỆU ĐÁNH GIÁ (ANONYMIZED STUDENTS):
 ${JSON.stringify(anonymousRoster, null, 2)}
@@ -1705,10 +2178,11 @@ Trả về duy nhất 1 JSON object chuẩn theo schema sau (nếu \`hasIssuesTo
             const diversifyPrompt = `
 Bạn là Giảng viên tại MindX Technology School. Một số nhận xét vừa tạo cho lớp ${session.classCode} (Buổi ${session.sessionNumber} — Chủ đề: ${sanitizedTopic}) đang bị trùng lặp câu chữ hoặc giống cấu trúc câu với học viên khác trong cùng buổi.
 Hãy VIẾT LẠI hoàn toàn mới nhận xét cho các học viên trong danh sách "HỌC VIÊN CẦN VIẾT LẠI" dưới đây sao cho:
-1. Giữ nguyên mức đánh giá (\`matchedLevel\`), ý nghĩa thẻ (\`quickTags\`), ghi chú (\`teacherNote\`), \`strengthsFocusRule\`, xưng "thầy" - gọi "con" - "ba mẹ", và bố cục 3 gạch đầu dòng in đậm (\`- **Điểm mạnh của học viên:**\`, \`- **Điểm cần cải thiện:**\`, \`- **Lời khuyên:**\`, không có tên học sinh ở đầu).
-2. Với học viên có \`hasIssuesToCorrect = true\`: giữ văn phong **thẳng thắn, sư phạm hợp tác** theo Mẫu 1 (1 câu dẫn hợp tác kết thúc bằng \`:\`, xuống dòng \`\\n  + \` liệt kê ĐẦY ĐỦ 100% \`recordedIssues\`, GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`, KHÔNG dùng cụm từ nặng nề như *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"* và KHÔNG trộn lỗi vào mục Điểm mạnh). Với \`hasIssuesToCorrect = false\`: cấm bịa dòng \`+ \` vi phạm.
-3. Nếu là buổi Checkpoint: bám sát \`checkpointAssessment.competencyBreakdown\` (${isLegoClass ? "7 tiêu chí LEGO, TUYỆT ĐỐI KHÔNG nhắc LT/TH" : "9 tiêu chí ĐNL"}): cấm chê yếu tiêu chí \`4–5★\`, bắt buộc nêu hướng luyện tập cho \`1–2★\`, cấm quy kết sao thấp thành lỗi kỷ luật, không tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\`.
-4. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).
+1. Giữ nguyên mức đánh giá (\`matchedLevel\`), ý nghĩa thẻ thế mạnh (\`quickTags\`), gợi ý trọng tâm cải thiện (\`improvementFocusHints\`), ghi chú (\`teacherNote\`), \`strengthsFocusRule\`, xưng "thầy" - gọi "con" - "ba mẹ", và bố cục 3 gạch đầu dòng in đậm (\`- **Điểm mạnh của học viên:**\`, \`- **Điểm cần cải thiện:**\`, \`- **Lời khuyên:**\`, không có tên học sinh ở đầu).
+2. **TUYỆT ĐỐI KHÔNG đưa nguyên văn tên Quick Tag** (như *"Thao tác / Cú pháp còn chậm"*, *"Tiếp thu chậm"*, *"Mất tập trung"*, *"Lắp ráp cần hỗ trợ"*, *"Lập trình cần hỗ trợ"*, *"Cần nhắc tập trung"*) vào \`Điểm cần cải thiện\` hoặc biến thành tiêu đề \`+ **...**:\`. Với \`improvementFocusHints\`, hãy diễn đạt tự nhiên bằng văn xuôi gắn trực tiếp với chủ đề buổi học.
+3. Với học viên có \`hasIssuesToCorrect = true\`: giữ văn phong **thẳng thắn, sư phạm hợp tác** theo Mẫu 1 (1 câu dẫn hợp tác kết thúc bằng \`:\`, xuống dòng \`\\n  + \` liệt kê ĐẦY ĐỦ 100% \`recordedIssues\`, GIỮ NGUYÊN CHÍNH XÁC số lần \`(X lần)\`, KHÔNG dùng cụm từ nặng nề như *"cần chấn chỉnh ngay"*, *"thường xuyên vi phạm"*, *"cá biệt"*, *"yếu kém"*, *"lười biếng"* và KHÔNG trộn lỗi vào mục Điểm mạnh). Với \`hasIssuesToCorrect = false\`: viết văn xuôi tự nhiên, cấm bịa dòng \`+ \` vi phạm.
+4. Nếu là buổi Checkpoint: bám sát \`checkpointAssessment.competencyBreakdown\` (${isLegoClass ? "7 tiêu chí LEGO, TUYỆT ĐỐI KHÔNG nhắc LT/TH" : "9 tiêu chí ĐNL"}): cấm chê yếu tiêu chí \`4–5★\`, bắt buộc nêu hướng luyện tập cho \`1–2★\`, cấm quy kết sao thấp thành lỗi kỷ luật, không tự viết lại dòng tiêu đề \`📊 Kết quả Checkpoint...\`.
+5. TUYỆT ĐỐI KHÔNG lặp lại câu mở đầu, cấu trúc câu của "CÁC NHẬN XÉT ĐÃ DÙNG" và phải khác hẳn nhau giữa từng học viên được viết lại (độ trùng lặp từ ngữ dưới 35%).
 
 ### CÁC NHẬN XÉT ĐÃ DÙNG (CẤM LẶP LẠI CẤU TRÚC CÂU):
 ${JSON.stringify(referenceComments, null, 2)}
@@ -1820,7 +2294,8 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
           extractRecordedIssuesForPrompt(
             student.teacherNote || "",
             item.regularQuickTags,
-            student.attendanceStatus
+            student.attendanceStatus,
+            { isRoboticsClass, quickTagCategories: configuredCategories }
           );
         const deanonymizeIssueText = (issueText: string) => {
           const out = issueText
@@ -1831,6 +2306,9 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
         const extractedForStudent: ExtractedStudentIssues = {
           explicitClassroomBullets: rawExtractedForStudent.explicitClassroomBullets.map(deanonymizeIssueText),
           recordedIssues: rawExtractedForStudent.recordedIssues.map(deanonymizeIssueText),
+          quickTagImprovementHints: (rawExtractedForStudent.quickTagImprovementHints || []).map(
+            deanonymizeIssueText
+          ),
           hasIssuesToCorrect: rawExtractedForStudent.hasIssuesToCorrect,
         };
 
@@ -1851,11 +2329,24 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
           ""
         );
 
+        const parsedFullComment = parseThreeBulletComment(fullComment);
+        const fullCommentHasRawQuickTagLabel =
+          Boolean(parsedFullComment.improvements) &&
+          stripVerbatimQuickTagLabelsFromImprovements(parsedFullComment.improvements, {
+            recordedIssues: extractedForStudent.recordedIssues,
+            quickTagImprovementHints: extractedForStudent.quickTagImprovementHints,
+          }) !== parsedFullComment.improvements.trim();
+        const fullCommentHasUnwantedPlusBullet =
+          !extractedForStudent.hasIssuesToCorrect &&
+          /(?:^|\n)\s*\+\s+/.test(parsedFullComment.improvements || "");
+
         if (
           typeof getQuickTags === "function" &&
           (!fullComment.includes("- **Điểm mạnh của học viên:**") ||
             extractedForStudent.hasIssuesToCorrect ||
-            normalizedImprovements !== rawCleanImprovements)
+            normalizedImprovements !== rawCleanImprovements ||
+            fullCommentHasRawQuickTagLabel ||
+            fullCommentHasUnwantedPlusBullet)
         ) {
           fullComment = [
             `- **Điểm mạnh của học viên:** ${cleanStrengths}`,
@@ -2171,15 +2662,20 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
           })
         : "";
 
+    const quickFixCategories = loadSafeRegularQuickTagCategories();
     const originalPlusLines = extractPlusIssueLines(currentCommentText);
+    const realOriginalPlusLines = originalPlusLines.filter(
+      (l) => !isLegacyVerbatimQuickTagPlusLine(l)
+    );
     const extractedFromNote = extractRecordedIssuesForPrompt(
       teacherNoteRaw,
       quickTagsRaw,
-      attendanceStatus
+      attendanceStatus,
+      { isRoboticsClass, quickTagCategories: quickFixCategories }
     );
     const lockedIssues: string[] =
-      originalPlusLines.length > 0
-        ? originalPlusLines.map((l) => l.plainLabel)
+      realOriginalPlusLines.length > 0
+        ? realOriginalPlusLines.map((l) => l.plainLabel)
         : extractedFromNote.recordedIssues;
 
     // Scrub ALL PII: target name, EVERY peer name, phone numbers, and emails (Q29)
@@ -2189,7 +2685,10 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
 
     const scrubbedCurrentComment = scrub(stripExistingCheckpointHeaderLine(currentCommentText));
     const scrubbedTeacherNote = scrub(teacherNoteRaw);
-    const scrubbedQuickTags = quickTagsRaw.map(scrub);
+    const scrubbedPositiveQuickTags = quickTagsRaw
+      .filter((t) => !resolveQuickTagPedagogicalMeta(t, quickFixCategories, isRoboticsClass).isConstructive)
+      .map(scrub);
+    const scrubbedImprovementFocusHints = extractedFromNote.quickTagImprovementHints.map(scrub);
     const scrubbedTopic = scrub(input.topic || "");
     const scrubbedKeyKnowledge = (input.keyKnowledge || []).map((k) => scrub(String(k || ""))).filter(Boolean);
     const scrubbedLockedIssues = lockedIssues.map(scrub);
@@ -2216,7 +2715,8 @@ ${JSON.stringify(targetsToRewrite, null, 2)}
       topic: scrubbedTopic,
       keyKnowledge: scrubbedKeyKnowledge,
       attendanceStatus,
-      quickTags: scrubbedQuickTags,
+      quickTags: scrubbedPositiveQuickTags,
+      improvementFocusHints: scrubbedImprovementFocusHints,
       teacherNote: scrubbedTeacherNote,
       currentCommentBody: scrubbedCurrentComment,
       warningsToFix: scrubbedWarnings,
@@ -2232,6 +2732,7 @@ Nhiệm vụ: CHỈ sửa các lỗi câu chữ được liệt kê trong \`warn
 1. **GIỮ NGUYÊN 100% CÁC DÒNG LỖI \`+ \` VÀ SỐ LẦN \`(X lần)\`:**
    - Với MỌI mục trong \`lockedIssues\`, BẮT BUỘC giữ đầy đủ từng dòng \`  + **...**\` trong phần \`improvements\` và giữ CHÍNH XÁC số lần \`(X lần)\` (tuyệt đối KHÔNG bỏ bớt lỗi, KHÔNG đổi \`(2 lần)\` thành \`(1 lần)\` hay đổi sang chữ).
    - Nếu \`lockedIssues\` rỗng: TUYỆT ĐỐI KHÔNG tự bịa thêm dòng \`+ \` vi phạm.
+   - **KHÔNG DÁN NGUYÊN VĂN TÊN QUICK TAG:** TUYỆT ĐỐI KHÔNG đưa nguyên văn tên các Quick Tag (như *"Thao tác / Cú pháp còn chậm"*, *"Tiếp thu chậm"*, *"Mất tập trung"*, *"Lắp ráp cần hỗ trợ"*, *"Lập trình cần hỗ trợ"*, *"Cần nhắc tập trung"*) làm tiêu đề \`+ **...**:\` hay chép nguyên văn vào \`Điểm cần cải thiện\`. Nếu bản nháp cũ có dòng dạng \`+ **Thao tác / Cú pháp còn chậm**: ...\` không nằm trong \`lockedIssues\`, hãy diễn đạt tự nhiên thành văn xuôi gắn với chủ đề buổi học theo \`improvementFocusHints\`.
 2. **GIỮ NGUYÊN BỐ CỤC 3 MỤC BẮT BUỘC:**
    - \`- **Điểm mạnh của học viên:**\`
    - \`- **Điểm cần cải thiện:**\`

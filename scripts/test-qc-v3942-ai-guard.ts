@@ -928,20 +928,49 @@ async function main() {
     // =========================================================================
     console.log("\n[ADVERSARIAL] Kiểm tra hồi quy V368-03, biên validateAiQuickFixProposal & rào chặn API...");
 
-    // 1. V368-03 compatibility: inline `+ ` split + missing-error repair + mixed note/QuickTag
+    // 1. Mixed explicit classroom note + constructive QuickTag (v3.9.43):
+    //    `recordedIssues` locks ONLY explicit classroom violations (NEVER raw Quick Tag labels);
+    //    missing explicit classroom violations are still deterministically repaired!
     const mixedExtracted = extractRecordedIssuesForPrompt(
       "Cần chấn chỉnh:\n+ Đi học muộn",
       ["👀 Mất tập trung"],
       "LATE"
     );
-    assert.equal(mixedExtracted.recordedIssues.length, 2);
+    assert.deepEqual(
+      mixedExtracted.recordedIssues,
+      ["Đi học muộn"],
+      "[ADVERSARIAL] recordedIssues chỉ được chứa lỗi kỷ luật thực tế, KHÔNG đưa nhãn Quick Tag vào recordedIssues"
+    );
+    assert.equal(
+      mixedExtracted.quickTagImprovementHints.length,
+      1,
+      "[ADVERSARIAL] Thẻ góp ý 👀 Mất tập trung phải đi vào quickTagImprovementHints"
+    );
     const mixedFixed = normalizeCandidImprovementsWithPlusBullets(
       "Con cần rút kinh nghiệm buổi sau:\n  + **Đi học muộn** nên bắt nhịp chậm.",
       mixedExtracted
     );
     assert.ok(
-      mixedFixed.includes("Đi học muộn") && mixedFixed.includes("\n  + **Mất tập trung**"),
-      `[ADVERSARIAL] Mixed note + QuickTag không được bỏ sót Mất tập trung:\n${mixedFixed}`
+      mixedFixed.includes("Đi học muộn") && !mixedFixed.includes("\n  + **Mất tập trung**"),
+      `[ADVERSARIAL] Mixed note + QuickTag giữ Đi học muộn và KHÔNG ép chèn '+ **Mất tập trung**':\n${mixedFixed}`
+    );
+
+    // Deterministic missing-error repair MUST remain 100% strict for real explicit classroom violations
+    const multiExplicitExtracted = extractRecordedIssuesForPrompt(
+      "Cần chấn chỉnh:\n+ Đi học muộn\n+ Làm việc riêng trong giờ (1 lần)",
+      ["⌨️ Thao tác / Cú pháp còn chậm"],
+      "LATE"
+    );
+    assert.equal(multiExplicitExtracted.recordedIssues.length, 2);
+    const multiExplicitFixed = normalizeCandidImprovementsWithPlusBullets(
+      "Để con học tập hiệu quả hơn, thầy trao đổi thẳng thắn:\n  + **Đi học muộn** nên bắt nhịp chậm.",
+      multiExplicitExtracted
+    );
+    assert.ok(
+      multiExplicitFixed.includes("Đi học muộn") &&
+        multiExplicitFixed.includes("\n  + **Làm việc riêng trong giờ (1 lần)**") &&
+        !multiExplicitFixed.includes("Thao tác / Cú pháp còn chậm"),
+      `[ADVERSARIAL] Lỗi kỷ luật bị AI bỏ sót phải được tự động bổ sung đủ 100% mà không chèn nhãn Quick Tag:\n${multiExplicitFixed}`
     );
 
     // 2. validateAiQuickFixProposal adversarial cases

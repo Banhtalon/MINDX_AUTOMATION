@@ -723,6 +723,26 @@ function parseIssueCount(text: string): number | null {
   return Number.isInteger(n) && n >= 1 ? n : null;
 }
 
+const LEGACY_VERBATIM_QUICK_TAG_HEADING_RE =
+  /^(?:[^\p{L}\p{N}]+\s*)?(?:thao\s*tác\s*\/\s*cú\s*pháp\s+còn\s+chậm|tiếp\s+thu\s+chậm|lắp\s+ráp\s+cần\s+hỗ\s+trợ|lập\s+trình\s+cần\s+hỗ\s+trợ|cần\s+nhắc\s+tập\s+trung|lắp\s+ráp\s+còn\s+chậm\s*\/\s*nhầm\s+chốt|lập\s+trình\s*\/\s*đấu\s+mạch\s+còn\s+lúng\s+túng|cần\s+kèm\s+thêm)(?:\s*(?:[:–—-]|$|\.)|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập)/iu;
+
+const LEGACY_VERBATIM_DISTRACTION_TAG_HEADING_RE =
+  /^(?:[^\p{L}\p{N}]+\s*)?mất\s+tập\s+trung(?:\s*[:–—-]|\s+ảnh\s+hưởng\s+trực\s+tiếp\s+đến\s+tiến\s+độ\s+học\s+tập)/iu;
+
+/**
+ * Returns true ONLY when a `+ ` line in a legacy draft is an uncounted verbatim constructive Quick Tag
+ * heading (e.g. `+ **Thao tác / Cú pháp còn chậm**: ...`), NEVER a real classroom violation or counted `(X lần)` issue.
+ */
+export function isLegacyVerbatimQuickTagPlusLine(line: ExtractedPlusIssueLine): boolean {
+  if (!line || line.count !== null) return false;
+  const plain = String(line.plainLabel || "").normalize("NFC").trim();
+  if (!plain) return false;
+  return (
+    LEGACY_VERBATIM_QUICK_TAG_HEADING_RE.test(plain) ||
+    LEGACY_VERBATIM_DISTRACTION_TAG_HEADING_RE.test(plain)
+  );
+}
+
 /**
  * Extracts explicit `+ <issue>` lines from comment or note text with parsed `(X lần)` count & category.
  */
@@ -1318,11 +1338,20 @@ export function validateAiQuickFixProposal(
   }
 
   // 3. Original `+ <issue>` lines & `(X lần)` counts lock (Q04)
+  // Legacy uncounted verbatim constructive Quick Tag headings (e.g. `+ **Thao tác / Cú pháp còn chậm**: ...`)
+  // are NOT locked as classroom violations so AI quick-fix can rewrite them into natural prose.
   const originalPlusLines = extractPlusIssueLines(originalNfc);
   const proposedPlusLines = extractPlusIssueLines(proposedNfc);
 
+  const legacyOriginalQuickTagLines = originalPlusLines.filter((orig) =>
+    isLegacyVerbatimQuickTagPlusLine(orig)
+  );
+
   const lockedItems: Array<{ label: string; count: number | null; categoryId: string | null }> = [];
   for (const orig of originalPlusLines) {
+    if (isLegacyVerbatimQuickTagPlusLine(orig)) {
+      continue;
+    }
     lockedItems.push({
       label: orig.plainLabel,
       count: orig.count,
@@ -1383,16 +1412,26 @@ export function validateAiQuickFixProposal(
     }
   }
 
+  const matchesLegacyOriginalQuickTag = (cand: ExtractedPlusIssueLine): boolean =>
+    isLegacyVerbatimQuickTagPlusLine(cand) &&
+    legacyOriginalQuickTagLines.some((orig) =>
+      issueMatchesLine(orig.plainLabel, orig.categoryId, cand)
+    );
+
   // Reject AI-invented discipline `+ ` lines when original had none (and no locked issues)
   if (lockedItems.length === 0 && proposedPlusLines.length > 0) {
-    addReject(
-      "INVENTED_ISSUE_BULLET",
-      "Đề xuất AI đã tự bịa thêm dòng lỗi '+ ' trong khi bản gốc không có lỗi vi phạm."
-    );
+    const inventedLines = proposedPlusLines.filter((cand) => !matchesLegacyOriginalQuickTag(cand));
+    if (inventedLines.length > 0) {
+      addReject(
+        "INVENTED_ISSUE_BULLET",
+        "Đề xuất AI đã tự bịa thêm dòng lỗi '+ ' trong khi bản gốc không có lỗi vi phạm."
+      );
+    }
   } else if (lockedItems.length > 0 && proposedPlusLines.length > 0) {
     // Reject hallucinated discipline categories not present in lockedItems
     const lockedCategories = new Set(lockedItems.map((i) => i.categoryId).filter(Boolean));
     for (const cand of proposedPlusLines) {
+      if (matchesLegacyOriginalQuickTag(cand)) continue;
       if (cand.categoryId && !lockedCategories.has(cand.categoryId)) {
         addReject(
           "INVENTED_ISSUE_BULLET",
