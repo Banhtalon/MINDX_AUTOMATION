@@ -173,13 +173,14 @@ async function runStage1Tests() {
     console.log("  -> PASS [TB5-S1-03]");
 
     // =========================================================================
-    // [TB5-S1-04] Retry-once on 403, 302, and JSON CSRF rejection; fail cleanly on double 403
+    // [TB5-S1-04] Retry-once on explicit CSRF 403, 302 login, and JSON CSRF rejection;
+    //             fail-closed on double CSRF 403 and NEVER retry generic plain "Forbidden" 403
     // =========================================================================
-    console.log("[TB5-S1-04] Testing retry-once on 403, 302, JSON CSRF error & double-403 fail-closed...");
+    console.log("[TB5-S1-04] Testing retry-once on CSRF 403, 302 login, JSON CSRF & 0-retry on generic 403...");
     const tokenV1 = "1".repeat(64);
     const tokenV2 = "2".repeat(64);
 
-    for (const mode of ["http_403", "http_302", "json_csrf", "double_403"] as const) {
+    for (const mode of ["http_403", "http_302", "json_csrf", "double_403", "generic_403"] as const) {
       clearSharedTeachingSession();
       let tokenRound = 0;
       let postCount = 0;
@@ -212,6 +213,9 @@ async function runStage1Tests() {
             assert.equal(sentHdr, tokenV1);
             assert.equal(sentBodyTok, tokenV1);
             if (mode === "http_403" || mode === "double_403") {
+              return new Response("Invalid CSRF token", { status: 403 });
+            }
+            if (mode === "generic_403") {
               return new Response("Forbidden", { status: 403 });
             }
             if (mode === "http_302") {
@@ -225,7 +229,7 @@ async function runStage1Tests() {
           assert.equal(sentHdr, tokenV2);
           assert.equal(sentBodyTok, tokenV2);
           if (mode === "double_403") {
-            return new Response("Forbidden again", { status: 403 });
+            return new Response("CSRF token expired", { status: 403 });
           }
           return new Response(JSON.stringify({ success: true, retried: true }), {
             status: 200,
@@ -245,6 +249,17 @@ async function runStage1Tests() {
           /HTTP 403/
         );
         assert.equal(postCount, 2, "double_403 must stop after exactly 1 retry (2 POSTs total)");
+      } else if (mode === "generic_403") {
+        await assert.rejects(
+          () => c4.postForm(new URLSearchParams({ action: "save_scores" })),
+          /HTTP 403/
+        );
+        assert.equal(postCount, 1, "Generic plain 'Forbidden' 403 must NOT retry");
+        assert.equal(loginPostCount, 1, "Generic plain 'Forbidden' 403 must NOT wipe/re-login session");
+        assert.ok(
+          c4.getCookieHeader().includes("PHPSESSID=sess_generic_403_1"),
+          "Generic plain 'Forbidden' 403 must preserve the valid session cookie"
+        );
       } else {
         const out = await c4.postForm<{ success: boolean; retried?: boolean }>(
           new URLSearchParams({ action: "save_scores" })

@@ -1749,6 +1749,7 @@ const TRANSIENT_FIREBASE_REFRESH_ERROR_CODES = new Set([
   "QUOTA_EXCEEDED",
   "TOO_MANY_ATTEMPTS_TRY_LATER",
   "RESOURCE_EXHAUSTED",
+  "RATE_LIMIT_EXCEEDED",
   "UNAVAILABLE",
   "INTERNAL",
   "DEADLINE_EXCEEDED",
@@ -1756,8 +1757,201 @@ const TRANSIENT_FIREBASE_REFRESH_ERROR_CODES = new Set([
   "SERVICE_UNAVAILABLE",
 ]);
 
-function isFirebaseApiKeyErrorCode(code: string): boolean {
+const TRANSIENT_DIRECT_AUTH_ERROR_CODES = new Set([
+  "RESOURCE_EXHAUSTED",
+  "QUOTA_EXCEEDED",
+  "RATE_LIMIT_EXCEEDED",
+  "UNAVAILABLE",
+  "SERVICE_UNAVAILABLE",
+  "INTERNAL",
+  "INTERNAL_SERVER_ERROR",
+  "BACKEND_ERROR",
+  "DEADLINE_EXCEEDED",
+]);
+
+export function isFirebaseApiKeyErrorCode(code: string): boolean {
   return /^API_KEY_[A-Z0-9_]+$/.test(String(code || "").trim().toUpperCase());
+}
+
+function extractFirebaseApiKeyErrorCode(fbCode: string, parsed: any): string {
+  if (isFirebaseApiKeyErrorCode(fbCode)) {
+    return String(fbCode).trim().toUpperCase();
+  }
+  const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+  for (const d of details) {
+    const reason = String(d?.reason || "").trim().toUpperCase();
+    if (isFirebaseApiKeyErrorCode(reason)) return reason;
+  }
+  const rawJoined = [
+    typeof parsed?.error === "string" ? parsed.error : "",
+    parsed?.error?.message,
+    parsed?.error_description,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toUpperCase();
+  const match = rawJoined.match(/\b(API_KEY_[A-Z0-9_]+)\b/);
+  return match ? match[1] : "";
+}
+
+function isTransientDirectAuthPayload(status: number, fbCode: string, parsed: any): boolean {
+  if (!Number.isFinite(status) || status === 0 || status === 429 || status >= 500) {
+    return true;
+  }
+  const upperCode = String(fbCode || "").trim().toUpperCase();
+  if (upperCode && TRANSIENT_DIRECT_AUTH_ERROR_CODES.has(upperCode)) {
+    return true;
+  }
+  const statusStr = String(parsed?.error?.status || "").trim().toUpperCase();
+  if (statusStr && TRANSIENT_DIRECT_AUTH_ERROR_CODES.has(statusStr)) {
+    return true;
+  }
+  const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
+  for (const d of details) {
+    const reason = String(d?.reason || "").trim().toUpperCase();
+    if (reason && TRANSIENT_DIRECT_AUTH_ERROR_CODES.has(reason)) {
+      return true;
+    }
+  }
+  const gqlErrors = Array.isArray(parsed?.errors) ? parsed.errors : [];
+  for (const e of gqlErrors) {
+    const extCode = String(e?.extensions?.code || e?.code || "").trim().toUpperCase();
+    if (extCode && TRANSIENT_DIRECT_AUTH_ERROR_CODES.has(extCode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const TEACHER_COMPATIBLE_JWT_ROLE_EXACT = new Set([
+  "TEACHER",
+  "INSTRUCTOR",
+  "LECTURER",
+  "MENTOR",
+  "TA",
+  "TEACHING_ASSISTANT",
+  "ROLE_TEACHER",
+  "ROLE_INSTRUCTOR",
+  "ROLE_LECTURER",
+  "ROLE_MENTOR",
+  "ROLE_TA",
+  "ROLE_TEACHING_ASSISTANT",
+]);
+
+const TEACHER_COMPATIBLE_JWT_ROLE_TOKENS = new Set([
+  "TEACHER",
+  "INSTRUCTOR",
+  "LECTURER",
+  "MENTOR",
+  "TA",
+]);
+
+const ADMIN_COMPATIBLE_JWT_ROLE_TOKENS = new Set([
+  "ADMIN",
+  "SUPERADMIN",
+  "ADMINISTRATOR",
+  "MANAGER",
+  "STAFF",
+  "OPERATOR",
+  "OPERATION",
+  "OPERATIONS",
+  "OPS",
+  "CX",
+  "CS",
+  "CM",
+  "CENTER",
+  "CENTRE",
+  "ACADEMIC",
+  "EC",
+  "OM",
+  "LEAD",
+  "HEAD",
+  "DIRECTOR",
+  "SYSTEM",
+  "OWNER",
+  "MOD",
+  "MODERATOR",
+]);
+
+export function extractNormalizedJwtRoles(
+  jwtPayload: Record<string, unknown> | null | undefined
+): { hasClaim: boolean; roles: string[] } {
+  if (!jwtPayload || typeof jwtPayload !== "object") {
+    return { hasClaim: false, roles: [] };
+  }
+  const hasClaim = jwtPayload.roles !== undefined || jwtPayload.role !== undefined;
+  if (!hasClaim) {
+    return { hasClaim: false, roles: [] };
+  }
+
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  const pushNormalized = (raw: string) => {
+    for (const part of raw.split(/[,;|]+/)) {
+      const norm = part.trim().toUpperCase().replace(/[\s-]+/g, "_");
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      collected.push(norm);
+    }
+  };
+  const collectFromValue = (val: unknown) => {
+    if (typeof val === "string") {
+      pushNormalized(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        collectFromValue(item);
+      }
+      return;
+    }
+    if (val && typeof val === "object") {
+      const obj = val as Record<string, unknown>;
+      let matchedNamedField = false;
+      for (const field of ["code", "name", "role", "shortName", "type"]) {
+        const fv = obj[field];
+        if (typeof fv === "string" && fv.trim()) {
+          pushNormalized(fv);
+          matchedNamedField = true;
+        }
+      }
+      if (!matchedNamedField) {
+        for (const [k, v] of Object.entries(obj)) {
+          if (!v) continue;
+          pushNormalized(k);
+          if (typeof v === "string" && v.trim()) {
+            pushNormalized(v);
+          }
+        }
+      }
+    }
+  };
+
+  if (jwtPayload.roles !== undefined) {
+    collectFromValue(jwtPayload.roles);
+  }
+  if (jwtPayload.role !== undefined) {
+    collectFromValue(jwtPayload.role);
+  }
+  return { hasClaim: true, roles: collected };
+}
+
+function isTeacherCompatibleJwtRole(roleStr: string): boolean {
+  const norm = String(roleStr || "").trim().toUpperCase();
+  if (!norm) return false;
+  if (TEACHER_COMPATIBLE_JWT_ROLE_EXACT.has(norm)) return true;
+  const tokens = norm.split("_").filter(Boolean);
+  if (tokens.some((t) => TEACHER_COMPATIBLE_JWT_ROLE_TOKENS.has(t))) return true;
+  if (tokens.includes("TEACHING") && tokens.includes("ASSISTANT")) return true;
+  return false;
+}
+
+function isAdminCompatibleJwtRole(roleStr: string): boolean {
+  const norm = String(roleStr || "").trim().toUpperCase();
+  if (!norm) return false;
+  if (norm === "SUPER_ADMIN") return true;
+  const tokens = norm.split("_").filter(Boolean);
+  return tokens.some((t) => ADMIN_COMPATIBLE_JWT_ROLE_TOKENS.has(t));
 }
 
 /**
@@ -1923,15 +2117,20 @@ export function extractFirebaseErrorCode(parsed: any): string {
 }
 
 /**
- * Returns `true` for permanent / self-healable structured Google/Firebase 400/401/403 refresh failures
- * where the cached refreshToken/API key cannot succeed and should be stale-safely invalidated so
- * Direct Auth / Playwright fallback can recover.
- * Strictly returns `false` (TRANSIENT — NEVER delete cached token) for:
+ * Returns `true` ONLY for allowlisted permanent / self-healable Firebase `securetoken` errors:
+ * - Explicit dead/revoked token codes (`TOKEN_EXPIRED`, `USER_DISABLED`, `USER_NOT_FOUND`,
+ *   `INVALID_REFRESH_TOKEN`, `INVALID_GRANT`, `PROJECT_NUMBER_MISMATCH`, `INVALID_ID_TOKEN`,
+ *   `INVALID_GRANT_TYPE`, `MISSING_REFRESH_TOKEN`)
+ * - Explicit API key error codes (`API_KEY_*`, e.g. `API_KEY_INVALID`, `API_KEY_HTTP_REFERRER_BLOCKED`,
+ *   `API_KEY_SERVICE_BLOCKED`, including when wrapped under `error.status === "PERMISSION_DENIED"`).
+ * Strictly returns `false` (TRANSIENT — NEVER delete cached token, NEVER trigger Playwright fallback) for:
  * - network errors (`status === 0`), `status === 429`, `status >= 500`
  * - opaque non-JSON HTML/text proxy/WAF replies (`parsed === null`)
  * - explicit transient Firebase/RPC codes (`QUOTA_EXCEEDED`, `TOO_MANY_ATTEMPTS_TRY_LATER`,
- *   `RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`, `BACKEND_ERROR`, `SERVICE_UNAVAILABLE`)
- * - generic/unknown 403 payloads lacking a structured Google/Firebase error code.
+ *   `RESOURCE_EXHAUSTED`, `RATE_LIMIT_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`,
+ *   `BACKEND_ERROR`, `SERVICE_UNAVAILABLE`)
+ * - generic `PERMISSION_DENIED` (without specific `API_KEY_*` reason), `FORBIDDEN`, and any
+ *   unknown/unlisted 400/401/403 error code.
  */
 export function isPermanentFirebaseRefreshError(status: number, parsed: any): boolean {
   if (!Number.isFinite(status) || status === 0 || status === 429 || status >= 500) {
@@ -1973,12 +2172,15 @@ export function isPermanentFirebaseRefreshError(status: number, parsed: any): bo
     }
   }
 
-  if (code && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(code)) {
+  if (code && (PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(code) || isFirebaseApiKeyErrorCode(code))) {
     return true;
   }
   for (const d of details) {
     const reason = String(d?.reason || "").trim().toUpperCase();
-    if (reason && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(reason)) {
+    if (
+      reason &&
+      (PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(reason) || isFirebaseApiKeyErrorCode(reason))
+    ) {
       return true;
     }
   }
@@ -1987,10 +2189,7 @@ export function isPermanentFirebaseRefreshError(status: number, parsed: any): bo
       return true;
     }
   }
-
-  // Structured non-transient Google/Firebase 400/401/403 JSON error with an explicit error code
-  // (e.g. API_KEY_*, INVALID_*, MISSING_*, PROJECT_*, etc.) -> self-heal instead of looping "Lỗi tạm thời".
-  if ((status === 400 || status === 401 || status === 403) && Boolean(code)) {
+  if (/\bAPI_KEY_[A-Z0-9_]+\b/.test(rawJoined)) {
     return true;
   }
 
@@ -2074,6 +2273,9 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
     const baseWebUrl = (process.env.MINDX_BASE_WEB_URL?.trim() || "https://base.mindx.edu.vn/").trim();
     const lmsWebUrl = `${normalizeLmsBaseOrigin(config.lmsUrl)}/`;
     const candidatePages = Array.from(new Set([baseWebUrl, lmsWebUrl]));
+    let hadTransientError = false;
+    let lastTransientDetail = "";
+    let lastTransientStatus: number | undefined;
 
     for (const pageUrl of candidatePages) {
       ensureQueueNotStopped();
@@ -2089,6 +2291,16 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
         });
       } catch (err) {
         if (isQueueStoppedError(err)) throw err;
+        if (isTransientLmsNetworkError(err)) {
+          hadTransientError = true;
+          lastTransientDetail = err instanceof Error ? err.message : String(err);
+        }
+        continue;
+      }
+      if (pageResp.status === 0 || pageResp.status === 429 || pageResp.status >= 500) {
+        hadTransientError = true;
+        lastTransientStatus = pageResp.status;
+        lastTransientDetail = `HTTP ${pageResp.status}`;
         continue;
       }
       if (pageResp.status < 200 || pageResp.status >= 300) continue;
@@ -2140,6 +2352,12 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
             maxBytes: 10 * 1024 * 1024,
             useKeepAlive: true,
           });
+          if (jsResp.status === 0 || jsResp.status === 429 || jsResp.status >= 500) {
+            hadTransientError = true;
+            lastTransientStatus = jsResp.status;
+            lastTransientDetail = `HTTP ${jsResp.status}`;
+            continue;
+          }
           if (jsResp.status < 200 || jsResp.status >= 300) continue;
           const found = extractFirebaseApiKeyFromBundleText(jsResp.body.toString("utf8"));
           if (found) {
@@ -2148,9 +2366,25 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
           }
         } catch (err) {
           if (isQueueStoppedError(err)) throw err;
+          if (isTransientLmsNetworkError(err)) {
+            hadTransientError = true;
+            lastTransientDetail = err instanceof Error ? err.message : String(err);
+          }
           continue;
         }
       }
+    }
+    if (hadTransientError) {
+      const transErr: any = new Error(
+        `[Direct Auth Transient] Lỗi tạm thời khi tải Firebase Web API key từ MindX (${
+          lastTransientDetail || "transient network error"
+        }).`
+      );
+      transErr.isTransientDirectAuthError = true;
+      if (typeof lastTransientStatus === "number" && lastTransientStatus > 0) {
+        transErr.httpStatus = lastTransientStatus;
+      }
+      throw transErr;
     }
     return "";
   })();
@@ -2367,6 +2601,19 @@ export class LmsHttpClient {
     return err;
   }
 
+  private createTransientDirectAuthError(
+    message: string,
+    secrets: string[] = [],
+    httpStatus?: number
+  ): Error {
+    const err: any = new Error(redactSecrets(`[Direct Auth Transient] ${message}`, secrets));
+    err.isTransientDirectAuthError = true;
+    if (typeof httpStatus === "number" && Number.isFinite(httpStatus) && httpStatus > 0) {
+      err.httpStatus = httpStatus;
+    }
+    return err;
+  }
+
   /**
    * Unified per-role single-flight auth transition coordinator.
    * Coordinates refresh, Direct Auth, and Playwright bootstrap across `__mindxLmsAuthInFlightByRole`,
@@ -2446,7 +2693,12 @@ export class LmsHttpClient {
             return settled;
           }
         } catch (otherErr) {
-          if (isQueueStoppedError(otherErr) || isLmsAuthFailureError(otherErr)) {
+          if (
+            isQueueStoppedError(otherErr) ||
+            isLmsAuthFailureError(otherErr) ||
+            (otherErr as any)?.isTransientRefreshError === true ||
+            (otherErr as any)?.isTransientDirectAuthError === true
+          ) {
             throw otherErr;
           }
           // Prior different-kind transition failed (e.g. refresh failed before bootstrap) -> loop and take lock
@@ -2564,11 +2816,18 @@ export class LmsHttpClient {
       const errDetail = parsed?.error?.message || fbCode || `HTTP ${resp.status}`;
       const isPermanent = isPermanentFirebaseRefreshError(resp.status, parsed);
       if (isPermanent) {
-        invalidateCachedLmsTokenIfMatching(role, {
-          expectedIdToken: cached.idToken,
-          expectedRefreshToken: cached.refreshToken,
-          expectedEpoch: callerEpoch,
-        });
+        const apiKeyErrCode = extractFirebaseApiKeyErrorCode(fbCode, parsed);
+        const isApiKeyErr = Boolean(apiKeyErrCode);
+        // Only invalidate cached token on disk for explicit dead/revoked token failures;
+        // for API_KEY_* errors the refreshToken itself may still be valid, so keep the cached
+        // file intact until Direct Auth / Playwright recovery succeeds and atomically replaces it.
+        if (!isApiKeyErr) {
+          invalidateCachedLmsTokenIfMatching(role, {
+            expectedIdToken: cached.idToken,
+            expectedRefreshToken: cached.refreshToken,
+            expectedEpoch: callerEpoch,
+          });
+        }
         if (fbCode === "USER_DISABLED") {
           throw this.createDefinitiveDirectAuthError(
             `Tài khoản LMS (${role}) đang bị vô hiệu hóa trên MindX SSO (USER_DISABLED).`,
@@ -2582,12 +2841,15 @@ export class LmsHttpClient {
           )
         );
         permErr.httpStatus = resp.status;
-        permErr.firebaseErrorCode = fbCode;
+        permErr.firebaseErrorCode = apiKeyErrCode || fbCode;
         permErr.isPermanentRefreshError = true;
+        if (isApiKeyErr) {
+          permErr.isFirebaseApiKeyError = true;
+        }
         throw permErr;
       }
 
-      // Transient 429 / 5xx / unknown 403 / malformed non-permanent reply -> NEVER delete cached token!
+      // Transient 429 / 5xx / PERMISSION_DENIED / FORBIDDEN / RATE_LIMIT_EXCEEDED / unknown 4xx -> NEVER delete cached token!
       const transErr: any = new Error(
         redactSecrets(
           `Lỗi tạm thời khi gia hạn Firebase token LMS (${role}): ${errDetail}`,
@@ -2700,20 +2962,32 @@ export class LmsHttpClient {
 
   private async resolveDirectAuthFirebaseApiKey(
     role: LmsAuthRole,
-    cachedApiKeyHint?: string
+    cachedApiKeyHint?: string,
+    options?: { forceFreshApiKey?: boolean; rejectedApiKey?: string }
   ): Promise<string> {
+    const rejectedKey = String(options?.rejectedApiKey || "").trim();
+    if (options?.forceFreshApiKey) {
+      const envKey = process.env.MINDX_FIREBASE_API_KEY?.trim();
+      if (envKey && envKey !== rejectedKey) return envKey;
+      return await fetchPublicMindxFirebaseApiKey();
+    }
+
     const hintKey = String(cachedApiKeyHint || "").trim();
-    if (hintKey) return hintKey;
+    if (hintKey && hintKey !== rejectedKey) return hintKey;
 
     const ownCached = readCachedLmsToken(role);
-    if (ownCached?.firebaseApiKey) return ownCached.firebaseApiKey;
+    if (ownCached?.firebaseApiKey && ownCached.firebaseApiKey !== rejectedKey) {
+      return ownCached.firebaseApiKey;
+    }
 
     const envKey = process.env.MINDX_FIREBASE_API_KEY?.trim();
-    if (envKey) return envKey;
+    if (envKey && envKey !== rejectedKey) return envKey;
 
     const siblingRole: LmsAuthRole = role === "ADMIN" ? "TEACHER" : "ADMIN";
     const siblingCached = readCachedLmsToken(siblingRole);
-    if (siblingCached?.firebaseApiKey) return siblingCached.firebaseApiKey;
+    if (siblingCached?.firebaseApiKey && siblingCached.firebaseApiKey !== rejectedKey) {
+      return siblingCached.firebaseApiKey;
+    }
 
     return await fetchPublicMindxFirebaseApiKey();
   }
@@ -2779,10 +3053,14 @@ export class LmsHttpClient {
           activeSecrets
         );
       }
-      if (errClass === "TRANSIENT_NETWORK") {
-        throw this.createDirectAuthProtocolFallbackError(
+      if (
+        errClass === "TRANSIENT_NETWORK" ||
+        isTransientDirectAuthPayload(res.status, "", res.parsed)
+      ) {
+        throw this.createTransientDirectAuthError(
           `LMS tạm thời không phản hồi khi xác minh phiên ADMIN (HTTP ${res.status}).`,
-          activeSecrets
+          activeSecrets,
+          res.status
         );
       }
       const hasErrors = Array.isArray(res.parsed?.errors) && res.parsed.errors.length > 0;
@@ -2802,10 +3080,69 @@ export class LmsHttpClient {
           activeSecrets
         );
       }
-      return;
+
+      const totalClasses = Number(res.parsed?.data?.classes?.pagination?.total || 0);
+      if (rows.length > 0 || (Number.isFinite(totalClasses) && totalClasses > 0)) {
+        return;
+      }
+
+      // If `classes` returned 0 items & total === 0 for ADMIN, verify with lightweight admin-scoped read query
+      const missAttendVars: Record<string, unknown> = {
+        pageIndex: 0,
+        itemsPerPage: 1,
+        ...(adminCfg.adminLmsCentreIds.length > 0
+          ? { centres: adminCfg.adminLmsCentreIds }
+          : {}),
+      };
+      const missRes = await runReadOnlyVerifyQuery(
+        LMS_MISS_ATTEND_CLASSES_QUERY,
+        missAttendVars,
+        "classesMissAttendOrComment"
+      );
+      const missErrClass = classifyLmsHttpResponseError(missRes.status, missRes.parsed);
+      if (missErrClass === "TOKEN_EXPIRED_OR_INVALID" || missErrClass === "PERMISSION_FORBIDDEN") {
+        throw this.createDefinitiveDirectAuthError(
+          `[Auth Role Mismatch] Tài khoản Admin "${expectedUsername}" bị từ chối quyền quản trị (classesMissAttendOrComment, HTTP ${missRes.status}).`,
+          activeSecrets
+        );
+      }
+      if (
+        missErrClass === "TRANSIENT_NETWORK" ||
+        isTransientDirectAuthPayload(missRes.status, "", missRes.parsed)
+      ) {
+        throw this.createTransientDirectAuthError(
+          `LMS tạm thời không phản hồi khi xác minh quyền ADMIN (HTTP ${missRes.status}).`,
+          activeSecrets,
+          missRes.status
+        );
+      }
+      const missHasErrors =
+        Array.isArray(missRes.parsed?.errors) && missRes.parsed.errors.length > 0;
+      const missRows = missRes.parsed?.data?.classesMissAttendOrComment?.data;
+      if (missRes.status === 200 && !missHasErrors && Array.isArray(missRows)) {
+        return;
+      }
+      const missDetail = missHasErrors
+        ? String(missRes.parsed.errors[0]?.message || "")
+        : `HTTP ${missRes.status}`;
+      if (
+        /forbidden|unauthenticated|unauthorized|permission|quyền|denied/i.test(missDetail) ||
+        (missRes.status === 200 && !missHasErrors && !Array.isArray(missRows))
+      ) {
+        throw this.createDefinitiveDirectAuthError(
+          `[Auth Role Mismatch] Xác minh quyền quản trị ADMIN (classesMissAttendOrComment) thất bại cho "${expectedUsername}": ${missDetail}`,
+          activeSecrets
+        );
+      }
+      throw this.createDirectAuthProtocolFallbackError(
+        `Phản hồi xác minh quyền ADMIN (classesMissAttendOrComment) không đúng định dạng (${missDetail}).`,
+        activeSecrets
+      );
     }
 
-    // TEACHER read-only verification (`classes(itemsPerPage: 1)` with fallback to `teacherByUserId`)
+    // TEACHER read-only verification: accept directly ONLY when `classes.data.length > 0`;
+    // when `classes.data.length === 0` (teacher with 0 active classes) or schema differs,
+    // verify `teacherByUserId` before accepting.
     const clsRes = await runReadOnlyVerifyQuery(
       LMS_GET_CLASSES_MINIMAL_QUERY,
       { payload: { pageIndex: 0, itemsPerPage: 1 } },
@@ -2818,12 +3155,33 @@ export class LmsHttpClient {
         activeSecrets
       );
     }
+    if (
+      clsErrClass === "TRANSIENT_NETWORK" ||
+      isTransientDirectAuthPayload(clsRes.status, "", clsRes.parsed)
+    ) {
+      throw this.createTransientDirectAuthError(
+        `LMS tạm thời không phản hồi khi xác minh phiên TEACHER (HTTP ${clsRes.status}).`,
+        activeSecrets,
+        clsRes.status
+      );
+    }
     const clsHasErrors = Array.isArray(clsRes.parsed?.errors) && clsRes.parsed.errors.length > 0;
-    if (clsRes.status === 200 && !clsHasErrors && Array.isArray(clsRes.parsed?.data?.classes?.data)) {
+    const clsRows = clsRes.parsed?.data?.classes?.data;
+    if (clsRes.status === 200 && !clsHasErrors && Array.isArray(clsRows) && clsRows.length > 0) {
       return;
     }
 
-    if (userId) {
+    const clsReturnedEmptyValidList =
+      clsRes.status === 200 && !clsHasErrors && Array.isArray(clsRows) && clsRows.length === 0;
+
+    if (!userId) {
+      if (clsReturnedEmptyValidList) {
+        throw this.createDefinitiveDirectAuthError(
+          `[Auth Role Mismatch] Tài khoản Giáo viên "${expectedUsername}" không có lớp nào và thiếu userId để xác minh teacherByUserId.`,
+          activeSecrets
+        );
+      }
+    } else {
       const profRes = await runReadOnlyVerifyQuery(
         LMS_TEACHER_BY_USER_ID_QUERY,
         { user: userId },
@@ -2836,33 +3194,69 @@ export class LmsHttpClient {
           activeSecrets
         );
       }
+      if (
+        profErrClass === "TRANSIENT_NETWORK" ||
+        isTransientDirectAuthPayload(profRes.status, "", profRes.parsed)
+      ) {
+        throw this.createTransientDirectAuthError(
+          `LMS tạm thời không phản hồi khi xác minh teacherByUserId cho TEACHER (HTTP ${profRes.status}).`,
+          activeSecrets,
+          profRes.status
+        );
+      }
       const profHasErrors =
         Array.isArray(profRes.parsed?.errors) && profRes.parsed.errors.length > 0;
       const teacherObj = profRes.parsed?.data?.teacherByUserId;
-      if (profRes.status === 200 && !profHasErrors && teacherObj && typeof teacherObj === "object") {
-        const returnedIdentity = String(teacherObj.email || teacherObj.username || "")
-          .trim()
-          .toLowerCase();
-        if (
-          returnedIdentity &&
-          expectedUsername &&
-          !matchesExpectedLmsIdentity(returnedIdentity, expectedUsername)
-        ) {
-          throw this.createDefinitiveDirectAuthError(
-            `[Auth Role Mismatch] Hồ sơ teacherByUserId ("${returnedIdentity}") không khớp tài khoản Giáo viên "${expectedUsername}".`,
-            activeSecrets
-          );
+      const hasValidTeacherObj = Boolean(
+        teacherObj &&
+          typeof teacherObj === "object" &&
+          !Array.isArray(teacherObj) &&
+          String(
+            teacherObj.id || teacherObj.username || teacherObj.email || teacherObj.fullName || ""
+          ).trim()
+      );
+      if (profRes.status === 200 && !profHasErrors && hasValidTeacherObj) {
+        const returnedEmail = String(teacherObj.email || "").trim().toLowerCase();
+        const returnedUsername = String(teacherObj.username || "").trim().toLowerCase();
+        if (expectedUsername && (returnedEmail || returnedUsername)) {
+          const identityOk = expectedUsername.includes("@")
+            ? returnedEmail
+              ? matchesExpectedLmsIdentity(returnedEmail, expectedUsername)
+              : matchesExpectedLmsIdentity(returnedUsername, expectedUsername)
+            : (returnedUsername && matchesExpectedLmsIdentity(returnedUsername, expectedUsername)) ||
+              (returnedEmail && matchesExpectedLmsIdentity(returnedEmail, expectedUsername));
+          if (!identityOk) {
+            throw this.createDefinitiveDirectAuthError(
+              `[Auth Role Mismatch] Hồ sơ teacherByUserId ("${
+                returnedEmail || returnedUsername
+              }") không khớp tài khoản Giáo viên "${expectedUsername}".`,
+              activeSecrets
+            );
+          }
         }
         return;
       }
+      if (profRes.status === 200 && !profHasErrors && !hasValidTeacherObj) {
+        throw this.createDefinitiveDirectAuthError(
+          `[Auth Role Mismatch] Tài khoản "${expectedUsername}" không có hồ sơ Giáo viên (teacherByUserId rỗng) trên LMS.`,
+          activeSecrets
+        );
+      }
+      if (profHasErrors) {
+        const profDetail = String(profRes.parsed.errors[0]?.message || "");
+        if (
+          /forbidden|unauthenticated|unauthorized|permission|quyền|denied|teacher\s+not\s+found|not\s+found/i.test(
+            profDetail
+          )
+        ) {
+          throw this.createDefinitiveDirectAuthError(
+            `[Auth Role Mismatch] Xác minh hồ sơ Giáo viên (teacherByUserId) thất bại cho "${expectedUsername}": ${profDetail}`,
+            activeSecrets
+          );
+        }
+      }
     }
 
-    if (clsErrClass === "TRANSIENT_NETWORK") {
-      throw this.createDirectAuthProtocolFallbackError(
-        `LMS tạm thời không phản hồi khi xác minh phiên TEACHER (HTTP ${clsRes.status}).`,
-        activeSecrets
-      );
-    }
     const detail = clsHasErrors
       ? String(clsRes.parsed.errors[0]?.message || "")
       : `HTTP ${clsRes.status}`;
@@ -2878,7 +3272,8 @@ export class LmsHttpClient {
   private async loginViaDirectAuthApiUnlocked(
     role: LmsAuthRole,
     startEpoch: number,
-    cachedApiKeyHint?: string
+    cachedApiKeyHint?: string,
+    keyOptions?: { forceFreshApiKey?: boolean; rejectedApiKey?: string }
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
     const expectedCreds = resolveLmsCredentialsForRole(role);
@@ -2895,7 +3290,7 @@ export class LmsHttpClient {
       );
     }
 
-    let apiKey = await this.resolveDirectAuthFirebaseApiKey(role, cachedApiKeyHint);
+    let apiKey = await this.resolveDirectAuthFirebaseApiKey(role, cachedApiKeyHint, keyOptions);
     if (!apiKey) {
       throw this.createDirectAuthProtocolFallbackError(
         `Không tìm thấy Firebase Web API key cho vai trò ${role}.`,
@@ -2997,6 +3392,13 @@ export class LmsHttpClient {
       const rawMsg = String(parsed?.error?.message || `HTTP ${resp.status}`);
       const defErr = classifyDefinitiveFirebaseSignInError(fbCode, rawMsg, parsed);
       if (defErr) throw defErr;
+      if (isTransientDirectAuthPayload(resp.status, fbCode, parsed)) {
+        throw this.createTransientDirectAuthError(
+          `Firebase signInWithCustomToken tạm thời lỗi (${fbCode || `HTTP ${resp.status}`}).`,
+          activeSecrets,
+          resp.status
+        );
+      }
       const err: any = this.createDirectAuthProtocolFallbackError(
         `signInWithCustomToken thất bại (${fbCode || rawMsg}).`,
         activeSecrets
@@ -3031,6 +3433,13 @@ export class LmsHttpClient {
         useKeepAlive: false,
       });
       const parsed = parseJsonSafe(resp.body);
+      if (resp.status === 0 || resp.status === 429 || resp.status >= 500) {
+        throw this.createTransientDirectAuthError(
+          `MindX Base loginWithUsername tạm thời không phản hồi (HTTP ${resp.status}).`,
+          activeSecrets,
+          resp.status
+        );
+      }
       if (!parsed || typeof parsed !== "object") {
         throw this.createDirectAuthProtocolFallbackError(
           `MindX Base API trả về phản hồi không phải JSON (HTTP ${resp.status}).`,
@@ -3087,6 +3496,18 @@ export class LmsHttpClient {
           throw this.createDefinitiveDirectAuthError(
             `Sai tài khoản hoặc mật khẩu đăng nhập LMS cho "${username}" (INVALID_LOGIN_CREDENTIALS).`,
             activeSecrets
+          );
+        }
+        if (
+          isTransientDirectAuthPayload(resp.status, "", parsed) ||
+          /\b(?:RESOURCE_EXHAUSTED|QUOTA_EXCEEDED|RATE_LIMIT_EXCEEDED|SERVICE_UNAVAILABLE|UNAVAILABLE|INTERNAL_SERVER_ERROR|BACKEND_ERROR|DEADLINE_EXCEEDED)\b|\binternal\s+server\s+error\b|\bservice\s+unavailable\b|\btoo\s+many\s+requests\b/i.test(
+            combined
+          )
+        ) {
+          throw this.createTransientDirectAuthError(
+            `MindX Base loginWithUsername lỗi tạm thời: ${joinedMsgs || `HTTP ${resp.status}`}`,
+            activeSecrets,
+            resp.status
           );
         }
         throw this.createDirectAuthProtocolFallbackError(
@@ -3148,6 +3569,13 @@ export class LmsHttpClient {
       const rawMsg = String(parsed?.error?.message || `HTTP ${resp.status}`);
       const defErr = classifyDefinitiveFirebaseSignInError(fbCode, rawMsg, parsed);
       if (defErr) throw defErr;
+      if (isTransientDirectAuthPayload(resp.status, fbCode, parsed)) {
+        throw this.createTransientDirectAuthError(
+          `Firebase signInWithPassword tạm thời lỗi (${fbCode || `HTTP ${resp.status}`}).`,
+          activeSecrets,
+          resp.status
+        );
+      }
 
       const isEmailCredRejection =
         fbCode === "INVALID_LOGIN_CREDENTIALS" ||
@@ -3170,7 +3598,9 @@ export class LmsHttpClient {
           if (
             isQueueStoppedError(bareErr) ||
             isLmsAuthFailureError(bareErr) ||
-            (bareErr as any)?.isDefinitiveDirectAuthError === true
+            (bareErr as any)?.isDefinitiveDirectAuthError === true ||
+            (bareErr as any)?.isTransientDirectAuthError === true ||
+            isTransientLmsNetworkError(bareErr)
           ) {
             throw bareErr;
           }
@@ -3269,6 +3699,7 @@ export class LmsHttpClient {
       );
     }
 
+    const extractedJwtRoles = extractNormalizedJwtRoles(jwtPayload);
     if (role === "ADMIN") {
       const teacherCreds = resolveLmsCredentialsForRole("TEACHER");
       const adminDiffersFromTeacher =
@@ -3283,18 +3714,24 @@ export class LmsHttpClient {
           activeSecrets
         );
       }
-    } else if (jwtPayload.roles !== undefined) {
-      const rolesVal = jwtPayload.roles;
-      const hasNonEmptyRoles =
-        (Array.isArray(rolesVal) && rolesVal.length > 0) ||
-        (typeof rolesVal === "string" && rolesVal.trim().length > 0) ||
-        (Boolean(rolesVal) &&
-          typeof rolesVal === "object" &&
-          !Array.isArray(rolesVal) &&
-          Object.keys(rolesVal as Record<string, unknown>).length > 0);
-      if (!hasNonEmptyRoles) {
+      if (extractedJwtRoles.hasClaim) {
+        const hasAdminRole =
+          extractedJwtRoles.roles.length > 0 &&
+          extractedJwtRoles.roles.some((r) => isAdminCompatibleJwtRole(r));
+        if (!hasAdminRole) {
+          throw this.createDefinitiveDirectAuthError(
+            `[Auth Role Mismatch] Token Admin "${primaryIdentity}" không mang vai trò quản trị hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`,
+            activeSecrets
+          );
+        }
+      }
+    } else if (extractedJwtRoles.hasClaim) {
+      const hasTeacherRole =
+        extractedJwtRoles.roles.length > 0 &&
+        extractedJwtRoles.roles.some((r) => isTeacherCompatibleJwtRole(r));
+      if (!hasTeacherRole) {
         throw this.createDefinitiveDirectAuthError(
-          `[Auth Role Mismatch] Token Giáo viên "${primaryIdentity}" có claim roles rỗng.`,
+          `[Auth Role Mismatch] Token Giáo viên "${primaryIdentity}" không mang vai trò giáo viên hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`,
           activeSecrets
         );
       }
@@ -3554,7 +3991,11 @@ export class LmsHttpClient {
   private async reauthenticateRoleUnlocked(
     role: LmsAuthRole,
     startEpoch: number,
-    options?: { cachedApiKeyHint?: string }
+    options?: {
+      cachedApiKeyHint?: string;
+      forceFreshApiKey?: boolean;
+      rejectedApiKey?: string;
+    }
   ): Promise<CachedLmsFirebaseToken> {
     ensureQueueNotStopped();
     if (isLmsDirectAuthEnabled()) {
@@ -3562,13 +4003,21 @@ export class LmsHttpClient {
         return await this.loginViaDirectAuthApiUnlocked(
           role,
           startEpoch,
-          options?.cachedApiKeyHint
+          options?.cachedApiKeyHint,
+          options?.forceFreshApiKey || options?.rejectedApiKey
+            ? {
+                forceFreshApiKey: options?.forceFreshApiKey,
+                rejectedApiKey: options?.rejectedApiKey,
+              }
+            : undefined
         );
       } catch (directErr) {
         if (
           isQueueStoppedError(directErr) ||
           isLmsAuthFailureError(directErr) ||
-          (directErr as any)?.isDefinitiveDirectAuthError === true
+          (directErr as any)?.isDefinitiveDirectAuthError === true ||
+          (directErr as any)?.isTransientDirectAuthError === true ||
+          isTransientLmsNetworkError(directErr)
         ) {
           throw directErr;
         }
@@ -3632,6 +4081,8 @@ export class LmsHttpClient {
       async (startEpoch) => {
         let cached = readCachedLmsToken(role);
         let apiKeyHint = cached?.firebaseApiKey || "";
+        let forceFreshApiKey = false;
+        let rejectedApiKey = "";
 
         if (cached && !doesTokenMatchExpectedUsername(cached, expectedCreds.username)) {
           invalidateCachedLmsTokenIfMatching(role, {
@@ -3656,7 +4107,8 @@ export class LmsHttpClient {
               (refreshErr as any)?.isTransientRefreshError === true ||
               isTransientLmsNetworkError(refreshErr)
             ) {
-              // Transient network / 429 / 5xx / unknown 403 -> NEVER delete cached token or trigger login loop!
+              // Transient network / 429 / 5xx / PERMISSION_DENIED / FORBIDDEN / RATE_LIMIT_EXCEEDED / unknown 4xx
+              // -> NEVER delete cached token or trigger login loop!
               throw refreshErr;
             }
             if (options?.noPlaywrightBootstrap) {
@@ -3664,11 +4116,16 @@ export class LmsHttpClient {
                 `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Không gia hạn được Firebase token LMS (${role}) ở chế độ thuần API; cần đăng nhập lại trong hàng đợi.`
               );
             }
-            if (isFirebaseApiKeyErrorCode((refreshErr as any)?.firebaseErrorCode)) {
+            if (
+              isFirebaseApiKeyErrorCode((refreshErr as any)?.firebaseErrorCode) ||
+              (refreshErr as any)?.isFirebaseApiKeyError === true
+            ) {
+              rejectedApiKey = cached.firebaseApiKey;
               apiKeyHint = "";
+              forceFreshApiKey = true;
               clearPublicFirebaseApiKeyCacheForTest();
             }
-            // Permanent refresh error -> already invalidated stale-safely; proceed to Direct Auth / Playwright
+            // Permanent refresh error -> proceed to Direct Auth / Playwright (API_KEY_* kept cached file intact until replacement)
           }
         }
 
@@ -3680,6 +4137,8 @@ export class LmsHttpClient {
 
         return await this.reauthenticateRoleUnlocked(role, startEpoch, {
           cachedApiKeyHint: apiKeyHint,
+          forceFreshApiKey,
+          rejectedApiKey: rejectedApiKey || undefined,
         });
       }
     );
@@ -3919,11 +4378,17 @@ export class LmsHttpClient {
                 attachPreExecMetaIfNeeded(lastRefreshErr, attempt.status);
                 throw lastRefreshErr;
               }
-              invalidateCachedLmsTokenIfMatching(params.role, {
-                expectedIdToken: failedTokenBeforeRetry2.idToken,
-                expectedRefreshToken: failedTokenBeforeRetry2.refreshToken,
-                expectedEpoch: failedEpochBeforeRetry2,
-              });
+              const refreshFailedWithApiKeyErrNoBoot =
+                !refreshedOk &&
+                (isFirebaseApiKeyErrorCode((lastRefreshErr as any)?.firebaseErrorCode) ||
+                  (lastRefreshErr as any)?.isFirebaseApiKeyError === true);
+              if (!refreshFailedWithApiKeyErrNoBoot) {
+                invalidateCachedLmsTokenIfMatching(params.role, {
+                  expectedIdToken: failedTokenBeforeRetry2.idToken,
+                  expectedRefreshToken: failedTokenBeforeRetry2.refreshToken,
+                  expectedEpoch: failedEpochBeforeRetry2,
+                });
+              }
               const bootReqErr: any = new Error(
                 `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Phiên Firebase LMS (${params.role}) cần đăng nhập lại qua trình duyệt trong hàng đợi.`
               );
@@ -3951,22 +4416,27 @@ export class LmsHttpClient {
                   ) {
                     return diskNow;
                   }
-                  const refreshFailedWithApiKeyErr = isFirebaseApiKeyErrorCode(
-                    (lastRefreshErr as any)?.firebaseErrorCode
-                  );
+                  const refreshFailedWithApiKeyErr =
+                    !refreshedOk &&
+                    (isFirebaseApiKeyErrorCode((lastRefreshErr as any)?.firebaseErrorCode) ||
+                      (lastRefreshErr as any)?.isFirebaseApiKeyError === true);
                   if (refreshFailedWithApiKeyErr) {
                     clearPublicFirebaseApiKeyCacheForTest();
                   }
-                  const apiKeyHint = refreshFailedWithApiKeyErr
-                    ? ""
-                    : diskNow?.firebaseApiKey || failedTokenBeforeRetry2.firebaseApiKey || "";
-                  invalidateCachedLmsTokenIfMatching(params.role, {
-                    expectedIdToken: failedTokenBeforeRetry2.idToken,
-                    expectedRefreshToken: failedTokenBeforeRetry2.refreshToken,
-                    expectedEpoch: startEpoch,
-                  });
+                  const previousApiKey =
+                    diskNow?.firebaseApiKey || failedTokenBeforeRetry2.firebaseApiKey || "";
+                  const apiKeyHint = refreshFailedWithApiKeyErr ? "" : previousApiKey;
+                  if (!refreshFailedWithApiKeyErr) {
+                    invalidateCachedLmsTokenIfMatching(params.role, {
+                      expectedIdToken: failedTokenBeforeRetry2.idToken,
+                      expectedRefreshToken: failedTokenBeforeRetry2.refreshToken,
+                      expectedEpoch: startEpoch,
+                    });
+                  }
                   return await this.reauthenticateRoleUnlocked(params.role, getTokenEpoch(params.role), {
                     cachedApiKeyHint: apiKeyHint,
+                    forceFreshApiKey: refreshFailedWithApiKeyErr,
+                    rejectedApiKey: refreshFailedWithApiKeyErr ? previousApiKey || undefined : undefined,
                   });
                 }
               );
@@ -4087,6 +4557,9 @@ export class LmsHttpClient {
       }
       if ((err as any)?.isDefinitiveDirectAuthError === true) {
         wrapped.isDefinitiveDirectAuthError = true;
+      }
+      if ((err as any)?.isTransientDirectAuthError === true) {
+        wrapped.isTransientDirectAuthError = true;
       }
       throw wrapped;
     }

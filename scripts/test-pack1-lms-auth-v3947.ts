@@ -110,15 +110,18 @@ async function main() {
     destroyMindxKeepAliveAgentsForTest,
     extractFirebaseApiKeyFromBundleText,
     extractFirebaseErrorCode,
+    extractNormalizedJwtRoles,
     fetchMindxResourceBuffer,
     fetchMindxResourceJson,
     fetchPublicMindxFirebaseApiKey,
     getLmsTokenEpochForTest,
     invalidateCachedLmsToken,
     isDefinitePreExecAuthRejection,
+    isFirebaseApiKeyErrorCode,
     isLmsAuthFailureError,
     isLmsTokenBootstrapRequiredError,
     isPermanentFirebaseRefreshError,
+    isTransientLmsNetworkError,
     lmsHttpClient,
     mindxNodeHttpRequest,
     resetLmsAuthCoordinatorForTest,
@@ -566,7 +569,7 @@ async function main() {
         expiresAtMs: Date.now() - 60_000,
         refreshToken: "",
       });
-      setLmsHttpTransportForTest(async ({ url }) => {
+      setLmsHttpTransportForTest(async ({ url, body }) => {
         if (url.includes("accounts:signInWithPassword") && url.includes(badKey)) {
           return makeJsonResp(403, {
             error: {
@@ -596,6 +599,18 @@ async function main() {
           });
         }
         if (url.includes("lms-api.mindx.edu.vn")) {
+          const reqGql = JSON.parse(String(body || "{}"));
+          if (reqGql.operationName === "teacherByUserId") {
+            return makeJsonResp(200, {
+              data: {
+                teacherByUserId: {
+                  id: "T_SELF_HEAL",
+                  email: "teacher.pack1@mindx.edu.vn",
+                  username: "teacher.pack1",
+                },
+              },
+            });
+          }
           return makeJsonResp(200, {
             data: { classes: { data: [], pagination: { total: 0 } } },
           });
@@ -1148,7 +1163,7 @@ async function main() {
       if (url.includes("lms-api.mindx.edu.vn")) {
         bareFlowSteps.push("lms_verify");
         return makeJsonResp(200, {
-          data: { classes: { data: [], pagination: { total: 0 } } },
+          data: { classes: { data: [{ id: "CLS_BARE_1", name: "VT-C4K-02" }], pagination: { total: 1 } } },
         });
       }
       return makeJsonResp(404, {});
@@ -1198,7 +1213,9 @@ async function main() {
       }
       if (url.includes("lms-api.mindx.edu.vn")) {
         emailFallbackSteps.push("lms_verify");
-        return makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } });
+        return makeJsonResp(200, {
+          data: { classes: { data: [{ id: "CLS_FB_1", name: "VT-C4K-03" }], pagination: { total: 1 } } },
+        });
       }
       return makeJsonResp(404, {});
     });
@@ -1798,7 +1815,767 @@ async function main() {
 
     console.log("  ✅ [P1-E] PASS: Keep-Alive TCP reuse for reads, agent:false & zero-retry for mutations, clean agent destroy & anti-leak guard");
 
-    console.log("\n🎉 TOÀN BỘ 5/5 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-E]) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [P1-F] Audit Regression Suite — P1-02, P2-03 & P2-04
+    // =========================================================================
+    let auditBootSpy = 0;
+    setLmsBootstrapHandlerForTest(async () => {
+      auditBootSpy++;
+      throw new Error("AUDIT_UNEXPECTED_PLAYWRIGHT_FALLBACK");
+    });
+
+    // --- P1-02: Strict securetoken allowlist & API_KEY_* cached token file preservation ---
+    assert.equal(isFirebaseApiKeyErrorCode("API_KEY_INVALID"), true);
+    assert.equal(isFirebaseApiKeyErrorCode("API_KEY_SERVICE_BLOCKED"), true);
+    assert.equal(isFirebaseApiKeyErrorCode("API_KEY_HTTP_REFERRER_BLOCKED"), true);
+    assert.equal(isFirebaseApiKeyErrorCode("PERMISSION_DENIED"), false);
+
+    // Non-permanent 4xx structured errors MUST return false (never delete valid cached token)
+    const nonPermanentSecureTokenCases: Array<[string, number, any]> = [
+      [
+        "HTTP 403 PERMISSION_DENIED (status fallback)",
+        403,
+        { error: { code: 403, status: "PERMISSION_DENIED", message: "The caller does not have permission" } },
+      ],
+      [
+        "HTTP 403 PERMISSION_DENIED (message)",
+        403,
+        { error: { code: 403, message: "PERMISSION_DENIED" } },
+      ],
+      [
+        "HTTP 403 FORBIDDEN (status & message)",
+        403,
+        { error: { code: 403, status: "FORBIDDEN", message: "FORBIDDEN" } },
+      ],
+      [
+        "HTTP 403 RATE_LIMIT_EXCEEDED (message)",
+        403,
+        { error: { code: 403, message: "RATE_LIMIT_EXCEEDED" } },
+      ],
+      [
+        "HTTP 403 RATE_LIMIT_EXCEEDED (details under PERMISSION_DENIED)",
+        403,
+        {
+          error: {
+            code: 403,
+            status: "PERMISSION_DENIED",
+            message: "Rate limit exceeded",
+            details: [{ reason: "RATE_LIMIT_EXCEEDED" }],
+          },
+        },
+      ],
+      [
+        "HTTP 400 UNKNOWN_NEW_CODE",
+        400,
+        { error: { code: 400, message: "UNKNOWN_NEW_CODE" } },
+      ],
+      [
+        "HTTP 401 UNKNOWN_AUTH_PROXY_CODE",
+        401,
+        { error: { code: 401, status: "UNLISTED_PROXY_ERR", message: "Proxy denied" } },
+      ],
+      [
+        "HTTP 403 RESOURCE_EXHAUSTED",
+        403,
+        { error: { code: 403, status: "RESOURCE_EXHAUSTED", message: "Quota exhausted" } },
+      ],
+    ];
+
+    for (const [label, statusCode, payload] of nonPermanentSecureTokenCases) {
+      assert.equal(
+        isPermanentFirebaseRefreshError(statusCode, payload),
+        false,
+        `[P1-02] ${label}: isPermanentFirebaseRefreshError phải trả false`
+      );
+      resetLmsAuthCoordinatorForTest();
+      setLmsDirectAuthEnabledForTest(true);
+      writeTokenFile(teacherTokenPath, {
+        expiresAtMs: Date.now() - 60_000,
+        refreshToken: "refresh_valid_keep_me",
+      });
+      const rawBytesBefore = fs.readFileSync(teacherTokenPath);
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(statusCode, payload);
+        }
+        return makeJsonResp(500, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => err?.isTransientRefreshError === true
+      );
+      assert.equal(fs.existsSync(teacherTokenPath), true, `[P1-02] ${label}: file token phải còn trên đĩa`);
+      assert.equal(
+        Buffer.compare(fs.readFileSync(teacherTokenPath), rawBytesBefore),
+        0,
+        `[P1-02] ${label}: file token phải giữ nguyên từng byte`
+      );
+      assert.equal(auditBootSpy, 0, `[P1-02] ${label}: 0 Playwright`);
+    }
+
+    // Explicit dead token INVALID_REFRESH_TOKEN MUST delete cached token on disk
+    resetLmsAuthCoordinatorForTest();
+    setLmsDirectAuthEnabledForTest(false);
+    writeTokenFile(teacherTokenPath, {
+      expiresAtMs: Date.now() - 60_000,
+      refreshToken: "refresh_revoked_dead",
+    });
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("securetoken.googleapis.com")) {
+        return makeJsonResp(400, { error: { message: "INVALID_REFRESH_TOKEN" } });
+      }
+      return makeJsonResp(500, {});
+    });
+    await assert.rejects(
+      () => lmsHttpClient.getValidTokenRecord("TEACHER", { noPlaywrightBootstrap: true }),
+      (err: any) => isLmsTokenBootstrapRequiredError(err)
+    );
+    assert.equal(
+      fs.existsSync(teacherTokenPath),
+      false,
+      "[P1-02] INVALID_REFRESH_TOKEN là lỗi token chết -> phải xóa file token trên đĩa"
+    );
+
+    // API_KEY_SERVICE_BLOCKED / API_KEY_HTTP_REFERRER_BLOCKED under error.status=PERMISSION_DENIED:
+    // (1) isPermanentFirebaseRefreshError === true (error.status PERMISSION_DENIED does NOT block API_KEY_*)
+    // (2) When noPlaywrightBootstrap: true (getValidTokenRecord AND gql Retry 2) -> cached token file PRESERVED byte-for-byte!
+    // (3) When Direct Auth recovery fails (e.g. 503 outage) -> cached token file PRESERVED byte-for-byte & 0 Playwright!
+    // (4) When Direct Auth recovery succeeds via gql Retry 2 -> atomically replaces token file with new token + fresh key!
+    for (const apiKeyReason of ["API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED"] as const) {
+      const apiKeyBlockedBody = {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "API key blocked for securetoken.",
+          details: [{ reason: apiKeyReason }],
+        },
+      };
+      assert.equal(
+        isPermanentFirebaseRefreshError(403, apiKeyBlockedBody),
+        true,
+        `[P1-02] ${apiKeyReason} dưới status=PERMISSION_DENIED vẫn phải trả true để tự phục hồi`
+      );
+
+      // (2a) getValidTokenRecord with noPlaywrightBootstrap: true preserves disk token
+      delete process.env.MINDX_FIREBASE_API_KEY;
+      clearPublicFirebaseApiKeyCacheForTest();
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("ADMIN");
+      setLmsDirectAuthEnabledForTest(true);
+      const blockedKeyP102 = "AIzaSyBlockedApiKeyP102KeepFile000001";
+      writeTokenFile(teacherTokenPath, {
+        firebaseApiKey: blockedKeyP102,
+        expiresAtMs: Date.now() - 60_000,
+        refreshToken: "refresh_still_valid_p102",
+      });
+      const bytesBeforeNoBoot = fs.readFileSync(teacherTokenPath);
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(403, apiKeyBlockedBody);
+        }
+        return makeJsonResp(500, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER", { noPlaywrightBootstrap: true }),
+        (err: any) => isLmsTokenBootstrapRequiredError(err)
+      );
+      assert.equal(fs.existsSync(teacherTokenPath), true, `[P1-02 ${apiKeyReason}]: noPlaywrightBootstrap không được xóa file token`);
+      assert.equal(Buffer.compare(fs.readFileSync(teacherTokenPath), bytesBeforeNoBoot), 0);
+
+      // (2b) gql Retry 2 with noPlaywrightBootstrap: true preserves disk token
+      resetLmsAuthCoordinatorForTest();
+      writeTokenFile(teacherTokenPath, {
+        firebaseApiKey: blockedKeyP102,
+        expiresAtMs: Date.now() + 3600_000,
+        refreshToken: "refresh_still_valid_p102_gql",
+      });
+      const bytesBeforeGqlNoBoot = fs.readFileSync(teacherTokenPath);
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(403, apiKeyBlockedBody);
+        }
+        return makeJsonResp(401, { errors: [{ message: "Token expired", extensions: { code: "TOKEN_EXPIRED" } }] });
+      });
+      await assert.rejects(
+        () =>
+          lmsHttpClient.gql({
+            role: "TEACHER",
+            query: "query { ping }",
+            noPlaywrightBootstrap: true,
+          }),
+        (err: any) => isLmsTokenBootstrapRequiredError(err)
+      );
+      assert.equal(fs.existsSync(teacherTokenPath), true, `[P1-02 ${apiKeyReason}]: gql noPlaywrightBootstrap không được xóa file token`);
+      assert.equal(Buffer.compare(fs.readFileSync(teacherTokenPath), bytesBeforeGqlNoBoot), 0);
+
+      // (3) Direct Auth recovery fails (503 on signInWithPassword) -> preserves disk token byte-for-byte & 0 Playwright!
+      resetLmsAuthCoordinatorForTest();
+      clearPublicFirebaseApiKeyCacheForTest();
+      const freshKeyP102 = "AIzaSyFreshPublicKeyP102Recovery00002";
+      writeTokenFile(teacherTokenPath, {
+        firebaseApiKey: blockedKeyP102,
+        expiresAtMs: Date.now() + 3600_000,
+        refreshToken: "refresh_still_valid_p102_fail",
+      });
+      const bytesBeforeFailRec = fs.readFileSync(teacherTokenPath);
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(403, apiKeyBlockedBody);
+        }
+        if (url === "https://base.mindx.edu.vn/") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/html" },
+            body: Buffer.from(
+              `<html><script>const prod = { apiKey: "${freshKeyP102}", projectId: "mindx-edu-prod" };</script></html>`
+            ),
+          };
+        }
+        if (url.includes("accounts:signInWithPassword")) {
+          return makeJsonResp(503, { error: { message: "SERVICE_UNAVAILABLE" } });
+        }
+        return makeJsonResp(401, { message: "Unauthorized" });
+      });
+      await assert.rejects(
+        () => lmsHttpClient.gql({ role: "TEACHER", query: "query { ping }" }),
+        (err: any) => err?.isTransientDirectAuthError === true
+      );
+      assert.equal(fs.existsSync(teacherTokenPath), true, `[P1-02 ${apiKeyReason}]: Direct Auth lỗi tạm thời phải giữ nguyên file token`);
+      assert.equal(Buffer.compare(fs.readFileSync(teacherTokenPath), bytesBeforeFailRec), 0);
+      assert.equal(auditBootSpy, 0);
+
+      // (4) gql Retry 2 recovery succeeds with fresh key -> atomically replaces token file on disk!
+      resetLmsAuthCoordinatorForTest();
+      clearPublicFirebaseApiKeyCacheForTest();
+      const healedJwtP102 = makeUnsignedJwt({
+        email: "teacher.pack1@mindx.edu.vn",
+        username: "teacher.pack1",
+        id: "uid_teacher_p102",
+        roles: ["TEACHER"],
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      let sawBlockedKeyOnDirectSignIn = false;
+      setLmsHttpTransportForTest(async ({ url, headers, body }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(403, apiKeyBlockedBody);
+        }
+        if (url === "https://base.mindx.edu.vn/") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/html" },
+            body: Buffer.from(
+              `<html><script>const prod = { apiKey: "${freshKeyP102}", projectId: "mindx-edu-prod" };</script></html>`
+            ),
+          };
+        }
+        if (url.includes("accounts:signInWithPassword")) {
+          if (url.includes(blockedKeyP102)) {
+            sawBlockedKeyOnDirectSignIn = true;
+          }
+          return makeJsonResp(200, {
+            idToken: healedJwtP102,
+            refreshToken: "refresh_healed_p102_gql",
+            expiresIn: "3600",
+            localId: "uid_teacher_p102",
+            email: "teacher.pack1@mindx.edu.vn",
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          if (headers.authorization !== healedJwtP102) {
+            return makeJsonResp(401, { message: "Unauthorized" });
+          }
+          const reqGql = JSON.parse(String(body || "{}"));
+          if (reqGql.operationName === "LmsGetClassesMinimal") {
+            return makeJsonResp(200, {
+              data: { classes: { data: [{ id: "CLS_P102", name: "VT-C4K-P102" }], pagination: { total: 1 } } },
+            });
+          }
+          return makeJsonResp(200, { data: { ping: "healed_p102" } });
+        }
+        return makeJsonResp(404, {});
+      });
+      const gqlHealed = await lmsHttpClient.gql<any>({ role: "TEACHER", query: "query { ping }" });
+      assert.equal(gqlHealed.data?.ping, "healed_p102");
+      assert.equal(sawBlockedKeyOnDirectSignIn, false, `[P1-02 ${apiKeyReason}]: không được dùng lại key bị chặn từ file token còn nguyên trên đĩa`);
+      const replacedOnDisk = JSON.parse(fs.readFileSync(teacherTokenPath, "utf8"));
+      assert.equal(replacedOnDisk.firebaseApiKey, freshKeyP102);
+      assert.equal(replacedOnDisk.idToken, healedJwtP102);
+      assert.equal(auditBootSpy, 0);
+    }
+
+    // --- P2-03: Direct Auth hitting 429 / 503 / transient network MUST NOT trigger Playwright fallback ---
+    process.env.MINDX_FIREBASE_API_KEY = "AIzaSyEnvKeyForP203Test00000000000005";
+    setLmsDirectAuthEnabledForTest(true);
+    const p203TeacherJwt = makeUnsignedJwt({
+      email: "teacher.pack1@mindx.edu.vn",
+      username: "teacher.pack1",
+      id: "uid_p203_t1",
+      roles: ["TEACHER"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const p203AdminJwt = makeUnsignedJwt({
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1",
+      id: "uid_p203_a1",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    // (1) signInWithPassword -> 429, 503, RESOURCE_EXHAUSTED, ECONNRESET -> 0 Playwright!
+    for (const [label, handler] of [
+      ["signInWithPassword HTTP 429", async () => makeJsonResp(429, { error: { message: "TOO_MANY_REQUESTS" } })],
+      ["signInWithPassword HTTP 503", async () => makeJsonResp(503, { error: { message: "SERVICE_UNAVAILABLE" } })],
+      ["signInWithPassword HTTP 400 RESOURCE_EXHAUSTED", async () => makeJsonResp(400, { error: { message: "RESOURCE_EXHAUSTED" } })],
+      [
+        "signInWithPassword ECONNRESET",
+        async () => {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        },
+      ],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("accounts:signInWithPassword")) return await handler();
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => err?.isTransientDirectAuthError === true || isTransientLmsNetworkError(err),
+        `[P2-03] ${label}: phải ném lỗi tạm thời thay vì lùi sang Playwright`
+      );
+      assert.equal(auditBootSpy, 0, `[P2-03] ${label}: 0 Playwright`);
+    }
+
+    // (2) loginWithUsername (bare username) -> 429 JSON, 503 HTML, 200 GraphQL SERVICE_UNAVAILABLE, ECONNRESET -> 0 Playwright!
+    const savedLmsUserP203 = process.env.LMS_USERNAME;
+    process.env.LMS_USERNAME = "bare_p203_user";
+    for (const [label, handler] of [
+      ["loginWithUsername HTTP 429 JSON", async () => makeJsonResp(429, { errors: [{ message: "Rate limited" }] })],
+      [
+        "loginWithUsername HTTP 503 HTML",
+        async () => ({ status: 503, headers: { "content-type": "text/html" }, body: Buffer.from("<html>503</html>") }),
+      ],
+      [
+        "loginWithUsername GraphQL SERVICE_UNAVAILABLE",
+        async () => makeJsonResp(200, { errors: [{ message: "Upstream down", extensions: { code: "SERVICE_UNAVAILABLE" } }] }),
+      ],
+      [
+        "loginWithUsername ETIMEDOUT",
+        async () => {
+          throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
+        },
+      ],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("base-api/graphql")) return await handler();
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => err?.isTransientDirectAuthError === true || isTransientLmsNetworkError(err)
+      );
+      assert.equal(auditBootSpy, 0, `[P2-03] ${label}: 0 Playwright`);
+    }
+
+    // (3) signInWithCustomToken -> 429 & 503 -> 0 Playwright!
+    for (const statusCode of [429, 503] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("base-api/graphql")) {
+          return makeJsonResp(200, { data: { users: { loginWithUsername: { customToken: "ctok_p203" } } } });
+        }
+        if (url.includes("accounts:signInWithCustomToken")) {
+          return makeJsonResp(statusCode, { error: { message: statusCode === 429 ? "RATE_LIMIT_EXCEEDED" : "UNAVAILABLE" } });
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => err?.isTransientDirectAuthError === true && err?.httpStatus === statusCode
+      );
+      assert.equal(auditBootSpy, 0, `[P2-03] signInWithCustomToken HTTP ${statusCode}: 0 Playwright`);
+    }
+    process.env.LMS_USERNAME = savedLmsUserP203;
+
+    // (4) Live LMS verification hitting 429 / 503 (TEACHER classes, TEACHER teacherByUserId, ADMIN classes, ADMIN missAttend) -> 0 Playwright!
+    for (const [label, role, verifyHandler] of [
+      [
+        "TEACHER LmsGetClassesMinimal HTTP 503",
+        "TEACHER" as const,
+        async () => makeJsonResp(503, { message: "Service Unavailable" }),
+      ],
+      [
+        "TEACHER teacherByUserId HTTP 429",
+        "TEACHER" as const,
+        async (op: string) =>
+          op === "LmsGetClassesMinimal"
+            ? makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } })
+            : makeJsonResp(429, { message: "Too Many Requests" }),
+      ],
+      [
+        "ADMIN LmsGetClassesMinimal HTTP 503",
+        "ADMIN" as const,
+        async () => makeJsonResp(503, { message: "Service Unavailable" }),
+      ],
+      [
+        "ADMIN classesMissAttendOrComment HTTP 429",
+        "ADMIN" as const,
+        async (op: string) =>
+          op === "LmsGetClassesMinimal"
+            ? makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } })
+            : makeJsonResp(429, { message: "Rate limit" }),
+      ],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken(role);
+      setLmsHttpTransportForTest(async ({ url, body }) => {
+        if (url.includes("accounts:signInWithPassword")) {
+          return makeJsonResp(200, {
+            idToken: role === "ADMIN" ? p203AdminJwt : p203TeacherJwt,
+            refreshToken: "refresh_p203_verify",
+            expiresIn: "3600",
+            localId: role === "ADMIN" ? "uid_p203_a1" : "uid_p203_t1",
+            email: role === "ADMIN" ? "admin.pack1@mindx.edu.vn" : "teacher.pack1@mindx.edu.vn",
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          const reqGql = JSON.parse(String(body || "{}"));
+          return await verifyHandler(String(reqGql.operationName || ""));
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord(role),
+        (err: any) => err?.isTransientDirectAuthError === true
+      );
+      assert.equal(auditBootSpy, 0, `[P2-03] ${label}: 0 Playwright`);
+    }
+
+    // (5) fetchPublicMindxFirebaseApiKey hitting 503 / 429 / ECONNRESET -> transient error, 0 Playwright!
+    delete process.env.MINDX_FIREBASE_API_KEY;
+    for (const [label, handler] of [
+      ["fetchPublicKey HTTP 503", async () => ({ status: 503, headers: {}, body: Buffer.from("503") })],
+      ["fetchPublicKey HTTP 429", async () => ({ status: 429, headers: {}, body: Buffer.from("429") })],
+      [
+        "fetchPublicKey ECONNRESET",
+        async () => {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        },
+      ],
+    ] as const) {
+      clearPublicFirebaseApiKeyCacheForTest();
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      invalidateCachedLmsToken("ADMIN");
+      setLmsHttpTransportForTest(async () => await handler());
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => err?.isTransientDirectAuthError === true
+      );
+      assert.equal(auditBootSpy, 0, `[P2-03] ${label}: 0 Playwright`);
+    }
+
+    // --- P2-04: Tightened Teacher/Admin JWT role & live LMS verification ---
+    process.env.MINDX_FIREBASE_API_KEY = "AIzaSyEnvKeyForP204Test00000000000006";
+    // Unit checks on extractNormalizedJwtRoles
+    assert.deepEqual(extractNormalizedJwtRoles({}), { hasClaim: false, roles: [] });
+    assert.deepEqual(extractNormalizedJwtRoles({ roles: ["teacher", "ROLE_MENTOR"] }), {
+      hasClaim: true,
+      roles: ["TEACHER", "ROLE_MENTOR"],
+    });
+    assert.deepEqual(extractNormalizedJwtRoles({ role: "center-manager" }), {
+      hasClaim: true,
+      roles: ["CENTER_MANAGER"],
+    });
+    assert.deepEqual(extractNormalizedJwtRoles({ roles: { ADMIN: false, TEACHER: true } }), {
+      hasClaim: true,
+      roles: ["TEACHER"],
+    });
+    assert.deepEqual(extractNormalizedJwtRoles({ roles: [] }), { hasClaim: true, roles: [] });
+
+    // (1) Opposite/invalid JWT role claims rejected with [Auth Role Mismatch], 0 disk save, 0 Playwright!
+    const badRoleJwtCases: Array<[string, "TEACHER" | "ADMIN", Record<string, unknown>]> = [
+      ["TEACHER with roles:['ADMIN']", "TEACHER", { roles: ["ADMIN"] }],
+      ["TEACHER with roles:['STUDENT']", "TEACHER", { roles: ["STUDENT"] }],
+      ["TEACHER with role:'ADMIN'", "TEACHER", { role: "ADMIN" }],
+      ["TEACHER with roles:[]", "TEACHER", { roles: [] }],
+      ["ADMIN with roles:['TEACHER']", "ADMIN", { roles: ["TEACHER"] }],
+      ["ADMIN with roles:['STUDENT']", "ADMIN", { roles: ["STUDENT"] }],
+      ["ADMIN with roles:['PARENT']", "ADMIN", { roles: ["PARENT"] }],
+      ["ADMIN with role:'TEACHER'", "ADMIN", { role: "TEACHER" }],
+      ["ADMIN with roles:[]", "ADMIN", { roles: [] }],
+      ["ADMIN with roles:{ ADMIN: false, TEACHER: true }", "ADMIN", { roles: { ADMIN: false, TEACHER: true } }],
+    ];
+    for (const [label, role, roleClaims] of badRoleJwtCases) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken(role);
+      const email = role === "ADMIN" ? "admin.pack1@mindx.edu.vn" : "teacher.pack1@mindx.edu.vn";
+      const badJwt = makeUnsignedJwt({
+        email,
+        username: email.split("@")[0],
+        id: `uid_bad_${role.toLowerCase()}`,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        ...roleClaims,
+      });
+      let lmsCallsOnBadJwt = 0;
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("accounts:signInWithPassword")) {
+          return makeJsonResp(200, {
+            idToken: badJwt,
+            refreshToken: "refresh_bad_role",
+            expiresIn: "3600",
+            localId: `uid_bad_${role.toLowerCase()}`,
+            email,
+          });
+        }
+        lmsCallsOnBadJwt++;
+        return makeJsonResp(200, { data: { classes: { data: [{ id: "C1" }], pagination: { total: 1 } } } });
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord(role),
+        (err: any) => {
+          assert.ok(String(err?.message || "").includes("[Auth Role Mismatch]"), `${label}: ${err?.message}`);
+          assert.equal(isLmsAuthFailureError(err), true);
+          return true;
+        }
+      );
+      assert.equal(lmsCallsOnBadJwt, 0, `[P2-04] ${label}: phải chặn ngay ở tầng JWT trước khi gọi LMS`);
+      assert.equal(
+        fs.existsSync(role === "ADMIN" ? adminTokenPath : teacherTokenPath),
+        false,
+        `[P2-04] ${label}: 0 disk save`
+      );
+      assert.equal(auditBootSpy, 0, `[P2-04] ${label}: 0 Playwright`);
+    }
+
+    // (2) TEACHER with empty classes.data:[] -> teacherByUserId:null / 403 / mismatched email REJECTED; valid teacherByUserId ACCEPTED!
+    const emptyClassTeacherJwt = makeUnsignedJwt({
+      email: "teacher.pack1@mindx.edu.vn",
+      username: "teacher.pack1",
+      id: "uid_teacher_empty_cls",
+      roles: ["TEACHER"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    for (const [label, teacherByUserIdResp] of [
+      ["teacherByUserId null", makeJsonResp(200, { data: { teacherByUserId: null } })],
+      ["teacherByUserId empty object {}", makeJsonResp(200, { data: { teacherByUserId: {} } })],
+      ["teacherByUserId HTTP 403", makeJsonResp(403, { errors: [{ message: "Forbidden", extensions: { code: "FORBIDDEN" } }] })],
+      [
+        "teacherByUserId mismatched email",
+        makeJsonResp(200, {
+          data: {
+            teacherByUserId: { id: "T_OTHER", email: "someone.else@mindx.edu.vn", username: "someone.else" },
+          },
+        }),
+      ],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      const seenOps: string[] = [];
+      setLmsHttpTransportForTest(async ({ url, body }) => {
+        if (url.includes("accounts:signInWithPassword")) {
+          return makeJsonResp(200, {
+            idToken: emptyClassTeacherJwt,
+            refreshToken: "refresh_empty_cls_reject",
+            expiresIn: "3600",
+            localId: "uid_teacher_empty_cls",
+            email: "teacher.pack1@mindx.edu.vn",
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          const reqGql = JSON.parse(String(body || "{}"));
+          seenOps.push(String(reqGql.operationName || ""));
+          if (reqGql.operationName === "LmsGetClassesMinimal") {
+            return makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } });
+          }
+          if (reqGql.operationName === "teacherByUserId") {
+            return teacherByUserIdResp;
+          }
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => String(err?.message || "").includes("[Auth Role Mismatch]") && isLmsAuthFailureError(err)
+      );
+      assert.deepEqual(seenOps, ["LmsGetClassesMinimal", "teacherByUserId"]);
+      assert.equal(fs.existsSync(teacherTokenPath), false, `[P2-04] ${label}: 0 disk save`);
+      assert.equal(auditBootSpy, 0, `[P2-04] ${label}: 0 Playwright`);
+    }
+
+    // TEACHER with empty classes.data:[] + valid matching teacherByUserId -> ACCEPTED!
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("TEACHER");
+    const validEmptyTeacherOps: string[] = [];
+    setLmsHttpTransportForTest(async ({ url, body }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(200, {
+          idToken: emptyClassTeacherJwt,
+          refreshToken: "refresh_empty_cls_ok",
+          expiresIn: "3600",
+          localId: "uid_teacher_empty_cls",
+          email: "teacher.pack1@mindx.edu.vn",
+        });
+      }
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        const reqGql = JSON.parse(String(body || "{}"));
+        validEmptyTeacherOps.push(String(reqGql.operationName || ""));
+        if (reqGql.operationName === "LmsGetClassesMinimal") {
+          return makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } });
+        }
+        if (reqGql.operationName === "teacherByUserId") {
+          return makeJsonResp(200, {
+            data: {
+              teacherByUserId: {
+                id: "T_ZERO_CLS",
+                email: "teacher.pack1@mindx.edu.vn",
+                username: "teacher.pack1",
+                fullName: "Thầy Mới Chưa Có Lớp",
+              },
+            },
+          });
+        }
+      }
+      return makeJsonResp(404, {});
+    });
+    const zeroClassTeacherTok = await lmsHttpClient.getValidTokenRecord("TEACHER");
+    assert.equal(zeroClassTeacherTok.idToken, emptyClassTeacherJwt);
+    assert.deepEqual(validEmptyTeacherOps, ["LmsGetClassesMinimal", "teacherByUserId"]);
+    assert.equal(fs.existsSync(teacherTokenPath), true);
+    assert.equal(auditBootSpy, 0);
+
+    // (3) ADMIN with omitted `roles` + non-empty classes -> ACCEPTED in 1 query (no extra missAttend call!)
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("ADMIN");
+    const adminNonEmptyOps: string[] = [];
+    setLmsHttpTransportForTest(async ({ url, body }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(200, {
+          idToken: p203AdminJwt,
+          refreshToken: "refresh_admin_nonempty",
+          expiresIn: "3600",
+          localId: "uid_p203_a1",
+          email: "admin.pack1@mindx.edu.vn",
+        });
+      }
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        const reqGql = JSON.parse(String(body || "{}"));
+        adminNonEmptyOps.push(String(reqGql.operationName || ""));
+        return makeJsonResp(200, {
+          data: { classes: { data: [{ id: "ADM_1", name: "VT-C4K-01" }], pagination: { total: 1 } } },
+        });
+      }
+      return makeJsonResp(404, {});
+    });
+    const adminNonEmptyTok = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    assert.equal(adminNonEmptyTok.idToken, p203AdminJwt);
+    assert.deepEqual(adminNonEmptyOps, ["LmsGetClassesMinimal"]);
+    assert.equal(auditBootSpy, 0);
+
+    // (4) ADMIN with omitted `roles` + empty classes (total:0) + valid classesMissAttendOrComment -> ACCEPTED!
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("ADMIN");
+    const adminEmptyOkOps: string[] = [];
+    let missAttendVarsSeen: any = null;
+    setLmsHttpTransportForTest(async ({ url, body }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(200, {
+          idToken: p203AdminJwt,
+          refreshToken: "refresh_admin_empty_ok",
+          expiresIn: "3600",
+          localId: "uid_p203_a1",
+          email: "admin.pack1@mindx.edu.vn",
+        });
+      }
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        const reqGql = JSON.parse(String(body || "{}"));
+        adminEmptyOkOps.push(String(reqGql.operationName || ""));
+        if (reqGql.operationName === "LmsGetClassesMinimal") {
+          return makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } });
+        }
+        if (reqGql.operationName === "classesMissAttendOrComment") {
+          missAttendVarsSeen = reqGql.variables;
+          return makeJsonResp(200, { data: { classesMissAttendOrComment: { data: [] } } });
+        }
+      }
+      return makeJsonResp(404, {});
+    });
+    const adminEmptyOkTok = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    assert.equal(adminEmptyOkTok.idToken, p203AdminJwt);
+    assert.deepEqual(adminEmptyOkOps, ["LmsGetClassesMinimal", "classesMissAttendOrComment"]);
+    assert.equal(missAttendVarsSeen?.itemsPerPage, 1);
+    assert.equal(missAttendVarsSeen?.pageIndex, 0);
+    assert.deepEqual(missAttendVarsSeen?.centres, ["644346f794300678908f79bc"]);
+    assert.equal(auditBootSpy, 0);
+
+    // (5) ADMIN with omitted `roles` + empty classes (total:0) + classesMissAttendOrComment 403 -> REJECTED!
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("ADMIN");
+    setLmsHttpTransportForTest(async ({ url, body }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(200, {
+          idToken: p203AdminJwt,
+          refreshToken: "refresh_admin_empty_403",
+          expiresIn: "3600",
+          localId: "uid_p203_a1",
+          email: "admin.pack1@mindx.edu.vn",
+        });
+      }
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        const reqGql = JSON.parse(String(body || "{}"));
+        if (reqGql.operationName === "LmsGetClassesMinimal") {
+          return makeJsonResp(200, { data: { classes: { data: [], pagination: { total: 0 } } } });
+        }
+        if (reqGql.operationName === "classesMissAttendOrComment") {
+          return makeJsonResp(403, { errors: [{ message: "Forbidden", extensions: { code: "FORBIDDEN" } }] });
+        }
+      }
+      return makeJsonResp(404, {});
+    });
+    await assert.rejects(
+      () => lmsHttpClient.getValidTokenRecord("ADMIN"),
+      (err: any) => String(err?.message || "").includes("[Auth Role Mismatch]") && isLmsAuthFailureError(err)
+    );
+    assert.equal(fs.existsSync(adminTokenPath), false, "[P2-04] ADMIN trượt classesMissAttendOrComment 403 không được lưu đĩa");
+    assert.equal(auditBootSpy, 0);
+
+    // (6) ADMIN with explicit compatible admin role (`roles: ["CENTER_MANAGER"]`) -> ACCEPTED!
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("ADMIN");
+    const adminCenterMgrJwt = makeUnsignedJwt({
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1",
+      id: "uid_p204_cm",
+      roles: ["CENTER_MANAGER"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(200, {
+          idToken: adminCenterMgrJwt,
+          refreshToken: "refresh_admin_cm",
+          expiresIn: "3600",
+          localId: "uid_p204_cm",
+          email: "admin.pack1@mindx.edu.vn",
+        });
+      }
+      if (url.includes("lms-api.mindx.edu.vn")) {
+        return makeJsonResp(200, {
+          data: { classes: { data: [{ id: "ADM_CM_1", name: "VT-C4K-01" }], pagination: { total: 1 } } },
+        });
+      }
+      return makeJsonResp(404, {});
+    });
+    const adminCmTok = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    assert.equal(adminCmTok.idToken, adminCenterMgrJwt);
+    assert.equal(auditBootSpy, 0);
+
+    console.log("  ✅ [P1-F] PASS: Audit regressions P1-02 (strict securetoken allowlist + API_KEY_* preservation), P2-03 (0 Playwright on 429/5xx/network Direct Auth), & P2-04 (strict JWT & live role verification)");
+
+    console.log("\n🎉 TOÀN BỘ 6/6 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-F]) ĐỀU PASS 100%!");
   } finally {
     setLmsHttpTransportForTest(null);
     setLmsBootstrapHandlerForTest(null);

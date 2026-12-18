@@ -43,7 +43,17 @@ interface SharedSessionEntry {
   csrfPromise: Promise<string | null> | null;
   sessionVersion: number;
   csrfVersion: number;
+  requestSeq: number;
+  cookieVersion: number;
+  lastCookieWriterReqSeq: number;
+  lastCookieServerDateMs: number;
   fetchRef: typeof globalThis.fetch;
+}
+
+interface CookieCaptureContext {
+  expectedSessionVersion: number;
+  reqSeq: number;
+  cookieVerBefore: number;
 }
 
 interface CachedStudentsEntry {
@@ -550,8 +560,27 @@ export function extractTeachingCsrfTokenFromHtml(html: string): string | null {
   return null;
 }
 
-const CSRF_REJECTION_TEXT_RE =
-  /csrf|token(?:\s+[\p{L}\p{N}_-]+){0,3}\s*(?:kh[oô]ng\s*h[oợ]p\s*l[eệ]|h[eế]t\s*h[aạ]n)|(?:invalid|expired)\s+(?:[\w-]+\s+)?token/iu;
+const CSRF_REJECTION_TEXT_RE = new RegExp(
+  [
+    "(?<![\\p{L}\\p{N}])(?:invalid|expired|missing|mismatched?|bad|wrong|rejected|stale|unverified|failed|thi[eế]u|sai|l[oỗ]i|kh[oô]ng[\\s_-]+[dđ][uú]ng)(?:[\\s_-]+[\\p{L}\\p{N}]{1,20}){0,3}[\\s_-]+(?:c|x)srf(?![\\p{L}\\p{N}])",
+    "(?<![\\p{L}\\p{N}])(?:c|x)srf(?:[\\s_-]+[\\p{L}\\p{N}]{1,20}){0,3}[\\s_-]+(?:invalid|expired|missing|mismatched?|fail(?:ed|ure)?|reject(?:ed)?|denied|required|bad|wrong|error|stale|unverified|not[\\s_-]+(?:valid|found|matched|provided)|kh[oô]ng[\\s_-]+h[oợ]p[\\s_-]+l[eệ]|h[eế]t[\\s_-]+h[aạ]n|kh[oô]ng[\\s_-]+[dđ][uú]ng|kh[oô]ng[\\s_-]+kh[oớ]p|b[iị][\\s_-]+t[uừ][\\s_-]+ch[oố]i)(?![\\p{L}\\p{N}])",
+    "(?<![\\p{L}\\p{N}])(?:invalid|expired|missing|mismatched?)(?:[\\s_-]+(?:security|auth|form|request|session))?[\\s_-]+token(?![\\p{L}\\p{N}])",
+    "(?<![\\p{L}\\p{N}])token(?:[\\s_-]+[\\p{L}\\p{N}]{1,20}){0,3}[\\s_-]+(?:invalid|expired|missing|mismatched?|kh[oô]ng[\\s_-]+h[oợ]p[\\s_-]+l[eệ]|h[eế]t[\\s_-]+h[aạ]n)(?![\\p{L}\\p{N}])",
+  ].join("|"),
+  "iu"
+);
+
+function looksLikeCsrfRejectionText(rawText: string): boolean {
+  const raw = String(rawText || "").slice(0, 32_768).trim();
+  if (!raw) return false;
+  const visibleText = raw
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!visibleText) return false;
+  return CSRF_REJECTION_TEXT_RE.test(visibleText);
+}
 
 function looksLikeCsrfRejectionPayload(
   parsed: unknown,
@@ -561,15 +590,20 @@ function looksLikeCsrfRejectionPayload(
     return false;
   }
   const obj = parsed as Record<string, unknown>;
+  if (obj.success === true || obj.ok === true) {
+    return false;
+  }
+  const hasNonEmptyError =
+    typeof obj.error === "string" && obj.error.trim().length > 0;
   const isFailure =
     assumeFailureStatus ||
     obj.success === false ||
     obj.ok === false ||
     obj.status === "error" ||
-    typeof obj.error === "string";
+    hasNonEmptyError;
   if (!isFailure) return false;
   const msg = `${typeof obj.message === "string" ? obj.message : ""} ${
-    typeof obj.error === "string" ? obj.error : ""
+    hasNonEmptyError ? String(obj.error) : ""
   } ${typeof obj.code === "string" ? obj.code : ""}`.trim();
   if (!msg) return false;
   return CSRF_REJECTION_TEXT_RE.test(msg);
@@ -640,22 +674,30 @@ export function requireTeachingArrayPayload<T>(
   }
   if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
+    const hasNonEmptyError =
+      typeof obj.error === "string" && obj.error.trim().length > 0;
+    if (
+      obj.success === true &&
+      !hasNonEmptyError &&
+      obj.ok !== false &&
+      obj.status !== "error" &&
+      Array.isArray(obj.data)
+    ) {
+      return obj.data as T[];
+    }
     if (
       obj.success === false ||
       obj.ok === false ||
       obj.status === "error" ||
-      typeof obj.error === "string"
+      hasNonEmptyError
     ) {
       const errMsg =
         typeof obj.message === "string" && obj.message.trim()
           ? obj.message.trim()
-          : typeof obj.error === "string" && obj.error.trim()
-          ? obj.error.trim()
+          : hasNonEmptyError
+          ? String(obj.error).trim()
           : `Teaching từ chối truy cập dữ liệu (${endpointName}).`;
       throw new Error(`[Teaching Protocol Error] ${errMsg}`);
-    }
-    if (obj.success === true && Array.isArray(obj.data)) {
-      return obj.data as T[];
     }
   }
   throw new Error(
@@ -673,21 +715,14 @@ export function requireTeachingMutationAck(
     );
   }
   const obj = parsed as Record<string, unknown>;
+  const hasNonEmptyError =
+    typeof obj.error === "string" && obj.error.trim().length > 0;
   if (
-    obj.success === false ||
-    obj.ok === false ||
-    obj.status === "error" ||
-    typeof obj.error === "string"
+    obj.success === true &&
+    !hasNonEmptyError &&
+    obj.ok !== false &&
+    obj.status !== "error"
   ) {
-    const msg =
-      typeof obj.message === "string" && obj.message.trim()
-        ? obj.message.trim()
-        : typeof obj.error === "string" && obj.error.trim()
-        ? obj.error.trim()
-        : `Thao tác ${actionName} trên Teaching thất bại.`;
-    return { success: false, message: msg };
-  }
-  if (obj.success === true) {
     const idVal =
       obj.id !== undefined && obj.id !== null && Number.isFinite(Number(obj.id))
         ? Number(obj.id)
@@ -697,6 +732,20 @@ export function requireTeachingMutationAck(
       message: typeof obj.message === "string" ? obj.message : undefined,
       ...(idVal !== undefined ? { id: idVal } : {}),
     };
+  }
+  if (
+    obj.success === false ||
+    obj.ok === false ||
+    obj.status === "error" ||
+    hasNonEmptyError
+  ) {
+    const msg =
+      typeof obj.message === "string" && obj.message.trim()
+        ? obj.message.trim()
+        : hasNonEmptyError
+        ? String(obj.error).trim()
+        : `Thao tác ${actionName} trên Teaching thất bại.`;
+    return { success: false, message: msg };
   }
   throw new Error(
     `[Teaching Protocol Error] Phản hồi từ Teaching (${actionName}) thiếu xác nhận success=true.`
@@ -749,10 +798,23 @@ export class TeachingHttpClient {
       csrfPromise: null,
       sessionVersion: 0,
       csrfVersion: 0,
+      requestSeq: 0,
+      cookieVersion: 0,
+      lastCookieWriterReqSeq: 0,
+      lastCookieServerDateMs: 0,
       fetchRef: currentFetch,
     };
     sharedSessions.set(key, fresh);
     return fresh;
+  }
+
+  private beginRequestCookieContext(): CookieCaptureContext {
+    const entry = this.getOrInitSessionEntry();
+    return {
+      expectedSessionVersion: entry.sessionVersion,
+      reqSeq: ++entry.requestSeq,
+      cookieVerBefore: entry.cookieVersion,
+    };
   }
 
   private hasUsableInMemorySession(
@@ -829,6 +891,10 @@ export class TeachingHttpClient {
     entry.cookieHeader = formatCookieHeader(entry.cookies);
     entry.sessionVersion++;
     entry.csrfVersion++;
+    entry.requestSeq = 0;
+    entry.cookieVersion = 0;
+    entry.lastCookieWriterReqSeq = 0;
+    entry.lastCookieServerDateMs = 0;
     entry.csrfToken = null;
     entry.csrfFetched = false;
     entry.csrfPromise = null;
@@ -837,15 +903,39 @@ export class TeachingHttpClient {
 
   private captureResponseCookies(
     res: Response,
-    expectedSessionVersion: number
+    ctx: CookieCaptureContext
   ): void {
     const rawSetCookies = extractRawSetCookieHeaders(res);
     if (rawSetCookies.length === 0) return;
 
     const entry = this.getOrInitSessionEntry();
-    if (entry.sessionVersion !== expectedSessionVersion) {
+    if (entry.sessionVersion !== ctx.expectedSessionVersion) {
       // Stale response from an older session must NEVER pollute a newer rotated session
       return;
+    }
+
+    const rawDate = res.headers.get("date");
+    const parsedDateMs = rawDate ? Date.parse(rawDate) : NaN;
+    const hasResDate = Number.isFinite(parsedDateMs) && parsedDateMs > 0;
+    const hasLastDate =
+      Number.isFinite(entry.lastCookieServerDateMs) &&
+      entry.lastCookieServerDateMs > 0;
+
+    if (hasResDate && hasLastDate && parsedDateMs < entry.lastCookieServerDateMs) {
+      // Stale response with an older server Date must NEVER overwrite newer cookies
+      return;
+    }
+    const isStrictlyNewerServerDate =
+      hasResDate && hasLastDate && parsedDateMs > entry.lastCookieServerDateMs;
+    if (!isStrictlyNewerServerDate) {
+      if (
+        ctx.reqSeq < entry.lastCookieWriterReqSeq ||
+        (entry.cookieVersion !== ctx.cookieVerBefore &&
+          ctx.reqSeq <= entry.lastCookieWriterReqSeq)
+      ) {
+        // Out-of-order response from an earlier request must NEVER overwrite newer cookies
+        return;
+      }
     }
 
     const nowMs = Date.now();
@@ -862,6 +952,17 @@ export class TeachingHttpClient {
       entry.hadPersistentCookie ||
       Array.from(entry.cookies.values()).some((c) => c.expiresAtMs !== null);
     entry.cookieHeader = formatCookieHeader(entry.cookies);
+    entry.cookieVersion++;
+    entry.lastCookieWriterReqSeq = Math.max(
+      entry.lastCookieWriterReqSeq,
+      ctx.reqSeq
+    );
+    if (hasResDate) {
+      entry.lastCookieServerDateMs = Math.max(
+        entry.lastCookieServerDateMs,
+        parsedDateMs
+      );
+    }
 
     if (shouldUseDiskSessionPersistence()) {
       const { username } = this.resolveAuthCredentials();
@@ -918,6 +1019,10 @@ export class TeachingHttpClient {
     }
     entry.sessionVersion++;
     entry.csrfVersion++;
+    entry.requestSeq = 0;
+    entry.cookieVersion = 0;
+    entry.lastCookieWriterReqSeq = 0;
+    entry.lastCookieServerDateMs = 0;
     entry.cookies.clear();
     entry.cookieHeader = "";
     entry.hadPersistentCookie = false;
@@ -1113,9 +1218,9 @@ export class TeachingHttpClient {
       );
 
       if (TeachingHttpClient.isRedirectStatus(r2Result.status)) {
-        if (TeachingHttpClient.isLoginRedirectLocation(r2Result.location)) {
+        if (TeachingHttpClient.isExplicitAuthRedirectLocation(r2Result.location)) {
           throw new Error(
-            "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ chuyển hướng về login.php). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+            "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ chuyển hướng về trang đăng nhập). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
           );
         }
       } else if (r2Result.status >= 200 && r2Result.status < 300) {
@@ -1124,6 +1229,61 @@ export class TeachingHttpClient {
             "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ trả về trang đăng nhập). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
           );
         }
+        const trimmedBody = r2Result.bodyText.replace(/^\uFEFF/, "").trim();
+        let isExplicitJsonLoginSuccess = false;
+        if (trimmedBody.startsWith("{")) {
+          let parsedBody: unknown = null;
+          try {
+            parsedBody = JSON.parse(trimmedBody);
+          } catch {
+            parsedBody = null;
+          }
+          if (
+            parsedBody &&
+            typeof parsedBody === "object" &&
+            !Array.isArray(parsedBody)
+          ) {
+            const obj = parsedBody as Record<string, unknown>;
+            const hasNonEmptyError =
+              typeof obj.error === "string" && obj.error.trim().length > 0;
+            if (
+              obj.success === false ||
+              obj.ok === false ||
+              obj.status === "error" ||
+              hasNonEmptyError
+            ) {
+              const detail =
+                typeof obj.message === "string" && obj.message.trim()
+                  ? obj.message.trim()
+                  : hasNonEmptyError
+                  ? String(obj.error).trim()
+                  : "";
+              throw new Error(
+                detail
+                  ? `[Teaching Auth Error] Đăng nhập Teaching thất bại: ${detail}`
+                  : "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ từ chối đăng nhập). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+              );
+            }
+            isExplicitJsonLoginSuccess =
+              obj.success === true || obj.ok === true;
+          }
+        }
+        const checkNowMs = Date.now();
+        const hasNewLoginCookie = r2Result.setCookies.some((raw) => {
+          const parsedCookie = parseSetCookieHeader(raw, checkNowMs);
+          return Boolean(
+            parsedCookie && !parsedCookie.deleteCookie && parsedCookie.value
+          );
+        });
+        if (!hasNewLoginCookie && !isExplicitJsonLoginSuccess) {
+          throw new Error(
+            "[Teaching Auth Error] Phản hồi đăng nhập Teaching không xác nhận thành công (HTTP 200 không cấp cookie phiên mới và không có xác nhận success=true). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+          );
+        }
+      } else {
+        throw new Error(
+          `[Teaching Auth Error] Phản hồi đăng nhập Teaching không hợp lệ (HTTP ${r2Result.status}).`
+        );
       }
 
       const nowMs = Date.now();
@@ -1155,6 +1315,10 @@ export class TeachingHttpClient {
         entry.cookieHeader = combined;
         entry.sessionVersion++;
         entry.csrfVersion++;
+        entry.requestSeq = 0;
+        entry.cookieVersion = 0;
+        entry.lastCookieWriterReqSeq = 0;
+        entry.lastCookieServerDateMs = 0;
         entry.csrfToken = null;
         entry.csrfFetched = false;
         entry.csrfPromise = null;
@@ -1195,17 +1359,33 @@ export class TeachingHttpClient {
     }
   }
 
-  private static isSessionExpiredResponse(res: Response): boolean {
+  private static isExplicitAuthRedirectLocation(location: string | null): boolean {
+    const raw = String(location || "").trim();
+    if (!raw) return false;
+    if (TeachingHttpClient.isLoginRedirectLocation(raw)) {
+      return true;
+    }
+    try {
+      const parsed = new URL(raw, "https://teachingmindx.top");
+      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:\/|$)/i.test(
+        parsed.pathname
+      );
+    } catch {
+      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:[/?#]|$)/i.test(raw);
+    }
+  }
+
+  private static isSessionExpiredResponse(
+    res: Response,
+    strictWrite: boolean = false
+  ): boolean {
     if (res.status === 401) return true;
     if (TeachingHttpClient.isRedirectStatus(res.status)) {
       const loc = res.headers.get("location");
       if (!loc || !loc.trim()) {
-        return true;
+        return !strictWrite;
       }
-      if (TeachingHttpClient.isLoginRedirectLocation(loc)) {
-        return true;
-      }
-      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:[/?#]|$)/i.test(loc.trim());
+      return TeachingHttpClient.isExplicitAuthRedirectLocation(loc);
     }
     return false;
   }
@@ -1223,7 +1403,8 @@ export class TeachingHttpClient {
       { expired: true; sessionVerBefore: number } | { expired: false; data: T }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
-        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        const cookieCtx = this.beginRequestCookieContext();
+        const sessionVerBefore = cookieCtx.expectedSessionVersion;
         return await this.fetchWithStopAndTimeout<
           { expired: true; sessionVerBefore: number } | { expired: false; data: T }
         >(
@@ -1251,7 +1432,7 @@ export class TeachingHttpClient {
               if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
                 return { expired: true, sessionVerBefore };
               }
-              this.captureResponseCookies(res, sessionVerBefore);
+              this.captureResponseCookies(res, cookieCtx);
               try {
                 return { expired: false, data: JSON.parse(rawText) as T };
               } catch {
@@ -1260,7 +1441,7 @@ export class TeachingHttpClient {
                 );
               }
             }
-            this.captureResponseCookies(res, sessionVerBefore);
+            this.captureResponseCookies(res, cookieCtx);
             return { expired: false, data: (await res.json()) as T };
           }
         );
@@ -1315,7 +1496,8 @@ export class TeachingHttpClient {
       { redirected: true; sessionVerBefore: number } | { redirected: false; html: string }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
-        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        const cookieCtx = this.beginRequestCookieContext();
+        const sessionVerBefore = cookieCtx.expectedSessionVersion;
         return await this.fetchWithStopAndTimeout(
           url,
           {
@@ -1340,7 +1522,7 @@ export class TeachingHttpClient {
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
               return { redirected: true, sessionVerBefore };
             }
-            this.captureResponseCookies(res, sessionVerBefore);
+            this.captureResponseCookies(res, cookieCtx);
             return { redirected: false, html };
           }
         );
@@ -1388,7 +1570,8 @@ export class TeachingHttpClient {
       | { redirected: false; token: string | null }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
-        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        const cookieCtx = this.beginRequestCookieContext();
+        const sessionVerBefore = cookieCtx.expectedSessionVersion;
         return await this.fetchWithStopAndTimeout(
           url,
           {
@@ -1413,7 +1596,7 @@ export class TeachingHttpClient {
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
               return { redirected: true, sessionVerBefore };
             }
-            this.captureResponseCookies(res, sessionVerBefore);
+            this.captureResponseCookies(res, cookieCtx);
             return {
               redirected: false,
               token: extractTeachingCsrfTokenFromHtml(html),
@@ -1498,7 +1681,7 @@ export class TeachingHttpClient {
     const sendPostOnce = async (
       csrfToken: string | null
     ): Promise<PostAttemptResult> => {
-      const reqSessionVer = this.getOrInitSessionEntry().sessionVersion;
+      const cookieCtx = this.beginRequestCookieContext();
       const bodyParams = new URLSearchParams(formParams);
       const headers: Record<string, string> = {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1519,8 +1702,16 @@ export class TeachingHttpClient {
           redirect: "manual",
         },
         async (res) => {
-          if (TeachingHttpClient.isSessionExpiredResponse(res)) {
+          if (TeachingHttpClient.isSessionExpiredResponse(res, true)) {
             return { retryReason: "auth" };
+          }
+          if (TeachingHttpClient.isRedirectStatus(res.status)) {
+            const loc = (res.headers.get("location") || "").trim();
+            throw new Error(
+              loc
+                ? `[Teaching Protocol Error] Phản hồi chuyển hướng không xác định (HTTP ${res.status} -> ${loc}) khi ${errorContext}; dừng để tránh ghi trùng dữ liệu.`
+                : `[Teaching Protocol Error] Phản hồi chuyển hướng thiếu Location (HTTP ${res.status}) khi ${errorContext}; dừng để tránh ghi trùng dữ liệu.`
+            );
           }
           if (res.status === 403) {
             const raw403 =
@@ -1528,7 +1719,7 @@ export class TeachingHttpClient {
             if (TeachingHttpClient.looksLikeLoginHtml(raw403)) {
               return { retryReason: "auth" };
             }
-            const trimmed403 = raw403.trim();
+            const trimmed403 = raw403.replace(/^\uFEFF/, "").trim();
             if (trimmed403.startsWith("{")) {
               let parsed403: unknown = null;
               try {
@@ -1559,7 +1750,11 @@ export class TeachingHttpClient {
                 );
               }
             }
-            return { retryReason: "csrf_403" };
+            if (looksLikeCsrfRejectionText(trimmed403)) {
+              return { retryReason: "csrf_403" };
+            }
+            // Generic/WAF/Nginx HTML or plain-text HTTP 403 (e.g. "Forbidden") -> NEVER retry or wipe session cookie
+            throw new Error(`HTTP 403 khi ${errorContext}.`);
           }
           if (!res.ok) {
             throw new Error(`HTTP ${res.status} khi ${errorContext}.`);
@@ -1570,7 +1765,7 @@ export class TeachingHttpClient {
           }
           let data: T;
           try {
-            data = JSON.parse(rawText) as T;
+            data = JSON.parse(rawText.replace(/^\uFEFF/, "")) as T;
           } catch {
             throw new Error(
               `[Teaching Protocol Error] Phản hồi từ Teaching khi ${errorContext} không phải JSON hợp lệ.`
@@ -1579,7 +1774,7 @@ export class TeachingHttpClient {
           if (looksLikeCsrfRejectionPayload(data)) {
             return { retryReason: "csrf_payload", data };
           }
-          this.captureResponseCookies(res, reqSessionVer);
+          this.captureResponseCookies(res, cookieCtx);
           return { retryReason: null, data };
         }
       );
