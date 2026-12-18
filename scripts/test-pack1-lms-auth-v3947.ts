@@ -120,6 +120,7 @@ async function main() {
     isFirebaseApiKeyErrorCode,
     isLmsAuthFailureError,
     isLmsTokenBootstrapRequiredError,
+    isLmsTransientAuthError,
     isPermanentFirebaseRefreshError,
     isTransientLmsNetworkError,
     lmsHttpClient,
@@ -130,6 +131,7 @@ async function main() {
     setLmsBootstrapHandlerForTest,
     setLmsDirectAuthEnabledForTest,
     setLmsHttpTransportForTest,
+    validateJwtRoleClaimsForRole,
   } = lmsHttpMod;
 
   const teacherTokenPath = resolveLmsTokenFilePath("TEACHER");
@@ -2575,7 +2577,579 @@ async function main() {
 
     console.log("  ✅ [P1-F] PASS: Audit regressions P1-02 (strict securetoken allowlist + API_KEY_* preservation), P2-03 (0 Playwright on 429/5xx/network Direct Auth), & P2-04 (strict JWT & live role verification)");
 
-    console.log("\n🎉 TOÀN BỘ 6/6 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-F]) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [P1-G] P2-05 (`isLmsTransientAuthError` + Wrapper Propagation) & P2-08 (Unified JWT Role Check on Refresh & Disk Reload)
+    // =========================================================================
+    process.env.MINDX_FIREBASE_API_KEY = "AIzaSyEnvKeyForP205P208Test0000000007";
+    setLmsDirectAuthEnabledForTest(true);
+    let p1gBootSpy = 0;
+    setLmsBootstrapHandlerForTest(async () => {
+      p1gBootSpy++;
+      throw new Error("SHOULD_NOT_LAUNCH_PLAYWRIGHT_IN_P1G");
+    });
+
+    // --- P2-05 (1): Unit boundary checks on `isLmsTransientAuthError` ---
+    assert.equal(isLmsTransientAuthError(null), false);
+    assert.equal(isLmsTransientAuthError(undefined), false);
+    assert.equal(isLmsTransientAuthError("raw error string"), false);
+    assert.equal(isLmsTransientAuthError(new Error("QUEUE_STOPPED")), false);
+    assert.equal(
+      isLmsTransientAuthError(
+        Object.assign(new Error("QUEUE_STOPPED"), { isTransientDirectAuthError: true })
+      ),
+      false,
+      "QUEUE_STOPPED phải luôn trả false"
+    );
+    assert.equal(
+      isLmsTransientAuthError(
+        Object.assign(new Error("[Token Bootstrap Required] missing"), {
+          isTransientRefreshError: true,
+        })
+      ),
+      false,
+      "[Token Bootstrap Required] phải luôn trả false"
+    );
+    assert.equal(
+      isLmsTransientAuthError(Object.assign(new Error("429"), { isTransientDirectAuthError: true })),
+      true
+    );
+    assert.equal(
+      isLmsTransientAuthError(Object.assign(new Error("503"), { isTransientRefreshError: true })),
+      true
+    );
+    assert.equal(
+      isLmsTransientAuthError(Object.assign(new Error("LMS GraphQL HTTP 500"), { httpStatus: 500 })),
+      false
+    );
+
+    // --- P2-05 (2): Direct Auth 429 / 503 / ECONNRESET -> `isLmsTransientAuthError === true` (both direct & via gql() Retry 2 wrapper!) ---
+    for (const [label, handler] of [
+      ["Direct Auth HTTP 429", async () => makeJsonResp(429, { error: { message: "TOO_MANY_REQUESTS" } })],
+      ["Direct Auth HTTP 503", async () => makeJsonResp(503, { error: { message: "SERVICE_UNAVAILABLE" } })],
+      [
+        "Direct Auth ECONNRESET",
+        async () => {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        },
+      ],
+    ] as const) {
+      // (a) Fresh login via getValidTokenRecord
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken("TEACHER");
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("accounts:signInWithPassword")) return await handler();
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("TEACHER"),
+        (err: any) => {
+          assert.equal(
+            isLmsTransientAuthError(err),
+            true,
+            `[P2-05] ${label} (getValidTokenRecord): isLmsTransientAuthError phải là true`
+          );
+          assert.equal(isLmsAuthFailureError(err), false);
+          return true;
+        }
+      );
+
+      // (b) Via gql() Retry 2 (after 401 -> permanent refresh error -> Direct Auth -> gql() catch wrapper!)
+      resetLmsAuthCoordinatorForTest();
+      writeTokenFile(teacherTokenPath, { expiresAtMs: Date.now() + 3600_000 });
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          return makeJsonResp(401, { message: "Unauthorized" });
+        }
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(400, { error: { message: "TOKEN_EXPIRED" } });
+        }
+        if (url.includes("accounts:signInWithPassword")) {
+          return await handler();
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.gql({ role: "TEACHER", query: "query { ping }" }),
+        (err: any) => {
+          assert.equal(
+            isLmsTransientAuthError(err),
+            true,
+            `[P2-05] ${label} (gql Retry 2 wrapped): isLmsTransientAuthError phải là true`
+          );
+          assert.equal(isLmsAuthFailureError(err), false);
+          return true;
+        }
+      );
+      assert.equal(p1gBootSpy, 0, `[P2-05] ${label}: 0 Playwright`);
+    }
+
+    // --- P2-05 (3): Firebase `securetoken` 429 / 503 / ECONNRESET -> `isLmsTransientAuthError === true` (including after gql() Retry 1 wrapping!) ---
+    for (const [label, handler] of [
+      ["securetoken HTTP 429", async () => makeJsonResp(429, { error: { message: "RATE_LIMIT_EXCEEDED" } })],
+      ["securetoken HTTP 503", async () => makeJsonResp(503, { error: { message: "UNAVAILABLE" } })],
+      [
+        "securetoken ECONNRESET",
+        async () => {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        },
+      ],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      writeTokenFile(teacherTokenPath, { expiresAtMs: Date.now() + 3600_000 });
+      const bytesBefore = fs.readFileSync(teacherTokenPath);
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          return makeJsonResp(401, { message: "Unauthorized" });
+        }
+        if (url.includes("securetoken.googleapis.com")) {
+          return await handler();
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.gql({ role: "TEACHER", query: "query { ping }" }),
+        (err: any) => {
+          assert.equal(
+            isLmsTransientAuthError(err),
+            true,
+            `[P2-05] ${label} (gql Retry 1 wrapped): isLmsTransientAuthError phải là true`
+          );
+          assert.equal(isLmsAuthFailureError(err), false);
+          return true;
+        }
+      );
+      assert.equal(
+        Buffer.compare(fs.readFileSync(teacherTokenPath), bytesBefore),
+        0,
+        `[P2-05] ${label}: file token trên đĩa phải giữ nguyên`
+      );
+      assert.equal(p1gBootSpy, 0, `[P2-05] ${label}: 0 Playwright`);
+    }
+
+    // --- P2-05 (4): Negative controls — Normal GraphQL query 500 / 400 / 403 / ECONNRESET AFTER auth succeeded MUST return `isLmsTransientAuthError === false` ---
+    resetLmsAuthCoordinatorForTest();
+    writeTokenFile(teacherTokenPath, { expiresAtMs: Date.now() + 3600_000 });
+    for (const [label, handler] of [
+      ["GraphQL query HTTP 500", async () => makeJsonResp(500, { message: "Internal Server Error" })],
+      ["GraphQL query HTTP 503", async () => makeJsonResp(503, { message: "Service Unavailable" })],
+      [
+        "GraphQL query HTTP 400 non-GraphQL error",
+        async () => makeJsonResp(400, { message: "Bad Request" }),
+      ],
+      [
+        "GraphQL query HTTP 403 permission",
+        async () => makeJsonResp(403, { errors: [{ message: "Forbidden", extensions: { code: "FORBIDDEN" } }] }),
+      ],
+      [
+        "GraphQL query ECONNRESET",
+        async () => {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        },
+      ],
+    ] as const) {
+      setLmsHttpTransportForTest(async () => await handler());
+      await assert.rejects(
+        () => lmsHttpClient.gql({ role: "TEACHER", query: "query { classesById(id: \"1\") { id } }" }),
+        (err: any) => {
+          assert.equal(
+            isLmsTransientAuthError(err),
+            false,
+            `[P2-05] ${label}: lỗi data-query sau khi auth thành công KHÔNG được gắn isLmsTransientAuthError`
+          );
+          return true;
+        }
+      );
+    }
+
+    // --- P2-05 (5): Wrapper methods NEVER swallow `isLmsTransientAuthError` or `isLmsAuthFailureError` ---
+    resetLmsAuthCoordinatorForTest();
+    invalidateCachedLmsToken("TEACHER");
+    invalidateCachedLmsToken("ADMIN");
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("accounts:signInWithPassword")) {
+        return makeJsonResp(429, { error: { message: "TOO_MANY_REQUESTS" } });
+      }
+      return makeJsonResp(404, {});
+    });
+    const wrapperTransientCalls: Array<[string, () => Promise<unknown>]> = [
+      ["listClasses", () => lmsHttpClient.listClasses("TEACHER", { pageIndex: 0, itemsPerPage: 1 })],
+      ["findClassByCode", () => lmsHttpClient.findClassByCode("TEACHER", "VT-C4K-01")],
+      ["getClassById", () => lmsHttpClient.getClassById("TEACHER", "644346f794300678908f7901")],
+      [
+        "findStudentSubmissionByClass",
+        () => lmsHttpClient.findStudentSubmissionByClass("TEACHER", "644346f794300678908f7901"),
+      ],
+      [
+        "findClassesMissAttendOrComment",
+        () => lmsHttpClient.findClassesMissAttendOrComment("ADMIN", { pageIndex: 0, itemsPerPage: 1 }),
+      ],
+      ["getTeacherByUserId", () => lmsHttpClient.getTeacherByUserId("TEACHER", "uid_teacher_p1")],
+      [
+        "findAllStudentWorks",
+        () => lmsHttpClient.findAllStudentWorks("ADMIN", "644346f794300678908f7901"),
+      ],
+      [
+        "findStudentLettersByClass",
+        () => lmsHttpClient.findStudentLettersByClass("TEACHER", "644346f794300678908f7901"),
+      ],
+      [
+        "getTeacherProfileByCurrentToken",
+        () => lmsHttpClient.getTeacherProfileByCurrentToken("TEACHER"),
+      ],
+      [
+        "fetchMyTeacherScheduleSlotMap",
+        () => lmsHttpClient.fetchMyTeacherScheduleSlotMap({ role: "TEACHER" }),
+      ],
+    ];
+    for (const [name, fn] of wrapperTransientCalls) {
+      await assert.rejects(
+        fn,
+        (err: any) => isLmsTransientAuthError(err),
+        `[P2-05] Wrapper ${name} KHÔNG được nuốt isLmsTransientAuthError`
+      );
+    }
+    assert.equal(p1gBootSpy, 0);
+
+    // --- P2-08 (1): Unit checks on `validateJwtRoleClaimsForRole` ---
+    assert.equal(
+      validateJwtRoleClaimsForRole("ADMIN", { email: "admin.pack1@mindx.edu.vn" }, "admin.pack1@mindx.edu.vn").ok,
+      true,
+      "[P2-08] ADMIN bỏ qua roles/role vẫn hợp lệ"
+    );
+    assert.equal(
+      validateJwtRoleClaimsForRole(
+        "TEACHER",
+        { email: "teacher.pack1@mindx.edu.vn", roles: ["ADMIN"] },
+        "teacher.pack1@mindx.edu.vn"
+      ).ok,
+      false
+    );
+    assert.equal(
+      validateJwtRoleClaimsForRole(
+        "ADMIN",
+        { email: "admin.pack1@mindx.edu.vn", roles: ["TEACHER"] },
+        "admin.pack1@mindx.edu.vn"
+      ).ok,
+      false
+    );
+    assert.equal(
+      validateJwtRoleClaimsForRole(
+        "ADMIN",
+        { email: "teacher.pack1@mindx.edu.vn" },
+        "teacher.pack1@mindx.edu.vn"
+      ).ok,
+      false,
+      "[P2-08] ADMIN có danh tính trùng tài khoản TEACHER phải bị chặn"
+    );
+
+    // --- P2-08 (2): Firebase Refresh role validation (TEACHER & ADMIN) ---
+    const badRefreshCases: Array<[string, "TEACHER" | "ADMIN", Record<string, unknown>]> = [
+      ["TEACHER refresh -> roles:['ADMIN']", "TEACHER", { roles: ["ADMIN"] }],
+      ["TEACHER refresh -> roles:['STUDENT']", "TEACHER", { roles: ["STUDENT"] }],
+      ["TEACHER refresh -> roles:[]", "TEACHER", { roles: [] }],
+      ["ADMIN refresh -> roles:['TEACHER']", "ADMIN", { roles: ["TEACHER"] }],
+      ["ADMIN refresh -> roles:['STUDENT']", "ADMIN", { roles: ["STUDENT"] }],
+      ["ADMIN refresh -> roles:[]", "ADMIN", { roles: [] }],
+    ];
+    for (const [label, role, badClaims] of badRefreshCases) {
+      resetLmsAuthCoordinatorForTest();
+      const targetPath = role === "ADMIN" ? adminTokenPath : teacherTokenPath;
+      const expectedEmail = role === "ADMIN" ? "admin.pack1@mindx.edu.vn" : "teacher.pack1@mindx.edu.vn";
+      // Seed expired but previously valid-role token on disk so getValidTokenRecord attempts securetoken refresh
+      writeTokenFile(targetPath, {
+        role,
+        email: expectedEmail,
+        username: expectedEmail,
+        expiresAtMs: Date.now() - 60_000,
+      });
+      const badRefreshedJwt = makeUnsignedJwt({
+        email: expectedEmail,
+        user_id: `uid_bad_ref_${role.toLowerCase()}`,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        ...badClaims,
+      });
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(200, {
+            id_token: badRefreshedJwt,
+            refresh_token: "refresh_bad_role_v2",
+            expires_in: "3600",
+            user_id: `uid_bad_ref_${role.toLowerCase()}`,
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord(role),
+        (err: any) => {
+          assert.ok(String(err?.message || "").includes("[Auth Role Mismatch]"), `${label}: ${err?.message}`);
+          assert.equal(isLmsAuthFailureError(err), true);
+          assert.equal(isLmsTransientAuthError(err), false);
+          return true;
+        }
+      );
+      assert.equal(
+        fs.existsSync(targetPath),
+        false,
+        `[P2-08] ${label}: 0 disk overwrite và phải xóa cached token bị nhiễm vai trò`
+      );
+      assert.equal(p1gBootSpy, 0, `[P2-08] ${label}: 0 Playwright`);
+    }
+
+    // Positive control: ADMIN refresh receiving JWT with omitted `roles`/`role` -> ACCEPTED!
+    resetLmsAuthCoordinatorForTest();
+    writeTokenFile(adminTokenPath, {
+      role: "ADMIN",
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1@mindx.edu.vn",
+      expiresAtMs: Date.now() - 60_000,
+    });
+    const refreshedAdminOmittedRolesJwt = makeUnsignedJwt({
+      email: "admin.pack1@mindx.edu.vn",
+      user_id: "uid_admin_p208_ok",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("securetoken.googleapis.com")) {
+        return makeJsonResp(200, {
+          id_token: refreshedAdminOmittedRolesJwt,
+          refresh_token: "refresh_admin_p208_ok",
+          expires_in: "3600",
+          user_id: "uid_admin_p208_ok",
+        });
+      }
+      return makeJsonResp(404, {});
+    });
+    const refreshedAdminTok = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    assert.equal(refreshedAdminTok.idToken, refreshedAdminOmittedRolesJwt);
+    assert.equal(JSON.parse(fs.readFileSync(adminTokenPath, "utf8")).idToken, refreshedAdminOmittedRolesJwt);
+    assert.equal(p1gBootSpy, 0);
+
+    // [P2-08 R2] Refreshed JWT omitting `email` & `roles` but carrying mismatched `username` / `preferred_username`
+    // MUST take priority over `cached.email` and be rejected with [Auth Role Mismatch] (0 disk save, 0 Playwright)!
+    for (const [label, jwtClaims] of [
+      [
+        "ADMIN refresh omitted email + username:'teacher.pack1'",
+        { username: "teacher.pack1", user_id: "uid_teacher_spoof_r2" },
+      ],
+      [
+        "ADMIN refresh omitted email + preferred_username:'teacher.pack1'",
+        { preferred_username: "teacher.pack1", user_id: "uid_teacher_spoof_pref_r2" },
+      ],
+    ] as Array<[string, Record<string, unknown>]>) {
+      resetLmsAuthCoordinatorForTest();
+      writeTokenFile(adminTokenPath, {
+        role: "ADMIN",
+        email: "admin.pack1@mindx.edu.vn",
+        username: "admin.pack1@mindx.edu.vn",
+        expiresAtMs: Date.now() - 60_000,
+      });
+      const spoofedUsernameJwt = makeUnsignedJwt({
+        ...jwtClaims,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          return makeJsonResp(200, {
+            id_token: spoofedUsernameJwt,
+            refresh_token: "refresh_spoofed_username_r2",
+            expires_in: "3600",
+            user_id: String(jwtClaims.user_id || "uid_spoof"),
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord("ADMIN"),
+        (err: any) => {
+          assert.ok(String(err?.message || "").includes("[Auth Role Mismatch]"), `${label}: ${err?.message}`);
+          assert.equal(isLmsAuthFailureError(err), true);
+          assert.equal(isLmsTransientAuthError(err), false);
+          return true;
+        }
+      );
+      assert.equal(
+        fs.existsSync(adminTokenPath),
+        false,
+        `[P2-08 R2] ${label}: phải xóa cached token và không ghi đè token sai danh tính`
+      );
+      assert.equal(p1gBootSpy, 0, `[P2-08 R2] ${label}: 0 Playwright`);
+    }
+
+    // Positive control [P2-08 R2]: Refreshed ADMIN JWT omitting `email` & `roles` with matching `username: "admin.pack1"` -> ACCEPTED!
+    resetLmsAuthCoordinatorForTest();
+    writeTokenFile(adminTokenPath, {
+      role: "ADMIN",
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1@mindx.edu.vn",
+      expiresAtMs: Date.now() - 60_000,
+    });
+    const refreshedAdminByUsernameJwt = makeUnsignedJwt({
+      username: "admin.pack1",
+      user_id: "uid_admin_by_username_r2",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("securetoken.googleapis.com")) {
+        return makeJsonResp(200, {
+          id_token: refreshedAdminByUsernameJwt,
+          refresh_token: "refresh_admin_by_username_r2",
+          expires_in: "3600",
+          user_id: "uid_admin_by_username_r2",
+        });
+      }
+      return makeJsonResp(404, {});
+    });
+    const refreshedAdminByUserTok = await lmsHttpClient.getValidTokenRecord("ADMIN");
+    assert.equal(refreshedAdminByUserTok.idToken, refreshedAdminByUsernameJwt);
+    assert.equal(p1gBootSpy, 0);
+
+    // --- P2-08 (3): Disk Token Reload role validation (legacy mismatched files rejected; valid Admin omitted-roles & refresh-only records preserved) ---
+    const validReauthTeacherJwt = makeUnsignedJwt({
+      email: "teacher.pack1@mindx.edu.vn",
+      username: "teacher.pack1",
+      id: "uid_teacher_reauth_p208",
+      roles: ["TEACHER"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const validReauthAdminJwt = makeUnsignedJwt({
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1",
+      id: "uid_admin_reauth_p208",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    const legacyBadDiskCases: Array<[string, "TEACHER" | "ADMIN", Record<string, unknown>]> = [
+      ["Legacy TEACHER disk file with roles:['ADMIN']", "TEACHER", { roles: ["ADMIN"] }],
+      ["Legacy TEACHER disk file with roles:['STUDENT']", "TEACHER", { roles: ["STUDENT"] }],
+      ["Legacy TEACHER disk file with roles:[]", "TEACHER", { roles: [] }],
+      ["Legacy ADMIN disk file with roles:['TEACHER']", "ADMIN", { roles: ["TEACHER"] }],
+      ["Legacy ADMIN disk file with roles:['STUDENT']", "ADMIN", { roles: ["STUDENT"] }],
+      ["Legacy ADMIN disk file with roles:[]", "ADMIN", { roles: [] }],
+    ];
+    for (const [label, role, legacyBadClaims] of legacyBadDiskCases) {
+      resetLmsAuthCoordinatorForTest();
+      const targetPath = role === "ADMIN" ? adminTokenPath : teacherTokenPath;
+      const expectedEmail = role === "ADMIN" ? "admin.pack1@mindx.edu.vn" : "teacher.pack1@mindx.edu.vn";
+      const legacyBadJwt = makeUnsignedJwt({
+        email: expectedEmail,
+        user_id: `uid_legacy_bad_${role.toLowerCase()}`,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        ...legacyBadClaims,
+      });
+      writeTokenFile(targetPath, {
+        role,
+        email: expectedEmail,
+        username: expectedEmail,
+        idToken: legacyBadJwt,
+        expiresAtMs: Date.now() + 3600_000,
+      });
+
+      assert.equal(
+        lmsHttpClient.hasCachedOrRefreshableToken(role),
+        false,
+        `[P2-08] ${label}: hasCachedOrRefreshableToken phải trả false`
+      );
+      await assert.rejects(
+        () => lmsHttpClient.getValidTokenRecord(role, { noPlaywrightBootstrap: true }),
+        (err: any) => isLmsTokenBootstrapRequiredError(err),
+        `[P2-08] ${label}: getValidTokenRecord(noPlaywrightBootstrap) phải ném [Token Bootstrap Required]`
+      );
+
+      let refreshCallsOnLegacyBad = 0;
+      let directSignInCallsOnLegacyBad = 0;
+      const expectedFreshJwt = role === "ADMIN" ? validReauthAdminJwt : validReauthTeacherJwt;
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          refreshCallsOnLegacyBad++;
+          return makeJsonResp(500, {});
+        }
+        if (url.includes("accounts:signInWithPassword")) {
+          directSignInCallsOnLegacyBad++;
+          return makeJsonResp(200, {
+            idToken: expectedFreshJwt,
+            refreshToken: `refresh_reauth_p208_${role.toLowerCase()}`,
+            expiresIn: "3600",
+            localId: role === "ADMIN" ? "uid_admin_reauth_p208" : "uid_teacher_reauth_p208",
+            email: expectedEmail,
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          return makeJsonResp(200, {
+            data: { classes: { data: [{ id: "CLS_P208", name: "VT-C4K-P208" }], pagination: { total: 1 } } },
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+
+      const freshTok = await lmsHttpClient.getValidTokenRecord(role);
+      assert.equal(
+        freshTok.idToken,
+        expectedFreshJwt,
+        `[P2-08] ${label}: getValidTokenRecord không được trả token lệch vai trò cũ, phải đăng nhập lại`
+      );
+      assert.equal(refreshCallsOnLegacyBad, 0, `[P2-08] ${label}: không được refresh token lệch vai trò cũ`);
+      assert.equal(directSignInCallsOnLegacyBad, 1, `[P2-08] ${label}: phải buộc re-auth Direct Auth`);
+      assert.equal(JSON.parse(fs.readFileSync(targetPath, "utf8")).idToken, expectedFreshJwt);
+      assert.equal(p1gBootSpy, 0);
+    }
+
+    // Positive control A: Legacy ADMIN disk file omitting `roles`/`role` STILL loads cleanly with 0 network!
+    resetLmsAuthCoordinatorForTest();
+    writeTokenFile(adminTokenPath, {
+      role: "ADMIN",
+      email: "admin.pack1@mindx.edu.vn",
+      username: "admin.pack1@mindx.edu.vn",
+      idToken: validReauthAdminJwt,
+      expiresAtMs: Date.now() + 3600_000,
+    });
+    let netCallsOnValidAdminDisk = 0;
+    setLmsHttpTransportForTest(async () => {
+      netCallsOnValidAdminDisk++;
+      return makeJsonResp(500, {});
+    });
+    assert.equal(lmsHttpClient.hasCachedOrRefreshableToken("ADMIN"), true);
+    const loadedAdminDisk = await lmsHttpClient.getValidTokenRecord("ADMIN", {
+      noPlaywrightBootstrap: true,
+    });
+    assert.equal(loadedAdminDisk.idToken, validReauthAdminJwt);
+    assert.equal(netCallsOnValidAdminDisk, 0);
+
+    // Positive control B: Valid refresh-only disk record (`idToken: ""`) STILL loads and refreshes cleanly!
+    resetLmsAuthCoordinatorForTest();
+    writeTokenFile(teacherTokenPath, {
+      role: "TEACHER",
+      email: "teacher.pack1@mindx.edu.vn",
+      username: "teacher.pack1@mindx.edu.vn",
+      idToken: "",
+      refreshToken: "refresh_only_disk_rec_v1",
+      expiresAtMs: 0,
+    });
+    assert.equal(
+      lmsHttpClient.hasCachedOrRefreshableToken("TEACHER"),
+      true,
+      "[P2-08] Bản ghi refresh-only (idToken rỗng) vẫn phải được nhận diện hợp lệ"
+    );
+    setLmsHttpTransportForTest(async ({ url }) => {
+      if (url.includes("securetoken.googleapis.com")) {
+        return makeJsonResp(200, {
+          id_token: validReauthTeacherJwt,
+          refresh_token: "refresh_only_disk_rec_v2",
+          expires_in: "3600",
+          user_id: "uid_teacher_reauth_p208",
+        });
+      }
+      return makeJsonResp(404, {});
+    });
+    const refreshedFromEmptyIdDisk = await lmsHttpClient.getValidTokenRecord("TEACHER", {
+      noPlaywrightBootstrap: true,
+    });
+    assert.equal(refreshedFromEmptyIdDisk.idToken, validReauthTeacherJwt);
+    assert.equal(p1gBootSpy, 0);
+
+    console.log("  ✅ [P1-G] PASS: P2-05 (`isLmsTransientAuthError` + wrapper propagation) & P2-08 (unified JWT role check on Direct Auth, Refresh & Disk Reload)");
+
+    console.log("\n🎉 TOÀN BỘ 7/7 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-G]) ĐỀU PASS 100%!");
   } finally {
     setLmsHttpTransportForTest(null);
     setLmsBootstrapHandlerForTest(null);

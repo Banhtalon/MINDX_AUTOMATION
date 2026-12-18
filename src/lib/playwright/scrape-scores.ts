@@ -28,6 +28,7 @@ import {
   isLmsApiReadEnabled as _isLmsApiReadEnabledSc,
   isLmsAuthFailureError as _isLmsAuthFailureErrorSc,
   isLmsTokenBootstrapRequiredError as _isLmsTokenBootstrapRequiredErrorSc,
+  isLmsTransientAuthError as _isLmsTransientAuthErrorSc,
   isQueueStoppedError as _isQueueStoppedErrorSc,
   lmsHttpClient as _lmsHttpClientSc,
 } from "../lms/lms-http-client";
@@ -144,11 +145,28 @@ export interface ClassScoreMatrixResult {
   reportCardSnapshot?: ClassReportCardLmsSnapshot;
   scrapedAt: string;
   error?: string;
+  isTransientAuthError?: boolean;
 }
 
 export type FastPureApiScrapeResult =
-  | { handled: true; result: ClassScoreMatrixResult; authError?: undefined }
-  | { handled: true; authError: string; result?: ClassScoreMatrixResult }
+  | {
+      handled: true;
+      result: ClassScoreMatrixResult;
+      authError?: undefined;
+      transientAuthError?: undefined;
+    }
+  | {
+      handled: true;
+      authError: string;
+      transientAuthError?: undefined;
+      result?: ClassScoreMatrixResult;
+    }
+  | {
+      handled: true;
+      transientAuthError: string;
+      authError?: undefined;
+      result?: ClassScoreMatrixResult;
+    }
   | { handled: false; reason?: string };
 
 export interface ExtractReportCardSnapshotParams {
@@ -320,6 +338,16 @@ const safeIsLmsAuthFailureSc =
           e instanceof Error ? e.message : String(e ?? "")
         );
       };
+const safeIsLmsTransientAuthErrorSc =
+  typeof _isLmsTransientAuthErrorSc === "function"
+    ? _isLmsTransientAuthErrorSc
+    : (e: unknown) =>
+        Boolean(
+          e &&
+            typeof e === "object" &&
+            ((e as any).isTransientDirectAuthError === true ||
+              (e as any).isTransientRefreshError === true)
+        );
 const safeEnsureQueueNotStoppedSc =
   typeof _ensureQueueNotStoppedSc === "function" ? _ensureQueueNotStoppedSc : () => {};
 const safeRedactSecretsSc =
@@ -521,7 +549,9 @@ export class ScoreScraper {
       for (const o of outcomes) {
         if (
           o.status === "rejected" &&
-          (safeIsLmsAuthFailureSc(o.reason) || safeIsLmsTokenBootstrapRequiredSc(o.reason))
+          (safeIsLmsAuthFailureSc(o.reason) ||
+            safeIsLmsTransientAuthErrorSc(o.reason) ||
+            safeIsLmsTokenBootstrapRequiredSc(o.reason))
         ) {
           throw o.reason;
         }
@@ -695,6 +725,13 @@ export class ScoreScraper {
     if (res.error && safeIsQueueStoppedSc(res.error)) {
       throw new Error(res.error);
     }
+    if (res.isTransientAuthError || (res.error && safeIsLmsTransientAuthErrorSc(res.error))) {
+      return {
+        handled: true,
+        transientAuthError: res.error || "Lỗi kết nối xác thực LMS tạm thời (429/5xx/mạng).",
+        result: res,
+      };
+    }
     if (res.error && safeIsLmsAuthFailureSc(res.error)) {
       return { handled: true, authError: res.error, result: res };
     }
@@ -754,7 +791,11 @@ export class ScoreScraper {
           sourceLabel = "API thuần";
           usedApiFastPath = true;
         } catch (apiErr: any) {
-          if (safeIsQueueStoppedSc(apiErr) || safeIsLmsAuthFailureSc(apiErr)) {
+          if (
+            safeIsQueueStoppedSc(apiErr) ||
+            safeIsLmsAuthFailureSc(apiErr) ||
+            safeIsLmsTransientAuthErrorSc(apiErr)
+          ) {
             throw apiErr;
           }
           lastApiErrMsg = safeRedactSecretsSc(apiErr);
@@ -1210,6 +1251,7 @@ export class ScoreScraper {
       });
     } catch (err: any) {
       const errMsg = safeRedactSecretsSc(err instanceof Error ? err.message : String(err));
+      const isTransientAuth = safeIsLmsTransientAuthErrorSc(err);
       jobLogRepo.add({
         jobId,
         jobType: "SCRAPE_SCORES",
@@ -1234,6 +1276,7 @@ export class ScoreScraper {
         },
         scrapedAt: new Date().toISOString(),
         error: errMsg,
+        ...(isTransientAuth ? { isTransientAuthError: true } : {}),
       };
     }
   }

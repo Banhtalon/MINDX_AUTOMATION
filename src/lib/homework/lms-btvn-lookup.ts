@@ -21,7 +21,11 @@ import {
   type ScoreColumnInfo,
   type StudentScoreRow,
 } from "@/lib/playwright/scrape-scores";
-import { isLmsAuthFailureError, isQueueStoppedError } from "@/lib/lms/lms-http-client";
+import {
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
+  isQueueStoppedError,
+} from "@/lib/lms/lms-http-client";
 import { taskQueue } from "@/lib/queue/task-queue";
 import {
   buildBtvnPart2,
@@ -771,6 +775,15 @@ async function resolveMatrixSource(
             },
           };
         }
+        if (fastRes.transientAuthError || fastRes.result?.isTransientAuthError) {
+          throw new BtvnLookupError(
+            fastRes.transientAuthError ||
+              fastRes.result?.error ||
+              `Lỗi kết nối xác thực LMS tạm thời khi lấy BTVN lớp ${cleanClassId}.`,
+            503,
+            "LMS_TRANSIENT_AUTH_ERROR"
+          );
+        }
         if (fastRes.authError) {
           throw new BtvnLookupError(fastRes.authError, 401, "LMS_AUTH_ERROR");
         }
@@ -778,6 +791,13 @@ async function resolveMatrixSource(
     } catch (err: unknown) {
       if (err instanceof BtvnLookupError || isQueueStoppedError(err)) {
         throw err;
+      }
+      if (isLmsTransientAuthError(err)) {
+        throw new BtvnLookupError(
+          err instanceof Error ? err.message : String(err),
+          503,
+          "LMS_TRANSIENT_AUTH_ERROR"
+        );
       }
       if (isLmsAuthFailureError(err)) {
         throw new BtvnLookupError(
@@ -791,6 +811,7 @@ async function resolveMatrixSource(
   }
 
   let liveScrapeError: unknown = null;
+  let liveScrapeIsTransientAuth = false;
   try {
     const scrapeRes = await taskQueue.enqueue({
       id: `btvn_lookup_${cleanClassId}_${Date.now()}`,
@@ -811,6 +832,7 @@ async function resolveMatrixSource(
       };
     }
 
+    liveScrapeIsTransientAuth = Boolean(scrapeRes?.isTransientAuthError);
     liveScrapeError = new Error(
       scrapeRes?.error || `Không thể cào bảng điểm BTVN lớp ${cleanClassId} từ LMS.`
     );
@@ -819,6 +841,14 @@ async function resolveMatrixSource(
       throw err;
     }
     liveScrapeError = err;
+  }
+
+  if (liveScrapeIsTransientAuth || isLmsTransientAuthError(liveScrapeError)) {
+    const transientErrMsg =
+      liveScrapeError instanceof Error
+        ? liveScrapeError.message
+        : `Lỗi kết nối xác thực LMS tạm thời khi lấy BTVN lớp ${cleanClassId}.`;
+    throw new BtvnLookupError(transientErrMsg, 503, "LMS_TRANSIENT_AUTH_ERROR");
   }
 
   if (isLmsAuthFailureError(liveScrapeError)) {

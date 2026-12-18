@@ -40,6 +40,7 @@ import {
   lmsHttpClient as _lmsHttpClient,
   isLmsApiReadEnabled as _isLmsApiReadEnabled,
   isLmsAuthFailureError as _isLmsAuthFailureErrorSync,
+  isLmsTransientAuthError as _isLmsTransientAuthErrorSync,
   isQueueStoppedError as _isQueueStoppedErrorSync,
   paceLmsBatchRequest as _paceLmsBatchRequestSync,
 } from "../lms/lms-http-client";
@@ -217,6 +218,16 @@ const safeIsLmsAuthFailureErrorSync =
           msg
         );
       };
+const safeIsLmsTransientAuthErrorSync =
+  typeof _isLmsTransientAuthErrorSync === "function"
+    ? _isLmsTransientAuthErrorSync
+    : (e: unknown) =>
+        Boolean(
+          e &&
+            typeof e === "object" &&
+            ((e as any).isTransientDirectAuthError === true ||
+              (e as any).isTransientRefreshError === true)
+        );
 const safePaceLmsBatchRequestSync =
   typeof _paceLmsBatchRequestSync === "function"
     ? _paceLmsBatchRequestSync
@@ -2196,7 +2207,8 @@ export class ClassSyncer {
         if (
           safeIsQueueStoppedErrorSync(apiErr) ||
           isIdentityGuardErr ||
-          safeIsLmsAuthFailureErrorSync(apiErr)
+          safeIsLmsAuthFailureErrorSync(apiErr) ||
+          safeIsLmsTransientAuthErrorSync(apiErr)
         ) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
@@ -5174,7 +5186,11 @@ export class ClassSyncer {
       try {
         return await this.fetchRunningClassesViaApi(options, jobId);
       } catch (apiErr: any) {
-        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
+        if (
+          safeIsQueueStoppedErrorSync(apiErr) ||
+          safeIsLmsAuthFailureErrorSync(apiErr) ||
+          safeIsLmsTransientAuthErrorSync(apiErr)
+        ) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
@@ -6067,7 +6083,11 @@ export class ClassSyncer {
           source: "LMS_LIVE",
         };
       } catch (apiErr: unknown) {
-        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
+        if (
+          safeIsQueueStoppedErrorSync(apiErr) ||
+          safeIsLmsAuthFailureErrorSync(apiErr) ||
+          safeIsLmsTransientAuthErrorSync(apiErr)
+        ) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
@@ -6076,7 +6096,9 @@ export class ClassSyncer {
             level: "ERROR",
             message: safeIsQueueStoppedErrorSync(apiErr)
               ? `Đã dừng lấy ngày lớp ${classCode} do Stop Bot: ${stopMsg}`
-              : `Lỗi xác thực LMS khi lấy ngày lớp ${classCode}: ${stopMsg}`,
+              : safeIsLmsTransientAuthErrorSync(apiErr)
+                ? `Lỗi kết nối xác thực LMS tạm thời khi lấy ngày lớp ${classCode}: ${stopMsg}`
+                : `Lỗi xác thực LMS khi lấy ngày lớp ${classCode}: ${stopMsg}`,
           });
           return {
             success: false,
@@ -6461,7 +6483,11 @@ export class ClassSyncer {
         }
         throw new Error(`Không tìm thấy ID lớp ${classCode} từ GraphQL classes.`);
       } catch (apiErr: unknown) {
-        if (safeIsQueueStoppedErrorSync(apiErr) || safeIsLmsAuthFailureErrorSync(apiErr)) {
+        if (
+          safeIsQueueStoppedErrorSync(apiErr) ||
+          safeIsLmsAuthFailureErrorSync(apiErr) ||
+          safeIsLmsTransientAuthErrorSync(apiErr)
+        ) {
           const stopMsg = safeRedactSecretsSync(apiErr);
           jobLogRepo.add({
             jobId,
@@ -6470,7 +6496,9 @@ export class ClassSyncer {
             level: "ERROR",
             message: safeIsQueueStoppedErrorSync(apiErr)
               ? `Đã dừng lấy ID lớp ${classCode} do Stop Bot: ${stopMsg}`
-              : `Lỗi xác thực LMS khi lấy ID lớp ${classCode}: ${stopMsg}`,
+              : safeIsLmsTransientAuthErrorSync(apiErr)
+                ? `Lỗi kết nối xác thực LMS tạm thời khi lấy ID lớp ${classCode}: ${stopMsg}`
+                : `Lỗi xác thực LMS khi lấy ID lớp ${classCode}: ${stopMsg}`,
           });
           return {
             success: false,

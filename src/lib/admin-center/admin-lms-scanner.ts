@@ -19,6 +19,8 @@ import {
 } from "../lms/lms-graphql-queries";
 import {
   isLmsApiReadEnabled,
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
   isQueueStoppedError,
   lmsHttpClient,
   paceLmsBatchRequest,
@@ -4859,7 +4861,13 @@ async function resolveAdminNodeCentreIds(
       if (mainId) return [mainId];
     }
   } catch (err) {
-    if (isQueueStoppedError(err)) throw err;
+    if (
+      isQueueStoppedError(err) ||
+      isLmsAuthFailureError(err) ||
+      isLmsTransientAuthError(err)
+    ) {
+      throw err;
+    }
   }
   return [];
 }
@@ -5561,7 +5569,11 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           : {}),
       });
     } catch (clsErr: any) {
-      if (isQueueStoppedError(clsErr)) {
+      if (
+        isQueueStoppedError(clsErr) ||
+        isLmsAuthFailureError(clsErr) ||
+        isLmsTransientAuthError(clsErr)
+      ) {
         throw clsErr;
       }
       perClass.set(item.classCode, {
@@ -7538,6 +7550,12 @@ export async function scanAdminCenterClasses(options?: {
                 candidate.discoveredClasses.length === 0
               ) {
                 ensureQueueNotStopped();
+                if (
+                  candidate.discoveryError &&
+                  isLmsAuthFailureError(candidate.discoveryError)
+                ) {
+                  throw new Error(candidate.discoveryError);
+                }
                 runWarnings.push(
                   redactSecrets(
                     `Quét LMS Admin qua API thuần chưa thu thập được lớp nào (${
@@ -7549,7 +7567,11 @@ export async function scanAdminCenterClasses(options?: {
                 apiBundle = candidate;
               }
             } catch (apiErr: any) {
-              if (isQueueStoppedError(apiErr)) {
+              if (
+                isQueueStoppedError(apiErr) ||
+                isLmsAuthFailureError(apiErr) ||
+                isLmsTransientAuthError(apiErr)
+              ) {
                 throw apiErr;
               }
               runWarnings.push(

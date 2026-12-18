@@ -20,7 +20,12 @@ import {
   mergeExistingTeachingTasksWithStandardFive,
 } from "../gemini/teaching-project-generator";
 import { isValidLmsClassCode } from "../lms/lms-class-url";
-import { isLmsApiReadEnabled, isQueueStoppedError } from "../lms/lms-http-client";
+import {
+  isLmsApiReadEnabled,
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
+  isQueueStoppedError,
+} from "../lms/lms-http-client";
 import { AuthService, authService } from "../playwright/auth";
 import {
   isConfirmedRunningStatus,
@@ -203,7 +208,11 @@ async function refreshSingleClassSnapshotInsideQueue(
         lmsClassId: existing?.lmsClassId,
       });
     } catch (apiErr: any) {
-      if (isQueueStoppedError(apiErr)) {
+      if (
+        isQueueStoppedError(apiErr) ||
+        isLmsAuthFailureError(apiErr) ||
+        isLmsTransientAuthError(apiErr)
+      ) {
         throw apiErr;
       }
       jobLogRepo.add({

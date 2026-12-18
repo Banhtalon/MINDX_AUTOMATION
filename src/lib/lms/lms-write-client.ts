@@ -143,6 +143,8 @@ import {
   hasPostWriteAmbiguitySignal,
   isDefinitePreExecAuthRejection,
   isGraphqlMutationQuery,
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
   isQueueStoppedError,
   lmsHttpClient,
   mindxNodeHttpRequest,
@@ -248,7 +250,13 @@ export class LmsWriteStrictError extends Error {
 
 export function isRecoverableLmsApiWriteError(err: unknown): boolean {
   if (!err) return true;
-  if (isQueueStoppedError(err)) return false;
+  if (
+    isQueueStoppedError(err) ||
+    isLmsAuthFailureError(err) ||
+    isLmsTransientAuthError(err)
+  ) {
+    return false;
+  }
   if (err instanceof LmsWriteStrictError || (err as any)?.isStrictWriteError === true) {
     return false;
   }
@@ -762,6 +770,13 @@ async function fetchClassWriteContext(params: {
         break;
       }
     } catch (err) {
+      if (
+        isQueueStoppedError(err) ||
+        isLmsAuthFailureError(err) ||
+        isLmsTransientAuthError(err)
+      ) {
+        throw err;
+      }
       lastErr = err;
     }
   }
@@ -5872,7 +5887,11 @@ export async function uploadSession14EvalViaApi(options: {
           break;
         }
       } catch (tplErr) {
-        if (isQueueStoppedError(tplErr)) {
+        if (
+          isQueueStoppedError(tplErr) ||
+          isLmsAuthFailureError(tplErr) ||
+          isLmsTransientAuthError(tplErr)
+        ) {
           throw tplErr;
         }
         // Try next candidate query payload

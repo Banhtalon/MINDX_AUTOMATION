@@ -33,6 +33,8 @@ import {
   fetchMindxResourceBuffer,
   fetchMindxResourceJson,
   isLmsApiReadEnabled,
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
   isQueueStoppedError,
   lmsHttpClient,
 } from "../lms/lms-http-client";
@@ -424,6 +426,8 @@ export class SubmissionDownloader {
         } catch (quickErr: any) {
           if (
             isQueueStoppedError(quickErr) ||
+            isLmsAuthFailureError(quickErr) ||
+            isLmsTransientAuthError(quickErr) ||
             (quickErr instanceof Error && quickErr.message.includes("Integrity Violation"))
           ) {
             throw quickErr;

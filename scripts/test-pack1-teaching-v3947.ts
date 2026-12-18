@@ -1629,6 +1629,748 @@ async function main() {
     }
     console.log("  -> PASS [P1-T11]");
 
+    // =========================================================================
+    // [P1-T12] P1-03 Close Remaining 3 Edge-Case Double-Writes (Real 127.0.0.1 HTTP via createProject)
+    // =========================================================================
+    console.log("[P1-T12] Testing P1-03 zero double-writes (/auth/complete, cross-origin /login.php, committed record ID in JSON & positive controls)...");
+    globalThis.fetch = origFetch;
+    clearSharedTeachingSession();
+
+    type P103Mode =
+      | "302_auth_complete"
+      | "302_auth_callback"
+      | "302_auth_status"
+      | "302_cross_origin_https_login"
+      | "302_cross_origin_proto_rel_login"
+      | "200_json_false_id_77_csrf"
+      | "200_json_false_nested_project_id_csrf"
+      | "200_json_false_created_true_csrf"
+      | "403_json_false_id_91_csrf"
+      | "pos_302_login_php"
+      | "pos_302_auth_login"
+      | "pos_302_same_origin_abs_login"
+      | "pos_200_json_id_zero_csrf";
+
+    let p103Mode: P103Mode = "302_auth_complete";
+    let p103LoginPosts = 0;
+    let p103PostCalls = 0;
+    let p103CreatedProjects: string[] = [];
+    let p103OriginRef = "";
+
+    const p103Server = http.createServer((req, res) => {
+      const reqUrl = req.url || "/";
+      const method = (req.method || "GET").toUpperCase();
+
+      if (reqUrl === "/login.php" && method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/html",
+          "Set-Cookie": ["PHPSESSID=p103_init; Path=/"],
+        });
+        res.end(LOGIN_HTML_200);
+        return;
+      }
+      if (reqUrl === "/login.php" && method === "POST") {
+        req.resume();
+        req.on("end", () => {
+          p103LoginPosts++;
+          res.writeHead(302, {
+            Location: "/hocsinh.php",
+            "Set-Cookie": [
+              `PHPSESSID=p103_sess_${p103LoginPosts}; Path=/; HttpOnly`,
+              `login_token=p103_tok_${p103LoginPosts}; Max-Age=7200; Path=/; HttpOnly`,
+            ],
+          });
+          res.end();
+        });
+        return;
+      }
+      if (reqUrl === "/hocsinh.php" && method === "GET") {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<script>const csrfToken = "${"b".repeat(63)}${p103LoginPosts}";</script>`);
+        return;
+      }
+      if (reqUrl === "/hocsinh.php" && method === "POST") {
+        let rawBody = "";
+        req.on("data", (chunk) => {
+          rawBody += chunk.toString();
+        });
+        req.on("end", () => {
+          p103PostCalls++;
+          const form = new URLSearchParams(rawBody);
+          const projName = form.get("project_name") || "Unnamed";
+
+          if (p103Mode === "302_auth_complete") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(302, { Location: "/auth/complete" });
+            res.end("");
+            return;
+          }
+          if (p103Mode === "302_auth_callback") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(302, { Location: "/auth/callback?step=done" });
+            res.end("");
+            return;
+          }
+          if (p103Mode === "302_auth_status") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(302, { Location: "/auth/status" });
+            res.end("");
+            return;
+          }
+          if (p103Mode === "302_cross_origin_https_login") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(302, { Location: "https://evil.example/login.php" });
+            res.end("");
+            return;
+          }
+          if (p103Mode === "302_cross_origin_proto_rel_login") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(302, { Location: "//evil.example/login.php" });
+            res.end("");
+            return;
+          }
+          if (p103Mode === "200_json_false_id_77_csrf") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                success: false,
+                id: 77,
+                message: "CSRF refresh failed",
+              })
+            );
+            return;
+          }
+          if (p103Mode === "200_json_false_nested_project_id_csrf") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                success: false,
+                data: { project_id: "88" },
+                message: "Invalid CSRF token",
+              })
+            );
+            return;
+          }
+          if (p103Mode === "200_json_false_created_true_csrf") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                success: false,
+                created: true,
+                message: "CSRF token expired",
+              })
+            );
+            return;
+          }
+          if (p103Mode === "403_json_false_id_91_csrf") {
+            p103CreatedProjects.push(projName);
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                success: false,
+                id: 91,
+                message: "CSRF refresh failed",
+              })
+            );
+            return;
+          }
+
+          // Positive controls: pre-execution failure on POST #1 -> succeed on POST #2
+          if (p103PostCalls === 1) {
+            if (p103Mode === "pos_302_login_php") {
+              res.writeHead(302, { Location: "/login.php?expired=1" });
+              res.end("");
+              return;
+            }
+            if (p103Mode === "pos_302_auth_login") {
+              res.writeHead(302, { Location: "/auth/login" });
+              res.end("");
+              return;
+            }
+            if (p103Mode === "pos_302_same_origin_abs_login") {
+              res.writeHead(302, { Location: `${p103OriginRef}/login.php` });
+              res.end("");
+              return;
+            }
+            if (p103Mode === "pos_200_json_id_zero_csrf") {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  success: false,
+                  id: 0,
+                  message: "Invalid CSRF token",
+                })
+              );
+              return;
+            }
+          }
+
+          p103CreatedProjects.push(projName);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              success: true,
+              id: p103CreatedProjects.length,
+              message: "Created after single valid retry",
+            })
+          );
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    await new Promise<void>((resolve) => p103Server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const p103Port = (p103Server.address() as { port: number }).port;
+      const p103Origin = `http://127.0.0.1:${p103Port}`;
+      p103OriginRef = p103Origin;
+      const p103Payload = {
+        classCode: "VT-C4K-P103",
+        projectName: "SPCK P1-03 Edge Case",
+        startDate: "2026-12-01",
+        endDate: "2026-12-30",
+        description: "P1-03 edge-case double-write audit test",
+      };
+
+      // Reject-with-0-retry redirect & 403 committed-ID cases
+      const p103RejectModes: Array<{ mode: P103Mode; errRe: RegExp }> = [
+        { mode: "302_auth_complete", errRe: /\[Teaching Protocol Error\]/ },
+        { mode: "302_auth_callback", errRe: /\[Teaching Protocol Error\]/ },
+        { mode: "302_auth_status", errRe: /\[Teaching Protocol Error\]/ },
+        { mode: "302_cross_origin_https_login", errRe: /\[Teaching Protocol Error\]/ },
+        { mode: "302_cross_origin_proto_rel_login", errRe: /\[Teaching Protocol Error\]/ },
+        { mode: "403_json_false_id_91_csrf", errRe: /HTTP 403.*CSRF refresh failed/ },
+      ];
+      for (const { mode, errRe } of p103RejectModes) {
+        clearSharedTeachingSession();
+        p103Mode = mode;
+        p103LoginPosts = 0;
+        p103PostCalls = 0;
+        p103CreatedProjects = [];
+        const user = `p103_rej_${mode}`;
+        const sessFile = resolveTeachingSessionFilePath(p103Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+
+        const transport = new LiveTeachingHttpTransport(p103Origin, 5000, {
+          username: user,
+          password: "p103_dummy_password",
+        });
+        const inspectClient = new TeachingHttpClient(p103Origin, 5000, {
+          username: user,
+          password: "p103_dummy_password",
+        });
+        await inspectClient.ensureLoggedIn();
+        const cookieBefore = inspectClient.getCookieHeader();
+
+        await assert.rejects(
+          () => transport.createProject(p103Payload),
+          errRe,
+          `P1-03 mode ${mode} must throw expected error`
+        );
+        assert.equal(p103PostCalls, 1, `P1-03 mode ${mode} MUST send exact 1 POST (0 retry)`);
+        assert.equal(p103CreatedProjects.length, 1, `P1-03 mode ${mode} MUST create exact 1 project (0 duplicates)`);
+        assert.equal(p103LoginPosts, 1, `P1-03 mode ${mode} MUST NOT re-login`);
+        assert.equal(inspectClient.getCookieHeader(), cookieBefore, `P1-03 mode ${mode} MUST preserve RAM cookie`);
+        assert.equal(fs.existsSync(sessFile), true, `P1-03 mode ${mode} MUST preserve disk session`);
+      }
+
+      // Return-directly-with-0-retry HTTP 200 committed-record JSON cases
+      for (const mode of [
+        "200_json_false_id_77_csrf",
+        "200_json_false_nested_project_id_csrf",
+        "200_json_false_created_true_csrf",
+      ] as const) {
+        clearSharedTeachingSession();
+        p103Mode = mode;
+        p103LoginPosts = 0;
+        p103PostCalls = 0;
+        p103CreatedProjects = [];
+        const user = `p103_ret_${mode}`;
+        const transport = new LiveTeachingHttpTransport(p103Origin, 5000, {
+          username: user,
+          password: "p103_dummy_password",
+        });
+        const res = await transport.createProject(p103Payload);
+        assert.equal(res.success, false, `P1-03 mode ${mode} must return server payload directly`);
+        if (mode === "200_json_false_id_77_csrf") {
+          assert.equal(res.id, 77);
+        }
+        assert.equal(p103PostCalls, 1, `P1-03 mode ${mode} MUST send exact 1 POST (0 retry)`);
+        assert.equal(p103CreatedProjects.length, 1, `P1-03 mode ${mode} MUST create exact 1 project (0 duplicates)`);
+        assert.equal(p103LoginPosts, 1, `P1-03 mode ${mode} MUST NOT wipe session or re-login`);
+      }
+
+      // Positive controls: genuine same-origin login redirects & non-committed id:0 CSRF payload still retry once
+      for (const mode of [
+        "pos_302_login_php",
+        "pos_302_auth_login",
+        "pos_302_same_origin_abs_login",
+        "pos_200_json_id_zero_csrf",
+      ] as const) {
+        clearSharedTeachingSession();
+        p103Mode = mode;
+        p103LoginPosts = 0;
+        p103PostCalls = 0;
+        p103CreatedProjects = [];
+        const transport = new LiveTeachingHttpTransport(p103Origin, 5000, {
+          username: `p103_pos_${mode}`,
+          password: "p103_dummy_password",
+        });
+        const res = await transport.createProject(p103Payload);
+        assert.equal(res.success, true, `P1-03 positive control ${mode} must succeed on retry #1`);
+        assert.equal(p103PostCalls, 2, `P1-03 positive control ${mode} must send exact 2 POSTs`);
+        assert.equal(p103LoginPosts, 2, `P1-03 positive control ${mode} must refresh session once`);
+        assert.equal(p103CreatedProjects.length, 1, `P1-03 positive control ${mode} must create exact 1 project`);
+      }
+    } finally {
+      p103Server.closeAllConnections?.();
+      await new Promise<void>((resolve) => p103Server.close(() => resolve()));
+    }
+    console.log("  -> PASS [P1-T12]");
+
+    // =========================================================================
+    // [P1-T13] P2-06 Stale 401 MUST NOT Wipe Rotated Cookie Across ALL 4 Methods (Real 127.0.0.1 HTTP)
+    // =========================================================================
+    console.log("[P1-T13] Testing P2-06 stale 401 preserves rotated v3 cookie with 0 re-login across getJson, getHtmlPage, ensureCsrfToken & postForm...");
+    globalThis.fetch = origFetch;
+    clearSharedTeachingSession();
+
+    const p206CsrfV1 = "1".repeat(64);
+    const p206CsrfV3 = "3".repeat(64);
+    let p206LoginPosts = 0;
+    let p206HoldNext401 = false;
+    let p206Entered401: (() => void) | null = null;
+    let p206Release401: (() => void) | null = null;
+    let p206CsrfSeenCookies: string[] = [];
+    let p206PostSeenCookies: string[] = [];
+    let p206PostSeenCsrfs: Array<string | null> = [];
+
+    const p206Server = http.createServer((req, res) => {
+      const reqUrl = req.url || "/";
+      const method = (req.method || "GET").toUpperCase();
+      const cookieHdr = String(req.headers.cookie || "");
+
+      if (reqUrl === "/login.php" && method === "GET") {
+        res.writeHead(200, { "Set-Cookie": ["PHPSESSID=p206_init; Path=/"] });
+        res.end("");
+        return;
+      }
+      if (reqUrl === "/login.php" && method === "POST") {
+        req.resume();
+        req.on("end", () => {
+          p206LoginPosts++;
+          res.writeHead(302, {
+            Location: "/hocsinh.php",
+            "Set-Cookie": [
+              `PHPSESSID=p206_sess_v${p206LoginPosts}; Path=/; HttpOnly`,
+              `login_token=v${p206LoginPosts}; Max-Age=7200; Path=/; HttpOnly`,
+            ],
+          });
+          res.end();
+        });
+        return;
+      }
+
+      // Concurrent rotator endpoint: always returns 200 + Set-Cookie: login_token=v3
+      if (reqUrl === "/hocsinh.php?rotate_v3=1" && method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Set-Cookie": ["login_token=v3; Max-Age=7200; Path=/; HttpOnly"],
+        });
+        res.end(JSON.stringify({ rotated: "v3" }));
+        return;
+      }
+
+      // Helper to delay stale v1 request and respond 401
+      const respondHeld401 = () => {
+        p206HoldNext401 = false;
+        const notify = p206Entered401;
+        p206Entered401 = null;
+        if (notify) notify();
+        void new Promise<void>((r) => {
+          p206Release401 = r;
+        }).then(() => {
+          res.writeHead(401, { "Content-Type": "text/plain" });
+          res.end("Unauthorized stale v1");
+        });
+      };
+
+      // Method 1: getJson target
+      if (reqUrl === "/hocsinh.php?get_p206=1" && method === "GET") {
+        if (cookieHdr.includes("login_token=v1") && p206HoldNext401) {
+          respondHeld401();
+          return;
+        }
+        if (cookieHdr.includes("login_token=v3")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, method: "getJson", cookie: "v3" }));
+          return;
+        }
+        res.writeHead(401);
+        res.end("Need v3");
+        return;
+      }
+
+      // Method 2: getHtmlPage target
+      if (reqUrl === "/p206_page.php" && method === "GET") {
+        if (cookieHdr.includes("login_token=v1") && p206HoldNext401) {
+          respondHeld401();
+          return;
+        }
+        if (cookieHdr.includes("login_token=v3")) {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end("<html><body>P206 HTML OK WITH V3</body></html>");
+          return;
+        }
+        res.writeHead(401);
+        res.end("Need v3");
+        return;
+      }
+
+      // Method 3: ensureCsrfToken target (/hocsinh.php)
+      if (reqUrl === "/hocsinh.php" && method === "GET") {
+        p206CsrfSeenCookies.push(cookieHdr);
+        if (cookieHdr.includes("login_token=v1") && p206HoldNext401) {
+          respondHeld401();
+          return;
+        }
+        const tok = cookieHdr.includes("login_token=v3") ? p206CsrfV3 : p206CsrfV1;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<script>const csrfToken = "${tok}";</script>`);
+        return;
+      }
+
+      // Method 4: postForm target
+      if (reqUrl === "/hocsinh.php" && method === "POST") {
+        req.resume();
+        req.on("end", () => {
+          const sentCsrf = req.headers["x-csrf-token"]
+            ? String(req.headers["x-csrf-token"])
+            : null;
+          p206PostSeenCookies.push(cookieHdr);
+          p206PostSeenCsrfs.push(sentCsrf);
+          if (cookieHdr.includes("login_token=v1") && p206HoldNext401) {
+            respondHeld401();
+            return;
+          }
+          if (cookieHdr.includes("login_token=v3") && sentCsrf === p206CsrfV3) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ success: true, method: "postForm", cookie: "v3" }));
+            return;
+          }
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ success: false, message: "Expected rotated v3 + fresh CSRF" }));
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    await new Promise<void>((resolve) => p206Server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const p206Port = (p206Server.address() as { port: number }).port;
+      const p206Origin = `http://127.0.0.1:${p206Port}`;
+
+      const assertV3Preserved = (client: InstanceType<typeof TeachingHttpClient>, sessFile: string, label: string) => {
+        assert.equal(p206LoginPosts, 1, `${label}: MUST NOT trigger redundant 2nd login (expected loginPosts === 1)`);
+        assert.ok(client.getCookieHeader().includes("login_token=v3"), `${label}: RAM cookie MUST keep v3`);
+        assert.equal(fs.existsSync(sessFile), true, `${label}: disk session file MUST stay intact`);
+        const disk = JSON.parse(fs.readFileSync(sessFile, "utf8"));
+        assert.ok(
+          disk.cookies.some((c: any) => c.name === "login_token" && c.value === "v3"),
+          `${label}: disk session file MUST keep login_token=v3`
+        );
+      };
+
+      // 1) getJson stale 401 after v3 rotation
+      {
+        clearSharedTeachingSession();
+        p206LoginPosts = 0;
+        const user = "p206_getJson";
+        const sessFile = resolveTeachingSessionFilePath(p206Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+        const client = new TeachingHttpClient(p206Origin, 5000, { username: user, password: "pw" });
+        await client.ensureLoggedIn();
+        assert.equal(p206LoginPosts, 1);
+
+        p206HoldNext401 = true;
+        const enteredP = new Promise<void>((r) => {
+          p206Entered401 = r;
+        });
+        const pStale = client.getJson<{ ok: boolean; cookie: string }>("?get_p206=1");
+        await enteredP;
+        await client.getJson("?rotate_v3=1");
+        assert.ok(client.getCookieHeader().includes("login_token=v3"));
+        p206Release401!();
+        const res = await pStale;
+        assert.equal(res.ok, true);
+        assert.equal(res.cookie, "v3");
+        assertV3Preserved(client, sessFile, "P2-06 getJson");
+
+        // Also unit-verify invalidateSession(currentSessionVer, staleCookieVer) is a no-op
+        client.invalidateSession(1, 0);
+        assertV3Preserved(client, sessFile, "P2-06 invalidateSession(1, 0) no-op");
+      }
+
+      // 2) getHtmlPage stale 401 after v3 rotation
+      {
+        clearSharedTeachingSession();
+        p206LoginPosts = 0;
+        const user = "p206_getHtmlPage";
+        const sessFile = resolveTeachingSessionFilePath(p206Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+        const client = new TeachingHttpClient(p206Origin, 5000, { username: user, password: "pw" });
+        await client.ensureLoggedIn();
+        assert.equal(p206LoginPosts, 1);
+
+        p206HoldNext401 = true;
+        const enteredP = new Promise<void>((r) => {
+          p206Entered401 = r;
+        });
+        const pStale = client.getHtmlPage("/p206_page.php");
+        await enteredP;
+        await client.getJson("?rotate_v3=1");
+        p206Release401!();
+        const html = await pStale;
+        assert.ok(html.includes("P206 HTML OK WITH V3"));
+        assertV3Preserved(client, sessFile, "P2-06 getHtmlPage");
+      }
+
+      // 3) ensureCsrfToken stale 401 after v3 rotation
+      {
+        clearSharedTeachingSession();
+        p206LoginPosts = 0;
+        p206CsrfSeenCookies = [];
+        const user = "p206_ensureCsrfToken";
+        const sessFile = resolveTeachingSessionFilePath(p206Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+        const client = new TeachingHttpClient(p206Origin, 5000, { username: user, password: "pw" });
+        await client.ensureLoggedIn();
+        assert.equal(p206LoginPosts, 1);
+
+        p206HoldNext401 = true;
+        const enteredP = new Promise<void>((r) => {
+          p206Entered401 = r;
+        });
+        const pStale = client.ensureCsrfToken(false);
+        await enteredP;
+        await client.getJson("?rotate_v3=1");
+        p206Release401!();
+        const tok = await pStale;
+        assert.equal(tok, p206CsrfV3, "ensureCsrfToken retry MUST fetch fresh CSRF using rotated v3 cookie");
+        assert.equal(p206CsrfSeenCookies.length, 2);
+        assert.ok(p206CsrfSeenCookies[1].includes("login_token=v3"));
+        assertV3Preserved(client, sessFile, "P2-06 ensureCsrfToken");
+      }
+
+      // 4) postForm stale 401 after v3 rotation
+      {
+        clearSharedTeachingSession();
+        p206LoginPosts = 0;
+        p206PostSeenCookies = [];
+        p206PostSeenCsrfs = [];
+        const user = "p206_postForm";
+        const sessFile = resolveTeachingSessionFilePath(p206Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+        const client = new TeachingHttpClient(p206Origin, 5000, { username: user, password: "pw" });
+        await client.ensureLoggedIn();
+        // Warm initial CSRF token for v1 before starting the stale POST
+        const initialTok = await client.ensureCsrfToken(false);
+        assert.equal(initialTok, p206CsrfV1);
+        assert.equal(p206LoginPosts, 1);
+
+        p206HoldNext401 = true;
+        const enteredP = new Promise<void>((r) => {
+          p206Entered401 = r;
+        });
+        const pStale = client.postForm<{ success: boolean; cookie: string }>(
+          new URLSearchParams({ action: "save_scores" })
+        );
+        await enteredP;
+        await client.getJson("?rotate_v3=1");
+        p206Release401!();
+        const postRes = await pStale;
+        assert.equal(postRes.success, true);
+        assert.equal(postRes.cookie, "v3");
+        assert.equal(p206PostSeenCookies.length, 2);
+        assert.ok(p206PostSeenCookies[0].includes("login_token=v1"));
+        assert.equal(p206PostSeenCsrfs[0], p206CsrfV1);
+        assert.ok(p206PostSeenCookies[1].includes("login_token=v3"));
+        assert.equal(p206PostSeenCsrfs[1], p206CsrfV3, "postForm retry MUST refresh CSRF token after cookie rotation");
+        assertV3Preserved(client, sessFile, "P2-06 postForm");
+      }
+    } finally {
+      p206Server.closeAllConnections?.();
+      await new Promise<void>((resolve) => p206Server.close(() => resolve()));
+    }
+    console.log("  -> PASS [P1-T13]");
+
+    // =========================================================================
+    // [P1-T14] P2-07 ensureLoggedIn Rejects Ambiguous 302 (Missing Location & No New Cookie / Cross-Origin)
+    // =========================================================================
+    console.log("[P1-T14] Testing P2-07 ensureLoggedIn rejects 302 missing Location & 0 new cookies and cross-origin 302...");
+    globalThis.fetch = origFetch;
+    clearSharedTeachingSession();
+
+    type P207Mode =
+      | "302_no_loc_no_cookie"
+      | "302_no_loc_delete_cookie_only"
+      | "302_cross_origin_no_cookie"
+      | "302_proto_rel_cross_origin_no_cookie"
+      | "302_cross_origin_login_with_cookie"
+      | "pos_302_no_loc_with_new_cookie"
+      | "pos_302_same_origin_loc_no_new_cookie";
+
+    let p207Mode: P207Mode = "302_no_loc_no_cookie";
+
+    const p207Server = http.createServer((req, res) => {
+      const reqUrl = req.url || "/";
+      const method = (req.method || "GET").toUpperCase();
+
+      if (reqUrl === "/login.php" && method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/html",
+          "Set-Cookie": ["PHPSESSID=anon; Path=/; HttpOnly"],
+        });
+        res.end(LOGIN_HTML_200);
+        return;
+      }
+
+      if (reqUrl === "/login.php" && method === "POST") {
+        req.resume();
+        req.on("end", () => {
+          if (p207Mode === "302_no_loc_no_cookie") {
+            res.writeHead(302, { "Content-Type": "text/plain" });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "302_no_loc_delete_cookie_only") {
+            res.writeHead(302, {
+              "Set-Cookie": ["PHPSESSID=; Max-Age=0; Path=/"],
+            });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "302_cross_origin_no_cookie") {
+            res.writeHead(302, { Location: "https://other.example/home" });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "302_proto_rel_cross_origin_no_cookie") {
+            res.writeHead(302, { Location: "//other.example/home" });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "302_cross_origin_login_with_cookie") {
+            res.writeHead(302, {
+              Location: "https://other.example/login.php",
+              "Set-Cookie": ["PHPSESSID=cross_origin_bad; Path=/"],
+            });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "pos_302_no_loc_with_new_cookie") {
+            res.writeHead(302, {
+              "Set-Cookie": ["PHPSESSID=legacy_auth_ok; Path=/; HttpOnly"],
+            });
+            res.end("");
+            return;
+          }
+          if (p207Mode === "pos_302_same_origin_loc_no_new_cookie") {
+            res.writeHead(302, { Location: "/hocsinh.php" });
+            res.end("");
+            return;
+          }
+          res.writeHead(500);
+          res.end("Unexpected P2-07 mode");
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    await new Promise<void>((resolve) => p207Server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const p207Port = (p207Server.address() as { port: number }).port;
+      const p207Origin = `http://127.0.0.1:${p207Port}`;
+
+      for (const failMode of [
+        "302_no_loc_no_cookie",
+        "302_no_loc_delete_cookie_only",
+        "302_cross_origin_no_cookie",
+        "302_proto_rel_cross_origin_no_cookie",
+        "302_cross_origin_login_with_cookie",
+      ] as const) {
+        clearSharedTeachingSession();
+        p207Mode = failMode;
+        const user = `p207_fail_${failMode}`;
+        const sessFile = resolveTeachingSessionFilePath(p207Origin, user);
+        if (fs.existsSync(sessFile)) fs.unlinkSync(sessFile);
+
+        const client = new TeachingHttpClient(p207Origin, 5000, {
+          username: user,
+          password: "wrong_password",
+        });
+        await assert.rejects(
+          () => client.ensureLoggedIn(),
+          /\[Teaching Auth Error\]/,
+          `P2-07 mode ${failMode} MUST throw [Teaching Auth Error]`
+        );
+        assert.equal(
+          client.getCookieHeader(),
+          "",
+          `P2-07 mode ${failMode} MUST leave RAM cookie empty (never persist PHPSESSID=anon)`
+        );
+        assert.equal(
+          fs.existsSync(sessFile),
+          false,
+          `P2-07 mode ${failMode} MUST NOT create disk session file`
+        );
+      }
+
+      // Positive control 1: 302 missing Location WITH new Set-Cookie (legacy mock compatibility)
+      clearSharedTeachingSession();
+      p207Mode = "pos_302_no_loc_with_new_cookie";
+      const okLegacyUser = "p207_ok_legacy_cookie";
+      const okLegacyFile = resolveTeachingSessionFilePath(p207Origin, okLegacyUser);
+      if (fs.existsSync(okLegacyFile)) fs.unlinkSync(okLegacyFile);
+      const okLegacyClient = new TeachingHttpClient(p207Origin, 5000, {
+        username: okLegacyUser,
+        password: "valid_password",
+      });
+      await okLegacyClient.ensureLoggedIn();
+      assert.ok(okLegacyClient.getCookieHeader().includes("PHPSESSID=legacy_auth_ok"));
+      assert.equal(fs.existsSync(okLegacyFile), true);
+
+      // Positive control 2: 302 same-origin /hocsinh.php with 0 new cookies (in-place PHP session auth)
+      clearSharedTeachingSession();
+      p207Mode = "pos_302_same_origin_loc_no_new_cookie";
+      const okSameOrigUser = "p207_ok_same_origin";
+      const okSameOrigFile = resolveTeachingSessionFilePath(p207Origin, okSameOrigUser);
+      if (fs.existsSync(okSameOrigFile)) fs.unlinkSync(okSameOrigFile);
+      const okSameOrigClient = new TeachingHttpClient(p207Origin, 5000, {
+        username: okSameOrigUser,
+        password: "valid_password",
+      });
+      await okSameOrigClient.ensureLoggedIn();
+      assert.ok(okSameOrigClient.getCookieHeader().includes("PHPSESSID=anon"));
+      assert.equal(fs.existsSync(okSameOrigFile), true);
+    } finally {
+      p207Server.closeAllConnections?.();
+      await new Promise<void>((resolve) => p207Server.close(() => resolve()));
+    }
+    console.log("  -> PASS [P1-T14]");
+
     // Final real playwright-auth/ integrity assertion
     assert.deepEqual(
       listPlaywrightAuthFiles(),
@@ -1636,7 +2378,7 @@ async function main() {
       "Real playwright-auth/ directory must remain 100% untouched"
     );
 
-    console.log("\n✅ ALL PACK 1 TEACHING HTTP CLIENT TESTS PASSED (11/11)");
+    console.log("\n✅ ALL PACK 1 TEACHING HTTP CLIENT TESTS PASSED (14/14)");
   } finally {
     globalThis.fetch = origFetch;
     clearSharedTeachingSession();

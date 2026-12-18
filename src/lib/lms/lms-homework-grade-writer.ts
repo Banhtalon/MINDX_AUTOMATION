@@ -29,6 +29,8 @@ import {
   LMS_REQUEST_REDO_SUBMISSION_MUTATION,
 } from "./lms-graphql-queries";
 import {
+  isLmsAuthFailureError,
+  isLmsTransientAuthError,
   isQueueStoppedError,
   lmsHttpClient,
 } from "./lms-http-client";
@@ -407,7 +409,13 @@ async function fetchLiveSubmissionsForGrading(params: {
       noteFieldQueried = true;
     }
   } catch (err) {
-    if (isQueueStoppedError(err)) throw err;
+    if (
+      isQueueStoppedError(err) ||
+      isLmsAuthFailureError(err) ||
+      isLmsTransientAuthError(err)
+    ) {
+      throw err;
+    }
     primaryErr = err;
   }
 
@@ -428,7 +436,13 @@ async function fetchLiveSubmissionsForGrading(params: {
         noteFieldQueried = true;
       }
     } catch (legacyNoteErr) {
-      if (isQueueStoppedError(legacyNoteErr)) throw legacyNoteErr;
+      if (
+        isQueueStoppedError(legacyNoteErr) ||
+        isLmsAuthFailureError(legacyNoteErr) ||
+        isLmsTransientAuthError(legacyNoteErr)
+      ) {
+        throw legacyNoteErr;
+      }
       if (!primaryErr) primaryErr = legacyNoteErr;
     }
   }
@@ -450,7 +464,13 @@ async function fetchLiveSubmissionsForGrading(params: {
         noteFieldQueried = false;
       }
     } catch (legacyErr) {
-      if (isQueueStoppedError(legacyErr)) throw legacyErr;
+      if (
+        isQueueStoppedError(legacyErr) ||
+        isLmsAuthFailureError(legacyErr) ||
+        isLmsTransientAuthError(legacyErr)
+      ) {
+        throw legacyErr;
+      }
       if (!primaryErr) primaryErr = legacyErr;
     }
   }
@@ -1136,7 +1156,14 @@ export async function uploadHomeworkGradesViaApi(
       if (tokRec?.userId && String(tokRec.userId).trim()) {
         markedBy = String(tokRec.userId).trim();
       }
-    } catch {
+    } catch (tokErr) {
+      if (
+        isQueueStoppedError(tokErr) ||
+        isLmsAuthFailureError(tokErr) ||
+        isLmsTransientAuthError(tokErr)
+      ) {
+        throw tokErr;
+      }
       // Optional field on MarkStudentSubmissionCommand — safe to omit if unavailable
     }
   }
@@ -1158,7 +1185,13 @@ export async function uploadHomeworkGradesViaApi(
       timeoutMs: 15000,
     });
   } catch (setupErr) {
-    if (isQueueStoppedError(setupErr)) throw setupErr;
+    if (
+      isQueueStoppedError(setupErr) ||
+      isLmsAuthFailureError(setupErr) ||
+      isLmsTransientAuthError(setupErr)
+    ) {
+      throw setupErr;
+    }
     const cleanMsg = sanitizeErrorMessage(setupErr, extraSecrets);
     const hasOnlyPendingVerification =
       isVerifyOnly || actionable.every((r) => r.status === "PENDING_VERIFICATION");

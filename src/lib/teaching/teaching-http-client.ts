@@ -43,6 +43,7 @@ interface SharedSessionEntry {
   csrfPromise: Promise<string | null> | null;
   sessionVersion: number;
   csrfVersion: number;
+  csrfCookieVersion: number;
   requestSeq: number;
   cookieVersion: number;
   lastCookieWriterReqSeq: number;
@@ -582,6 +583,72 @@ function looksLikeCsrfRejectionText(rawText: string): boolean {
   return CSRF_REJECTION_TEXT_RE.test(visibleText);
 }
 
+const COMMITTED_RECORD_ID_KEYS = [
+  "id",
+  "project_id",
+  "projectId",
+  "task_id",
+  "taskId",
+  "record_id",
+  "recordId",
+  "inserted_id",
+  "insertedId",
+  "created_id",
+  "createdId",
+] as const;
+
+const COMMITTED_WRITE_FLAG_KEYS = [
+  "created",
+  "saved",
+  "inserted",
+  "updated",
+] as const;
+
+function isCommittedRecordIdValue(val: unknown): boolean {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 0;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return false;
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) && num > 0;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasCommittedRecordSignalInObject(
+  rec: Record<string, unknown>
+): boolean {
+  for (const key of COMMITTED_RECORD_ID_KEYS) {
+    if (isCommittedRecordIdValue(rec[key])) {
+      return true;
+    }
+  }
+  for (const flag of COMMITTED_WRITE_FLAG_KEYS) {
+    if (rec[flag] === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasCommittedRecordSignal(obj: Record<string, unknown>): boolean {
+  if (hasCommittedRecordSignalInObject(obj)) {
+    return true;
+  }
+  const data = obj.data;
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    if (hasCommittedRecordSignalInObject(data as Record<string, unknown>)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function looksLikeCsrfRejectionPayload(
   parsed: unknown,
   assumeFailureStatus: boolean = false
@@ -591,6 +658,9 @@ function looksLikeCsrfRejectionPayload(
   }
   const obj = parsed as Record<string, unknown>;
   if (obj.success === true || obj.ok === true) {
+    return false;
+  }
+  if (hasCommittedRecordSignal(obj)) {
     return false;
   }
   const hasNonEmptyError =
@@ -798,6 +868,7 @@ export class TeachingHttpClient {
       csrfPromise: null,
       sessionVersion: 0,
       csrfVersion: 0,
+      csrfCookieVersion: -1,
       requestSeq: 0,
       cookieVersion: 0,
       lastCookieWriterReqSeq: 0,
@@ -897,6 +968,7 @@ export class TeachingHttpClient {
     entry.lastCookieServerDateMs = 0;
     entry.csrfToken = null;
     entry.csrfFetched = false;
+    entry.csrfCookieVersion = -1;
     entry.csrfPromise = null;
     return Boolean(entry.cookieHeader);
   }
@@ -1005,15 +1077,25 @@ export class TeachingHttpClient {
     entry.csrfVersion++;
     entry.csrfToken = null;
     entry.csrfFetched = false;
+    entry.csrfCookieVersion = -1;
     entry.csrfPromise = null;
   }
 
-  public invalidateSession(expectedSessionVersion?: number): void {
+  public invalidateSession(
+    expectedSessionVersion?: number,
+    expectedCookieVersion?: number
+  ): void {
     const sessionKey = this.getSessionKey();
     const entry = this.getOrInitSessionEntry();
     if (
       expectedSessionVersion !== undefined &&
       entry.sessionVersion !== expectedSessionVersion
+    ) {
+      return;
+    }
+    if (
+      expectedCookieVersion !== undefined &&
+      entry.cookieVersion !== expectedCookieVersion
     ) {
       return;
     }
@@ -1029,6 +1111,7 @@ export class TeachingHttpClient {
     entry.loginPromise = null;
     entry.csrfToken = null;
     entry.csrfFetched = false;
+    entry.csrfCookieVersion = -1;
     entry.csrfPromise = null;
     for (const key of Array.from(sharedStudentCache.keys())) {
       if (key.startsWith(`${sessionKey}::`)) {
@@ -1218,9 +1301,50 @@ export class TeachingHttpClient {
       );
 
       if (TeachingHttpClient.isRedirectStatus(r2Result.status)) {
-        if (TeachingHttpClient.isExplicitAuthRedirectLocation(r2Result.location)) {
+        if (
+          TeachingHttpClient.isExplicitAuthRedirectLocation(
+            r2Result.location,
+            this.baseOrigin
+          )
+        ) {
           throw new Error(
             "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ chuyển hướng về trang đăng nhập). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+          );
+        }
+        const rawLocation = String(r2Result.location || "").trim();
+        let hasValidSameOriginRedirect = false;
+        if (rawLocation) {
+          try {
+            const expectedOrigin = new URL(this.baseOrigin).origin;
+            const parsedLoc = new URL(rawLocation, expectedOrigin);
+            if (parsedLoc.origin !== expectedOrigin) {
+              throw new Error(
+                `[Teaching Auth Error] Phản hồi đăng nhập Teaching chuyển hướng sang nguồn lạ (${rawLocation}). Vui lòng kiểm tra lại cấu hình tài khoản Teaching.`
+              );
+            }
+            hasValidSameOriginRedirect = true;
+          } catch (err) {
+            if (
+              err instanceof Error &&
+              err.message.includes("[Teaching Auth Error]")
+            ) {
+              throw err;
+            }
+            throw new Error(
+              `[Teaching Auth Error] Phản hồi đăng nhập Teaching có tiêu đề Location không hợp lệ (${rawLocation}). Vui lòng kiểm tra lại cấu hình tài khoản Teaching.`
+            );
+          }
+        }
+        const checkNowMs = Date.now();
+        const hasNewLoginCookie = r2Result.setCookies.some((raw) => {
+          const parsedCookie = parseSetCookieHeader(raw, checkNowMs);
+          return Boolean(
+            parsedCookie && !parsedCookie.deleteCookie && parsedCookie.value
+          );
+        });
+        if (!hasValidSameOriginRedirect && !hasNewLoginCookie) {
+          throw new Error(
+            "[Teaching Auth Error] Phản hồi đăng nhập Teaching không xác nhận thành công (HTTP chuyển hướng thiếu Location hợp lệ và không cấp cookie phiên mới). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
           );
         }
       } else if (r2Result.status >= 200 && r2Result.status < 300) {
@@ -1321,6 +1445,7 @@ export class TeachingHttpClient {
         entry.lastCookieServerDateMs = 0;
         entry.csrfToken = null;
         entry.csrfFetched = false;
+        entry.csrfCookieVersion = -1;
         entry.csrfPromise = null;
         if (shouldUseDiskSessionPersistence()) {
           writePersistedTeachingSessionFile(this.baseOrigin, username, finalJar, nowMs);
@@ -1348,36 +1473,60 @@ export class TeachingHttpClient {
     );
   }
 
-  private static isLoginRedirectLocation(location: string | null): boolean {
+  private static isLoginRedirectLocation(
+    location: string | null,
+    expectedBaseOrigin?: string
+  ): boolean {
     const raw = String(location || "").trim();
     if (!raw) return false;
     try {
-      const parsed = new URL(raw, "https://teachingmindx.top");
-      return /(?:^|\/)login\.php$/i.test(parsed.pathname);
+      const expectedOrigin = new URL(
+        expectedBaseOrigin || "https://teachingmindx.top"
+      ).origin;
+      const parsed = new URL(raw, expectedOrigin);
+      if (parsed.origin !== expectedOrigin) {
+        return false;
+      }
+      return /(?:^|\/)login\.php\/?$/i.test(parsed.pathname);
     } catch {
-      return /(?:^|\/)login\.php(?:[?#]|$)/i.test(raw);
+      return false;
     }
   }
 
-  private static isExplicitAuthRedirectLocation(location: string | null): boolean {
+  private static isExplicitAuthRedirectLocation(
+    location: string | null,
+    expectedBaseOrigin?: string
+  ): boolean {
     const raw = String(location || "").trim();
     if (!raw) return false;
-    if (TeachingHttpClient.isLoginRedirectLocation(raw)) {
+    if (TeachingHttpClient.isLoginRedirectLocation(raw, expectedBaseOrigin)) {
       return true;
     }
     try {
-      const parsed = new URL(raw, "https://teachingmindx.top");
-      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:\/|$)/i.test(
-        parsed.pathname
+      const expectedOrigin = new URL(
+        expectedBaseOrigin || "https://teachingmindx.top"
+      ).origin;
+      const parsed = new URL(raw, expectedOrigin);
+      if (parsed.origin !== expectedOrigin) {
+        return false;
+      }
+      return (
+        /(?:^|\/)(?:login|signin|sign-in)(?:\.php)?\/?$/i.test(
+          parsed.pathname
+        ) ||
+        /(?:^|\/)auth\/(?:login|signin|sign-in)(?:\.php)?\/?$/i.test(
+          parsed.pathname
+        )
       );
     } catch {
-      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:[/?#]|$)/i.test(raw);
+      return false;
     }
   }
 
   private static isSessionExpiredResponse(
     res: Response,
-    strictWrite: boolean = false
+    strictWrite: boolean = false,
+    expectedBaseOrigin?: string
   ): boolean {
     if (res.status === 401) return true;
     if (TeachingHttpClient.isRedirectStatus(res.status)) {
@@ -1385,7 +1534,10 @@ export class TeachingHttpClient {
       if (!loc || !loc.trim()) {
         return !strictWrite;
       }
-      return TeachingHttpClient.isExplicitAuthRedirectLocation(loc);
+      return TeachingHttpClient.isExplicitAuthRedirectLocation(
+        loc,
+        expectedBaseOrigin
+      );
     }
     return false;
   }
@@ -1400,13 +1552,16 @@ export class TeachingHttpClient {
     }`;
 
     const attemptGetJson = async (): Promise<
-      { expired: true; sessionVerBefore: number } | { expired: false; data: T }
+      | { expired: true; sessionVerBefore: number; cookieVerBefore: number }
+      | { expired: false; data: T }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
         const cookieCtx = this.beginRequestCookieContext();
         const sessionVerBefore = cookieCtx.expectedSessionVersion;
+        const cookieVerBefore = cookieCtx.cookieVerBefore;
         return await this.fetchWithStopAndTimeout<
-          { expired: true; sessionVerBefore: number } | { expired: false; data: T }
+          | { expired: true; sessionVerBefore: number; cookieVerBefore: number }
+          | { expired: false; data: T }
         >(
           url,
           {
@@ -1418,8 +1573,14 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
-            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
-              return { expired: true, sessionVerBefore };
+            if (
+              TeachingHttpClient.isSessionExpiredResponse(
+                res,
+                false,
+                this.baseOrigin
+              )
+            ) {
+              return { expired: true, sessionVerBefore, cookieVerBefore };
             }
             if (res.status === 403) {
               throw new Error(`HTTP 403 khi ${errorContext} (${query}).`);
@@ -1430,7 +1591,7 @@ export class TeachingHttpClient {
             if (typeof res.text === "function") {
               const rawText = await res.text();
               if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
-                return { expired: true, sessionVerBefore };
+                return { expired: true, sessionVerBefore, cookieVerBefore };
               }
               this.captureResponseCookies(res, cookieCtx);
               try {
@@ -1453,8 +1614,11 @@ export class TeachingHttpClient {
       return firstAttempt.data;
     }
 
-    // Anti-stale-session: only invalidate if nobody else already rotated the session
-    this.invalidateSession(firstAttempt.sessionVerBefore);
+    // Anti-stale-session: only invalidate if nobody else already rotated the session or cookies
+    this.invalidateSession(
+      firstAttempt.sessionVerBefore,
+      firstAttempt.cookieVerBefore
+    );
     await this.ensureLoggedIn();
 
     const retryAttempt = await attemptGetJson();
@@ -1493,11 +1657,13 @@ export class TeachingHttpClient {
     const url = `${this.baseOrigin}${normalizedPath}`;
 
     const attemptFetch = async (): Promise<
-      { redirected: true; sessionVerBefore: number } | { redirected: false; html: string }
+      | { redirected: true; sessionVerBefore: number; cookieVerBefore: number }
+      | { redirected: false; html: string }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
         const cookieCtx = this.beginRequestCookieContext();
         const sessionVerBefore = cookieCtx.expectedSessionVersion;
+        const cookieVerBefore = cookieCtx.cookieVerBefore;
         return await this.fetchWithStopAndTimeout(
           url,
           {
@@ -1510,8 +1676,14 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
-            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
-              return { redirected: true, sessionVerBefore };
+            if (
+              TeachingHttpClient.isSessionExpiredResponse(
+                res,
+                false,
+                this.baseOrigin
+              )
+            ) {
+              return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
             if (!res.ok) {
               throw new Error(
@@ -1520,7 +1692,7 @@ export class TeachingHttpClient {
             }
             const html = await res.text();
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
-              return { redirected: true, sessionVerBefore };
+              return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
             this.captureResponseCookies(res, cookieCtx);
             return { redirected: false, html };
@@ -1534,7 +1706,7 @@ export class TeachingHttpClient {
       return first.html;
     }
 
-    this.invalidateSession(first.sessionVerBefore);
+    this.invalidateSession(first.sessionVerBefore, first.cookieVerBefore);
     await this.ensureLoggedIn();
     const retry = await attemptFetch();
     if (retry.redirected) {
@@ -1558,6 +1730,7 @@ export class TeachingHttpClient {
       entry.csrfVersion++;
       entry.csrfToken = null;
       entry.csrfFetched = false;
+      entry.csrfCookieVersion = -1;
       entry.csrfPromise = null;
     }
 
@@ -1566,12 +1739,13 @@ export class TeachingHttpClient {
     const url = `${this.baseOrigin}/hocsinh.php`;
 
     const fetchCsrfPage = async (): Promise<
-      | { redirected: true; sessionVerBefore: number }
+      | { redirected: true; sessionVerBefore: number; cookieVerBefore: number }
       | { redirected: false; token: string | null }
     > => {
       return await this.executeReadWithTransientRetry(async () => {
         const cookieCtx = this.beginRequestCookieContext();
         const sessionVerBefore = cookieCtx.expectedSessionVersion;
+        const cookieVerBefore = cookieCtx.cookieVerBefore;
         return await this.fetchWithStopAndTimeout(
           url,
           {
@@ -1584,8 +1758,14 @@ export class TeachingHttpClient {
             redirect: "manual",
           },
           async (res) => {
-            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
-              return { redirected: true, sessionVerBefore };
+            if (
+              TeachingHttpClient.isSessionExpiredResponse(
+                res,
+                false,
+                this.baseOrigin
+              )
+            ) {
+              return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
             if (!res.ok) {
               throw new Error(
@@ -1594,7 +1774,7 @@ export class TeachingHttpClient {
             }
             const html = await res.text();
             if (TeachingHttpClient.looksLikeLoginHtml(html)) {
-              return { redirected: true, sessionVerBefore };
+              return { redirected: true, sessionVerBefore, cookieVerBefore };
             }
             this.captureResponseCookies(res, cookieCtx);
             return {
@@ -1620,6 +1800,7 @@ export class TeachingHttpClient {
       ) {
         latest.csrfToken = token;
         latest.csrfFetched = true;
+        latest.csrfCookieVersion = latest.cookieVersion;
         return token;
       }
       return latest.csrfFetched ? latest.csrfToken : token;
@@ -1631,7 +1812,7 @@ export class TeachingHttpClient {
         return commitIfCurrent(entry, expectedSessionVer, expectedCsrfVer, first.token);
       }
 
-      this.invalidateSession(first.sessionVerBefore);
+      this.invalidateSession(first.sessionVerBefore, first.cookieVerBefore);
       await this.ensureLoggedIn();
       const refreshedEntry = this.getOrInitSessionEntry();
       if (
@@ -1671,9 +1852,25 @@ export class TeachingHttpClient {
     const url = `${this.baseOrigin}/hocsinh.php`;
 
     type PostAttemptResult =
-      | { retryReason: "auth" }
-      | { retryReason: "csrf_403" }
-      | { retryReason: "csrf_payload"; data: T }
+      | {
+          retryReason: "auth";
+          sessionVerBefore: number;
+          cookieVerBefore: number;
+          csrfVerBefore: number;
+        }
+      | {
+          retryReason: "csrf_403";
+          sessionVerBefore: number;
+          cookieVerBefore: number;
+          csrfVerBefore: number;
+        }
+      | {
+          retryReason: "csrf_payload";
+          data: T;
+          sessionVerBefore: number;
+          cookieVerBefore: number;
+          csrfVerBefore: number;
+        }
       | { retryReason: null; data: T };
 
     // CRITICAL WRITE SAFETY: NEVER auto-retry postForm on transient network errors, socket resets,
@@ -1682,6 +1879,9 @@ export class TeachingHttpClient {
       csrfToken: string | null
     ): Promise<PostAttemptResult> => {
       const cookieCtx = this.beginRequestCookieContext();
+      const sessionVerBefore = cookieCtx.expectedSessionVersion;
+      const cookieVerBefore = cookieCtx.cookieVerBefore;
+      const csrfVerBefore = this.getOrInitSessionEntry().csrfVersion;
       const bodyParams = new URLSearchParams(formParams);
       const headers: Record<string, string> = {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1702,8 +1902,19 @@ export class TeachingHttpClient {
           redirect: "manual",
         },
         async (res) => {
-          if (TeachingHttpClient.isSessionExpiredResponse(res, true)) {
-            return { retryReason: "auth" };
+          if (
+            TeachingHttpClient.isSessionExpiredResponse(
+              res,
+              true,
+              this.baseOrigin
+            )
+          ) {
+            return {
+              retryReason: "auth",
+              sessionVerBefore,
+              cookieVerBefore,
+              csrfVerBefore,
+            };
           }
           if (TeachingHttpClient.isRedirectStatus(res.status)) {
             const loc = (res.headers.get("location") || "").trim();
@@ -1717,7 +1928,12 @@ export class TeachingHttpClient {
             const raw403 =
               typeof res.text === "function" ? await res.text() : "";
             if (TeachingHttpClient.looksLikeLoginHtml(raw403)) {
-              return { retryReason: "auth" };
+              return {
+                retryReason: "auth",
+                sessionVerBefore,
+                cookieVerBefore,
+                csrfVerBefore,
+              };
             }
             const trimmed403 = raw403.replace(/^\uFEFF/, "").trim();
             if (trimmed403.startsWith("{")) {
@@ -1733,7 +1949,12 @@ export class TeachingHttpClient {
                 !Array.isArray(parsed403)
               ) {
                 if (looksLikeCsrfRejectionPayload(parsed403, true)) {
-                  return { retryReason: "csrf_403" };
+                  return {
+                    retryReason: "csrf_403",
+                    sessionVerBefore,
+                    cookieVerBefore,
+                    csrfVerBefore,
+                  };
                 }
                 // Non-CSRF HTTP 403 JSON permission denial -> NEVER wipe session cookie or retry
                 const errObj = parsed403 as Record<string, unknown>;
@@ -1751,7 +1972,12 @@ export class TeachingHttpClient {
               }
             }
             if (looksLikeCsrfRejectionText(trimmed403)) {
-              return { retryReason: "csrf_403" };
+              return {
+                retryReason: "csrf_403",
+                sessionVerBefore,
+                cookieVerBefore,
+                csrfVerBefore,
+              };
             }
             // Generic/WAF/Nginx HTML or plain-text HTTP 403 (e.g. "Forbidden") -> NEVER retry or wipe session cookie
             throw new Error(`HTTP 403 khi ${errorContext}.`);
@@ -1761,7 +1987,12 @@ export class TeachingHttpClient {
           }
           const rawText = await res.text();
           if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
-            return { retryReason: "auth" };
+            return {
+              retryReason: "auth",
+              sessionVerBefore,
+              cookieVerBefore,
+              csrfVerBefore,
+            };
           }
           let data: T;
           try {
@@ -1772,7 +2003,13 @@ export class TeachingHttpClient {
             );
           }
           if (looksLikeCsrfRejectionPayload(data)) {
-            return { retryReason: "csrf_payload", data };
+            return {
+              retryReason: "csrf_payload",
+              data,
+              sessionVerBefore,
+              cookieVerBefore,
+              csrfVerBefore,
+            };
           }
           this.captureResponseCookies(res, cookieCtx);
           return { retryReason: null, data };
@@ -1784,20 +2021,33 @@ export class TeachingHttpClient {
     if (!this.getOrInitSessionEntry().csrfFetched) {
       initialToken = await this.ensureCsrfToken(false);
     }
-    const sessionVerBeforePost = this.getOrInitSessionEntry().sessionVersion;
     const firstAttempt = await sendPostOnce(initialToken);
     if (firstAttempt.retryReason === null) {
       return firstAttempt.data;
     }
 
-    // Single retry after refreshing session and CSRF token (avoid wiping an already-rotated session)
+    // Single retry after refreshing session and CSRF token (avoid wiping an already-rotated session or cookie)
     const curEntry = this.getOrInitSessionEntry();
-    const alreadyRotated = curEntry.sessionVersion !== sessionVerBeforePost;
+    const alreadyRotated =
+      curEntry.sessionVersion !== firstAttempt.sessionVerBefore ||
+      curEntry.cookieVersion !== firstAttempt.cookieVerBefore;
     if (!alreadyRotated) {
-      this.invalidateSession(sessionVerBeforePost);
+      this.invalidateSession(
+        firstAttempt.sessionVerBefore,
+        firstAttempt.cookieVerBefore
+      );
     }
     await this.ensureLoggedIn();
-    const refreshedToken = await this.ensureCsrfToken(!alreadyRotated);
+    const postLoginEntry = this.getOrInitSessionEntry();
+    const csrfUpdatedAfterRotation =
+      postLoginEntry.csrfVersion !== firstAttempt.csrfVerBefore &&
+      postLoginEntry.csrfFetched &&
+      postLoginEntry.csrfCookieVersion === postLoginEntry.cookieVersion;
+    const shouldForceRefreshCsrf =
+      firstAttempt.retryReason !== "auth" ||
+      !alreadyRotated ||
+      !csrfUpdatedAfterRotation;
+    const refreshedToken = await this.ensureCsrfToken(shouldForceRefreshCsrf);
     const retryAttempt = await sendPostOnce(refreshedToken);
 
     if (retryAttempt.retryReason === "auth") {
