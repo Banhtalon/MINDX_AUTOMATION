@@ -1739,7 +1739,26 @@ const PERMANENT_FIREBASE_REFRESH_ERROR_CODES = new Set([
   "PROJECT_NUMBER_MISMATCH",
   "INVALID_ID_TOKEN",
   "API_KEY_INVALID",
+  "API_KEY_HTTP_REFERRER_BLOCKED",
+  "API_KEY_SERVICE_BLOCKED",
+  "INVALID_GRANT_TYPE",
+  "MISSING_REFRESH_TOKEN",
 ]);
+
+const TRANSIENT_FIREBASE_REFRESH_ERROR_CODES = new Set([
+  "QUOTA_EXCEEDED",
+  "TOO_MANY_ATTEMPTS_TRY_LATER",
+  "RESOURCE_EXHAUSTED",
+  "UNAVAILABLE",
+  "INTERNAL",
+  "DEADLINE_EXCEEDED",
+  "BACKEND_ERROR",
+  "SERVICE_UNAVAILABLE",
+]);
+
+function isFirebaseApiKeyErrorCode(code: string): boolean {
+  return /^API_KEY_[A-Z0-9_]+$/.test(String(code || "").trim().toUpperCase());
+}
 
 /**
  * 3-way LMS HTTP/GraphQL error classifier:
@@ -1904,25 +1923,42 @@ export function extractFirebaseErrorCode(parsed: any): string {
 }
 
 /**
- * Returns `true` ONLY for permanent Firebase `securetoken` refresh failures where the cached
- * refreshToken/key is provably dead and safe to invalidate.
- * Strictly returns `false` for transient 429/5xx/network/unknown 403 errors.
+ * Returns `true` for permanent / self-healable structured Google/Firebase 400/401/403 refresh failures
+ * where the cached refreshToken/API key cannot succeed and should be stale-safely invalidated so
+ * Direct Auth / Playwright fallback can recover.
+ * Strictly returns `false` (TRANSIENT — NEVER delete cached token) for:
+ * - network errors (`status === 0`), `status === 429`, `status >= 500`
+ * - opaque non-JSON HTML/text proxy/WAF replies (`parsed === null`)
+ * - explicit transient Firebase/RPC codes (`QUOTA_EXCEEDED`, `TOO_MANY_ATTEMPTS_TRY_LATER`,
+ *   `RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`, `BACKEND_ERROR`, `SERVICE_UNAVAILABLE`)
+ * - generic/unknown 403 payloads lacking a structured Google/Firebase error code.
  */
 export function isPermanentFirebaseRefreshError(status: number, parsed: any): boolean {
   if (!Number.isFinite(status) || status === 0 || status === 429 || status >= 500) {
     return false;
   }
-  const code = extractFirebaseErrorCode(parsed);
-  if (code && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(code)) {
-    return true;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false;
   }
+
+  const code = extractFirebaseErrorCode(parsed);
+  if (code && TRANSIENT_FIREBASE_REFRESH_ERROR_CODES.has(code)) {
+    return false;
+  }
+
   const details = Array.isArray(parsed?.error?.details) ? parsed.error.details : [];
   for (const d of details) {
     const reason = String(d?.reason || "").trim().toUpperCase();
-    if (reason && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(reason)) {
-      return true;
+    if (reason && TRANSIENT_FIREBASE_REFRESH_ERROR_CODES.has(reason)) {
+      return false;
     }
   }
+
+  const statusCodeStr = String(parsed?.error?.status || "").trim().toUpperCase();
+  if (statusCodeStr && TRANSIENT_FIREBASE_REFRESH_ERROR_CODES.has(statusCodeStr)) {
+    return false;
+  }
+
   const rawJoined = [
     typeof parsed?.error === "string" ? parsed.error : "",
     parsed?.error?.message,
@@ -1931,11 +1967,33 @@ export function isPermanentFirebaseRefreshError(status: number, parsed: any): bo
     .filter(Boolean)
     .join(" ")
     .toUpperCase();
+  for (const trans of TRANSIENT_FIREBASE_REFRESH_ERROR_CODES) {
+    if (new RegExp(`\\b${trans}\\b`).test(rawJoined)) {
+      return false;
+    }
+  }
+
+  if (code && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(code)) {
+    return true;
+  }
+  for (const d of details) {
+    const reason = String(d?.reason || "").trim().toUpperCase();
+    if (reason && PERMANENT_FIREBASE_REFRESH_ERROR_CODES.has(reason)) {
+      return true;
+    }
+  }
   for (const perm of PERMANENT_FIREBASE_REFRESH_ERROR_CODES) {
     if (new RegExp(`\\b${perm}\\b`).test(rawJoined)) {
       return true;
     }
   }
+
+  // Structured non-transient Google/Firebase 400/401/403 JSON error with an explicit error code
+  // (e.g. API_KEY_*, INVALID_*, MISSING_*, PROJECT_*, etc.) -> self-heal instead of looping "Lỗi tạm thời".
+  if ((status === 400 || status === 401 || status === 403) && Boolean(code)) {
+    return true;
+  }
+
   return false;
 }
 
@@ -3139,9 +3197,10 @@ export class LmsHttpClient {
     try {
       signInRaw = await runDirectSignInAttempt(apiKey);
     } catch (firstErr: any) {
-      // If cached API key became stale (`API_KEY_INVALID`), try fetching fresh public MindX key once
+      // If cached API key became stale/blocked (`API_KEY_INVALID`, `API_KEY_HTTP_REFERRER_BLOCKED`, `API_KEY_SERVICE_BLOCKED`),
+      // try fetching fresh public MindX key once
       if (
-        firstErr?.firebaseErrorCode === "API_KEY_INVALID" &&
+        isFirebaseApiKeyErrorCode(firstErr?.firebaseErrorCode) &&
         !process.env.MINDX_FIREBASE_API_KEY?.trim()
       ) {
         clearPublicFirebaseApiKeyCacheForTest();
@@ -3605,6 +3664,10 @@ export class LmsHttpClient {
                 `${LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX} Không gia hạn được Firebase token LMS (${role}) ở chế độ thuần API; cần đăng nhập lại trong hàng đợi.`
               );
             }
+            if (isFirebaseApiKeyErrorCode((refreshErr as any)?.firebaseErrorCode)) {
+              apiKeyHint = "";
+              clearPublicFirebaseApiKeyCacheForTest();
+            }
             // Permanent refresh error -> already invalidated stale-safely; proceed to Direct Auth / Playwright
           }
         }
@@ -3888,8 +3951,15 @@ export class LmsHttpClient {
                   ) {
                     return diskNow;
                   }
-                  const apiKeyHint =
-                    diskNow?.firebaseApiKey || failedTokenBeforeRetry2.firebaseApiKey || "";
+                  const refreshFailedWithApiKeyErr = isFirebaseApiKeyErrorCode(
+                    (lastRefreshErr as any)?.firebaseErrorCode
+                  );
+                  if (refreshFailedWithApiKeyErr) {
+                    clearPublicFirebaseApiKeyCacheForTest();
+                  }
+                  const apiKeyHint = refreshFailedWithApiKeyErr
+                    ? ""
+                    : diskNow?.firebaseApiKey || failedTokenBeforeRetry2.firebaseApiKey || "";
                   invalidateCachedLmsTokenIfMatching(params.role, {
                     expectedIdToken: failedTokenBeforeRetry2.idToken,
                     expectedRefreshToken: failedTokenBeforeRetry2.refreshToken,

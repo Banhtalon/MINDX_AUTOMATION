@@ -317,6 +317,10 @@ async function main() {
       "PROJECT_NUMBER_MISMATCH",
       "INVALID_ID_TOKEN",
       "API_KEY_INVALID",
+      "API_KEY_HTTP_REFERRER_BLOCKED",
+      "API_KEY_SERVICE_BLOCKED",
+      "INVALID_GRANT_TYPE",
+      "MISSING_REFRESH_TOKEN",
     ]) {
       assert.equal(
         isPermanentFirebaseRefreshError(400, { error: { message: permCode } }),
@@ -324,13 +328,61 @@ async function main() {
         `${permCode} phải được phân loại là lỗi refresh vĩnh viễn`
       );
     }
+    assert.equal(
+      isPermanentFirebaseRefreshError(403, {
+        error: {
+          code: 403,
+          message: "Requests from referer <empty> are blocked.",
+          status: "PERMISSION_DENIED",
+          details: [{ reason: "API_KEY_HTTP_REFERRER_BLOCKED" }],
+        },
+      }),
+      true,
+      "[P2-1]: HTTP 403 structured API_KEY_HTTP_REFERRER_BLOCKED phải tự phục hồi"
+    );
+    assert.equal(
+      isPermanentFirebaseRefreshError(403, {
+        error: {
+          code: 403,
+          message: "Requests to this API securetoken.googleapis.com are blocked.",
+          status: "PERMISSION_DENIED",
+          details: [{ reason: "API_KEY_SERVICE_BLOCKED" }],
+        },
+      }),
+      true,
+      "[P2-1]: HTTP 403 structured API_KEY_SERVICE_BLOCKED phải tự phục hồi"
+    );
     assert.equal(isPermanentFirebaseRefreshError(429, { error: { message: "RATE_LIMIT_EXCEEDED" } }), false);
     assert.equal(isPermanentFirebaseRefreshError(500, { error: { message: "INTERNAL" } }), false);
     assert.equal(isPermanentFirebaseRefreshError(503, null), false);
     assert.equal(isPermanentFirebaseRefreshError(403, { error: { message: "Forbidden" } }), false);
+    assert.equal(isPermanentFirebaseRefreshError(403, null), false, "[P2-1]: Opaque HTML 403 phải giữ TRANSIENT");
     assert.equal(isPermanentFirebaseRefreshError(429, { error: { message: "TOKEN_EXPIRED" } }), false);
+    for (const transCode of [
+      "QUOTA_EXCEEDED",
+      "TOO_MANY_ATTEMPTS_TRY_LATER",
+      "RESOURCE_EXHAUSTED",
+      "UNAVAILABLE",
+      "INTERNAL",
+      "DEADLINE_EXCEEDED",
+      "BACKEND_ERROR",
+      "SERVICE_UNAVAILABLE",
+    ]) {
+      assert.equal(
+        isPermanentFirebaseRefreshError(400, { error: { message: transCode } }),
+        false,
+        `[P2-1]: ${transCode} (HTTP 400) phải giữ TRANSIENT`
+      );
+      assert.equal(
+        isPermanentFirebaseRefreshError(403, {
+          error: { status: transCode, details: [{ reason: transCode }] },
+        }),
+        false,
+        `[P2-1]: ${transCode} (HTTP 403) phải giữ TRANSIENT`
+      );
+    }
 
-    // Transient 429 / 500 / 503 / unknown 403 / network error on securetoken MUST NEVER delete cached token or launch Playwright
+    // Transient 429 / 500 / 503 / QUOTA_EXCEEDED / RESOURCE_EXHAUSTED / unknown 403 / opaque HTML 403 / network error on securetoken MUST NEVER delete cached token or launch Playwright
     let bootCallsB = 0;
     setLmsBootstrapHandlerForTest(async () => {
       bootCallsB++;
@@ -340,7 +392,28 @@ async function main() {
       ["HTTP 429", async () => makeJsonResp(429, { error: { message: "TOO_MANY_REQUESTS" } })],
       ["HTTP 500", async () => makeJsonResp(500, { error: { message: "INTERNAL" } })],
       ["HTTP 503", async () => makeJsonResp(503, { error: { message: "UNAVAILABLE" } })],
-      ["Unknown HTTP 403", async () => makeJsonResp(403, { error: { message: "Forbidden" } })],
+      ["HTTP 400 QUOTA_EXCEEDED", async () => makeJsonResp(400, { error: { message: "QUOTA_EXCEEDED" } })],
+      [
+        "HTTP 403 RESOURCE_EXHAUSTED",
+        async () =>
+          makeJsonResp(403, {
+            error: {
+              code: 403,
+              status: "RESOURCE_EXHAUSTED",
+              message: "Quota exceeded.",
+              details: [{ reason: "RESOURCE_EXHAUSTED" }],
+            },
+          }),
+      ],
+      ["Unknown HTTP 403 JSON", async () => makeJsonResp(403, { error: { message: "Forbidden" } })],
+      [
+        "Opaque HTML HTTP 403 proxy",
+        async () => ({
+          status: 403,
+          headers: { "content-type": "text/html" },
+          body: Buffer.from("<html><body>403 Access Denied by Proxy</body></html>"),
+        }),
+      ],
       [
         "Network ECONNRESET",
         async () => {
@@ -369,6 +442,169 @@ async function main() {
         `securetoken ${label}: nội dung cached token phải nguyên vẹn`
       );
       assert.equal(bootCallsB, 0, `securetoken ${label}: không được kích hoạt Playwright fallback`);
+    }
+
+    // [P2-1] Self-heal end-to-end: API_KEY_HTTP_REFERRER_BLOCKED, API_KEY_SERVICE_BLOCKED,
+    // INVALID_GRANT_TYPE, MISSING_REFRESH_TOKEN on securetoken ALL self-heal via Direct Auth (incl. public key auto-refresh)
+    // instead of getting stuck looping "Lỗi tạm thời"!
+    const selfHealTeacherJwt = makeUnsignedJwt({
+      email: "teacher.pack1@mindx.edu.vn",
+      username: "teacher.pack1",
+      id: "uid_teacher_self_heal",
+      roles: ["TEACHER"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    for (const [label, statusCode, errPayload, usesBlockedKey] of [
+      [
+        "API_KEY_HTTP_REFERRER_BLOCKED",
+        403,
+        {
+          error: {
+            code: 403,
+            message: "Requests from referer <empty> are blocked.",
+            status: "PERMISSION_DENIED",
+            details: [{ reason: "API_KEY_HTTP_REFERRER_BLOCKED" }],
+          },
+        },
+        true,
+      ],
+      [
+        "API_KEY_SERVICE_BLOCKED",
+        403,
+        {
+          error: {
+            code: 403,
+            message: "Requests to this API are blocked.",
+            status: "PERMISSION_DENIED",
+            details: [{ reason: "API_KEY_SERVICE_BLOCKED" }],
+          },
+        },
+        true,
+      ],
+      ["INVALID_GRANT_TYPE", 400, { error: { message: "INVALID_GRANT_TYPE" } }, false],
+      ["MISSING_REFRESH_TOKEN", 400, { error: { message: "MISSING_REFRESH_TOKEN" } }, false],
+    ] as const) {
+      delete process.env.MINDX_FIREBASE_API_KEY;
+      resetLmsAuthCoordinatorForTest();
+      clearPublicFirebaseApiKeyCacheForTest();
+      invalidateCachedLmsToken("ADMIN");
+      setLmsDirectAuthEnabledForTest(true);
+      const blockedKey = "AIzaSyBlockedOrStaleKeyForP2100000001";
+      const freshSelfHealKey = "AIzaSyFreshSelfHealProdKeyP2100000002";
+      writeTokenFile(teacherTokenPath, {
+        firebaseApiKey: blockedKey,
+        expiresAtMs: Date.now() - 60_000,
+        refreshToken: "refresh_stale_p21",
+      });
+
+      let refreshCallsP21 = 0;
+      let directSignInCallsP21 = 0;
+      let usedFreshKeyInSignIn = false;
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("securetoken.googleapis.com")) {
+          refreshCallsP21++;
+          return makeJsonResp(statusCode, errPayload);
+        }
+        if (url === "https://base.mindx.edu.vn/") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/html" },
+            body: Buffer.from(
+              `<html><script>const prod = { apiKey: "${freshSelfHealKey}", authDomain: "mindx-edu-prod.firebaseapp.com", projectId: "mindx-edu-prod" };</script></html>`
+            ),
+          };
+        }
+        if (url.includes("accounts:signInWithPassword")) {
+          directSignInCallsP21++;
+          if (usesBlockedKey && url.includes(blockedKey)) {
+            return makeJsonResp(statusCode, errPayload);
+          }
+          if (url.includes(freshSelfHealKey)) {
+            usedFreshKeyInSignIn = true;
+          }
+          return makeJsonResp(200, {
+            idToken: selfHealTeacherJwt,
+            refreshToken: "refresh_healed_p21",
+            expiresIn: "3600",
+            localId: "uid_teacher_self_heal",
+            email: "teacher.pack1@mindx.edu.vn",
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          return makeJsonResp(200, {
+            data: { classes: { data: [{ id: "CLS_HEAL", name: "VT-C4K-01" }], pagination: { total: 1 } } },
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+
+      const healed = await lmsHttpClient.getValidTokenRecord("TEACHER");
+      assert.equal(healed.idToken, selfHealTeacherJwt, `[P2-1 ${label}]: Phải tự phục hồi lấy token mới`);
+      assert.equal(refreshCallsP21, 1, `[P2-1 ${label}]: Chỉ gọi securetoken 1 lần rồi tự chuyển Direct Auth`);
+      assert.equal(directSignInCallsP21, 1, `[P2-1 ${label}]: Direct Auth phải chạy tự phục hồi`);
+      if (usesBlockedKey) {
+        assert.equal(
+          usedFreshKeyInSignIn,
+          true,
+          `[P2-1 ${label}]: Phải tự làm mới public Firebase API key thay vì dùng lại key bị chặn`
+        );
+        assert.equal(healed.firebaseApiKey, freshSelfHealKey);
+      }
+      assert.equal(bootCallsB, 0, `[P2-1 ${label}]: Direct Auth tự phục hồi không cần Playwright`);
+    }
+
+    // [P2-1] Direct Auth auto-refreshes public API key when signInWithPassword itself hits API_KEY_HTTP_REFERRER_BLOCKED / API_KEY_SERVICE_BLOCKED
+    for (const apiKeyErrCode of ["API_KEY_HTTP_REFERRER_BLOCKED", "API_KEY_SERVICE_BLOCKED"] as const) {
+      delete process.env.MINDX_FIREBASE_API_KEY;
+      resetLmsAuthCoordinatorForTest();
+      clearPublicFirebaseApiKeyCacheForTest();
+      setLmsDirectAuthEnabledForTest(true);
+      const badKey = "AIzaSyDirectBlockedKey000000000000001";
+      const goodKey = "AIzaSyDirectRecoveredKey0000000000002";
+      writeTokenFile(teacherTokenPath, {
+        firebaseApiKey: badKey,
+        expiresAtMs: Date.now() - 60_000,
+        refreshToken: "",
+      });
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("accounts:signInWithPassword") && url.includes(badKey)) {
+          return makeJsonResp(403, {
+            error: {
+              code: 403,
+              status: "PERMISSION_DENIED",
+              message: "API key blocked.",
+              details: [{ reason: apiKeyErrCode }],
+            },
+          });
+        }
+        if (url === "https://base.mindx.edu.vn/") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/html" },
+            body: Buffer.from(
+              `<html><script>const prod = { apiKey: "${goodKey}", authDomain: "mindx-edu-prod.firebaseapp.com", projectId: "mindx-edu-prod" };</script></html>`
+            ),
+          };
+        }
+        if (url.includes("accounts:signInWithPassword") && url.includes(goodKey)) {
+          return makeJsonResp(200, {
+            idToken: selfHealTeacherJwt,
+            refreshToken: "refresh_direct_key_recovered",
+            expiresIn: "3600",
+            localId: "uid_teacher_self_heal",
+            email: "teacher.pack1@mindx.edu.vn",
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          return makeJsonResp(200, {
+            data: { classes: { data: [], pagination: { total: 0 } } },
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+      const recovered = await lmsHttpClient.loginViaDirectAuthApi("TEACHER");
+      assert.equal(recovered.firebaseApiKey, goodKey, `[P2-1]: Direct Auth phải tự đổi key mới khi gặp ${apiKeyErrCode}`);
+      assert.equal(bootCallsB, 0);
     }
 
     // USER_DISABLED on securetoken invalidates dead token & stops immediately (0 Direct Auth, 0 Playwright)
