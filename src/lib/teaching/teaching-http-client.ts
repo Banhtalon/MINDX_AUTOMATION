@@ -1,5 +1,10 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { config } from "../config";
 import { taskQueue } from "../queue/task-queue";
+import { assertPathAllowed } from "../security/path-allowlist";
 
 export interface SharedRemoteTeachingStudent {
   id: number;
@@ -8,8 +13,30 @@ export interface SharedRemoteTeachingStudent {
   status: string;
 }
 
+export interface TeachingCookieRecord {
+  name: string;
+  value: string;
+  expiresAtMs: number | null;
+}
+
+interface PersistedTeachingSessionFile {
+  origin: string;
+  username: string;
+  savedAt: string;
+  cookies: TeachingCookieRecord[];
+}
+
+interface ParsedSetCookieUpdate {
+  name: string;
+  value: string;
+  expiresAtMs: number | null;
+  deleteCookie: boolean;
+}
+
 interface SharedSessionEntry {
+  cookies: Map<string, TeachingCookieRecord>;
   cookieHeader: string;
+  hadPersistentCookie: boolean;
   loginPromise: Promise<void> | null;
   csrfToken: string | null;
   csrfFetched: boolean;
@@ -26,8 +53,474 @@ interface CachedStudentsEntry {
   username: string;
 }
 
+const COOKIE_EXPIRY_SAFETY_MARGIN_MS = 30_000;
+const SESSION_ONLY_DISK_MAX_AGE_MS = 20 * 60 * 1000;
+
+const NATIVE_GLOBAL_FETCH: typeof globalThis.fetch | undefined =
+  typeof globalThis.fetch === "function" ? globalThis.fetch : undefined;
+
+const TRANSIENT_TEACHING_NET_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_SOCKET_CONNECTION_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
 const sharedSessions = new Map<string, SharedSessionEntry>();
 const sharedStudentCache = new Map<string, CachedStudentsEntry>();
+
+function isQueueStoppedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /QUEUE_STOPPED/i.test(msg);
+}
+
+export function isTransientTeachingNetworkError(err: unknown): boolean {
+  if (!err || isQueueStoppedError(err)) return false;
+  if ((process as any).__mindxQueueStopped || taskQueue.getStatus().isStopped) {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    /Quá thời gian chờ|\[Teaching Auth Error\]|\[Teaching Protocol Error\]|\[Security Exception\]/i.test(
+      msg
+    )
+  ) {
+    return false;
+  }
+  const anyErr = err as any;
+  const codes = [
+    String(anyErr?.code || "").trim().toUpperCase(),
+    String(anyErr?.cause?.code || "").trim().toUpperCase(),
+    String(anyErr?.cause?.cause?.code || "").trim().toUpperCase(),
+  ].filter(Boolean);
+  if (codes.some((c) => TRANSIENT_TEACHING_NET_ERROR_CODES.has(c))) {
+    return true;
+  }
+  const causeMsg =
+    anyErr?.cause instanceof Error ? anyErr.cause.message : String(anyErr?.cause || "");
+  const combinedMsg = `${msg} ${causeMsg}`;
+  return /\b(ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)\b|fetch failed|socket hang up|TLS socket disconnected|Client network socket disconnected/i.test(
+    combinedMsg
+  );
+}
+
+async function sleepWithStopGuard(delayMs: number): Promise<void> {
+  ensureQueueNotStopped();
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let unsub: (() => void) | null = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+    };
+    unsub = taskQueue.subscribeStatus((st) => {
+      if (settled) return;
+      if (st.isStopped || (process as any).__mindxQueueStopped) {
+        settled = true;
+        cleanup();
+        reject(new Error("QUEUE_STOPPED: Tác vụ đã bị dừng khẩn cấp (Stop Bot)."));
+      }
+    });
+    if ((process as any).__mindxQueueStopped || taskQueue.getStatus().isStopped) {
+      settled = true;
+      cleanup();
+      reject(new Error("QUEUE_STOPPED: Tác vụ đã bị dừng khẩn cấp (Stop Bot)."));
+      return;
+    }
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    }, delayMs);
+  });
+}
+
+function isIsolatedTestEnvWithoutSessionDir(): boolean {
+  return (
+    process.env.NODE_ENV === "test" ||
+    Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim()) ||
+    Boolean(process.env.MINDX_RUNNING_CLASSES_PATH?.trim()) ||
+    Boolean(process.env.MINDX_ROLE_STATE_DIR?.trim()) ||
+    Boolean(process.env.MINDX_CONFIG_DIR?.trim()) ||
+    Boolean(process.env.MINDX_LMS_TOKEN_DIR?.trim())
+  );
+}
+
+function shouldUseDiskSessionPersistence(): boolean {
+  if (process.env.MINDX_TEACHING_SESSION_DIR?.trim()) {
+    return true;
+  }
+  if (isIsolatedTestEnvWithoutSessionDir()) {
+    return false;
+  }
+  if (NATIVE_GLOBAL_FETCH && globalThis.fetch !== NATIVE_GLOBAL_FETCH) {
+    return false;
+  }
+  return true;
+}
+
+function isPathWithinDirectory(targetPath: string, rootDir: string): boolean {
+  const norm = (p: string) =>
+    process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+  const sep = process.platform === "win32" ? "\\" : path.sep;
+  const resolvedTarget = norm(targetPath);
+  const resolvedRoot = norm(rootDir);
+  if (resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + sep)) {
+    return true;
+  }
+  try {
+    const realRoot = norm(fs.realpathSync(rootDir));
+    let probe = path.resolve(targetPath);
+    const tail: string[] = [];
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      tail.unshift(path.basename(probe));
+      probe = parent;
+    }
+    const realTarget = fs.existsSync(probe)
+      ? norm(tail.length > 0 ? path.join(fs.realpathSync(probe), ...tail) : fs.realpathSync(probe))
+      : resolvedTarget;
+    return realTarget === realRoot || realTarget.startsWith(realRoot + sep);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTeachingSessionDir(): string {
+  const custom = process.env.MINDX_TEACHING_SESSION_DIR?.trim();
+  if (custom) {
+    const resolved = path.resolve(process.cwd(), custom);
+    if (isPathWithinDirectory(resolved, os.tmpdir())) {
+      return resolved;
+    }
+    return assertPathAllowed(resolved);
+  }
+  return assertPathAllowed(path.resolve(process.cwd(), "playwright-auth"));
+}
+
+export function resolveTeachingSessionFilePath(origin: string, username: string): string {
+  const dir = resolveTeachingSessionDir();
+  const normalizedOrigin = String(origin || "").trim().replace(/\/+$/, "");
+  const normalizedUser = String(username || "").trim();
+  const hash = crypto
+    .createHash("sha256")
+    .update(`${normalizedOrigin}::${normalizedUser}`)
+    .digest("hex")
+    .slice(0, 12);
+  return path.join(dir, `teaching_session_${hash}.json`);
+}
+
+export function parseSetCookieHeader(
+  rawCookie: string,
+  nowMs: number = Date.now()
+): ParsedSetCookieUpdate | null {
+  const parts = String(rawCookie || "")
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const pair = parts[0];
+  const eqIdx = pair.indexOf("=");
+  if (eqIdx <= 0) return null;
+
+  const name = pair.slice(0, eqIdx).trim();
+  const value = pair.slice(eqIdx + 1).trim();
+  if (!name) return null;
+
+  let maxAgeSec: number | null = null;
+  let expiresAttrMs: number | null = null;
+
+  for (let i = 1; i < parts.length; i++) {
+    const attr = parts[i];
+    const aEq = attr.indexOf("=");
+    if (aEq <= 0) continue;
+    const attrName = attr.slice(0, aEq).trim().toLowerCase();
+    const attrVal = attr.slice(aEq + 1).trim();
+
+    if (attrName === "max-age") {
+      if (/^-?\d+$/.test(attrVal)) {
+        maxAgeSec = Number.parseInt(attrVal, 10);
+      }
+    } else if (attrName === "expires") {
+      const parsedMs = Date.parse(attrVal);
+      if (Number.isFinite(parsedMs)) {
+        expiresAttrMs = parsedMs;
+      }
+    }
+  }
+
+  let expiresAtMs: number | null = null;
+  let deleteCookie = !value;
+
+  // Honor Max-Age first per RFC 6265 Section 5.3
+  if (maxAgeSec !== null) {
+    if (maxAgeSec <= 0) {
+      deleteCookie = true;
+      expiresAtMs = 0;
+    } else {
+      expiresAtMs = nowMs + maxAgeSec * 1000;
+    }
+  } else if (expiresAttrMs !== null) {
+    expiresAtMs = expiresAttrMs;
+    if (expiresAttrMs <= nowMs) {
+      deleteCookie = true;
+    }
+  }
+
+  return {
+    name,
+    value,
+    expiresAtMs,
+    deleteCookie,
+  };
+}
+
+function extractRawSetCookieHeaders(res: Response): string[] {
+  const hdrs = res.headers as unknown as {
+    getSetCookie?: () => string[];
+    get: (name: string) => string | null;
+  };
+  if (typeof hdrs.getSetCookie === "function") {
+    const list = hdrs.getSetCookie();
+    if (Array.isArray(list)) {
+      return list.map((s) => String(s || "").trim()).filter(Boolean);
+    }
+  }
+  const single = hdrs.get("set-cookie");
+  if (!single) return [];
+  return String(single)
+    .split(/,(?=\s*[^;=,\s]+=)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function isCookieExpiredForReuse(
+  cookie: TeachingCookieRecord,
+  nowMs: number = Date.now()
+): boolean {
+  return (
+    cookie.expiresAtMs !== null &&
+    nowMs >= cookie.expiresAtMs - COOKIE_EXPIRY_SAFETY_MARGIN_MS
+  );
+}
+
+function mergeSetCookieHeadersIntoMap(
+  target: Map<string, TeachingCookieRecord>,
+  rawHeaders: string[],
+  nowMs: number = Date.now()
+): boolean {
+  let changed = false;
+  for (const rawCookie of rawHeaders) {
+    const parsed = parseSetCookieHeader(rawCookie, nowMs);
+    if (!parsed) continue;
+    if (parsed.deleteCookie) {
+      if (target.delete(parsed.name)) {
+        changed = true;
+      }
+      continue;
+    }
+    const prev = target.get(parsed.name);
+    if (
+      !prev ||
+      prev.value !== parsed.value ||
+      prev.expiresAtMs !== parsed.expiresAtMs
+    ) {
+      target.set(parsed.name, {
+        name: parsed.name,
+        value: parsed.value,
+        expiresAtMs: parsed.expiresAtMs,
+      });
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function formatCookieHeader(cookies: Map<string, TeachingCookieRecord>): string {
+  return Array.from(cookies.values())
+    .filter((c) => Boolean(c.name && c.value))
+    .map((c) => `${c.name}=${c.value}`)
+    .join("; ");
+}
+
+function deletePersistedTeachingSessionFile(origin: string, username: string): void {
+  try {
+    const filePath = resolveTeachingSessionFilePath(origin, username);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("[Security Exception]")) {
+      throw err;
+    }
+    // ignore non-security cleanup errors
+  }
+}
+
+function writePersistedTeachingSessionFile(
+  origin: string,
+  username: string,
+  cookies: Map<string, TeachingCookieRecord>,
+  nowMs: number = Date.now()
+): void {
+  const validCookies = Array.from(cookies.values()).filter(
+    (c) =>
+      Boolean(c.name && c.value) &&
+      (c.expiresAtMs === null || c.expiresAtMs > nowMs)
+  );
+  if (validCookies.length === 0) return;
+
+  const filePath = resolveTeachingSessionFilePath(origin, username);
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const payload: PersistedTeachingSessionFile = {
+    origin: String(origin || "").trim().replace(/\/+$/, ""),
+    username: String(username || "").trim(),
+    savedAt: new Date(nowMs).toISOString(),
+    cookies: validCookies,
+  };
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto
+    .randomBytes(4)
+    .toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore temp cleanup error
+    }
+    if (err instanceof Error && err.message.includes("[Security Exception]")) {
+      throw err;
+    }
+    // non-fatal disk persistence write failure (RAM session still works)
+  }
+}
+
+function readPersistedTeachingSessionFile(
+  origin: string,
+  username: string,
+  nowMs: number = Date.now()
+): { cookies: TeachingCookieRecord[]; hadPersistentCookie: boolean } | null {
+  let filePath: string;
+  try {
+    filePath = resolveTeachingSessionFilePath(origin, username);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("[Security Exception]")) {
+      throw err;
+    }
+    return null;
+  }
+  if (!fs.existsSync(filePath)) return null;
+
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedTeachingSessionFile>;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cookies)) {
+      return null;
+    }
+    const expectedOrigin = String(origin || "").trim().replace(/\/+$/, "");
+    const expectedUser = String(username || "").trim();
+    if (
+      String(parsed.origin || "").trim().replace(/\/+$/, "") !== expectedOrigin ||
+      String(parsed.username || "").trim() !== expectedUser
+    ) {
+      return null;
+    }
+
+    const validPersistent: TeachingCookieRecord[] = [];
+    const sessionOnly: TeachingCookieRecord[] = [];
+    let expiredPersistentCount = 0;
+
+    for (const item of parsed.cookies) {
+      if (!item || typeof item !== "object") continue;
+      const name = String((item as any).name || "").trim();
+      const value = String((item as any).value || "").trim();
+      if (!name || !value) continue;
+
+      const rawExp = (item as any).expiresAtMs;
+      const expiresAtMs =
+        rawExp === null || rawExp === undefined
+          ? null
+          : typeof rawExp === "number" && Number.isFinite(rawExp)
+          ? rawExp
+          : NaN;
+      if (Number.isNaN(expiresAtMs)) continue;
+
+      const rec: TeachingCookieRecord = { name, value, expiresAtMs };
+      if (expiresAtMs !== null) {
+        if (isCookieExpiredForReuse(rec, nowMs)) {
+          expiredPersistentCount++;
+        } else {
+          validPersistent.push(rec);
+        }
+      } else {
+        sessionOnly.push(rec);
+      }
+    }
+
+    if (validPersistent.length > 0) {
+      const merged = [...sessionOnly, ...validPersistent];
+      if (expiredPersistentCount > 0) {
+        const prunedMap = new Map<string, TeachingCookieRecord>();
+        for (const c of merged) prunedMap.set(c.name, c);
+        writePersistedTeachingSessionFile(origin, username, prunedMap, nowMs);
+      }
+      return { cookies: merged, hadPersistentCookie: true };
+    }
+
+    // All persistent cookies expired -> do NOT trust leftover session-only cookies (e.g. old PHPSESSID)
+    if (expiredPersistentCount > 0) {
+      deletePersistedTeachingSessionFile(origin, username);
+      return null;
+    }
+
+    // Session-only cookies (server emitted no Max-Age/Expires) -> allow reuse only while recently saved
+    if (sessionOnly.length > 0) {
+      const savedAtMs = Date.parse(String(parsed.savedAt || ""));
+      if (
+        Number.isFinite(savedAtMs) &&
+        nowMs - savedAtMs <= SESSION_ONLY_DISK_MAX_AGE_MS &&
+        nowMs >= savedAtMs - 60_000
+      ) {
+        return { cookies: sessionOnly, hadPersistentCookie: false };
+      }
+      deletePersistedTeachingSessionFile(origin, username);
+      return null;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 function cloneJsonPayload<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== "object") {
@@ -57,12 +550,19 @@ export function extractTeachingCsrfTokenFromHtml(html: string): string | null {
   return null;
 }
 
-function looksLikeCsrfRejectionPayload(parsed: unknown): boolean {
+const CSRF_REJECTION_TEXT_RE =
+  /csrf|token(?:\s+[\p{L}\p{N}_-]+){0,3}\s*(?:kh[oô]ng\s*h[oợ]p\s*l[eệ]|h[eế]t\s*h[aạ]n)|(?:invalid|expired)\s+(?:[\w-]+\s+)?token/iu;
+
+function looksLikeCsrfRejectionPayload(
+  parsed: unknown,
+  assumeFailureStatus: boolean = false
+): boolean {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return false;
   }
   const obj = parsed as Record<string, unknown>;
   const isFailure =
+    assumeFailureStatus ||
     obj.success === false ||
     obj.ok === false ||
     obj.status === "error" ||
@@ -70,11 +570,9 @@ function looksLikeCsrfRejectionPayload(parsed: unknown): boolean {
   if (!isFailure) return false;
   const msg = `${typeof obj.message === "string" ? obj.message : ""} ${
     typeof obj.error === "string" ? obj.error : ""
-  }`.trim();
+  } ${typeof obj.code === "string" ? obj.code : ""}`.trim();
   if (!msg) return false;
-  return /csrf|token(?:\s+[\p{L}\p{N}_-]+){0,3}\s*(?:kh[oô]ng\s*h[oợ]p\s*l[eệ]|h[eế]t\s*h[aạ]n)|(?:invalid|expired)\s+(?:[\w-]+\s+)?token/iu.test(
-    msg
-  );
+  return CSRF_REJECTION_TEXT_RE.test(msg);
 }
 
 export function clearSharedTeachingSession(): void {
@@ -242,7 +740,9 @@ export class TeachingHttpClient {
       return existing;
     }
     const fresh: SharedSessionEntry = {
+      cookies: new Map<string, TeachingCookieRecord>(),
       cookieHeader: "",
+      hadPersistentCookie: false,
       loginPromise: null,
       csrfToken: null,
       csrfFetched: false,
@@ -255,6 +755,150 @@ export class TeachingHttpClient {
     return fresh;
   }
 
+  private hasUsableInMemorySession(
+    entry: SharedSessionEntry,
+    nowMs: number = Date.now()
+  ): boolean {
+    if (entry.cookies.size === 0) {
+      entry.cookieHeader = "";
+      return false;
+    }
+
+    let expiredPersistentCount = 0;
+    let validPersistentCount = 0;
+    let changed = false;
+
+    for (const [name, rec] of entry.cookies.entries()) {
+      if (!rec.value) {
+        entry.cookies.delete(name);
+        changed = true;
+        continue;
+      }
+      if (rec.expiresAtMs !== null) {
+        if (isCookieExpiredForReuse(rec, nowMs)) {
+          entry.cookies.delete(name);
+          expiredPersistentCount++;
+          changed = true;
+        } else {
+          validPersistentCount++;
+        }
+      }
+    }
+
+    if (
+      entry.hadPersistentCookie &&
+      validPersistentCount === 0 &&
+      expiredPersistentCount > 0
+    ) {
+      entry.cookies.clear();
+      entry.cookieHeader = "";
+      entry.hadPersistentCookie = false;
+      if (shouldUseDiskSessionPersistence()) {
+        const { username } = this.resolveAuthCredentials();
+        deletePersistedTeachingSessionFile(this.baseOrigin, username);
+      }
+      return false;
+    }
+
+    if (entry.cookies.size === 0) {
+      entry.cookieHeader = "";
+      entry.hadPersistentCookie = false;
+      return false;
+    }
+
+    entry.cookieHeader = formatCookieHeader(entry.cookies);
+    if (changed && shouldUseDiskSessionPersistence()) {
+      const { username } = this.resolveAuthCredentials();
+      writePersistedTeachingSessionFile(this.baseOrigin, username, entry.cookies, nowMs);
+    }
+    return Boolean(entry.cookieHeader);
+  }
+
+  private tryLoadSessionFromDisk(entry: SharedSessionEntry): boolean {
+    if (!shouldUseDiskSessionPersistence()) return false;
+    const { username } = this.resolveAuthCredentials();
+    if (!username) return false;
+    const loaded = readPersistedTeachingSessionFile(this.baseOrigin, username);
+    if (!loaded || loaded.cookies.length === 0) return false;
+
+    entry.cookies = new Map<string, TeachingCookieRecord>();
+    for (const rec of loaded.cookies) {
+      entry.cookies.set(rec.name, rec);
+    }
+    entry.hadPersistentCookie = loaded.hadPersistentCookie;
+    entry.cookieHeader = formatCookieHeader(entry.cookies);
+    entry.sessionVersion++;
+    entry.csrfVersion++;
+    entry.csrfToken = null;
+    entry.csrfFetched = false;
+    entry.csrfPromise = null;
+    return Boolean(entry.cookieHeader);
+  }
+
+  private captureResponseCookies(
+    res: Response,
+    expectedSessionVersion: number
+  ): void {
+    const rawSetCookies = extractRawSetCookieHeaders(res);
+    if (rawSetCookies.length === 0) return;
+
+    const entry = this.getOrInitSessionEntry();
+    if (entry.sessionVersion !== expectedSessionVersion) {
+      // Stale response from an older session must NEVER pollute a newer rotated session
+      return;
+    }
+
+    const nowMs = Date.now();
+    const changed = mergeSetCookieHeadersIntoMap(entry.cookies, rawSetCookies, nowMs);
+    if (!changed) return;
+
+    // Prune any newly expired cookies
+    for (const [k, rec] of entry.cookies.entries()) {
+      if (!rec.value || (rec.expiresAtMs !== null && rec.expiresAtMs <= nowMs)) {
+        entry.cookies.delete(k);
+      }
+    }
+    entry.hadPersistentCookie =
+      entry.hadPersistentCookie ||
+      Array.from(entry.cookies.values()).some((c) => c.expiresAtMs !== null);
+    entry.cookieHeader = formatCookieHeader(entry.cookies);
+
+    if (shouldUseDiskSessionPersistence()) {
+      const { username } = this.resolveAuthCredentials();
+      if (entry.cookies.size > 0) {
+        writePersistedTeachingSessionFile(this.baseOrigin, username, entry.cookies, nowMs);
+      } else {
+        deletePersistedTeachingSessionFile(this.baseOrigin, username);
+      }
+    }
+  }
+
+  private async executeReadWithTransientRetry<T>(
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const isMockFetch = Boolean(
+      NATIVE_GLOBAL_FETCH && globalThis.fetch !== NATIVE_GLOBAL_FETCH
+    );
+    const backoffDelaysMs = isMockFetch ? [10, 10] : [250, 600];
+    let attempt = 0;
+    while (true) {
+      ensureQueueNotStopped();
+      try {
+        return await operation();
+      } catch (err) {
+        if (
+          !isTransientTeachingNetworkError(err) ||
+          attempt >= backoffDelaysMs.length
+        ) {
+          throw err;
+        }
+        const delayMs = backoffDelaysMs[attempt];
+        attempt++;
+        await sleepWithStopGuard(delayMs);
+      }
+    }
+  }
+
   public invalidateCsrfToken(): void {
     const entry = this.getOrInitSessionEntry();
     entry.csrfVersion++;
@@ -263,12 +907,20 @@ export class TeachingHttpClient {
     entry.csrfPromise = null;
   }
 
-  public invalidateSession(): void {
+  public invalidateSession(expectedSessionVersion?: number): void {
     const sessionKey = this.getSessionKey();
     const entry = this.getOrInitSessionEntry();
+    if (
+      expectedSessionVersion !== undefined &&
+      entry.sessionVersion !== expectedSessionVersion
+    ) {
+      return;
+    }
     entry.sessionVersion++;
     entry.csrfVersion++;
+    entry.cookies.clear();
     entry.cookieHeader = "";
+    entry.hadPersistentCookie = false;
     entry.loginPromise = null;
     entry.csrfToken = null;
     entry.csrfFetched = false;
@@ -278,10 +930,16 @@ export class TeachingHttpClient {
         sharedStudentCache.delete(key);
       }
     }
+    if (shouldUseDiskSessionPersistence()) {
+      const { username } = this.resolveAuthCredentials();
+      deletePersistedTeachingSessionFile(this.baseOrigin, username);
+    }
   }
 
   public getCookieHeader(): string {
-    return this.getOrInitSessionEntry().cookieHeader;
+    const entry = this.getOrInitSessionEntry();
+    this.hasUsableInMemorySession(entry);
+    return entry.cookieHeader;
   }
 
   public async fetchWithStopAndTimeout<T = Response>(
@@ -355,12 +1013,26 @@ export class TeachingHttpClient {
   }
 
   public async ensureLoggedIn(): Promise<void> {
-    const entry = this.getOrInitSessionEntry();
-    if (entry.cookieHeader) return;
+    let entry = this.getOrInitSessionEntry();
+    if (this.hasUsableInMemorySession(entry)) return;
+
     if (entry.loginPromise) {
       await entry.loginPromise;
+      entry = this.getOrInitSessionEntry();
+      if (this.hasUsableInMemorySession(entry)) return;
+      if (entry.loginPromise) {
+        await entry.loginPromise;
+        return;
+      }
+    }
+
+    // Attempt cold reload of persisted cookies from disk before logging in
+    if (this.tryLoadSessionFromDisk(entry)) {
       return;
     }
+
+    const sessionKey = this.getSessionKey();
+    const loginStartVersion = entry.sessionVersion;
 
     const doLogin = (async () => {
       const { username, password } = this.resolveAuthCredentials();
@@ -371,22 +1043,30 @@ export class TeachingHttpClient {
       }
 
       const loginUrl = `${this.baseOrigin}/login.php`;
-      const r1 = await this.fetchWithStopAndTimeout(loginUrl, {
-        redirect: "manual",
-      });
-      if (r1.status < 200 || r1.status >= 400) {
-        throw new Error(
-          `HTTP ${r1.status} khi truy cập trang đăng nhập Teaching (${loginUrl}).`
+      const r1Result = await this.executeReadWithTransientRetry(async () => {
+        return await this.fetchWithStopAndTimeout<{
+          status: number;
+          setCookies: string[];
+        }>(
+          loginUrl,
+          { redirect: "manual" },
+          async (res) => {
+            if (res.status < 200 || res.status >= 400) {
+              throw new Error(
+                `HTTP ${res.status} khi truy cập trang đăng nhập Teaching (${loginUrl}).`
+              );
+            }
+            return {
+              status: res.status,
+              setCookies: extractRawSetCookieHeaders(res),
+            };
+          }
         );
-      }
-      const cookies1 =
-        typeof (r1.headers as any).getSetCookie === "function"
-          ? ((r1.headers as any).getSetCookie() as string[])
-          : [r1.headers.get("set-cookie") || ""];
-      const initialCookie = cookies1
-        .map((c) => c.split(";")[0].trim())
-        .filter(Boolean)
-        .join("; ");
+      });
+
+      const initialJar = new Map<string, TeachingCookieRecord>();
+      mergeSetCookieHeadersIntoMap(initialJar, r1Result.setCookies);
+      const initialCookie = formatCookieHeader(initialJar);
 
       const body = new URLSearchParams({
         username,
@@ -395,59 +1075,139 @@ export class TeachingHttpClient {
         redirect: "/hocsinh.php",
       });
 
-      const r2 = await this.fetchWithStopAndTimeout(loginUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          ...(initialCookie ? { Cookie: initialCookie } : {}),
+      const r2Result = await this.fetchWithStopAndTimeout<{
+        status: number;
+        location: string | null;
+        bodyText: string;
+        setCookies: string[];
+      }>(
+        loginUrl,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            ...(initialCookie ? { Cookie: initialCookie } : {}),
+          },
+          body: body.toString(),
+          redirect: "manual",
         },
-        body: body.toString(),
-        redirect: "manual",
-      });
+        async (res) => {
+          if (res.status < 200 || res.status >= 400) {
+            throw new Error(
+              `HTTP ${res.status} khi xác thực đăng nhập trên hệ thống Teaching (${loginUrl}).`
+            );
+          }
+          const location = res.headers.get("location");
+          const setCookies = extractRawSetCookieHeaders(res);
+          const bodyText =
+            res.status >= 200 && res.status < 300 && typeof res.text === "function"
+              ? await res.text()
+              : "";
+          return {
+            status: res.status,
+            location,
+            bodyText,
+            setCookies,
+          };
+        }
+      );
 
-      if (r2.status < 200 || r2.status >= 400) {
-        throw new Error(
-          `HTTP ${r2.status} khi xác thực đăng nhập trên hệ thống Teaching (${loginUrl}).`
-        );
-      }
-
-      const cookies2 =
-        typeof (r2.headers as any).getSetCookie === "function"
-          ? ((r2.headers as any).getSetCookie() as string[])
-          : [r2.headers.get("set-cookie") || ""];
-
-      const cookieMap = new Map<string, string>();
-      for (const rawCookie of [...cookies1, ...cookies2]) {
-        const pair = rawCookie.split(";")[0].trim();
-        if (!pair) continue;
-        const eqIdx = pair.indexOf("=");
-        if (eqIdx > 0) {
-          cookieMap.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+      if (TeachingHttpClient.isRedirectStatus(r2Result.status)) {
+        if (TeachingHttpClient.isLoginRedirectLocation(r2Result.location)) {
+          throw new Error(
+            "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ chuyển hướng về login.php). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+          );
+        }
+      } else if (r2Result.status >= 200 && r2Result.status < 300) {
+        if (TeachingHttpClient.looksLikeLoginHtml(r2Result.bodyText)) {
+          throw new Error(
+            "[Teaching Auth Error] Sai tài khoản hoặc mật khẩu Teaching (máy chủ trả về trang đăng nhập). Vui lòng kiểm tra lại cấu hình tài khoản Teaching."
+          );
         }
       }
 
-      const combined = Array.from(cookieMap.entries())
-        .map(([k, v]) => `${k}=${v}`)
-        .join("; ");
+      const nowMs = Date.now();
+      const finalJar = new Map<string, TeachingCookieRecord>();
+      mergeSetCookieHeadersIntoMap(
+        finalJar,
+        [...r1Result.setCookies, ...r2Result.setCookies],
+        nowMs
+      );
+      for (const [name, rec] of finalJar.entries()) {
+        if (!rec.value || (rec.expiresAtMs !== null && rec.expiresAtMs <= nowMs)) {
+          finalJar.delete(name);
+        }
+      }
 
+      const combined = formatCookieHeader(finalJar);
       if (!combined) {
         throw new Error(
           "Không nhận được phiên đăng nhập (Cookie) từ hệ thống Teaching."
         );
       }
-      entry.cookieHeader = combined;
+
+      const latestEntry = sharedSessions.get(sessionKey);
+      if (latestEntry === entry && entry.sessionVersion === loginStartVersion) {
+        entry.cookies = finalJar;
+        entry.hadPersistentCookie = Array.from(finalJar.values()).some(
+          (c) => c.expiresAtMs !== null
+        );
+        entry.cookieHeader = combined;
+        entry.sessionVersion++;
+        entry.csrfVersion++;
+        entry.csrfToken = null;
+        entry.csrfFetched = false;
+        entry.csrfPromise = null;
+        if (shouldUseDiskSessionPersistence()) {
+          writePersistedTeachingSessionFile(this.baseOrigin, username, finalJar, nowMs);
+        }
+      }
     })();
 
     entry.loginPromise = doLogin;
     try {
       await doLogin;
     } finally {
-      entry.loginPromise = null;
+      if (entry.loginPromise === doLogin) {
+        entry.loginPromise = null;
+      }
     }
   }
 
-  private static isSessionExpiredStatus(status: number): boolean {
-    return status === 301 || status === 302 || status === 401;
+  private static isRedirectStatus(status: number): boolean {
+    return (
+      status === 301 ||
+      status === 302 ||
+      status === 303 ||
+      status === 307 ||
+      status === 308
+    );
+  }
+
+  private static isLoginRedirectLocation(location: string | null): boolean {
+    const raw = String(location || "").trim();
+    if (!raw) return false;
+    try {
+      const parsed = new URL(raw, "https://teachingmindx.top");
+      return /(?:^|\/)login\.php$/i.test(parsed.pathname);
+    } catch {
+      return /(?:^|\/)login\.php(?:[?#]|$)/i.test(raw);
+    }
+  }
+
+  private static isSessionExpiredResponse(res: Response): boolean {
+    if (res.status === 401) return true;
+    if (TeachingHttpClient.isRedirectStatus(res.status)) {
+      const loc = res.headers.get("location");
+      if (!loc || !loc.trim()) {
+        return true;
+      }
+      if (TeachingHttpClient.isLoginRedirectLocation(loc)) {
+        return true;
+      }
+      return /(?:^|\/)(?:login|signin|auth)(?:\.php)?(?:[/?#]|$)/i.test(loc.trim());
+    }
+    return false;
   }
 
   public async getJson<T>(
@@ -458,62 +1218,86 @@ export class TeachingHttpClient {
     const url = `${this.baseOrigin}/hocsinh.php${
       query.startsWith("?") ? query : `?${query}`
     }`;
-    const firstAttempt = await this.fetchWithStopAndTimeout<
-      { redirected: true } | { redirected: false; data: T }
-    >(
-      url,
-      {
-        method: "GET",
-        headers: {
-          Cookie: this.getCookieHeader(),
-          Accept: "application/json, text/plain, */*",
-        },
-        redirect: "manual",
-      },
-      async (res) => {
-        if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
-          return { redirected: true };
-        }
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} khi ${errorContext} (${query}).`);
-        }
-        return { redirected: false, data: (await res.json()) as T };
-      }
-    );
 
-    if (firstAttempt.redirected) {
-      this.invalidateSession();
-      await this.ensureLoggedIn();
-      return await this.fetchWithStopAndTimeout<T>(
-        url,
-        {
-          method: "GET",
-          headers: {
-            Cookie: this.getCookieHeader(),
-            Accept: "application/json, text/plain, */*",
+    const attemptGetJson = async (): Promise<
+      { expired: true; sessionVerBefore: number } | { expired: false; data: T }
+    > => {
+      return await this.executeReadWithTransientRetry(async () => {
+        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        return await this.fetchWithStopAndTimeout<
+          { expired: true; sessionVerBefore: number } | { expired: false; data: T }
+        >(
+          url,
+          {
+            method: "GET",
+            headers: {
+              Cookie: this.getCookieHeader(),
+              Accept: "application/json, text/plain, */*",
+            },
+            redirect: "manual",
           },
-          redirect: "manual",
-        },
-        async (retryRes) => {
-          if (!retryRes.ok) {
-            throw new Error(
-              `HTTP ${retryRes.status} khi ${errorContext} (${query}).`
-            );
+          async (res) => {
+            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
+              return { expired: true, sessionVerBefore };
+            }
+            if (res.status === 403) {
+              throw new Error(`HTTP 403 khi ${errorContext} (${query}).`);
+            }
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status} khi ${errorContext} (${query}).`);
+            }
+            if (typeof res.text === "function") {
+              const rawText = await res.text();
+              if (TeachingHttpClient.looksLikeLoginHtml(rawText)) {
+                return { expired: true, sessionVerBefore };
+              }
+              this.captureResponseCookies(res, sessionVerBefore);
+              try {
+                return { expired: false, data: JSON.parse(rawText) as T };
+              } catch {
+                throw new Error(
+                  `[Teaching Protocol Error] Phản hồi từ Teaching khi ${errorContext} (${query}) không phải JSON hợp lệ.`
+                );
+              }
+            }
+            this.captureResponseCookies(res, sessionVerBefore);
+            return { expired: false, data: (await res.json()) as T };
           }
-          return (await retryRes.json()) as T;
-        }
-      );
+        );
+      });
+    };
+
+    const firstAttempt = await attemptGetJson();
+    if (!firstAttempt.expired) {
+      return firstAttempt.data;
     }
 
-    return firstAttempt.data;
+    // Anti-stale-session: only invalidate if nobody else already rotated the session
+    this.invalidateSession(firstAttempt.sessionVerBefore);
+    await this.ensureLoggedIn();
+
+    const retryAttempt = await attemptGetJson();
+    if (retryAttempt.expired) {
+      throw new Error(
+        `[Teaching Auth Error] Phiên đăng nhập Teaching không hợp lệ hoặc đã hết hạn khi ${errorContext} (${query}).`
+      );
+    }
+    return retryAttempt.data;
   }
 
   private static looksLikeLoginHtml(html: string): boolean {
     const lower = String(html || "").toLowerCase();
+    const hasPasswordField =
+      lower.includes('name="password"') || lower.includes("name='password'");
+    const hasUsernameField =
+      lower.includes('name="username"') || lower.includes("name='username'");
+    if (!hasPasswordField || !hasUsernameField) return false;
     return (
-      lower.includes('name="password"') &&
-      lower.includes('name="username"') &&
-      (lower.includes("login.php") || lower.includes("đăng nhập"))
+      lower.includes("login.php") ||
+      lower.includes("đăng nhập") ||
+      lower.includes("dang nhap") ||
+      lower.includes("sign in") ||
+      /<form\b[^>]*action\s*=\s*["'][^"']*login/i.test(lower)
     );
   }
 
@@ -527,42 +1311,51 @@ export class TeachingHttpClient {
       : `/${relativePathWithQuery}`;
     const url = `${this.baseOrigin}${normalizedPath}`;
 
-    const attemptFetch = async (): Promise<{ redirected: boolean; html?: string }> => {
-      return await this.fetchWithStopAndTimeout(
-        url,
-        {
-          method: "GET",
-          headers: {
-            Cookie: this.getCookieHeader(),
-            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    const attemptFetch = async (): Promise<
+      { redirected: true; sessionVerBefore: number } | { redirected: false; html: string }
+    > => {
+      return await this.executeReadWithTransientRetry(async () => {
+        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        return await this.fetchWithStopAndTimeout(
+          url,
+          {
+            method: "GET",
+            headers: {
+              Cookie: this.getCookieHeader(),
+              Accept:
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+            redirect: "manual",
           },
-          redirect: "manual",
-        },
-        async (res) => {
-          if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
-            return { redirected: true };
+          async (res) => {
+            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
+              return { redirected: true, sessionVerBefore };
+            }
+            if (!res.ok) {
+              throw new Error(
+                `HTTP ${res.status} khi ${errorContext} (${normalizedPath}).`
+              );
+            }
+            const html = await res.text();
+            if (TeachingHttpClient.looksLikeLoginHtml(html)) {
+              return { redirected: true, sessionVerBefore };
+            }
+            this.captureResponseCookies(res, sessionVerBefore);
+            return { redirected: false, html };
           }
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status} khi ${errorContext} (${normalizedPath}).`);
-          }
-          const html = await res.text();
-          if (TeachingHttpClient.looksLikeLoginHtml(html)) {
-            return { redirected: true };
-          }
-          return { redirected: false, html };
-        }
-      );
+        );
+      });
     };
 
     const first = await attemptFetch();
-    if (!first.redirected && typeof first.html === "string") {
+    if (!first.redirected) {
       return first.html;
     }
 
-    this.invalidateSession();
+    this.invalidateSession(first.sessionVerBefore);
     await this.ensureLoggedIn();
     const retry = await attemptFetch();
-    if (retry.redirected || typeof retry.html !== "string") {
+    if (retry.redirected) {
       throw new Error(
         `[Teaching Auth Error] Phiên đăng nhập Teaching không hợp lệ hoặc bị chuyển hướng login khi ${errorContext}.`
       );
@@ -591,37 +1384,43 @@ export class TeachingHttpClient {
     const url = `${this.baseOrigin}/hocsinh.php`;
 
     const fetchCsrfPage = async (): Promise<
-      { redirected: true } | { redirected: false; token: string | null }
+      | { redirected: true; sessionVerBefore: number }
+      | { redirected: false; token: string | null }
     > => {
-      return await this.fetchWithStopAndTimeout(
-        url,
-        {
-          method: "GET",
-          headers: {
-            Cookie: this.getCookieHeader(),
-            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      return await this.executeReadWithTransientRetry(async () => {
+        const sessionVerBefore = this.getOrInitSessionEntry().sessionVersion;
+        return await this.fetchWithStopAndTimeout(
+          url,
+          {
+            method: "GET",
+            headers: {
+              Cookie: this.getCookieHeader(),
+              Accept:
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+            redirect: "manual",
           },
-          redirect: "manual",
-        },
-        async (res) => {
-          if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
-            return { redirected: true };
+          async (res) => {
+            if (TeachingHttpClient.isSessionExpiredResponse(res)) {
+              return { redirected: true, sessionVerBefore };
+            }
+            if (!res.ok) {
+              throw new Error(
+                `HTTP ${res.status} khi lấy mã xác thực bảo mật (CSRF) từ Teaching (/hocsinh.php).`
+              );
+            }
+            const html = await res.text();
+            if (TeachingHttpClient.looksLikeLoginHtml(html)) {
+              return { redirected: true, sessionVerBefore };
+            }
+            this.captureResponseCookies(res, sessionVerBefore);
+            return {
+              redirected: false,
+              token: extractTeachingCsrfTokenFromHtml(html),
+            };
           }
-          if (!res.ok) {
-            throw new Error(
-              `HTTP ${res.status} khi lấy mã xác thực bảo mật (CSRF) từ Teaching (/hocsinh.php).`
-            );
-          }
-          const html = await res.text();
-          if (TeachingHttpClient.looksLikeLoginHtml(html)) {
-            return { redirected: true };
-          }
-          return {
-            redirected: false,
-            token: extractTeachingCsrfTokenFromHtml(html),
-          };
-        }
-      );
+        );
+      });
     };
 
     const commitIfCurrent = (
@@ -649,10 +1448,7 @@ export class TeachingHttpClient {
         return commitIfCurrent(entry, expectedSessionVer, expectedCsrfVer, first.token);
       }
 
-      const cur = this.getOrInitSessionEntry();
-      if (cur === entry && cur.sessionVersion === expectedSessionVer) {
-        this.invalidateSession();
-      }
+      this.invalidateSession(first.sessionVerBefore);
       await this.ensureLoggedIn();
       const refreshedEntry = this.getOrInitSessionEntry();
       if (
@@ -697,9 +1493,12 @@ export class TeachingHttpClient {
       | { retryReason: "csrf_payload"; data: T }
       | { retryReason: null; data: T };
 
+    // CRITICAL WRITE SAFETY: NEVER auto-retry postForm on transient network errors, socket resets,
+    // timeouts, or 5xx. Only retry once on definite pre-execution auth expiry or CSRF rejection.
     const sendPostOnce = async (
       csrfToken: string | null
     ): Promise<PostAttemptResult> => {
+      const reqSessionVer = this.getOrInitSessionEntry().sessionVersion;
       const bodyParams = new URLSearchParams(formParams);
       const headers: Record<string, string> = {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -720,10 +1519,46 @@ export class TeachingHttpClient {
           redirect: "manual",
         },
         async (res) => {
-          if (TeachingHttpClient.isSessionExpiredStatus(res.status)) {
+          if (TeachingHttpClient.isSessionExpiredResponse(res)) {
             return { retryReason: "auth" };
           }
           if (res.status === 403) {
+            const raw403 =
+              typeof res.text === "function" ? await res.text() : "";
+            if (TeachingHttpClient.looksLikeLoginHtml(raw403)) {
+              return { retryReason: "auth" };
+            }
+            const trimmed403 = raw403.trim();
+            if (trimmed403.startsWith("{")) {
+              let parsed403: unknown = null;
+              try {
+                parsed403 = JSON.parse(trimmed403);
+              } catch {
+                parsed403 = null;
+              }
+              if (
+                parsed403 &&
+                typeof parsed403 === "object" &&
+                !Array.isArray(parsed403)
+              ) {
+                if (looksLikeCsrfRejectionPayload(parsed403, true)) {
+                  return { retryReason: "csrf_403" };
+                }
+                // Non-CSRF HTTP 403 JSON permission denial -> NEVER wipe session cookie or retry
+                const errObj = parsed403 as Record<string, unknown>;
+                const detail =
+                  typeof errObj.message === "string" && errObj.message.trim()
+                    ? errObj.message.trim()
+                    : typeof errObj.error === "string" && errObj.error.trim()
+                    ? errObj.error.trim()
+                    : "";
+                throw new Error(
+                  detail
+                    ? `HTTP 403 khi ${errorContext}: ${detail}`
+                    : `HTTP 403 khi ${errorContext}.`
+                );
+              }
+            }
             return { retryReason: "csrf_403" };
           }
           if (!res.ok) {
@@ -744,12 +1579,16 @@ export class TeachingHttpClient {
           if (looksLikeCsrfRejectionPayload(data)) {
             return { retryReason: "csrf_payload", data };
           }
+          this.captureResponseCookies(res, reqSessionVer);
           return { retryReason: null, data };
         }
       );
     };
 
-    const initialToken = await this.ensureCsrfToken(false);
+    let initialToken = await this.ensureCsrfToken(false);
+    if (!this.getOrInitSessionEntry().csrfFetched) {
+      initialToken = await this.ensureCsrfToken(false);
+    }
     const sessionVerBeforePost = this.getOrInitSessionEntry().sessionVersion;
     const firstAttempt = await sendPostOnce(initialToken);
     if (firstAttempt.retryReason === null) {
@@ -760,7 +1599,7 @@ export class TeachingHttpClient {
     const curEntry = this.getOrInitSessionEntry();
     const alreadyRotated = curEntry.sessionVersion !== sessionVerBeforePost;
     if (!alreadyRotated) {
-      this.invalidateSession();
+      this.invalidateSession(sessionVerBeforePost);
     }
     await this.ensureLoggedIn();
     const refreshedToken = await this.ensureCsrfToken(!alreadyRotated);
