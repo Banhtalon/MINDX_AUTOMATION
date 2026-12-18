@@ -3363,9 +3363,73 @@ export class ClassSyncer {
           !hasLocalDemoScore ||
           areas.some((a: any) => {
             if (!a || String(a?.type || "").toUpperCase() !== "DEMO") return false;
-            if (a.grade === null || a.grade === undefined || a.grade === "") return false;
-            const g = Number(a.grade);
-            return Number.isFinite(g) && Math.abs(g - existingDemoTotal) <= 0.02;
+            const rawGrade = a.grade;
+            const isGradeBlank =
+              rawGrade === null ||
+              rawGrade === undefined ||
+              (typeof rawGrade === "string" && rawGrade.trim() === "");
+            let parsedGrade: number | null = null;
+            if (!isGradeBlank) {
+              if (typeof rawGrade === "boolean") return false;
+              const numGrade = Number(rawGrade);
+              if (!Number.isFinite(numGrade) || numGrade < 0) return false;
+              parsedGrade = numGrade;
+            }
+            const isGradeConsistentWithFloatScore = (score: number): boolean => {
+              if (parsedGrade === null) return true;
+              return (
+                Math.abs(parsedGrade - score) <= 0.02 ||
+                parsedGrade === Math.floor(score + 1e-6) ||
+                parsedGrade === Math.round(score)
+              );
+            };
+
+            // [v3.9.46] Live MindX LMS truncates `DEMO.grade` to integer (e.g. 3.89 -> 3)
+            // while storing exact float scores in `demoQuestions[].score` and `content`.
+            if (Array.isArray(a.demoQuestions) && a.demoQuestions.length > 0) {
+              let validScoreCount = 0;
+              let qSum = 0;
+              for (const q of a.demoQuestions) {
+                if (!q || typeof q !== "object") return false;
+                const rawScore = q.score;
+                const isScoreBlank =
+                  rawScore === null ||
+                  rawScore === undefined ||
+                  (typeof rawScore === "string" && rawScore.trim() === "");
+                if (isScoreBlank) continue;
+                if (typeof rawScore === "boolean") return false;
+                const num = Number(rawScore);
+                if (!Number.isFinite(num) || num < 0) return false;
+                qSum += num;
+                validScoreCount++;
+              }
+              if (validScoreCount > 0) {
+                const roundedSum = Math.round(qSum * 100) / 100;
+                if (!isGradeConsistentWithFloatScore(roundedSum)) return false;
+                return Math.abs(roundedSum - existingDemoTotal) <= 0.02;
+              }
+            }
+
+            if (
+              typeof a.content === "string" &&
+              a.content.trim() &&
+              !/^\s*<(?:ul|ol|li)\b/i.test(a.content)
+            ) {
+              const plainDemo = stripLmsHtmlToPlainText(a.content).normalize("NFC").trim();
+              const contentMatch = plainDemo.match(
+                /^(?:điểm\s+demo\s*\n\s*)?(?:điểm\s+)?demo[^:\n]*:\s*(\d+(?:[.,]\d+)?)\s*điểm/i
+              );
+              if (contentMatch) {
+                const parsedContentScore = Number(contentMatch[1].replace(",", "."));
+                if (Number.isFinite(parsedContentScore) && parsedContentScore >= 0) {
+                  if (!isGradeConsistentWithFloatScore(parsedContentScore)) return false;
+                  return Math.abs(parsedContentScore - existingDemoTotal) <= 0.02;
+                }
+              }
+            }
+
+            if (parsedGrade === null) return false;
+            return Math.abs(parsedGrade - existingDemoTotal) <= 0.02;
           });
 
         const normLmsAll = normalizeSyncCompare(lmsComment);
@@ -3412,9 +3476,10 @@ export class ClassSyncer {
 
         if (existingEval && evalStatus === "VERIFIED") {
           if (hasAnyExistingEvalContent && !existingEvalMatchesLms) {
-            const driftWarning = letterState.isManagerApproved
-              ? "Thư từ MindX đã được quản lý khóa APPROVED trên LMS với nội dung khác bản đã xác nhận cục bộ — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại)."
-              : "Nội dung đánh giá / Thư từ MindX Buổi 14 trên LMS đã thay đổi khác với bản đã xác nhận — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại).";
+            const driftWarning =
+              letterState.isManagerApproved && !letterPartsMatchLms
+                ? "Thư từ MindX đã được quản lý khóa APPROVED trên LMS với nội dung khác bản đã xác nhận cục bộ — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại)."
+                : "Nội dung đánh giá / Điểm Demo / [ĐNL] Buổi 14 trên LMS đã thay đổi khác với bản đã xác nhận — đã hạ về DRAFT để giáo viên kiểm tra (giữ nguyên nội dung cục bộ, không tự ghi đè hay đẩy lại).";
             demoteS14EvalToDraft(driftWarning);
             return false;
           }

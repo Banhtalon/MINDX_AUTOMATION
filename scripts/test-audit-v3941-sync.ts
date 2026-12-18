@@ -1642,8 +1642,361 @@ async function main() {
     }
     console.log("  -> PASS P2.4 · L15.");
 
+    // =========================================================================
+    // [v3.9.46] Live MindX LMS DEMO Area Truncated Integer `grade` vs Float `demoQuestions` / `content`
+    // =========================================================================
+    console.log("[v3.9.46] Testing live MindX LMS DEMO area (integer grade + float demoQuestions/content)...");
+    {
+      const learned = "Con nắm vững kiến thức thuật toán và cấu trúc game trong suốt khóa học.";
+      const suggestions = "Con nên tăng tốc độ kiểm thử để sản phẩm hoàn thiện hơn nữa.";
+      const future = "Con sẵn sàng bước tiếp lên khóa lập trình nâng cao tiếp theo.";
+      const approvedHtml = `<div><p>${learned}</p><p>${suggestions}</p><p>${future}</p></div>`;
+      const makeApprovedLetter = (studentId: string) => ({
+        id: `ltr_${studentId}`,
+        classId: LMS_CLASS_ID_MAIN,
+        studentId,
+        status: "APPROVED",
+        content: approvedHtml,
+        approvedContent: approvedHtml,
+        macros: [
+          { key: "@learnedFromMindx", value: learned },
+          { key: "@suggestionsFromMindx", value: suggestions },
+          { key: "@futureDirection", value: future },
+        ],
+      });
+
+      const seedVerifiedDemo = (cls: string, demoScores: Record<string, number>) => {
+        store(cls, [row(ID_A, "Nguyễn An")], [], { sessionNumber: 14 });
+        const sid = getRoster(cls)[0].studentId;
+        session14EvalRepo.getOrInit(cls, sid);
+        session14EvalRepo.saveDraft({
+          classId: cls,
+          studentId: sid,
+          demoScores,
+          learnedFromMindx: learned,
+          suggestionsFromMindx: suggestions,
+          futureDirection: future,
+        });
+        db.prepare(
+          `UPDATE spck_session14_evaluations
+           SET status = 'VERIFIED',
+               verifiedAt = '2026-12-13 12:00:41',
+               updatedAt = '2026-12-13 12:00:41',
+               errorMessage = NULL
+           WHERE classId = ? AND studentId = ?`
+        ).run(cls, sid);
+        return sid;
+      };
+
+      // Case 1: Live MindX LMS shape — integer `grade: 3`, exact float `demoQuestions` summing to 3.89
+      // (with float32 noise like 0.8799999952316284) & APPROVED letter -> MUST STAY VERIFIED with original updatedAt!
+      {
+        const cls = "VT-C4K-V3946-DEMO-QSUM";
+        const sid = seedVerifiedDemo(cls, {
+          algorithm: 1.25,
+          creativity: 0.88,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 0.88,
+        });
+        store(
+          cls,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo: 3.89 điểm"),
+              commentByAreas: [
+                {
+                  type: "DEMO",
+                  grade: 3,
+                  content:
+                    "<div><p><strong>Demo2024 | Game Maker:</strong><strong> 3.89 điểm</strong></p></div>",
+                  demoQuestions: [
+                    { title: "Thuật toán", score: 1.25, maxScore: 2 },
+                    { title: "Sáng tạo", score: 0.8799999952316284, maxScore: 1 },
+                    { title: "Giao tiếp", score: 0.5, maxScore: 0.5 },
+                    { title: "Giải quyết vấn đề", score: 0.3799999952316284, maxScore: 0.5 },
+                    { title: "Sử dụng máy tính", score: 0.8799999952316284, maxScore: 1 },
+                  ],
+                },
+              ],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        const ev = session14EvalRepo.findOne(cls, sid)!;
+        assert.equal(ev.status, "VERIFIED", "v3.9.46 Case 1: truncated integer DEMO.grade with matching demoQuestions sum (3.89) MUST stay VERIFIED");
+        assert.equal(ev.verifiedAt, "2026-12-13 12:00:41");
+        assert.equal(ev.updatedAt, "2026-12-13 12:00:41", "v3.9.46 Case 1: MUST NOT bump updatedAt when content matches");
+        assert.equal(ev.errorMessage, null);
+      }
+
+      // Case 2: Live shape WITHOUT demoQuestions, WITH integer `grade: 3` + decimal `content` ("3.76 điểm") -> MUST stay VERIFIED
+      {
+        const cls = "VT-C4K-V3946-DEMO-CONTENT";
+        const sid = seedVerifiedDemo(cls, {
+          algorithm: 1.13,
+          creativity: 0.75,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 1.0,
+        });
+        store(
+          cls,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo: 3.76 điểm"),
+              commentByAreas: [
+                {
+                  type: "DEMO",
+                  grade: 3,
+                  content:
+                    "<div><p><strong>Demo2024 | Game Maker:</strong><strong> 3.76 điểm</strong></p><ul><li>Sáng tạo: 0.75 điểm</li></ul></div>",
+                },
+              ],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        const ev = session14EvalRepo.findOne(cls, sid)!;
+        assert.equal(ev.status, "VERIFIED", "v3.9.46 Case 2: integer DEMO.grade + matching decimal content (3.76) MUST stay VERIFIED");
+        assert.equal(ev.updatedAt, "2026-12-13 12:00:41");
+      }
+
+      // Case 3 (Negative control — real Demo score drift): demoQuestions sum changed from 3.89 -> 2.50
+      // -> MUST demote VERIFIED -> DRAFT with accurate non-letter warning (NOT falsely blaming APPROVED letter!)
+      {
+        const cls = "VT-C4K-V3946-DEMO-DRIFT";
+        const sid = seedVerifiedDemo(cls, {
+          algorithm: 1.25,
+          creativity: 0.88,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 0.88,
+        });
+        store(
+          cls,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo: 2.50 điểm"),
+              commentByAreas: [
+                {
+                  type: "DEMO",
+                  grade: 2,
+                  content: "<div><p><strong>Demo2024:</strong> 2.50 điểm</p></div>",
+                  demoQuestions: [
+                    { title: "Thuật toán", score: 1.0, maxScore: 2 },
+                    { title: "Sáng tạo", score: 0.5, maxScore: 1 },
+                    { title: "Giao tiếp", score: 0.5, maxScore: 0.5 },
+                    { title: "Giải quyết vấn đề", score: 0.25, maxScore: 0.5 },
+                    { title: "Sử dụng máy tính", score: 0.25, maxScore: 1 },
+                  ],
+                },
+              ],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        const ev = session14EvalRepo.findOne(cls, sid)!;
+        assert.equal(ev.status, "DRAFT", "v3.9.46 Case 3: real Demo score drift (3.89 vs 2.50) MUST demote VERIFIED -> DRAFT");
+        assert.ok(
+          !String(ev.errorMessage || "").includes("quản lý khóa APPROVED"),
+          `v3.9.46 Case 3: MUST NOT falsely blame APPROVED letter when letter matched 100%, got: ${ev.errorMessage}`
+        );
+      }
+
+      // Case 4 (Negative control — wildly inconsistent grade: 1 vs demoQuestions sum: 3.89) -> MUST demote VERIFIED -> DRAFT
+      {
+        const cls = "VT-C4K-V3946-DEMO-BADGRADE";
+        const sid = seedVerifiedDemo(cls, {
+          algorithm: 1.25,
+          creativity: 0.88,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 0.88,
+        });
+        store(
+          cls,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo: 3.89 điểm"),
+              commentByAreas: [
+                {
+                  type: "DEMO",
+                  grade: 1,
+                  demoQuestions: [{ title: "Tổng", score: 3.89, maxScore: 5 }],
+                },
+              ],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        const ev = session14EvalRepo.findOne(cls, sid)!;
+        assert.equal(ev.status, "DRAFT", "v3.9.46 Case 4: wildly inconsistent grade=1 vs qSum=3.89 MUST NOT pass");
+      }
+
+      // Case 5 ([P2 #1]): Negative or corrupt non-blank scores in demoQuestions / grade MUST fail closed -> DRAFT
+      for (const [tag, demoArea] of [
+        ["neg-score", { type: "DEMO", grade: 3, demoQuestions: [{ score: 4.89 }, { score: -1.0 }] }],
+        [
+          "corrupt-q",
+          {
+            type: "DEMO",
+            grade: 3,
+            demoQuestions: [{ score: 3.89 }, { score: Number.NaN }, { score: true }, { score: "corrupt" }],
+          },
+        ],
+        ["corrupt-grade", { type: "DEMO", grade: "corrupt", demoQuestions: [{ score: 3.89 }] }],
+        ["bool-grade", { type: "DEMO", grade: true, demoQuestions: [{ score: 3.89 }] }],
+        ["neg-grade", { type: "DEMO", grade: -3, demoQuestions: [{ score: 3.89 }] }],
+      ] as const) {
+        const cls = `VT-C4K-V3946-P2-1-${tag.toUpperCase()}`;
+        const sid = seedVerifiedDemo(cls, {
+          algorithm: 1.25,
+          creativity: 0.88,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 0.88,
+        });
+        store(
+          cls,
+          [row(ID_A, "Nguyễn An")],
+          [{ ...att(ID_A, "Nguyễn An", "Điểm Demo"), commentByAreas: [demoArea] }],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        assert.equal(
+          session14EvalRepo.findOne(cls, sid)?.status,
+          "DRAFT",
+          `v3.9.46 P2 #1 (${tag}): corrupt/negative Demo payload MUST fail closed -> DRAFT`
+        );
+      }
+
+      // Case 6 ([P2 #2]): NFD "điểm" in Demo header MUST match -> VERIFIED; sub-criterion <li> containing "Demo" MUST NOT hijack total!
+      {
+        const clsNfd = "VT-C4K-V3946-P2-2-NFD";
+        const sidNfd = seedVerifiedDemo(clsNfd, {
+          algorithm: 1.13,
+          creativity: 0.75,
+          communication: 0.5,
+          problemSolving: 0.38,
+          computerSkills: 1.0,
+        });
+        store(
+          clsNfd,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo"),
+              commentByAreas: [
+                {
+                  type: "DEMO",
+                  grade: 3,
+                  content: `<div><p><strong>Demo2024 | Game Maker: 3.76 ${"điểm".normalize("NFD")}</strong></p></div>`,
+                },
+              ],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        assert.equal(
+          session14EvalRepo.findOne(clsNfd, sidNfd)?.status,
+          "VERIFIED",
+          "v3.9.46 P2 #2 (NFD): NFD 'điểm' in Demo header MUST stay VERIFIED"
+        );
+
+        const subBulletHtml =
+          "<div><p><strong>Chấm điểm sản phẩm: 4.5 điểm</strong></p><ul><li>Kỹ năng Demo thuyết trình: 0.5 điểm</li></ul></div>";
+
+        const clsSubWithGrade = "VT-C4K-V3946-P2-2-SUB-GRADE";
+        const sidSubG = seedVerifiedDemo(clsSubWithGrade, {
+          algorithm: 1.5,
+          creativity: 1.0,
+          communication: 0.5,
+          problemSolving: 0.5,
+          computerSkills: 1.0,
+        });
+        store(
+          clsSubWithGrade,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo"),
+              commentByAreas: [{ type: "DEMO", grade: 4.5, content: subBulletHtml }],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        assert.equal(
+          session14EvalRepo.findOne(clsSubWithGrade, sidSubG)?.status,
+          "VERIFIED",
+          "v3.9.46 P2 #2: sub-criterion <li> 'Demo: 0.5 điểm' MUST NOT override Tier 3 grade=4.5"
+        );
+
+        const clsSubNullGrade = "VT-C4K-V3946-P2-2-SUB-NULL";
+        const sidSubN = seedVerifiedDemo(clsSubNullGrade, {
+          algorithm: 0.5,
+          creativity: 0,
+          communication: 0,
+          problemSolving: 0,
+          computerSkills: 0,
+        });
+        store(
+          clsSubNullGrade,
+          [row(ID_A, "Nguyễn An")],
+          [
+            {
+              ...att(ID_A, "Nguyễn An", "Điểm Demo"),
+              commentByAreas: [{ type: "DEMO", grade: null, content: subBulletHtml }],
+            },
+          ],
+          {
+            sessionNumber: 14,
+            studentLetters: [makeApprovedLetter(ID_A)],
+            studentLettersStatus: "COMPLETE",
+          }
+        );
+        assert.equal(
+          session14EvalRepo.findOne(clsSubNullGrade, sidSubN)?.status,
+          "DRAFT",
+          "v3.9.46 P2 #2: sub-criterion <li> 'Demo: 0.5 điểm' with grade=null MUST NOT falsely verify 0.5"
+        );
+      }
+    }
+    console.log("  -> PASS [v3.9.46] Live MindX LMS DEMO grade/demoQuestions/content matching.");
+
     console.log(
-      "\n✅ ALL v3.9.41 STUDENT LETTERS SYNC, MANAGER-LOCKED APPROVED & L15 EDGE CASE TESTS PASSED!"
+      "\n✅ ALL v3.9.41+v3.9.46 STUDENT LETTERS SYNC, DEMO FLOAT SCORE & L15 EDGE CASE TESTS PASSED!"
     );
   } finally {
     setLmsHttpTransportForTest(null);
