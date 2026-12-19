@@ -77,9 +77,11 @@ async function run() {
   );
   const { parseSetCookieHeader } = await import("../src/lib/teaching/teaching-http-client");
   const {
+    extractLmsCheckpointFromCommentByAreas,
     isDedicatedCheckpointLessonPure,
     resolveCheckpointColumnStagePure,
   } = await import("../src/lib/checkpoint/checkpoint-competency");
+  const { computeCheckpointTotalScoreAndRank } = await import("../src/lib/lms/lms-write-client");
   const { isLmsSubmittedStatus, ScoreScraper } = await import("../src/lib/playwright/scrape-scores");
   const { evaluateZaloHomeworkCellStatus } = await import(
     "../src/lib/report-card/homework-completion-helpers"
@@ -254,6 +256,56 @@ async function run() {
       envelope.payload.sqliteCheckpointSchemaSummary.observedTopLevelKeys.includes("competencyScores"),
       "Expected real SQLite checkpoint schema keys"
     );
+
+    // Verify anonymized live Robotics Checkpoint B4/B8 courseProcess + commentByAreas write contract (v3.9.50)
+    const robCpContract = envelope.payload.roboticsCheckpointWriteContract;
+    assert.ok(robCpContract, "Expected roboticsCheckpointWriteContract in checkpoint.fixture.json");
+    assert.equal(robCpContract.courseProcess.checkpointSessions.length, 2);
+    const cp4Cfg = robCpContract.courseProcess.checkpointSessions.find((s: any) => s.session === 4);
+    const cp8Cfg = robCpContract.courseProcess.checkpointSessions.find((s: any) => s.session === 8);
+    assert.ok(cp4Cfg?.checkpointCommentArea?.checkpoint?.questions?.length === 10);
+    assert.ok(cp8Cfg?.checkpointCommentArea?.checkpoint?.questions?.length === 10);
+    assert.equal(robCpContract.slot8UngradedSample.studentAttendance.commentByAreas.length, 0);
+
+    const slot4Areas = robCpContract.slot4GradedSample.studentAttendance.commentByAreas;
+    const slot4CpArea = slot4Areas.find((a: any) => a.type === "CHECKPOINT");
+    assert.ok(slot4CpArea, "Expected CHECKPOINT area in Robotics Slot 4 sample");
+    // Live contract: result=false items STILL carry score=0.5 (question max grade)
+    const falseQs = slot4CpArea.checkpoint.checkpointQuestions.filter((q: any) => q.result === false);
+    assert.equal(falseQs.length, 2);
+    assert.ok(falseQs.every((q: any) => q.score === 0.5), "Live LMS keeps score=0.5 on result=false");
+
+    const extractedSlot4 = extractLmsCheckpointFromCommentByAreas(slot4Areas, null, {
+      classCode: robCpContract.classCode,
+    });
+    assert.equal(extractedSlot4.theoryScore, 4);
+    assert.equal(extractedSlot4.practiceScore, 4);
+    assert.deepEqual(extractedSlot4.theoryQuestionResults, [
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+    ]);
+    assert.ok(extractedSlot4.competencyScores, "Expected 9/9 active Robotics competency ratings");
+    assert.equal(extractedSlot4.competencyAverage, 4.11);
+
+    // Live contract: configEvaluationRank uses string minScore/maxScore; exclude survey RATE grade=0
+    const activeGrades = Object.values(extractedSlot4.competencyScores!);
+    assert.equal(activeGrades.length, 9);
+    const rankInfo = computeCheckpointTotalScoreAndRank({
+      practiceScore: 4,
+      checkpointScore: 4,
+      activeRateGrades: activeGrades,
+      courseProcess: robCpContract.courseProcess,
+    });
+    assert.equal(rankInfo.totalScore, 4.07);
+    assert.equal(rankInfo.rank, "B");
   });
 
   // 6. BTVN Submissions (live statuses + real IN_PROGRESS submittedCount=0 -> NOT_SUBMITTED + RE_SUBMITTED/REDO handling)

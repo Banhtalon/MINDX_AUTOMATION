@@ -46,10 +46,19 @@ import {
   type CompetencyScores,
 } from "../checkpoint/competency-specs";
 import {
+  DEFAULT_CHECKPOINT_AREA_ID,
+  DEFAULT_CHECKPOINT_THEORY_QUESTIONS,
+  computeTheoryScoreFromQuestionResults,
+  formatCheckpointScoreDisplay,
   hasMatchingCheckpointLmsCompetency,
+  isCheckpointScoreEquivalentToLiveLms,
+  mapTheoryScoreToQuestionResults,
   normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
   resolveCheckpointStageForSession,
+  sanitizeTheoryQuestionResults,
+  type CheckpointScoreConflictDetail,
+  type ConfirmOverwriteCheckpointSnapshot,
 } from "../checkpoint/checkpoint-competency";
 import {
   assertClassHasSpckSession,
@@ -126,6 +135,7 @@ import {
   LMS_GET_CLASS_BY_ID_QUERY,
   LMS_GET_CLASS_BY_ID_SAFE_QUERY,
   LMS_GET_CLASS_WRITE_CONTEXT_QUERY,
+  LMS_GET_CLASS_WRITE_CONTEXT_SAFE_QUERY,
   LMS_UPDATE_SLOT_COMMENT_MUTATION,
   LMS_UPDATE_STUDENT_LETTERS_MUTATION,
   LMS_UPDATE_STUDENT_WORK_MUTATION,
@@ -241,10 +251,21 @@ const MIME_BY_EXT: Record<string, string> = {
 export class LmsWriteStrictError extends Error {
   public readonly isStrictWriteError = true;
   public readonly isHardCapTruncation: boolean;
-  constructor(message: string, opts?: { isHardCapTruncation?: boolean }) {
+  public readonly errorCode?: string;
+  public readonly checkpointScoreConflict?: CheckpointScoreConflictDetail;
+  constructor(
+    message: string,
+    opts?: {
+      isHardCapTruncation?: boolean;
+      errorCode?: string;
+      checkpointScoreConflict?: CheckpointScoreConflictDetail;
+    }
+  ) {
     super(message);
     this.name = "LmsWriteStrictError";
     this.isHardCapTruncation = Boolean(opts?.isHardCapTruncation);
+    this.errorCode = opts?.errorCode;
+    this.checkpointScoreConflict = opts?.checkpointScoreConflict;
   }
 }
 
@@ -752,6 +773,7 @@ async function fetchClassWriteContext(params: {
   let classDoc: any = null;
   const queries: Array<{ query: string; operationName: string }> = [
     { query: LMS_GET_CLASS_WRITE_CONTEXT_QUERY, operationName: "GetClassWriteContext" },
+    { query: LMS_GET_CLASS_WRITE_CONTEXT_SAFE_QUERY, operationName: "GetClassWriteContextSafe" },
     { query: LMS_GET_CLASS_BY_ID_QUERY, operationName: "GetClassById" },
     { query: LMS_GET_CLASS_BY_ID_SAFE_QUERY, operationName: "GetClassByIdSafe" },
   ];
@@ -6908,6 +6930,210 @@ export interface UploadSessionCommentsApiOptions {
   lmsClassIdOverride?: string;
   graphqlEndpoint?: string;
   authTokenOverride?: string;
+  confirmOverwriteCheckpointStudentIds?: string[];
+  confirmOverwriteCheckpointSnapshots?: Record<string, ConfirmOverwriteCheckpointSnapshot>;
+}
+
+interface ResolvedCheckpointQuestionSpec {
+  id: string;
+  title: string;
+  grade: number;
+}
+
+interface ResolvedCourseProcessCheckpointSpec {
+  hasSchemaCheckpointArea: boolean;
+  commentAreaId: string;
+  questions: ResolvedCheckpointQuestionSpec[];
+}
+
+function resolveCourseProcessCheckpointAreaSpec(
+  classDoc: any,
+  sessionNumber: number,
+  existingCheckpointArea?: any
+): ResolvedCourseProcessCheckpointSpec {
+  const courseProcess = resolveClassCourseProcess(classDoc);
+  const cpSessions = Array.isArray(courseProcess?.checkpointSessions)
+    ? courseProcess.checkpointSessions
+    : [];
+  const exactCpSession = cpSessions.find((cs: any) => Number(cs?.session) === sessionNumber);
+  const schemaCpArea =
+    exactCpSession?.checkpointCommentArea &&
+    typeof exactCpSession.checkpointCommentArea === "object"
+      ? exactCpSession.checkpointCommentArea
+      : null;
+
+  const hasSchemaCheckpointArea = Boolean(schemaCpArea || existingCheckpointArea);
+  const commentAreaId =
+    String(
+      existingCheckpointArea?.commentAreaId ||
+        schemaCpArea?.id ||
+        schemaCpArea?._id ||
+        DEFAULT_CHECKPOINT_AREA_ID
+    ).trim() || DEFAULT_CHECKPOINT_AREA_ID;
+
+  let questions: ResolvedCheckpointQuestionSpec[] = [];
+
+  // 1. Dynamic questions from courseProcess.checkpointSessions[session===N].checkpointCommentArea.checkpoint.questions
+  const rawSchemaQs = Array.isArray(schemaCpArea?.checkpoint?.questions)
+    ? schemaCpArea.checkpoint.questions
+    : [];
+  if (rawSchemaQs.length > 0) {
+    const parsedSchemaQs: ResolvedCheckpointQuestionSpec[] = [];
+    let validSchema = true;
+    for (let i = 0; i < rawSchemaQs.length; i++) {
+      const q = rawSchemaQs[i];
+      const qId = String(q?.id || q?._id || "").trim();
+      const qGrade = Number(q?.grade);
+      if (!qId || !Number.isFinite(qGrade) || qGrade <= 0) {
+        validSchema = false;
+        break;
+      }
+      parsedSchemaQs.push({
+        id: qId,
+        title: String(q?.question ?? q?.title ?? `${i + 1}. `),
+        grade: qGrade,
+      });
+    }
+    if (validSchema && parsedSchemaQs.length > 0) {
+      questions = parsedSchemaQs;
+    }
+  }
+
+  // 2. Fallback to existing LMS area.checkpoint.checkpointQuestions
+  if (questions.length === 0) {
+    const rawExistingQs = Array.isArray(existingCheckpointArea?.checkpoint?.checkpointQuestions)
+      ? existingCheckpointArea.checkpoint.checkpointQuestions
+      : [];
+    if (rawExistingQs.length > 0) {
+      const parsedExistingQs: ResolvedCheckpointQuestionSpec[] = [];
+      let validExisting = true;
+      for (let i = 0; i < rawExistingQs.length; i++) {
+        const q = rawExistingQs[i];
+        const qId = String(q?.id || q?._id || "").trim();
+        const qScore = Number(q?.score);
+        if (!qId || !Number.isFinite(qScore) || qScore <= 0) {
+          validExisting = false;
+          break;
+        }
+        parsedExistingQs.push({
+          id: qId,
+          title: String(q?.title ?? `${i + 1}. `),
+          grade: qScore,
+        });
+      }
+      if (validExisting && parsedExistingQs.length > 0) {
+        questions = parsedExistingQs;
+      }
+    }
+  }
+
+  // 3. Final fallback to verified MindX [ĐNL2024] Checkpoint 10 questions (10 x 0.5)
+  if (questions.length === 0) {
+    questions = DEFAULT_CHECKPOINT_THEORY_QUESTIONS.map((q) => ({ ...q }));
+  }
+
+  return {
+    hasSchemaCheckpointArea,
+    commentAreaId,
+    questions,
+  };
+}
+
+const DEFAULT_CHECKPOINT_EVALUATION_RANKS: ReadonlyArray<{
+  minScore: number;
+  maxScore: number;
+  rank: string;
+}> = [
+  { minScore: 0, maxScore: 2.49, rank: "D" },
+  { minScore: 2.5, maxScore: 3.99, rank: "C" },
+  { minScore: 4, maxScore: 4.49, rank: "B" },
+  { minScore: 4.5, maxScore: 5, rank: "A" },
+];
+
+export function computeCheckpointTotalScoreAndRank(params: {
+  practiceScore: number | null;
+  checkpointScore: number | null;
+  activeRateGrades: readonly number[];
+  courseProcess?: any;
+}): { totalScore?: number; rank?: string } {
+  const { practiceScore, checkpointScore, activeRateGrades, courseProcess } = params;
+  if (
+    typeof practiceScore !== "number" ||
+    !Number.isFinite(practiceScore) ||
+    typeof checkpointScore !== "number" ||
+    !Number.isFinite(checkpointScore) ||
+    !Array.isArray(activeRateGrades) ||
+    activeRateGrades.length === 0
+  ) {
+    return {};
+  }
+  const validGrades = activeRateGrades.filter((g) => typeof g === "number" && Number.isFinite(g));
+  if (validGrades.length !== activeRateGrades.length || validGrades.length === 0) {
+    return {};
+  }
+
+  const avgRate = validGrades.reduce((sum, g) => sum + g, 0) / validGrades.length;
+  const totalScore = Number(
+    ((practiceScore * 0.5 + checkpointScore * 0.5) * 0.4 + avgRate * 0.6).toFixed(2)
+  );
+
+  const cfgRank = courseProcess?.configEvaluationRank;
+  if (cfgRank && cfgRank.isCalculate === false) {
+    return { totalScore };
+  }
+
+  const rawRanks = Array.isArray(cfgRank?.evaluationRanks) ? cfgRank.evaluationRanks : [];
+  const parsedRanks: Array<{ minScore: number; maxScore: number; rank: string }> = [];
+  for (const r of rawRanks) {
+    const minS = Number(r?.minScore);
+    const maxS = Number(r?.maxScore);
+    const rankStr = String(r?.rank || "").trim();
+    if (Number.isFinite(minS) && Number.isFinite(maxS) && rankStr) {
+      parsedRanks.push({ minScore: minS, maxScore: maxS, rank: rankStr });
+    }
+  }
+  const rankTable = parsedRanks.length > 0 ? parsedRanks : DEFAULT_CHECKPOINT_EVALUATION_RANKS;
+  const matched = rankTable.find(
+    (r) => totalScore >= r.minScore - 1e-9 && totalScore <= r.maxScore + 1e-9
+  );
+  return {
+    totalScore,
+    ...(matched ? { rank: matched.rank } : {}),
+  };
+}
+
+function doesConfirmOverwriteSnapshotMatch(params: {
+  snapshot?: ConfirmOverwriteCheckpointSnapshot;
+  liveLt: number | null;
+  liveTh: number | null;
+  localLt: number;
+  localTh: number;
+}): boolean {
+  const { snapshot, liveLt, liveTh, localLt, localTh } = params;
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const liveLtMatch =
+    snapshot.liveTheoryScore === null
+      ? liveLt === null
+      : typeof snapshot.liveTheoryScore === "number" &&
+        Number.isFinite(snapshot.liveTheoryScore) &&
+        liveLt !== null &&
+        Math.abs(snapshot.liveTheoryScore - liveLt) <= 0.011;
+  const liveThMatch =
+    snapshot.livePracticeScore === null
+      ? liveTh === null
+      : typeof snapshot.livePracticeScore === "number" &&
+        Number.isFinite(snapshot.livePracticeScore) &&
+        liveTh !== null &&
+        Math.abs(snapshot.livePracticeScore - liveTh) <= 0.011;
+  const localLtMatch =
+    typeof snapshot.localTheoryScore === "number" &&
+    Number.isFinite(snapshot.localTheoryScore) &&
+    Math.abs(snapshot.localTheoryScore - localLt) <= 0.011;
+  const localThMatch =
+    typeof snapshot.localPracticeScore === "number" &&
+    Number.isFinite(snapshot.localPracticeScore) &&
+    Math.abs(snapshot.localPracticeScore - localTh) <= 0.011;
+  return liveLtMatch && liveThMatch && localLtMatch && localThMatch;
 }
 
 function stripLeadingStudentHeaderForLmsComment(rawText: string): string {
@@ -8436,11 +8662,27 @@ export async function uploadSessionCommentsViaApi(
           );
         });
 
-      // [J07 v3.9.37 + K08 v3.9.38] Verify live LMS Checkpoint LT/TH scores against approved draft & header BEFORE UpdateSlotComment.
-      // First verify that CHECKPOINT areas actually have their nested .checkpoint payload (and full question fields)
+      // [J07 v3.9.37 + K08 v3.9.38 + v3.9.50 Phương án 1 Robotics Checkpoint Atomic Write]
+      // First verify that existing CHECKPOINT areas actually have their nested .checkpoint payload (and full question fields)
       // after GetClassById/Safe enrichment — if enrichment failed completely, surface CHECKPOINT_DETAIL_MISSING for fallback (F01b/R2-F01).
-      // Then collect ALL live LT/TH score sources across CHECKPOINT/NUMBER areas (fail-closed on conflicting duplicates
-      // regardless of order, and require a confirmed live score whenever the approved draft relies on LMS LT/TH).
+      // Then evaluate Phương án 1 write scope & overwrite confirmation policy:
+      // - Robotics (non-LEGO & LEGO if LMS schema has checkpointCommentArea): auto-write when LMS has no LT/TH yet,
+      //   preserve cleanly when identical, and fail-closed with CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED (never mutate LMS!)
+      //   when LMS already has different LT/TH unless explicitly confirmed (with optional pinned snapshot drift guard).
+      // - Coding (B5/9): Denise / LMS scores keep strict read-only priority! NEVER overwrite existing Coding LMS scores
+      //   even if confirmation is passed; ONLY write NEW CHECKPOINT area when LMS has NO scores AND teacher manually edited LT/TH.
+      let checkpointWritePlan: {
+        commentAreaId: string;
+        checkpointScore: number;
+        practiceScore: number;
+        questions: Array<{ id: string; title: string; result: boolean; score: number }>;
+        questionResults: boolean[];
+        content: string;
+      } | null = null;
+      let observedLiveLtForVerify: number | null = null;
+      let observedLiveThForVerify: number | null = null;
+      let observedLiveQuestionsForVerify: boolean[] | null = null;
+
       if (isCheckpointStudent) {
         const hasMissingCheckpointPayload = existingAreas.some((a) =>
           isCheckpointAreaPayloadIncomplete(a)
@@ -8457,6 +8699,8 @@ export async function uploadSessionCommentsViaApi(
         const livePracticeScores: number[] = [];
         let liveTheoryMissingOrEmptyCount = 0;
         let livePracticeMissingOrEmptyCount = 0;
+        let existingCpArea: any = null;
+        let liveQuestionResults: boolean[] | null = null;
 
         for (const area of existingAreas) {
           if (!area || typeof area !== "object") continue;
@@ -8472,9 +8716,24 @@ export async function uploadSessionCommentsViaApi(
               ""
           );
 
+          if ((areaType === "CHECKPOINT" || Boolean(area?.checkpoint)) && !existingCpArea) {
+            existingCpArea = area;
+          }
+
           if (area?.checkpoint && typeof area.checkpoint === "object") {
             const rawLt = area.checkpoint.checkpointScore;
             const rawTh = area.checkpoint.practiceScore;
+            const rawQs = Array.isArray(area.checkpoint.checkpointQuestions)
+              ? area.checkpoint.checkpointQuestions
+              : [];
+            if (
+              !liveQuestionResults &&
+              rawQs.length > 0 &&
+              rawQs.length <= 50 &&
+              rawQs.every((q: any) => typeof q?.result === "boolean")
+            ) {
+              liveQuestionResults = rawQs.map((q: any) => q.result as boolean);
+            }
             if (rawLt !== undefined && rawLt !== null && String(rawLt).trim() !== "") {
               const normLt = normalizeCheckpointAutoScaleTo5(rawLt);
               if (normLt !== null) {
@@ -8588,18 +8847,18 @@ export async function uploadSessionCommentsViaApi(
           expectedThScores.push(headerThScore);
         }
 
-        const cpScoreMismatches: string[] = [];
+        const internalLiveMismatches: string[] = [];
         if (
           liveTheoryScores.length > 1 &&
           Math.max(...liveTheoryScores) - Math.min(...liveTheoryScores) > 0.011
         ) {
-          cpScoreMismatches.push(
+          internalLiveMismatches.push(
             `Phát hiện nhiều vùng điểm Lý thuyết Checkpoint mâu thuẫn trên LMS (${liveTheoryScores
-              .map((v) => `${v.toFixed(1)}/5.0`)
+              .map((v) => `${formatCheckpointScoreDisplay(v)}/5.0`)
               .join(" vs ")})`
           );
         } else if (liveTheoryScores.length >= 1 && liveTheoryMissingOrEmptyCount >= 1) {
-          cpScoreMismatches.push(
+          internalLiveMismatches.push(
             `Phát hiện nhiều vùng điểm Lý thuyết Checkpoint không đồng nhất trên LMS (có vùng có điểm và vùng bị trống)`
           );
         }
@@ -8607,71 +8866,297 @@ export async function uploadSessionCommentsViaApi(
           livePracticeScores.length > 1 &&
           Math.max(...livePracticeScores) - Math.min(...livePracticeScores) > 0.011
         ) {
-          cpScoreMismatches.push(
+          internalLiveMismatches.push(
             `Phát hiện nhiều vùng điểm Thực hành Checkpoint mâu thuẫn trên LMS (${livePracticeScores
-              .map((v) => `${v.toFixed(1)}/5.0`)
+              .map((v) => `${formatCheckpointScoreDisplay(v)}/5.0`)
               .join(" vs ")})`
           );
         } else if (livePracticeScores.length >= 1 && livePracticeMissingOrEmptyCount >= 1) {
-          cpScoreMismatches.push(
+          internalLiveMismatches.push(
             `Phát hiện nhiều vùng điểm Thực hành Checkpoint không đồng nhất trên LMS (có vùng có điểm và vùng bị trống)`
           );
         }
-
-        if (liveTheoryScores.length > 0) {
-          for (const liveLt of liveTheoryScores) {
-            for (const expLt of expectedLtScores) {
-              if (Math.abs(liveLt - expLt) > 0.011) {
-                cpScoreMismatches.push(
-                  `Lý thuyết trên LMS hiện là ${liveLt.toFixed(1)}/5.0 nhưng bản đã duyệt ghi ${expLt.toFixed(1)}/5.0`
-                );
-              }
-            }
-            if (expectedLtScores.length === 0 && headerLtExplicitPending && liveLt > 0) {
-              cpScoreMismatches.push(
-                `Lý thuyết trên LMS hiện đã có điểm ${liveLt.toFixed(1)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
-              );
-            }
-          }
-        } else if (
-          expectedLtScores.length > 0 &&
-          desiredCpData?.userEditedTheory !== true &&
-          desiredCpData?.slotTheoryScore !== null
-        ) {
-          cpScoreMismatches.push(
-            `Không tìm thấy điểm Lý thuyết trên LMS (thiếu trường/vùng điểm hoặc đã bị xóa trống) nhưng bản đã duyệt ghi ${expectedLtScores[0].toFixed(1)}/5.0`
-          );
-        }
-
-        if (livePracticeScores.length > 0) {
-          for (const liveTh of livePracticeScores) {
-            for (const expTh of expectedThScores) {
-              if (Math.abs(liveTh - expTh) > 0.011) {
-                cpScoreMismatches.push(
-                  `Thực hành trên LMS hiện là ${liveTh.toFixed(1)}/5.0 nhưng bản đã duyệt ghi ${expTh.toFixed(1)}/5.0`
-                );
-              }
-            }
-            if (expectedThScores.length === 0 && headerThExplicitPending && liveTh > 0) {
-              cpScoreMismatches.push(
-                `Thực hành trên LMS hiện đã có điểm ${liveTh.toFixed(1)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
-              );
-            }
-          }
-        } else if (
-          expectedThScores.length > 0 &&
-          desiredCpData?.userEditedPractice !== true &&
-          desiredCpData?.slotPracticeScore !== null
-        ) {
-          cpScoreMismatches.push(
-            `Không tìm thấy điểm Thực hành trên LMS (thiếu trường/vùng điểm hoặc đã bị xóa trống) nhưng bản đã duyệt ghi ${expectedThScores[0].toFixed(1)}/5.0`
-          );
-        }
-
-        if (cpScoreMismatches.length > 0) {
+        if (internalLiveMismatches.length > 0) {
           throw new LmsWriteStrictError(
-            `[Integrity Guard] Điểm Kiểm tra Checkpoint của '${fullName}' trên LMS đã thay đổi (${cpScoreMismatches.join("; ")}). Đã dừng lưu nhận xét và 9 ô [ĐNL] (giữ nguyên điểm LT/TH trên LMS) — vui lòng đồng bộ lại điểm, tạo lại nhận xét + tính lại Điểm Năng lực [ĐNL] rồi duyệt lại.`
+            `[Integrity Guard] Điểm Kiểm tra Checkpoint của '${fullName}' trên LMS không đồng nhất (${internalLiveMismatches.join("; ")}). Đã dừng lưu nhận xét và [ĐNL] — vui lòng kiểm tra lại trực tiếp trên LMS.`
           );
+        }
+
+        const liveLt = liveTheoryScores.length > 0 ? liveTheoryScores[0] : null;
+        const liveTh = livePracticeScores.length > 0 ? livePracticeScores[0] : null;
+        observedLiveLtForVerify = liveLt;
+        observedLiveThForVerify = liveTh;
+        observedLiveQuestionsForVerify = liveQuestionResults;
+        const hasLiveLmsScore = liveTheoryScores.length > 0 || livePracticeScores.length > 0;
+
+        const localLt =
+          typeof desiredCpData?.theoryScore === "number" &&
+          Number.isFinite(desiredCpData.theoryScore)
+            ? desiredCpData.theoryScore
+            : null;
+        const localTh =
+          typeof desiredCpData?.practiceScore === "number" &&
+          Number.isFinite(desiredCpData.practiceScore)
+            ? desiredCpData.practiceScore
+            : null;
+        const localCustomQuestions =
+          desiredCpData?.theoryQuestionResults !== undefined
+            ? desiredCpData.theoryQuestionResults
+            : null;
+
+        const cpAreaSpec = resolveCourseProcessCheckpointAreaSpec(
+          classDoc,
+          sessionNumber,
+          existingCpArea
+        );
+        const roboticsWriteAllowed =
+          isRoboticsClass && (!isLegoClass || cpAreaSpec.hasSchemaCheckpointArea);
+        const codingManualNewWriteAllowed =
+          !isRoboticsClass &&
+          !hasLiveLmsScore &&
+          (desiredCpData?.userEditedTheory === true || desiredCpData?.userEditedPractice === true);
+        const canAttemptCheckpointAreaWrite = roboticsWriteAllowed || codingManualNewWriteAllowed;
+
+        if (canAttemptCheckpointAreaWrite && (localLt !== null || localTh !== null)) {
+          // Ensure header matches local checkpointData scores before writing
+          const localHeaderConflicts: string[] = [];
+          if (localLt !== null) {
+            if (headerLtScore !== null && Math.abs(headerLtScore - localLt) > 0.011) {
+              localHeaderConflicts.push(
+                `tiêu đề nhận xét ghi LT ${headerLtScore}/5.0 nhưng điểm Checkpoint là ${localLt}/5.0`
+              );
+            } else if (headerLtExplicitPending) {
+              localHeaderConflicts.push(
+                `tiêu đề nhận xét ghi LT Chưa nhập nhưng điểm Checkpoint là ${localLt}/5.0`
+              );
+            }
+          }
+          if (localTh !== null) {
+            if (headerThScore !== null && Math.abs(headerThScore - localTh) > 0.011) {
+              localHeaderConflicts.push(
+                `tiêu đề nhận xét ghi TH ${headerThScore}/5.0 nhưng điểm Checkpoint là ${localTh}/5.0`
+              );
+            } else if (headerThExplicitPending) {
+              localHeaderConflicts.push(
+                `tiêu đề nhận xét ghi TH Chưa nhập nhưng điểm Checkpoint là ${localTh}/5.0`
+              );
+            }
+          }
+          if (localHeaderConflicts.length > 0) {
+            throw new LmsWriteStrictError(
+              `[Integrity Guard] Dữ liệu điểm Checkpoint của '${fullName}' không đồng nhất với dòng điểm đầu nhận xét (${localHeaderConflicts.join("; ")}). Vui lòng cập nhật lại nhận xét và duyệt lại.`
+            );
+          }
+
+          // Fail-closed if only ONE of LT or TH is filled (NEVER silently fabricate 0 for null!)
+          if (localLt === null || localTh === null) {
+            const missingSide = localLt === null ? "Lý thuyết (LT)" : "Thực hành (TH)";
+            throw new LmsWriteStrictError(
+              `[Integrity Guard] Thiếu điểm ${missingSide} Checkpoint của '${fullName}'. Vui lòng nhập đủ cả điểm Lý thuyết và Thực hành (điểm 0 hợp lệ) rồi duyệt lại trước khi ghi lên LMS (không tự điền 0 cho ô trống).`
+            );
+          }
+
+          const questionGrades = cpAreaSpec.questions.map((q) => q.grade);
+          let targetQuestionResults: boolean[];
+          if (localCustomQuestions !== null) {
+            const sanitizedQ = sanitizeTheoryQuestionResults(
+              localCustomQuestions,
+              cpAreaSpec.questions.length
+            );
+            if (!sanitizedQ) {
+              throw new LmsWriteStrictError(
+                `[Integrity Guard] Danh sách câu hỏi Lý thuyết Checkpoint của '${fullName}' không hợp lệ hoặc không khớp số câu trên LMS (${cpAreaSpec.questions.length} câu).`
+              );
+            }
+            const computedLt = computeTheoryScoreFromQuestionResults(sanitizedQ, questionGrades);
+            if (computedLt === null || Math.abs(computedLt - localLt) > 0.001) {
+              throw new LmsWriteStrictError(
+                `[Integrity Guard] Tổng điểm các câu Lý thuyết đã chọn (${computedLt ?? "lỗi"}) không khớp điểm Lý thuyết (${localLt}) của '${fullName}'.`
+              );
+            }
+            targetQuestionResults = sanitizedQ;
+          } else {
+            const mappedQ = mapTheoryScoreToQuestionResults(localLt, questionGrades);
+            if (!mappedQ) {
+              throw new LmsWriteStrictError(
+                `[Integrity Guard] Điểm Lý thuyết ${localLt}/5.0 của '${fullName}' không thể quy đổi chính xác sang bộ ${cpAreaSpec.questions.length} câu trắc nghiệm trên LMS (bước điểm 0.5đ). Vui lòng chọn điểm bội số 0.5đ rồi duyệt lại.`
+              );
+            }
+            targetQuestionResults = mappedQ;
+          }
+
+          const buildWritePlan = () => ({
+            commentAreaId: cpAreaSpec.commentAreaId,
+            checkpointScore: localLt,
+            practiceScore: localTh,
+            questions: cpAreaSpec.questions.map((q, idx) => ({
+              id: q.id,
+              title: q.title,
+              result: Boolean(targetQuestionResults[idx]),
+              score: q.grade,
+            })),
+            questionResults: targetQuestionResults,
+            content: `Điểm thực hành: ${localTh}\n    <p>Điểm trắc nghiệm: ${localLt}</p>`,
+          });
+
+          if (!hasLiveLmsScore) {
+            // Live LMS has NO LT/TH yet -> auto-write directly (0 prompt)
+            checkpointWritePlan = buildWritePlan();
+          } else {
+            // Live LMS already has LT/TH (Robotics only — Coding with live scores never enters this branch)
+            const ltSame =
+              liveLt !== null &&
+              isCheckpointScoreEquivalentToLiveLms(liveLt, localLt, {
+                allowLegacy1dpRounding: desiredCpData?.userEditedTheory !== true,
+              });
+            const thSame =
+              liveTh !== null &&
+              isCheckpointScoreEquivalentToLiveLms(liveTh, localTh, {
+                allowLegacy1dpRounding: desiredCpData?.userEditedPractice !== true,
+              });
+            const questionsSame =
+              localCustomQuestions === null ||
+              (liveQuestionResults !== null &&
+                liveQuestionResults.length === targetQuestionResults.length &&
+                liveQuestionResults.every((v, i) => v === targetQuestionResults[i]));
+
+            if (ltSame && thSame && questionsSame) {
+              // Identical to live LMS -> preserve cleanly without prompt
+              checkpointWritePlan = null;
+            } else {
+              // Different LT/TH (or different explicit question selection) on Robotics -> FAIL-CLOSED unless explicitly confirmed!
+              const confirmIdSet = new Set(
+                (options.confirmOverwriteCheckpointStudentIds || [])
+                  .map((id) => String(id || "").trim())
+                  .filter(Boolean)
+              );
+              const hasSnapshotsMap = Boolean(
+                options.confirmOverwriteCheckpointSnapshots &&
+                  typeof options.confirmOverwriteCheckpointSnapshots === "object" &&
+                  !Array.isArray(options.confirmOverwriteCheckpointSnapshots)
+              );
+              const pinnedSnapshot = hasSnapshotsMap
+                ? options.confirmOverwriteCheckpointSnapshots![record.studentId]
+                : undefined;
+              const isConfirmedById = confirmIdSet.has(record.studentId);
+              const isSnapshotValid =
+                !hasSnapshotsMap ||
+                doesConfirmOverwriteSnapshotMatch({
+                  snapshot: pinnedSnapshot,
+                  liveLt,
+                  liveTh,
+                  localLt,
+                  localTh,
+                });
+
+              if (!isConfirmedById || !isSnapshotValid) {
+                const liveLtStr = liveLt !== null ? `${liveLt}` : "Chưa có";
+                const liveThStr = liveTh !== null ? `${liveTh}` : "Chưa có";
+                const questionOnlyDiffNote =
+                  ltSame && thSame && !questionsSame
+                    ? " (cùng tổng điểm LT nhưng khác danh sách câu trắc nghiệm đã tích)"
+                    : "";
+                const reason =
+                  isConfirmedById && !isSnapshotValid
+                    ? `Điểm Checkpoint của '${fullName}' trên LMS (LT ${liveLtStr} / TH ${liveThStr}) hoặc bản nháp Bot (LT ${localLt} / TH ${localTh}) vừa thay đổi sau khi mở hộp thoại xác nhận. Vui lòng kiểm tra và xác nhận lại trước khi ghi đè.`
+                    : `Trên LMS đã có điểm Checkpoint khác cho '${fullName}' (LMS: LT ${liveLtStr} / TH ${liveThStr} — Bot: LT ${localLt} / TH ${localTh})${questionOnlyDiffNote}. Cần xác nhận trước khi ghi đè điểm lên LMS.`;
+                throw new LmsWriteStrictError(reason, {
+                  errorCode: "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED",
+                  checkpointScoreConflict: {
+                    code: "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED",
+                    studentId: record.studentId,
+                    fullName,
+                    liveTheoryScore: liveLt,
+                    livePracticeScore: liveTh,
+                    localTheoryScore: localLt,
+                    localPracticeScore: localTh,
+                    reason,
+                  },
+                });
+              }
+
+              // Legacy NUMBER-only area without CHECKPOINT area cannot be safely overwritten via CHECKPOINT object
+              const hasLegacyNumberScoreOnly =
+                !existingCpArea &&
+                existingAreas.some((a) => String(a?.type || "").trim().toUpperCase() === "NUMBER");
+              if (hasLegacyNumberScoreOnly) {
+                throw new LmsWriteStrictError(
+                  `[Integrity Guard] Buổi Checkpoint của '${fullName}' trên LMS đang dùng vùng điểm NUMBER cũ (không có vùng CHECKPOINT). Đã chặn ghi đè tự động để tránh tạo trùng vùng điểm.`
+                );
+              }
+
+              checkpointWritePlan = buildWritePlan();
+            }
+          }
+        } else {
+          // Strict read-only guard (Coding with existing LMS/Denise scores, Coding without manual edit,
+          // LEGO without checkpointCommentArea, or Robotics with both LT/TH null)
+          const allowLegacy1dpLt = desiredCpData?.userEditedTheory !== true;
+          const allowLegacy1dpTh = desiredCpData?.userEditedPractice !== true;
+          const cpScoreMismatches: string[] = [];
+          if (liveTheoryScores.length > 0) {
+            for (const liveLtItem of liveTheoryScores) {
+              for (const expLt of expectedLtScores) {
+                if (
+                  !isCheckpointScoreEquivalentToLiveLms(liveLtItem, expLt, {
+                    allowLegacy1dpRounding: allowLegacy1dpLt,
+                  })
+                ) {
+                  cpScoreMismatches.push(
+                    `Lý thuyết trên LMS hiện là ${formatCheckpointScoreDisplay(liveLtItem)}/5.0 nhưng bản đã duyệt ghi ${formatCheckpointScoreDisplay(expLt)}/5.0`
+                  );
+                }
+              }
+              if (expectedLtScores.length === 0 && headerLtExplicitPending && liveLtItem > 0) {
+                cpScoreMismatches.push(
+                  `Lý thuyết trên LMS hiện đã có điểm ${formatCheckpointScoreDisplay(liveLtItem)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
+                );
+              }
+            }
+          } else if (
+            expectedLtScores.length > 0 &&
+            desiredCpData?.userEditedTheory !== true &&
+            desiredCpData?.slotTheoryScore !== null
+          ) {
+            cpScoreMismatches.push(
+              `Không tìm thấy điểm Lý thuyết trên LMS (thiếu trường/vùng điểm hoặc đã bị xóa trống) nhưng bản đã duyệt ghi ${formatCheckpointScoreDisplay(expectedLtScores[0])}/5.0`
+            );
+          }
+
+          if (livePracticeScores.length > 0) {
+            for (const liveThItem of livePracticeScores) {
+              for (const expTh of expectedThScores) {
+                if (
+                  !isCheckpointScoreEquivalentToLiveLms(liveThItem, expTh, {
+                    allowLegacy1dpRounding: allowLegacy1dpTh,
+                  })
+                ) {
+                  cpScoreMismatches.push(
+                    `Thực hành trên LMS hiện là ${formatCheckpointScoreDisplay(liveThItem)}/5.0 nhưng bản đã duyệt ghi ${formatCheckpointScoreDisplay(expTh)}/5.0`
+                  );
+                }
+              }
+              if (expectedThScores.length === 0 && headerThExplicitPending && liveThItem > 0) {
+                cpScoreMismatches.push(
+                  `Thực hành trên LMS hiện đã có điểm ${formatCheckpointScoreDisplay(liveThItem)}/5.0 nhưng bản đã duyệt ghi chưa nhập`
+                );
+              }
+            }
+          } else if (
+            expectedThScores.length > 0 &&
+            desiredCpData?.userEditedPractice !== true &&
+            desiredCpData?.slotPracticeScore !== null
+          ) {
+            cpScoreMismatches.push(
+              `Không tìm thấy điểm Thực hành trên LMS (thiếu trường/vùng điểm hoặc đã bị xóa trống) nhưng bản đã duyệt ghi ${formatCheckpointScoreDisplay(expectedThScores[0])}/5.0`
+            );
+          }
+
+          if (cpScoreMismatches.length > 0) {
+            throw new LmsWriteStrictError(
+              `[Integrity Guard] Điểm Kiểm tra Checkpoint của '${fullName}' trên LMS đã thay đổi (${cpScoreMismatches.join("; ")}). Đã dừng lưu nhận xét và 9 ô [ĐNL] (giữ nguyên điểm LT/TH trên LMS) — vui lòng đồng bộ lại điểm, tạo lại nhận xét + tính lại Điểm Năng lực [ĐNL] rồi duyệt lại.`
+            );
+          }
         }
       }
 
@@ -8807,6 +9292,38 @@ export async function uploadSessionCommentsViaApi(
 
         const seenCompKeys = new Set<keyof CompetencyScores>();
         const usedRateAreaIds = new Set<string>();
+        let wroteCheckpointAreaInPlace = false;
+        const buildCheckpointAreaPayload = (baseArea?: any): Record<string, unknown> => {
+          const plan = checkpointWritePlan!;
+          const out: Record<string, unknown> = {
+            commentAreaId: plan.commentAreaId,
+            type: "CHECKPOINT",
+            grade: 0,
+            content: plan.content,
+            checkpoint: {
+              checkpointScore: plan.checkpointScore,
+              practiceScore: plan.practiceScore,
+              checkpointQuestions: plan.questions.map((q) => ({
+                id: q.id,
+                title: q.title,
+                result: q.result,
+                score: q.score,
+              })),
+            },
+          };
+          if (baseArea?.courseProcessCheckpointEvaluationId) {
+            out.courseProcessCheckpointEvaluationId = String(
+              baseArea.courseProcessCheckpointEvaluationId
+            );
+          }
+          if (baseArea?.courseProcessCheckpointEvaluationTitle) {
+            out.courseProcessCheckpointEvaluationTitle = String(
+              baseArea.courseProcessCheckpointEvaluationTitle
+            );
+          }
+          return out;
+        };
+
         for (const area of existingAreas) {
           if (!area || typeof area !== "object") continue;
           const areaType = String(area?.type || "").toUpperCase();
@@ -8821,11 +9338,27 @@ export async function uploadSessionCommentsViaApi(
               ""
           );
 
-          if (areaType === "CHECKPOINT" || Boolean(area?.checkpoint) || areaType === "NUMBER") {
+          if (areaType === "CHECKPOINT" || Boolean(area?.checkpoint)) {
+            if (checkpointWritePlan && !wroteCheckpointAreaInPlace) {
+              nextByAreas.push(buildCheckpointAreaPayload(area));
+              wroteCheckpointAreaInPlace = true;
+            } else {
+              const preserved = cloneAreaForUpdateSlotComment(area);
+              nextByAreas.push(preserved);
+              preservedAreasChecks.push({
+                matchType: areaType || "CHECKPOINT",
+                commentAreaId: areaId,
+                fingerprint: buildPreservedAreaFingerprint(preserved),
+              });
+            }
+            continue;
+          }
+
+          if (areaType === "NUMBER") {
             const preserved = cloneAreaForUpdateSlotComment(area);
             nextByAreas.push(preserved);
             preservedAreasChecks.push({
-              matchType: areaType || "CHECKPOINT",
+              matchType: "NUMBER",
               commentAreaId: areaId,
               fingerprint: buildPreservedAreaFingerprint(preserved),
             });
@@ -8999,6 +9532,11 @@ export async function uploadSessionCommentsViaApi(
           updatedGeneralAreaId = fallbackGeneralAreaId;
         }
 
+        if (checkpointWritePlan && !wroteCheckpointAreaInPlace) {
+          nextByAreas.unshift(buildCheckpointAreaPayload());
+          wroteCheckpointAreaInPlace = true;
+        }
+
         if (contentAreas.length > 0 && !updatedGeneralAreaId) {
           const msg = `Không tìm thấy vùng 'Đánh giá chung' để cập nhật cho '${fullName}'`;
           if (!anyStudentMutated && !studentMutated) {
@@ -9042,6 +9580,31 @@ export async function uploadSessionCommentsViaApi(
         );
       }
 
+      const checkpointTopLevelFields = isCheckpointStudent
+        ? (() => {
+            const effectiveLt = checkpointWritePlan
+              ? checkpointWritePlan.checkpointScore
+              : observedLiveLtForVerify;
+            const effectiveTh = checkpointWritePlan
+              ? checkpointWritePlan.practiceScore
+              : observedLiveThForVerify;
+            const activeRateGrades = expectedRateChecks.map((c) => c.grade);
+            const computedRankInfo = computeCheckpointTotalScoreAndRank({
+              practiceScore: effectiveTh,
+              checkpointScore: effectiveLt,
+              activeRateGrades,
+              courseProcess,
+            });
+            return {
+              slotType: "CheckPoint",
+              ...(computedRankInfo.totalScore !== undefined
+                ? { totalScore: computedRankInfo.totalScore }
+                : {}),
+              ...(computedRankInfo.rank !== undefined ? { rank: computedRankInfo.rank } : {}),
+            };
+          })()
+        : {};
+
       await runLmsWriteGql<any>({
         query: LMS_UPDATE_SLOT_COMMENT_MUTATION,
         variables: {
@@ -9051,6 +9614,7 @@ export async function uploadSessionCommentsViaApi(
             ...(classSiteId ? { classSiteId } : {}),
             sessionNumber,
             ...(courseProcessId ? { courseProcessId } : {}),
+            ...checkpointTopLevelFields,
             studentComment: {
               studentAttendanceId: String(stuAtt._id),
               studentId: lmsStudentId,
@@ -9241,6 +9805,95 @@ export async function uploadSessionCommentsViaApi(
           }
         }
 
+        // Read-after-Write verification for newly written/updated CHECKPOINT LT/TH + checkpointQuestions
+        if (checkpointWritePlan) {
+          const verifiedCpAreas = verifiedAreas.filter(
+            (a) =>
+              a &&
+              typeof a === "object" &&
+              (String(a?.type || "").trim().toUpperCase() === "CHECKPOINT" || Boolean(a?.checkpoint))
+          );
+          if (verifiedCpAreas.length !== 1) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Mong đợi đúng 1 vùng CHECKPOINT trên LMS sau khi ghi cho '${fullName}', nhưng đọc lại thấy ${verifiedCpAreas.length} vùng.`
+            );
+          }
+          const actCpArea = verifiedCpAreas[0];
+          const actCpAreaId = String(actCpArea?.commentAreaId || "").trim();
+          if (actCpAreaId !== checkpointWritePlan.commentAreaId) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Mã vùng CHECKPOINT đọc lại ('${actCpAreaId || "(trống)"}') không khớp mã đã ghi ('${checkpointWritePlan.commentAreaId}') cho '${fullName}'.`
+            );
+          }
+          if (isCheckpointAreaPayloadIncomplete(actCpArea) || !actCpArea?.checkpoint) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Vùng CHECKPOINT đọc lại từ LMS cho '${fullName}' bị thiếu trường checkpoint/câu hỏi.`
+            );
+          }
+          const rawActLt = actCpArea.checkpoint.checkpointScore;
+          const rawActTh = actCpArea.checkpoint.practiceScore;
+          const actLt =
+            rawActLt !== null &&
+            rawActLt !== undefined &&
+            typeof rawActLt !== "boolean" &&
+            String(rawActLt).trim() !== ""
+              ? Number(rawActLt)
+              : NaN;
+          const actTh =
+            rawActTh !== null &&
+            rawActTh !== undefined &&
+            typeof rawActTh !== "boolean" &&
+            String(rawActTh).trim() !== ""
+              ? Number(rawActTh)
+              : NaN;
+          if (!Number.isFinite(actLt) || Math.abs(actLt - checkpointWritePlan.checkpointScore) > 0.011) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Điểm Lý thuyết Checkpoint đọc lại từ LMS (${Number.isFinite(actLt) ? actLt : "trống"}) không khớp điểm đã ghi (${checkpointWritePlan.checkpointScore}) cho '${fullName}'.`
+            );
+          }
+          if (!Number.isFinite(actTh) || Math.abs(actTh - checkpointWritePlan.practiceScore) > 0.011) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Điểm Thực hành Checkpoint đọc lại từ LMS (${Number.isFinite(actTh) ? actTh : "trống"}) không khớp điểm đã ghi (${checkpointWritePlan.practiceScore}) cho '${fullName}'.`
+            );
+          }
+          const actQs = Array.isArray(actCpArea.checkpoint.checkpointQuestions)
+            ? actCpArea.checkpoint.checkpointQuestions
+            : [];
+          if (actQs.length !== checkpointWritePlan.questionResults.length) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Số lượng câu hỏi Lý thuyết Checkpoint đọc lại (${actQs.length}) không khớp số câu đã ghi (${checkpointWritePlan.questionResults.length}) cho '${fullName}'.`
+            );
+          }
+          let verifiedQSum = 0;
+          for (let qIdx = 0; qIdx < checkpointWritePlan.questions.length; qIdx++) {
+            const expQ = checkpointWritePlan.questions[qIdx];
+            const actQ = actQs[qIdx];
+            const actQId = String(actQ?.id || "").trim();
+            const actQScore = Number(actQ?.score);
+            if (actQId && actQId !== expQ.id) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Câu hỏi Checkpoint thứ ${qIdx + 1} đọc lại sai mã ('${actQId}' != '${expQ.id}') cho '${fullName}'.`
+              );
+            }
+            if (typeof actQ?.result !== "boolean" || actQ.result !== expQ.result) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Câu hỏi Checkpoint thứ ${qIdx + 1} đọc lại lệch kết quả (${String(actQ?.result)} != ${String(expQ.result)}) cho '${fullName}'.`
+              );
+            }
+            if (!Number.isFinite(actQScore) || actQScore < 0) {
+              throw new LmsWriteStrictError(
+                `[Read-after-Write] Câu hỏi Checkpoint thứ ${qIdx + 1} đọc lại thiếu điểm câu hợp lệ cho '${fullName}'.`
+              );
+            }
+            if (actQ.result) verifiedQSum += actQScore;
+          }
+          if (Math.abs(verifiedQSum - checkpointWritePlan.checkpointScore) > 0.011) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Tổng điểm câu hỏi Lý thuyết đọc lại (${verifiedQSum.toFixed(2)}) không khớp điểm Lý thuyết (${checkpointWritePlan.checkpointScore}) cho '${fullName}'.`
+            );
+          }
+        }
+
         // Verify preserved NUMBER / CHECKPOINT / competency-note CONTENT areas were not altered
         for (const pres of preservedAreasChecks) {
           const matchedAct = verifiedAreas.some((a) => {
@@ -9317,14 +9970,69 @@ export async function uploadSessionCommentsViaApi(
           desiredCpData.competencyScores,
           cpHashClassHint
         );
-        (sessionFeedbackRepo as any).markCheckpointLmsCompetencyVerified(
-          classId,
-          sessionId,
-          record.studentId,
-          canonicalScores,
-          verifiedAt,
-          approvedHash
-        );
+        const verifiedSlotLtReadOnly =
+          observedLiveLtForVerify !== null &&
+          desiredCpData?.userEditedTheory !== true &&
+          typeof desiredCpData?.theoryScore === "number" &&
+          Math.abs(observedLiveLtForVerify - desiredCpData.theoryScore) > 0.011 &&
+          isCheckpointScoreEquivalentToLiveLms(observedLiveLtForVerify, desiredCpData.theoryScore, {
+            allowLegacy1dpRounding: true,
+          })
+            ? desiredCpData.theoryScore
+            : observedLiveLtForVerify;
+        const verifiedSlotThReadOnly =
+          observedLiveThForVerify !== null &&
+          desiredCpData?.userEditedPractice !== true &&
+          typeof desiredCpData?.practiceScore === "number" &&
+          Math.abs(observedLiveThForVerify - desiredCpData.practiceScore) > 0.011 &&
+          isCheckpointScoreEquivalentToLiveLms(
+            observedLiveThForVerify,
+            desiredCpData.practiceScore,
+            { allowLegacy1dpRounding: true }
+          )
+            ? desiredCpData.practiceScore
+            : observedLiveThForVerify;
+        const verifiedTestScoresPayload = checkpointWritePlan
+          ? {
+              slotTheoryScore: checkpointWritePlan.checkpointScore,
+              slotPracticeScore: checkpointWritePlan.practiceScore,
+              lmsTheoryQuestionResults: checkpointWritePlan.questionResults,
+            }
+          : verifiedSlotLtReadOnly !== null ||
+              verifiedSlotThReadOnly !== null ||
+              observedLiveQuestionsForVerify !== null
+            ? {
+                ...(verifiedSlotLtReadOnly !== null
+                  ? { slotTheoryScore: verifiedSlotLtReadOnly }
+                  : {}),
+                ...(verifiedSlotThReadOnly !== null
+                  ? { slotPracticeScore: verifiedSlotThReadOnly }
+                  : {}),
+                ...(observedLiveQuestionsForVerify !== null
+                  ? { lmsTheoryQuestionResults: observedLiveQuestionsForVerify }
+                  : {}),
+              }
+            : null;
+        if (verifiedTestScoresPayload) {
+          (sessionFeedbackRepo as any).markCheckpointLmsCompetencyVerified(
+            classId,
+            sessionId,
+            record.studentId,
+            canonicalScores,
+            verifiedAt,
+            approvedHash,
+            verifiedTestScoresPayload
+          );
+        } else {
+          (sessionFeedbackRepo as any).markCheckpointLmsCompetencyVerified(
+            classId,
+            sessionId,
+            record.studentId,
+            canonicalScores,
+            verifiedAt,
+            approvedHash
+          );
+        }
       }
 
       jobLogRepo.add({
@@ -9367,20 +10075,42 @@ export async function uploadSessionCommentsViaApi(
         throw itemErr;
       }
 
+      const itemErrorCode =
+        itemErr && typeof itemErr === "object" && typeof itemErr.errorCode === "string"
+          ? itemErr.errorCode
+          : undefined;
+      const itemConflict: CheckpointScoreConflictDetail | undefined =
+        itemErr && typeof itemErr === "object" && itemErr.checkpointScoreConflict
+          ? itemErr.checkpointScoreConflict
+          : undefined;
+      const isOverwriteConfirmRequired =
+        itemErrorCode === "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED";
       const isMissingComp = rawErrMsg.startsWith("CHECKPOINT_COMPETENCY_REQUIRED:");
-      const isDriftErr = /\[Integrity Guard\]/i.test(rawErrMsg);
+      const isDriftErr = !isOverwriteConfirmRequired && /\[Integrity Guard\]/i.test(rawErrMsg);
       const cleanErrMsg = rawErrMsg.replace(/^CHECKPOINT_COMPETENCY_REQUIRED:\s*/i, "");
 
       if (!wasEditedDuringSave) {
-        sessionFeedbackRepo.updateStatus(
-          classId,
-          sessionId,
-          record.studentId,
-          isDriftErr ? "DRAFT" : isMissingComp ? "APPROVED" : "FAILED",
-          null,
-          cleanErrMsg,
-          approvedHash
-        );
+        if (isOverwriteConfirmRequired) {
+          sessionFeedbackRepo.updateStatus(
+            classId,
+            sessionId,
+            record.studentId,
+            prevStatusBeforeSaving === "SAVING" ? "APPROVED" : prevStatusBeforeSaving,
+            preSaveRecord.verifiedAt ?? null,
+            preSaveRecord.errorMessage ?? null,
+            approvedHash
+          );
+        } else {
+          sessionFeedbackRepo.updateStatus(
+            classId,
+            sessionId,
+            record.studentId,
+            isDriftErr ? "DRAFT" : isMissingComp ? "APPROVED" : "FAILED",
+            null,
+            cleanErrMsg,
+            approvedHash
+          );
+        }
       }
 
       jobLogRepo.add({
@@ -9389,8 +10119,8 @@ export async function uploadSessionCommentsViaApi(
         classId,
         sessionId,
         studentId: record.studentId,
-        level: "ERROR",
-        message: `[LMS API Write] Lỗi lưu nhận xét của '${fullName}': ${cleanErrMsg}`,
+        level: isOverwriteConfirmRequired ? "WARN" : "ERROR",
+        message: `[LMS API Write] ${isOverwriteConfirmRequired ? "Chờ xác nhận ghi đè điểm Checkpoint" : "Lỗi lưu nhận xét"} của '${fullName}': ${cleanErrMsg}`,
       });
 
       results.push({
@@ -9399,6 +10129,8 @@ export async function uploadSessionCommentsViaApi(
         success: false,
         verified: false,
         error: cleanErrMsg,
+        ...(itemErrorCode ? { errorCode: itemErrorCode } : {}),
+        ...(itemConflict ? { checkpointScoreConflict: itemConflict } : {}),
       });
     }
   }
@@ -9478,6 +10210,9 @@ export async function uploadSessionCommentsViaApi(
   const savedCount = results.filter((r) => r.success).length;
   const verifiedCount = results.filter((r) => r.verified).length;
   const failedCount = results.filter((r) => !r.success).length;
+  const checkpointScoreConflicts = results
+    .map((r) => r.checkpointScoreConflict)
+    .filter((c): c is CheckpointScoreConflictDetail => Boolean(c));
 
   if (
     isCheckpointSession &&
@@ -9497,6 +10232,7 @@ export async function uploadSessionCommentsViaApi(
     verifiedCount,
     failedCount,
     skippedVerifiedCount,
+    ...(checkpointScoreConflicts.length > 0 ? { checkpointScoreConflicts } : {}),
     ...(metaSummaryRequested || metaHomeworkRequested || metaFailed
       ? {
           metaFailed,

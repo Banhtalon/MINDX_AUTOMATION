@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { taskQueue } from "@/lib/queue/task-queue";
 import { CommentSaver } from "@/lib/playwright/save-comments";
+import type {
+  CheckpointScoreConflictDetail,
+  ConfirmOverwriteCheckpointSnapshot,
+} from "@/lib/checkpoint/checkpoint-competency";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -68,6 +72,117 @@ export async function POST(req: Request) {
       studentIds = Array.from(new Set(body.studentIds.map((id: string) => id.trim())));
     }
 
+    const hasExplicitConfirmIds =
+      Object.prototype.hasOwnProperty.call(body, "confirmOverwriteCheckpointStudentIds") &&
+      body.confirmOverwriteCheckpointStudentIds !== undefined;
+    let confirmOverwriteCheckpointStudentIds: string[] | undefined;
+    if (hasExplicitConfirmIds) {
+      if (
+        !Array.isArray(body.confirmOverwriteCheckpointStudentIds) ||
+        body.confirmOverwriteCheckpointStudentIds.length === 0 ||
+        body.confirmOverwriteCheckpointStudentIds.some(
+          (id: unknown) => typeof id !== "string" || id.trim().length === 0
+        )
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Danh sách xác nhận ghi đè điểm Checkpoint (confirmOverwriteCheckpointStudentIds) không hợp lệ hoặc đang rỗng.",
+          },
+          { status: 400 }
+        );
+      }
+      confirmOverwriteCheckpointStudentIds = Array.from(
+        new Set(body.confirmOverwriteCheckpointStudentIds.map((id: string) => id.trim()))
+      );
+    }
+
+    const hasExplicitConfirmSnapshots =
+      Object.prototype.hasOwnProperty.call(body, "confirmOverwriteCheckpointSnapshots") &&
+      body.confirmOverwriteCheckpointSnapshots !== undefined;
+    let confirmOverwriteCheckpointSnapshots:
+      | Record<string, ConfirmOverwriteCheckpointSnapshot>
+      | undefined;
+    if (hasExplicitConfirmSnapshots) {
+      if (!confirmOverwriteCheckpointStudentIds) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Không được truyền confirmOverwriteCheckpointSnapshots khi thiếu confirmOverwriteCheckpointStudentIds.",
+          },
+          { status: 400 }
+        );
+      }
+      const rawMap = body.confirmOverwriteCheckpointSnapshots;
+      if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Bản chụp điểm xác nhận ghi đè (confirmOverwriteCheckpointSnapshots) phải là đối tượng JSON hợp lệ.",
+          },
+          { status: 400 }
+        );
+      }
+      const entries = Object.entries(rawMap);
+      if (entries.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Bản chụp điểm xác nhận ghi đè (confirmOverwriteCheckpointSnapshots) không được để rỗng.",
+          },
+          { status: 400 }
+        );
+      }
+      const parsedMap: Record<string, ConfirmOverwriteCheckpointSnapshot> = {};
+      const isValidNullableScore5 = (v: unknown): v is number | null =>
+        v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 5);
+      const isValidRequiredScore5 = (v: unknown): v is number =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 5;
+      for (const [rawKey, rawVal] of entries) {
+        const cleanKey = rawKey.trim();
+        if (
+          !cleanKey ||
+          !rawVal ||
+          typeof rawVal !== "object" ||
+          Array.isArray(rawVal)
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Bản chụp điểm xác nhận ghi đè của học viên '${rawKey}' không hợp lệ.`,
+            },
+            { status: 400 }
+          );
+        }
+        const snap = rawVal as Record<string, unknown>;
+        if (
+          !isValidNullableScore5(snap.liveTheoryScore) ||
+          !isValidNullableScore5(snap.livePracticeScore) ||
+          !isValidRequiredScore5(snap.localTheoryScore) ||
+          !isValidRequiredScore5(snap.localPracticeScore)
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Điểm trong bản chụp xác nhận ghi đè của học viên '${cleanKey}' phải nằm trong thang 0..5 hợp lệ (localTheoryScore và localPracticeScore bắt buộc là số).`,
+            },
+            { status: 400 }
+          );
+        }
+        parsedMap[cleanKey] = {
+          liveTheoryScore: snap.liveTheoryScore,
+          livePracticeScore: snap.livePracticeScore,
+          localTheoryScore: snap.localTheoryScore,
+          localPracticeScore: snap.localPracticeScore,
+        };
+      }
+      confirmOverwriteCheckpointSnapshots = parsedMap;
+    }
+
     if (/(?:_SESS_|_S|#|BUOI_|SESSION_)14$/i.test(sessionId)) {
       return NextResponse.json(
         {
@@ -99,6 +214,12 @@ export async function POST(req: Request) {
           sessionId,
           ...(studentId !== undefined ? { studentId } : {}),
           ...(studentIds !== undefined ? { studentIds } : {}),
+          ...(confirmOverwriteCheckpointStudentIds !== undefined
+            ? { confirmOverwriteCheckpointStudentIds }
+            : {}),
+          ...(confirmOverwriteCheckpointSnapshots !== undefined
+            ? { confirmOverwriteCheckpointSnapshots }
+            : {}),
           topic: typeof topic === "string" ? topic : undefined,
           keyKnowledge: Array.isArray(keyKnowledge) ? keyKnowledge : undefined,
           homeworkBrief: typeof homeworkBrief === "string" ? homeworkBrief : undefined,
@@ -114,10 +235,17 @@ export async function POST(req: Request) {
         result.metaError ||
         `Lưu nhận xét lên LMS gặp ${failedCount} lỗi (đã xác thực ${result.verifiedCount}/${result.totalCandidates} học viên).`
       : undefined;
+    const checkpointScoreConflicts =
+      Array.isArray(result.checkpointScoreConflicts) && result.checkpointScoreConflicts.length > 0
+        ? result.checkpointScoreConflicts
+        : (result.results || [])
+            .map((r) => r.checkpointScoreConflict)
+            .filter((c): c is CheckpointScoreConflictDetail => Boolean(c));
 
     return NextResponse.json({
       success: !hasFailures,
       ...(firstFailureError ? { error: firstFailureError } : {}),
+      ...(checkpointScoreConflicts.length > 0 ? { checkpointScoreConflicts } : {}),
       data: result,
     });
   } catch (err: any) {

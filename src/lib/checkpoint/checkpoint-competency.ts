@@ -232,6 +232,10 @@ export interface CheckpointStudentData {
   userEditedTheory?: boolean;
   /** Giáo viên chỉnh tay điểm Thực hành ngay trong Bot UI */
   userEditedPractice?: boolean;
+  /** Trạng thái tích từng câu Lý thuyết (10 câu x 0.5đ) do giáo viên chọn chi tiết (Cách A); null = tự tích N câu đầu */
+  theoryQuestionResults?: boolean[] | null;
+  /** Trạng thái tích từng câu Lý thuyết đọc thực tế từ LMS (#tab-10 commentByAreas[CHECKPOINT].checkpoint.checkpointQuestions) */
+  lmsTheoryQuestionResults?: boolean[] | null;
   /** Học viên đã nộp bài Thực hành Checkpoint bên #tab-3 LMS nhưng chưa chấm (0/1) */
   hasUngradedPractice?: boolean;
   /** 9 ô [ĐNL] (1..5) — Bot tự tính theo quá trình hoặc giáo viên chỉnh tay */
@@ -295,6 +299,175 @@ export interface ComputeStudentProcessCompetencyInput {
 export const CODING_CHECKPOINT_SESSIONS = [5, 9] as const;
 export const ROBOTICS_CHECKPOINT_SESSIONS = [4, 8] as const;
 export const LEGO_CHECKPOINT_SESSIONS = [5, 9] as const;
+
+export const DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT = 10;
+export const DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE = 0.5;
+export const DEFAULT_CHECKPOINT_AREA_ID = "668e2f99e71f90e7630d4593";
+export const DEFAULT_CHECKPOINT_THEORY_QUESTIONS: ReadonlyArray<{
+  id: string;
+  title: string;
+  grade: number;
+}> = [
+  { id: "668e2f99e71f90e7630d4594", title: "1. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d4595", title: "2. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d4596", title: "3. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d4597", title: "4. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d4598", title: "5. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d4599", title: "6. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d459a", title: "7. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d459b", title: "8. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d459c", title: "9. ", grade: 0.5 },
+  { id: "668e2f99e71f90e7630d459d", title: "10. ", grade: 0.5 },
+];
+
+export interface CheckpointScoreConflictDetail {
+  code: "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED";
+  studentId: string;
+  fullName: string;
+  liveTheoryScore: number | null;
+  livePracticeScore: number | null;
+  localTheoryScore: number | null;
+  localPracticeScore: number | null;
+  reason: string;
+}
+
+export interface ConfirmOverwriteCheckpointSnapshot {
+  liveTheoryScore: number | null;
+  livePracticeScore: number | null;
+  localTheoryScore: number;
+  localPracticeScore: number;
+}
+
+/**
+ * Chuẩn hóa nghiêm ngặt mảng boolean kết quả câu hỏi Lý thuyết Checkpoint (mặc định 10 câu).
+ * Trả về `null` nếu không phải mảng boolean thuần đúng độ dài yêu cầu.
+ */
+export function sanitizeTheoryQuestionResults(
+  raw: unknown,
+  expectedLength: number = DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT
+): boolean[] | null {
+  if (!Array.isArray(raw)) return null;
+  if (!Number.isInteger(expectedLength) || expectedLength <= 0) return null;
+  if (raw.length !== expectedLength) return null;
+  const out: boolean[] = [];
+  for (const item of raw) {
+    if (typeof item !== "boolean") return null;
+    out.push(item);
+  }
+  return out;
+}
+
+function resolveQuestionGradesArray(
+  questionGrades?: readonly number[],
+  fallbackCount: number = DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT
+): number[] | null {
+  if (questionGrades !== undefined) {
+    if (!Array.isArray(questionGrades) || questionGrades.length === 0) return null;
+    const out: number[] = [];
+    for (const g of questionGrades) {
+      if (typeof g !== "number" || !Number.isFinite(g) || g < 0) return null;
+      out.push(g);
+    }
+    return out;
+  }
+  if (!Number.isInteger(fallbackCount) || fallbackCount <= 0) return null;
+  return Array.from({ length: fallbackCount }, () => DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE);
+}
+
+/**
+ * Tính tổng điểm Lý thuyết từ mảng checkbox kết quả từng câu (mặc định mỗi câu 0.5đ).
+ */
+export function computeTheoryScoreFromQuestionResults(
+  results: readonly boolean[],
+  questionGrades?: readonly number[]
+): number | null {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  for (const r of results) {
+    if (typeof r !== "boolean") return null;
+  }
+  const grades = resolveQuestionGradesArray(questionGrades, results.length);
+  if (!grades || grades.length !== results.length) return null;
+  let sum = 0;
+  for (let i = 0; i < results.length; i++) {
+    if (results[i]) sum += grades[i];
+  }
+  if (!Number.isFinite(sum) || sum < 0) return null;
+  return Math.round(sum * 100) / 100;
+}
+
+/**
+ * Quy đổi tổng điểm Lý thuyết (0..5) sang mảng checkbox Q1..QN theo Cách A:
+ * ưu tiên tích N câu đầu tiên có tổng bằng chính xác `theoryScore` (fail-closed -> `null` nếu không biểu diễn được).
+ */
+export function mapTheoryScoreToQuestionResults(
+  theoryScore: number | null | undefined,
+  questionGrades?: readonly number[]
+): boolean[] | null {
+  if (typeof theoryScore !== "number" || !Number.isFinite(theoryScore) || theoryScore < 0) {
+    return null;
+  }
+  const grades = resolveQuestionGradesArray(questionGrades);
+  if (!grades || grades.length === 0) return null;
+
+  const totalMax = grades.reduce((acc, g) => acc + g, 0);
+  if (theoryScore > totalMax + 0.001) return null;
+
+  if (Math.abs(theoryScore) <= 0.001) {
+    return grades.map(() => false);
+  }
+
+  // Fast path: uniform positive grades (e.g. 10 × 0.5đ)
+  const firstGrade = grades[0];
+  const isUniformPositive =
+    firstGrade > 0 && grades.every((g) => Math.abs(g - firstGrade) <= 1e-6);
+  if (isUniformPositive) {
+    const count = Math.round(theoryScore / firstGrade);
+    if (count < 0 || count > grades.length) return null;
+    if (Math.abs(count * firstGrade - theoryScore) > 0.001) return null;
+    return grades.map((_, idx) => idx < count);
+  }
+
+  // Non-uniform grades: first check exact prefix 1..N (Cách A preference)
+  let prefixSum = 0;
+  for (let i = 0; i < grades.length; i++) {
+    prefixSum += grades[i];
+    if (Math.abs(prefixSum - theoryScore) <= 0.001) {
+      return grades.map((_, idx) => idx <= i);
+    }
+  }
+
+  // Exact subset-sum fallback in scaled integer hundredths (bounded safely)
+  const targetUnits = Math.round(theoryScore * 100);
+  if (Math.abs(targetUnits / 100 - theoryScore) > 0.001) return null;
+  const gradeUnits = grades.map((g) => Math.round(g * 100));
+  if (grades.length > 50 || targetUnits > 5000) return null;
+
+  // DP: dp[s] stores earliest boolean selection reaching sum `s`, preferring earlier questions
+  const dp: Array<boolean[] | null> = Array.from({ length: targetUnits + 1 }, () => null);
+  dp[0] = grades.map(() => false);
+  for (let i = 0; i < gradeUnits.length; i++) {
+    const w = gradeUnits[i];
+    if (w <= 0) continue;
+    for (let s = targetUnits; s >= w; s--) {
+      if (dp[s] === null && dp[s - w] !== null) {
+        const nextSel = [...dp[s - w]!];
+        nextSel[i] = true;
+        dp[s] = nextSel;
+      }
+    }
+  }
+  return dp[targetUnits];
+}
+
+/**
+ * Kiểm tra điểm Lý thuyết có thể biểu diễn chính xác bởi bộ câu hỏi Checkpoint trên LMS hay không (mặc định bước 0.5đ).
+ */
+export function isTheoryScoreValidForCheckpointQuestions(
+  theoryScore: number | null | undefined,
+  questionGrades?: readonly number[]
+): boolean {
+  return mapTheoryScoreToQuestionResults(theoryScore, questionGrades) !== null;
+}
 
 const ROBOTICS_TRACK_FALLBACK_RE = /(?:rob|pre[bai]|arm[bai]|semi[bai]|vex|kiro|lego)/i;
 
@@ -456,7 +629,9 @@ export function resolveCheckpointStageForSession(
 }
 
 /**
- * Chuẩn hóa điểm từ nhiều thang (100, 10, 5) về thang 5.0 (làm tròn 1 chữ số thập phân).
+ * Chuẩn hóa điểm từ nhiều thang (100, 10, 5) về thang 5.0:
+ * - Nếu đã ở thang 0..5: giữ tối đa 2 chữ số thập phân (vd: 3.75, 4.25, 4.5).
+ * - Nếu tự quy đổi từ thang 10 hoặc 100: làm tròn 1 chữ số thập phân (vd: "8,5" -> 4.3, 90 -> 4.5).
  */
 export function normalizeCheckpointAutoScaleTo5(raw: unknown): number | null {
   if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") return null;
@@ -465,15 +640,71 @@ export function normalizeCheckpointAutoScaleTo5(raw: unknown): number | null {
   const val = Number(cleaned);
   if (!Number.isFinite(val) || val < 0) return null;
   let scaled = val;
+  let wasAutoScaled = false;
   if (val > 10 && val <= 100) {
     scaled = val / 20;
+    wasAutoScaled = true;
   } else if (val > 5 && val <= 10) {
     scaled = val / 2;
+    wasAutoScaled = true;
   } else if (val > 100) {
     return null;
   }
   const clamped = Math.max(0, Math.min(5, scaled));
-  return Math.round(clamped * 10) / 10;
+  return wasAutoScaled ? Math.round(clamped * 10) / 10 : Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Định dạng hiển thị điểm Lý thuyết/Thực hành Checkpoint (thang 5):
+ * giữ 2 chữ số thập phân khi chữ số thập phân thứ 2 khác 0 (vd: 4.75 -> "4.75"),
+ * ngược lại hiển thị 1 chữ số thập phân (vd: 4.5 -> "4.5", 4 -> "4.0").
+ */
+export function formatCheckpointScoreDisplay(score: number): string {
+  return Math.abs(score * 10 - Math.round(score * 10)) > 0.001
+    ? score.toFixed(2)
+    : score.toFixed(1);
+}
+
+/**
+ * So sánh điểm Checkpoint trực tiếp từ LMS (có thể 2dp, vd: 4.75) với điểm đã lưu cục bộ,
+ * có tương thích ngược chặt chẽ cho bản ghi tiền v3.9.50 từng làm tròn 1dp (`Math.round(live * 10) / 10`, vd: 4.75 -> 4.8).
+ *
+ * Chỉ khớp theo luật tương thích 1dp cũ khi:
+ *  - `allowLegacy1dpRounding === true` (bản ghi đọc-only / chưa sửa tay),
+ *  - `storedScore` đúng 1 chữ số thập phân (`4.8`),
+ *  - `liveScore` có chữ số thập phân thứ 2 khác 0 (`4.75`),
+ *  - `Math.round(liveScore * 10) / 10 === storedScore` (`4.8`).
+ * Mọi thay đổi thực sự (vd: live `4.7` vs `4.8`, live `4.75` vs `4.7`, live `4.8` vs `4.75`) vẫn bị phát hiện lệch.
+ */
+export function isCheckpointScoreEquivalentToLiveLms(
+  liveScore: number | null | undefined,
+  storedScore: number | null | undefined,
+  options?: { allowLegacy1dpRounding?: boolean }
+): boolean {
+  if (
+    typeof liveScore !== "number" ||
+    !Number.isFinite(liveScore) ||
+    typeof storedScore !== "number" ||
+    !Number.isFinite(storedScore)
+  ) {
+    return (
+      (liveScore === null || liveScore === undefined) &&
+      (storedScore === null || storedScore === undefined)
+    );
+  }
+  if (Math.abs(liveScore - storedScore) <= 0.011) {
+    return true;
+  }
+  if (!options?.allowLegacy1dpRounding) {
+    return false;
+  }
+  const storedIs1dp = Math.abs(storedScore * 10 - Math.round(storedScore * 10)) <= 1e-6;
+  const liveHas2ndDecimal = Math.abs(liveScore * 10 - Math.round(liveScore * 10)) > 0.001;
+  if (!storedIs1dp || !liveHas2ndDecimal) {
+    return false;
+  }
+  const liveRounded1dp = Math.round(liveScore * 10) / 10;
+  return Math.abs(liveRounded1dp - storedScore) <= 0.001;
 }
 
 /**
@@ -736,6 +967,7 @@ function matchAreaSpecFromLmsItem(
 export interface ExtractedLmsCheckpointAreas {
   theoryScore: number | null;
   practiceScore: number | null;
+  theoryQuestionResults?: boolean[] | null;
   competencyScores: CompetencyScores | null;
   competencyAverage: number | null;
   competencySourceByKey?: CompetencySourceByKey;
@@ -803,15 +1035,17 @@ export function extractLmsCheckpointFromCommentByAreas(
 
   let theoryScore: number | null = null;
   let practiceScore: number | null = null;
+  let theoryQuestionResults: boolean[] | null = null;
 
   if (cpArea?.checkpoint && typeof cpArea.checkpoint === "object") {
     const rawLt = cpArea.checkpoint.checkpointScore;
     const rawTh = cpArea.checkpoint.practiceScore;
     const normLt = normalizeCheckpointAutoScaleTo5(rawLt);
     const normTh = normalizeCheckpointAutoScaleTo5(rawTh);
-    const hasScoredQuestion =
-      Array.isArray(cpArea.checkpoint.checkpointQuestions) &&
-      cpArea.checkpoint.checkpointQuestions.some((q: any) => q?.result === true);
+    const rawQuestions = Array.isArray(cpArea.checkpoint.checkpointQuestions)
+      ? cpArea.checkpoint.checkpointQuestions
+      : [];
+    const hasScoredQuestion = rawQuestions.some((q: any) => q?.result === true);
     const hasTextScore = /Điểm\s*(?:thực\s*hành|trắc\s*nghiệm|lý\s*thuyết)/i.test(
       String(cpArea.content || "")
     );
@@ -825,6 +1059,13 @@ export function extractLmsCheckpointFromCommentByAreas(
     if (isGradedSlot) {
       theoryScore = normLt;
       practiceScore = normTh;
+      if (
+        rawQuestions.length > 0 &&
+        rawQuestions.length <= 50 &&
+        rawQuestions.every((q: any) => typeof q?.result === "boolean")
+      ) {
+        theoryQuestionResults = rawQuestions.map((q: any) => q.result as boolean);
+      }
     }
   } else if (cpArea?.content) {
     const thMatch = String(cpArea.content).match(
@@ -847,6 +1088,7 @@ export function extractLmsCheckpointFromCommentByAreas(
   return {
     theoryScore,
     practiceScore,
+    ...(theoryQuestionResults ? { theoryQuestionResults } : {}),
     competencyScores,
     competencyAverage,
     ...(competencySourceByKey ? { competencySourceByKey } : {}),
@@ -982,6 +1224,25 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
     const normPractice = normalizeCheckpointAutoScaleTo5(parsed.practiceScore);
     const userEditedTheory = Boolean(parsed.userEditedTheory);
     const userEditedPractice = Boolean(parsed.userEditedPractice);
+    const hasTheoryQuestionResultsProp = parsed.theoryQuestionResults !== undefined;
+    const sanitizedTheoryQuestionResults = hasTheoryQuestionResultsProp
+      ? parsed.theoryQuestionResults === null
+        ? null
+        : sanitizeTheoryQuestionResults(parsed.theoryQuestionResults)
+      : undefined;
+    const hasLmsTheoryQuestionResultsProp = parsed.lmsTheoryQuestionResults !== undefined;
+    const sanitizedLmsTheoryQuestionResults = hasLmsTheoryQuestionResultsProp
+      ? parsed.lmsTheoryQuestionResults === null
+        ? null
+        : Array.isArray(parsed.lmsTheoryQuestionResults) &&
+            parsed.lmsTheoryQuestionResults.length > 0 &&
+            parsed.lmsTheoryQuestionResults.length <= 50
+          ? sanitizeTheoryQuestionResults(
+              parsed.lmsTheoryQuestionResults,
+              parsed.lmsTheoryQuestionResults.length
+            )
+          : null
+      : undefined;
 
     return {
       cpStage,
@@ -1003,6 +1264,12 @@ export function parseCheckpointDataJson(raw?: string | null): CheckpointStudentD
         : {}),
       userEditedTheory,
       userEditedPractice,
+      ...(hasTheoryQuestionResultsProp
+        ? { theoryQuestionResults: sanitizedTheoryQuestionResults }
+        : {}),
+      ...(hasLmsTheoryQuestionResultsProp
+        ? { lmsTheoryQuestionResults: sanitizedLmsTheoryQuestionResults }
+        : {}),
       hasUngradedPractice:
         Boolean(parsed.hasUngradedPractice) && normPractice === null && !userEditedPractice,
       competencyScores: compScores,
@@ -1168,6 +1435,18 @@ export function mergeCheckpointStudentData(
     mergedHasUngradedPractice = false;
   }
 
+  const mergedTheoryQuestionResults = primaryEditedTheory
+    ? primary.theoryQuestionResults !== undefined
+      ? primary.theoryQuestionResults
+      : null
+    : primary.theoryQuestionResults !== undefined
+      ? primary.theoryQuestionResults
+      : fallbackComputed.theoryQuestionResults;
+  const mergedLmsTheoryQuestionResults =
+    primary.lmsTheoryQuestionResults !== undefined
+      ? primary.lmsTheoryQuestionResults
+      : fallbackComputed.lmsTheoryQuestionResults;
+
   return {
     ...fallbackComputed,
     ...primary,
@@ -1184,6 +1463,12 @@ export function mergeCheckpointStudentData(
         : fallbackComputed.slotPracticeScore,
     userEditedTheory: primaryEditedTheory || Boolean(fallbackComputed.userEditedTheory),
     userEditedPractice: primaryEditedPractice || Boolean(fallbackComputed.userEditedPractice),
+    ...(mergedTheoryQuestionResults !== undefined
+      ? { theoryQuestionResults: mergedTheoryQuestionResults }
+      : {}),
+    ...(mergedLmsTheoryQuestionResults !== undefined
+      ? { lmsTheoryQuestionResults: mergedLmsTheoryQuestionResults }
+      : {}),
     hasUngradedPractice: mergedHasUngradedPractice,
     competencyScores: mergedCompScores,
     competencyAverage: mergedCompAvg,
@@ -1587,11 +1872,11 @@ export function formatCheckpointScoreHeaderLine(params: {
 }): string {
   const ltText =
     typeof params.theoryScore === "number" && Number.isFinite(params.theoryScore)
-      ? `**${params.theoryScore.toFixed(1)}/5.0**`
+      ? `**${formatCheckpointScoreDisplay(params.theoryScore)}/5.0**`
       : "**Chưa nhập**";
   const thText =
     typeof params.practiceScore === "number" && Number.isFinite(params.practiceScore)
-      ? `**${params.practiceScore.toFixed(1)}/5.0**`
+      ? `**${formatCheckpointScoreDisplay(params.practiceScore)}/5.0**`
       : "**Chưa nhập**";
   const dnlText =
     typeof params.competencyAverage === "number" && Number.isFinite(params.competencyAverage)

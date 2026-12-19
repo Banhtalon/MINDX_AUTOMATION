@@ -1009,9 +1009,19 @@ function parseStrictCheckpointTestScore(v: unknown): number | null {
   if (cleaned === "") return null;
   const n = Number(cleaned);
   if (!Number.isFinite(n) || n < 0) return null;
-  const scaled = n > 10 && n <= 100 ? n / 20 : n > 5 && n <= 10 ? n / 2 : n;
-  if (scaled > 5) return null;
-  return Math.round(Math.max(0, Math.min(5, scaled)) * 10) / 10;
+  let scaled = n;
+  let wasAutoScaled = false;
+  if (n > 10 && n <= 100) {
+    scaled = n / 20;
+    wasAutoScaled = true;
+  } else if (n > 5 && n <= 10) {
+    scaled = n / 2;
+    wasAutoScaled = true;
+  } else if (n > 100) {
+    return null;
+  }
+  const clamped = Math.max(0, Math.min(5, scaled));
+  return wasAutoScaled ? Math.round(clamped * 10) / 10 : Math.round(clamped * 100) / 100;
 }
 
 function resolveExtractCheckpointIsLego(
@@ -1043,6 +1053,7 @@ export function extractCheckpointCoreFields(
   theoryScore: number | null;
   practiceScore: number | null;
   competencyScores: Record<string, number> | null;
+  theoryQuestionResults?: boolean[];
 } | null {
   if (!raw || typeof raw !== "string") return null;
   try {
@@ -1071,15 +1082,33 @@ export function extractCheckpointCoreFields(
       }
       if (allValid) competencyScores = canonicalComp;
     }
+    let theoryQuestionResults: boolean[] | undefined;
+    if (
+      Array.isArray(p.theoryQuestionResults) &&
+      p.theoryQuestionResults.length > 0 &&
+      p.theoryQuestionResults.length <= 50 &&
+      p.theoryQuestionResults.every((x: unknown) => typeof x === "boolean")
+    ) {
+      theoryQuestionResults = [...(p.theoryQuestionResults as boolean[])];
+    }
     if (
       cpStage === null &&
       theoryScore === null &&
       practiceScore === null &&
-      competencyScores === null
+      competencyScores === null &&
+      !theoryQuestionResults
     ) {
       return null;
     }
-    return { schemaVersion: 2, isLego, cpStage, theoryScore, practiceScore, competencyScores };
+    return {
+      schemaVersion: 2,
+      isLego,
+      cpStage,
+      theoryScore,
+      practiceScore,
+      competencyScores,
+      ...(theoryQuestionResults ? { theoryQuestionResults } : {}),
+    };
   } catch {
     return null;
   }
@@ -1939,7 +1968,12 @@ export const sessionFeedbackRepo = {
     studentId: string,
     verifiedScores: Record<string, number>,
     verifiedAt?: string | null,
-    expectedContentHash?: string | null
+    expectedContentHash?: string | null,
+    verifiedTestScores?: {
+      slotTheoryScore?: number | null;
+      slotPracticeScore?: number | null;
+      lmsTheoryQuestionResults?: boolean[] | null;
+    } | null
   ): boolean {
     if (!verifiedScores || typeof verifiedScores !== "object" || Array.isArray(verifiedScores)) {
       return false;
@@ -1992,9 +2026,49 @@ export const sessionFeedbackRepo = {
       verifiedSourceByKey[k] = "LMS_CONFIRMED";
     }
 
+    const extraLmsTestFields: Record<string, unknown> = {};
+    if (verifiedTestScores && typeof verifiedTestScores === "object") {
+      if (verifiedTestScores.slotTheoryScore !== undefined) {
+        const normSlotLt =
+          verifiedTestScores.slotTheoryScore === null
+            ? null
+            : parseStrictCheckpointTestScore(verifiedTestScores.slotTheoryScore);
+        extraLmsTestFields.slotTheoryScore = normSlotLt;
+        const curLt = parseStrictCheckpointTestScore(parsedCp.theoryScore);
+        if (normSlotLt !== null && curLt !== null && Math.abs(normSlotLt - curLt) <= 0.011) {
+          extraLmsTestFields.userEditedTheory = false;
+        }
+      }
+      if (verifiedTestScores.slotPracticeScore !== undefined) {
+        const normSlotTh =
+          verifiedTestScores.slotPracticeScore === null
+            ? null
+            : parseStrictCheckpointTestScore(verifiedTestScores.slotPracticeScore);
+        extraLmsTestFields.slotPracticeScore = normSlotTh;
+        const curTh = parseStrictCheckpointTestScore(parsedCp.practiceScore);
+        if (normSlotTh !== null && curTh !== null && Math.abs(normSlotTh - curTh) <= 0.011) {
+          extraLmsTestFields.userEditedPractice = false;
+        }
+      }
+      if (verifiedTestScores.lmsTheoryQuestionResults !== undefined) {
+        const rawQ = verifiedTestScores.lmsTheoryQuestionResults;
+        if (rawQ === null) {
+          extraLmsTestFields.lmsTheoryQuestionResults = null;
+        } else if (
+          Array.isArray(rawQ) &&
+          rawQ.length > 0 &&
+          rawQ.length <= 50 &&
+          rawQ.every((x) => typeof x === "boolean")
+        ) {
+          extraLmsTestFields.lmsTheoryQuestionResults = [...rawQ];
+        }
+      }
+    }
+
     const nextCpJson = JSON.stringify({
       ...parsedCp,
       ...(isLego ? { isLego: true } : {}),
+      ...extraLmsTestFields,
       lmsCompetencyScores: canonicalVerified,
       competencySourceByKey: verifiedSourceByKey,
       competencySource: "LMS_CONFIRMED",

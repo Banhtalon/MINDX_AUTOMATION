@@ -8,18 +8,24 @@ import {
 } from "@/lib/db/sqlite";
 import { getCoursesSyllabus } from "@/lib/db/json-config";
 import {
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT,
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE,
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
+  computeTheoryScoreFromQuestionResults,
   formatCheckpointScoreHeaderLine,
   hasCompleteCompetencyScores,
   hasCompleteCompetencyScoresForClassPure,
   isLegoRoboticsClassCodePure,
+  isRoboticsClassCodePure,
+  isTheoryScoreValidForCheckpointQuestions,
   mergeCheckpointStudentData,
   normalizeCheckpointAutoScaleTo5,
   parseCheckpointDataJson,
   parseCompetencyScoresForClassPure,
   parseCompetencyScoresPure,
   resolveCheckpointStageForSession,
+  sanitizeTheoryQuestionResults,
   upsertCheckpointHeaderIntoFinalText,
 } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
@@ -57,6 +63,8 @@ const safeCalcCompAvgAp =
       : () => 4;
 const safeIsLegoAp =
   typeof isLegoRoboticsClassCodePure === "function" ? isLegoRoboticsClassCodePure : () => false;
+const safeIsRoboticsAp =
+  typeof isRoboticsClassCodePure === "function" ? isRoboticsClassCodePure : () => false;
 const safeFormatCpHeaderAp =
   typeof formatCheckpointScoreHeaderLine === "function"
     ? formatCheckpointScoreHeaderLine
@@ -78,6 +86,54 @@ const safeResolveCpStageAp =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
     : () => ({ isCheckpoint: false, isRobotics: false, cpStage: null });
+const safeTheoryQCountAp =
+  typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT === "number" &&
+  Number.isInteger(DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT) &&
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT > 0
+    ? DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT
+    : 10;
+const safeTheoryQGradeAp =
+  typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE === "number" &&
+  Number.isFinite(DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE) &&
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE > 0
+    ? DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE
+    : 0.5;
+const safeSanitizeTheoryQResAp = (raw: unknown, expectedLength = safeTheoryQCountAp): boolean[] | null => {
+  if (typeof sanitizeTheoryQuestionResults === "function") {
+    return sanitizeTheoryQuestionResults(raw, expectedLength);
+  }
+  if (!Array.isArray(raw) || raw.length !== expectedLength) return null;
+  if (!raw.every((item) => typeof item === "boolean")) return null;
+  return [...raw];
+};
+const safeComputeTheoryScoreFromQResAp = (results: readonly boolean[]): number | null => {
+  if (typeof computeTheoryScoreFromQuestionResults === "function") {
+    return computeTheoryScoreFromQuestionResults(results);
+  }
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const total = results.reduce((sum, ok) => sum + (ok ? safeTheoryQGradeAp : 0), 0);
+  return Math.round(total * 100) / 100;
+};
+const safeIsTheoryScoreValidForQAp = (theoryScore: number | null | undefined): boolean => {
+  if (typeof isTheoryScoreValidForCheckpointQuestions === "function") {
+    return isTheoryScoreValidForCheckpointQuestions(theoryScore);
+  }
+  if (typeof theoryScore !== "number" || !Number.isFinite(theoryScore)) return false;
+  if (theoryScore < -0.001 || theoryScore > 5 + 0.001) return false;
+  const steps = Math.round(theoryScore / safeTheoryQGradeAp);
+  return Math.abs(theoryScore - steps * safeTheoryQGradeAp) <= 0.001;
+};
+
+function parsePreciseScale5ScoreAp(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") return null;
+  const cleaned = typeof raw === "string" ? raw.replace(",", ".").trim() : raw;
+  if (cleaned === "") return null;
+  const val = Number(cleaned);
+  if (!Number.isFinite(val) || val < 0 || val > 100) return null;
+  const scaled = val > 10 && val <= 100 ? val / 20 : val > 5 && val <= 10 ? val / 2 : val;
+  if (!Number.isFinite(scaled) || scaled < 0 || scaled > 5) return null;
+  return Math.round(scaled * 10000) / 10000;
+}
 
 function approveSingleItem(params: {
   defaultClassId: string;
@@ -225,9 +281,16 @@ function approveSingleItem(params: {
     };
   }
 
-  const contentHash = calculateSha256(textToApprove);
-
+  let effectiveTextToApprove = textToApprove;
+  let canonicalCpForHeaderSync: any = null;
   let nextCheckpointDataJson: string | undefined = existing?.checkpointDataJson;
+  const sessMatchForCp = sessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i);
+  const inferredStageInfo = sessMatchForCp
+    ? safeResolveCpStageAp(classId, Number(sessMatchForCp[1]), {
+        syllabusList: getSafeSyllabusListAp(),
+      })
+    : null;
+
   if (rawCheckpointData !== undefined && rawCheckpointData !== null) {
     if (typeof rawCheckpointData !== "object" || Array.isArray(rawCheckpointData)) {
       return {
@@ -289,13 +352,114 @@ function approveSingleItem(params: {
       }
     }
 
+    let validatedTheoryQuestionResults: boolean[] | null | undefined = undefined;
+    if (Object.prototype.hasOwnProperty.call(rawCheckpointData, "theoryQuestionResults")) {
+      const rawTqr = rawCheckpointData.theoryQuestionResults;
+      if (rawTqr === null) {
+        validatedTheoryQuestionResults = null;
+      } else if (rawTqr !== undefined) {
+        if (
+          !Array.isArray(rawTqr) ||
+          rawTqr.length !== safeTheoryQCountAp ||
+          !rawTqr.every((v: unknown) => typeof v === "boolean")
+        ) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Danh sách câu hỏi Lý thuyết ('theoryQuestionResults') của học viên '${studentId}' phải gồm đúng ${safeTheoryQCountAp} giá trị đúng/sai (boolean).`,
+            },
+          };
+        }
+        const sanitizedTqr = safeSanitizeTheoryQResAp(rawTqr, safeTheoryQCountAp);
+        if (!sanitizedTqr || sanitizedTqr.length !== safeTheoryQCountAp) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Danh sách câu hỏi Lý thuyết ('theoryQuestionResults') của học viên '${studentId}' không hợp lệ.`,
+            },
+          };
+        }
+        validatedTheoryQuestionResults = sanitizedTqr;
+
+        const computedFromQ = safeComputeTheoryScoreFromQResAp(sanitizedTqr);
+        if (
+          computedFromQ !== null &&
+          Object.prototype.hasOwnProperty.call(rawCheckpointData, "theoryScore") &&
+          rawCheckpointData.theoryScore !== undefined
+        ) {
+          if (rawCheckpointData.theoryScore === null || rawCheckpointData.theoryScore === "") {
+            return {
+              statusHttp: 400,
+              studentId,
+              body: {
+                success: false,
+                studentId,
+                error: `Điểm Lý thuyết ('theoryScore') đang trống nhưng 'theoryQuestionResults' tương ứng ${computedFromQ.toFixed(1)}đ.`,
+              },
+            };
+          }
+          const preciseTheory = parsePreciseScale5ScoreAp(rawCheckpointData.theoryScore);
+          if (preciseTheory === null || Math.abs(preciseTheory - computedFromQ) > 0.001) {
+            return {
+              statusHttp: 400,
+              studentId,
+              body: {
+                success: false,
+                studentId,
+                error: `Điểm Lý thuyết ('theoryScore' = ${rawCheckpointData.theoryScore}) không khớp với tổng điểm từ 'theoryQuestionResults' (${computedFromQ.toFixed(1)}đ).`,
+              },
+            };
+          }
+        }
+      }
+    }
+
+    let validatedLmsTheoryQuestionResults: boolean[] | null | undefined = undefined;
+    if (Object.prototype.hasOwnProperty.call(rawCheckpointData, "lmsTheoryQuestionResults")) {
+      const rawLmsTqr = rawCheckpointData.lmsTheoryQuestionResults;
+      if (rawLmsTqr === null) {
+        validatedLmsTheoryQuestionResults = null;
+      } else if (rawLmsTqr !== undefined) {
+        if (
+          !Array.isArray(rawLmsTqr) ||
+          rawLmsTqr.length === 0 ||
+          rawLmsTqr.length > 50 ||
+          !rawLmsTqr.every((v: unknown) => typeof v === "boolean")
+        ) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Trường 'lmsTheoryQuestionResults' của học viên '${studentId}' phải là mảng boolean hợp lệ (1..50 phần tử) hoặc null.`,
+            },
+          };
+        }
+        const sanitizedLmsTqr = safeSanitizeTheoryQResAp(rawLmsTqr, rawLmsTqr.length);
+        if (!sanitizedLmsTqr || sanitizedLmsTqr.length !== rawLmsTqr.length) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Trường 'lmsTheoryQuestionResults' của học viên '${studentId}' không hợp lệ.`,
+            },
+          };
+        }
+        validatedLmsTheoryQuestionResults = sanitizedLmsTqr;
+      }
+    }
+
     const existingCp = safeParseCpDataAp(existing?.checkpointDataJson);
-    const sessMatch = sessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i);
-    const inferredStage = sessMatch
-      ? safeResolveCpStageAp(classId, Number(sessMatch[1]), {
-          syllabusList: getSafeSyllabusListAp(),
-        }).cpStage
-      : null;
+    const inferredStage = inferredStageInfo?.cpStage ?? null;
     const resolvedStage =
       rawCheckpointData.cpStage === 1 || rawCheckpointData.cpStage === 2
         ? rawCheckpointData.cpStage
@@ -332,6 +496,14 @@ function approveSingleItem(params: {
       rawCheckpointData.isLego ?? existingCp?.isLego ?? safeIsLegoAp(classId)
     );
     const legoClassHint = isLegoRow ? "LEGO" : classId;
+    const effectiveIsRobotics =
+      !isLegoRow &&
+      Boolean(
+        rawCheckpointData.isRobotics ??
+          existingCp?.isRobotics ??
+          inferredStageInfo?.isRobotics ??
+          safeIsRoboticsAp(classId)
+      );
     const nextCompScores = rawCheckpointData.competencyScores
       ? safeParseCompScoresAp(rawCheckpointData.competencyScores, legoClassHint)
       : existingCp?.competencyScores ?? null;
@@ -343,20 +515,89 @@ function approveSingleItem(params: {
         ? null
         : rawCheckpointData.theoryScore !== undefined
           ? safeNormalizeScoreAp(rawCheckpointData.theoryScore)
-          : existingCp?.theoryScore ?? null;
+          : Array.isArray(validatedTheoryQuestionResults)
+            ? safeComputeTheoryScoreFromQResAp(validatedTheoryQuestionResults)
+            : existingCp?.theoryScore ?? null;
     const nextPracticeScore =
       rawCheckpointData.practiceScore === null
         ? null
         : rawCheckpointData.practiceScore !== undefined
           ? safeNormalizeScoreAp(rawCheckpointData.practiceScore)
           : existingCp?.practiceScore ?? null;
+    const effectiveSlotTheory =
+      rawCheckpointData.slotTheoryScore !== undefined
+        ? rawCheckpointData.slotTheoryScore === null
+          ? null
+          : safeNormalizeScoreAp(rawCheckpointData.slotTheoryScore)
+        : existingCp?.slotTheoryScore ?? null;
+    const effectiveUserEditedTheory =
+      rawCheckpointData.userEditedTheory !== undefined
+        ? Boolean(rawCheckpointData.userEditedTheory)
+        : Boolean(existingCp?.userEditedTheory);
+
+    // Enforce 0.5-step theory score for Robotics Checkpoint (10 × 0.5đ) and manual Coding entry when LMS has no score.
+    // NEVER reject Coding Denise scores (e.g. 3.75) synced from LMS/Denise!
+    const shouldEnforceHalfStepTheory =
+      !isLegoRow &&
+      (effectiveIsRobotics || (effectiveUserEditedTheory && effectiveSlotTheory === null));
+    const preciseTheoryForStepCheck =
+      rawCheckpointData.theoryScore !== undefined &&
+      rawCheckpointData.theoryScore !== null &&
+      rawCheckpointData.theoryScore !== ""
+        ? parsePreciseScale5ScoreAp(rawCheckpointData.theoryScore)
+        : nextTheoryScore;
+    if (
+      shouldEnforceHalfStepTheory &&
+      preciseTheoryForStepCheck !== null &&
+      !safeIsTheoryScoreValidForQAp(preciseTheoryForStepCheck)
+    ) {
+      return {
+        statusHttp: 400,
+        studentId,
+        body: {
+          success: false,
+          studentId,
+          error: `Điểm Lý thuyết Checkpoint (${preciseTheoryForStepCheck}) của học viên '${studentId}' phải là bội số của 0.5 (tương ứng 10 câu × 0.5đ: 0.0, 0.5, ..., 5.0).`,
+        },
+      };
+    }
+
+    const nextTheoryQuestionResults: boolean[] | null = (() => {
+      if (validatedTheoryQuestionResults !== undefined) {
+        return validatedTheoryQuestionResults;
+      }
+      const prevTqr = safeSanitizeTheoryQResAp(
+        (existingCp as any)?.theoryQuestionResults,
+        safeTheoryQCountAp
+      );
+      if (!prevTqr || nextTheoryScore === null) return null;
+      const prevComputed = safeComputeTheoryScoreFromQResAp(prevTqr);
+      if (prevComputed !== null && Math.abs(prevComputed - nextTheoryScore) <= 0.001) {
+        return prevTqr;
+      }
+      return null;
+    })();
+    const nextLmsTheoryQuestionResults =
+      Array.isArray(validatedLmsTheoryQuestionResults)
+        ? validatedLmsTheoryQuestionResults
+        : (existingCp as any)?.lmsTheoryQuestionResults !== undefined
+          ? (existingCp as any).lmsTheoryQuestionResults
+          : validatedLmsTheoryQuestionResults === null
+            ? null
+            : undefined;
+
     const mergedRaw = {
       ...(existingCp || {}),
       ...rawCheckpointData,
       ...(isLegoRow ? { isLego: true } : {}),
+      isRobotics: Boolean(rawCheckpointData.isRobotics ?? existingCp?.isRobotics ?? effectiveIsRobotics),
       cpStage: resolvedStage,
       theoryScore: nextTheoryScore,
       practiceScore: nextPracticeScore,
+      theoryQuestionResults: nextTheoryQuestionResults,
+      ...(nextLmsTheoryQuestionResults !== undefined
+        ? { lmsTheoryQuestionResults: nextLmsTheoryQuestionResults }
+        : {}),
       ...(rawCheckpointData.slotTheoryScore !== undefined
         ? {
             slotTheoryScore:
@@ -377,10 +618,7 @@ function approveSingleItem(params: {
         : existingCp?.slotPracticeScore !== undefined
           ? { slotPracticeScore: existingCp.slotPracticeScore }
           : {}),
-      userEditedTheory:
-        rawCheckpointData.userEditedTheory !== undefined
-          ? Boolean(rawCheckpointData.userEditedTheory)
-          : Boolean(existingCp?.userEditedTheory),
+      userEditedTheory: effectiveUserEditedTheory,
       userEditedPractice:
         rawCheckpointData.userEditedPractice !== undefined
           ? Boolean(rawCheckpointData.userEditedPractice)
@@ -408,6 +646,7 @@ function approveSingleItem(params: {
       computedAt: rawCheckpointData.computedAt || existingCp?.computedAt || null,
     };
     const canonicalCp = safeParseCpDataAp(JSON.stringify(mergedRaw)) || mergedRaw;
+    canonicalCpForHeaderSync = canonicalCp;
     const draftCpJson = JSON.stringify(canonicalCp);
     nextCheckpointDataJson = JSON.stringify({
       ...canonicalCp,
@@ -419,6 +658,76 @@ function approveSingleItem(params: {
   } else if (existing?.checkpointDataJson && existing.checkpointDataJson !== "{}") {
     const existingCp = safeParseCpDataAp(existing.checkpointDataJson);
     if (existingCp) {
+      let rawStoredTheory: unknown = existingCp.theoryScore;
+      let rawStoredTqr: unknown = (existingCp as any).theoryQuestionResults;
+      try {
+        const rawStoredObj = JSON.parse(existing.checkpointDataJson);
+        if (rawStoredObj && typeof rawStoredObj === "object") {
+          if (rawStoredObj.theoryScore !== undefined) rawStoredTheory = rawStoredObj.theoryScore;
+          if (rawStoredObj.theoryQuestionResults !== undefined) {
+            rawStoredTqr = rawStoredObj.theoryQuestionResults;
+          }
+        }
+      } catch {}
+
+      if (rawStoredTqr !== undefined && rawStoredTqr !== null) {
+        const sanitizedStoredTqr = safeSanitizeTheoryQResAp(rawStoredTqr, safeTheoryQCountAp);
+        if (!sanitizedStoredTqr) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Danh sách câu hỏi Lý thuyết ('theoryQuestionResults') của học viên '${studentId}' không hợp lệ.`,
+            },
+          };
+        }
+        const computedStoredFromQ = safeComputeTheoryScoreFromQResAp(sanitizedStoredTqr);
+        const preciseStoredTheory = parsePreciseScale5ScoreAp(rawStoredTheory);
+        if (
+          computedStoredFromQ !== null &&
+          (preciseStoredTheory === null || Math.abs(preciseStoredTheory - computedStoredFromQ) > 0.001)
+        ) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Điểm Lý thuyết của học viên '${studentId}' không khớp với danh sách câu hỏi 'theoryQuestionResults'.`,
+            },
+          };
+        }
+      }
+
+      const existingIsLego = Boolean(existingCp.isLego ?? safeIsLegoAp(classId));
+      const existingIsRobotics =
+        !existingIsLego &&
+        Boolean(existingCp.isRobotics ?? inferredStageInfo?.isRobotics ?? safeIsRoboticsAp(classId));
+      const existingSlotTheory = existingCp.slotTheoryScore ?? null;
+      const shouldEnforceExistingHalfStep =
+        !existingIsLego &&
+        (existingIsRobotics ||
+          (Boolean(existingCp.userEditedTheory) && existingSlotTheory === null));
+      const preciseExistingTheory = parsePreciseScale5ScoreAp(rawStoredTheory);
+      if (
+        shouldEnforceExistingHalfStep &&
+        preciseExistingTheory !== null &&
+        !safeIsTheoryScoreValidForQAp(preciseExistingTheory)
+      ) {
+        return {
+          statusHttp: 400,
+          studentId,
+          body: {
+            success: false,
+            studentId,
+            error: `Điểm Lý thuyết Checkpoint (${preciseExistingTheory}) của học viên '${studentId}' phải là bội số của 0.5 (tương ứng 10 câu × 0.5đ: 0.0, 0.5, ..., 5.0).`,
+          },
+        };
+      }
+
+      canonicalCpForHeaderSync = existingCp;
       const normalizedJson = JSON.stringify(existingCp);
       const existingClassHint = existingCp.isLego ? "LEGO" : classId;
       nextCheckpointDataJson = JSON.stringify({
@@ -516,13 +825,67 @@ function approveSingleItem(params: {
     }
   }
 
+  // Keep `📊 **Kết quả Checkpoint` header synchronized ONLY when caller's draft AND checkpoint core data match DB
+  // (NEVER bypassing CHECKPOINT_DATA_DRIFT or FINAL_TEXT_DRIFT!)
+  const hasCheckpointCoreDriftVsDb = Boolean(
+    existing &&
+      typeof extractCheckpointCoreSnapshotHash === "function" &&
+      nextCheckpointDataJson &&
+      (() => {
+        const dbCoreHash = existing.checkpointDataJson
+          ? extractCheckpointCoreSnapshotHash(existing.checkpointDataJson, classId)
+          : "";
+        const inCoreHash = extractCheckpointCoreSnapshotHash(nextCheckpointDataJson, classId);
+        return Boolean(dbCoreHash && inCoreHash && dbCoreHash !== inCoreHash);
+      })()
+  );
+
+  if (
+    !hasCheckpointCoreDriftVsDb &&
+    canonicalCpForHeaderSync &&
+    (canonicalCpForHeaderSync.cpStage === 1 || canonicalCpForHeaderSync.cpStage === 2) &&
+    /^📊\s*\*\*Kết quả Checkpoint/im.test(effectiveTextToApprove)
+  ) {
+    const expectedHeader = safeFormatCpHeaderAp({
+      cpStage: canonicalCpForHeaderSync.cpStage,
+      theoryScore: canonicalCpForHeaderSync.theoryScore ?? null,
+      practiceScore: canonicalCpForHeaderSync.practiceScore ?? null,
+      competencyAverage: canonicalCpForHeaderSync.competencyAverage ?? null,
+      isLego: Boolean(canonicalCpForHeaderSync.isLego ?? safeIsLegoAp(classId)),
+    });
+    if (expectedHeader) {
+      const syncedHeaderText = safeUpsertCpHeaderAp(effectiveTextToApprove, expectedHeader).trim();
+      if (
+        syncedHeaderText &&
+        syncedHeaderText !== effectiveTextToApprove &&
+        (!existing || String(existing.finalText || "").trim() === textToApprove)
+      ) {
+        effectiveTextToApprove = syncedHeaderText;
+        if (!allowServerReconciledCheckpoint && nextCheckpointDataJson) {
+          const syncedCoreHash =
+            typeof extractCheckpointCoreSnapshotHash === "function"
+              ? extractCheckpointCoreSnapshotHash(nextCheckpointDataJson, classId)
+              : "";
+          if (syncedCoreHash) {
+            allowServerReconciledCheckpoint = {
+              cpCoreHash: syncedCoreHash,
+              refreshedHeaderFinalText: effectiveTextToApprove,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  const contentHash = calculateSha256(effectiveTextToApprove);
+
   if (typeof (sessionFeedbackRepo as any).approveConditional === "function") {
     const condRes = (sessionFeedbackRepo as any).approveConditional({
       classId,
       sessionId,
       studentId,
       attendanceStatus: effectiveAttendance,
-      finalText: textToApprove,
+      finalText: effectiveTextToApprove,
       contentHash,
       checkpointDataJson: nextCheckpointDataJson,
       expectedRowVer,
@@ -598,7 +961,7 @@ function approveSingleItem(params: {
     strengths: existing?.strengths,
     improvements: existing?.improvements,
     actionPlan: existing?.actionPlan,
-    finalText: textToApprove,
+    finalText: effectiveTextToApprove,
     contentHash,
     checkpointDataJson: nextCheckpointDataJson,
     status: "APPROVED",

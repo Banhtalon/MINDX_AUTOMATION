@@ -869,6 +869,167 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
       courseProcess {
         id
         name
+        configEvaluationRank {
+          isCalculate
+          evaluationRanks {
+            minScore
+            maxScore
+            rank
+          }
+        }
+        defaultCommentAreas {
+          id
+          name
+          type
+        }
+        specificSessions {
+          session
+          commentAreas {
+            id
+            name
+            type
+          }
+        }
+        finalSession {
+          id
+          demoScore {
+            id
+            commentAreas {
+              id
+              name
+              type
+              demo {
+                id
+                title
+                maxScore
+              }
+            }
+          }
+          finalEvaluations {
+            id
+            title
+            commentAreas {
+              id
+              name
+              type
+              rates {
+                value
+                commentSamples
+              }
+            }
+          }
+        }
+        checkpointSessions {
+          id
+          session
+          checkpointCommentArea {
+            id
+            name
+            fieldName
+            type
+            isRequired
+            checkpoint {
+              gradeFrom
+              gradeTo
+              questions {
+                id
+                question
+                grade
+              }
+            }
+          }
+          evaluations {
+            id
+            title
+            commentAreas {
+              id
+              name
+              type
+              rates {
+                value
+                commentSamples
+              }
+            }
+          }
+          otherComments {
+            id
+            name
+            type
+          }
+        }
+      }
+      students {
+        activeInClass
+        student {
+          id
+          fullName
+        }
+      }
+      slots {
+        _id
+        index
+        summary
+        homework
+        studentAttendance {
+          _id
+          status
+          comment
+          student {
+            id
+            fullName
+          }
+          commentByAreas {
+            type
+            grade
+            content
+            commentAreaId
+            courseProcessDemoId
+            courseProcessFinalEvaluationId
+            courseProcessFinalEvaluationTitle
+            courseProcessCheckpointEvaluationId
+            courseProcessCheckpointEvaluationTitle
+            checkpoint {
+              checkpointScore
+              practiceScore
+              checkpointQuestions {
+                id
+                title
+                result
+                score
+              }
+            }
+            demoQuestions {
+              courseProcessDemoDetailId
+              title
+              result
+              score
+              maxScore
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+export const LMS_GET_CLASS_WRITE_CONTEXT_SAFE_QUERY = `
+  query GetClassWriteContextSafe($id: ID!) {
+    classesById(id: $id) {
+      id
+      name
+      status
+      course {
+        id
+        name
+        shortName
+      }
+      centre {
+        id
+      }
+      courseProcessId
+      courseProcess {
+        id
+        name
         defaultCommentAreas {
           id
           name
@@ -998,6 +1159,18 @@ export const LMS_UPDATE_SLOT_COMMENT_MUTATION = `
               grade
               content
               courseProcessDemoId
+              courseProcessCheckpointEvaluationId
+              courseProcessCheckpointEvaluationTitle
+              checkpoint {
+                checkpointScore
+                practiceScore
+                checkpointQuestions {
+                  id
+                  title
+                  result
+                  score
+                }
+              }
               demoQuestions {
                 courseProcessDemoDetailId
                 title

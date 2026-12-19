@@ -25,9 +25,11 @@ import {
   buildUniformCompetencySourceByKey,
   calculateCompetencyAverageForClassPure,
   computeStudentProcessCompetency,
+  computeTheoryScoreFromQuestionResults,
   deriveAggregateCompetencySource,
   formatCheckpointScoreHeaderLine,
   hasMatchingCheckpointLmsCompetency,
+  isCheckpointScoreEquivalentToLiveLms,
   isDedicatedCheckpointLessonPure,
   parseCheckpointDataJson,
   reconcileCheckpointTestScores,
@@ -440,7 +442,7 @@ export function computeCheckpointDataForSession(
           ? existingCp?.practiceScore ?? null
           : null;
 
-    const reconciled = reconcileCheckpointTestScores({
+    const reconciledRaw = reconcileCheckpointTestScores({
       slotTheory,
       slotPractice,
       subTheory: subEntry?.subTheory ?? null,
@@ -452,6 +454,42 @@ export function computeCheckpointDataForSession(
       userEditedTheory: Boolean(existingCp?.userEditedTheory),
       userEditedPractice: Boolean(existingCp?.userEditedPractice),
     });
+
+    const isProtectedLegacyRow =
+      !opts.forceRecalculate &&
+      Boolean(
+        currentFb &&
+          (currentFb.status === "VERIFIED" ||
+            currentFb.status === "APPROVED" ||
+            Boolean(existingCp?.approvedSnapshotHash))
+      );
+    const reconciled = {
+      ...reconciledRaw,
+      theoryScore:
+        isProtectedLegacyRow &&
+        existingCp &&
+        !existingCp.userEditedTheory &&
+        existingCp.theoryScore !== null &&
+        reconciledRaw.theoryScore !== null &&
+        Math.abs(reconciledRaw.theoryScore - existingCp.theoryScore) > 0.011 &&
+        isCheckpointScoreEquivalentToLiveLms(reconciledRaw.theoryScore, existingCp.theoryScore, {
+          allowLegacy1dpRounding: true,
+        })
+          ? existingCp.theoryScore
+          : reconciledRaw.theoryScore,
+      practiceScore:
+        isProtectedLegacyRow &&
+        existingCp &&
+        !existingCp.userEditedPractice &&
+        existingCp.practiceScore !== null &&
+        reconciledRaw.practiceScore !== null &&
+        Math.abs(reconciledRaw.practiceScore - existingCp.practiceScore) > 0.011 &&
+        isCheckpointScoreEquivalentToLiveLms(reconciledRaw.practiceScore, existingCp.practiceScore, {
+          allowLegacy1dpRounding: true,
+        })
+          ? existingCp.practiceScore
+          : reconciledRaw.practiceScore,
+    };
 
     const attUpper = String(currentFb?.attendanceStatus || "UNKNOWN").trim().toUpperCase();
     const isActiveForWarning =
@@ -476,31 +514,66 @@ export function computeCheckpointDataForSession(
       syllabusList: resolvedSyllabusList,
     });
 
+    const preserveVerifiedLmsCompetency =
+      !opts.forceRecalculate &&
+      currentFb?.status === "VERIFIED" &&
+      Boolean(existingCp?.competencyScores) &&
+      hasMatchingCheckpointLmsCompetency(existingCp, classId);
     const preserveManualCompetency =
       !opts.forceRecalculate &&
       Boolean(existingCp?.userEditedCompetency) &&
       Boolean(existingCp?.competencyScores);
+    const preserveExistingCompetency = preserveManualCompetency || preserveVerifiedLmsCompetency;
+
+    const preservedTheoryQuestionResults = (() => {
+      if (existingCp?.theoryQuestionResults === undefined) return undefined;
+      if (existingCp.theoryQuestionResults === null) return null;
+      const computedSum = computeTheoryScoreFromQuestionResults(existingCp.theoryQuestionResults);
+      if (
+        reconciled.theoryScore !== null &&
+        computedSum !== null &&
+        Math.abs(computedSum - reconciled.theoryScore) <= 0.001
+      ) {
+        return [...existingCp.theoryQuestionResults];
+      }
+      return null;
+    })();
+    const preservedLmsTheoryQuestionResults =
+      existingCp?.lmsTheoryQuestionResults !== undefined
+        ? existingCp.lmsTheoryQuestionResults === null
+          ? null
+          : [...existingCp.lmsTheoryQuestionResults]
+        : undefined;
 
     const extraCheckpointMeta = {
       slotTheoryScore: slotTheory,
       slotPracticeScore: slotPractice,
       userEditedTheory: Boolean(existingCp?.userEditedTheory),
       userEditedPractice: Boolean(existingCp?.userEditedPractice),
+      ...(preservedTheoryQuestionResults !== undefined
+        ? { theoryQuestionResults: preservedTheoryQuestionResults }
+        : {}),
+      ...(preservedLmsTheoryQuestionResults !== undefined
+        ? { lmsTheoryQuestionResults: preservedLmsTheoryQuestionResults }
+        : {}),
       hasUngradedPractice: reconciled.hasUngradedPractice,
     };
 
     const activeKeys = stage.isLego ? LEGO_COMPETENCY_KEYS : COMPETENCY_KEYS;
-    const preservedSourceByKey = preserveManualCompetency
+    const defaultPreservedCriterionSource = preserveManualCompetency
+      ? "MANUAL_UI"
+      : "LMS_CONFIRMED";
+    const preservedSourceByKey = preserveExistingCompetency
       ? sanitizeCompetencySourceByKey(existingCp?.competencySourceByKey, activeKeys) ??
-        buildUniformCompetencySourceByKey(activeKeys, "MANUAL_UI")
+        buildUniformCompetencySourceByKey(activeKeys, defaultPreservedCriterionSource)
       : undefined;
-    const preservedAggregateSource = preserveManualCompetency
+    const preservedAggregateSource = preserveExistingCompetency
       ? sanitizeCompetencySource(existingCp?.competencySource) ??
         deriveAggregateCompetencySource(preservedSourceByKey, activeKeys) ??
-        "MANUAL_UI"
+        defaultPreservedCriterionSource
       : undefined;
 
-    const finalCp: CheckpointStudentData = preserveManualCompetency
+    const finalCp: CheckpointStudentData = preserveExistingCompetency
       ? {
           ...computed,
           ...extraCheckpointMeta,
@@ -511,8 +584,8 @@ export function computeCheckpointDataForSession(
             : existingCp!.competencyAverage,
           competencySourceByKey: preservedSourceByKey,
           competencySource: preservedAggregateSource,
-          source: "MANUAL_UI",
-          userEditedCompetency: true,
+          source: preserveManualCompetency ? "MANUAL_UI" : existingCp?.source || "LMS_SYNC",
+          userEditedCompetency: Boolean(existingCp?.userEditedCompetency),
           lmsSyncedAt: existingCp?.lmsSyncedAt ?? null,
           approvedSnapshotHash: existingCp?.approvedSnapshotHash ?? null,
         }

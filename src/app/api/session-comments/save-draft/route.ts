@@ -9,9 +9,12 @@ import {
 import { getCoursesSyllabus } from "@/lib/db/json-config";
 import {
   COMPETENCY_KEYS,
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT,
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE,
   LEGO_COMPETENCY_KEYS,
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
+  computeTheoryScoreFromQuestionResults,
   deriveAggregateCompetencySource,
   hasCompleteCompetencyScores,
   hasCompleteCompetencyScoresForClassPure,
@@ -24,6 +27,7 @@ import {
   sanitizeCompetencyCriterionSource,
   sanitizeCompetencySource,
   sanitizeCompetencySourceByKey,
+  sanitizeTheoryQuestionResults,
   type CompetencySourceByKey,
 } from "@/lib/checkpoint/checkpoint-competency";
 
@@ -64,6 +68,45 @@ const safeResolveCpStageSd =
   typeof resolveCheckpointStageForSession === "function"
     ? resolveCheckpointStageForSession
     : () => ({ isCheckpoint: false, isRobotics: false, cpStage: null });
+const safeTheoryQCountSd =
+  typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT === "number" &&
+  Number.isInteger(DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT) &&
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT > 0
+    ? DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT
+    : 10;
+const safeTheoryQGradeSd =
+  typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE === "number" &&
+  Number.isFinite(DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE) &&
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE > 0
+    ? DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE
+    : 0.5;
+const safeSanitizeTheoryQResSd = (raw: unknown, expectedLength = safeTheoryQCountSd): boolean[] | null => {
+  if (typeof sanitizeTheoryQuestionResults === "function") {
+    return sanitizeTheoryQuestionResults(raw, expectedLength);
+  }
+  if (!Array.isArray(raw) || raw.length !== expectedLength) return null;
+  if (!raw.every((item) => typeof item === "boolean")) return null;
+  return [...raw];
+};
+const safeComputeTheoryScoreFromQResSd = (results: readonly boolean[]): number | null => {
+  if (typeof computeTheoryScoreFromQuestionResults === "function") {
+    return computeTheoryScoreFromQuestionResults(results);
+  }
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const total = results.reduce((sum, ok) => sum + (ok ? safeTheoryQGradeSd : 0), 0);
+  return Math.round(total * 100) / 100;
+};
+
+function parsePreciseScale5ScoreSd(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean" || raw === "") return null;
+  const cleaned = typeof raw === "string" ? raw.replace(",", ".").trim() : raw;
+  if (cleaned === "") return null;
+  const val = Number(cleaned);
+  if (!Number.isFinite(val) || val < 0 || val > 100) return null;
+  const scaled = val > 10 && val <= 100 ? val / 20 : val > 5 && val <= 10 ? val / 2 : val;
+  if (!Number.isFinite(scaled) || scaled < 0 || scaled > 5) return null;
+  return Math.round(scaled * 10000) / 10000;
+}
 
 interface FieldVersionEntry {
   ver: number;
@@ -443,6 +486,9 @@ function saveSingleDraftItem(params: {
     }
   }
 
+  let validatedTheoryQuestionResults: boolean[] | null | undefined = undefined;
+  let validatedLmsTheoryQuestionResults: boolean[] | null | undefined = undefined;
+
   if (checkpointData !== undefined && checkpointData !== null) {
     if (typeof checkpointData !== "object" || Array.isArray(checkpointData)) {
       return {
@@ -517,6 +563,110 @@ function saveSingleDraftItem(params: {
             },
           };
         }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(checkpointData, "theoryQuestionResults")) {
+      const rawTqr = checkpointData.theoryQuestionResults;
+      if (rawTqr === null) {
+        validatedTheoryQuestionResults = null;
+      } else if (rawTqr !== undefined) {
+        if (
+          !Array.isArray(rawTqr) ||
+          rawTqr.length !== safeTheoryQCountSd ||
+          !rawTqr.every((v: unknown) => typeof v === "boolean")
+        ) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Danh sách câu hỏi Lý thuyết ('theoryQuestionResults') của học viên '${studentId}' phải gồm đúng ${safeTheoryQCountSd} giá trị đúng/sai (boolean).`,
+            },
+          };
+        }
+        const sanitizedTqr = safeSanitizeTheoryQResSd(rawTqr, safeTheoryQCountSd);
+        if (!sanitizedTqr || sanitizedTqr.length !== safeTheoryQCountSd) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Danh sách câu hỏi Lý thuyết ('theoryQuestionResults') của học viên '${studentId}' không hợp lệ.`,
+            },
+          };
+        }
+        validatedTheoryQuestionResults = sanitizedTqr;
+
+        const computedFromQ = safeComputeTheoryScoreFromQResSd(sanitizedTqr);
+        if (
+          computedFromQ !== null &&
+          Object.prototype.hasOwnProperty.call(checkpointData, "theoryScore") &&
+          checkpointData.theoryScore !== undefined
+        ) {
+          if (checkpointData.theoryScore === null || checkpointData.theoryScore === "") {
+            return {
+              statusHttp: 400,
+              studentId,
+              body: {
+                success: false,
+                studentId,
+                error: `Điểm Lý thuyết ('theoryScore') đang trống nhưng 'theoryQuestionResults' tương ứng ${computedFromQ.toFixed(1)}đ.`,
+              },
+            };
+          }
+          const preciseTheory = parsePreciseScale5ScoreSd(checkpointData.theoryScore);
+          if (preciseTheory === null || Math.abs(preciseTheory - computedFromQ) > 0.001) {
+            return {
+              statusHttp: 400,
+              studentId,
+              body: {
+                success: false,
+                studentId,
+                error: `Điểm Lý thuyết ('theoryScore' = ${checkpointData.theoryScore}) không khớp với tổng điểm từ 'theoryQuestionResults' (${computedFromQ.toFixed(1)}đ).`,
+              },
+            };
+          }
+        }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(checkpointData, "lmsTheoryQuestionResults")) {
+      const rawLmsTqr = checkpointData.lmsTheoryQuestionResults;
+      if (rawLmsTqr === null) {
+        validatedLmsTheoryQuestionResults = null;
+      } else if (rawLmsTqr !== undefined) {
+        if (
+          !Array.isArray(rawLmsTqr) ||
+          rawLmsTqr.length === 0 ||
+          rawLmsTqr.length > 50 ||
+          !rawLmsTqr.every((v: unknown) => typeof v === "boolean")
+        ) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Trường 'lmsTheoryQuestionResults' của học viên '${studentId}' phải là mảng boolean hợp lệ (1..50 phần tử) hoặc null.`,
+            },
+          };
+        }
+        const sanitizedLmsTqr = safeSanitizeTheoryQResSd(rawLmsTqr, rawLmsTqr.length);
+        if (!sanitizedLmsTqr || sanitizedLmsTqr.length !== rawLmsTqr.length) {
+          return {
+            statusHttp: 400,
+            studentId,
+            body: {
+              success: false,
+              studentId,
+              error: `Trường 'lmsTheoryQuestionResults' của học viên '${studentId}' không hợp lệ.`,
+            },
+          };
+        }
+        validatedLmsTheoryQuestionResults = sanitizedLmsTqr;
       }
     }
   }
@@ -764,23 +914,54 @@ function saveSingleDraftItem(params: {
           : undefined;
       if (incomingAgg) nextCompSource = incomingAgg;
     }
+    const nextTheoryScore =
+      checkpointData.theoryScore === null
+        ? null
+        : checkpointData.theoryScore !== undefined
+          ? safeNormalizeScoreSd(checkpointData.theoryScore)
+          : Array.isArray(validatedTheoryQuestionResults)
+            ? safeComputeTheoryScoreFromQResSd(validatedTheoryQuestionResults)
+            : existingCp?.theoryScore ?? null;
+    const nextPracticeScore =
+      checkpointData.practiceScore === null
+        ? null
+        : checkpointData.practiceScore !== undefined
+          ? safeNormalizeScoreSd(checkpointData.practiceScore)
+          : existingCp?.practiceScore ?? null;
+    const nextTheoryQuestionResults: boolean[] | null = (() => {
+      if (validatedTheoryQuestionResults !== undefined) {
+        return validatedTheoryQuestionResults;
+      }
+      const prevTqr = safeSanitizeTheoryQResSd(
+        (existingCp as any)?.theoryQuestionResults,
+        safeTheoryQCountSd
+      );
+      if (!prevTqr || nextTheoryScore === null) return null;
+      const prevComputed = safeComputeTheoryScoreFromQResSd(prevTqr);
+      if (prevComputed !== null && Math.abs(prevComputed - nextTheoryScore) <= 0.001) {
+        return prevTqr;
+      }
+      return null;
+    })();
+    const nextLmsTheoryQuestionResults =
+      Array.isArray(validatedLmsTheoryQuestionResults)
+        ? validatedLmsTheoryQuestionResults
+        : (existingCp as any)?.lmsTheoryQuestionResults !== undefined
+          ? (existingCp as any).lmsTheoryQuestionResults
+          : validatedLmsTheoryQuestionResults === null
+            ? null
+            : undefined;
     const mergedDraftCp = {
       ...(existingCp || {}),
       ...checkpointData,
       ...(isLegoRow ? { isLego: true } : {}),
       cpStage: resolvedStage,
-      theoryScore:
-        checkpointData.theoryScore === null
-          ? null
-          : checkpointData.theoryScore !== undefined
-            ? safeNormalizeScoreSd(checkpointData.theoryScore)
-            : existingCp?.theoryScore ?? null,
-      practiceScore:
-        checkpointData.practiceScore === null
-          ? null
-          : checkpointData.practiceScore !== undefined
-            ? safeNormalizeScoreSd(checkpointData.practiceScore)
-            : existingCp?.practiceScore ?? null,
+      theoryScore: nextTheoryScore,
+      practiceScore: nextPracticeScore,
+      theoryQuestionResults: nextTheoryQuestionResults,
+      ...(nextLmsTheoryQuestionResults !== undefined
+        ? { lmsTheoryQuestionResults: nextLmsTheoryQuestionResults }
+        : {}),
       ...(checkpointData.slotTheoryScore !== undefined
         ? {
             slotTheoryScore:

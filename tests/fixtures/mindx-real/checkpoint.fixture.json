@@ -6,8 +6,9 @@
   "anonymized": true,
   "sanitizerVersion": "1.0.0",
   "verifiedContractNotes": [
-    "Harvested from live MindX LMS FindStudentSubmissionByClass (Coding Checkpoint class) + GetClassById (Robotics class) + read-only SQLite checkpointDataJson keys.",
-    "Preserves real lesson ordering including Homework titles mentioning 'Checkpoint' before explicit lessonType='CHECKPOINT' columns (v3.9.6)."
+    "Harvested from live MindX LMS FindStudentSubmissionByClass (Coding Checkpoint class) + GetClassById (Robotics class + live Robotics Checkpoint B4/B8 courseProcess & commentByAreas) + read-only SQLite checkpointDataJson keys.",
+    "Preserves real lesson ordering including Homework titles mentioning 'Checkpoint' before explicit lessonType='CHECKPOINT' columns (v3.9.6).",
+    "Preserves real Robotics [New] ROB (Version 2024) courseProcess.configEvaluationRank (string minScore/maxScore), checkpointSessions[4 & 8].checkpointCommentArea (10 questions x 0.5), Session 4 CHECKPOINT area (score=0.5 even when result=false, plus parent survey RATE grade=0), and Session 8 ungraded empty commentByAreas=[] (v3.9.50)."
   ],
   "payload": {
     "codingClass": {
@@ -1287,6 +1288,207 @@
       "slotCount": 14,
       "expectedCompetencyCountStandard": 9,
       "expectedCompetencyCountLego": 7
+    },
+    "roboticsCheckpointWriteContract": {
+      "classCode": "TEST-ROB-ARMI01",
+      "classId": "c30000000000000000000068",
+      "courseProcessId": "cp0000000000000000000001",
+      "courseProcess": {
+        "id": "cp0000000000000000000001",
+        "name": "[New] ROB (Version 2024)",
+        "configEvaluationRank": {
+          "isCalculate": true,
+          "evaluationRanks": [
+            { "minScore": "0", "maxScore": "2.49", "rank": "D" },
+            { "minScore": "2.5", "maxScore": "3.99", "rank": "C" },
+            { "minScore": "4", "maxScore": "4.49", "rank": "B" },
+            { "minScore": "4.5", "maxScore": "5", "rank": "A" }
+          ]
+        },
+        "checkpointSessions": [
+          {
+            "id": "cs0000000000000000000004",
+            "session": 4,
+            "checkpointCommentArea": {
+              "id": "668e2f99e71f90e7630d4593",
+              "name": "[ĐNL2024] Checkpoint",
+              "fieldName": "checkpointForCodingDnl2024",
+              "type": "CHECKPOINT",
+              "isRequired": false,
+              "checkpoint": {
+                "gradeFrom": 0,
+                "gradeTo": 5,
+                "questions": [
+                  { "id": "668e2f99e71f90e7630d4594", "question": "1. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4595", "question": "2. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4596", "question": "3. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4597", "question": "4. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4598", "question": "5. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4599", "question": "6. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459a", "question": "7. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459b", "question": "8. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459c", "question": "9. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459d", "question": "10. ", "grade": 0.5 }
+                ]
+              }
+            },
+            "evaluations": [
+              {
+                "id": "ev0000000000000000000001",
+                "title": "KIẾN THỨC",
+                "commentAreas": [
+                  { "id": "668d69d8e71f90e7630ce16c", "name": "[ĐNL] Kiến thức học viên đã được học tại lớp", "type": "RATE" },
+                  { "id": "665e7d33181e0e47f6c63768", "name": "[ĐNL] Kiến thức học viên tự học", "type": "RATE" }
+                ]
+              },
+              {
+                "id": "ev0000000000000000000002",
+                "title": "KỸ NĂNG",
+                "commentAreas": [
+                  { "id": "668e5146e71f90e7630da552", "name": "[ROB-ĐNL] Kỹ năng sử dụng máy tính", "type": "RATE" },
+                  { "id": "668e50ade71f90e7630da4b2", "name": "[ROB-ĐNL] Tư duy sáng tạo mô hình", "type": "RATE" },
+                  { "id": "668e5005e71f90e7630da316", "name": "[ROB-ĐNL] Kỹ năng giải quyết vấn đề", "type": "RATE" },
+                  { "id": "668e49ebe71f90e7630d9433", "name": "Tư duy máy tính, tư duy thuật toán.ROB.ĐNL2024", "type": "RATE" },
+                  { "id": "668e2e7de71f90e7630d4316", "name": "[ĐNL] Kỹ năng giao tiếp, hợp tác", "type": "RATE" }
+                ]
+              },
+              {
+                "id": "ev0000000000000000000003",
+                "title": "THÁI ĐỘ",
+                "commentAreas": [
+                  { "id": "668e2f5be71f90e7630d44c1", "name": "[ĐNL] Thái độ luyện tập về nhà", "type": "RATE" },
+                  { "id": "668e2eaee71f90e7630d434f", "name": "[ĐNL] Thái độ học tập trên lớp", "type": "RATE" }
+                ]
+              }
+            ],
+            "otherComments": [
+              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT" },
+              { "id": "670777c055bde44038509a1b", "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH", "type": "RATE" }
+            ]
+          },
+          {
+            "id": "cs0000000000000000000008",
+            "session": 8,
+            "checkpointCommentArea": {
+              "id": "668e2f99e71f90e7630d4593",
+              "name": "[ĐNL2024] Checkpoint",
+              "fieldName": "checkpointForCodingDnl2024",
+              "type": "CHECKPOINT",
+              "isRequired": false,
+              "checkpoint": {
+                "gradeFrom": 0,
+                "gradeTo": 5,
+                "questions": [
+                  { "id": "668e2f99e71f90e7630d4594", "question": "1. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4595", "question": "2. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4596", "question": "3. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4597", "question": "4. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4598", "question": "5. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4599", "question": "6. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459a", "question": "7. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459b", "question": "8. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459c", "question": "9. ", "grade": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459d", "question": "10. ", "grade": 0.5 }
+                ]
+              }
+            },
+            "evaluations": [
+              {
+                "id": "ev0000000000000000000001",
+                "title": "KIẾN THỨC",
+                "commentAreas": [
+                  { "id": "668d69d8e71f90e7630ce16c", "name": "[ĐNL] Kiến thức học viên đã được học tại lớp", "type": "RATE" },
+                  { "id": "665e7d33181e0e47f6c63768", "name": "[ĐNL] Kiến thức học viên tự học", "type": "RATE" }
+                ]
+              },
+              {
+                "id": "ev0000000000000000000002",
+                "title": "KỸ NĂNG",
+                "commentAreas": [
+                  { "id": "668e5146e71f90e7630da552", "name": "[ROB-ĐNL] Kỹ năng sử dụng máy tính", "type": "RATE" },
+                  { "id": "668e50ade71f90e7630da4b2", "name": "[ROB-ĐNL] Tư duy sáng tạo mô hình", "type": "RATE" },
+                  { "id": "668e5005e71f90e7630da316", "name": "[ROB-ĐNL] Kỹ năng giải quyết vấn đề", "type": "RATE" },
+                  { "id": "668e49ebe71f90e7630d9433", "name": "Tư duy máy tính, tư duy thuật toán.ROB.ĐNL2024", "type": "RATE" },
+                  { "id": "668e2e7de71f90e7630d4316", "name": "[ĐNL] Kỹ năng giao tiếp, hợp tác", "type": "RATE" }
+                ]
+              },
+              {
+                "id": "ev0000000000000000000003",
+                "title": "THÁI ĐỘ",
+                "commentAreas": [
+                  { "id": "668e2f5be71f90e7630d44c1", "name": "[ĐNL] Thái độ luyện tập về nhà", "type": "RATE" },
+                  { "id": "668e2eaee71f90e7630d434f", "name": "[ĐNL] Thái độ học tập trên lớp", "type": "RATE" }
+                ]
+              }
+            ],
+            "otherComments": [
+              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT" },
+              { "id": "670777c055bde44038509a1b", "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH", "type": "RATE" }
+            ]
+          }
+        ]
+      },
+      "slot4GradedSample": {
+        "slotId": "510000000000000000000004",
+        "index": 3,
+        "studentAttendance": {
+          "_id": "a70000000000000000000004",
+          "status": "ATTENDED",
+          "student": { "id": "570000000000000000000081", "fullName": "STUDENT_01" },
+          "commentByAreas": [
+            {
+              "type": "CHECKPOINT",
+              "grade": 0,
+              "content": "Điểm thực hành: 4\n    <p>Điểm trắc nghiệm: 4</p>",
+              "commentAreaId": "668e2f99e71f90e7630d4593",
+              "courseProcessCheckpointEvaluationId": null,
+              "courseProcessCheckpointEvaluationTitle": null,
+              "checkpoint": {
+                "checkpointScore": 4,
+                "practiceScore": 4,
+                "checkpointQuestions": [
+                  { "id": "668e2f99e71f90e7630d4594", "title": "1. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4595", "title": "2. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4596", "title": "3. ", "result": false, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4597", "title": "4. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4598", "title": "5. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d4599", "title": "6. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459a", "title": "7. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459b", "title": "8. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459c", "title": "9. ", "result": true, "score": 0.5 },
+                  { "id": "668e2f99e71f90e7630d459d", "title": "10. ", "result": false, "score": 0.5 }
+                ]
+              }
+            },
+            { "type": "RATE", "grade": 4, "commentAreaId": "665e7d33181e0e47f6c63768" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668d69d8e71f90e7630ce16c" },
+            { "type": "RATE", "grade": 5, "commentAreaId": "668e2e7de71f90e7630d4316" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e5146e71f90e7630da552" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e5005e71f90e7630da316" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e50ade71f90e7630da4b2" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e49ebe71f90e7630d9433" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e2f5be71f90e7630d44c1" },
+            { "type": "RATE", "grade": 4, "commentAreaId": "668e2eaee71f90e7630d434f" },
+            { "type": "RATE", "grade": 0, "commentAreaId": "670777c055bde44038509a1b" },
+            {
+              "type": "CONTENT",
+              "grade": 0,
+              "commentAreaId": "67b54307f79c7bc326e017ff",
+              "content": "<p>[ANONYMIZED_CHECKPOINT_COMMENT]</p>"
+            }
+          ]
+        }
+      },
+      "slot8UngradedSample": {
+        "slotId": "510000000000000000000008",
+        "index": 7,
+        "studentAttendance": {
+          "_id": "a70000000000000000000008",
+          "status": "ATTENDED",
+          "student": { "id": "570000000000000000000081", "fullName": "STUDENT_01" },
+          "commentByAreas": []
+        }
+      }
     },
     "sqliteCheckpointSchemaSummary": {
       "observedTopLevelKeys": [

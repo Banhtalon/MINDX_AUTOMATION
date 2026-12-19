@@ -54,6 +54,7 @@ import {
   extractLmsCheckpointFromCommentByAreas,
   formatCheckpointScoreHeaderLine,
   getCompetencyKeysForClassPure,
+  isCheckpointScoreEquivalentToLiveLms,
   isLegoRoboticsClassCodePure,
   isPlaceholderLmsComment,
   parseCheckpointDataJson,
@@ -137,6 +138,7 @@ const safeExtractLmsCheckpoint =
     : () => ({
         theoryScore: null,
         practiceScore: null,
+        theoryQuestionResults: null,
         competencyScores: null,
         competencyAverage: null,
         hasAnyRate: false,
@@ -166,6 +168,23 @@ const safeBuildUniformCompSourceByKey =
   typeof buildUniformCompetencySourceByKey === "function"
     ? buildUniformCompetencySourceByKey
     : null;
+const safeIsCpScoreEquivLiveSync =
+  typeof isCheckpointScoreEquivalentToLiveLms === "function"
+    ? isCheckpointScoreEquivalentToLiveLms
+    : (
+        live: number | null | undefined,
+        stored: number | null | undefined,
+        opts?: { allowLegacy1dpRounding?: boolean }
+      ): boolean => {
+        if (typeof live !== "number" || typeof stored !== "number") {
+          return (live === null || live === undefined) && (stored === null || stored === undefined);
+        }
+        if (Math.abs(live - stored) <= 0.011) return true;
+        if (!opts?.allowLegacy1dpRounding) return false;
+        const storedIs1dp = Math.abs(stored * 10 - Math.round(stored * 10)) <= 1e-6;
+        const liveHas2nd = Math.abs(live * 10 - Math.round(live * 10)) > 0.001;
+        return storedIs1dp && liveHas2nd && Math.abs(Math.round(live * 10) / 10 - stored) <= 0.001;
+      };
 const getSafeSyllabusListSync = () => {
   try {
     return typeof getCoursesSyllabus === "function" ? getCoursesSyllabus() || [] : [];
@@ -3896,6 +3915,35 @@ export class ClassSyncer {
                   (k) => extractedCp.competencyScores![k] === existingCp!.competencyScores![k]
                 ))
           );
+          const isProtectedForLegacy1dp = Boolean(
+            existingFb &&
+              (existingFb.status === "VERIFIED" ||
+                existingFb.status === "APPROVED" ||
+                Boolean(existingCp?.approvedSnapshotHash))
+          );
+          const preserveLegacy1dpTheory = Boolean(
+            isProtectedForLegacy1dp &&
+              existingCp &&
+              !existingCp.userEditedTheory &&
+              extractedCp.theoryScore !== null &&
+              existingCp.theoryScore !== null &&
+              Math.abs(extractedCp.theoryScore - existingCp.theoryScore) > 0.011 &&
+              safeIsCpScoreEquivLiveSync(extractedCp.theoryScore, existingCp.theoryScore, {
+                allowLegacy1dpRounding: true,
+              })
+          );
+          const preserveLegacy1dpPractice = Boolean(
+            isProtectedForLegacy1dp &&
+              existingCp &&
+              !existingCp.userEditedPractice &&
+              extractedCp.practiceScore !== null &&
+              existingCp.practiceScore !== null &&
+              Math.abs(extractedCp.practiceScore - existingCp.practiceScore) > 0.011 &&
+              safeIsCpScoreEquivLiveSync(extractedCp.practiceScore, existingCp.practiceScore, {
+                allowLegacy1dpRounding: true,
+              })
+          );
+
           const keepSubTheoryOverSlotZero =
             !cpStageInfo.isRobotics &&
             extractedCp.theoryScore === 0 &&
@@ -3904,11 +3952,13 @@ export class ClassSyncer {
             existingCp.theoryScore > 0;
           const nextTheory = existingCp?.userEditedTheory
             ? existingCp.theoryScore ?? null
-            : keepSubTheoryOverSlotZero
+            : preserveLegacy1dpTheory
               ? existingCp!.theoryScore
-              : extractedCp.theoryScore !== null
-                ? extractedCp.theoryScore
-                : existingCp?.theoryScore ?? null;
+              : keepSubTheoryOverSlotZero
+                ? existingCp!.theoryScore
+                : extractedCp.theoryScore !== null
+                  ? extractedCp.theoryScore
+                  : existingCp?.theoryScore ?? null;
 
           const keepSubPracticeOverSlotZero =
             !cpStageInfo.isRobotics &&
@@ -3923,11 +3973,13 @@ export class ClassSyncer {
                 existingCp?.practiceScore === null));
           const nextPractice = existingCp?.userEditedPractice
             ? existingCp.practiceScore ?? null
-            : keepSubPracticeOverSlotZero
-              ? (existingCp!.practiceScore ?? null)
-              : extractedCp.practiceScore !== null
-                ? extractedCp.practiceScore
-                : existingCp?.practiceScore ?? null;
+            : preserveLegacy1dpPractice
+              ? existingCp!.practiceScore
+              : keepSubPracticeOverSlotZero
+                ? (existingCp!.practiceScore ?? null)
+                : extractedCp.practiceScore !== null
+                  ? extractedCp.practiceScore
+                  : existingCp?.practiceScore ?? null;
           const nextCompetency =
             existingCp?.competencyScores || extractedCp.competencyScores || null;
           const nextCompAvg =
@@ -3943,17 +3995,35 @@ export class ClassSyncer {
                 )
             );
 
+          const scoresDiffer = (a: number | null | undefined, b: number | null | undefined): boolean => {
+            if (a === null || a === undefined) return b !== null && b !== undefined;
+            if (b === null || b === undefined) return true;
+            return Math.abs(a - b) > 0.011;
+          };
+
           if (
             existingCp &&
             ((!existingCp.userEditedTheory &&
-              nextTheory !== existingCp.theoryScore &&
+              scoresDiffer(nextTheory, existingCp.theoryScore) &&
               extractedCp.theoryScore !== null) ||
               (!existingCp.userEditedPractice &&
-                nextPractice !== existingCp.practiceScore &&
+                scoresDiffer(nextPractice, existingCp.practiceScore) &&
                 extractedCp.practiceScore !== null))
           ) {
             cpScoresChangedFromApproved = true;
           }
+
+          const nextLmsTheoryQuestionResults = hasExplicitCommentByAreas
+            ? (extractedCp.theoryQuestionResults ?? null)
+            : (existingCp?.lmsTheoryQuestionResults ?? null);
+          const nextTheoryQuestionResults = (() => {
+            if (existingCp?.theoryQuestionResults === undefined) return undefined;
+            if (existingCp.theoryQuestionResults === null) return null;
+            if (cpScoresChangedFromApproved && !existingCp.userEditedTheory) {
+              return null;
+            }
+            return [...existingCp.theoryQuestionResults];
+          })();
 
           if (
             cpScoresChangedFromApproved &&
@@ -4097,6 +4167,9 @@ export class ClassSyncer {
                     theoryScore: nextTheory,
                     practiceScore: nextPractice,
                     competencyScores: nextCompetency,
+                    ...(Array.isArray(nextTheoryQuestionResults)
+                      ? { theoryQuestionResults: nextTheoryQuestionResults }
+                      : {}),
                   }),
                   classId
                 )
@@ -4146,6 +4219,24 @@ export class ClassSyncer {
             extractedCp.competencyScores !== null ||
             existingCp !== null
           ) {
+            const nextUserEditedTheory =
+              Boolean(existingCp?.userEditedTheory) &&
+              !(
+                willWriteVerified &&
+                hasExplicitCommentByAreas &&
+                extractedCp.theoryScore !== null &&
+                nextTheory !== null &&
+                !scoresDiffer(extractedCp.theoryScore, nextTheory)
+              );
+            const nextUserEditedPractice =
+              Boolean(existingCp?.userEditedPractice) &&
+              !(
+                willWriteVerified &&
+                hasExplicitCommentByAreas &&
+                extractedCp.practiceScore !== null &&
+                nextPractice !== null &&
+                !scoresDiffer(extractedCp.practiceScore, nextPractice)
+              );
             mergedCheckpointDataJson = JSON.stringify({
               cpStage: cpStageInfo.cpStage,
               isRobotics: cpStageInfo.isRobotics,
@@ -4153,17 +4244,28 @@ export class ClassSyncer {
               theoryScore: nextTheory,
               practiceScore: nextPractice,
               slotTheoryScore: hasExplicitCommentByAreas
-                ? extractedCp.theoryScore
+                ? preserveLegacy1dpTheory
+                  ? existingCp!.theoryScore
+                  : extractedCp.theoryScore
                 : existingCp?.slotTheoryScore ?? null,
               slotPracticeScore: hasExplicitCommentByAreas
-                ? extractedCp.practiceScore
+                ? preserveLegacy1dpPractice
+                  ? existingCp!.practiceScore
+                  : extractedCp.practiceScore
                 : existingCp?.slotPracticeScore ?? null,
-              userEditedTheory: Boolean(existingCp?.userEditedTheory),
-              userEditedPractice: Boolean(existingCp?.userEditedPractice),
+              userEditedTheory: nextUserEditedTheory,
+              userEditedPractice: nextUserEditedPractice,
+              ...(nextTheoryQuestionResults !== undefined
+                ? { theoryQuestionResults: nextTheoryQuestionResults }
+                : {}),
+              ...(nextLmsTheoryQuestionResults !== null ||
+              existingCp?.lmsTheoryQuestionResults !== undefined
+                ? { lmsTheoryQuestionResults: nextLmsTheoryQuestionResults }
+                : {}),
               hasUngradedPractice:
                 Boolean(existingCp?.hasUngradedPractice) &&
                 nextPractice === null &&
-                !existingCp?.userEditedPractice,
+                !nextUserEditedPractice,
               competencyScores: nextCompetency,
               competencyAverage: nextCompAvg,
               lmsCompetencyScores:

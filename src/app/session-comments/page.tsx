@@ -43,9 +43,12 @@ import {
 } from "@/lib/quick-tags";
 import {
   COMPETENCY_AREA_SPECS,
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT,
+  DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE,
   LEGO_COMPETENCY_AREA_SPECS,
   calculateCompetencyAverageForClassPure,
   calculateCompetencyAveragePure,
+  computeTheoryScoreFromQuestionResults as sharedComputeTheoryScoreFromQuestionResults,
   deriveAggregateCompetencySource as sharedDeriveAggregateCompetencySource,
   formatCheckpointScoreHeaderLine,
   getCompetencyKeysForClassPure as sharedGetCompetencyKeysForClassPure,
@@ -53,14 +56,19 @@ import {
   hasMatchingCheckpointLmsCompetency as sharedHasMatchingCheckpointLmsCompetency,
   isLegoRoboticsClassCodePure,
   isRoboticsClassCodePure,
+  isTheoryScoreValidForCheckpointQuestions as sharedIsTheoryScoreValidForCheckpointQuestions,
+  mapTheoryScoreToQuestionResults as sharedMapTheoryScoreToQuestionResults,
   mergeCheckpointStudentData,
   parseCheckpointDataJson,
   parseCompetencyScoresPure,
+  sanitizeTheoryQuestionResults as sharedSanitizeTheoryQuestionResults,
   upsertCheckpointHeaderIntoFinalText,
+  type CheckpointScoreConflictDetail,
   type CheckpointStageInfo,
   type CheckpointStudentData,
   type CompetencyScores,
   type CompetencySourceByKey,
+  type ConfirmOverwriteCheckpointSnapshot,
 } from "@/lib/checkpoint/checkpoint-competency";
 
 interface SessionItem {
@@ -184,6 +192,16 @@ interface BtvnCacheMissBannerState {
   sessionId: string;
   targetHomeworkSession: number;
   message: string;
+}
+
+interface CheckpointOverwriteModalState {
+  classId: string;
+  classCode: string;
+  sessionId: string;
+  conflicts: CheckpointScoreConflictDetail[];
+  alreadyVerifiedCount: number;
+  summaryContext?: { skippedInsufficientCount?: number; approveFailedCount?: number };
+  driftedOnRetry?: boolean;
 }
 
 interface QuickTagItem {
@@ -513,6 +531,9 @@ function serializeCheckpointPinForUi(cp?: CheckpointStudentData | null): string 
     isLego: Boolean(cp.isLego),
     theoryScore: cp.theoryScore ?? null,
     practiceScore: cp.practiceScore ?? null,
+    theoryQuestionResults: Array.isArray((cp as any).theoryQuestionResults)
+      ? (cp as any).theoryQuestionResults
+      : null,
     competencyScores: cp.competencyScores ?? null,
     competencySourceByKey: cp.competencySourceByKey ?? null,
   });
@@ -855,6 +876,75 @@ export default function SessionCommentsPage() {
     typeof upsertCheckpointHeaderIntoFinalText === "function"
       ? upsertCheckpointHeaderIntoFinalText
       : (t: string) => t;
+  const safeTheoryQuestionCountUi =
+    typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT === "number" &&
+    Number.isInteger(DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT) &&
+    DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT > 0
+      ? DEFAULT_CHECKPOINT_THEORY_QUESTION_COUNT
+      : 10;
+  const safeTheoryQuestionGradeUi =
+    typeof DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE === "number" &&
+    Number.isFinite(DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE) &&
+    DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE > 0
+      ? DEFAULT_CHECKPOINT_THEORY_QUESTION_GRADE
+      : 0.5;
+  const safeSanitizeTheoryQResUi = (
+    raw: unknown,
+    expectedLength = safeTheoryQuestionCountUi
+  ): boolean[] | null => {
+    if (typeof sharedSanitizeTheoryQuestionResults === "function") {
+      return sharedSanitizeTheoryQuestionResults(raw, expectedLength);
+    }
+    if (!Array.isArray(raw) || raw.length !== expectedLength) return null;
+    if (!raw.every((v) => typeof v === "boolean")) return null;
+    return [...raw];
+  };
+  const safeMapTheoryScoreToQResUi = (
+    theoryScore: number | null | undefined
+  ): boolean[] | null => {
+    if (typeof sharedMapTheoryScoreToQuestionResults === "function") {
+      return sharedMapTheoryScoreToQuestionResults(theoryScore);
+    }
+    if (theoryScore === null || theoryScore === undefined || !Number.isFinite(theoryScore)) {
+      return null;
+    }
+    const steps = Math.round(theoryScore / safeTheoryQuestionGradeUi);
+    if (
+      steps < 0 ||
+      steps > safeTheoryQuestionCountUi ||
+      Math.abs(theoryScore - steps * safeTheoryQuestionGradeUi) > 0.001
+    ) {
+      return null;
+    }
+    return Array.from({ length: safeTheoryQuestionCountUi }, (_, idx) => idx < steps);
+  };
+  const safeComputeTheoryScoreFromQResUi = (results: readonly boolean[]): number | null => {
+    if (typeof sharedComputeTheoryScoreFromQuestionResults === "function") {
+      return sharedComputeTheoryScoreFromQuestionResults(results);
+    }
+    if (!Array.isArray(results) || results.length === 0) return null;
+    const sum = results.reduce((acc, ok) => acc + (ok ? safeTheoryQuestionGradeUi : 0), 0);
+    return Math.round(sum * 100) / 100;
+  };
+  const safeIsTheoryScoreValidForQUi = (theoryScore: number | null | undefined): boolean => {
+    if (typeof sharedIsTheoryScoreValidForCheckpointQuestions === "function") {
+      return sharedIsTheoryScoreValidForCheckpointQuestions(theoryScore);
+    }
+    if (typeof theoryScore !== "number" || !Number.isFinite(theoryScore)) return false;
+    if (theoryScore < -0.001 || theoryScore > 5 + 0.001) return false;
+    const steps = Math.round(theoryScore / safeTheoryQuestionGradeUi);
+    return Math.abs(theoryScore - steps * safeTheoryQuestionGradeUi) <= 0.001;
+  };
+  const formatCpScoreDisplayUi = (score: number | null | undefined): string => {
+    if (typeof score !== "number" || !Number.isFinite(score)) return "—";
+    const rounded2 = Math.round(score * 100) / 100;
+    const hasSecondDecimal = Math.abs(rounded2 * 10 - Math.round(rounded2 * 10)) > 0.001;
+    return hasSecondDecimal ? rounded2.toFixed(2) : rounded2.toFixed(1);
+  };
+  const formatCpScoreInputUi = (score: number | null | undefined): string => {
+    if (typeof score !== "number" || !Number.isFinite(score)) return "";
+    return formatCpScoreDisplayUi(score);
+  };
   const safeInspectSessionCommentQc = (params: {
     commentText: string;
     attendanceStatus?: string | null;
@@ -1057,13 +1147,23 @@ export default function SessionCommentsPage() {
     {}
   );
 
-  // Checkpoint [ĐNL] Modal & Sync State
+  // Checkpoint [ĐNL] Modal, Inline Score & Overwrite Confirmation State (v3.9.50)
   const [checkpointStageInfo, setCheckpointStageInfo] = useState<CheckpointStageInfo | null>(null);
   const [isSyncingCheckpoint, setIsSyncingCheckpoint] = useState(false);
   const [editingCompetencyStudentId, setEditingCompetencyStudentId] = useState<string | null>(null);
   const [manualTheoryInput, setManualTheoryInput] = useState<string>("");
   const [manualPracticeInput, setManualPracticeInput] = useState<string>("");
+  const [inlineCpDraftInputs, setInlineCpDraftInputs] = useState<
+    Record<string, { theory?: string; practice?: string }>
+  >({});
+  const [openTheoryQuestionsStudentId, setOpenTheoryQuestionsStudentId] = useState<string | null>(
+    null
+  );
+  const [checkpointOverwriteModal, setCheckpointOverwriteModal] =
+    useState<CheckpointOverwriteModalState | null>(null);
+  const [isConfirmingCpOverwrite, setIsConfirmingCpOverwrite] = useState(false);
   const [isSavingManualCpScore, setIsSavingManualCpScore] = useState(false);
+  const cpScoreSyncSeqRef = useRef<Record<string, number>>({});
 
   // Classroom Manager Pending Logs Inline Banner State
   const [pendingClassroomLogsCount, setPendingClassroomLogsCount] = useState(0);
@@ -1290,6 +1390,11 @@ export default function SessionCommentsPage() {
       setPendingUnknownConfirmCount(0);
       setPendingClassroomLogsCount(0);
       setCheckpointStageInfo(null);
+      setInlineCpDraftInputs({});
+      setOpenTheoryQuestionsStudentId(null);
+      setCheckpointOverwriteModal(null);
+      setIsConfirmingCpOverwrite(false);
+      cpScoreSyncSeqRef.current = {};
       setGeneratingSingleStudentId(null);
       latestAiRequestIdRef.current++;
       setIsGeneratingAi(false);
@@ -5731,11 +5836,7 @@ export default function SessionCommentsPage() {
       setManualTheoryInput("");
       return;
     }
-    setManualTheoryInput(
-      typeof modalSyncedTheory === "number" && Number.isFinite(modalSyncedTheory)
-        ? modalSyncedTheory.toFixed(1)
-        : ""
-    );
+    setManualTheoryInput(formatCpScoreInputUi(modalSyncedTheory));
   }, [editingCompetencyStudentId, modalSyncedTheory]);
 
   useEffect(() => {
@@ -5743,12 +5844,117 @@ export default function SessionCommentsPage() {
       setManualPracticeInput("");
       return;
     }
-    setManualPracticeInput(
-      typeof modalSyncedPractice === "number" && Number.isFinite(modalSyncedPractice)
-        ? modalSyncedPractice.toFixed(1)
-        : ""
-    );
+    setManualPracticeInput(formatCpScoreInputUi(modalSyncedPractice));
   }, [editingCompetencyStudentId, modalSyncedPractice]);
+
+  const resolveCheckpointRowEditPolicyUi = (
+    rowCp: CheckpointStudentData | null | undefined,
+    rowClassCode?: string | null
+  ) => {
+    const rowIsLego = Boolean(
+      rowCp?.isLego ?? checkpointStageInfo?.isLego ?? isLegoRoboticsClassCodeSafe(rowClassCode)
+    );
+    const rowIsRobotics =
+      !rowIsLego &&
+      Boolean(
+        rowCp?.isRobotics ??
+          checkpointStageInfo?.isRobotics ??
+          isRoboticsClassCodeSafe(rowClassCode)
+      );
+    const slotLt =
+      typeof rowCp?.slotTheoryScore === "number" && Number.isFinite(rowCp.slotTheoryScore)
+        ? rowCp.slotTheoryScore
+        : null;
+    const slotTh =
+      typeof rowCp?.slotPracticeScore === "number" && Number.isFinite(rowCp.slotPracticeScore)
+        ? rowCp.slotPracticeScore
+        : null;
+    const hasLmsSlotScores = slotLt !== null || slotTh !== null;
+    const hasCodingDeniseSyncedScore =
+      !rowIsRobotics &&
+      !rowIsLego &&
+      (hasLmsSlotScores ||
+        (!rowCp?.userEditedTheory &&
+          typeof rowCp?.theoryScore === "number" &&
+          Number.isFinite(rowCp.theoryScore)) ||
+        (!rowCp?.userEditedPractice &&
+          typeof rowCp?.practiceScore === "number" &&
+          Number.isFinite(rowCp.practiceScore)));
+    const canEditInlineScores = !rowIsLego && (rowIsRobotics || !hasCodingDeniseSyncedScore);
+
+    const localLt =
+      typeof rowCp?.theoryScore === "number" && Number.isFinite(rowCp.theoryScore)
+        ? rowCp.theoryScore
+        : null;
+    const localTh =
+      typeof rowCp?.practiceScore === "number" && Number.isFinite(rowCp.practiceScore)
+        ? rowCp.practiceScore
+        : null;
+    const hasLocalScores = localLt !== null || localTh !== null;
+    const ltDiffersFromLms =
+      localLt !== null && slotLt !== null
+        ? Math.abs(localLt - slotLt) > 0.001
+        : localLt !== slotLt;
+    const thDiffersFromLms =
+      localTh !== null && slotTh !== null
+        ? Math.abs(localTh - slotTh) > 0.001
+        : localTh !== slotTh;
+    const localTqr = safeSanitizeTheoryQResUi(
+      (rowCp as any)?.theoryQuestionResults,
+      safeTheoryQuestionCountUi
+    );
+    const lmsTqr = safeSanitizeTheoryQResUi(
+      (rowCp as any)?.lmsTheoryQuestionResults,
+      safeTheoryQuestionCountUi
+    );
+    const qResDiffersFromLms = Boolean(
+      localTqr &&
+        lmsTqr &&
+        localTqr.length === lmsTqr.length &&
+        localTqr.some((v, idx) => v !== lmsTqr[idx])
+    );
+    const differsFromLms = ltDiffersFromLms || thDiffersFromLms || qResDiffersFromLms;
+
+    let syncPillKind: "WILL_WRITE" | "DIFFERS_LMS" | "MATCHES_LMS" | null = null;
+    if (!rowIsLego && hasLocalScores && canEditInlineScores) {
+      if (!hasLmsSlotScores) {
+        syncPillKind = "WILL_WRITE";
+      } else if (differsFromLms) {
+        syncPillKind = "DIFFERS_LMS";
+      } else {
+        syncPillKind = "MATCHES_LMS";
+      }
+    }
+
+    return {
+      rowIsLego,
+      rowIsRobotics,
+      slotLt,
+      slotTh,
+      hasLmsSlotScores,
+      hasCodingDeniseSyncedScore,
+      canEditInlineScores,
+      hasLocalScores,
+      differsFromLms,
+      syncPillKind,
+    };
+  };
+
+  const clearInlineCpDraftField = (studentId: string, field: "theory" | "practice") => {
+    setInlineCpDraftInputs((prev) => {
+      const cur = prev[studentId];
+      if (!cur || cur[field] === undefined) return prev;
+      const nextEntry = { ...cur };
+      delete nextEntry[field];
+      const next = { ...prev };
+      if (nextEntry.theory === undefined && nextEntry.practice === undefined) {
+        delete next[studentId];
+      } else {
+        next[studentId] = nextEntry;
+      }
+      return next;
+    });
+  };
 
   const handleResetManualCpScore = async (
     studentId: string,
@@ -5784,11 +5990,19 @@ export default function SessionCommentsPage() {
         : cp.slotPracticeScore !== undefined
           ? cp.slotPracticeScore
           : null;
+    const restoredLmsTqr = safeSanitizeTheoryQResUi(
+      (cp as any).lmsTheoryQuestionResults,
+      safeTheoryQuestionCountUi
+    );
 
     const nextCp: CheckpointStudentData = {
       ...cp,
       ...(field === "theory"
-        ? { theoryScore: restoredScore, userEditedTheory: false }
+        ? {
+            theoryScore: restoredScore,
+            theoryQuestionResults: restoredLmsTqr ?? null,
+            userEditedTheory: false,
+          }
         : { practiceScore: restoredScore, userEditedPractice: false }),
       userEditedCompetency: Boolean(cp.userEditedCompetency),
       source: cp.userEditedCompetency ? "MANUAL_UI" : "AUTO_PROCESS",
@@ -5812,10 +6026,18 @@ export default function SessionCommentsPage() {
       nextPatch.finalText = safeUpsertCpHeaderUi(stu.finalText, headerLine);
     }
 
+    clearInlineCpDraftField(studentId, field);
+    if (editingCompetencyStudentId === studentId) {
+      if (field === "theory") setManualTheoryInput(formatCpScoreInputUi(restoredScore));
+      else setManualPracticeInput(formatCpScoreInputUi(restoredScore));
+    }
+
+    const syncSeq = (cpScoreSyncSeqRef.current[studentId] =
+      (cpScoreSyncSeqRef.current[studentId] || 0) + 1);
     setIsSavingManualCpScore(true);
     try {
       const ok = await saveDraftToServer(studentId, nextPatch);
-      if (ok) {
+      if (ok && cpScoreSyncSeqRef.current[studentId] === syncSeq) {
         let syncWarning = "";
         try {
           const syncRes = await fetch("/api/session-comments/checkpoint-sync", {
@@ -5835,7 +6057,9 @@ export default function SessionCommentsPage() {
         } catch (syncErr: any) {
           syncWarning = syncErr?.message || String(syncErr);
         }
-        await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: false });
+        if (cpScoreSyncSeqRef.current[studentId] === syncSeq) {
+          await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: true });
+        }
         if (syncWarning) {
           setStatusMessage({
             type: "error",
@@ -5880,29 +6104,34 @@ export default function SessionCommentsPage() {
     }
 
     const cp = stu.checkpointData;
+    const policy = resolveCheckpointRowEditPolicyUi(cp, reqClassId);
     const trimmed = String(rawVal || "").trim();
     if (!trimmed) {
+      clearInlineCpDraftField(studentId, field);
       const hadManual =
         field === "theory" ? Boolean(cp.userEditedTheory) : Boolean(cp.userEditedPractice);
       if (hadManual) {
         await handleResetManualCpScore(studentId, field);
       } else {
         const curScore = field === "theory" ? cp.theoryScore : cp.practiceScore;
-        const formattedCur =
-          typeof curScore === "number" && Number.isFinite(curScore) ? curScore.toFixed(1) : "";
-        if (field === "theory") setManualTheoryInput(formattedCur);
-        else setManualPracticeInput(formattedCur);
+        const formattedCur = formatCpScoreInputUi(curScore);
+        if (editingCompetencyStudentId === studentId) {
+          if (field === "theory") setManualTheoryInput(formattedCur);
+          else setManualPracticeInput(formattedCur);
+        }
       }
       return;
     }
 
     const num = Number(trimmed.replace(",", "."));
     if (!Number.isFinite(num) || num < 0 || num > 5) {
+      clearInlineCpDraftField(studentId, field);
       const curScore = field === "theory" ? cp.theoryScore : cp.practiceScore;
-      const formattedCur =
-        typeof curScore === "number" && Number.isFinite(curScore) ? curScore.toFixed(1) : "";
-      if (field === "theory") setManualTheoryInput(formattedCur);
-      else setManualPracticeInput(formattedCur);
+      const formattedCur = formatCpScoreInputUi(curScore);
+      if (editingCompetencyStudentId === studentId) {
+        if (field === "theory") setManualTheoryInput(formattedCur);
+        else setManualPracticeInput(formattedCur);
+      }
       setStatusMessage({
         type: "error",
         text: "Điểm Checkpoint sửa tay phải nằm trong khoảng 0.0 đến 5.0.",
@@ -5910,15 +6139,40 @@ export default function SessionCommentsPage() {
       return;
     }
 
-    const rounded = Math.round(num * 10) / 10;
+    const mustBeHalfStepTheory =
+      field === "theory" && (policy.rowIsRobotics || !policy.hasLmsSlotScores);
+    if (mustBeHalfStepTheory && !safeIsTheoryScoreValidForQUi(num)) {
+      clearInlineCpDraftField(studentId, field);
+      const formattedCur = formatCpScoreInputUi(cp.theoryScore);
+      if (editingCompetencyStudentId === studentId) {
+        setManualTheoryInput(formattedCur);
+      }
+      setStatusMessage({
+        type: "error",
+        text: "Điểm Lý thuyết phải là bội số của 0.5 (0.0, 0.5, ..., 5.0 — tương ứng 10 câu × 0.5đ).",
+      });
+      return;
+    }
+
+    const rounded =
+      field === "theory" && mustBeHalfStepTheory
+        ? Math.round(num * 2) / 2
+        : Math.round(num * 100) / 100;
     const curScore = field === "theory" ? cp.theoryScore : cp.practiceScore;
     const curManualFlag =
       field === "theory" ? Boolean(cp.userEditedTheory) : Boolean(cp.userEditedPractice);
+    const hadExplicitTheoryQuestions =
+      field === "theory" &&
+      Array.isArray((cp as any).theoryQuestionResults) &&
+      (cp as any).theoryQuestionResults.length === safeTheoryQuestionCountUi;
 
-    if (curScore === rounded) {
-      const formattedCur = rounded.toFixed(1);
-      if (field === "theory") setManualTheoryInput(formattedCur);
-      else setManualPracticeInput(formattedCur);
+    if (curScore === rounded && !hadExplicitTheoryQuestions) {
+      clearInlineCpDraftField(studentId, field);
+      const formattedCur = formatCpScoreInputUi(rounded);
+      if (editingCompetencyStudentId === studentId) {
+        if (field === "theory") setManualTheoryInput(formattedCur);
+        else setManualPracticeInput(formattedCur);
+      }
       if (curManualFlag || curScore !== null) {
         return;
       }
@@ -5931,7 +6185,11 @@ export default function SessionCommentsPage() {
       theoryScore: nextTheoryScore,
       practiceScore: nextPracticeScore,
       ...(field === "theory"
-        ? { userEditedTheory: true }
+        ? {
+            // Typing LT directly resets custom checkboxes to null (auto-tick first N questions)
+            theoryQuestionResults: null,
+            userEditedTheory: true,
+          }
         : { userEditedPractice: true, hasUngradedPractice: false }),
       userEditedCompetency: Boolean(cp.userEditedCompetency),
       source: cp.userEditedCompetency ? "MANUAL_UI" : cp.source || "AUTO_PROCESS",
@@ -5955,13 +6213,18 @@ export default function SessionCommentsPage() {
       nextPatch.finalText = safeUpsertCpHeaderUi(stu.finalText, headerLine);
     }
 
-    if (field === "theory") setManualTheoryInput(rounded.toFixed(1));
-    else setManualPracticeInput(rounded.toFixed(1));
+    clearInlineCpDraftField(studentId, field);
+    if (editingCompetencyStudentId === studentId) {
+      if (field === "theory") setManualTheoryInput(formatCpScoreInputUi(rounded));
+      else setManualPracticeInput(formatCpScoreInputUi(rounded));
+    }
 
+    const syncSeq = (cpScoreSyncSeqRef.current[studentId] =
+      (cpScoreSyncSeqRef.current[studentId] || 0) + 1);
     setIsSavingManualCpScore(true);
     try {
       const ok = await saveDraftToServer(studentId, nextPatch);
-      if (ok) {
+      if (ok && cpScoreSyncSeqRef.current[studentId] === syncSeq) {
         let syncWarning = "";
         if (!cp.userEditedCompetency) {
           try {
@@ -5983,16 +6246,19 @@ export default function SessionCommentsPage() {
             syncWarning = syncErr?.message || String(syncErr);
           }
         }
-        await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: false });
+        if (cpScoreSyncSeqRef.current[studentId] === syncSeq) {
+          await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: true });
+        }
+        const scoreLabel = formatCpScoreDisplayUi(rounded);
         if (syncWarning) {
           setStatusMessage({
             type: "error",
-            text: `Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} (${rounded.toFixed(1)}/5.0) nhưng đồng bộ lại [ĐNL] thất bại: ${syncWarning}`,
+            text: `Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} (${scoreLabel}/5.0) nhưng đồng bộ lại [ĐNL] thất bại: ${syncWarning}`,
           });
         } else {
           setStatusMessage({
             type: "success",
-            text: `✅ Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} sửa tay (${rounded.toFixed(1)}/5.0) cho ${stu.fullName}.`,
+            text: `✅ Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} (${scoreLabel}/5.0) cho ${stu.fullName}.`,
           });
         }
       }
@@ -6001,11 +6267,184 @@ export default function SessionCommentsPage() {
     }
   };
 
-  // Push to LMS (Single or All)
+  const handleToggleTheoryQuestion = async (studentId: string, questionIndex: number) => {
+    invalidateQuickFixProposal(studentId);
+    const reqClassId = (classCode || classId).trim().toUpperCase();
+    const reqSessionId = selectedSessionId.trim();
+    if (
+      !reqClassId ||
+      !reqSessionId ||
+      questionIndex < 0 ||
+      questionIndex >= safeTheoryQuestionCountUi
+    ) {
+      return;
+    }
+
+    const stu = studentsRef.current.find((s) => s.studentId === studentId);
+    if (!stu || !stu.checkpointData) return;
+
+    const cp = stu.checkpointData;
+    const baseResults =
+      safeSanitizeTheoryQResUi((cp as any).theoryQuestionResults, safeTheoryQuestionCountUi) ||
+      safeMapTheoryScoreToQResUi(cp.theoryScore) ||
+      Array.from({ length: safeTheoryQuestionCountUi }, () => false);
+    const nextResults = [...baseResults];
+    nextResults[questionIndex] = !nextResults[questionIndex];
+    const nextTheoryScore = safeComputeTheoryScoreFromQResUi(nextResults);
+    if (nextTheoryScore === null) return;
+
+    const nextCp: CheckpointStudentData = {
+      ...cp,
+      theoryScore: nextTheoryScore,
+      theoryQuestionResults: nextResults,
+      userEditedTheory: true,
+      userEditedCompetency: Boolean(cp.userEditedCompetency),
+      source: cp.userEditedCompetency ? "MANUAL_UI" : cp.source || "AUTO_PROCESS",
+    };
+
+    const nextPatch: Partial<StudentItem> = {
+      checkpointData: nextCp,
+    };
+    if (
+      stu.finalText &&
+      stu.finalText.trim().length > 0 &&
+      !stu.finalText.startsWith("Chưa đủ thông tin")
+    ) {
+      const headerLine = safeFormatCpHeaderUi({
+        cpStage: nextCp.cpStage,
+        theoryScore: nextCp.theoryScore,
+        practiceScore: nextCp.practiceScore,
+        competencyAverage: nextCp.competencyAverage ?? null,
+        isLego: Boolean(nextCp.isLego ?? isLegoRoboticsClassCodeSafe(reqClassId)),
+      });
+      nextPatch.finalText = safeUpsertCpHeaderUi(stu.finalText, headerLine);
+    }
+
+    clearInlineCpDraftField(studentId, "theory");
+    if (editingCompetencyStudentId === studentId) {
+      setManualTheoryInput(formatCpScoreInputUi(nextTheoryScore));
+    }
+
+    const syncSeq = (cpScoreSyncSeqRef.current[studentId] =
+      (cpScoreSyncSeqRef.current[studentId] || 0) + 1);
+    const ok = await saveDraftToServer(studentId, nextPatch);
+    if (
+      ok &&
+      !cp.userEditedCompetency &&
+      cpScoreSyncSeqRef.current[studentId] === syncSeq &&
+      activeClassIdRef.current === reqClassId &&
+      activeSessionIdRef.current === reqSessionId
+    ) {
+      try {
+        const syncRes = await fetch("/api/session-comments/checkpoint-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classCode: reqClassId,
+            sessionId: reqSessionId,
+            syncFromLms: false,
+            forceRecalculate: false,
+          }),
+        });
+        if (
+          syncRes.ok &&
+          cpScoreSyncSeqRef.current[studentId] === syncSeq &&
+          activeClassIdRef.current === reqClassId &&
+          activeSessionIdRef.current === reqSessionId
+        ) {
+          await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: true });
+        }
+      } catch {}
+    }
+  };
+
+  const handleResetTheoryQuestionPattern = async (studentId: string) => {
+    invalidateQuickFixProposal(studentId);
+    const stu = studentsRef.current.find((s) => s.studentId === studentId);
+    if (!stu || !stu.checkpointData) return;
+    const cp = stu.checkpointData;
+    const nextCp: CheckpointStudentData = {
+      ...cp,
+      theoryQuestionResults: null,
+    };
+    await saveDraftToServer(studentId, { checkpointData: nextCp });
+  };
+
+  const extractCheckpointScoreConflictsFromSaveLmsResponse = (
+    data: any
+  ): CheckpointScoreConflictDetail[] => {
+    const conflicts: CheckpointScoreConflictDetail[] = [];
+    const seen = new Set<string>();
+    const addConflict = (raw: any, fallbackRow?: any) => {
+      const sid = String(raw?.studentId || fallbackRow?.studentId || "").trim();
+      if (!sid || seen.has(sid)) return;
+      seen.add(sid);
+      const localStu = studentsRef.current.find((s) => s.studentId === sid);
+      conflicts.push({
+        code: "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED",
+        studentId: sid,
+        fullName: String(
+          raw?.fullName ||
+            raw?.studentName ||
+            fallbackRow?.fullName ||
+            fallbackRow?.studentName ||
+            localStu?.fullName ||
+            sid
+        ),
+        liveTheoryScore:
+          typeof raw?.liveTheoryScore === "number" && Number.isFinite(raw.liveTheoryScore)
+            ? raw.liveTheoryScore
+            : null,
+        livePracticeScore:
+          typeof raw?.livePracticeScore === "number" && Number.isFinite(raw.livePracticeScore)
+            ? raw.livePracticeScore
+            : null,
+        localTheoryScore:
+          typeof raw?.localTheoryScore === "number" && Number.isFinite(raw.localTheoryScore)
+            ? raw.localTheoryScore
+            : localStu?.checkpointData?.theoryScore ?? null,
+        localPracticeScore:
+          typeof raw?.localPracticeScore === "number" && Number.isFinite(raw.localPracticeScore)
+            ? raw.localPracticeScore
+            : localStu?.checkpointData?.practiceScore ?? null,
+        reason:
+          typeof raw?.reason === "string" && raw.reason.trim()
+            ? raw.reason.trim()
+            : typeof fallbackRow?.error === "string" && fallbackRow.error.trim()
+              ? fallbackRow.error.trim()
+              : "Điểm Kiểm tra trên Bot khác điểm hiện có trên LMS.",
+      });
+    };
+    if (Array.isArray(data?.checkpointScoreConflicts)) {
+      for (const c of data.checkpointScoreConflicts) addConflict(c);
+    }
+    if (Array.isArray(data?.data?.checkpointScoreConflicts)) {
+      for (const c of data.data.checkpointScoreConflicts) addConflict(c);
+    }
+    if (Array.isArray(data?.data?.results)) {
+      for (const r of data.data.results) {
+        if (
+          r?.errorCode === "CHECKPOINT_SCORE_OVERWRITE_CONFIRM_REQUIRED" ||
+          r?.checkpointScoreConflict
+        ) {
+          addConflict(r.checkpointScoreConflict || r, r);
+        }
+      }
+    }
+    return conflicts;
+  };
+
+  // Push to LMS (Single, Selected, or All — with Phương án 1 Checkpoint Overwrite Confirmation)
   const handleSaveToLms = async (
     targetStudentId?: string,
-    summaryContext?: { skippedInsufficientCount?: number; approveFailedCount?: number }
-  ) => {
+    summaryContext?: { skippedInsufficientCount?: number; approveFailedCount?: number },
+    overwriteOptions?: {
+      studentIds?: string[];
+      confirmOverwriteCheckpointStudentIds?: string[];
+      confirmOverwriteCheckpointSnapshots?: Record<string, ConfirmOverwriteCheckpointSnapshot>;
+      isOverwriteRetry?: boolean;
+    }
+  ): Promise<{ hadConflicts: boolean; success: boolean }> => {
     if (targetStudentId) {
       invalidateQuickFixProposal(targetStudentId);
       setSavingStudentId(targetStudentId);
@@ -6016,28 +6455,83 @@ export default function SessionCommentsPage() {
 
     setStatusMessage({
       type: "info",
-      text: targetStudentId
-        ? `Đang điền Summary + Homework và lưu 1 học sinh lên LMS (Buổi ${activeSessionNumber})...`
-        : `Đang điền Summary + Homework và đẩy toàn bộ nhận xét đã duyệt lên LMS (Buổi ${activeSessionNumber})...`,
+      text: overwriteOptions?.isOverwriteRetry
+        ? `Đang xác nhận ghi đè điểm Checkpoint & lưu LMS (Buổi ${activeSessionNumber})...`
+        : targetStudentId
+          ? `Đang điền Summary + Homework và lưu 1 học sinh lên LMS (Buổi ${activeSessionNumber})...`
+          : `Đang điền Summary + Homework và đẩy toàn bộ nhận xét đã duyệt lên LMS (Buổi ${activeSessionNumber})...`,
     });
 
     try {
       const normalizedClassId = classId.trim().toUpperCase();
       const normalizedClassCode = (classCode.trim() || classId.trim()).toUpperCase();
+      const reqBody: Record<string, any> = {
+        classId: normalizedClassId,
+        classCode: normalizedClassCode,
+        sessionId: selectedSessionId,
+        topic: currentTopic,
+        keyKnowledge: currentKeyKnowledge,
+        homeworkBrief: currentHomeworkBrief,
+      };
+      if (targetStudentId) {
+        reqBody.studentId = targetStudentId;
+      } else if (
+        Array.isArray(overwriteOptions?.studentIds) &&
+        overwriteOptions.studentIds.length > 0
+      ) {
+        reqBody.studentIds = overwriteOptions.studentIds;
+      }
+      if (
+        Array.isArray(overwriteOptions?.confirmOverwriteCheckpointStudentIds) &&
+        overwriteOptions.confirmOverwriteCheckpointStudentIds.length > 0
+      ) {
+        reqBody.confirmOverwriteCheckpointStudentIds =
+          overwriteOptions.confirmOverwriteCheckpointStudentIds;
+      }
+      if (
+        overwriteOptions?.confirmOverwriteCheckpointSnapshots &&
+        Object.keys(overwriteOptions.confirmOverwriteCheckpointSnapshots).length > 0
+      ) {
+        reqBody.confirmOverwriteCheckpointSnapshots =
+          overwriteOptions.confirmOverwriteCheckpointSnapshots;
+      }
+
       const res = await fetch("/api/session-comments/save-lms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+        body: JSON.stringify(reqBody),
+      });
+      const data = await res.json();
+      const conflicts = extractCheckpointScoreConflictsFromSaveLmsResponse(data);
+
+      if (conflicts.length > 0) {
+        const alreadyVerifiedCount = Number(data?.data?.verifiedCount || 0);
+        setCheckpointOverwriteModal({
           classId: normalizedClassId,
           classCode: normalizedClassCode,
           sessionId: selectedSessionId,
-          studentId: targetStudentId,
-          topic: currentTopic,
-          keyKnowledge: currentKeyKnowledge,
-          homeworkBrief: currentHomeworkBrief,
-        }),
-      });
-      const data = await res.json();
+          conflicts,
+          alreadyVerifiedCount,
+          summaryContext,
+          driftedOnRetry: Boolean(overwriteOptions?.isOverwriteRetry),
+        });
+        setStatusMessage({
+          type: overwriteOptions?.isOverwriteRetry ? "error" : "info",
+          text: overwriteOptions?.isOverwriteRetry
+            ? `⚠️ Điểm trên LMS vừa thay đổi trong lúc xác nhận (${conflicts.length} học viên) — vui lòng kiểm tra lại bảng so sánh trước khi ghi đè.`
+            : `⚠️ Phát hiện ${conflicts.length} học viên đã có điểm Kiểm tra khác trên LMS${
+                alreadyVerifiedCount > 0 ? ` (đã lưu ${alreadyVerifiedCount} bạn khác)` : ""
+              } — vui lòng xác nhận ghi đè trong hộp thoại.`,
+        });
+        await loadClassData(normalizedClassId, selectedSessionId, {
+          preserveLocalUnsavedEdits: true,
+        });
+        return { hadConflicts: true, success: false };
+      }
+
+      if (overwriteOptions?.isOverwriteRetry) {
+        setCheckpointOverwriteModal(null);
+      }
 
       if (data.success && data.data) {
         const batchRes = data.data;
@@ -6084,17 +6578,57 @@ export default function SessionCommentsPage() {
         await loadClassData(normalizedClassId, selectedSessionId, {
           preserveLocalUnsavedEdits: true,
         });
+        return { hadConflicts: false, success: totalErrors === 0 };
       } else {
         setStatusMessage({
           type: "error",
           text: `Lưu thất bại: ${data.error || "Không thể ghi nhận xét lên LMS"}`,
         });
+        return { hadConflicts: false, success: false };
       }
     } catch (err: any) {
       setStatusMessage({ type: "error", text: `Lỗi kết nối: ${err.message}` });
+      return { hadConflicts: false, success: false };
     } finally {
       setIsSavingLms(false);
       setSavingStudentId(null);
+    }
+  };
+
+  const handleConfirmOverwriteCheckpointScores = async () => {
+    const modal = checkpointOverwriteModal;
+    if (!modal || modal.conflicts.length === 0 || isConfirmingCpOverwrite) return;
+    const confirmedIds = modal.conflicts.map((c) => c.studentId);
+    const snapshots: Record<string, ConfirmOverwriteCheckpointSnapshot> = {};
+    for (const c of modal.conflicts) {
+      if (
+        typeof c.localTheoryScore === "number" &&
+        Number.isFinite(c.localTheoryScore) &&
+        typeof c.localPracticeScore === "number" &&
+        Number.isFinite(c.localPracticeScore)
+      ) {
+        snapshots[c.studentId] = {
+          liveTheoryScore: c.liveTheoryScore ?? null,
+          livePracticeScore: c.livePracticeScore ?? null,
+          localTheoryScore: c.localTheoryScore,
+          localPracticeScore: c.localPracticeScore,
+        };
+      }
+    }
+    setIsConfirmingCpOverwrite(true);
+    try {
+      await handleSaveToLms(
+        confirmedIds.length === 1 ? confirmedIds[0] : undefined,
+        modal.summaryContext,
+        {
+          ...(confirmedIds.length > 1 ? { studentIds: confirmedIds } : {}),
+          confirmOverwriteCheckpointStudentIds: confirmedIds,
+          confirmOverwriteCheckpointSnapshots: snapshots,
+          isOverwriteRetry: true,
+        }
+      );
+    } finally {
+      setIsConfirmingCpOverwrite(false);
     }
   };
 
@@ -7655,78 +8189,331 @@ export default function SessionCommentsPage() {
                                   )}
                                   {isCurrentSessionCheckpoint && student.checkpointData && (() => {
                                     const rowCp = student.checkpointData;
-                                    const rowIsLego = Boolean(rowCp.isLego ?? isCurrentSessionLego);
+                                    const rowClassCode = student.classId || classCode || classId;
+                                    const rowPolicy = resolveCheckpointRowEditPolicyUi(
+                                      rowCp,
+                                      rowClassCode
+                                    );
+                                    const rowIsLego = rowPolicy.rowIsLego;
                                     const rowDnlCount = rowIsLego ? 7 : 9;
+                                    const customQRes = safeSanitizeTheoryQResUi(
+                                      (rowCp as any).theoryQuestionResults,
+                                      safeTheoryQuestionCountUi
+                                    );
+                                    const effectiveQRes =
+                                      customQRes ||
+                                      safeMapTheoryScoreToQResUi(rowCp.theoryScore) ||
+                                      Array.from({ length: safeTheoryQuestionCountUi }, () => false);
+                                    const tickedQCount = effectiveQRes.filter(Boolean).length;
+                                    const isQPopoverOpen =
+                                      openTheoryQuestionsStudentId === student.studentId;
+                                    const inlineDraft = inlineCpDraftInputs[student.studentId];
+                                    const inlineLtVal =
+                                      inlineDraft?.theory !== undefined
+                                        ? inlineDraft.theory
+                                        : formatCpScoreInputUi(rowCp.theoryScore);
+                                    const inlineThVal =
+                                      inlineDraft?.practice !== undefined
+                                        ? inlineDraft.practice
+                                        : formatCpScoreInputUi(rowCp.practiceScore);
+
                                     return (
-                                      <div className="inline-flex flex-wrap items-center gap-1.5">
-                                        <span
-                                          data-testid={`cp-score-badge-${student.studentId}`}
-                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-200 dark:border-amber-500/40"
-                                          title={
-                                            rowIsLego
-                                              ? `Trung bình ${rowDnlCount} ô [ĐNL] LEGO Robotics Bot tính theo quá trình`
-                                              : `Điểm Lý thuyết / Thực hành (từ LMS hoặc sửa tay) & Trung bình ${rowDnlCount} ô [ĐNL] Bot tính theo quá trình`
-                                          }
-                                        >
-                                          {rowIsLego ? (
-                                            <>
-                                              📊 ĐNL:{" "}
-                                              {rowCp.competencyAverage !== null
-                                                ? rowCp.competencyAverage.toFixed(2)
-                                                : "—"}
-                                            </>
+                                      <div className="w-full space-y-1.5">
+                                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                                          <span
+                                            data-testid={`cp-score-badge-${student.studentId}`}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-200 dark:border-amber-500/40"
+                                            title={
+                                              rowIsLego
+                                                ? `Trung bình ${rowDnlCount} ô [ĐNL] LEGO Robotics Bot tính theo quá trình`
+                                                : `Điểm Lý thuyết / Thực hành (từ LMS hoặc sửa tay) & Trung bình ${rowDnlCount} ô [ĐNL] Bot tính theo quá trình`
+                                            }
+                                          >
+                                            {rowIsLego ? (
+                                              <>
+                                                📊 ĐNL:{" "}
+                                                {rowCp.competencyAverage !== null
+                                                  ? rowCp.competencyAverage.toFixed(2)
+                                                  : "—"}
+                                              </>
+                                            ) : (
+                                              <>
+                                                📊 LT: {formatCpScoreDisplayUi(rowCp.theoryScore)} |
+                                                TH: {formatCpScoreDisplayUi(rowCp.practiceScore)} |
+                                                ĐNL:{" "}
+                                                {rowCp.competencyAverage !== null
+                                                  ? rowCp.competencyAverage.toFixed(2)
+                                                  : "—"}
+                                                {(rowCp.userEditedTheory ||
+                                                  rowCp.userEditedPractice) && (
+                                                  <span className="ml-0.5 text-amber-800 dark:text-amber-300">
+                                                    ✎
+                                                  </span>
+                                                )}
+                                              </>
+                                            )}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            data-testid={`edit-dnl-btn-${student.studentId}`}
+                                            onClick={() =>
+                                              setEditingCompetencyStudentId(student.studentId)
+                                            }
+                                            className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-100 text-sky-900 border border-sky-300 hover:bg-sky-200 dark:bg-sky-500/20 dark:text-sky-200 dark:border-sky-500/40 dark:hover:bg-sky-500/30 transition cursor-pointer"
+                                            title={`Xem chi tiết quá trình và chỉnh tay ${rowDnlCount} tiêu chí [ĐNL] (1..5 sao) trước khi đẩy LMS`}
+                                          >
+                                            ⚙️ {rowDnlCount} ô [ĐNL]
+                                          </button>
+                                          {hasMatchingCheckpointLmsCompetency(
+                                            rowCp,
+                                            classCode || classId
+                                          ) ? (
+                                            <span
+                                              data-testid={`cp-lms-tick-status-${student.studentId}`}
+                                              className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-200 dark:border-emerald-500/40"
+                                              title={`Đã tích đủ ${rowDnlCount}/${rowDnlCount} [ĐNL] trên MindX LMS và xác minh thành công`}
+                                            >
+                                              ✓ Đã tích LMS
+                                            </span>
                                           ) : (
-                                            <>
-                                              📊 LT:{" "}
-                                              {rowCp.theoryScore !== null
-                                                ? rowCp.theoryScore.toFixed(1)
-                                                : "—"}{" "}
-                                              | TH:{" "}
-                                              {rowCp.practiceScore !== null
-                                                ? rowCp.practiceScore.toFixed(1)
-                                                : "—"}{" "}
-                                              | ĐNL:{" "}
-                                              {rowCp.competencyAverage !== null
-                                                ? rowCp.competencyAverage.toFixed(2)
-                                                : "—"}
-                                              {(rowCp.userEditedTheory ||
-                                                rowCp.userEditedPractice) && (
-                                                <span className="ml-0.5 text-amber-800 dark:text-amber-300">
-                                                  ✎
-                                                </span>
-                                              )}
-                                            </>
+                                            <span
+                                              data-testid={`cp-lms-tick-status-${student.studentId}`}
+                                              className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-200 dark:border-amber-500/40"
+                                              title={`Chưa tích đủ ${rowDnlCount}/${rowDnlCount} [ĐNL] trên MindX LMS`}
+                                            >
+                                              ⏳ Chưa tích LMS
+                                            </span>
                                           )}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          data-testid={`edit-dnl-btn-${student.studentId}`}
-                                          onClick={() => setEditingCompetencyStudentId(student.studentId)}
-                                          className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-sky-100 text-sky-900 border border-sky-300 hover:bg-sky-200 dark:bg-sky-500/20 dark:text-sky-200 dark:border-sky-500/40 dark:hover:bg-sky-500/30 transition cursor-pointer"
-                                          title={`Xem chi tiết quá trình và chỉnh tay ${rowDnlCount} tiêu chí [ĐNL] (1..5 sao) trước khi đẩy LMS`}
-                                        >
-                                          ⚙️ {rowDnlCount} ô [ĐNL]
-                                        </button>
-                                        {hasMatchingCheckpointLmsCompetency(
-                                          rowCp,
-                                          classCode || classId
-                                        ) ? (
-                                          <span
-                                            data-testid={`cp-lms-tick-status-${student.studentId}`}
-                                            className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-200 dark:border-emerald-500/40"
-                                            title={`Đã tích đủ ${rowDnlCount}/${rowDnlCount} [ĐNL] trên MindX LMS và xác minh thành công`}
+                                          {!rowIsLego && !rowPolicy.canEditInlineScores && (
+                                            <span
+                                              data-testid={`cp-readonly-denise-chip-${student.studentId}`}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border-2 border-[#0f172a] bg-slate-100 text-[#0f172a] dark:border-slate-500 dark:bg-slate-800 dark:text-slate-100"
+                                              title="Lớp Lập trình ưu tiên giữ nguyên điểm Lý thuyết / Thực hành đồng bộ từ Denise/LMS (chế độ chỉ đọc — không khuyến khích ghi đè điểm Denise)"
+                                            >
+                                              🔒 Điểm Denise/LMS
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        {!rowIsLego && rowPolicy.canEditInlineScores && (
+                                          <div
+                                            data-testid={`cp-inline-score-bar-${student.studentId}`}
+                                            className="flex flex-wrap items-center gap-1.5"
                                           >
-                                            ✓ Đã tích LMS
-                                          </span>
-                                        ) : (
-                                          <span
-                                            data-testid={`cp-lms-tick-status-${student.studentId}`}
-                                            className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-500/20 dark:text-amber-200 dark:border-amber-500/40"
-                                            title={`Chưa tích đủ ${rowDnlCount}/${rowDnlCount} [ĐNL] trên MindX LMS`}
-                                          >
-                                            ⏳ Chưa tích LMS
-                                          </span>
+                                            <label
+                                              className="inline-flex items-center gap-1 text-[10px] font-extrabold text-slate-900 dark:text-slate-100"
+                                              title="Điểm Lý thuyết (0.0–5.0, bước 0.5 tương ứng 10 câu × 0.5đ). Gõ trực tiếp sẽ tự đánh dấu N câu đầu."
+                                            >
+                                              <span>LT</span>
+                                              <input
+                                                type="number"
+                                                min={0}
+                                                max={5}
+                                                step={0.5}
+                                                placeholder="—"
+                                                data-testid={`cp-inline-lt-input-${student.studentId}`}
+                                                aria-label={`Điểm Lý thuyết ${student.fullName}`}
+                                                value={inlineLtVal}
+                                                onChange={(e) => {
+                                                  const v = e.target.value;
+                                                  setInlineCpDraftInputs((prev) => ({
+                                                    ...prev,
+                                                    [student.studentId]: {
+                                                      ...(prev[student.studentId] || {}),
+                                                      theory: v,
+                                                    },
+                                                  }));
+                                                  if (
+                                                    editingCompetencyStudentId === student.studentId
+                                                  ) {
+                                                    setManualTheoryInput(v);
+                                                  }
+                                                }}
+                                                onBlur={(e) => {
+                                                  void handleCommitManualCpScore(
+                                                    student.studentId,
+                                                    "theory",
+                                                    e.currentTarget.value
+                                                  );
+                                                }}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === "Enter") {
+                                                    e.preventDefault();
+                                                    void handleCommitManualCpScore(
+                                                      student.studentId,
+                                                      "theory",
+                                                      e.currentTarget.value
+                                                    );
+                                                  }
+                                                }}
+                                                disabled={isSavingManualCpScore}
+                                                className="w-14 px-1.5 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-slate-500 bg-white dark:bg-slate-900 text-[#0f172a] dark:text-white text-[11px] font-black shadow-[1px_1px_0_#0f172a] dark:shadow-[1px_1px_0_#020617] focus:outline-none focus:border-blue-600"
+                                              />
+                                            </label>
+
+                                            <label
+                                              className="inline-flex items-center gap-1 text-[10px] font-extrabold text-slate-900 dark:text-slate-100"
+                                              title="Điểm Thực hành (0.0–5.0, hỗ trợ tối đa 2 chữ số thập phân như 3.75)"
+                                            >
+                                              <span>TH</span>
+                                              <input
+                                                type="number"
+                                                min={0}
+                                                max={5}
+                                                step={0.01}
+                                                placeholder="—"
+                                                data-testid={`cp-inline-th-input-${student.studentId}`}
+                                                aria-label={`Điểm Thực hành ${student.fullName}`}
+                                                value={inlineThVal}
+                                                onChange={(e) => {
+                                                  const v = e.target.value;
+                                                  setInlineCpDraftInputs((prev) => ({
+                                                    ...prev,
+                                                    [student.studentId]: {
+                                                      ...(prev[student.studentId] || {}),
+                                                      practice: v,
+                                                    },
+                                                  }));
+                                                  if (
+                                                    editingCompetencyStudentId === student.studentId
+                                                  ) {
+                                                    setManualPracticeInput(v);
+                                                  }
+                                                }}
+                                                onBlur={(e) => {
+                                                  void handleCommitManualCpScore(
+                                                    student.studentId,
+                                                    "practice",
+                                                    e.currentTarget.value
+                                                  );
+                                                }}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === "Enter") {
+                                                    e.preventDefault();
+                                                    void handleCommitManualCpScore(
+                                                      student.studentId,
+                                                      "practice",
+                                                      e.currentTarget.value
+                                                    );
+                                                  }
+                                                }}
+                                                disabled={isSavingManualCpScore}
+                                                className="w-14 px-1.5 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-slate-500 bg-white dark:bg-slate-900 text-[#0f172a] dark:text-white text-[11px] font-black shadow-[1px_1px_0_#0f172a] dark:shadow-[1px_1px_0_#020617] focus:outline-none focus:border-blue-600"
+                                              />
+                                            </label>
+
+                                            <button
+                                              type="button"
+                                              data-testid={`cp-theory-questions-toggle-${student.studentId}`}
+                                              aria-expanded={isQPopoverOpen}
+                                              onClick={() =>
+                                                setOpenTheoryQuestionsStudentId((prev) =>
+                                                  prev === student.studentId
+                                                    ? null
+                                                    : student.studentId
+                                                )
+                                              }
+                                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border-2 border-[#0f172a] dark:border-slate-500 text-[10px] font-black shadow-[2px_2px_0_#0f172a] dark:shadow-[2px_2px_0_#020617] cursor-pointer transition ${
+                                                isQPopoverOpen || Boolean(customQRes)
+                                                  ? "bg-[#facc15] text-[#0f172a]"
+                                                  : "bg-slate-100 text-[#0f172a] hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                                              }`}
+                                              title="Chọn chi tiết 10 câu Lý thuyết (0.5đ/câu). Bỏ qua nếu muốn Bot tự đánh dấu N câu đầu theo tổng LT."
+                                            >
+                                              ☑{" "}
+                                              {rowCp.theoryScore !== null || customQRes
+                                                ? `Câu (${tickedQCount}/${safeTheoryQuestionCountUi})`
+                                                : `${safeTheoryQuestionCountUi} câu`}
+                                            </button>
+
+                                            {rowPolicy.syncPillKind === "WILL_WRITE" && (
+                                              <span
+                                                data-testid={`cp-score-sync-pill-${student.studentId}`}
+                                                className="inline-flex items-center px-2 py-0.5 rounded-md border-2 border-[#0f172a] bg-sky-200 text-[#0f172a] dark:border-sky-400 dark:bg-sky-900 dark:text-sky-100 text-[10px] font-black"
+                                                title="LMS chưa có điểm Kiểm tra — sẽ tự động ghi LT/TH lên LMS khi bấm Đẩy LMS"
+                                              >
+                                                Sẽ ghi lên LMS
+                                              </span>
+                                            )}
+                                            {rowPolicy.syncPillKind === "DIFFERS_LMS" && (
+                                              <span
+                                                data-testid={`cp-score-sync-pill-${student.studentId}`}
+                                                className="inline-flex items-center px-2 py-0.5 rounded-md border-2 border-[#0f172a] bg-amber-300 text-[#0f172a] dark:border-amber-400 dark:bg-amber-900 dark:text-amber-100 text-[10px] font-black"
+                                                title={`Điểm trên Bot (LT ${formatCpScoreDisplayUi(rowCp.theoryScore)} / TH ${formatCpScoreDisplayUi(rowCp.practiceScore)}) khác LMS (LT ${formatCpScoreDisplayUi(rowPolicy.slotLt)} / TH ${formatCpScoreDisplayUi(rowPolicy.slotTh)}) — sẽ hỏi xác nhận trước khi ghi đè`}
+                                              >
+                                                Khác LMS
+                                              </span>
+                                            )}
+                                            {rowPolicy.syncPillKind === "MATCHES_LMS" && (
+                                              <span
+                                                data-testid={`cp-score-sync-pill-${student.studentId}`}
+                                                className="inline-flex items-center px-2 py-0.5 rounded-md border-2 border-[#0f172a] bg-emerald-200 text-[#0f172a] dark:border-emerald-400 dark:bg-emerald-900 dark:text-emerald-100 text-[10px] font-black"
+                                                title="Điểm LT/TH trên Bot khớp với MindX LMS"
+                                              >
+                                                ✓ Khớp LMS
+                                              </span>
+                                            )}
+                                          </div>
                                         )}
+
+                                        {!rowIsLego &&
+                                          rowPolicy.canEditInlineScores &&
+                                          isQPopoverOpen && (
+                                            <div
+                                              data-testid={`cp-theory-questions-popover-${student.studentId}`}
+                                              className="p-2 rounded-lg border-2 border-[#0f172a] dark:border-slate-500 bg-white dark:bg-slate-900 shadow-[3px_3px_0_#0f172a] dark:shadow-[3px_3px_0_#020617] flex flex-wrap items-center gap-1"
+                                            >
+                                              {effectiveQRes.map((isChecked, qIdx) => (
+                                                <label
+                                                  key={qIdx}
+                                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-2 border-[#0f172a] dark:border-slate-500 text-[10px] font-black cursor-pointer select-none ${
+                                                    isChecked
+                                                      ? "bg-[#facc15] text-[#0f172a]"
+                                                      : "bg-slate-50 text-[#0f172a] dark:bg-slate-800 dark:text-slate-100"
+                                                  }`}
+                                                  title={`Câu ${qIdx + 1} (${safeTheoryQuestionGradeUi}đ)`}
+                                                >
+                                                  <input
+                                                    type="checkbox"
+                                                    data-testid={`cp-theory-q-${student.studentId}-${qIdx + 1}`}
+                                                    checked={isChecked}
+                                                    onChange={() => {
+                                                      void handleToggleTheoryQuestion(
+                                                        student.studentId,
+                                                        qIdx
+                                                      );
+                                                    }}
+                                                    className="w-3 h-3 accent-[#0f172a] cursor-pointer"
+                                                  />
+                                                  <span>Q{qIdx + 1}</span>
+                                                </label>
+                                              ))}
+                                              {customQRes && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    void handleResetTheoryQuestionPattern(
+                                                      student.studentId
+                                                    );
+                                                  }}
+                                                  className="px-1.5 py-0.5 rounded border-2 border-[#0f172a] dark:border-slate-500 bg-slate-200 dark:bg-slate-800 text-[#0f172a] dark:text-slate-100 text-[10px] font-black cursor-pointer"
+                                                  title="Đặt lại chế độ tự động đánh dấu N câu đầu theo tổng điểm LT"
+                                                >
+                                                  ↺ Auto
+                                                </button>
+                                              )}
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setOpenTheoryQuestionsStudentId(null)
+                                                }
+                                                className="ml-auto px-1.5 py-0.5 rounded border-2 border-[#0f172a] dark:border-slate-500 bg-slate-100 dark:bg-slate-800 text-[#0f172a] dark:text-slate-100 text-[10px] font-black cursor-pointer"
+                                                title="Đóng bảng chọn 10 câu"
+                                              >
+                                                ✕
+                                              </button>
+                                            </div>
+                                          )}
                                       </div>
                                     );
                                   })()}
@@ -8600,11 +9387,25 @@ export default function SessionCommentsPage() {
                         type="number"
                         min={0}
                         max={5}
-                        step={0.1}
+                        step={
+                          resolveCheckpointRowEditPolicyUi(cp, classCode || classId).rowIsRobotics
+                            ? 0.5
+                            : 0.01
+                        }
                         placeholder="Chưa chấm"
                         data-testid="manual-lt-input"
                         value={manualTheoryInput}
-                        onChange={(e) => setManualTheoryInput(e.target.value)}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setManualTheoryInput(v);
+                          setInlineCpDraftInputs((prev) => ({
+                            ...prev,
+                            [targetStudent.studentId]: {
+                              ...(prev[targetStudent.studentId] || {}),
+                              theory: v,
+                            },
+                          }));
+                        }}
                         onBlur={(e) => {
                           void handleCommitManualCpScore(
                             targetStudent.studentId,
@@ -8669,11 +9470,21 @@ export default function SessionCommentsPage() {
                         type="number"
                         min={0}
                         max={5}
-                        step={0.1}
+                        step={0.01}
                         placeholder={cp.hasUngradedPractice ? "Chờ chấm" : "Chưa chấm"}
                         data-testid="manual-th-input"
                         value={manualPracticeInput}
-                        onChange={(e) => setManualPracticeInput(e.target.value)}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setManualPracticeInput(v);
+                          setInlineCpDraftInputs((prev) => ({
+                            ...prev,
+                            [targetStudent.studentId]: {
+                              ...(prev[targetStudent.studentId] || {}),
+                              practice: v,
+                            },
+                          }));
+                        }}
                         onBlur={(e) => {
                           void handleCommitManualCpScore(
                             targetStudent.studentId,
@@ -8714,6 +9525,54 @@ export default function SessionCommentsPage() {
                   )}
                 </div>
               </div>
+
+              {!isModalLego &&
+                resolveCheckpointRowEditPolicyUi(cp, classCode || classId).canEditInlineScores &&
+                (() => {
+                  const modalCustomQ = safeSanitizeTheoryQResUi(
+                    (cp as any).theoryQuestionResults,
+                    safeTheoryQuestionCountUi
+                  );
+                  const modalEffQ =
+                    modalCustomQ ||
+                    safeMapTheoryScoreToQResUi(cp.theoryScore) ||
+                    Array.from({ length: safeTheoryQuestionCountUi }, () => false);
+                  const modalTicked = modalEffQ.filter(Boolean).length;
+                  return (
+                    <div
+                      data-testid="cp-modal-theory-questions-bar"
+                      className="p-2.5 rounded-xl border-2 border-[#0f172a] dark:border-slate-600 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center gap-1.5 text-xs"
+                    >
+                      <span
+                        className="font-black text-[#0f172a] dark:text-slate-100 mr-1"
+                        title="Đồng bộ 1-1 với hàng học viên — tích/bỏ tích câu Lý thuyết (0.5đ/câu)"
+                      >
+                        ☑ Lý thuyết ({modalTicked}/{safeTheoryQuestionCountUi}):
+                      </span>
+                      {modalEffQ.map((checked, qIdx) => (
+                        <label
+                          key={qIdx}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-2 border-[#0f172a] dark:border-slate-500 text-[11px] font-black cursor-pointer select-none ${
+                            checked
+                              ? "bg-[#facc15] text-[#0f172a]"
+                              : "bg-white text-[#0f172a] dark:bg-slate-800 dark:text-slate-100"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`cp-modal-theory-q-${qIdx + 1}`}
+                            checked={checked}
+                            onChange={() => {
+                              void handleToggleTheoryQuestion(targetStudent.studentId, qIdx);
+                            }}
+                            className="w-3.5 h-3.5 accent-[#0f172a] cursor-pointer"
+                          />
+                          <span>Q{qIdx + 1}</span>
+                        </label>
+                      ))}
+                    </div>
+                  );
+                })()}
 
               {proc && (
                 <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 text-xs space-y-1">
@@ -8782,6 +9641,119 @@ export default function SessionCommentsPage() {
           </div>
         );
       })()}
+
+      {/* Phương án 1 — Checkpoint LMS Score Overwrite Confirmation Modal (v3.9.50) */}
+      {checkpointOverwriteModal && checkpointOverwriteModal.conflicts.length > 0 && (
+        <div
+          data-testid="cp-overwrite-confirm-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+          onClick={() => {
+            if (!isConfirmingCpOverwrite) {
+              setCheckpointOverwriteModal(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border-2 border-[#0f172a] dark:border-amber-400 shadow-[4px_4px_0_#0f172a] dark:shadow-[4px_4px_0_#020617] p-5 space-y-4 text-[#0f172a] dark:text-slate-100 max-h-[85vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b-2 border-[#0f172a] dark:border-slate-700 pb-3">
+              <h3 className="text-base font-black text-[#0f172a] dark:text-white">
+                ⚠️ Xác nhận ghi đè điểm Checkpoint lên LMS ({checkpointOverwriteModal.conflicts.length} học viên)
+              </h3>
+              <button
+                type="button"
+                disabled={isConfirmingCpOverwrite}
+                onClick={() => {
+                  setCheckpointOverwriteModal(null);
+                  setStatusMessage({
+                    type: "info",
+                    text: "Đã hủy ghi đè — giữ nguyên điểm hiện có trên LMS.",
+                  });
+                }}
+                className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50"
+              >
+                ✕
+              </button>
+            </div>
+
+            {checkpointOverwriteModal.driftedOnRetry && (
+              <div
+                data-testid="cp-overwrite-drift-alert"
+                className="p-2.5 rounded-xl border-2 border-[#0f172a] dark:border-rose-400 bg-rose-100 text-rose-950 dark:bg-rose-950/70 dark:text-rose-100 text-xs font-bold"
+              >
+                ⚠️ Điểm trên LMS vừa thay đổi trong lúc xác nhận — vui lòng đối chiếu lại bảng dưới đây trước khi bấm ghi đè.
+              </div>
+            )}
+
+            <div className="rounded-xl border-2 border-[#0f172a] dark:border-slate-600 overflow-hidden">
+              <table className="w-full text-left text-xs">
+                <thead className="mindx-thead font-black">
+                  <tr>
+                    <th className="px-3 py-2">Học viên</th>
+                    <th className="px-3 py-2">Điểm hiện có trên LMS (LT / TH)</th>
+                    <th className="px-3 py-2">Điểm mới trên Bot (LT / TH)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {checkpointOverwriteModal.conflicts.map((conflict) => (
+                    <tr
+                      key={conflict.studentId}
+                      data-testid={`cp-overwrite-row-${conflict.studentId}`}
+                      className="border-t border-slate-200 dark:border-slate-700"
+                    >
+                      <td className="px-3 py-2 font-black text-[#0f172a] dark:text-white">
+                        {conflict.fullName || conflict.studentId}
+                      </td>
+                      <td className="px-3 py-2 font-bold text-slate-700 dark:text-slate-300">
+                        LT: {formatCpScoreDisplayUi(conflict.liveTheoryScore)} / TH:{" "}
+                        {formatCpScoreDisplayUi(conflict.livePracticeScore)}
+                      </td>
+                      <td className="px-3 py-2 font-black text-amber-900 dark:text-amber-300">
+                        LT: {formatCpScoreDisplayUi(conflict.localTheoryScore)} / TH:{" "}
+                        {formatCpScoreDisplayUi(conflict.localPracticeScore)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="cp-overwrite-cancel-btn"
+                disabled={isConfirmingCpOverwrite}
+                onClick={() => {
+                  setCheckpointOverwriteModal(null);
+                  setStatusMessage({
+                    type: "info",
+                    text: "Đã hủy ghi đè — giữ nguyên điểm hiện có trên LMS.",
+                  });
+                }}
+                className="neo-btn-neutral px-3.5 py-2 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50"
+              >
+                Hủy (Giữ nguyên LMS)
+              </button>
+              <button
+                type="button"
+                data-testid="cp-overwrite-confirm-btn"
+                disabled={isConfirmingCpOverwrite}
+                onClick={() => {
+                  void handleConfirmOverwriteCheckpointScores();
+                }}
+                className="neo-btn-yellow px-4 py-2 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50"
+              >
+                {isConfirmingCpOverwrite
+                  ? "Đang ghi đè LMS..."
+                  : "Xác nhận ghi đè điểm lên LMS"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       </div>
     </div>
   );
