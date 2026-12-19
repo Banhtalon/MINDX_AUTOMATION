@@ -1,3 +1,4 @@
+import path from "path";
 import type { Page, Locator } from "playwright";
 import { BrowserManager } from "./browser-manager";
 import { authService } from "./auth";
@@ -498,6 +499,85 @@ function extractExpectedCompetencyEntries(
   return out;
 }
 
+function resolveDebugScreenshotPath(filename: string): string {
+  const safeName = String(filename || "debug_save_comment_error.png").replace(/[\\/]/g, "");
+  try {
+    if (
+      typeof process !== "undefined" &&
+      process &&
+      typeof process.env === "object" &&
+      process.env &&
+      typeof path !== "undefined" &&
+      path &&
+      typeof path.join === "function" &&
+      typeof path.resolve === "function"
+    ) {
+      const baseDir = process.env.MINDX_DATA_DIR
+        ? path.resolve(process.env.MINDX_DATA_DIR)
+        : typeof process.cwd === "function"
+          ? path.join(process.cwd(), "data")
+          : "data";
+      return path.join(baseDir, safeName);
+    }
+  } catch {
+    // VM-sandbox safe fallback
+  }
+  return `data/${safeName}`;
+}
+
+function isNonCompetencyZeroGradeSurveyRateArea(
+  rawId: string,
+  labelNorm: string,
+  rawGrade: unknown
+): boolean {
+  const isStrictZero =
+    (typeof rawGrade === "number" && Object.is(rawGrade, 0)) ||
+    (typeof rawGrade === "string" && rawGrade.trim() === "0");
+  if (!isStrictZero) return false;
+  const idLower = String(rawId || "").trim().toLowerCase();
+  if (!idLower) return false;
+
+  // NEVER exempt any known 9/7 [ĐNL] competency ID, alias, or key — even if a crafted label mentions survey words!
+  const allCompSpecs: readonly any[] = [
+    ...safeCompetencyAreaSpecs,
+    ...safeLegoCompetencyAreaSpecs,
+  ];
+  for (const spec of allCompSpecs) {
+    if (!spec) continue;
+    if (spec.key && String(spec.key).trim().toLowerCase() === idLower) return false;
+    if (spec.commentAreaId && String(spec.commentAreaId).trim().toLowerCase() === idLower) {
+      return false;
+    }
+    if (Array.isArray(spec.aliasCommentAreaIds)) {
+      for (const alias of spec.aliasCommentAreaIds) {
+        if (alias && String(alias).trim().toLowerCase() === idLower) return false;
+      }
+    }
+  }
+
+  // Exact MindX LMS parent service survey RATE area ID (verified live across Robotics & Coding)
+  if (idLower === "670777c055bde44038509a1b") return true;
+
+  // For any other non-empty non-competency ID, require the full parent-survey phrase AND zero [ĐNL]/competency markers
+  if (!labelNorm) return false;
+  if (/\[?(?:rob-)?dnl\d*\]?/i.test(labelNorm)) return false;
+  for (const spec of allCompSpecs) {
+    if (!spec) continue;
+    if (spec.labelVi && labelNorm.includes(normalizeAreaLabelAscii(spec.labelVi))) return false;
+    if (spec.roboticsLabelVi && labelNorm.includes(normalizeAreaLabelAscii(spec.roboticsLabelVi))) {
+      return false;
+    }
+    if (Array.isArray(spec.keywordsNorm)) {
+      for (const kw of spec.keywordsNorm) {
+        if (kw && labelNorm.includes(kw)) return false;
+      }
+    }
+  }
+  return /khao\s*sat.*(?:chat\s*luong\s*dich\s*vu|phu\s*huynh)|danh\s*cho\s*phu\s*huynh/i.test(
+    labelNorm
+  );
+}
+
 function validateCheckpointRateAreasList(
   areas: unknown[],
   ctx: SaveCommentMutationCheckContext,
@@ -529,7 +609,6 @@ function validateCheckpointRateAreasList(
     const rawGrade = Object.prototype.hasOwnProperty.call(area, "grade")
       ? area.grade
       : area.rate;
-    const grade = parseStrictCompetencyRateGrade(rawGrade);
     const rawId = String(
       area.commentAreaId ??
         area.criteriaId ??
@@ -549,6 +628,12 @@ function validateCheckpointRateAreasList(
           ""
       )
     );
+    // MindX LMS checkpointGradeTrees parent-service survey RATE (670777c055bde44038509a1b) has sole valid grade=0
+    // and is NOT one of the 9/7 [ĐNL] competency criteria (which still strictly require integer 1..5).
+    if (isNonCompetencyZeroGradeSurveyRateArea(rawId, labelNorm, rawGrade)) {
+      continue;
+    }
+    const grade = parseStrictCompetencyRateGrade(rawGrade);
     rateItems.push({ rawId, labelNorm, grade });
   }
 
@@ -707,6 +792,19 @@ function extractValidatedRateByAreaIdFromRequest(postData: string): Record<strin
         const rawGrade = Object.prototype.hasOwnProperty.call(area, "grade")
           ? area.grade
           : area.rate;
+        const labelNorm = normalizeAreaLabelAscii(
+          String(
+            area.commentArea?.name ??
+              area.commentArea?.title ??
+              area.name ??
+              area.title ??
+              area.label ??
+              ""
+          )
+        );
+        if (isNonCompetencyZeroGradeSurveyRateArea(rawId, labelNorm, rawGrade)) {
+          continue;
+        }
         const grade = parseStrictCompetencyRateGrade(rawGrade);
         if (!rawId || grade === null) return null;
         out[rawId] = grade;
@@ -2917,6 +3015,70 @@ async function inspectPlaywrightCheckpointModalControls(
     return inspected || empty;
   } catch {
     return empty;
+  }
+}
+
+async function applyCheckpointRequiredSingleOptionSurveyRadios(
+  dialogLoc: any
+): Promise<number> {
+  if (!dialogLoc || typeof dialogLoc.evaluate !== "function") return 0;
+  try {
+    const targetIndices: number[] = await dialogLoc.evaluate((root: HTMLElement) => {
+      const radios = Array.from(root.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      if (radios.length === 0) return [];
+      const indicesToClick: number[] = [];
+      for (let idx = 0; idx < radios.length; idx++) {
+        const el = radios[idx];
+        if (el.checked || el.disabled) continue;
+        // Live MindX LMS MUI K_/G_ renders <input type="radio"> WITHOUT name or value="0" (so el.value === "on"),
+        // nested 5-6 levels under div.container > (div.name "KHẢO SÁT..." + div.inputContainer > div > label > span > input).
+        // Walk upward up to 8 ancestors; stop immediately if an ancestor holds > 1 radio (proving it's a multi-option group!).
+        let anc: HTMLElement | null = el.parentElement;
+        let matched = false;
+        for (let depth = 0; depth < 8 && anc && anc !== root; depth++) {
+          const radiosInAnc = anc.querySelectorAll('input[type="radio"]').length;
+          if (radiosInAnc > 1) break;
+          const ctxText = String(anc.textContent || "")
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d")
+            .replace(/Đ/g, "D")
+            .toLowerCase()
+            .replace(/\s+/g, " ")
+            .trim();
+          const hasSurveyLabel =
+            /khao\s*sat.*(?:chat\s*luong\s*dich\s*vu|phu\s*huynh)|danh\s*cho\s*phu\s*huynh/i.test(
+              ctxText
+            );
+          const hasDnlMarker = /\[?(?:rob-)?dnl\d*\]?/i.test(ctxText);
+          if (hasSurveyLabel && !hasDnlMarker) {
+            matched = true;
+            break;
+          }
+          anc = anc.parentElement;
+        }
+        if (matched) {
+          indicesToClick.push(idx);
+        }
+      }
+      return indicesToClick;
+    });
+
+    if (!Array.isArray(targetIndices) || targetIndices.length === 0) return 0;
+    const allRadios = dialogLoc.locator('input[type="radio"]');
+    let clicked = 0;
+    for (const rIdx of targetIndices) {
+      const rLoc = allRadios.nth(rIdx);
+      const isCheckedNow = await rLoc.isChecked().catch(() => false);
+      if (!isCheckedNow) {
+        await rLoc.scrollIntoViewIfNeeded().catch(() => {});
+        await rLoc.click({ force: true });
+        clicked++;
+      }
+    }
+    return clicked;
+  } catch {
+    return 0;
   }
 }
 
@@ -6298,8 +6460,9 @@ export class CommentSaver {
           try {
             await editor.waitFor({ state: "visible", timeout: 8000 });
           } catch {
-            await page.screenshot({ path: "data/debug_editor_not_found.png" }).catch(() => {});
-            throw new Error(`Không tìm thấy ô soạn thảo nhận xét cho học viên '${studentName}'. (Ảnh: data/debug_editor_not_found.png)`);
+            const editorShotPath = resolveDebugScreenshotPath("debug_editor_not_found.png");
+            await page.screenshot({ path: editorShotPath }).catch(() => {});
+            throw new Error(`Không tìm thấy ô soạn thảo nhận xét cho học viên '${studentName}'. (Ảnh: ${editorShotPath})`);
           }
 
           // [v3.9.39 Audit Item 08] Check live Checkpoint LT/TH scores (payload + DOM inputs)
@@ -6346,6 +6509,13 @@ export class CommentSaver {
           if (isCheckpointModal && desiredCompetencyScores) {
             await applyCheckpointCompetencyRadios(dialog, desiredCompetencyScores, classCode);
             await page.waitForTimeout(150);
+          }
+
+          if (isCheckpointModal) {
+            const surveyClicked = await applyCheckpointRequiredSingleOptionSurveyRadios(dialog);
+            if (surveyClicked > 0) {
+              await page.waitForTimeout(120);
+            }
           }
 
           // Fill comment into editor safely via DOM TextNodes + <strong> elements for **bold** (immune to HTML/XSS injection)
@@ -7015,7 +7185,9 @@ export class CommentSaver {
           if (saveMutationDispatched) {
             await page.waitForTimeout(350).catch(() => {});
           }
-          await page.screenshot({ path: "data/debug_save_comment_error.png" }).catch(() => {});
+          await page
+            .screenshot({ path: resolveDebugScreenshotPath("debug_save_comment_error.png") })
+            .catch(() => {});
           // Only press Escape if a comment modal dialog is actually open (pressing Escape when no modal is open closes the MUI Class Drawer!)
           if (typeof LmsHelpers?.ensureCleanDialogAndToast === "function") {
             await LmsHelpers.ensureCleanDialogAndToast(page, interceptor).catch(() => {});

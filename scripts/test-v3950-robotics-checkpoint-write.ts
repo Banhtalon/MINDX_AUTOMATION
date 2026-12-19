@@ -145,6 +145,8 @@ interface MockGqlState {
   updateCalls: Array<any>;
   rejectNewWriteContextFields: boolean;
   tamperNextCheckpointReadback: null | ((cpArea: any) => void);
+  tamperNextByAreasReadback?: null | ((areas: any[]) => void);
+  enforceCheckpointGradeTreeRequired?: boolean;
 }
 
 function startMockLmsServer(state: MockGqlState): Promise<{ url: string; close: () => Promise<void> }> {
@@ -188,6 +190,50 @@ function startMockLmsServer(state: MockGqlState): Promise<{ url: string; close: 
           const payload = vars.payload || {};
           state.updateCalls.push(JSON.parse(JSON.stringify(payload)));
           const doc = state.classesById[String(payload.classId || "")];
+          if (state.enforceCheckpointGradeTreeRequired && doc?.courseProcess?.checkpointGradeTrees && payload.studentComment) {
+            const trees = doc.courseProcess.checkpointGradeTrees || [];
+            const slotNum = Number(payload.sessionNumber);
+            const tree = trees.find((t: any) => Number(t?.slot) === slotNum);
+            const sentAreas = Array.isArray(payload.studentComment.byAreas) ? payload.studentComment.byAreas : [];
+            const otherList =
+              (doc.courseProcess.checkpointSessions || []).find((cs: any) => Number(cs?.session) === slotNum)
+                ?.otherComments || [];
+            if (tree && Array.isArray(tree.categories)) {
+              const missingNames: string[] = [];
+              for (const cat of tree.categories) {
+                for (const item of cat?.items || []) {
+                  if (!item?.required || item?.scorePart) continue;
+                  const aidLower = String(item.commentAreaId || "").toLowerCase();
+                  const found = sentAreas.find(
+                    (a: any) =>
+                      String(a?.commentAreaId || "").toLowerCase() === aidLower &&
+                      a?.grade !== undefined &&
+                      a?.grade !== null &&
+                      Number.isFinite(Number(a.grade))
+                  );
+                  if (!found) {
+                    const meta = otherList.find((o: any) => String(o?.id || "").toLowerCase() === aidLower);
+                    missingNames.push(meta?.name || String(item.commentAreaId || ""));
+                  }
+                }
+              }
+              if (missingNames.length > 0) {
+                res.statusCode = 200;
+                res.end(
+                  JSON.stringify({
+                    data: null,
+                    errors: [
+                      {
+                        message: `Required checkpoint items have no score: ${missingNames.join(", ")}`,
+                        extensions: { code: "CHECKPOINT_REQUIRED_ITEMS_MISSING" },
+                      },
+                    ],
+                  })
+                );
+                return;
+              }
+            }
+          }
           if (doc && payload.studentComment) {
             const slot = (doc.slots || []).find((s: any) => String(s._id) === String(payload.slotId));
             const att = slot?.studentAttendance?.find(
@@ -204,6 +250,10 @@ function startMockLmsServer(state: MockGqlState): Promise<{ url: string; close: 
                   state.tamperNextCheckpointReadback(cpArea);
                 }
                 state.tamperNextCheckpointReadback = null;
+              }
+              if (state.tamperNextByAreasReadback) {
+                state.tamperNextByAreasReadback(nextAreas);
+                state.tamperNextByAreasReadback = null;
               }
               att.commentByAreas = nextAreas;
             }
@@ -1612,7 +1662,22 @@ async function run() {
                   )
                   .join("")}
               </div>
-              <div><p>Đánh giá chung *</p><div class="ql-editor" contenteditable="true"></div></div>
+              <div>
+                <h4>Other Comments</h4>
+                <div><p>Đánh giá chung *</p><div class="ql-editor" contenteditable="true"></div></div>
+                <div class="MuiArea-container" style="display:flex">
+                  <div class="MuiArea-name">KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH</div>
+                  <div class="MuiArea-inputContainer">
+                    <div style="display:flex">
+                      <label class="MuiFormControlLabel-root">
+                        <span>0</span>
+                        <span class="MuiRadio-root"><span><input id="survey-radio-0" type="radio" /></span></span>
+                      </label>
+                    </div>
+                    <textarea></textarea>
+                  </div>
+                </div>
+              </div>
               <button id="save-btn" type="button">Save</button>
               <button id="close-btn" type="button" aria-label="close">X</button>
             </div>
@@ -1627,6 +1692,11 @@ async function run() {
                 dialog.style.display = "none";
               });
               document.getElementById("save-btn").addEventListener("click", async () => {
+                const surveyRadio = document.getElementById("survey-radio-0");
+                if (!surveyRadio || !surveyRadio.checked) {
+                  // Mimics live MindX LMS checkpointGradeTrees client validation blocking Save until survey radio 0 is ticked!
+                  return;
+                }
                 const practiceVal = Number(document.getElementById("practice-input").value);
                 const cbs = Array.from(document.querySelectorAll('#theory-qs input[type="checkbox"]'));
                 const ltVal = cbs.filter(c => c.checked).length * 0.5;
@@ -1658,6 +1728,7 @@ async function run() {
                         }
                       },
                       ...rateAreas,
+                      { commentAreaId: "670777c055bde44038509a1b", type: "RATE", grade: 0, content: "Survey sample" },
                       { commentAreaId: "67b54307f79c7bc326e017ff", type: "CONTENT", grade: 0, content: html }
                     ]
                   }
@@ -2188,7 +2259,600 @@ async function run() {
       assert.equal(robEditRes.checkpointScoreConflicts?.[0]?.localPracticeScore, 4.8);
     });
 
-    console.log(`\n✅ PASS ${passed}/11 v3.9.50 Robotics Checkpoint Write Core tests!`);
+    // [T12] Live v3.9.51 MindX LMS checkpointGradeTrees required parent-survey RATE (670777c055bde44038509a1b)
+    await check("[T12] Required checkpointGradeTrees parent-survey RATE (670777c055bde44038509a1b) in API, RaW, fail-closed & Playwright", async () => {
+      const SURVEY_ID = "670777c055bde44038509a1b";
+      const SURVEY_SAMPLE =
+        "Chúng tôi rất cảm ơn Quý phụ huynh đã tin tưởng và lựa chọn đăng ký học cho con tại Học viện công nghệ MindX. Để nâng cao chất lượng đào tạo và dịch vụ, xin Quý phụ huynh dành chút thời gian để hoàn thành khảo sát dưới đây.\nhttps://forms.office.com/r/aD9aPGAw2A";
+
+      const buildLiveTreeCourseProcess = (opts?: {
+        sessionNum?: number;
+        surveyRates?: Array<{ value: number; commentSamples?: string[] }>;
+      }) => {
+        const sNum = opts?.sessionNum ?? 8;
+        const base = buildLiveRoboticsCourseProcess();
+        const sess = {
+          ...base.checkpointSessions[1],
+          session: sNum,
+          otherComments: [
+            {
+              id: "67b54307f79c7bc326e017ff",
+              name: "Đánh giá chung",
+              type: "CONTENT",
+              isRequired: true,
+              rates: [],
+            },
+            {
+              id: SURVEY_ID,
+              name: "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              type: "RATE",
+              isRequired: false,
+              rates: opts?.surveyRates ?? [{ value: 0, commentSamples: [SURVEY_SAMPLE] }],
+            },
+          ],
+        };
+        return {
+          ...base,
+          checkpointSessions: [sess],
+          checkpointGradeTrees: [
+            {
+              slot: sNum,
+              categories: [
+                {
+                  id: "cat_pq",
+                  name: "Practice And Quiz Scores",
+                  parentCategoryId: null,
+                  weight: 0.4,
+                  componentType: "PRACTICE_AND_QUIZ",
+                  items: [
+                    { commentAreaId: "668e2f99e71f90e7630d4593", weight: 1, required: true, scorePart: "QUIZ" },
+                    { commentAreaId: "668e2f99e71f90e7630d4593", weight: 1, required: true, scorePart: "PRACTICE" },
+                  ],
+                },
+                {
+                  id: "cat_other",
+                  name: "Other Comment Areas",
+                  parentCategoryId: null,
+                  weight: 0,
+                  componentType: null,
+                  items: [
+                    { commentAreaId: "67b54307f79c7bc326e017ff", weight: 0, required: false, scorePart: null },
+                    { commentAreaId: SURVEY_ID, weight: 1, required: true, scorePart: null },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      };
+
+      mockState.enforceCheckpointGradeTreeRequired = true;
+      try {
+        // 12a) Robotics Session 8 empty slot (exact VT-ROB-ARMI13 live failure shape) -> MUST include 670777c055bde44038509a1b grade:0 + sample, pass LMS check, keep totalScore excluding survey 0!
+        const clsRob = "VT-ROB-ARMI51";
+        const lmsRobId = "668e00000000000000000511";
+        const stuRob = "570000000000000000000701";
+        const { sessionId: robSess } = seedStudentAndApprovedFeedback({
+          classId: clsRob,
+          sessionNumber: 8,
+          studentId: stuRob,
+          lmsStudentId: stuRob,
+          fullName: "STUDENT_41",
+          cpData: {
+            cpStage: 2,
+            isRobotics: true,
+            theoryScore: 4.5,
+            practiceScore: 4.0,
+            slotTheoryScore: null,
+            slotPracticeScore: null,
+            userEditedTheory: true,
+            userEditedPractice: true,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsRobId] = {
+          id: lmsRobId,
+          name: clsRob,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_rob_2024",
+          courseProcess: buildLiveTreeCourseProcess({ sessionNum: 8 }),
+          students: [{ activeInClass: true, student: { id: stuRob, fullName: "STUDENT_41" } }],
+          slots: [
+            {
+              _id: "slot_armi51_8",
+              index: 7,
+              studentAttendance: [
+                {
+                  _id: "att_armi51_8_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuRob, fullName: "STUDENT_41" },
+                  commentByAreas: [],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.updateCalls = [];
+        const resRob = await uploadSessionCommentsViaApi({
+          classId: clsRob,
+          classCode: clsRob,
+          sessionId: robSess,
+          studentId: stuRob,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsRobId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resRob.verifiedCount, 1, `12a failed: ${JSON.stringify(resRob)}`);
+        assert.equal(mockState.updateCalls.length, 1);
+        const sentPayload = mockState.updateCalls[0];
+        const sentSurvey = (sentPayload.studentComment.byAreas || []).find(
+          (a: any) => a.commentAreaId === SURVEY_ID
+        );
+        assert.ok(sentSurvey, "12a: UpdateSlotComment MUST include required parent-survey RATE area 670777c055bde44038509a1b");
+        assert.equal(sentSurvey.type, "RATE");
+        assert.equal(sentSurvey.grade, 0);
+        assert.equal(sentSurvey.content, SURVEY_SAMPLE);
+        assert.equal(sentSurvey.courseProcessCheckpointEvaluationId, undefined, "otherComments MUST NOT carry checkpoint evaluationId");
+        // Verify totalScore STILL excludes survey grade=0: ((4.0*0.5+4.5*0.5)*0.4 + (37/9)*0.6) = 1.7 + 2.4667 = 4.17 -> B
+        assert.equal(sentPayload.totalScore, 4.17);
+        assert.equal(sentPayload.rank, "B");
+        assert.equal(sessionFeedbackRepo.findOne(clsRob, robSess, stuRob)?.status, "VERIFIED");
+
+        // Post-write sync with survey RATE grade:0 returned by LMS MUST NOT demote VERIFIED -> DRAFT!
+        ClassSyncer.syncLmsSlotCompletionToSqlite({
+          db: getDb(),
+          classId: clsRob,
+          students: studentRepo.findByClass(clsRob, true),
+          slots: mockState.classesById[lmsRobId].slots,
+          preferLmsVerified: true,
+        });
+        assert.equal(sessionFeedbackRepo.findOne(clsRob, robSess, stuRob)?.status, "VERIFIED");
+
+        // 12b) Existing survey RATE area on LMS -> MUST be preserved 100% untouched (not overwritten or duplicated)
+        const clsKeep = "VT-ROB-ARMI52";
+        const lmsKeepId = "668e00000000000000000512";
+        const stuKeep = "570000000000000000000702";
+        const { sessionId: keepSess } = seedStudentAndApprovedFeedback({
+          classId: clsKeep,
+          sessionNumber: 8,
+          studentId: stuKeep,
+          lmsStudentId: stuKeep,
+          fullName: "STUDENT_42",
+          cpData: {
+            cpStage: 2,
+            isRobotics: true,
+            theoryScore: 4.5,
+            practiceScore: 4.0,
+            slotTheoryScore: null,
+            slotPracticeScore: null,
+            userEditedTheory: true,
+            userEditedPractice: true,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsKeepId] = {
+          id: lmsKeepId,
+          name: clsKeep,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_rob_2024",
+          courseProcess: buildLiveTreeCourseProcess({ sessionNum: 8 }),
+          students: [{ activeInClass: true, student: { id: stuKeep, fullName: "STUDENT_42" } }],
+          slots: [
+            {
+              _id: "slot_armi52_8",
+              index: 7,
+              studentAttendance: [
+                {
+                  _id: "att_armi52_8_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuKeep, fullName: "STUDENT_42" },
+                  commentByAreas: [
+                    { commentAreaId: SURVEY_ID, type: "RATE", grade: 0, content: "CUSTOM_EXISTING_SURVEY_TEXT" },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.updateCalls = [];
+        const resKeep = await uploadSessionCommentsViaApi({
+          classId: clsKeep,
+          classCode: clsKeep,
+          sessionId: keepSess,
+          studentId: stuKeep,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsKeepId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resKeep.verifiedCount, 1);
+        const keepSurveys = (mockState.updateCalls[0].studentComment.byAreas || []).filter(
+          (a: any) => a.commentAreaId === SURVEY_ID
+        );
+        assert.equal(keepSurveys.length, 1);
+        assert.equal(keepSurveys[0].content, "CUSTOM_EXISTING_SURVEY_TEXT");
+
+        // 12c) Ambiguous multi-rate required otherComments item (rates.length > 1) -> MUST fail-closed (0 writes, never guess!)
+        const clsAmb = "VT-ROB-ARMI53";
+        const lmsAmbId = "668e00000000000000000513";
+        const stuAmb = "570000000000000000000703";
+        const { sessionId: ambSess } = seedStudentAndApprovedFeedback({
+          classId: clsAmb,
+          sessionNumber: 8,
+          studentId: stuAmb,
+          lmsStudentId: stuAmb,
+          fullName: "STUDENT_43",
+          cpData: {
+            cpStage: 2,
+            isRobotics: true,
+            theoryScore: 4.5,
+            practiceScore: 4.0,
+            slotTheoryScore: null,
+            slotPracticeScore: null,
+            userEditedTheory: true,
+            userEditedPractice: true,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsAmbId] = {
+          id: lmsAmbId,
+          name: clsAmb,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_rob_2024",
+          courseProcess: buildLiveTreeCourseProcess({
+            sessionNum: 8,
+            surveyRates: [
+              { value: 1, commentSamples: ["Opt 1"] },
+              { value: 2, commentSamples: ["Opt 2"] },
+            ],
+          }),
+          students: [{ activeInClass: true, student: { id: stuAmb, fullName: "STUDENT_43" } }],
+          slots: [
+            {
+              _id: "slot_armi53_8",
+              index: 7,
+              studentAttendance: [
+                {
+                  _id: "att_armi53_8_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuAmb, fullName: "STUDENT_43" },
+                  commentByAreas: [],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.updateCalls = [];
+        const resAmb = await uploadSessionCommentsViaApi({
+          classId: clsAmb,
+          classCode: clsAmb,
+          sessionId: ambSess,
+          studentId: stuAmb,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsAmbId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resAmb.verifiedCount, 0);
+        assert.equal(mockState.updateCalls.length, 0, "Ambiguous multi-option required otherComments RATE MUST NOT mutate LMS");
+
+        // 12d) Read-after-Write tamper on newly appended survey RATE (LMS drops it on readback) -> MUST NOT mark VERIFIED!
+        const clsTamper = "VT-ROB-ARMI54";
+        const lmsTamperId = "668e00000000000000000514";
+        const stuTamper = "570000000000000000000704";
+        const { sessionId: tamperSess } = seedStudentAndApprovedFeedback({
+          classId: clsTamper,
+          sessionNumber: 8,
+          studentId: stuTamper,
+          lmsStudentId: stuTamper,
+          fullName: "STUDENT_44",
+          cpData: {
+            cpStage: 2,
+            isRobotics: true,
+            theoryScore: 4.5,
+            practiceScore: 4.0,
+            slotTheoryScore: null,
+            slotPracticeScore: null,
+            userEditedTheory: true,
+            userEditedPractice: true,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsTamperId] = {
+          id: lmsTamperId,
+          name: clsTamper,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_rob_2024",
+          courseProcess: buildLiveTreeCourseProcess({ sessionNum: 8 }),
+          students: [{ activeInClass: true, student: { id: stuTamper, fullName: "STUDENT_44" } }],
+          slots: [
+            {
+              _id: "slot_armi54_8",
+              index: 7,
+              studentAttendance: [
+                {
+                  _id: "att_armi54_8_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuTamper, fullName: "STUDENT_44" },
+                  commentByAreas: [],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.tamperNextByAreasReadback = (areas) => {
+          const idx = areas.findIndex((a: any) => a?.commentAreaId === SURVEY_ID);
+          if (idx >= 0) areas.splice(idx, 1);
+        };
+        const resTamper = await uploadSessionCommentsViaApi({
+          classId: clsTamper,
+          classCode: clsTamper,
+          sessionId: tamperSess,
+          studentId: stuTamper,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsTamperId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resTamper.verifiedCount, 0);
+        assert.notEqual(sessionFeedbackRepo.findOne(clsTamper, tamperSess, stuTamper)?.status, "VERIFIED");
+
+        // 12e) Coding Checkpoint Session 5 with existing Denise CHECKPOINT but missing survey RATE -> auto-adds 670777c055bde44038509a1b & preserves Denise LT/TH!
+        const clsCod = "VT-C4K-PTI51";
+        const lmsCodId = "668e00000000000000000515";
+        const stuCod = "570000000000000000000705";
+        const { sessionId: codSess } = seedStudentAndApprovedFeedback({
+          classId: clsCod,
+          sessionNumber: 5,
+          studentId: stuCod,
+          lmsStudentId: stuCod,
+          fullName: "STUDENT_45",
+          cpData: {
+            cpStage: 1,
+            isRobotics: false,
+            theoryScore: 4.5,
+            practiceScore: 4.75,
+            slotTheoryScore: 4.5,
+            slotPracticeScore: 4.75,
+            userEditedTheory: false,
+            userEditedPractice: false,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsCodId] = {
+          id: lmsCodId,
+          name: clsCod,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_cod_2024",
+          courseProcess: buildLiveTreeCourseProcess({ sessionNum: 5 }),
+          students: [{ activeInClass: true, student: { id: stuCod, fullName: "STUDENT_45" } }],
+          slots: [
+            {
+              _id: "slot_pti51_5",
+              index: 4,
+              studentAttendance: [
+                {
+                  _id: "att_pti51_5_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuCod, fullName: "STUDENT_45" },
+                  commentByAreas: [
+                    {
+                      commentAreaId: "668e2f99e71f90e7630d4593",
+                      type: "CHECKPOINT",
+                      grade: 0,
+                      content: "Điểm thực hành: 4.75\n    <p>Điểm trắc nghiệm: 4.5</p>",
+                      checkpoint: { checkpointScore: 4.5, practiceScore: 4.75 },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.updateCalls = [];
+        const resCod = await uploadSessionCommentsViaApi({
+          classId: clsCod,
+          classCode: clsCod,
+          sessionId: codSess,
+          studentId: stuCod,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsCodId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resCod.verifiedCount, 1, `12e Coding failed: ${JSON.stringify(resCod)}`);
+        assert.ok(
+          (mockState.updateCalls[0].studentComment.byAreas || []).some(
+            (a: any) => a.commentAreaId === SURVEY_ID && a.grade === 0
+          )
+        );
+
+        // 12f) [Reviewer P3 #1] Existing uppercase survey ID with grade:null -> repaired to 0 & passes case-insensitive RaW!
+        const clsUpper = "VT-ROB-ARMI55";
+        const lmsUpperId = "668e00000000000000000516";
+        const stuUpper = "570000000000000000000706";
+        const { sessionId: upperSess } = seedStudentAndApprovedFeedback({
+          classId: clsUpper,
+          sessionNumber: 8,
+          studentId: stuUpper,
+          lmsStudentId: stuUpper,
+          fullName: "STUDENT_46",
+          cpData: {
+            cpStage: 2,
+            isRobotics: true,
+            theoryScore: 4.5,
+            practiceScore: 4.0,
+            slotTheoryScore: null,
+            slotPracticeScore: null,
+            userEditedTheory: true,
+            userEditedPractice: true,
+            competencyScores: ROB_COMP_9,
+            competencyAverage: 4.11,
+          },
+        });
+        mockState.classesById[lmsUpperId] = {
+          id: lmsUpperId,
+          name: clsUpper,
+          status: "RUNNING",
+          centre: { id: "ctr_1" },
+          courseProcessId: "cp_rob_2024",
+          courseProcess: buildLiveTreeCourseProcess({ sessionNum: 8 }),
+          students: [{ activeInClass: true, student: { id: stuUpper, fullName: "STUDENT_46" } }],
+          slots: [
+            {
+              _id: "slot_armi55_8",
+              index: 7,
+              studentAttendance: [
+                {
+                  _id: "att_armi55_8_1",
+                  status: "ATTENDED",
+                  comment: "",
+                  student: { id: stuUpper, fullName: "STUDENT_46" },
+                  commentByAreas: [
+                    { commentAreaId: SURVEY_ID.toUpperCase(), type: "RATE", grade: null, content: "" },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        mockState.updateCalls = [];
+        const resUpper = await uploadSessionCommentsViaApi({
+          classId: clsUpper,
+          classCode: clsUpper,
+          sessionId: upperSess,
+          studentId: stuUpper,
+          preferApiWrite: true,
+          lmsClassIdOverride: lmsUpperId,
+          graphqlEndpoint: mockServer.url,
+          authTokenOverride: "mock-token",
+        });
+        assert.equal(resUpper.verifiedCount, 1, `12f uppercase survey repair failed: ${JSON.stringify(resUpper)}`);
+
+        // 12g) [Reviewer P2] Adversarial crafted-label / zero-variant probes on matchesSaveCommentMutationPayload
+        const { matchesSaveCommentMutationPayload } = await import("../src/lib/playwright/save-comments");
+        const baseAdvCtx = {
+          classId: "VT-ROB-ARMI55",
+          classCode: "VT-ROB-ARMI55",
+          sessionId: "VT-ROB-ARMI55_SESS_08",
+          slotNumber: 8,
+          studentId: "570000000000000000000706",
+          commentText: "Nhận xét kiểm tra",
+          isCheckpointModal: true,
+          resolvedLmsClassId: lmsUpperId,
+          resolvedLmsSlotId: "slot_armi55_8",
+          resolvedLmsStudentId: stuUpper,
+          resolvedLmsAttendanceId: "att_armi55_8_1",
+          expectedCompetencyScores: ROB_COMP_9,
+        };
+        const valid9Rates = [
+          { commentAreaId: "665e7d33181e0e47f6c63768", type: "RATE", grade: 4 },
+          { commentAreaId: "668d69d8e71f90e7630ce16c", type: "RATE", grade: 4 },
+          { commentAreaId: "668e2e7de71f90e7630d4316", type: "RATE", grade: 5 },
+          { commentAreaId: "668e5146e71f90e7630da552", type: "RATE", grade: 4 },
+          { commentAreaId: "668e5005e71f90e7630da316", type: "RATE", grade: 4 },
+          { commentAreaId: "668e50ade71f90e7630da4b2", type: "RATE", grade: 4 },
+          { commentAreaId: "668e49ebe71f90e7630d9433", type: "RATE", grade: 4 },
+          { commentAreaId: "668e2f5be71f90e7630d44c1", type: "RATE", grade: 4 },
+          { commentAreaId: "668e2eaee71f90e7630d434f", type: "RATE", grade: 4 },
+        ];
+        const buildAdvMutation = (extraRate: any) =>
+          JSON.stringify({
+            operationName: "UpdateSlotComment",
+            variables: {
+              payload: {
+                classId: lmsUpperId,
+                slotId: "slot_armi55_8",
+                sessionNumber: 8,
+                studentComment: {
+                  studentAttendanceId: "att_armi55_8_1",
+                  studentId: stuUpper,
+                  content: "<p>Nhận xét kiểm tra</p>",
+                  byAreas: [
+                    ...valid9Rates,
+                    ...(extraRate ? [extraRate] : []),
+                    { commentAreaId: "67b54307f79c7bc326e017ff", type: "CONTENT", grade: 0, content: "<p>Nhận xét kiểm tra</p>" },
+                  ],
+                },
+              },
+            },
+          });
+        // Legitimate survey ID grade:0 -> ACCEPTED
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: SURVEY_ID, type: "RATE", grade: 0 }),
+            baseAdvCtx
+          ),
+          true
+        );
+        // Known [ĐNL] competency ID with crafted label "Phụ huynh" + grade:0 -> REJECTED!
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: "665e7d33181e0e47f6c63768", type: "RATE", name: "Phụ huynh", grade: 0 }),
+            baseAdvCtx
+          ),
+          false
+        );
+        // Unknown ID with single-word "Phụ huynh" or "[ĐNL] Khảo sát" + grade:0 -> REJECTED!
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: "670777c055bde44038509fff", type: "RATE", name: "Phụ huynh", grade: 0 }),
+            baseAdvCtx
+          ),
+          false
+        );
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: "670777c055bde44038509fff", type: "RATE", name: "[ĐNL] Khảo sát năng lực", grade: 0 }),
+            baseAdvCtx
+          ),
+          false
+        );
+        // Empty commentAreaId or non-canonical zero ("0x0", "-0") -> REJECTED!
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: "", type: "RATE", name: "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH", grade: 0 }),
+            baseAdvCtx
+          ),
+          false
+        );
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: SURVEY_ID, type: "RATE", grade: "0x0" }),
+            baseAdvCtx
+          ),
+          false
+        );
+        assert.equal(
+          matchesSaveCommentMutationPayload(
+            buildAdvMutation({ commentAreaId: SURVEY_ID, type: "RATE", grade: "-0" }),
+            baseAdvCtx
+          ),
+          false
+        );
+      } finally {
+        mockState.enforceCheckpointGradeTreeRequired = false;
+        mockState.tamperNextByAreasReadback = null;
+      }
+    });
+
+    console.log(`\n✅ PASS ${passed}/12 v3.9.50 Robotics Checkpoint Write Core tests!`);
   } finally {
     await mockServer.close().catch(() => {});
     try {

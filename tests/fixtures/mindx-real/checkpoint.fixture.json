@@ -1362,8 +1362,19 @@
               }
             ],
             "otherComments": [
-              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT" },
-              { "id": "670777c055bde44038509a1b", "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH", "type": "RATE" }
+              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT", "isRequired": true, "rates": [] },
+              {
+                "id": "670777c055bde44038509a1b",
+                "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+                "type": "RATE",
+                "isRequired": false,
+                "rates": [
+                  {
+                    "value": 0,
+                    "commentSamples": ["[ANONYMIZED_PARENT_SERVICE_SURVEY_SAMPLE]"]
+                  }
+                ]
+              }
             ]
           },
           {
@@ -1422,8 +1433,75 @@
               }
             ],
             "otherComments": [
-              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT" },
-              { "id": "670777c055bde44038509a1b", "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH", "type": "RATE" }
+              { "id": "67b54307f79c7bc326e017ff", "name": "Đánh giá chung", "type": "CONTENT", "isRequired": true, "rates": [] },
+              {
+                "id": "670777c055bde44038509a1b",
+                "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+                "type": "RATE",
+                "isRequired": false,
+                "rates": [
+                  {
+                    "value": 0,
+                    "commentSamples": ["[ANONYMIZED_PARENT_SERVICE_SURVEY_SAMPLE]"]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "checkpointGradeTrees": [
+          {
+            "slot": 4,
+            "categories": [
+              {
+                "id": "cg0000000000000000000001",
+                "name": "Practice And Quiz Scores",
+                "parentCategoryId": null,
+                "weight": 0.4,
+                "componentType": "PRACTICE_AND_QUIZ",
+                "items": [
+                  { "commentAreaId": "668e2f99e71f90e7630d4593", "weight": 1, "required": true, "scorePart": "QUIZ" },
+                  { "commentAreaId": "668e2f99e71f90e7630d4593", "weight": 1, "required": true, "scorePart": "PRACTICE" }
+                ]
+              },
+              {
+                "id": "cg0000000000000000000002",
+                "name": "Other Comment Areas",
+                "parentCategoryId": null,
+                "weight": 0,
+                "componentType": null,
+                "items": [
+                  { "commentAreaId": "67b54307f79c7bc326e017ff", "weight": 0, "required": false, "scorePart": null },
+                  { "commentAreaId": "670777c055bde44038509a1b", "weight": 1, "required": true, "scorePart": null }
+                ]
+              }
+            ]
+          },
+          {
+            "slot": 8,
+            "categories": [
+              {
+                "id": "cg0000000000000000000003",
+                "name": "Practice And Quiz Scores",
+                "parentCategoryId": null,
+                "weight": 0.4,
+                "componentType": "PRACTICE_AND_QUIZ",
+                "items": [
+                  { "commentAreaId": "668e2f99e71f90e7630d4593", "weight": 1, "required": true, "scorePart": "QUIZ" },
+                  { "commentAreaId": "668e2f99e71f90e7630d4593", "weight": 1, "required": true, "scorePart": "PRACTICE" }
+                ]
+              },
+              {
+                "id": "cg0000000000000000000004",
+                "name": "Other Comment Areas",
+                "parentCategoryId": null,
+                "weight": 0,
+                "componentType": null,
+                "items": [
+                  { "commentAreaId": "67b54307f79c7bc326e017ff", "weight": 0, "required": false, "scorePart": null },
+                  { "commentAreaId": "670777c055bde44038509a1b", "weight": 1, "required": true, "scorePart": null }
+                ]
+              }
             ]
           }
         ]

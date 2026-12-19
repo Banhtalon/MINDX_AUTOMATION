@@ -955,6 +955,27 @@ export const LMS_GET_CLASS_WRITE_CONTEXT_QUERY = `
             id
             name
             type
+            isRequired
+            rates {
+              value
+              commentSamples
+            }
+          }
+        }
+        checkpointGradeTrees {
+          slot
+          categories {
+            id
+            name
+            parentCategoryId
+            weight
+            componentType
+            items {
+              commentAreaId
+              weight
+              required
+              scorePart
+            }
           }
         }
       }

@@ -7432,6 +7432,99 @@ function resolveCheckpointRateAreaMeta(params: {
   return undefined;
 }
 
+interface RequiredCheckpointOtherRateSpec {
+  id: string;
+  name: string;
+  rates: Array<{ value: number; sampleContent: string }>;
+  singleRate: { value: number; sampleContent: string } | null;
+}
+
+function resolveRequiredCheckpointOtherRateAreas(params: {
+  courseProcess: any;
+  sessionNumber: number;
+  activeKeySet: Set<keyof CompetencyScores>;
+}): RequiredCheckpointOtherRateSpec[] {
+  const { courseProcess, sessionNumber, activeKeySet } = params;
+  if (!courseProcess || typeof courseProcess !== "object") return [];
+
+  const requiredTreeAreaIds = new Set<string>();
+  if (Array.isArray(courseProcess.checkpointGradeTrees)) {
+    const matchedTrees = courseProcess.checkpointGradeTrees.filter(
+      (t: any) => Number(t?.slot) === sessionNumber
+    );
+    for (const tree of matchedTrees) {
+      for (const cat of Array.isArray(tree?.categories) ? tree.categories : []) {
+        for (const item of Array.isArray(cat?.items) ? cat.items : []) {
+          if (item?.required === true && !item?.scorePart) {
+            const aid = String(item?.commentAreaId || "").trim().toLowerCase();
+            if (aid) requiredTreeAreaIds.add(aid);
+          }
+        }
+      }
+    }
+  }
+
+  const cpSessions: any[] = Array.isArray(courseProcess.checkpointSessions)
+    ? courseProcess.checkpointSessions
+    : [];
+  const exactSession =
+    cpSessions.find((cs: any) => Number(cs?.session) === sessionNumber) || cpSessions[0];
+  const otherComments: any[] = Array.isArray(exactSession?.otherComments)
+    ? exactSession.otherComments
+    : [];
+
+  const seenIds = new Set<string>();
+  const out: RequiredCheckpointOtherRateSpec[] = [];
+  for (const oc of otherComments) {
+    if (!oc || typeof oc !== "object") continue;
+    const id = String(oc.id || oc._id || "").trim();
+    const idLower = id.toLowerCase();
+    if (!id || seenIds.has(idLower)) continue;
+    const typeUpper = String(oc.type || "").trim().toUpperCase();
+    if (typeUpper !== "RATE") continue;
+    const name = String(oc.name || oc.title || "").trim();
+    const matchedCompKey = matchCompetencyKeyForArea(id, name);
+    if (matchedCompKey && activeKeySet.has(matchedCompKey)) continue;
+
+    const isRequired = requiredTreeAreaIds.has(idLower) || oc.isRequired === true;
+    if (!isRequired) continue;
+
+    seenIds.add(idLower);
+    const rateByVal = new Map<number, { value: number; sampleContent: string }>();
+    if (Array.isArray(oc.rates)) {
+      for (const r of oc.rates) {
+        if (!r || typeof r !== "object") continue;
+        const rawVal = r.value;
+        if (
+          rawVal === null ||
+          rawVal === undefined ||
+          typeof rawVal === "boolean" ||
+          String(rawVal).trim() === ""
+        ) {
+          continue;
+        }
+        const numVal = Number(rawVal);
+        if (!Number.isFinite(numVal)) continue;
+        if (!rateByVal.has(numVal)) {
+          const sample =
+            Array.isArray(r.commentSamples) && typeof r.commentSamples[0] === "string"
+              ? r.commentSamples[0]
+              : "";
+          rateByVal.set(numVal, { value: numVal, sampleContent: sample });
+        }
+      }
+    }
+    const rates = Array.from(rateByVal.values());
+    out.push({
+      id,
+      name,
+      rates,
+      singleRate: rates.length === 1 ? rates[0] : null,
+    });
+  }
+  return out;
+}
+
 const GENERAL_ASSESSMENT_NAME_REGEX =
   /đánh giá chung|nhận xét chung|general\s*(?:assessment|comment)/i;
 
@@ -9167,6 +9260,11 @@ export async function uploadSessionCommentsViaApi(
         key: keyof CompetencyScores;
         grade: number;
       }> = [];
+      const expectedRequiredOtherRateChecks: Array<{
+        areaId: string;
+        name: string;
+        grade: number;
+      }> = [];
       const preservedAreasChecks: Array<{
         matchType: string;
         commentAreaId: string;
@@ -9292,6 +9390,14 @@ export async function uploadSessionCommentsViaApi(
 
         const seenCompKeys = new Set<keyof CompetencyScores>();
         const usedRateAreaIds = new Set<string>();
+        const requiredOtherRateSpecs = resolveRequiredCheckpointOtherRateAreas({
+          courseProcess,
+          sessionNumber,
+          activeKeySet,
+        });
+        const requiredOtherRateById = new Map<string, RequiredCheckpointOtherRateSpec>(
+          requiredOtherRateSpecs.map((spec) => [spec.id.toLowerCase(), spec])
+        );
         let wroteCheckpointAreaInPlace = false;
         const buildCheckpointAreaPayload = (baseArea?: any): Record<string, unknown> => {
           const plan = checkpointWritePlan!;
@@ -9410,14 +9516,41 @@ export async function uploadSessionCommentsViaApi(
                 grade: nextGrade,
               });
             } else {
-              // Preserve unrelated non-competency RATE areas (e.g. survey radios)
+              // Preserve unrelated non-competency RATE areas (e.g. survey radios).
+              // If LMS already stores a required single-option otherComments RATE area with missing/null grade,
+              // fill the sole deterministic grade so MindX checkpointGradeTrees validation passes cleanly.
               const preservedRate = cloneAreaForUpdateSlotComment(area);
-              nextByAreas.push(preservedRate);
-              preservedAreasChecks.push({
-                matchType: "RATE",
-                commentAreaId: areaId,
-                fingerprint: buildPreservedAreaFingerprint(preservedRate),
-              });
+              const reqOtherSpec = areaId ? requiredOtherRateById.get(areaId.toLowerCase()) : undefined;
+              const existingGradeMissing =
+                area?.grade === null ||
+                area?.grade === undefined ||
+                typeof area?.grade === "boolean" ||
+                String(area?.grade).trim() === "" ||
+                !Number.isFinite(Number(area?.grade));
+              if (reqOtherSpec && existingGradeMissing) {
+                if (!reqOtherSpec.singleRate) {
+                  throw new LmsWriteStrictError(
+                    `[Integrity Guard] Buổi Checkpoint yêu cầu bắt buộc mục '${reqOtherSpec.name || reqOtherSpec.id}' trên LMS nhưng có ${reqOtherSpec.rates.length} mức điểm nên Bot không tự suy đoán. Vui lòng kiểm tra mục này trực tiếp trên LMS.`
+                  );
+                }
+                preservedRate.grade = reqOtherSpec.singleRate.value;
+                if (!String(preservedRate.content || "").trim() && reqOtherSpec.singleRate.sampleContent) {
+                  preservedRate.content = reqOtherSpec.singleRate.sampleContent;
+                }
+                nextByAreas.push(preservedRate);
+                expectedRequiredOtherRateChecks.push({
+                  areaId: reqOtherSpec.id,
+                  name: reqOtherSpec.name,
+                  grade: reqOtherSpec.singleRate.value,
+                });
+              } else {
+                nextByAreas.push(preservedRate);
+                preservedAreasChecks.push({
+                  matchType: "RATE",
+                  commentAreaId: areaId,
+                  fingerprint: buildPreservedAreaFingerprint(preservedRate),
+                });
+              }
             }
             continue;
           }
@@ -9535,6 +9668,32 @@ export async function uploadSessionCommentsViaApi(
         if (checkpointWritePlan && !wroteCheckpointAreaInPlace) {
           nextByAreas.unshift(buildCheckpointAreaPayload());
           wroteCheckpointAreaInPlace = true;
+        }
+
+        // MindX LMS checkpointGradeTrees (v3.9.51): auto-populate missing required single-option otherComments RATE
+        // areas (e.g. parent service survey 670777c055bde44038509a1b with sole rate value 0, weight 0).
+        // Never overwrites existing areas and fails closed if a required area has ambiguous multiple rate options.
+        for (const reqOther of requiredOtherRateSpecs) {
+          if (usedRateAreaIds.has(reqOther.id.toLowerCase())) continue;
+          if (!reqOther.singleRate) {
+            throw new LmsWriteStrictError(
+              `[Integrity Guard] Buổi Checkpoint yêu cầu bắt buộc mục '${reqOther.name || reqOther.id}' trên LMS nhưng có ${reqOther.rates.length} mức điểm nên Bot không tự suy đoán. Vui lòng kiểm tra mục này trực tiếp trên LMS.`
+            );
+          }
+          usedRateAreaIds.add(reqOther.id.toLowerCase());
+          nextByAreas.push({
+            commentAreaId: reqOther.id,
+            type: "RATE",
+            grade: reqOther.singleRate.value,
+            ...(reqOther.singleRate.sampleContent
+              ? { content: reqOther.singleRate.sampleContent }
+              : {}),
+          });
+          expectedRequiredOtherRateChecks.push({
+            areaId: reqOther.id,
+            name: reqOther.name,
+            grade: reqOther.singleRate.value,
+          });
         }
 
         if (contentAreas.length > 0 && !updatedGeneralAreaId) {
@@ -9801,6 +9960,31 @@ export async function uploadSessionCommentsViaApi(
           if (!hasValidGrade || Number(rawGrade) !== chk.grade) {
             throw new LmsWriteStrictError(
               `[Read-after-Write] Điểm năng lực [ĐNL] (${chk.key}=${chk.grade}) đọc lại từ LMS không khớp cho '${fullName}'.`
+            );
+          }
+        }
+
+        for (const reqOtherChk of expectedRequiredOtherRateChecks) {
+          const reqOtherIdLower = reqOtherChk.areaId.toLowerCase();
+          const matchedOtherAreas = verifiedRateAreas.filter(
+            (a) => String(a?.commentAreaId || "").trim().toLowerCase() === reqOtherIdLower
+          );
+          if (matchedOtherAreas.length !== 1) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Mục bắt buộc '${reqOtherChk.name || reqOtherChk.areaId}' (điểm ${reqOtherChk.grade}) mong đợi đúng 1 vùng RATE trên LMS nhưng đọc lại thấy ${matchedOtherAreas.length} vùng cho '${fullName}'.`
+            );
+          }
+          const rawOtherGrade = matchedOtherAreas[0]?.grade;
+          const validOtherGrade =
+            rawOtherGrade !== null &&
+            rawOtherGrade !== undefined &&
+            typeof rawOtherGrade !== "boolean" &&
+            String(rawOtherGrade).trim() !== "" &&
+            Number.isFinite(Number(rawOtherGrade)) &&
+            Number(rawOtherGrade) === reqOtherChk.grade;
+          if (!validOtherGrade) {
+            throw new LmsWriteStrictError(
+              `[Read-after-Write] Mục bắt buộc '${reqOtherChk.name || reqOtherChk.areaId}' đọc lại từ LMS sai giá trị (${String(rawOtherGrade)} != ${reqOtherChk.grade}) cho '${fullName}'.`
             );
           }
         }

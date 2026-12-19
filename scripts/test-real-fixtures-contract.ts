@@ -275,6 +275,23 @@ async function run() {
     assert.equal(falseQs.length, 2);
     assert.ok(falseQs.every((q: any) => q.score === 0.5), "Live LMS keeps score=0.5 on result=false");
 
+    // Live v3.9.51 contract: courseProcess.checkpointGradeTrees marks parent service survey RATE
+    // (670777c055bde44038509a1b, weight 0, sole rate value 0) as required: true even when otherComments.isRequired is false!
+    const cpTrees: any[] = robCpContract.courseProcess.checkpointGradeTrees;
+    assert.ok(Array.isArray(cpTrees) && cpTrees.length === 2, "Expected checkpointGradeTrees for slots 4 and 8");
+    for (const slotNum of [4, 8]) {
+      const matchedTree = cpTrees.find((t: any) => t.slot === slotNum);
+      assert.ok(matchedTree, `Expected checkpointGradeTree for slot ${slotNum}`);
+      const otherCat = (matchedTree.categories || []).find((c: any) => c.weight === 0);
+      const reqSurvey = (otherCat?.items || []).find(
+        (it: any) => it.commentAreaId === "670777c055bde44038509a1b" && it.required === true
+      );
+      assert.ok(reqSurvey, `Expected required parent survey item in checkpointGradeTrees slot ${slotNum}`);
+    }
+    const cp8SurveyMeta = (cp8Cfg?.otherComments || []).find((o: any) => o.id === "670777c055bde44038509a1b");
+    assert.equal(cp8SurveyMeta?.rates?.length, 1);
+    assert.equal(cp8SurveyMeta?.rates?.[0]?.value, 0);
+
     const extractedSlot4 = extractLmsCheckpointFromCommentByAreas(slot4Areas, null, {
       classCode: robCpContract.classCode,
     });
