@@ -474,8 +474,13 @@ function runGitCommand(args: string[], cwd: string, timeoutMs = 60_000): string 
 }
 
 function resolveWebDeployWorkParent(): string {
-  if (process.env.MINDX_DB_PATH) {
-    return path.join(path.dirname(path.resolve(process.env.MINDX_DB_PATH)), "_spck_web_work");
+  const envDb = process.env.MINDX_DB_PATH?.trim();
+  if (envDb) {
+    return path.join(path.dirname(path.resolve(envDb)), "_spck_web_work");
+  }
+  const envDataDir = process.env.MINDX_DATA_DIR?.trim();
+  if (envDataDir) {
+    return path.join(path.resolve(envDataDir), "_spck_web_work");
   }
   return path.resolve(process.cwd(), "temp_submissions");
 }

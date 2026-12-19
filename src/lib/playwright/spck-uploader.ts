@@ -4521,12 +4521,22 @@ export class SpckUploader {
         const targetFileName = `spck_webp_${hash8}.png`;
         let stageDir = path.resolve(process.cwd(), "temp_submissions");
         const envDb = (process.env.MINDX_DB_PATH || "").trim();
+        const envDataDir = (process.env.MINDX_DATA_DIR || "").trim();
+        const isolatedBase = envDb
+          ? path.dirname(path.resolve(envDb))
+          : envDataDir
+          ? path.resolve(envDataDir)
+          : "";
         const tmpRootNorm = path.resolve(os.tmpdir()).toLowerCase();
-        if (envDb && path.resolve(envDb).toLowerCase().startsWith(tmpRootNorm)) {
-          const tmpCandidate = path.join(path.dirname(path.resolve(envDb)), "temp_submissions");
+        const isolatedBaseNorm = isolatedBase.toLowerCase();
+        const isInsideTmp =
+          Boolean(isolatedBase) &&
+          (isolatedBaseNorm === tmpRootNorm ||
+            isolatedBaseNorm.startsWith(tmpRootNorm + path.sep));
+        if (isInsideTmp) {
+          const tmpCandidate = path.join(isolatedBase, "temp_submissions");
           try {
-            assertPathAllowed(path.dirname(path.resolve(envDb)));
-            stageDir = tmpCandidate;
+            stageDir = assertPathAllowed(tmpCandidate);
           } catch {
             // fallback to workspace temp_submissions
           }
@@ -5464,12 +5474,22 @@ export class SpckUploader {
             zipFileName
           );
           const envDb = (process.env.MINDX_DB_PATH || "").trim();
+          const envDataDir = (process.env.MINDX_DATA_DIR || "").trim();
+          const isolatedBase = envDb
+            ? path.dirname(path.resolve(envDb))
+            : envDataDir
+            ? path.resolve(envDataDir)
+            : "";
           const tmpRootNorm = path.resolve(os.tmpdir()).toLowerCase();
-          if (envDb && path.resolve(envDb).toLowerCase().startsWith(tmpRootNorm)) {
-            const tmpCandidate = path.join(path.dirname(path.resolve(envDb)), "temp_submissions", zipFileName);
+          const isolatedBaseNorm = isolatedBase.toLowerCase();
+          const isInsideTmp =
+            Boolean(isolatedBase) &&
+            (isolatedBaseNorm === tmpRootNorm ||
+              isolatedBaseNorm.startsWith(tmpRootNorm + path.sep));
+          if (isInsideTmp) {
+            const tmpCandidate = path.join(isolatedBase, "temp_submissions", zipFileName);
             try {
-              assertPathAllowed(path.dirname(path.resolve(envDb)));
-              zipBundlePath = tmpCandidate;
+              zipBundlePath = assertPathAllowed(tmpCandidate);
             } catch {
               // fallback to workspace temp_submissions when tmpCandidate is outside custom allowlist
             }

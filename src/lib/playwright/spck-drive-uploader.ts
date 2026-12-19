@@ -3639,10 +3639,16 @@ function formatDriveZipTimestamp(now = new Date()): string {
 }
 
 function resolveDriveZipStageBaseDir(safeStudentDir: string): string {
-  if (process.env.MINDX_DB_PATH) {
-    const dbDir = path.dirname(path.resolve(process.env.MINDX_DB_PATH));
-    if (isPathAllowed(dbDir)) {
-      return assertPathAllowed(path.join(dbDir, "_drive_zip_stage"));
+  const envDb = process.env.MINDX_DB_PATH?.trim();
+  const envDataDir = process.env.MINDX_DATA_DIR?.trim();
+  const isolatedBase = envDb
+    ? path.dirname(path.resolve(envDb))
+    : envDataDir
+    ? path.resolve(envDataDir)
+    : "";
+  if (isolatedBase) {
+    if (isPathAllowed(isolatedBase)) {
+      return assertPathAllowed(path.join(isolatedBase, "_drive_zip_stage"));
     }
     return assertPathAllowed(path.join(safeStudentDir, "_spck_temp", "_drive_zip_stage"));
   }

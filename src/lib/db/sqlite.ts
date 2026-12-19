@@ -10,6 +10,7 @@ const sharedStripDiacritics = typeof _stripVietnameseDiacritics === "function" ?
 const sharedNormViName = typeof _normalizeVietnameseName === "function" ? _normalizeVietnameseName : (console as any).__mindxVietnameseMatch?.normalizeVietnameseName;
 
 let dbInstance: Database.Database | null = null;
+let dbInstancePathKey: string | null = null;
 
 /**
  * Calculates SHA-256 hash of a text string or Buffer.
@@ -36,33 +37,71 @@ export function runImmediateTransaction<T>(db: Database.Database, fn: () => T): 
   return db.inTransaction ? tx() : tx.immediate();
 }
 
+function computeRawConfiguredDbPath(): string {
+  const customDbPath = process.env.MINDX_DB_PATH?.trim();
+  if (customDbPath) {
+    return path.resolve(process.cwd(), customDbPath);
+  }
+  const customDataDir = process.env.MINDX_DATA_DIR?.trim();
+  if (customDataDir) {
+    return path.join(path.resolve(process.cwd(), customDataDir), "mindx_bot.db");
+  }
+  return path.resolve(process.cwd(), "data", "mindx_bot.db");
+}
+
+/**
+ * Resolves the active SQLite DB path with strict Path Allowlist enforcement.
+ * Priority: `MINDX_DB_PATH` > `MINDX_DATA_DIR/mindx_bot.db` > `data/mindx_bot.db`.
+ * Fails closed via `assertPathAllowed` so misconfigured isolated runs never silently
+ * fall back to production `data/mindx_bot.db`.
+ */
+export function resolveConfiguredDbPath(): string {
+  return assertPathAllowed(computeRawConfiguredDbPath());
+}
+
 /**
  * Returns the SQLite Database instance, initializing tables if needed.
  */
 export function getDb(): Database.Database {
-  if (dbInstance) {
+  const rawDesiredPath = computeRawConfiguredDbPath();
+  const desiredPathKey =
+    process.platform === "win32" ? rawDesiredPath.toLowerCase() : rawDesiredPath;
+  if (dbInstance && dbInstancePathKey === desiredPathKey) {
     return dbInstance;
   }
 
-  const dataDir = assertPathAllowed(path.resolve(process.cwd(), "data"));
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = assertPathAllowed(rawDesiredPath);
+  const dbDir = assertPathAllowed(path.dirname(dbPath));
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
   }
 
-  const customDbPath = process.env.MINDX_DB_PATH?.trim();
-  const dbPath = customDbPath
-    ? assertPathAllowed(path.resolve(process.cwd(), customDbPath))
-    : assertPathAllowed(path.join(dataDir, "mindx_bot.db"));
-  const db = new Database(dbPath);
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath);
 
-  // Performance & safety pragmas
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  db.pragma("busy_timeout = 5000");
+    // Performance & safety pragmas
+    db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
 
-  initSchema(db);
+    initSchema(db);
+  } catch (err) {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors on failed init
+      }
+    }
+    throw err;
+  }
 
+  if (dbInstance) {
+    closeDb();
+  }
   dbInstance = db;
+  dbInstancePathKey = desiredPathKey;
   return dbInstance;
 }
 
@@ -75,6 +114,7 @@ export function closeDb(): void {
     }
     dbInstance = null;
   }
+  dbInstancePathKey = null;
 }
 
 /**

@@ -243,10 +243,21 @@ export interface RunningClassItem {
 
 const RUNNING_CLASSES_FILE = path.resolve(process.cwd(), "data", "running_classes.json");
 
-function resolveRunningClassesFilePath(): string {
+export function resolveRunningClassesFilePath(): string {
   const customPath = process.env.MINDX_RUNNING_CLASSES_PATH?.trim();
   if (customPath) {
     return assertPathAllowed(path.resolve(process.cwd(), customPath));
+  }
+  const customDataDir = process.env.MINDX_DATA_DIR?.trim();
+  if (customDataDir) {
+    return assertPathAllowed(
+      path.join(path.resolve(process.cwd(), customDataDir), "running_classes.json")
+    );
+  }
+  const customDbPath = process.env.MINDX_DB_PATH?.trim();
+  if (customDbPath) {
+    const resolvedDb = path.resolve(process.cwd(), customDbPath);
+    return assertPathAllowed(path.join(path.dirname(resolvedDb), "running_classes.json"));
   }
   return assertPathAllowed(RUNNING_CLASSES_FILE);
 }
@@ -273,11 +284,11 @@ export function getRunningClasses(): RunningClassItem[] {
 }
 
 export function saveRunningClasses(classes: RunningClassItem[]): void {
-  const dataDir = assertPathAllowed(path.resolve(process.cwd(), "data"));
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
   const safePath = resolveRunningClassesFilePath();
+  const targetDir = assertPathAllowed(path.dirname(safePath));
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
   const tempPath = assertPathAllowed(`${safePath}.tmp`);
   fs.writeFileSync(tempPath, JSON.stringify(classes, null, 2), "utf-8");
   fs.renameSync(tempPath, safePath);

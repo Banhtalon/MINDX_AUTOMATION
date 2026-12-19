@@ -43,6 +43,7 @@ function detectPreseededAdminTestEnv(): boolean {
     process.env.MINDX_ROLE_STATE_DIR !== undefined ||
     process.env.MINDX_CONFIG_DIR !== undefined ||
     process.env.MINDX_DB_PATH !== undefined ||
+    process.env.MINDX_DATA_DIR !== undefined ||
     process.env.MINDX_RUNNING_CLASSES_PATH !== undefined ||
     process.env.MINDX_LMS_CLASS_IDS_PATH !== undefined ||
     process.env.MINDX_LMS_TOKEN_DIR !== undefined ||

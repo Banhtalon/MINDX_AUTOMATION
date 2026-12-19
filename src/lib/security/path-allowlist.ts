@@ -142,7 +142,7 @@ export function registerTeacherSelectedDirectory(dirPath: string): string {
   }
 
   runtimeTeacherSelectedDirs.add(realResolved);
-  if (!process.env.MINDX_DB_PATH) {
+  if (!process.env.MINDX_DB_PATH && !process.env.MINDX_DATA_DIR) {
     try {
       const existing = loadPersistedTeacherDirs();
       const alreadyPersisted = existing.some(

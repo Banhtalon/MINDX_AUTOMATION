@@ -404,9 +404,13 @@ export function resolveDefaultSpckClassFolder(
   const createIfMissing = options?.createIfMissing !== false;
   let baseRoot = options?.baseDir ? path.resolve(options.baseDir) : "";
   if (!baseRoot) {
-    if (process.env.MINDX_DB_PATH || isSyntheticTestClassCode(fullCode)) {
-      baseRoot = process.env.MINDX_DB_PATH
-        ? path.join(path.dirname(path.resolve(process.env.MINDX_DB_PATH)), "spck_root")
+    const envDb = (process.env.MINDX_DB_PATH || "").trim();
+    const envDataDir = (process.env.MINDX_DATA_DIR || "").trim();
+    if (envDb || envDataDir || isSyntheticTestClassCode(fullCode)) {
+      baseRoot = envDb
+        ? path.join(path.dirname(path.resolve(envDb)), "spck_root")
+        : envDataDir
+        ? path.join(path.resolve(envDataDir), "spck_root")
         : path.join(os.tmpdir(), "mindx_spck_test_root");
     } else {
       baseRoot = DEFAULT_SPCK_BASE_DIR;
@@ -2011,9 +2015,15 @@ const FORBIDDEN_ARCHIVE_EXECUTABLE_EXTS = new Set([
 ]);
 
 function resolveTempSubmissionsTrimRoot(): string {
-  if (process.env.MINDX_DB_PATH?.trim()) {
-    const dbParent = path.dirname(path.resolve(process.env.MINDX_DB_PATH));
-    const isolatedTempSub = path.join(dbParent, "temp_submissions");
+  const envDb = process.env.MINDX_DB_PATH?.trim();
+  const envDataDir = process.env.MINDX_DATA_DIR?.trim();
+  const isolatedBase = envDb
+    ? path.dirname(path.resolve(envDb))
+    : envDataDir
+    ? path.resolve(envDataDir)
+    : "";
+  if (isolatedBase) {
+    const isolatedTempSub = path.join(isolatedBase, "temp_submissions");
     if (isPathAllowed(isolatedTempSub)) {
       fs.mkdirSync(isolatedTempSub, { recursive: true });
       return assertPathAllowed(isolatedTempSub);

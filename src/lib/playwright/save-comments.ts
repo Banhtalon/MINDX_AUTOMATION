@@ -499,7 +499,7 @@ function extractExpectedCompetencyEntries(
   return out;
 }
 
-function resolveDebugScreenshotPath(filename: string): string {
+export function resolveDebugScreenshotPath(filename: string): string {
   const safeName = String(filename || "debug_save_comment_error.png").replace(/[\\/]/g, "");
   try {
     if (
@@ -512,8 +512,12 @@ function resolveDebugScreenshotPath(filename: string): string {
       typeof path.join === "function" &&
       typeof path.resolve === "function"
     ) {
-      const baseDir = process.env.MINDX_DATA_DIR
-        ? path.resolve(process.env.MINDX_DATA_DIR)
+      const trimmedDataDir =
+        typeof process.env.MINDX_DATA_DIR === "string"
+          ? process.env.MINDX_DATA_DIR.trim()
+          : "";
+      const baseDir = trimmedDataDir
+        ? path.resolve(trimmedDataDir)
         : typeof process.cwd === "function"
           ? path.join(process.cwd(), "data")
           : "data";

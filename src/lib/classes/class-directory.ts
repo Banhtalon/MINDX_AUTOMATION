@@ -236,6 +236,9 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       activeRunningCodeSet.add(cCode);
     }
   }
+  const hasEffectiveRunningCache = Array.from(cachedRunningMap.keys()).some(
+    (c) => includeSynthetic || !isSyntheticClassCode(c)
+  );
 
   for (const code of orderedCodes) {
     const isSynth = isSyntheticClassCode(code);
@@ -245,6 +248,7 @@ export function queryClassDirectory(options?: ListClassesOptions): {
 
     const cachedItem = cachedRunningMap.get(code);
     const dbRow = dbRowMap.get(code);
+    const subMeta = substituteMap[code];
     const rawCachedStatus = String(cachedItem?.status || "").trim().toUpperCase();
     const isFinishedStatus = rawCachedStatus === "FINISHED";
     const isExplicitRunningStatus = isConfirmedRunningStatus(cachedItem?.status);
@@ -279,6 +283,22 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       includeFinishedDays,
       nowMs
     );
+
+    // Defense-in-depth orphan guard (v3.9.52):
+    // When `running_classes.json` is populated from MindX LMS (`cachedRunningMap.size > 0`),
+    // never promote an undated, DB-only orphan row (absent from LMS `running_classes.json`,
+    // not tracked in `substitute_classes.json`, zero dated sessions in SQLite, unknown grace dates)
+    // onto `running` / `spck` / Dashboard views — keep it visible only under `scope === "all"`.
+    if (
+      scope !== "all" &&
+      hasEffectiveRunningCache &&
+      !cachedItem &&
+      !subMeta &&
+      datedList.length === 0 &&
+      !graceCheck.isKnownDate
+    ) {
+      continue;
+    }
 
     const resolvedStatus: "Running" | "Finished" = isFinishedStatus
       ? "Finished"
@@ -357,7 +377,6 @@ export function queryClassDirectory(options?: ListClassesOptions): {
       }
     }
 
-    const subMeta = substituteMap[code];
     const teacherRole: TeacherClassRole =
       subMeta?.role === "TRANSFERRED_OUT" || subMeta?.isTransferredOut
         ? "TRANSFERRED_OUT"

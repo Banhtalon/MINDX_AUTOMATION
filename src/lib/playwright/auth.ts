@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Cookie, Page } from "playwright";
 import { browserManager } from "./browser-manager";
@@ -192,10 +193,28 @@ export function extractIdentityFromJwtOrStorageDump(
 
 export function resolveRoleStateFilePath(): string {
   const customDir = process.env.MINDX_ROLE_STATE_DIR?.trim();
-  const baseDir = customDir
-    ? path.resolve(process.cwd(), customDir)
-    : path.resolve(process.cwd(), "playwright-auth");
-  return assertPathAllowed(path.join(baseDir, "mindx_role_state.json"));
+  if (customDir) {
+    return assertPathAllowed(
+      path.join(path.resolve(process.cwd(), customDir), "mindx_role_state.json")
+    );
+  }
+  if (
+    process.env.NODE_ENV === "test" ||
+    Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim())
+  ) {
+    // Anti-leak test guard (v3.9.52): mirror resolveLmsTokenDir() — never read/write
+    // live `playwright-auth/mindx_role_state.json` when isolated via NODE_ENV=test,
+    // MINDX_DB_PATH, or MINDX_DATA_DIR without an explicit MINDX_ROLE_STATE_DIR.
+    return path.join(
+      os.tmpdir(),
+      `mindx-role-state-test-${process.pid}`,
+      "mindx_role_state.json"
+    );
+  }
+  return assertPathAllowed(
+    path.join(path.resolve(process.cwd(), "playwright-auth"), "mindx_role_state.json")
+  );
 }
 
 function readRoleStateFile(): MindxRoleStateFile {

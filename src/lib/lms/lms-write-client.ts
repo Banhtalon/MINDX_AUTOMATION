@@ -326,6 +326,7 @@ export function isLmsApiWriteEnabled(options?: {
   if (
     process.env.NODE_ENV === "test" ||
     Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim()) ||
     Boolean(process.env.MINDX_ROLE_STATE_DIR?.trim())
   ) {
     return false;
@@ -1030,12 +1031,22 @@ function assertStudentActiveInLiveClassRoster(
 
 function resolveSpckStagingDir(): string {
   const envDb = (process.env.MINDX_DB_PATH || "").trim();
+  const envDataDir = (process.env.MINDX_DATA_DIR || "").trim();
+  const isolatedBaseDir = envDb
+    ? path.dirname(path.resolve(envDb))
+    : envDataDir
+    ? path.resolve(envDataDir)
+    : "";
   const tmpRootNorm = path.resolve(os.tmpdir()).toLowerCase();
-  if (envDb && path.resolve(envDb).toLowerCase().startsWith(tmpRootNorm)) {
-    const candidate = path.join(path.dirname(path.resolve(envDb)), "temp_submissions");
+  const isolatedBaseNorm = isolatedBaseDir.toLowerCase();
+  const isInsideTmp =
+    Boolean(isolatedBaseDir) &&
+    (isolatedBaseNorm === tmpRootNorm ||
+      isolatedBaseNorm.startsWith(tmpRootNorm + path.sep));
+  if (isInsideTmp) {
+    const candidate = path.join(isolatedBaseDir, "temp_submissions");
     try {
-      assertPathAllowed(path.dirname(path.resolve(envDb)));
-      return candidate;
+      return assertPathAllowed(candidate);
     } catch {
       // Fallback to workspace temp_submissions
     }

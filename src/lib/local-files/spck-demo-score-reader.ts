@@ -2171,6 +2171,7 @@ export async function importClassDemoScores(
 
   const isIsolatedTestEnv =
     Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim()) ||
     process.env.MINDX_DISABLE_BROWSER_EXPORT_FALLBACK === "1";
 
   const shouldFetchLiveCheckpoints =

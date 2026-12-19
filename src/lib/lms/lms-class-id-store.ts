@@ -1,7 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getLmsClassIdsMap, getRunningClasses } from "../db/json-config";
-import { getDb } from "../db/sqlite";
+import {
+  getDb,
+  resolveConfiguredDbPath as resolveSqliteDbPath,
+} from "../db/sqlite";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { isValidLmsClassCode, isValidLmsClassObjectId } from "./lms-class-url";
 
@@ -12,9 +15,18 @@ export type LmsClassIdLookupSource =
   | "NONE";
 
 function resolveConfiguredDbPath(): string {
+  if (typeof resolveSqliteDbPath === "function") {
+    return resolveSqliteDbPath();
+  }
   const customDbPath = process.env.MINDX_DB_PATH?.trim();
   if (customDbPath) {
     return assertPathAllowed(path.resolve(process.cwd(), customDbPath));
+  }
+  const customDataDir = process.env.MINDX_DATA_DIR?.trim();
+  if (customDataDir) {
+    return assertPathAllowed(
+      path.join(path.resolve(process.cwd(), customDataDir), "mindx_bot.db")
+    );
   }
   return assertPathAllowed(path.resolve(process.cwd(), "data", "mindx_bot.db"));
 }

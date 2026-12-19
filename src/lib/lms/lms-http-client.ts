@@ -460,6 +460,7 @@ export function isLmsApiReadEnabled(options?: {
   if (
     process.env.NODE_ENV === "test" ||
     Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim()) ||
     Boolean(process.env.MINDX_ROLE_STATE_DIR?.trim())
   ) {
     return false;
@@ -1548,7 +1549,8 @@ export function resolveLmsTokenDir(): string {
     globalForLmsHttp.__mindxLmsHttpTransportForTest ||
     globalForLmsHttp.__mindxLmsBootstrapForTest ||
     process.env.NODE_ENV === "test" ||
-    Boolean(process.env.MINDX_DB_PATH?.trim())
+    Boolean(process.env.MINDX_DB_PATH?.trim()) ||
+    Boolean(process.env.MINDX_DATA_DIR?.trim())
   ) {
     return path.join(os.tmpdir(), `mindx-lms-tokens-test-${process.pid}`);
   }
