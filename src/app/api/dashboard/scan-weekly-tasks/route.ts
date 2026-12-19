@@ -20,6 +20,7 @@ import {
 } from "@/lib/dashboard/today-tasks";
 import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 import { lmsHttpClient } from "@/lib/lms/lms-http-client";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -37,7 +38,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -214,7 +215,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
         cards: getDashboardTodayTodoCards({ limit: 24 }),
         dismissedSubstitutes: getDismissedSubstituteClasses(),
       },

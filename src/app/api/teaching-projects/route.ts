@@ -10,6 +10,7 @@ import {
 import { TeachingProjectService } from "@/lib/playwright/teaching-project-service";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { listClasses, type ClassDirectoryItem } from "@/lib/classes/class-directory";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function listAvailableClassesForTeaching(): ClassDirectoryItem[] {
   return listClasses({ scope: "running" });
@@ -92,7 +93,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -178,7 +179,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

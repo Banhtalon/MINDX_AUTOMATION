@@ -34,8 +34,9 @@ import {
   type LegoCompetencyAreaSpec,
 } from "./competency-specs";
 
-function formatShortZaloName(fullName: string): string {
+export function formatShortZaloName(fullName: string): string {
   const words = String(fullName || "")
+    .normalize("NFC")
     .trim()
     .split(/\s+/)
     .filter(Boolean);

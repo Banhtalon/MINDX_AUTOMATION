@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { taskQueue } from "@/lib/queue/task-queue";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function GET(req: Request) {
   const securityCheck = validateLocalRequest(req);
@@ -59,7 +60,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

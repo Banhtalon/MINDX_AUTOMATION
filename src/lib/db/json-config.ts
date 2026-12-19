@@ -91,11 +91,6 @@ export function saveCoursesSyllabus(courses: CourseSyllabus[]): void {
   writeJsonFile("courses_syllabus.json", courses);
 }
 
-export function getSyllabusByCourse(courseCode: string): CourseSyllabus | undefined {
-  const all = getCoursesSyllabus();
-  return all.find((c) => c.courseCode.toUpperCase() === courseCode.toUpperCase());
-}
-
 export function doesClassCodeMatchCourseCode(
   classCode: string,
   courseCode: string
@@ -135,18 +130,6 @@ export function getGradingRubrics(): GradingRubric[] {
 
 export function saveGradingRubrics(rubrics: GradingRubric[]): void {
   writeJsonFile("grading_rubrics.json", rubrics);
-}
-
-export function getRubricBySession(
-  courseCode: string,
-  sessionNumber: number
-): GradingRubric | undefined {
-  const all = getGradingRubrics();
-  return all.find(
-    (r) =>
-      r.courseCode.toUpperCase() === courseCode.toUpperCase() &&
-      r.sessionNumber === sessionNumber
-  );
 }
 
 // ==========================================
@@ -205,25 +188,6 @@ export function getZaloTemplates(): ZaloTemplate[] {
 
 export function saveZaloTemplates(templates: ZaloTemplate[]): void {
   writeJsonFile("zalo_templates.json", templates);
-}
-
-export function renderZaloBroadcast(
-  templateId: string,
-  placeholders: Record<string, string>
-): string {
-  const templates = getZaloTemplates();
-  const selected = templates.find((t) => t.id === templateId);
-  if (!selected) {
-    throw new Error(`[Zalo Template Error] Không tìm thấy mẫu Zalo với ID: '${templateId}'`);
-  }
-
-  let text = selected.template;
-  for (const [key, val] of Object.entries(placeholders)) {
-    const reg = new RegExp(`\\{\\{${key}\\}\\}`, "g");
-    // Functional replacer prevents regex special character corruption (e.g. $&, $')
-    text = text.replace(reg, () => val ?? "");
-  }
-  return text;
 }
 
 // ==========================================

@@ -56,6 +56,7 @@ const globalForTaskQueue = globalThis as unknown as {
 };
 
 export class SequentialTaskQueue {
+  private static readonly MAX_TASK_HISTORY = 200;
   private static instance: SequentialTaskQueue | null = null;
   private queue: InternalQueuedTask[] = [];
   private taskHistory: QueuedTaskItem[] = [];
@@ -110,6 +111,7 @@ export class SequentialTaskQueue {
         createdAt: new Date().toISOString(),
       };
       this.taskHistory.push(historyItem);
+      this.trimTaskHistory();
 
       this.log({
         jobId: task.id,
@@ -309,6 +311,21 @@ export class SequentialTaskQueue {
     return () => this.emitter.off("status", listener);
   }
 
+  private trimTaskHistory(): void {
+    const cap = SequentialTaskQueue.MAX_TASK_HISTORY;
+    if (this.taskHistory.length <= cap) return;
+    let excess = this.taskHistory.length - cap;
+    const trimmed: QueuedTaskItem[] = [];
+    for (const item of this.taskHistory) {
+      if (excess > 0 && item.status !== "PENDING" && item.status !== "RUNNING") {
+        excess -= 1;
+        continue;
+      }
+      trimmed.push(item);
+    }
+    this.taskHistory = trimmed;
+  }
+
   private emitStatus(): void {
     this.emitter.emit("status", this.getStatus());
   }
@@ -332,6 +349,37 @@ export class SequentialTaskQueue {
 }
 
 export const taskQueue = SequentialTaskQueue.getInstance();
+
+export function getQueueStopEpoch(): number {
+  const queueEpoch =
+    typeof taskQueue.getStopEpoch === "function"
+      ? Number(taskQueue.getStopEpoch() ?? 0)
+      : Number(taskQueue.getStatus()?.stopEpoch ?? 0);
+  const procEpoch = (process as unknown as { __mindxQueueStopEpoch?: number })
+    ?.__mindxQueueStopEpoch;
+  if (typeof procEpoch === "number" && Number.isFinite(procEpoch)) {
+    return Math.max(queueEpoch, procEpoch);
+  }
+  return queueEpoch;
+}
+
+export function isQueueEmergencyStopped(startStopEpoch?: number): boolean {
+  if (
+    taskQueue.getStatus().isStopped ||
+    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
+  ) {
+    return true;
+  }
+  if (typeof startStopEpoch === "number" && getQueueStopEpoch() !== startStopEpoch) {
+    return true;
+  }
+  return false;
+}
+
+export function isQueueStoppedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /QUEUE_STOPPED/i.test(msg);
+}
 
 const globalForActiveSaveComments = globalThis as unknown as {
   __mindxActiveSaveCommentKeys?: Set<string>;

@@ -23,6 +23,7 @@ import {
   enqueueScrapeClassScores,
   type ReportCardStalenessInfo,
 } from "@/lib/report-card/report-card-staleness";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function listAvailableClassesForReportCard(): RunningClassItem[] {
   return listClasses({ scope: "running" });
@@ -172,7 +173,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -279,7 +280,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -678,7 +679,7 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

@@ -6,6 +6,7 @@ import {
 } from "@/lib/gemini/session14-course-summary";
 import { getEffectiveClassSession14Summary } from "@/lib/local-files/spck-demo-score-reader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -93,7 +94,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

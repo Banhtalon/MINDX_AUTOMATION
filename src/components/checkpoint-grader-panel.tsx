@@ -259,7 +259,7 @@ export type SaveToLmsGuardResult =
       message: string;
     };
 
-export function hasUnsavedLocalEditsForRow(params: {
+function hasUnsavedLocalEditsForRow(params: {
   row: Pick<
     SaveToLmsGuardSubmission,
     "submissionId" | "parseStatus" | "teacherOverrideScore" | "feedbackHtml" | "decision"

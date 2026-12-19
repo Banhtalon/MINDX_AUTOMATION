@@ -32,7 +32,11 @@ import {
   normalizeImagesToLms16x9,
   renderSyntheticOfflineHtmlCardPng,
 } from "../local-files/spck-image-normalizer";
-import { taskQueue } from "../queue/task-queue";
+import {
+  getQueueStopEpoch as getCurrentStopEpoch,
+  isQueueEmergencyStopped as isEmergencyStopped,
+  taskQueue,
+} from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
 import {
@@ -130,21 +134,6 @@ export interface SpckGxGamesDeployOptions {
 }
 
 export type DeployClassGxGamesOptions = SpckGxGamesDeployOptions;
-
-function getCurrentStopEpoch(): number {
-  const queueEpoch = taskQueue.getStopEpoch();
-  const procEpoch = Number(
-    (process as unknown as { __mindxQueueStopEpoch?: number })?.__mindxQueueStopEpoch || 0
-  );
-  return Math.max(queueEpoch, procEpoch);
-}
-
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  );
-}
 
 interface EmergencyStopAbortBridge {
   controller: AbortController;

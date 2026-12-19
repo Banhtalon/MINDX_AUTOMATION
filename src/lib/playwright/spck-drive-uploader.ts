@@ -26,7 +26,11 @@ import {
   MAX_SPCK_RELATED_LINKS,
   type SpckRelatedLink,
 } from "../local-files/spck-scanner";
-import { taskQueue } from "../queue/task-queue";
+import {
+  getQueueStopEpoch as getCurrentDriveStopEpoch,
+  isQueueEmergencyStopped as isEmergencyStopped,
+  taskQueue,
+} from "../queue/task-queue";
 import { assertPathAllowed, isPathAllowed } from "../security/path-allowlist";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 import { BrowserManager } from "./browser-manager";
@@ -86,8 +90,6 @@ export const CODING_SPCK_COURSE_FOLDER_MAP: Record<string, string> = {
   CSI: "1LxUOSsLqXlLI5IHsedt6SZKuoT24-bsH",
   ...ROBOTICS_SPCK_COURSE_FOLDER_MAP,
 };
-
-export const SPCK_COURSE_FOLDER_MAP = CODING_SPCK_COURSE_FOLDER_MAP;
 
 const IGNORED_SUBFOLDER_NAMES = new Set([
   "__pycache__",
@@ -236,28 +238,6 @@ export interface SpckDriveUploadOptions {
   forceReupload?: boolean;
 }
 
-function getCurrentDriveStopEpoch(): number {
-  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
-  const procEpoch =
-    typeof (process as any)?.__mindxQueueStopEpoch === "number"
-      ? Number((process as any).__mindxQueueStopEpoch)
-      : 0;
-  return Math.max(queueEpoch, procEpoch);
-}
-
-function isEmergencyStopped(startStopEpoch?: number): boolean {
-  if (
-    taskQueue.getStatus().isStopped ||
-    (process as any)?.__mindxQueueStopped === true
-  ) {
-    return true;
-  }
-  if (typeof startStopEpoch === "number" && getCurrentDriveStopEpoch() !== startStopEpoch) {
-    return true;
-  }
-  return false;
-}
-
 function assertDriveNotStopped(startStopEpoch?: number): void {
   if (isEmergencyStopped(startStopEpoch)) {
     throw new Error("Đã dừng tác vụ Google Drive theo lệnh Dừng khẩn cấp (Stop Bot).");
@@ -280,7 +260,6 @@ export function extractDriveFolderId(rawUrlOrId: string): string {
 }
 
 // v3.5.5 Owner decision: PTB and CSB do not have final exams/Demo and are exempt from SPCK & Drive auto-prep.
-export const SPCK_EXEMPT_COURSES = new Set<string>(["PTB", "CSB"]);
 export { isCourseExemptFromSpck };
 
 export function detectCoursePrefixFromClassId(classId: string): string | null {
@@ -1384,7 +1363,7 @@ async function listDriveItemsResilient(
   }
 }
 
-function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
+export function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
   const m = String(currentUrl || "").match(/\/folders\/([^/?#]+)/i);
   return Boolean(m && m[1] === folderId);
 }

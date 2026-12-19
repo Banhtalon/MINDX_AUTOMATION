@@ -27,6 +27,7 @@ import {
   getClassDemoSheetMeta,
   type SpckClassOption,
 } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function queryEligibleSpckClasses(
   minSessionNumber = 12,
@@ -214,7 +215,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -461,7 +462,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

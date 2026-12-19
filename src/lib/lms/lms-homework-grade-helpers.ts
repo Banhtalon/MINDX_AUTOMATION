@@ -312,3 +312,14 @@ export function isAuthorizedManualParseErrorRecord(
     decision === "GRADE"
   );
 }
+
+export function isManualTeacherCriteriaArray(arr: unknown): boolean {
+  return (
+    Array.isArray(arr) &&
+    arr.length === 1 &&
+    arr[0] !== null &&
+    typeof arr[0] === "object" &&
+    ((arr[0] as any).criterionId === "MANUAL_TEACHER_GRADE" ||
+      (arr[0] as any).criterionId === "MANUAL_PARSE_ERROR_GRADE")
+  );
+}

@@ -7,6 +7,7 @@ import { classSessionRepo } from "@/lib/db/sqlite";
 import { getCoursesSyllabus } from "@/lib/db/json-config";
 import { resolveCheckpointStageForSession } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseCheckpointSyncSessionNumber(classCode: string, sessionId: string): number {
   try {
@@ -126,7 +127,7 @@ export async function POST(req: Request) {
               }
             } catch (scrapeErr: any) {
               scoreScrapeWarning =
-                scrapeErr instanceof Error ? scrapeErr.message : String(scrapeErr);
+                sanitizeErrorMessage(scrapeErr);
             }
           }
           return syncRes;
@@ -165,7 +166,7 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

@@ -38,7 +38,11 @@ import {
   type DemoTemplateRubricStructure,
   type StudentDemoAiPreScoreResult,
 } from "../gemini/spck-demo-sheet-scorer";
-import { taskQueue } from "../queue/task-queue";
+import {
+  getQueueStopEpoch as getCurrentStopEpoch,
+  isQueueEmergencyStopped as isDemoSheetStopped,
+  taskQueue,
+} from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { BrowserManager } from "./browser-manager";
 import {
@@ -46,6 +50,7 @@ import {
   DEFAULT_SPCK_DRIVE_FOLDER_URL,
   detectCoursePrefixFromClassId,
   extractDriveFolderId,
+  isExactDriveFolderUrl,
   openDriveNewMenuAndGetItem,
   resolveTargetCourseDriveFolderId,
 } from "./spck-drive-uploader";
@@ -1906,26 +1911,6 @@ export function buildDemoScoringWorkbookBuffer(params: {
   return zip.toBuffer();
 }
 
-function getCurrentStopEpoch(): number {
-  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
-  const procEpoch =
-    typeof (process as any)?.__mindxQueueStopEpoch === "number"
-      ? Number((process as any).__mindxQueueStopEpoch)
-      : 0;
-  return Math.max(queueEpoch, procEpoch);
-}
-
-function isDemoSheetStopped(startStopEpoch?: number): boolean {
-  const status = taskQueue.getStatus();
-  if (status.isStopped || (process as any)?.__mindxQueueStopped === true) {
-    return true;
-  }
-  if (typeof startStopEpoch === "number" && getCurrentStopEpoch() !== startStopEpoch) {
-    return true;
-  }
-  return false;
-}
-
 function assertDemoSheetNotStopped(startStopEpoch?: number): void {
   if (isDemoSheetStopped(startStopEpoch)) {
     throw new Error(
@@ -2324,11 +2309,6 @@ export async function listDriveFilesInFolder(
   }
   }
   return [];
-}
-
-function isExactDriveFolderUrl(currentUrl: string, folderId: string): boolean {
-  const m = String(currentUrl || "").match(/\/folders\/([^/?#]+)/i);
-  return Boolean(m && m[1] === folderId);
 }
 
 async function ensureDriveFolderReady(

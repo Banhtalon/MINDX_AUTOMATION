@@ -5147,17 +5147,6 @@ export const spckUploadRepo = {
     ).run(String(folderDigest ?? ""), classId, studentId);
   },
 
-  deleteOne(classId: string, studentId: string) {
-    const db = getDb();
-    db.prepare(`DELETE FROM spck_session_submissions WHERE classId = ? AND studentId = ?`).run(
-      classId,
-      studentId
-    );
-    return db
-      .prepare(`DELETE FROM spck_uploads WHERE classId = ? AND studentId = ?`)
-      .run(classId, studentId);
-  },
-
   findByClass(classId: string): SpckUploadRecord[] {
     const db = getDb();
     return db
@@ -7987,6 +7976,10 @@ export interface JobLogRecord {
   timestamp?: string;
 }
 
+const JOB_LOG_MAX_ROWS = 2000;
+const JOB_LOG_PRUNE_INTERVAL = 200;
+let jobLogInsertsSincePrune = 0;
+
 export const jobLogRepo = {
   add(record: JobLogRecord) {
     const db = getDb();
@@ -7994,7 +7987,7 @@ export const jobLogRepo = {
       INSERT INTO job_logs (jobId, jobType, classId, sessionId, studentId, submissionId, level, message, detailsJson, timestamp)
       VALUES (@jobId, @jobType, @classId, @sessionId, @studentId, @submissionId, @level, @message, @detailsJson, datetime('now', 'localtime'))
     `);
-    return stmt.run({
+    const result = stmt.run({
       jobId: record.jobId,
       jobType: record.jobType,
       classId: record.classId ?? null,
@@ -8005,13 +7998,18 @@ export const jobLogRepo = {
       message: record.message,
       detailsJson: record.detailsJson ?? null,
     });
-  },
-
-  findByJob(jobId: string): JobLogRecord[] {
-    const db = getDb();
-    return db
-      .prepare(`SELECT * FROM job_logs WHERE jobId = ? ORDER BY id ASC`)
-      .all(jobId) as JobLogRecord[];
+    jobLogInsertsSincePrune += 1;
+    if (jobLogInsertsSincePrune >= JOB_LOG_PRUNE_INTERVAL) {
+      jobLogInsertsSincePrune = 0;
+      try {
+        db.prepare(
+          `DELETE FROM job_logs WHERE id <= (SELECT id FROM job_logs ORDER BY id DESC LIMIT 1 OFFSET ?)`
+        ).run(JOB_LOG_MAX_ROWS);
+      } catch {
+        // Non-fatal retention cleanup
+      }
+    }
+    return result;
   },
 
   getRecentLogs(limit = 100): JobLogRecord[] {

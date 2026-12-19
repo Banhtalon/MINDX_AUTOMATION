@@ -61,6 +61,7 @@ import {
   assertPathAllowed,
   registerTeacherSelectedDirectory,
 } from "../security/path-allowlist";
+import { sanitizeErrorMessage } from "../security/secret-redactor";
 
 export interface StudentPortalSubmissionItem {
   classId?: string;
@@ -125,6 +126,8 @@ const MAX_UPLOAD_BODY_BYTES = 180 * 1024 * 1024; // 180 MB JSON payload limit
 const MAX_TOTAL_RAW_BYTES = 130 * 1024 * 1024; // 130 MB raw files limit per student submission
 const MAX_FILES_PER_SUBMISSION = 600;
 const MAX_RELATIVE_PATH_DEPTH = 10;
+const MAX_CONCURRENT_UPLOADS = 4;
+const UPLOAD_BODY_IDLE_TIMEOUT_MS = 45_000;
 
 const IGNORED_PATH_SEGMENTS = new Set([
   "__pycache__",
@@ -225,16 +228,6 @@ function getLanIpAddress(): string {
   } catch {
     return "127.0.0.1";
   }
-}
-
-function sanitizeFolderDisplayName(fullName: string, fallbackId: string): string {
-  const cleaned = String(fullName || fallbackId)
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/\.+$/, "")
-    .trim();
-  return cleaned || fallbackId;
 }
 
 export function inspectRelativeUploadPath(rawRelPath: string): RelativeUploadPathInspection {
@@ -1207,6 +1200,7 @@ class StudentPortalManager {
   private requireTeacherConfirmation = true;
   private activeSessionNumber: SpckSessionNumber = 12;
   private sessionToken = "";
+  private activeUploadCount = 0;
   private port = 3088;
   private localUrl = "";
   private lanUrl = "";
@@ -1376,7 +1370,7 @@ class StudentPortalManager {
       options.sessionNumber === 14
         ? options.sessionNumber
         : 12;
-    this.sessionToken = crypto.randomBytes(6).toString("hex");
+    this.sessionToken = crypto.randomBytes(16).toString("hex");
     this.submissions.clear();
     this.syncSubmissionsWithExistingRecords();
 
@@ -1572,7 +1566,7 @@ class StudentPortalManager {
               res.end(
                 JSON.stringify({
                   success: false,
-                  error: err instanceof Error ? err.message : String(err),
+                  error: sanitizeErrorMessage(err),
                 })
               );
             }
@@ -1778,11 +1772,32 @@ class StudentPortalManager {
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Cache-Control", "no-store, max-age=0");
 
-    const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      res.writeHead(400, {
+        "Content-Type": "application/json; charset=utf-8",
+        Connection: "close",
+      });
+      res.end(
+        JSON.stringify({ success: false, error: "Yêu cầu HTTP không hợp lệ." })
+      );
+      return;
+    }
     const pathname = parsedUrl.pathname.replace(/\/+$/, "") || "/";
-    const expectedPrefix = `/s/${this.sessionToken}`;
+    const tokenMatch = pathname.match(/^\/s\/([^/]+)(\/.*)?$/);
+    const providedToken = tokenMatch ? tokenMatch[1] : "";
+    let tokenAuthorized = false;
+    if (this.isRunning && this.sessionToken && providedToken) {
+      const expectedBuf = Buffer.from(this.sessionToken, "utf8");
+      const providedBuf = Buffer.from(providedToken, "utf8");
+      if (expectedBuf.length === providedBuf.length) {
+        tokenAuthorized = crypto.timingSafeEqual(expectedBuf, providedBuf);
+      }
+    }
 
-    if (!this.isRunning || !this.sessionToken || !pathname.startsWith(expectedPrefix)) {
+    if (!tokenAuthorized) {
       res.writeHead(403, {
         "Content-Type": "text/html; charset=utf-8",
         Connection: "close",
@@ -1793,7 +1808,7 @@ class StudentPortalManager {
       return;
     }
 
-    const subRoute = pathname.slice(expectedPrefix.length) || "/";
+    const subRoute = (tokenMatch && tokenMatch[2]) || "/";
 
     // 1. GET /s/<token> -> Render Student Upload HTML Page
     if (req.method === "GET" && subRoute === "/") {
@@ -1822,21 +1837,36 @@ class StudentPortalManager {
 
     // 3. POST /s/<token>/upload -> Receive Student SPCK files, save locally, scan & trigger Drive Upload
     if (req.method === "POST" && subRoute === "/upload") {
-      const rawBody = await this.readRequestBody(req, MAX_UPLOAD_BODY_BYTES);
-      let body: IncomingStudentUploadBody;
-      try {
-        body = JSON.parse(rawBody) as IncomingStudentUploadBody;
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ success: false, error: "Dữ liệu tải lên không đúng định dạng JSON." }));
+      if (this.activeUploadCount >= MAX_CONCURRENT_UPLOADS) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: "Hệ thống đang xử lý nhiều bài nộp cùng lúc. Con vui lòng chờ 5 giây rồi bấm Nộp lại nhé!",
+          })
+        );
         return;
       }
+      this.activeUploadCount += 1;
+      try {
+        const rawBody = await this.readRequestBody(req, MAX_UPLOAD_BODY_BYTES);
+        let body: IncomingStudentUploadBody;
+        try {
+          body = JSON.parse(rawBody) as IncomingStudentUploadBody;
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ success: false, error: "Dữ liệu tải lên không đúng định dạng JSON." }));
+          return;
+        }
 
-      const result = await this.processStudentSubmission(body);
-      res.writeHead(result.success ? 200 : 400, {
-        "Content-Type": "application/json; charset=utf-8",
-      });
-      res.end(JSON.stringify(result));
+        const result = await this.processStudentSubmission(body);
+        res.writeHead(result.success ? 200 : 400, {
+          "Content-Type": "application/json; charset=utf-8",
+        });
+        res.end(JSON.stringify(result));
+      } finally {
+        this.activeUploadCount = Math.max(0, this.activeUploadCount - 1);
+      }
       return;
     }
 
@@ -1848,12 +1878,40 @@ class StudentPortalManager {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
+      let settled = false;
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearIdleTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearIdleTimer();
+        reject(err);
+      };
+
+      const armIdleTimer = () => {
+        clearIdleTimer();
+        idleTimer = setTimeout(() => {
+          req.destroy();
+          fail(new Error("Quá thời gian chờ nhận dữ liệu bài nộp. Con vui lòng thử nộp lại nhé."));
+        }, UPLOAD_BODY_IDLE_TIMEOUT_MS);
+      };
+
+      armIdleTimer();
 
       req.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        armIdleTimer();
         total += chunk.length;
         if (total > maxBytes) {
           req.destroy();
-          reject(
+          fail(
             new Error(
               `Tổng dung lượng bài nộp vượt quá giới hạn cho phép (${Math.round(
                 maxBytes / (1024 * 1024)
@@ -1866,11 +1924,24 @@ class StudentPortalManager {
       });
 
       req.on("end", () => {
+        if (settled) return;
+        settled = true;
+        clearIdleTimer();
         resolve(Buffer.concat(chunks).toString("utf8"));
       });
 
+      req.on("aborted", () => {
+        fail(new Error("Kết nối tải bài lên bị ngắt giữa chừng."));
+      });
+
+      req.on("close", () => {
+        if (!settled && !req.complete) {
+          fail(new Error("Kết nối tải bài lên đã đóng trước khi hoàn tất."));
+        }
+      });
+
       req.on("error", (err) => {
-        reject(err);
+        fail(err instanceof Error ? err : new Error(String(err)));
       });
     });
   }

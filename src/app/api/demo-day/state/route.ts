@@ -4,6 +4,7 @@ import {
   inspectClassDemoDayState,
 } from "@/lib/demo-day/demo-day-inspector";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -27,14 +28,14 @@ export async function GET(req: Request) {
   } catch (err: unknown) {
     if (err instanceof DemoDayClassNotFoundError) {
       return NextResponse.json(
-        { success: false, error: err.message },
+        { success: false, error: sanitizeErrorMessage(err) },
         { status: 404 }
       );
     }
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : "Không tải được dữ liệu Thi Demo.",
+        error: sanitizeErrorMessage(err instanceof Error ? err : "Không tải được dữ liệu Thi Demo."),
       },
       { status: 500 }
     );

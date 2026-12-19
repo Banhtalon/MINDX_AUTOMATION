@@ -44,7 +44,7 @@ import {
   findOwnerProvidedRootPhotos,
 } from "./spck-scanner";
 
-export const YOUTUBE_FRAMES_PER_STUDENT = 2;
+const YOUTUBE_FRAMES_PER_STUDENT = 2;
 const YT_FETCH_HEADERS: Record<string, string> = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -56,7 +56,7 @@ const YT_FETCH_HEADERS: Record<string, string> = {
 // 1. Parsing the Owner's input
 // ---------------------------------------------------------------------------
 
-export function extractYoutubeVideoId(rawUrl: string): string | null {
+function extractYoutubeVideoId(rawUrl: string): string | null {
   const s = String(rawUrl || "").trim();
   if (!s) return null;
   try {
@@ -78,7 +78,7 @@ export function extractYoutubeVideoId(rawUrl: string): string | null {
   return null;
 }
 
-export function extractYoutubePlaylistId(rawUrl: string): string | null {
+function extractYoutubePlaylistId(rawUrl: string): string | null {
   const s = String(rawUrl || "").trim();
   if (!s) return null;
   try {
@@ -94,7 +94,7 @@ export function extractYoutubePlaylistId(rawUrl: string): string | null {
   return null;
 }
 
-export function buildYoutubeWatchUrl(videoId: string): string {
+function buildYoutubeWatchUrl(videoId: string): string {
   return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
@@ -216,13 +216,16 @@ function collectPlaylistVideosFromData(data: any): Array<{ videoId: string; titl
   return out;
 }
 
-export async function fetchYoutubePlaylistVideos(playlistId: string): Promise<{
+async function fetchYoutubePlaylistVideos(playlistId: string): Promise<{
   playlistId: string;
   playlistTitle: string;
   videos: Array<{ videoId: string; title: string }>;
 }> {
   const url = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=vi`;
-  const res = await fetch(url, { headers: YT_FETCH_HEADERS });
+  const res = await fetch(url, {
+    headers: YT_FETCH_HEADERS,
+    signal: AbortSignal.timeout(20_000),
+  });
   if (!res.ok) {
     throw new Error(`Không đọc được danh sách phát YouTube (HTTP ${res.status}).`);
   }
@@ -245,11 +248,11 @@ export async function fetchYoutubePlaylistVideos(playlistId: string): Promise<{
   return { playlistId, playlistTitle, videos };
 }
 
-export async function fetchYoutubeVideoTitle(videoId: string): Promise<string> {
+async function fetchYoutubeVideoTitle(videoId: string): Promise<string> {
   try {
     const res = await fetch(
       `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(buildYoutubeWatchUrl(videoId))}`,
-      { headers: YT_FETCH_HEADERS }
+      { headers: YT_FETCH_HEADERS, signal: AbortSignal.timeout(15_000) }
     );
     if (!res.ok) return "";
     const json = (await res.json()) as { title?: string };
@@ -453,7 +456,10 @@ export function matchYoutubeVideosToStudents(
 
 async function downloadImage(url: string): Promise<Buffer | null> {
   try {
-    const res = await fetch(url, { headers: YT_FETCH_HEADERS });
+    const res = await fetch(url, {
+      headers: YT_FETCH_HEADERS,
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!res.ok) return null;
     const buf = Buffer.from(await res.arrayBuffer());
     // YouTube placeholder "no image" frames are tiny (≈ 1 KB)

@@ -18,6 +18,7 @@ import AdmZip from "adm-zip";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
+import { normalizePathKey } from "./demo-archive-stager";
 import { stageZipArchiveToTemp, ZIP_STAGE_CACHE_ROOT } from "./demo-archive-stager";
 import {
   buildScratchEditorUrl,
@@ -97,10 +98,6 @@ const ROBOTICS_BLOCK_EXTS = new Set([".iqblocks", ".v5blocks", ".llsp3", ".lmsp"
 
 const EXTRA_SENSITIVE_NAME_RE =
   /(?:^\.env(?:\.|$)|(?:^|[._-])(?:secret|secrets|credential|credentials|private[-_]?key|service[-_]?account|firebase[-_]?adminsdk|id_rsa|id_ed25519)(?:[._-]|$)|\.(?:pem|key|pfx|p12|jks|keystore|kdbx|ovpn)$)/i;
-
-function normalizePathKey(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
 
 function isSensitiveCodePath(relPath: string, sampleBuf?: Buffer): boolean {
   const segs = relPath.replace(/\\/g, "/").split("/").filter(Boolean);

@@ -27,6 +27,7 @@ import {
   suggestSpckQuickTagsFromProject,
 } from "@/lib/spck/spck-quick-tags";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -59,7 +60,7 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           success: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: sanitizeErrorMessage(err),
         },
         { status: 400 }
       );
@@ -427,7 +428,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

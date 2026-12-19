@@ -9,6 +9,7 @@ import {
   isPathAllowed,
   registerTeacherSelectedDirectory,
 } from "@/lib/security/path-allowlist";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 interface FolderEntry {
   name: string;
@@ -242,7 +243,7 @@ export async function POST(req: Request) {
       directories,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     const status = message.includes("Security Exception") ? 403 : 400;
     return NextResponse.json(
       {

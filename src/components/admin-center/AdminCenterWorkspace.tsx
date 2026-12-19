@@ -624,9 +624,11 @@ export function AdminCenterWorkspace() {
               <h1 className="text-lg sm:text-xl font-black">
                 Quản lý Cơ sở Admin — {overview?.centerCode || "205ALHP"}
               </h1>
-              <span className="neo-pill-substatus px-2.5 py-0.5 rounded-full text-xs font-extrabold">
-                205A Lê Hồng Phong
-              </span>
+              {(!overview?.centerCode || overview.centerCode.toUpperCase() === "205ALHP") && (
+                <span className="neo-pill-substatus px-2.5 py-0.5 rounded-full text-xs font-extrabold">
+                  205A Lê Hồng Phong
+                </span>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-3 text-xs font-semibold pl-11">
               <span>
@@ -646,7 +648,7 @@ export function AdminCenterWorkspace() {
               <span>
                 Teaching:{" "}
                 <strong>
-                  {overview?.adminTeachingUsernameMasked || "quangda"}
+                  {overview?.adminTeachingUsernameMasked || "Chưa cấu hình"}
                 </strong>
               </span>
               {overview?.latestScanRun && (

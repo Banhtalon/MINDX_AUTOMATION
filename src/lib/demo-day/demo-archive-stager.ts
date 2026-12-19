@@ -31,7 +31,7 @@ const SKIP_ARCHIVE_SEGMENTS = new Set([
   "venv",
 ]);
 
-function normalizePathKey(p: string): string {
+export function normalizePathKey(p: string): string {
   return process.platform === "win32" ? p.toLowerCase() : p;
 }
 

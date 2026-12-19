@@ -22,6 +22,7 @@ import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const SECURITY_ERROR_REGEX =
   /allowlist|symlink|junction|vượt ra ngoài|tương đối|null|bị chặn|nhạy cảm|không hợp lệ|thoát thư mục|thoát khỏi vùng/i;
@@ -93,7 +94,7 @@ export async function POST(req: Request) {
           errors.push({
             studentId: t.studentId,
             fullName: t.fullName,
-            error: err instanceof Error ? err.message : "Lỗi giải nén dự án GameMaker",
+            error: sanitizeErrorMessage(err instanceof Error ? err : "Lỗi giải nén dự án GameMaker"),
           });
         }
       }
@@ -463,14 +464,14 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           success: false,
-          error: err.message,
+          error: sanitizeErrorMessage(err),
           activeProcessCount: getActiveDemoProcessCount(),
         },
         { status: 404 }
       );
     }
     const message =
-      err instanceof Error ? err.message : "Lỗi khi khởi chạy bài Demo.";
+      sanitizeErrorMessage(err instanceof Error ? err : "Lỗi khi khởi chạy bài Demo.");
     return NextResponse.json(
       {
         success: false,

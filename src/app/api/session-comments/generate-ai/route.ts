@@ -18,6 +18,7 @@ import {
   sessionFeedbackRepo,
   studentRepo,
 } from "@/lib/db/sqlite";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseJsonArraySafe(raw?: string | null): string[] {
   if (!raw || typeof raw !== "string") return [];
@@ -594,7 +595,7 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

@@ -5,6 +5,7 @@ import {
   lookupPreviousSessionUnsubmittedBtvn,
   parseBtvnLookupRequestBody,
 } from "@/lib/homework/lms-btvn-lookup";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -24,14 +25,14 @@ export async function POST(req: Request) {
   } catch (err: unknown) {
     if (err instanceof BtvnLookupError) {
       return NextResponse.json(
-        { success: false, error: err.message, code: err.code },
+        { success: false, error: sanitizeErrorMessage(err), code: err.code },
         { status: err.statusCode }
       );
     }
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : "Lỗi máy chủ khi tra cứu BTVN từ LMS.",
+        error: sanitizeErrorMessage(err instanceof Error ? err : "Lỗi máy chủ khi tra cứu BTVN từ LMS."),
       },
       { status: 500 }
     );

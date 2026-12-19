@@ -26,6 +26,7 @@ import {
   stripExistingCheckpointHeaderLine,
   type CheckpointStudentData,
 } from "../checkpoint/checkpoint-competency";
+import { escapeRegExp } from "../ai/pii-anonymizer";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 
 export type QcWarningCategory = "TEXT_FIXABLE" | "SCORE_SYNC" | "INFO";
@@ -453,10 +454,6 @@ const VIET_COMMON_CAPITALIZED_WORDS = new Set<string>([
   "thành",
   "btvn",
 ]);
-
-function escapeRegExp(str: string): string {
-  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function stripVietnameseForMatch(raw: string): string {
   return stripVietnameseDiacritics(String(raw || ""))

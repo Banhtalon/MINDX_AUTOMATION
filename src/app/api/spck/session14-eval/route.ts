@@ -11,6 +11,7 @@ import {
   getEffectiveClassSession14Summary,
 } from "@/lib/local-files/spck-demo-score-reader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseOptionalSummaryExpectedVersion(
   body: Record<string, unknown> | null | undefined
@@ -67,7 +68,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -421,7 +422,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

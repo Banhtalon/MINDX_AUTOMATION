@@ -20,6 +20,7 @@ import {
   mergeExistingTeachingTasksWithStandardFive,
 } from "../gemini/teaching-project-generator";
 import { isValidLmsClassCode } from "../lms/lms-class-url";
+import { isRemoteStudentInactive } from "../utils/vietnamese-match";
 import {
   isLmsApiReadEnabled,
   isLmsAuthFailureError,
@@ -143,14 +144,6 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function isRemoteStudentInactive(status: unknown): boolean {
-  const s = String(status || "").trim().toLowerCase();
-  if (!s) return false;
-  return /nghỉ|bảo\s*lưu|inactive|dropped|dừng|chuyển\s*lớp|quit|pause|hold/i.test(
-    s
-  );
 }
 
 function validateExplicitClassCodes(

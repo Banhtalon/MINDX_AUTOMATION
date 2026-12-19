@@ -29,6 +29,7 @@ import {
   upsertCheckpointHeaderIntoFinalText,
 } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const safeHasCompleteCompAp =
   typeof hasCompleteCompetencyScoresForClassPure === "function"
@@ -1061,7 +1062,7 @@ export async function POST(req: Request) {
             body: {
               success: false,
               studentId: fallbackStudentId,
-              error: itemErr instanceof Error ? itemErr.message : String(itemErr),
+              error: (typeof sanitizeErrorMessage === "function" ? sanitizeErrorMessage(itemErr) : (itemErr instanceof Error ? itemErr.message : String(itemErr))),
             },
           };
         }
@@ -1128,7 +1129,7 @@ export async function POST(req: Request) {
     return NextResponse.json(singleRes.body, { status: singleRes.statusHttp });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: (typeof sanitizeErrorMessage === "function" ? sanitizeErrorMessage(err) : (err instanceof Error ? err.message : String(err))) },
       { status: 500 }
     );
   }

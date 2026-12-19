@@ -22,6 +22,7 @@ import {
   resolveRubricForTarget,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
 import type { HomeworkLessonKind } from "@/lib/types";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_B64_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 1024;
@@ -112,7 +113,7 @@ export async function GET(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }
@@ -404,7 +405,7 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

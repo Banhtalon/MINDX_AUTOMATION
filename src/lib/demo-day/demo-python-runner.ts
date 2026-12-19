@@ -21,9 +21,10 @@ import os from "node:os";
 import path from "node:path";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
 import { isStreamlitSourceCode } from "../local-files/spck-streamlit-screenshotter";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped as isEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed, isPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
+import { normalizePathKey } from "./demo-archive-stager";
 
 export type PythonRunKind =
   | "PYTHON"
@@ -419,10 +420,6 @@ export function resetDemoPythonCacheForTests(): void {
   g.__mindxDemoPyStdlibSet = null;
 }
 
-function normalizePathKey(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
 function normalizePyPackageName(name: string): string {
   return String(name || "")
     .trim()
@@ -432,13 +429,6 @@ function normalizePyPackageName(name: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  );
 }
 
 function buildSafeDemoPythonEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {

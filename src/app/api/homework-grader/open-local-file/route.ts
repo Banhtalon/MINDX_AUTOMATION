@@ -8,6 +8,7 @@ import {
 } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import { homeworkSubmissionRepo } from "@/lib/db/sqlite";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -219,7 +220,7 @@ export async function POST(req: Request) {
       {
         success: false,
         error: `Không thể mở Windows Explorer: ${
-          err instanceof Error ? err.message : String(err)
+          sanitizeErrorMessage(err)
         }`,
       },
       { status: 500 }

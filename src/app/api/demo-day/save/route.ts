@@ -16,6 +16,7 @@ import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseExistingOverrides(rawJson?: string): Record<string, DemoDayStudentOverride> {
   if (!rawJson) return {};
@@ -145,7 +146,7 @@ export async function POST(req: Request) {
             return NextResponse.json(
               {
                 success: false,
-                error: err instanceof Error ? err.message : "Tệp Slide không hợp lệ.",
+                error: sanitizeErrorMessage(err instanceof Error ? err : "Tệp Slide không hợp lệ."),
               },
               { status: 403 }
             );
@@ -176,9 +177,7 @@ export async function POST(req: Request) {
                 {
                   success: false,
                   error:
-                    err instanceof Error
-                      ? err.message
-                      : "Tệp sản phẩm nằm ngoài thư mục học sinh.",
+                    sanitizeErrorMessage(err instanceof Error ? err : "Tệp sản phẩm nằm ngoài thư mục học sinh."),
                 },
                 { status: 403 }
               );
@@ -272,14 +271,14 @@ export async function POST(req: Request) {
   } catch (err: unknown) {
     if (err instanceof DemoDayClassNotFoundError) {
       return NextResponse.json(
-        { success: false, error: err.message },
+        { success: false, error: sanitizeErrorMessage(err) },
         { status: 404 }
       );
     }
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : "Không thể lưu trạng thái Thi Demo.",
+        error: sanitizeErrorMessage(err instanceof Error ? err : "Không thể lưu trạng thái Thi Demo."),
       },
       { status: 500 }
     );

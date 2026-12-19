@@ -217,11 +217,14 @@ interface QuickTagItem {
 
 function classifyQuickTagTrack(tag: QuickTagItem): "common" | "coding" | "robotics" | "session14" {
   const track = String(tag.track || "").trim().toLowerCase();
+  if (track === "session14" || track === "spck") return "session14";
+  if (track === "robotics") return "robotics";
+  if (track === "coding") return "coding";
+  if (track === "common") return "common";
   const cat = String(tag.category || "").toLowerCase();
   const catName = String(tag.categoryName || "").toLowerCase();
   const id = String(tag.id || "").toLowerCase();
   if (
-    track === "session14" ||
     cat.startsWith("spck_") ||
     cat.includes("session14") ||
     id.startsWith("s14_") ||
@@ -229,8 +232,6 @@ function classifyQuickTagTrack(tag: QuickTagItem): "common" | "coding" | "roboti
   ) {
     return "session14";
   }
-  if (track === "robotics") return "robotics";
-  if (track === "coding") return "coding";
   if (
     cat.includes("robot") ||
     cat.startsWith("rob_") ||

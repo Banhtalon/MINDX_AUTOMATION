@@ -9,6 +9,7 @@ import {
   isValidLmsClassCode,
 } from "@/lib/lms/lms-class-url";
 import { resolveKnownLmsClassId } from "@/lib/lms/lms-class-id-store";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseTabParam(raw: unknown): number {
   if (raw === undefined || raw === null || raw === "") {
@@ -66,7 +67,7 @@ export async function GET(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }
@@ -164,7 +165,7 @@ export async function POST(req: Request) {
     );
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

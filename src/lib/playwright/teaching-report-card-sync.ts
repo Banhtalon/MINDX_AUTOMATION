@@ -24,6 +24,7 @@ import {
   runWithStopGuard,
 } from "../teaching/teaching-http-client";
 import {
+  isRemoteStudentInactive,
   normalizeVietnameseName,
   normalizeVietnameseNamePreserveTones,
 } from "../utils/vietnamese-match";
@@ -106,25 +107,6 @@ export function parseStrictFiniteScore(raw: unknown): number | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
-}
-
-function isRemoteStudentInactive(status: unknown): boolean {
-  const raw = String(status || "")
-    .normalize("NFC")
-    .trim()
-    .toLowerCase();
-  if (!raw) return false;
-  const asciiTokens = normalizeVietnameseName(raw.replace(/[_-]+/g, " "));
-  if (
-    /\b(nghi|nghi hoc|tam nghi|bao luu|chuyen lop|bo hoc|da nghi|khong hoat dong|ngung hoc|dung hoc|inactive|dropped|quit|pause|paused|hold|withdrawn|disabled|deleted|archive|archived|stop|stopped)\b/i.test(
-      asciiTokens
-    )
-  ) {
-    return true;
-  }
-  return /nghỉ|bảo\s*lưu|inactive|dropped|dừng|chuyển\s*lớp|nghi_hoc|tam_nghi|bao_luu|chuyen_lop|bo_hoc|da_nghi|보류|휴학|퇴원/i.test(
-    raw
-  );
 }
 
 function isLegitimateEmptyScoreField(value: unknown): boolean {

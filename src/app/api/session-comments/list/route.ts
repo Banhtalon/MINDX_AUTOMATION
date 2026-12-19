@@ -31,6 +31,7 @@ import {
   resolveCheckpointStageForSession,
 } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const safeFilterInheritableQuickTags =
   typeof filterInheritableQuickTags === "function"
@@ -530,7 +531,7 @@ export async function GET(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: (typeof sanitizeErrorMessage === "function" ? sanitizeErrorMessage(err) : (err instanceof Error ? err.message : String(err))) },
       { status: 500 }
     );
   }

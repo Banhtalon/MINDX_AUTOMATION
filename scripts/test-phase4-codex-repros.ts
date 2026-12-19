@@ -5,7 +5,6 @@ import crypto from "node:crypto";
 import vm from "node:vm";
 import { stripTypeScriptTypes } from "node:module";
 import Database from "better-sqlite3";
-import * as XLSX from "xlsx";
 import { ScoreScraper } from "../src/lib/playwright/scrape-scores";
 import { buildAutoZaloBroadcastText } from "../src/lib/zalo/zalo-summary";
 import { CommentGenerator } from "../src/lib/gemini/comment-generator";

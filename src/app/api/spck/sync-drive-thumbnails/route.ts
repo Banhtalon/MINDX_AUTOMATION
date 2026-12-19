@@ -13,6 +13,7 @@ import {
   validateLocalRequest,
 } from "@/lib/security/local-guard";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -104,7 +105,7 @@ export async function POST(req: Request) {
       warning,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     const isClientError =
       message.includes("Thiếu mã lớp") ||
       message.includes("không hợp lệ") ||

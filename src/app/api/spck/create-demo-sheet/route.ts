@@ -9,6 +9,7 @@ import {
 } from "@/lib/playwright/spck-demo-sheet";
 import { detectCoursePrefixFromClassId } from "@/lib/playwright/spck-drive-uploader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function GET(req: Request) {
   const guard = validateLocalRequest(req);
@@ -49,7 +50,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -119,7 +120,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

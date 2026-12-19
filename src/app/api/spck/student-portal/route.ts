@@ -3,6 +3,7 @@ import { type SpckSessionSlotNumber } from "@/lib/db/sqlite";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function resolveSessionSlot(raw: unknown): SpckSessionSlotNumber {
   const num = Number(raw);
@@ -57,7 +58,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -157,7 +158,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 400 }
     );

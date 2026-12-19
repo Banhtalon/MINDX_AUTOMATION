@@ -571,6 +571,7 @@ async function fetchInitialProfileAndStudios(accessToken: string): Promise<{
   try {
     const profRes = await fetch(`${apiBase}/gamedev/profile`, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15_000),
     });
     if (profRes.ok) {
       const profJson = (await profRes.json().catch(() => null)) as {
@@ -590,6 +591,7 @@ async function fetchInitialProfileAndStudios(accessToken: string): Promise<{
   try {
     const stuRes = await fetch(`${apiBase}/gamedev/studios?pageSize=999`, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15_000),
     });
     if (stuRes.ok) {
       const stuJson = (await stuRes.json().catch(() => null)) as {

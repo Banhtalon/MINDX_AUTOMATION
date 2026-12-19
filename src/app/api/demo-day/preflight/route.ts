@@ -26,28 +26,15 @@ import {
 } from "@/lib/gxgames/gxgames-auth";
 import { SpckGxGamesDeployer } from "@/lib/gxgames/spck-gxgames-deployer";
 import { isGameMakerGxTrack } from "@/lib/local-files/spck-scanner";
-import { taskQueue } from "@/lib/queue/task-queue";
+import {
+  getQueueStopEpoch as getCurrentStopEpoch,
+  isQueueEmergencyStopped as isEmergencyStopped,
+} from "@/lib/queue/task-queue";
 import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
-import { redactSecrets } from "@/lib/security/secret-redactor";
-
-function getCurrentStopEpoch(): number {
-  const queueEpoch = taskQueue.getStopEpoch();
-  const procEpoch = Number(
-    (process as unknown as { __mindxQueueStopEpoch?: number })?.__mindxQueueStopEpoch || 0
-  );
-  return Math.max(queueEpoch, procEpoch);
-}
-
-function isEmergencyStopped(startStopEpoch?: number): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (startStopEpoch !== undefined && getCurrentStopEpoch() !== startStopEpoch) ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  );
-}
+import { redactSecrets, sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function emergencyStopResponse() {
   return NextResponse.json(
@@ -283,10 +270,10 @@ export async function POST(req: Request) {
               errors.push({
                 studentId: t.studentId,
                 fullName: t.fullName,
-                error:
-                  err instanceof Error
-                    ? err.message
-                    : "Lỗi biên dịch GameMaker WASM",
+                error: sanitizeErrorMessage(
+                  err instanceof Error ? err : "Lỗi biên dịch GameMaker WASM",
+                  getActiveGxGamesSecretValues()
+                ),
               });
             }
           }
@@ -311,8 +298,10 @@ export async function POST(req: Request) {
             errors.push({
               studentId: t.studentId,
               fullName: t.fullName,
-              error:
-                err instanceof Error ? err.message : "Lỗi giải nén gói .zip",
+              error: sanitizeErrorMessage(
+                err instanceof Error ? err : "Lỗi giải nén gói .zip",
+                getActiveGxGamesSecretValues()
+              ),
             });
           }
         }
@@ -341,8 +330,10 @@ export async function POST(req: Request) {
             errors.push({
               studentId: t.studentId,
               fullName: t.fullName,
-              error:
-                err instanceof Error ? err.message : "Lỗi chuyển đổi Slide sang PDF",
+              error: sanitizeErrorMessage(
+                err instanceof Error ? err : "Lỗi chuyển đổi Slide sang PDF",
+                getActiveGxGamesSecretValues()
+              ),
             });
           }
         }
@@ -676,12 +667,17 @@ export async function POST(req: Request) {
   } catch (err: unknown) {
     if (err instanceof DemoDayClassNotFoundError) {
       return NextResponse.json(
-        { success: false, error: err.message },
+        {
+          success: false,
+          error: sanitizeErrorMessage(err, getActiveGxGamesSecretValues()),
+        },
         { status: 404 }
       );
     }
-    const message =
-      err instanceof Error ? err.message : "Lỗi kiểm tra / chuẩn bị lớp Demo Day.";
+    const message = sanitizeErrorMessage(
+      err instanceof Error ? err : "Lỗi kiểm tra / chuẩn bị lớp Demo Day.",
+      getActiveGxGamesSecretValues()
+    );
     return NextResponse.json(
       { success: false, error: message },
       { status: 500 }

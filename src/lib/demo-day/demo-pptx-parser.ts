@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import AdmZip from "adm-zip";
+import { normalizePathKey } from "./demo-archive-stager";
 import type {
   PptxViewerImage,
   PptxViewerPayload,
@@ -191,10 +192,6 @@ function buildSanitizedOfficeEnv(): NodeJS.ProcessEnv {
     env[k] = v;
   }
   return env;
-}
-
-function normalizePathKey(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
 /**

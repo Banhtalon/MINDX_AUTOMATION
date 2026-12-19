@@ -16,7 +16,7 @@ import AdmZip from "adm-zip";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
 import { detectCoursePrefixFromClassId } from "../playwright/spck-drive-uploader";
 import { assertPathAllowed } from "../security/path-allowlist";
-import { stageZipArchiveToTemp } from "./demo-archive-stager";
+import { normalizePathKey, stageZipArchiveToTemp } from "./demo-archive-stager";
 import type { PptxViewerPayload } from "./demo-day-helpers";
 import {
   buildOrGetGameMakerLocalWasm,
@@ -146,10 +146,6 @@ function isDryRunMode(): boolean {
 
 function allowPythonInDryRun(): boolean {
   return process.env.MINDX_DEMO_ALLOW_PYTHON_IN_DRY_RUN === "1";
-}
-
-function normalizePathKey(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
 /**

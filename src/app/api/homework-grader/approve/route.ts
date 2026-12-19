@@ -24,11 +24,13 @@ import {
   calculateTotalScoreFromCriteria,
 } from "@/lib/gemini/score-auditor";
 import { sanitizeFeedbackHtml } from "@/lib/gemini/homework-grader";
+import { isManualTeacherCriteriaArray } from "@/lib/lms/lms-homework-grade-helpers";
 import {
   getCheckpointStageFromSessionNumber,
   isDedicatedCheckpointColumn,
   resolveTargetMatrixColumn,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function stripHtmlToPlainText(raw: string): string {
   return String(raw || "")
@@ -43,17 +45,6 @@ function stripHtmlToPlainText(raw: string): string {
     .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function isManualTeacherCriteriaArray(arr: unknown): boolean {
-  return (
-    Array.isArray(arr) &&
-    arr.length === 1 &&
-    arr[0] !== null &&
-    typeof arr[0] === "object" &&
-    ((arr[0] as any).criterionId === "MANUAL_TEACHER_GRADE" ||
-      (arr[0] as any).criterionId === "MANUAL_PARSE_ERROR_GRADE")
-  );
 }
 
 function buildManualTeacherCriteria(
@@ -1239,7 +1230,7 @@ export async function POST(req: Request) {
     return NextResponse.json(singleTxResult.payload, { status: singleTxResult.httpStatus });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

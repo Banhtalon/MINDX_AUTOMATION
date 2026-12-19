@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { config } from "../config";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueStoppedError, taskQueue } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 
 export interface SharedRemoteTeachingStudent {
@@ -86,11 +86,6 @@ const TRANSIENT_TEACHING_NET_ERROR_CODES = new Set([
 
 const sharedSessions = new Map<string, SharedSessionEntry>();
 const sharedStudentCache = new Map<string, CachedStudentsEntry>();
-
-function isQueueStoppedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /QUEUE_STOPPED/i.test(msg);
-}
 
 export function isTransientTeachingNetworkError(err: unknown): boolean {
   if (!err || isQueueStoppedError(err)) return false;

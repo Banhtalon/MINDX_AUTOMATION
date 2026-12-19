@@ -4,6 +4,7 @@ import { taskQueue } from "@/lib/queue/task-queue";
 import { HomeworkGradeWorker } from "@/lib/playwright/grade-worker";
 import { ScoreScraper } from "@/lib/playwright/scrape-scores";
 import { isRoboticsClassCode } from "@/lib/db/sqlite";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -141,7 +142,7 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

@@ -96,13 +96,6 @@ function formatClassOwnerMissingItems(cls: AdminClassRowDto): string[] {
   return items;
 }
 
-function formatMissingItemsForClass(cls: AdminClassRowDto): string[] {
-  return [
-    ...formatWeeklySessionMissingItems(cls),
-    ...formatClassOwnerMissingItems(cls),
-  ];
-}
-
 interface TeacherAssignmentBucketItem {
   cls: AdminClassRowDto;
   includeWeekly: boolean;

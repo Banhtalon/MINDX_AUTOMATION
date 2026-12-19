@@ -22,6 +22,7 @@ import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import { studentPortalManager } from "@/lib/student-portal/student-portal-server";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const latestSessionDraftByStudent = new Map<
   string,
@@ -1134,7 +1135,7 @@ export async function POST(req: Request) {
       sessionDraft: savedSessionRow,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     return NextResponse.json(
       {
         success: false,

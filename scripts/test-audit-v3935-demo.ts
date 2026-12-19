@@ -35,7 +35,80 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import AdmZip from "adm-zip";
-import XLSX from "xlsx";
+
+function writeMinimalXlsxFixture(
+  filePath: string,
+  sheetName: string,
+  studentLabel: string,
+  scoreValue: number
+): void {
+  const zip = new AdmZip();
+  zip.addFile(
+    "[Content_Types].xml",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+        `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+        `<Default Extension="xml" ContentType="application/xml"/>` +
+        `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+        `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+        `</Types>`,
+      "utf8"
+    )
+  );
+  zip.addFile(
+    "_rels/.rels",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+        `</Relationships>`,
+      "utf8"
+    )
+  );
+  zip.addFile(
+    "xl/workbook.xml",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+        `<sheets><sheet name="${sheetName}" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "utf8"
+    )
+  );
+  zip.addFile(
+    "xl/_rels/workbook.xml.rels",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+        `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+        `</Relationships>`,
+      "utf8"
+    )
+  );
+  zip.addFile(
+    "xl/worksheets/sheet1.xml",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>Private marks</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>${studentLabel}</t></is></c><c r="B2"><v>${scoreValue}</v></c></row>` +
+        `</sheetData></worksheet>`,
+      "utf8"
+    )
+  );
+  zip.writeZip(filePath);
+}
+
+function readMinimalXlsxMarker(filePath: string, expectedSheet: string, expectedVal: number): void {
+  const zip = new AdmZip(filePath);
+  const wbXml = zip.readAsText("xl/workbook.xml");
+  assert.ok(wbXml.includes(`name="${expectedSheet}"`), `Workbook must contain sheet "${expectedSheet}"`);
+  const sheetEntries = zip
+    .getEntries()
+    .filter((e) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(e.entryName));
+  const combined = sheetEntries.map((e) => e.getData().toString("utf8")).join("\n");
+  assert.ok(combined.includes(`<v>${expectedVal}</v>`), `Workbook must contain cell value ${expectedVal}`);
+}
 
 const ROOT = process.cwd();
 
@@ -152,17 +225,8 @@ async function main() {
       const localXlsxPath = path.join(rootDir, `${title}.xlsx`);
       let localXlsxShaBefore: string | null = null;
       if (mode === "H10-teacher-xlsx") {
-        const book = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(
-          book,
-          XLSX.utils.aoa_to_sheet([
-            ["Private marks"],
-            ["Student One", 9],
-          ]),
-          "Teacher notes"
-        );
-        XLSX.writeFile(book, localXlsxPath);
-        assert.equal(XLSX.readFile(localXlsxPath).Sheets["Teacher notes"].B2.v, 9);
+        writeMinimalXlsxFixture(localXlsxPath, "Teacher notes", "Student One", 9);
+        readMinimalXlsxMarker(localXlsxPath, "Teacher notes", 9);
         localXlsxShaBefore = sha256FileIfExists(localXlsxPath);
       } else if (mode === "H10-bot-edited-xlsx") {
         const tplBuf = fs.readFileSync(
@@ -184,17 +248,30 @@ async function main() {
         });
         fs.writeFileSync(localXlsxPath, botBuf);
         // Simulate teacher opening bot-created .xlsx and entering final Demo scores
-        const editedWb = XLSX.readFile(localXlsxPath);
-        XLSX.utils.book_append_sheet(
-          editedWb,
-          XLSX.utils.aoa_to_sheet([
-            ["Judge", "Score"],
-            ["Student One", 9.5],
-          ]),
-          "Judge Final"
+        const editedZip = new AdmZip(localXlsxPath);
+        const wbXml = editedZip.readAsText("xl/workbook.xml");
+        editedZip.updateFile(
+          "xl/workbook.xml",
+          Buffer.from(
+            wbXml.replace(
+              "</sheets>",
+              `<sheet name="Judge Final" sheetId="99" r:id="rId99"/></sheets>`
+            ),
+            "utf8"
+          )
         );
-        XLSX.writeFile(editedWb, localXlsxPath);
-        assert.equal(XLSX.readFile(localXlsxPath).Sheets["Judge Final"].B2.v, 9.5);
+        editedZip.addFile(
+          "xl/worksheets/sheet99.xml",
+          Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+              `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+              `<row r="2"><c r="A2" t="inlineStr"><is><t>Student One</t></is></c><c r="B2"><v>9.5</v></c></row>` +
+              `</sheetData></worksheet>`,
+            "utf8"
+          )
+        );
+        editedZip.writeZip(localXlsxPath);
+        readMinimalXlsxMarker(localXlsxPath, "Judge Final", 9.5);
         localXlsxShaBefore = sha256FileIfExists(localXlsxPath);
       }
 
@@ -478,7 +555,7 @@ async function main() {
       rH10a.localXlsxShaBefore,
       "[H10a] Nội dung tệp Excel giáo viên phải giữ nguyên từng byte!"
     );
-    assert.equal(XLSX.readFile(rH10a.localXlsxPath).Sheets["Teacher notes"].B2.v, 9);
+    readMinimalXlsxMarker(rH10a.localXlsxPath, "Teacher notes", 9);
 
     const rH10b = await runDemoScenario("H10-bot-edited-xlsx", 2);
     assert.ifError(rH10b.err);
@@ -493,7 +570,7 @@ async function main() {
       rH10b.localXlsxShaBefore,
       "[H10b] Nội dung tệp Excel do giáo viên sửa phải giữ nguyên từng byte!"
     );
-    assert.equal(XLSX.readFile(rH10b.localXlsxPath).Sheets["Judge Final"].B2.v, 9.5);
+    readMinimalXlsxMarker(rH10b.localXlsxPath, "Judge Final", 9.5);
     console.log("  -> PASS [H10] (teacher-xlsx & bot-edited-xlsx 100% byte-for-byte intact).");
 
     // =========================================================================

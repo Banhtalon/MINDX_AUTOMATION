@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { validateLocalRequest, parseJsonPlainObjectBody } from "@/lib/security/local-guard";
 import { getGeminiModel } from "@/lib/gemini/client";
 import { parseBtvnImageOcrResponse } from "@/lib/homework/lms-btvn-lookup";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -111,7 +112,7 @@ Quy tắc:
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

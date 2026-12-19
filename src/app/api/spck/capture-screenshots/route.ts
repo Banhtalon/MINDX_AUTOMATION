@@ -25,6 +25,7 @@ import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import { SequentialTaskQueue } from "@/lib/queue/task-queue";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -376,7 +377,7 @@ export async function POST(req: Request) {
       records: updatedRecords,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     const status = message.includes("[Security]") ? 403 : 500;
     return NextResponse.json(
       {

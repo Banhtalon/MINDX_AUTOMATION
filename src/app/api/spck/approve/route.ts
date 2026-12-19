@@ -27,11 +27,8 @@ import {
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
-
-function normalizeReviewedFilePathKey(rawPath?: string | null): string {
-  const trimmed = String(rawPath || "").trim();
-  return trimmed ? trimmed.replace(/[\\/]+/g, "/") : "";
-}
+import { lookupReviewedFileHash } from "@/lib/spck/spck-ui-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function isDefaultSpckThumbnailPath(rawPath: string): boolean {
   const trimmed = String(rawPath || "").trim();
@@ -74,24 +71,6 @@ function extractReviewedFileHashes(rev: any): {
     }
   }
   return { provided: true, hashes: out };
-}
-
-function lookupReviewedFileHash(
-  hashes: Record<string, string>,
-  rawPath: string
-): string | undefined {
-  const trimmed = String(rawPath || "").trim();
-  if (!trimmed) return undefined;
-  if (Object.prototype.hasOwnProperty.call(hashes, trimmed)) {
-    return hashes[trimmed];
-  }
-  const normTarget = normalizeReviewedFilePathKey(trimmed);
-  for (const [k, v] of Object.entries(hashes)) {
-    if (normalizeReviewedFilePathKey(k) === normTarget) {
-      return v;
-    }
-  }
-  return undefined;
 }
 
 function computeLiveFileByteDigestNoCache(rawPath?: string | null): string {
@@ -645,7 +624,7 @@ export async function POST(req: Request) {
             }
           }
         } catch (err) {
-          resourceError = err instanceof Error ? err.message : String(err);
+          resourceError = sanitizeErrorMessage(err);
         }
       }
       if (!resourceError) {
@@ -667,7 +646,7 @@ export async function POST(req: Request) {
               break;
             }
           } catch (err) {
-            resourceError = err instanceof Error ? err.message : String(err);
+            resourceError = sanitizeErrorMessage(err);
             break;
           }
         }
@@ -681,7 +660,7 @@ export async function POST(req: Request) {
               break;
             }
           } catch (err) {
-            resourceError = err instanceof Error ? err.message : String(err);
+            resourceError = sanitizeErrorMessage(err);
             break;
           }
         }
@@ -925,7 +904,7 @@ export async function POST(req: Request) {
       records: updatedRecords,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     const isClientErr =
       message.includes("Buổi nộp SPCK") ||
       message.includes("không tồn tại trong danh sách buổi học") ||

@@ -9,6 +9,7 @@ import {
   syncSessionTop3MedalsInDb,
   validateAndNormalizeSaveItems,
 } from "@/lib/classroom/classroom-server-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -75,7 +76,7 @@ export async function POST(req: Request) {
     });
   } catch (err: unknown) {
     const message =
-      err instanceof Error ? err.message : "Lỗi máy chủ khi lưu dữ liệu giờ học.";
+      sanitizeErrorMessage(err instanceof Error ? err : "Lỗi máy chủ khi lưu dữ liệu giờ học.");
     return NextResponse.json(
       { success: false, error: message },
       { status: 500 }

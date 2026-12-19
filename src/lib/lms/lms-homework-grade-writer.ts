@@ -20,7 +20,10 @@ import {
   isDedicatedCheckpointColumn,
   resolveTargetMatrixColumn,
 } from "../checkpoint/checkpoint-column-resolver";
-import { redactSecrets } from "../security/secret-redactor";
+import {
+  redactSecrets,
+  sanitizeErrorMessage as redactErrorMessage,
+} from "../security/secret-redactor";
 import {
   LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_QUERY,
   LMS_FIND_STUDENT_SUBMISSION_BY_CLASS_LEGACY_WITH_NOTE_QUERY,
@@ -343,8 +346,8 @@ function resolveVerifiedExpectedStudentUid(params: {
 }
 
 function sanitizeErrorMessage(err: unknown, extraSecrets: string[]): string {
-  const raw = err instanceof Error ? err.message : String(err || "Unknown error");
-  return redactSecrets(stripAnsiCodes(raw), extraSecrets).trim();
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  return redactErrorMessage(stripAnsiCodes(raw), extraSecrets).trim();
 }
 
 function checkLiveStudentActiveInSqlite(params: {

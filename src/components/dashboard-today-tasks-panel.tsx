@@ -28,7 +28,7 @@ function stripCircledNumber(label: string): string {
     .trim();
 }
 
-export function formatShortTeacherName(raw?: string | null): string {
+function formatShortTeacherName(raw?: string | null): string {
   const cleaned = String(raw || "").trim();
   if (!cleaned) return "";
   const shortened = cleaned

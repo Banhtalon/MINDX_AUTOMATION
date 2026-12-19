@@ -19,6 +19,7 @@ import {
 } from "@/lib/db/json-config";
 import { getDefaultCheckpointSessions } from "@/lib/quick-tags";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export const dynamic = "force-dynamic";
 
@@ -144,7 +145,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -179,9 +180,7 @@ export async function POST(req: Request) {
         {
           success: false,
           error:
-            parseErr instanceof Error
-              ? parseErr.message
-              : "Payload JSON không hợp lệ.",
+            sanitizeErrorMessage(parseErr instanceof Error ? parseErr : "Payload JSON không hợp lệ."),
         },
         { status: 400 }
       );
@@ -942,7 +941,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

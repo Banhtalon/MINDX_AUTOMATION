@@ -15,6 +15,7 @@ import {
   queryClassDirectory,
   type ClassDirectoryScope,
 } from "@/lib/classes/class-directory";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseScope(rawScope: unknown): ClassDirectoryScope | null {
   if (rawScope === undefined || rawScope === null || String(rawScope).trim() === "") {
@@ -65,7 +66,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -377,7 +378,7 @@ export async function POST(req: Request) {
         : scope === "all"
         ? allClasses
         : runningClasses;
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = sanitizeErrorMessage(err);
     const isStopped =
       err?.name === "TeachingStopError" ||
       taskQueue.getStatus().isStopped ||

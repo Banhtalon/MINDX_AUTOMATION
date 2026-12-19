@@ -13,7 +13,8 @@ import {
   getDynamicAdminConfig,
   getDynamicLmsApiReadEnvValue,
 } from "../config";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueStoppedError, taskQueue } from "../queue/task-queue";
+export { isQueueStoppedError };
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets, sanitizeErrorMessage } from "../security/secret-redactor";
 import { ensureQueueNotStopped } from "../teaching/teaching-http-client";
@@ -206,11 +207,6 @@ const globalForLmsHttp = globalThis as unknown as {
 };
 
 export const LMS_TOKEN_BOOTSTRAP_REQUIRED_PREFIX = "[Token Bootstrap Required]";
-
-export function isQueueStoppedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /QUEUE_STOPPED/i.test(msg);
-}
 
 export function isLmsTokenBootstrapRequiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
@@ -2275,10 +2271,6 @@ export function classifyLmsHttpResponseError(
     return "NONE";
   }
   return "OTHER";
-}
-
-function isLmsAuthErrorStatusOrMessage(status: number, bodyObj: any): boolean {
-  return classifyLmsHttpResponseError(status, bodyObj) === "TOKEN_EXPIRED_OR_INVALID";
 }
 
 function parseStrictFirebaseCodeToken(

@@ -3,6 +3,7 @@ import { assertClassHasSpckSession } from "@/lib/db/sqlite";
 import { importYoutubeProductsForClass } from "@/lib/local-files/spck-youtube-import";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 /**
  * POST /api/spck/import-youtube
@@ -70,7 +71,7 @@ export async function POST(req: Request) {
     });
   } catch (err) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

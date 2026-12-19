@@ -25,9 +25,10 @@ import {
   type StudentGameMakerSource,
 } from "../gxgames/gamemaker-packager";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped as isEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
+import { normalizePathKey } from "./demo-archive-stager";
 import { resolveSafeStudentFile } from "./demo-day-launcher";
 import { ensureGameMakerWasmPreviewUrl } from "./demo-web-preview-server";
 
@@ -146,10 +147,6 @@ function getInFlightMap(): Map<string, Promise<BuildGameMakerLocalWasmResult>> {
     g.__mindxDemoGmWasmInFlight = new Map();
   }
   return g.__mindxDemoGmWasmInFlight;
-}
-
-function normalizePathKey(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
 function isSameFilePath(a: string | undefined | null, b: string | undefined | null): boolean {
@@ -349,13 +346,6 @@ export function computeGameMakerWasmCacheKey(
     .update(`${classId.toUpperCase()}|${studentId}|${safeFile}|${sourceFingerprint}`)
     .digest("hex")
     .slice(0, 16);
-}
-
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  );
 }
 
 function killProcessTree(pid: number | undefined): void {

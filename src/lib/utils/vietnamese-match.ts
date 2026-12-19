@@ -428,6 +428,29 @@ export function matchFoldersToStudents(
   });
 }
 
+/**
+ * Canonical remote student inactive-status detector shared across LMS/Teaching/Admin Center.
+ * Handles NFC/NFD Vietnamese (accented & unaccented), underscore codes, and English status tokens.
+ */
+export function isRemoteStudentInactive(status: unknown): boolean {
+  const raw = String(status || "")
+    .normalize("NFC")
+    .trim()
+    .toLowerCase();
+  if (!raw) return false;
+  const asciiTokens = normalizeVietnameseName(raw.replace(/[_-]+/g, " "));
+  if (
+    /\b(nghi|nghi hoc|tam nghi|bao luu|chuyen lop|bo hoc|da nghi|khong hoat dong|ngung hoc|dung hoc|inactive|dropped|quit|pause|paused|hold|withdrawn|disabled|deleted|archive|archived|stop|stopped)\b/i.test(
+      asciiTokens
+    )
+  ) {
+    return true;
+  }
+  return /nghỉ|bảo\s*lưu|inactive|dropped|dừng|chuyển\s*lớp|nghi_hoc|tam_nghi|bao_luu|chuyen_lop|bo_hoc|da_nghi|보류|휴학|퇴원/i.test(
+    raw
+  );
+}
+
 const sharedVietnameseHelpers = {
   stripVietnameseDiacritics,
   stripVietnameseAccentsPreserveCase,
@@ -435,6 +458,7 @@ const sharedVietnameseHelpers = {
   normalizeVietnameseNamePreserveTones,
   toVietnameseUpperSlug,
   formatVietnameseCallName,
+  isRemoteStudentInactive,
 };
 
 if (typeof URL !== "undefined") {

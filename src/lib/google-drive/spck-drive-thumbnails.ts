@@ -35,7 +35,11 @@ import {
   isRoboticsCourseClassId,
   listDriveFolderItemsReadOnlyViaBrowser,
 } from "../playwright/spck-drive-uploader";
-import { taskQueue } from "../queue/task-queue";
+import {
+  getQueueStopEpoch as getCurrentDriveStopEpoch,
+  isQueueEmergencyStopped,
+  taskQueue,
+} from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import {
   type StudentCandidate,
@@ -142,24 +146,8 @@ function isDriveThumbStoppedError(err: unknown): boolean {
   );
 }
 
-function getCurrentDriveStopEpoch(): number {
-  const queueEpoch = Number(taskQueue.getStatus().stopEpoch ?? 0);
-  const procEpoch = (process as unknown as { __mindxQueueStopEpoch?: number })
-    ?.__mindxQueueStopEpoch;
-  if (typeof procEpoch === "number" && Number.isFinite(procEpoch)) {
-    return Math.max(queueEpoch, procEpoch);
-  }
-  return queueEpoch;
-}
-
 function assertDriveThumbNotStopped(expectedStopEpoch?: number): void {
-  const status = taskQueue.getStatus();
-  const procStopped =
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true;
-  const epochChanged =
-    typeof expectedStopEpoch === "number" &&
-    getCurrentDriveStopEpoch() !== expectedStopEpoch;
-  if (status.isStopped || procStopped || epochChanged) {
+  if (isQueueEmergencyStopped(expectedStopEpoch)) {
     throw new DriveThumbStoppedError();
   }
 }

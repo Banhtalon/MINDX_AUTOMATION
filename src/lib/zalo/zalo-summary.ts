@@ -1,10 +1,12 @@
 import {
   buildCheckpointZaloSummaryBlock,
+  formatShortZaloName,
   isLegoRoboticsClassCodePure,
   isRoboticsClassCodePure,
   resolveCheckpointStageForSession,
   type CheckpointStudentData,
 } from "../checkpoint/checkpoint-competency";
+export { formatShortZaloName };
 
 const safeResolveCheckpointStageZalo =
   typeof resolveCheckpointStageForSession === "function"
@@ -119,21 +121,6 @@ export interface BuildAutoZaloBroadcastParams {
   /** Nhãn hiển thị tùy chọn cho link học liệu */
   studyMaterialsLabel?: string;
 }
-
-/**
- * Rút gọn họ tên học sinh theo quy tắc Tên đệm + Tên (bỏ họ đầu nếu tên >= 3 chữ).
- * Ví dụ: "Nguyễn Thành Phong" -> "Thành Phong", "Đức Tuấn" -> "Đức Tuấn".
- */
-export function formatShortZaloName(fullName: string): string {
-  const words = String(fullName || "")
-    .normalize("NFC")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  return words.length >= 3 ? words.slice(1).join(" ") : words.join(" ");
-}
-
-export const formatShortStudentName = formatShortZaloName;
 
 function normalizeExactViNameKey(name: string): string {
   return String(name || "")

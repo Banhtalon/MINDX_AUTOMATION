@@ -6,6 +6,7 @@ import {
 import { SpckUploader } from "@/lib/playwright/spck-uploader";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { buildEnrichedClassSpckRecords } from "@/lib/spck/spck-list-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
@@ -78,9 +79,7 @@ export async function POST(req: Request) {
         {
           success: false,
           error:
-            sessionErr instanceof Error
-              ? sessionErr.message
-              : "Buổi nộp SPCK không hợp lệ hoặc chưa được chọn.",
+            sanitizeErrorMessage(sessionErr instanceof Error ? sessionErr : "Buổi nộp SPCK không hợp lệ hoặc chưa được chọn."),
         },
         { status: 400 }
       );
@@ -156,7 +155,7 @@ export async function POST(req: Request) {
       records: updatedRecords,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = sanitizeErrorMessage(err);
     const isClientErr =
       message.includes("Buổi nộp SPCK") ||
       message.includes("không tồn tại trong danh sách buổi học") ||

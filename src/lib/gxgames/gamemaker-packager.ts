@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import AdmZip from "adm-zip";
 import { resolveConfigDir } from "../db/json-config";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped as isEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
 
@@ -93,13 +93,6 @@ export interface PackagedGameMakerBundle {
   patchedSoundsCount: number;
   patchedSoundNames: string[];
   compileMs: number;
-}
-
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as unknown as { __mindxQueueStopped?: boolean })?.__mindxQueueStopped === true
-  );
 }
 
 function assertNotEmergencyStopped(): void {

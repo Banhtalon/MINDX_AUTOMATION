@@ -22,7 +22,7 @@ import {
   MAX_SPCK_RELATED_LINKS,
   type SpckRelatedLink,
 } from "../local-files/spck-scanner";
-import { taskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped as isEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 
@@ -129,13 +129,6 @@ export interface SpckWebDeployOptions {
   syncAllUnverifiedSessions?: boolean;
   forceReupload?: boolean;
   forceRedeploy?: boolean;
-}
-
-function isEmergencyStopped(): boolean {
-  return (
-    taskQueue.getStatus().isStopped ||
-    (process as any)?.__mindxQueueStopped === true
-  );
 }
 
 function assertEmergencyNotStopped(): void {

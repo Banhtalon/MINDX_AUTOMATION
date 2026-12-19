@@ -47,7 +47,10 @@ import { getStandardFiveTasksForClass } from "../gemini/teaching-project-generat
 import { computeClassReportCard } from "../report-card/report-card-calculator";
 import { mapSessionToTeachingProgressMilestone } from "../teaching/session-progress-mapper";
 import { ensureQueueNotStopped } from "../teaching/teaching-http-client";
-import { normalizeVietnameseName } from "../utils/vietnamese-match";
+import {
+  isRemoteStudentInactive,
+  normalizeVietnameseName,
+} from "../utils/vietnamese-match";
 import {
   cleanTeacherPlaceholder,
   fetchAdminTeachingOverviewPages,
@@ -209,14 +212,6 @@ function stripHtmlPlain(raw: unknown): string {
     .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function isRemoteStudentInactive(status: unknown): boolean {
-  const s = String(status || "").trim().toLowerCase();
-  if (!s) return false;
-  return /nghỉ|bảo\s*lưu|inactive|dropped|dừng|chuyển\s*lớp|quit|pause|hold/i.test(
-    s
-  );
 }
 
 function normalizeAttendanceTag(raw: unknown): "PRESENT" | "ABSENT" | "UNMARKED" {

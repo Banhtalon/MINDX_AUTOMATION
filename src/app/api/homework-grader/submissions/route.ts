@@ -23,6 +23,7 @@ import {
   calculateTotalScoreFromCriteria,
 } from "@/lib/gemini/score-auditor";
 import { sanitizeFeedbackHtml } from "@/lib/gemini/homework-grader";
+import { isManualTeacherCriteriaArray } from "@/lib/lms/lms-homework-grade-helpers";
 import { assertPathAllowed } from "@/lib/security/path-allowlist";
 import {
   classifySubmissionAttachments,
@@ -32,17 +33,7 @@ import {
   resolveTargetMatrixColumn,
   stripMindxUploadTimestampPrefix,
 } from "@/lib/checkpoint/checkpoint-column-resolver";
-
-function isManualTeacherCriteriaArray(arr: unknown): boolean {
-  return (
-    Array.isArray(arr) &&
-    arr.length === 1 &&
-    arr[0] !== null &&
-    typeof arr[0] === "object" &&
-    ((arr[0] as any).criterionId === "MANUAL_TEACHER_GRADE" ||
-      (arr[0] as any).criterionId === "MANUAL_PARSE_ERROR_GRADE")
-  );
-}
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function resolveIsCheckpointForRequest(params: {
   classId: string;
@@ -460,7 +451,7 @@ export async function GET(req: Request) {
     });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }
@@ -1028,7 +1019,7 @@ export async function POST(req: Request) {
     return NextResponse.json(txResult.payload, { status: txResult.httpStatus });
   } catch (err: any) {
     return NextResponse.json(
-      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { success: false, error: sanitizeErrorMessage(err) },
       { status: 500 }
     );
   }

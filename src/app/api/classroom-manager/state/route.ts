@@ -5,6 +5,7 @@ import {
   parseValidatedClassId,
   parseValidatedSessionNumber,
 } from "@/lib/classroom/classroom-server-helpers";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export const dynamic = "force-dynamic";
 
@@ -50,7 +51,7 @@ export async function GET(req: Request) {
     });
   } catch (err: unknown) {
     const message =
-      err instanceof Error ? err.message : "Không thể tải dữ liệu quản lý giờ học.";
+      sanitizeErrorMessage(err instanceof Error ? err : "Không thể tải dữ liệu quản lý giờ học.");
     return NextResponse.json(
       { success: false, error: message },
       { status: 500 }

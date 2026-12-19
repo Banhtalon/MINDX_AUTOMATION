@@ -16,6 +16,7 @@ import {
   getDashboardTodayTodoCards,
   getDismissedSubstituteClasses,
 } from "@/lib/dashboard/today-tasks";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const SAFE_CLASS_CODE_REGEX = /^[A-Z0-9][A-Z0-9_-]{1,63}$/i;
 const QUEUE_STOPPED_ERROR_REGEX = /QUEUE_STOPPED|TASK_CANCELLED/i;
@@ -34,7 +35,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );
@@ -336,7 +337,7 @@ export async function POST(req: Request) {
       { status: 400 }
     );
   } catch (err: any) {
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = sanitizeErrorMessage(err);
     if (QUEUE_STOPPED_ERROR_REGEX.test(errMsg)) {
       return NextResponse.json(
         {

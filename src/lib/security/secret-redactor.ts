@@ -104,15 +104,3 @@ export function sanitizeErrorMessage(err: unknown, extraSecrets?: string[]): str
   const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
   return redactSecrets(raw, extraSecrets);
 }
-
-/**
- * Returns an Error instance with redacted message and sanitized stack trace.
- */
-export function sanitizeError(err: unknown, extraSecrets?: string[]): Error {
-  const safeMsg = sanitizeErrorMessage(err, extraSecrets);
-  const clean = new Error(safeMsg);
-  if (err instanceof Error && err.stack) {
-    clean.stack = redactSecrets(err.stack, extraSecrets);
-  }
-  return clean;
-}

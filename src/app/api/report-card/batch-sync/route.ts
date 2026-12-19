@@ -6,6 +6,7 @@ import {
   syncSingleClassReportCardFlow,
 } from "@/lib/report-card/report-card-batch-sync";
 import { validateLocalRequest } from "@/lib/security/local-guard";
+import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 export async function GET(request: NextRequest) {
   const guardError = validateLocalRequest(request);
@@ -111,7 +112,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeErrorMessage(err),
       },
       { status: 500 }
     );

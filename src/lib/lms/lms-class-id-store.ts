@@ -1,11 +1,6 @@
 import fs from "node:fs";
-import path from "node:path";
 import { getLmsClassIdsMap, getRunningClasses } from "../db/json-config";
-import {
-  getDb,
-  resolveConfiguredDbPath as resolveSqliteDbPath,
-} from "../db/sqlite";
-import { assertPathAllowed } from "../security/path-allowlist";
+import { getDb, resolveConfiguredDbPath } from "../db/sqlite";
 import { isValidLmsClassCode, isValidLmsClassObjectId } from "./lms-class-url";
 
 export type LmsClassIdLookupSource =
@@ -13,23 +8,6 @@ export type LmsClassIdLookupSource =
   | "RUNNING_CLASSES"
   | "REPORT_CARDS_DB"
   | "NONE";
-
-function resolveConfiguredDbPath(): string {
-  if (typeof resolveSqliteDbPath === "function") {
-    return resolveSqliteDbPath();
-  }
-  const customDbPath = process.env.MINDX_DB_PATH?.trim();
-  if (customDbPath) {
-    return assertPathAllowed(path.resolve(process.cwd(), customDbPath));
-  }
-  const customDataDir = process.env.MINDX_DATA_DIR?.trim();
-  if (customDataDir) {
-    return assertPathAllowed(
-      path.join(path.resolve(process.cwd(), customDataDir), "mindx_bot.db")
-    );
-  }
-  return assertPathAllowed(path.resolve(process.cwd(), "data", "mindx_bot.db"));
-}
 
 function readReportCardSnapshotIds(): Record<string, string> {
   const out: Record<string, string> = {};
