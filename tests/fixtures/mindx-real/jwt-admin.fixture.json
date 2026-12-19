@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "domain": "jwt-admin",
   "source": "LIVE_READONLY_HARVEST",
-  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "harvestedAt": "2026-12-19T03:46:29.092Z",
   "anonymized": true,
   "sanitizerVersion": "1.0.0",
   "verifiedContractNotes": [

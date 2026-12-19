@@ -200,6 +200,24 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function extractBalancedDivFragment(html: string, startIdx: number, hardLimit: number): string {
+  const slice = html.slice(startIdx, hardLimit);
+  const tagRe = /<\/?div\b[^>]*>/gi;
+  let depth = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(slice)) !== null) {
+    if (m[0].startsWith("</")) {
+      depth--;
+      if (depth <= 0) {
+        return slice.slice(0, m.index + m[0].length);
+      }
+    } else {
+      depth++;
+    }
+  }
+  return slice;
+}
+
 function anonymizeTeachingScheduleHtml(
   rawHtml: string,
   anon: DeterministicAnonymizer,
@@ -214,7 +232,7 @@ function anonymizeTeachingScheduleHtml(
   detectedMarkupStyle: string[];
   extractedCardCount: number;
 } {
-  // Extract up to 4 real `.regular-class` cards and scrub all identifying text while preserving EXACT HTML tags/classes
+  // Extract up to 4 balanced `.regular-class` cards so the fixture HTML has zero unclosed tags (P3-2)
   const cardMatches: string[] = [];
   const cardStarts: number[] = [];
   const startRe = /<div\b[^>]*class="[^"]*\bregular-class\b[^"]*"[^>]*>/gi;
@@ -224,8 +242,8 @@ function anonymizeTeachingScheduleHtml(
   }
   for (let i = 0; i < Math.min(cardStarts.length, 4); i++) {
     const start = cardStarts[i];
-    const end = i + 1 < cardStarts.length ? cardStarts[i + 1] : Math.min(rawHtml.length, start + 3500);
-    cardMatches.push(rawHtml.slice(start, end));
+    const hardEnd = i + 1 < cardStarts.length ? cardStarts[i + 1] : Math.min(rawHtml.length, start + 4500);
+    cardMatches.push(extractBalancedDivFragment(rawHtml, start, hardEnd));
   }
 
   let chunk = cardMatches.length > 0 ? cardMatches.join("\n") : rawHtml.slice(0, 4000);
@@ -234,23 +252,30 @@ function anonymizeTeachingScheduleHtml(
   chunk = chunk.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
   chunk = chunk.replace(/csrf[_-]?token["']?\s*[:=]\s*["'][^"']+["']/gi, 'csrf_token="ANON_CSRF"');
 
-  // Replace parsed real class codes, main teachers, and TAs first (longest first to avoid partial matches)
+  // Map parsed real teachers/TAs/class codes consistently BEFORE touching any other attributes (so data-instructor & visible text match 1-to-1!)
   const replacements: Array<[string, string]> = [];
+  const seenNeedles = new Set<string>();
+  const registerRepl = (rawVal: string | undefined, mappedVal: string) => {
+    const clean = String(rawVal || "").trim();
+    if (!clean || seenNeedles.has(clean.toLowerCase())) return;
+    seenNeedles.add(clean.toLowerCase());
+    replacements.push([clean, mappedVal]);
+  };
   for (const e of parsedEntries) {
     if (e.classCode && e.classCode.trim()) {
-      replacements.push([e.classCode.trim(), anon.mapClassCode(e.classCode.trim())]);
+      registerRepl(e.classCode, anon.mapClassCode(e.classCode.trim()));
     }
     if (e.mainTeacher && e.mainTeacher.trim() && !/^[-–—]+$/.test(e.mainTeacher.trim())) {
-      replacements.push([e.mainTeacher.trim(), anon.mapPerson(e.mainTeacher.trim(), "TEACHER")]);
+      registerRepl(e.mainTeacher, anon.mapPerson(e.mainTeacher.trim(), "TEACHER"));
     }
     if (e.assistantTeacher && e.assistantTeacher.trim() && !/^[-–—]+$/.test(e.assistantTeacher.trim())) {
-      replacements.push([e.assistantTeacher.trim(), anon.mapPerson(e.assistantTeacher.trim(), "TA")]);
+      registerRepl(e.assistantTeacher, anon.mapPerson(e.assistantTeacher.trim(), "TA"));
     }
   }
   for (const lit of forbiddenLiterals) {
     const t = String(lit || "").trim();
     if (t.length >= 5) {
-      replacements.push([t, anon.mapPerson(t, "TEACHER")]);
+      registerRepl(t, anon.mapPerson(t, "TEACHER"));
     }
   }
   replacements.sort((a, b) => b[0].length - a[0].length);
@@ -308,6 +333,11 @@ function anonymizeTeachingScheduleHtml(
     }
     return full;
   });
+  // Align data-instructor with the anonymized visible class-summary-name on each balanced card (P3-2)
+  chunk = chunk.replace(
+    /(<div\b[^>]*class="[^"]*\bregular-class\b[^"]*"[^>]*\bdata-instructor=")([^"]+)("[\s\S]*?<div\b[^>]*class="[^"]*class-summary-name[^"]*"[^>]*>)((?:TEACHER|TA)_\d+)(<\/div>)/gi,
+    (_full, p1, _oldAttr, p3, visibleTeacher, p5) => `${p1}${visibleTeacher}${p3}${visibleTeacher}${p5}`
+  );
   chunk = anon.scrubTextTokens(chunk);
 
   const detectedMarkupStyle: string[] = [];
@@ -340,8 +370,7 @@ function harvestRealDriveFolderSample(
 } {
   const dbPath = path.join(REPO_ROOT, "data", "mindx_bot.db");
   const extCounts: Record<string, number> = {};
-  let sampleDriveFolderId = "";
-
+  const candidateFolderIds: string[] = [];
   if (fs.existsSync(dbPath)) {
     const db = new Database(dbPath, { readonly: true });
     try {
@@ -363,13 +392,15 @@ function harvestRealDriveFolderSample(
         }
       }
       const linkRows = db
-        .prepare("SELECT relatedLinksJson FROM spck_session_submissions WHERE relatedLinksJson LIKE '%drive.google.com/drive/folders/%' LIMIT 15")
+        .prepare("SELECT relatedLinksJson FROM spck_session_submissions WHERE relatedLinksJson LIKE '%drive.google.com/drive/folders/%' LIMIT 25")
         .all() as Array<{ relatedLinksJson: string }>;
+      const seenFolders = new Set<string>();
       for (const r of linkRows) {
         const m = String(r.relatedLinksJson || "").match(/drive\.google\.com\/drive\/folders\/([A-Za-z0-9_-]{15,})/);
-        if (m) {
-          sampleDriveFolderId = m[1];
-          break;
+        if (m && !seenFolders.has(m[1])) {
+          seenFolders.add(m[1]);
+          candidateFolderIds.push(m[1]);
+          if (candidateFolderIds.length >= 3) break;
         }
       }
     } finally {
@@ -387,12 +418,12 @@ function harvestRealDriveFolderSample(
   }> = [];
   let liveSampleUsed = false;
 
-  if (sampleDriveFolderId) {
+  for (const sampleDriveFolderId of candidateFolderIds) {
     try {
       const out = execFileSync(
         "gdrive",
         ["readonly", "ls", sampleDriveFolderId, "--json"],
-        { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }
+        { encoding: "utf8", timeout: 25000, stdio: ["ignore", "pipe", "pipe"] }
       );
       const parsed = JSON.parse(out);
       const files: any[] = Array.isArray(parsed)
@@ -427,10 +458,12 @@ function harvestRealDriveFolderSample(
           isStandaloneMedia: isMedia,
         });
       }
-      liveSampleUsed = true;
-    } catch {
-      // Fallback gracefully if gdrive folder is unreachable; report honestly in fixture source
-      liveSampleUsed = false;
+      if (liveFolderItemShapes.length > 0) {
+        liveSampleUsed = true;
+        break;
+      }
+    } catch (err: any) {
+      console.warn(`  (gdrive readonly ls warn: ${String(err?.message || err).slice(0, 100)})`);
     }
   }
 
@@ -1059,13 +1092,15 @@ async function main() {
         verifiedContractNotes: [
           driveHarvest.liveSampleUsed
             ? `Harvested live Drive folder listing via gdrive readonly ls (${driveHarvest.liveFolderItemShapes.length} items) + SQLite attachment stats.`
-            : "Harvested SQLite attachment stats + verified SpckSessionDriveUploadMeta v1/v2 contracts (gdrive folder not reachable).",
+            : "Harvested SQLite attachment stats (gdrive folder listing unavailable during this run).",
+          "Transparency note: local SQLite currently holds 0 non-empty driveUploadMetaJson rows, so `verifiedReceipts` (v1/v2) below are verified production schema contracts matching `parseSpckSessionDriveUploadMeta`, NOT live SQLite receipt rows.",
           "Standalone Drive media allowlist: PPTX/PPT/PDF/MP4/MOV/WEBM (max 6); PNG/JPG stay inside session ZIP.",
         ],
         payload: {
           liveDriveListingAvailable: driveHarvest.liveSampleUsed,
           liveDriveFolderItems: driveHarvest.liveFolderItemShapes,
           sqliteAttachmentExtensionCounts: driveHarvest.sqliteAttachmentExtensionCounts,
+          verifiedReceiptsProvenance: "VERIFIED_PRODUCTION_SCHEMA_CONTRACT",
           verifiedReceipts: {
             v2StandardWithStandaloneMedia: {
               version: 2,

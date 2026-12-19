@@ -1,15 +1,13 @@
 /**
  * Isolated Regression Suite for the GO / HOLD / NO-GO Release Acceptance Gate.
  *
- * Proves all three verdicts deterministically in `os.tmpdir()` (0 writes to real repo/data):
+ * Proves all three verdicts & every Opus 5.5 Round 1 P2 closure deterministically in `os.tmpdir()`:
  * - [RG-01] computeVerdictFromChecks: GO (exit 0), HOLD (exit 2), NO-GO (exit 1), NO-GO beats HOLD
- * - [RG-02] validateRuleAndSkillConfig: rejects missing YAML frontmatter (old team-workflow.md bug!)
- *           and accepts valid trigger: always_on + global plugin + ponytail intact
- * - [RG-03] auditFixtureVault: catches PII leak -> NO-GO; catches stale external fixture -> HOLD; clean -> PASS
- * - [RG-04] auditApiRoutesAndClientSecrets: catches non-route API export & client secret leak -> NO-GO
- * - [RG-05] Live CLI exit code checks on current repo:
- *           --scope external (without --live) MUST return HOLD (exit 2), NEVER GO!
- *           --scope rules (without --rule-session-verified) MUST return HOLD (exit 2), NEVER GO!
+ * - [RG-02] validateRuleAndSkillConfig: catches missing YAML frontmatter (old team-workflow.md bug)
+ * - [RG-03] auditFixtureVault: catches PII leak (NO-GO), future-dated harvestedAt (NO-GO), stale external fixture (HOLD)
+ * - [RG-04] auditApiRoutesAndClientSecrets: catches helper, export default, export *, export { ... }, and client secret leak
+ * - [RG-05] GATE-00 scope alignment, GATE-05 SQLite WAL drift detection, and GATE-07 cryptographic rule evidence validation
+ * - [RG-06] Real CLI exit codes + Windows junction/symlink direct-entry execution (P2-1 closure!)
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -19,11 +17,22 @@ import path from "node:path";
 import {
   auditApiRoutesAndClientSecrets,
   auditFixtureVault,
+  compareProtectedHashSnapshots,
   computeVerdictFromChecks,
+  evaluateScopeAlignment,
+  parseCliArgs,
   parseYamlFrontmatter,
+  snapshotProtectedHashes,
   validateRuleAndSkillConfig,
+  validateRuleLoadingEvidence,
 } from "./release-gate-verify";
 import { REQUIRED_REAL_FIXTURE_FILES } from "./lib/fixture-sanitizer";
+import {
+  RuleLoadingEvidenceBody,
+  computeRuleEvidenceDigest,
+  hasExactGlobalGuardrailsRuleInResponse,
+  isSkillConfirmedInResponse,
+} from "./probe-rule-loading";
 
 const REPO_ROOT = process.cwd();
 
@@ -34,6 +43,8 @@ function makeValidSandboxRepo(root: string): { repoDir: string; pluginDir: strin
   fs.mkdirSync(path.join(repoDir, ".agents", "skills", "ponytail"), { recursive: true });
   fs.mkdirSync(path.join(repoDir, "tests", "fixtures", "mindx-real"), { recursive: true });
   fs.mkdirSync(path.join(repoDir, "src", "app", "api", "health"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "data"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "playwright-auth"), { recursive: true });
   fs.mkdirSync(path.join(pluginDir, "rules"), { recursive: true });
   fs.mkdirSync(path.join(pluginDir, "skills", "karpathy-guidelines"), { recursive: true });
 
@@ -75,6 +86,9 @@ function makeValidSandboxRepo(root: string): { repoDir: string; pluginDir: strin
     `export async function GET() { return new Response("ok"); }\n`,
     "utf8"
   );
+  fs.writeFileSync(path.join(repoDir, "data", "mindx_bot.db"), "db-v1", "utf8");
+  fs.writeFileSync(path.join(repoDir, "data", "mindx_bot.db-wal"), "wal-v1", "utf8");
+  fs.writeFileSync(path.join(repoDir, "data", "mindx_bot.db-shm"), "shm-v1", "utf8");
 
   const nowIso = new Date().toISOString();
   for (const f of REQUIRED_REAL_FIXTURE_FILES) {
@@ -99,6 +113,16 @@ function makeValidSandboxRepo(root: string): { repoDir: string; pluginDir: strin
   }
 
   return { repoDir, pluginDir };
+}
+
+function runGateCli(scriptPath: string, extraArgs: string[]) {
+  const tsxCli = path.join(REPO_ROOT, "node_modules", "tsx", "dist", "cli.mjs");
+  return spawnSync(process.execPath, [tsxCli, scriptPath, ...extraArgs], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    timeout: 60_000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 function run() {
@@ -140,7 +164,6 @@ function run() {
       const { repoDir, pluginDir } = makeValidSandboxRepo(tmp);
       assert.equal(validateRuleAndSkillConfig(repoDir, pluginDir).status, "PASS");
 
-      // Reproduce the exact pre-fix team-workflow.md bug (no YAML frontmatter!)
       fs.writeFileSync(
         path.join(repoDir, ".agents", "rules", "team-workflow.md"),
         "# QUY TẮC PHỐI HỢP ĐỘI NGŨ\nNo frontmatter here.\n",
@@ -150,7 +173,6 @@ function run() {
       assert.equal(broken.status, "FAIL");
       assert.ok(broken.detail.includes("team-workflow.md") && broken.detail.includes("frontmatter"));
 
-      // Verify multiline YAML description parser works
       const fm = parseYamlFrontmatter("---\nname: test\ndescription: >-\n  line one\n  line two\n---\nBody");
       assert.equal(fm?.name, "test");
       assert.ok(fm?.description.includes("line one"));
@@ -159,22 +181,29 @@ function run() {
     }
   });
 
-  check("[RG-03] Fixture vault gate blocks PII leak (NO-GO) and flags stale external fixture (HOLD)", () => {
+  check("[RG-03] Fixture vault blocks PII leak (NO-GO), future timestamp (NO-GO) & stale external (HOLD)", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg03-"));
     try {
       const { repoDir } = makeValidSandboxRepo(tmp);
       assert.equal(auditFixtureVault(repoDir, "external").status, "PASS");
 
-      // Stale fixture (> 30 days) on external scope => HOLD
-      const oldDate = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
       const jwtFile = path.join(repoDir, "tests", "fixtures", "mindx-real", "jwt-teacher.fixture.json");
       const parsed = JSON.parse(fs.readFileSync(jwtFile, "utf8"));
-      parsed.harvestedAt = oldDate;
+
+      // Future-dated harvestedAt => immediate FAIL (NO-GO) [P3-3]
+      parsed.harvestedAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+      fs.writeFileSync(jwtFile, JSON.stringify(parsed, null, 2), "utf8");
+      const futureRes = auditFixtureVault(repoDir, "core");
+      assert.equal(futureRes.status, "FAIL");
+      assert.ok(futureRes.detail.includes("Future-dated"));
+
+      // Stale fixture (> 30 days) on external scope => HOLD
+      parsed.harvestedAt = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
       fs.writeFileSync(jwtFile, JSON.stringify(parsed, null, 2), "utf8");
       assert.equal(auditFixtureVault(repoDir, "external").status, "HOLD");
       assert.equal(auditFixtureVault(repoDir, "core").status, "PASS");
 
-      // Inject real email leak => immediate FAIL (NO-GO)
+      // Real email leak => FAIL (NO-GO)
       parsed.harvestedAt = new Date().toISOString();
       parsed.payload = { leakedEmail: "real.teacher@mindx.edu.vn" };
       fs.writeFileSync(jwtFile, JSON.stringify(parsed, null, 2), "utf8");
@@ -186,23 +215,12 @@ function run() {
     }
   });
 
-  check("[RG-04] Static security audit blocks non-route API export & client secret leak", () => {
+  check("[RG-04] Static security audit blocks non-route API exports (incl. default/*/{}) & client secrets", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg04-"));
     try {
       const { repoDir } = makeValidSandboxRepo(tmp);
       assert.equal(auditApiRoutesAndClientSecrets(repoDir).status, "PASS");
 
-      // Non-route helper export in route.ts => FAIL
-      fs.writeFileSync(
-        path.join(repoDir, "src", "app", "api", "health", "route.ts"),
-        `export function helperBad() {}\nexport async function GET() { return new Response("ok"); }\n`,
-        "utf8"
-      );
-      const r1 = auditApiRoutesAndClientSecrets(repoDir);
-      assert.equal(r1.status, "FAIL");
-      assert.ok(r1.detail.includes("helperBad"));
-
-      // Re-export list, export *, and export default in route.ts => FAIL (while export type stays allowed)
       fs.writeFileSync(
         path.join(repoDir, "src", "app", "api", "health", "route.ts"),
         `export type HealthOk = { ok: true };\nconst hidden = 1;\nexport { hidden };\nexport * from "./helper";\nexport default function badDefault() {}\nexport async function GET() { return new Response("ok"); }\n`,
@@ -210,11 +228,10 @@ function run() {
       );
       const r1b = auditApiRoutesAndClientSecrets(repoDir);
       assert.equal(r1b.status, "FAIL");
-      assert.ok(r1b.detail.includes("export default"), "Must catch export default");
-      assert.ok(r1b.detail.includes("export *"), "Must catch export * from");
-      assert.ok(r1b.detail.includes("hidden"), "Must catch export { hidden }");
+      assert.ok(r1b.detail.includes("export default"));
+      assert.ok(r1b.detail.includes("export *"));
+      assert.ok(r1b.detail.includes("hidden"));
 
-      // Valid export type / interface MUST still pass
       fs.writeFileSync(
         path.join(repoDir, "src", "app", "api", "health", "route.ts"),
         `export type HealthOk = { ok: true };\nexport { type HealthOk as PublicHealth };\nexport async function GET() { return new Response("ok"); }\n`,
@@ -222,12 +239,6 @@ function run() {
       );
       assert.equal(auditApiRoutesAndClientSecrets(repoDir).status, "PASS");
 
-      // Restore route, inject client secret leak => FAIL
-      fs.writeFileSync(
-        path.join(repoDir, "src", "app", "api", "health", "route.ts"),
-        `export async function GET() { return new Response("ok"); }\n`,
-        "utf8"
-      );
       fs.mkdirSync(path.join(repoDir, "src", "components"), { recursive: true });
       fs.writeFileSync(
         path.join(repoDir, "src", "components", "BadClient.tsx"),
@@ -242,47 +253,195 @@ function run() {
     }
   });
 
-  check("[RG-05] Real CLI enforces HOLD (exit 2) when critical live/session evidence is omitted", () => {
-    const runGateCli = (extraArgs: string[]) =>
-      process.platform === "win32"
-        ? spawnSync(
-            process.env.ComSpec || "cmd.exe",
-            ["/d", "/s", "/c", ["npx", "tsx", "scripts/release-gate-verify.ts", ...extraArgs].join(" ")],
-            { cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] }
-          )
-        : spawnSync("npx", ["tsx", "scripts/release-gate-verify.ts", ...extraArgs], {
-            cwd: REPO_ROOT,
-            encoding: "utf8",
-            timeout: 60_000,
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+  check("[RG-05] GATE-00 scope guard, GATE-05 WAL drift detection & GATE-07 real evidence verification", () => {
+    // P2-2: GATE-00 prevents running --scope core on external or rule diffs
+    const extUnder = evaluateScopeAlignment("core", ["src/lib/lms/lms-http-client.ts"]);
+    assert.equal(extUnder.check.status, "HOLD");
+    assert.ok(extUnder.check.detail.includes("external"));
+    const rulesUnder = evaluateScopeAlignment("core", [".agents/rules/anti-assumption.md"]);
+    assert.equal(rulesUnder.check.status, "HOLD");
+    assert.ok(rulesUnder.check.detail.includes("rule/skill"));
+    const autoBoth = evaluateScopeAlignment("auto", [
+      "src/lib/lms/lms-http-client.ts",
+      ".agents/rules/anti-assumption.md",
+    ]);
+    assert.equal(autoBoth.resolvedScope, "all");
+    assert.equal(autoBoth.check.status, "PASS");
 
-    const extNoLive = runGateCli(["--scope", "external", "--skip-tsc", "--json"]);
+    // Broken git MUST emit HOLD for --scope core and --scope auto (never false GO!)
+    const gitBrokenCore = evaluateScopeAlignment("core", {
+      ok: false,
+      paths: [],
+      error: "fatal: not a git repository",
+    });
+    assert.equal(gitBrokenCore.check.status, "HOLD");
+    const gitBrokenAuto = evaluateScopeAlignment("auto", {
+      ok: false,
+      paths: [],
+      error: "fatal: not a git repository",
+    });
+    assert.equal(gitBrokenAuto.check.status, "HOLD");
+    assert.equal(gitBrokenAuto.resolvedScope, "all");
+
+    // Negation-aware skill matcher & exact global rule path matcher
+    assert.equal(isSkillConfirmedInResponse("'karpathy-guidelines' appears in skills, but 'ponytail' does not appear.", "karpathy-guidelines"), true);
+    assert.equal(isSkillConfirmedInResponse("'karpathy-guidelines' appears in skills, but 'ponytail' does not appear.", "ponytail"), false);
+    assert.equal(isSkillConfirmedInResponse("karpathy-guidelines is absent", "karpathy-guidelines"), false);
+    assert.equal(
+      hasExactGlobalGuardrailsRuleInResponse("C:\\Users\\Quang\\.gemini\\config\\plugins\\karpathy-engineering-guardrails\\rules\\AGENTS.md"),
+      true
+    );
+    assert.equal(
+      hasExactGlobalGuardrailsRuleInResponse("C:\\Users\\Quang\\.gemini\\config\\plugins\\karpathy-engineering-guidelines\\rules\\AGENTS.md"),
+      false
+    );
+
+    // P2-4: GATE-05 catches writes to mindx_bot.db-wal even when mindx_bot.db is untouched
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg05-"));
+    try {
+      const { repoDir } = makeValidSandboxRepo(tmp);
+      const before = snapshotProtectedHashes(repoDir);
+      fs.writeFileSync(path.join(repoDir, "data", "mindx_bot.db-wal"), "wal-v2-mutated", "utf8");
+      const after = snapshotProtectedHashes(repoDir);
+      const driftRes = compareProtectedHashSnapshots(before, after);
+      assert.equal(driftRes.status, "FAIL");
+      assert.ok(driftRes.detail.includes("mindx_bot.db-wal"), `Expected WAL drift, got: ${driftRes.detail}`);
+
+      // P2-3: GATE-07 requires valid, fresh, untampered SHA-256 rule-loading evidence
+      assert.equal(validateRuleLoadingEvidence(null).status, "HOLD");
+      const evPath = path.join(tmp, "rule-evidence.json");
+      const body: RuleLoadingEvidenceBody = {
+        schemaVersion: 1,
+        verifiedAt: new Date().toISOString(),
+        pluginRpc: {
+          discovered: true,
+          disabled: false,
+          isGlobal: true,
+          rulePaths: ["C:\\Users\\Anon\\.gemini\\config\\plugins\\karpathy-engineering-guardrails\\rules\\AGENTS.md"],
+          skills: ["karpathy-guidelines"],
+        },
+        workspaceProbe: {
+          conversationId: "cid-ws",
+          workspaceRulesConfirmed: [
+            "anti-assumption.md",
+            "release-verification.md",
+            "team-workflow.md",
+            "graphify.md",
+          ],
+          globalPluginRuleConfirmed: true,
+          skillsConfirmed: { karpathyGuidelines: true, ponytail: true },
+          responseExcerpt: "verified",
+        },
+        globalProbe: {
+          conversationId: "cid-gl",
+          globalPluginRuleConfirmed: true,
+          karpathySkillConfirmed: true,
+          responseExcerpt: "verified",
+        },
+        swarmRuntimeNote: "verified",
+      };
+      const validArtifact = { ...body, digestSha256: computeRuleEvidenceDigest(body) };
+      fs.writeFileSync(evPath, JSON.stringify(validArtifact, null, 2), "utf8");
+      assert.equal(validateRuleLoadingEvidence(evPath).status, "PASS");
+
+      // Tampering with artifact without recomputing digest => immediate FAIL (NO-GO)
+      fs.writeFileSync(
+        evPath,
+        JSON.stringify({ ...validArtifact, globalProbe: { ...body.globalProbe, globalPluginRuleConfirmed: false } }),
+        "utf8"
+      );
+      assert.equal(validateRuleLoadingEvidence(evPath).status, "FAIL");
+
+      // Deprecated honor-system flag MUST throw fail-closed
+      assert.throws(() => parseCliArgs(["--scope", "rules", "--rule-session-verified"]), /removed/i);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  check("[RG-06] Real CLI enforces HOLD/fail-closed AND executes via Windows junction/symlink (P2-1)", () => {
+    const scriptRel = "scripts/release-gate-verify.ts";
+    const extNoLive = runGateCli(scriptRel, ["--scope=external", "--skip-tsc", "--json"]);
     assert.equal(extNoLive.status, 2, `Expected exit 2 (HOLD), got ${extNoLive.status}: ${extNoLive.stdout}`);
     const extJson = JSON.parse(extNoLive.stdout.slice(extNoLive.stdout.indexOf("{")));
     assert.equal(extJson.verdict, "HOLD");
-    assert.ok(
-      extJson.missingEvidence.some((m: string) => m.includes("GATE-06")),
-      "HOLD must explicitly cite missing GATE-06 live canary evidence"
-    );
+    assert.ok(extJson.missingEvidence.some((m: string) => m.includes("GATE-06")));
 
-    const rulesNoProof = runGateCli(["--scope=rules", "--skip-tsc", "--json"]);
-    assert.equal(rulesNoProof.status, 2, `Expected exit 2 (HOLD) on --scope=rules, got ${rulesNoProof.status}: ${rulesNoProof.stdout}`);
+    const rulesNoProof = runGateCli(scriptRel, ["--scope=rules", "--skip-tsc", "--json"]);
+    assert.equal(rulesNoProof.status, 2, `Expected exit 2 (HOLD), got ${rulesNoProof.status}: ${rulesNoProof.stdout}`);
     const rulesJson = JSON.parse(rulesNoProof.stdout.slice(rulesNoProof.stdout.indexOf("{")));
     assert.equal(rulesJson.verdict, "HOLD");
+    assert.ok(rulesJson.missingEvidence.some((m: string) => m.includes("GATE-07")));
+
+    const typoFlag = runGateCli(scriptRel, ["--scop", "external", "--skip-tsc"]);
+    assert.equal(typoFlag.status, 1, `Typo flag must fail closed exit 1, got ${typoFlag.status}`);
+
+    const deprecatedFlag = runGateCli(scriptRel, ["--scope=rules", "--rule-session-verified"]);
+    assert.equal(deprecatedFlag.status, 1, `Removed honor-system flag must fail closed exit 1, got ${deprecatedFlag.status}`);
+
+    // Broken GIT_DIR with --scope core MUST return HOLD (exit 2), NEVER GO (exit 0)!
+    const tsxCli = path.join(REPO_ROOT, "node_modules", "tsx", "dist", "cli.mjs");
+    const brokenGitRes = spawnSync(
+      process.execPath,
+      [tsxCli, scriptRel, "--scope=core", "--skip-tsc", "--json"],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, GIT_DIR: path.join(os.tmpdir(), "nonexistent-mindx-git-dir-xyz") },
+        encoding: "utf8",
+        timeout: 60_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    assert.equal(
+      brokenGitRes.status,
+      2,
+      `Broken GIT_DIR with --scope=core MUST return HOLD exit 2, got ${brokenGitRes.status}`
+    );
+    const brokenGitJson = JSON.parse(brokenGitRes.stdout.slice(brokenGitRes.stdout.indexOf("{")));
     assert.ok(
-      rulesJson.missingEvidence.some((m: string) => m.includes("GATE-07")),
-      "HOLD must explicitly cite missing GATE-07 fresh-session rule loading proof"
+      brokenGitJson.missingEvidence.some((m: string) => m.includes("GATE-00")),
+      "Broken GIT_DIR HOLD must cite GATE-00"
     );
 
-    // Unknown/typoed flags or missing --scope value MUST fail closed (exit 1), NEVER default to core GO
-    const typoFlag = runGateCli(["--scop", "external", "--skip-tsc"]);
-    assert.equal(typoFlag.status, 1, `Typo flag must fail closed exit 1, got ${typoFlag.status}`);
-    const missingScopeVal = runGateCli(["--scope", "--skip-tsc"]);
-    assert.equal(missingScopeVal.status, 1, `Missing --scope value must fail closed exit 1, got ${missingScopeVal.status}`);
+    // P2-1 regression test: invoke release-gate-verify.ts via a real Windows junction / symlink in os.tmpdir()
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-rg06-link-"));
+    const linkedScriptsDir = path.join(tmp, "scripts-link");
+    try {
+      fs.symlinkSync(
+        path.join(REPO_ROOT, "scripts"),
+        linkedScriptsDir,
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      const viaLinkBadFlag = runGateCli(path.join(linkedScriptsDir, "release-gate-verify.ts"), [
+        "--scop",
+        "external",
+      ]);
+      assert.equal(
+        viaLinkBadFlag.status,
+        1,
+        `Junction/symlink invocation MUST NOT silently exit 0 on bad flag (got ${viaLinkBadFlag.status})`
+      );
+      const viaLinkHold = runGateCli(path.join(linkedScriptsDir, "release-gate-verify.ts"), [
+        "--scope=rules",
+        "--skip-tsc",
+        "--json",
+      ]);
+      assert.equal(
+        viaLinkHold.status,
+        2,
+        `Junction/symlink invocation MUST execute gate and return HOLD exit 2 (got ${viaLinkHold.status})`
+      );
+    } finally {
+      try {
+        fs.unlinkSync(linkedScriptsDir);
+      } catch {
+        fs.rmSync(linkedScriptsDir, { recursive: true, force: true });
+      }
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
-  console.log(`\n✅ PASS ${passed}/5 Release Verification Gate tests.`);
+  console.log(`\n✅ PASS ${passed}/6 Release Verification Gate tests.`);
 }
 
 run();

@@ -4,12 +4,14 @@
  * Strictly isolated & 100% READ-ONLY against protected real data and live MindX services:
  * - Exit 0 => VERDICT: GO   (all required checks passed with fresh evidence, 0 SHA-256 drift)
  * - Exit 2 => VERDICT: HOLD (all local checks passed, but critical evidence is missing)
- * - Exit 1 => VERDICT: NO-GO (any check failed, security/PII leak, frontmatter invalid, or data drift)
+ * - Exit 1 => VERDICT: NO-GO (any check failed, security/PII leak, frontmatter invalid, tampered proof, or data drift)
  *
  * Usage:
  *   npx tsx scripts/release-gate-verify.ts --scope core
+ *   npx tsx scripts/release-gate-verify.ts --scope rules --rule-evidence <tmp-json>
  *   npx tsx scripts/release-gate-verify.ts --scope external --live
- *   npx tsx scripts/release-gate-verify.ts --scope all --live --rule-session-verified
+ *   npx tsx scripts/release-gate-verify.ts --scope all --live --rule-evidence <tmp-json>
+ *   npx tsx scripts/release-gate-verify.ts --scope auto --live --rule-evidence <tmp-json>
  */
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -24,8 +26,13 @@ import {
   collectLocalForbiddenLiterals,
   scanFixtureTextForLeaks,
 } from "./lib/fixture-sanitizer";
+import {
+  RuleLoadingEvidenceArtifact,
+  computeRuleEvidenceDigest,
+} from "./probe-rule-loading";
 
-export type GateScope = "rules" | "core" | "external" | "all";
+export type GateScope = "rules" | "core" | "external" | "all" | "auto";
+export type ResolvedGateScope = "rules" | "core" | "external" | "all";
 export type CheckStatus = "PASS" | "HOLD" | "FAIL";
 export type ReleaseVerdict = "GO" | "HOLD" | "NO-GO";
 
@@ -40,8 +47,9 @@ export interface ReleaseGateReport {
   verdict: ReleaseVerdict;
   exitCode: 0 | 1 | 2;
   scope: GateScope;
+  resolvedScope: ResolvedGateScope;
   liveRequested: boolean;
-  ruleSessionVerified: boolean;
+  ruleEvidencePath: string | null;
   timestamp: string;
   checks: GateCheckResult[];
   missingEvidence: string[];
@@ -65,8 +73,10 @@ export const ALLOWED_NEXT_ROUTE_EXPORTS = new Set([
   "maxDuration",
 ]);
 
-const PROTECTED_REAL_FILES = [
+export const PROTECTED_REAL_FILES = [
   "data/mindx_bot.db",
+  "data/mindx_bot.db-wal",
+  "data/mindx_bot.db-shm",
   "data/running_classes.json",
   "data/config/lms_class_ids.json",
   "data/config/grading_rubrics.json",
@@ -90,6 +100,8 @@ const REQUIRED_WORKSPACE_RULES = [
 ];
 
 const MAX_FIXTURE_AGE_DAYS = 30;
+const MAX_RULE_EVIDENCE_AGE_HOURS = 24;
+const FUTURE_TIMESTAMP_SKEW_MS = 5 * 60 * 1000;
 
 export function computeVerdictFromChecks(checks: GateCheckResult[]): {
   verdict: ReleaseVerdict;
@@ -111,6 +123,179 @@ export function computeVerdictFromChecks(checks: GateCheckResult[]): {
   return { verdict: "GO", exitCode: 0, failures, missingEvidence };
 }
 
+export function detectRequiredScopeFromPaths(changedPaths: string[]): {
+  needsExternal: boolean;
+  needsRules: boolean;
+  requiredScope: ResolvedGateScope;
+  externalHits: string[];
+  ruleHits: string[];
+} {
+  const externalHits: string[] = [];
+  const ruleHits: string[] = [];
+  for (const raw of changedPaths) {
+    const p = String(raw || "").trim().replace(/\\/g, "/");
+    if (!p) continue;
+    if (
+      p.startsWith(".agents/rules/") ||
+      p.startsWith(".agents/skills/") ||
+      p === "AGENTS.md" ||
+      p === "GEMINI.md"
+    ) {
+      ruleHits.push(p);
+    }
+    if (
+      p.startsWith("src/lib/lms/") ||
+      p.startsWith("src/lib/teaching/") ||
+      p.startsWith("src/lib/playwright/") ||
+      p.startsWith("src/lib/homework/") ||
+      p.startsWith("src/lib/checkpoint/") ||
+      p.startsWith("src/lib/admin-center/") ||
+      p.startsWith("src/lib/gxgames/") ||
+      p.startsWith("tests/fixtures/mindx-real/") ||
+      p === "MINDX_LIVE_CONTRACTS.md"
+    ) {
+      externalHits.push(p);
+    }
+  }
+  const needsExternal = externalHits.length > 0;
+  const needsRules = ruleHits.length > 0;
+  const requiredScope: ResolvedGateScope =
+    needsExternal && needsRules
+      ? "all"
+      : needsExternal
+        ? "external"
+        : needsRules
+          ? "rules"
+          : "core";
+  return { needsExternal, needsRules, requiredScope, externalHits, ruleHits };
+}
+
+export interface GitChangedPathsResult {
+  ok: boolean;
+  paths: string[];
+  error?: string;
+}
+
+export function inspectGitChangedPaths(repoRoot: string): GitChangedPathsResult {
+  try {
+    const statusRes = spawnSync("git", ["status", "--porcelain"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (statusRes.status !== 0) {
+      const errMsg = (statusRes.stderr || statusRes.stdout || "git status failed").trim();
+      return { ok: false, paths: [], error: errMsg.slice(0, 180) };
+    }
+    const pathSet = new Set<string>();
+    for (const line of (statusRes.stdout || "").split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      const body = line.slice(3).trim();
+      const arrowIdx = body.indexOf(" -> ");
+      const target = (arrowIdx >= 0 ? body.slice(arrowIdx + 4) : body).replace(/^"|"$/g, "");
+      if (target) pathSet.add(target);
+    }
+
+    // Also include unpushed committed changes (`@{u}...HEAD`) so clean-tree checks right after commit still catch external/rule edits
+    const upstreamRes = spawnSync("git", ["diff", "--name-only", "@{u}...HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (upstreamRes.status === 0 && upstreamRes.stdout) {
+      for (const line of upstreamRes.stdout.split(/\r?\n/)) {
+        const clean = line.trim().replace(/^"|"$/g, "");
+        if (clean) pathSet.add(clean);
+      }
+    }
+
+    return { ok: true, paths: Array.from(pathSet) };
+  } catch (err: any) {
+    return { ok: false, paths: [], error: String(err?.message || err).slice(0, 180) };
+  }
+}
+
+export function evaluateScopeAlignment(
+  requestedScope: GateScope,
+  changedPathsOrGit: string[] | GitChangedPathsResult
+): { resolvedScope: ResolvedGateScope; check: GateCheckResult } {
+  const gitInfo: GitChangedPathsResult = Array.isArray(changedPathsOrGit)
+    ? { ok: true, paths: changedPathsOrGit }
+    : changedPathsOrGit;
+
+  if (!gitInfo.ok) {
+    if (requestedScope === "all") {
+      return {
+        resolvedScope: "all",
+        check: {
+          id: "GATE-00",
+          name: "Git Diff Scope Alignment",
+          status: "PASS",
+          detail: `Git diff unavailable (${gitInfo.error || "error"}), but caller explicitly requested maximal --scope all.`,
+        },
+      };
+    }
+    return {
+      resolvedScope: requestedScope === "auto" ? "all" : requestedScope,
+      check: {
+        id: "GATE-00",
+        name: "Git Diff Scope Alignment",
+        status: "HOLD",
+        detail: `Git diff inspection failed (${gitInfo.error || "unknown error"}); refusing to assume --scope ${requestedScope} is sufficient. Repair git or pass --scope all --live --rule-evidence <path>.`,
+      },
+    };
+  }
+
+  const changedPaths = gitInfo.paths;
+  const detected = detectRequiredScopeFromPaths(changedPaths);
+  if (requestedScope === "auto") {
+    return {
+      resolvedScope: detected.requiredScope,
+      check: {
+        id: "GATE-00",
+        name: "Git Diff Scope Alignment",
+        status: "PASS",
+        detail: `Auto-resolved scope='${detected.requiredScope}' from ${changedPaths.length} working-tree/unpushed path(s).`,
+      },
+    };
+  }
+
+  const missingScopes: string[] = [];
+  if (detected.needsExternal && requestedScope !== "external" && requestedScope !== "all") {
+    missingScopes.push(
+      `external changes (${detected.externalHits.slice(0, 3).join(", ")}) require --scope external --live (or --scope all --live)`
+    );
+  }
+  if (detected.needsRules && requestedScope !== "rules" && requestedScope !== "all") {
+    missingScopes.push(
+      `rule/skill changes (${detected.ruleHits.slice(0, 3).join(", ")}) require --scope rules --rule-evidence <path> (or --scope all)`
+    );
+  }
+
+  if (missingScopes.length > 0) {
+    return {
+      resolvedScope: requestedScope,
+      check: {
+        id: "GATE-00",
+        name: "Git Diff Scope Alignment",
+        status: "HOLD",
+        detail: `Scope '${requestedScope}' under-covers working-tree/unpushed changes: ${missingScopes.join("; ")}`,
+      },
+    };
+  }
+  return {
+    resolvedScope: requestedScope,
+    check: {
+      id: "GATE-00",
+      name: "Git Diff Scope Alignment",
+      status: "PASS",
+      detail: `Requested scope '${requestedScope}' covers detected working-tree/unpushed impact (${detected.requiredScope}).`,
+    },
+  };
+}
+
 export function parseYamlFrontmatter(raw: string): Record<string, string> | null {
   const normalized = raw.replace(/^\uFEFF/, "");
   const m = normalized.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
@@ -128,6 +313,50 @@ export function parseYamlFrontmatter(raw: string): Record<string, string> | null
     }
   }
   return out;
+}
+
+async function checkGlobalPluginEnabledViaLsRpc(repoRoot: string): Promise<{
+  checked: boolean;
+  disabled?: boolean;
+  discovered?: boolean;
+}> {
+  const lsAddress = String(process.env.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!lsAddress || !csrfToken) return { checked: false };
+  try {
+    const workspaceUri =
+      "file:///" + encodeURI(repoRoot.replace(/\\/g, "/").replace(/^\/+/, ""));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(
+        `http://${lsAddress}/exa.language_server_pb.LanguageServerService/GetAllPlugins`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-codeium-csrf-token": csrfToken,
+          },
+          body: JSON.stringify({ workspaceUris: [workspaceUri] }),
+          signal: controller.signal,
+        }
+      );
+      if (!res.ok) return { checked: false };
+      const json: any = await res.json();
+      const target = (Array.isArray(json?.plugins) ? json.plugins : []).find(
+        (p: any) => p?.name === "karpathy-engineering-guardrails"
+      );
+      return {
+        checked: true,
+        discovered: Boolean(target),
+        disabled: Boolean(target?.disabled),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return { checked: false };
+  }
 }
 
 export function validateRuleAndSkillConfig(
@@ -191,7 +420,7 @@ export function validateRuleAndSkillConfig(
     }
   }
 
-  // 3. Global Karpathy + Superpowers plugin
+  // 3. Global Karpathy + Superpowers plugin on disk
   const pluginJsonPath = path.join(globalPluginDir, "plugin.json");
   const globalRulePath = path.join(globalPluginDir, "rules", "AGENTS.md");
   const globalSkillPath = path.join(globalPluginDir, "skills", "karpathy-guidelines", "SKILL.md");
@@ -242,6 +471,127 @@ export function validateRuleAndSkillConfig(
   };
 }
 
+export function validateRuleLoadingEvidence(
+  evidencePath: string | null | undefined,
+  nowMs: number = Date.now()
+): GateCheckResult {
+  const cleanPath = String(evidencePath || "").trim();
+  if (!cleanPath) {
+    return {
+      id: "GATE-07",
+      name: "Fresh-Session Rule & Skill Loading Evidence",
+      status: "HOLD",
+      detail:
+        "Missing verifiable rule-loading evidence: run `npx tsx scripts/probe-rule-loading.ts --out <tmp-json>` and pass `--rule-evidence <tmp-json>`.",
+    };
+  }
+  if (!fs.existsSync(cleanPath)) {
+    return {
+      id: "GATE-07",
+      name: "Fresh-Session Rule & Skill Loading Evidence",
+      status: "FAIL",
+      detail: `Rule-loading evidence file not found: ${cleanPath}`,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cleanPath, "utf8")) as RuleLoadingEvidenceArtifact;
+    if (!parsed || parsed.schemaVersion !== 1 || !parsed.digestSha256) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "FAIL",
+        detail: "Malformed rule-loading evidence artifact (missing schemaVersion=1 or digestSha256).",
+      };
+    }
+
+    const { digestSha256, ...body } = parsed;
+    const expectedDigest = computeRuleEvidenceDigest(body);
+    if (digestSha256 !== expectedDigest) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "FAIL",
+        detail: "Rule-loading evidence digest mismatch (tampered or hand-edited artifact).",
+      };
+    }
+
+    const verifiedMs = Date.parse(parsed.verifiedAt || "");
+    if (Number.isNaN(verifiedMs)) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "FAIL",
+        detail: "Invalid verifiedAt timestamp in rule-loading evidence.",
+      };
+    }
+    if (verifiedMs > nowMs + FUTURE_TIMESTAMP_SKEW_MS) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "FAIL",
+        detail: `Future-dated verifiedAt (${parsed.verifiedAt}) rejected in rule-loading evidence.`,
+      };
+    }
+    const ageHours = (nowMs - verifiedMs) / (1000 * 60 * 60);
+    if (ageHours > MAX_RULE_EVIDENCE_AGE_HOURS) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "HOLD",
+        detail: `Rule-loading evidence is ${ageHours.toFixed(1)}h old (> ${MAX_RULE_EVIDENCE_AGE_HOURS}h); re-run scripts/probe-rule-loading.ts.`,
+      };
+    }
+
+    const issues: string[] = [];
+    if (!parsed.pluginRpc?.discovered || parsed.pluginRpc?.disabled || !parsed.pluginRpc?.isGlobal) {
+      issues.push("pluginRpc does not confirm enabled global karpathy-engineering-guardrails");
+    }
+    const wsRules = new Set(parsed.workspaceProbe?.workspaceRulesConfirmed || []);
+    for (const reqRule of REQUIRED_WORKSPACE_RULES) {
+      if (!wsRules.has(reqRule)) issues.push(`workspaceProbe missing ${reqRule}`);
+    }
+    if (!parsed.workspaceProbe?.globalPluginRuleConfirmed) {
+      issues.push("workspaceProbe did not confirm global plugin rule in <user_rules>");
+    }
+    if (
+      !parsed.workspaceProbe?.skillsConfirmed?.karpathyGuidelines ||
+      !parsed.workspaceProbe?.skillsConfirmed?.ponytail
+    ) {
+      issues.push("workspaceProbe did not confirm both karpathy-guidelines and ponytail skills");
+    }
+    if (
+      !parsed.globalProbe?.globalPluginRuleConfirmed ||
+      !parsed.globalProbe?.karpathySkillConfirmed
+    ) {
+      issues.push("globalProbe did not confirm global plugin rule & skill outside MINDX workspace");
+    }
+
+    if (issues.length > 0) {
+      return {
+        id: "GATE-07",
+        name: "Fresh-Session Rule & Skill Loading Evidence",
+        status: "FAIL",
+        detail: `Rule-loading evidence incomplete: ${issues.join("; ")}`,
+      };
+    }
+
+    return {
+      id: "GATE-07",
+      name: "Fresh-Session Rule & Skill Loading Evidence",
+      status: "PASS",
+      detail: `Verified SHA-256 fresh-session evidence (${parsed.verifiedAt}): GetAllPlugins enabled + workspace (${parsed.workspaceProbe.workspaceRulesConfirmed.length}/4 rules + global rule + skills) + global no-project probe confirmed.`,
+    };
+  } catch (err: any) {
+    return {
+      id: "GATE-07",
+      name: "Fresh-Session Rule & Skill Loading Evidence",
+      status: "FAIL",
+      detail: `Failed to parse rule-loading evidence: ${err?.message || err}`,
+    };
+  }
+}
+
 function sha256File(fullPath: string): string | null {
   if (!fs.existsSync(fullPath)) return null;
   const hash = crypto.createHash("sha256");
@@ -249,7 +599,7 @@ function sha256File(fullPath: string): string | null {
   return hash.digest("hex");
 }
 
-function snapshotProtectedHashes(repoRoot: string): Map<string, string | null> {
+export function snapshotProtectedHashes(repoRoot: string): Map<string, string | null> {
   const map = new Map<string, string | null>();
   const targets = new Set<string>(PROTECTED_REAL_FILES);
   const pwAuthDir = path.join(repoRoot, "playwright-auth");
@@ -264,6 +614,32 @@ function snapshotProtectedHashes(repoRoot: string): Map<string, string | null> {
     map.set(rel, sha256File(path.join(repoRoot, rel)));
   }
   return map;
+}
+
+export function compareProtectedHashSnapshots(
+  beforeHashes: Map<string, string | null>,
+  afterHashes: Map<string, string | null>
+): GateCheckResult {
+  const allTrackedRel = new Set<string>([...beforeHashes.keys(), ...afterHashes.keys()]);
+  const drifted: string[] = [];
+  for (const rel of allTrackedRel) {
+    const before = beforeHashes.get(rel) ?? null;
+    const after = afterHashes.get(rel) ?? null;
+    if (before !== after) {
+      drifted.push(
+        `${rel} (${before?.slice(0, 10) || "MISSING"} -> ${after?.slice(0, 10) || "MISSING"})`
+      );
+    }
+  }
+  return {
+    id: "GATE-05",
+    name: "Protected Real-Data SHA-256 Integrity",
+    status: drifted.length === 0 ? "PASS" : "FAIL",
+    detail:
+      drifted.length === 0
+        ? `100% SHA-256 preserved across ${allTrackedRel.size} protected real files (including SQLite -wal/-shm and all playwright-auth/*.json).`
+        : `SHA-256 drift detected during verification: ${drifted.join(", ")}`,
+  };
 }
 
 function walkFiles(dir: string, predicate: (filePath: string) => boolean, out: string[] = []): string[] {
@@ -352,7 +728,7 @@ export function auditApiRoutesAndClientSecrets(repoRoot: string): GateCheckResul
 
 export function auditFixtureVault(
   repoRoot: string,
-  scope: GateScope,
+  scope: ResolvedGateScope,
   nowMs: number = Date.now()
 ): GateCheckResult {
   const fixtureDir = path.join(repoRoot, "tests", "fixtures", "mindx-real");
@@ -380,6 +756,8 @@ export function auditFixtureVault(
       const harvestedMs = Date.parse(parsed.harvestedAt || "");
       if (Number.isNaN(harvestedMs)) {
         failures.push(`Invalid harvestedAt in ${fileName}`);
+      } else if (harvestedMs > nowMs + FUTURE_TIMESTAMP_SKEW_MS) {
+        failures.push(`Future-dated harvestedAt (${parsed.harvestedAt}) in ${fileName}`);
       } else {
         const ageDays = (nowMs - harvestedMs) / (1000 * 60 * 60 * 24);
         if (ageDays > MAX_FIXTURE_AGE_DAYS) {
@@ -575,7 +953,8 @@ export async function runReleaseGate(options: {
   scope: GateScope;
   live: boolean;
   skipTsc?: boolean;
-  ruleSessionVerified?: boolean;
+  ruleEvidencePath?: string | null;
+  changedPathsOverride?: string[];
 }): Promise<ReleaseGateReport> {
   const repoRoot = options.repoRoot || process.cwd();
   const globalPluginDir =
@@ -585,11 +964,31 @@ export async function runReleaseGate(options: {
   const checks: GateCheckResult[] = [];
   const beforeHashes = snapshotProtectedHashes(repoRoot);
 
-  // GATE-01: Rules, Skills & Global Plugin Integrity
-  checks.push(validateRuleAndSkillConfig(repoRoot, globalPluginDir));
+  // GATE-00: Git Diff Scope Alignment (fail-closed HOLD when git fails or scope under-covers working-tree/unpushed diffs!)
+  const gitInfo: GitChangedPathsResult =
+    options.changedPathsOverride !== undefined
+      ? { ok: true, paths: options.changedPathsOverride }
+      : inspectGitChangedPaths(repoRoot);
+  const { resolvedScope, check: scopeCheck } = evaluateScopeAlignment(options.scope, gitInfo);
+  checks.push(scopeCheck);
+
+  // GATE-01: Rules, Skills & Global Plugin Integrity (+ live LS GetAllPlugins enabled check when available)
+  const gate01 = validateRuleAndSkillConfig(repoRoot, globalPluginDir);
+  if (gate01.status === "PASS") {
+    const rpcState = await checkGlobalPluginEnabledViaLsRpc(repoRoot);
+    if (rpcState.checked) {
+      if (!rpcState.discovered || rpcState.disabled) {
+        gate01.status = "FAIL";
+        gate01.detail = `Antigravity GetAllPlugins reports karpathy-engineering-guardrails discovered=${rpcState.discovered}, disabled=${rpcState.disabled}.`;
+      } else {
+        gate01.detail += " (Live GetAllPlugins RPC confirmed enabled=true.)";
+      }
+    }
+  }
+  checks.push(gate01);
 
   // GATE-02A: Fixture Vault & Zero-PII Scan
-  checks.push(auditFixtureVault(repoRoot, options.scope));
+  checks.push(auditFixtureVault(repoRoot, resolvedScope));
 
   // GATE-02B: Real Fixture Contract Test Execution
   const contractRun = runCommandSync(
@@ -640,8 +1039,8 @@ export async function runReleaseGate(options: {
     });
   }
 
-  // GATE-06: Live Read-Only External Canary (required when scope is external or all)
-  if (options.scope === "external" || options.scope === "all") {
+  // GATE-06: Live Read-Only External Canary (required when resolvedScope is external or all)
+  if (resolvedScope === "external" || resolvedScope === "all") {
     if (!options.live) {
       checks.push({
         id: "GATE-06",
@@ -655,46 +1054,14 @@ export async function runReleaseGate(options: {
     }
   }
 
-  // GATE-07: Fresh-Session & Independent Reviewer Rule Loading Proof (required when scope is rules or all)
-  if (options.scope === "rules" || options.scope === "all") {
-    if (!options.ruleSessionVerified) {
-      checks.push({
-        id: "GATE-07",
-        name: "Fresh-Session & Independent Reviewer Rule Loading Proof",
-        status: "HOLD",
-        detail:
-          "Missing critical evidence: rules/skills changes must be verified in a brand-new session + Independent Reviewer (pass --rule-session-verified only after empirical proof).",
-      });
-    } else {
-      checks.push({
-        id: "GATE-07",
-        name: "Fresh-Session & Independent Reviewer Rule Loading Proof",
-        status: "PASS",
-        detail: "Fresh-session & Independent Reviewer rule loading explicitly verified.",
-      });
-    }
+  // GATE-07: Verifiable Fresh-Session Rule & Skill Loading Evidence (required when resolvedScope is rules or all)
+  if (resolvedScope === "rules" || resolvedScope === "all") {
+    checks.push(validateRuleLoadingEvidence(options.ruleEvidencePath));
   }
 
-  // GATE-05: Protected Real-Data SHA-256 Integrity (checked last to confirm 0 side-effects, incl. created/deleted playwright-auth/*.json!)
+  // GATE-05: Protected Real-Data SHA-256 Integrity (including SQLite -wal/-shm & all playwright-auth/*.json!)
   const afterHashes = snapshotProtectedHashes(repoRoot);
-  const allTrackedRel = new Set<string>([...beforeHashes.keys(), ...afterHashes.keys()]);
-  const drifted: string[] = [];
-  for (const rel of allTrackedRel) {
-    const before = beforeHashes.get(rel) ?? null;
-    const after = afterHashes.get(rel) ?? null;
-    if (before !== after) {
-      drifted.push(`${rel} (${before?.slice(0, 10) || "MISSING"} -> ${after?.slice(0, 10) || "MISSING"})`);
-    }
-  }
-  checks.push({
-    id: "GATE-05",
-    name: "Protected Real-Data SHA-256 Integrity",
-    status: drifted.length === 0 ? "PASS" : "FAIL",
-    detail:
-      drifted.length === 0
-        ? `100% SHA-256 preserved across ${allTrackedRel.size} protected real files (including all playwright-auth/*.json).`
-        : `SHA-256 drift detected during verification: ${drifted.join(", ")}`,
-  });
+  checks.push(compareProtectedHashSnapshots(beforeHashes, afterHashes));
 
   const { verdict, exitCode, failures, missingEvidence } = computeVerdictFromChecks(checks);
 
@@ -702,8 +1069,9 @@ export async function runReleaseGate(options: {
     verdict,
     exitCode,
     scope: options.scope,
+    resolvedScope,
     liveRequested: options.live,
-    ruleSessionVerified: Boolean(options.ruleSessionVerified),
+    ruleEvidencePath: options.ruleEvidencePath || null,
     timestamp: new Date().toISOString(),
     checks,
     missingEvidence,
@@ -715,21 +1083,23 @@ export function parseCliArgs(argv: string[]): {
   scope: GateScope;
   live: boolean;
   skipTsc: boolean;
-  ruleSessionVerified: boolean;
+  ruleEvidencePath: string | null;
   json: boolean;
 } {
   let scope: GateScope = "core";
   let live = false;
   let skipTsc = false;
-  let ruleSessionVerified = false;
+  let ruleEvidencePath: string | null = null;
   let json = false;
 
   const setScopeOrThrow = (rawVal: string) => {
     const val = String(rawVal || "").trim() as GateScope;
-    if (val === "rules" || val === "core" || val === "external" || val === "all") {
+    if (val === "rules" || val === "core" || val === "external" || val === "all" || val === "auto") {
       scope = val;
     } else {
-      throw new Error(`Invalid --scope value '${rawVal}'. Expected rules | core | external | all.`);
+      throw new Error(
+        `Invalid --scope value '${rawVal}'. Expected rules | core | external | all | auto.`
+      );
     }
   };
 
@@ -739,14 +1109,27 @@ export function parseCliArgs(argv: string[]): {
       live = true;
     } else if (a === "--skip-tsc") {
       skipTsc = true;
-    } else if (a === "--rule-session-verified") {
-      ruleSessionVerified = true;
     } else if (a === "--json") {
       json = true;
+    } else if (a === "--rule-session-verified") {
+      throw new Error(
+        "Honor-system flag '--rule-session-verified' has been removed. Generate verifiable proof via `npx tsx scripts/probe-rule-loading.ts --out <tmp-json>` and pass `--rule-evidence <tmp-json>`."
+      );
+    } else if (a === "--rule-evidence") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("Missing file path for --rule-evidence.");
+      }
+      ruleEvidencePath = next;
+      i++;
+    } else if (a.startsWith("--rule-evidence=")) {
+      const val = a.slice("--rule-evidence=".length).trim();
+      if (!val) throw new Error("Missing file path for --rule-evidence=.");
+      ruleEvidencePath = val;
     } else if (a === "--scope") {
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
-        throw new Error("Missing value for --scope. Expected rules | core | external | all.");
+        throw new Error("Missing value for --scope. Expected rules | core | external | all | auto.");
       }
       setScopeOrThrow(next);
       i++;
@@ -756,13 +1139,21 @@ export function parseCliArgs(argv: string[]): {
       throw new Error(`Unknown CLI argument '${a}'. Failing closed to prevent false-positive GO.`);
     }
   }
-  return { scope, live, skipTsc, ruleSessionVerified, json };
+  return { scope, live, skipTsc, ruleEvidencePath, json };
+}
+
+function getRealPathNormalized(p: string): string {
+  try {
+    return fs.realpathSync.native(p).toLowerCase();
+  } catch {
+    return path.resolve(p).toLowerCase();
+  }
 }
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const isDirectEntry =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]).toLowerCase() === path.resolve(THIS_FILE).toLowerCase();
+  getRealPathNormalized(process.argv[1]) === getRealPathNormalized(THIS_FILE);
 
 if (isDirectEntry) {
   (async () => {
@@ -773,7 +1164,7 @@ if (isDirectEntry) {
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log(
-        `\n=== MINDX AUTOMATION RELEASE GATE (scope=${report.scope}, live=${report.liveRequested}) ===`
+        `\n=== MINDX AUTOMATION RELEASE GATE (scope=${report.scope}, resolved=${report.resolvedScope}, live=${report.liveRequested}) ===`
       );
       for (const c of report.checks) {
         const icon = c.status === "PASS" ? "✅ PASS" : c.status === "HOLD" ? "⏸️ HOLD" : "❌ FAIL";
@@ -791,7 +1182,7 @@ if (isDirectEntry) {
     }
     process.exit(report.exitCode);
   })().catch((err) => {
-    console.error("❌ Release gate crashed:", err);
+    console.error("❌ Release gate crashed:", err?.message || err);
     process.exit(1);
   });
 }

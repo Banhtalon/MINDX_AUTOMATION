@@ -401,27 +401,41 @@ async function run() {
       assert.deepEqual(leaks, [], `PII/secret leak detected in ${fileName}: ${JSON.stringify(leaks)}`);
     }
 
-    // Adversarial self-test: verify the scanner catches every leak class
-    const advPayloads: Array<[string, string]> = [
+    // Adversarial self-test: verify the scanner catches every leak class (including all 6 Opus P2-5 bypass vectors!)
+    const advPayloads: Array<[string, string, string[]?]> = [
       ["RAW_JWT_TOKEN", '{"t":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwMTIzNDU2In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"}'],
+      ["RAW_JWT_SEGMENT", '{"seg":"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"}'],
+      ["RAW_JWT_SEGMENT", '{"seg":"eyJuYW1lIjoiVGVhY2hlciBSZWFsIn0"}'],
       ["GOOGLE_API_KEY", '{"k":"AIzaSyDummyLeakedKey1234567890abcdefgh"}'],
       ["REAL_EMAIL_DOMAIN", '{"e":"teacher@mindx.edu.vn"}'],
+      ["REAL_EMAIL_DOMAIN", '{"e":"teacher%40mindx.edu.vn"}'],
       ["REAL_PHONE_NUMBER", '{"p":"0912345678"}'],
+      ["REAL_PHONE_NUMBER", '{"p":"0912 345 678"}'],
+      ["REAL_PHONE_NUMBER", '{"p":"+84 912-345-678"}'],
       ["REAL_DRIVE_ID", '{"u":"https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWx"}'],
+      ["REAL_DRIVE_ID", '{"parentDriveFolderId":"1AbCdEfGhIjKlMnOpQrStUvWx"}'],
+      ["REAL_DRIVE_ID", '{"folderId":"1AbCdEfGhIjKlMnOpQrStUvWx"}'],
       ["REAL_LOCAL_PATH", JSON.stringify({ p: "F:\\MINDX_SPCK_FINAL\\PTA12\\test.py" })],
       ["REAL_LOCAL_PATH", JSON.stringify({ p: "C:\\Users\\Quang\\secret.txt" })],
       ["REAL_LOCAL_PATH", JSON.stringify({ p: "D:\\MINDX DATA\\FINAL_PROJECT\\secret.txt" })],
+      ["REAL_LOCAL_PATH", JSON.stringify({ p: "E:\\Students\\Project\\main.py" })],
+      ["REAL_LOCAL_PATH", JSON.stringify({ p: "/Users/quang/secret.txt" })],
+      ["LOCAL_SECRET_OR_PII_LITERAL", '{"student":"Nguyễn Văn Minh Khoa"}', ["Nguyễn Văn Minh Khoa"]],
     ];
-    for (const [expectedRule, payload] of advPayloads) {
-      const found = scanFixtureTextForLeaks("adversarial.json", payload, []);
+    for (const [expectedRule, payload, extraForbidden] of advPayloads) {
+      const found = scanFixtureTextForLeaks("adversarial.json", payload, extraForbidden || []);
       assert.ok(
         found.some((f) => f.rule === expectedRule),
-        `Scanner failed to catch adversarial leak rule ${expectedRule}`
+        `Scanner failed to catch adversarial leak rule ${expectedRule} for payload ${payload}`
       );
     }
     // Safe anonymized placeholder path MUST NOT false-positive even when JSON-serialized
     assert.deepEqual(
       scanFixtureTextForLeaks("safe.json", JSON.stringify({ p: "C:\\Users\\Anon\\a.txt" }), []),
+      []
+    );
+    assert.deepEqual(
+      scanFixtureTextForLeaks("safe-unix.json", JSON.stringify({ p: "/Users/anon/a.txt" }), []),
       []
     );
   });

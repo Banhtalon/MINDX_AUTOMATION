@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import Database from "better-sqlite3";
 
 export const REQUIRED_REAL_FIXTURE_FILES = [
   "jwt-teacher.fixture.json",
@@ -292,6 +293,11 @@ export interface LeakFinding {
  */
 export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
   const forbidden = new Set<string>();
+  const addLit = (raw: unknown, minLen = 5) => {
+    const s = String(raw || "").trim();
+    if (s.length >= minLen) forbidden.add(s);
+  };
+
   const envPath = path.join(repoRoot, ".env.local");
   if (fs.existsSync(envPath)) {
     const raw = fs.readFileSync(envPath, "utf8");
@@ -302,9 +308,15 @@ export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
       const val = m[2].replace(/^["']|["']$/g, "").trim();
       if (
         val.length >= 4 &&
-        /(PASSWORD|USERNAME|API_KEY|TOKEN|SECRET|CENTRE_IDS)/i.test(key)
+        /(PASSWORD|USERNAME|API_KEY|TOKEN|SECRET|CENTRE_IDS|CENTER_CODE)/i.test(key)
       ) {
         forbidden.add(val);
+      }
+      if (/^ALLOWED_LOCAL_DIRS$/i.test(key) && val) {
+        for (const seg of val.split(/[;,]+/)) {
+          const cleanSeg = seg.trim();
+          if (cleanSeg.length >= 4) forbidden.add(cleanSeg);
+        }
       }
     }
   }
@@ -314,8 +326,7 @@ export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
       const parsed = JSON.parse(fs.readFileSync(runningPath, "utf8"));
       const arr = Array.isArray(parsed) ? parsed : parsed?.classes || [];
       for (const item of arr) {
-        const code = String(item?.code || item?.classCode || "").trim();
-        if (code.length >= 5) forbidden.add(code);
+        addLit(item?.code || item?.classCode, 5);
       }
     } catch {
       // ignore malformed local file
@@ -327,14 +338,39 @@ export function collectLocalForbiddenLiterals(repoRoot: string): string[] {
       const parsed = JSON.parse(fs.readFileSync(classIdsPath, "utf8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [code, lmsId] of Object.entries(parsed as Record<string, unknown>)) {
-          const cleanCode = String(code || "").trim();
-          const cleanId = String(lmsId || "").trim();
-          if (cleanCode.length >= 5) forbidden.add(cleanCode);
-          if (cleanId.length >= 12) forbidden.add(cleanId);
+          addLit(code, 5);
+          addLit(lmsId, 12);
         }
       }
     } catch {
       // ignore malformed local file
+    }
+  }
+  // Also load real student / teacher / TA full names from local read-only SQLite (never fails if DB absent)
+  const dbPath = path.join(repoRoot, "data", "mindx_bot.db");
+  if (fs.existsSync(dbPath)) {
+    let db: Database.Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      const stRows = db
+        .prepare("SELECT fullName FROM students WHERE fullName IS NOT NULL")
+        .all() as Array<{ fullName?: string }>;
+      for (const r of stRows) addLit(r.fullName, 6);
+      const admRows = db
+        .prepare("SELECT mainTeacher, assistantTeacher FROM admin_center_classes")
+        .all() as Array<{ mainTeacher?: string; assistantTeacher?: string }>;
+      for (const r of admRows) {
+        if (r.mainTeacher && !/^[-–—]+$/.test(r.mainTeacher.trim())) addLit(r.mainTeacher, 6);
+        if (r.assistantTeacher && !/^[-–—]+$/.test(r.assistantTeacher.trim())) {
+          addLit(r.assistantTeacher, 6);
+        }
+      }
+    } catch {
+      // ignore if sandbox has no SQLite DB or tables
+    } finally {
+      try {
+        db?.close();
+      } catch {}
     }
   }
   return Array.from(forbidden);
@@ -350,16 +386,27 @@ export function scanFixtureTextForLeaks(
     findings.push({ file: fileName, rule, sample: sample.slice(0, 48) });
   };
 
-  // 1. Raw JWT token (3 base64url segments)
-  const jwtMatch = rawText.match(/\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\b/);
-  if (jwtMatch) push("RAW_JWT_TOKEN", jwtMatch[0]);
+  // 1. Raw JWT token (3 segments) OR lone base64url JWT header/payload segment (`eyJ...`)
+  const jwtMatch = rawText.match(
+    /\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\b/
+  );
+  if (jwtMatch) {
+    push("RAW_JWT_TOKEN", jwtMatch[0]);
+  } else {
+    const loneJwtSeg = rawText.match(
+      /\beyJ(?:hbGci|hdG|zdWI|pc3M|lbWFpb|1c2Vy|0eXAi|uYW1l)[A-Za-z0-9_-]{10,}\b/
+    );
+    if (loneJwtSeg) push("RAW_JWT_SEGMENT", loneJwtSeg[0]);
+  }
 
   // 2. Firebase / Google API keys
   const apiKeyMatch = rawText.match(/\bAIza[0-9A-Za-z_-]{25,}\b/);
   if (apiKeyMatch) push("GOOGLE_API_KEY", apiKeyMatch[0]);
 
-  // 3. Real email domains (only @mindx.test / @example.test allowed)
-  const emailMatches = rawText.matchAll(/[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi);
+  // 3. Real email domains (plain `@` AND URL-encoded `%40`; only @mindx.test / @example.test allowed)
+  const emailMatches = rawText.matchAll(
+    /[A-Za-z0-9._%+-]+(?:@|%40)([A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi
+  );
   for (const m of emailMatches) {
     const domain = m[1].toLowerCase();
     if (domain !== "mindx.test" && domain !== "example.test") {
@@ -368,37 +415,63 @@ export function scanFixtureTextForLeaks(
     }
   }
 
-  // 4. Real Vietnamese phone numbers (synthetic 0900000001..9 allowed)
-  const phoneMatches = rawText.matchAll(/\b(?:\+?84|0)(?:3|5|7|8|9)\d{8}\b/g);
+  // 4. Real Vietnamese phone numbers (compact, spaced, dotted, or dashed; synthetic 090000000x allowed)
+  const phoneMatches = rawText.matchAll(
+    /(?:^|[^\d])((?:\+?84|0)[\s.-]?(?:3|5|7|8|9)\d[\s.-]?\d{3}[\s.-]?\d{4}|(?:\+?84|0)[\s.-]?(?:3|5|7|8|9)\d{2}[\s.-]?\d{3}[\s.-]?\d{3})(?!\d)/g
+  );
   for (const m of phoneMatches) {
-    if (!/^090000000\d$/.test(m[0])) {
-      push("REAL_PHONE_NUMBER", m[0]);
+    const digitsOnly = m[1].replace(/\D/g, "");
+    const normalized = digitsOnly.startsWith("84") ? "0" + digitsOnly.slice(2) : digitsOnly;
+    if (normalized.length === 10 && !/^090000000\d$/.test(normalized)) {
+      push("REAL_PHONE_NUMBER", m[1]);
       break;
     }
   }
 
-  // 5. Real Google Drive folder/file IDs (must start with ANON_)
-  const driveMatches = rawText.matchAll(
+  // 5. Real Google Drive folder/file IDs (both in URLs and in Drive ID JSON fields; must start with ANON_)
+  const driveUrlMatches = rawText.matchAll(
     /drive\.google\.com\/(?:drive\/folders|file\/d)\/([A-Za-z0-9_-]{12,})/gi
   );
-  for (const m of driveMatches) {
+  let flaggedDrive = false;
+  for (const m of driveUrlMatches) {
     if (!m[1].startsWith("ANON_")) {
       push("REAL_DRIVE_ID", m[1]);
+      flaggedDrive = true;
       break;
     }
   }
+  if (!flaggedDrive) {
+    const rawDriveFieldMatches = rawText.matchAll(
+      /"(?:parentDriveFolderId|classDriveFolderId|studentDriveFolderId|targetDriveFolderId|driveFolderId|driveFileId|folderId|fileId)"\s*:\s*"([A-Za-z0-9_-]{18,})"/g
+    );
+    for (const m of rawDriveFieldMatches) {
+      if (!m[1].startsWith("ANON_")) {
+        push("REAL_DRIVE_ID", m[1]);
+        break;
+      }
+    }
+  }
 
-  // 6. Real Windows drive/user paths (supports both raw `\` and JSON-escaped `\\` and `/`)
-  const winPathMatch = rawText.match(
-    /(?:C:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)(?!\\|Anon(?:\\{1,2}|\/))|F:(?:\\{1,2}|\/)MINDX_SPCK_FINAL(?:\\{1,2}|\/)|D:(?:\\{1,2}|\/)MINDX DATA(?:\\{1,2}|\/))/i
+  // 6. Real Windows (any drive letter A:–Z:, excluding safe `C:\ANON_SPCK\` and `C:\Users\Anon\`) or Unix home/user paths
+  const winPathMatches = rawText.matchAll(
+    /(?:[A-Z]:(?:\\{1,2}|\/)[^"'\r\n\\\/]+(?:\\{1,2}|\/)|(?:^|[\s"'])\/(?:Users|home)\/(?!anon\/)[A-Za-z0-9._-]+\/)/gi
   );
-  if (winPathMatch) push("REAL_LOCAL_PATH", winPathMatch[0]);
+  for (const m of winPathMatches) {
+    const seg = m[0].trim();
+    if (/^[A-Z]:(?:\\{1,2}|\/)ANON_SPCK(?:\\{1,2}|\/)$/i.test(seg)) continue;
+    if (/^[A-Z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)$/i.test(seg)) {
+      const tail = rawText.slice((m.index || 0) + m[0].length, (m.index || 0) + m[0].length + 12);
+      if (/^Anon(?:\\{1,2}|\/)/i.test(tail)) continue;
+    }
+    push("REAL_LOCAL_PATH", seg);
+    break;
+  }
 
-  // 7. Real local secrets/class codes (case-insensitive check)
+  // 7. Real local secrets/names/class codes/dirs (case-insensitive check)
   const lower = rawText.toLowerCase();
   for (const lit of localForbiddenLiterals) {
-    if (lit.length >= 5 && lower.includes(lit.toLowerCase())) {
-      push("LOCAL_SECRET_OR_LIVE_CLASS_CODE", `[REDACTED len=${lit.length}]`);
+    if (lit.length >= 4 && lower.includes(lit.toLowerCase())) {
+      push("LOCAL_SECRET_OR_PII_LITERAL", `[REDACTED len=${lit.length}]`);
       break;
     }
   }

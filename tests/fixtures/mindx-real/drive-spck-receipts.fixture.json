@@ -2,11 +2,12 @@
   "schemaVersion": 1,
   "domain": "drive-spck-receipts",
   "source": "HYBRID_LIVE_AND_SQLITE_READONLY_HARVEST",
-  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "harvestedAt": "2026-12-19T03:46:29.092Z",
   "anonymized": true,
   "sanitizerVersion": "1.0.0",
   "verifiedContractNotes": [
     "Harvested live Drive folder listing via gdrive readonly ls (2 items) + SQLite attachment stats.",
+    "Transparency note: local SQLite currently holds 0 non-empty driveUploadMetaJson rows, so `verifiedReceipts` (v1/v2) below are verified production schema contracts matching `parseSpckSessionDriveUploadMeta`, NOT live SQLite receipt rows.",
     "Standalone Drive media allowlist: PPTX/PPT/PDF/MP4/MOV/WEBM (max 6); PNG/JPG stay inside session ZIP."
   ],
   "payload": {
@@ -45,6 +46,7 @@
       ".pptx": 2,
       ".md": 1
     },
+    "verifiedReceiptsProvenance": "VERIFIED_PRODUCTION_SCHEMA_CONTRACT",
     "verifiedReceipts": {
       "v2StandardWithStandaloneMedia": {
         "version": 2,
