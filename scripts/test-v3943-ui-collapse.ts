@@ -163,6 +163,7 @@ async function main() {
   const quickTagMod = await import("../src/lib/quick-tags");
   const cpCompMod = await import("../src/lib/checkpoint/checkpoint-competency");
   const lmsClassUrlMod = await import("../src/lib/lms/lms-class-url");
+  const hwCompMod = await import("../src/lib/report-card/homework-completion-helpers");
   const { ScoreScraper } = await import("../src/lib/playwright/scrape-scores");
   const { taskQueue } = await import("../src/lib/queue/task-queue");
   const {
@@ -297,6 +298,7 @@ async function main() {
       "@/lib/comments/comment-qc-guard": qcGuardMod,
       "@/lib/quick-tags": quickTagMod,
       "@/lib/checkpoint/checkpoint-competency": cpCompMod,
+      "@/lib/report-card/homework-completion-helpers": hwCompMod,
     };
 
     const mockWindow =

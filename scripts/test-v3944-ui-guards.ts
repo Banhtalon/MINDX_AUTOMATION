@@ -171,6 +171,7 @@ async function main() {
   const quickTagMod = await import("../src/lib/quick-tags");
   const cpCompMod = await import("../src/lib/checkpoint/checkpoint-competency");
   const lmsClassUrlMod = await import("../src/lib/lms/lms-class-url");
+  const hwCompMod = await import("../src/lib/report-card/homework-completion-helpers");
   const { GET: listGET } = await import("../src/app/api/session-comments/list/route");
   const { POST: saveDraftPOST } = await import("../src/app/api/session-comments/save-draft/route");
   const { POST: generateAiPOST } = await import("../src/app/api/session-comments/generate-ai/route");
@@ -302,6 +303,7 @@ async function main() {
       "@/lib/comments/comment-qc-guard": qcGuardMod,
       "@/lib/quick-tags": quickTagMod,
       "@/lib/checkpoint/checkpoint-competency": cpCompMod,
+      "@/lib/report-card/homework-completion-helpers": hwCompMod,
     };
 
     class MockFileReader {
@@ -2005,13 +2007,23 @@ async function main() {
         );
         const liveText = getTextContent(liveNeedsReview);
         assert.ok(
-          liveText.includes("DUPLICATE_FULL_NAME_IN_CLASS") &&
+          liveText.includes("Trùng họ tên trong danh sách lớp") &&
             liveText.includes("Trần Minh An"),
-          `Suite 8d: Live JSX must show duplicate full name, got: ${liveText}`
+          `Suite 8d: Live JSX must show Vietnamese duplicate full name label, got: ${liveText}`
         );
         assert.ok(
-          liveText.includes("NOT_ON_CLASS_ROSTER") && liveText.includes("Ngọc Anh"),
-          `Suite 8d: Live JSX must show off-roster OCR name, got: ${liveText}`
+          liveText.includes("Không khớp danh sách lớp") && liveText.includes("Ngọc Anh"),
+          `Suite 8d: Live JSX must show Vietnamese off-roster OCR label, got: ${liveText}`
+        );
+        assert.equal(
+          liveText.includes("DUPLICATE_FULL_NAME_IN_CLASS"),
+          false,
+          `Suite 8d: Raw English code DUPLICATE_FULL_NAME_IN_CLASS must NEVER appear in UI, got: ${liveText}`
+        );
+        assert.equal(
+          liveText.includes("NOT_ON_CLASS_ROSTER"),
+          false,
+          `Suite 8d: Raw English code NOT_ON_CLASS_ROSTER must NEVER appear in UI, got: ${liveText}`
         );
         const liveUnsubText = getTextContent(
           findByTestId(ocrUiHarness.getTree(), "btvn-preview-unsubmitted")

@@ -406,6 +406,7 @@ async function main() {
       studentRepo.upsert({ studentId: "B2_PEND", classId: clsB2, fullName: "Trần Gia Bảo", isActive: 1 });
       studentRepo.upsert({ studentId: "B2_PROG", classId: clsB2, fullName: "Lê Tuấn Kiệt", isActive: 1 });
       studentRepo.upsert({ studentId: "B2_PROG0", classId: clsB2, fullName: "Phạm Đức Anh", isActive: 1 });
+      studentRepo.upsert({ studentId: "B2_PROG_UNVER", classId: clsB2, fullName: "Hoàng Quang Minh", isActive: 1 });
       studentRepo.upsert({ studentId: "B2_CONF", classId: clsB2, fullName: "Vũ Bảo Châu", isActive: 1 });
 
       const matB2 = await ScoreScraper.buildQuickMatrixFromSubmissionGql({
@@ -418,6 +419,7 @@ async function main() {
             { id: "B2_PEND", studentUid: "B2_PEND", displayName: "Trần Gia Bảo", lessonIds: ["L1"] },
             { id: "B2_PROG", studentUid: "B2_PROG", displayName: "Lê Tuấn Kiệt", lessonIds: ["L1"] },
             { id: "B2_PROG0", studentUid: "B2_PROG0", displayName: "Phạm Đức Anh", lessonIds: ["L1"] },
+            { id: "B2_PROG_UNVER", studentUid: "B2_PROG_UNVER", displayName: "Hoàng Quang Minh", lessonIds: ["L1"] },
             { id: "B2_CONF", studentUid: "B2_CONF", displayName: "Vũ Bảo Châu", lessonIds: ["L1"] },
           ],
           submissions: [
@@ -451,7 +453,7 @@ async function main() {
               status: "IN_PROGRESS",
               submittedCount: 1,
             },
-            // IN_PROGRESS without submission evidence -> NEEDS_REVIEW (PRACTICE_TASK_IN_PROGRESS_UNVERIFIED)
+            // Real MindX LMS unsubmitted shape (v3.9.49): IN_PROGRESS + explicit submittedCount: 0 + 0 attachments -> EXPLICIT NOT_SUBMITTED!
             {
               id: "sub_prog0",
               studentUid: "B2_PROG0",
@@ -460,6 +462,17 @@ async function main() {
               type: "UPLOAD_FILE",
               status: "IN_PROGRESS",
               submittedCount: 0,
+              submittedAt: "",
+              content: { attachments: [] },
+            },
+            // Ambiguous IN_PROGRESS WITHOUT submittedCount -> MUST STILL stay NEEDS_REVIEW (PRACTICE_TASK_IN_PROGRESS_UNVERIFIED)
+            {
+              id: "sub_prog_unver",
+              studentUid: "B2_PROG_UNVER",
+              lessonId: "L1",
+              category: "PRACTICE_TASK1",
+              type: "UPLOAD_FILE",
+              status: "IN_PROGRESS",
             },
             // Explicit NOT_SUBMITTED yet has attachment evidence -> conflicting -> NEEDS_REVIEW!
             {
@@ -493,9 +506,14 @@ async function main() {
       assert.equal(evaluateZaloHomeworkCellStatus(cellProg).status, "DONE");
 
       const cellProg0 = matB2.rows.find((r) => r.studentId === "B2_PROG0")!.cells.L1;
-      assert.equal(evaluateZaloHomeworkCellStatus(cellProg0).status, "NEEDS_REVIEW");
+      assert.equal(cellProg0.observationKind, "EXPLICIT_NOT_SUBMITTED");
+      assert.equal(evaluateZaloHomeworkCellStatus(cellProg0).status, "NOT_SUBMITTED");
+      assert.deepEqual(evaluateZaloHomeworkCellStatus(cellProg0).unsubmittedTaskIndices, [1]);
+
+      const cellProgUnver = matB2.rows.find((r) => r.studentId === "B2_PROG_UNVER")!.cells.L1;
+      assert.equal(evaluateZaloHomeworkCellStatus(cellProgUnver).status, "NEEDS_REVIEW");
       assert.equal(
-        evaluateZaloHomeworkCellStatus(cellProg0).reason,
+        evaluateZaloHomeworkCellStatus(cellProgUnver).reason,
         "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED"
       );
 
@@ -549,7 +567,7 @@ async function main() {
       assert.equal(directConf3.status, "NEEDS_REVIEW");
       assert.equal(directConf3.reason, "CONFLICTING_SUBMISSION_EVIDENCE");
 
-      // E2E lookup: ZERO false accusations on Zalo; only B2_PROG is DONE, rest NEEDS_REVIEW
+      // E2E lookup: ZERO false accusations on Zalo; B2_PROG is DONE, B2_PROG0 (explicit submittedCount=0) is NOT_SUBMITTED, rest 4 NEEDS_REVIEW
       scoreMatrixRepo.save(clsB2, matB2);
       const b2Lookup = await lookupPreviousSessionUnsubmittedBtvn({
         classId: clsB2,
@@ -558,9 +576,14 @@ async function main() {
       });
       assert.equal(b2Lookup.status, "NEEDS_REVIEW");
       assert.deepEqual(b2Lookup.doneStudentIds, ["B2_PROG"]);
-      assert.deepEqual(b2Lookup.unsubmittedStudentIds, []);
+      assert.deepEqual(b2Lookup.unsubmittedStudentIds, ["B2_PROG0"]);
+      assert.deepEqual(b2Lookup.unsubmittedDisplayNames, ["Đức Anh (bài 1)"]);
       assert.equal(b2Lookup.needsReviewStudents.length, 4);
-      assert.equal(b2Lookup.part2Text, "");
+      assert.equal(b2Lookup.part2Text.includes("Đức Anh (bài 1)"), true);
+      assert.equal(b2Lookup.part2Text.includes("Quang Minh"), false);
+      assert.equal(b2Lookup.part2Text.includes("Minh An"), false);
+      assert.equal(b2Lookup.part2Text.includes("Gia Bảo"), false);
+      assert.equal(b2Lookup.part2Text.includes("Bảo Châu"), false);
     }
 
     // 2b. `inactive_tasks`: ONLY inactive student submitted tasks, active student A has lessonIds: [] -> EMPTY_CELL -> NEEDS_REVIEW (NEVER blamed!)
@@ -870,6 +893,7 @@ async function main() {
         status: "NOT_SUBMITTED",
         submittedCount: 0,
       };
+      // Ambiguous IN_PROGRESS WITHOUT submittedCount -> unverified NEEDS_REVIEW on Task 2
       const t2InProg = {
         id: "mx_2",
         studentUid: "MX_A",
@@ -877,7 +901,6 @@ async function main() {
         category: "PRACTICE_TASK2",
         type: "UPLOAD_FILE",
         status: "IN_PROGRESS",
-        submittedCount: 0,
       };
 
       for (const [dir, subs] of [

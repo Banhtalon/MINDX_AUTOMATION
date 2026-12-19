@@ -20,6 +20,9 @@ import {
   buildLmsClassCommentsUrl as sharedBuildLmsClassCommentsUrl,
 } from "@/lib/lms/lms-class-url";
 import {
+  formatBtvnNeedsReviewReasonVi as sharedFormatBtvnNeedsReviewReasonVi,
+} from "@/lib/report-card/homework-completion-helpers";
+import {
   formatShortZaloName as sharedFormatShortZaloName,
   addDaysToDdMmYyyy as sharedAddDaysToDdMmYyyy,
   addDaysToDdMmYyyyDetailed as sharedAddDaysToDdMmYyyyDetailed,
@@ -6731,19 +6734,113 @@ export default function SessionCommentsPage() {
     }
   };
 
+  const formatBtvnNeedsReviewReasonUi = (reason?: string | null): string => {
+    if (typeof sharedFormatBtvnNeedsReviewReasonVi === "function") {
+      return sharedFormatBtvnNeedsReviewReasonVi(reason);
+    }
+    const trimmed = String(reason || "").normalize("NFC").trim();
+    if (!trimmed) return "Cần đối chiếu trên LMS";
+    if (/^[A-Z][A-Z0-9_]{2,}$/.test(trimmed)) return "Cần đối chiếu lại trên LMS";
+    return trimmed;
+  };
+
+  const copyTextViaExecCommandFallback = (textToCopy: string): boolean => {
+    if (
+      typeof document === "undefined" ||
+      typeof document.createElement !== "function" ||
+      typeof document.execCommand !== "function" ||
+      !document.body ||
+      typeof document.body.appendChild !== "function"
+    ) {
+      return false;
+    }
+    const prevActive =
+      document.activeElement &&
+      typeof (document.activeElement as HTMLElement).focus === "function"
+        ? (document.activeElement as HTMLElement)
+        : null;
+    let textarea: HTMLTextAreaElement | null = null;
+    try {
+      textarea = document.createElement("textarea");
+      textarea.value = textToCopy;
+      if (typeof textarea.setAttribute === "function") {
+        textarea.setAttribute("readonly", "");
+      }
+      textarea.readOnly = true;
+      if (textarea.style) {
+        textarea.style.position = "fixed";
+        textarea.style.top = "-9999px";
+        textarea.style.left = "-9999px";
+        textarea.style.opacity = "0";
+        textarea.style.pointerEvents = "none";
+      }
+      document.body.appendChild(textarea);
+      if (typeof textarea.focus === "function") {
+        textarea.focus();
+      }
+      if (typeof textarea.select === "function") {
+        textarea.select();
+      }
+      if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(0, textToCopy.length);
+      }
+      return document.execCommand("copy") === true;
+    } catch {
+      return false;
+    } finally {
+      if (textarea) {
+        try {
+          if (typeof textarea.remove === "function") {
+            textarea.remove();
+          } else if (
+            textarea.parentNode &&
+            typeof textarea.parentNode.removeChild === "function"
+          ) {
+            textarea.parentNode.removeChild(textarea);
+          } else if (document.body && typeof document.body.removeChild === "function") {
+            document.body.removeChild(textarea);
+          }
+        } catch {
+          // Ignore DOM cleanup error
+        }
+      }
+      if (prevActive) {
+        try {
+          prevActive.focus();
+        } catch {
+          // Ignore focus restore error
+        }
+      }
+    }
+  };
+
   const copyToClipboard = async (text: string, studentId?: string): Promise<boolean> => {
     const cleanText = studentId
       ? text.replace(/^\s*\*\*[^*\n]+\*\*\s*\r?\n+(?=\s*[-•*]\s*\*\*Điểm mạnh)/i, "")
       : text;
-    try {
-      if (
-        typeof navigator === "undefined" ||
-        !navigator?.clipboard ||
-        typeof navigator.clipboard.writeText !== "function"
-      ) {
-        throw new Error("Trình duyệt không hỗ trợ hoặc đã chặn quyền Clipboard.");
+    let copied = false;
+    let primaryError: any = null;
+
+    if (
+      typeof navigator !== "undefined" &&
+      navigator?.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(cleanText);
+        copied = true;
+      } catch (err: any) {
+        primaryError = err;
       }
-      await navigator.clipboard.writeText(cleanText);
+    } else {
+      primaryError = new Error("Trình duyệt không hỗ trợ hoặc đã chặn quyền Clipboard.");
+    }
+
+    if (!copied) {
+      copied = copyTextViaExecCommandFallback(cleanText);
+    }
+
+    if (copied) {
       if (studentId) {
         setCopiedStudentId(studentId);
         setTimeout(() => setCopiedStudentId(null), 2000);
@@ -6752,20 +6849,21 @@ export default function SessionCommentsPage() {
         setTimeout(() => setCopiedZalo(false), 2000);
       }
       return true;
-    } catch (err: any) {
-      if (studentId) {
-        setCopiedStudentId((prev) => (prev === studentId ? null : prev));
-      } else {
-        setCopiedZalo(false);
-      }
-      setStatusMessage({
-        type: "error",
-        text: `Không thể sao chép vào Clipboard: ${
-          err?.message || "Trình duyệt từ chối quyền truy cập. Thầy vui lòng bôi đen và nhấn Ctrl+C."
-        }`,
-      });
-      return false;
     }
+
+    if (studentId) {
+      setCopiedStudentId((prev) => (prev === studentId ? null : prev));
+    } else {
+      setCopiedZalo(false);
+    }
+    setStatusMessage({
+      type: "error",
+      text: `Không thể sao chép vào Clipboard: ${
+        primaryError?.message ||
+        "Trình duyệt từ chối quyền truy cập. Thầy vui lòng bôi đen và nhấn Ctrl+C."
+      }`,
+    });
+    return false;
   };
 
   const classStudentNamesForQc = students
@@ -8307,10 +8405,21 @@ export default function SessionCommentsPage() {
               </div>
             </div>
 
-            {(btvnPreview.statusMessage || btvnPreview.warning) && (
+            {btvnPreview.statusMessage || btvnPreview.warning ? (
               <div className="font-semibold">
                 {btvnPreview.statusMessage || btvnPreview.warning}
               </div>
+            ) : (
+              !btvnPreview.attached &&
+              !btvnPreview.canAttach &&
+              btvnPreview.needsReviewStudents.length > 0 && (
+                <div
+                  data-testid="btvn-preview-unattached-note"
+                  className="font-semibold"
+                >
+                  Đang có mục cần đối chiếu nên chưa thể gắn tự động Phần 2 — thầy bấm &apos;↻ Lấy mới&apos; hoặc đối chiếu trên LMS.
+                </div>
+              )
             )}
 
             <div className="flex flex-wrap gap-x-4 gap-y-1">
@@ -8338,7 +8447,7 @@ export default function SessionCommentsPage() {
                         Array.isArray(item.taskIndices) && item.taskIndices.length > 0
                           ? `${item.taskIndices.map((n) => `bài ${n}`).join(", ")} - `
                           : "";
-                      return `${label} (${taskPrefix}${item.reason})`;
+                      return `${label} (${taskPrefix}${formatBtvnNeedsReviewReasonUi(item.reason)})`;
                     })
                     .join("; ")}
                 </span>

@@ -51,6 +51,9 @@ import {
   type StudentReportCardSnapshotItem,
   type StudentStageRawScores,
 } from "../report-card/report-card-calculator";
+import {
+  isConfirmedUnsubmittedInProgress as _isConfirmedUnsubmittedInProgressSc,
+} from "../report-card/homework-completion-helpers";
 
 export type ScoreCellStatus =
   | "GRADED"
@@ -200,6 +203,34 @@ function isExplicitLmsNotSubmittedStatus(rawStatus: unknown): boolean {
     st === "NO_SUBMISSION" ||
     st === "ASSIGNED" ||
     st === "NEW"
+  );
+}
+
+function safeIsConfirmedUnsubmittedInProgress(item: {
+  rawLmsStatus?: string | null;
+  status?: string | null;
+  submittedCount?: number | null;
+  submittedAt?: string | null;
+  attachments?: string[];
+}): boolean {
+  if (typeof _isConfirmedUnsubmittedInProgressSc === "function") {
+    return _isConfirmedUnsubmittedInProgressSc(item);
+  }
+  const raw = String(
+    item.rawLmsStatus !== undefined && item.rawLmsStatus !== null
+      ? item.rawLmsStatus
+      : item.status || ""
+  )
+    .trim()
+    .toUpperCase();
+  if (raw !== "IN_PROGRESS") return false;
+  const hasAtt = Array.isArray(item.attachments) && item.attachments.filter(Boolean).length > 0;
+  const hasAt = Boolean(String(item.submittedAt || "").trim());
+  if (hasAtt || hasAt) return false;
+  return (
+    typeof item.submittedCount === "number" &&
+    Number.isInteger(item.submittedCount) &&
+    item.submittedCount === 0
   );
 }
 
@@ -1997,10 +2028,10 @@ export class ScoreScraper {
                 const pStatus = String(pSub.status || "").toUpperCase();
                 const hasAttachments =
                   Array.isArray(pSub.content?.attachments) &&
-                  pSub.content.attachments.length > 0;
+                  pSub.content.attachments.filter(Boolean).length > 0;
                 const isSubmitted =
                   (pSub.submittedCount ?? 0) > 0 ||
-                  Boolean(pSub.submittedAt) ||
+                  Boolean(String(pSub.submittedAt || "").trim()) ||
                   hasAttachments;
 
                 if (pStatus === "MARKED") {
@@ -2087,6 +2118,12 @@ export class ScoreScraper {
                   (pSub.submittedCount ?? 0) > 0 ||
                   Boolean(String(pSub.submittedAt || "").trim()) ||
                   taskAttachments.length > 0;
+                const rawSubmittedCount =
+                  typeof pSub.submittedCount === "number" &&
+                  Number.isInteger(pSub.submittedCount) &&
+                  pSub.submittedCount >= 0
+                    ? pSub.submittedCount
+                    : null;
                 let taskStatus: ScoreCellStatus = "NOT_SUBMITTED";
                 let taskScore: number | null = null;
                 let effectiveRawLmsStatus = pStatus;
@@ -2103,7 +2140,18 @@ export class ScoreScraper {
                 ) {
                   taskStatus = "SUBMITTED_UNGRADED";
                 } else if (pStatus === "IN_PROGRESS") {
-                  hasInProgressUnverifiedTask = true;
+                  if (
+                    safeIsConfirmedUnsubmittedInProgress({
+                      rawLmsStatus: pStatus,
+                      submittedCount: rawSubmittedCount,
+                      submittedAt: String(pSub.submittedAt || ""),
+                      attachments: taskAttachments,
+                    })
+                  ) {
+                    hasExplicitNotSubmittedTask = true;
+                  } else {
+                    hasInProgressUnverifiedTask = true;
+                  }
                 } else if (isExplicitLmsNotSubmittedStatus(pStatus)) {
                   if (isTaskSubmitted) {
                     hasUnknownOrConflictingTaskStatus = true;
@@ -2126,12 +2174,6 @@ export class ScoreScraper {
                   Number.isInteger(parsedTaskIndex) && parsedTaskIndex > 0
                     ? parsedTaskIndex
                     : undefined;
-                const rawSubmittedCount =
-                  typeof pSub.submittedCount === "number" &&
-                  Number.isInteger(pSub.submittedCount) &&
-                  pSub.submittedCount >= 0
-                    ? pSub.submittedCount
-                    : null;
                 practiceTasks.push({
                   submissionId: pSub.id ? String(pSub.id) : `${col.columnId}_task_${pIdx + 1}`,
                   category: rawCat || "",

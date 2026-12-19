@@ -353,7 +353,7 @@ async function main() {
     );
     assert.ok(
       mapPa.teacherNote.includes(
-        "Cần chấn chỉnh:\n+ Chưa hoàn thành BTVN trước buổi học\n+ Nói chuyện riêng (1 lần)"
+        "Cần lưu ý:\n+ Chưa hoàn thành BTVN trước buổi học\n+ Nói chuyện riêng (1 lần)"
       ),
       `[V368-02] Phương Anh phải xuống dòng + cho lỗi: ${mapPa.teacherNote}`
     );
@@ -365,7 +365,7 @@ async function main() {
     });
     assert.ok(
       mapHmn.teacherNote.includes(
-        "Cần chấn chỉnh:\n+ Đi học muộn\n+ Chưa hoàn thành BTVN trước buổi học\n+ Nói chuyện riêng (1 lần)\n+ Mất tập trung khi nghe giảng (1 lần)\n+ Làm việc riêng trong giờ (1 lần)\n+ Tự ý rời khỏi chỗ ngồi (1 lần)"
+        "Cần lưu ý:\n+ Đi học muộn\n+ Chưa hoàn thành BTVN trước buổi học\n+ Nói chuyện riêng (1 lần)\n+ Mất tập trung khi nghe giảng (1 lần)\n+ Làm việc riêng trong giờ (1 lần)\n+ Tự ý rời khỏi chỗ ngồi (1 lần)"
       ),
       `[V368-02] Hoàng Minh Nhật phải liệt kê đủ 6 dòng + theo thứ tự chuẩn:\n${mapHmn.teacherNote}`
     );
@@ -479,16 +479,18 @@ async function main() {
       mixedExtracted
     );
     assert.ok(
-      mixedFixed.includes("Đi học muộn") && !mixedFixed.includes("\n  + **Mất tập trung**"),
-      `[V368-03] Mixed note + Quick Tag phải khóa lỗi kỷ luật thật 'Đi học muộn' và không tự bịa dòng '+ **Mất tập trung**':\n${mixedFixed}`
+      /đi học muộn/i.test(mixedFixed) &&
+        !/^\s*\+\s+/m.test(mixedFixed) &&
+        !mixedFixed.includes("+ **Mất tập trung**"),
+      `[V368-03] Mixed note (1 lỗi) + Quick Tag phải chuyển sang văn xuôi giữ lỗi kỷ luật thật 'đi học muộn', 0 dòng + và không tự bịa '+ **Mất tập trung**':\n${mixedFixed}`
     );
     const mixedRepaired = normalizeCandidImprovementsWithPlusBullets(
       "Con cần chủ động hơn trong buổi học tới.",
       mixedExtracted
     );
     assert.ok(
-      mixedRepaired.includes("\n  + **Đi học muộn**"),
-      `[V368-03] AI bỏ sót lỗi kỷ luật thật 'Đi học muộn' vẫn phải bị chốt chặn bổ sung:\n${mixedRepaired}`
+      /đi học muộn/i.test(mixedRepaired) && !/^\s*\+\s+/m.test(mixedRepaired),
+      `[V368-03] AI bỏ sót lỗi kỷ luật thật 'Đi học muộn' (1 lỗi) vẫn phải bị chốt chặn bổ sung bằng văn xuôi tự nhiên:\n${mixedRepaired}`
     );
 
     // End-to-end CommentGenerator with mocked Gemini fetch verifying PII + Mẫu 1 post-guard
@@ -763,7 +765,7 @@ async function main() {
     assert.ok(
       loadedNotes.some(
         (v) =>
-          v.includes("Cần chấn chỉnh:\n+ Đi học muộn") &&
+          v.includes("Cần lưu ý:\n+ Đi học muộn") &&
           v.includes("\n+ Làm việc riêng trong giờ (1 lần)")
       ),
       "[V368-04] /session-comments phải nạp đủ các dòng + xuống dòng sạch trong Ghi chú GV"

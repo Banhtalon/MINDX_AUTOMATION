@@ -156,6 +156,10 @@ async function main() {
     const v01Cell = await buildVCell([mkSub(1, "MARKED"), mkSub(2, "REDO")]);
     const v02Cell = await buildVCell([mkSub(2, "REDO"), mkSub(1, "MARKED")]);
     const v03Cell = await buildVCell([mkSub(1, "MARKED"), mkSub(2, "IN_PROGRESS")]);
+    const v03ConfirmedZeroCell = await buildVCell([
+      mkSub(1, "MARKED"),
+      mkSub(2, "IN_PROGRESS", { submittedCount: 0, submittedAt: "", content: { attachments: [] } }),
+    ]);
     const v04Cell = await buildVCell([mkSub(1, "MARKED"), mkSub(2, "MARKED")]);
 
     // Report-card helper stays backward-compatible
@@ -163,16 +167,19 @@ async function main() {
     assert.equal(v01Cell.expectedPracticeTaskCount, 2);
     assert.equal(v01Cell.practiceTasks?.length, 2);
 
-    // Strict Zalo evaluator catches V01/V02/V03 and approves V04
+    // Strict Zalo evaluator catches V01/V02/V03, maps confirmed zero-submission IN_PROGRESS to NOT_SUBMITTED (v3.9.49), and approves V04
     const v01Eval = evaluateZaloHomeworkCellStatus(v01Cell, { requireQuiz: false });
     const v02Eval = evaluateZaloHomeworkCellStatus(v02Cell, { requireQuiz: false });
     const v03Eval = evaluateZaloHomeworkCellStatus(v03Cell, { requireQuiz: false });
+    const v03ZeroEval = evaluateZaloHomeworkCellStatus(v03ConfirmedZeroCell, { requireQuiz: false });
     const v04EvalNoQuiz = evaluateZaloHomeworkCellStatus(v04Cell, { requireQuiz: false });
     const v04EvalRequireQuizMissing = evaluateZaloHomeworkCellStatus(v04Cell, { requireQuiz: true });
 
     assert.equal(v01Eval.status, "REDO_REQUESTED", "V01: Bài 1 MARKED + Bài 2 REDO -> REDO_REQUESTED");
     assert.equal(v02Eval.status, "REDO_REQUESTED", "V02: Đảo thứ tự REDO + MARKED phải bất biến");
-    assert.equal(v03Eval.status, "NEEDS_REVIEW", "V03: Bài 2 IN_PROGRESS thiếu minh chứng -> NEEDS_REVIEW (cấm DONE)");
+    assert.equal(v03Eval.status, "NEEDS_REVIEW", "V03: Bài 2 IN_PROGRESS thiếu submittedCount -> NEEDS_REVIEW (cấm DONE)");
+    assert.equal(v03ZeroEval.status, "NOT_SUBMITTED", "V03b (v3.9.49): Bài 2 IN_PROGRESS có submittedCount=0 và 0 tệp -> NOT_SUBMITTED");
+    assert.deepEqual(v03ZeroEval.unsubmittedTaskIndices, [2]);
     assert.equal(v04EvalNoQuiz.status, "DONE", "V04: Đủ 2/2 bài MARKED khi buổi không có Quiz -> DONE");
     assert.equal(
       v04EvalRequireQuizMissing.status,

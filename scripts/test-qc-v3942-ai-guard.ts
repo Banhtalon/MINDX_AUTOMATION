@@ -951,8 +951,10 @@ async function main() {
       mixedExtracted
     );
     assert.ok(
-      mixedFixed.includes("Đi học muộn") && !mixedFixed.includes("\n  + **Mất tập trung**"),
-      `[ADVERSARIAL] Mixed note + QuickTag giữ Đi học muộn và KHÔNG ép chèn '+ **Mất tập trung**':\n${mixedFixed}`
+      /đi học muộn/i.test(mixedFixed) &&
+        !/^\s*\+\s+/m.test(mixedFixed) &&
+        !mixedFixed.includes("+ **Mất tập trung**"),
+      `[ADVERSARIAL] Mixed note (1 lỗi) + QuickTag giữ 'đi học muộn' dạng văn xuôi (0 dòng +) và KHÔNG ép chèn '+ **Mất tập trung**':\n${mixedFixed}`
     );
 
     // Deterministic missing-error repair MUST remain 100% strict for real explicit classroom violations

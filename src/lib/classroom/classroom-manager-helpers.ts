@@ -980,7 +980,7 @@ export function buildClassroomToCommentMapping(params: {
     issueLines.push(`+ ${lineText}`);
   }
   if (issueLines.length > 0) {
-    noteSegments.push(`Cần chấn chỉnh:\n${issueLines.join("\n")}`);
+    noteSegments.push(`Cần lưu ý:\n${issueLines.join("\n")}`);
   }
 
   if (noteSegments.length === 0 && !customQuickNote) {

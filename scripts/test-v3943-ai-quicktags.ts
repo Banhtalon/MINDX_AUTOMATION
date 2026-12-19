@@ -363,6 +363,8 @@ async function main() {
     assert.equal(mixedCase.quickTagImprovementHints.length, 1);
 
     // AI alters `(2 lần)` -> `(1 lần)` AND accidentally writes `+ **Thao tác / Cú pháp còn chậm**: ...`
+    // Under v3.9.49: single recorded issue unwraps cleanly into natural flowing prose (0 `+ `, 0 `"thẳng thắn"`),
+    // deterministically restores exact `2 lần`, strips raw Quick Tag label, and keeps pedagogical explanation!
     const mixedNormalized = normalizeCandidImprovementsWithPlusBullets(
       [
         "Để con học tập hiệu quả hơn, thầy xin trao đổi thẳng thắn một số thói quen con cần khắc phục:",
@@ -372,11 +374,11 @@ async function main() {
       mixedCase
     );
     assert.ok(
-      mixedNormalized.includes("Nói chuyện riêng (2 lần)"),
-      `[QT-03] Phải khóa phục hồi đúng '(2 lần)':\n${mixedNormalized}`
+      /nói chuyện riêng\s*\(?2 lần\)?/i.test(mixedNormalized),
+      `[QT-03] Phải khóa phục hồi đúng '2 lần':\n${mixedNormalized}`
     );
     assert.equal(
-      mixedNormalized.includes("Nói chuyện riêng (1 lần)"),
+      /1 lần/i.test(mixedNormalized),
       false,
       "[QT-03] Không được giữ số lần sai (1 lần)"
     );
@@ -385,6 +387,11 @@ async function main() {
       false,
       `[QT-03] Không được giữ nhãn '+ **Thao tác / Cú pháp còn chậm**':\n${mixedNormalized}`
     );
+    assert.equal(
+      /thẳng thắn/i.test(mixedNormalized),
+      false,
+      `[QT-03] Không được giữ từ 'thẳng thắn':\n${mixedNormalized}`
+    );
     assert.ok(
       mixedNormalized.includes("Khi triển khai vòng lặp for, con gõ lệnh còn hơi chậm."),
       `[QT-03] Ý giải thích tự nhiên của thẻ góp ý được giữ lại gọn trong văn xuôi:\n${mixedNormalized}`
@@ -392,8 +399,8 @@ async function main() {
     const mixedPlusLines = extractPlusIssueLines(mixedNormalized);
     assert.equal(
       mixedPlusLines.length,
-      1,
-      `[QT-03] Chỉ được có đúng 1 dòng + cho lỗi kỷ luật thật (thực tế: ${mixedPlusLines.length}):\n${mixedNormalized}`
+      0,
+      `[QT-03] Học viên chỉ có đúng 1 lỗi kỷ luật phải trình bày dạng văn xuôi tự nhiên (0 dòng +, thực tế: ${mixedPlusLines.length}):\n${mixedNormalized}`
     );
 
     // Explicit classroom distraction with `(2 lần)` + free-text teacher note remain 100% locked!
@@ -409,8 +416,19 @@ async function main() {
       explicitDistraction
     );
     assert.ok(
-      explicitDistractionFixed.includes("Mất tập trung khi nghe giảng (2 lần)"),
-      `[QT-04] Lỗi kỷ luật thật Mất tập trung (2 lần) phải được khóa cứng:\n${explicitDistractionFixed}`
+      /mất tập trung.*2 lần/i.test(explicitDistractionFixed) &&
+        !/1 lần/i.test(explicitDistractionFixed),
+      `[QT-04] Lỗi kỷ luật thật mất tập trung (2 lần) phải được khóa cứng:\n${explicitDistractionFixed}`
+    );
+    assert.equal(
+      /^\s*\+\s+/m.test(explicitDistractionFixed),
+      false,
+      `[QT-04] 1 lỗi kỷ luật phải là văn xuôi tự nhiên (0 dòng +):\n${explicitDistractionFixed}`
+    );
+    assert.equal(
+      /thẳng thắn/i.test(explicitDistractionFixed),
+      false,
+      `[QT-04] Không được giữ từ 'thẳng thắn':\n${explicitDistractionFixed}`
     );
 
     const freeNoteDistraction = extractRecordedIssuesForPrompt(

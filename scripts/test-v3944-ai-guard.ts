@@ -251,9 +251,12 @@ async function main() {
       ].join("\n"),
       g2Extracted
     );
-    assert.ok(g2aNorm.includes("Nói chuyện riêng (2 lần)"), "[G2a] Phải giữ lỗi thật Nói chuyện riêng (2 lần)");
+    assert.ok(
+      /nói chuyện riêng\s*\(?2 lần\)?/i.test(g2aNorm),
+      `[G2a] Phải giữ lỗi thật nói chuyện riêng 2 lần:\n${g2aNorm}`
+    );
     assert.equal(g2aNorm.includes("Gian lận"), false, `[G2a] Phải xóa sạch dòng bịa không thuộc danh mục:\n${g2aNorm}`);
-    assert.equal(extractPlusIssueLines(g2aNorm).length, 1);
+    assert.equal(extractPlusIssueLines(g2aNorm).length, 0, "[G2a] 1 lỗi phải ở dạng văn xuôi (0 dòng +)");
 
     // Valid custom teacher note (`+ Quên mang sạc máy tính`) MUST be 100% preserved!
     const customNoteExtracted = extractRecordedIssuesForPrompt(
@@ -272,7 +275,7 @@ async function main() {
       customNoteExtracted
     );
     assert.ok(
-      customNoteNorm.includes("Quên mang sạc máy tính"),
+      /quên mang sạc máy tính/i.test(customNoteNorm),
       `[G2a Custom] Ghi chú hợp lệ của GV '+ Quên mang sạc máy tính' phải được bảo toàn 100%:\n${customNoteNorm}`
     );
     assert.equal(
@@ -280,6 +283,7 @@ async function main() {
       false,
       `[G2a Custom] Lỗi bịa không nằm trong requiredBullets vẫn phải bị xóa:\n${customNoteNorm}`
     );
+    assert.equal(extractPlusIssueLines(customNoteNorm).length, 0, "[G2a Custom] 1 lỗi phải ở dạng văn xuôi (0 dòng +)");
 
     // G2b: Combined 2-rule smuggling (`Nói chuyện riêng (2 lần) và chơi game`) stripped in normalize
     const g2bNorm = normalizeCandidImprovementsWithPlusBullets(
@@ -290,8 +294,11 @@ async function main() {
       g2Extracted
     );
     assert.equal(g2bNorm.includes("chơi game"), false, `[G2b] Phải chặn nhồi 'chơi game' vào dòng nói chuyện riêng:\n${g2bNorm}`);
-    assert.ok(g2bNorm.includes("Nói chuyện riêng (2 lần)"), "[G2b] Phải giữ lại sạch dòng Nói chuyện riêng (2 lần)");
-    assert.equal(extractPlusIssueLines(g2bNorm).length, 1);
+    assert.ok(
+      /nói chuyện riêng\s*\(?2 lần\)?/i.test(g2bNorm),
+      `[G2b] Phải giữ lại sạch lỗi nói chuyện riêng 2 lần:\n${g2bNorm}`
+    );
+    assert.equal(extractPlusIssueLines(g2bNorm).length, 0, "[G2b] 1 lỗi phải ở dạng văn xuôi (0 dòng +)");
 
     // G2qa: `validateAiQuickFixProposal` rejects uncategorized hallucination (`+ **Gian lận khi kiểm tra (3 lần)**`)
     const origWithTalking = [
@@ -480,7 +487,7 @@ async function main() {
       `[G3c] Dòng làm việc riêng phải mang đúng (3 lần):\n${g3cNorm}`
     );
 
-    // G3d: Duplicate bullets for same issue with `(2 lần)` & `(5 lần)` -> deduplicated in normalize AND rejected in validateAiQuickFixProposal!
+    // G3d: Duplicate bullets for same issue with `(2 lần)` & `(5 lần)` -> deduplicated into clean 1-issue prose with exact `2 lần` in normalize AND rejected in validateAiQuickFixProposal!
     const g3dNorm = normalizeCandidImprovementsWithPlusBullets(
       [
         "Để con học tập hiệu quả hơn, thầy trao đổi thẳng thắn:",
@@ -490,9 +497,9 @@ async function main() {
       g2Extracted
     );
     const g3dLines = extractPlusIssueLines(g3dNorm);
-    assert.equal(g3dLines.length, 1, `[G3d] Phải khử trùng lặp còn đúng 1 dòng:\n${g3dNorm}`);
-    assert.equal(g3dLines[0].count, 2, `[G3d] Dòng giữ lại phải có đúng (2 lần):\n${g3dNorm}`);
-    assert.equal(g3dNorm.includes("(5 lần)"), false, `[G3d] Không được còn (5 lần):\n${g3dNorm}`);
+    assert.equal(g3dLines.length, 0, `[G3d] 1 lỗi phải khử trùng lặp thành văn xuôi tự nhiên (0 dòng +):\n${g3dNorm}`);
+    assert.ok(/nói chuyện riêng\s*\(?2 lần\)?/i.test(g3dNorm), `[G3d] Nội dung giữ lại phải có đúng 2 lần:\n${g3dNorm}`);
+    assert.equal(/5 lần/i.test(g3dNorm), false, `[G3d] Không được còn 5 lần:\n${g3dNorm}`);
 
     const g3dQfRejectParen = validateAiQuickFixProposal({
       originalText: origWithTalking,
@@ -749,7 +756,12 @@ async function main() {
       ].join("\n"),
       codingMixed
     );
-    assert.ok(g5bCodingMixed.includes("Nói chuyện riêng (2 lần)"));
+    assert.ok(/nói chuyện riêng\s*\(?2 lần\)?/i.test(g5bCodingMixed));
+    assert.equal(
+      /^\s*\+\s+/m.test(g5bCodingMixed),
+      false,
+      `[G5b Mixed] 1 lỗi phải ở dạng văn xuôi tự nhiên:\n${g5bCodingMixed}`
+    );
     assert.equal(
       g5bCodingMixed.includes("bánh răng"),
       false,

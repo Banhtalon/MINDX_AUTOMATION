@@ -186,16 +186,112 @@ function parseGradedRatio(raw?: string): { graded: number; total: number } | nul
 
 function hasSubmissionEvidence(item: {
   submittedCount?: number | null;
-  submittedAt?: string;
+  submittedAt?: string | null;
   attachments?: string[];
+  content?: { attachments?: unknown[] } | null;
 }): boolean {
+  const topAttachments = Array.isArray(item.attachments) ? item.attachments.filter(Boolean) : [];
+  const contentAttachments = Array.isArray(item.content?.attachments)
+    ? item.content!.attachments.filter(Boolean)
+    : [];
   return (
     (typeof item.submittedCount === "number" &&
       Number.isFinite(item.submittedCount) &&
       item.submittedCount > 0) ||
     Boolean(String(item.submittedAt || "").trim()) ||
-    (Array.isArray(item.attachments) && item.attachments.length > 0)
+    topAttachments.length > 0 ||
+    contentAttachments.length > 0
   );
+}
+
+/**
+ * Verified live MindX LMS contract (`v3.9.49`): `findStudentSubmissionByClass` NEVER emits
+ * `status: "NOT_SUBMITTED"`. Unsubmitted practice tasks return `IN_PROGRESS` with explicit
+ * integer `submittedCount === 0` and zero submission evidence (no attachments, blank/null `submittedAt`).
+ * Fail-closed: `IN_PROGRESS` missing `submittedCount` (`undefined`/`null`) returns `false`
+ * so ambiguous/incomplete payloads remain `NEEDS_REVIEW`.
+ */
+export function isConfirmedUnsubmittedInProgress(item?: {
+  rawLmsStatus?: string | null;
+  status?: string | null;
+  submittedCount?: number | null;
+  submittedAt?: string | null;
+  attachments?: string[];
+  content?: { attachments?: unknown[] } | null;
+} | null): boolean {
+  if (!item || typeof item !== "object") return false;
+  const raw = String(
+    item.rawLmsStatus !== undefined && item.rawLmsStatus !== null
+      ? item.rawLmsStatus
+      : item.status || ""
+  )
+    .trim()
+    .toUpperCase();
+  if (raw !== "IN_PROGRESS") return false;
+  if (hasSubmissionEvidence(item)) return false;
+  return (
+    typeof item.submittedCount === "number" &&
+    Number.isInteger(item.submittedCount) &&
+    item.submittedCount === 0
+  );
+}
+
+const BTVN_NEEDS_REVIEW_REASON_VI_MAP: Record<string, string> = {
+  PRACTICE_TASK_IN_PROGRESS_UNVERIFIED: "Bài thực hành đang mở nhưng chưa xác minh lượt nộp",
+  IN_PROGRESS_UNVERIFIED: "Bài đang mở nhưng chưa xác minh lượt nộp",
+  EMPTY_CELL: "Ô trống trên LMS",
+  MISSING_CELL_DATA: "Thiếu dữ liệu ô điểm",
+  UNRECOGNIZED_TEXT: "Trạng thái chưa nhận diện được",
+  INFERRED_FROM_REPORT_CARD: "Suy luận từ Phiếu điểm (chưa đối chiếu LMS)",
+  DUPLICATE_TASK_CONFLICT: "Bản ghi bài thực hành trùng và mâu thuẫn",
+  CONFLICTING_SUBMISSION_EVIDENCE: "Trạng thái nộp mâu thuẫn với tệp/lượt nộp",
+  PRACTICE_TASK_UNVERIFIED_NOT_SUBMITTED: "Chưa xác minh được trạng thái chưa nộp",
+  MISSING_EXPECTED_PRACTICE_TASKS: "Thiếu bài thực hành bắt buộc của lớp",
+  MIXED_TASK_NEEDS_REVIEW: "Có bài thực hành chưa xác minh được",
+  UNKNOWN_OR_CONFLICTING_SUBMISSION_STATUS: "Trạng thái bài nộp lạ hoặc mâu thuẫn trên LMS",
+  EXTRA_ACTIVE_STUDENT_ON_LMS: "Học viên mới trên LMS chưa đồng bộ vào lớp",
+  DUPLICATE_FULL_NAME_IN_CLASS: "Trùng họ tên trong danh sách lớp",
+  AMBIGUOUS_SHORT_NAME_IN_CLASS: "Tên ngắn bị trùng với bạn khác trong lớp",
+  NOT_ON_CLASS_ROSTER: "Không khớp danh sách lớp",
+  MISSING_QUIZ_SCORE: "Chưa có điểm trắc nghiệm (Quiz)",
+  PARTIAL_GRADED_WITHOUT_TASK_DETAILS: "Chấm chưa đủ bài và thiếu chi tiết từng bài",
+  LEGACY_OR_UNVERIFIED_NOT_SUBMITTED: "Dữ liệu cache cũ chưa xác minh trạng thái chưa nộp",
+  UNKNOWN_CELL_STATUS: "Trạng thái ô điểm không xác định",
+  REPORT_CARD_SCORE_CONFLICTS_WITH_LOCAL_REDO: "Điểm Phiếu điểm mâu thuẫn với yêu cầu làm lại",
+  MISSING_SCORE_ROW: "Thiếu dòng điểm của học viên trên bảng điểm",
+  INACTIVE_ROW_CONTRADICTS_ACTIVE_ROSTER: "Trạng thái nghỉ/chuyển lớp lệch danh sách lớp",
+  DUPLICATE_ROW_CONFLICT: "Trùng dòng học viên với kết quả mâu thuẫn",
+  ROW_ID_COLLISION: "Trùng mã định danh học viên trên LMS",
+  ROW_ID_NAME_MISMATCH: "Mã định danh và họ tên trên LMS không khớp",
+  ONE_ROW_MULTIPLE_STUDENTS: "Một dòng bảng điểm khớp nhiều học viên",
+  PRACTICE_TASK_REDO_REQUESTED: "Bài thực hành cần làm lại",
+  CELL_REDO_REQUESTED: "Bài tập cần làm lại",
+  PARTIAL_PRACTICE_TASK_NOT_SUBMITTED: "Còn bài thực hành chưa nộp",
+  EXPLICIT_NOT_SUBMITTED: "Chưa nộp bài",
+  ALL_REQUIRED_TASKS_DONE: "Đã hoàn thành đủ bài",
+  CELL_GRADED: "Đã chấm điểm",
+  CELL_SUBMITTED_UNGRADED: "Đã nộp (chờ chấm)",
+};
+
+/**
+ * Formats internal BTVN / OCR `needsReviewReason` machine codes into concise,
+ * teacher-friendly Vietnamese. Preserves already-human Vietnamese messages and
+ * never leaks raw English ALL_CAPS codes to the UI.
+ */
+export function formatBtvnNeedsReviewReasonVi(reason?: string | null): string {
+  const trimmed = String(reason || "").normalize("NFC").trim();
+  if (!trimmed) {
+    return "Cần đối chiếu trên LMS";
+  }
+  const upper = trimmed.toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(BTVN_NEEDS_REVIEW_REASON_VI_MAP, upper)) {
+    return BTVN_NEEDS_REVIEW_REASON_VI_MAP[upper];
+  }
+  // Never leak any future/unknown internal ALL_CAPS machine code to teachers
+  if (/^[A-Z][A-Z0-9_]{2,}$/.test(trimmed)) {
+    return "Cần đối chiếu lại trên LMS";
+  }
+  return trimmed;
 }
 
 function normalizePositiveTaskIndices(indices?: number[] | null): number[] {
@@ -264,8 +360,8 @@ export function formatBtvnStudentWithTasks(
  *  - "DONE": ALL required practice tasks are GRADED/SUBMITTED_UNGRADED (and quizDone if requireQuiz === true).
  *  - "REDO_REQUESTED": ANY required practice task (or cell) is REDO_REQUESTED (strictly order-invariant);
  *    also populates `unsubmittedTaskIndices` if another task in the same cell is explicitly NOT_SUBMITTED.
- *  - "NOT_SUBMITTED": ONLY when explicitly observed as not submitted (never blank/dash/unrecognized/report-card inferred/legacy missing observationKind).
- *  - "NEEDS_REVIEW": ambiguous, empty, unrecognized, report-card inferred, IN_PROGRESS without submission evidence, missing tasks, or missing required quiz.
+ *  - "NOT_SUBMITTED": ONLY when explicitly observed as not submitted (including live MindX LMS `IN_PROGRESS` with explicit integer `submittedCount === 0` and zero submission evidence; never blank/dash/unrecognized/report-card inferred/legacy missing observationKind).
+ *  - "NEEDS_REVIEW": ambiguous, empty, unrecognized, report-card inferred, `IN_PROGRESS` without submission evidence AND missing `submittedCount`, missing tasks, or missing required quiz.
  */
 export function evaluateZaloHomeworkCellStatus(
   cell?: ZaloHomeworkCellInput | null,
@@ -424,9 +520,21 @@ export function evaluateZaloHomeworkCellStatus(
           hasUnnumberedRedo = true;
         }
       } else if (tRaw === "IN_PROGRESS" && !tEvidence) {
-        recordTaskBucket(taskIndex, subId, "IN_PROGRESS_UNVERIFIED");
-        hasInProgressUnverified = true;
-        if (taskIndex !== null) needsReviewSet.add(taskIndex);
+        if (
+          (tStatus === "" || tStatus === "NOT_SUBMITTED" || tStatus === "IN_PROGRESS") &&
+          isConfirmedUnsubmittedInProgress(task)
+        ) {
+          recordTaskBucket(taskIndex, subId, "NOT_SUBMITTED");
+          if (taskIndex !== null) {
+            unsubmittedSet.add(taskIndex);
+          } else {
+            hasUnnumberedExplicitNotSubmitted = true;
+          }
+        } else {
+          recordTaskBucket(taskIndex, subId, "IN_PROGRESS_UNVERIFIED");
+          hasInProgressUnverified = true;
+          if (taskIndex !== null) needsReviewSet.add(taskIndex);
+        }
       } else if (
         tEvidence &&
         (tStatus === "NOT_SUBMITTED" || tRaw === "MISSING_STATUS" || !isKnownTaskRaw)
@@ -666,6 +774,21 @@ export function evaluateZaloHomeworkCellStatus(
   }
 
   if (rawLmsUp === "IN_PROGRESS" && !hasSubmissionEvidence(cell)) {
+    if (
+      (statusUp === "" || statusUp === "NOT_SUBMITTED" || statusUp === "IN_PROGRESS") &&
+      isConfirmedUnsubmittedInProgress(cell)
+    ) {
+      return {
+        status: "NOT_SUBMITTED",
+        reason: "EXPLICIT_NOT_SUBMITTED",
+        practiceDone: false,
+        quizDone,
+        ...(expectedTasks > 0 ? { expectedPracticeTasks: expectedTasks } : {}),
+        ...(expectedTaskIndices.length > 0
+          ? { unsubmittedTaskIndices: expectedTaskIndices }
+          : {}),
+      };
+    }
     return {
       status: "NEEDS_REVIEW",
       reason: "IN_PROGRESS_UNVERIFIED",

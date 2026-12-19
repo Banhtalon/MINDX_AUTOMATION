@@ -193,12 +193,16 @@ interface IssueCategoryRule {
 }
 
 const QC_ISSUE_CATEGORY_RULES: readonly IssueCategoryRule[] = [
-  { id: "di_muon", matchRegex: /(?:đi\s*(?:học\s*)?muộn|đến\s*(?:lớp\s*)?muộn|trễ\s*giờ)/i },
+  {
+    id: "di_muon",
+    matchRegex:
+      /(?:(?:đi(?:\s+học)?|đến(?:\s+lớp)?|vào(?:\s+lớp)?)\s+(?:hơi\s+|khá\s+|bị\s+|còn\s+)?(?:muộn|trễ)|trễ\s*giờ|muộn\s*giờ)/i,
+  },
   {
     id: "chua_btvn",
     matchRegex: /(?:btvn|bài\s*tập\s*về\s*nhà|chưa\s*(?:hoàn\s*thành|làm)\s*bài\s*tập)/i,
   },
-  { id: "noi_chuyen", matchRegex: /(?:nói\s*chuyện|trao\s*đổi\s*riêng|làm\s*ồn)/i },
+  { id: "noi_chuyen", matchRegex: /(?:nói\s*chuyện|trò\s*chuyện\s*riêng|trao\s*đổi\s*riêng|làm\s*ồn)/i },
   {
     id: "khong_chu_y",
     matchRegex:
@@ -727,9 +731,9 @@ function classifyAllIssueCategories(text: string): string[] {
 }
 
 function parseIssueCount(text: string): number | null {
-  const m = String(text || "").match(/\(\s*(\d+)\s*lần\s*\)/i);
+  const m = String(text || "").match(/(?:\(\s*(\d+)\s*lần\s*\)|(?<![\d.,])\b(\d+)\s*lần\b)/i);
   if (!m) return null;
-  const n = Number(m[1]);
+  const n = Number(m[1] ?? m[2]);
   return Number.isInteger(n) && n >= 1 ? n : null;
 }
 
@@ -1213,6 +1217,147 @@ function issueMatchesLine(
   return hitCount >= Math.max(1, Math.ceil(reqTokens.length * 0.6));
 }
 
+const QC_INVENTED_PROSE_DISCIPLINE_RULES: readonly IssueCategoryRule[] = [
+  {
+    id: "di_muon",
+    matchRegex:
+      /(?:(?:đi(?:\s+học)?|đến(?:\s+lớp)?|vào(?:\s+lớp)?)\s+(?:hơi\s+|khá\s+|bị\s+|còn\s+)?(?:muộn|trễ)|trễ\s*giờ|muộn\s*giờ)/i,
+  },
+  {
+    id: "chua_btvn",
+    matchRegex:
+      /(?:chưa\s*(?:kịp\s*)?(?:hoàn\s*thành|hoàn\s*thiện|làm|nộp)|thiếu|quên(?:\s+làm)?|không\s*làm)\s*(?:đủ\s+|đầy\s+đủ\s+)?(?:btvn|bài\s*tập\s*về\s*nhà)/i,
+  },
+  {
+    id: "noi_chuyen",
+    matchRegex:
+      /(?:(?:hay|mải|còn)\s+nói\s*chuyện|nói\s*chuyện\s*(?:riêng|trong\s*giờ|với\s*bạn)|trò\s*chuyện\s*riêng|trao\s*đổi\s*riêng|làm\s*ồn)/i,
+  },
+  { id: "viec_rieng", matchRegex: /(?:làm\s*việc\s*riêng|việc\s*riêng|chơi\s*(?:game|riêng))/i },
+  { id: "roi_cho", matchRegex: /(?:rời\s*(?:khỏi\s*)?chỗ|đi\s*lại\s*tự\s*do)/i },
+  {
+    id: "toc_do_thai_do",
+    matchRegex: /(?:chưa\s*nghiêm\s*túc|thiếu\s*nghiêm\s*túc|\blười(?:\s+biếng)?\b|trì\s*hoãn)/i,
+  },
+];
+
+const QC_PROSE_NEGATION_BEFORE_RE =
+  /(?:^|\s)(?:không\s+hề(?:\s+có(?:\s+biểu\s+hiện)?)?|không\s+bao\s+giờ(?:\s+có)?|không\s+có(?:\s+biểu\s+hiện)?|không\s+còn(?:\s+bị)?|không(?:\s+bị)?|chẳng(?:\s+(?:hề|còn|bao\s+giờ|có))?|chưa\s+(?:từng|bao\s+giờ)(?:\s+(?:bị|có))?|đã\s+hết|hết)(?:\s+tự\s+ý)?\s*$/i;
+
+const QC_BTVN_POSITIVE_BEFORE_RE =
+  /(?:đã\s+(?:hoàn\s+thành|làm|nộp)(?:\s+đầy\s+đủ)?|hoàn\s+thành\s+đầy\s+đủ|làm\s+đầy\s+đủ)\s*$/i;
+
+const QC_RAW_PROSE_QUICK_TAG_SLASH_RE =
+  /(?:thao\s*tác\s*\/\s*cú\s*pháp\s+còn\s+chậm|lắp\s*ráp\s+còn\s+chậm\s*\/\s*nhầm\s+chốt|lập\s*trình\s*\/\s*đấu\s+mạch\s+còn\s+lúng\s+túng)/iu;
+
+const QC_RAW_PROSE_QUICK_TAG_HEADING_RE =
+  /(?:(?:^|[.\n;!?]\s*)(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:\*\*\s*)?(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:tiếp\s+thu\s+chậm|lắp\s+ráp\s+cần\s+hỗ\s+trợ|lập\s+trình\s+cần\s+hỗ\s+trợ|cần\s+nhắc\s+tập\s+trung|cần\s+kèm\s+thêm)(?:\s*\*\*)?\s*[:–—-]|[\p{Extended_Pictographic}\uFE0F]+\s*(?:\*\*\s*)?(?:tiếp\s+thu\s+chậm|mất\s+tập\s+trung|lắp\s+ráp\s+cần\s+hỗ\s+trợ|lập\s+trình\s+cần\s+hỗ\s+trợ|cần\s+nhắc\s+tập\s+trung))/iu;
+
+const QC_BTVN_CONTRADICTION_RE =
+  /(?:đã\s+(?:hoàn\s+thành|làm|nộp)(?:\s+đầy\s+đủ)?\s*(?:btvn|bài\s*tập\s*về\s*nhà)|(?:btvn|bài\s*tập\s*về\s*nhà)\s+(?:đã\s+)?(?:được\s+)?(?:hoàn\s+thành\s+)?đầy\s+đủ)/i;
+
+const QC_BTVN_MISSING_OR_DUTY_CONTEXT_RE =
+  /(?:chưa|thiếu|quên|không\s+làm|bỏ\s+sót|cần\s+(?:chú\s+ý\s+)?(?:hoàn\s+thành|làm|nộp)|hoàn\s+thành\s+(?:đủ|đầy\s+đủ))/i;
+
+function proseMentionsCategoryUnnegated(prosePlain: string, rule: IssueCategoryRule): boolean {
+  const nfc = String(prosePlain || "").normalize("NFC");
+  if (!nfc.trim()) return false;
+
+  // For missing-BTVN check, reject immediately if ANY clause explicitly contradicts missing BTVN
+  // (e.g. "đã hoàn thành BTVN đầy đủ" even if a later clause says "ôn lại bài tập về nhà").
+  if (rule.id === "chua_btvn") {
+    const clauses = nfc.split(/[\n.,;!?]+/);
+    for (const cl of clauses) {
+      if (
+        QC_BTVN_CONTRADICTION_RE.test(cl) &&
+        !/(?:chưa|thiếu|quên|cần|nhớ|hãy|nên)/i.test(cl)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  const globalRe = new RegExp(
+    rule.matchRegex.source,
+    rule.matchRegex.flags.includes("g") ? rule.matchRegex.flags : `${rule.matchRegex.flags}g`
+  );
+  let m: RegExpExecArray | null;
+  while ((m = globalRe.exec(nfc)) !== null) {
+    const beforeAll = nfc.slice(0, m.index);
+    const clauseStart = Math.max(
+      beforeAll.lastIndexOf("\n"),
+      beforeAll.lastIndexOf("."),
+      beforeAll.lastIndexOf(","),
+      beforeAll.lastIndexOf(";"),
+      beforeAll.lastIndexOf(":"),
+      beforeAll.lastIndexOf("!"),
+      beforeAll.lastIndexOf("?")
+    );
+    const beforeInClause = beforeAll.slice(clauseStart + 1);
+    const afterAll = nfc.slice(m.index + m[0].length);
+    const afterClauseEnd = afterAll.search(/[\n.,;!?]/);
+    const afterInClause = afterClauseEnd === -1 ? afterAll : afterAll.slice(0, afterClauseEnd);
+
+    if (rule.id === "chua_btvn") {
+      if (QC_BTVN_POSITIVE_BEFORE_RE.test(beforeInClause)) {
+        continue;
+      }
+      if (
+        /^\s*(?:đã\s+)?(?:hoàn\s+thành\s+)?đầy\s+đủ\b/i.test(afterInClause) &&
+        !/(?:chưa|thiếu|quên|cần|nhớ|hãy|nên)/i.test(beforeInClause)
+      ) {
+        continue;
+      }
+      const clauseText = `${beforeInClause}${m[0]}${afterInClause}`;
+      if (!QC_BTVN_MISSING_OR_DUTY_CONTEXT_RE.test(clauseText)) {
+        continue;
+      }
+      return true;
+    }
+
+    if (QC_PROSE_NEGATION_BEFORE_RE.test(beforeInClause)) {
+      continue;
+    }
+
+    if (
+      rule.id === "noi_chuyen" &&
+      /(?:nhân\s*vật|hai\s*nhân\s*vật|sprite)[^.!?,;:\n]*$/i.test(beforeInClause)
+    ) {
+      continue;
+    }
+
+    if (
+      rule.id === "viec_rieng" &&
+      /chơi\s*game/i.test(m[0]) &&
+      /(?:trò|làm|tạo|thiết\s*kế|xây\s*dựng|lập\s*trình|viết)\s*$/i.test(beforeInClause)
+    ) {
+      continue;
+    }
+
+    return true;
+  }
+  return false;
+}
+
+function prosePreservesSingleLockedIssue(
+  improvementsPlain: string,
+  locked: { label: string; categoryId: string | null; categories: string[] }
+): boolean {
+  if (locked.categories.length > 0) {
+    return locked.categories.every((catId) => {
+      const rule = QC_ISSUE_CATEGORY_RULES.find((r) => r.id === catId);
+      return rule ? proseMentionsCategoryUnnegated(improvementsPlain, rule) : false;
+    });
+  }
+  return issueMatchesLine(locked.label, null, {
+    rawLine: improvementsPlain,
+    bodyText: improvementsPlain,
+    plainLabel: improvementsPlain,
+    count: null,
+    categoryId: null,
+  });
+}
+
 function detectLeakedPeerNames(
   proposedText: string,
   targetFullName: string | undefined,
@@ -1423,46 +1568,139 @@ export function validateAiQuickFixProposal(
     }
   }
 
-  for (const locked of lockedItems) {
+  const lockedCategories = new Set<string>();
+  for (const item of lockedItems) {
+    for (const catId of item.categories) {
+      lockedCategories.add(catId);
+    }
+  }
+
+  const buildExactCountRegex = (count: number) =>
+    new RegExp(`(?:\\(\\s*${count}\\s*lần\\s*\\)|(?<![\\d.,])\\b${count}\\s*lần\\b)`, "i");
+
+  if (lockedItems.length === 1) {
+    // v3.9.49: Single recorded issue may be rewritten into natural flowing prose (preferred) OR kept as a bullet.
+    // Validate semantically across `parsedProposed.improvements` (or `proposedNfc`) AND lock exact numeric count + 0 invented issues!
+    const locked = lockedItems[0];
     const matchingLines = proposedPlusLines.filter((cand) =>
       issueMatchesLine(locked.label, locked.categoryId, cand)
     );
-    if (matchingLines.length === 0) {
-      addReject(
-        "DROPPED_ISSUE_BULLET",
-        `Đề xuất AI đã làm mất dòng lỗi gốc: "${locked.label}".`
+    const improvementsSource = parsedProposed.improvements || proposedNfc;
+    const improvementsPlain = stripMarkdownBold(improvementsSource);
+
+    if (matchingLines.length > 0) {
+      const allCountsAcrossMatching = matchingLines.flatMap((line) =>
+        extractAllIssueCounts(line.plainLabel)
       );
-      continue;
-    }
-
-    const sameLockedCount = lockedItems.filter((item) =>
-      locked.categoryId ? item.categoryId === locked.categoryId : item.label === locked.label
-    ).length;
-    const allCountsAcrossMatching = matchingLines.flatMap((line) =>
-      extractAllIssueCounts(line.plainLabel)
-    );
-
-    if (locked.count !== null) {
-      const exactCountRe = new RegExp(`\\(\\s*${locked.count}\\s*lần\\s*\\)`, "i");
-      const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
-      const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
-      const hasExtraLineWithoutExactCount =
-        matchingLines.length > sameLockedCount &&
-        matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
-      if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
+      if (locked.count !== null) {
+        const exactCountRe = buildExactCountRegex(locked.count);
+        const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
+        const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
+        const hasExtraLineWithoutExactCount =
+          matchingLines.length > 1 &&
+          matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
+        if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
+          addReject(
+            "ALTERED_ISSUE_COUNT",
+            `Đề xuất AI đã làm sai lệch số lần "${locked.count} lần" ở lỗi "${locked.label}".`
+          );
+        }
+      } else if (
+        matchingLines.some((line) => line.count !== null) ||
+        allCountsAcrossMatching.length > 0
+      ) {
         addReject(
           "ALTERED_ISSUE_COUNT",
-          `Đề xuất AI đã làm sai lệch số lần "(${locked.count} lần)" ở lỗi "${locked.label}".`
+          `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
         );
       }
-    } else if (
-      matchingLines.some((line) => line.count !== null) ||
-      allCountsAcrossMatching.length > 0
-    ) {
-      addReject(
-        "ALTERED_ISSUE_COUNT",
-        `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
+    } else {
+      const preservedInProse = prosePreservesSingleLockedIssue(improvementsPlain, locked);
+      if (!preservedInProse) {
+        addReject(
+          "DROPPED_ISSUE_BULLET",
+          `Đề xuất AI đã làm mất lỗi gốc: "${locked.label}".`
+        );
+      } else {
+        const proseCounts = extractAllIssueCounts(improvementsPlain);
+        if (locked.count !== null) {
+          const exactCountRe = buildExactCountRegex(locked.count);
+          const hasExactCount = exactCountRe.test(improvementsPlain);
+          const hasWrongNumericCount = proseCounts.some((c) => c !== locked.count);
+          if (!hasExactCount || hasWrongNumericCount) {
+            addReject(
+              "ALTERED_ISSUE_COUNT",
+              `Đề xuất AI đã làm sai lệch số lần "${locked.count} lần" ở lỗi "${locked.label}".`
+            );
+          }
+        } else if (proseCounts.length > 0) {
+          addReject(
+            "ALTERED_ISSUE_COUNT",
+            `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
+          );
+        }
+      }
+    }
+
+    // Check prose in `improvementsPlain` (excluding `+ ` lines already checked below) for invented second discipline issues
+    const nonBulletImprovementsPlain = stripMarkdownBold(
+      improvementsSource
+        .split("\n")
+        .filter((l) => !/^\s*\+\s+/.test(l))
+        .join("\n")
+    );
+    for (const rule of QC_INVENTED_PROSE_DISCIPLINE_RULES) {
+      if (lockedCategories.has(rule.id)) continue;
+      if (proseMentionsCategoryUnnegated(nonBulletImprovementsPlain, rule)) {
+        addReject(
+          "INVENTED_ISSUE_BULLET",
+          `Đề xuất AI đã tự bịa thêm lỗi mới không có trong dữ liệu gốc trong phần Điểm cần cải thiện.`
+        );
+        break;
+      }
+    }
+  } else {
+    for (const locked of lockedItems) {
+      const matchingLines = proposedPlusLines.filter((cand) =>
+        issueMatchesLine(locked.label, locked.categoryId, cand)
       );
+      if (matchingLines.length === 0) {
+        addReject(
+          "DROPPED_ISSUE_BULLET",
+          `Đề xuất AI đã làm mất dòng lỗi gốc: "${locked.label}".`
+        );
+        continue;
+      }
+
+      const sameLockedCount = lockedItems.filter((item) =>
+        locked.categoryId ? item.categoryId === locked.categoryId : item.label === locked.label
+      ).length;
+      const allCountsAcrossMatching = matchingLines.flatMap((line) =>
+        extractAllIssueCounts(line.plainLabel)
+      );
+
+      if (locked.count !== null) {
+        const exactCountRe = buildExactCountRegex(locked.count);
+        const hasExactCount = matchingLines.some((line) => exactCountRe.test(line.plainLabel));
+        const hasWrongNumericCount = allCountsAcrossMatching.some((c) => c !== locked.count);
+        const hasExtraLineWithoutExactCount =
+          matchingLines.length > sameLockedCount &&
+          matchingLines.some((line) => !exactCountRe.test(line.plainLabel));
+        if (!hasExactCount || hasWrongNumericCount || hasExtraLineWithoutExactCount) {
+          addReject(
+            "ALTERED_ISSUE_COUNT",
+            `Đề xuất AI đã làm sai lệch số lần "(${locked.count} lần)" ở lỗi "${locked.label}".`
+          );
+        }
+      } else if (
+        matchingLines.some((line) => line.count !== null) ||
+        allCountsAcrossMatching.length > 0
+      ) {
+        addReject(
+          "ALTERED_ISSUE_COUNT",
+          `Đề xuất AI đã tự bịa thêm số lần cho lỗi "${locked.label}" khi dữ liệu gốc không có số lần.`
+        );
+      }
     }
   }
 
@@ -1477,11 +1715,21 @@ export function validateAiQuickFixProposal(
       (item) => item.count === null && issueMatchesLine(item.label, item.categoryId, cand)
     );
 
-  const lockedCategories = new Set<string>();
-  for (const item of lockedItems) {
-    for (const catId of item.categories) {
-      lockedCategories.add(catId);
-    }
+  // Reject raw verbatim Quick Tag labels retained in non-bullet prose of `improvements`
+  const nonBulletImprovementsRaw = (parsedProposed.improvements || "")
+    .split("\n")
+    .filter((l) => !/^\s*\+\s+/.test(l))
+    .join("\n")
+    .trim();
+  if (
+    nonBulletImprovementsRaw &&
+    (QC_RAW_PROSE_QUICK_TAG_SLASH_RE.test(nonBulletImprovementsRaw) ||
+      QC_RAW_PROSE_QUICK_TAG_HEADING_RE.test(nonBulletImprovementsRaw))
+  ) {
+    addReject(
+      "RETAINED_RAW_QUICK_TAG_LABEL",
+      "Đề xuất AI vẫn giữ nguyên nhãn Quick Tag thô trong phần Điểm cần cải thiện thay vì diễn đạt tự nhiên."
+    );
   }
 
   for (const cand of proposedPlusLines) {
