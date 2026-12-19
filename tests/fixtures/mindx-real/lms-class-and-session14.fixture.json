@@ -1,0 +1,473 @@
+{
+  "schemaVersion": 1,
+  "domain": "lms-class-and-session14",
+  "source": "LIVE_READONLY_HARVEST",
+  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "anonymized": true,
+  "sanitizerVersion": "1.0.0",
+  "verifiedContractNotes": [
+    "Harvested from live MindX LMS GetClassById, findAllStudentWorks, and findStudentLettersByClass (read-only).",
+    "Observed 14 class slots, 21 active studentWorks (hard cap = 20 per unfiltered query), and 7 studentLetters (status=COMPLETE).",
+    "Includes verified MUI v5 /admin/dashboard visible indicator contract (v3.9.45)."
+  ],
+  "payload": {
+    "classCode": "TEST-C01",
+    "classId": "c10000000000000000000004",
+    "slotCount": 14,
+    "activeStudentCount": 7,
+    "slot14Meta": {
+      "id": "51000000000000000000000c",
+      "hasSummaryField": true,
+      "attendanceCount": 7
+    },
+    "session14DemoRecords": [
+      {
+        "studentId": "570000000000000000000005",
+        "studentName": "STUDENT_01",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 3,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 3.76 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 1.1299999952316284,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.75,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.3799999952316284,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 1,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": true
+        }
+      },
+      {
+        "studentId": "570000000000000000000006",
+        "studentName": "STUDENT_02",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 3,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 3.89 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 1.25,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.8799999952316284,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.3799999952316284,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 0.8799999952316284,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": true
+        }
+      },
+      {
+        "studentId": "570000000000000000000007",
+        "studentName": "STUDENT_03",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 4,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 4.02 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 1.6299999952316284,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.6299999952316284,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.3799999952316284,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 0.8799999952316284,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": false
+        }
+      },
+      {
+        "studentId": "570000000000000000000008",
+        "studentName": "STUDENT_04",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 3,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 3.14 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 0.8799999952316284,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.6299999952316284,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.3799999952316284,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 0.75,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": true
+        }
+      },
+      {
+        "studentId": "570000000000000000000009",
+        "studentName": "STUDENT_05",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 3,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 3.25 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 1,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.75,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.25,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 0.75,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": true
+        }
+      },
+      {
+        "studentId": "57000000000000000000000a",
+        "studentName": "STUDENT_06",
+        "status": "ATTENDED",
+        "commentAreaTypes": [
+          "DEMO",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE",
+          "RATE"
+        ],
+        "demoArea": {
+          "type": "DEMO",
+          "grade": 3,
+          "contentHeaderPattern": "Demo2024 | Anon Course: 3.13 điểm",
+          "demoQuestions": [
+            {
+              "questionIndex": 1,
+              "score": 0.75,
+              "maxScore": 2
+            },
+            {
+              "questionIndex": 2,
+              "score": 0.75,
+              "maxScore": 1
+            },
+            {
+              "questionIndex": 3,
+              "score": 0.5,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 4,
+              "score": 0.3799999952316284,
+              "maxScore": 0.5
+            },
+            {
+              "questionIndex": 5,
+              "score": 0.75,
+              "maxScore": 1
+            }
+          ],
+          "observedIntegerTruncation": true
+        }
+      }
+    ],
+    "studentWorksSummary": {
+      "hardCap": 20,
+      "totalActiveWorksObserved": 21,
+      "exceedsUnfilteredCap": true,
+      "sampleWorks": [
+        {
+          "id": "50000000000000000000000b",
+          "classId": "c10000000000000000000004",
+          "classSessionId": "51000000000000000000000c",
+          "studentId": "570000000000000000000006",
+          "title": "SPCK Anon Project 1",
+          "isDeleted": "false",
+          "hasThumbnail": false,
+          "hasLinks": 0
+        },
+        {
+          "id": "50000000000000000000000d",
+          "classId": "c10000000000000000000004",
+          "classSessionId": "51000000000000000000000e",
+          "studentId": "570000000000000000000007",
+          "title": "SPCK Anon Project 2",
+          "isDeleted": "false",
+          "hasThumbnail": false,
+          "hasLinks": 0
+        },
+        {
+          "id": "50000000000000000000000f",
+          "classId": "c10000000000000000000004",
+          "classSessionId": "510000000000000000000010",
+          "studentId": "570000000000000000000011",
+          "title": "SPCK Anon Project 3",
+          "isDeleted": "false",
+          "hasThumbnail": false,
+          "hasLinks": 0
+        },
+        {
+          "id": "500000000000000000000012",
+          "classId": "c10000000000000000000004",
+          "classSessionId": "51000000000000000000000c",
+          "studentId": "570000000000000000000009",
+          "title": "SPCK Anon Project 4",
+          "isDeleted": "false",
+          "hasThumbnail": false,
+          "hasLinks": 0
+        },
+        {
+          "id": "500000000000000000000013",
+          "classId": "c10000000000000000000004",
+          "classSessionId": "51000000000000000000000e",
+          "studentId": "570000000000000000000011",
+          "title": "SPCK Anon Project 5",
+          "isDeleted": "false",
+          "hasThumbnail": false,
+          "hasLinks": 0
+        }
+      ]
+    },
+    "studentLettersSummary": {
+      "fetchStatus": "COMPLETE",
+      "complete": true,
+      "totalObserved": 7,
+      "sampleLetters": [
+        {
+          "id": "1e7000000000000000000014",
+          "classId": "c10000000000000000000004",
+          "studentId": "57000000000000000000000a",
+          "status": "APPROVED",
+          "hasContent": true,
+          "hasApprovedContent": true,
+          "approvedMatchesContent": true,
+          "macroKeys": [
+            "@studentFullName",
+            "@studentName",
+            "@courseName",
+            "@learnedFromMindx",
+            "@suggestionsFromMindx",
+            "@futureDirection"
+          ]
+        },
+        {
+          "id": "1e7000000000000000000015",
+          "classId": "c10000000000000000000004",
+          "studentId": "570000000000000000000009",
+          "status": "APPROVED",
+          "hasContent": true,
+          "hasApprovedContent": true,
+          "approvedMatchesContent": true,
+          "macroKeys": [
+            "@studentFullName",
+            "@studentName",
+            "@courseName",
+            "@learnedFromMindx",
+            "@suggestionsFromMindx",
+            "@futureDirection"
+          ]
+        },
+        {
+          "id": "1e7000000000000000000016",
+          "classId": "c10000000000000000000004",
+          "studentId": "570000000000000000000007",
+          "status": "APPROVED",
+          "hasContent": true,
+          "hasApprovedContent": true,
+          "approvedMatchesContent": true,
+          "macroKeys": [
+            "@studentFullName",
+            "@studentName",
+            "@courseName",
+            "@learnedFromMindx",
+            "@suggestionsFromMindx",
+            "@futureDirection"
+          ]
+        },
+        {
+          "id": "1e7000000000000000000017",
+          "classId": "c10000000000000000000004",
+          "studentId": "570000000000000000000006",
+          "status": "APPROVED",
+          "hasContent": true,
+          "hasApprovedContent": true,
+          "approvedMatchesContent": true,
+          "macroKeys": [
+            "@studentFullName",
+            "@studentName",
+            "@courseName",
+            "@learnedFromMindx",
+            "@suggestionsFromMindx",
+            "@futureDirection"
+          ]
+        }
+      ]
+    },
+    "muiV5DashboardAuthDomContract": {
+      "landingPath": "/admin/dashboard",
+      "zeroHeightOuterWrappers": [
+        ".MuiDrawer-docked",
+        "[data-testid=\"sidebar\"]"
+      ],
+      "visibleLoggedInSelectors": [
+        ".MuiDrawer-paper",
+        ".MuiDrawer-paperAnchorDockedLeft",
+        ".MuiAppBar-root",
+        ".MuiAvatar-root",
+        ".MuiSimpleTreeView-root",
+        "[role=\"tree\"]"
+      ]
+    }
+  }
+}

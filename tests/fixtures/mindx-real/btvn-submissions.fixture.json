@@ -1,0 +1,1280 @@
+{
+  "schemaVersion": 1,
+  "domain": "btvn-submissions",
+  "source": "LIVE_READONLY_HARVEST",
+  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "anonymized": true,
+  "sanitizerVersion": "1.0.0",
+  "verifiedContractNotes": [
+    "Harvested from live MindX LMS FindStudentSubmissionByClass (read-only).",
+    "Observed live submission statuses: IN_PROGRESS, MARKED, REDO, SUBMITTED",
+    "Observed live submission types: QUIZ, UPLOAD_FILE"
+  ],
+  "payload": {
+    "classCode": "TEST-C40",
+    "classId": "c4000000000000000000007e",
+    "observedStatuses": [
+      "IN_PROGRESS",
+      "MARKED",
+      "REDO",
+      "SUBMITTED"
+    ],
+    "observedTypes": [
+      "QUIZ",
+      "UPLOAD_FILE"
+    ],
+    "submissionMatrix": {
+      "totalStudentsInLiveClass": 8,
+      "totalLessonsInLiveClass": 9,
+      "totalSubmissionsInLiveClass": 144,
+      "lessons": [
+        {
+          "id": "1e0000000000000000000068",
+          "name": "Homework 1 - Master Game maker",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 1
+        },
+        {
+          "id": "1e0000000000000000000069",
+          "name": "Homework 2 - Xử lý va chạm",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 2
+        },
+        {
+          "id": "1e000000000000000000006a",
+          "name": "Homework 3 - Cấu trúc điều kiện switch case",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 3
+        },
+        {
+          "id": "1e000000000000000000006b",
+          "name": "Homework 4 - Finite State Machine",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 4
+        },
+        {
+          "id": "1e000000000000000000006c",
+          "name": "Homework 6 - Xây dựng thuật toán kẻ thù với FSM",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 5
+        },
+        {
+          "id": "1e000000000000000000006d",
+          "name": "Homework 7 - Tính kế thừa trong FSM",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 6
+        },
+        {
+          "id": "1e000000000000000000006e",
+          "name": "Homework 8 - Camera thông minh",
+          "type": "REVIEW_AND_PRACTICE",
+          "displayOrder": 7
+        },
+        {
+          "id": "1e000000000000000000006f",
+          "name": "KIỂM TRA ĐỊNH KỲ LẦN 1",
+          "type": "CHECKPOINT",
+          "displayOrder": 16
+        },
+        {
+          "id": "1e0000000000000000000070",
+          "name": "KIỂM TRA ĐỊNH KỲ LẦN 2",
+          "type": "CHECKPOINT",
+          "displayOrder": 17
+        }
+      ],
+      "students": [
+        {
+          "id": "570000000000000000000072",
+          "studentUid": "570000000000000000000071",
+          "displayName": "STUDENT_11",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        },
+        {
+          "id": "570000000000000000000074",
+          "studentUid": "570000000000000000000073",
+          "displayName": "STUDENT_12",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        },
+        {
+          "id": "570000000000000000000076",
+          "studentUid": "570000000000000000000075",
+          "displayName": "STUDENT_13",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        },
+        {
+          "id": "570000000000000000000078",
+          "studentUid": "570000000000000000000077",
+          "displayName": "STUDENT_14",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        },
+        {
+          "id": "57000000000000000000007a",
+          "studentUid": "570000000000000000000079",
+          "displayName": "STUDENT_15",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        },
+        {
+          "id": "57000000000000000000007c",
+          "studentUid": "57000000000000000000007b",
+          "displayName": "STUDENT_16",
+          "lessonIds": [
+            "1e0000000000000000000068",
+            "1e0000000000000000000069",
+            "1e000000000000000000006a",
+            "1e000000000000000000006b",
+            "1e000000000000000000006c",
+            "1e000000000000000000006d",
+            "1e000000000000000000006e",
+            "1e000000000000000000006f",
+            "1e0000000000000000000070"
+          ]
+        }
+      ],
+      "submissions": [
+        {
+          "id": "5b000000000000000000007d",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000007f",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000073",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000080",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "SUBMITTED",
+          "score": 30,
+          "submittedCount": 8,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000081",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000073",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000082",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000077",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000083",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000084",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000085",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000086",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000087",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "MARKED",
+          "score": 90,
+          "submittedCount": 1,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "[ANONYMIZED_NOTE]",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b0000000000000000000088",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000077",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000089",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008a",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000073",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 40,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008b",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008c",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000077",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008d",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008e",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000008f",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000090",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 90,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000091",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000077",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000092",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000073",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "MARKED",
+          "score": 50,
+          "submittedCount": 2,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b0000000000000000000093",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000094",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000095",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000079",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000096",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 10,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000097",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "REDO",
+          "score": 0,
+          "submittedCount": 1,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "[ANONYMIZED_NOTE]",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b0000000000000000000098",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "570000000000000000000077",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b0000000000000000000099",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "570000000000000000000077",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009a",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009b",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009c",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000073",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009d",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000073",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009e",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000069",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 50,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b000000000000000000009f",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000069",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "MARKED",
+          "score": 70,
+          "submittedCount": 1,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b00000000000000000000a0",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a1",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a2",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 80,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a3",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000068",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "MARKED",
+          "score": 100,
+          "submittedCount": 1,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "[ANONYMIZED_NOTE]",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b00000000000000000000a4",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a5",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000079",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a6",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000077",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a7",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000077",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a8",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000a9",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006d",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000aa",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000ab",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006b",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000ac",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000077",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000ad",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000077",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000ae",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "57000000000000000000007b",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000af",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "57000000000000000000007b",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b0",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b1",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006c",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b2",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b3",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006a",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b4",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000069",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "MARKED",
+          "score": 60,
+          "submittedCount": 10,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b5",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000069",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "MARKED",
+          "score": 70,
+          "submittedCount": 1,
+          "submittedAt": "2026-12-10T10:00:00.000Z",
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": [
+              "https://resources.mindx.test/anon/material_1.yyz"
+            ]
+          }
+        },
+        {
+          "id": "5b00000000000000000000b6",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000071",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b7",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e0000000000000000000070",
+          "studentUid": "570000000000000000000071",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b8",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000075",
+          "type": "QUIZ",
+          "category": "QUIZ",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "QUIZ",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        },
+        {
+          "id": "5b00000000000000000000b9",
+          "classId": "c4000000000000000000007e",
+          "lessonId": "1e000000000000000000006e",
+          "studentUid": "570000000000000000000075",
+          "type": "UPLOAD_FILE",
+          "category": "PRACTICE_TASK1",
+          "status": "IN_PROGRESS",
+          "score": 0,
+          "submittedCount": 0,
+          "submittedAt": null,
+          "note": "",
+          "content": {
+            "type": "UPLOAD_FILE",
+            "practiceFormat": "",
+            "attachments": []
+          }
+        }
+      ]
+    }
+  }
+}

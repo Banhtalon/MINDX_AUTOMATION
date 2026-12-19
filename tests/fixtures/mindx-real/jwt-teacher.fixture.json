@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "domain": "jwt-teacher",
+  "source": "LIVE_READONLY_HARVEST",
+  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "anonymized": true,
+  "sanitizerVersion": "1.0.0",
+  "verifiedContractNotes": [
+    "Harvested from live MindX Teacher Firebase Direct Auth (0 Playwright, temp isolated).",
+    "Observed live claim keys: aud, auth_time, email, email_verified, exp, firebase, iat, id, iss, name, phone_number, roles, sub, user_id, username",
+    "Observed opaque 24-hex role IDs: true"
+  ],
+  "payload": {
+    "role": "TEACHER",
+    "claimKeys": [
+      "aud",
+      "auth_time",
+      "email",
+      "email_verified",
+      "exp",
+      "firebase",
+      "iat",
+      "id",
+      "iss",
+      "name",
+      "phone_number",
+      "roles",
+      "sub",
+      "user_id",
+      "username"
+    ],
+    "hasRolesClaim": true,
+    "rolesJsType": "array",
+    "hasOpaque24HexRoleId": true,
+    "jwtPayload": {
+      "name": "TEACHER_01",
+      "id": "7e0000000000000000000001",
+      "username": "teacher_anon",
+      "roles": [
+        "651bd0000000000000000002"
+      ],
+      "iss": "https://securetoken.google.com/mindx-edu-anon",
+      "aud": "mindx-edu-anon",
+      "auth_time": 1900000000,
+      "user_id": "ANON_ID_01",
+      "sub": "ANON_ID_01",
+      "iat": 1900000000,
+      "exp": 1900003600,
+      "email": "teacher.anon01@mindx.test",
+      "email_verified": true,
+      "phone_number": "0900000001",
+      "firebase": {
+        "sign_in_provider": "password",
+        "identities": {
+          "email": [
+            "teacher.anon01@mindx.test"
+          ],
+          "phone": [
+            "ANON_IDENTITY"
+          ]
+        }
+      }
+    }
+  }
+}

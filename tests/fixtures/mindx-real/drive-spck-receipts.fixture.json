@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 1,
+  "domain": "drive-spck-receipts",
+  "source": "HYBRID_LIVE_AND_SQLITE_READONLY_HARVEST",
+  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "anonymized": true,
+  "sanitizerVersion": "1.0.0",
+  "verifiedContractNotes": [
+    "Harvested live Drive folder listing via gdrive readonly ls (2 items) + SQLite attachment stats.",
+    "Standalone Drive media allowlist: PPTX/PPT/PDF/MP4/MOV/WEBM (max 6); PNG/JPG stay inside session ZIP."
+  ],
+  "payload": {
+    "liveDriveListingAvailable": true,
+    "liveDriveFolderItems": [
+      {
+        "id": "ANON_DRIVE_ID_01",
+        "name": "Subfolder_1",
+        "mimeType": "application/vnd.google-apps.folder",
+        "extension": "(folder)",
+        "isBotSpckZip": false,
+        "isStandaloneMedia": false
+      },
+      {
+        "id": "ANON_DRIVE_ID_02",
+        "name": "Presentation_Demo_2.py",
+        "mimeType": "text/x-python",
+        "extension": ".py",
+        "isBotSpckZip": false,
+        "isStandaloneMedia": false
+      }
+    ],
+    "sqliteAttachmentExtensionCounts": {
+      ".py": 49,
+      ".ui": 35,
+      ".html": 95,
+      ".css": 30,
+      ".txt": 8,
+      ".zip": 57,
+      ".yyz": 38,
+      ".js": 6,
+      ".pdf": 3,
+      ".csv": 5,
+      ".json": 2,
+      ".iqblocks": 4,
+      ".pptx": 2,
+      ".md": 1
+    },
+    "verifiedReceipts": {
+      "v2StandardWithStandaloneMedia": {
+        "version": 2,
+        "classId": "TEST-C4K-GI01",
+        "studentId": "aa0000000000000000000001",
+        "sessionNumber": 14,
+        "parentDriveFolderId": "ANON_DRIVE_ID_PARENT",
+        "classDriveFolderId": "ANON_DRIVE_ID_CLASS",
+        "studentDriveFolderId": "ANON_DRIVE_ID_STUDENT",
+        "targetDriveFolderId": "ANON_DRIVE_ID_TARGET",
+        "targetDriveFolderUrl": "https://drive.google.com/drive/folders/ANON_DRIVE_ID_TARGET",
+        "uploadedFileIds": [
+          "ANON_DRIVE_ID_ZIP_01",
+          "ANON_DRIVE_ID_SLIDE_01"
+        ],
+        "uploadedFileNames": [
+          "Student_01_SPCK_B14_1215_170000.zip",
+          "Presentation_Demo_1.pptx"
+        ],
+        "uploadedFiles": [
+          {
+            "id": "ANON_DRIVE_ID_ZIP_01",
+            "name": "Student_01_SPCK_B14_1215_170000.zip"
+          },
+          {
+            "id": "ANON_DRIVE_ID_SLIDE_01",
+            "name": "Presentation_Demo_1.pptx"
+          }
+        ],
+        "localFolderPath": "C:\\ANON_SPCK\\TEST-C4K-GI01\\STUDENT_01",
+        "folderDigest": "51ffc73d4106b3cf5ecf2e9aa8ed631380709109f7f32beaafe2ecde29eeedc8",
+        "uploadMode": "zip_bundle",
+        "uploadedAt": "2026-12-15T10:00:00.000Z",
+        "expectedUploadCount": 2,
+        "hadAmbiguousCollision": false,
+        "expectedStandaloneMediaNames": [
+          "Presentation_Demo_1.pptx"
+        ]
+      },
+      "v1LegacyReceipt": {
+        "version": 1,
+        "classId": "TEST-C4K-GI01",
+        "studentId": "aa0000000000000000000002",
+        "sessionNumber": 12,
+        "parentDriveFolderId": "ANON_DRIVE_ID_PARENT",
+        "classDriveFolderId": "ANON_DRIVE_ID_CLASS",
+        "studentDriveFolderId": "ANON_DRIVE_ID_STUDENT_2",
+        "targetDriveFolderId": "ANON_DRIVE_ID_TARGET_2",
+        "targetDriveFolderUrl": "https://drive.google.com/drive/folders/ANON_DRIVE_ID_TARGET_2",
+        "uploadedFileIds": [
+          "ANON_DRIVE_ID_ZIP_LEGACY"
+        ],
+        "uploadedFileNames": [
+          "Student_02_SPCK_B12_1201_170000.zip"
+        ],
+        "uploadedFiles": [
+          {
+            "id": "ANON_DRIVE_ID_ZIP_LEGACY",
+            "name": "Student_02_SPCK_B12_1201_170000.zip"
+          }
+        ],
+        "localFolderPath": "C:\\ANON_SPCK\\TEST-C4K-GI01\\STUDENT_02",
+        "folderDigest": "2cc881ab7d76d5638bbab395a4f3d1db5ae83942c63e4919ae020c821bab09f7",
+        "uploadMode": "zip_bundle",
+        "uploadedAt": "2026-12-01T10:00:00.000Z"
+      }
+    }
+  }
+}

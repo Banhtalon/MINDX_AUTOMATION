@@ -17,7 +17,7 @@ description: >-
 2. **Kiểm định viên Độc lập — Reviewer (`Gemini 4 Neon (XHigh)` — `gemini-4-neon-xhigh`):**
    - Sau khi Agent chính hoàn thành một tính năng hoặc giai đoạn, triệu tập **Reviewer độc lập chạy `Gemini 4 Neon (XHigh)`** (khởi tạo worker `swarm` ghim `model: "gemini-4-neon-xhigh"` hoặc subagent độc lập chạy `Gemini 4 Neon (XHigh)`) để:
      - Kiểm tra chéo chất lượng, độ an toàn và chạy bộ kiểm thử trong môi trường cô lập (`TEMP`), bảo toàn 100% SHA-256 của dữ liệu thật (`data/mindx_bot.db`, `data/running_classes.json`, `data/config/lms_class_ids.json`).
-     - Đưa ra kết luận **ĐẠT (`VERDICT: GO`)** hoặc danh sách điểm cần chỉnh sửa (`NO-GO`) trước khi bàn giao cho Owner.
+     - Đưa ra kết luận trung thực theo chuẩn 3 trạng thái: **ĐẠT (`VERDICT: GO`)**, **TẠM DỪNG THIẾU BẰNG CHỨNG (`VERDICT: HOLD`)**, hoặc **CHƯA ĐẠT (`VERDICT: NO-GO`)** trước khi bàn giao cho Owner (thiếu bằng chứng sống/kiểm chứng quan trọng bắt buộc báo `HOLD`, cấm tự chốt `GO`).
 
 3. **Chuyên gia Giải quyết Bài toán Khó (`Gemini 4 Neon (XHigh)` — `gemini-4-neon-xhigh`):**
    - Chỉ triệu tập chuyên gia độc lập chạy `Gemini 4 Neon (XHigh)` khi gặp lỗi kiến trúc phức tạp, xung đột dữ liệu đa luồng khó xử lý, hoặc khi sửa quá 2 lần vẫn chưa triệt để.

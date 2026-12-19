@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "domain": "jwt-admin",
+  "source": "LIVE_READONLY_HARVEST",
+  "harvestedAt": "2026-12-19T03:02:15.517Z",
+  "anonymized": true,
+  "sanitizerVersion": "1.0.0",
+  "verifiedContractNotes": [
+    "Harvested from live MindX Admin Firebase Direct Auth (0 Playwright, temp isolated).",
+    "Observed live claim keys: aud, auth_time, email, email_verified, exp, firebase, iat, id, iss, name, phone_number, sub, user_id, username",
+    "Observed roles claim present: false"
+  ],
+  "payload": {
+    "role": "ADMIN",
+    "claimKeys": [
+      "aud",
+      "auth_time",
+      "email",
+      "email_verified",
+      "exp",
+      "firebase",
+      "iat",
+      "id",
+      "iss",
+      "name",
+      "phone_number",
+      "sub",
+      "user_id",
+      "username"
+    ],
+    "hasRolesClaim": false,
+    "rolesJsType": "undefined",
+    "hasOpaque24HexRoleId": false,
+    "jwtPayload": {
+      "name": "ADMIN_01",
+      "id": "ad0000000000000000000003",
+      "username": "admin_anon",
+      "iss": "https://securetoken.google.com/mindx-edu-anon",
+      "aud": "mindx-edu-anon",
+      "auth_time": 1900000000,
+      "user_id": "ANON_ID_02",
+      "sub": "ANON_ID_02",
+      "iat": 1900000000,
+      "exp": 1900003600,
+      "email": "admin.anon02@mindx.test",
+      "email_verified": true,
+      "phone_number": "0900000001",
+      "firebase": {
+        "sign_in_provider": "password",
+        "identities": {
+          "email": [
+            "admin.anon02@mindx.test"
+          ],
+          "phone": [
+            "ANON_IDENTITY"
+          ]
+        }
+      }
+    }
+  }
+}
