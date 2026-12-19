@@ -7,6 +7,7 @@ import dnsCallback from "node:dns";
 import dnsPromises from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
+import zlib from "node:zlib";
 import {
   config,
   getDynamicAdminConfig,
@@ -44,7 +45,7 @@ import {
 import { normalizeLmsBaseOrigin } from "./lms-class-url";
 
 export const DEFAULT_MINDX_LMS_API_URL = "https://lms-api.mindx.edu.vn/";
-export const DEFAULT_MINDX_BASE_API_URL = "https://gate-way.mindx.edu.vn/base-api/graphql";
+export const DEFAULT_MINDX_BASE_API_URL = "https://base-api.mindx.edu.vn/graphql";
 export const DEFAULT_FIREBASE_IDENTITY_BASE_URL = "https://identitytoolkit.googleapis.com/v1";
 export const DEFAULT_MINDX_LMS_IP = "103.109.43.92";
 export const DEFAULT_MINDX_RESOURCES_IP = "45.117.83.246";
@@ -1924,6 +1925,34 @@ const ADMIN_COMPATIBLE_JWT_ROLE_TOKENS = new Set([
   "MODERATOR",
 ]);
 
+const JWT_OPAQUE_OBJECT_ID_RE = /^[0-9A-F]{24}$/i;
+const JWT_OPAQUE_UUID_RE =
+  /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i;
+
+const NON_MAP_JWT_ROLE_OBJ_KEYS = new Set([
+  "id",
+  "_id",
+  "roleid",
+  "role_id",
+  "code",
+  "name",
+  "role",
+  "shortname",
+  "type",
+]);
+
+/**
+ * Recognizes unambiguous opaque MindX/MongoDB/UUID role identifiers:
+ * - 24-hex MongoDB ObjectId (e.g. `"651bd18ee457f6ccb2397d9d"` on live MindX Firebase JWTs)
+ * - Standard 36-char hyphenated UUID (`8-4-4-4-12` hex)
+ * Never matches short hex English words (e.g. `"CAFE"`, `"DEAD"`, `"FACADE"`, `"DEADBEEF"`).
+ */
+export function isOpaqueJwtRoleId(roleStr: string): boolean {
+  const trimmed = String(roleStr || "").trim();
+  if (!trimmed) return false;
+  return JWT_OPAQUE_OBJECT_ID_RE.test(trimmed) || JWT_OPAQUE_UUID_RE.test(trimmed);
+}
+
 export function extractNormalizedJwtRoles(
   jwtPayload: Record<string, unknown> | null | undefined
 ): { hasClaim: boolean; roles: string[] } {
@@ -1939,20 +1968,25 @@ export function extractNormalizedJwtRoles(
   const seen = new Set<string>();
   const pushNormalized = (raw: string) => {
     for (const part of raw.split(/[,;|]+/)) {
-      const norm = part.trim().toUpperCase().replace(/[\s-]+/g, "_");
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const norm = isOpaqueJwtRoleId(trimmed)
+        ? trimmed.toUpperCase()
+        : trimmed.toUpperCase().replace(/[\s-]+/g, "_");
       if (!norm || seen.has(norm)) continue;
       seen.add(norm);
       collected.push(norm);
     }
   };
-  const collectFromValue = (val: unknown) => {
+  const collectFromValue = (val: unknown, depth = 0) => {
+    if (depth > 4) return;
     if (typeof val === "string") {
       pushNormalized(val);
       return;
     }
     if (Array.isArray(val)) {
       for (const item of val) {
-        collectFromValue(item);
+        collectFromValue(item, depth + 1);
       }
       return;
     }
@@ -1966,13 +2000,37 @@ export function extractNormalizedJwtRoles(
           matchedNamedField = true;
         }
       }
-      if (!matchedNamedField) {
-        for (const [k, v] of Object.entries(obj)) {
-          if (!v) continue;
-          pushNormalized(k);
-          if (typeof v === "string" && v.trim()) {
-            pushNormalized(v);
+      if (matchedNamedField) return;
+
+      let matchedIdField = false;
+      for (const field of ["id", "_id", "roleId", "role_id"]) {
+        const fv = obj[field];
+        if (typeof fv === "string" && fv.trim()) {
+          pushNormalized(fv);
+          matchedIdField = true;
+        }
+      }
+      if (matchedIdField) return;
+
+      for (const [k, v] of Object.entries(obj)) {
+        if (!v) continue;
+        const keyLower = k.trim().toLowerCase();
+        if (typeof v === "boolean" || typeof v === "number") {
+          if (!NON_MAP_JWT_ROLE_OBJ_KEYS.has(keyLower)) {
+            pushNormalized(k);
           }
+        } else if (typeof v === "string") {
+          const trimmedVal = v.trim();
+          if (!trimmedVal || /^(?:false|0|no)$/i.test(trimmedVal)) continue;
+          if (/^(?:true|1|yes)$/i.test(trimmedVal)) {
+            if (!NON_MAP_JWT_ROLE_OBJ_KEYS.has(keyLower)) {
+              pushNormalized(k);
+            }
+          } else {
+            pushNormalized(trimmedVal);
+          }
+        } else if (typeof v === "object") {
+          collectFromValue(v, depth + 1);
         }
       }
     }
@@ -2006,13 +2064,16 @@ function isAdminCompatibleJwtRole(roleStr: string): boolean {
 }
 
 /**
- * Unified Teacher/Admin JWT role & cross-role identity check shared across ALL THREE
- * token-acceptance paths: Direct Auth, Firebase token refresh, and disk token reload.
+ * Unified Teacher/Admin JWT role & cross-role identity check shared across ALL FOUR
+ * token-acceptance paths: Direct Auth, Firebase token refresh, disk token reload, and Playwright bootstrap.
  * - Keeps 100% compatibility with live MindX ADMIN JWTs that omit `roles`/`role`
- *   (`hasClaim === false` -> valid).
- * - Rejects explicit opposite or empty role claims (`roles: ["ADMIN"]`/`["STUDENT"]`/`[]`
- *   for TEACHER; `roles: ["TEACHER"]`/`["STUDENT"]`/`[]` for ADMIN).
- * - For ADMIN, rejects tokens whose primary identity collides with the distinct TEACHER username.
+ *   (`hasClaim === false` -> valid) AND live MindX TEACHER/ADMIN JWTs whose `roles` claim carries
+ *   opaque 24-hex MongoDB ObjectIds (e.g. `["651bd18ee457f6ccb2397d9d"]`) or standard UUIDs
+ *   (`namedRoles.length === 0 && opaqueRoleIds.length > 0` -> pass JWT stage, verified by identity + live LMS).
+ * - Rejects explicitly present empty role claims (`roles: []`/`""`/`{}`/`{ teacher: false }`) and any
+ *   non-empty named role set lacking a compatible role (including mixed `["<objectId>", "STUDENT"]` /
+ *   `["<objectId>", "ADMIN"]` for TEACHER and `["<objectId>", "TEACHER"]` for ADMIN).
+ * - Enforces symmetric cross-role identity collision guard when TEACHER and ADMIN accounts differ.
  */
 export function validateJwtRoleClaimsForRole(
   role: LmsAuthRole,
@@ -2029,17 +2090,19 @@ export function validateJwtRoleClaimsForRole(
   const displayIdentity = effectiveIdentity || "<unknown>";
   const extractedJwtRoles = extractNormalizedJwtRoles(jwtPayload);
 
+  const adminCreds = resolveLmsCredentialsForRole("ADMIN");
+  const teacherCreds = resolveLmsCredentialsForRole("TEACHER");
+  const expectedAdminUsername = String(adminCreds.username || "").trim();
+  const expectedTeacherUsername = String(teacherCreds.username || "").trim();
+  const adminDiffersFromTeacher =
+    Boolean(expectedAdminUsername && expectedTeacherUsername) &&
+    !matchesExpectedLmsIdentity(expectedAdminUsername, expectedTeacherUsername);
+
   if (role === "ADMIN") {
-    const adminCreds = resolveLmsCredentialsForRole("ADMIN");
-    const teacherCreds = resolveLmsCredentialsForRole("TEACHER");
-    const expectedAdminUsername = String(adminCreds.username || "").trim();
-    const expectedTeacherUsername = String(teacherCreds.username || "").trim();
-    const adminDiffersFromTeacher =
-      Boolean(expectedAdminUsername && expectedTeacherUsername) &&
-      !matchesExpectedLmsIdentity(expectedAdminUsername, expectedTeacherUsername);
     if (
       effectiveIdentity &&
       adminDiffersFromTeacher &&
+      !matchesExpectedLmsIdentity(effectiveIdentity, expectedAdminUsername) &&
       matchesExpectedLmsIdentity(effectiveIdentity, expectedTeacherUsername)
     ) {
       return {
@@ -2047,31 +2110,60 @@ export function validateJwtRoleClaimsForRole(
         reason: `[Auth Role Mismatch] Token Admin ("${displayIdentity}") trùng tài khoản Giáo viên ("${expectedTeacherUsername}").`,
       };
     }
-    if (extractedJwtRoles.hasClaim) {
-      const hasAdminRole =
-        extractedJwtRoles.roles.length > 0 &&
-        extractedJwtRoles.roles.some((r) => isAdminCompatibleJwtRole(r));
-      if (!hasAdminRole) {
-        return {
-          ok: false,
-          reason: `[Auth Role Mismatch] Token Admin "${displayIdentity}" không mang vai trò quản trị hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`,
-        };
-      }
-    }
-    return { ok: true };
-  }
-
-  if (extractedJwtRoles.hasClaim) {
-    const hasTeacherRole =
-      extractedJwtRoles.roles.length > 0 &&
-      extractedJwtRoles.roles.some((r) => isTeacherCompatibleJwtRole(r));
-    if (!hasTeacherRole) {
+  } else {
+    if (
+      effectiveIdentity &&
+      adminDiffersFromTeacher &&
+      !matchesExpectedLmsIdentity(effectiveIdentity, expectedTeacherUsername) &&
+      matchesExpectedLmsIdentity(effectiveIdentity, expectedAdminUsername)
+    ) {
       return {
         ok: false,
-        reason: `[Auth Role Mismatch] Token Giáo viên "${displayIdentity}" không mang vai trò giáo viên hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`,
+        reason: `[Auth Role Mismatch] Token Giáo viên ("${displayIdentity}") trùng tài khoản Admin ("${expectedAdminUsername}").`,
       };
     }
   }
+
+  if (extractedJwtRoles.hasClaim) {
+    if (extractedJwtRoles.roles.length === 0) {
+      return {
+        ok: false,
+        reason:
+          role === "ADMIN"
+            ? `[Auth Role Mismatch] Token Admin "${displayIdentity}" không mang vai trò quản trị hợp lệ (roles=[]).`
+            : `[Auth Role Mismatch] Token Giáo viên "${displayIdentity}" không mang vai trò giáo viên hợp lệ (roles=[]).`,
+      };
+    }
+
+    const namedRoles: string[] = [];
+    const opaqueRoleIds: string[] = [];
+    for (const r of extractedJwtRoles.roles) {
+      if (isOpaqueJwtRoleId(r)) {
+        opaqueRoleIds.push(r);
+      } else {
+        namedRoles.push(r);
+      }
+    }
+
+    if (namedRoles.length > 0) {
+      const hasCompatibleNamedRole =
+        role === "ADMIN"
+          ? namedRoles.some((r) => isAdminCompatibleJwtRole(r))
+          : namedRoles.some((r) => isTeacherCompatibleJwtRole(r));
+      if (!hasCompatibleNamedRole) {
+        return {
+          ok: false,
+          reason:
+            role === "ADMIN"
+              ? `[Auth Role Mismatch] Token Admin "${displayIdentity}" không mang vai trò quản trị hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`
+              : `[Auth Role Mismatch] Token Giáo viên "${displayIdentity}" không mang vai trò giáo viên hợp lệ (roles=[${extractedJwtRoles.roles.join(", ")}]).`,
+        };
+      }
+    }
+    // Else: namedRoles.length === 0 && opaqueRoleIds.length > 0 -> opaque MindX role ID(s) pass JWT claim stage;
+    // identity checks + live LMS verification (`verifyDirectAuthTokenAgainstLmsUnlocked`) validate actual access.
+  }
+
   return { ok: true };
 }
 
@@ -2398,9 +2490,25 @@ export function extractFirebaseApiKeyFromBundleText(text: string): string {
   return fallbackMatch?.[1] || "";
 }
 
+function decodePublicBundleBody(
+  resp: LmsHttpTransportResponse,
+  maxOutputLength = 10 * 1024 * 1024
+): string {
+  const ce = getHeaderSingle(resp.headers, "content-encoding").trim().toLowerCase();
+  let buf = resp.body;
+  if (ce.includes("gzip")) {
+    buf = zlib.gunzipSync(buf, { maxOutputLength });
+  } else if (ce.includes("br")) {
+    buf = zlib.brotliDecompressSync(buf, { maxOutputLength });
+  } else if (ce.includes("deflate")) {
+    buf = zlib.inflateSync(buf, { maxOutputLength });
+  }
+  return buf.toString("utf8");
+}
+
 /**
- * Fetches MindX's public Firebase Web API key once from `https://base.mindx.edu.vn` /
- * `https://lms.mindx.edu.vn` (and linked same-origin JS bundles) and caches it in memory.
+ * Fetches MindX's public Firebase Web API key once from `https://lms.mindx.edu.vn` /
+ * `https://base.mindx.edu.vn` (and linked same-origin JS bundles) and caches it in memory.
  */
 export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
   ensureQueueNotStopped();
@@ -2412,9 +2520,14 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
   }
 
   const job = (async () => {
-    const baseWebUrl = (process.env.MINDX_BASE_WEB_URL?.trim() || "https://base.mindx.edu.vn/").trim();
+    const explicitBaseWebUrl = process.env.MINDX_BASE_WEB_URL?.trim();
+    const baseWebUrl = (explicitBaseWebUrl || "https://base.mindx.edu.vn/").trim();
     const lmsWebUrl = `${normalizeLmsBaseOrigin(config.lmsUrl)}/`;
-    const candidatePages = Array.from(new Set([baseWebUrl, lmsWebUrl]));
+    // Prefer `lms.mindx.edu.vn` (gzip-compressed ~787KB, ~1.6s) before `base.mindx.edu.vn` (~4.2MB uncompressed, 8-12s),
+    // unless `MINDX_BASE_WEB_URL` is explicitly overridden by environment config.
+    const candidatePages = Array.from(
+      new Set(explicitBaseWebUrl ? [baseWebUrl, lmsWebUrl] : [lmsWebUrl, baseWebUrl])
+    );
     let hadTransientError = false;
     let lastTransientDetail = "";
     let lastTransientStatus: number | undefined;
@@ -2426,7 +2539,10 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
         pageResp = await mindxNodeHttpRequest({
           url: pageUrl,
           method: "GET",
-          headers: { Accept: "text/html,application/javascript,*/*" },
+          headers: {
+            Accept: "text/html,application/javascript,*/*",
+            "Accept-Encoding": "gzip, deflate",
+          },
           timeoutMs: 12000,
           maxBytes: 4 * 1024 * 1024,
           useKeepAlive: true,
@@ -2446,7 +2562,12 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
         continue;
       }
       if (pageResp.status < 200 || pageResp.status >= 300) continue;
-      const html = pageResp.body.toString("utf8");
+      let html = "";
+      try {
+        html = decodePublicBundleBody(pageResp, 4 * 1024 * 1024);
+      } catch {
+        continue;
+      }
       const inlineKey = extractFirebaseApiKeyFromBundleText(html);
       if (inlineKey) {
         globalForLmsHttp.__mindxLmsPublicFirebaseApiKey = inlineKey;
@@ -2489,8 +2610,11 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
           const jsResp = await mindxNodeHttpRequest({
             url: scriptUrl,
             method: "GET",
-            headers: { Accept: "application/javascript,*/*" },
-            timeoutMs: 15000,
+            headers: {
+              Accept: "application/javascript,*/*",
+              "Accept-Encoding": "gzip, deflate",
+            },
+            timeoutMs: 25000,
             maxBytes: 10 * 1024 * 1024,
             useKeepAlive: true,
           });
@@ -2501,7 +2625,8 @@ export async function fetchPublicMindxFirebaseApiKey(): Promise<string> {
             continue;
           }
           if (jsResp.status < 200 || jsResp.status >= 300) continue;
-          const found = extractFirebaseApiKeyFromBundleText(jsResp.body.toString("utf8"));
+          const jsText = decodePublicBundleBody(jsResp, 10 * 1024 * 1024);
+          const found = extractFirebaseApiKeyFromBundleText(jsText);
           if (found) {
             globalForLmsHttp.__mindxLmsPublicFirebaseApiKey = found;
             return found;

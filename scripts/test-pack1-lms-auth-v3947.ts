@@ -17,6 +17,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-pack1-lms-auth-v3947-"));
 const tokenDir = path.join(tmpRoot, "tokens");
@@ -107,6 +108,7 @@ async function main() {
   const {
     classifyLmsHttpResponseError,
     clearPublicFirebaseApiKeyCacheForTest,
+    DEFAULT_MINDX_BASE_API_URL,
     destroyMindxKeepAliveAgentsForTest,
     extractFirebaseApiKeyFromBundleText,
     extractFirebaseErrorCode,
@@ -121,6 +123,7 @@ async function main() {
     isLmsAuthFailureError,
     isLmsTokenBootstrapRequiredError,
     isLmsTransientAuthError,
+    isOpaqueJwtRoleId,
     isPermanentFirebaseRefreshError,
     isTransientLmsNetworkError,
     lmsHttpClient,
@@ -1032,11 +1035,50 @@ async function main() {
       "Phải ưu tiên đúng API key của mindx-edu-prod thay vì mindx-edu-dev"
     );
 
-    // Public bundle fetch caches in memory (2nd call -> 0 network)
+    // Public bundle fetch prioritizes `lms.mindx.edu.vn` (supports gzip + 25s JS timeout), caches in memory (2nd call -> 0 network),
+    // and falls back cleanly to `base.mindx.edu.vn` when `lms.mindx.edu.vn` has no key!
+    assert.equal(
+      DEFAULT_MINDX_BASE_API_URL,
+      "https://base-api.mindx.edu.vn/graphql",
+      "DEFAULT_MINDX_BASE_API_URL phải trỏ đúng https://base-api.mindx.edu.vn/graphql (không phải gate-way 401)"
+    );
     clearPublicFirebaseApiKeyCacheForTest();
     let publicBundleFetchCount = 0;
-    setLmsHttpTransportForTest(async ({ url }) => {
+    let sawGzipAcceptOnBundle = false;
+    let sawJsTimeoutAtLeast25s = false;
+    setLmsHttpTransportForTest(async ({ url, headers, timeoutMs }) => {
       publicBundleFetchCount++;
+      if (url === "https://lms.mindx.edu.vn/") {
+        return {
+          status: 200,
+          headers: { "content-type": "text/html" },
+          body: Buffer.from('<html><script type="module" src="/assets/index-abc.js"></script></html>'),
+        };
+      }
+      if (url === "https://lms.mindx.edu.vn/assets/index-abc.js") {
+        sawGzipAcceptOnBundle = /gzip/i.test(String(headers["Accept-Encoding"] || headers["accept-encoding"] || ""));
+        sawJsTimeoutAtLeast25s = Number(timeoutMs || 0) >= 25000;
+        return {
+          status: 200,
+          headers: { "content-type": "application/javascript", "content-encoding": "gzip" },
+          body: zlib.gzipSync(Buffer.from(fakeBundle, "utf8")),
+        };
+      }
+      return { status: 404, headers: {}, body: Buffer.alloc(0) };
+    });
+    const fetchedKey1 = await fetchPublicMindxFirebaseApiKey();
+    const fetchedKey2 = await fetchPublicMindxFirebaseApiKey();
+    assert.equal(fetchedKey1, "AIzaSyProdKeyMustBePickedFirst00000002");
+    assert.equal(fetchedKey2, fetchedKey1);
+    assert.equal(publicBundleFetchCount, 2, "Lần 2 gọi fetchPublicMindxFirebaseApiKey phải đọc từ cache RAM (0 HTTP thêm)");
+    assert.equal(sawGzipAcceptOnBundle, true, "Tải bundle công khai phải gửi Accept-Encoding: gzip");
+    assert.equal(sawJsTimeoutAtLeast25s, true, "Timeout tải JS bundle phải >= 25000ms");
+
+    // Fallback to base.mindx.edu.vn when lms.mindx.edu.vn returns 404
+    clearPublicFirebaseApiKeyCacheForTest();
+    let fallbackBaseFetchCount = 0;
+    setLmsHttpTransportForTest(async ({ url }) => {
+      fallbackBaseFetchCount++;
       if (url === "https://base.mindx.edu.vn/") {
         return {
           status: 200,
@@ -1053,11 +1095,9 @@ async function main() {
       }
       return { status: 404, headers: {}, body: Buffer.alloc(0) };
     });
-    const fetchedKey1 = await fetchPublicMindxFirebaseApiKey();
-    const fetchedKey2 = await fetchPublicMindxFirebaseApiKey();
-    assert.equal(fetchedKey1, "AIzaSyProdKeyMustBePickedFirst00000002");
-    assert.equal(fetchedKey2, fetchedKey1);
-    assert.equal(publicBundleFetchCount, 2, "Lần 2 gọi fetchPublicMindxFirebaseApiKey phải đọc từ cache RAM (0 HTTP thêm)");
+    const fallbackKey = await fetchPublicMindxFirebaseApiKey();
+    assert.equal(fallbackKey, "AIzaSyProdKeyMustBePickedFirst00000002");
+    assert.equal(fallbackBaseFetchCount, 3, "Khi lms.mindx.edu.vn trả 404 phải tự lùi sang base.mindx.edu.vn");
 
     // D2: Email login (`signInWithPassword`) for TEACHER -> verifies live LMS query -> saves token -> 0 Playwright!
     resetLmsAuthCoordinatorForTest();
@@ -1143,7 +1183,7 @@ async function main() {
     });
     const bareFlowSteps: string[] = [];
     setLmsHttpTransportForTest(async ({ url, body }) => {
-      if (url.includes("gate-way.mindx.edu.vn/base-api/graphql")) {
+      if (url.includes("base-api.mindx.edu.vn/graphql")) {
         bareFlowSteps.push("base_loginWithUsername");
         const req = JSON.parse(String(body || "{}"));
         assert.equal(req.variables?.username, "teacher_bare_user");
@@ -1196,7 +1236,7 @@ async function main() {
         emailFallbackSteps.push("email_rejected");
         return makeJsonResp(400, { error: { message: "INVALID_LOGIN_CREDENTIALS" } });
       }
-      if (url.includes("base-api/graphql")) {
+      if (url.includes("base-api.mindx.edu.vn/graphql")) {
         emailFallbackSteps.push("bare_loginWithUsername");
         const req = JSON.parse(String(body || "{}"));
         assert.equal(req.variables?.username, "teacher_bare_user");
@@ -1353,7 +1393,7 @@ async function main() {
         if (url.includes("accounts:signInWithPassword")) {
           return makeJsonResp(400, { error: { message: fbErrCode } });
         }
-        if (url.includes("base-api/graphql")) {
+        if (url.includes("base-api.mindx.edu.vn/graphql")) {
           return makeJsonResp(200, {
             data: null,
             errors: [{ message: baseErrMsg || fbErrCode }],
@@ -1382,7 +1422,7 @@ async function main() {
     const prevU = process.env.LMS_USERNAME;
     process.env.LMS_USERNAME = "proto_user_only";
     setLmsHttpTransportForTest(async ({ url }) => {
-      if (url.includes("base-api/graphql")) {
+      if (url.includes("base-api.mindx.edu.vn/graphql")) {
         return makeJsonResp(400, {
           errors: [{ message: 'Cannot query field "loginWithUsername" on type "UserMutations".' }],
         });
@@ -2171,7 +2211,7 @@ async function main() {
       resetLmsAuthCoordinatorForTest();
       invalidateCachedLmsToken("TEACHER");
       setLmsHttpTransportForTest(async ({ url }) => {
-        if (url.includes("base-api/graphql")) return await handler();
+        if (url.includes("base-api.mindx.edu.vn/graphql")) return await handler();
         return makeJsonResp(404, {});
       });
       await assert.rejects(
@@ -2186,7 +2226,7 @@ async function main() {
       resetLmsAuthCoordinatorForTest();
       invalidateCachedLmsToken("TEACHER");
       setLmsHttpTransportForTest(async ({ url }) => {
-        if (url.includes("base-api/graphql")) {
+        if (url.includes("base-api.mindx.edu.vn/graphql")) {
           return makeJsonResp(200, { data: { users: { loginWithUsername: { customToken: "ctok_p203" } } } });
         }
         if (url.includes("accounts:signInWithCustomToken")) {
@@ -3149,7 +3189,431 @@ async function main() {
 
     console.log("  ✅ [P1-G] PASS: P2-05 (`isLmsTransientAuthError` + wrapper propagation) & P2-08 (unified JWT role check on Direct Auth, Refresh & Disk Reload)");
 
-    console.log("\n🎉 TOÀN BỘ 7/7 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-G]) ĐỀU PASS 100%!");
+    // =========================================================================
+    // [P1-H] v3.9.48 Production Fix: Opaque MindX Role IDs (24-hex ObjectId / UUID),
+    //        Object-Form Extraction, Mixed Named+Opaque Guards, Symmetric Cross-Role Guard & All 4 Paths
+    // =========================================================================
+    const LIVE_MINDX_TEACHER_ROLE_OID = "651bd18ee457f6ccb2397d9d";
+    const SAMPLE_OPAQUE_UUID = "550e8400-e29b-41d4-a716-446655440000";
+
+    // H1: `isOpaqueJwtRoleId` strict boundaries
+    assert.equal(isOpaqueJwtRoleId(LIVE_MINDX_TEACHER_ROLE_OID), true);
+    assert.equal(isOpaqueJwtRoleId(LIVE_MINDX_TEACHER_ROLE_OID.toUpperCase()), true);
+    assert.equal(isOpaqueJwtRoleId(`  ${LIVE_MINDX_TEACHER_ROLE_OID}  `), true);
+    assert.equal(isOpaqueJwtRoleId(SAMPLE_OPAQUE_UUID), true);
+    assert.equal(isOpaqueJwtRoleId(SAMPLE_OPAQUE_UUID.toUpperCase()), true);
+    for (const nonOpaque of [
+      "",
+      "   ",
+      "TEACHER",
+      "ADMIN",
+      "STUDENT",
+      "CAFE",
+      "DEAD",
+      "FACADE",
+      "DEADBEEF",
+      "CAFEBABE",
+      "651bd18ee457f6ccb2397d9", // 23 hex
+      "651bd18ee457f6ccb2397d9d0", // 25 hex
+      "651bd18ee457f6ccb2397d9g", // non-hex char
+      "550E8400_E29B_41D4_A716_446655440000", // underscored UUID
+      "550e8400-e29b-41d4-a716-44665544000g", // non-hex UUID
+    ]) {
+      assert.equal(
+        isOpaqueJwtRoleId(nonOpaque),
+        false,
+        `[P1-H] "${nonOpaque}" tuyệt đối KHÔNG được nhận diện là opaque role ID`
+      );
+    }
+
+    // H2: `extractNormalizedJwtRoles` object extraction & UUID preservation
+    assert.deepEqual(extractNormalizedJwtRoles({ roles: [LIVE_MINDX_TEACHER_ROLE_OID] }), {
+      hasClaim: true,
+      roles: [LIVE_MINDX_TEACHER_ROLE_OID.toUpperCase()],
+    });
+    assert.deepEqual(extractNormalizedJwtRoles({ roles: [SAMPLE_OPAQUE_UUID] }), {
+      hasClaim: true,
+      roles: [SAMPLE_OPAQUE_UUID.toUpperCase()],
+    });
+    assert.deepEqual(
+      extractNormalizedJwtRoles({ roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID }] }),
+      { hasClaim: true, roles: [LIVE_MINDX_TEACHER_ROLE_OID.toUpperCase()] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({ roles: [{ id: LIVE_MINDX_TEACHER_ROLE_OID }] }),
+      { hasClaim: true, roles: [LIVE_MINDX_TEACHER_ROLE_OID.toUpperCase()] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({ roles: [{ roleId: SAMPLE_OPAQUE_UUID }] }),
+      { hasClaim: true, roles: [SAMPLE_OPAQUE_UUID.toUpperCase()] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({ roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, active: true }] }),
+      { hasClaim: true, roles: [LIVE_MINDX_TEACHER_ROLE_OID.toUpperCase()] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({
+        roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, name: "STUDENT" }],
+      }),
+      { hasClaim: true, roles: ["STUDENT"] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({
+        roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, name: "TEACHER" }],
+      }),
+      { hasClaim: true, roles: ["TEACHER"] }
+    );
+    assert.deepEqual(
+      extractNormalizedJwtRoles({ roles: { teacher: true, admin: false } }),
+      { hasClaim: true, roles: ["TEACHER"] }
+    );
+    for (const emptyClaim of [
+      { roles: [] },
+      { roles: "" },
+      { roles: "   " },
+      { roles: {} },
+      { roles: { teacher: false } },
+      { roles: { _id: "" } },
+      { roles: { _id: 123 } },
+      { role: "" },
+    ]) {
+      assert.deepEqual(extractNormalizedJwtRoles(emptyClaim), { hasClaim: true, roles: [] });
+    }
+
+    // H3: `validateJwtRoleClaimsForRole` matrix (opaque, object-form, mixed, empty, short hex, symmetric cross-role)
+    const teacherEmailH = "teacher.pack1@mindx.edu.vn";
+    const adminEmailH = "admin.pack1@mindx.edu.vn";
+
+    // Accepted cases
+    for (const [label, role, claims] of [
+      ["TEACHER opaque 24-hex ObjectId", "TEACHER", { roles: [LIVE_MINDX_TEACHER_ROLE_OID] }],
+      ["ADMIN opaque 24-hex ObjectId", "ADMIN", { roles: [LIVE_MINDX_TEACHER_ROLE_OID] }],
+      ["ADMIN omitted roles", "ADMIN", {}],
+      ["TEACHER opaque UUID", "TEACHER", { roles: [SAMPLE_OPAQUE_UUID] }],
+      ["ADMIN opaque UUID", "ADMIN", { roles: [SAMPLE_OPAQUE_UUID] }],
+      ["TEACHER object {_id: oid}", "TEACHER", { roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID }] }],
+      ["TEACHER object {id: oid}", "TEACHER", { roles: [{ id: LIVE_MINDX_TEACHER_ROLE_OID }] }],
+      ["ADMIN object {_id: oid}", "ADMIN", { roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID }] }],
+      [
+        "TEACHER object {_id: oid, name: TEACHER}",
+        "TEACHER",
+        { roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, name: "TEACHER" }] },
+      ],
+      [
+        "TEACHER mixed [oid, TEACHER]",
+        "TEACHER",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "TEACHER"] },
+      ],
+      [
+        "ADMIN mixed [oid, CENTER_MANAGER]",
+        "ADMIN",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "CENTER_MANAGER"] },
+      ],
+    ] as Array<[string, "TEACHER" | "ADMIN", Record<string, unknown>]>) {
+      const id = role === "ADMIN" ? adminEmailH : teacherEmailH;
+      const res = validateJwtRoleClaimsForRole(role, { email: id, ...claims }, id);
+      assert.equal(res.ok, true, `[P1-H] ${label} phải hợp lệ (got=${res.ok ? "ok" : res.reason})`);
+    }
+
+    // Rejected cases (mixed incompatible named + opaque, object-form STUDENT, empty, short hex)
+    for (const [label, role, claims] of [
+      [
+        "TEACHER mixed [oid, STUDENT]",
+        "TEACHER",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "STUDENT"] },
+      ],
+      [
+        "TEACHER mixed [oid, ADMIN]",
+        "TEACHER",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "ADMIN"] },
+      ],
+      [
+        "ADMIN mixed [oid, TEACHER]",
+        "ADMIN",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "TEACHER"] },
+      ],
+      [
+        "ADMIN mixed [oid, STUDENT]",
+        "ADMIN",
+        { roles: [LIVE_MINDX_TEACHER_ROLE_OID, "STUDENT"] },
+      ],
+      [
+        "TEACHER object {_id: oid, name: STUDENT}",
+        "TEACHER",
+        { roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, name: "STUDENT" }] },
+      ],
+      [
+        "ADMIN object {_id: oid, name: TEACHER}",
+        "ADMIN",
+        { roles: [{ _id: LIVE_MINDX_TEACHER_ROLE_OID, name: "TEACHER" }] },
+      ],
+      ["TEACHER empty roles:[]", "TEACHER", { roles: [] }],
+      ["TEACHER empty roles:''", "TEACHER", { roles: "" }],
+      ["TEACHER empty roles:{}", "TEACHER", { roles: {} }],
+      ["TEACHER empty roles:{teacher:false}", "TEACHER", { roles: { teacher: false } }],
+      ["ADMIN empty roles:[]", "ADMIN", { roles: [] }],
+      ["ADMIN empty roles:''", "ADMIN", { roles: "" }],
+      ["ADMIN empty roles:{}", "ADMIN", { roles: {} }],
+      ["ADMIN empty roles:{admin:false}", "ADMIN", { roles: { admin: false } }],
+      ["TEACHER short hex DEADBEEF", "TEACHER", { roles: ["DEADBEEF"] }],
+      ["ADMIN short hex FACADE", "ADMIN", { roles: ["FACADE"] }],
+    ] as Array<[string, "TEACHER" | "ADMIN", Record<string, unknown>]>) {
+      const id = role === "ADMIN" ? adminEmailH : teacherEmailH;
+      const res = validateJwtRoleClaimsForRole(role, { email: id, ...claims }, id);
+      assert.equal(res.ok, false, `[P1-H] ${label} phải bị từ chối`);
+      if (!res.ok) {
+        assert.ok(res.reason.includes("[Auth Role Mismatch]"), `[P1-H] ${label}: ${res.reason}`);
+      }
+    }
+
+    // Symmetric TEACHER <-> ADMIN cross-role identity collision guard
+    const teacherWithAdminIdentity = validateJwtRoleClaimsForRole(
+      "TEACHER",
+      { email: adminEmailH, roles: [LIVE_MINDX_TEACHER_ROLE_OID] },
+      adminEmailH
+    );
+    assert.equal(teacherWithAdminIdentity.ok, false, "[P1-H] TEACHER nhận email của ADMIN phải bị chặn");
+    assert.ok(!teacherWithAdminIdentity.ok && teacherWithAdminIdentity.reason.includes("[Auth Role Mismatch]"));
+
+    const teacherWithAdminBareUser = validateJwtRoleClaimsForRole(
+      "TEACHER",
+      { username: "admin.pack1", roles: ["TEACHER"] },
+      "admin.pack1"
+    );
+    assert.equal(teacherWithAdminBareUser.ok, false, "[P1-H] TEACHER nhận bare username của ADMIN phải bị chặn");
+
+    const adminWithTeacherOpaque = validateJwtRoleClaimsForRole(
+      "ADMIN",
+      { email: teacherEmailH, roles: [LIVE_MINDX_TEACHER_ROLE_OID] },
+      teacherEmailH
+    );
+    assert.equal(adminWithTeacherOpaque.ok, false, "[P1-H] ADMIN nhận email của TEACHER (kể cả opaque role) phải bị chặn");
+
+    // Same local-part across .net.vn vs .edu.vn: full opposite email blocked, bare own local-part NOT falsely blocked
+    const savedTUserH = process.env.LMS_USERNAME;
+    const savedAUserH = process.env.ADMIN_LMS_USERNAME;
+    try {
+      process.env.LMS_USERNAME = "sameuser@mindx.net.vn";
+      process.env.ADMIN_LMS_USERNAME = "sameuser@mindx.edu.vn";
+      assert.equal(
+        validateJwtRoleClaimsForRole(
+          "TEACHER",
+          { email: "sameuser@mindx.edu.vn", roles: [LIVE_MINDX_TEACHER_ROLE_OID] },
+          "sameuser@mindx.edu.vn"
+        ).ok,
+        false,
+        "[P1-H] Cùng local-part nhưng khác domain: TEACHER nhận email ADMIN phải bị chặn"
+      );
+      assert.equal(
+        validateJwtRoleClaimsForRole(
+          "TEACHER",
+          { email: "sameuser@mindx.net.vn", roles: [LIVE_MINDX_TEACHER_ROLE_OID] },
+          "sameuser@mindx.net.vn"
+        ).ok,
+        true
+      );
+      assert.equal(
+        validateJwtRoleClaimsForRole(
+          "TEACHER",
+          { username: "sameuser", roles: [LIVE_MINDX_TEACHER_ROLE_OID] },
+          "sameuser"
+        ).ok,
+        true,
+        "[P1-H] Bare local-part khớp chính vai trò không bị chặn nhầm"
+      );
+    } finally {
+      process.env.LMS_USERNAME = savedTUserH;
+      process.env.ADMIN_LMS_USERNAME = savedAUserH;
+    }
+
+    // H4: ALL 4 PATHS end-to-end with live-shape MindX TEACHER JWT (`roles: ["651bd18ee457f6ccb2397d9d"]`)
+    //     + ADMIN with opaque ObjectId!
+    process.env.MINDX_FIREBASE_API_KEY = "AIzaSyEnvKeyForP1HOpaqueTest000000008";
+    setLmsDirectAuthEnabledForTest(true);
+    let p1hBootSpy = 0;
+    setLmsBootstrapHandlerForTest(async () => {
+      p1hBootSpy++;
+      throw new Error("SHOULD_NOT_LAUNCH_PLAYWRIGHT_ON_DIRECT_OR_REFRESH_P1H");
+    });
+
+    const liveShapeTeacherJwtV1 = makeUnsignedJwt({
+      email: teacherEmailH,
+      username: "teacher.pack1",
+      id: "uid_live_shape_t1",
+      user_id: "uid_live_shape_t1",
+      roles: [LIVE_MINDX_TEACHER_ROLE_OID],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const liveShapeTeacherJwtV2 = makeUnsignedJwt({
+      email: teacherEmailH,
+      username: "teacher.pack1",
+      id: "uid_live_shape_t1",
+      user_id: "uid_live_shape_t1",
+      roles: [LIVE_MINDX_TEACHER_ROLE_OID],
+      exp: Math.floor(Date.now() / 1000) + 7200,
+    });
+    const liveShapeAdminOpaqueJwtV1 = makeUnsignedJwt({
+      email: adminEmailH,
+      username: "admin.pack1",
+      id: "uid_live_shape_a1",
+      roles: ["651bd18ee457f6ccb2397d9e"],
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const liveShapeAdminOpaqueJwtV2 = makeUnsignedJwt({
+      email: adminEmailH,
+      username: "admin.pack1",
+      id: "uid_live_shape_a1",
+      roles: ["651bd18ee457f6ccb2397d9e"],
+      exp: Math.floor(Date.now() / 1000) + 7200,
+    });
+
+    // Path 1 (Direct Auth) + Path 2 (Disk Reload) + Path 3 (Refresh) for BOTH TEACHER & ADMIN with opaque ObjectId roles!
+    for (const [role, jwt1, jwt2, email, uid] of [
+      ["TEACHER", liveShapeTeacherJwtV1, liveShapeTeacherJwtV2, teacherEmailH, "uid_live_shape_t1"],
+      ["ADMIN", liveShapeAdminOpaqueJwtV1, liveShapeAdminOpaqueJwtV2, adminEmailH, "uid_live_shape_a1"],
+    ] as const) {
+      resetLmsAuthCoordinatorForTest();
+      invalidateCachedLmsToken(role);
+      const targetPath = role === "ADMIN" ? adminTokenPath : teacherTokenPath;
+      let signInCalls = 0;
+      let verifyCalls = 0;
+      let refreshCalls = 0;
+      setLmsHttpTransportForTest(async ({ url }) => {
+        if (url.includes("accounts:signInWithPassword")) {
+          signInCalls++;
+          return makeJsonResp(200, {
+            idToken: jwt1,
+            refreshToken: `refresh_p1h_${role.toLowerCase()}_v1`,
+            expiresIn: "3600",
+            localId: uid,
+            email,
+          });
+        }
+        if (url.includes("lms-api.mindx.edu.vn")) {
+          verifyCalls++;
+          return makeJsonResp(200, {
+            data: { classes: { data: [{ id: "CLS_OID_1", name: "VT-C4K-OID" }], pagination: { total: 1 } } },
+          });
+        }
+        if (url.includes("securetoken.googleapis.com")) {
+          refreshCalls++;
+          return makeJsonResp(200, {
+            id_token: jwt2,
+            refresh_token: `refresh_p1h_${role.toLowerCase()}_v2`,
+            expires_in: "7200",
+            user_id: uid,
+          });
+        }
+        return makeJsonResp(404, {});
+      });
+
+      // Path 1: Direct Auth
+      const directTok = await lmsHttpClient.loginViaDirectAuthApi(role);
+      assert.equal(directTok.idToken, jwt1);
+      assert.equal(signInCalls, 1);
+      assert.equal(verifyCalls, 1);
+      assert.equal(fs.existsSync(targetPath), true, `[P1-H] ${role} Direct Auth phải lưu token lên đĩa`);
+
+      // Path 2: Disk Reload (`hasCachedOrRefreshableToken` + `getValidTokenRecord` 0-network cache hit)
+      assert.equal(
+        lmsHttpClient.hasCachedOrRefreshableToken(role),
+        true,
+        `[P1-H] ${role} opaque ObjectId token trên đĩa phải hợp lệ qua hasCachedOrRefreshableToken`
+      );
+      const cachedHit = await lmsHttpClient.getValidTokenRecord(role, { noPlaywrightBootstrap: true });
+      assert.equal(cachedHit.idToken, jwt1);
+      assert.equal(signInCalls, 1, `[P1-H] ${role} disk cache hit không được gọi Direct Auth thêm`);
+      assert.equal(refreshCalls, 0, `[P1-H] ${role} disk cache hit không được gọi refresh thêm`);
+
+      // Path 3: Firebase Refresh (`forceRefresh: true`)
+      const refreshedTok = await lmsHttpClient.getValidTokenRecord(role, {
+        forceRefresh: true,
+        noPlaywrightBootstrap: true,
+      });
+      assert.equal(refreshedTok.idToken, jwt2);
+      assert.equal(refreshCalls, 1, `[P1-H] ${role} forceRefresh phải gia hạn đúng 1 lần`);
+      assert.equal(JSON.parse(fs.readFileSync(targetPath, "utf8")).idToken, jwt2);
+      assert.equal(p1hBootSpy, 0);
+    }
+
+    // Path 4: Playwright Bootstrap (`bootstrapFirebaseTokenViaPlaywright`) with live-shape opaque ObjectId TEACHER JWT
+    //         AND negative control rejecting `roles: ["STUDENT"]` in Playwright Bootstrap!
+    {
+      const bmP1H = BrowserManager.getInstance() as any;
+      const origGetPageH = bmP1H.getPage.bind(bmP1H);
+      const origEnsureAuthH = authService.ensureAuthenticated.bind(authService);
+      try {
+        resetLmsAuthCoordinatorForTest();
+        setLmsBootstrapHandlerForTest(null);
+        invalidateCachedLmsToken("TEACHER");
+        (authService as any).ensureAuthenticated = async () => {};
+        bmP1H.getPage = async () => ({
+          url: () => "https://lms.mindx.edu.vn/admin/classes",
+          goto: async () => {},
+          on: () => {},
+          off: () => {},
+          waitForTimeout: async () => {},
+          evaluate: async () => [
+            {
+              idToken: liveShapeTeacherJwtV1,
+              refreshToken: "refresh_pw_oid_v1",
+              firebaseApiKey: "AIzaSyEnvKeyForP1HOpaqueTest000000008",
+              email: teacherEmailH,
+              uid: "uid_live_shape_t1",
+              expiresAtMs: Date.now() + 3600_000,
+            },
+          ],
+        });
+        const pwBootTok = await lmsHttpClient.bootstrapFirebaseTokenViaPlaywright("TEACHER");
+        assert.equal(
+          pwBootTok.idToken,
+          liveShapeTeacherJwtV1,
+          "[P1-H] Path 4 Playwright Bootstrap phải chấp nhận TEACHER JWT mang opaque ObjectId"
+        );
+        assert.equal(JSON.parse(fs.readFileSync(teacherTokenPath, "utf8")).idToken, liveShapeTeacherJwtV1);
+
+        // Negative control on Path 4: mixed [oid, STUDENT] still rejected with [Auth Role Mismatch] & 0 disk write
+        resetLmsAuthCoordinatorForTest();
+        invalidateCachedLmsToken("TEACHER");
+        const badMixedJwt = makeUnsignedJwt({
+          email: teacherEmailH,
+          user_id: "uid_live_shape_t1",
+          roles: [LIVE_MINDX_TEACHER_ROLE_OID, "STUDENT"],
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        });
+        bmP1H.getPage = async () => ({
+          url: () => "https://lms.mindx.edu.vn/admin/classes",
+          goto: async () => {},
+          on: () => {},
+          off: () => {},
+          waitForTimeout: async () => {},
+          evaluate: async () => [
+            {
+              idToken: badMixedJwt,
+              refreshToken: "refresh_pw_bad_mixed",
+              firebaseApiKey: "AIzaSyEnvKeyForP1HOpaqueTest000000008",
+              email: teacherEmailH,
+              uid: "uid_live_shape_t1",
+              expiresAtMs: Date.now() + 3600_000,
+            },
+          ],
+        });
+        await assert.rejects(
+          () => lmsHttpClient.bootstrapFirebaseTokenViaPlaywright("TEACHER"),
+          (err: any) =>
+            String(err?.message || "").includes("[Auth Role Mismatch]") &&
+            isLmsAuthFailureError(err)
+        );
+        assert.equal(fs.existsSync(teacherTokenPath), false, "[P1-H] Path 4 mixed [oid, STUDENT] không được lưu đĩa");
+      } finally {
+        bmP1H.getPage = origGetPageH;
+        (authService as any).ensureAuthenticated = origEnsureAuthH;
+      }
+    }
+
+    console.log("  ✅ [P1-H] PASS: Opaque MindX Role IDs (24-hex ObjectId / UUID), object-form extraction, mixed named+opaque guards, symmetric cross-role guard & all 4 auth paths");
+
+    console.log("\n🎉 TOÀN BỘ 8/8 NHÓM KIỂM THỬ PACK 1 ([P1-A]..[P1-H]) ĐỀU PASS 100%!");
   } finally {
     setLmsHttpTransportForTest(null);
     setLmsBootstrapHandlerForTest(null);
