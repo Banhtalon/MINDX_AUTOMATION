@@ -1,0 +1,502 @@
+{
+  "schemaVersion": 1,
+  "anonymized": true,
+  "capturedAt": "2026-12-20T13:29:44.928Z",
+  "jwtTeacher": {
+    "role": "TEACHER",
+    "claimKeys": [
+      "aud",
+      "auth_time",
+      "email",
+      "email_verified",
+      "exp",
+      "firebase",
+      "iat",
+      "id",
+      "iss",
+      "name",
+      "phone_number",
+      "roles",
+      "sub",
+      "user_id",
+      "username"
+    ],
+    "hasRolesClaim": true,
+    "rolesJsType": "array",
+    "hasOpaque24HexRoleId": true,
+    "roleValidationOk": true
+  },
+  "jwtAdmin": {
+    "role": "ADMIN",
+    "claimKeys": [
+      "aud",
+      "auth_time",
+      "email",
+      "email_verified",
+      "exp",
+      "firebase",
+      "iat",
+      "id",
+      "iss",
+      "name",
+      "phone_number",
+      "sub",
+      "user_id",
+      "username"
+    ],
+    "hasRolesClaim": false,
+    "rolesJsType": "undefined",
+    "hasOpaque24HexRoleId": false,
+    "roleValidationOk": true
+  },
+  "teaching": {
+    "cookieNames": [
+      "PHPSESSID",
+      "login_token",
+      "username"
+    ],
+    "cookieCount": 3,
+    "persistentCookieCount": 2,
+    "detectedMarkupStyles": [
+      "D+_1.2_DETAIL_LABEL_VALUE",
+      "REGULAR_CLASS_CARD",
+      "TRIPLE_DASH_PLACEHOLDER"
+    ],
+    "rawRegularCardCount": 47,
+    "parsedCardCount": 47,
+    "unnormalizedTripleDashCount": 0
+  },
+  "courseProcesses": {
+    "[New] CSA": {
+      "courseProcessKey": "[New] CSA",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 5,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 9,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    },
+    "[New] CSI": {
+      "courseProcessKey": "[New] CSI",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 5,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 9,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    },
+    "[New] GameMaker": {
+      "courseProcessKey": "[New] GameMaker",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 5,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 9,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    },
+    "[New] JSA": {
+      "courseProcessKey": "[New] JSA",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 5,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 9,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    },
+    "[New] PTI": {
+      "courseProcessKey": "[New] PTI",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 5,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 9,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    },
+    "[New] ROB (Version 2024)": {
+      "courseProcessKey": "[New] ROB (Version 2024)",
+      "defaultCommentAreaTypes": [
+        "CONTENT"
+      ],
+      "rankLabels": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "rankThresholdCount": 4,
+      "checkpointSessions": [
+        {
+          "session": 4,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        },
+        {
+          "session": 8,
+          "hasCheckpointCommentArea": true,
+          "checkpointQuestionCount": 10,
+          "checkpointQuestionGrades": [
+            0.5
+          ],
+          "checkpointGradeFrom": 0,
+          "checkpointGradeTo": 5,
+          "competencyRateCount": 9,
+          "requiredOtherRateAreas": [
+            {
+              "name": "KHẢO SÁT ĐÁNH GIÁ CHẤT LƯỢNG DỊCH VỤ - DÀNH CHO PHỤ HUYNH",
+              "rateCount": 1,
+              "rateValues": [
+                0
+              ],
+              "handledSingleOption": true
+            }
+          ],
+          "unhandledRequiredTreeAreaCount": 0,
+          "unhandledRequiredTreeAreaHints": []
+        }
+      ],
+      "finalDemoQuestionCount": 5,
+      "finalDemoTotalMaxScore": 5,
+      "finalEvaluationRateCount": 9
+    }
+  },
+  "submissionMatrix": {
+    "classesProbed": 3,
+    "observedStatuses": [
+      "IN_PROGRESS",
+      "MARKED",
+      "REDO",
+      "RE_SUBMITTED",
+      "SUBMITTED"
+    ],
+    "unknownStatuses": [],
+    "observedSubmissionTypes": [
+      "QUIZ",
+      "UPLOAD_FILE"
+    ],
+    "unknownSubmissionTypes": [],
+    "observedLessonTypes": [
+      "CHECKPOINT",
+      "REVIEW_AND_PRACTICE"
+    ],
+    "inProgressTotal": 328,
+    "inProgressMissingSubmittedCount": 0,
+    "studentsInspected": 19,
+    "studentsWithHex24Id": 19,
+    "studentsWithHex24Uid": 19,
+    "studentsWithDistinctIdAndUid": 19,
+    "checkpointClassesVerified": 3,
+    "checkpointSelectorBrokenCount": 0
+  },
+  "session14": {
+    "slotCount": 14,
+    "demoRecordsObserved": 7,
+    "demoTruncatedIntegerObserved": true,
+    "demoMissingQuestionsCount": 0,
+    "studentWorksFetchOk": true,
+    "studentWorksObserved": 21,
+    "studentWorksHasExpectedFields": true,
+    "studentLettersFetchStatus": "COMPLETE",
+    "studentLettersMacroKeys": [
+      "@courseName",
+      "@futureDirection",
+      "@learnedFromMindx",
+      "@studentFullName",
+      "@studentName",
+      "@suggestionsFromMindx"
+    ],
+    "missingRequiredLetterMacros": []
+  }
+}

@@ -554,6 +554,20 @@ async function run() {
       const leaks = scanFixtureTextForLeaks(fileName, rawText, localForbidden);
       assert.deepEqual(leaks, [], `PII/secret leak detected in ${fileName}: ${JSON.stringify(leaks)}`);
     }
+    const weeklyBaselinePath = path.join(FIXTURE_DIR, "lms-weekly-baseline.json");
+    if (fs.existsSync(weeklyBaselinePath)) {
+      const baselineRaw = fs.readFileSync(weeklyBaselinePath, "utf8");
+      const baselineLeaks = scanFixtureTextForLeaks(
+        "lms-weekly-baseline.json",
+        baselineRaw,
+        localForbidden
+      );
+      assert.deepEqual(
+        baselineLeaks,
+        [],
+        `PII/secret leak detected in lms-weekly-baseline.json: ${JSON.stringify(baselineLeaks)}`
+      );
+    }
 
     // Adversarial self-test: verify the scanner catches every leak class (including all 6 Opus P2-5 bypass vectors!)
     const advPayloads: Array<[string, string, string[]?]> = [
