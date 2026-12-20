@@ -14,6 +14,7 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -86,7 +87,15 @@ async function run() {
   const { evaluateZaloHomeworkCellStatus } = await import(
     "../src/lib/report-card/homework-completion-helpers"
   );
-  const { closeDb } = await import("../src/lib/db/sqlite");
+  const {
+    closeDb,
+    computeHomeworkContentHash,
+    computeLmsAttachmentsFingerprint,
+    studentRepo,
+  } = await import("../src/lib/db/sqlite");
+  const { verifyLiveSubmissionVersionBeforeWrite } = await import(
+    "../src/lib/lms/lms-homework-grade-writer"
+  );
   const {
     parseSpckSessionDriveUploadMeta,
     matchesBotSpckBundleZipForStudentAndSession,
@@ -421,6 +430,82 @@ async function run() {
     });
     assert.equal(ambiguousEval.status, "NEEDS_REVIEW");
     assert.equal(ambiguousEval.reason, "PRACTICE_TASK_IN_PROGRESS_UNVERIFIED");
+
+    // Live v3.9.55 contract: FindStudentSubmissionByClass.students[].id is a 24-hex CRM/LMS ObjectId
+    // distinct from both studentUid AND local synthetic STU_* studentId (linked via students.lmsStudentId).
+    const firstRealStudent = p.submissionMatrix.students[0];
+    assert.match(firstRealStudent.id, /^[0-9a-f]{24}$/i, "Live LMS students[].id must be 24-hex ObjectId");
+    assert.match(firstRealStudent.studentUid, /^[0-9a-f]{24}$/i, "Live LMS students[].studentUid must be 24-hex ObjectId");
+    assert.notEqual(firstRealStudent.id, firstRealStudent.studentUid, "Live LMS students[].id and studentUid are distinct");
+    const realPracticeSub = (p.submissionMatrix.submissions as any[]).find(
+      (s) => s.studentUid === firstRealStudent.studentUid && s.type === "UPLOAD_FILE" && s.submittedCount > 0
+    );
+    assert.ok(realPracticeSub, "Expected real UPLOAD_FILE submission for first student in btvn-submissions fixture");
+
+    const localBoundStuId = `STU_${p.classCode}_${firstRealStudent.displayName}`;
+    studentRepo.upsert({
+      studentId: localBoundStuId,
+      classId: p.classCode,
+      fullName: firstRealStudent.displayName,
+      isActive: 1,
+      lmsStudentId: firstRealStudent.id,
+    });
+    const matrixForWriteServer = {
+      ...p.submissionMatrix,
+      submissions: (p.submissionMatrix.submissions as any[]).map((s) =>
+        s.id === realPracticeSub.id ? { ...s, status: "SUBMITTED", score: 0, note: "" } : s
+      ),
+    };
+    const mockSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: { findStudentSubmissionByClass: matrixForWriteServer } }));
+    });
+    await new Promise<void>((resolve) => mockSrv.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const mockPort = (mockSrv.address() as { port: number }).port;
+      const mockGqlEndpoint = `http://127.0.0.1:${mockPort}/graphql`;
+      const baseRec: any = {
+        submissionId: realPracticeSub.id,
+        classId: p.classCode,
+        sessionId: `${p.classCode}_SESS_02`,
+        studentId: localBoundStuId,
+        fileHash: "fh_rf06",
+        parseStatus: "PARSED",
+        criteriaGradesJson: JSON.stringify([{ criterionId: "C1", earnedPoints: 90, maxPoints: 100, comment: "OK" }]),
+        calculatedScore: 90,
+        teacherOverrideScore: 90,
+        feedbackHtml: "<p>Tốt!</p>",
+        decision: "GRADE",
+        status: "APPROVED",
+        verifiedAt: null,
+        errorMessage: null,
+        lmsSubmittedCount: realPracticeSub.submittedCount,
+        lmsSubmittedAt: realPracticeSub.submittedAt,
+        lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint(realPracticeSub.content?.attachments),
+        lmsSubmissionStatus: "SUBMITTED",
+      };
+      const approvedHash = computeHomeworkContentHash(baseRec);
+      const boundVerify = await verifyLiveSubmissionVersionBeforeWrite({
+        classId: p.classCode,
+        classCode: p.classCode,
+        sessionId: `${p.classCode}_SESS_02`,
+        expectedLessonId: realPracticeSub.lessonId,
+        lmsClassIdOverride: p.classId,
+        graphqlEndpoint: mockGqlEndpoint,
+        authTokenOverride: "MOCK_RF06_TOKEN",
+        approvedRecord: { ...baseRec, contentHash: approvedHash },
+        approvedHash,
+        fullName: firstRealStudent.displayName,
+        expectedStudentUid: firstRealStudent.studentUid,
+      });
+      assert.equal(
+        boundVerify.ok,
+        true,
+        `Bound STU_* student with live 24-hex lmsStudentId must pass Identity Guard, got: ${boundVerify.reason}`
+      );
+    } finally {
+      await new Promise<void>((resolve) => mockSrv.close(() => resolve()));
+    }
   });
 
   // 7. Drive SPCK Receipts (live listing + v2/v1 parsing + fail-closed malformed checks)

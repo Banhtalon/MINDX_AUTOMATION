@@ -1488,7 +1488,11 @@ export class HomeworkGradeWorker {
               decision === "REDO" ? "RequestRedoSubmission" : "MarkStudentSubmission";
             const expectedRootField =
               decision === "REDO" ? "requestRedoSubmission" : "markStudentSubmission";
-            const expectedStudentUid = matrixStudentUidById.get(stuId) || "";
+            const expectedStudentUid = String(
+              liveVersionCheckTab3.expectedStudentUid ||
+                matrixStudentUidById.get(stuId) ||
+                ""
+            ).trim();
 
             const lmsRequestPredicate = (postData?: string | null): boolean => {
               if (!postData) return false;
@@ -1568,7 +1572,7 @@ export class HomeworkGradeWorker {
             }
             if (returnedSub.studentUid) {
               const retUid = String(returnedSub.studentUid).trim();
-              if (retUid !== stuId && (!expectedStudentUid || retUid !== expectedStudentUid)) {
+              if (expectedStudentUid ? retUid !== expectedStudentUid : retUid !== stuId) {
                 throw new Error(
                   `GraphQL ${expectedOpName} trả về studentUid '${retUid}' không khớp học viên '${fullName}'.`
                 );

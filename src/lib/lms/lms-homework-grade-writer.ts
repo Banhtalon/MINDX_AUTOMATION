@@ -252,57 +252,173 @@ function isDefinitePreExecHomeworkMutationRejection(err: unknown): boolean {
   return false;
 }
 
+const HEX_24_OBJECT_ID_RE = /^[0-9a-f]{24}$/i;
+
+function normalizeLmsRosterStudentId(rawId: unknown): string {
+  const trimmed = String(rawId ?? "").trim();
+  return HEX_24_OBJECT_ID_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+function resolveBoundLmsStudentIdForHomework(params: {
+  stuId: string;
+  classId: string;
+  fullName: string;
+  studentRecord?: { studentId?: string; lmsStudentId?: string | null } | null;
+}): { ok: true; boundLmsStudentId: string } | { ok: false; reason: string } {
+  const cleanStuId = String(params.stuId || "").trim();
+  const cleanClassId = String(params.classId || "").trim().toUpperCase();
+  const storedLmsId = String(params.studentRecord?.lmsStudentId || "").trim();
+
+  if (storedLmsId && !HEX_24_OBJECT_ID_RE.test(storedLmsId)) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Mã học viên LMS cố định '${storedLmsId}' của '${params.fullName}' (${cleanStuId}) không đúng định dạng ObjectId 24-hex hợp lệ. Đã chặn ghi điểm.`,
+    };
+  }
+  if (
+    HEX_24_OBJECT_ID_RE.test(cleanStuId) &&
+    storedLmsId &&
+    storedLmsId.toLowerCase() !== cleanStuId.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Xung đột mã cục bộ 24-hex '${cleanStuId}' với mã LMS cố định '${storedLmsId}' của '${params.fullName}'. Đã chặn ghi điểm.`,
+    };
+  }
+
+  const boundLmsStudentId = storedLmsId
+    ? storedLmsId.toLowerCase()
+    : HEX_24_OBJECT_ID_RE.test(cleanStuId)
+      ? cleanStuId.toLowerCase()
+      : "";
+
+  if (
+    boundLmsStudentId &&
+    cleanClassId &&
+    typeof studentRepo?.findByClass === "function"
+  ) {
+    const classStudents = studentRepo.findByClass(cleanClassId, false) || [];
+    const duplicateLocalOwners: string[] = [];
+    for (const s of classStudents) {
+      const otherStuId = String(s?.studentId || "").trim();
+      if (!otherStuId || otherStuId === cleanStuId) continue;
+      const otherStored = String(s?.lmsStudentId || "").trim();
+      const otherBound = otherStored
+        ? normalizeLmsRosterStudentId(otherStored)
+        : HEX_24_OBJECT_ID_RE.test(otherStuId)
+          ? otherStuId.toLowerCase()
+          : "";
+      if (otherBound && otherBound === boundLmsStudentId) {
+        duplicateLocalOwners.push(otherStuId);
+      }
+    }
+    if (duplicateLocalOwners.length > 0) {
+      return {
+        ok: false,
+        reason: `[Identity Guard] Mã học viên LMS cố định '${boundLmsStudentId}' của '${params.fullName}' (${cleanStuId}) đang bị gắn trùng cho hồ sơ cục bộ khác trong lớp ${cleanClassId} (${duplicateLocalOwners.join(
+          ", "
+        )}). Đã chặn ghi điểm.`,
+      };
+    }
+  }
+
+  return { ok: true, boundLmsStudentId };
+}
+
 function resolveVerifiedExpectedStudentUid(params: {
   stuId: string;
+  boundLmsStudentId?: string | null;
   fullName: string;
   cachedUid?: string | null;
   liveSnap: LiveSubmissionsSnapshot;
   preFlightSnap?: LiveSubmissionsSnapshot | null;
 }): { ok: true; expectedStudentUid: string } | { ok: false; reason: string } {
   const stuId = String(params.stuId || "").trim();
+  const boundLmsId = normalizeLmsRosterStudentId(params.boundLmsStudentId || "");
   const cachedUid = String(params.cachedUid || "").trim();
+  // Live LMS FindStudentSubmissionByClass.students[].id is the 24-hex CRM/LMS ObjectId,
+  // while local SQLite students.studentId may be a synthetic STU_<CLASS>_<SLUG> key bound via lmsStudentId.
+  const rosterId = boundLmsId || normalizeLmsRosterStudentId(stuId);
+  const rosterIdLabel =
+    boundLmsId && boundLmsId !== stuId ? `${stuId}, lmsStudentId=${boundLmsId}` : stuId;
 
-  // Forward uniqueness check: ensure stuId does NOT map to multiple distinct studentUids on live or pre-flight roster
-  const liveUidsForStudent = params.liveSnap.studentUidsByStudentId.get(stuId);
+  const hasHexLiveRoster = params.liveSnap.students.some((st) =>
+    HEX_24_OBJECT_ID_RE.test(String(st?.id ?? "").trim())
+  );
+  const hasHexPreFlightRoster = Boolean(
+    params.preFlightSnap?.students.some((st) =>
+      HEX_24_OBJECT_ID_RE.test(String(st?.id ?? "").trim())
+    )
+  );
+
+  // Forward uniqueness check: ensure rosterId does NOT map to multiple distinct studentUids on live or pre-flight roster
+  const liveUidsForStudent = params.liveSnap.studentUidsByStudentId.get(rosterId);
   if (liveUidsForStudent && liveUidsForStudent.size > 1) {
     return {
       ok: false,
-      reason: `[Identity Guard] Xung đột danh sách học viên trên LMS trực tiếp (Duplicate Roster): học viên '${params.fullName}' (${stuId}) ánh xạ tới nhiều studentUid khác nhau (${Array.from(
+      reason: `[Identity Guard] Xung đột danh sách học viên trên LMS trực tiếp (Duplicate Roster): học viên '${params.fullName}' (${rosterIdLabel}) ánh xạ tới nhiều studentUid khác nhau (${Array.from(
         liveUidsForStudent
       ).join(", ")}). Đã chặn ghi điểm.`,
     };
   }
-  const preFlightUidsForStudent = params.preFlightSnap?.studentUidsByStudentId.get(stuId);
+  const preFlightUidsForStudent = params.preFlightSnap?.studentUidsByStudentId.get(rosterId);
   if (preFlightUidsForStudent && preFlightUidsForStudent.size > 1) {
     return {
       ok: false,
-      reason: `[Identity Guard] Xung đột danh sách học viên tiền kiểm (Duplicate Roster): học viên '${params.fullName}' (${stuId}) ánh xạ tới nhiều studentUid khác nhau (${Array.from(
+      reason: `[Identity Guard] Xung đột danh sách học viên tiền kiểm (Duplicate Roster): học viên '${params.fullName}' (${rosterIdLabel}) ánh xạ tới nhiều studentUid khác nhau (${Array.from(
         preFlightUidsForStudent
       ).join(", ")}). Đã chặn ghi điểm.`,
     };
   }
 
-  const liveRosterUid = String(params.liveSnap.studentUidByStudentId.get(stuId) || "").trim();
+  const liveRosterUid = String(params.liveSnap.studentUidByStudentId.get(rosterId) || "").trim();
   const preFlightRosterUid = String(
-    params.preFlightSnap?.studentUidByStudentId.get(stuId) || ""
+    params.preFlightSnap?.studentUidByStudentId.get(rosterId) || ""
   ).trim();
+
+  // [J01 P1 v3.9.37 + v3.9.55] Unbound synthetic STU_* row absent from a live 24-hex LMS roster
+  // MUST NEVER fall back to cachedUid (blocks bypass even when student was dropped from liveSnap.students).
+  if (
+    !boundLmsId &&
+    /^STU_/i.test(stuId) &&
+    ((hasHexLiveRoster && !liveRosterUid) || (hasHexPreFlightRoster && !preFlightRosterUid))
+  ) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Hồ sơ cục bộ '${stuId}' ('${params.fullName}') chưa được gắn mã LMS cố định (lmsStudentId) trên lớp có danh sách LMS 24-hex. Đã chặn ghi điểm — vui lòng bấm 'Đồng bộ lớp' để cập nhật mã học viên LMS rồi thử lại.`,
+    };
+  }
+
+  // Fail closed when a bound 24-hex LMS student is missing from a live 24-hex class roster
+  if (boundLmsId && hasHexLiveRoster && !liveRosterUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Mã học viên LMS cố định '${boundLmsId}' ('${params.fullName}', mã cục bộ '${stuId}') không còn xuất hiện trong danh sách lớp trực tiếp trên LMS. Đã chặn ghi điểm — vui lòng đồng bộ lại danh sách lớp.`,
+    };
+  }
+  if (boundLmsId && hasHexPreFlightRoster && !preFlightRosterUid) {
+    return {
+      ok: false,
+      reason: `[Identity Guard] Mã học viên LMS cố định '${boundLmsId}' ('${params.fullName}', mã cục bộ '${stuId}') không xuất hiện trong danh sách lớp tiền kiểm trên LMS. Đã chặn ghi điểm — vui lòng đồng bộ lại danh sách lớp.`,
+    };
+  }
 
   if (cachedUid && liveRosterUid && cachedUid !== liveRosterUid) {
     return {
       ok: false,
-      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${stuId}) -> studentUid='${cachedUid}', nhưng danh sách LMS trực tiếp trả về studentUid='${liveRosterUid}'. Đã chặn ghi điểm để đối soát lại danh sách lớp.`,
+      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${rosterIdLabel}) -> studentUid='${cachedUid}', nhưng danh sách LMS trực tiếp trả về studentUid='${liveRosterUid}'. Đã chặn ghi điểm để đối soát lại danh sách lớp.`,
     };
   }
   if (preFlightRosterUid && liveRosterUid && preFlightRosterUid !== liveRosterUid) {
     return {
       ok: false,
-      reason: `[Identity Guard] Danh sách học viên thay đổi giữa chừng cho '${params.fullName}' (${stuId}): studentUid đổi từ '${preFlightRosterUid}' sang '${liveRosterUid}'. Đã chặn ghi điểm.`,
+      reason: `[Identity Guard] Danh sách học viên thay đổi giữa chừng cho '${params.fullName}' (${rosterIdLabel}): studentUid đổi từ '${preFlightRosterUid}' sang '${liveRosterUid}'. Đã chặn ghi điểm.`,
     };
   }
   if (cachedUid && preFlightRosterUid && cachedUid !== preFlightRosterUid) {
     return {
       ok: false,
-      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${stuId}) -> studentUid='${cachedUid}', nhưng danh sách LMS trả về studentUid='${preFlightRosterUid}'. Đã chặn ghi điểm.`,
+      reason: `[Identity Guard] Xung đột danh sách học viên (Roster Drift): bảng điểm cache ánh xạ '${params.fullName}' (${rosterIdLabel}) -> studentUid='${cachedUid}', nhưng danh sách LMS trả về studentUid='${preFlightRosterUid}'. Đã chặn ghi điểm.`,
     };
   }
 
@@ -310,34 +426,66 @@ function resolveVerifiedExpectedStudentUid(params: {
   if (!expectedStudentUid) {
     return {
       ok: false,
-      reason: `[Identity Guard] Không xác định được studentUid hợp lệ cho học viên '${params.fullName}' (${stuId}) từ danh sách lớp LMS hoặc bảng điểm cache. Đã chặn ghi điểm an toàn.`,
+      reason: `[Identity Guard] Không xác định được studentUid hợp lệ cho học viên '${params.fullName}' (${rosterIdLabel}) từ danh sách lớp LMS hoặc bảng điểm cache. Đã chặn ghi điểm an toàn.`,
     };
   }
 
+  // Defense-in-depth: if local stuId differs from boundLmsId and also appears in roster with a conflicting UID, fail closed
+  if (boundLmsId && stuId && stuId !== boundLmsId) {
+    const liveLocalUids = params.liveSnap.studentUidsByStudentId.get(stuId);
+    if (liveLocalUids && Array.from(liveLocalUids).some((uid) => uid !== expectedStudentUid)) {
+      return {
+        ok: false,
+        reason: `[Identity Guard] Xung đột danh sách học viên trên LMS trực tiếp: mã cục bộ '${stuId}' ánh xạ tới studentUid (${Array.from(
+          liveLocalUids
+        ).join(", ")}) khác với studentUid='${expectedStudentUid}' của mã LMS '${boundLmsId}'. Đã chặn ghi điểm.`,
+      };
+    }
+    const preLocalUids = params.preFlightSnap?.studentUidsByStudentId.get(stuId);
+    if (preLocalUids && Array.from(preLocalUids).some((uid) => uid !== expectedStudentUid)) {
+      return {
+        ok: false,
+        reason: `[Identity Guard] Xung đột danh sách học viên tiền kiểm: mã cục bộ '${stuId}' ánh xạ tới studentUid (${Array.from(
+          preLocalUids
+        ).join(", ")}) khác với studentUid='${expectedStudentUid}' của mã LMS '${boundLmsId}'. Đã chặn ghi điểm.`,
+      };
+    }
+  }
+
   // Reverse uniqueness check on BOTH liveSnap and preFlightSnap:
-  // ensure no OTHER studentId claims expectedStudentUid (1-to-1 bijection)
+  // ensure no OTHER LMS student ID claims expectedStudentUid (1-to-1 bijection)
+  const formatForeignOwnerError = (stageLabel: string, foreignOwners: string[]): string => {
+    if (
+      !boundLmsId &&
+      /^STU_/i.test(stuId) &&
+      foreignOwners.length === 1 &&
+      HEX_24_OBJECT_ID_RE.test(foreignOwners[0])
+    ) {
+      return `[Identity Guard] Hồ sơ cục bộ '${stuId}' ('${params.fullName}') chưa được gắn mã LMS cố định (lmsStudentId), nên chưa thể đối chiếu an toàn với mã LMS '${foreignOwners[0]}' (studentUid='${expectedStudentUid}'). Đã chặn ghi điểm — vui lòng bấm 'Đồng bộ lớp' để cập nhật mã học viên LMS rồi thử lại.`;
+    }
+    return `[Identity Guard] Xung đột ánh xạ học viên trên danh sách LMS ${stageLabel}: studentUid='${expectedStudentUid}' được gán cho học viên khác (${foreignOwners.join(
+      ", "
+    )}), không khớp duy nhất với '${rosterIdLabel}' ('${params.fullName}'). Đã chặn ghi điểm.`;
+  };
+
   const liveOwnersOfUid = params.liveSnap.studentIdsByStudentUid.get(expectedStudentUid);
   if (liveOwnersOfUid) {
-    const foreignLiveOwners = Array.from(liveOwnersOfUid).filter((id) => id !== stuId);
+    const foreignLiveOwners = Array.from(liveOwnersOfUid).filter((id) => id !== rosterId);
     if (foreignLiveOwners.length > 0) {
       return {
         ok: false,
-        reason: `[Identity Guard] Xung đột ánh xạ học viên trên danh sách LMS trực tiếp: studentUid='${expectedStudentUid}' được gán cho học viên khác (${foreignLiveOwners.join(
-          ", "
-        )}), không khớp duy nhất với '${stuId}' ('${params.fullName}'). Đã chặn ghi điểm.`,
+        reason: formatForeignOwnerError("trực tiếp", foreignLiveOwners),
       };
     }
   }
   const preFlightOwnersOfUid =
     params.preFlightSnap?.studentIdsByStudentUid.get(expectedStudentUid);
   if (preFlightOwnersOfUid) {
-    const foreignPreOwners = Array.from(preFlightOwnersOfUid).filter((id) => id !== stuId);
+    const foreignPreOwners = Array.from(preFlightOwnersOfUid).filter((id) => id !== rosterId);
     if (foreignPreOwners.length > 0) {
       return {
         ok: false,
-        reason: `[Identity Guard] Xung đột ánh xạ học viên trên danh sách LMS tiền kiểm: studentUid='${expectedStudentUid}' được gán cho học viên khác (${foreignPreOwners.join(
-          ", "
-        )}), không khớp duy nhất với '${stuId}' ('${params.fullName}'). Đã chặn ghi điểm.`,
+        reason: formatForeignOwnerError("tiền kiểm", foreignPreOwners),
       };
     }
   }
@@ -508,7 +656,7 @@ async function fetchLiveSubmissionsForGrading(params: {
   const studentUidsByStudentId = new Map<string, Set<string>>();
   const studentIdsByStudentUid = new Map<string, Set<string>>();
   for (const st of students) {
-    const sid = String(st?.id ?? "").trim();
+    const sid = normalizeLmsRosterStudentId(st?.id);
     const uid = String(st?.studentUid ?? "").trim();
     if (sid && uid) {
       let uids = studentUidsByStudentId.get(sid);
@@ -567,6 +715,7 @@ export interface VerifyLiveSubmissionVersionResult {
   reason?: string;
   invalidated?: boolean;
   liveSub?: any;
+  expectedStudentUid?: string;
 }
 
 /**
@@ -657,8 +806,22 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
     };
   }
   const liveSub = liveMatches[0];
+  const boundLmsRes = resolveBoundLmsStudentIdForHomework({
+    stuId,
+    classId,
+    fullName: params.fullName,
+    studentRecord: liveStudent,
+  });
+  if (!boundLmsRes.ok) {
+    return {
+      ok: false,
+      invalidated: false,
+      reason: boundLmsRes.reason,
+    };
+  }
   const uidResolution = resolveVerifiedExpectedStudentUid({
     stuId,
+    boundLmsStudentId: boundLmsRes.boundLmsStudentId,
     fullName: params.fullName,
     cachedUid: params.expectedStudentUid,
     liveSnap,
@@ -709,7 +872,7 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
       reason: `[Identity Guard] Bài nộp '${subId}' của '${params.fullName}' trên MindX LMS thiếu trường studentUid — đã chặn lưu điểm.`,
     };
   }
-  if (liveUid !== expectedStudentUid && liveUid !== stuId) {
+  if (liveUid !== expectedStudentUid) {
     return {
       ok: false,
       invalidated: false,
@@ -773,7 +936,7 @@ export async function verifyLiveSubmissionVersionBeforeWrite(
     return { ok: false, invalidated: true, reason: staleVersionMsg };
   }
 
-  return { ok: true, liveSub };
+  return { ok: true, liveSub, expectedStudentUid };
 }
 
 /**
@@ -1361,10 +1524,27 @@ export async function uploadHomeworkGradesViaApi(
       const liveSub = liveMatches[0];
       const preFlightMatches = livePreFlight.submissionsById.get(subId) || [];
       const preFlightSub = preFlightMatches.length === 1 ? preFlightMatches[0] : null;
+      const liveDbStudent =
+        typeof studentRepo?.findOne === "function"
+          ? studentRepo.findOne(stuId, classId)
+          : dbStudent;
+      const boundLmsRes = resolveBoundLmsStudentIdForHomework({
+        stuId,
+        classId,
+        fullName,
+        studentRecord: liveDbStudent,
+      });
+      if (!boundLmsRes.ok) {
+        throw new Error(boundLmsRes.reason);
+      }
+      const boundLmsStudentId = boundLmsRes.boundLmsStudentId;
       const uidResolution = resolveVerifiedExpectedStudentUid({
         stuId,
+        boundLmsStudentId,
         fullName,
-        cachedUid: matrixStudentUidById.get(stuId),
+        cachedUid:
+          matrixStudentUidById.get(stuId) ||
+          (boundLmsStudentId ? matrixStudentUidById.get(boundLmsStudentId) : undefined),
         liveSnap: liveItemSnap,
         preFlightSnap: livePreFlight,
       });
@@ -1398,7 +1578,7 @@ export async function uploadHomeworkGradesViaApi(
           `[Identity Guard] Bài nộp '${subId}' của '${fullName}' trên MindX LMS thiếu trường studentUid — đã chặn lưu điểm.`
         );
       }
-      if (liveUid !== expectedStudentUid && liveUid !== stuId) {
+      if (liveUid !== expectedStudentUid) {
         throw new Error(
           `[Identity Guard] Bài nộp '${subId}' trên LMS thuộc studentUid='${liveUid}', không khớp học viên '${fullName}' (${expectedStudentUid}).`
         );
@@ -1892,6 +2072,26 @@ export async function uploadHomeworkGradesViaApi(
           `${liveStuPreMutation.reason} Đã chặn gửi điểm lên LMS ngay trước khi phát lệnh (0 mutation).`
         );
       }
+      const preMutStudent =
+        typeof studentRepo?.findOne === "function"
+          ? studentRepo.findOne(stuId, classId)
+          : liveDbStudent;
+      const preMutBoundRes = resolveBoundLmsStudentIdForHomework({
+        stuId,
+        classId,
+        fullName,
+        studentRecord: preMutStudent,
+      });
+      if (!preMutBoundRes.ok) {
+        throw new Error(
+          `${preMutBoundRes.reason} Đã chặn gửi điểm lên LMS ngay trước khi phát lệnh (0 mutation).`
+        );
+      }
+      if (preMutBoundRes.boundLmsStudentId !== boundLmsStudentId) {
+        throw new Error(
+          `[Identity Guard] Mã học viên LMS cố định của '${fullName}' (${stuId}) thay đổi ngay trước khi gửi lệnh ('${boundLmsStudentId}' -> '${preMutBoundRes.boundLmsStudentId}'). Đã chặn gửi điểm (0 mutation).`
+        );
+      }
 
       const preSaveRecord = homeworkSubmissionRepo.findBySubmissionId(subId);
       if (
@@ -2001,7 +2201,7 @@ export async function uploadHomeworkGradesViaApi(
           `GraphQL ${expectedOpName} thiếu trường studentUid trên phản hồi xác nhận cho '${fullName}'.`
         );
       }
-      if (retUid !== expectedStudentUid && retUid !== stuId) {
+      if (retUid !== expectedStudentUid) {
         throw new Error(
           `GraphQL ${expectedOpName} trả về studentUid '${retUid}' không khớp học viên '${fullName}' (${expectedStudentUid}).`
         );
@@ -2182,15 +2382,79 @@ export async function uploadHomeworkGradesViaApi(
         );
       }
       const persistedSub = rbMatches[0];
-      const rbUidResolution = resolveVerifiedExpectedStudentUid({
+      const rbStudent =
+        typeof studentRepo?.findOne === "function"
+          ? studentRepo.findOne(stuId, classId)
+          : dbStudent;
+      const rbBoundRes = resolveBoundLmsStudentIdForHomework({
         stuId,
+        classId,
         fullName,
-        cachedUid: expectedStudentUid,
-        liveSnap: readbackSnap,
-        preFlightSnap: liveItemSnap,
+        studentRecord: rbStudent,
       });
-      if (!rbUidResolution.ok) {
-        throw new Error(`[Read-after-Write] ${rbUidResolution.reason}`);
+      const rbUidResolution =
+        rbBoundRes.ok && rbBoundRes.boundLmsStudentId === boundLmsStudentId
+          ? resolveVerifiedExpectedStudentUid({
+              stuId,
+              boundLmsStudentId: rbBoundRes.boundLmsStudentId,
+              fullName,
+              cachedUid: expectedStudentUid,
+              liveSnap: readbackSnap,
+              preFlightSnap: liveItemSnap,
+            })
+          : null;
+      if (
+        !rbBoundRes.ok ||
+        rbBoundRes.boundLmsStudentId !== boundLmsStudentId ||
+        !rbUidResolution ||
+        !rbUidResolution.ok
+      ) {
+        const identityDriftDetail = !rbBoundRes.ok
+          ? rbBoundRes.reason
+          : rbBoundRes.boundLmsStudentId !== boundLmsStudentId
+            ? `[Identity Guard] Mã học viên LMS cố định của '${fullName}' (${stuId}) bị thay đổi trong lúc lưu ('${boundLmsStudentId}' -> '${rbBoundRes.boundLmsStudentId}').`
+            : rbUidResolution && !rbUidResolution.ok
+              ? rbUidResolution.reason
+              : `[Identity Guard] Không thể xác minh danh tính học viên '${fullName}' (${stuId}) khi đọc lại.`;
+        const postWriteIdDriftMsg = `[Reconciliation Required] Lệnh chấm bài (${
+          decision === "REDO" ? "Làm lại" : `${intScore}/100`
+        }) đã được gửi lên LMS trước khi phát hiện ${identityDriftDetail} trong lúc đối chiếu Read-after-Write. Đã KHÔNG đánh dấu VERIFIED và khóa tự động gửi lại — giáo viên vui lòng đối soát thủ công trên LMS.`;
+        const curForIdDrift = homeworkSubmissionRepo.findBySubmissionId(subId);
+        if (
+          curForIdDrift &&
+          (curForIdDrift.status === "APPROVED" || curForIdDrift.status === "FAILED") &&
+          curForIdDrift.contentHash === approvedHash
+        ) {
+          homeworkSubmissionRepo.upsert({
+            ...curForIdDrift,
+            status: "FAILED",
+            contentHash: "",
+            verifiedAt: null,
+            errorMessage: postWriteIdDriftMsg,
+          });
+        }
+        failedCount++;
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          studentId: stuId,
+          submissionId: subId,
+          level: "WARN",
+          message: `[LMS API Write] ${postWriteIdDriftMsg}`,
+        });
+        results.push({
+          submissionId: subId,
+          studentId: stuId,
+          fullName,
+          decision,
+          effectiveScore: intScore,
+          success: false,
+          verified: false,
+          error: postWriteIdDriftMsg,
+        });
+        continue;
       }
       const effectiveExpectedStudentUid = rbUidResolution.expectedStudentUid;
 
@@ -2208,7 +2472,7 @@ export async function uploadHomeworkGradesViaApi(
           `[Read-after-Write] Bài nộp '${subId}' của '${fullName}' thiếu trường studentUid trên phản hồi đọc lại.`
         );
       }
-      if (persistedUid !== effectiveExpectedStudentUid && persistedUid !== stuId) {
+      if (persistedUid !== effectiveExpectedStudentUid) {
         throw new Error(
           `[Read-after-Write] studentUid '${persistedUid}' không khớp '${effectiveExpectedStudentUid}' của '${fullName}'.`
         );
