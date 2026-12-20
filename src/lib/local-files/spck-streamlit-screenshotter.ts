@@ -20,7 +20,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { SequentialTaskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import {
   LMS_IMAGE_HEIGHT,
@@ -119,10 +119,7 @@ export function resetStreamlitPythonCacheForTests(): void {
 }
 
 function ensureCaptureNotStopped(): void {
-  if (
-    SequentialTaskQueue.getInstance().getStatus().isStopped ||
-    Boolean((process as unknown as Record<string, unknown>).__mindxQueueStopped)
-  ) {
+  if (isQueueEmergencyStopped()) {
     throw new Error(
       "TASK_CANCELLED: Hàng đợi đã bị tạm dừng bởi giáo viên (Stop Bot)."
     );
@@ -654,18 +651,18 @@ export async function resolveStreamlitPythonExecutableAsync(
   return null;
 }
 
-async function allocateLoopbackPort(): Promise<number> {
+export async function allocateLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.unref();
-    srv.on("error", reject);
+    srv.once("error", reject);
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
       if (addr && typeof addr !== "string" && addr.port > 0) {
         const port = addr.port;
         srv.close(() => resolve(port));
       } else {
-        srv.close(() => reject(new Error("Không cấp phát được cổng nội bộ.")));
+        srv.close(() => reject(new Error("Không cấp phát được cổng nội bộ 127.0.0.1.")));
       }
     });
   });

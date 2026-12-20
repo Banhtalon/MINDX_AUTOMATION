@@ -127,6 +127,8 @@ const MAX_TOTAL_RAW_BYTES = 130 * 1024 * 1024; // 130 MB raw files limit per stu
 const MAX_FILES_PER_SUBMISSION = 600;
 const MAX_RELATIVE_PATH_DEPTH = 10;
 const MAX_CONCURRENT_UPLOADS = 4;
+const MAX_QUEUED_UPLOADS = 24;
+const UPLOAD_QUEUE_WAIT_TIMEOUT_MS = 60_000;
 const UPLOAD_BODY_IDLE_TIMEOUT_MS = 45_000;
 
 const IGNORED_PATH_SEGMENTS = new Set([
@@ -1185,6 +1187,22 @@ function serializePortalInlineJson(value: unknown): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
+type UploadSlotAcquireResult =
+  | { status: "ACQUIRED"; release: () => void }
+  | { status: "QUEUE_FULL" }
+  | { status: "TIMED_OUT" }
+  | { status: "DISCONNECTED" }
+  | { status: "PORTAL_STOPPED" };
+
+interface QueuedUploadWaiter {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  cleanupListeners: () => void;
+  resolve: (result: UploadSlotAcquireResult) => void;
+}
+
 class StudentPortalManager {
   private server: http.Server | null = null;
   private activeSockets = new Set<net.Socket>();
@@ -1201,6 +1219,8 @@ class StudentPortalManager {
   private activeSessionNumber: SpckSessionNumber = 12;
   private sessionToken = "";
   private activeUploadCount = 0;
+  private uploadWaitQueue: QueuedUploadWaiter[] = [];
+  private activeBodyAbortCallbacks = new Set<() => void>();
   private port = 3088;
   private localUrl = "";
   private lanUrl = "";
@@ -1421,6 +1441,11 @@ class StudentPortalManager {
       this.bumpStateVersion();
     }
 
+    const drainedQueuedCount = this.drainUploadWaitQueueOnStop();
+    if (drainedQueuedCount > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    }
+
     for (const state of this.driveUploadStateByStudent.values()) {
       state.pendingRerun = false;
     }
@@ -1457,16 +1482,21 @@ class StudentPortalManager {
         } catch {}
       }
       this.activeSockets.clear();
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          try {
-            srv.close(() => resolve());
-          } catch {
-            resolve();
-          }
-        }),
-        new Promise<void>((resolve) => setTimeout(resolve, 600)),
-      ]);
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(closeTimeout);
+          resolve();
+        };
+        const closeTimeout = setTimeout(done, 600);
+        try {
+          srv.close(() => done());
+        } catch {
+          done();
+        }
+      });
     }
   }
 
@@ -1561,7 +1591,7 @@ class StudentPortalManager {
       try {
         const srv = http.createServer((req, res) => {
           this.handleHttpRequest(req, res).catch((err) => {
-            if (!res.headersSent) {
+            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
               res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
               res.end(
                 JSON.stringify({
@@ -1837,35 +1867,52 @@ class StudentPortalManager {
 
     // 3. POST /s/<token>/upload -> Receive Student SPCK files, save locally, scan & trigger Drive Upload
     if (req.method === "POST" && subRoute === "/upload") {
-      if (this.activeUploadCount >= MAX_CONCURRENT_UPLOADS) {
-        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(
-          JSON.stringify({
-            success: false,
-            error: "Hệ thống đang xử lý nhiều bài nộp cùng lúc. Con vui lòng chờ 5 giây rồi bấm Nộp lại nhé!",
-          })
-        );
+      const slot = await this.acquireUploadSlot(req, res);
+      if (slot.status !== "ACQUIRED") {
+        if (slot.status === "DISCONNECTED") {
+          return;
+        }
+        if (!res.writableEnded && !res.destroyed && !res.headersSent) {
+          const isStopped = slot.status === "PORTAL_STOPPED";
+          const headers: http.OutgoingHttpHeaders = isStopped
+            ? { "Content-Type": "application/json; charset=utf-8", Connection: "close" }
+            : { "Content-Type": "application/json; charset=utf-8", "Retry-After": "5" };
+          const errorMessage = isStopped
+            ? "Cổng thu bài đã được đóng. Vui lòng hỏi lại Thầy giảng viên nếu cần nộp bổ sung."
+            : slot.status === "TIMED_OUT"
+              ? "Hàng chờ nộp bài đã quá thời gian chờ (60 giây). Con vui lòng bấm Nộp lại nhé!"
+              : "Hệ thống đang xử lý quá nhiều bài nộp cùng lúc. Con vui lòng chờ 5–10 giây rồi bấm Nộp lại nhé!";
+          res.writeHead(503, headers);
+          res.end(JSON.stringify({ success: false, error: errorMessage }));
+        }
         return;
       }
-      this.activeUploadCount += 1;
+
       try {
+        if (res.destroyed || res.writableEnded) {
+          return;
+        }
         const rawBody = await this.readRequestBody(req, MAX_UPLOAD_BODY_BYTES);
         let body: IncomingStudentUploadBody;
         try {
           body = JSON.parse(rawBody) as IncomingStudentUploadBody;
         } catch {
-          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ success: false, error: "Dữ liệu tải lên không đúng định dạng JSON." }));
+          if (!res.writableEnded && !res.destroyed && !res.headersSent) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ success: false, error: "Dữ liệu tải lên không đúng định dạng JSON." }));
+          }
           return;
         }
 
         const result = await this.processStudentSubmission(body);
-        res.writeHead(result.success ? 200 : 400, {
-          "Content-Type": "application/json; charset=utf-8",
-        });
-        res.end(JSON.stringify(result));
+        if (!res.writableEnded && !res.destroyed && !res.headersSent) {
+          res.writeHead(result.success ? 200 : 400, {
+            "Content-Type": "application/json; charset=utf-8",
+          });
+          res.end(JSON.stringify(result));
+        }
       } finally {
-        this.activeUploadCount = Math.max(0, this.activeUploadCount - 1);
+        slot.release();
       }
       return;
     }
@@ -1874,7 +1921,207 @@ class StudentPortalManager {
     res.end(JSON.stringify({ success: false, error: "Không tìm thấy đường dẫn yêu cầu." }));
   }
 
+  private createUploadSlotRelease(slotGen: number): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.portalGeneration !== slotGen) {
+        return;
+      }
+      this.releaseUploadSlot();
+    };
+  }
+
+  private releaseUploadSlot(): void {
+    this.activeUploadCount = Math.max(0, this.activeUploadCount - 1);
+    this.promoteNextQueuedUpload();
+  }
+
+  private pruneDisconnectedWaiters(): void {
+    for (let i = this.uploadWaitQueue.length - 1; i >= 0; i--) {
+      const waiter = this.uploadWaitQueue[i];
+      const isDead =
+        waiter.settled ||
+        waiter.req.destroyed ||
+        waiter.req.aborted ||
+        waiter.res.destroyed ||
+        waiter.res.writableEnded;
+      if (!isDead) continue;
+      this.uploadWaitQueue.splice(i, 1);
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+      waiter.cleanupListeners();
+      waiter.resolve({ status: "DISCONNECTED" });
+    }
+  }
+
+  private promoteNextQueuedUpload(): void {
+    while (this.activeUploadCount < MAX_CONCURRENT_UPLOADS && this.uploadWaitQueue.length > 0) {
+      const waiter = this.uploadWaitQueue.shift()!;
+      if (waiter.settled) {
+        continue;
+      }
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+      waiter.cleanupListeners();
+      waiter.settled = true;
+
+      if (
+        waiter.req.destroyed ||
+        waiter.req.aborted ||
+        waiter.res.destroyed ||
+        waiter.res.writableEnded
+      ) {
+        waiter.resolve({ status: "DISCONNECTED" });
+        continue;
+      }
+
+      if (!this.isRunning) {
+        waiter.resolve({ status: "PORTAL_STOPPED" });
+        continue;
+      }
+
+      this.activeUploadCount += 1;
+      waiter.resolve({
+        status: "ACQUIRED",
+        release: this.createUploadSlotRelease(this.portalGeneration),
+      });
+    }
+  }
+
+  private drainUploadWaitQueueOnStop(): number {
+    const queued = this.uploadWaitQueue.splice(0, this.uploadWaitQueue.length);
+    this.activeUploadCount = 0;
+    const activeAborts = Array.from(this.activeBodyAbortCallbacks);
+    this.activeBodyAbortCallbacks.clear();
+    for (const abortActive of activeAborts) {
+      try {
+        abortActive();
+      } catch {
+        // Ignore abort errors while stopping portal
+      }
+    }
+    let drainedCount = 0;
+    for (const waiter of queued) {
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      drainedCount += 1;
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+        waiter.timer = null;
+      }
+      waiter.cleanupListeners();
+      try {
+        if (!waiter.res.writableEnded && !waiter.res.destroyed && !waiter.res.headersSent) {
+          waiter.res.writeHead(503, {
+            "Content-Type": "application/json; charset=utf-8",
+            Connection: "close",
+          });
+          waiter.res.end(
+            JSON.stringify({
+              success: false,
+              error: "Cổng thu bài đã được đóng. Vui lòng hỏi lại Thầy giảng viên nếu cần nộp bổ sung.",
+            })
+          );
+        }
+      } catch {
+        // Ignore socket write errors while stopping portal
+      }
+      waiter.resolve({ status: "PORTAL_STOPPED" });
+    }
+    return drainedCount;
+  }
+
+  private acquireUploadSlot(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<UploadSlotAcquireResult> {
+    if (!this.isRunning) {
+      return Promise.resolve({ status: "PORTAL_STOPPED" });
+    }
+    if (req.destroyed || req.aborted || res.destroyed || res.writableEnded) {
+      return Promise.resolve({ status: "DISCONNECTED" });
+    }
+    if (this.activeUploadCount < MAX_CONCURRENT_UPLOADS) {
+      this.activeUploadCount += 1;
+      return Promise.resolve({
+        status: "ACQUIRED",
+        release: this.createUploadSlotRelease(this.portalGeneration),
+      });
+    }
+    if (this.uploadWaitQueue.length >= MAX_QUEUED_UPLOADS) {
+      this.pruneDisconnectedWaiters();
+    }
+    if (this.uploadWaitQueue.length >= MAX_QUEUED_UPLOADS) {
+      return Promise.resolve({ status: "QUEUE_FULL" });
+    }
+
+    return new Promise<UploadSlotAcquireResult>((resolve) => {
+      const removeFromQueue = () => {
+        const idx = this.uploadWaitQueue.indexOf(waiter);
+        if (idx !== -1) {
+          this.uploadWaitQueue.splice(idx, 1);
+        }
+      };
+
+      const onReqAborted = () => {
+        finish("DISCONNECTED");
+      };
+
+      const onResClose = () => {
+        if (!res.writableFinished) {
+          finish("DISCONNECTED");
+        }
+      };
+
+      const cleanupListeners = () => {
+        req.removeListener("aborted", onReqAborted);
+        res.removeListener("close", onResClose);
+      };
+
+      const finish = (status: "TIMED_OUT" | "DISCONNECTED" | "PORTAL_STOPPED") => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        if (waiter.timer) {
+          clearTimeout(waiter.timer);
+          waiter.timer = null;
+        }
+        cleanupListeners();
+        removeFromQueue();
+        resolve({ status });
+      };
+
+      const waiter: QueuedUploadWaiter = {
+        req,
+        res,
+        settled: false,
+        timer: null,
+        cleanupListeners,
+        resolve,
+      };
+
+      req.once("aborted", onReqAborted);
+      res.once("close", onResClose);
+
+      waiter.timer = setTimeout(() => {
+        finish("TIMED_OUT");
+      }, UPLOAD_QUEUE_WAIT_TIMEOUT_MS);
+
+      this.uploadWaitQueue.push(waiter);
+    });
+  }
+
   private readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+    if (req.aborted || req.destroyed) {
+      return Promise.reject(new Error("Kết nối tải bài lên bị ngắt giữa chừng."));
+    }
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
@@ -1888,12 +2135,29 @@ class StudentPortalManager {
         }
       };
 
+      let abortOnStop: (() => void) | null = null;
+      const cleanupActiveAbort = () => {
+        if (abortOnStop) {
+          this.activeBodyAbortCallbacks.delete(abortOnStop);
+          abortOnStop = null;
+        }
+      };
+
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
         clearIdleTimer();
+        cleanupActiveAbort();
         reject(err);
       };
+
+      abortOnStop = () => {
+        try {
+          req.destroy();
+        } catch {}
+        fail(new Error("Cổng thu bài đã được đóng trước khi tải lên hoàn tất."));
+      };
+      this.activeBodyAbortCallbacks.add(abortOnStop);
 
       const armIdleTimer = () => {
         clearIdleTimer();
@@ -1927,6 +2191,7 @@ class StudentPortalManager {
         if (settled) return;
         settled = true;
         clearIdleTimer();
+        cleanupActiveAbort();
         resolve(Buffer.concat(chunks).toString("utf8"));
       });
 

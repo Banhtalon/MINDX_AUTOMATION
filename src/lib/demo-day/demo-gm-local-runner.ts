@@ -6,7 +6,7 @@
  * and serves them through the loopback COOP/COEP preview server (`/gm/<token>/index.html`).
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +17,7 @@ import {
   detectLocalGameMakerToolchain,
   ensureGuestLicenseFile,
   extractOrStageGameMakerProject,
+  killProcessTree,
   packageGameMakerToOperaGxZip,
   repairMissingSoundFilesInTempProject,
   selectStudentGameMakerSource,
@@ -346,22 +347,6 @@ export function computeGameMakerWasmCacheKey(
     .update(`${classId.toUpperCase()}|${studentId}|${safeFile}|${sourceFingerprint}`)
     .digest("hex")
     .slice(0, 16);
-}
-
-function killProcessTree(pid: number | undefined): void {
-  if (!pid || pid <= 0) return;
-  try {
-    if (process.platform === "win32") {
-      execFileSync("taskkill", ["/T", "/F", "/PID", String(pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-    } else {
-      process.kill(pid, "SIGKILL");
-    }
-  } catch {
-    // Process may have already exited
-  }
 }
 
 function readValidWasmCacheEntry(

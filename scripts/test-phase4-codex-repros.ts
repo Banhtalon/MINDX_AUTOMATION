@@ -8,6 +8,7 @@ import Database from "better-sqlite3";
 import { ScoreScraper } from "../src/lib/playwright/scrape-scores";
 import { buildAutoZaloBroadcastText } from "../src/lib/zalo/zalo-summary";
 import { CommentGenerator } from "../src/lib/gemini/comment-generator";
+import { parseThreeBulletComment } from "../src/lib/comments/comment-qc-guard";
 import { getQuickTags } from "../src/lib/db/json-config";
 import { assertPathAllowed } from "../src/lib/security/path-allowlist";
 
@@ -1428,11 +1429,56 @@ async function runTests() {
       capturedPredicate!(
         JSON.stringify({
           operationName: "SaveSlotComment",
+          variables: {
+            classCode: "CLASS_A",
+            sessionId: "CLASS_A_SESS_99",
+            studentId: "S1",
+            content: "FIRST_30_CHARS_SAME_1234567890 EXPECTED TAIL",
+          },
+        })
+      ),
+      false,
+      "R3-02: Payload sai buổi học (_SESS_99) kể cả khớp nội dung vẫn phải bị từ chối"
+    );
+    assert.equal(
+      capturedPredicate!(
+        JSON.stringify({
+          operationName: "SaveSlotComment",
           variables: { classCode: "CLASS_A", sessionId: "CLASS_A_SESS_01", studentId: "S1" },
         })
       ),
+      false,
+      "R3-02: Payload thiếu nội dung nhận xét phải bị từ chối"
+    );
+    assert.equal(
+      capturedPredicate!(
+        JSON.stringify({
+          operationName: "SaveSlotComment",
+          variables: {
+            classCode: "CLASS_A",
+            sessionId: "CLASS_A_SESS_01",
+            studentId: "S1",
+            content: "WRONG COMMENT BODY",
+          },
+        })
+      ),
+      false,
+      "R3-02: Payload sai nội dung nhận xét phải bị từ chối"
+    );
+    assert.equal(
+      capturedPredicate!(
+        JSON.stringify({
+          operationName: "SaveSlotComment",
+          variables: {
+            classCode: "CLASS_A",
+            sessionId: "CLASS_A_SESS_01",
+            studentId: "S1",
+            content: "FIRST_30_CHARS_SAME_1234567890 EXPECTED TAIL",
+          },
+        })
+      ),
       true,
-      "R3-02: Payload khớp đúng lớp, buổi và học viên phải được chấp nhận"
+      "R3-02: Payload khớp đúng lớp, buổi, học viên và nội dung nhận xét phải được chấp nhận"
     );
   }
 
@@ -1480,7 +1526,7 @@ async function runTests() {
         encodeURIComponent,
         useState(initial: any) {
           const i = cursor++;
-          if (!(i in slots)) slots[i] = initial;
+          if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
           return [
             slots[i],
             (value: any) => {
@@ -1574,7 +1620,7 @@ async function runTests() {
     const scH = createComponentHarness(
       "src/app/session-comments/page.tsx",
       "SessionCommentsPage",
-      "students,setStudents,setSessions,setSelectedSessionId,handleGenerateAi,saveDraftToServer",
+      "students,setClassId,setStudents,setSessions,setSelectedSessionId,handleGenerateAi,saveDraftToServer",
       async (url: string, opts?: any) => {
         if (String(url).includes("/api/session-comments/generate-ai")) {
           return {
@@ -1599,15 +1645,31 @@ async function runTests() {
           savedDraftPayloads.push(JSON.parse(opts.body));
           return { json: async () => ({ success: true }) };
         }
+        if (String(url).includes("/api/session-comments/list")) {
+          return {
+            json: async () => ({
+              success: true,
+              data: {
+                sessions: [{ sessionId: "VT-C4K-GA38_SESS_01", sessionNumber: 1, topic: "T" }],
+                students: [{ studentId: "S1", classId: "VT-C4K-GA38", fullName: "Nguyễn An", isActive: 1 }],
+                feedbacks: [],
+              },
+            }),
+          };
+        }
         return { json: async () => ({ success: true, data: {} }) };
       }
     );
     await scH.flush();
+    scH.context.api.setClassId("VT-C4K-GA38");
     scH.context.api.setSessions([{ sessionId: "VT-C4K-GA38_SESS_01", sessionNumber: 1, topic: "T" }]);
     scH.context.api.setSelectedSessionId("VT-C4K-GA38_SESS_01");
+    await scH.flush();
     scH.context.api.setStudents([
       {
         studentId: "S1",
+        classId: "VT-C4K-GA38",
+        sessionId: "VT-C4K-GA38_SESS_01",
         fullName: "Nguyễn An",
         isActive: true,
         attendanceStatus: "PRESENT",
@@ -2122,7 +2184,7 @@ async function runTests() {
         encodeURIComponent,
         useState(initial: any) {
           const i = cursor++;
-          if (!(i in slots)) slots[i] = initial;
+          if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
           return [
             slots[i],
             (value: any) => {
@@ -3299,6 +3361,7 @@ async function runTests() {
               RegExp,
               Error,
               Promise,
+              parseThreeBulletComment,
               sessionFeedbackRepo: backendR1502.sessionFeedbackRepo,
               studentRepo: backendR1502.studentRepo,
               getGeminiModel: () => ({
@@ -3863,6 +3926,9 @@ async function runTests() {
                   authService: { ensureAuthenticated: async () => {} },
                   LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
                   SELECTORS: { tabs: { grading: [] } },
+                  isRoboticsClassCode: () => false,
+                  isLegoRoboticsClassCode: () => false,
+                  getDb: () => backendCache.db,
                   studentRepo: backendCache.studentRepo,
                   scoreMatrixRepo: { save() {} },
                   jobLogRepo: { add() {} },
@@ -3967,6 +4033,7 @@ async function runTests() {
                 RegExp,
                 Error,
                 Promise,
+                parseThreeBulletComment,
                 sessionFeedbackRepo: backendR1603.sessionFeedbackRepo,
                 studentRepo: backendR1603.studentRepo,
                 getGeminiModel: () => ({
@@ -4266,6 +4333,7 @@ async function runTests() {
                     RegExp,
                     Error,
                     Promise,
+                    parseThreeBulletComment,
                     sessionFeedbackRepo: backendR1701.sessionFeedbackRepo,
                     studentRepo: backendR1701.studentRepo,
                     getGeminiModel: () => ({
@@ -4370,6 +4438,7 @@ async function runTests() {
                 RegExp,
                 Error,
                 Promise,
+                parseThreeBulletComment,
                 sessionFeedbackRepo: backendR1702.sessionFeedbackRepo,
                 studentRepo: backendR1702.studentRepo,
                 getGeminiModel: () => ({
@@ -4564,6 +4633,9 @@ async function runTests() {
                   authService: { ensureAuthenticated: async () => {} },
                   LmsHelpers: { openClassDrawer: async () => {}, switchDrawerTab: async () => {} },
                   SELECTORS: { tabs: { grading: [] } },
+                  isRoboticsClassCode: () => false,
+                  isLegoRoboticsClassCode: () => false,
+                  getDb: () => backendR1703.db,
                   studentRepo: backendR1703.studentRepo,
                   scoreMatrixRepo: {
                     save: (id: string, val: any) => {

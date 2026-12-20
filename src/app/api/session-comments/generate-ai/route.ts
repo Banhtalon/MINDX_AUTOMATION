@@ -19,18 +19,7 @@ import {
   studentRepo,
 } from "@/lib/db/sqlite";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
-
-function parseJsonArraySafe(raw?: string | null): string[] {
-  if (!raw || typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.map((x) => String(x || "").trim()).filter(Boolean)
-      : [];
-  } catch {
-    return [];
-  }
-}
+import { parseJsonArraySafe } from "@/lib/spck/spck-ui-helpers";
 
 function parseRowVerSafe(raw?: string | null): number {
   if (!raw || typeof raw !== "string") return 0;
@@ -293,7 +282,9 @@ export async function POST(req: Request) {
 
       const resolvedQuickTags = Array.isArray(targetStudent.quickTags)
         ? targetStudent.quickTags
-        : parseJsonArraySafe(dbRecord?.quickTagsJson);
+        : parseJsonArraySafe<unknown>(dbRecord?.quickTagsJson)
+            .map((x) => String(x || "").trim())
+            .filter(Boolean);
 
       const resolvedCheckpointData =
         targetStudent.checkpointData !== undefined

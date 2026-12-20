@@ -32,6 +32,7 @@ import {
   taskQueue,
 } from "../queue/task-queue";
 import { assertPathAllowed, isPathAllowed } from "../security/path-allowlist";
+import { parseJsonArraySafe } from "../spck/spck-ui-helpers";
 import { stripVietnameseDiacritics } from "../utils/vietnamese-match";
 import { BrowserManager } from "./browser-manager";
 
@@ -434,16 +435,6 @@ function normalizeFolderTitle(name: string): string {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function parseJsonArraySafe<T>(raw?: string | null): T[] {
-  if (!raw || typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 const DRIVE_UPLOAD_MINDX_COURSE_CODE_PATTERN =

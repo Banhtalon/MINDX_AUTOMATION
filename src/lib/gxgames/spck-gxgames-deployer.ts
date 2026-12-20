@@ -39,6 +39,7 @@ import {
 } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
+import { parseJsonArraySafe } from "../spck/spck-ui-helpers";
 import {
   stripVietnameseAccentsPreserveCase,
   stripVietnameseDiacritics,
@@ -280,16 +281,6 @@ function doesGxLinkMatchGameId(rawUrl: string | undefined, gameId: string | unde
     url.includes(`/games/${encoded}`) ||
     url.includes(`/games/${rawLower}`)
   );
-}
-
-function parseJsonArraySafe<T>(raw?: string | null): T[] {
-  if (!raw || typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 function extractShortStudentName(fullName: string): string {

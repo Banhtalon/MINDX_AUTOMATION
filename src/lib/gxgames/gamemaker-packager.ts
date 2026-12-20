@@ -309,7 +309,7 @@ export function detectLocalGameMakerToolchain(): GameMakerToolchainInfo {
   };
 }
 
-function killProcessTree(pid: number | undefined): void {
+export function killProcessTree(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === "win32") {

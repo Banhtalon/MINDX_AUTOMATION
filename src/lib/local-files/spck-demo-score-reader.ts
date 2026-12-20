@@ -52,6 +52,7 @@ import {
   isPresentationQuickTag,
   suggestSession14PresentationTagFromDemoScore,
 } from "../spck/spck-quick-tags";
+import { escapeHtmlText } from "../spck/spck-ui-helpers";
 import { normalizeVietnameseName } from "../utils/vietnamese-match";
 
 import {
@@ -476,14 +477,6 @@ export function computeSession14CompetencyFromCheckpoints(params: {
       finalRating: competencyScores[spec.key],
     })),
   };
-}
-
-function escapeHtmlText(raw: string): string {
-  return String(raw || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 export function resolveSession14SummaryCourseLabel(classId: string): string {

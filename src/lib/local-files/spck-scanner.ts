@@ -27,9 +27,11 @@ import {
 import { parseGameMakerBuffer, parseScratchSb3Buffer } from "../file-parsers/game-reader";
 import { parseMediaBuffer } from "../file-parsers/media-reader";
 import {
+  DEFAULT_SPCK_BASE_DIR,
   assertPathAllowed,
   isPathAllowed,
   registerTeacherSelectedDirectory,
+  resolveDefaultSpckBaseDir,
 } from "../security/path-allowlist";
 
 const scannerRequire = createRequire(import.meta.url);
@@ -76,7 +78,7 @@ import {
   stripVietnameseDiacritics,
 } from "../utils/vietnamese-match";
 
-export const DEFAULT_SPCK_BASE_DIR = "D:\\MINDX DATA\\MINDX_SPCK_FINAL";
+export { DEFAULT_SPCK_BASE_DIR, resolveDefaultSpckBaseDir };
 export const LEGACY_SPCK_BASE_DIRS = ["F:\\MINDX_SPCK_FINAL"];
 export const MAX_SPCK_TITLE_LENGTH = 100;
 export const MAX_SPCK_SCREENSHOTS = 10;
@@ -413,7 +415,7 @@ export function resolveDefaultSpckClassFolder(
         ? path.join(path.resolve(envDataDir), "spck_root")
         : path.join(os.tmpdir(), "mindx_spck_test_root");
     } else {
-      baseRoot = DEFAULT_SPCK_BASE_DIR;
+      baseRoot = resolveDefaultSpckBaseDir();
     }
   }
 
@@ -496,7 +498,8 @@ export function resolveTargetSpckClassFolder(
   const resolvedCandidate = path.resolve(rawCandidate);
   const normCandidate = normalizeSpckFolderKey(resolvedCandidate);
   const normWorkspace = normalizeSpckFolderKey(process.cwd());
-  const normDefaultBase = normalizeSpckFolderKey(DEFAULT_SPCK_BASE_DIR);
+  const normDefaultBase = normalizeSpckFolderKey(resolveDefaultSpckBaseDir());
+  const normFallbackDefaultBase = normalizeSpckFolderKey(DEFAULT_SPCK_BASE_DIR);
   const normLegacyBases = LEGACY_SPCK_BASE_DIRS.map((b) => normalizeSpckFolderKey(b));
   const normActiveBase = defaultClassDir
     ? normalizeSpckFolderKey(path.dirname(defaultClassDir))
@@ -508,6 +511,7 @@ export function resolveTargetSpckClassFolder(
   if (
     normCandidate === normWorkspace ||
     normCandidate === normDefaultBase ||
+    normCandidate === normFallbackDefaultBase ||
     normCandidate === normActiveBase ||
     normLegacyBases.includes(normCandidate) ||
     normCandidate === normLegacyDataSpck ||
@@ -529,7 +533,9 @@ export function resolveTargetSpckClassFolder(
   // If candidate is a direct child of D:\MINDX DATA\MINDX_SPCK_FINAL (or active baseRoot) for a different class, switch to current class folder
   if (
     defaultClassDir &&
-    (candidateParentNorm === normDefaultBase || candidateParentNorm === normActiveBase)
+    (candidateParentNorm === normDefaultBase ||
+      candidateParentNorm === normFallbackDefaultBase ||
+      candidateParentNorm === normActiveBase)
   ) {
     const { shortCode, tailCode, fullCode } = extractSpckClassFolderCode(classId);
     const baseNameLower = path.basename(resolvedCandidate).toLowerCase();

@@ -1,13 +1,15 @@
 {
   "name": "mindx-automation",
-  "version": "3.9.53",
+  "version": "3.9.54",
   "description": "Hệ thống trợ lý tự động hóa toàn diện dành cho Giáo viên tại MindX — Giảm tải 90% các tác vụ thủ công sau mỗi buổi học và cuối khóa học.",
   "scripts": {
     "dev": "next dev -H 127.0.0.1 -p 3000",
     "build": "next build",
     "start": "next start -H 127.0.0.1 -p 3000",
     "recon": "tsx scripts/recon.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx scripts/release-gate-verify.ts --scope core",
+    "test:live": "tsx scripts/release-gate-verify.ts --scope external --live"
   },
   "repository": {
     "type": "git",

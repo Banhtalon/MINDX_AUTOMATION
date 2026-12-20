@@ -16,11 +16,13 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { isSensitiveSecretFile } from "../local-files/spck-scanner";
-import { isStreamlitSourceCode } from "../local-files/spck-streamlit-screenshotter";
+import {
+  allocateLoopbackPort,
+  isStreamlitSourceCode,
+} from "../local-files/spck-streamlit-screenshotter";
 import { isQueueEmergencyStopped as isEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed, isPathAllowed } from "../security/path-allowlist";
 import { redactSecrets } from "../security/secret-redactor";
@@ -1158,23 +1160,6 @@ export function formatPythonCrashMessage(stderrText: string, fileName: string): 
   return lastLine
     ? `Không chạy được ${fileName}: ${lastLine.slice(0, 140)}`
     : `Tệp ${fileName} bị thoát lỗi ngay khi mở.`;
-}
-
-async function allocateLoopbackPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      if (addr && typeof addr !== "string" && addr.port > 0) {
-        const port = addr.port;
-        srv.close(() => resolve(port));
-      } else {
-        srv.close(() => reject(new Error("Không cấp phát được cổng nội bộ 127.0.0.1.")));
-      }
-    });
-  });
 }
 
 function killChildTreeSync(pid: number | undefined, child?: ChildProcess): void {

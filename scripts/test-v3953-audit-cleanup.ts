@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -99,17 +100,126 @@ async function main() {
   console.log("  -> PASS [A01] Unified isRemoteStudentInactive");
 
   // -------------------------------------------------------------------------
-  // [A02] Student Portal: 32-hex (128-bit) token, strict path boundary (403 not 404), timingSafeEqual
+  // [A02] Student Portal: 32-hex (128-bit) token, strict path boundary (403 not 404),
+  //       timingSafeEqual, and Option B bounded wait-queue concurrency
   // -------------------------------------------------------------------------
   const { closeDb, getDb, jobLogRepo } = await import("../src/lib/db/sqlite");
+  const { resolveDefaultDemoSheetUrlForClass } = await import(
+    "../src/lib/local-files/spck-demo-score-reader"
+  );
+  const { getClassDemoSheetMeta } = await import("../src/lib/spck/spck-list-helpers");
   const { studentPortalManager } = await import(
     "../src/lib/student-portal/student-portal-server"
   );
   const db = getDb();
   const testClass = "VT-AUDIT-V3953";
-  db.prepare(
-    `INSERT OR REPLACE INTO students (studentId, classId, fullName, isActive) VALUES (?, ?, ?, 1)`
-  ).run("STU_A1", testClass, "Nguyễn Minh An");
+  for (let i = 1; i <= 30; i++) {
+    const num = String(i).padStart(2, "0");
+    db.prepare(
+      `INSERT OR REPLACE INTO students (studentId, classId, fullName, isActive) VALUES (?, ?, ?, 1)`
+    ).run(`STU_A${num}`, testClass, `Nguyễn Minh An ${num}`);
+  }
+
+  const buildUploadBody = (studentId: string, fileName: string, content: string): string =>
+    JSON.stringify({
+      studentId,
+      projectTitle: `Game ${studentId}`,
+      replaceExisting: true,
+      files: [
+        {
+          relativePath: fileName,
+          base64Data: Buffer.from(content, "utf8").toString("base64"),
+        },
+      ],
+    });
+
+  const waitUntil = async (
+    pred: () => boolean,
+    timeoutMs: number,
+    label: string
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for: ${label}`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  type RawUploadHandle = {
+    req: http.ClientRequest;
+    finish: () => void;
+    abort: () => void;
+    responsePromise: Promise<{ status: number; body: string } | { closed: true; error: string }>;
+  };
+
+  const startRawUpload = (
+    port: number,
+    token: string,
+    bodyStr: string,
+    holdBody: boolean
+  ): RawUploadHandle => {
+    const bodyBuf = Buffer.from(bodyStr, "utf8");
+    const splitAt = Math.min(16, Math.max(1, bodyBuf.length - 1));
+    let reqRef!: http.ClientRequest;
+    const responsePromise = new Promise<
+      { status: number; body: string } | { closed: true; error: string }
+    >((resolve) => {
+      let settled = false;
+      const done = (v: { status: number; body: string } | { closed: true; error: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(v);
+      };
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: `/s/${token}/upload`,
+          method: "POST",
+          agent: false,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(bodyBuf.length),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            done({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") })
+          );
+          res.on("close", () => {
+            if (!settled) {
+              done({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") });
+            }
+          });
+        }
+      );
+      req.on("error", (err) => done({ closed: true, error: err.message }));
+      reqRef = req;
+      if (holdBody) {
+        req.write(bodyBuf.subarray(0, splitAt));
+      } else {
+        req.end(bodyBuf);
+      }
+    });
+    return {
+      req: reqRef,
+      finish: () => {
+        if (holdBody && !reqRef.destroyed && !reqRef.writableEnded) {
+          reqRef.end(bodyBuf.subarray(splitAt));
+        }
+      },
+      abort: () => {
+        try {
+          reqRef.destroy();
+        } catch {}
+      },
+      responsePromise,
+    };
+  };
 
   const portal = await studentPortalManager.startPortal({
     classId: testClass,
@@ -142,6 +252,280 @@ async function main() {
       { cache: "no-store" }
     );
     assert.equal(wrongRes.status, 403, "[A02] Wrong token must return 403");
+
+    // [A02b-1] 8 simultaneous uploads (> 4 active cap) all succeed with HTTP 200 & intact disk files
+    const burst8 = await Promise.all(
+      Array.from({ length: 8 }, async (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        const studentId = `STU_A${num}`;
+        const fileName = `burst_${num}.py`;
+        const content = `print("hello_burst_${num}")\n`;
+        const res = await fetch(`${portal.localUrl}/upload`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: buildUploadBody(studentId, fileName, content),
+        });
+        const json = (await res.json()) as { success: boolean; error?: string };
+        return { num, fileName, content, status: res.status, json };
+      })
+    );
+    for (const item of burst8) {
+      assert.equal(
+        item.status,
+        200,
+        `[A02b-1] Simultaneous upload #${item.num} must return HTTP 200, got ${item.status} (${item.json.error || ""})`
+      );
+      assert.equal(item.json.success, true, `[A02b-1] Upload #${item.num} must succeed`);
+      const diskPath = path.join(portal.rootFolderPath, `Nguyễn Minh An ${item.num}`, item.fileName);
+      assert.ok(fs.existsSync(diskPath), `[A02b-1] File must exist on disk: ${diskPath}`);
+      assert.equal(
+        fs.readFileSync(diskPath, "utf8"),
+        item.content,
+        `[A02b-1] File content mismatch for #${item.num}`
+      );
+    }
+
+    // Instrument wait (60s) & idle (45s) timers across Option B queue edge-case tests
+    const waitTimers = new Map<any, () => void>();
+    const idleTimers = new Set<any>();
+    const origSetTimeoutA02 = globalThis.setTimeout;
+    const origClearTimeoutA02 = globalThis.clearTimeout;
+    (globalThis as any).setTimeout = ((fn: any, ms: any, ...args: any[]) => {
+      const id = origSetTimeoutA02(fn, ms, ...args);
+      if (ms === 60_000) waitTimers.set(id, () => fn(...args));
+      if (ms === 45_000) idleTimers.add(id);
+      return id;
+    }) as any;
+    (globalThis as any).clearTimeout = ((id: any) => {
+      waitTimers.delete(id);
+      idleTimers.delete(id);
+      return origClearTimeoutA02(id);
+    }) as any;
+
+    try {
+      const mgrAny = studentPortalManager as any;
+
+      // [A02b-2] Client disconnecting while queued frees queue slot immediately & does not stall later uploads
+      const held4A = Array.from({ length: 4 }, (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `held_a_${num}.py`, `print("held_a_${num}")`),
+          true
+        );
+      });
+      await waitUntil(() => mgrAny.activeUploadCount === 4, 5000, "4 active uploads (disconnect test)");
+
+      const qDrop = startRawUpload(
+        portal.port,
+        portal.sessionToken,
+        buildUploadBody("STU_A05", "dropped_05.py", `print("dropped")`),
+        false
+      );
+      const qKeep = startRawUpload(
+        portal.port,
+        portal.sessionToken,
+        buildUploadBody("STU_A06", "kept_06.py", `print("kept_after_disconnect")`),
+        false
+      );
+      await waitUntil(() => mgrAny.uploadWaitQueue.length === 2, 5000, "2 queued uploads");
+      assert.equal(waitTimers.size, 2, "[A02b-2] 2 queued uploads should arm 2 wait timers");
+
+      qDrop.abort();
+      await qDrop.responsePromise;
+      await waitUntil(() => mgrAny.uploadWaitQueue.length === 1, 5000, "disconnected waiter removed");
+      assert.equal(
+        waitTimers.size,
+        1,
+        "[A02b-2] Disconnecting while queued must immediately clear its wait timer"
+      );
+
+      for (const h of held4A) h.finish();
+      const settledA = await Promise.all([...held4A.map((h) => h.responsePromise), qKeep.responsePromise]);
+      for (const r of settledA) {
+        assert.ok("status" in r && r.status === 200, `[A02b-2] Expected HTTP 200, got ${JSON.stringify(r)}`);
+      }
+      const keptDiskPath = path.join(portal.rootFolderPath, "Nguyễn Minh An 06", "kept_06.py");
+      assert.equal(
+        fs.readFileSync(keptDiskPath, "utf8"),
+        `print("kept_after_disconnect")`,
+        "[A02b-2] Later queued upload must complete cleanly after earlier queued disconnect"
+      );
+      await waitUntil(
+        () => mgrAny.activeUploadCount === 0 && mgrAny.uploadWaitQueue.length === 0,
+        5000,
+        "slot/queue drained after disconnect test"
+      );
+      assert.equal(waitTimers.size, 0, "[A02b-2] Zero wait timers may remain after drain");
+      assert.equal(idleTimers.size, 0, "[A02b-2] Zero idle timers may remain after drain");
+
+      // [A02b-3] Exceeding active (4) + queue (24) capacity -> 29th request immediately returns HTTP 503
+      const held4B = Array.from({ length: 4 }, (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `cap_active_${num}.py`, `print("cap_active_${num}")`),
+          true
+        );
+      });
+      await waitUntil(() => mgrAny.activeUploadCount === 4, 5000, "4 active uploads (capacity test)");
+
+      const queued24 = Array.from({ length: 24 }, (_, idx) => {
+        const num = String(idx + 5).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `cap_queued_${num}.py`, `print("cap_queued_${num}")`),
+          false
+        );
+      });
+      await waitUntil(() => mgrAny.uploadWaitQueue.length === 24, 5000, "24 queued uploads");
+
+      const overflow29 = await fetch(`${portal.localUrl}/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: buildUploadBody("STU_A29", "overflow_29.py", `print("overflow")`),
+      });
+      assert.equal(
+        overflow29.status,
+        503,
+        `[A02b-3] 29th simultaneous upload (> 4 active + 24 queued) must return 503, got ${overflow29.status}`
+      );
+      const overflowJson = (await overflow29.json()) as { success: boolean; error?: string };
+      assert.equal(overflowJson.success, false, "[A02b-3] 503 overflow body must set success=false");
+      assert.ok(
+        Boolean(overflowJson.error && overflowJson.error.length > 10),
+        "[A02b-3] 503 overflow body must provide clear Vietnamese retry guidance"
+      );
+
+      for (const h of held4B) h.finish();
+      const settled28 = await Promise.all([
+        ...held4B.map((h) => h.responsePromise),
+        ...queued24.map((q) => q.responsePromise),
+      ]);
+      for (let i = 0; i < settled28.length; i++) {
+        const r = settled28[i];
+        assert.ok(
+          "status" in r && r.status === 200,
+          `[A02b-3] Capacity upload #${i + 1}/28 must succeed with 200, got ${JSON.stringify(r)}`
+        );
+      }
+      await waitUntil(
+        () => mgrAny.activeUploadCount === 0 && mgrAny.uploadWaitQueue.length === 0,
+        5000,
+        "slot/queue drained after capacity test"
+      );
+      assert.equal(waitTimers.size, 0, "[A02b-3] Zero wait timers after 28-upload wave");
+      assert.equal(idleTimers.size, 0, "[A02b-3] Zero idle timers after 28-upload wave");
+
+      // [A02b-3b] Queued waiter exceeding 60s wait timeout receives HTTP 503 & frees queue slot cleanly
+      const held4T = Array.from({ length: 4 }, (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `timeout_active_${num}.py`, `print("timeout_active_${num}")`),
+          true
+        );
+      });
+      await waitUntil(() => mgrAny.activeUploadCount === 4, 5000, "4 active uploads (wait timeout test)");
+
+      const qTimeout = startRawUpload(
+        portal.port,
+        portal.sessionToken,
+        buildUploadBody("STU_A05", "timeout_queued_05.py", `print("timeout_queued")`),
+        false
+      );
+      await waitUntil(() => mgrAny.uploadWaitQueue.length === 1 && waitTimers.size === 1, 5000, "1 queued waiter for timeout test");
+      const [[timeoutTimerId, fireWaitTimeout]] = Array.from(waitTimers.entries());
+      origClearTimeoutA02(timeoutTimerId);
+      fireWaitTimeout();
+
+      const timeoutRes = await qTimeout.responsePromise;
+      assert.ok(
+        "status" in timeoutRes && timeoutRes.status === 503,
+        `[A02b-3b] Timed-out queued upload must return HTTP 503, got ${JSON.stringify(timeoutRes)}`
+      );
+      const timeoutJson = JSON.parse(timeoutRes.body) as { success: boolean; error?: string };
+      assert.equal(timeoutJson.success, false, "[A02b-3b] 503 timeout response must set success=false");
+      assert.ok(
+        /60 giây|quá thời gian/i.test(timeoutJson.error || ""),
+        `[A02b-3b] 503 timeout response must explain wait timeout in Vietnamese, got: ${timeoutJson.error}`
+      );
+      assert.equal(mgrAny.uploadWaitQueue.length, 0, "[A02b-3b] Timed-out waiter must be removed from queue");
+      assert.equal(waitTimers.size, 0, "[A02b-3b] Timed-out waiter timer must be cleared");
+
+      for (const h of held4T) h.finish();
+      const settledT = await Promise.all(held4T.map((h) => h.responsePromise));
+      for (const r of settledT) {
+        assert.ok("status" in r && r.status === 200, `[A02b-3b] Active uploads must still succeed, got ${JSON.stringify(r)}`);
+      }
+      await waitUntil(
+        () => mgrAny.activeUploadCount === 0 && mgrAny.uploadWaitQueue.length === 0,
+        5000,
+        "slot/queue drained after wait timeout test"
+      );
+      assert.equal(idleTimers.size, 0, "[A02b-3b] Zero idle timers after wait timeout test");
+
+      // [A02b-4] stopPortal() while requests are queued cleanly terminates waiters with zero leaked timers
+      const held4C = Array.from({ length: 4 }, (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `stop_active_${num}.py`, `print("stop_active_${num}")`),
+          true
+        );
+      });
+      await waitUntil(() => mgrAny.activeUploadCount === 4, 5000, "4 active uploads (stopPortal test)");
+
+      const queued3Stop = Array.from({ length: 3 }, (_, idx) => {
+        const num = String(idx + 5).padStart(2, "0");
+        return startRawUpload(
+          portal.port,
+          portal.sessionToken,
+          buildUploadBody(`STU_A${num}`, `stop_queued_${num}.py`, `print("stop_queued_${num}")`),
+          false
+        );
+      });
+      await waitUntil(() => mgrAny.uploadWaitQueue.length === 3, 5000, "3 queued uploads (stopPortal test)");
+      assert.equal(waitTimers.size, 3, "[A02b-4] Expected 3 active wait timers before stopPortal()");
+      assert.equal(idleTimers.size, 4, "[A02b-4] Expected 4 active idle timers before stopPortal()");
+
+      await studentPortalManager.stopPortal();
+      const stoppedQueuedResults = await Promise.race([
+        Promise.all(queued3Stop.map((q) => q.responsePromise)),
+        new Promise<never>((_, reject) =>
+          origSetTimeoutA02(() => reject(new Error("[A02b-4] Queued waiters hung after stopPortal()")), 3000)
+        ),
+      ]);
+      await Promise.race([
+        Promise.all(held4C.map((h) => h.responsePromise)),
+        new Promise<never>((_, reject) =>
+          origSetTimeoutA02(() => reject(new Error("[A02b-4] Active uploads hung after stopPortal()")), 3000)
+        ),
+      ]);
+      for (const r of stoppedQueuedResults) {
+        if ("status" in r) {
+          assert.equal(
+            r.status,
+            503,
+            `[A02b-4] Queued waiter terminated by stopPortal() must receive 503 if HTTP response arrived, got ${r.status}`
+          );
+        }
+      }
+      assert.equal(mgrAny.uploadWaitQueue.length, 0, "[A02b-4] uploadWaitQueue must be empty after stopPortal()");
+      assert.equal(mgrAny.activeUploadCount, 0, "[A02b-4] activeUploadCount must be 0 after stopPortal()");
+      assert.equal(waitTimers.size, 0, "[A02b-4] Zero wait timers may leak after stopPortal()");
+      assert.equal(idleTimers.size, 0, "[A02b-4] Zero idle timers may leak after stopPortal()");
+    } finally {
+      (globalThis as any).setTimeout = origSetTimeoutA02;
+      (globalThis as any).clearTimeout = origClearTimeoutA02;
+      for (const id of waitTimers.keys()) origClearTimeoutA02(id);
+      for (const id of idleTimers) origClearTimeoutA02(id);
+    }
   } finally {
     await studentPortalManager.stopPortal();
   }
@@ -154,10 +538,14 @@ async function main() {
     "[A02] Student portal must compare session tokens with crypto.timingSafeEqual"
   );
   assert.ok(
-    /MAX_CONCURRENT_UPLOADS/.test(portalSrc),
-    "[A02] Student portal must bound concurrent uploads to prevent OOM"
+    /MAX_CONCURRENT_UPLOADS/.test(portalSrc) &&
+      /MAX_QUEUED_UPLOADS/.test(portalSrc) &&
+      /UPLOAD_QUEUE_WAIT_TIMEOUT_MS/.test(portalSrc),
+    "[A02] Student portal must bound concurrent uploads with Option B FIFO wait-queue"
   );
-  console.log("  -> PASS [A02] Student Portal token boundary, 128-bit entropy & upload cap");
+  console.log(
+    "  -> PASS [A02] Student Portal token boundary, 128-bit entropy & Option B wait-queue (8 burst, disconnect, 29th->503, stopPortal drain)"
+  );
 
   // -------------------------------------------------------------------------
   // [A03] SequentialTaskQueue bounded taskHistory & unified stop helpers
@@ -192,27 +580,48 @@ async function main() {
   console.log(`  -> PASS [A03] taskQueue.taskHistory capped at ${internalHistoryLen} & unified helpers`);
 
   // -------------------------------------------------------------------------
-  // [A04] jobLogRepo.add automatic retention pruning (bounded SQLite growth)
+  // [A04] jobLogRepo.add append-only regression guard (0 rows pruned; Demo Sheet URLs preserved)
   // -------------------------------------------------------------------------
+  const demoGuardClass = "VT-C4K-DEMO-GUARD";
+  const expectedDemoSheetUrl =
+    "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit#gid=0";
+  jobLogRepo.add({
+    jobId: "demo-sheet-guard-1",
+    jobType: "SPCK_DEMO_SHEET",
+    classId: demoGuardClass,
+    level: "SUCCESS",
+    message: `Đã tạo Google Sheet chấm Demo cho lớp ${demoGuardClass}: ${expectedDemoSheetUrl}`,
+  });
   const insertMany = db.transaction(() => {
     for (let i = 0; i < 2350; i++) {
       jobLogRepo.add({
-        jobId: `prune-job-${i}`,
-        jobType: "CUSTOM",
+        jobId: `sync-class-${i}`,
+        jobType: "SYNC_CLASS",
+        classId: demoGuardClass,
         level: "INFO",
-        message: `Log entry #${i}`,
+        message: `Sync log entry #${i}`,
       });
     }
   });
   insertMany();
   const totalLogs = (db.prepare(`SELECT COUNT(*) AS n FROM job_logs`).get() as { n: number }).n;
   assert.ok(
-    totalLogs <= 2200 && totalLogs >= 1900,
-    `[A04] job_logs must auto-prune around 2000 rows, got ${totalLogs}`
+    totalLogs >= 2351,
+    `[A04] job_logs must remain append-only (0 rows pruned, expected >= 2351), got ${totalLogs}`
+  );
+  assert.equal(
+    resolveDefaultDemoSheetUrlForClass(demoGuardClass),
+    expectedDemoSheetUrl,
+    "[A04] resolveDefaultDemoSheetUrlForClass must preserve historical SPCK_DEMO_SHEET URL after 2,350 SYNC_CLASS inserts"
+  );
+  assert.equal(
+    getClassDemoSheetMeta(demoGuardClass)?.latestDemoSheetUrl,
+    expectedDemoSheetUrl,
+    "[A04] getClassDemoSheetMeta must preserve historical SPCK_DEMO_SHEET URL after 2,350 SYNC_CLASS inserts"
   );
   const latest = jobLogRepo.getRecentLogs(1);
-  assert.equal(latest[0]?.message, "Log entry #2349", "[A04] Pruning must preserve newest logs");
-  console.log(`  -> PASS [A04] job_logs auto-pruned cleanly to ${totalLogs} rows`);
+  assert.equal(latest[0]?.message, "Sync log entry #2349", "[A04] Latest log entry must match");
+  console.log(`  -> PASS [A04] job_logs append-only (${totalLogs} rows preserved, Demo Sheet URL intact)`);
 
   // -------------------------------------------------------------------------
   // [A05] Unified NFC formatShortZaloName + dead code & dependency removal

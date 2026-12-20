@@ -1257,6 +1257,16 @@ export function parseJsonSafe<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
+export function parseJsonArraySafe<T = unknown>(raw?: string | null): T[] {
+  if (!raw || typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function parseSessionResultsMap(raw?: string | null): SpckSessionResultsMapUI {
   if (!raw || typeof raw !== "string") return {};
   try {
@@ -2584,7 +2594,7 @@ export function formatAwardBadgeMeta(awardText?: string | null): {
   };
 }
 
-function escapeHtmlText(raw: string): string {
+export function escapeHtmlText(raw: string): string {
   return String(raw || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -2752,6 +2762,8 @@ const spckUiHelpersBundle = {
   isDefaultUiProductTitle,
   classifyUiLinkCategory,
   parseJsonSafe,
+  parseJsonArraySafe,
+  escapeHtmlText,
   parseSessionResultsMap,
   getSessionSlotDisplay,
   serializeRelatedLinksToText,

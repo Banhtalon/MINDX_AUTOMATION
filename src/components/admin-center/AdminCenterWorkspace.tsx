@@ -973,7 +973,7 @@ export function AdminCenterWorkspace() {
       {loadingInitial && !overview ? (
         <div className="mindx-card rounded-xl p-10 flex items-center justify-center gap-2 text-sm text-[var(--text-secondary)]">
           <Loader2 className="w-5 h-5 animate-spin text-amber-500" />
-          <span>Đang tải dữ liệu cơ sở 205ALHP...</span>
+          <span>Đang tải dữ liệu cơ sở...</span>
         </div>
       ) : (
         <AdminTabsContent

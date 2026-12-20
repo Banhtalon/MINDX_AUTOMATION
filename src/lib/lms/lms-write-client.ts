@@ -20,6 +20,7 @@ import AdmZip from "adm-zip";
 import { getDynamicLmsApiWriteEnvValue } from "../config";
 import { getCoursesSyllabus } from "../db/json-config";
 import { resolveSession14ClassSummaryUploadScope } from "../spck/session14-summary-scope";
+import { escapeHtmlText, parseJsonArraySafe } from "../spck/spck-ui-helpers";
 import {
   decodeHtmlEntitiesSinglePass,
   normalizeLmsCommentHtmlForCompare,
@@ -332,16 +333,6 @@ export function isLmsApiWriteEnabled(options?: {
     return false;
   }
   return true;
-}
-
-function parseJsonArraySafe<T>(raw?: string | null): T[] {
-  if (!raw || typeof raw !== "string") return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 function resolveResourceEndpoint(explicitEndpoint?: string): string {
@@ -5389,14 +5380,6 @@ export async function clearSessionSpckViaApi(options: {
     remainingWorkIds: [],
     ...(clearResults.length > 0 ? { results: clearResults } : {}),
   };
-}
-
-function escapeHtmlText(raw: string): string {
-  return String(raw || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 function markdownToSimpleLetterHtml(rawText: string): string {

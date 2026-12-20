@@ -8,6 +8,7 @@ import {
   getAllowedDirectories,
   isPathAllowed,
   registerTeacherSelectedDirectory,
+  resolveDefaultSpckBaseDir,
 } from "@/lib/security/path-allowlist";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
@@ -72,8 +73,9 @@ function detectAllowedDrivesOrRoots(): string[] {
 
 function getQuickLinks(): QuickLinkEntry[] {
   const home = os.homedir();
+  const defaultSpckBaseDir = resolveDefaultSpckBaseDir();
   const candidates: QuickLinkEntry[] = [
-    { label: "SPCK Mặc Định (D:\\MINDX DATA\\MINDX_SPCK_FINAL)", path: "D:\\MINDX DATA\\MINDX_SPCK_FINAL" },
+    { label: `SPCK Mặc Định (${defaultSpckBaseDir})`, path: defaultSpckBaseDir },
     { label: "Desktop", path: path.join(home, "Desktop") },
     { label: "Downloads", path: path.join(home, "Downloads") },
     { label: "Documents", path: path.join(home, "Documents") },

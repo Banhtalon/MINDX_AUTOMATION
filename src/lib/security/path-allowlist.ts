@@ -2,6 +2,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { config } from "../config";
 
+export const DEFAULT_SPCK_BASE_DIR = "D:\\MINDX DATA\\MINDX_SPCK_FINAL";
+
+function resolveValidatedCustomSpckBaseDir(): string | null {
+  const raw = process.env.SPCK_BASE_DIR?.trim() || "";
+  if (!raw || raw.includes("\0")) return null;
+  if (!path.isAbsolute(raw)) return null;
+  if (process.platform === "win32" && !/^[a-zA-Z]:[\\/]/.test(raw)) {
+    return null;
+  }
+  const segments = raw.split(/[\\/]+/);
+  if (segments.includes("..")) return null;
+  if (isForbiddenSystemOrRootDirectory(raw)) return null;
+  return path.resolve(raw);
+}
+
+export function resolveDefaultSpckBaseDir(): string {
+  return resolveValidatedCustomSpckBaseDir() ?? DEFAULT_SPCK_BASE_DIR;
+}
+
 /**
  * Normalizes a file/folder path for consistent comparison across platforms.
  * Resolves symlinks and junctions (realpath) when the path exists.
@@ -170,10 +189,19 @@ export function registerTeacherSelectedDirectory(dirPath: string): string {
  * configured directories in ALLOWED_LOCAL_DIRS, and directories explicitly selected by the teacher.
  */
 export function getAllowedDirectories(): string[] {
+  const customSpckBaseDir = resolveValidatedCustomSpckBaseDir();
   const defaultAllowed =
     process.platform === "win32"
-      ? [process.cwd(), "D:\\MINDX DATA\\MINDX_SPCK_FINAL", "F:\\MINDX_SPCK_FINAL"]
-      : [process.cwd()];
+      ? [
+          process.cwd(),
+          DEFAULT_SPCK_BASE_DIR,
+          ...(customSpckBaseDir ? [customSpckBaseDir] : []),
+          "F:\\MINDX_SPCK_FINAL",
+        ]
+      : [
+          process.cwd(),
+          ...(customSpckBaseDir ? [customSpckBaseDir] : []),
+        ];
   const configured = config.allowedLocalDirs || [];
   const runtimeEnvDirs = (process.env.ALLOWED_LOCAL_DIRS || "")
     .split(/[;,]/)

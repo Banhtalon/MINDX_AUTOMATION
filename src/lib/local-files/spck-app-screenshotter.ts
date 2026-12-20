@@ -25,7 +25,7 @@ import {
   type SpckSessionSubmissionRecord,
 } from "../db/sqlite";
 import { getGeminiModel } from "../gemini/client";
-import { SequentialTaskQueue } from "../queue/task-queue";
+import { isQueueEmergencyStopped } from "../queue/task-queue";
 import { assertPathAllowed } from "../security/path-allowlist";
 import {
   DEFAULT_SPCK_THUMBNAIL_PATH,
@@ -994,9 +994,6 @@ async function runPythonProcessAsync(params: {
   ensureCaptureNotStopped();
   const timeoutMs = params.timeoutMs ?? 30_000;
   const maxBuffer = params.maxBuffer ?? 64 * 1024 * 1024;
-  const isQueueStopped = () =>
-    SequentialTaskQueue.getInstance().getStatus().isStopped ||
-    Boolean((process as any).__mindxQueueStopped);
 
   return new Promise((resolve, reject) => {
     const child = spawn("python", ["-c", params.code], {
@@ -1027,7 +1024,7 @@ async function runPythonProcessAsync(params: {
 
     const stopPollHandle = setInterval(() => {
       if (settled) return;
-      if (isQueueStopped()) {
+      if (isQueueEmergencyStopped()) {
         cancelledByStop = true;
         killPythonChildTree(child.pid, () => child.kill("SIGKILL"));
       }
@@ -1328,10 +1325,7 @@ export function resolveSafeStaticFile(
  * and computes visual richness & widget metrics for AI Thumbnail selection.
  */
 function ensureCaptureNotStopped(): void {
-  if (
-    SequentialTaskQueue.getInstance().getStatus().isStopped ||
-    Boolean((process as any).__mindxQueueStopped)
-  ) {
+  if (isQueueEmergencyStopped()) {
     throw new Error(
       "TASK_CANCELLED: Hàng đợi đã bị tạm dừng bởi giáo viên (Stop Bot)."
     );
