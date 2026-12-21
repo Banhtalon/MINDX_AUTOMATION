@@ -66,6 +66,7 @@ import {
   PUT as reportCardPUT,
 } from "../src/app/api/report-card/route";
 import { POST as reportCardSyncPOST } from "../src/app/api/report-card/sync-teaching/route";
+import { computeReportCardStaleness } from "../src/lib/report-card/report-card-staleness";
 import * as calculatorMod from "../src/lib/report-card/report-card-calculator";
 import {
   computeCheckpointStage,
@@ -3094,6 +3095,325 @@ async function runTests() {
       400,
       "S3-07 Round 2: Conflicting top-level + updates payload must return 400"
     );
+
+    // 4) Wave 1c P1 #2: Server-side hard stop on stale Report Card (newer Session 14 & manual Checkpoint)
+    //    while still allowing missingCheckpointScores-only and allowing push after re-scrape + re-approve
+    {
+      const staleClassId = "VT-C4K-STALE1C";
+      const staleStuId = "STU_STALE1C_01";
+      studentRepo.upsert({
+        studentId: staleStuId,
+        classId: staleClassId,
+        fullName: "Nguyễn Minh Khôi",
+        isActive: 1,
+      });
+      const makeStale1cSnap = (scrapedAt: string, finalProduct: number | null, cp2Theory: number | null): ClassReportCardLmsSnapshot => ({
+        classId: staleClassId,
+        classCode: staleClassId,
+        isRobotics: false,
+        scrapedAt,
+        btvnSessions: [
+          {
+            sessionNumber: 1,
+            title: "Buổi 1",
+            hasTheory: true,
+            hasPractice: true,
+            practiceTaskCount: 1,
+            maxTheoryScore: 100,
+            maxPracticeScore: 100,
+          },
+        ],
+        students: [
+          {
+            studentId: staleStuId,
+            fullName: "Nguyễn Minh Khôi",
+            isActive: true,
+            btvnScores: {
+              1: {
+                sessionNumber: 1,
+                theoryRaw: 80,
+                theoryMax: 100,
+                practiceRaw: 80,
+                practiceMax: 100,
+              },
+            },
+            stageScores: {
+              cp1Theory: 4.0,
+              cp1Practice: 4.0,
+              cp1Competency: 4.0,
+              cp2Theory,
+              cp2Practice: cp2Theory,
+              cp2Competency: cp2Theory,
+              finalProduct,
+              finalCompetency: 4.0,
+            },
+          },
+        ],
+      });
+
+      // (a) Pre-approved 4/5 record + newer Session 14 eval updated to 2/5 -> HTTP 409 stale:true + 0 Teaching writes
+      const recOld4 = reportCardRepo.saveLmsSnapshot(
+        staleClassId,
+        makeStale1cSnap("2026-12-20T08:00:00.000Z", 4.0, 4.0)
+      );
+      const appOld4 = reportCardRepo.approveReportCard(staleClassId, recOld4.draftVersion);
+      assert.equal(appOld4.success, true);
+
+      session14EvalRepo.saveDraft({
+        classId: staleClassId,
+        studentId: staleStuId,
+        demoScores: {
+          algorithm: 0.5,
+          creativity: 0.5,
+          communication: 0.25,
+          problemSolving: 0.5,
+          computerSkills: 0.25,
+        },
+        learnedFromMindx: "Điểm Demo mới 2.0/5",
+      });
+      getDb()
+        .prepare(
+          `UPDATE spck_session14_evaluations SET updatedAt = '2026-12-20T09:30:00.000Z' WHERE classId = ? AND studentId = ?`
+        )
+        .run(staleClassId, staleStuId);
+
+      const transportStaleA = createMockTeachingTransport({
+        classCode: staleClassId,
+        students: [{ id: 801, student_name: "Nguyễn Minh Khôi" }],
+      });
+      const resStaleS14 = await TeachingReportCardSyncService.syncReportCardToTeaching(
+        staleClassId,
+        {
+          expectedVersion: appOld4.record.draftVersion,
+          transport: transportStaleA,
+        }
+      );
+      assert.equal(resStaleS14.success, false, "P1 #2a: Pre-approved stale Session 14 must be blocked");
+      assert.equal(resStaleS14.statusCode, 409);
+      assert.equal(resStaleS14.conflict, true);
+      assert.equal(resStaleS14.stale, true);
+      assert.equal(resStaleS14.staleness?.hasNewerSession14, true);
+      assert.equal(
+        transportStaleA.savedScoreBatches.length,
+        0,
+        "P1 #2a: Must perform ZERO Teaching score writes when Session 14 is newer"
+      );
+      assert.equal(
+        transportStaleA.declaredCalls.length,
+        0,
+        "P1 #2a: Must perform ZERO Teaching exercise declarations when Session 14 is newer"
+      );
+
+      // Verify /api/report-card/sync-teaching route forwards HTTP 409 + stale:true + staleness
+      const routeStaleRes = await reportCardSyncPOST(
+        new NextRequest("http://127.0.0.1:3000/api/report-card/sync-teaching", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: staleClassId,
+            expectedVersion: appOld4.record.draftVersion,
+          }),
+        })
+      );
+      assert.equal(routeStaleRes.status, 409, "P1 #2a route: Must return HTTP 409 on stale Session 14");
+      const routeStaleJson = await routeStaleRes.json();
+      assert.equal(routeStaleJson.stale, true);
+      assert.equal(routeStaleJson.staleness?.hasNewerSession14, true);
+
+      // (b1) Newer manual Checkpoint edit for student missing from snapshot (while Session 14 is absent)
+      //      -> contentHash still matches, so staleness guard MUST block with HTTP 409 stale:true + 0 Teaching writes
+      getDb()
+        .prepare(`DELETE FROM spck_session14_evaluations WHERE classId = ?`)
+        .run(staleClassId);
+      getDb()
+        .prepare(
+          `INSERT INTO classes_sessions (classId, className, sessionId, sessionNumber, date)
+           VALUES (?, ?, ?, 5, '2026-11-15')`
+        )
+        .run(staleClassId, staleClassId, `${staleClassId}_SESS_05`);
+      getDb()
+        .prepare(
+          `INSERT INTO session_feedbacks (classId, sessionId, studentId, status, checkpointDataJson)
+           VALUES (?, ?, ?, 'DRAFT', ?)`
+        )
+        .run(
+          staleClassId,
+          `${staleClassId}_SESS_05`,
+          "STU_STALE1C_NEW",
+          JSON.stringify({
+            theoryScore: 2.5,
+            practiceScore: 4.0,
+            userEditedTheory: true,
+            userEditedPractice: false,
+          })
+        );
+
+      const transportStaleB = createMockTeachingTransport({
+        classCode: staleClassId,
+        students: [{ id: 801, student_name: "Nguyễn Minh Khôi" }],
+      });
+      const resStaleCp = await TeachingReportCardSyncService.syncReportCardToTeaching(
+        staleClassId,
+        {
+          expectedVersion: appOld4.record.draftVersion,
+          transport: transportStaleB,
+        }
+      );
+      assert.equal(resStaleCp.success, false, "P1 #2b1: Newer manual Checkpoint edit must be blocked");
+      assert.equal(
+        resStaleCp.statusCode,
+        409,
+        `P1 #2b1: expected 409, got ${resStaleCp.statusCode} err=${resStaleCp.error || ""} staleness=${JSON.stringify(resStaleCp.staleness)}`
+      );
+      assert.equal(resStaleCp.conflict, true);
+      assert.equal(resStaleCp.stale, true);
+      assert.equal(resStaleCp.staleness?.hasNewerSession14, false);
+      assert.equal(resStaleCp.staleness?.hasNewerManualCheckpoint, true);
+      assert.equal(
+        transportStaleB.savedScoreBatches.length,
+        0,
+        "P1 #2b1: Must perform ZERO Teaching writes on newer manual Checkpoint edit"
+      );
+      assert.equal(
+        transportStaleB.declaredCalls.length,
+        0,
+        "P1 #2b1: Must perform ZERO Teaching exercise declarations on newer manual Checkpoint edit"
+      );
+
+      const routeStaleCpRes = await reportCardSyncPOST(
+        new NextRequest("http://127.0.0.1:3000/api/report-card/sync-teaching", {
+          method: "POST",
+          headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+          body: JSON.stringify({
+            classId: staleClassId,
+            expectedVersion: appOld4.record.draftVersion,
+          }),
+        })
+      );
+      assert.equal(routeStaleCpRes.status, 409, "P1 #2b1 route: Must return HTTP 409 on manual Checkpoint staleness");
+      const routeStaleCpJson = await routeStaleCpRes.json();
+      assert.equal(routeStaleCpJson.stale, true);
+      assert.equal(routeStaleCpJson.staleness?.hasNewerManualCheckpoint, true);
+
+      // (b2) Newer manual Checkpoint edit on an ALREADY-MATCHED snapshot student -> parseReportCardLmsSnapshot
+      //      overlays new 2.5 score, contentHash guard rejects with 400 + downgrades to WAITING_APPROVAL + 0 writes
+      getDb()
+        .prepare(`DELETE FROM session_feedbacks WHERE classId = ?`)
+        .run(staleClassId);
+      getDb()
+        .prepare(
+          `INSERT INTO session_feedbacks (classId, sessionId, studentId, status, checkpointDataJson)
+           VALUES (?, ?, ?, 'DRAFT', ?)`
+        )
+        .run(
+          staleClassId,
+          `${staleClassId}_SESS_05`,
+          staleStuId,
+          JSON.stringify({
+            theoryScore: 2.5,
+            practiceScore: 4.0,
+            userEditedTheory: true,
+            userEditedPractice: false,
+          })
+        );
+      const transportStaleB2 = createMockTeachingTransport({
+        classCode: staleClassId,
+        students: [{ id: 801, student_name: "Nguyễn Minh Khôi" }],
+      });
+      const resStaleCpMatched = await TeachingReportCardSyncService.syncReportCardToTeaching(
+        staleClassId,
+        {
+          expectedVersion: appOld4.record.draftVersion,
+          transport: transportStaleB2,
+        }
+      );
+      assert.equal(resStaleCpMatched.success, false, "P1 #2b2: Matched-student manual CP drift must block push");
+      assert.equal(resStaleCpMatched.statusCode, 400);
+      assert.equal(resStaleCpMatched.record?.status, "WAITING_APPROVAL");
+      assert.equal(transportStaleB2.savedScoreBatches.length, 0);
+
+      // Clear manual Checkpoint drift for (c) and (d)
+      getDb()
+        .prepare(`DELETE FROM session_feedbacks WHERE classId = ?`)
+        .run(staleClassId);
+
+      // (c) missingCheckpointScores-only (!hasNewerSession14 && !hasNewerManualCheckpoint) -> MUST still sync cleanly!
+      const snapMissingCp2 = makeStale1cSnap("2026-12-20T08:00:00.000Z", 4.0, null);
+      const recMissingCp2 = reportCardRepo.saveLmsSnapshot(staleClassId, snapMissingCp2);
+      const stalenessMissingCp2 = computeReportCardStaleness(staleClassId, snapMissingCp2);
+      assert.equal(stalenessMissingCp2.hasNewerSession14, false);
+      assert.equal(stalenessMissingCp2.hasNewerManualCheckpoint, false);
+      assert.equal(
+        stalenessMissingCp2.missingCheckpointScores,
+        true,
+        "P1 #2c setup: Must actually exercise missingCheckpointScores === true"
+      );
+      const appMissingCp2 = reportCardRepo.approveReportCard(staleClassId, recMissingCp2.draftVersion);
+      assert.equal(appMissingCp2.success, true);
+      const transportMissingCp2 = createMockTeachingTransport({
+        classCode: staleClassId,
+        students: [{ id: 801, student_name: "Nguyễn Minh Khôi" }],
+      });
+      const resMissingCp2 = await TeachingReportCardSyncService.syncReportCardToTeaching(
+        staleClassId,
+        {
+          expectedVersion: appMissingCp2.record.draftVersion,
+          transport: transportMissingCp2,
+        }
+      );
+      assert.equal(
+        resMissingCp2.success,
+        true,
+        `P1 #2c: missingCheckpointScores-only must still sync cleanly (err=${resMissingCp2.error || ""})`
+      );
+      assert.ok(transportMissingCp2.savedScoreBatches.length > 0);
+
+      // (d) Re-scrape with updated 2/5 (scrapedAt newer than Session 14) + re-approve -> syncs 2/5 cleanly!
+      session14EvalRepo.saveDraft({
+        classId: staleClassId,
+        studentId: staleStuId,
+        demoScores: {
+          algorithm: 0.5,
+          creativity: 0.5,
+          communication: 0.25,
+          problemSolving: 0.5,
+          computerSkills: 0.25,
+        },
+        learnedFromMindx: "Điểm Demo mới 2.0/5",
+      });
+      getDb()
+        .prepare(
+          `UPDATE spck_session14_evaluations SET updatedAt = '2026-12-20T09:30:00.000Z' WHERE classId = ? AND studentId = ?`
+        )
+        .run(staleClassId, staleStuId);
+      const snapFresh2 = makeStale1cSnap("2026-12-20T10:00:00.000Z", 2.0, 4.0);
+      const recFresh2 = reportCardRepo.saveLmsSnapshot(staleClassId, snapFresh2);
+      const stalenessFresh2 = computeReportCardStaleness(staleClassId, snapFresh2);
+      assert.equal(stalenessFresh2.hasNewerSession14, false);
+      assert.equal(stalenessFresh2.hasNewerManualCheckpoint, false);
+      const appFresh2 = reportCardRepo.approveReportCard(staleClassId, recFresh2.draftVersion);
+      assert.equal(appFresh2.success, true);
+      const transportFresh2 = createMockTeachingTransport({
+        classCode: staleClassId,
+        students: [{ id: 801, student_name: "Nguyễn Minh Khôi" }],
+      });
+      const resFresh2 = await TeachingReportCardSyncService.syncReportCardToTeaching(
+        staleClassId,
+        {
+          expectedVersion: appFresh2.record.draftVersion,
+          transport: transportFresh2,
+        }
+      );
+      assert.equal(resFresh2.success, true, `P1 #2d: Re-scraped 2/5 must sync cleanly (err=${resFresh2.error || ""})`);
+      const syncedFinalPractice = transportFresh2.scores.find(
+        (s) => s.exercise_type === "final" && s.exercise_form === "practice"
+      );
+      assert.equal(
+        Number(syncedFinalPractice?.raw_score),
+        2,
+        "P1 #2d: Synced Teaching final practice score must be updated 2.0 (not stale 4.0)"
+      );
+    }
 
     console.log("✅ [RC-05] TeachingReportCardSyncService & API Routes PASSED 100%!");
 

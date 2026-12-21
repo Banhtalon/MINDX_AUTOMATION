@@ -313,7 +313,17 @@ export function SubmitBar({
     teachingProgressPushState.sessionNumber === selectedSessionNumber &&
     teachingProgressPushState.targetPercent === teachingSuggestion.targetPercent;
 
-  const comboTeachingResult = session14ComboStatus.teachingProgressResult;
+  const effectiveComboTeachingResult =
+    hasSelectedClass &&
+    selectedSessionNumber === 14 &&
+    teachingProgressPushState.status !== "IDLE" &&
+    Boolean(teachingProgressPushState.classId) &&
+    teachingProgressPushState.classId === selectedClassId &&
+    teachingProgressPushState.sessionNumber === 14
+      ? teachingProgressPushState
+      : session14ComboStatus.teachingProgressResult;
+
+  const comboTeachingResult = effectiveComboTeachingResult;
   const isComboTeachingConfirmed =
     selectedSessionNumber === 14 &&
     isComboForCurrentClass &&
@@ -714,13 +724,13 @@ export function SubmitBar({
                   [3/4] Tiến độ dự án Teaching (100%)
                 </div>
                 <div className="text-slate-300 mt-0.5">
-                  {session14ComboStatus.currentPhase === "teaching_progress"
+                  {session14ComboStatus.currentPhase === "teaching_progress" ||
+                  effectiveComboTeachingResult?.status === "RUNNING"
                     ? "⏳ Đang đẩy tiến độ dự án 100%..."
-                    : session14ComboStatus.teachingProgressResult
-                    ? session14ComboStatus.teachingProgressResult.status ===
-                      "SUCCESS"
+                    : effectiveComboTeachingResult
+                    ? effectiveComboTeachingResult.status === "SUCCESS"
                       ? "✓ Đã cập nhật 100% trên Teaching"
-                      : `⚠️ ${session14ComboStatus.teachingProgressResult.message}`
+                      : `⚠️ ${effectiveComboTeachingResult.message}`
                     : session14ComboStatus.running
                     ? "Chờ sau bước LMS..."
                     : "Chưa chạy"}

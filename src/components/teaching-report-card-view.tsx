@@ -931,6 +931,16 @@ export default function TeachingReportCardView({
         return;
       }
 
+      if (
+        approveData?.staleness?.hasNewerSession14 ||
+        approveData?.staleness?.hasNewerManualCheckpoint
+      ) {
+        setErrorMsg(
+          "Có dữ liệu Buổi 14 / Check-point mới hơn bản quét — vui lòng bấm 'Quét lại điểm LMS' trước khi đẩy sang Teaching."
+        );
+        return;
+      }
+
       const approvedVersion = Number(
         approveData?.record?.draftVersion ?? expectedVersion
       );

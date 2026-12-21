@@ -85,6 +85,8 @@ export async function POST(request: NextRequest) {
         {
           success: false,
           conflict: syncRes.conflict,
+          ...(syncRes.stale ? { stale: true } : {}),
+          ...(syncRes.staleness ? { staleness: syncRes.staleness } : {}),
           currentVersion: syncRes.currentVersion,
           classId: syncRes.classId,
           classCode: syncRes.classCode,

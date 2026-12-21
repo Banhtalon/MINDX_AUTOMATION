@@ -5063,6 +5063,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       classSummaryHtml?: string;
       allowPartialApproval?: boolean;
       silentBanner?: boolean;
+      skipComboStateSync?: boolean;
     }
   ): Promise<{
     verifiedCount: number;
@@ -5148,6 +5149,104 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           lastServerSnapshots: Map<string, any>;
         }
       | undefined;
+
+    const syncEvalResultToComboState = (
+      attemptedIds: string[],
+      evalRes: {
+        verifiedCount: number;
+        verifiedStudentIds: string[];
+        failedCount: number;
+        retryStudentIds: string[];
+        errorMessage: string | null;
+        classSummarySaved?: boolean;
+        classSummaryFailed?: boolean;
+        classSummaryConflict?: boolean;
+        classSummaryConflictMessage?: string | null;
+      }
+    ) => {
+      if (options?.skipComboStateSync) return;
+      const liveClassNorm = String(
+        latestSelectedClassIdRef.current || selectedClassId || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (liveClassNorm && liveClassNorm !== reqClassId) return;
+      if (
+        g.__s14LatestRenderedClassId &&
+        String(g.__s14LatestRenderedClassId).trim().toUpperCase() !== reqClassId
+      ) {
+        return;
+      }
+      const verifiedAny =
+        (evalRes.verifiedCount || 0) > 0 ||
+        (evalRes.verifiedStudentIds?.length || 0) > 0;
+      if (verifiedAny) {
+        setReportCardChainState((prev) => {
+          const normPrevClass = String(prev.classId || "").trim().toUpperCase();
+          if (!normPrevClass || normPrevClass === reqClassId) {
+            return {
+              classId: undefined,
+              status: "IDLE",
+              syncedScoreCount: null,
+              matchedStudentCount: null,
+              skippedStudentCount: null,
+              warningMessage: null,
+            };
+          }
+          return prev;
+        });
+      }
+      const attemptedSet = new Set(attemptedIds.filter(Boolean));
+      setSession14ComboStatus((prev) => {
+        const normPrevClass = String(prev.classId || "").trim().toUpperCase();
+        if (
+          prev.currentPhase === "idle" ||
+          !normPrevClass ||
+          normPrevClass !== reqClassId
+        ) {
+          return prev;
+        }
+        const prevVerifiedIds = (prev.evalVerifiedStudentIds || []).filter(
+          (sid) => !attemptedSet.has(sid)
+        );
+        const mergedVerifiedIds = Array.from(
+          new Set([...prevVerifiedIds, ...(evalRes.verifiedStudentIds || [])])
+        );
+        const prevRemainingRetryIds = (prev.evalRetryStudentIds || []).filter(
+          (sid) => !attemptedSet.has(sid) && !mergedVerifiedIds.includes(sid)
+        );
+        const mergedRetryIds = Array.from(
+          new Set([...prevRemainingRetryIds, ...(evalRes.retryStudentIds || [])])
+        );
+        const nextEvalVerifiedCount =
+          mergedVerifiedIds.length > 0
+            ? mergedVerifiedIds.length
+            : evalRes.verifiedCount > 0
+            ? evalRes.verifiedCount
+            : prev.evalVerifiedCount;
+        const nextClassSummaryConflict = Boolean(evalRes.classSummaryConflict);
+        const nextClassSummaryVerified =
+          evalRes.classSummarySaved !== undefined
+            ? Boolean(evalRes.classSummarySaved) && !nextClassSummaryConflict
+            : prev.classSummaryVerified;
+        const nextEvalError =
+          mergedRetryIds.length > 0 || Boolean(evalRes.classSummaryFailed)
+            ? evalRes.errorMessage
+            : nextClassSummaryConflict
+            ? evalRes.classSummaryConflictMessage ?? null
+            : null;
+        return {
+          ...prev,
+          evalVerifiedCount: nextEvalVerifiedCount,
+          evalVerifiedStudentIds: mergedVerifiedIds,
+          evalFailedCount: mergedRetryIds.length,
+          evalRetryStudentIds: mergedRetryIds,
+          evalErrorMessage: nextEvalError,
+          classSummaryVerified: nextClassSummaryVerified,
+          ...(verifiedAny ? { reportCardResult: null } : {}),
+        };
+      });
+    };
 
     setUploadingS14EvalLms(true);
     if (!options?.silentBanner) {
@@ -5902,9 +6001,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             text: conflictMsgOnErr ? `${errMsg} Lưu ý: ${conflictMsgOnErr}` : errMsg,
           });
         }
-        return {
+        const failResult = {
           verifiedCount: 0,
-          verifiedStudentIds: [],
+          verifiedStudentIds: [] as string[],
           failedCount: approvedIds.length + preApproveFailedIds.length + approvalRejectedIds.length,
           retryStudentIds: Array.from(
             new Set([...approvedIds, ...preApproveFailedIds, ...approvalRejectedIds])
@@ -5922,6 +6021,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           classSummaryConflict: Boolean(hasSummaryConcurrentConflict),
           classSummaryConflictMessage: conflictMsgOnErr,
         };
+        syncEvalResultToComboState(ids, failResult);
+        return failResult;
       }
       const verCount = upData.uploadResult?.verifiedCount || 0;
       const uploadFailCount = upData.uploadResult?.failedCount || 0;
@@ -6016,7 +6117,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           text: `${statusText}${summaryConflictSuffix}`,
         });
       }
-      return {
+      const finalResult = {
         verifiedCount: verCount,
         verifiedStudentIds,
         failedCount: failCount,
@@ -6040,6 +6141,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         classSummaryConflict: Boolean(hasSummaryConcurrentConflict),
         classSummaryConflictMessage,
       };
+      syncEvalResultToComboState(ids, finalResult);
+      return finalResult;
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       if (!options?.silentBanner) {
@@ -6048,13 +6151,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           text: errMsg,
         });
       }
-      return {
+      const errResult = {
         verifiedCount: 0,
-        verifiedStudentIds: [],
+        verifiedStudentIds: [] as string[],
         failedCount: ids.length,
         retryStudentIds: ids,
         errorMessage: errMsg,
       };
+      syncEvalResultToComboState(ids, errResult);
+      return errResult;
     } finally {
       setUploadingS14EvalLms(false);
     }
@@ -6555,17 +6660,38 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         return true;
       };
 
-      const taskPromise = (async (): Promise<SpckTeachingProgressPushResultUI> => {
-        if (isCurrentContext()) {
-          setTeachingProgressPushState({
-            classId: targetClassCode,
-            sessionNumber: resolvedSessionNumber,
-            status: "RUNNING",
-            targetPercent,
-            updatedCount: null,
-            message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
+      const applyTeachingProgressState = (
+        nextState: SpckTeachingProgressPushResultUI
+      ) => {
+        if (!isCurrentContext()) return;
+        setTeachingProgressPushState(nextState);
+        if (resolvedSessionNumber === 14) {
+          setSession14ComboStatus((prev) => {
+            const normPrevClass = String(prev.classId || "").trim().toUpperCase();
+            if (
+              prev.currentPhase === "idle" ||
+              !normPrevClass ||
+              normPrevClass !== normTargetClass
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              teachingProgressResult: nextState,
+            };
           });
         }
+      };
+
+      const taskPromise = (async (): Promise<SpckTeachingProgressPushResultUI> => {
+        applyTeachingProgressState({
+          classId: targetClassCode,
+          sessionNumber: resolvedSessionNumber,
+          status: "RUNNING",
+          targetPercent,
+          updatedCount: null,
+          message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
+        });
         try {
           const payload: Record<string, unknown> = {
             classCode: targetClassCode,
@@ -6613,9 +6739,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               updatedCount: null,
               message: warnMsg,
             };
-            if (isCurrentContext()) {
-              setTeachingProgressPushState(nextState);
-            }
+            applyTeachingProgressState(nextState);
             return nextState;
           }
           const updatedCount =
@@ -6640,9 +6764,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               data.message ||
               `Đã cập nhật Tiến độ dự án Teaching lên ${targetPercent}%!`,
           };
-          if (isCurrentContext()) {
-            setTeachingProgressPushState(nextState);
-          }
+          applyTeachingProgressState(nextState);
           return nextState;
         } catch (err) {
           const warnMsg = `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): ${
@@ -6656,9 +6778,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             updatedCount: null,
             message: warnMsg,
           };
-          if (isCurrentContext()) {
-            setTeachingProgressPushState(nextState);
-          }
+          applyTeachingProgressState(nextState);
           return nextState;
         }
       })();
@@ -7876,6 +7996,22 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     setMainStep3Running(true);
     setLastSubmissionSummary(null);
     setBannerMessage(null);
+    setTeachingProgressPushState({
+      classId: undefined,
+      sessionNumber: undefined,
+      status: "IDLE",
+      targetPercent: null,
+      updatedCount: null,
+      message: null,
+    });
+    setReportCardChainState({
+      classId: undefined,
+      status: "IDLE",
+      syncedScoreCount: null,
+      matchedStudentCount: null,
+      skippedStudentCount: null,
+      warningMessage: null,
+    });
     setSession14ComboStatus({
       classId: reqClassId,
       running: true,
@@ -7943,6 +8079,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           classSummaryHtml,
           allowPartialApproval: true,
           silentBanner: true,
+          skipComboStateSync: true,
         });
         if (isStaleClass()) return;
         nextEvalVerified = evalRes.verifiedCount;
@@ -8168,14 +8305,6 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     }));
 
     let nextSpckSummary = session14ComboStatus.spckSummary;
-    let nextEvalVerified = session14ComboStatus.evalVerifiedCount;
-    let nextEvalVerifiedIds = [
-      ...(session14ComboStatus.evalVerifiedStudentIds || []),
-    ];
-    let nextEvalFailed = session14ComboStatus.evalFailedCount;
-    let nextEvalRetryIds = [...session14ComboStatus.evalRetryStudentIds];
-    let nextEvalError = session14ComboStatus.evalErrorMessage;
-    let nextClassSummaryVerified = session14ComboStatus.classSummaryVerified;
 
     try {
       if (partToRun === "spck_only") {
@@ -8251,67 +8380,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       }
 
-      let shouldInvalidateReportCard = false;
       if (partToRun === "eval_only") {
-        const evalRes = await handleApproveAndUploadSession14Eval(ids, {
+        await handleApproveAndUploadSession14Eval(ids, {
           classSummaryHtml: getEffectiveClassSummaryHtml(),
           allowPartialApproval: true,
         });
         if (isStaleClass()) return;
-        const verifiedNowInEvalRetry =
-          (evalRes.verifiedCount || 0) > 0 ||
-          (evalRes.verifiedStudentIds?.length || 0) > 0;
-        if (verifiedNowInEvalRetry) {
-          shouldInvalidateReportCard = true;
-          const normReqClass = String(reqClassId || "").trim().toUpperCase();
-          setReportCardChainState((prev) => {
-            const normPrevClass = String(prev.classId || "").trim().toUpperCase();
-            if (!normPrevClass || normPrevClass === normReqClass) {
-              return {
-                classId: undefined,
-                status: "IDLE",
-                syncedScoreCount: null,
-                matchedStudentCount: null,
-                skippedStudentCount: null,
-                warningMessage: null,
-              };
-            }
-            return prev;
-          });
-        }
-        const retriedSet = new Set(ids);
-        const prevVerifiedIds = (
-          session14ComboStatus.evalVerifiedStudentIds || []
-        ).filter((sid) => !retriedSet.has(sid));
-        const mergedVerifiedIds = Array.from(
-          new Set([...prevVerifiedIds, ...(evalRes.verifiedStudentIds || [])])
-        );
-        const prevRemainingRetryIds = (
-          session14ComboStatus.evalRetryStudentIds || []
-        ).filter(
-          (sid) => !retriedSet.has(sid) && !mergedVerifiedIds.includes(sid)
-        );
-        const mergedRetryIds = Array.from(
-          new Set([...prevRemainingRetryIds, ...(evalRes.retryStudentIds || [])])
-        );
-        nextEvalVerifiedIds = mergedVerifiedIds;
-        nextEvalVerified =
-          mergedVerifiedIds.length > 0
-            ? mergedVerifiedIds.length
-            : evalRes.verifiedCount;
-        nextEvalRetryIds = mergedRetryIds;
-        nextEvalFailed = mergedRetryIds.length;
-        const nextClassSummaryConflict = Boolean(evalRes.classSummaryConflict);
-        const nextClassSummaryConflictMessage =
-          evalRes.classSummaryConflictMessage ?? null;
-        nextClassSummaryVerified =
-          Boolean(evalRes.classSummarySaved) && !nextClassSummaryConflict;
-        nextEvalError =
-          mergedRetryIds.length > 0 || Boolean(evalRes.classSummaryFailed)
-            ? evalRes.errorMessage
-            : nextClassSummaryConflict
-            ? nextClassSummaryConflictMessage
-            : null;
       }
 
       setSession14ComboStatus((prev) => ({
@@ -8319,14 +8393,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         classId: reqClassId,
         running: false,
         currentPhase: "done",
-        spckSummary: nextSpckSummary,
-        evalVerifiedCount: nextEvalVerified,
-        evalVerifiedStudentIds: nextEvalVerifiedIds,
-        evalFailedCount: nextEvalFailed,
-        evalRetryStudentIds: nextEvalRetryIds,
-        evalErrorMessage: nextEvalError,
-        classSummaryVerified: nextClassSummaryVerified,
-        ...(shouldInvalidateReportCard ? { reportCardResult: null } : {}),
+        ...(partToRun === "spck_only" ? { spckSummary: nextSpckSummary } : {}),
       }));
     } finally {
       if (!isStaleClass()) {

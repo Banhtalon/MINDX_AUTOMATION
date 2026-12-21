@@ -16,6 +16,10 @@ import {
   type ComputedStudentReportCardRow,
 } from "../report-card/report-card-calculator";
 import {
+  computeReportCardStaleness,
+  type ReportCardStalenessInfo,
+} from "../report-card/report-card-staleness";
+import {
   TeachingHttpClient,
   ensureQueueNotStopped,
   requireTeachingArrayPayload,
@@ -591,6 +595,8 @@ export interface SyncReportCardToTeachingResult {
   success: boolean;
   statusCode?: number;
   conflict?: boolean;
+  stale?: boolean;
+  staleness?: ReportCardStalenessInfo;
   currentVersion?: number;
   classId: string;
   classCode: string;
@@ -1232,6 +1238,28 @@ export class TeachingReportCardSyncService {
               declaredExerciseCount: 0,
               record: current,
               error: `Phiếu điểm lớp ${classId} chưa có dữ liệu LMS hợp lệ để đồng bộ.`,
+            };
+          }
+
+          const staleness = computeReportCardStaleness(classId, snapshot);
+          if (
+            staleness.hasNewerSession14 ||
+            staleness.hasNewerManualCheckpoint
+          ) {
+            return {
+              success: false,
+              statusCode: 409,
+              conflict: true,
+              stale: true,
+              staleness,
+              currentVersion: current.draftVersion,
+              classId,
+              classCode: classId,
+              syncedScoreCount: 0,
+              declaredExerciseCount: 0,
+              record: current,
+              error:
+                "Có dữ liệu Buổi 14 / Check-point mới hơn bản quét hiện tại. Vui lòng bấm 'Quét lại điểm LMS' trước khi đồng bộ sang Teaching.",
             };
           }
 

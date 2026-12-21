@@ -630,7 +630,9 @@ export default function TeachingProjectsPage() {
       if (!confirmed) {
         setBanner({
           type: "warning",
-          text: "Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới từ Teaching để không mất dữ liệu.",
+          text: draftSaveError
+            ? "Lưu nháp thất bại — bấm Thử lưu lại trước khi đọc mới từ Teaching để không mất dữ liệu."
+            : "Đang chờ tự lưu nháp — vui lòng chờ lưu xong trước khi đọc mới từ Teaching để không mất dữ liệu.",
         });
         return;
       }
@@ -1405,8 +1407,10 @@ export default function TeachingProjectsPage() {
                 Boolean(draftSaveError)
               }
               title={
-                hasUnsavedLocalEdits || Boolean(draftSaveError)
-                  ? "Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới"
+                draftSaveError
+                  ? "Lưu nháp thất bại — bấm Thử lưu lại trước khi đọc mới"
+                  : hasUnsavedLocalEdits
+                  ? "Đang chờ tự lưu nháp trước khi đọc mới từ Teaching"
                   : "Đọc lại dữ liệu dự án mới nhất từ Teaching"
               }
               className="mindx-dark-keep px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white flex items-center gap-1.5 cursor-pointer transition"
@@ -1418,14 +1422,21 @@ export default function TeachingProjectsPage() {
               )}
               <span>Đọc mới từ Teaching</span>
             </button>
-            {(hasUnsavedLocalEdits || Boolean(draftSaveError)) && (
+            {draftSaveError ? (
               <span
                 data-testid="tp-reload-locked-hint"
                 className="px-2.5 py-1 rounded-lg text-xs font-extrabold border border-amber-700 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-[#291c0a] dark:text-[#fef3c7]"
               >
-                ⚠ Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới
+                ⚠ Lưu nháp thất bại — bấm Thử lưu lại trước khi đọc mới
               </span>
-            )}
+            ) : hasUnsavedLocalEdits ? (
+              <span
+                data-testid="tp-reload-locked-hint"
+                className="px-2.5 py-1 rounded-lg text-xs font-extrabold border border-slate-600 bg-slate-100 text-slate-900 dark:border-slate-400 dark:bg-[#1e293b] dark:text-[#f1f5f9]"
+              >
+                ⏳ Đang chờ tự lưu nháp...
+              </span>
+            ) : null}
           </div>
         </div>
 

@@ -930,6 +930,143 @@ async function main() {
     assert.equal(hSwitch.api.record?.classId, "VT-C4K-SW-B");
     assert.equal(hSwitch.api.record?.status, "VERIFIED");
 
+    // Case B5 (Wave 1c P1 #2): Client hard stop when approve response reveals newer Session 14 or manual CP,
+    // AND handleSyncToTeaching handles HTTP 409 stale:true by refreshing staleness & error banner
+    for (const staleKind of ["session14", "manualCp"] as const) {
+      let b5SyncCalls = 0;
+      const staleFromApprove =
+        staleKind === "session14"
+          ? {
+              isStale: true,
+              hasNewerSession14: true,
+              hasNewerManualCheckpoint: false,
+              missingCheckpointScores: false,
+              missingCp1: false,
+              missingCp2: false,
+              latestSession14UpdatedAt: "2026-10-30T09:45:00.000Z",
+              scrapedAt: snapFresh.scrapedAt,
+              reasons: ["Có dữ liệu Buổi 14 mới, bấm Quét lại"],
+            }
+          : {
+              isStale: true,
+              hasNewerSession14: false,
+              hasNewerManualCheckpoint: true,
+              missingCheckpointScores: false,
+              missingCp1: false,
+              missingCp2: false,
+              latestSession14UpdatedAt: null,
+              scrapedAt: snapFresh.scrapedAt,
+              reasons: ["Có điểm Check-point sửa tay mới từ trang Nhận xét buổi học"],
+            };
+
+      const hApproveBecomesStale = createReportCardViewHarness(
+        async (url: string, options?: any) => {
+          if (!options?.method || options.method === "GET") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ...jsonA,
+                record: { ...jsonA.record, status: "DRAFT" },
+                staleness: { ...jsonA.staleness, isStale: false, hasNewerSession14: false },
+              }),
+            };
+          }
+          if (String(url).includes("/api/report-card/sync-teaching")) {
+            b5SyncCalls += 1;
+            return { ok: true, status: 200, json: async () => ({ success: true }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...jsonA,
+              record: { ...jsonA.record, status: "APPROVED", contentHash: "stale_hash_b5" },
+              staleness: staleFromApprove,
+            }),
+          };
+        },
+        { classId, classCode: classId }
+      );
+      await hApproveBecomesStale.flush();
+      assert.equal(hApproveBecomesStale.findByTestId("rc-primary-sync-btn")?.props.disabled, false);
+
+      await hApproveBecomesStale.api.handleApproveAndSyncTeaching();
+      await hApproveBecomesStale.flush();
+
+      assert.equal(
+        b5SyncCalls,
+        0,
+        `Case B5 (${staleKind}): handleApproveAndSyncTeaching MUST NOT call /api/report-card/sync-teaching when approve reveals newer source data`
+      );
+      assert.ok(
+        hApproveBecomesStale.api.errorMsg?.includes("Quét lại điểm LMS"),
+        `Case B5 (${staleKind}): Must show clear error banner instructing teacher to re-scan LMS`
+      );
+      assert.equal(
+        hApproveBecomesStale.findByTestId("rc-primary-sync-btn")?.props.disabled,
+        true,
+        `Case B5 (${staleKind}): Primary sync button must immediately lock after stale approve response`
+      );
+      assert.ok(
+        String(hApproveBecomesStale.findByTestId("rc-scan-lms-btn")?.props.className).includes(
+          "neo-btn-yellow"
+        ),
+        `Case B5 (${staleKind}): Top scan button must highlight yellow immediately`
+      );
+    }
+
+    // Also verify handleSyncToTeaching on pre-approved record receiving HTTP 409 stale:true updates staleness & error banner
+    const hSync409Stale = createReportCardViewHarness(
+      async (url: string, options?: any) => {
+        if (!options?.method || options.method === "GET") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...jsonA,
+              record: { ...jsonA.record, status: "APPROVED", contentHash: "preapproved_hash" },
+              staleness: { ...jsonA.staleness, isStale: false, hasNewerSession14: false },
+            }),
+          };
+        }
+        if (String(url).includes("/api/report-card/sync-teaching")) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              success: false,
+              conflict: true,
+              stale: true,
+              record: { ...jsonA.record, status: "APPROVED", contentHash: "preapproved_hash" },
+              staleness: {
+                isStale: true,
+                hasNewerSession14: true,
+                hasNewerManualCheckpoint: false,
+                missingCheckpointScores: false,
+                missingCp1: false,
+                missingCp2: false,
+                latestSession14UpdatedAt: "2026-10-30T09:50:00.000Z",
+                scrapedAt: snapFresh.scrapedAt,
+                reasons: ["Có dữ liệu Buổi 14 mới, bấm Quét lại"],
+              },
+              error:
+                "Có dữ liệu Buổi 14 / Check-point mới hơn bản quét hiện tại. Vui lòng bấm 'Quét lại điểm LMS' trước khi đồng bộ sang Teaching.",
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => jsonA };
+      },
+      { classId, classCode: classId }
+    );
+    await hSync409Stale.flush();
+    await hSync409Stale.api.handleSyncToTeaching();
+    await hSync409Stale.flush();
+    assert.equal(hSync409Stale.api.staleness?.hasNewerSession14, true);
+    assert.ok(hSync409Stale.api.errorMsg?.includes("Quét lại điểm LMS"));
+    assert.equal(hSync409Stale.findByTestId("rc-primary-sync-btn")?.props.disabled, true);
+    assert.ok(hSync409Stale.findByTestId("report-card-staleness-banner"));
+
     // Case C: Missing CP2 score (ONLY missingCheckpointScores, no newer source data -> push MUST stay enabled!)
     const snapMissingCp2 = makeSnapshotFixture(classId, "2026-10-30T10:00:00.000Z", {
       missingCp2: true,
