@@ -48,6 +48,7 @@ export interface RunningClassOption {
 export interface ReportCardStalenessInfoClient {
   isStale: boolean;
   hasNewerSession14: boolean;
+  hasNewerManualCheckpoint?: boolean;
   missingCheckpointScores: boolean;
   missingCp1: boolean;
   missingCp2: boolean;
@@ -198,6 +199,11 @@ export default function TeachingReportCardView({
   const approveBusyReqRef = useRef<number>(0);
   const syncBusyReqRef = useRef<number>(0);
   const overrideBusyReqRef = useRef<number>(0);
+  const inFlightOpRef = useRef({
+    scraping: false,
+    approving: false,
+    syncing: false,
+  });
   const activeClassIdRef = useRef<string>(effectiveClassId);
   activeClassIdRef.current = effectiveClassId;
   const lastEffectClassIdRef = useRef<string>("");
@@ -401,6 +407,11 @@ export default function TeachingReportCardView({
       approveBusyReqRef.current += 1;
       syncBusyReqRef.current += 1;
       overrideBusyReqRef.current += 1;
+      inFlightOpRef.current = {
+        scraping: false,
+        approving: false,
+        syncing: false,
+      };
       selectedBtvnClassRef.current = "";
       delete latestVersionByClassRef.current[effectiveClassId];
 
@@ -579,10 +590,23 @@ export default function TeachingReportCardView({
 
   const handleScrapeFromLms = async () => {
     const targetClassId = activeClassIdRef.current;
-    if (!targetClassId) return;
+    if (
+      !targetClassId ||
+      isScrapingLms ||
+      isScrapingExternal ||
+      isApproving ||
+      isSyncingTeaching ||
+      isSavingOverride ||
+      inFlightOpRef.current.scraping ||
+      inFlightOpRef.current.approving ||
+      inFlightOpRef.current.syncing
+    ) {
+      return;
+    }
 
     const myOpGen = ++opGenRef.current;
     const myBusyId = ++scrapeBusyReqRef.current;
+    inFlightOpRef.current.scraping = true;
     loadReqIdRef.current += 1;
     setIsLoading(false);
     setIsScrapingLms(true);
@@ -655,11 +679,11 @@ export default function TeachingReportCardView({
       }
       setErrorMsg(err?.message || "Lỗi kết nối khi quét điểm từ LMS.");
     } finally {
-      if (
-        activeClassIdRef.current === targetClassId &&
-        scrapeBusyReqRef.current === myBusyId
-      ) {
-        setIsScrapingLms(false);
+      if (scrapeBusyReqRef.current === myBusyId) {
+        inFlightOpRef.current.scraping = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsScrapingLms(false);
+        }
       }
     }
   };
@@ -670,7 +694,15 @@ export default function TeachingReportCardView({
       !targetClassId ||
       !isClassMatched ||
       !record ||
-      record.classId?.trim().toUpperCase() !== targetClassId
+      record.classId?.trim().toUpperCase() !== targetClassId ||
+      isScrapingLms ||
+      isScrapingExternal ||
+      isApproving ||
+      isSyncingTeaching ||
+      isSavingOverride ||
+      inFlightOpRef.current.scraping ||
+      inFlightOpRef.current.approving ||
+      inFlightOpRef.current.syncing
     ) {
       return;
     }
@@ -678,6 +710,7 @@ export default function TeachingReportCardView({
     const expectedVersion = record.draftVersion;
     const myOpGen = ++opGenRef.current;
     const myBusyId = ++approveBusyReqRef.current;
+    inFlightOpRef.current.approving = true;
     loadReqIdRef.current += 1;
     setIsLoading(false);
     setIsApproving(true);
@@ -729,11 +762,11 @@ export default function TeachingReportCardView({
       }
       setErrorMsg(err?.message || "Lỗi kết nối khi duyệt Phiếu điểm.");
     } finally {
-      if (
-        activeClassIdRef.current === targetClassId &&
-        approveBusyReqRef.current === myBusyId
-      ) {
-        setIsApproving(false);
+      if (approveBusyReqRef.current === myBusyId) {
+        inFlightOpRef.current.approving = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsApproving(false);
+        }
       }
     }
   };
@@ -744,14 +777,29 @@ export default function TeachingReportCardView({
       !targetClassId ||
       !isClassMatched ||
       !record ||
-      record.classId?.trim().toUpperCase() !== targetClassId
+      record.classId?.trim().toUpperCase() !== targetClassId ||
+      isScrapingLms ||
+      isScrapingExternal ||
+      isApproving ||
+      isSyncingTeaching ||
+      isSavingOverride ||
+      inFlightOpRef.current.scraping ||
+      inFlightOpRef.current.approving ||
+      inFlightOpRef.current.syncing
     ) {
+      return;
+    }
+    if (staleness?.hasNewerSession14 || staleness?.hasNewerManualCheckpoint) {
+      setErrorMsg(
+        "Có dữ liệu Buổi 14 hoặc điểm Check-point sửa tay mới hơn bản quét hiện tại. Vui lòng bấm '🔄 Quét lại điểm LMS' trước khi đẩy lên Teaching."
+      );
       return;
     }
 
     const expectedVersion = record.draftVersion;
     const myOpGen = ++opGenRef.current;
     const myBusyId = ++syncBusyReqRef.current;
+    inFlightOpRef.current.syncing = true;
     loadReqIdRef.current += 1;
     setIsLoading(false);
     setIsSyncingTeaching(true);
@@ -805,11 +853,11 @@ export default function TeachingReportCardView({
       }
       setErrorMsg(err?.message || "Lỗi kết nối khi đồng bộ điểm lên Teaching.");
     } finally {
-      if (
-        activeClassIdRef.current === targetClassId &&
-        syncBusyReqRef.current === myBusyId
-      ) {
-        setIsSyncingTeaching(false);
+      if (syncBusyReqRef.current === myBusyId) {
+        inFlightOpRef.current.syncing = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsSyncingTeaching(false);
+        }
       }
     }
   };
@@ -820,8 +868,22 @@ export default function TeachingReportCardView({
       !targetClassId ||
       !isClassMatched ||
       !record ||
-      record.classId?.trim().toUpperCase() !== targetClassId
+      record.classId?.trim().toUpperCase() !== targetClassId ||
+      isScrapingLms ||
+      isScrapingExternal ||
+      isApproving ||
+      isSyncingTeaching ||
+      isSavingOverride ||
+      inFlightOpRef.current.scraping ||
+      inFlightOpRef.current.approving ||
+      inFlightOpRef.current.syncing
     ) {
+      return;
+    }
+    if (staleness?.hasNewerSession14 || staleness?.hasNewerManualCheckpoint) {
+      setErrorMsg(
+        "Có dữ liệu Buổi 14 hoặc điểm Check-point sửa tay mới hơn bản quét hiện tại. Vui lòng bấm '🔄 Quét lại điểm LMS' trước khi đẩy lên Teaching."
+      );
       return;
     }
 
@@ -829,6 +891,7 @@ export default function TeachingReportCardView({
     const myOpGen = ++opGenRef.current;
     const myApproveBusyId = ++approveBusyReqRef.current;
     const mySyncBusyId = ++syncBusyReqRef.current;
+    inFlightOpRef.current.approving = true;
     loadReqIdRef.current += 1;
     setIsLoading(false);
     setIsApproving(true);
@@ -873,12 +936,13 @@ export default function TeachingReportCardView({
       );
 
       // Step 2: Immediately sync to Teaching with Read-after-Write verification
-      if (
-        activeClassIdRef.current === targetClassId &&
-        approveBusyReqRef.current === myApproveBusyId
-      ) {
-        setIsApproving(false);
+      if (approveBusyReqRef.current === myApproveBusyId) {
+        inFlightOpRef.current.approving = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsApproving(false);
+        }
       }
+      inFlightOpRef.current.syncing = true;
       setIsSyncingTeaching(true);
 
       const syncRes = await fetch("/api/report-card/sync-teaching", {
@@ -930,17 +994,17 @@ export default function TeachingReportCardView({
         err?.message || "Lỗi kết nối khi duyệt & đồng bộ điểm lên Teaching."
       );
     } finally {
-      if (
-        activeClassIdRef.current === targetClassId &&
-        approveBusyReqRef.current === myApproveBusyId
-      ) {
-        setIsApproving(false);
+      if (approveBusyReqRef.current === myApproveBusyId) {
+        inFlightOpRef.current.approving = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsApproving(false);
+        }
       }
-      if (
-        activeClassIdRef.current === targetClassId &&
-        syncBusyReqRef.current === mySyncBusyId
-      ) {
-        setIsSyncingTeaching(false);
+      if (syncBusyReqRef.current === mySyncBusyId) {
+        inFlightOpRef.current.syncing = false;
+        if (activeClassIdRef.current === targetClassId) {
+          setIsSyncingTeaching(false);
+        }
       }
     }
   };
@@ -1324,39 +1388,80 @@ export default function TeachingReportCardView({
   const showFinalCols = stageFilter === "all";
 
   const matchedRecord = isClassMatched ? record : null;
-  const primarySyncAction =
-    matchedRecord?.status === "APPROVED"
-      ? {
-          onClick: handleSyncToTeaching,
-          className: "neo-btn-yellow",
-          title: "Đồng bộ bản đã duyệt lên teachingmindx.top/hocsinh.php",
-          label: <>🚀 Đẩy bản đã duyệt</>,
-        }
-      : matchedRecord?.status === "FAILED" && Boolean(matchedRecord.contentHash)
-      ? {
-          onClick: handleSyncToTeaching,
-          className: "neo-btn-yellow",
-          title: "Thử đồng bộ lại bản đã duyệt lên teachingmindx.top/hocsinh.php",
-          label: <>🔄 Thử lại Teaching</>,
-        }
-      : matchedRecord?.status === "VERIFIED"
-      ? {
-          onClick: handleApproveAndSyncTeaching,
-          className: "neo-btn-neutral",
-          title: "Phiếu điểm đã đồng bộ lên Teaching — bấm nếu cần duyệt & đẩy lại",
-          label: <>✓ Đã đồng bộ (Đẩy lại)</>,
-        }
-      : {
-          onClick: handleApproveAndSyncTeaching,
-          className: "neo-btn-emerald mindx-dark-keep",
-          title: "Duyệt và đồng bộ ngay toàn bộ điểm lên teachingmindx.top/hocsinh.php",
-          label: (
-            <>
-              ✅ Duyệt &amp; Đẩy Teaching
-              <span className="sr-only"> Đồng bộ Teaching</span>
-            </>
-          ),
-        };
+  const isStaleMatched = Boolean(isClassMatched && staleness?.isStale);
+  const hasNewerSourceData = Boolean(
+    isClassMatched &&
+      (staleness?.hasNewerSession14 || staleness?.hasNewerManualCheckpoint)
+  );
+  const stalenessHeadline = !isStaleMatched
+    ? ""
+    : staleness?.hasNewerSession14 && staleness?.missingCheckpointScores
+    ? "⚠️ Có dữ liệu Buổi 14 mới và thiếu điểm Check-point, bấm Quét lại"
+    : staleness?.hasNewerSession14
+    ? "⚠️ Có dữ liệu Buổi 14 mới, bấm Quét lại"
+    : staleness?.hasNewerManualCheckpoint && !staleness?.missingCheckpointScores
+    ? "⚠️ Có điểm Check-point sửa tay mới, bấm Quét lại"
+    : "⚠️ Bản quét hiện tại chưa có đủ điểm Check-point, bấm Quét lại";
+  const visibleStalenessReasons = (() => {
+    if (!isStaleMatched || !Array.isArray(staleness?.reasons)) return [];
+    const norm = (s: string) => s.replace(/^⚠️\s*/u, "").trim().toLowerCase();
+    const normHeadline = norm(stalenessHeadline);
+    return Array.from(
+      new Set(staleness.reasons.map((r) => String(r || "").trim()).filter(Boolean))
+    ).filter((reason) => {
+      const normReason = norm(reason);
+      if (!normReason) return false;
+      if (normHeadline.includes(normReason)) return false;
+      if (
+        staleness.hasNewerSession14 &&
+        normReason === "có dữ liệu buổi 14 mới, bấm quét lại"
+      ) {
+        return false;
+      }
+      return true;
+    });
+  })();
+
+  const primarySyncAction = hasNewerSourceData
+    ? {
+        onClick: handleApproveAndSyncTeaching,
+        className: "neo-btn-neutral",
+        title:
+          "Có dữ liệu Buổi 14 hoặc điểm Check-point sửa tay mới hơn bản quét hiện tại — hãy bấm '🔄 Quét lại điểm LMS' trước khi đẩy lên Teaching",
+        label: <>⏳ Cần quét lại LMS</>,
+      }
+    : matchedRecord?.status === "APPROVED"
+    ? {
+        onClick: handleSyncToTeaching,
+        className: "neo-btn-yellow",
+        title: "Đồng bộ bản đã duyệt lên teachingmindx.top/hocsinh.php",
+        label: <>🚀 Đẩy bản đã duyệt</>,
+      }
+    : matchedRecord?.status === "FAILED" && Boolean(matchedRecord.contentHash)
+    ? {
+        onClick: handleSyncToTeaching,
+        className: "neo-btn-yellow",
+        title: "Thử đồng bộ lại bản đã duyệt lên teachingmindx.top/hocsinh.php",
+        label: <>🔄 Thử lại Teaching</>,
+      }
+    : matchedRecord?.status === "VERIFIED"
+    ? {
+        onClick: handleApproveAndSyncTeaching,
+        className: "neo-btn-neutral",
+        title: "Phiếu điểm đã đồng bộ lên Teaching — bấm nếu cần duyệt & đẩy lại",
+        label: <>✓ Đã đồng bộ (Đẩy lại)</>,
+      }
+    : {
+        onClick: handleApproveAndSyncTeaching,
+        className: "neo-btn-emerald mindx-dark-keep",
+        title: "Duyệt và đồng bộ ngay toàn bộ điểm lên teachingmindx.top/hocsinh.php",
+        label: (
+          <>
+            ✅ Duyệt &amp; Đẩy Teaching
+            <span className="sr-only"> Đồng bộ Teaching</span>
+          </>
+        ),
+      };
 
   return (
     <div className="space-y-5">
@@ -1400,12 +1505,29 @@ export default function TeachingReportCardView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="rc-scan-lms-btn"
               onClick={handleScrapeFromLms}
-              disabled={isScrapingLms || isScrapingExternal || !effectiveClassId}
-              className="neo-btn-blue px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer mindx-dark-keep"
+              disabled={
+                isScrapingLms ||
+                isScrapingExternal ||
+                isApproving ||
+                isSyncingTeaching ||
+                isSavingOverride ||
+                !effectiveClassId
+              }
+              title={
+                isStaleMatched
+                  ? "Quét lại điểm mới nhất từ MindX LMS để cập nhật Phiếu điểm"
+                  : "Quét điểm BTVN, Check-point và Buổi 14 từ MindX LMS"
+              }
+              className={`${
+                isStaleMatched ? "neo-btn-yellow" : "neo-btn-blue mindx-dark-keep"
+              } px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer`}
             >
               {isScrapingLms || isScrapingExternal
                 ? "⏳ Đang quét LMS..."
+                : isStaleMatched
+                ? "🔄 Quét lại điểm LMS"
                 : "🔄 Quét điểm LMS"}
             </button>
 
@@ -1416,8 +1538,12 @@ export default function TeachingReportCardView({
               disabled={
                 !isClassMatched ||
                 isLoading ||
+                isScrapingLms ||
+                isScrapingExternal ||
                 isApproving ||
                 isSyncingTeaching ||
+                isSavingOverride ||
+                hasNewerSourceData ||
                 !computedReportCard ||
                 computedReportCard.students.length === 0
               }
@@ -1625,30 +1751,19 @@ export default function TeachingReportCardView({
         )}
 
       {/* Staleness Warning Banner (S4.3) */}
-      {isClassMatched && staleness?.isStale && (
-        <div className="bg-amber-950/60 border border-amber-700 text-amber-200 px-4 py-3 rounded-xl text-sm flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <div className="font-bold text-amber-300">
-              {staleness.hasNewerSession14 && staleness.missingCheckpointScores
-                ? "⚠️ Có dữ liệu Buổi 14 mới và thiếu điểm Check-point, bấm Quét lại"
-                : staleness.hasNewerSession14
-                ? "⚠️ Có dữ liệu Buổi 14 mới, bấm Quét lại"
-                : "⚠️ Bản quét hiện tại chưa có đủ điểm Check-point, bấm Quét lại"}
-            </div>
-            {Array.isArray(staleness.reasons) && staleness.reasons.length > 0 && (
-              <div className="text-xs text-amber-200/90">
-                {staleness.reasons.join(" • ")}
-              </div>
-            )}
+      {isStaleMatched && (
+        <div
+          data-testid="report-card-staleness-banner"
+          className="bg-amber-50 border-2 border-amber-700 text-amber-950 shadow-[3px_3px_0_#0f172a] dark:bg-[#291c0a] dark:border-amber-400 dark:text-amber-100 dark:shadow-[3px_3px_0_#020617] px-4 py-3 rounded-xl text-sm space-y-1"
+        >
+          <div className="font-extrabold text-amber-950 dark:text-amber-100">
+            {stalenessHeadline}
           </div>
-          <button
-            type="button"
-            onClick={handleScrapeFromLms}
-            disabled={isScrapingLms || isScrapingExternal}
-            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white border border-amber-400 transition cursor-pointer mindx-dark-keep"
-          >
-            {isScrapingLms || isScrapingExternal ? "⏳ Đang quét..." : "🔄 Quét lại"}
-          </button>
+          {visibleStalenessReasons.length > 0 && (
+            <div className="text-xs font-semibold text-amber-900 dark:text-[#fde68a]">
+              {visibleStalenessReasons.join(" • ")}
+            </div>
+          )}
         </div>
       )}
 

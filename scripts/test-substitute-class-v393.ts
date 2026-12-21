@@ -1566,15 +1566,10 @@ async function main() {
           "Đẩy LMS B14 (Chế độ Dạy thay)",
           `[${theme}] Step 3 tooltip must show LMS-only substitute mode, got '${step3Title}'`
         );
-        const submitBarStep3Title = await page
-          .locator('[data-testid="spck-submitbar-step3-submit"]')
-          .getAttribute("title");
-        assert.ok(
-          submitBarStep3Title?.includes("Chế độ Dạy thay") &&
-            submitBarStep3Title?.includes("MindX LMS") &&
-            !submitBarStep3Title?.includes("Teaching") &&
-            !submitBarStep3Title?.includes("Phiếu điểm"),
-          `[${theme}] [A3] SubmitBar Step 3 tooltip must be LMS-only for substitute class, got '${submitBarStep3Title}'`
+        assert.equal(
+          await page.locator('[data-testid="spck-submitbar-step3-submit"]').count(),
+          0,
+          `[${theme}] [A3] Duplicate bottom spck-submitbar-step3-submit must be removed`
         );
         const lmsOnlyBadgeText = await page
           .locator('[data-testid="spck-step3-lms-only-badge"]')
@@ -1709,7 +1704,7 @@ async function main() {
               body: JSON.stringify({ success: false, error: "Blocked in test" }),
             });
           });
-          await page.locator('[data-testid="spck-submitbar-step3-submit"]').click();
+          await page.locator('[data-testid="spck-main-step3-submit"]').click();
           await page.waitForSelector('[data-testid="s14-combo-steps-grid"]', { timeout: 15000 });
           const gridText = await page.locator('[data-testid="s14-combo-steps-grid"]').textContent();
           assert.ok(

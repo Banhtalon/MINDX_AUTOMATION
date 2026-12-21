@@ -832,14 +832,17 @@ async function main() {
           `[${mode}] Previous Session 13 row must remain intact on screen!`
         );
 
-        // Verify Step 1/2/3 & substitute toggle buttons disabled
+        // Verify Step 1/2/3 & substitute toggle buttons disabled (and bottom Step 3 duplicate removed)
         const headerStep1 = page.locator('[data-testid="spck-main-step1-sync"]');
         const headerStep3 = page.locator('[data-testid="spck-main-step3-submit"]');
-        const submitBarStep3 = page.locator('[data-testid="spck-submitbar-step3-submit"]');
         const subToggleBtn = page.locator('[data-testid="spck-toggle-substitute-btn"]');
         assert.equal(await headerStep1.isEnabled(), false, `[${mode}] headerStep1 MUST be disabled!`);
         assert.equal(await headerStep3.isEnabled(), false, `[${mode}] headerStep3 MUST be disabled!`);
-        assert.equal(await submitBarStep3.isEnabled(), false, `[${mode}] submitBarStep3 MUST be disabled!`);
+        assert.equal(
+          await page.locator('[data-testid="spck-submitbar-step3-submit"]').count(),
+          0,
+          `[${mode}] Duplicate bottom spck-submitbar-step3-submit must be removed!`
+        );
         assert.equal(await subToggleBtn.isEnabled(), false, `[${mode}] spck-toggle-substitute-btn MUST be disabled!`);
 
         // Expand "Chi tiết" (read-only) and verify per-row write buttons/inputs are ALL disabled!

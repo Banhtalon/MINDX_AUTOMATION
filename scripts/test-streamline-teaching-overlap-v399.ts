@@ -343,6 +343,14 @@ async function main() {
     topic: "Bài 6 Kiểm thử",
     date: "2026-12-05",
   });
+  classSessionRepo.upsert({
+    classId: "VT-C4K-SUB399",
+    className: "VT-C4K-SUB399",
+    sessionId: "VT-C4K-SUB399_SESS_12",
+    sessionNumber: 12,
+    topic: "SPCK Buổi 12",
+    date: "2026-12-12",
+  });
 
   reportCardRepo.saveLmsSnapshot("VT-C4K-MAIN399", {
     classId: "VT-C4K-MAIN399",

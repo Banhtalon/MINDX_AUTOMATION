@@ -6,10 +6,10 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
-  Send,
   TrendingUp,
 } from "lucide-react";
 import { getSpckVerifiedTeachingProgressSuggestion } from "@/lib/teaching/session-progress-mapper";
+import type { SpckTeachingProgressPushResultUI } from "./types";
 import { getSessionSlotDisplay, SpckWorkflowController } from "./useSpckWorkflow";
 
 export interface SubmitBarProps {
@@ -28,7 +28,7 @@ export function SubmitBar({
     lastSubmissionSummary,
     handleApproveAndUpload,
     handleSubmitSession14Combo,
-    handleMainStep3SubmitAll,
+    pushTeachingProgressInternal,
     mainStep3Running,
     teachingProgressPushState,
     skippedUnreadyByStudent,
@@ -38,7 +38,6 @@ export function SubmitBar({
     uploadingS14EvalLms,
     isAnyOperationBusy,
     uploading,
-    effectiveSelectedStudentIds,
     selectedSessionNumber,
     selectedClassId,
     setLastSubmissionSummary,
@@ -48,15 +47,6 @@ export function SubmitBar({
   const isSubstituteClass = Boolean(
     isSelectedClassSubstituteProp ?? workflowIsSubstitute
   );
-  const isEvalOnlySession14 =
-    selectedSessionNumber === 14 &&
-    rows.length === 0 &&
-    session14Evals.length > 0;
-  const hasDataForStep3 =
-    rows.length > 0 ||
-    (selectedSessionNumber === 14 && session14Evals.length > 0);
-  const hasSelectedForStep3 =
-    effectiveSelectedStudentIds.length > 0 || isEvalOnlySession14;
 
   const pushReqSeqRef = useRef(0);
   const [teachingPushState, setTeachingPushState] = useState<{
@@ -232,7 +222,13 @@ export function SubmitBar({
   const targetCheckStudentIds =
     presentActiveRosterStudents.length > 0
       ? presentActiveRosterStudents.map((s) => s.studentId)
-      : assignedStudentIds.filter((sid) => !absentExemptStudentIdSet.has(sid));
+      : assignedStudentIds.length > 0
+      ? assignedStudentIds.filter((sid) => !absentExemptStudentIdSet.has(sid))
+      : isSpckExemptClass
+      ? evalsForCurrentClass
+          .map((ev) => ev.studentId)
+          .filter((sid) => Boolean(sid) && !absentExemptStudentIdSet.has(sid))
+      : [];
 
   const allAssignedStudentsHaveVerifiedEval =
     targetCheckStudentIds.length > 0 &&
@@ -278,6 +274,12 @@ export function SubmitBar({
         (isSpckExemptClass || rawTeachingSuggestion.shouldShow)
       : rawTeachingSuggestion.shouldShow;
 
+  const isExemptSession14ReadyForTeaching =
+    !isSubstituteClass &&
+    selectedSessionNumber === 14 &&
+    isSpckExemptClass &&
+    session14EvalReadyForHandoff;
+
   const teachingSuggestion =
     isSubstituteClass ||
     (selectedSessionNumber === 14 && !session14EvalReadyForHandoff)
@@ -286,13 +288,21 @@ export function SubmitBar({
           shouldShow: false,
           description: "",
         }
+      : isExemptSession14ReadyForTeaching
+      ? {
+          ...rawTeachingSuggestion,
+          shouldShow: true,
+          targetPercent: 100 as const,
+          milestoneTaskCount: 5 as const,
+          buttonText: "Cập nhật tiến độ Teaching lên 100%",
+        }
       : rawTeachingSuggestion;
 
   const showSession14ReportCardHandoff =
     !isSubstituteClass &&
     selectedSessionNumber === 14 &&
     session14EvalReadyForHandoff &&
-    rawTeachingSuggestion.shouldShow;
+    (isSpckExemptClass || rawTeachingSuggestion.shouldShow);
 
   const isTeachingPushStateConfirmed =
     hasSelectedClass &&
@@ -347,8 +357,10 @@ export function SubmitBar({
       isSubstituteClass ||
       !selectedClassId ||
       !teachingSuggestion.shouldShow ||
+      teachingSuggestion.milestoneTaskCount === null ||
       (selectedSessionNumber === 14 && !session14EvalReadyForHandoff) ||
-      teachingPushState.loading
+      teachingPushState.loading ||
+      teachingProgressPushState.status === "RUNNING"
     ) {
       return;
     }
@@ -356,7 +368,13 @@ export function SubmitBar({
     const reqClassId = selectedClassId;
     const reqSessionNumber = selectedSessionNumber;
     const reqTargetPercent = teachingSuggestion.targetPercent;
-    const reqMilestoneCount = teachingSuggestion.milestoneTaskCount;
+    const reqMilestoneCount = teachingSuggestion.milestoneTaskCount as 3 | 4 | 5;
+    const verifiedCountForApi = isExemptSession14ReadyForTeaching
+      ? targetCheckStudentIds.length
+      : verifiedSpckCountForCurrentSession;
+    const expectedRosterCountForApi = isExemptSession14ReadyForTeaching
+      ? targetCheckStudentIds.length
+      : expectedPresentRosterCount || verifiedSpckCountForCurrentSession;
 
     setTeachingPushState({
       classId: reqClassId,
@@ -367,34 +385,97 @@ export function SubmitBar({
       error: null,
     });
     try {
-      const res = await fetch("/api/teaching-projects/progress", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          classCode: reqClassId,
-          milestoneTaskCount: reqMilestoneCount,
-          resetOthers: false,
-          allowDecrease: false,
-          verifiedSpckCount: verifiedSpckCountForCurrentSession,
-          expectedRosterCount:
-            expectedPresentRosterCount || verifiedSpckCountForCurrentSession,
-        }),
-      });
-      const data = await res.json();
+      let result: SpckTeachingProgressPushResultUI;
+      if (typeof pushTeachingProgressInternal === "function") {
+        result = await pushTeachingProgressInternal(
+          reqClassId,
+          reqMilestoneCount,
+          reqSessionNumber,
+          {
+            verifiedSpckCount: verifiedCountForApi,
+            expectedRosterCount: expectedRosterCountForApi,
+            fromFallbackButton: true,
+          }
+        );
+      } else {
+        const res = await fetch("/api/teaching-projects/progress", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classCode: reqClassId,
+            milestoneTaskCount: reqMilestoneCount,
+            resetOthers: false,
+            allowDecrease: false,
+            verifiedSpckCount: verifiedCountForApi,
+            expectedRosterCount: expectedRosterCountForApi,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        const isConfirmedOk = Boolean(
+          res.ok &&
+            data !== null &&
+            typeof data === "object" &&
+            !Array.isArray(data) &&
+            data.success === true
+        );
+        result = isConfirmedOk
+          ? {
+              classId: reqClassId,
+              sessionNumber: reqSessionNumber,
+              status: "SUCCESS",
+              targetPercent: reqTargetPercent,
+              updatedCount:
+                typeof data.updatedCount === "number" ? data.updatedCount : null,
+              message: data.message ?? null,
+            }
+          : {
+              classId: reqClassId,
+              sessionNumber: reqSessionNumber,
+              status: "WARNING",
+              targetPercent: reqTargetPercent,
+              updatedCount: null,
+              message:
+                (data !== null &&
+                  typeof data === "object" &&
+                  !Array.isArray(data) &&
+                  typeof data.error === "string" &&
+                  data.error.trim()) ||
+                "Chưa xác nhận được kết quả từ Teaching — vui lòng kiểm tra hoặc thử lại",
+            };
+      }
       if (pushReqSeqRef.current !== reqSeq) {
         return;
       }
-      if (!res.ok || !data.success) {
-        throw new Error(
-          data.error || "Không thể cập nhật tiến độ Teaching tự động."
-        );
+      if (result.status === "IDLE") {
+        setTeachingPushState({
+          classId: reqClassId,
+          sessionNumber: reqSessionNumber,
+          loading: false,
+          verifiedPercent: null,
+          updatedCount: null,
+          error: null,
+        });
+        return;
+      }
+      if (result.status !== "SUCCESS") {
+        setTeachingPushState({
+          classId: reqClassId,
+          sessionNumber: reqSessionNumber,
+          loading: false,
+          verifiedPercent: null,
+          updatedCount: null,
+          error:
+            result.message ||
+            "Chưa xác nhận được kết quả từ Teaching — vui lòng kiểm tra hoặc thử lại",
+        });
+        return;
       }
       setTeachingPushState({
         classId: reqClassId,
         sessionNumber: reqSessionNumber,
         loading: false,
         verifiedPercent: reqTargetPercent,
-        updatedCount: data.updatedCount ?? null,
+        updatedCount: result.updatedCount ?? null,
         error: null,
       });
     } catch (err) {
@@ -544,50 +625,6 @@ export function SubmitBar({
                 </span>
               </button>
             )}
-
-          <button
-            type="button"
-            data-testid="spck-submitbar-step3-submit"
-            title={
-              isSubstituteClass
-                ? selectedSessionNumber === 12
-                  ? `${effectiveSelectedStudentIds.length} HV → Chỉ đẩy MindX LMS B12 (Chế độ Dạy thay)`
-                  : selectedSessionNumber === 13
-                  ? `${effectiveSelectedStudentIds.length} HV → Chỉ đẩy MindX LMS B13 (Chế độ Dạy thay)`
-                  : "Buổi 14 → Chỉ đẩy MindX LMS (SPCK + Đánh giá • Chế độ Dạy thay)"
-                : selectedSessionNumber === 12
-                ? `${effectiveSelectedStudentIds.length} HV → LMS + Teaching 60%`
-                : selectedSessionNumber === 13
-                ? `${effectiveSelectedStudentIds.length} HV → LMS + Teaching 80%`
-                : "Buổi 14 → LMS + Teaching 100% + Phiếu điểm"
-            }
-            onClick={() => void handleMainStep3SubmitAll()}
-            disabled={
-              isAnyOperationBusy ||
-              isSessionLoadLocked ||
-              !selectedClassId ||
-              !hasDataForStep3 ||
-              !hasSelectedForStep3
-            }
-            className="spck-btn-primary flex items-center space-x-2 px-5 py-2.5 rounded-xl disabled:opacity-50 text-sm font-extrabold transition-colors cursor-pointer shadow"
-          >
-            {mainStep3Running ||
-            uploading ||
-            uploadingS14EvalLms ||
-            session14ComboStatus.running ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
-            <span>
-              3. Duyệt &amp; Nộp tất cả
-              {selectedSessionNumber === 14
-                ? rows.length > 0
-                  ? ` (Buổi 14 • ${effectiveSelectedStudentIds.length} HV)`
-                  : " (Buổi 14)"
-                : ` (${effectiveSelectedStudentIds.length} HV)`}
-            </span>
-          </button>
         </div>
       </div>
 
@@ -859,13 +896,15 @@ export function SubmitBar({
                     }
                     disabled={
                       teachingPushState.loading ||
+                      teachingProgressPushState.status === "RUNNING" ||
                       mainStep3Running ||
                       isAnyOperationBusy ||
                       isSessionLoadLocked
                     }
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
                   >
-                    {teachingPushState.loading ? (
+                    {teachingPushState.loading ||
+                    teachingProgressPushState.status === "RUNNING" ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <TrendingUp className="w-3.5 h-3.5" />
@@ -882,7 +921,13 @@ export function SubmitBar({
                     )}&autoScan=1`}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold shadow-xs transition-colors"
                   >
-                    <span>📋 Mở Phiếu điểm → Quét</span>
+                    <span>
+                      {isComboForCurrentClass &&
+                      comboReportCardResult === null &&
+                      isComboTeachingConfirmed
+                        ? "📋 Có đánh giá mới · Mở Phiếu điểm"
+                        : "📋 Mở Phiếu điểm → Quét"}
+                    </span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
@@ -911,7 +956,8 @@ export function SubmitBar({
         hasSelectedClass &&
         teachingPushState.classId === selectedClassId &&
         teachingPushState.sessionNumber === selectedSessionNumber &&
-        teachingPushState.verifiedPercent !== null && (
+        teachingPushState.verifiedPercent !== null &&
+        (selectedSessionNumber === 14 || !isTeachingPushStateConfirmed) && (
           <div className="spck-pill-success px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>

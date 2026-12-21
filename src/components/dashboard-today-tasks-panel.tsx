@@ -125,26 +125,7 @@ function getCompactSessionLabel(card: ClassTodayTodoCard): string {
 }
 
 function resolvePendingPrimaryActionLabel(card: ClassTodayTodoCard): string {
-  if (card.primaryActionLabel && card.primaryActionLabel.trim()) {
-    return card.primaryActionLabel.trim();
-  }
-  const firstPending = card.steps.find((s) => !s.isDone) || card.steps[0];
-  if (!firstPending) return "Xử lý";
-  const href = String(firstPending.href || "").trim();
-  const label = String(firstPending.label || "").trim();
-  if (href.startsWith("/session-comments")) return "Nhận xét";
-  if (href.startsWith("/final-project")) {
-    if (/đánh giá/i.test(label)) {
-      return card.currentSessionNumber >= 14 ? "Đánh giá B14" : "Đánh giá";
-    }
-    return "Nộp SPCK";
-  }
-  if (href.startsWith("/homework-grader")) return "Mở phiếu điểm";
-  if (href.startsWith("/teaching-projects")) {
-    const pctMatch = label.match(/(\d{2,3}%)/);
-    return pctMatch ? `Tiến độ ${pctMatch[1]}` : "Tiến độ";
-  }
-  return "Xử lý";
+  return card.primaryActionLabel?.trim() || "Xử lý";
 }
 
 function buildStepTooltip(

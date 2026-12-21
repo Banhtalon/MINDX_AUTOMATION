@@ -719,13 +719,27 @@ async function main() {
       "Case B: Staleness reasons must mention Buổi 14"
     );
 
-    // Verify TeachingReportCardView renders the amber staleness banner when isStale is true
+    // Verify TeachingReportCardView renders high-contrast staleness banner, single highlighted scan button,
+    // blocks pushing stale snapshot on newer Session 14 data, and never repeats Session 14 reason twice
+    let stalePushCalls = 0;
     const hStale = createReportCardViewHarness(
-      async () => ({
-        ok: true,
-        status: 200,
-        json: async () => jsonB,
-      }),
+      async (_url: string, options?: any) => {
+        if (options?.method && options.method !== "GET") {
+          stalePushCalls += 1;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...jsonB,
+            record: {
+              ...jsonB.record,
+              status: "VERIFIED",
+              contentHash: "verified_hash_s14",
+            },
+          }),
+        };
+      },
       { classId, classCode: classId }
     );
     await hStale.flush();
@@ -734,8 +748,189 @@ async function main() {
       hStale.treeText.includes("Có dữ liệu Buổi 14 mới, bấm Quét lại"),
       "UI must display 'Có dữ liệu Buổi 14 mới, bấm Quét lại' banner when stale"
     );
+    assert.equal(
+      hStale.treeText.split("Có dữ liệu Buổi 14 mới, bấm Quét lại").length - 1,
+      1,
+      "Staleness banner must NOT repeat Session 14 reason text twice"
+    );
+    const staleScanBtn = hStale.findByTestId("rc-scan-lms-btn");
+    assert.ok(staleScanBtn, "Top scan button must render");
+    assert.ok(
+      String(staleScanBtn.props.className).includes("neo-btn-yellow"),
+      "Top scan button must highlight neo-btn-yellow when stale"
+    );
+    assert.ok(
+      hStale.treeText.includes("🔄 Quét lại điểm LMS"),
+      "Top scan button must switch label to '🔄 Quét lại điểm LMS' when stale"
+    );
+    const staleBannerNode = hStale.findByTestId("report-card-staleness-banner");
+    assert.ok(staleBannerNode, "Staleness banner must render with testid");
+    assert.equal(
+      JSON.stringify(staleBannerNode).includes("🔄 Quét lại"),
+      false,
+      "Duplicate '🔄 Quét lại' button inside staleness banner must be removed"
+    );
+    const stalePrimaryBtn = hStale.findByTestId("rc-primary-sync-btn");
+    assert.equal(
+      stalePrimaryBtn?.props.disabled,
+      true,
+      "Primary sync button MUST be disabled when hasNewerSession14 is true"
+    );
+    assert.ok(
+      hStale.treeText.includes("Cần quét lại LMS"),
+      "Primary sync button must show '⏳ Cần quét lại LMS' when newer Session 14 data exists"
+    );
+    assert.equal(
+      hStale.treeText.includes("Đã đồng bộ (Đẩy lại)"),
+      false,
+      "Must NOT render '✓ Đã đồng bộ (Đẩy lại)' while newer Session 14 data is un-scanned"
+    );
+    await hStale.api.handleApproveAndSyncTeaching();
+    await hStale.api.handleSyncToTeaching();
+    await hStale.flush();
+    assert.equal(
+      stalePushCalls,
+      0,
+      "handleApproveAndSyncTeaching & handleSyncToTeaching must refuse to push when hasNewerSession14 is true"
+    );
 
-    // Case C: Missing CP2 score
+    // Case B2: Manual Checkpoint newer data ONLY -> accurate headline + push blocked
+    const jsonManualCp = structuredClone(jsonB);
+    jsonManualCp.staleness = {
+      isStale: true,
+      hasNewerSession14: false,
+      hasNewerManualCheckpoint: true,
+      missingCheckpointScores: false,
+      missingCp1: false,
+      missingCp2: false,
+      latestSession14UpdatedAt: null,
+      scrapedAt: snapFresh.scrapedAt,
+      reasons: ["Có điểm Check-point sửa tay mới từ trang Nhận xét buổi học"],
+    };
+    const hManualCp = createReportCardViewHarness(
+      async () => ({ ok: true, status: 200, json: async () => jsonManualCp }),
+      { classId, classCode: classId }
+    );
+    await hManualCp.flush();
+    assert.ok(
+      hManualCp.treeText.includes("Có điểm Check-point sửa tay mới, bấm Quét lại"),
+      "Manual CP-only staleness must render accurate manual-CP headline"
+    );
+    assert.equal(
+      hManualCp.findByTestId("rc-primary-sync-btn")?.props.disabled,
+      true,
+      "Primary sync button MUST be disabled when hasNewerManualCheckpoint is true"
+    );
+
+    // Case B3: Mutual exclusion while external scrape is running -> primary button disabled & handlers refuse
+    let blockedWhileScanningCalls = 0;
+    const hExternalScan = createReportCardViewHarness(
+      async (_url: string, options?: any) => {
+        if (options?.method && options.method !== "GET") {
+          blockedWhileScanningCalls += 1;
+        }
+        return { ok: true, status: 200, json: async () => jsonA };
+      },
+      { classId, classCode: classId, isScrapingExternal: true }
+    );
+    await hExternalScan.flush();
+    assert.equal(
+      hExternalScan.findByTestId("rc-primary-sync-btn")?.props.disabled,
+      true,
+      "Primary sync button must be disabled while external scrape is active"
+    );
+    await hExternalScan.api.handleApproveAndSyncTeaching();
+    await hExternalScan.api.handleSyncToTeaching();
+    await hExternalScan.api.handleApproveReportCard();
+    await hExternalScan.flush();
+    assert.equal(
+      blockedWhileScanningCalls,
+      0,
+      "Approve/Sync handlers must refuse to fire while scraping is active"
+    );
+
+    // Case B4: Switching class mid-scrape MUST reset inFlightOpRef so Class B scan & push buttons work (no deadlock!)
+    let releaseClassAScrape!: (v: any) => void;
+    const classBCalls: string[] = [];
+    const payloadClassA = {
+      ...jsonA,
+      record: { ...jsonA.record, classId: "VT-C4K-SW-A", classCode: "VT-C4K-SW-A", status: "DRAFT" },
+      snapshot: { ...jsonA.snapshot, classId: "VT-C4K-SW-A", classCode: "VT-C4K-SW-A" },
+    };
+    const payloadClassB = {
+      ...jsonA,
+      record: { ...jsonA.record, classId: "VT-C4K-SW-B", classCode: "VT-C4K-SW-B", status: "DRAFT" },
+      snapshot: { ...jsonA.snapshot, classId: "VT-C4K-SW-B", classCode: "VT-C4K-SW-B" },
+    };
+    const hSwitch = createReportCardViewHarness(
+      async (url: string, options?: any) => {
+        const u = String(url);
+        if (!options?.method || options.method === "GET") {
+          const isB = u.includes("VT-C4K-SW-B");
+          return { ok: true, status: 200, json: async () => (isB ? payloadClassB : payloadClassA) };
+        }
+        const body = options?.body ? JSON.parse(options.body) : {};
+        if (u.includes("/api/homework-grader/scores")) {
+          if (body.classCode === "VT-C4K-SW-A") {
+            return new Promise((resolve) => {
+              releaseClassAScrape = resolve;
+            });
+          }
+          classBCalls.push("B_SCRAPE");
+          return { ok: true, status: 200, json: async () => payloadClassB };
+        }
+        if (u.includes("/api/report-card/sync-teaching")) {
+          classBCalls.push("B_SYNC");
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...payloadClassB,
+              record: { ...payloadClassB.record, status: "VERIFIED", contentHash: "b_hash" },
+            }),
+          };
+        }
+        classBCalls.push("B_APPROVE");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...payloadClassB,
+            record: { ...payloadClassB.record, status: "APPROVED", contentHash: "b_hash" },
+          }),
+        };
+      },
+      { classId: "VT-C4K-SW-A", classCode: "VT-C4K-SW-A" }
+    );
+    await hSwitch.flush();
+    const pendingClassAScrape = hSwitch.api.handleScrapeFromLms();
+    await hSwitch.flush();
+    assert.equal(hSwitch.api.isScrapingLms, true, "Class A scrape must be in flight");
+
+    // Switch to Class B while Class A scrape is still unresolved
+    hSwitch.setProps({ classId: "VT-C4K-SW-B", classCode: "VT-C4K-SW-B" });
+    await hSwitch.flush();
+    assert.equal(hSwitch.api.isScrapingLms, false, "Class switch must reset isScrapingLms");
+
+    // Both Scan and Push on Class B MUST work immediately (zero deadlock from Class A inFlightOpRef!)
+    await hSwitch.findByTestId("rc-scan-lms-btn").props.onClick();
+    await hSwitch.flush();
+    await hSwitch.findByTestId("rc-primary-sync-btn").props.onClick();
+    await hSwitch.flush();
+    assert.deepEqual(
+      classBCalls,
+      ["B_SCRAPE", "B_APPROVE", "B_SYNC"],
+      "Class B scan and push buttons MUST execute normally after switching away from mid-scrape Class A"
+    );
+
+    // Resolve Class A's late scrape response and confirm Class B stays VERIFIED and unaffected
+    releaseClassAScrape({ ok: true, status: 200, json: async () => payloadClassA });
+    await pendingClassAScrape;
+    await hSwitch.flush();
+    assert.equal(hSwitch.api.record?.classId, "VT-C4K-SW-B");
+    assert.equal(hSwitch.api.record?.status, "VERIFIED");
+
+    // Case C: Missing CP2 score (ONLY missingCheckpointScores, no newer source data -> push MUST stay enabled!)
     const snapMissingCp2 = makeSnapshotFixture(classId, "2026-10-30T10:00:00.000Z", {
       missingCp2: true,
     });
@@ -748,6 +943,31 @@ async function main() {
     assert.equal(jsonC.staleness.missingCheckpointScores, true);
     assert.equal(jsonC.staleness.missingCp2, true);
     assert.equal(jsonC.staleness.hasNewerSession14, false);
+    const hMissingCpOnly = createReportCardViewHarness(
+      async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...jsonC,
+          record: {
+            ...jsonC.record,
+            status: "VERIFIED",
+            contentHash: "verified_missing_cp2",
+          },
+        }),
+      }),
+      { classId, classCode: classId }
+    );
+    await hMissingCpOnly.flush();
+    assert.equal(
+      hMissingCpOnly.findByTestId("rc-primary-sync-btn")?.props.disabled,
+      false,
+      "Missing-CP-only staleness (!hasNewerSourceData) MUST keep primary sync button enabled"
+    );
+    assert.ok(
+      hMissingCpOnly.treeText.includes("Đã đồng bộ (Đẩy lại)"),
+      "Missing-CP-only VERIFIED record must still show '✓ Đã đồng bộ (Đẩy lại)'"
+    );
 
     // Case D: Re-scrape at 10:30:00.000Z with complete CP1/CP2 & Session 14 clears staleness
     const snapRescraped = makeSnapshotFixture(classId, "2026-10-30T10:30:00.000Z", {

@@ -2659,7 +2659,12 @@ async function runTests() {
           await uiPage.evaluate(() => {
             (window as any).__apiCalls = [];
           });
-          await uiPage.locator('[data-testid="spck-submitbar-step3-submit"]').click();
+          assert.strictEqual(
+            await uiPage.locator('[data-testid="spck-submitbar-step3-submit"]').count(),
+            0,
+            "Duplicate bottom spck-submitbar-step3-submit button must be removed"
+          );
+          await uiPage.locator('[data-testid="spck-main-step3-submit"]').click();
           await uiPage.waitForFunction(
             (ms) =>
               (window as any).__apiCalls.some(

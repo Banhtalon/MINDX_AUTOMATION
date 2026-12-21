@@ -152,6 +152,18 @@ export function mergeDriveThumbRecords(
   return mapped;
 }
 
+const inFlightTeachingProgressByKey = new Map<
+  string,
+  Promise<SpckTeachingProgressPushResultUI>
+>();
+const inFlightTeachingProgressByClassSession = new Map<
+  string,
+  Promise<SpckTeachingProgressPushResultUI>
+>();
+const activeMainStep3Keys = new Set<string>();
+let teachingProgressOpSeq = 0;
+let reportCardOpSeq = 0;
+
 export interface SpckWorkflowHookParams {
   classes: ClassOption[];
   selectedClassId: string;
@@ -722,6 +734,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   useEffect(() => {
     session14SummaryOpSeqRef.current += 1;
+    teachingProgressOpSeq += 1;
+    reportCardOpSeq += 1;
     setSkippedUnreadyByStudent({});
     setTeachingProgressPushState({
       classId: undefined,
@@ -878,7 +892,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     Boolean(autoPrepStepProgress) ||
     Boolean(refreshingStudentId) ||
     Boolean(restoringBackupStudentId) ||
-    session14ComboStatus.running;
+    session14ComboStatus.running ||
+    teachingProgressPushState.status === "RUNNING" ||
+    reportCardChainState.status === "RUNNING";
 
   const inactiveStudentIdSet = useMemo(() => {
     return new Set<string>(
@@ -2586,6 +2602,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       !options?.skipApprovalConfirm &&
       !confirmBeforeDemotingApprovedRows(idsToDeploy, activeRows)
     ) {
+      if (!targetStudentIds || targetStudentIds.length === 0) {
+        options?.onForceRedeployConsumed?.();
+      }
       return {
         success: false,
         updatedRows: activeRows,
@@ -6479,7 +6498,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     async (
       targetClassCode: string,
       milestoneTaskCount: 3 | 4 | 5,
-      targetSessionNumber?: 12 | 13 | 14
+      targetSessionNumber?: 12 | 13 | 14,
+      options?: {
+        verifiedSpckCount?: number;
+        expectedRosterCount?: number;
+        fromFallbackButton?: boolean;
+      }
     ): Promise<SpckTeachingProgressPushResultUI> => {
       const targetPercent: 60 | 80 | 100 =
         milestoneTaskCount === 3 ? 60 : milestoneTaskCount === 4 ? 80 : 100;
@@ -6487,7 +6511,32 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         targetSessionNumber ??
         (milestoneTaskCount === 3 ? 12 : milestoneTaskCount === 4 ? 13 : 14);
       const normTargetClass = String(targetClassCode || "").trim().toUpperCase();
+      const lockKey = `${normTargetClass}::${resolvedSessionNumber}::${milestoneTaskCount}`;
+      const classSessionKey = `${normTargetClass}::${resolvedSessionNumber}`;
+
+      if (options?.fromFallbackButton && activeMainStep3Keys.has(classSessionKey)) {
+        return {
+          classId: targetClassCode,
+          sessionNumber: resolvedSessionNumber,
+          status: "IDLE",
+          targetPercent,
+          updatedCount: null,
+          message: null,
+        };
+      }
+
+      const existingInFlight =
+        inFlightTeachingProgressByKey.get(lockKey) ??
+        inFlightTeachingProgressByClassSession.get(classSessionKey);
+      if (existingInFlight) {
+        return await existingInFlight;
+      }
+
+      const myOpSeq = ++teachingProgressOpSeq;
       const isCurrentContext = (): boolean => {
+        if (myOpSeq !== teachingProgressOpSeq) {
+          return false;
+        }
         const liveClass = String(latestSelectedClassIdRef.current || "")
           .trim()
           .toUpperCase();
@@ -6505,32 +6554,100 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
         return true;
       };
-      if (isCurrentContext()) {
-        setTeachingProgressPushState({
-          classId: targetClassCode,
-          sessionNumber: resolvedSessionNumber,
-          status: "RUNNING",
-          targetPercent,
-          updatedCount: null,
-          message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
-        });
-      }
-      try {
-        const res = await fetch("/api/teaching-projects/progress", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+
+      const taskPromise = (async (): Promise<SpckTeachingProgressPushResultUI> => {
+        if (isCurrentContext()) {
+          setTeachingProgressPushState({
+            classId: targetClassCode,
+            sessionNumber: resolvedSessionNumber,
+            status: "RUNNING",
+            targetPercent,
+            updatedCount: null,
+            message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
+          });
+        }
+        try {
+          const payload: Record<string, unknown> = {
             classCode: targetClassCode,
             milestoneTaskCount,
             resetOthers: false,
             allowDecrease: false,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data?.success === false) {
-          const warnMsg =
-            data?.error ||
-            `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): HTTP ${res.status}`;
+          };
+          if (
+            options?.verifiedSpckCount !== undefined &&
+            options?.expectedRosterCount !== undefined
+          ) {
+            payload.verifiedSpckCount = options.verifiedSpckCount;
+            payload.expectedRosterCount = options.expectedRosterCount;
+          }
+          const res = await fetch("/api/teaching-projects/progress", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => null);
+          const isValidSuccess = Boolean(
+            res.ok &&
+              data !== null &&
+              typeof data === "object" &&
+              !Array.isArray(data) &&
+              data.success === true
+          );
+          if (!isValidSuccess) {
+            const serverErr =
+              data !== null &&
+              typeof data === "object" &&
+              !Array.isArray(data) &&
+              typeof data.error === "string" &&
+              data.error.trim()
+                ? data.error.trim()
+                : "";
+            const warnMsg =
+              serverErr ||
+              "Chưa xác nhận được kết quả từ Teaching — vui lòng kiểm tra hoặc thử lại";
+            const nextState: SpckTeachingProgressPushResultUI = {
+              classId: targetClassCode,
+              sessionNumber: resolvedSessionNumber,
+              status: "WARNING",
+              targetPercent,
+              updatedCount: null,
+              message: warnMsg,
+            };
+            if (isCurrentContext()) {
+              setTeachingProgressPushState(nextState);
+            }
+            return nextState;
+          }
+          const updatedCount =
+            typeof data.updatedCount === "number"
+              ? data.updatedCount
+              : typeof data.result?.updatedCount === "number"
+              ? data.result.updatedCount
+              : null;
+          const warnText =
+            data.warning ||
+            (Array.isArray(data.warnings) && data.warnings.length > 0
+              ? data.warnings.join("; ")
+              : "");
+          const nextState: SpckTeachingProgressPushResultUI = {
+            classId: targetClassCode,
+            sessionNumber: resolvedSessionNumber,
+            status: warnText ? "WARNING" : "SUCCESS",
+            targetPercent,
+            updatedCount,
+            message:
+              warnText ||
+              data.message ||
+              `Đã cập nhật Tiến độ dự án Teaching lên ${targetPercent}%!`,
+          };
+          if (isCurrentContext()) {
+            setTeachingProgressPushState(nextState);
+          }
+          return nextState;
+        } catch (err) {
+          const warnMsg = `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): ${
+            err instanceof Error ? err.message : String(err)
+          }`;
           const nextState: SpckTeachingProgressPushResultUI = {
             classId: targetClassCode,
             sessionNumber: resolvedSessionNumber,
@@ -6544,48 +6661,22 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           }
           return nextState;
         }
-        const updatedCount =
-          typeof data?.updatedCount === "number"
-            ? data.updatedCount
-            : typeof data?.result?.updatedCount === "number"
-            ? data.result.updatedCount
-            : null;
-        const warnText =
-          data?.warning ||
-          (Array.isArray(data?.warnings) && data.warnings.length > 0
-            ? data.warnings.join("; ")
-            : "");
-        const nextState: SpckTeachingProgressPushResultUI = {
-          classId: targetClassCode,
-          sessionNumber: resolvedSessionNumber,
-          status: warnText ? "WARNING" : "SUCCESS",
-          targetPercent,
-          updatedCount,
-          message:
-            warnText ||
-            data?.message ||
-            `Đã cập nhật Tiến độ dự án Teaching lên ${targetPercent}%!`,
-        };
-        if (isCurrentContext()) {
-          setTeachingProgressPushState(nextState);
+      })();
+
+      inFlightTeachingProgressByKey.set(lockKey, taskPromise);
+      inFlightTeachingProgressByClassSession.set(classSessionKey, taskPromise);
+      try {
+        return await taskPromise;
+      } finally {
+        if (inFlightTeachingProgressByKey.get(lockKey) === taskPromise) {
+          inFlightTeachingProgressByKey.delete(lockKey);
         }
-        return nextState;
-      } catch (err) {
-        const warnMsg = `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): ${
-          err instanceof Error ? err.message : String(err)
-        }`;
-        const nextState: SpckTeachingProgressPushResultUI = {
-          classId: targetClassCode,
-          sessionNumber: resolvedSessionNumber,
-          status: "WARNING",
-          targetPercent,
-          updatedCount: null,
-          message: warnMsg,
-        };
-        if (isCurrentContext()) {
-          setTeachingProgressPushState(nextState);
+        if (
+          inFlightTeachingProgressByClassSession.get(classSessionKey) ===
+          taskPromise
+        ) {
+          inFlightTeachingProgressByClassSession.delete(classSessionKey);
         }
-        return nextState;
       }
     },
     []
@@ -6594,7 +6685,11 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   const runReportCardSyncChainInternal = useCallback(
     async (targetClassId: string): Promise<SpckReportCardChainResultUI> => {
       const normTargetClass = String(targetClassId || "").trim().toUpperCase();
+      const myOpSeq = ++reportCardOpSeq;
       const isCurrentContext = (): boolean => {
+        if (myOpSeq !== reportCardOpSeq) {
+          return false;
+        }
         const liveClass = String(latestSelectedClassIdRef.current || "")
           .trim()
           .toUpperCase();
@@ -6612,6 +6707,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
         return true;
       };
+      const UNCONFIRMED_TEACHING_MSG =
+        "Chưa xác nhận được kết quả từ Teaching — vui lòng kiểm tra hoặc thử lại";
+      const isValidOkJson = (res: Response, data: any): boolean =>
+        Boolean(
+          res.ok &&
+            data !== null &&
+            typeof data === "object" &&
+            !Array.isArray(data) &&
+            data.success === true
+        );
+      const extractJsonError = (data: any): string =>
+        data !== null &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        typeof data.error === "string" &&
+        data.error.trim()
+          ? data.error.trim()
+          : "";
+
       if (isCurrentContext()) {
         setReportCardChainState({
           classId: targetClassId,
@@ -6631,17 +6745,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             classId: targetClassId,
           }),
         });
-        const scrapeData = await scrapeRes.json().catch(() => ({}));
-        if (!scrapeRes.ok || !scrapeData?.success) {
+        const scrapeData = await scrapeRes.json().catch(() => null);
+        if (!isValidOkJson(scrapeRes, scrapeData)) {
           const nextState: SpckReportCardChainResultUI = {
             classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
             skippedStudentCount: null,
-            warningMessage:
-              scrapeData?.error ||
-              `Chưa thể quét Phiếu điểm cuối khóa từ LMS (HTTP ${scrapeRes.status}).`,
+            warningMessage: extractJsonError(scrapeData) || UNCONFIRMED_TEACHING_MSG,
           };
           if (isCurrentContext()) {
             setReportCardChainState(nextState);
@@ -6661,17 +6773,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               : {}),
           }),
         });
-        const approveData = await approveRes.json().catch(() => ({}));
-        if (!approveRes.ok || !approveData?.success) {
+        const approveData = await approveRes.json().catch(() => null);
+        if (!isValidOkJson(approveRes, approveData)) {
           const nextState: SpckReportCardChainResultUI = {
             classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
             skippedStudentCount: null,
-            warningMessage:
-              approveData?.error ||
-              `Chưa thể tự động duyệt Phiếu điểm cuối khóa (HTTP ${approveRes.status}).`,
+            warningMessage: extractJsonError(approveData) || UNCONFIRMED_TEACHING_MSG,
           };
           if (isCurrentContext()) {
             setReportCardChainState(nextState);
@@ -6692,17 +6802,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               : {}),
           }),
         });
-        const syncData = await syncRes.json().catch(() => ({}));
-        if (!syncRes.ok || !syncData?.success) {
+        const syncData = await syncRes.json().catch(() => null);
+        if (!isValidOkJson(syncRes, syncData)) {
           const nextState: SpckReportCardChainResultUI = {
             classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
             skippedStudentCount: null,
-            warningMessage:
-              syncData?.error ||
-              `Cảnh báo đồng bộ Phiếu điểm sang Teaching (HTTP ${syncRes.status}).`,
+            warningMessage: extractJsonError(syncData) || UNCONFIRMED_TEACHING_MSG,
           };
           if (isCurrentContext()) {
             setReportCardChainState(nextState);
@@ -7415,10 +7523,18 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   // Không chặn cả lớp vì 1–2 bạn thiếu bài/thiếu điểm + Chạy nối tiếp LMS -> Teaching!
   // =========================================================================
   const handleMainStep3SubmitAll = async (explicitStudentIds?: string[]) => {
-    if (!selectedClassId || isAnyOperationBusy) return;
     const reqClassId = selectedClassId;
     const reqSessionNum = selectedSessionNumber;
     const normReqClassId = String(reqClassId || "").trim().toUpperCase();
+    const step3RunKey = `${normReqClassId}::${reqSessionNum}`;
+    if (
+      !reqClassId ||
+      isAnyOperationBusy ||
+      activeMainStep3Keys.has(step3RunKey) ||
+      inFlightTeachingProgressByClassSession.has(step3RunKey)
+    ) {
+      return;
+    }
     const isStaleClass = () => {
       const currentActive = getActiveUiClassId?.();
       const liveClass = latestSelectedClassIdRef.current;
@@ -7574,6 +7690,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         return;
       }
 
+      activeMainStep3Keys.add(step3RunKey);
       setMainStep3Running(true);
       try {
         let verifiedNowCount = 0;
@@ -7662,6 +7779,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           }
         }
       } finally {
+        activeMainStep3Keys.delete(step3RunKey);
         setMainStep3PhaseLabel(null);
         setMainStep3Running(false);
       }
@@ -7754,6 +7872,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       return;
     }
 
+    activeMainStep3Keys.add(step3RunKey);
     setMainStep3Running(true);
     setLastSubmissionSummary(null);
     setBannerMessage(null);
@@ -7985,6 +8104,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         text: msgParts.join(" • "),
       });
     } finally {
+      activeMainStep3Keys.delete(step3RunKey);
       setMainStep3PhaseLabel(null);
       setMainStep3Running(false);
       if (!isStaleClass()) {
@@ -8131,12 +8251,34 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         }
       }
 
+      let shouldInvalidateReportCard = false;
       if (partToRun === "eval_only") {
         const evalRes = await handleApproveAndUploadSession14Eval(ids, {
           classSummaryHtml: getEffectiveClassSummaryHtml(),
           allowPartialApproval: true,
         });
         if (isStaleClass()) return;
+        const verifiedNowInEvalRetry =
+          (evalRes.verifiedCount || 0) > 0 ||
+          (evalRes.verifiedStudentIds?.length || 0) > 0;
+        if (verifiedNowInEvalRetry) {
+          shouldInvalidateReportCard = true;
+          const normReqClass = String(reqClassId || "").trim().toUpperCase();
+          setReportCardChainState((prev) => {
+            const normPrevClass = String(prev.classId || "").trim().toUpperCase();
+            if (!normPrevClass || normPrevClass === normReqClass) {
+              return {
+                classId: undefined,
+                status: "IDLE",
+                syncedScoreCount: null,
+                matchedStudentCount: null,
+                skippedStudentCount: null,
+                warningMessage: null,
+              };
+            }
+            return prev;
+          });
+        }
         const retriedSet = new Set(ids);
         const prevVerifiedIds = (
           session14ComboStatus.evalVerifiedStudentIds || []
@@ -8184,6 +8326,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         evalRetryStudentIds: nextEvalRetryIds,
         evalErrorMessage: nextEvalError,
         classSummaryVerified: nextClassSummaryVerified,
+        ...(shouldInvalidateReportCard ? { reportCardResult: null } : {}),
       }));
     } finally {
       if (!isStaleClass()) {

@@ -126,7 +126,7 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
   useEffect(() => {
     setForceGxGamesRedeploy(false);
-  }, [selectedClassId]);
+  }, [selectedClassId, selectedSessionNumber]);
   const isDemoExemptClass = /(?:^|[-_\s])(PTB|CSB)(?:\d|$|[-_\s])/i.test(
     String(selectedClassId || "")
   );

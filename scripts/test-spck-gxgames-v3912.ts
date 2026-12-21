@@ -2981,7 +2981,16 @@ async function main() {
 
         const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         const page = await context.newPage();
-        page.on("dialog", (d) => d.accept());
+        let nextDialogAction: "accept" | "dismiss" = "accept";
+        let dialogCount = 0;
+        page.on("dialog", (d) => {
+          dialogCount += 1;
+          if (nextDialogAction === "dismiss") {
+            void d.dismiss();
+          } else {
+            void d.accept();
+          }
+        });
         const pageErrors: string[] = [];
         page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -3178,7 +3187,7 @@ async function main() {
         );
         assert.equal(gxDeployCalledByStep1, false);
 
-        // 4. Verify top quick button passes forceRedeploy: true and resets checkbox after run AND on class switch
+        // 4. Verify top quick button: cancel resets forceRedeploy with 0 requests, accept forwards forceRedeploy: true & resets, AND class/session switch reset
         await page.goto(`${baseUrl}/final-project?classId=VT-C4K-GA38&sessionNumber=12`, {
           waitUntil: "load",
         });
@@ -3187,8 +3196,6 @@ async function main() {
         const forceCb = page.locator('[data-testid="spck-gxgames-force-checkbox"]');
         const quickBtn = page.locator('[data-testid="spck-gxgames-quick-deploy-btn"]');
         await forceCb.waitFor({ state: "visible", timeout: 10000 });
-        await forceCb.check();
-        assert.ok((await quickBtn.textContent())?.includes("Đăng lại GX.games"));
 
         const capturedDeployBodies: Array<Record<string, any>> = [];
         await page.route("**/api/spck/deploy-gxgames", async (route) => {
@@ -3210,6 +3217,40 @@ async function main() {
             }),
           });
         });
+
+        // 4a. Cancel confirm dialog on approved row -> 0 deploy requests AND force checkbox resets to false
+        await forceCb.check();
+        assert.ok((await quickBtn.textContent())?.includes("Đăng lại GX.games"));
+        const dialogsBeforeCancel = dialogCount;
+        nextDialogAction = "dismiss";
+        await quickBtn.click();
+        await page.waitForFunction(
+          () => {
+            const cb = document.querySelector('[data-testid="spck-gxgames-force-checkbox"]') as HTMLInputElement | null;
+            return Boolean(cb && !cb.checked);
+          },
+          null,
+          { timeout: 10000 }
+        );
+        await page.waitForTimeout(200);
+        assert.ok(
+          dialogCount > dialogsBeforeCancel,
+          "Clicking force redeploy with APPROVED student must prompt confirmation dialog"
+        );
+        assert.equal(
+          capturedDeployBodies.length,
+          0,
+          "Canceling confirm dialog must fire 0 /api/spck/deploy-gxgames requests"
+        );
+        assert.ok(
+          (await quickBtn.textContent())?.includes("Up GX.games"),
+          "Top button label must reset to 'Up GX.games' when confirm dialog is canceled"
+        );
+
+        // 4b. Accept confirm dialog -> forwards forceRedeploy: true and resets checkbox after run
+        nextDialogAction = "accept";
+        await forceCb.check();
+        assert.ok((await quickBtn.textContent())?.includes("Đăng lại GX.games"));
         await quickBtn.click();
         await page.waitForFunction(
           () => {
@@ -3221,6 +3262,11 @@ async function main() {
         );
         await page.unroute("**/api/spck/deploy-gxgames");
         assert.equal(
+          capturedDeployBodies.length,
+          1,
+          "Expected exactly 1 /api/spck/deploy-gxgames request on accepted deploy"
+        );
+        assert.equal(
           capturedDeployBodies[0]?.forceRedeploy,
           true,
           "Top spck-gxgames-quick-deploy-btn must forward forceRedeploy: true when checkbox is checked"
@@ -3230,7 +3276,7 @@ async function main() {
           "Top button label must reset to 'Up GX.games' after force redeploy completes"
         );
 
-        // Also check class switch resets forceRedeploy checkbox
+        // 4c. Class switch resets forceRedeploy checkbox
         await forceCb.check();
         assert.equal(await forceCb.isChecked(), true);
         const classSelect = page.locator("select").first();
@@ -3250,6 +3296,24 @@ async function main() {
         assert.ok(
           (await quickBtn.textContent())?.includes("Up GX.games"),
           "Top button label must be 'Up GX.games' after switching back to GameMaker class"
+        );
+
+        // 4d. Session switch resets forceRedeploy checkbox
+        await forceCb.check();
+        assert.equal(await forceCb.isChecked(), true);
+        assert.ok((await quickBtn.textContent())?.includes("Đăng lại GX.games"));
+        await page.getByRole("button", { name: /^Buổi 13$/ }).click();
+        await page.waitForFunction(
+          () => {
+            const cb = document.querySelector('[data-testid="spck-gxgames-force-checkbox"]') as HTMLInputElement | null;
+            return Boolean(cb && !cb.checked);
+          },
+          null,
+          { timeout: 10000 }
+        );
+        assert.ok(
+          (await quickBtn.textContent())?.includes("Up GX.games"),
+          "Switching selectedSessionNumber must reset spck-gxgames-force-checkbox and revert top button to 'Up GX.games'"
         );
 
         assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);

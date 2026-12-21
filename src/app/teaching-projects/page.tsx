@@ -145,6 +145,7 @@ export default function TeachingProjectsPage() {
   const activeLoadSeqRef = useRef<number>(0);
   const loadedClassCodeRef = useRef<string>("");
   const localEditSeqRef = useRef<number>(0);
+  const lastAutoSaveErrorRef = useRef<string | null>(null);
   const latestDraftFormRef = useRef({
     projectName,
     startDate,
@@ -258,6 +259,7 @@ export default function TeachingProjectsPage() {
       setLoadedClassCode("");
       setIsLoadingClass(true);
       setDraftSaveError(null);
+      lastAutoSaveErrorRef.current = null;
       setBanner(null);
 
       try {
@@ -450,6 +452,8 @@ export default function TeachingProjectsPage() {
 
         const hasNewerLocalEdits = localEditSeqRef.current !== requestEditSeq;
         setDraftSaveError(null);
+        const prevAutoSaveErr = lastAutoSaveErrorRef.current;
+        lastAutoSaveErrorRef.current = null;
 
         if (
           data.record &&
@@ -480,6 +484,10 @@ export default function TeachingProjectsPage() {
             type: "success",
             text: "💾 Đã lưu bản nháp cấu hình dự án vào bộ nhớ cục bộ.",
           });
+        } else if (prevAutoSaveErr) {
+          setBanner((prev) =>
+            prev?.type === "error" && prev.text === prevAutoSaveErr ? null : prev
+          );
         }
         return true;
       } catch (err: unknown) {
@@ -490,6 +498,7 @@ export default function TeachingProjectsPage() {
           return false;
         }
         const message = err instanceof Error ? err.message : String(err);
+        lastAutoSaveErrorRef.current = message;
         setHasUnsavedLocalEdits(true);
         setDraftSaveError(message);
         setBanner({ type: "error", text: message });
@@ -606,6 +615,26 @@ export default function TeachingProjectsPage() {
       return;
     }
     const currentCode = loadedClassCodeRef.current;
+    if (
+      forceRefresh &&
+      (hasUnsavedLocalEdits || Boolean(draftSaveError)) &&
+      currentCode &&
+      !isLoadingClass
+    ) {
+      const confirmed =
+        typeof window !== "undefined" && typeof window.confirm === "function"
+          ? window.confirm(
+              "Đang có thay đổi chưa lưu trên màn hình. Đọc mới từ Teaching sẽ ghi đè nội dung chưa lưu. Bạn có chắc muốn bỏ các thay đổi chưa lưu để đọc mới không?"
+            )
+          : false;
+      if (!confirmed) {
+        setBanner({
+          type: "warning",
+          text: "Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới từ Teaching để không mất dữ liệu.",
+        });
+        return;
+      }
+    }
     if (
       hasUnsavedLocalEdits &&
       currentCode &&
@@ -1368,8 +1397,18 @@ export default function TeachingProjectsPage() {
           <div className="lg:col-span-6 flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="tp-force-reload-btn"
               onClick={() => handleLoadManualClass(true)}
-              disabled={isAnyMutationBusy}
+              disabled={
+                isAnyMutationBusy ||
+                hasUnsavedLocalEdits ||
+                Boolean(draftSaveError)
+              }
+              title={
+                hasUnsavedLocalEdits || Boolean(draftSaveError)
+                  ? "Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới"
+                  : "Đọc lại dữ liệu dự án mới nhất từ Teaching"
+              }
               className="mindx-dark-keep px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white flex items-center gap-1.5 cursor-pointer transition"
             >
               {isLoadingClass ? (
@@ -1379,6 +1418,14 @@ export default function TeachingProjectsPage() {
               )}
               <span>Đọc mới từ Teaching</span>
             </button>
+            {(hasUnsavedLocalEdits || Boolean(draftSaveError)) && (
+              <span
+                data-testid="tp-reload-locked-hint"
+                className="px-2.5 py-1 rounded-lg text-xs font-extrabold border border-amber-700 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-[#291c0a] dark:text-[#fef3c7]"
+              >
+                ⚠ Đang có thay đổi chưa lưu — bấm Thử lưu lại trước khi đọc mới
+              </span>
+            )}
           </div>
         </div>
 

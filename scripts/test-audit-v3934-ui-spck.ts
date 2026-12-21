@@ -821,7 +821,11 @@ async function main() {
         await page.waitForTimeout(350);
 
         const headerStep3 = page.getByTestId("spck-main-step3-submit");
-        const submitBarStep3 = page.getByTestId("spck-submitbar-step3-submit");
+        assert.equal(
+          await page.getByTestId("spck-submitbar-step3-submit").count(),
+          0,
+          `[${mode}] Duplicate bottom spck-submitbar-step3-submit button must be removed`
+        );
 
         if (isSelection) {
           if (mode !== "select-2") {
@@ -836,10 +840,8 @@ async function main() {
           assert.equal(checkedCount, expectedCount, `[G02-${mode}] checked count mismatch`);
 
           const headerEnabled = await headerStep3.isEnabled();
-          const submitBarEnabled = await submitBarStep3.isEnabled();
           if (expectedCount === 0) {
             assert.equal(headerEnabled, false, `[G02-${mode}] Header Step 3 MUST be disabled when 0 HV selected!`);
-            assert.equal(submitBarEnabled, false, `[G02-${mode}] SubmitBar Step 3 MUST be disabled when 0 HV selected!`);
             // Defense-in-depth: even bypassing disabled button via direct handler call MUST execute 0 writes & warn!
             await page.evaluate(() => (window as any).__v3934Qa.workflow.handleMainStep3SubmitAll());
             await page.waitForTimeout(150);
@@ -855,8 +857,7 @@ async function main() {
             );
           } else {
             assert.equal(headerEnabled, true, `[G02-${mode}] Header Step 3 should be enabled`);
-            assert.equal(submitBarEnabled, true, `[G02-${mode}] SubmitBar Step 3 should be enabled`);
-            await submitBarStep3.click({ timeout: 3000 });
+            await headerStep3.click({ timeout: 3000 });
             for (let j = 0; j < 35 && !trace.some((t) => t.startsWith("upload")); j++) {
               await page.waitForTimeout(100);
             }
@@ -883,7 +884,6 @@ async function main() {
             `[G01-${mode}] Error message must remain visible in banner`
           );
           assert.equal(await headerStep3.isEnabled(), false, `[G01-${mode}] Header Step 3 MUST be disabled on load error!`);
-          assert.equal(await submitBarStep3.isEnabled(), false, `[G01-${mode}] SubmitBar Step 3 MUST be disabled on load error!`);
           // Defense-in-depth: programmatic calls to Step 3 / handleApproveAndUpload MUST execute 0 writes!
           await page.evaluate(async () => {
             await (window as any).__v3934Qa.workflow.handleMainStep3SubmitAll();
@@ -993,9 +993,9 @@ async function main() {
           "[G02-PTB] Exempt Session 14 eval-only class (rows=[]) must keep Step 3 enabled!"
         );
         assert.equal(
-          await page.getByTestId("spck-submitbar-step3-submit").isEnabled(),
-          true,
-          "[G02-PTB] Exempt Session 14 eval-only class (rows=[]) must keep SubmitBar Step 3 enabled!"
+          await page.getByTestId("spck-submitbar-step3-submit").count(),
+          0,
+          "[G02-PTB] Duplicate bottom spck-submitbar-step3-submit button must be removed!"
         );
         await page.close();
       }
