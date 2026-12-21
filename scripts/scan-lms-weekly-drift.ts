@@ -233,6 +233,7 @@ export interface LocalClassReadinessIssue {
 export interface LocalReadinessReport {
   checkedRunningClasses: number;
   readyClasses: number;
+  skippedTransferredClasses?: string[];
   issues: LocalClassReadinessIssue[];
 }
 
@@ -1428,10 +1429,41 @@ export function diffWeeklySnapshots(
   return { verdict: "STABLE", exitCode: 0, findings };
 }
 
+function loadExcludedTransferredClassCodes(substituteClassesPath?: string): Set<string> {
+  const excluded = new Set<string>();
+  if (!substituteClassesPath || !fs.existsSync(substituteClassesPath)) {
+    return excluded;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(substituteClassesPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return excluded;
+    }
+    for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const roleUpper = String(obj.role || "").trim().toUpperCase();
+      const isTransferredOut = roleUpper === "TRANSFERRED_OUT" || obj.isTransferredOut === true;
+      const isDismissedSubstitute =
+        (roleUpper === "SUBSTITUTE" || obj.isSubstitute === true) && obj.dismissed === true;
+      if (isTransferredOut || isDismissedSubstitute) {
+        const keyNorm = key.trim().toUpperCase();
+        const codeNorm = String(obj.classCode || "").trim().toUpperCase();
+        if (keyNorm) excluded.add(keyNorm);
+        if (codeNorm) excluded.add(codeNorm);
+      }
+    }
+  } catch {
+    return excluded;
+  }
+  return excluded;
+}
+
 export function auditLocalRunningClassesReadiness(params: {
   runningClassesPath: string;
   lmsClassIdsPath: string;
   dbPath: string;
+  substituteClassesPath?: string;
 }): LocalReadinessReport {
   const issues: LocalClassReadinessIssue[] = [];
   if (!fs.existsSync(params.runningClassesPath)) {
@@ -1451,6 +1483,17 @@ export function auditLocalRunningClassesReadiness(params: {
     );
   } catch {
     return { checkedRunningClasses: 0, readyClasses: 0, issues };
+  }
+
+  const excludedCodes = loadExcludedTransferredClassCodes(params.substituteClassesPath);
+  const skippedTransferredClasses: string[] = [];
+  const activeRunningCodes: string[] = [];
+  for (const code of runningCodes) {
+    if (excludedCodes.has(code.toUpperCase())) {
+      skippedTransferredClasses.push(code);
+    } else {
+      activeRunningCodes.push(code);
+    }
   }
 
   let lmsClassIdMap: Record<string, string> = {};
@@ -1476,7 +1519,7 @@ export function auditLocalRunningClassesReadiness(params: {
 
   let readyClasses = 0;
   try {
-    for (const classCode of runningCodes) {
+    for (const classCode of activeRunningCodes) {
       let classHasIssue = false;
       const mappedLmsClassId = String(lmsClassIdMap[classCode] || "").trim();
       if (!mappedLmsClassId || !HEX_24_RE.test(mappedLmsClassId)) {
@@ -1620,8 +1663,9 @@ export function auditLocalRunningClassesReadiness(params: {
   }
 
   return {
-    checkedRunningClasses: runningCodes.length,
+    checkedRunningClasses: activeRunningCodes.length,
     readyClasses,
+    skippedTransferredClasses,
     issues,
   };
 }
@@ -1697,6 +1741,12 @@ export function formatVietnameseDriftReport(report: WeeklyDriftReport): string {
   lines.push(
     `  Tổng quan: ${report.localReadiness.readyClasses}/${report.localReadiness.checkedRunningClasses} lớp đã sẵn sàng đẩy điểm/nhận xét.`
   );
+  const skipped = report.localReadiness.skippedTransferredClasses;
+  if (Array.isArray(skipped) && skipped.length > 0) {
+    lines.push(
+      `  ℹ️ Đã tự bỏ qua ${skipped.length} lớp đã chuyển GV/ẩn: ${skipped.join(", ")}.`
+    );
+  }
   if (report.localReadiness.issues.length === 0) {
     lines.push("  ✅ Toàn bộ các lớp đang dạy đã đồng bộ đầy đủ mã lớp & mã học sinh LMS.");
   } else {
@@ -1719,6 +1769,7 @@ function selectRepresentativeRunningClasses(params: {
   runningClassesPath: string;
   lmsClassIdsPath: string;
   maxClasses: number;
+  substituteClassesPath?: string;
 }): Array<{ code: string; lmsId: string }> {
   let lmsClassIdMap: Record<string, string> = {};
   if (fs.existsSync(params.lmsClassIdsPath)) {
@@ -1742,6 +1793,14 @@ function selectRepresentativeRunningClasses(params: {
         .filter((code) => Boolean(code && HEX_24_RE.test(String(lmsClassIdMap[code] || ""))));
     } catch {
       runningCodes = [];
+    }
+  }
+
+  const excludedCodes = loadExcludedTransferredClassCodes(params.substituteClassesPath);
+  if (excludedCodes.size > 0 && runningCodes.length > 0) {
+    const filtered = runningCodes.filter((code) => !excludedCodes.has(code.toUpperCase()));
+    if (filtered.length > 0) {
+      runningCodes = filtered;
     }
   }
 
@@ -1790,6 +1849,7 @@ export async function runWeeklyDriftScan(
 
   const runningClassesPath = path.join(repoRoot, "data", "running_classes.json");
   const lmsClassIdsPath = path.join(repoRoot, "data", "config", "lms_class_ids.json");
+  const substituteClassesPath = path.join(repoRoot, "data", "config", "substitute_classes.json");
   const dbPath = path.join(repoRoot, "data", "mindx_bot.db");
 
   let baseline: WeeklyStructuralSnapshot | null = null;
@@ -1814,6 +1874,7 @@ export async function runWeeklyDriftScan(
     runningClassesPath,
     lmsClassIdsPath,
     dbPath,
+    substituteClassesPath,
   });
 
   const probeErrors: ProbeError[] = [];
@@ -1949,6 +2010,7 @@ export async function runWeeklyDriftScan(
         runningClassesPath,
         lmsClassIdsPath,
         maxClasses: opts.maxClasses,
+        substituteClassesPath,
       });
 
       // 4. LMS CourseProcess / Checkpoint / Final Session Schema across representative running classes

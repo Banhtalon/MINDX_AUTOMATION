@@ -715,7 +715,94 @@ async function run() {
       assert.equal(malformedRes.verdict, "STABLE");
     });
 
-    console.log(`\n✅ PASS ${passed}/12 Weekly LMS Drift Scanner tests.`);
+    // [D13] Skips TRANSFERRED_OUT classes and dismissed SUBSTITUTE classes from readiness checks
+    await check("[D13] auditLocalRunningClassesReadiness skips TRANSFERRED_OUT & dismissed SUBSTITUTE classes", () => {
+      const localDir = path.join(tempRoot, "local-xfer");
+      fs.mkdirSync(localDir, { recursive: true });
+      const runningPath = path.join(localDir, "running_classes.json");
+      const mapPath = path.join(localDir, "lms_class_ids.json");
+      const subPath = path.join(localDir, "substitute_classes.json");
+      const dbPath = path.join(localDir, "xfer.db");
+
+      fs.writeFileSync(
+        runningPath,
+        JSON.stringify([
+          { code: "TEST-MAIN01" },
+          { code: "TEST-XFER02" },
+          { code: "TEST-SUB03" },
+        ])
+      );
+      fs.writeFileSync(
+        mapPath,
+        JSON.stringify({
+          "TEST-MAIN01": "680000000000000000000001",
+          "TEST-XFER02": "680000000000000000000002",
+        })
+      );
+      fs.writeFileSync(
+        subPath,
+        JSON.stringify({
+          "TEST-XFER02": {
+            classCode: "TEST-XFER02",
+            role: "TRANSFERRED_OUT",
+            isTransferredOut: true,
+            dismissed: false,
+          },
+          "TEST-SUB03": {
+            classCode: "TEST-SUB03",
+            role: "SUBSTITUTE",
+            isSubstitute: true,
+            dismissed: true,
+          },
+        })
+      );
+
+      const db = new Database(dbPath);
+      db.exec(`
+        CREATE TABLE students (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          studentId TEXT NOT NULL,
+          classId TEXT NOT NULL,
+          fullName TEXT NOT NULL,
+          isActive INTEGER NOT NULL DEFAULT 1,
+          lmsStudentId TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      const ins = db.prepare(
+        "INSERT INTO students (studentId, classId, fullName, isActive, lmsStudentId) VALUES (?, ?, ?, ?, ?)"
+      );
+      ins.run("STU_MAIN_1", "TEST-MAIN01", "Student Main", 1, "68d8ff9664c084001cf4f701");
+      ins.run("STU_XFER_1", "TEST-XFER02", "Student Xfer", 1, "");
+      db.close();
+
+      const res = auditLocalRunningClassesReadiness({
+        runningClassesPath: runningPath,
+        lmsClassIdsPath: mapPath,
+        dbPath,
+        substituteClassesPath: subPath,
+      });
+      assert.equal(res.checkedRunningClasses, 1);
+      assert.equal(res.readyClasses, 1);
+      assert.equal(res.issues.length, 0);
+      assert.deepEqual(res.skippedTransferredClasses, ["TEST-XFER02", "TEST-SUB03"]);
+
+      const formatted = formatVietnameseDriftReport({
+        verdict: "STABLE",
+        exitCode: 0,
+        scannedAt: baseSnap.capturedAt,
+        baselineFound: true,
+        baselineCapturedAt: baseSnap.capturedAt,
+        baselineUpdated: false,
+        durationMs: 1000,
+        findings: [],
+        probeErrors: [],
+        localReadiness: res,
+        snapshot: baseSnap,
+      });
+      assert.ok(formatted.includes("Đã tự bỏ qua 2 lớp đã chuyển GV/ẩn: TEST-XFER02, TEST-SUB03."));
+    });
+
+    console.log(`\n✅ PASS ${passed}/13 Weekly LMS Drift Scanner tests.`);
   } finally {
     try {
       fs.rmSync(tempRoot, { recursive: true, force: true });
