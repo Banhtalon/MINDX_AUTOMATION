@@ -552,6 +552,7 @@ async function main() {
   const { POST: demoPreflightPost } = await import("../src/app/api/demo-day/preflight/route");
   const { computeDriveUploadTimeoutMs } = await import("../src/lib/playwright/spck-drive-uploader");
   const {
+    classSessionRepo,
     closeDb,
     computeSpckContentHash,
     demoDayRepo,
@@ -2803,6 +2804,22 @@ async function main() {
         "utf8"
       );
 
+      // Seed synced classes_sessions rows so E2E classes have needsSync=false (never trigger live LMS auto-sync)
+      for (const [cid, cname] of [
+        ["VT-C4K-GA38", "GA - [Game Creator] Level Advanced (GameMaker Studio 2 & GML)"],
+        ["VT-JSB16", "JSB - [Web Developer] Level Basic"],
+        ["VT-C4K-PTA12", "PTA - [App Producer] Level Advanced"],
+      ] as const) {
+        classSessionRepo.upsert({
+          classId: cid,
+          className: cname,
+          sessionId: `${cid}-S12`,
+          sessionNumber: 12,
+          topic: "SPCK Session 12",
+          date: "2026-12-20",
+        });
+      }
+
       studentRepo.upsert({
         studentId: "stu-jsb-1",
         classId: "VT-JSB16",
@@ -2964,6 +2981,7 @@ async function main() {
 
         const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         const page = await context.newPage();
+        page.on("dialog", (d) => d.accept());
         const pageErrors: string[] = [];
         page.on("pageerror", (err) => pageErrors.push(err.message));
 
@@ -3042,12 +3060,17 @@ async function main() {
               document.documentElement.classList.toggle("dark", th === "dark");
             }, theme);
 
-            await page.locator('[data-testid="spck-gxgames-quick-deploy-btn"]').waitFor({
+            const quickDeployBtn = page.locator('[data-testid="spck-gxgames-quick-deploy-btn"]');
+            await quickDeployBtn.waitFor({
               state: "visible",
               timeout: 15000,
             });
+            assert.ok(
+              (await quickDeployBtn.textContent())?.includes("Up GX.games"),
+              `[${theme}-${vp.width}] Default top button label must be 'Up GX.games'`
+            );
 
-            // Open Ngăn 2 (Tùy chọn nâng cao) -> check GX.games studio panel
+            // Open Ngăn 2 (Tùy chọn nâng cao) -> check GX.games studio panel (single class-wide button on top bar)
             await page.locator('[data-testid="spck-advanced-tools-toggle"]').click();
             await page.locator('[data-testid="spck-gxgames-panel"]').waitFor({
               state: "visible",
@@ -3056,9 +3079,26 @@ async function main() {
             await page.locator('[data-testid="spck-gxgames-studio-select"]').waitFor({
               state: "visible",
             });
-            await page.locator('[data-testid="spck-gxgames-deploy-all-btn"]').waitFor({
-              state: "visible",
-            });
+            assert.equal(
+              await page.locator('[data-testid="spck-gxgames-deploy-all-btn"]').count(),
+              0,
+              `[${theme}-${vp.width}] Duplicate spck-gxgames-deploy-all-btn must be removed`
+            );
+
+            // Check force checkbox wiring -> top button label switches to 'Đăng lại GX.games' with explicit scope tooltip
+            const forceCheckbox = page.locator('[data-testid="spck-gxgames-force-checkbox"]');
+            await forceCheckbox.waitFor({ state: "visible" });
+            assert.equal(await forceCheckbox.isChecked(), false);
+            await forceCheckbox.check();
+            assert.ok(
+              (await quickDeployBtn.textContent())?.includes("Đăng lại GX.games"),
+              `[${theme}-${vp.width}] Top button label must switch to 'Đăng lại GX.games' when force checkbox is checked`
+            );
+            const forceTitle = (await quickDeployBtn.getAttribute("title")) || "";
+            assert.ok(
+              /ép đăng lại/i.test(forceTitle),
+              `[${theme}-${vp.width}] Top button title must clearly state force redeploy scope, got '${forceTitle}'`
+            );
 
             // Expand first student row -> verify per-student GX.games button
             const firstStudentRowToggle = page.locator("tr, div").filter({ hasText: "Nguyễn Ngọc Minh Anh" }).first();
@@ -3072,9 +3112,14 @@ async function main() {
 
             await assertWcag(`${theme}-${vp.width}-gx`, [
               '[data-testid="spck-gxgames-quick-deploy-btn"]',
-              '[data-testid="spck-gxgames-deploy-all-btn"]',
               '[data-testid="spck-gxgames-login-btn"]',
             ]);
+
+            await forceCheckbox.uncheck();
+            assert.ok(
+              (await quickDeployBtn.textContent())?.includes("Up GX.games"),
+              `[${theme}-${vp.width}] Top button label must revert to 'Up GX.games' when force checkbox is unchecked`
+            );
 
             const overflow = await page.evaluate(
               () => document.documentElement.scrollWidth - window.innerWidth
@@ -3132,6 +3177,81 @@ async function main() {
           "handleRefreshSingleStudentAllInOne must NEVER auto-run GX.games upload"
         );
         assert.equal(gxDeployCalledByStep1, false);
+
+        // 4. Verify top quick button passes forceRedeploy: true and resets checkbox after run AND on class switch
+        await page.goto(`${baseUrl}/final-project?classId=VT-C4K-GA38&sessionNumber=12`, {
+          waitUntil: "load",
+        });
+        await waitForReactHydrated(page);
+        await page.locator('[data-testid="spck-advanced-tools-toggle"]').click();
+        const forceCb = page.locator('[data-testid="spck-gxgames-force-checkbox"]');
+        const quickBtn = page.locator('[data-testid="spck-gxgames-quick-deploy-btn"]');
+        await forceCb.waitFor({ state: "visible", timeout: 10000 });
+        await forceCb.check();
+        assert.ok((await quickBtn.textContent())?.includes("Đăng lại GX.games"));
+
+        const capturedDeployBodies: Array<Record<string, any>> = [];
+        await page.route("**/api/spck/deploy-gxgames", async (route) => {
+          capturedDeployBodies.push(route.request().postDataJSON());
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: true,
+              records: [],
+              deployResult: {
+                totalRequested: 1,
+                deployedStudentsCount: 1,
+                skippedUnchangedCount: 0,
+                skippedNoGameMakerCount: 0,
+                failedStudentsCount: 0,
+                results: [],
+              },
+            }),
+          });
+        });
+        await quickBtn.click();
+        await page.waitForFunction(
+          () => {
+            const cb = document.querySelector('[data-testid="spck-gxgames-force-checkbox"]') as HTMLInputElement | null;
+            return Boolean(cb && !cb.checked);
+          },
+          null,
+          { timeout: 15000 }
+        );
+        await page.unroute("**/api/spck/deploy-gxgames");
+        assert.equal(
+          capturedDeployBodies[0]?.forceRedeploy,
+          true,
+          "Top spck-gxgames-quick-deploy-btn must forward forceRedeploy: true when checkbox is checked"
+        );
+        assert.ok(
+          (await quickBtn.textContent())?.includes("Up GX.games"),
+          "Top button label must reset to 'Up GX.games' after force redeploy completes"
+        );
+
+        // Also check class switch resets forceRedeploy checkbox
+        await forceCb.check();
+        assert.equal(await forceCb.isChecked(), true);
+        const classSelect = page.locator("select").first();
+        await classSelect.selectOption("VT-JSB16");
+        await page.waitForFunction(
+          () => !document.querySelector('[data-testid="spck-gxgames-quick-deploy-btn"]'),
+          null,
+          { timeout: 10000 }
+        );
+        await classSelect.selectOption("VT-C4K-GA38");
+        await quickBtn.waitFor({ state: "visible", timeout: 15000 });
+        assert.equal(
+          await forceCb.isChecked(),
+          false,
+          "Switching selectedClassId must reset spck-gxgames-force-checkbox to false"
+        );
+        assert.ok(
+          (await quickBtn.textContent())?.includes("Up GX.games"),
+          "Top button label must be 'Up GX.games' after switching back to GameMaker class"
+        );
+
         assert.equal(pageErrors.length, 0, `Unexpected page errors: ${pageErrors.join("; ")}`);
 
         console.log("  [PASS] [GX-05] Playwright E2E (Light/Dark WCAG AA, 0px overflow, GB/GA/GI visibility) verified.");

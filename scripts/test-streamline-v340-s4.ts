@@ -304,12 +304,29 @@ async function main() {
       return "";
     };
 
+    const findByTestId = (node: any, testId: string): any => {
+      if (node == null || typeof node !== "object") return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findByTestId(child, testId);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (node.props?.["data-testid"] === testId) return node;
+      if (node.props?.children) return findByTestId(node.props.children, testId);
+      return null;
+    };
+
     return {
       get api() {
         return ctx.api;
       },
       get treeText() {
         return collectText(tree);
+      },
+      findByTestId(testId: string) {
+        return findByTestId(tree, testId);
       },
       flush,
       setProps(next: Record<string, any>) {
@@ -419,14 +436,22 @@ async function main() {
     assert.deepEqual(callOrder, ["GET"]);
     assert.ok(
       h.treeText.includes("Duyệt &") && h.treeText.includes("Đồng bộ Teaching"),
-      "Primary 1-click CTA 'Duyệt & Đồng bộ Teaching' must be rendered"
+      "Primary 1-click CTA 'Duyệt & Đồng bộ Teaching' must be rendered on DRAFT"
     );
-    assert.ok(
+    assert.equal(
       h.treeText.includes("Chỉ duyệt"),
-      "Secondary 'Chỉ duyệt' button must be rendered"
+      false,
+      "Removed 'Chỉ duyệt' button must NOT be rendered"
     );
+    const draftBtn = h.findByTestId("rc-primary-sync-btn");
+    assert.ok(draftBtn, "Single state-driven primary sync button must exist");
+    assert.ok(
+      String(draftBtn.props.className).includes("neo-btn-emerald"),
+      "DRAFT state must use neo-btn-emerald"
+    );
+    assert.equal(draftBtn.props.disabled, false, "DRAFT primary button must be enabled");
 
-    await h.api.handleApproveAndSyncTeaching();
+    await draftBtn.props.onClick();
     await h.flush();
 
     assert.deepEqual(
@@ -438,6 +463,162 @@ async function main() {
     assert.ok(
       h.api.toastMsg?.includes("Đã duyệt (SHA-256) & đồng bộ Read-after-Write thành công"),
       "Must display combined approve+sync success toast"
+    );
+    assert.ok(
+      h.treeText.includes("Đã đồng bộ (Đẩy lại)"),
+      "VERIFIED state must render '✓ Đã đồng bộ (Đẩy lại)' on the single button"
+    );
+    assert.equal(
+      h.treeText.includes("Chỉ duyệt"),
+      false,
+      "'Chỉ duyệt' must remain absent on VERIFIED state"
+    );
+    const verifiedBtn = h.findByTestId("rc-primary-sync-btn");
+    assert.ok(verifiedBtn, "Single button must stay rendered on VERIFIED state");
+    assert.ok(
+      String(verifiedBtn.props.className).includes("neo-btn-neutral"),
+      "VERIFIED state must use neo-btn-neutral"
+    );
+    assert.equal(
+      verifiedBtn.props.disabled,
+      false,
+      "VERIFIED state button must stay clickable for forced re-sync (not locked dead)"
+    );
+    await verifiedBtn.props.onClick();
+    await h.flush();
+    assert.deepEqual(
+      callOrder,
+      ["GET", "APPROVE", "SYNC_TEACHING", "APPROVE", "SYNC_TEACHING"],
+      "Clicking VERIFIED button must re-run APPROVE + SYNC_TEACHING"
+    );
+
+    // State-driven button check: APPROVED -> '🚀 Đẩy bản đã duyệt' (handleSyncToTeaching, neo-btn-yellow)
+    const approvedCalls: string[] = [];
+    const hApproved = createReportCardViewHarness(async (url: string, options?: any) => {
+      if (!options?.method || options.method === "GET") {
+        approvedCalls.push("GET");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...initialPayload,
+            record: {
+              ...initialPayload.record,
+              status: "APPROVED",
+              contentHash: "abc1234567890def",
+            },
+          }),
+        };
+      }
+      if (String(url).includes("/api/report-card/sync-teaching")) {
+        approvedCalls.push("SYNC_TEACHING");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...initialPayload,
+            record: {
+              ...initialPayload.record,
+              status: "VERIFIED",
+              contentHash: "abc1234567890def",
+            },
+          }),
+        };
+      }
+      approvedCalls.push("UNEXPECTED_APPROVE");
+      return { ok: true, status: 200, json: async () => initialPayload };
+    });
+    await hApproved.flush();
+    assert.ok(
+      hApproved.treeText.includes("Đẩy bản đã duyệt"),
+      "APPROVED state must render '🚀 Đẩy bản đã duyệt'"
+    );
+    assert.equal(hApproved.treeText.includes("Chỉ duyệt"), false);
+    const approvedBtn = hApproved.findByTestId("rc-primary-sync-btn");
+    assert.ok(String(approvedBtn?.props.className).includes("neo-btn-yellow"));
+    await approvedBtn.props.onClick();
+    await hApproved.flush();
+    assert.deepEqual(
+      approvedCalls,
+      ["GET", "SYNC_TEACHING"],
+      "APPROVED primary button must call sync-teaching directly without re-approving"
+    );
+
+    // State-driven button check: FAILED with contentHash -> '🔄 Thử lại Teaching' (handleSyncToTeaching, neo-btn-yellow)
+    const failedCalls: string[] = [];
+    const hFailedWithHash = createReportCardViewHarness(async (url: string, options?: any) => {
+      if (!options?.method || options.method === "GET") {
+        failedCalls.push("GET");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...initialPayload,
+            record: {
+              ...initialPayload.record,
+              status: "FAILED",
+              contentHash: "abc1234567890def",
+            },
+          }),
+        };
+      }
+      if (String(url).includes("/api/report-card/sync-teaching")) {
+        failedCalls.push("SYNC_TEACHING");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...initialPayload,
+            record: {
+              ...initialPayload.record,
+              status: "VERIFIED",
+              contentHash: "abc1234567890def",
+            },
+          }),
+        };
+      }
+      failedCalls.push("UNEXPECTED_APPROVE");
+      return { ok: true, status: 200, json: async () => initialPayload };
+    });
+    await hFailedWithHash.flush();
+    assert.ok(
+      hFailedWithHash.treeText.includes("Thử lại Teaching"),
+      "FAILED with contentHash must render '🔄 Thử lại Teaching'"
+    );
+    assert.equal(hFailedWithHash.treeText.includes("Chỉ duyệt"), false);
+    const failedBtn = hFailedWithHash.findByTestId("rc-primary-sync-btn");
+    assert.ok(String(failedBtn?.props.className).includes("neo-btn-yellow"));
+    await failedBtn.props.onClick();
+    await hFailedWithHash.flush();
+    assert.deepEqual(
+      failedCalls,
+      ["GET", "SYNC_TEACHING"],
+      "FAILED with contentHash button must retry sync-teaching directly"
+    );
+
+    // State-driven button check: FAILED without contentHash falls back to '✅ Duyệt & Đẩy Teaching' (neo-btn-emerald)
+    const hFailedNoHash = createReportCardViewHarness(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ...initialPayload,
+        record: {
+          ...initialPayload.record,
+          status: "FAILED",
+          contentHash: "",
+        },
+      }),
+    }));
+    await hFailedNoHash.flush();
+    assert.ok(
+      hFailedNoHash.treeText.includes("Duyệt &") &&
+        hFailedNoHash.treeText.includes("Đồng bộ Teaching"),
+      "FAILED without contentHash must fall back to '✅ Duyệt & Đẩy Teaching'"
+    );
+    assert.ok(
+      String(hFailedNoHash.findByTestId("rc-primary-sync-btn")?.props.className).includes(
+        "neo-btn-emerald"
+      )
     );
 
     // Now test 409 version conflict on approve: MUST NOT call sync-teaching

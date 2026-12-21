@@ -383,9 +383,9 @@ export function ClassPicker({
                 : "w-full bg-transparent text-sm font-bold text-slate-900 dark:text-white focus:outline-none cursor-pointer disabled:opacity-60"
             }
           >
-            {placeholderOption && (
+            {(placeholderOption || !currentCode) && (
               <option value="" className="bg-white text-slate-700 dark:bg-slate-900 dark:text-slate-300">
-                {placeholderOption}
+                {placeholderOption || "-- Chọn lớp --"}
               </option>
             )}
             {currentCode &&
@@ -403,12 +403,14 @@ export function ClassPicker({
                 {formatOptionLabel(opt)}
               </option>
             ))}
-            <option
-              value="__REFRESH_LMS__"
-              className="bg-white text-sky-700 dark:bg-slate-950 dark:text-cyan-300"
-            >
-              📥 Quét lại danh sách lớp từ LMS...
-            </option>
+            {!showRefreshButton && (
+              <option
+                value="__REFRESH_LMS__"
+                className="bg-white text-sky-700 dark:bg-slate-950 dark:text-cyan-300"
+              >
+                📥 Quét lại danh sách lớp từ LMS...
+              </option>
+            )}
             {canManual && (
               <option
                 value="__MANUAL_INPUT__"

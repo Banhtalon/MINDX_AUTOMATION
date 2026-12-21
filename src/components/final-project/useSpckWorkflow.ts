@@ -548,6 +548,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   );
   const [teachingProgressPushState, setTeachingProgressPushState] =
     useState<SpckTeachingProgressPushResultUI>({
+      classId: undefined,
+      sessionNumber: undefined,
       status: "IDLE",
       targetPercent: null,
       updatedCount: null,
@@ -555,6 +557,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     });
   const [reportCardChainState, setReportCardChainState] =
     useState<SpckReportCardChainResultUI>({
+      classId: undefined,
       status: "IDLE",
       syncedScoreCount: null,
       matchedStudentCount: null,
@@ -721,12 +724,15 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     session14SummaryOpSeqRef.current += 1;
     setSkippedUnreadyByStudent({});
     setTeachingProgressPushState({
+      classId: undefined,
+      sessionNumber: undefined,
       status: "IDLE",
       targetPercent: null,
       updatedCount: null,
       message: null,
     });
     setReportCardChainState({
+      classId: undefined,
       status: "IDLE",
       syncedScoreCount: null,
       matchedStudentCount: null,
@@ -2512,6 +2518,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       sourceRows?: ScannedFolderUIItem[];
       classIdOverride?: string;
       sessionOverride?: 12 | 13 | 14;
+      onForceRedeployConsumed?: () => void;
     }
   ): Promise<{
     success: boolean;
@@ -2784,6 +2791,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
       };
     } finally {
       setDeployingGxGames(false);
+      if (!targetStudentIds || targetStudentIds.length === 0) {
+        const activeClass = getActiveUiClassId();
+        if (!activeClass || activeClass === requestClassId) {
+          options?.onForceRedeployConsumed?.();
+        }
+      }
     }
   };
 
@@ -6465,16 +6478,43 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
   const pushTeachingProgressInternal = useCallback(
     async (
       targetClassCode: string,
-      milestoneTaskCount: 3 | 4 | 5
+      milestoneTaskCount: 3 | 4 | 5,
+      targetSessionNumber?: 12 | 13 | 14
     ): Promise<SpckTeachingProgressPushResultUI> => {
       const targetPercent: 60 | 80 | 100 =
         milestoneTaskCount === 3 ? 60 : milestoneTaskCount === 4 ? 80 : 100;
-      setTeachingProgressPushState({
-        status: "RUNNING",
-        targetPercent,
-        updatedCount: null,
-        message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
-      });
+      const resolvedSessionNumber: 12 | 13 | 14 =
+        targetSessionNumber ??
+        (milestoneTaskCount === 3 ? 12 : milestoneTaskCount === 4 ? 13 : 14);
+      const normTargetClass = String(targetClassCode || "").trim().toUpperCase();
+      const isCurrentContext = (): boolean => {
+        const liveClass = String(latestSelectedClassIdRef.current || "")
+          .trim()
+          .toUpperCase();
+        const activeUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+          .trim()
+          .toUpperCase();
+        if (liveClass && normTargetClass && liveClass !== normTargetClass) {
+          return false;
+        }
+        if (activeUi && normTargetClass && activeUi !== normTargetClass) {
+          return false;
+        }
+        if (latestSelectedSessionRef.current !== resolvedSessionNumber) {
+          return false;
+        }
+        return true;
+      };
+      if (isCurrentContext()) {
+        setTeachingProgressPushState({
+          classId: targetClassCode,
+          sessionNumber: resolvedSessionNumber,
+          status: "RUNNING",
+          targetPercent,
+          updatedCount: null,
+          message: `Đang cập nhật Tiến độ dự án Teaching lên ${targetPercent}%...`,
+        });
+      }
       try {
         const res = await fetch("/api/teaching-projects/progress", {
           method: "POST",
@@ -6492,12 +6532,16 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             data?.error ||
             `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): HTTP ${res.status}`;
           const nextState: SpckTeachingProgressPushResultUI = {
+            classId: targetClassCode,
+            sessionNumber: resolvedSessionNumber,
             status: "WARNING",
             targetPercent,
             updatedCount: null,
             message: warnMsg,
           };
-          setTeachingProgressPushState(nextState);
+          if (isCurrentContext()) {
+            setTeachingProgressPushState(nextState);
+          }
           return nextState;
         }
         const updatedCount =
@@ -6512,6 +6556,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             ? data.warnings.join("; ")
             : "");
         const nextState: SpckTeachingProgressPushResultUI = {
+          classId: targetClassCode,
+          sessionNumber: resolvedSessionNumber,
           status: warnText ? "WARNING" : "SUCCESS",
           targetPercent,
           updatedCount,
@@ -6520,19 +6566,25 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             data?.message ||
             `Đã cập nhật Tiến độ dự án Teaching lên ${targetPercent}%!`,
         };
-        setTeachingProgressPushState(nextState);
+        if (isCurrentContext()) {
+          setTeachingProgressPushState(nextState);
+        }
         return nextState;
       } catch (err) {
         const warnMsg = `Cảnh báo Tiến độ dự án Teaching (${targetPercent}%): ${
           err instanceof Error ? err.message : String(err)
         }`;
         const nextState: SpckTeachingProgressPushResultUI = {
+          classId: targetClassCode,
+          sessionNumber: resolvedSessionNumber,
           status: "WARNING",
           targetPercent,
           updatedCount: null,
           message: warnMsg,
         };
-        setTeachingProgressPushState(nextState);
+        if (isCurrentContext()) {
+          setTeachingProgressPushState(nextState);
+        }
         return nextState;
       }
     },
@@ -6541,13 +6593,35 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
 
   const runReportCardSyncChainInternal = useCallback(
     async (targetClassId: string): Promise<SpckReportCardChainResultUI> => {
-      setReportCardChainState({
-        status: "RUNNING",
-        syncedScoreCount: null,
-        matchedStudentCount: null,
-        skippedStudentCount: null,
-        warningMessage: "Đang quét Phiếu điểm cuối khóa từ LMS...",
-      });
+      const normTargetClass = String(targetClassId || "").trim().toUpperCase();
+      const isCurrentContext = (): boolean => {
+        const liveClass = String(latestSelectedClassIdRef.current || "")
+          .trim()
+          .toUpperCase();
+        const activeUi = String(latestGetActiveUiClassIdRef.current?.() || "")
+          .trim()
+          .toUpperCase();
+        if (liveClass && normTargetClass && liveClass !== normTargetClass) {
+          return false;
+        }
+        if (activeUi && normTargetClass && activeUi !== normTargetClass) {
+          return false;
+        }
+        if (latestSelectedSessionRef.current !== 14) {
+          return false;
+        }
+        return true;
+      };
+      if (isCurrentContext()) {
+        setReportCardChainState({
+          classId: targetClassId,
+          status: "RUNNING",
+          syncedScoreCount: null,
+          matchedStudentCount: null,
+          skippedStudentCount: null,
+          warningMessage: "Đang quét Phiếu điểm cuối khóa từ LMS...",
+        });
+      }
       try {
         const scrapeRes = await fetch("/api/report-card", {
           method: "POST",
@@ -6560,6 +6634,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         const scrapeData = await scrapeRes.json().catch(() => ({}));
         if (!scrapeRes.ok || !scrapeData?.success) {
           const nextState: SpckReportCardChainResultUI = {
+            classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
@@ -6568,7 +6643,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               scrapeData?.error ||
               `Chưa thể quét Phiếu điểm cuối khóa từ LMS (HTTP ${scrapeRes.status}).`,
           };
-          setReportCardChainState(nextState);
+          if (isCurrentContext()) {
+            setReportCardChainState(nextState);
+          }
           return nextState;
         }
 
@@ -6587,6 +6664,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         const approveData = await approveRes.json().catch(() => ({}));
         if (!approveRes.ok || !approveData?.success) {
           const nextState: SpckReportCardChainResultUI = {
+            classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
@@ -6595,7 +6673,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               approveData?.error ||
               `Chưa thể tự động duyệt Phiếu điểm cuối khóa (HTTP ${approveRes.status}).`,
           };
-          setReportCardChainState(nextState);
+          if (isCurrentContext()) {
+            setReportCardChainState(nextState);
+          }
           return nextState;
         }
 
@@ -6615,6 +6695,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
         const syncData = await syncRes.json().catch(() => ({}));
         if (!syncRes.ok || !syncData?.success) {
           const nextState: SpckReportCardChainResultUI = {
+            classId: targetClassId,
             status: "WARNING",
             syncedScoreCount: null,
             matchedStudentCount: null,
@@ -6623,7 +6704,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
               syncData?.error ||
               `Cảnh báo đồng bộ Phiếu điểm sang Teaching (HTTP ${syncRes.status}).`,
           };
-          setReportCardChainState(nextState);
+          if (isCurrentContext()) {
+            setReportCardChainState(nextState);
+          }
           return nextState;
         }
 
@@ -6646,16 +6729,20 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             : null);
 
         const nextState: SpckReportCardChainResultUI = {
+          classId: targetClassId,
           status: warnMsg ? "WARNING" : "SUCCESS",
           syncedScoreCount,
           matchedStudentCount,
           skippedStudentCount,
           warningMessage: warnMsg,
         };
-        setReportCardChainState(nextState);
+        if (isCurrentContext()) {
+          setReportCardChainState(nextState);
+        }
         return nextState;
       } catch (err) {
         const nextState: SpckReportCardChainResultUI = {
+          classId: targetClassId,
           status: "WARNING",
           syncedScoreCount: null,
           matchedStudentCount: null,
@@ -6664,7 +6751,9 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             err instanceof Error ? err.message : String(err)
           }`,
         };
-        setReportCardChainState(nextState);
+        if (isCurrentContext()) {
+          setReportCardChainState(nextState);
+        }
         return nextState;
       }
     },
@@ -7332,7 +7421,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const normReqClassId = String(reqClassId || "").trim().toUpperCase();
     const isStaleClass = () => {
       const currentActive = getActiveUiClassId?.();
-      return Boolean(currentActive && currentActive !== reqClassId);
+      const liveClass = latestSelectedClassIdRef.current;
+      return Boolean(
+        (currentActive && currentActive !== reqClassId) ||
+          (liveClass && liveClass !== reqClassId) ||
+          latestSelectedSessionRef.current !== reqSessionNum
+      );
     };
 
     // G01 Guard: NEVER save, approve, or submit when the current class/session failed to load
@@ -7534,7 +7628,8 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
             );
             const tpRes = await pushTeachingProgressInternal(
               reqClassId,
-              targetMilestone
+              targetMilestone,
+              reqSessionNum
             );
             if (isStaleClass()) return;
 
@@ -7777,7 +7872,7 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
           evalErrorMessage: comboEvalDisplayError,
           classSummaryVerified: nextClassSummaryVerifiedClean,
         }));
-        tpResult = await pushTeachingProgressInternal(reqClassId, 5);
+        tpResult = await pushTeachingProgressInternal(reqClassId, 5, 14);
         if (isStaleClass()) return;
 
         setMainStep3PhaseLabel(
@@ -7925,7 +8020,12 @@ export function useSpckWorkflow(params: SpckWorkflowHookParams) {
     const reqClassId = selectedClassId;
     const isStaleClass = () => {
       const currentActive = getActiveUiClassId?.();
-      return Boolean(currentActive && currentActive !== reqClassId);
+      const liveClass = latestSelectedClassIdRef.current;
+      return Boolean(
+        (currentActive && currentActive !== reqClassId) ||
+          (liveClass && liveClass !== reqClassId) ||
+          latestSelectedSessionRef.current !== 14
+      );
     };
     const ids = (
       targetStudentIds && targetStudentIds.length > 0

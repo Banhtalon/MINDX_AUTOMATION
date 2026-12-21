@@ -60,11 +60,15 @@ export function SubmitBar({
 
   const pushReqSeqRef = useRef(0);
   const [teachingPushState, setTeachingPushState] = useState<{
+    classId?: string;
+    sessionNumber?: 12 | 13 | 14;
     loading: boolean;
     verifiedPercent: number | null;
     updatedCount: number | null;
     error: string | null;
   }>({
+    classId: undefined,
+    sessionNumber: undefined,
     loading: false,
     verifiedPercent: null,
     updatedCount: null,
@@ -74,6 +78,8 @@ export function SubmitBar({
   useEffect(() => {
     pushReqSeqRef.current += 1;
     setTeachingPushState({
+      classId: undefined,
+      sessionNumber: undefined,
       loading: false,
       verifiedPercent: null,
       updatedCount: null,
@@ -161,11 +167,14 @@ export function SubmitBar({
       !isRowAbsentExemptForCurrentSession(r)
   ).length;
 
+  const hasSelectedClass = Boolean(selectedClassId && selectedClassId.trim());
+
   const isComboForCurrentClass =
+    hasSelectedClass &&
     selectedSessionNumber === 14 &&
     session14ComboStatus.currentPhase !== "idle" &&
-    (!session14ComboStatus.classId ||
-      session14ComboStatus.classId === selectedClassId);
+    Boolean(session14ComboStatus.classId) &&
+    session14ComboStatus.classId === selectedClassId;
 
   const isLastSummaryForCurrentClassAndSession = Boolean(
     lastSubmissionSummary &&
@@ -285,9 +294,56 @@ export function SubmitBar({
     session14EvalReadyForHandoff &&
     rawTeachingSuggestion.shouldShow;
 
+  const isTeachingPushStateConfirmed =
+    hasSelectedClass &&
+    teachingSuggestion.targetPercent !== null &&
+    teachingProgressPushState.status === "SUCCESS" &&
+    Boolean(teachingProgressPushState.classId) &&
+    teachingProgressPushState.classId === selectedClassId &&
+    teachingProgressPushState.sessionNumber === selectedSessionNumber &&
+    teachingProgressPushState.targetPercent === teachingSuggestion.targetPercent;
+
+  const comboTeachingResult = session14ComboStatus.teachingProgressResult;
+  const isComboTeachingConfirmed =
+    selectedSessionNumber === 14 &&
+    isComboForCurrentClass &&
+    teachingSuggestion.targetPercent !== null &&
+    comboTeachingResult?.status === "SUCCESS" &&
+    Boolean(comboTeachingResult.classId) &&
+    comboTeachingResult.classId === selectedClassId &&
+    comboTeachingResult.sessionNumber === 14 &&
+    comboTeachingResult.targetPercent === teachingSuggestion.targetPercent;
+
+  const isLocalTeachingPushConfirmed =
+    hasSelectedClass &&
+    teachingSuggestion.targetPercent !== null &&
+    teachingPushState.classId === selectedClassId &&
+    teachingPushState.sessionNumber === selectedSessionNumber &&
+    teachingPushState.verifiedPercent === teachingSuggestion.targetPercent;
+
+  const isTeachingProgressConfirmedForContext =
+    isTeachingPushStateConfirmed ||
+    isComboTeachingConfirmed ||
+    isLocalTeachingPushConfirmed;
+
+  const comboReportCardResult = session14ComboStatus.reportCardResult;
+  const isReportCardConfirmedForContext =
+    selectedSessionNumber === 14 &&
+    isComboForCurrentClass &&
+    comboReportCardResult?.status === "SUCCESS" &&
+    Boolean(comboReportCardResult.classId) &&
+    comboReportCardResult.classId === selectedClassId;
+
+  const showTeachingProgressFallback =
+    teachingSuggestion.shouldShow && !isTeachingProgressConfirmedForContext;
+  const showReportCardFallback =
+    showSession14ReportCardHandoff && !isReportCardConfirmedForContext;
+
   const handleQuickUpdateTeachingProgress = async () => {
     if (
       isSessionLoadLocked ||
+      mainStep3Running ||
+      isAnyOperationBusy ||
       isSubstituteClass ||
       !selectedClassId ||
       !teachingSuggestion.shouldShow ||
@@ -298,10 +354,13 @@ export function SubmitBar({
     }
     const reqSeq = ++pushReqSeqRef.current;
     const reqClassId = selectedClassId;
+    const reqSessionNumber = selectedSessionNumber;
     const reqTargetPercent = teachingSuggestion.targetPercent;
     const reqMilestoneCount = teachingSuggestion.milestoneTaskCount;
 
     setTeachingPushState({
+      classId: reqClassId,
+      sessionNumber: reqSessionNumber,
       loading: true,
       verifiedPercent: null,
       updatedCount: null,
@@ -331,6 +390,8 @@ export function SubmitBar({
         );
       }
       setTeachingPushState({
+        classId: reqClassId,
+        sessionNumber: reqSessionNumber,
         loading: false,
         verifiedPercent: reqTargetPercent,
         updatedCount: data.updatedCount ?? null,
@@ -341,6 +402,8 @@ export function SubmitBar({
         return;
       }
       setTeachingPushState({
+        classId: reqClassId,
+        sessionNumber: reqSessionNumber,
         loading: false,
         verifiedPercent: null,
         updatedCount: null,
@@ -531,7 +594,10 @@ export function SubmitBar({
       {/* Kết quả cập nhật Tiến độ Teaching tự động cho Buổi 12 & 13 */}
       {!isSubstituteClass &&
         selectedSessionNumber !== 14 &&
-        teachingProgressPushState.status !== "IDLE" && (
+        hasSelectedClass &&
+        teachingProgressPushState.status !== "IDLE" &&
+        teachingProgressPushState.classId === selectedClassId &&
+        teachingProgressPushState.sessionNumber === selectedSessionNumber && (
           <div
             className={`px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
               teachingProgressPushState.status === "SUCCESS"
@@ -769,7 +835,7 @@ export function SubmitBar({
       {!uploading &&
         !session14ComboStatus.running &&
         !isSubstituteClass &&
-        (teachingSuggestion.shouldShow || showSession14ReportCardHandoff) && (
+        (showTeachingProgressFallback || showReportCardFallback) && (
           <div
             data-testid="s6-post-spck-suggestion-banner"
             className="spck-handoff-strip px-3 py-2 rounded-lg space-y-2 text-xs"
@@ -783,7 +849,7 @@ export function SubmitBar({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {teachingSuggestion.shouldShow && (
+                {showTeachingProgressFallback && (
                   <button
                     type="button"
                     data-testid="s6-push-teaching-progress-btn"
@@ -793,6 +859,7 @@ export function SubmitBar({
                     }
                     disabled={
                       teachingPushState.loading ||
+                      mainStep3Running ||
                       isAnyOperationBusy ||
                       isSessionLoadLocked
                     }
@@ -807,13 +874,13 @@ export function SubmitBar({
                   </button>
                 )}
 
-                {showSession14ReportCardHandoff && (
+                {showReportCardFallback && (
                   <a
                     data-testid="s6-open-report-card-link"
                     href={`/homework-grader?classId=${encodeURIComponent(
                       selectedClassId
                     )}&autoScan=1`}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-xs transition-colors"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold shadow-xs transition-colors"
                   >
                     <span>📋 Mở Phiếu điểm → Quét</span>
                     <ExternalLink className="w-3.5 h-3.5" />
@@ -822,20 +889,9 @@ export function SubmitBar({
               </div>
             </div>
 
-            {teachingPushState.verifiedPercent !== null && (
-              <div className="spck-pill-success px-2.5 py-1.5 rounded-md font-semibold flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>
-                  ✅ Đã cập nhật tiến độ Teaching lên {teachingPushState.verifiedPercent}% thành công (Đã đối chiếu Read-after-Write
-                  {teachingPushState.updatedCount
-                    ? ` • ${teachingPushState.updatedCount} ô`
-                    : ""}
-                  ).
-                </span>
-              </div>
-            )}
-
-            {teachingPushState.error && (
+            {teachingPushState.error &&
+              teachingPushState.classId === selectedClassId &&
+              teachingPushState.sessionNumber === selectedSessionNumber && (
               <div className="spck-pill-error px-2.5 py-1.5 rounded-md flex flex-wrap items-center justify-between gap-2">
                 <span>⚠️ {teachingPushState.error}</span>
                 <a
@@ -846,6 +902,25 @@ export function SubmitBar({
                 </a>
               </div>
             )}
+          </div>
+        )}
+
+      {!uploading &&
+        !session14ComboStatus.running &&
+        !isSubstituteClass &&
+        hasSelectedClass &&
+        teachingPushState.classId === selectedClassId &&
+        teachingPushState.sessionNumber === selectedSessionNumber &&
+        teachingPushState.verifiedPercent !== null && (
+          <div className="spck-pill-success px-2.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>
+              ✅ Đã cập nhật tiến độ Teaching lên {teachingPushState.verifiedPercent}% thành công (Đã đối chiếu Read-after-Write
+              {teachingPushState.updatedCount
+                ? ` • ${teachingPushState.updatedCount} ô`
+                : ""}
+              ).
+            </span>
           </div>
         )}
     </div>

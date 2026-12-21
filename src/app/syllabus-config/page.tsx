@@ -247,7 +247,51 @@ export default function SyllabusConfigPage() {
           {/* TAB 1: QUẢN LÝ GIÁO TRÌNH KHÓA HỌC (COURSES SYLLABUS)      */}
           {/* ========================================================= */}
           {activeTab === "courses" && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="space-y-4">
+              {/* Single Sticky Top-of-Tab Save Bar for All Courses */}
+              <div className="neo-section-card sticky top-16 z-20 px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="neo-title-text text-xs sm:text-sm font-black">
+                    Giáo trình ({courses.length} khóa)
+                  </span>
+                  {courses.length === 0 ? (
+                    <span
+                      data-testid="syllabus-empty-courses-prompt"
+                      className="text-xs font-extrabold text-amber-800 dark:text-amber-300"
+                    >
+                      • Cần thêm ít nhất 1 khóa học trước khi lưu.
+                    </span>
+                  ) : (
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      • Lưu chung toàn bộ danh sách khóa học
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="syllabus-save-all-courses-btn"
+                  onClick={() => handleSaveSection("courses")}
+                  disabled={savingSection === "courses" || courses.length === 0}
+                  title={
+                    courses.length === 0
+                      ? "Cần thêm ít nhất 1 khóa học trước khi lưu giáo trình xuống hệ thống"
+                      : "Lưu toàn bộ danh sách khóa học và các buổi học xuống hệ thống"
+                  }
+                  className="neo-btn-emerald px-4 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer mindx-dark-keep shrink-0"
+                >
+                  {savingSection === "courses" ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : null}
+                  <span>
+                    {savingSection === "courses"
+                      ? "Đang lưu giáo trình..."
+                      : "💾 Lưu toàn bộ giáo trình"}
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* Left Sidebar: Course List */}
               <div className="lg:col-span-4 p-5 rounded-2xl mindx-card space-y-4">
                 <div className="flex items-center justify-between">
@@ -322,20 +366,6 @@ export default function SyllabusConfigPage() {
                     </div>
                   ))}
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleSaveSection("courses")}
-                  disabled={savingSection === "courses"}
-                  className="w-full flex items-center justify-center space-x-2 px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer mindx-dark-btn"
-                >
-                  {savingSection === "courses" ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Save className="w-4 h-4" />
-                  )}
-                  <span>Lưu Toàn Bộ Giáo Trình Xuống Hệ Thống</span>
-                </button>
               </div>
 
               {/* Right Detail Editor: Course Metadata & Sessions */}
@@ -727,25 +757,9 @@ export default function SyllabusConfigPage() {
                         ))}
                       </div>
                     </div>
-
-                    {/* Full-Width Bottom Save Bar */}
-                    <div className="pt-3 border-t border-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => handleSaveSection("courses")}
-                        disabled={savingSection === "courses"}
-                        className="w-full flex items-center justify-center space-x-2 px-5 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold shadow-md cursor-pointer mindx-dark-btn"
-                      >
-                        {savingSection === "courses" ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <Save className="w-4 h-4" />
-                        )}
-                        <span>Lưu Toàn Bộ Giáo Trình Xuống Hệ Thống</span>
-                      </button>
-                    </div>
                   </>
                 )}
+              </div>
               </div>
             </div>
           )}

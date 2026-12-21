@@ -47,13 +47,13 @@ function formatShortTeacherName(raw?: string | null): string {
 
 const PENDING_GRID_COLS = {
   teacherDismiss:
-    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_216px]",
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_268px]",
   teacherNormal:
-    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_120px]",
+    "lg:grid-cols-[28px_138px_92px_106px_204px_minmax(0,1fr)_176px]",
   noTeacherDismiss:
-    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_216px]",
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_268px]",
   noTeacherNormal:
-    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_120px]",
+    "lg:grid-cols-[28px_138px_92px_106px_minmax(0,1fr)_176px]",
 } as const;
 
 const DONE_GRID_COLS = {
@@ -122,6 +122,64 @@ function getCompactSessionLabel(card: ClassTodayTodoCard): string {
     return `Buổi ${card.currentSessionNumber} • CP`;
   }
   return `Buổi ${card.currentSessionNumber}`;
+}
+
+function resolvePendingPrimaryActionLabel(card: ClassTodayTodoCard): string {
+  if (card.primaryActionLabel && card.primaryActionLabel.trim()) {
+    return card.primaryActionLabel.trim();
+  }
+  const firstPending = card.steps.find((s) => !s.isDone) || card.steps[0];
+  if (!firstPending) return "Xử lý";
+  const href = String(firstPending.href || "").trim();
+  const label = String(firstPending.label || "").trim();
+  if (href.startsWith("/session-comments")) return "Nhận xét";
+  if (href.startsWith("/final-project")) {
+    if (/đánh giá/i.test(label)) {
+      return card.currentSessionNumber >= 14 ? "Đánh giá B14" : "Đánh giá";
+    }
+    return "Nộp SPCK";
+  }
+  if (href.startsWith("/homework-grader")) return "Mở phiếu điểm";
+  if (href.startsWith("/teaching-projects")) {
+    const pctMatch = label.match(/(\d{2,3}%)/);
+    return pctMatch ? `Tiến độ ${pctMatch[1]}` : "Tiến độ";
+  }
+  return "Xử lý";
+}
+
+function buildStepTooltip(
+  card: ClassTodayTodoCard,
+  step: TodayActionStep,
+  cleanLabel: string
+): string {
+  const base = `${cleanLabel} (${step.statusText})`;
+  const sess = card.currentSessionNumber;
+  if (sess < 12) return base;
+
+  const isLmsOnly = Boolean(card.isSubstitute || card.isTransferredOut);
+  const href = String(step.href || "").trim();
+
+  if (sess >= 14) {
+    if (href.startsWith("/final-project")) {
+      return isLmsOnly
+        ? `${base} — SPCK Bước 3 (/final-project) xử lý combo 1 bấm (Nộp SPCK + Đánh giá B14)`
+        : `${base} — SPCK Bước 3 (/final-project) xử lý combo 1 bấm (SPCK + Đánh giá B14 + Tiến độ 100% + Phiếu điểm)`;
+    }
+    if (href.startsWith("/homework-grader") || href.startsWith("/teaching-projects")) {
+      return `${base} — Bấm mở riêng, hoặc chạy combo 1 bấm ngay tại SPCK Bước 3 (/final-project)`;
+    }
+    return base;
+  }
+
+  if (href.startsWith("/final-project")) {
+    return isLmsOnly
+      ? `${base} — Nộp SPCK tại Bước 3 trên /final-project`
+      : `${base} — SPCK Bước 3 (/final-project) hỗ trợ nộp SPCK & cập nhật tiến độ Teaching trong 1 bấm`;
+  }
+  if (href.startsWith("/teaching-projects")) {
+    return `${base} — Bấm mở Dự án Teaching riêng, hoặc gộp 1 bấm ngay tại SPCK Bước 3 (/final-project)`;
+  }
+  return base;
 }
 
 export function DashboardTodayTasksPanel({
@@ -299,7 +357,7 @@ export function DashboardTodayTasksPanel({
         key={`${card.classId}_${keySuffix}_${step.stepNumber}`}
         href={step.href}
         data-testid={`task-pill-${card.classId}-${step.stepNumber}`}
-        title={`${cleanLabel} (${step.statusText})`}
+        title={buildStepTooltip(card, step, cleanLabel)}
         className={`${pillClass} px-2 py-1 rounded-lg text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap`}
       >
         <span
@@ -1027,9 +1085,11 @@ export function DashboardTodayTasksPanel({
                             )}
                             <Link
                               href={card.primaryHref}
+                              data-testid={`primary-action-btn-${card.classId}`}
+                              title={`${resolvePendingPrimaryActionLabel(card)} — ${card.classId}`}
                               className="neo-btn-blue px-3 py-1.5 rounded-lg text-xs font-black inline-flex items-center gap-1 whitespace-nowrap mindx-dark-keep"
                             >
-                              <span>Xử lý</span>
+                              <span>{resolvePendingPrimaryActionLabel(card)}</span>
                               <span>&rarr;</span>
                             </Link>
                           </div>

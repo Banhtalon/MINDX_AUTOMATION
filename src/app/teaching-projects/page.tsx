@@ -12,7 +12,6 @@ import {
   Loader2,
   RefreshCw,
   Rocket,
-  Save,
   Sparkles,
   Users,
 } from "lucide-react";
@@ -122,6 +121,7 @@ export default function TeachingProjectsPage() {
   const [verifiedAt, setVerifiedAt] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hasUnsavedLocalEdits, setHasUnsavedLocalEdits] = useState<boolean>(false);
+  const [draftSaveError, setDraftSaveError] = useState<string | null>(null);
 
   const [courseName, setCourseName] = useState<string>("");
   const [dateSourceLabel, setDateSourceLabel] = useState<string>("");
@@ -234,6 +234,7 @@ export default function TeachingProjectsPage() {
       setErrorMessage(rec.errorMessage || null);
       localEditSeqRef.current += 1;
       setHasUnsavedLocalEdits(false);
+      setDraftSaveError(null);
     },
     []
   );
@@ -241,6 +242,7 @@ export default function TeachingProjectsPage() {
   const markLocalEdit = useCallback(() => {
     localEditSeqRef.current += 1;
     setHasUnsavedLocalEdits(true);
+    setDraftSaveError(null);
     setStatus((prev) =>
       prev === "VERIFIED" || prev === "APPROVED" ? "WAITING_APPROVAL" : prev
     );
@@ -255,6 +257,7 @@ export default function TeachingProjectsPage() {
       loadedClassCodeRef.current = "";
       setLoadedClassCode("");
       setIsLoadingClass(true);
+      setDraftSaveError(null);
       setBanner(null);
 
       try {
@@ -411,6 +414,7 @@ export default function TeachingProjectsPage() {
       }
 
       setIsSavingDraft(true);
+      setDraftSaveError(null);
       if (!options?.silent) {
         setBanner(null);
       }
@@ -445,6 +449,7 @@ export default function TeachingProjectsPage() {
         }
 
         const hasNewerLocalEdits = localEditSeqRef.current !== requestEditSeq;
+        setDraftSaveError(null);
 
         if (
           data.record &&
@@ -485,6 +490,8 @@ export default function TeachingProjectsPage() {
           return false;
         }
         const message = err instanceof Error ? err.message : String(err);
+        setHasUnsavedLocalEdits(true);
+        setDraftSaveError(message);
         setBanner({ type: "error", text: message });
         return false;
       } finally {
@@ -529,7 +536,13 @@ export default function TeachingProjectsPage() {
       Boolean(currentActiveCode) &&
       loadedClassCode === currentActiveCode &&
       !isLoadingClass;
-    if (!hasUnsavedLocalEdits || !ready || isSavingDraft || isSyncingTeaching) {
+    if (
+      !hasUnsavedLocalEdits ||
+      !ready ||
+      isSavingDraft ||
+      isSyncingTeaching ||
+      Boolean(draftSaveError)
+    ) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -540,6 +553,7 @@ export default function TeachingProjectsPage() {
     };
   }, [
     customClassInput,
+    draftSaveError,
     hasUnsavedLocalEdits,
     isLoadingClass,
     isSavingDraft,
@@ -870,6 +884,9 @@ export default function TeachingProjectsPage() {
           if (typeof setHasUnsavedLocalEdits === "function") {
             setHasUnsavedLocalEdits(true);
           }
+          if (typeof setDraftSaveError === "function") {
+            setDraftSaveError(null);
+          }
         } else {
           applyRecordAndTasksState(data.record, data.tasks);
         }
@@ -881,7 +898,7 @@ export default function TeachingProjectsPage() {
       setBanner({
         type: "success",
         text: hasNewerLocalEdits
-          ? `🎉 Đã đồng bộ bản trước lên Teaching thành công! Nội dung bạn vừa gõ thêm vẫn đang được giữ nguyên trên màn hình — hãy bấm Lưu nháp / Duyệt lại để cập nhật tiếp.`
+          ? `🎉 Đã đồng bộ bản trước lên Teaching thành công! Nội dung bạn vừa gõ thêm vẫn đang được giữ nguyên — hệ thống tự lưu nháp, hãy bấm Duyệt & Đẩy Teaching lại khi sẵn sàng.`
           : `🎉 Đã tạo/cập nhật Dự án "${
               data.record?.projectName || projectName
             }" và đủ 5 Phần công việc lên Teaching thành công (Đã đối chiếu Read-after-Write VERIFIED)!`,
@@ -1771,15 +1788,18 @@ export default function TeachingProjectsPage() {
               </span>
             )}
 
-            <button
-              type="button"
-              onClick={handleSaveDraft}
-              disabled={!isClassReady || isAnyMutationBusy}
-              className="neo-btn-neutral px-3.5 py-2 rounded-xl text-xs font-extrabold disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Save className="w-4 h-4" />
-              <span>Lưu nháp</span>
-            </button>
+            {hasUnsavedLocalEdits && Boolean(draftSaveError) && !isSavingDraft && (
+              <button
+                type="button"
+                data-testid="tp-retry-save-draft-btn"
+                onClick={handleSaveDraft}
+                disabled={!isClassReady || isAnyMutationBusy}
+                title={draftSaveError || "Thử lưu nháp lại"}
+                className="neo-btn-yellow px-3 py-1.5 rounded-xl text-xs font-black disabled:opacity-60 flex items-center gap-1 cursor-pointer"
+              >
+                <span>🔄 Thử lưu lại</span>
+              </button>
+            )}
 
             <button
               type="button"

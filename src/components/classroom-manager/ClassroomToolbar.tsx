@@ -80,7 +80,7 @@ export function ClassroomToolbar({
           onChange={onClassChange}
           onRefresh={onRefreshClasses}
           isRefreshing={isRefreshingClasses}
-          showRefreshButton={true}
+          showRefreshButton={false}
         />
 
         {isCurrentSubstitute && (

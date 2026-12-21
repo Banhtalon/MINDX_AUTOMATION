@@ -72,6 +72,7 @@ export interface ClassTodayTodoCard {
   isCheckpoint: boolean;
   summaryText: string;
   primaryHref: string;
+  primaryActionLabel?: string;
   steps: TodayActionStep[];
   allDone: boolean;
   teacherRole?: TeacherClassRole;
@@ -97,6 +98,33 @@ export interface DismissedSubstituteClassItem {
 }
 
 const STEP_SYMBOLS = ["①", "②", "③", "④", "⑤"];
+
+export function getPrimaryActionLabelForStep(
+  step?: Pick<TodayActionStep, "label" | "href"> | null,
+  sessionNumber?: number
+): string {
+  if (!step) return "Xử lý";
+  const href = String(step.href || "").trim();
+  const label = String(step.label || "").trim();
+
+  if (href.startsWith("/session-comments")) {
+    return "Nhận xét";
+  }
+  if (href.startsWith("/final-project")) {
+    if (/đánh giá/i.test(label)) {
+      return Number(sessionNumber) >= 14 ? "Đánh giá B14" : "Đánh giá";
+    }
+    return "Nộp SPCK";
+  }
+  if (href.startsWith("/homework-grader")) {
+    return "Mở phiếu điểm";
+  }
+  if (href.startsWith("/teaching-projects")) {
+    const pctMatch = label.match(/(\d{2,3}%)/);
+    return pctMatch ? `Tiến độ ${pctMatch[1]}` : "Tiến độ";
+  }
+  return "Xử lý";
+}
 
 function buildLmsStepStatusText(params: {
   actualVerified: boolean;
@@ -311,6 +339,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
         ? "① Nộp SPCK ② Đánh giá"
         : "① Nộp SPCK ② Đánh giá ③ Phiếu điểm ④ Tiến độ 100%",
       primaryHref: firstPending.href,
+      primaryActionLabel: getPrimaryActionLabelForStep(firstPending, 14),
       steps,
       allDone: steps.every((s) => s.isDone),
     };
@@ -367,6 +396,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       isCheckpoint: false,
       summaryText: steps.map((s) => `${s.label} (${s.statusText})`).join(" • "),
       primaryHref: firstPending.href,
+      primaryActionLabel: getPrimaryActionLabelForStep(firstPending, sessionNum),
       steps,
       allDone: steps.every((s) => s.isDone),
     };
@@ -412,6 +442,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
       isCheckpoint: false,
       summaryText: steps.map((s) => `${s.label} (${s.statusText})`).join(" • "),
       primaryHref: firstPending.href,
+      primaryActionLabel: getPrimaryActionLabelForStep(firstPending, 11),
       steps,
       allDone: steps.every((s) => s.isDone),
     };
@@ -460,6 +491,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
               : "chưa đồng bộ"
           })`,
       primaryHref: firstPending.href,
+      primaryActionLabel: getPrimaryActionLabelForStep(firstPending, sessionNum),
       steps,
       allDone: steps.every((s) => s.isDone),
     };
@@ -485,6 +517,7 @@ export function buildClassTodayTodoCard(input: ClassTodayTodoInput): ClassTodayT
     isCheckpoint: false,
     summaryText: `Nhận xét buổi ${sessionNum} (${singleStep.statusText})`,
     primaryHref: singleStep.href,
+    primaryActionLabel: getPrimaryActionLabelForStep(singleStep, sessionNum),
     steps,
     allDone: singleStep.isDone,
   };

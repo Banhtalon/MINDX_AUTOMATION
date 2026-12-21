@@ -129,6 +129,8 @@ export type SpckSessionResultsMapUI = Partial<
 >;
 
 export interface SpckTeachingProgressPushResultUI {
+  classId?: string;
+  sessionNumber?: 12 | 13 | 14;
   status: "IDLE" | "RUNNING" | "SUCCESS" | "WARNING";
   targetPercent: number | null;
   updatedCount?: number | null;
@@ -136,6 +138,7 @@ export interface SpckTeachingProgressPushResultUI {
 }
 
 export interface SpckReportCardChainResultUI {
+  classId?: string;
   status: "IDLE" | "RUNNING" | "SUCCESS" | "WARNING";
   syncedScoreCount?: number | null;
   matchedStudentCount?: number | null;

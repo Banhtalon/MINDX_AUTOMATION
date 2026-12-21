@@ -229,8 +229,10 @@ export function Step1Header({ workflow }: Step1HeaderProps) {
                   type="text"
                   data-testid="s14-header-demo-sheet-input"
                   value={demoScoreSourceInput}
-                  onChange={(e) => setDemoScoreSourceInput(e.target.value)}
-                  disabled={isAnyOperationBusy}
+                  onChange={(e) =>
+                    !isSessionLoadLocked && setDemoScoreSourceInput(e.target.value)
+                  }
+                  disabled={isAnyOperationBusy || isSessionLoadLocked}
                   placeholder={
                     isSpckExemptClass
                       ? "Lớp PTB / CSB được miễn điểm Demo BGK"

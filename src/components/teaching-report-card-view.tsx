@@ -1323,6 +1323,41 @@ export default function TeachingReportCardView({
     stageFilter === "all" || stageFilter === "cp2" || stageFilter === "cp1_cp2";
   const showFinalCols = stageFilter === "all";
 
+  const matchedRecord = isClassMatched ? record : null;
+  const primarySyncAction =
+    matchedRecord?.status === "APPROVED"
+      ? {
+          onClick: handleSyncToTeaching,
+          className: "neo-btn-yellow",
+          title: "Đồng bộ bản đã duyệt lên teachingmindx.top/hocsinh.php",
+          label: <>🚀 Đẩy bản đã duyệt</>,
+        }
+      : matchedRecord?.status === "FAILED" && Boolean(matchedRecord.contentHash)
+      ? {
+          onClick: handleSyncToTeaching,
+          className: "neo-btn-yellow",
+          title: "Thử đồng bộ lại bản đã duyệt lên teachingmindx.top/hocsinh.php",
+          label: <>🔄 Thử lại Teaching</>,
+        }
+      : matchedRecord?.status === "VERIFIED"
+      ? {
+          onClick: handleApproveAndSyncTeaching,
+          className: "neo-btn-neutral",
+          title: "Phiếu điểm đã đồng bộ lên Teaching — bấm nếu cần duyệt & đẩy lại",
+          label: <>✓ Đã đồng bộ (Đẩy lại)</>,
+        }
+      : {
+          onClick: handleApproveAndSyncTeaching,
+          className: "neo-btn-emerald mindx-dark-keep",
+          title: "Duyệt và đồng bộ ngay toàn bộ điểm lên teachingmindx.top/hocsinh.php",
+          label: (
+            <>
+              ✅ Duyệt &amp; Đẩy Teaching
+              <span className="sr-only"> Đồng bộ Teaching</span>
+            </>
+          ),
+        };
+
   return (
     <div className="space-y-5">
       {/* Header Card: Chuẩn Teaching MindX (Neo-Brutalism) */}
@@ -1376,7 +1411,8 @@ export default function TeachingReportCardView({
 
             <button
               type="button"
-              onClick={handleApproveAndSyncTeaching}
+              data-testid="rc-primary-sync-btn"
+              onClick={primarySyncAction.onClick}
               disabled={
                 !isClassMatched ||
                 isLoading ||
@@ -1385,60 +1421,15 @@ export default function TeachingReportCardView({
                 !computedReportCard ||
                 computedReportCard.students.length === 0
               }
-              title="Duyệt và đồng bộ ngay toàn bộ điểm lên teachingmindx.top/hocsinh.php"
-              className="neo-btn-emerald px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer mindx-dark-keep"
+              title={primarySyncAction.title}
+              className={`${primarySyncAction.className} px-3.5 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer`}
             >
               {isApproving
                 ? "⏳ Đang duyệt..."
                 : isSyncingTeaching
                 ? "⏳ Đang đẩy Teaching..."
-                : (
-                  <>
-                    ✅ Duyệt &amp; Đẩy Teaching
-                    <span className="sr-only"> Đồng bộ Teaching</span>
-                  </>
-                )}
+                : primarySyncAction.label}
             </button>
-
-            <button
-              type="button"
-              onClick={handleApproveReportCard}
-              disabled={
-                !isClassMatched ||
-                isLoading ||
-                isApproving ||
-                isSyncingTeaching ||
-                !computedReportCard ||
-                computedReportCard.students.length === 0
-              }
-              title="Chỉ duyệt lưu tại máy (chưa đẩy lên Teaching)"
-              className="neo-btn-neutral px-3 py-2 rounded-xl text-xs font-extrabold disabled:opacity-50 cursor-pointer"
-            >
-              Chỉ duyệt
-            </button>
-
-            {record &&
-              (record.status === "APPROVED" ||
-                (record.status === "FAILED" && Boolean(record.contentHash))) && (
-                <button
-                  type="button"
-                  onClick={handleSyncToTeaching}
-                  disabled={
-                    !isClassMatched ||
-                    isLoading ||
-                    isSyncingTeaching ||
-                    !record ||
-                    (record.status !== "APPROVED" &&
-                      !(record.status === "FAILED" && Boolean(record.contentHash)))
-                  }
-                  title="Đồng bộ bản đã duyệt lên teachingmindx.top/hocsinh.php"
-                  className="neo-btn-yellow px-3 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer"
-                >
-                  {record.status === "FAILED"
-                    ? "🔄 Thử lại đẩy Teaching"
-                    : "🚀 Đẩy bản đã duyệt"}
-                </button>
-              )}
           </div>
         </div>
 
@@ -1675,7 +1666,7 @@ export default function TeachingReportCardView({
           <p className="text-xs text-slate-400 max-w-xl mx-auto">
             Hãy bấm nút{" "}
             <strong className="text-indigo-400">
-              &ldquo;🔄 Quét Điểm BTVN &amp; Checkpoint từ LMS&rdquo;
+              &ldquo;🔄 Quét điểm LMS&rdquo;
             </strong>{" "}
             ở góc trên bên phải để Bot tự động lấy điểm BTVN, điểm Kiểm tra CP1/CP2, điểm Năng lực `[ĐNL]` và điểm Sản phẩm Cuối khóa Buổi 14 từ LMS.
           </p>

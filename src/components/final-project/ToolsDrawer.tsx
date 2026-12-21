@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Award,
   CheckCircle2,
@@ -92,8 +92,6 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
     handleCreateDemoScoringSheet,
     creatingDemoSheet,
     demoSheetTitle,
-    demoScoreSourceInput,
-    setDemoScoreSourceInput,
     handleImportDemoScores,
     importingDemoScores,
     session14Evals,
@@ -125,6 +123,10 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
 
   const [enableAiDemoPreScore, setEnableAiDemoPreScore] = useState<boolean>(true);
   const [forceGxGamesRedeploy, setForceGxGamesRedeploy] = useState<boolean>(false);
+
+  useEffect(() => {
+    setForceGxGamesRedeploy(false);
+  }, [selectedClassId]);
   const isDemoExemptClass = /(?:^|[-_\s])(PTB|CSB)(?:\d|$|[-_\s])/i.test(
     String(selectedClassId || "")
   );
@@ -232,9 +234,17 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                 rows.length === 0
               }
               onClick={() =>
-                !isSessionLoadLocked && void handleDeployGameMakerToGxGames()
+                !isSessionLoadLocked &&
+                void handleDeployGameMakerToGxGames(undefined, {
+                  forceRedeploy: forceGxGamesRedeploy,
+                  onForceRedeployConsumed: () => setForceGxGamesRedeploy(false),
+                })
               }
-              title="Đóng gói & đẩy game GameMaker (GB, GA, GI) của cả lớp lên GX.games, tự gắn link chơi thử vào LMS"
+              title={
+                forceGxGamesRedeploy
+                  ? "Chế độ ép đăng lại: đóng gói & đăng lại toàn bộ game GameMaker (GB, GA, GI) của cả lớp lên GX.games, kể cả bài chưa thay đổi"
+                  : "Đóng gói & đẩy game GameMaker (GB, GA, GI) của cả lớp lên GX.games, tự gắn link chơi thử vào LMS"
+              }
               className="neo-btn-yellow inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer disabled:opacity-50"
             >
               {deployingGxGames ? (
@@ -242,7 +252,15 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
               ) : (
                 <span>🎮</span>
               )}
-              <span>{deployingGxGames ? "Đang Up GX..." : "Up GX.games"}</span>
+              <span>
+                {deployingGxGames
+                  ? forceGxGamesRedeploy
+                    ? "Đang đăng lại GX..."
+                    : "Đang Up GX..."
+                  : forceGxGamesRedeploy
+                  ? "Đăng lại GX.games"
+                  : "Up GX.games"}
+              </span>
             </button>
           )}
           <button
@@ -1096,8 +1114,11 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   )}
                 </div>
 
-                <div className="md:col-span-4 space-y-1.5">
-                  <label className="inline-flex items-center space-x-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                <div className="md:col-span-4 flex items-center md:justify-end pb-1">
+                  <label
+                    title="Khi bật, nút 'Đăng lại GX.games' ở thanh trên sẽ ép đóng gói và đẩy lại toàn bộ game GameMaker của cả lớp kể cả bài chưa thay đổi"
+                    className="inline-flex items-center space-x-1.5 text-[11px] text-slate-300 cursor-pointer select-none"
+                  >
                     <input
                       type="checkbox"
                       data-testid="spck-gxgames-force-checkbox"
@@ -1108,36 +1129,6 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                     />
                     <span>Ép up lại bài cũ</span>
                   </label>
-                  <button
-                    type="button"
-                    data-testid="spck-gxgames-deploy-all-btn"
-                    onClick={() =>
-                      !isSessionLoadLocked &&
-                      void handleDeployGameMakerToGxGames(undefined, {
-                        forceRedeploy: forceGxGamesRedeploy,
-                      })
-                    }
-                    disabled={
-                      isAnyOperationBusy ||
-                      isSessionLoadLocked ||
-                      loadingGxGamesStatus ||
-                      !selectedClassId ||
-                      rows.length === 0
-                    }
-                    title="Đóng gói và đẩy toàn bộ học viên có file GameMaker (.yyz / .yyp) lên GX.games"
-                    className="neo-btn-yellow w-full flex items-center justify-center space-x-1.5 px-3.5 py-2 rounded-lg disabled:opacity-50 font-black text-xs transition-colors cursor-pointer"
-                  >
-                    {deployingGxGames ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <span>🎮</span>
-                    )}
-                    <span>
-                      {deployingGxGames
-                        ? "Đang đẩy GX.games..."
-                        : "Đẩy GX.games cả lớp"}
-                    </span>
-                  </button>
                 </div>
               </div>
             </div>
@@ -1163,24 +1154,14 @@ export function ToolsDrawer({ workflow }: ToolsDrawerProps) {
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 flex-1 xl:max-w-xl">
-                  <input
-                    type="text"
-                    value={demoScoreSourceInput}
-                    onChange={(e) => setDemoScoreSourceInput(e.target.value)}
-                    disabled={isAnyOperationBusy || isSessionLoadLocked}
-                    placeholder={
-                      generatedDemoSheetUrl ||
-                      "Dán link Google Sheet BGK hoặc đường dẫn .xlsx..."
-                    }
-                    className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-mono disabled:opacity-60"
-                  />
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
                     disabled={isAnyOperationBusy || isSessionLoadLocked}
                     onClick={() =>
                       !isSessionLoadLocked && void handleImportDemoScores()
                     }
+                    title="Đọc lại điểm chấm Demo BGK từ ô Link Bảng điểm Giám khảo ở đầu trang"
                     className="spck-btn-primary px-3 py-1.5 rounded-lg disabled:opacity-50 text-xs font-semibold cursor-pointer shrink-0"
                   >
                     {importingDemoScores
