@@ -382,7 +382,8 @@ export async function GET(req: Request) {
       (feedbacks || [])
         .filter(
           (fb) =>
-            fb?.studentId && (fb.status === "VERIFIED" || fb.status === "SAVING")
+            fb?.studentId &&
+            (fb.status === "VERIFIED" || fb.status === "APPROVED" || fb.status === "SAVING")
         )
         .map((fb) => String(fb.studentId).trim())
     );

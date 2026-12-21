@@ -25,6 +25,9 @@ interface RunningClassOption {
   startDate?: string;
   endDate?: string;
   currentSessionNumber?: number;
+  isSubstitute?: boolean;
+  isTransferredOut?: boolean;
+  teacherRole?: string;
 }
 
 interface TeachingStudentItem {
@@ -128,6 +131,14 @@ export default function TeachingProjectsPage() {
   const [teacherHint] = useState<string>("");
   const [isTasksDetailOpen, setIsTasksDetailOpen] = useState<boolean>(false);
   const [currentSessionNumber, setCurrentSessionNumber] = useState<number>(0);
+  const [isSubstituteClass, setIsSubstituteClass] = useState<boolean>(false);
+  const [autoSyncSessionProgress, setAutoSyncSessionProgress] = useState<boolean>(false);
+  const [pendingProgressRetry, setPendingProgressRetry] = useState<{
+    classCode: string;
+    milestoneTaskCount: number;
+    targetPercent: number;
+    error: string;
+  } | null>(null);
   const [isAdvancedOpen, setIsAdvancedOpen] = useState<boolean>(false);
 
   const [isLoadingClass, setIsLoadingClass] = useState<boolean>(false);
@@ -145,6 +156,8 @@ export default function TeachingProjectsPage() {
   const activeLoadSeqRef = useRef<number>(0);
   const loadedClassCodeRef = useRef<string>("");
   const localEditSeqRef = useRef<number>(0);
+  const inFlightComboSyncRef = useRef<boolean>(false);
+  const comboSyncSeqRef = useRef<number>(0);
   const lastAutoSaveErrorRef = useRef<string | null>(null);
   const latestDraftFormRef = useRef({
     projectName,
@@ -255,10 +268,15 @@ export default function TeachingProjectsPage() {
       if (!cleanCode) return;
 
       const reqSeq = ++activeLoadSeqRef.current;
+      comboSyncSeqRef.current += 1;
+      inFlightComboSyncRef.current = false;
       loadedClassCodeRef.current = "";
       setLoadedClassCode("");
       setIsLoadingClass(true);
       setDraftSaveError(null);
+      setIsSubstituteClass(false);
+      setAutoSyncSessionProgress(false);
+      setPendingProgressRetry(null);
       lastAutoSaveErrorRef.current = null;
       setBanner(null);
 
@@ -296,7 +314,23 @@ export default function TeachingProjectsPage() {
               matchedClassFromList.currentSessionNumber > 0
             ? matchedClassFromList.currentSessionNumber
             : 0;
+        const resolvedIsSubstitute = Boolean(
+          data.isSubstitute ||
+            data.isTransferredOut ||
+            matchedClassFromList?.isSubstitute ||
+            matchedClassFromList?.isTransferredOut ||
+            matchedClassFromList?.teacherRole === "SUBSTITUTE" ||
+            matchedClassFromList?.teacherRole === "TRANSFERRED_OUT"
+        );
+        const loadedMilestone = mapSessionToTeachingProgressMilestone(resolvedSessNum);
         setCurrentSessionNumber(resolvedSessNum);
+        setIsSubstituteClass(resolvedIsSubstitute);
+        setAutoSyncSessionProgress(
+          loadedMilestone.isKnownSession &&
+            loadedMilestone.milestoneTaskCount === 1 &&
+            !resolvedIsSubstitute
+        );
+        setPendingProgressRetry(null);
         setCourseName(data.courseName || "");
         if (data.dateSource) {
           setDateSourceLabel(
@@ -862,12 +896,19 @@ export default function TeachingProjectsPage() {
     await persistDraftInternal({ silent: false });
   };
 
-  const handleApproveAndSyncToTeaching = async () => {
+  const handleApproveAndSyncToTeaching = async (): Promise<{
+    ok: boolean;
+    hasNewerLocalEdits: boolean;
+    tasks?: TeachingProjectTaskItem[];
+    error?: string;
+  }> => {
     const reqClass = loadedClassCodeRef.current;
     const reqSeq = activeLoadSeqRef.current;
     const reqVersion = draftVersion;
     const requestEditSeq = localEditSeqRef.current;
-    if (!reqClass || reqClass !== activeClassCode || isLoadingClass) return;
+    if (!reqClass || reqClass !== activeClassCode || isLoadingClass) {
+      return { ok: false, hasNewerLocalEdits: false };
+    }
 
     setIsSyncingTeaching(true);
     setBanner(null);
@@ -891,7 +932,7 @@ export default function TeachingProjectsPage() {
       });
       const data = await res.json();
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
-        return;
+        return { ok: false, hasNewerLocalEdits: false };
       }
 
       const hasNewerLocalEdits = localEditSeqRef.current !== requestEditSeq;
@@ -934,12 +975,18 @@ export default function TeachingProjectsPage() {
               data.record?.projectName || projectName
             }" và đủ 5 Phần công việc lên Teaching thành công (Đã đối chiếu Read-after-Write VERIFIED)!`,
       });
+      return {
+        ok: true,
+        hasNewerLocalEdits,
+        tasks: Array.isArray(data.tasks) ? data.tasks : undefined,
+      };
     } catch (err: unknown) {
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
-        return;
+        return { ok: false, hasNewerLocalEdits: false };
       }
       const message = err instanceof Error ? err.message : String(err);
       setBanner({ type: "error", text: message });
+      return { ok: false, hasNewerLocalEdits: false, error: message };
     } finally {
       if (activeLoadSeqRef.current === reqSeq) {
         setIsSyncingTeaching(false);
@@ -949,17 +996,35 @@ export default function TeachingProjectsPage() {
 
   const handleBulkMilestoneUpdate = async (
     completedTaskCount: number,
-    options?: { isQuickButton?: boolean }
-  ) => {
+    options?: {
+      isQuickButton?: boolean;
+      overrideTasks?: TeachingProjectTaskItem[];
+      suppressBanner?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    updatedCount?: number;
+    effectiveMilestoneCount?: number;
+    totalTaskCount?: number;
+    displayedPercent?: number;
+    error?: string;
+  }> => {
     const reqClass = loadedClassCodeRef.current;
     const reqSeq = activeLoadSeqRef.current;
-    if (!reqClass || reqClass !== activeClassCode || isLoadingClass) return;
+    if (!reqClass || reqClass !== activeClassCode || isLoadingClass) {
+      return { ok: false, error: "Chưa sẵn sàng cập nhật tiến độ cho lớp hiện tại." };
+    }
 
     const isQuickButton = Boolean(options?.isQuickButton);
+    const suppressBanner = Boolean(options?.suppressBanner);
+    const sourceTasks =
+      Array.isArray(options?.overrideTasks) && options.overrideTasks.length > 0
+        ? options.overrideTasks
+        : tasks;
     let resetOthers = !isQuickButton;
     let allowDecrease = !isQuickButton;
 
-    const validTasks = tasks
+    const validTasks = sourceTasks
       .filter((t) => Number.isInteger(Number(t.taskId)) && Number(t.taskId) > 0)
       .sort((a, b) => Number(a.slotIndex || 0) - Number(b.slotIndex || 0));
     const validTaskCount = validTasks.length > 0 ? validTasks.length : 5;
@@ -979,7 +1044,7 @@ export default function TeachingProjectsPage() {
             Math.max(1, Math.round((completedTaskCount / 5) * validTasks.length))
           )
       : completedTaskCount;
-    const checkTasksList = isCompactFullWeight ? validTasks : tasks;
+    const checkTasksList = isCompactFullWeight ? validTasks : sourceTasks;
 
     if (!isQuickButton) {
       const hasHigherExistingProgress = checkTasksList.some((t, idx) => {
@@ -1005,7 +1070,7 @@ export default function TeachingProjectsPage() {
           `Thao tác này sẽ GIẢM tiến độ đã đạt trên Teaching xuống ${targetPct}% (đặt lại các công việc sau mốc ${effectiveCompletedCount}/${validTaskCount} về 0%). Bạn có chắc chắn muốn giảm tiến độ không?`
         );
         if (!confirmed) {
-          return;
+          return { ok: false, error: "Đã hủy giảm tiến độ." };
         }
       }
       resetOthers = true;
@@ -1013,7 +1078,9 @@ export default function TeachingProjectsPage() {
     }
 
     setIsUpdatingProgress(true);
-    setBanner(null);
+    if (!suppressBanner) {
+      setBanner(null);
+    }
     try {
       const res = await fetch("/api/teaching-projects/progress", {
         method: "POST",
@@ -1027,7 +1094,7 @@ export default function TeachingProjectsPage() {
       });
       const data = await res.json();
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
-        return;
+        return { ok: false, error: "Lớp học đã thay đổi khi đang cập nhật tiến độ." };
       }
 
       if (data.progress) {
@@ -1054,19 +1121,159 @@ export default function TeachingProjectsPage() {
             )
           )
         : completedTaskCount * 20;
-      setBanner({
-        type: "success",
-        text: `⚡ Đã cập nhật tiến độ cả lớp trên Teaching: Hoàn thành ${displayedCompletedCount}/${displayedTotalTaskCount} phần công việc (${displayedPercent}%) — đã kiểm tra Read-after-Write (${data.updatedCount || 0} ô).`,
-      });
+      setPendingProgressRetry(null);
+      if (!suppressBanner) {
+        setBanner({
+          type: "success",
+          text: `⚡ Đã cập nhật tiến độ cả lớp trên Teaching: Hoàn thành ${displayedCompletedCount}/${displayedTotalTaskCount} phần công việc (${displayedPercent}%) — đã kiểm tra Read-after-Write (${data.updatedCount || 0} ô).`,
+        });
+      }
+      return {
+        ok: true,
+        updatedCount: Number(data.updatedCount || 0),
+        effectiveMilestoneCount: displayedCompletedCount,
+        totalTaskCount: displayedTotalTaskCount,
+        displayedPercent,
+      };
     } catch (err: unknown) {
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
-        return;
+        return { ok: false, error: "Lớp học đã thay đổi khi đang cập nhật tiến độ." };
       }
       const message = err instanceof Error ? err.message : String(err);
-      setBanner({ type: "error", text: message });
+      if (!suppressBanner) {
+        setBanner({ type: "error", text: message });
+      }
+      return { ok: false, error: message };
     } finally {
       if (activeLoadSeqRef.current === reqSeq) {
         setIsUpdatingProgress(false);
+      }
+    }
+  };
+
+  const handleApproveSyncAndProgress = async () => {
+    const reqClass = loadedClassCodeRef.current;
+    const reqSeq = activeLoadSeqRef.current;
+    if (
+      !reqClass ||
+      reqClass !== activeClassCode ||
+      isLoadingClass ||
+      isAnyMutationBusy ||
+      inFlightComboSyncRef.current
+    ) {
+      return;
+    }
+
+    const shouldChainProgress = Boolean(
+      autoSyncSessionProgress &&
+        currentMilestone.isKnownSession &&
+        currentMilestone.milestoneTaskCount > 0 &&
+        !effectiveIsSubstituteClass
+    );
+    const targetMilestoneCount = currentMilestone.milestoneTaskCount;
+    const targetPercent = currentMilestone.targetPercent;
+
+    const myComboSeq = ++comboSyncSeqRef.current;
+    inFlightComboSyncRef.current = true;
+    setPendingProgressRetry(null);
+    try {
+      const syncRes = await handleApproveAndSyncToTeaching();
+      if (!syncRes.ok || syncRes.hasNewerLocalEdits) {
+        return;
+      }
+      if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
+        return;
+      }
+      if (!shouldChainProgress) {
+        return;
+      }
+
+      const progRes = await handleBulkMilestoneUpdate(targetMilestoneCount, {
+        isQuickButton: true,
+        overrideTasks: syncRes.tasks,
+        suppressBanner: true,
+      });
+      if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
+        return;
+      }
+      if (progRes.ok) {
+        const finalPct = progRes.displayedPercent ?? targetPercent;
+        setPendingProgressRetry(null);
+        setBanner({
+          type: "success",
+          text: `🎉 Đã đẩy Dự án + 5 phần việc và cập nhật tiến độ ${finalPct}% lên Teaching (Read-after-Write VERIFIED)!`,
+        });
+      } else {
+        const errText =
+          progRes.error || "Không thể cập nhật tiến độ trên Teaching.";
+        setPendingProgressRetry({
+          classCode: reqClass,
+          milestoneTaskCount: targetMilestoneCount,
+          targetPercent,
+          error: errText,
+        });
+        setBanner({
+          type: "warning",
+          text: `⚠️ Đã gửi dự án · Chưa cập nhật ${targetPercent}% (${errText})`,
+        });
+      }
+    } finally {
+      if (comboSyncSeqRef.current === myComboSeq) {
+        inFlightComboSyncRef.current = false;
+      }
+    }
+  };
+
+  const handleRetryProgressOnly = async () => {
+    const reqClass = loadedClassCodeRef.current;
+    const reqSeq = activeLoadSeqRef.current;
+    if (
+      !pendingProgressRetry ||
+      pendingProgressRetry.classCode !== activeClassCode ||
+      !reqClass ||
+      reqClass !== activeClassCode ||
+      isLoadingClass ||
+      isAnyMutationBusy ||
+      inFlightComboSyncRef.current
+    ) {
+      return;
+    }
+
+    const { milestoneTaskCount, targetPercent } = pendingProgressRetry;
+    const myComboSeq = ++comboSyncSeqRef.current;
+    inFlightComboSyncRef.current = true;
+    try {
+      const progRes = await handleBulkMilestoneUpdate(milestoneTaskCount, {
+        isQuickButton: true,
+        suppressBanner: true,
+      });
+      if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
+        return;
+      }
+      if (progRes.ok) {
+        const finalPct = progRes.displayedPercent ?? targetPercent;
+        setPendingProgressRetry(null);
+        setBanner({
+          type: "success",
+          text: `🎉 Đã cập nhật tiến độ ${finalPct}% lên Teaching (Read-after-Write VERIFIED)!`,
+        });
+      } else {
+        const errText =
+          progRes.error || "Không thể cập nhật tiến độ trên Teaching.";
+        setPendingProgressRetry({
+          classCode: reqClass,
+          milestoneTaskCount,
+          targetPercent,
+          error: errText,
+        });
+        setBanner({
+          type: "warning",
+          text: `⚠️ Đã gửi dự án · Chưa cập nhật ${targetPercent}% (${errText})`,
+        });
+      }
+    } finally {
+      if (comboSyncSeqRef.current === myComboSeq) {
+        inFlightComboSyncRef.current = false;
       }
     }
   };
@@ -1238,6 +1445,29 @@ export default function TeachingProjectsPage() {
     [currentSessionNumber]
   );
 
+  const effectiveIsSubstituteClass = useMemo(() => {
+    if (isSubstituteClass) return true;
+    const code = (loadedClassCode || selectedClassCode || customClassInput)
+      .trim()
+      .toUpperCase();
+    if (!code) return false;
+    const matched = classes.find(
+      (c) => String(c.classCode || "").trim().toUpperCase() === code
+    );
+    return Boolean(
+      matched?.isSubstitute ||
+        matched?.isTransferredOut ||
+        matched?.teacherRole === "SUBSTITUTE" ||
+        matched?.teacherRole === "TRANSFERRED_OUT"
+    );
+  }, [isSubstituteClass, loadedClassCode, selectedClassCode, customClassInput, classes]);
+
+  const canShowAutoProgressOption = Boolean(
+    currentMilestone.isKnownSession &&
+      currentMilestone.milestoneTaskCount > 0 &&
+      !effectiveIsSubstituteClass
+  );
+
   const reportClassCode = useMemo(() => {
     const raw = (loadedClassCode || selectedClassCode || customClassInput).trim().toUpperCase();
     const stuClass = String(students[0]?.classCode || "").trim().toUpperCase();
@@ -1309,6 +1539,7 @@ export default function TeachingProjectsPage() {
       {/* Status Banner */}
       {banner && (
         <div
+          data-testid="tp-status-banner"
           className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-medium flex items-start justify-between gap-3 ${
             banner.type === "success"
               ? "mindx-card-emerald"
@@ -1859,18 +2090,61 @@ export default function TeachingProjectsPage() {
               </button>
             )}
 
+            {canShowAutoProgressOption && (
+              <label
+                title={
+                  currentMilestone.milestoneTaskCount >= 2
+                    ? "Buổi 12–14 đã tự cập nhật 60/80/100% khi nộp SPCK"
+                    : `Tự động đẩy tiến độ ${currentMilestone.targetPercent}% ngay sau khi tạo/cập nhật dự án`
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border-2 border-[#0f172a] dark:border-slate-400 bg-white dark:bg-[#0f172a] text-slate-900 dark:text-[#f1f5f9] text-xs font-extrabold cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="tp-auto-sync-progress-checkbox"
+                  checked={autoSyncSessionProgress}
+                  disabled={!isClassReady || isAnyMutationBusy}
+                  onChange={(e) => setAutoSyncSessionProgress(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                />
+                <span>Kèm cập nhật tiến độ {currentMilestone.targetPercent}%</span>
+              </label>
+            )}
+
+            {pendingProgressRetry &&
+              pendingProgressRetry.classCode === activeClassCode && (
+                <button
+                  type="button"
+                  data-testid="tp-retry-progress-only-btn"
+                  onClick={handleRetryProgressOnly}
+                  disabled={!isClassReady || isAnyMutationBusy}
+                  title={pendingProgressRetry.error}
+                  className="neo-btn-yellow px-3 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isUpdatingProgress ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : null}
+                  <span>
+                    🔄 Chỉ thử lại tiến độ {pendingProgressRetry.targetPercent}%
+                  </span>
+                </button>
+              )}
+
             <button
               type="button"
-              onClick={handleApproveAndSyncToTeaching}
+              data-testid="tp-approve-sync-btn"
+              onClick={handleApproveSyncAndProgress}
               disabled={!isClassReady || isAnyMutationBusy}
               className="neo-btn-emerald px-4 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-60 flex items-center gap-2 cursor-pointer mindx-dark-keep"
             >
-              {isSyncingTeaching ? (
+              {isSyncingTeaching || isUpdatingProgress ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Rocket className="w-4 h-4" />
-              )}
-              <span>Duyệt &amp; Đẩy Teaching</span>
+              ) : null}
+              <span>
+                {canShowAutoProgressOption && autoSyncSessionProgress
+                  ? `🚀 Đẩy Teaching + ${currentMilestone.targetPercent}%`
+                  : "🚀 Duyệt & Đẩy Teaching"}
+              </span>
             </button>
           </div>
         </div>

@@ -455,10 +455,111 @@ export interface ApplyClassroomLogsResult {
   sessionId: string;
   appliedCount: number;
   skippedVerifiedCount: number;
+  skippedLockedCount: number;
+  skippedApprovedCount?: number;
+  skippedUnchangedCount?: number;
+  mergedManualCount?: number;
   staleIgnoredCount: number;
   staleStudentIds: string[];
   rosterChanged: boolean;
   missingActiveStudentIds: string[];
+}
+
+function hasNonZeroCountsJson(rawJson: unknown): boolean {
+  if (!rawJson) return false;
+  let parsed: unknown = rawJson;
+  if (typeof rawJson === "string") {
+    const trimmed = rawJson.trim();
+    if (!trimmed || trimmed === "{}") return false;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  return Object.values(parsed as Record<string, unknown>).some((v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n !== 0;
+  });
+}
+
+function parseClassroomTimestampMs(raw?: string | null): number | null {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s) ? s.replace(" ", "T") : s;
+  const ms = Date.parse(isoLike);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isClassroomLogPending(log?: ClassroomSessionLogRecord | null): boolean {
+  if (!log) return false;
+  const att = String(log.attendanceStatus || "").trim().toUpperCase();
+  const hasMeaningfulData =
+    Number(log.stars || 0) > 0 ||
+    Number(log.medals || 0) > 0 ||
+    hasNonZeroCountsJson(log.praiseCountsJson) ||
+    hasNonZeroCountsJson(log.issueCountsJson) ||
+    String(log.teacherQuickNote || "").trim() !== "" ||
+    (att !== "" && att !== "PRESENT" && att !== "UNKNOWN");
+  if (!hasMeaningfulData) return false;
+
+  const appliedRaw = String(log.appliedToCommentAt || "").trim();
+  if (!appliedRaw) return true;
+  const updatedRaw = String(log.updatedAt || "").trim();
+  const appliedMs = parseClassroomTimestampMs(appliedRaw);
+  const updatedMs = parseClassroomTimestampMs(updatedRaw);
+  return appliedMs === null
+    ? true
+    : updatedMs !== null
+    ? updatedMs > appliedMs
+    : updatedRaw > appliedRaw;
+}
+
+const CLASSROOM_BLOCK_START = "[Giờ học]";
+const CLASSROOM_BLOCK_END = "[/Giờ học]";
+const CLASSROOM_BLOCK_REGEX =
+  /^[ \t]*\[Giờ học\][ \t]*(?:\r?\n[\s\S]*?)?^[ \t]*\[\/Giờ học\][ \t]*$/m;
+const CLASSROOM_SINGLE_LINE_REGEX = /^[ \t]*\[Giờ học\][^\r\n]*$/m;
+
+function mergeManualTeacherNoteWithClassroomBlock(
+  prevNoteRaw: string,
+  classroomNoteRaw: string
+): string {
+  const prevNote = String(prevNoteRaw || "").trim();
+  const classroomNote = String(classroomNoteRaw || "").trim();
+  const block = classroomNote
+    ? `${CLASSROOM_BLOCK_START}\n${classroomNote}\n${CLASSROOM_BLOCK_END}`
+    : "";
+
+  if (!prevNote) {
+    return classroomNote;
+  }
+
+  if (CLASSROOM_BLOCK_REGEX.test(prevNote)) {
+    if (!block) {
+      return prevNote
+        .replace(CLASSROOM_BLOCK_REGEX, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+    return prevNote.replace(CLASSROOM_BLOCK_REGEX, () => block).trim();
+  }
+
+  if (CLASSROOM_SINGLE_LINE_REGEX.test(prevNote)) {
+    if (!block) {
+      return prevNote
+        .replace(CLASSROOM_SINGLE_LINE_REGEX, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+    return prevNote.replace(CLASSROOM_SINGLE_LINE_REGEX, () => block).trim();
+  }
+
+  if (!block) {
+    return prevNote;
+  }
+  return `${prevNote}\n${block}`;
 }
 
 class ClassroomApplyConflictError extends Error {
@@ -476,8 +577,17 @@ export function applyClassroomLogsToSessionComments(params: {
   sessionNumber: number;
   upsertInputs?: ClassroomSessionLogUpsertInput[];
   requireFullRoster?: boolean;
+  onlyPending?: boolean;
+  preserveManualEdits?: boolean;
 }): ApplyClassroomLogsResult {
-  const { classId, sessionNumber, upsertInputs, requireFullRoster = false } = params;
+  const {
+    classId,
+    sessionNumber,
+    upsertInputs,
+    requireFullRoster = false,
+    onlyPending = false,
+    preserveManualEdits = false,
+  } = params;
   const db = getDb();
   const targetUrl =
     sessionNumber === 14
@@ -509,6 +619,10 @@ export function applyClassroomLogsToSessionComments(params: {
         sessionId: targetSessionId,
         appliedCount: 0,
         skippedVerifiedCount: 0,
+        skippedLockedCount: 0,
+        skippedApprovedCount: 0,
+        skippedUnchangedCount: 0,
+        mergedManualCount: 0,
         staleIgnoredCount: 0,
         staleStudentIds: [],
         rosterChanged: allActiveIds.length > 0,
@@ -568,6 +682,10 @@ export function applyClassroomLogsToSessionComments(params: {
           sessionId: targetSessionId,
           appliedCount: 0,
           skippedVerifiedCount: 0,
+          skippedLockedCount: 0,
+          skippedApprovedCount: 0,
+          skippedUnchangedCount: 0,
+          mergedManualCount: 0,
           staleIgnoredCount: preCheckedStaleIds.length,
           staleStudentIds: preCheckedStaleIds,
           rosterChanged: missingActiveStudentIds.length > 0,
@@ -586,6 +704,10 @@ export function applyClassroomLogsToSessionComments(params: {
           sessionId: targetSessionId,
           appliedCount: 0,
           skippedVerifiedCount: 0,
+          skippedLockedCount: 0,
+          skippedApprovedCount: 0,
+          skippedUnchangedCount: 0,
+          mergedManualCount: 0,
           staleIgnoredCount: staleFromBatch.length,
           staleStudentIds: staleFromBatch,
           rosterChanged: missingActiveStudentIds.length > 0,
@@ -605,6 +727,10 @@ export function applyClassroomLogsToSessionComments(params: {
         sessionId: targetSessionId,
         appliedCount: 0,
         skippedVerifiedCount: 0,
+        skippedLockedCount: 0,
+        skippedApprovedCount: 0,
+        skippedUnchangedCount: 0,
+        mergedManualCount: 0,
         staleIgnoredCount: 0,
         staleStudentIds: [],
         rosterChanged: missingActiveStudentIds.length > 0,
@@ -641,11 +767,19 @@ export function applyClassroomLogsToSessionComments(params: {
     // Restrict the apply loop strictly to in-scope students with an actual saved log:
     // - Explicit `items`: only students included in the request and accepted without stale conflict.
     // - Omitted `items` ("Nạp Nhật ký Giờ học"): only active students who actually have a saved log.
+    // - When `onlyPending` is true: only process logs with meaningful data that have not yet been applied
+    //   or were updated after `appliedToCommentAt`.
     // Never synthesize default PRESENT / Quick Tags / notes for unlogged or out-of-scope students.
+    let skippedUnchangedCount = 0;
     const targetRows = reconciledRows.filter((rowState) => {
-      if (!logByStudent.has(rowState.studentId)) return false;
-      if (acceptedStudentIds !== null) {
-        return acceptedStudentIds.has(rowState.studentId);
+      const rawLog = logByStudent.get(rowState.studentId);
+      if (!rawLog) return false;
+      if (acceptedStudentIds !== null && !acceptedStudentIds.has(rowState.studentId)) {
+        return false;
+      }
+      if (onlyPending && !isClassroomLogPending(rawLog)) {
+        skippedUnchangedCount += 1;
+        return false;
       }
       return true;
     });
@@ -657,6 +791,10 @@ export function applyClassroomLogsToSessionComments(params: {
         sessionId: targetSessionId,
         appliedCount: 0,
         skippedVerifiedCount: 0,
+        skippedLockedCount: 0,
+        skippedApprovedCount: 0,
+        skippedUnchangedCount,
+        mergedManualCount: 0,
         staleIgnoredCount: 0,
         staleStudentIds: [],
         rosterChanged: missingActiveStudentIds.length > 0,
@@ -664,10 +802,14 @@ export function applyClassroomLogsToSessionComments(params: {
       };
     }
 
-    const nowStamp = new Date().toISOString();
     let appliedCount = 0;
     let skippedVerifiedCount = 0;
+    let skippedLockedCount = 0;
+    let skippedApprovedCount = 0;
+    let mergedManualCount = 0;
 
+    // Do NOT bump `updatedAt` when only stamping `appliedToCommentAt` — prevents second-boundary
+    // clock drift (`updatedMs > appliedMs`) from keeping `pendingClassroomLogsCount > 0` forever.
     const markAppliedStmt = db.prepare(`
       INSERT INTO classroom_session_logs (
         classId, sessionNumber, sessionId, studentId,
@@ -677,12 +819,18 @@ export function applyClassroomLogsToSessionComments(params: {
       VALUES (
         @classId, @sessionNumber, @sessionId, @studentId,
         @attendanceStatus, @stars, @medals, @praiseCountsJson, @issueCountsJson,
-        @teacherQuickNote, @appliedToCommentAt, 1, datetime('now', 'localtime')
+        @teacherQuickNote, @appliedToCommentAt, 1, @appliedToCommentAt
       )
       ON CONFLICT(classId, sessionNumber, studentId) DO UPDATE SET
-        appliedToCommentAt = excluded.appliedToCommentAt,
-        updatedAt = datetime('now', 'localtime')
+        appliedToCommentAt = excluded.appliedToCommentAt
     `);
+
+    const resolveAppliedStampForStudent = (studentId: string): string => {
+      const rowLog = logByStudent.get(studentId);
+      const existingUpdatedMs = parseClassroomTimestampMs(rowLog?.updatedAt);
+      const stampMs = Math.max(Date.now(), existingUpdatedMs ?? 0);
+      return new Date(stampMs).toISOString();
+    };
 
     if (sessionNumber >= 1 && sessionNumber <= 13) {
       const existingSessions = classSessionRepo.findByClass(classId);
@@ -702,8 +850,15 @@ export function applyClassroomLogsToSessionComments(params: {
 
       for (const rowState of targetRows) {
         const existingFb = sessionFeedbackRepo.findOne(classId, targetSessionId, rowState.studentId);
-        if (existingFb?.status === "VERIFIED" || existingFb?.status === "SAVING") {
+        const existingStatus = String(existingFb?.status || "").trim().toUpperCase();
+        if (
+          existingStatus === "VERIFIED" ||
+          existingStatus === "APPROVED" ||
+          existingStatus === "SAVING"
+        ) {
           skippedVerifiedCount += 1;
+          skippedLockedCount += 1;
+          if (existingStatus === "APPROVED") skippedApprovedCount += 1;
           continue;
         }
 
@@ -715,26 +870,80 @@ export function applyClassroomLogsToSessionComments(params: {
 
         const prevMeta = parseFeedbackVersionMeta(existingFb?.versionMetaJson);
         const prevFields = prevMeta.fields || {};
+
+        const prevAtt = String(existingFb?.attendanceStatus || "").trim().toUpperCase();
+        const prevAttCid = String(prevFields.attendanceStatus?.cid || "").trim();
+        const preserveManualAttendance =
+          preserveManualEdits &&
+          Boolean(prevAtt) &&
+          prevAtt !== "UNKNOWN" &&
+          prevAttCid !== "classroom-manager";
+        const nextAttendanceStatus = preserveManualAttendance
+          ? (existingFb!.attendanceStatus as "PRESENT" | "LATE" | "ABSENT" | "EXCUSED" | "UNKNOWN")
+          : mapped.attendanceStatus;
+
+        let existingQuickTags: string[] = [];
+        if (existingFb?.quickTagsJson) {
+          try {
+            const parsedTags = JSON.parse(existingFb.quickTagsJson);
+            if (Array.isArray(parsedTags)) {
+              existingQuickTags = parsedTags
+                .map((t) => String(t ?? "").trim())
+                .filter(Boolean);
+            }
+          } catch {}
+        }
+        const prevQuickTagsCid = String(prevFields.quickTags?.cid || "").trim();
+        const preserveManualQuickTags =
+          preserveManualEdits &&
+          existingQuickTags.length > 0 &&
+          prevQuickTagsCid !== "classroom-manager";
+        const nextQuickTags = preserveManualQuickTags
+          ? Array.from(new Set([...existingQuickTags, ...mapped.quickTags]))
+          : mapped.quickTags;
+
+        const existingTeacherNote = String(existingFb?.teacherNote || "").trim();
+        const prevTeacherNoteCid = String(prevFields.teacherNote?.cid || "").trim();
+        const preserveManualTeacherNote =
+          preserveManualEdits &&
+          existingTeacherNote.length > 0 &&
+          prevTeacherNoteCid !== "classroom-manager";
+        const nextTeacherNote = preserveManualTeacherNote
+          ? mergeManualTeacherNoteWithClassroomBlock(existingTeacherNote, mapped.teacherNote)
+          : mapped.teacherNote;
+
+        if (preserveManualAttendance || preserveManualQuickTags || preserveManualTeacherNote) {
+          mergedManualCount += 1;
+        }
+
+        const nextMetaFields: Record<string, { ver: number; cid: string; rev: number }> = {
+          ...prevFields,
+          quickTags: {
+            ver: (prevFields.quickTags?.ver || 0) + 1,
+            cid: preserveManualQuickTags
+              ? prevQuickTagsCid || "manual-merged"
+              : "classroom-manager",
+            rev: (prevFields.quickTags?.rev || 0) + 1,
+          },
+          teacherNote: {
+            ver: (prevFields.teacherNote?.ver || 0) + 1,
+            cid: preserveManualTeacherNote
+              ? prevTeacherNoteCid || "manual-merged"
+              : "classroom-manager",
+            rev: (prevFields.teacherNote?.rev || 0) + 1,
+          },
+        };
+        if (!preserveManualAttendance) {
+          nextMetaFields.attendanceStatus = {
+            ver: (prevFields.attendanceStatus?.ver || 0) + 1,
+            cid: "classroom-manager",
+            rev: (prevFields.attendanceStatus?.rev || 0) + 1,
+          };
+        }
+
         const nextMeta = {
           rowVer: (prevMeta.rowVer || 0) + 1,
-          fields: {
-            ...prevFields,
-            attendanceStatus: {
-              ver: (prevFields.attendanceStatus?.ver || 0) + 1,
-              cid: "classroom-manager",
-              rev: (prevFields.attendanceStatus?.rev || 0) + 1,
-            },
-            quickTags: {
-              ver: (prevFields.quickTags?.ver || 0) + 1,
-              cid: "classroom-manager",
-              rev: (prevFields.quickTags?.rev || 0) + 1,
-            },
-            teacherNote: {
-              ver: (prevFields.teacherNote?.ver || 0) + 1,
-              cid: "classroom-manager",
-              rev: (prevFields.teacherNote?.rev || 0) + 1,
-            },
-          },
+          fields: nextMetaFields,
         };
 
         const preservedFinalText = existingFb?.finalText || "";
@@ -744,9 +953,9 @@ export function applyClassroomLogsToSessionComments(params: {
           classId,
           sessionId: targetSessionId,
           studentId: rowState.studentId,
-          attendanceStatus: mapped.attendanceStatus,
-          quickTagsJson: JSON.stringify(mapped.quickTags),
-          teacherNote: mapped.teacherNote,
+          attendanceStatus: nextAttendanceStatus,
+          quickTagsJson: JSON.stringify(nextQuickTags),
+          teacherNote: nextTeacherNote,
           strengths: existingFb?.strengths ?? "",
           improvements: existingFb?.improvements ?? "",
           actionPlan: existingFb?.actionPlan ?? "",
@@ -770,7 +979,7 @@ export function applyClassroomLogsToSessionComments(params: {
           praiseCountsJson: JSON.stringify(rowState.praiseCounts),
           issueCountsJson: JSON.stringify(rowState.issueCounts),
           teacherQuickNote: rowState.teacherQuickNote,
-          appliedToCommentAt: nowStamp,
+          appliedToCommentAt: resolveAppliedStampForStudent(rowState.studentId),
         });
       }
 
@@ -780,6 +989,10 @@ export function applyClassroomLogsToSessionComments(params: {
         sessionId: targetSessionId,
         appliedCount,
         skippedVerifiedCount,
+        skippedLockedCount,
+        skippedApprovedCount,
+        skippedUnchangedCount,
+        mergedManualCount,
         staleIgnoredCount: 0,
         staleStudentIds: [],
         rosterChanged: missingActiveStudentIds.length > 0,
@@ -790,8 +1003,15 @@ export function applyClassroomLogsToSessionComments(params: {
     // Session 14 routes to /final-project Session 14 evaluation notes
     for (const rowState of targetRows) {
       const existing14 = session14EvalRepo.findOne(classId, rowState.studentId);
-      if (existing14?.status === "VERIFIED" || (existing14?.status as string) === "SAVING") {
+      const existing14Status = String(existing14?.status || "").trim().toUpperCase();
+      if (
+        existing14Status === "VERIFIED" ||
+        existing14Status === "APPROVED" ||
+        existing14Status === "SAVING"
+      ) {
         skippedVerifiedCount += 1;
+        skippedLockedCount += 1;
+        if (existing14Status === "APPROVED") skippedApprovedCount += 1;
         continue;
       }
 
@@ -818,11 +1038,19 @@ export function applyClassroomLogsToSessionComments(params: {
           : replacementLine
         : prevNote;
 
-      session14EvalRepo.saveDraft({
+      const save14Res = session14EvalRepo.saveDraft({
         classId,
         studentId: rowState.studentId,
         teacherNote: mergedNote,
+        requireExplicitOverwriteForLocked: true,
+        forceDemote: false,
       });
+      if (!save14Res.success) {
+        skippedVerifiedCount += 1;
+        skippedLockedCount += 1;
+        if (save14Res.record?.status === "APPROVED") skippedApprovedCount += 1;
+        continue;
+      }
 
       appliedCount += 1;
       markAppliedStmt.run({
@@ -836,7 +1064,7 @@ export function applyClassroomLogsToSessionComments(params: {
         praiseCountsJson: JSON.stringify(rowState.praiseCounts),
         issueCountsJson: JSON.stringify(rowState.issueCounts),
         teacherQuickNote: rowState.teacherQuickNote,
-        appliedToCommentAt: nowStamp,
+        appliedToCommentAt: resolveAppliedStampForStudent(rowState.studentId),
       });
     }
 
@@ -846,6 +1074,10 @@ export function applyClassroomLogsToSessionComments(params: {
       sessionId: targetSessionId,
       appliedCount,
       skippedVerifiedCount,
+      skippedLockedCount,
+      skippedApprovedCount,
+      skippedUnchangedCount,
+      mergedManualCount,
       staleIgnoredCount: 0,
       staleStudentIds: [],
       rosterChanged: missingActiveStudentIds.length > 0,

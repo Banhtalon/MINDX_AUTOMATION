@@ -5,8 +5,8 @@
  * - [CM-01] Local-Only Guard (403 cho IP lạ / cross-site / bad Origin) & Input Validation (400)
  * - [CM-02] Giữ nguyên Sao/Huy hiệu khi đếm 6 lỗi ⚠️, đồng bộ 2 chiều Đi muộn, khóa Vắng mặt, chống ghi đè expectedRowVer
  * - [CM-03] Bảng Chiếu lớp học hàng ngang (Vắng xuống cuối, ẩn 100% lỗi/ghi chú) & Tích lũy 14 buổi
- * - [CM-04] Áp dụng sang Nhận xét (Coding & Robotics), câu mặc định cho bạn ngoan 0 lỗi, bảo vệ VERIFIED/SAVING,
- *           hạ APPROVED -> DRAFT + tăng field ver, và luồng Buổi 14 sang /final-project
+ * - [CM-04] Áp dụng sang Nhận xét (Coding & Robotics), câu mặc định cho bạn ngoan 0 lỗi, bảo vệ VERIFIED/APPROVED/SAVING
+ *           (giữ nguyên trạng thái & contentHash, không hạ ngầm APPROVED -> DRAFT), tăng field ver, và luồng Buổi 14 sang /final-project
  * - [CM-05] E2E trình duyệt Chromium thật (127.0.0.1:3097, Sáng & Tối, 1280x800 & 1440x900)
  *           kiểm tra contrast WCAG AA, 0 console/page error, 0 rò rỉ trên Chiếu lớp học, và chuyển sang /session-comments
  *
@@ -633,7 +633,7 @@ async function main() {
       verifiedAt: "2026-11-20T10:00:00Z",
     });
 
-    // Seed STU_PTA_03 = APPROVED -> MUST demote to DRAFT with contentHash="" while preserving finalText
+    // Seed STU_PTA_03 = APPROVED -> MUST stay locked identically to VERIFIED (never demoted, contentHash intact)
     const approvedHash = calculateSha256("- **Điểm mạnh của học viên:** Bản đã duyệt trước khi cập nhật.");
     sessionFeedbackRepo.upsert({
       classId: codingClassId,
@@ -698,8 +698,9 @@ async function main() {
     assert.equal(applyRes.status, 200);
     const applyJson = await applyRes.json();
     assert.equal(applyJson.success, true);
-    assert.equal(applyJson.skippedVerifiedCount, 1, "[CM-04] Phải giữ nguyên đúng 1 học viên VERIFIED");
-    assert.equal(applyJson.appliedCount, 3, "[CM-04] Áp dụng 3 học viên còn lại");
+    assert.equal(applyJson.skippedVerifiedCount, 2, "[CM-04] Phải giữ nguyên đúng 2 học viên đã khóa (VERIFIED + APPROVED)");
+    assert.equal(applyJson.skippedLockedCount, 2, "[CM-04] skippedLockedCount phải phản ánh đủ 2 học viên VERIFIED + APPROVED");
+    assert.equal(applyJson.appliedCount, 2, "[CM-04] Áp dụng 2 học viên chưa khóa còn lại");
     assert.ok(
       String(applyJson.targetUrl).startsWith(`/session-comments?classId=${codingClassId}&sessionNumber=5&fromClassroom=1`)
     );
@@ -718,9 +719,10 @@ async function main() {
     assert.equal(fb2?.teacherNote, "Nội dung GV đã lưu LMS trước đó", "[CM-04] Học viên VERIFIED giữ nguyên teacherNote");
 
     const fb3 = sessionFeedbackRepo.findOne(codingClassId, `${codingClassId}_SESS_5`, "STU_PTA_03");
-    assert.equal(fb3?.status, "DRAFT", "[CM-04] Học viên APPROVED phải hạ về DRAFT");
-    assert.equal(fb3?.contentHash, "", "[CM-04] Học viên APPROVED phải xóa hash cũ");
-    assert.ok(fb3?.finalText?.includes("Bản đã duyệt trước khi cập nhật"), "[CM-04] Bảo toàn finalText đã soạn");
+    assert.equal(fb3?.status, "APPROVED", "[CM-04] Học viên APPROVED phải được khóa nguyên vẹn giống VERIFIED");
+    assert.equal(fb3?.contentHash, approvedHash, "[CM-04] Học viên APPROVED phải giữ nguyên contentHash");
+    assert.equal(fb3?.teacherNote, "Nháp cũ", "[CM-04] Học viên APPROVED không bị ghi đè teacherNote");
+    assert.ok(fb3?.finalText?.includes("Bản đã duyệt trước khi cập nhật"), "[CM-04] Bảo toàn finalText đã duyệt");
 
     // Session 14 apply idempotency + preserve manual notes before AND after [Giờ học B14] + keep quickTagsJson clean
     session14EvalRepo.saveDraft({

@@ -182,6 +182,8 @@ async function main() {
   const { GET: stateGET } = await import("../src/app/api/demo-day/state/route");
   const { POST: savePOST } = await import("../src/app/api/demo-day/save/route");
   const { POST: launchPOST } = await import("../src/app/api/demo-day/launch/route");
+  const { POST: preflightPOST } = await import("../src/app/api/demo-day/preflight/route");
+  const { taskQueue } = await import("../src/lib/queue/task-queue");
 
   let nextServer: ChildProcess | null = null;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
@@ -796,6 +798,74 @@ async function main() {
     );
     const prepGmJson2 = await prepGmRes2.json();
     assert.equal(prepGmJson2.reusedCount, 2, "[DD-02] Chạy lần 2 phải dùng lại cache stage TEMP");
+
+    // [Wave 2] Standardized Stop Bot HTTP 409 + aborted:true on BOTH PREP_CLASS_ALL & PREP_GAMEMAKER_CLASS
+    taskQueue.stopQueue();
+    try {
+      const stoppedPrepAllRes = await preflightPOST(
+        new Request("http://127.0.0.1:3000/api/demo-day/preflight", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({ action: "PREP_CLASS_ALL", classId: gmClassId }),
+        })
+      );
+      const stoppedPrepAllJson = await stoppedPrepAllRes.json();
+      assert.equal(stoppedPrepAllRes.status, 409, "[Wave 2] PREP_CLASS_ALL khi Stop Bot phải trả HTTP 409");
+      assert.equal(stoppedPrepAllJson.success, false);
+      assert.equal(stoppedPrepAllJson.aborted, true);
+
+      const stoppedGmRes = await launchPOST(
+        new Request("http://127.0.0.1:3000/api/demo-day/launch", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({ action: "PREP_GAMEMAKER_CLASS", classId: gmClassId }),
+        })
+      );
+      const stoppedGmJson = await stoppedGmRes.json();
+      assert.equal(stoppedGmRes.status, 409, "[Wave 2] PREP_GAMEMAKER_CLASS khi Stop Bot phải trả HTTP 409");
+      assert.equal(stoppedGmJson.success, false);
+      assert.equal(stoppedGmJson.aborted, true);
+      assert.equal(stoppedGmJson.stagedCount, 0);
+    } finally {
+      taskQueue.resumeQueue();
+    }
+
+    // [Wave 2] Mid-flight Stop Bot (triggered right after call begins) must also return HTTP 409 + aborted:true
+    try {
+      const midPrepPromise = preflightPOST(
+        new Request("http://127.0.0.1:3000/api/demo-day/preflight", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({ action: "PREP_CLASS_ALL", classId: gmClassId }),
+        })
+      );
+      taskQueue.stopQueue();
+      const midPrepRes = await midPrepPromise;
+      const midPrepJson = await midPrepRes.json();
+      assert.equal(midPrepRes.status, 409, "[Wave 2] PREP_CLASS_ALL dừng giữa chừng phải trả HTTP 409");
+      assert.equal(midPrepJson.success, false);
+      assert.equal(midPrepJson.aborted, true);
+    } finally {
+      taskQueue.resumeQueue();
+    }
+
+    try {
+      const midGmPromise = launchPOST(
+        new Request("http://127.0.0.1:3000/api/demo-day/launch", {
+          method: "POST",
+          headers: localHeaders,
+          body: JSON.stringify({ action: "PREP_GAMEMAKER_CLASS", classId: gmClassId }),
+        })
+      );
+      taskQueue.stopQueue();
+      const midGmRes = await midGmPromise;
+      const midGmJson = await midGmRes.json();
+      assert.equal(midGmRes.status, 409, "[Wave 2] PREP_GAMEMAKER_CLASS dừng giữa chừng phải trả HTTP 409");
+      assert.equal(midGmJson.success, false);
+      assert.equal(midGmJson.aborted, true);
+    } finally {
+      taskQueue.resumeQueue();
+    }
 
     clearDryRunLaunchLog();
     const gmLaunchRes = await launchPOST(

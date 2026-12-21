@@ -2085,11 +2085,64 @@ async function main() {
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "light");
     await sleep(150);
 
-    // 4e. Prep Tab & Pre-flight Check (`dd-preflight-check-btn`)
+    // 4e. Prep Tab & Wave 2 1-click `⚡ Chuẩn bị lớp` (`dd-preflight-check-btn`, Option 2B)
     await page.click(`[data-testid="dd-tab-prep"]`);
     await page.waitForSelector(`[data-testid="dd-preflight-check-btn"]`, { timeout: 15_000 });
-    await page.click(`[data-testid="dd-preflight-check-btn"]`);
-    await page.waitForSelector(`[data-testid="dd-preflight-details"]`, { timeout: 20_000 });
+    assert.equal(
+      await page.locator(`[data-testid="dd-preflight-prep-btn"]`).count(),
+      0,
+      "[SD-04 Wave 2] Nút thừa dd-preflight-prep-btn phải đã được gộp vào ⚡ Chuẩn bị lớp"
+    );
+    assert.equal(
+      await page.locator(`[data-testid="dd-prep-gm-btn"]`).count(),
+      0,
+      "[SD-04 Wave 2] Nút thừa dd-prep-gm-btn phải đã được gộp vào ⚡ Chuẩn bị lớp"
+    );
+    const prepBtnLabel = (
+      await page.textContent(`[data-testid="dd-preflight-check-btn"]`)
+    )?.trim();
+    assert.ok(
+      prepBtnLabel?.includes("⚡ Chuẩn bị lớp"),
+      `[SD-04 Wave 2] Nút chính phải hiển thị '⚡ Chuẩn bị lớp' (got: ${prepBtnLabel})`
+    );
+
+    const prepActionTrace: string[] = [];
+    const onReqTrace = (req: import("playwright").Request) => {
+      if (req.method() !== "POST") return;
+      const u = req.url();
+      if (!u.includes("/api/demo-day/preflight") && !u.includes("/api/demo-day/launch")) return;
+      try {
+        const parsed = JSON.parse(req.postData() || "{}");
+        if (parsed?.action) prepActionTrace.push(String(parsed.action));
+      } catch {}
+    };
+    page.on("request", onReqTrace);
+    try {
+      await page.click(`[data-testid="dd-preflight-check-btn"]`);
+      await page.waitForSelector(`[data-testid="dd-preflight-details"][open]`, { timeout: 25_000 });
+      await page.waitForFunction(
+        () => {
+          const btn = document.querySelector(`[data-testid="dd-preflight-check-btn"]`) as HTMLButtonElement | null;
+          return Boolean(btn && !btn.disabled && btn.textContent?.includes("⚡ Chuẩn bị lớp"));
+        },
+        undefined,
+        { timeout: 45_000 }
+      );
+    } finally {
+      page.off("request", onReqTrace);
+    }
+
+    assert.deepEqual(
+      prepActionTrace,
+      ["CHECK_CLASS", "PREP_CLASS_ALL", "PREP_GAMEMAKER_CLASS", "CHECK_CLASS"],
+      `[SD-04 Wave 2] 1-click Chuẩn bị lớp GM phải chạy đúng chuỗi CHECK -> PREP_ALL -> PREP_GM -> CHECK (got: ${JSON.stringify(prepActionTrace)})`
+    );
+    assert.equal(
+      prepActionTrace.includes("INSTALL_PYTHON_DEPS"),
+      false,
+      "[SD-04 Wave 2 Option 2B] Tuyệt đối không được tự chạy INSTALL_PYTHON_DEPS"
+    );
+
     await assertWcagContrast(page, "Prep Preflight Light");
     await page.click("button.mindx-theme-toggle");
     await page.waitForFunction(() => document.documentElement.getAttribute("data-theme") === "dark");
@@ -2142,6 +2195,77 @@ async function main() {
 
     assert.deepEqual(consoleErrors, [], `[SD-04] Console errors: ${consoleErrors.join(" | ")}`);
     assert.deepEqual(pageErrors, [], `[SD-04] Page errors: ${pageErrors.join(" | ")}`);
+
+    // 4g. Wave 2 Stop Bot HTTP 409 abort mid-chain on isolated probe page (keeps main page 0 consoleErrors strict)
+    const stopProbePage = await context.newPage();
+    const stopProbePageErrors: string[] = [];
+    stopProbePage.on("pageerror", (err) => stopProbePageErrors.push(err.message));
+    const stopTrace: string[] = [];
+    try {
+      await stopProbePage.goto(`${baseUrl}/demo-day?classId=${gmClassId}`, {
+        waitUntil: "load",
+        timeout: 60_000,
+      });
+      await stopProbePage.waitForSelector(`[data-testid="dd-tab-prep"]`, { timeout: 30_000 });
+      await stopProbePage.click(`[data-testid="dd-tab-prep"]`);
+      await stopProbePage.waitForSelector(`[data-testid="dd-preflight-check-btn"]`, {
+        timeout: 15_000,
+      });
+      await stopProbePage.route("**/api/demo-day/preflight", async (route) => {
+        const req = route.request();
+        let parsed: any = {};
+        try {
+          parsed = JSON.parse(req.postData() || "{}");
+        } catch {}
+        if (parsed?.action) stopTrace.push(String(parsed.action));
+        if (parsed?.action === "PREP_CLASS_ALL") {
+          await route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: false,
+              aborted: true,
+              error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+              message: "⚠️ Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await stopProbePage.route("**/api/demo-day/launch", async (route) => {
+        const req = route.request();
+        try {
+          const parsed = JSON.parse(req.postData() || "{}");
+          if (parsed?.action) stopTrace.push(String(parsed.action));
+        } catch {}
+        await route.continue();
+      });
+
+      await stopProbePage.click(`[data-testid="dd-preflight-check-btn"]`);
+      await stopProbePage.waitForSelector(`[data-testid="dd-error-banner"]`, { timeout: 15_000 });
+      await stopProbePage.waitForFunction(() => {
+        const btn = document.querySelector(`[data-testid="dd-preflight-check-btn"]`) as HTMLButtonElement | null;
+        return Boolean(btn && !btn.disabled && btn.textContent?.includes("⚡ Chuẩn bị lớp"));
+      });
+      assert.deepEqual(
+        stopTrace,
+        ["CHECK_CLASS", "PREP_CLASS_ALL"],
+        `[SD-04 Wave 2] Stop Bot HTTP 409 ở PREP_CLASS_ALL phải dừng chuỗi ngay (0 gọi PREP_GM / re-CHECK, got: ${JSON.stringify(stopTrace)})`
+      );
+      assert.equal(
+        await stopProbePage.locator(`[data-testid="dd-preflight-details"][open]`).count(),
+        1,
+        "[SD-04 Wave 2] Dừng giữa chừng vẫn phải giữ nguyên bảng kết quả kiểm tra vừa có"
+      );
+      assert.deepEqual(
+        stopProbePageErrors,
+        [],
+        `[SD-04 Wave 2] Stop probe page errors: ${stopProbePageErrors.join(" | ")}`
+      );
+    } finally {
+      await stopProbePage.close().catch(() => {});
+    }
 
     console.log("   ✅ [SD-04] PASSED!");
     console.log("\n🎉 TẤT CẢ KIỂM THỬ SHOWDOWN v3.9.15 [SD-01..SD-04] ĐỀU ĐẠT 100%!");

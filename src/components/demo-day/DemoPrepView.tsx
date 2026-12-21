@@ -45,7 +45,6 @@ interface DemoPrepViewProps {
   classId: string;
   students: DemoDayStudentItem[];
   demoSheetUrl: string;
-  hasAnyGameMakerProject: boolean;
   busy: boolean;
   preppingGm: boolean;
   preflightReport: DemoPreflightReport | null;
@@ -55,8 +54,7 @@ interface DemoPrepViewProps {
   portalBusy: boolean;
   refreshingStudentId: string | null;
   onPreflightOpenChange: (open: boolean) => void;
-  onPreflightCheck: () => void;
-  onPreflightPrep: () => void;
+  onPreflightCheckAndPrep: () => void;
   onInstallPythonDeps: (packages: string[]) => void;
   onTogglePortal: () => void;
   onQuickRefreshStudent: (studentId: string) => void;
@@ -66,7 +64,6 @@ interface DemoPrepViewProps {
   onChangeEntry: (studentId: string, entryValue: string) => void;
   onTestRun: (student: DemoDayStudentItem) => void;
   onTestLocalRun: (student: DemoDayStudentItem) => void;
-  onPrepGameMakerAll: () => void;
   onRefresh: () => void;
 }
 
@@ -82,7 +79,6 @@ export function DemoPrepView({
   classId,
   students,
   demoSheetUrl,
-  hasAnyGameMakerProject,
   busy,
   preppingGm,
   preflightReport,
@@ -92,8 +88,7 @@ export function DemoPrepView({
   portalBusy,
   refreshingStudentId,
   onPreflightOpenChange,
-  onPreflightCheck,
-  onPreflightPrep,
+  onPreflightCheckAndPrep,
   onInstallPythonDeps,
   onTogglePortal,
   onQuickRefreshStudent,
@@ -103,7 +98,6 @@ export function DemoPrepView({
   onChangeEntry,
   onTestRun,
   onTestLocalRun,
-  onPrepGameMakerAll,
   onRefresh,
 }: DemoPrepViewProps) {
   const [slideDrafts, setSlideDrafts] = useState<Record<string, string>>({});
@@ -190,22 +184,17 @@ export function DemoPrepView({
             type="button"
             data-testid="dd-preflight-check-btn"
             disabled={isAnyBusy || students.length === 0}
-            onClick={onPreflightCheck}
-            title="Kiểm tra nhanh môi trường, bài nộp, Slide và thư viện thiếu"
-            className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+            onClick={onPreflightCheckAndPrep}
+            title="Kiểm tra môi trường, giải nén ZIP/GameMaker và chuyển đổi Slide cho cả lớp (không tự cài thư viện Python)"
+            className="dd-btn-product mindx-dark-keep px-3 py-1.5 rounded-xl text-xs sm:text-sm font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
-            {preflightBusy === "check" ? "⏳ Đang kiểm tra..." : "🔍 Kiểm tra lớp"}
-          </button>
-
-          <button
-            type="button"
-            data-testid="dd-preflight-prep-btn"
-            disabled={isAnyBusy || students.length === 0}
-            onClick={onPreflightPrep}
-            title="Chuẩn bị sẵn cache GameMaker, giải nén ZIP và chuyển đổi Slide cho cả lớp"
-            className="dd-btn-product mindx-dark-keep px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-          >
-            {preflightBusy === "prep" ? "⏳ Đang chuẩn bị..." : "⚡ Chuẩn bị cả lớp"}
+            {preppingGm
+              ? "⏳ Đang giải nén GM..."
+              : preflightBusy === "prep"
+                ? "⏳ Đang chuẩn bị..."
+                : preflightBusy === "check"
+                  ? "⏳ Đang kiểm tra..."
+                  : "⚡ Chuẩn bị lớp"}
           </button>
 
           {missingPackages.length > 0 && (
@@ -219,7 +208,7 @@ export function DemoPrepView({
             >
               {preflightBusy === "install"
                 ? "⏳ Đang cài..."
-                : `📦 Cài thư viện thiếu (${missingPackages.length})`}
+                : `📦 Cài thư viện (${missingPackages.length})`}
             </button>
           )}
 
@@ -233,18 +222,6 @@ export function DemoPrepView({
             >
               <span>📊 Bảng điểm ↗</span>
             </a>
-          )}
-
-          {hasAnyGameMakerProject && (
-            <button
-              type="button"
-              data-testid="dd-prep-gm-btn"
-              disabled={isAnyBusy}
-              onClick={onPrepGameMakerAll}
-              className="dd-btn-slide px-3 py-1.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-            >
-              {preppingGm ? "⏳ Đang giải nén..." : "⚡ Giải nén GM"}
-            </button>
           )}
 
           <button
@@ -462,7 +439,7 @@ export function DemoPrepView({
           </div>
         ) : (
           <div className="mt-2 pt-2 border-t dd-divider text-xs font-bold">
-            Bấm &ldquo;🔍 Kiểm tra lớp&rdquo; để quét trạng thái Slide, sản phẩm và thư viện.
+            Bấm &ldquo;⚡ Chuẩn bị lớp&rdquo; để kiểm tra và chuẩn bị sẵn Slide, sản phẩm và thư viện.
           </div>
         )}
       </details>

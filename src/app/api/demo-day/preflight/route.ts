@@ -40,6 +40,7 @@ function emergencyStopResponse() {
   return NextResponse.json(
     {
       success: false,
+      aborted: true,
       error: "Đã dừng tác vụ theo lệnh Dừng khẩn cấp (Stop Bot).",
     },
     { status: 409 }
@@ -204,6 +205,7 @@ export async function POST(req: Request) {
         return NextResponse.json(
           {
             success: false,
+            aborted: true,
             error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
             message: "⚠️ Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
             builtWasmCount: 0,
@@ -220,6 +222,7 @@ export async function POST(req: Request) {
         return NextResponse.json(
           {
             success: false,
+            aborted: true,
             error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
             message: "⚠️ Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
             builtWasmCount: 0,
@@ -351,15 +354,24 @@ export async function POST(req: Request) {
           ? `✓ Đã chuẩn bị lớp: ${parts.join(", ")}`
           : "✓ Không có hạng mục nào cần biên dịch/giải nén thêm.";
 
-      return NextResponse.json({
-        success: errors.length === 0 && !aborted,
-        builtWasmCount,
-        reusedWasmCount,
-        unpackedZipCount,
-        convertedSlidesCount,
-        errors,
-        message: summary,
-      });
+      return NextResponse.json(
+        {
+          success: errors.length === 0 && !aborted,
+          ...(aborted
+            ? {
+                aborted: true,
+                error: "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot).",
+              }
+            : {}),
+          builtWasmCount,
+          reusedWasmCount,
+          unpackedZipCount,
+          convertedSlidesCount,
+          errors,
+          message: summary,
+        },
+        { status: aborted ? 409 : 200 }
+      );
     }
 
     if (action === "INSTALL_PYTHON_DEPS") {

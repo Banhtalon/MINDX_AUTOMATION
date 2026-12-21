@@ -19,6 +19,10 @@ import {
 } from "@/lib/demo-day/demo-day-launcher";
 import { ensureStudentWebPreviewUrl } from "@/lib/demo-day/demo-web-preview-server";
 import {
+  getQueueStopEpoch as getCurrentStopEpoch,
+  isQueueEmergencyStopped as isEmergencyStopped,
+} from "@/lib/queue/task-queue";
+import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
@@ -62,14 +66,46 @@ export async function POST(req: Request) {
       );
     }
 
-    const targets = await resolveStudentDemoLaunchTargets(classId);
-
     if (action === "PREP_GAMEMAKER_CLASS") {
+      const startStopEpoch = getCurrentStopEpoch();
+      const buildGmAbortedResponse = (
+        stagedCount: number,
+        reusedCount: number,
+        errors: Array<{ studentId: string; fullName: string; error: string }>
+      ) =>
+        NextResponse.json(
+          {
+            success: false,
+            aborted: true,
+            error: "Đã dừng giải nén GameMaker theo lệnh Dừng khẩn cấp (Stop Bot).",
+            message: "⚠️ Đã dừng giải nén GameMaker theo lệnh Dừng khẩn cấp (Stop Bot).",
+            stagedCount,
+            reusedCount,
+            errors,
+            activeProcessCount: getActiveDemoProcessCount(),
+          },
+          { status: 409 }
+        );
+
+      if (isEmergencyStopped(startStopEpoch)) {
+        return buildGmAbortedResponse(0, 0, []);
+      }
+
+      const targets = await resolveStudentDemoLaunchTargets(classId);
+      if (isEmergencyStopped(startStopEpoch)) {
+        return buildGmAbortedResponse(0, 0, []);
+      }
+
       let stagedCount = 0;
       let reusedCount = 0;
+      let aborted = false;
       const errors: Array<{ studentId: string; fullName: string; error: string }> = [];
 
       for (const t of targets) {
+        if (isEmergencyStopped(startStopEpoch)) {
+          aborted = true;
+          break;
+        }
         if (!t.studentRootDir) continue;
         const gmOption = t.item.entryOptions.find(
           (o) =>
@@ -97,6 +133,14 @@ export async function POST(req: Request) {
             error: sanitizeErrorMessage(err instanceof Error ? err : "Lỗi giải nén dự án GameMaker"),
           });
         }
+        if (isEmergencyStopped(startStopEpoch)) {
+          aborted = true;
+          break;
+        }
+      }
+
+      if (aborted) {
+        return buildGmAbortedResponse(stagedCount, reusedCount, errors);
       }
 
       return NextResponse.json({
@@ -111,6 +155,8 @@ export async function POST(req: Request) {
             : "Không có gói GameMaker (.yyz/.yyp) nào trong lớp.",
       });
     }
+
+    const targets = await resolveStudentDemoLaunchTargets(classId);
 
     const studentId = String(body.studentId || "").trim();
     const target = targets.find((t) => t.studentId === studentId);

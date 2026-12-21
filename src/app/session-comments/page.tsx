@@ -1437,7 +1437,7 @@ export default function SessionCommentsPage() {
     targetClassId: string,
     targetSessionId: string,
     options?: { preserveLocalUnsavedEdits?: boolean }
-  ) => {
+  ): Promise<boolean> => {
     const normalizedClassId = targetClassId.trim().toUpperCase();
     const normalizedSessionId = targetSessionId.trim();
     const requestId = ++latestLoadRequestIdRef.current;
@@ -1453,13 +1453,16 @@ export default function SessionCommentsPage() {
       const res = await fetch(
         `/api/session-comments/list?classId=${encodeURIComponent(normalizedClassId)}&sessionId=${encodeURIComponent(normalizedSessionId)}`
       );
+      if (res && typeof res.ok === "boolean" && !res.ok) {
+        return false;
+      }
       const json = await res.json();
       if (
         requestId !== latestLoadRequestIdRef.current ||
         activeClassIdRef.current !== normalizedClassId ||
         activeSessionIdRef.current !== normalizedSessionId
       ) {
-        return;
+        return false;
       }
       if (json.success && json.data) {
         if (
@@ -1467,7 +1470,7 @@ export default function SessionCommentsPage() {
           json.data.classId &&
           String(json.data.classId).trim().toUpperCase() !== normalizedClassId
         ) {
-          return;
+          return false;
         }
         let effectiveClassId = normalizedClassId;
         if (!effectiveClassId) {
@@ -1549,7 +1552,7 @@ export default function SessionCommentsPage() {
           setLmsClassIdsByCode((prev) => ({ ...prev, ...discoveredLmsIds }));
         }
 
-        if (!effectiveClassId) return;
+        if (!effectiveClassId) return false;
 
         const rawSessionsCount = Array.isArray(json.data.sessions)
           ? json.data.sessions.length
@@ -1569,7 +1572,7 @@ export default function SessionCommentsPage() {
               setSelectedSessionId("");
             }
             setStudents([]);
-            return;
+            return !normalizedSessionId;
           }
 
           const existsInClass = sessionList.some((s) => s.sessionId === normalizedSessionId);
@@ -1594,7 +1597,7 @@ export default function SessionCommentsPage() {
             effectiveSessionId = urlMatchedSessionId || findLatestActiveSessionId(sessionList);
             if (effectiveSessionId && effectiveSessionId !== normalizedSessionId) {
               setSelectedSessionId(effectiveSessionId);
-              return; // useEffect will re-trigger loadClassData with the valid effectiveSessionId
+              return false; // useEffect will re-trigger loadClassData with the valid effectiveSessionId
             }
           }
         } else {
@@ -1616,7 +1619,7 @@ export default function SessionCommentsPage() {
             text: `🔄 Đang tự động tải danh sách học viên & buổi học lớp ${effectiveClassId} từ LMS...`,
           });
           void handleSyncFromLms(effectiveClassId);
-          return;
+          return false;
         }
 
         if (fromClassroomPendingRef.current) {
@@ -1843,11 +1846,14 @@ export default function SessionCommentsPage() {
           }
           setStudents(merged);
         }
+        return true;
       }
+      return false;
     } catch (err) {
       if (requestId === latestLoadRequestIdRef.current) {
         console.error("Lỗi tải dữ liệu:", err);
       }
+      return false;
     }
   };
 
@@ -3222,7 +3228,14 @@ export default function SessionCommentsPage() {
     const reqSessNum =
       sess?.sessionNumber || parseInt(reqSessionId.match(/(\d+)(?!.*\d)/)?.[1] || "1", 10);
 
-    if (!reqClassCode || !reqSessionId || reqSessNum <= 0 || isApplyingClassroomLogs) {
+    if (
+      !reqClassCode ||
+      !reqSessionId ||
+      reqSessNum <= 0 ||
+      isApplyingClassroomLogs ||
+      isGeneratingAi ||
+      isSyncingCheckpoint
+    ) {
       return;
     }
     invalidateQuickFixProposal();
@@ -3249,9 +3262,11 @@ export default function SessionCommentsPage() {
         body: JSON.stringify({
           classId: reqClassCode,
           sessionNumber: reqSessNum,
+          onlyPending: true,
+          preserveManualEdits: true,
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => null);
       if (
         (reqScopeClassId && activeClassIdRef.current !== reqScopeClassId) ||
         activeSessionIdRef.current !== reqSessionId
@@ -3267,17 +3282,36 @@ export default function SessionCommentsPage() {
         return;
       }
 
-      setPendingClassroomLogsCount(0);
-      await loadClassData(reqScopeClassId || reqClassCode, reqSessionId, {
-        preserveLocalUnsavedEdits: false,
+      const reloaded = await loadClassData(reqScopeClassId || reqClassCode, reqSessionId, {
+        preserveLocalUnsavedEdits: true,
       });
+      if (
+        !reloaded ||
+        (reqScopeClassId && activeClassIdRef.current !== reqScopeClassId) ||
+        activeSessionIdRef.current !== reqSessionId
+      ) {
+        if (
+          (!reqScopeClassId || activeClassIdRef.current === reqScopeClassId) &&
+          activeSessionIdRef.current === reqSessionId
+        ) {
+          setStatusMessage({
+            type: "error",
+            text: "Đã nạp Nhật ký Giờ học nhưng tải lại danh sách thất bại. Vui lòng bấm tải lại hoặc thử lại.",
+          });
+        }
+        return;
+      }
       const appliedCount = Number(json.appliedCount || 0);
-      const skippedVerified = Number(json.skippedVerifiedCount || 0);
+      const skippedLocked = Number(json.skippedLockedCount ?? json.skippedVerifiedCount ?? 0);
+      const mergedManual = Number(json.mergedManualCount || 0);
+      const detailParts: string[] = [];
+      if (mergedManual > 0) detailParts.push(`gộp giữ chỉnh sửa tay của ${mergedManual} bạn`);
+      if (skippedLocked > 0) detailParts.push(`giữ nguyên ${skippedLocked} bạn đã duyệt/lưu LMS`);
       setStatusMessage({
         type: "success",
         text:
-          skippedVerified > 0
-            ? `Đã nạp Nhật ký Giờ học cho ${appliedCount} học viên (giữ nguyên ${skippedVerified} bạn đã lưu LMS).`
+          detailParts.length > 0
+            ? `Đã nạp Nhật ký Giờ học (Buổi ${reqSessNum}) cho ${appliedCount} học viên (${detailParts.join(", ")}).`
             : `Đã nạp Nhật ký Giờ học (Buổi ${reqSessNum}) cho ${appliedCount} học viên.`,
       });
     } catch (err: any) {
@@ -4853,15 +4887,116 @@ export default function SessionCommentsPage() {
     return false;
   };
 
-  // AI Generate Batch Comments (with automatic UNKNOWN attendance prompt per S3.2)
+  // AI Generate Batch Comments (with safe Classroom Manager auto-ingest, UNKNOWN attendance prompt & read-only Checkpoint guard)
   const handleGenerateAi = async (options?: { confirmUnknownAsPresent?: boolean }) => {
+    if (isApplyingClassroomLogs || isSyncingCheckpoint || isGeneratingAi) {
+      return;
+    }
+
     const flushedOk = await flushAllPendingDraftSaves();
     if (!flushedOk) return;
 
     const reqClassId = classId.trim().toUpperCase();
-    const reqClassCode = classCode.trim().toUpperCase();
+    const reqClassCode = (classCode || reqClassId).trim().toUpperCase();
     const reqSessionId = selectedSessionId.trim();
+    if (
+      (reqClassId && activeClassIdRef.current && activeClassIdRef.current !== reqClassId) ||
+      (reqSessionId && activeSessionIdRef.current && activeSessionIdRef.current !== reqSessionId)
+    ) {
+      return;
+    }
 
+    const reqSessObj = sessions.find((s) => s.sessionId === reqSessionId);
+    const reqSessNum =
+      reqSessObj?.sessionNumber ||
+      parseInt(reqSessionId.match(/(\d+)(?!.*\d)/)?.[1] || "1", 10);
+
+    // Step 2: Safely auto-ingest pending Classroom Manager logs BEFORE checking UNKNOWN attendance
+    let autoAppliedClassroomSummary = "";
+    if (pendingClassroomLogsCount > 0 && reqClassCode && reqSessionId && reqSessNum > 0) {
+      setIsApplyingClassroomLogs(true);
+      setStatusMessage({
+        type: "info",
+        text: `Đang tự nạp ${pendingClassroomLogsCount} nhật ký Quản lý Giờ học (Buổi ${reqSessNum}) trước khi AI soạn nhận xét...`,
+      });
+      try {
+        const applyRes = await fetch("/api/classroom-manager/apply-to-comments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: reqClassCode,
+            sessionNumber: reqSessNum,
+            onlyPending: true,
+            preserveManualEdits: true,
+          }),
+        });
+        const applyJson = await applyRes.json().catch(() => null);
+        if (
+          (reqClassId && activeClassIdRef.current !== reqClassId) ||
+          activeSessionIdRef.current !== reqSessionId
+        ) {
+          return;
+        }
+        const applyHttpOk = applyRes && typeof applyRes.ok === "boolean" ? applyRes.ok : true;
+        if (!applyHttpOk || !applyJson || typeof applyJson !== "object" || !applyJson.success) {
+          setStatusMessage({
+            type: "error",
+            text: `Không thể tự nạp Nhật ký Giờ học trước khi soạn AI: ${
+              applyJson?.error || `HTTP ${applyRes?.status ?? "lỗi"}`
+            }`,
+          });
+          return;
+        }
+
+        const reloaded = await loadClassData(reqClassId || reqClassCode, reqSessionId, {
+          preserveLocalUnsavedEdits: true,
+        });
+        if (
+          !reloaded ||
+          (reqClassId && activeClassIdRef.current !== reqClassId) ||
+          activeSessionIdRef.current !== reqSessionId
+        ) {
+          if (
+            (!reqClassId || activeClassIdRef.current === reqClassId) &&
+            activeSessionIdRef.current === reqSessionId
+          ) {
+            setStatusMessage({
+              type: "error",
+              text: "Đã nạp Nhật ký Giờ học nhưng tải lại danh sách nhận xét thất bại. Đã dừng gọi AI để tránh dùng dữ liệu cũ — vui lòng thử lại.",
+            });
+          }
+          return;
+        }
+
+        const appliedCount = Number(applyJson.appliedCount || 0);
+        const skippedLocked = Number(
+          applyJson.skippedLockedCount ?? applyJson.skippedVerifiedCount ?? 0
+        );
+        const mergedManual = Number(applyJson.mergedManualCount || 0);
+        const summaryParts: string[] = [];
+        if (appliedCount > 0) summaryParts.push(`tự nạp ${appliedCount} nhật ký Giờ học`);
+        if (mergedManual > 0) summaryParts.push(`gộp giữ chỉnh sửa tay ${mergedManual} bạn`);
+        if (skippedLocked > 0) summaryParts.push(`giữ nguyên ${skippedLocked} bạn đã duyệt/lưu LMS`);
+        if (summaryParts.length > 0) {
+          autoAppliedClassroomSummary = ` (${summaryParts.join(", ")})`;
+        }
+      } catch (err: any) {
+        if (
+          (!reqClassId || activeClassIdRef.current === reqClassId) &&
+          activeSessionIdRef.current === reqSessionId
+        ) {
+          setStatusMessage({
+            type: "error",
+            text: `Lỗi tự nạp Nhật ký Giờ học trước khi soạn AI: ${err?.message || String(err)}`,
+          });
+        }
+        return;
+      } finally {
+        setIsApplyingClassroomLogs(false);
+      }
+    }
+
+    // Step 3: Existing UNKNOWN attendance confirm prompt
     const activeInClass = studentsRef.current.filter(
       (s) =>
         s.isActive !== false &&
@@ -4886,7 +5021,13 @@ export default function SessionCommentsPage() {
       if (shouldMarkUnknownPresent === true) {
         setPendingUnknownConfirmCount(0);
         const ok = await handleConfirmAllPresent(true, { onlyUnknown: true, silent: true });
-        if (!ok) return;
+        if (
+          !ok ||
+          (reqClassId && activeClassIdRef.current !== reqClassId) ||
+          activeSessionIdRef.current !== reqSessionId
+        ) {
+          return;
+        }
       } else if (shouldMarkUnknownPresent === false) {
         setPendingUnknownConfirmCount(unknownStudents.length);
       } else {
@@ -4896,10 +5037,11 @@ export default function SessionCommentsPage() {
       setPendingUnknownConfirmCount(0);
     }
 
-    const eligibleStudents = studentsRef.current.filter(
+    let eligibleStudents = studentsRef.current.filter(
       (s) =>
         s.isActive !== false &&
         (!s.classId || s.classId.trim().toUpperCase() === reqClassId) &&
+        (!s.sessionId || s.sessionId.trim() === reqSessionId) &&
         (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE")
     );
 
@@ -4914,6 +5056,206 @@ export default function SessionCommentsPage() {
       return;
     }
 
+    // Step 4: Safe Checkpoint read-only completeness check (0 is VALID; null/undefined is missing; LEGO skips LT/TH)
+    const effectiveCpForReq =
+      reqClassCode && reqSessNum >= 1 && reqSessNum < 14
+        ? Boolean(
+            typeof sharedIsCheckpointSession === "function"
+              ? sharedIsCheckpointSession(reqClassCode, reqSessNum, syllabusList)
+              : isCurrentSessionCheckpoint
+          )
+        : false;
+    const effectiveRoboticsForReq = isRoboticsClassCodeSafe(reqClassCode);
+    const effectiveLegoForReq = Boolean(
+      checkpointStageInfo?.isLego ??
+        (effectiveCpForReq && isLegoRoboticsClassCodeSafe(reqClassCode))
+    );
+
+    if (effectiveCpForReq && !effectiveLegoForReq) {
+      const hasValidCpScore = (score: unknown): boolean =>
+        typeof score === "number" && Number.isFinite(score);
+      const collectMissingCp = (list: StudentItem[]) => {
+        const missing: Array<{
+          studentId: string;
+          fullName: string;
+          missingParts: string[];
+          hasUngradedPractice: boolean;
+        }> = [];
+        for (const s of list) {
+          const cp = s.checkpointData;
+          const hasTheory = hasValidCpScore(cp?.theoryScore);
+          const hasPractice = hasValidCpScore(cp?.practiceScore);
+          const ungradedPractice = Boolean(cp?.hasUngradedPractice && !cp?.userEditedPractice);
+          const parts: string[] = [];
+          if (!hasTheory) parts.push("LT");
+          if (!hasPractice || ungradedPractice) parts.push("TH");
+          if (parts.length > 0) {
+            missing.push({
+              studentId: s.studentId,
+              fullName: s.fullName || s.studentId,
+              missingParts: parts,
+              hasUngradedPractice: ungradedPractice,
+            });
+          }
+        }
+        return missing;
+      };
+
+      const sessionRosterNow = studentsRef.current.filter(
+        (s) =>
+          s.isActive !== false &&
+          (!s.classId || s.classId.trim().toUpperCase() === reqClassId) &&
+          (!s.sessionId || s.sessionId.trim() === reqSessionId)
+      );
+      const hasAnyLockedInSession = sessionRosterNow.some(
+        (s) => s.status === "APPROVED" || s.status === "VERIFIED" || s.status === "SAVING"
+      );
+      const eligibleNonLocked = eligibleStudents.filter(
+        (s) => s.status !== "APPROVED" && s.status !== "VERIFIED" && s.status !== "SAVING"
+      );
+      const missingBefore = collectMissingCp(eligibleNonLocked);
+
+      if (missingBefore.length > 0) {
+        const missingSummary = missingBefore
+          .map((m) => `${m.fullName} (thiếu ${m.missingParts.join("/")})`)
+          .join(", ");
+
+        if (effectiveRoboticsForReq) {
+          setStatusMessage({
+            type: "error",
+            text: `Chưa đủ điểm Checkpoint Robotics (Buổi ${reqSessNum}) cho ${missingBefore.length} học viên: ${missingSummary}. Vui lòng nhập điểm Lý thuyết (LT) và Thực hành (TH) trực tiếp trên bảng trước khi bấm AI Soạn Nhận Xét (điểm 0 hợp lệ nếu nhập rõ 0).`,
+          });
+          return;
+        }
+
+        if (hasAnyLockedInSession) {
+          setStatusMessage({
+            type: "error",
+            text: `Chưa đủ điểm Checkpoint (Buổi ${reqSessNum}) cho ${missingBefore.length} học viên: ${missingSummary}. Do buổi học đã có học viên ở trạng thái Đã duyệt / Đã lưu LMS, Bot không tự đồng bộ Checkpoint — vui lòng bấm '📥 Đọc điểm KT & Tính [ĐNL]' hoặc nhập/chấm đủ điểm rồi thử lại.`,
+          });
+          return;
+        }
+
+        // Coding Checkpoint with 0 locked rows in session: auto-fetch LMS checkpoint scores once & verify completeness
+        setIsSyncingCheckpoint(true);
+        setStatusMessage({
+          type: "info",
+          text: `Đang tự đọc điểm Checkpoint (Buổi ${reqSessNum}) từ LMS trước khi AI soạn nhận xét...`,
+        });
+        try {
+          const cpRes = await fetch("/api/session-comments/checkpoint-sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              classCode: reqClassCode,
+              sessionId: reqSessionId,
+              syncFromLms: true,
+              forceRecalculate: false,
+            }),
+          });
+          const cpData = await cpRes.json().catch(() => null);
+          if (
+            (reqClassId && activeClassIdRef.current !== reqClassId) ||
+            activeSessionIdRef.current !== reqSessionId
+          ) {
+            return;
+          }
+          const cpHttpOk = cpRes && typeof cpRes.ok === "boolean" ? cpRes.ok : true;
+          if (!cpHttpOk || !cpData || typeof cpData !== "object" || !cpData.success) {
+            setStatusMessage({
+              type: "error",
+              text: `Không thể đọc điểm Checkpoint từ LMS trước khi gọi AI: ${
+                cpData?.error || `HTTP ${cpRes?.status ?? "lỗi"}`
+              }`,
+            });
+            return;
+          }
+
+          const reloadedAfterCp = await loadClassData(reqClassId || reqClassCode, reqSessionId, {
+            preserveLocalUnsavedEdits: true,
+          });
+          if (
+            !reloadedAfterCp ||
+            (reqClassId && activeClassIdRef.current !== reqClassId) ||
+            activeSessionIdRef.current !== reqSessionId
+          ) {
+            if (
+              (!reqClassId || activeClassIdRef.current === reqClassId) &&
+              activeSessionIdRef.current === reqSessionId
+            ) {
+              setStatusMessage({
+                type: "error",
+                text: "Đã đọc điểm Checkpoint từ LMS nhưng tải lại danh sách thất bại. Đã dừng gọi AI — vui lòng thử lại.",
+              });
+            }
+            return;
+          }
+
+          const refreshedEligible = studentsRef.current.filter(
+            (s) =>
+              s.isActive !== false &&
+              (!s.classId || s.classId.trim().toUpperCase() === reqClassId) &&
+              (!s.sessionId || s.sessionId.trim() === reqSessionId) &&
+              (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE")
+          );
+          const refreshedNonLocked = refreshedEligible.filter(
+            (s) => s.status !== "APPROVED" && s.status !== "VERIFIED" && s.status !== "SAVING"
+          );
+          const missingAfter = collectMissingCp(refreshedNonLocked);
+          const ungradedFromSync: string[] = Array.isArray(cpData.ungradedPracticeStudents)
+            ? cpData.ungradedPracticeStudents.filter(
+                (name: unknown) => typeof name === "string" && name.trim().length > 0
+              )
+            : [];
+          const scrapeWarn =
+            typeof cpData.scoreScrapeWarning === "string" && cpData.scoreScrapeWarning.trim()
+              ? cpData.scoreScrapeWarning.trim()
+              : "";
+
+          if (scrapeWarn || ungradedFromSync.length > 0 || missingAfter.length > 0) {
+            const warnParts: string[] = [];
+            if (scrapeWarn) {
+              warnParts.push(`Cảnh báo đọc mục Chấm bài LMS: ${scrapeWarn}`);
+            }
+            if (ungradedFromSync.length > 0) {
+              warnParts.push(
+                `Còn ${ungradedFromSync.length} học viên chưa chấm bài Thực hành trên LMS (${ungradedFromSync.join(", ")})`
+              );
+            }
+            if (missingAfter.length > 0) {
+              const afterSummary = missingAfter
+                .map((m) => `${m.fullName} (thiếu ${m.missingParts.join("/")})`)
+                .join(", ");
+              warnParts.push(`Còn thiếu điểm Checkpoint: ${afterSummary}`);
+            }
+            setStatusMessage({
+              type: "error",
+              text: `Đã dừng AI Soạn Nhận Xét (Buổi ${reqSessNum}) vì chưa đủ điểm Checkpoint chuẩn: ${warnParts.join(". ")}. Vui lòng chấm/đồng bộ đủ điểm rồi bấm lại.`,
+            });
+            return;
+          }
+
+          eligibleStudents = refreshedEligible;
+          if (eligibleStudents.length === 0) {
+            return;
+          }
+        } catch (err: any) {
+          if (
+            (!reqClassId || activeClassIdRef.current === reqClassId) &&
+            activeSessionIdRef.current === reqSessionId
+          ) {
+            setStatusMessage({
+              type: "error",
+              text: `Lỗi khi tự đọc điểm Checkpoint từ LMS: ${err?.message || String(err)}`,
+            });
+          }
+          return;
+        } finally {
+          setIsSyncingCheckpoint(false);
+        }
+      }
+    }
+
     const aiRequestId = ++latestAiRequestIdRef.current;
     invalidateQuickFixProposal();
     const initialStudentVersions = new Map<string, number>(
@@ -4925,8 +5267,7 @@ export default function SessionCommentsPage() {
       text: `Đang gọi Gemini 3.5 Flash Lite soạn nhận xét 3 phần cho ${eligibleStudents.length} học viên có mặt (đã ẩn danh)...`,
     });
 
-    const sess = sessions.find((s) => s.sessionId === reqSessionId);
-    const sessionNumber = sess?.sessionNumber || 1;
+    const sessionNumber = reqSessNum || 1;
 
     try {
       const res = await fetch("/api/session-comments/generate-ai", {
@@ -5021,8 +5362,8 @@ export default function SessionCommentsPage() {
           type: "success",
           text:
             skippedEditedCount > 0
-              ? `Đã soạn xong nhận xét cho ${draftedCount} học sinh (bỏ qua ${skippedEditedCount} học sinh vừa được giáo viên chỉnh sửa trong lúc chờ AI; cần xem lại nếu muốn tạo lại).`
-              : `Đã soạn xong nhận xét cho ${draftedCount} học sinh. (${insufficientCount} học sinh chưa có tags/ghi chú -> giữ Chưa đủ thông tin).`,
+              ? `Đã soạn xong nhận xét cho ${draftedCount} học sinh${autoAppliedClassroomSummary} (bỏ qua ${skippedEditedCount} học sinh vừa được giáo viên chỉnh sửa trong lúc chờ AI; cần xem lại nếu muốn tạo lại).`
+              : `Đã soạn xong nhận xét cho ${draftedCount} học sinh${autoAppliedClassroomSummary}. (${insufficientCount} học sinh chưa có tags/ghi chú -> giữ Chưa đủ thông tin).`,
         });
       } else {
         setStatusMessage({
@@ -7475,7 +7816,7 @@ export default function SessionCommentsPage() {
                 ? "Đang quét lớp..."
                 : isSyncing
                 ? "Đang đồng bộ..."
-                : "Đồng bộ"}
+                : "Đồng bộ lớp này"}
             </button>
 
             {isCurrentClassSubstitute && (
@@ -7766,7 +8107,9 @@ export default function SessionCommentsPage() {
                     onClick={() => {
                       void handleCheckpointSync(true);
                     }}
-                    disabled={isSyncingCheckpoint || isSyncing}
+                    disabled={
+                      isSyncingCheckpoint || isSyncing || isGeneratingAi || isApplyingClassroomLogs
+                    }
                     className="neo-btn-yellow px-3 py-1.5 rounded-lg disabled:opacity-50 font-black text-xs flex items-center gap-1.5 cursor-pointer"
                     title={
                       isCurrentSessionLego
@@ -7789,7 +8132,9 @@ export default function SessionCommentsPage() {
                     onClick={() => {
                       void handleCheckpointSync(false);
                     }}
-                    disabled={isSyncingCheckpoint || isSyncing}
+                    disabled={
+                      isSyncingCheckpoint || isSyncing || isGeneratingAi || isApplyingClassroomLogs
+                    }
                     className="neo-btn-neutral px-2.5 py-1.5 rounded-lg disabled:opacity-50 font-bold text-[11px] cursor-pointer"
                     title={
                       isCurrentSessionLego
@@ -7898,7 +8243,9 @@ export default function SessionCommentsPage() {
 
           <button
             onClick={() => handleGenerateAi()}
-            disabled={isGeneratingAi || students.length === 0}
+            disabled={
+              isGeneratingAi || isApplyingClassroomLogs || isSyncingCheckpoint || students.length === 0
+            }
             className="neo-btn-purple flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg disabled:opacity-50 text-xs sm:text-sm font-black cursor-pointer mindx-dark-keep"
           >
             <Sparkles className={`w-4 h-4 ${isGeneratingAi ? "animate-spin" : ""}`} />
@@ -7946,7 +8293,7 @@ export default function SessionCommentsPage() {
             onClick={() => {
               void handleApplyClassroomLogsInline();
             }}
-            disabled={isApplyingClassroomLogs}
+            disabled={isApplyingClassroomLogs || isGeneratingAi || isSyncingCheckpoint}
             className="neo-btn-blue shrink-0 px-3 py-1 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer mindx-dark-keep"
           >
             {isApplyingClassroomLogs ? "Đang nạp..." : "📥 Nạp Giờ học"}
@@ -9111,17 +9458,6 @@ export default function SessionCommentsPage() {
               className="rounded-xl border-2 border-amber-500 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-100 dark:border-amber-400 px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 font-semibold"
             >
               <span>⚡ {btvnCacheMissBanner.message}</span>
-              <button
-                type="button"
-                data-testid="btvn-cache-miss-fetch-btn"
-                onClick={() => {
-                  void handleFetchBtvnFromLms(false);
-                }}
-                disabled={isFetchingBtvnLms || isAnalyzingBtvnImage}
-                className="neo-btn-blue px-3 py-1 rounded-lg disabled:opacity-50 text-xs font-black cursor-pointer mindx-dark-keep shrink-0"
-              >
-                {isFetchingBtvnLms ? "Đang lấy..." : "📥 Lấy BTVN LMS"}
-              </button>
             </div>
           )}
 

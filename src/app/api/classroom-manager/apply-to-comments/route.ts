@@ -41,7 +41,21 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+    if (body.onlyPending !== undefined && typeof body.onlyPending !== "boolean") {
+      return NextResponse.json(
+        { success: false, error: "Trường 'onlyPending' phải là kiểu boolean." },
+        { status: 400 }
+      );
+    }
+    if (body.preserveManualEdits !== undefined && typeof body.preserveManualEdits !== "boolean") {
+      return NextResponse.json(
+        { success: false, error: "Trường 'preserveManualEdits' phải là kiểu boolean." },
+        { status: 400 }
+      );
+    }
     const requireFullRoster = body.requireFullRoster === true;
+    const onlyPending = body.onlyPending === true;
+    const preserveManualEdits = body.preserveManualEdits === true;
     if (requireFullRoster && body.items === undefined) {
       return NextResponse.json(
         { success: false, error: "Khi bật 'requireFullRoster', bắt buộc gửi kèm danh sách 'items'." },
@@ -78,6 +92,8 @@ export async function POST(req: Request) {
       sessionNumber,
       upsertInputs,
       requireFullRoster,
+      onlyPending,
+      preserveManualEdits,
     });
 
     if (result.conflict) {

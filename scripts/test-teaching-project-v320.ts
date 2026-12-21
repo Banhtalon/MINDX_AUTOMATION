@@ -1538,6 +1538,418 @@ async function runTests() {
         "F03: Mounted TeachingProjectsPage must ignore stale response from VT-C4K-GA38 after switching to VT-C4K-SB21"
       );
       await livePage.close();
+
+      // Wave 2 Workstream 4 Behavioral Test on REAL mounted TeachingProjectsPage:
+      // - Session 11 main class: checkbox checked by default (`🚀 Đẩy Teaching + 20%`), 1-click chains /sync -> /progress (milestoneTaskCount=1, resetOthers=false, allowDecrease=false)
+      // - Partial failure (Step 1 OK, Step 2 HTTP 500): shows `⚠️ Đã gửi dự án · Chưa cập nhật 20%` + `🔄 Chỉ thử lại tiến độ 20%` (retry calls ONLY /progress, 0 extra /sync)
+      // - Step 1 failure OR newer local edits mid-flight: 0 calls to /progress
+      // - Session 12 main class: checkbox rendered UNCHECKED by default with SPCK tooltip
+      // - Session 10 & Substitute class: checkbox hidden & 0 calls to /progress
+      // - WCAG AA >= 4.5:1 on checkbox, retry button, and primary CTA in Light & Dark
+      const w2Page = await context.newPage();
+      const w2Calls: Array<{ path: string; body: any }> = [];
+      let w2SyncShouldFail = false;
+      let w2SyncDelayMs = 0;
+      let w2ProgressShouldFail = false;
+
+      const w2ClassesList = [
+        {
+          classCode: "VT-C4K-B11",
+          courseName: "GameMaker Advanced",
+          startDate: "16/08/2026",
+          endDate: "15/11/2026",
+          currentSessionNumber: 11,
+          isSubstitute: false,
+        },
+        {
+          classCode: "VT-C4K-B12",
+          courseName: "GameMaker Advanced",
+          startDate: "16/08/2026",
+          endDate: "15/11/2026",
+          currentSessionNumber: 12,
+          isSubstitute: false,
+        },
+        {
+          classCode: "VT-C4K-B10",
+          courseName: "GameMaker Advanced",
+          startDate: "16/08/2026",
+          endDate: "15/11/2026",
+          currentSessionNumber: 10,
+          isSubstitute: false,
+        },
+        {
+          classCode: "VT-C4K-SUB11",
+          courseName: "GameMaker Advanced",
+          startDate: "16/08/2026",
+          endDate: "15/11/2026",
+          currentSessionNumber: 11,
+          isSubstitute: true,
+          teacherRole: "SUBSTITUTE",
+        },
+      ];
+
+      await w2Page.route("http://127.0.0.1:3000/**", async (route) => {
+        const reqUrl = new URL(route.request().url());
+        if (reqUrl.pathname === "/teaching-projects") {
+          await route.fulfill({
+            status: 200,
+            contentType: "text/html",
+            body: `<!DOCTYPE html>
+              <html data-theme="light">
+                <head><meta charset="utf-8" /><style>${compiledCss}</style></head>
+                <body class="mindx-body">
+                  <main class="mindx-main p-4">
+                    <div id="app-root"></div>
+                  </main>
+                  <script>${clientBundleJs}</script>
+                </body>
+              </html>`,
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/api/running-classes") {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ success: true, classes: w2ClassesList }),
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/api/teaching-projects" && route.request().method() === "GET") {
+          const code = (reqUrl.searchParams.get("classCode") || "VT-C4K-B11").toUpperCase();
+          const meta = w2ClassesList.find((c) => c.classCode === code) || w2ClassesList[0];
+          const tasksList = getStandardFiveTasksForClass(code, "2026-11-15", [1704, 1705]).map(
+            (t, i) => ({ ...t, taskId: null })
+          );
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: true,
+              classCode: code,
+              classes: w2ClassesList,
+              currentSessionNumber: meta.currentSessionNumber,
+              isSubstitute: meta.isSubstitute,
+              courseName: meta.courseName,
+              dateSource: "LMS_LIVE",
+              record: {
+                classId: code,
+                teachingProjectId: null,
+                projectName: `SPCK - ${code.split("-").pop()}`,
+                startDate: "2026-08-16",
+                endDate: "2026-11-15",
+                description: `Dự án ${code}`,
+                status: "DRAFT",
+                draftVersion: 1,
+                contentHash: "",
+                verifiedAt: null,
+                errorMessage: null,
+              },
+              students: [
+                { id: 1704, studentName: "STUDENT_01", classCode: code, status: "đang học" },
+                { id: 1705, studentName: "STUDENT_02", classCode: code, status: "đang học" },
+              ],
+              tasks: tasksList,
+              progress: {},
+            }),
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/api/teaching-projects" && route.request().method() === "POST") {
+          const body = JSON.parse(route.request().postData() || "{}");
+          const code = String(body.classCode || "VT-C4K-B11").toUpperCase();
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: true,
+              record: {
+                classId: code,
+                teachingProjectId: 777,
+                projectName: body.projectName || `SPCK - ${code}`,
+                startDate: body.startDate || "2026-08-16",
+                endDate: body.endDate || "2026-11-15",
+                description: body.description || "",
+                tasksJson: JSON.stringify(body.tasks || []),
+                studentsJson: JSON.stringify([
+                  { id: 1704, studentName: "STUDENT_01", classCode: code, status: "đang học" },
+                  { id: 1705, studentName: "STUDENT_02", classCode: code, status: "đang học" },
+                ]),
+                progressJson: "{}",
+                status: "DRAFT",
+                draftVersion: Number(body.expectedVersion || 1) + 1,
+                contentHash: "",
+                verifiedAt: null,
+                errorMessage: null,
+              },
+              tasks: Array.isArray(body.tasks) ? body.tasks : [],
+            }),
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/api/teaching-projects/sync") {
+          const body = JSON.parse(route.request().postData() || "{}");
+          w2Calls.push({ path: "/api/teaching-projects/sync", body });
+          if (w2SyncDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, w2SyncDelayMs));
+          }
+          if (w2SyncShouldFail) {
+            await route.fulfill({
+              status: 400,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: false,
+                error: "Mô phỏng lỗi đẩy dự án Teaching",
+              }),
+            });
+            return;
+          }
+          const code = String(body.classCode || "VT-C4K-B11").toUpperCase();
+          const syncedTasks = getStandardFiveTasksForClass(code, "2026-11-15", [1704, 1705]).map(
+            (t, i) => ({ ...t, taskId: 3001 + i })
+          );
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: true,
+              teachingProjectId: 777,
+              record: {
+                classId: code,
+                teachingProjectId: 777,
+                projectName: body.projectName || `SPCK - ${code}`,
+                startDate: "2026-08-16",
+                endDate: "2026-11-15",
+                description: body.description || "",
+                tasksJson: JSON.stringify(syncedTasks),
+                studentsJson: JSON.stringify([
+                  { id: 1704, studentName: "STUDENT_01", classCode: code, status: "đang học" },
+                  { id: 1705, studentName: "STUDENT_02", classCode: code, status: "đang học" },
+                ]),
+                progressJson: "{}",
+                status: "VERIFIED",
+                draftVersion: Number(body.expectedVersion || 1) + 1,
+                contentHash: "b".repeat(64),
+                verifiedAt: "2026-12-21T10:00:00.000Z",
+                errorMessage: null,
+              },
+              tasks: syncedTasks,
+            }),
+          });
+          return;
+        }
+        if (reqUrl.pathname === "/api/teaching-projects/progress") {
+          const body = JSON.parse(route.request().postData() || "{}");
+          w2Calls.push({ path: "/api/teaching-projects/progress", body });
+          if (w2ProgressShouldFail) {
+            await route.fulfill({
+              status: 500,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: false,
+                error: "Timeout mạng khi đẩy tiến độ 20%",
+              }),
+            });
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              success: true,
+              updatedCount: 2,
+              effectiveMilestoneCount: Number(body.milestoneTaskCount || 1),
+              totalTaskCount: 5,
+              progress: { "3001_1704": 100, "3001_1705": 100 },
+            }),
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+      });
+
+      await w2Page.goto("http://127.0.0.1:3000/teaching-projects");
+      await w2Page.waitForSelector(`[data-testid="tp-approve-sync-btn"]`);
+
+      // Case W2-1: Session 11 main class -> checked by default + label `🚀 Đẩy Teaching + 20%`
+      const b11Checkbox = w2Page.locator(`[data-testid="tp-auto-sync-progress-checkbox"]`);
+      assert.equal(await b11Checkbox.count(), 1, "W2-1: Buổi 11 lớp chính phải hiển thị checkbox +20%");
+      assert.equal(await b11Checkbox.isChecked(), true, "W2-1: Buổi 11 lớp chính phải tích sẵn mặc định");
+      const b11BtnText = (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim();
+      assert.equal(b11BtnText, "🚀 Đẩy Teaching + 20%");
+
+      // Click 1-click -> chains /sync then /progress (milestoneTaskCount=1, resetOthers=false, allowDecrease=false)
+      w2Calls.length = 0;
+      await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+      await w2Page.waitForSelector(`[data-testid="tp-status-banner"]`);
+      const b11BannerOk = (await w2Page.textContent(`[data-testid="tp-status-banner"]`)) || "";
+      assert.ok(
+        b11BannerOk.includes("cập nhật tiến độ 20%"),
+        `W2-1: Phải báo thành công gộp 20% (got: ${b11BannerOk})`
+      );
+      assert.deepEqual(
+        w2Calls.map((c) => c.path),
+        ["/api/teaching-projects/sync", "/api/teaching-projects/progress"]
+      );
+      assert.equal(w2Calls[1].body.milestoneTaskCount, 1);
+      assert.equal(w2Calls[1].body.resetOthers, false);
+      assert.equal(w2Calls[1].body.allowDecrease, false);
+
+      // Case W2-2: Partial failure (Step 1 OK, Step 2 fails) -> retry-progress-only calls ONLY /progress
+      w2Calls.length = 0;
+      w2ProgressShouldFail = true;
+      await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+      await w2Page.waitForSelector(`[data-testid="tp-retry-progress-only-btn"]`);
+      const partialBanner = (await w2Page.textContent(`[data-testid="tp-status-banner"]`)) || "";
+      assert.ok(
+        partialBanner.includes("Đã gửi dự án · Chưa cập nhật 20%"),
+        `W2-2: Banner lỗi một phần phải rõ ràng (got: ${partialBanner})`
+      );
+      const retryBtnText = (
+        await w2Page.textContent(`[data-testid="tp-retry-progress-only-btn"]`)
+      )?.trim();
+      assert.equal(retryBtnText, "🔄 Chỉ thử lại tiến độ 20%");
+
+      // Check WCAG AA >= 4.5:1 on Wave 2 new controls (checkbox label, retry button, primary CTA) in Light & Dark
+      for (const theme of ["light", "dark"] as const) {
+        await w2Page.evaluate(`document.documentElement.dataset.theme = "${theme}"`);
+        const w2Ratios = (await w2Page.evaluate(`(() => {
+          const norm = (v) => {
+            const c = document.createElement("canvas");
+            c.width = c.height = 1;
+            const ctx = c.getContext("2d");
+            ctx.fillStyle = v;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            return [r, g, b];
+          };
+          const bgOf = (el) => {
+            let cur = el;
+            while (cur) {
+              const bg = getComputedStyle(cur).backgroundColor;
+              if (bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") return norm(bg);
+              cur = cur.parentElement;
+            }
+            return [255, 255, 255];
+          };
+          const lum = ([r, g, b]) => {
+            const f = (x) => { const s = x / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const ratio = (el) => {
+            const l1 = lum(norm(getComputedStyle(el).color));
+            const l2 = lum(bgOf(el));
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          };
+          const targets = [
+            document.querySelector('[data-testid="tp-auto-sync-progress-checkbox"]')?.closest("label"),
+            document.querySelector('[data-testid="tp-retry-progress-only-btn"]'),
+            document.querySelector('[data-testid="tp-approve-sync-btn"]'),
+          ].filter(Boolean);
+          return targets.map((el) => ({ text: (el.textContent || "").trim(), ratio: ratio(el) }));
+        })()`)) as Array<{ text: string; ratio: number }>;
+        assert.equal(w2Ratios.length, 3);
+        for (const item of w2Ratios) {
+          assert.ok(
+            item.ratio >= 4.5,
+            `W2 WCAG AA (${theme}) failed on "${item.text}": ${item.ratio.toFixed(2)}`
+          );
+        }
+      }
+      await w2Page.evaluate(`document.documentElement.dataset.theme = "light"`);
+
+      // Retry progress only -> MUST NOT re-call /sync
+      w2Calls.length = 0;
+      w2ProgressShouldFail = false;
+      await w2Page.click(`[data-testid="tp-retry-progress-only-btn"]`);
+      await w2Page.waitForSelector(`[data-testid="tp-retry-progress-only-btn"]`, {
+        state: "detached",
+      });
+      assert.deepEqual(
+        w2Calls.map((c) => c.path),
+        ["/api/teaching-projects/progress"],
+        "W2-2: Nút Chỉ thử lại tiến độ 20% tuyệt đối không được gọi lại /api/teaching-projects/sync"
+      );
+
+      // Case W2-3a: Step 1 fails -> 0 calls to /progress
+      w2Calls.length = 0;
+      w2SyncShouldFail = true;
+      await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+      await w2Page.waitForFunction(() =>
+        (document.querySelector(`[data-testid="tp-status-banner"]`)?.textContent || "").includes(
+          "Mô phỏng lỗi đẩy dự án Teaching"
+        )
+      );
+      assert.deepEqual(
+        w2Calls.map((c) => c.path),
+        ["/api/teaching-projects/sync"],
+        "W2-3a: Khi Step 1 thất bại phải gọi 0 lần /progress"
+      );
+      w2SyncShouldFail = false;
+
+      // Case W2-3b: Teacher types while Step 1 is in flight (hasNewerLocalEdits) -> 0 calls to /progress
+      w2Calls.length = 0;
+      w2SyncDelayMs = 250;
+      await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+      await w2Page.waitForTimeout(50);
+      await w2Page.fill('input[placeholder="VD: SPCK - GA38"]', "SPCK - B11 Edited MidFlight");
+      await w2Page.waitForTimeout(350);
+      assert.deepEqual(
+        w2Calls.map((c) => c.path),
+        ["/api/teaching-projects/sync"],
+        "W2-3b: Khi có gõ thêm trong lúc Step 1 đang bay (hasNewerLocalEdits) phải dừng trước Step 2 (0 gọi /progress)"
+      );
+      assert.equal(
+        await w2Page.locator('input[placeholder="VD: SPCK - GA38"]').inputValue(),
+        "SPCK - B11 Edited MidFlight"
+      );
+      w2SyncDelayMs = 0;
+
+      // Case W2-4: Session 12 main class -> checkbox present but UNCHECKED by default with SPCK tooltip
+      await w2Page.locator("select").first().selectOption("VT-C4K-B12");
+      await w2Page.waitForFunction(() =>
+        (document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement)?.value.includes("B12")
+      );
+      assert.equal(await b11Checkbox.count(), 1, "W2-4: Buổi 12 vẫn hiển thị checkbox để giáo viên chủ động chọn");
+      assert.equal(await b11Checkbox.isChecked(), false, "W2-4: Buổi 12 mặc định KHÔNG tích sẵn");
+      const b12Tooltip = await b11Checkbox.locator("..").getAttribute("title");
+      assert.ok(b12Tooltip?.includes("Buổi 12–14"), `W2-4: Tooltip Buổi 12 phải giải thích SPCK (got: ${b12Tooltip})`);
+      assert.equal(
+        (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+        "🚀 Duyệt & Đẩy Teaching"
+      );
+
+      // Case W2-5: Session 10 & Substitute class -> checkbox hidden & 0 /progress calls
+      for (const nonAutoClass of ["VT-C4K-B10", "VT-C4K-SUB11"]) {
+        await w2Page.locator("select").first().selectOption(nonAutoClass);
+        const suffix = nonAutoClass.split("-").pop()!;
+        await w2Page.waitForFunction(
+          (s) =>
+            (
+              document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement
+            )?.value.includes(s),
+          suffix
+        );
+        assert.equal(
+          await b11Checkbox.count(),
+          0,
+          `W2-5: Lớp ${nonAutoClass} không được hiển thị checkbox tự đẩy tiến độ`
+        );
+        assert.equal(
+          (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+          "🚀 Duyệt & Đẩy Teaching"
+        );
+        w2Calls.length = 0;
+        await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+        await w2Page.waitForTimeout(120);
+        assert.deepEqual(
+          w2Calls.map((c) => c.path),
+          ["/api/teaching-projects/sync"],
+          `W2-5: Lớp ${nonAutoClass} chỉ gọi /sync (0 gọi /progress)`
+        );
+      }
+
+      await w2Page.close();
     } finally {
       await context.close();
       fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

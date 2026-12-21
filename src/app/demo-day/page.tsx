@@ -1380,67 +1380,28 @@ export default function DemoDayPage() {
     [persistSave]
   );
 
-  const handlePrepGameMakerAll = useCallback(async () => {
-    const targetClassId = String(data?.classId || "").trim().toUpperCase();
-    if (!targetClassId) return;
-    if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
-      return;
-    }
-    activeClassIdRef.current = targetClassId;
-    const reqSeq = ++prepGmSeqRef.current;
-    const isStillCurrent = () =>
-      reqSeq === prepGmSeqRef.current && activeClassIdRef.current === targetClassId;
+  const parsePreflightReport = useCallback(
+    (json: Record<string, unknown>): DemoPreflightReport => ({
+      env: (json.env as DemoPreflightReport["env"]) || {
+        gmInstalled: false,
+        pythonVenvExists: false,
+        officeSlideEngine: "builtin",
+      },
+      missingAllowlistedPackages: Array.isArray(json.missingAllowlistedPackages)
+        ? (json.missingAllowlistedPackages as string[])
+        : [],
+      students: Array.isArray(json.students)
+        ? (json.students as DemoPreflightReport["students"])
+        : [],
+      message: String(json.message || "Đã kiểm tra lớp"),
+    }),
+    []
+  );
 
-    setPreppingGm(true);
-    setErrorBanner(null);
-    try {
-      const res = await fetch("/api/demo-day/launch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "PREP_GAMEMAKER_CLASS",
-          classId: targetClassId,
-        }),
-      });
-      const json = await res.json().catch(() => null);
-      if (!isStillCurrent()) return;
-      if (!res.ok) {
-        setErrorBanner(json?.error || "Không giải nén được dự án GameMaker.");
-        showPill("✕ Lỗi giải nén", "error");
-        return;
-      }
-      const formattedErrors = formatBatchErrorItems(json?.errors);
-      const hasErrors = formattedErrors.length > 0;
-      const isPartialFailure = !json?.success || hasErrors;
-      if (Number(json?.stagedCount || 0) > 0) {
-        await loadState(targetClassId, false, false);
-        if (!isStillCurrent()) return;
-      }
-      if (hasErrors) {
-        setErrorBanner(formattedErrors.join(" | "));
-      } else if (!json?.success) {
-        setErrorBanner(
-          json?.error || json?.message || "Không giải nén được dự án GameMaker."
-        );
-      }
-      showPill(
-        json?.message || (isPartialFailure ? "⚠️ Giải nén có lỗi" : "✓ Đã giải nén GM"),
-        isPartialFailure ? "warning" : "success"
-      );
-    } catch (err: unknown) {
-      if (!isStillCurrent()) return;
-      setErrorBanner(
-        err instanceof Error ? err.message : "Lỗi kết nối khi giải nén GameMaker."
-      );
-    } finally {
-      if (isStillCurrent()) {
-        setPreppingGm(false);
-      }
-    }
-  }, [data?.classId, loadState, showPill]);
-
-  const handlePreflightCheck = useCallback(async () => {
-    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+  const runPreflightCheckOnly = useCallback(async () => {
+    const targetClassId = String(dataRef.current?.classId || data?.classId || "")
+      .trim()
+      .toUpperCase();
     if (!targetClassId) return;
     if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
       return;
@@ -1463,23 +1424,21 @@ export default function DemoDayPage() {
       });
       const json = await res.json().catch(() => null);
       if (!isStillCurrent()) return;
+      if (res.status === 409 || json?.aborted) {
+        setErrorBanner(
+          json?.error ||
+            json?.message ||
+            "Đã dừng kiểm tra lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+        );
+        showPill("⚠️ Đã dừng Bot", "warning");
+        return;
+      }
       if (!res.ok || !json?.success) {
         setErrorBanner(json?.error || "Không thể kiểm tra lớp.");
         showPill("✕ Lỗi kiểm tra", "error");
         return;
       }
-      const report: DemoPreflightReport = {
-        env: json.env || {
-          gmInstalled: false,
-          pythonVenvExists: false,
-          officeSlideEngine: "builtin",
-        },
-        missingAllowlistedPackages: Array.isArray(json.missingAllowlistedPackages)
-          ? json.missingAllowlistedPackages
-          : [],
-        students: Array.isArray(json.students) ? json.students : [],
-        message: String(json.message || "Đã kiểm tra lớp"),
-      };
+      const report = parsePreflightReport(json);
       setPreflightReport(report);
       setPreflightOpen(true);
       const hasIssues =
@@ -1496,23 +1455,68 @@ export default function DemoDayPage() {
         setPreflightBusy(null);
       }
     }
-  }, [data?.classId, showPill]);
+  }, [data?.classId, parsePreflightReport, showPill]);
 
-  const handlePreflightPrep = useCallback(async () => {
-    const targetClassId = String(data?.classId || "").trim().toUpperCase();
+  const handlePreflightCheckAndPrep = useCallback(async () => {
+    const targetClassId = String(dataRef.current?.classId || data?.classId || "")
+      .trim()
+      .toUpperCase();
     if (!targetClassId) return;
     if (activeClassIdRef.current && activeClassIdRef.current !== targetClassId) {
       return;
     }
     activeClassIdRef.current = targetClassId;
     const reqSeq = ++preflightSeqRef.current;
+    const gmReqSeq = ++prepGmSeqRef.current;
     const isStillCurrent = () =>
-      reqSeq === preflightSeqRef.current && activeClassIdRef.current === targetClassId;
+      reqSeq === preflightSeqRef.current &&
+      gmReqSeq === prepGmSeqRef.current &&
+      activeClassIdRef.current === targetClassId;
+    const hasGmProject = Boolean(
+      dataRef.current?.hasAnyGameMakerProject ?? data?.hasAnyGameMakerProject
+    );
 
-    setPreflightBusy("prep");
+    setPreflightBusy("check");
+    setPreppingGm(false);
     setErrorBanner(null);
+
+    let initialReport: DemoPreflightReport | null = null;
+    const partialErrors: string[] = [];
+
     try {
-      const res = await fetch("/api/demo-day/preflight", {
+      // Step 1: CHECK_CLASS — open readiness report immediately (Option 2B: never auto-install Python deps)
+      const checkRes = await fetch("/api/demo-day/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CHECK_CLASS",
+          classId: targetClassId,
+        }),
+      });
+      const checkJson = await checkRes.json().catch(() => null);
+      if (!isStillCurrent()) return;
+      if (checkRes.status === 409 || checkJson?.aborted) {
+        setErrorBanner(
+          checkJson?.error ||
+            checkJson?.message ||
+            "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+        );
+        showPill("⚠️ Đã dừng Bot", "warning");
+        return;
+      }
+      if (!checkRes.ok || !checkJson?.success) {
+        setErrorBanner(checkJson?.error || "Không thể kiểm tra lớp.");
+        showPill("✕ Lỗi kiểm tra", "error");
+        return;
+      }
+
+      initialReport = parsePreflightReport(checkJson);
+      setPreflightReport(initialReport);
+      setPreflightOpen(true);
+
+      // Step 2: PREP_CLASS_ALL — pre-build WASM cache, unpack ZIPs, convert PPTX slides
+      setPreflightBusy("prep");
+      const prepRes = await fetch("/api/demo-day/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1520,41 +1524,141 @@ export default function DemoDayPage() {
           classId: targetClassId,
         }),
       });
-      const json = await res.json().catch(() => null);
+      const prepJson = await prepRes.json().catch(() => null);
       if (!isStillCurrent()) return;
-      if (!res.ok) {
-        setErrorBanner(json?.error || "Không thể chuẩn bị dữ liệu cả lớp.");
+      if (prepRes.status === 409 || prepJson?.aborted) {
+        setErrorBanner(
+          prepJson?.error ||
+            prepJson?.message ||
+            "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+        );
+        showPill("⚠️ Đã dừng chuẩn bị", "warning");
+        return;
+      }
+      if (!prepRes.ok || !prepJson) {
+        setErrorBanner(prepJson?.error || "Không thể chuẩn bị dữ liệu cả lớp.");
         showPill("✕ Lỗi chuẩn bị", "error");
         return;
       }
-      const formattedErrors = formatBatchErrorItems(json?.errors);
-      const hasErrors = formattedErrors.length > 0;
-      const isPartialOrStopped = !json?.success || hasErrors;
-      await loadState(targetClassId, false, false);
-      if (!isStillCurrent()) return;
-      if (hasErrors) {
-        setErrorBanner(formattedErrors.join(" | "));
-      } else if (!json?.success) {
-        setErrorBanner(
-          json?.error || json?.message || "Chuẩn bị dữ liệu lớp chưa hoàn tất."
+      const prepErrItems = formatBatchErrorItems(prepJson.errors);
+      if (prepErrItems.length > 0) {
+        partialErrors.push(...prepErrItems);
+      } else if (!prepJson.success) {
+        partialErrors.push(
+          String(
+            prepJson.error || prepJson.message || "Chuẩn bị dữ liệu lớp chưa hoàn tất."
+          )
         );
       }
+
+      // Step 3: PREP_GAMEMAKER_CLASS (only when the class has any GameMaker project)
+      if (hasGmProject) {
+        setPreppingGm(true);
+        const gmRes = await fetch("/api/demo-day/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "PREP_GAMEMAKER_CLASS",
+            classId: targetClassId,
+          }),
+        });
+        const gmJson = await gmRes.json().catch(() => null);
+        if (!isStillCurrent()) return;
+        setPreppingGm(false);
+
+        if (gmRes.status === 409 || gmJson?.aborted) {
+          setErrorBanner(
+            gmJson?.error ||
+              gmJson?.message ||
+              "Đã dừng giải nén GameMaker theo lệnh Dừng khẩn cấp (Stop Bot)."
+          );
+          showPill("⚠️ Đã dừng chuẩn bị", "warning");
+          return;
+        }
+        if (!gmRes.ok || !gmJson) {
+          setErrorBanner(gmJson?.error || "Không giải nén được dự án GameMaker.");
+          showPill("✕ Lỗi giải nén GM", "error");
+          return;
+        }
+        const gmErrItems = formatBatchErrorItems(gmJson.errors);
+        if (gmErrItems.length > 0) {
+          partialErrors.push(...gmErrItems);
+        } else if (!gmJson.success) {
+          partialErrors.push(
+            String(
+              gmJson.error || gmJson.message || "Giải nén GameMaker chưa hoàn tất."
+            )
+          );
+        }
+      }
+
+      // Step 4: Refresh class state & re-run CHECK_CLASS so newly unpacked ZIP/WASM/PDF show immediately
+      setPreflightBusy("check");
+      await loadState(targetClassId, false, false);
+      if (!isStillCurrent()) return;
+
+      let finalReport: DemoPreflightReport = initialReport;
+      const recheckRes = await fetch("/api/demo-day/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CHECK_CLASS",
+          classId: targetClassId,
+        }),
+      });
+      const recheckJson = await recheckRes.json().catch(() => null);
+      if (!isStillCurrent()) return;
+
+      if (recheckRes.status === 409 || recheckJson?.aborted) {
+        setErrorBanner(
+          recheckJson?.error ||
+            recheckJson?.message ||
+            "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+        );
+        showPill("⚠️ Đã dừng Bot", "warning");
+        return;
+      }
+      if (recheckRes.ok && recheckJson?.success) {
+        finalReport = parsePreflightReport(recheckJson);
+        setPreflightReport(finalReport);
+        setPreflightOpen(true);
+      } else if (recheckJson?.error) {
+        partialErrors.push(String(recheckJson.error));
+      }
+
+      if (partialErrors.length > 0) {
+        setErrorBanner(partialErrors.join(" | "));
+      }
+
+      const hasIssues =
+        partialErrors.length > 0 ||
+        finalReport.missingAllowlistedPackages.length > 0 ||
+        finalReport.students.some((s) => !s.ready || s.syntaxErrorsCount > 0);
       showPill(
-        json?.message ||
-          (isPartialOrStopped ? "⚠️ Chuẩn bị có lỗi" : "✓ Đã chuẩn bị cả lớp"),
-        isPartialOrStopped ? "warning" : "success"
+        partialErrors.length > 0
+          ? `⚠️ Đã chuẩn bị (có ${partialErrors.length} lưu ý)`
+          : finalReport.message,
+        hasIssues ? "warning" : "success"
       );
     } catch (err: unknown) {
       if (!isStillCurrent()) return;
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi chuẩn bị lớp."
       );
+      showPill("✕ Lỗi chuẩn bị", "error");
     } finally {
       if (isStillCurrent()) {
         setPreflightBusy(null);
+        setPreppingGm(false);
       }
     }
-  }, [data?.classId, loadState, showPill]);
+  }, [
+    data?.classId,
+    data?.hasAnyGameMakerProject,
+    loadState,
+    parsePreflightReport,
+    showPill,
+  ]);
 
   const handleInstallPythonDeps = useCallback(
     async (packages: string[]) => {
@@ -1603,10 +1707,10 @@ export default function DemoDayPage() {
       }
       // Re-run class check so missing package list refreshes cleanly
       if (isStillCurrent()) {
-        await handlePreflightCheck();
+        await runPreflightCheckOnly();
       }
     },
-    [data?.classId, handlePreflightCheck, showPill]
+    [data?.classId, runPreflightCheckOnly, showPill]
   );
 
   // Stage keyboard shortcuts (disabled inside inputs or while any modal is open)
@@ -1788,7 +1892,6 @@ export default function DemoDayPage() {
           classId={data?.classId || ""}
           students={data?.students || []}
           demoSheetUrl={data?.demoSheetUrl || ""}
-          hasAnyGameMakerProject={Boolean(data?.hasAnyGameMakerProject)}
           busy={isLoading || isSaving || Boolean(launchingAction)}
           preppingGm={preppingGm}
           preflightReport={preflightReport}
@@ -1798,8 +1901,7 @@ export default function DemoDayPage() {
           portalBusy={portalBusy}
           refreshingStudentId={refreshingStudentId}
           onPreflightOpenChange={setPreflightOpen}
-          onPreflightCheck={() => void handlePreflightCheck()}
-          onPreflightPrep={() => void handlePreflightPrep()}
+          onPreflightCheckAndPrep={() => void handlePreflightCheckAndPrep()}
           onInstallPythonDeps={(pkgs) => void handleInstallPythonDeps(pkgs)}
           onTogglePortal={() => void handleTogglePortal()}
           onQuickRefreshStudent={(sid) => void handleQuickRefreshStudent(sid)}
@@ -1809,7 +1911,6 @@ export default function DemoDayPage() {
           onChangeEntry={(sid, val) => void handleChangeEntry(sid, val)}
           onTestRun={(stu) => void handleRunProduct(stu, true)}
           onTestLocalRun={(stu) => void handleRunLocalProduct(stu, true)}
-          onPrepGameMakerAll={() => void handlePrepGameMakerAll()}
           onRefresh={() => void loadState(data?.classId)}
         />
       )}

@@ -5,7 +5,6 @@ import Link from "next/link";
 import {
   Sparkles,
   Download,
-  CheckCircle2,
   Send,
   ChevronDown,
   ChevronRight,
@@ -240,6 +239,7 @@ export interface LoadPanelDataResult {
 export interface SaveToLmsGuardInput {
   submissions: SaveToLmsGuardSubmission[];
   singleSubmissionId?: string;
+  submissionIds?: string[];
   isCheckpointTarget: boolean;
   overrideEdits: Record<string, string>;
   noteEdits: Record<string, string>;
@@ -369,6 +369,7 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
   const {
     submissions,
     singleSubmissionId,
+    submissionIds,
     isCheckpointTarget,
     overrideEdits,
     noteEdits,
@@ -377,8 +378,11 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
     pendingDraftSubIds,
   } = input;
 
+  const explicitIdSet = Array.isArray(submissionIds) ? new Set(submissionIds) : null;
   const targetRows = singleSubmissionId
     ? submissions.filter((s) => s.submissionId === singleSubmissionId)
+    : explicitIdSet
+    ? submissions.filter((s) => explicitIdSet.has(s.submissionId))
     : submissions;
 
   if (singleSubmissionId && targetRows.length === 0) {
@@ -482,7 +486,7 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
   // Pass 4 (batch push only): Block pushing all rows while an orphaned unsaved draft still awaits
   // explicit recovery or discard (so teacher never silently forgets an unsaved manual draft).
   if (!singleSubmissionId) {
-    const inTableIdSet = new Set(targetRows.map((s) => s.submissionId));
+    const inTableIdSet = new Set(submissions.map((s) => s.submissionId));
     for (const [orphanSubId, isDirty] of Object.entries(dirtySubIds)) {
       if (!isDirty || inTableIdSet.has(orphanSubId)) continue;
       const orphanMeta = input.orphanedDrafts?.[orphanSubId];
@@ -498,6 +502,178 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
   }
 
   return { ok: true };
+}
+
+export interface BatchApproveAndSavePlan {
+  toApproveRows: SubmissionItemDto[];
+  alreadyPushableRows: SubmissionItemDto[];
+  blockedManualParseErrorRows: SubmissionItemDto[];
+  actionableRows: SubmissionItemDto[];
+  actionableCount: number;
+  gradeCount: number;
+  redoCount: number;
+  excludedParseErrorCount: number;
+  excludedPendingVerificationCount: number;
+  excludedRedoLockedCount: number;
+  excludedVerifiedCount: number;
+  excludedNotReadyCount: number;
+}
+
+export function computeBatchApproveAndSavePlan(params: {
+  submissions: SubmissionItemDto[];
+  isCheckpointTarget: boolean;
+  overrideEdits: Record<string, string>;
+  noteEdits: Record<string, string>;
+  decisionEdits: Record<string, "GRADE" | "REDO">;
+  dirtySubIds: Record<string, boolean>;
+  pendingDraftSubIds?: Record<string, unknown>;
+}): BatchApproveAndSavePlan {
+  const {
+    submissions,
+    isCheckpointTarget,
+    overrideEdits,
+    noteEdits,
+    decisionEdits,
+    dirtySubIds,
+    pendingDraftSubIds,
+  } = params;
+
+  const toApproveRows: SubmissionItemDto[] = [];
+  const alreadyPushableRows: SubmissionItemDto[] = [];
+  const blockedManualParseErrorRows: SubmissionItemDto[] = [];
+  let gradeCount = 0;
+  let redoCount = 0;
+  let excludedParseErrorCount = 0;
+  let excludedPendingVerificationCount = 0;
+  let excludedRedoLockedCount = 0;
+  let excludedVerifiedCount = 0;
+  let excludedNotReadyCount = 0;
+
+  for (const s of submissions) {
+    if (s.status === "PENDING_VERIFICATION") {
+      excludedPendingVerificationCount += 1;
+      continue;
+    }
+    if (s.status === "VERIFIED") {
+      excludedVerifiedCount += 1;
+      continue;
+    }
+    if (s.status === "SAVING") {
+      excludedNotReadyCount += 1;
+      continue;
+    }
+
+    const effectiveDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : decisionEdits[s.submissionId] ?? (s.decision === "REDO" ? "REDO" : "GRADE");
+
+    if (s.lmsCellStatus === "REDO_REQUESTED" && effectiveDecision === "GRADE") {
+      excludedRedoLockedCount += 1;
+      continue;
+    }
+
+    const hasUnsaved = hasUnsavedLocalEditsForRow({
+      row: s,
+      isCheckpointTarget,
+      overrideEdits,
+      noteEdits,
+      decisionEdits,
+      dirtySubIds,
+      pendingDraftSubIds,
+    });
+
+    if (s.parseStatus === "PARSE_ERROR") {
+      const isManuallyApprovedPushable =
+        s.status === "APPROVED" || (s.status === "FAILED" && Boolean(s.contentHash));
+      if (!isManuallyApprovedPushable) {
+        excludedParseErrorCount += 1;
+        continue;
+      }
+      if (hasUnsaved) {
+        blockedManualParseErrorRows.push(s);
+      } else {
+        alreadyPushableRows.push(s);
+      }
+      gradeCount += 1;
+      continue;
+    }
+
+    if (s.parseStatus !== "PARSED") {
+      excludedNotReadyCount += 1;
+      continue;
+    }
+
+    const isCleanAlreadyPushable =
+      (s.status === "APPROVED" || (s.status === "FAILED" && Boolean(s.contentHash))) && !hasUnsaved;
+    if (isCleanAlreadyPushable) {
+      alreadyPushableRows.push(s);
+      if (effectiveDecision === "REDO") {
+        redoCount += 1;
+      } else {
+        gradeCount += 1;
+      }
+      continue;
+    }
+
+    if (!s.fileHash) {
+      excludedNotReadyCount += 1;
+      continue;
+    }
+
+    if (s.status === "PENDING" || (s.status === "FAILED" && !s.contentHash)) {
+      const hasAiCriteria =
+        s.criteriaGrades.length > 0 && !isManualTeacherCriteria(s.criteriaGrades);
+      const savedOverrideStr =
+        typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+          ? String(
+              isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
+            )
+          : "";
+      const curOverrideStr = (
+        Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId)
+          ? String(overrideEdits[s.submissionId] ?? "")
+          : savedOverrideStr
+      ).trim();
+      const curNotePlain = (
+        Object.prototype.hasOwnProperty.call(noteEdits, s.submissionId)
+          ? String(noteEdits[s.submissionId] ?? "")
+          : htmlToEditableText(s.feedbackHtml)
+      ).trim();
+      const hasManualInput = curOverrideStr !== "" && curNotePlain.length > 0;
+      if (!hasAiCriteria && !hasManualInput) {
+        excludedNotReadyCount += 1;
+        continue;
+      }
+    }
+
+    toApproveRows.push(s);
+    if (effectiveDecision === "REDO") {
+      redoCount += 1;
+    } else {
+      gradeCount += 1;
+    }
+  }
+
+  const actionableRows = [
+    ...toApproveRows,
+    ...alreadyPushableRows,
+    ...blockedManualParseErrorRows,
+  ];
+  return {
+    toApproveRows,
+    alreadyPushableRows,
+    blockedManualParseErrorRows,
+    actionableRows,
+    actionableCount: actionableRows.length,
+    gradeCount,
+    redoCount,
+    excludedParseErrorCount,
+    excludedPendingVerificationCount,
+    excludedRedoLockedCount,
+    excludedVerifiedCount,
+    excludedNotReadyCount,
+  };
 }
 
 export default function CheckpointGraderPanel({
@@ -557,6 +733,7 @@ export default function CheckpointGraderPanel({
   const [isDownloadingAndGrading, setIsDownloadingAndGrading] = useState(false);
   const [isApprovingAll, setIsApprovingAll] = useState(false);
   const [isSavingLms, setIsSavingLms] = useState(false);
+  const [isApprovingAndSavingLms, setIsApprovingAndSavingLms] = useState(false);
   const [isReverifyingLms, setIsReverifyingLms] = useState(false);
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [singleGradingSubId, setSingleGradingSubId] = useState<string | null>(null);
@@ -609,6 +786,8 @@ export default function CheckpointGraderPanel({
   const latestKnownDraftVersionRef = useRef<Record<string, number>>({});
   const pendingDraftPromisesRef = useRef<Record<string, Promise<SubmissionItemDto | null>>>({});
   const suppressBlurSaveRef = useRef<Record<string, boolean>>({});
+  const inFlightApproveSaveRef = useRef<string | null>(null);
+  const approveSaveOpSeqRef = useRef(0);
 
   const syncLoadedDraftMeta = (rows: SubmissionItemDto[], preservedSubIds?: Set<string>) => {
     let maxServerDraftSeq = 0;
@@ -1121,6 +1300,7 @@ export default function CheckpointGraderPanel({
     lastLoadedScopeRef.current = "";
     pendingDraftPromisesRef.current = {};
     suppressBlurSaveRef.current = {};
+    inFlightApproveSaveRef.current = null;
     latestSubDraftSeqRef.current = {};
     latestKnownDraftVersionRef.current = {};
     setIsLoadingData(false);
@@ -1129,6 +1309,7 @@ export default function CheckpointGraderPanel({
     setIsDownloadingAndGrading(false);
     setIsApprovingAll(false);
     setIsSavingLms(false);
+    setIsApprovingAndSavingLms(false);
     setBusySubId(null);
     setSingleGradingSubId(null);
     setOpeningFileSubId(null);
@@ -1343,10 +1524,12 @@ export default function CheckpointGraderPanel({
         await existingPending.catch(() => null);
       }
       const scopeAtStart = currentScopeKey;
+      const latestSub =
+        submissionsRef.current.find((item) => item.submissionId === sub.submissionId) || sub;
       const overrideStr =
         nextOverrideRaw !== undefined
           ? nextOverrideRaw.trim()
-          : (overrideEdits[sub.submissionId] ?? "").trim();
+          : (overrideEditsRef.current[latestSub.submissionId] ?? "").trim();
       let parsedOverride: number | null = null;
       if (overrideStr !== "") {
         const n = Number(overrideStr);
@@ -1359,8 +1542,8 @@ export default function CheckpointGraderPanel({
           setBanner({
             type: "error",
             text: isCheckpointTarget
-              ? `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
-              : `Điểm chốt của '${sub.fullName}' phải nằm trong khoảng 0 đến 100.`,
+              ? `Điểm chốt của '${latestSub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
+              : `Điểm chốt của '${latestSub.fullName}' phải nằm trong khoảng 0 đến 100.`,
           });
           return null;
         }
@@ -1370,28 +1553,36 @@ export default function CheckpointGraderPanel({
       const noteText =
         nextNotePlain !== undefined
           ? nextNotePlain
-          : noteEdits[sub.submissionId] ?? htmlToEditableText(sub.feedbackHtml);
+          : noteEditsRef.current[latestSub.submissionId] ??
+            htmlToEditableText(latestSub.feedbackHtml);
       const nextHtml =
-        noteText.trim() === htmlToEditableText(sub.feedbackHtml).trim() && sub.feedbackHtml
-          ? sub.feedbackHtml
+        noteText.trim() === htmlToEditableText(latestSub.feedbackHtml).trim() &&
+        latestSub.feedbackHtml
+          ? latestSub.feedbackHtml
           : editableTextToSafeHtml(noteText);
       const effectiveDecision: "GRADE" | "REDO" =
-        isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
+        isCheckpointTarget || latestSub.parseStatus === "PARSE_ERROR"
           ? "GRADE"
-          : nextDecisionOverride ?? decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
+          : nextDecisionOverride ??
+            decisionEditsRef.current[latestSub.submissionId] ??
+            latestSub.decision ??
+            "GRADE";
 
-      const shouldIncludeCriteria = nextCriteria !== undefined || sub.criteriaGrades.length > 0;
+      const shouldIncludeCriteria =
+        nextCriteria !== undefined || latestSub.criteriaGrades.length > 0;
       const expectedDraftVersion =
-        latestKnownDraftVersionRef.current[sub.submissionId] ?? sub.draftVersion ?? 1;
+        latestKnownDraftVersionRef.current[latestSub.submissionId] ??
+        latestSub.draftVersion ??
+        1;
       const draftPayload: Record<string, unknown> = {
         classId: normalizedClass,
         sessionId,
         lessonId: columnInfo?.lessonId || activeLessonId || undefined,
         lessonKind,
-        studentId: sub.studentId,
-        submissionId: sub.submissionId,
-        originalFileName: sub.originalFileName,
-        ...buildSubmissionVersionPayload(sub),
+        studentId: latestSub.studentId,
+        submissionId: latestSub.submissionId,
+        originalFileName: latestSub.originalFileName,
+        ...buildSubmissionVersionPayload(latestSub),
         clientSessionId: clientSessionIdRef.current,
         expectedDraftVersion,
         rubric: rubric || undefined,
@@ -1401,7 +1592,7 @@ export default function CheckpointGraderPanel({
         draftSeq: seq,
       };
       if (shouldIncludeCriteria) {
-        draftPayload.criteriaGrades = nextCriteria ?? sub.criteriaGrades;
+        draftPayload.criteriaGrades = nextCriteria ?? latestSub.criteriaGrades;
       }
 
       const res = await fetch("/api/homework-grader/submissions", {
@@ -1444,14 +1635,22 @@ export default function CheckpointGraderPanel({
       } catch {}
 
       const merged: SubmissionItemDto = {
-        ...sub,
+        ...latestSub,
         ...updatedDb,
         criteriaGrades: parsedCriteria,
       };
 
+      submissionsRef.current = submissionsRef.current.map((item) =>
+        item.submissionId === sub.submissionId ? merged : item
+      );
       setSubmissions((prev) =>
         prev.map((item) => (item.submissionId === sub.submissionId ? merged : item))
       );
+      if ((latestSubDraftSeqRef.current[sub.submissionId] ?? 0) === seq) {
+        const nextDirtyRef = { ...dirtySubIdsRef.current };
+        delete nextDirtyRef[sub.submissionId];
+        dirtySubIdsRef.current = nextDirtyRef;
+      }
       setDirtySubIds((prev) => {
         const next = { ...prev };
         delete next[sub.submissionId];
@@ -1661,20 +1860,49 @@ export default function CheckpointGraderPanel({
     }
   };
 
-  const handleApproveSingle = async (sub: SubmissionItemDto) => {
+  const handleApproveSingle = async (
+    subArg: SubmissionItemDto,
+    internalOpts?: {
+      manageBusyExternally?: boolean;
+      expectedScopeKey?: string;
+      opToken?: string;
+    }
+  ): Promise<{ ok: true; updated: SubmissionItemDto } | { ok: false }> => {
+    const sub =
+      submissionsRef.current.find((item) => item.submissionId === subArg.submissionId) || subArg;
     if (sub.status === "PENDING_VERIFICATION") {
       setBanner({
         type: "info",
         text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
       });
-      return;
+      return { ok: false };
     }
-    const scopeAtStart = currentScopeKey;
+    const scopeAtStart = internalOpts?.expectedScopeKey || currentScopeKey;
+    const isOpStillValid = () =>
+      activeScopeRef.current === scopeAtStart &&
+      (!internalOpts?.opToken || inFlightApproveSaveRef.current === internalOpts.opToken);
+    if (!isOpStillValid()) {
+      return { ok: false };
+    }
     const isManualNoAiCriteria =
       sub.criteriaGrades.length === 0 || isManualTeacherCriteria(sub.criteriaGrades);
-    const currentOverrideStr = (overrideEdits[sub.submissionId] ?? "").trim();
+    const savedOverrideStr =
+      typeof sub.teacherOverrideScore === "number" && Number.isFinite(sub.teacherOverrideScore)
+        ? String(
+            isCheckpointTarget
+              ? Math.round(sub.teacherOverrideScore)
+              : sub.teacherOverrideScore
+          )
+        : "";
+    const currentOverrideStr = (
+      Object.prototype.hasOwnProperty.call(overrideEditsRef.current, sub.submissionId)
+        ? String(overrideEditsRef.current[sub.submissionId] ?? "")
+        : savedOverrideStr
+    ).trim();
     const currentNotePlain = (
-      noteEdits[sub.submissionId] ?? htmlToEditableText(sub.feedbackHtml)
+      Object.prototype.hasOwnProperty.call(noteEditsRef.current, sub.submissionId)
+        ? String(noteEditsRef.current[sub.submissionId] ?? "")
+        : htmlToEditableText(sub.feedbackHtml)
     ).trim();
 
     if (isManualNoAiCriteria && currentOverrideStr === "") {
@@ -1684,7 +1912,7 @@ export default function CheckpointGraderPanel({
           isCheckpointTarget ? " số nguyên (0–100)" : " (0–100)"
         } trước khi duyệt hoặc bấm "⚡ Chấm riêng".`,
       });
-      return;
+      return { ok: false };
     }
 
     if (currentOverrideStr !== "") {
@@ -1701,7 +1929,7 @@ export default function CheckpointGraderPanel({
             ? `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
             : `Điểm chốt của '${sub.fullName}' phải nằm trong khoảng 0 đến 100.`,
         });
-        return;
+        return { ok: false };
       }
     }
 
@@ -1710,29 +1938,23 @@ export default function CheckpointGraderPanel({
         type: "error",
         text: `Vui lòng nhập nhận xét cho '${sub.fullName}' trước khi duyệt.`,
       });
-      return;
+      return { ok: false };
     }
 
-    setBusySubId(sub.submissionId);
+    if (!internalOpts?.manageBusyExternally) {
+      setBusySubId(sub.submissionId);
+    }
     try {
       let latest = sub;
-      const savedOverrideStr =
-        typeof sub.teacherOverrideScore === "number" && Number.isFinite(sub.teacherOverrideScore)
-          ? String(
-              isCheckpointTarget
-                ? Math.round(sub.teacherOverrideScore)
-                : sub.teacherOverrideScore
-            )
-          : "";
       const savedNotePlain = htmlToEditableText(sub.feedbackHtml).trim();
       const currentDecision: "GRADE" | "REDO" =
         isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
           ? "GRADE"
-          : decisionEdits[sub.submissionId] ?? sub.decision ?? "GRADE";
+          : decisionEditsRef.current[sub.submissionId] ?? sub.decision ?? "GRADE";
       const savedDecision: "GRADE" | "REDO" = sub.decision === "REDO" ? "REDO" : "GRADE";
 
       const needsDraftFlush =
-        Boolean(dirtySubIds[sub.submissionId]) ||
+        Boolean(dirtySubIdsRef.current[sub.submissionId]) ||
         Boolean(pendingDraftPromisesRef.current[sub.submissionId]) ||
         currentOverrideStr !== savedOverrideStr ||
         currentNotePlain !== savedNotePlain ||
@@ -1744,9 +1966,11 @@ export default function CheckpointGraderPanel({
 
       if (needsDraftFlush) {
         const flushed = await saveDraftForSubmission(sub);
-        if (!flushed) return;
+        if (!flushed || !isOpStillValid()) return { ok: false };
         latest = flushed;
       }
+      if (!isOpStillValid()) return { ok: false };
+
       const res = await fetch("/api/homework-grader/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1768,13 +1992,19 @@ export default function CheckpointGraderPanel({
         }),
       });
       const json = await res.json().catch(() => null);
-      if (activeScopeRef.current !== scopeAtStart) return;
-      if (!res.ok || !json?.success) {
+      if (!isOpStillValid()) return { ok: false };
+      if (
+        !res.ok ||
+        !json ||
+        typeof json !== "object" ||
+        Array.isArray(json) ||
+        json.success !== true
+      ) {
         setBanner({
           type: "error",
           text: json?.error || `Duyệt bài của '${latest.fullName}' thất bại.`,
         });
-        return;
+        return { ok: false };
       }
       const updatedData = json.data || {};
       if (
@@ -1790,28 +2020,62 @@ export default function CheckpointGraderPanel({
         updatedData.criteriaGradesJson,
         latest.criteriaGrades
       );
+      const mergedRow: SubmissionItemDto = {
+        ...latest,
+        ...updatedData,
+        status: updatedData.status || "APPROVED",
+        criteriaGrades: parsedCriteria,
+      };
+      const normalizedNote = htmlToEditableText(mergedRow.feedbackHtml);
+      const normalizedOverride =
+        typeof mergedRow.teacherOverrideScore === "number" &&
+        Number.isFinite(mergedRow.teacherOverrideScore)
+          ? String(
+              isCheckpointTarget
+                ? Math.round(mergedRow.teacherOverrideScore)
+                : mergedRow.teacherOverrideScore
+            )
+          : "";
+      const normalizedDecision: "GRADE" | "REDO" =
+        isCheckpointTarget || mergedRow.parseStatus === "PARSE_ERROR"
+          ? "GRADE"
+          : mergedRow.decision === "REDO"
+          ? "REDO"
+          : "GRADE";
+
+      submissionsRef.current = submissionsRef.current.map((item) =>
+        item.submissionId === latest.submissionId ? mergedRow : item
+      );
+      noteEditsRef.current = {
+        ...noteEditsRef.current,
+        [latest.submissionId]: normalizedNote,
+      };
+      overrideEditsRef.current = {
+        ...overrideEditsRef.current,
+        [latest.submissionId]: normalizedOverride,
+      };
+      decisionEditsRef.current = {
+        ...decisionEditsRef.current,
+        [latest.submissionId]: normalizedDecision,
+      };
+      const nextDirtyRef = { ...dirtySubIdsRef.current };
+      delete nextDirtyRef[latest.submissionId];
+      dirtySubIdsRef.current = nextDirtyRef;
+
       setSubmissions((prev) =>
-        prev.map((item) =>
-          item.submissionId === latest.submissionId
-            ? { ...item, ...updatedData, criteriaGrades: parsedCriteria }
-            : item
-        )
+        prev.map((item) => (item.submissionId === latest.submissionId ? mergedRow : item))
       );
       setNoteEdits((prev) => ({
         ...prev,
-        [latest.submissionId]: htmlToEditableText(updatedData.feedbackHtml ?? latest.feedbackHtml),
+        [latest.submissionId]: normalizedNote,
       }));
       setOverrideEdits((prev) => ({
         ...prev,
-        [latest.submissionId]:
-          typeof updatedData.teacherOverrideScore === "number" &&
-          Number.isFinite(updatedData.teacherOverrideScore)
-            ? String(
-                isCheckpointTarget
-                  ? Math.round(updatedData.teacherOverrideScore)
-                  : updatedData.teacherOverrideScore
-              )
-            : "",
+        [latest.submissionId]: normalizedOverride,
+      }));
+      setDecisionEdits((prev) => ({
+        ...prev,
+        [latest.submissionId]: normalizedDecision,
       }));
       setDirtySubIds((prev) => {
         const next = { ...prev };
@@ -1824,8 +2088,17 @@ export default function CheckpointGraderPanel({
           ? `Đã duyệt điểm Checkpoint cho học viên ${latest.fullName}.`
           : `Đã duyệt điểm BTVN cho học viên ${latest.fullName}.`,
       });
+      return { ok: true, updated: mergedRow };
+    } catch (err: any) {
+      if (isOpStillValid()) {
+        setBanner({
+          type: "error",
+          text: err?.message || `Lỗi kết nối khi duyệt bài của '${sub.fullName}'.`,
+        });
+      }
+      return { ok: false };
     } finally {
-      if (activeScopeRef.current === scopeAtStart) {
+      if (!internalOpts?.manageBusyExternally && activeScopeRef.current === scopeAtStart) {
         setBusySubId(null);
       }
     }
@@ -2394,15 +2667,46 @@ export default function CheckpointGraderPanel({
     );
   };
 
-  const handleSaveToLms = async (singleSubmissionId?: string) => {
+  const handleSaveToLms = async (
+    target?: string | string[],
+    internalOpts?: {
+      manageBusyExternally?: boolean;
+      latestSubmissions?: SubmissionItemDto[];
+      expectedScopeKey?: string;
+      opToken?: string;
+    }
+  ): Promise<boolean> => {
+    const singleSubmissionId = typeof target === "string" ? target : undefined;
+    const explicitSubmissionIds = Array.isArray(target)
+      ? Array.from(new Set(target.map((id) => String(id || "").trim()).filter(Boolean)))
+      : undefined;
+
+    if (explicitSubmissionIds && explicitSubmissionIds.length === 0) {
+      setBanner({
+        type: "info",
+        text: "Không có bài nộp hợp lệ nào sẵn sàng đẩy lên MindX LMS.",
+      });
+      return false;
+    }
+
+    const scopeAtStart = internalOpts?.expectedScopeKey || currentScopeKey;
+    const isOpStillValid = () =>
+      activeScopeRef.current === scopeAtStart &&
+      (!internalOpts?.opToken || inFlightApproveSaveRef.current === internalOpts.opToken);
+    if (!isOpStillValid()) {
+      return false;
+    }
+
+    const useFreshRefs = Boolean(internalOpts?.latestSubmissions);
     const saveGuard = validateBeforeSaveToLms({
-      submissions,
+      submissions: internalOpts?.latestSubmissions ?? submissions,
       singleSubmissionId,
+      submissionIds: explicitSubmissionIds,
       isCheckpointTarget,
-      overrideEdits,
-      noteEdits,
-      decisionEdits,
-      dirtySubIds,
+      overrideEdits: useFreshRefs ? overrideEditsRef.current : overrideEdits,
+      noteEdits: useFreshRefs ? noteEditsRef.current : noteEdits,
+      decisionEdits: useFreshRefs ? decisionEditsRef.current : decisionEdits,
+      dirtySubIds: useFreshRefs ? dirtySubIdsRef.current : dirtySubIds,
       pendingDraftSubIds: pendingDraftPromisesRef.current,
       orphanedDrafts: orphanedUnsavedDraftsRef.current,
     });
@@ -2411,33 +2715,41 @@ export default function CheckpointGraderPanel({
         type: "error",
         text: saveGuard.message,
       });
-      return;
+      return false;
     }
-    const scopeAtStart = currentScopeKey;
-    if (singleSubmissionId) {
-      setBusySubId(singleSubmissionId);
-    } else {
-      setIsSavingLms(true);
+
+    if (!internalOpts?.manageBusyExternally) {
+      if (singleSubmissionId) {
+        setBusySubId(singleSubmissionId);
+      } else {
+        setIsSavingLms(true);
+      }
     }
     setBanner({
       type: "info",
       text: "Đang đẩy điểm & nhận xét lên MindX LMS qua API trực tiếp và đối chiếu Read-after-Write...",
     });
     try {
+      const requestPayload: Record<string, unknown> = {
+        classId: normalizedClass,
+        classCode: normalizedClass,
+        sessionId,
+        lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+        lessonKind,
+      };
+      if (explicitSubmissionIds) {
+        requestPayload.submissionIds = explicitSubmissionIds;
+      } else {
+        requestPayload.submissionId = singleSubmissionId;
+      }
+
       const res = await fetch("/api/homework-grader/save-lms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          classId: normalizedClass,
-          classCode: normalizedClass,
-          sessionId,
-          lessonId: columnInfo?.lessonId || activeLessonId || undefined,
-          lessonKind,
-          submissionId: singleSubmissionId,
-        }),
+        body: JSON.stringify(requestPayload),
       });
       const json = await res.json().catch(() => null);
-      if (activeScopeRef.current !== scopeAtStart) return;
+      if (!isOpStillValid()) return false;
       await loadPanelData(
         normalizedClass,
         lessonKind,
@@ -2446,9 +2758,14 @@ export default function CheckpointGraderPanel({
         homeworkLessonId,
         {
           preserveUnsavedEdits: true,
-          resetSubIds: singleSubmissionId ? [singleSubmissionId] : undefined,
+          resetSubIds: explicitSubmissionIds
+            ? explicitSubmissionIds
+            : singleSubmissionId
+            ? [singleSubmissionId]
+            : undefined,
         }
       );
+      if (!isOpStillValid()) return false;
       onGradesSaved?.();
       if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
         window.dispatchEvent(
@@ -2456,11 +2773,17 @@ export default function CheckpointGraderPanel({
         );
       }
 
+      const saveOk =
+        res.ok &&
+        json !== null &&
+        typeof json === "object" &&
+        !Array.isArray(json) &&
+        json.success === true;
       const data = json?.data;
       const pendingVerifyNum = Number(data?.pendingVerificationCount || 0);
       const skippedRedoCount = Number(data?.skippedRedoLockedCount || 0);
       const verifiedNum = Number(data?.verifiedCount || 0);
-      if (!res.ok || !json?.success) {
+      if (!saveOk) {
         const firstErr =
           data?.results?.find((r: any) => !r.success && !r.pendingVerification)?.error ||
           data?.results?.find((r: any) => !r.success)?.error ||
@@ -2474,7 +2797,7 @@ export default function CheckpointGraderPanel({
             pendingVerifyNum > 0 ? ` (${pendingVerifyNum} bài đang chờ đối chiếu LMS)` : ""
           }. Chi tiết: ${firstErr}`,
         });
-        return;
+        return false;
       }
       if (pendingVerifyNum > 0) {
         setBanner({
@@ -2483,14 +2806,14 @@ export default function CheckpointGraderPanel({
             verifiedNum > 0 ? ` (${verifiedNum} bài đã xác thực VERIFIED)` : ""
           }, còn ${pendingVerifyNum} bài đang chờ đối chiếu nhận xét (⏳ Chờ đối chiếu LMS — đã khóa không gửi trùng). Bấm "🔍 Đối chiếu LMS" để kiểm tra lại chỉ-đọc!`,
         });
-        return;
+        return true;
       }
       if (verifiedNum === 0 && skippedRedoCount > 0) {
         setBanner({
           type: "info",
           text: `Đã bỏ qua ${skippedRedoCount} bài đang bị MindX LMS khóa Chấm điểm (trạng thái Yêu cầu làm lại — chờ học viên nộp lại).`,
         });
-        return;
+        return true;
       }
       const skippedSuffix =
         skippedRedoCount > 0
@@ -2502,14 +2825,519 @@ export default function CheckpointGraderPanel({
           ? `Đã đẩy và xác thực Read-after-Write thành công ${verifiedNum} bài Checkpoint lên MindX LMS! Điểm Lý thuyết & Thực hành đã tự động cập nhật sang Nhận xét Buổi ${sessionNumber}.${skippedSuffix}`
           : `Đã đẩy và xác thực Read-after-Write thành công ${verifiedNum} bài BTVN (Buổi ${sessionNumber}) lên MindX LMS!${skippedSuffix}`,
       });
+      return true;
     } catch (err: any) {
-      if (activeScopeRef.current === scopeAtStart) {
+      if (isOpStillValid()) {
         setBanner({ type: "error", text: err?.message || "Lỗi kết nối khi đẩy điểm lên LMS." });
       }
+      return false;
     } finally {
-      if (activeScopeRef.current === scopeAtStart) {
+      if (!internalOpts?.manageBusyExternally && activeScopeRef.current === scopeAtStart) {
         setBusySubId(null);
         setIsSavingLms(false);
+      }
+    }
+  };
+
+  const handleApproveAndSaveAllLms = async (): Promise<void> => {
+    const scopeAtStart = currentScopeKey;
+    if (inFlightApproveSaveRef.current?.startsWith(`${scopeAtStart}::`) || anyBusy) {
+      return;
+    }
+    const myOpToken = `${scopeAtStart}::${++approveSaveOpSeqRef.current}`;
+    inFlightApproveSaveRef.current = myOpToken;
+    setIsApprovingAndSavingLms(true);
+    const isOpStillValid = () =>
+      activeScopeRef.current === scopeAtStart && inFlightApproveSaveRef.current === myOpToken;
+
+    try {
+      const submissionsSnapshot = submissionsRef.current;
+      const overrideSnapshot = overrideEditsRef.current;
+      const noteSnapshot = noteEditsRef.current;
+      const decisionSnapshot = decisionEditsRef.current;
+      const dirtySnapshot = dirtySubIdsRef.current;
+      const orphansForScope = Object.values(orphanedUnsavedDraftsRef.current).filter(
+        (d) => d.scopeKey === scopeAtStart
+      );
+
+      const plan = computeBatchApproveAndSavePlan({
+        submissions: submissionsSnapshot,
+        isCheckpointTarget,
+        overrideEdits: overrideSnapshot,
+        noteEdits: noteSnapshot,
+        decisionEdits: decisionSnapshot,
+        dirtySubIds: dirtySnapshot,
+        pendingDraftSubIds: pendingDraftPromisesRef.current,
+      });
+
+      if (plan.actionableCount === 0) {
+        const reasonParts: string[] = [];
+        if (plan.excludedPendingVerificationCount > 0) {
+          reasonParts.push(`${plan.excludedPendingVerificationCount} bài chờ đối chiếu LMS`);
+        }
+        if (plan.excludedParseErrorCount > 0) {
+          reasonParts.push(`${plan.excludedParseErrorCount} bài lỗi file cần chấm tay`);
+        }
+        if (plan.excludedRedoLockedCount > 0) {
+          reasonParts.push(`${plan.excludedRedoLockedCount} bài đang khóa REDO trên LMS`);
+        }
+        if (plan.excludedVerifiedCount > 0) {
+          reasonParts.push(`${plan.excludedVerifiedCount} bài đã lưu LMS`);
+        }
+        setBanner({
+          type: "info",
+          text: `Không có bài nộp nào sẵn sàng để duyệt và đẩy lên LMS${
+            reasonParts.length > 0 ? ` (${reasonParts.join(", ")})` : ""
+          }.`,
+        });
+        return;
+      }
+
+      // Pre-flight 1: Block if orphaned unsaved drafts exist in this scope (0 writes)
+      if (orphansForScope.length > 0) {
+        const firstOrphan = orphansForScope[0];
+        setBanner({
+          type: "error",
+          text: `Còn bản nháp chưa lưu của '${firstOrphan.fullName}' (${firstOrphan.submissionId}) không còn trong danh sách tải lại. Vui lòng sao chép hoặc bỏ bản nháp đó trước khi duyệt và đẩy lên LMS.`,
+        });
+        return;
+      }
+
+      // Pre-flight 2: Block if a manually-approved PARSE_ERROR row has unsaved local edits (0 writes)
+      if (plan.blockedManualParseErrorRows.length > 0) {
+        const firstBlocked = plan.blockedManualParseErrorRows[0];
+        setBanner({
+          type: "error",
+          text: `Học viên '${firstBlocked.fullName}' (lỗi file PARSE_ERROR) có chỉnh sửa chấm tay chưa duyệt lại. Vui lòng bấm "Duyệt chấm tay" trước khi đẩy lên LMS.`,
+        });
+        return;
+      }
+
+      // Pre-flight 3: Validate scores across all rows with edits BEFORE flushing any draft (0 writes)
+      for (const s of submissionsSnapshot) {
+        if (!Object.prototype.hasOwnProperty.call(overrideSnapshot, s.submissionId)) continue;
+        const curOverride = String(overrideSnapshot[s.submissionId] ?? "").trim();
+        if (curOverride === "") continue;
+        const n = Number(curOverride);
+        const requiresInteger = isCheckpointTarget || s.parseStatus === "PARSE_ERROR";
+        if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
+          setBanner({
+            type: "error",
+            text: requiresInteger
+              ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`
+              : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`,
+          });
+          return;
+        }
+      }
+
+      // Pre-flight 4: Validate feedback notes & required manual scores on toApproveRows BEFORE flushing (0 writes)
+      for (const s of plan.toApproveRows) {
+        const curNotePlain = (
+          Object.prototype.hasOwnProperty.call(noteSnapshot, s.submissionId)
+            ? String(noteSnapshot[s.submissionId] ?? "")
+            : htmlToEditableText(s.feedbackHtml)
+        ).trim();
+        if (!curNotePlain) {
+          setBanner({
+            type: "error",
+            text: `Vui lòng nhập nhận xét cho '${s.fullName}' trước khi duyệt và đẩy lên LMS.`,
+          });
+          return;
+        }
+        const isManualNoAiCriteria =
+          s.criteriaGrades.length === 0 || isManualTeacherCriteria(s.criteriaGrades);
+        const savedOverrideStr =
+          typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+            ? String(
+                isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
+              )
+            : "";
+        const curOverrideStr = (
+          Object.prototype.hasOwnProperty.call(overrideSnapshot, s.submissionId)
+            ? String(overrideSnapshot[s.submissionId] ?? "")
+            : savedOverrideStr
+        ).trim();
+        if (
+          isManualNoAiCriteria &&
+          curOverrideStr === "" &&
+          (s.status === "PENDING" || s.status === "FAILED")
+        ) {
+          setBanner({
+            type: "error",
+            text: `Bài của '${s.fullName}' chưa có điểm AI. Vui lòng nhập điểm${
+              isCheckpointTarget ? " số nguyên (0–100)" : " (0–100)"
+            } trước khi duyệt và đẩy lên LMS.`,
+          });
+          return;
+        }
+      }
+
+      // Step 1: Flush dirty edits ONLY for target rows in toApproveRows; abort immediately on ANY failure (0 /approve, 0 /save-lms)
+      const latestBySubId = new Map<string, SubmissionItemDto>(
+        submissionsSnapshot.map((s) => [s.submissionId, s])
+      );
+      for (const s of plan.toApproveRows) {
+        if (!isOpStillValid()) return;
+        const isManualNoAiCriteria =
+          s.criteriaGrades.length === 0 || isManualTeacherCriteria(s.criteriaGrades);
+        const needsFlush =
+          hasUnsavedLocalEditsForRow({
+            row: s,
+            isCheckpointTarget,
+            overrideEdits: overrideSnapshot,
+            noteEdits: noteSnapshot,
+            decisionEdits: decisionSnapshot,
+            dirtySubIds: dirtySnapshot,
+            pendingDraftSubIds: pendingDraftPromisesRef.current,
+          }) ||
+          (isManualNoAiCriteria &&
+            (s.status === "PENDING" ||
+              s.status === "FAILED" ||
+              s.teacherOverrideScore === null));
+        if (needsFlush) {
+          const flushed = await saveDraftForSubmission(s);
+          if (!isOpStillValid()) return;
+          if (!flushed) {
+            return;
+          }
+          latestBySubId.set(s.submissionId, flushed);
+        }
+      }
+
+      if (!isOpStillValid()) return;
+
+      // Step 2: Approve toApproveRows (if any) and strictly verify EVERY target ID succeeded (Invariant B)
+      const toApproveIds = plan.toApproveRows.map((s) => s.submissionId);
+      if (toApproveIds.length > 0) {
+        setBanner({
+          type: "info",
+          text: `Đang duyệt ${toApproveIds.length} bài và chuẩn bị đẩy lên MindX LMS...`,
+        });
+        const reviewedPayload = toApproveIds.map((id) => {
+          const s = latestBySubId.get(id)!;
+          return {
+            submissionId: s.submissionId,
+            ...buildSubmissionVersionPayload(s),
+            expectedDraftVersion:
+              latestKnownDraftVersionRef.current[s.submissionId] ?? s.draftVersion ?? 1,
+            feedbackHtml: s.feedbackHtml,
+            decision: isCheckpointTarget ? "GRADE" : s.decision || "GRADE",
+            teacherOverrideScore: s.teacherOverrideScore ?? null,
+            criteriaGrades: s.criteriaGrades,
+          };
+        });
+
+        const approveRes = await fetch("/api/homework-grader/approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            classId: normalizedClass,
+            sessionId,
+            lessonId: columnInfo?.lessonId || activeLessonId || undefined,
+            lessonKind,
+            approveAll: true,
+            rubric: rubric || undefined,
+            reviewedSubmissions: reviewedPayload,
+          }),
+        });
+        const approveJson = await approveRes.json().catch(() => null);
+        if (!isOpStillValid()) return;
+
+        const approveOk =
+          approveRes.ok &&
+          approveJson !== null &&
+          typeof approveJson === "object" &&
+          !Array.isArray(approveJson) &&
+          approveJson.success === true;
+        const returnedApprovedIds: string[] = Array.isArray(approveJson?.data?.approvedIds)
+          ? approveJson.data.approvedIds
+              .map((id: unknown) => String(id || "").trim())
+              .filter(Boolean)
+          : [];
+        const returnedApprovedSet = new Set(returnedApprovedIds);
+        const rawSkipped = Array.isArray(approveJson?.data?.skippedIds)
+          ? approveJson.data.skippedIds
+          : [];
+        const skippedReasonById = new Map<string, string>();
+        for (const item of rawSkipped) {
+          const sid =
+            typeof item === "string" ? item.trim() : String(item?.submissionId || "").trim();
+          if (sid) {
+            const reason =
+              typeof item === "object" && item?.reason
+                ? String(item.reason).trim()
+                : "Bị bỏ qua khi duyệt";
+            skippedReasonById.set(sid, reason);
+          }
+        }
+
+        const conflictedTargetIds = toApproveIds.filter(
+          (id) => skippedReasonById.has(id) || !returnedApprovedSet.has(id)
+        );
+
+        if (!approveOk || conflictedTargetIds.length > 0) {
+          const cleanApprovedIds = returnedApprovedIds.filter((id) => !skippedReasonById.has(id));
+          await loadPanelData(
+            normalizedClass,
+            lessonKind,
+            stage,
+            homeworkSessionNumber,
+            homeworkLessonId,
+            {
+              preserveUnsavedEdits: true,
+              resetSubIds: cleanApprovedIds,
+            }
+          );
+          if (!isOpStillValid()) return;
+          const detailParts = conflictedTargetIds.slice(0, 3).map((id) => {
+            const row = latestBySubId.get(id);
+            const label = row?.fullName || id;
+            const reason =
+              skippedReasonById.get(id) || "không có trong danh sách đã duyệt từ máy chủ";
+            return `${label}: ${reason}`;
+          });
+          const moreSuffix =
+            conflictedTargetIds.length > 3
+              ? ` (và ${conflictedTargetIds.length - 3} bài khác)`
+              : "";
+          setBanner({
+            type: "error",
+            text: !approveOk
+              ? approveJson?.error ||
+                "Duyệt hàng loạt thất bại — đã dừng trước bước đẩy điểm lên LMS (0 lệnh ghi LMS)."
+              : `Đã dừng trước bước đẩy LMS (0 lệnh ghi LMS) vì ${conflictedTargetIds.length}/${toApproveIds.length} bài gặp xung đột hoặc chưa đạt điều kiện duyệt: ${detailParts.join("; ")}${moreSuffix}.`,
+          });
+          return;
+        }
+
+        const approvedDraftVersions: Record<string, unknown> =
+          approveJson?.data?.draftVersions && typeof approveJson.data.draftVersions === "object"
+            ? approveJson.data.draftVersions
+            : {};
+        const nextNoteRef = { ...noteEditsRef.current };
+        const nextOverrideRef = { ...overrideEditsRef.current };
+        const nextDecisionRef = { ...decisionEditsRef.current };
+        const nextDirtyRef = { ...dirtySubIdsRef.current };
+
+        for (const id of toApproveIds) {
+          const prevRow = latestBySubId.get(id);
+          if (!prevRow) continue;
+          const serverVer = Number(approvedDraftVersions[id]);
+          const nextVer =
+            Number.isFinite(serverVer) && serverVer >= 1
+              ? Math.floor(serverVer)
+              : latestKnownDraftVersionRef.current[id] ?? prevRow.draftVersion ?? 1;
+          latestKnownDraftVersionRef.current[id] = nextVer;
+          const approvedRow: SubmissionItemDto = {
+            ...prevRow,
+            status: "APPROVED",
+            draftVersion: nextVer,
+          };
+          latestBySubId.set(id, approvedRow);
+          nextNoteRef[id] = htmlToEditableText(approvedRow.feedbackHtml);
+          nextOverrideRef[id] =
+            typeof approvedRow.teacherOverrideScore === "number" &&
+            Number.isFinite(approvedRow.teacherOverrideScore)
+              ? String(
+                  isCheckpointTarget
+                    ? Math.round(approvedRow.teacherOverrideScore)
+                    : approvedRow.teacherOverrideScore
+                )
+              : "";
+          nextDecisionRef[id] =
+            isCheckpointTarget || approvedRow.parseStatus === "PARSE_ERROR"
+              ? "GRADE"
+              : approvedRow.decision === "REDO"
+              ? "REDO"
+              : "GRADE";
+          delete nextDirtyRef[id];
+        }
+
+        const nextRowsArr = Array.from(latestBySubId.values());
+        submissionsRef.current = nextRowsArr;
+        noteEditsRef.current = nextNoteRef;
+        overrideEditsRef.current = nextOverrideRef;
+        decisionEditsRef.current = nextDecisionRef;
+        dirtySubIdsRef.current = nextDirtyRef;
+        setSubmissions(nextRowsArr);
+        setNoteEdits(nextNoteRef);
+        setOverrideEdits(nextOverrideRef);
+        setDecisionEdits(nextDecisionRef);
+        setDirtySubIds(nextDirtyRef);
+      }
+
+      if (!isOpStillValid()) return;
+
+      // Step 3: Build explicitPushIds strictly from locked visible target set (Invariant C)
+      const explicitPushIds: string[] = [];
+      const seenPushIds = new Set<string>();
+      const lockedCandidateIds = [
+        ...toApproveIds,
+        ...plan.alreadyPushableRows.map((s) => s.submissionId),
+      ];
+      for (const id of lockedCandidateIds) {
+        if (seenPushIds.has(id)) continue;
+        const row = latestBySubId.get(id);
+        if (!row) continue;
+        if (
+          row.status === "VERIFIED" ||
+          row.status === "PENDING_VERIFICATION" ||
+          row.status === "SAVING"
+        ) {
+          continue;
+        }
+        if (
+          row.parseStatus === "PARSE_ERROR" &&
+          !(row.status === "APPROVED" || (row.status === "FAILED" && Boolean(row.contentHash)))
+        ) {
+          continue;
+        }
+        const effectiveDecision: "GRADE" | "REDO" =
+          isCheckpointTarget || row.parseStatus === "PARSE_ERROR"
+            ? "GRADE"
+            : decisionEditsRef.current[row.submissionId] ??
+              (row.decision === "REDO" ? "REDO" : "GRADE");
+        if (row.lmsCellStatus === "REDO_REQUESTED" && effectiveDecision === "GRADE") {
+          continue;
+        }
+        seenPushIds.add(id);
+        explicitPushIds.push(id);
+      }
+
+      if (explicitPushIds.length === 0) {
+        setBanner({
+          type: "info",
+          text: "Không có bài nộp hợp lệ nào cần đẩy lên MindX LMS sau khi lọc các bài bị khóa/chờ đối chiếu.",
+        });
+        return;
+      }
+
+      await handleSaveToLms(explicitPushIds, {
+        manageBusyExternally: true,
+        latestSubmissions: Array.from(latestBySubId.values()),
+        expectedScopeKey: scopeAtStart,
+        opToken: myOpToken,
+      });
+    } catch (err: any) {
+      if (isOpStillValid()) {
+        setBanner({
+          type: "error",
+          text: err?.message || "Lỗi kết nối khi duyệt và đẩy điểm lên MindX LMS.",
+        });
+      }
+    } finally {
+      if (inFlightApproveSaveRef.current === myOpToken) {
+        inFlightApproveSaveRef.current = null;
+      }
+      if (activeScopeRef.current === scopeAtStart) {
+        setIsApprovingAndSavingLms(false);
+      }
+    }
+  };
+
+  const handleApproveAndSaveSingleLms = async (subArg: SubmissionItemDto): Promise<void> => {
+    const scopeAtStart = currentScopeKey;
+    if (inFlightApproveSaveRef.current?.startsWith(`${scopeAtStart}::`) || anyBusy) {
+      return;
+    }
+    const sub =
+      submissionsRef.current.find((item) => item.submissionId === subArg.submissionId) || subArg;
+    if (sub.status === "PENDING_VERIFICATION") {
+      setBanner({
+        type: "info",
+        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+      });
+      return;
+    }
+    const effectiveDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : decisionEditsRef.current[sub.submissionId] ??
+          (sub.decision === "REDO" ? "REDO" : "GRADE");
+    if (sub.lmsCellStatus === "REDO_REQUESTED" && effectiveDecision === "GRADE") {
+      setBanner({
+        type: "error",
+        text: `Bài của '${sub.fullName}' đang bị MindX LMS khóa Chấm điểm (chờ học viên nộp lại). Hãy chọn "Làm lại" để sửa ghi chú hoặc đợi học viên nộp bài mới.`,
+      });
+      return;
+    }
+
+    const myOpToken = `${scopeAtStart}::${++approveSaveOpSeqRef.current}`;
+    inFlightApproveSaveRef.current = myOpToken;
+    setIsApprovingAndSavingLms(true);
+    setBusySubId(sub.submissionId);
+    const isOpStillValid = () =>
+      activeScopeRef.current === scopeAtStart && inFlightApproveSaveRef.current === myOpToken;
+
+    try {
+      const rowHasUnsaved = hasUnsavedLocalEditsForRow({
+        row: sub,
+        isCheckpointTarget,
+        overrideEdits: overrideEditsRef.current,
+        noteEdits: noteEditsRef.current,
+        decisionEdits: decisionEditsRef.current,
+        dirtySubIds: dirtySubIdsRef.current,
+        pendingDraftSubIds: pendingDraftPromisesRef.current,
+      });
+      const isAlreadyCleanPushable =
+        (sub.status === "APPROVED" || (sub.status === "FAILED" && Boolean(sub.contentHash))) &&
+        !rowHasUnsaved;
+
+      if (isAlreadyCleanPushable) {
+        await handleSaveToLms(sub.submissionId, {
+          manageBusyExternally: true,
+          latestSubmissions: submissionsRef.current,
+          expectedScopeKey: scopeAtStart,
+          opToken: myOpToken,
+        });
+        return;
+      }
+
+      const approveResult = await handleApproveSingle(sub, {
+        manageBusyExternally: true,
+        expectedScopeKey: scopeAtStart,
+        opToken: myOpToken,
+      });
+      if (!approveResult.ok || !isOpStillValid()) {
+        return;
+      }
+
+      const approvedRow = approveResult.updated;
+      const approvedDecision: "GRADE" | "REDO" =
+        isCheckpointTarget || approvedRow.parseStatus === "PARSE_ERROR"
+          ? "GRADE"
+          : approvedRow.decision === "REDO"
+          ? "REDO"
+          : "GRADE";
+      if (approvedRow.lmsCellStatus === "REDO_REQUESTED" && approvedDecision === "GRADE") {
+        setBanner({
+          type: "info",
+          text: `Đã duyệt bài của '${approvedRow.fullName}', nhưng MindX LMS đang khóa Chấm điểm (chờ học viên nộp lại) nên chưa đẩy lên LMS.`,
+        });
+        return;
+      }
+
+      await handleSaveToLms(approvedRow.submissionId, {
+        manageBusyExternally: true,
+        latestSubmissions: submissionsRef.current,
+        expectedScopeKey: scopeAtStart,
+        opToken: myOpToken,
+      });
+    } catch (err: any) {
+      if (isOpStillValid()) {
+        setBanner({
+          type: "error",
+          text: err?.message || `Lỗi kết nối khi duyệt và lưu LMS cho '${sub.fullName}'.`,
+        });
+      }
+    } finally {
+      if (inFlightApproveSaveRef.current === myOpToken) {
+        inFlightApproveSaveRef.current = null;
+      }
+      if (activeScopeRef.current === scopeAtStart) {
+        setIsApprovingAndSavingLms(false);
+        setBusySubId(null);
       }
     }
   };
@@ -2608,6 +3436,7 @@ export default function CheckpointGraderPanel({
     isDownloadingAndGrading ||
     isApprovingAll ||
     isSavingLms ||
+    isApprovingAndSavingLms ||
     isReverifyingLms ||
     Boolean(busySubId) ||
     Boolean(singleGradingSubId) ||
@@ -2643,6 +3472,53 @@ export default function CheckpointGraderPanel({
   const orphanedDraftList = Object.values(orphanedUnsavedDrafts).filter(
     (d) => d.scopeKey === currentScopeKey
   );
+  const batchApproveAndSavePlan = computeBatchApproveAndSavePlan({
+    submissions,
+    isCheckpointTarget,
+    overrideEdits,
+    noteEdits,
+    decisionEdits,
+    dirtySubIds,
+    pendingDraftSubIds: activePendingDraftSubIds,
+  });
+  const actionableApproveAndSaveCount = batchApproveAndSavePlan.actionableCount;
+  const approveAndSaveButtonTitle = (() => {
+    if (orphanedDraftList.length > 0) {
+      return `Còn ${orphanedDraftList.length} bản nháp chưa lưu ở mục Khôi phục riêng — cần sao chép hoặc bỏ nháp trước khi đẩy lên LMS.`;
+    }
+    if (batchApproveAndSavePlan.blockedManualParseErrorRows.length > 0) {
+      return `Có ${batchApproveAndSavePlan.blockedManualParseErrorRows.length} bài lỗi file có chỉnh sửa chấm tay chưa bấm "Duyệt chấm tay".`;
+    }
+    const excludedParts: string[] = [];
+    if (batchApproveAndSavePlan.excludedParseErrorCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedParseErrorCount} bài lỗi file (PARSE_ERROR)`);
+    }
+    if (batchApproveAndSavePlan.excludedPendingVerificationCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedPendingVerificationCount} bài chờ đối chiếu LMS`);
+    }
+    if (batchApproveAndSavePlan.excludedRedoLockedCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedRedoLockedCount} bài đang khóa REDO trên LMS`);
+    }
+    if (batchApproveAndSavePlan.excludedVerifiedCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedVerifiedCount} bài đã lưu LMS`);
+    }
+    if (batchApproveAndSavePlan.excludedNotReadyCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedNotReadyCount} bài chưa chấm`);
+    }
+    if (actionableApproveAndSaveCount === 0) {
+      return excludedParts.length > 0
+        ? `Chưa có bài sẵn sàng đẩy LMS (đang loại trừ: ${excludedParts.join(", ")}).`
+        : "Chưa có bài nộp hợp lệ để duyệt và đẩy lên LMS.";
+    }
+    const modeBreakdown =
+      batchApproveAndSavePlan.redoCount > 0
+        ? `${batchApproveAndSavePlan.gradeCount} chấm điểm, ${batchApproveAndSavePlan.redoCount} yêu cầu làm lại (REDO)`
+        : `${batchApproveAndSavePlan.gradeCount} chấm điểm`;
+    const stepBreakdown = `${batchApproveAndSavePlan.toApproveRows.length} bài cần duyệt + ${batchApproveAndSavePlan.alreadyPushableRows.length} bài sẵn sàng đẩy`;
+    const excludedSuffix =
+      excludedParts.length > 0 ? `. Tự động loại trừ: ${excludedParts.join(", ")}.` : ".";
+    return `Duyệt và đẩy ${actionableApproveAndSaveCount} bài lên MindX LMS (${modeBreakdown}; gồm ${stepBreakdown})${excludedSuffix}`;
+  })();
   const batchSaveToLmsGuard = validateBeforeSaveToLms({
     submissions,
     isCheckpointTarget,
@@ -3124,7 +4000,7 @@ export default function CheckpointGraderPanel({
                 </div>
               )}
 
-              {/* 3-Touch Action Bar */}
+              {/* 2-Step Human-in-the-Loop Action Bar */}
               <div className="p-3.5 rounded-xl border border-slate-300 dark:border-slate-700/80 bg-slate-100/80 dark:bg-slate-900/60 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
                   <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700">
@@ -3209,34 +4085,13 @@ export default function CheckpointGraderPanel({
                     <span>1. Tải bài &amp; Chấm nháp AI</span>
                   </button>
 
-                  <button
-                    type="button"
-                    data-testid="cp-approve-all-btn"
-                    disabled={anyBusy || submissions.length === 0}
-                    onMouseDown={() => {
-                      suppressBlurSaveRef.current.__ALL__ = true;
-                      setTimeout(() => {
-                        delete suppressBlurSaveRef.current.__ALL__;
-                      }, 600);
-                    }}
-                    onClick={handleApproveAllEligible}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 shadow cursor-pointer"
-                  >
-                    {isApprovingAll ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    )}
-                    <span>2. Duyệt tất cả hợp lệ</span>
-                  </button>
-
                   {pendingVerificationCount > 0 && (
                     <button
                       type="button"
                       data-testid="cp-reverify-lms-btn"
                       disabled={anyBusy}
                       onClick={() => void handleReverifyLms()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white shadow cursor-pointer mindx-dark-keep"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white shadow cursor-pointer mindx-dark-keep"
                       title="Đối chiếu chỉ-đọc lại điểm & nhận xét trên LMS (tuyệt đối không gửi lại lệnh chấm điểm)"
                     >
                       {isReverifyingLms ? (
@@ -3250,18 +4105,24 @@ export default function CheckpointGraderPanel({
 
                   <button
                     type="button"
-                    data-testid="cp-save-lms-btn"
-                    disabled={anyBusy || pushableLmsCount === 0 || !batchSaveToLmsGuard.ok}
-                    title={!batchSaveToLmsGuard.ok ? batchSaveToLmsGuard.message : undefined}
-                    onClick={() => void handleSaveToLms()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white shadow cursor-pointer mindx-dark-keep"
+                    data-testid="cp-approve-and-save-lms-btn"
+                    disabled={anyBusy || actionableApproveAndSaveCount === 0}
+                    title={approveAndSaveButtonTitle}
+                    onMouseDown={() => {
+                      suppressBlurSaveRef.current.__ALL__ = true;
+                      setTimeout(() => {
+                        delete suppressBlurSaveRef.current.__ALL__;
+                      }, 600);
+                    }}
+                    onClick={() => void handleApproveAndSaveAllLms()}
+                    className="neo-btn-emerald inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold disabled:opacity-50 cursor-pointer mindx-dark-keep"
                   >
-                    {isSavingLms ? (
+                    {isApprovingAndSavingLms || isSavingLms || isApprovingAll ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Send className="w-3.5 h-3.5" />
                     )}
-                    <span>3. Đẩy điểm lên LMS ({pushableLmsCount})</span>
+                    <span>2. ✅ Duyệt &amp; Đẩy LMS ({actionableApproveAndSaveCount})</span>
                   </button>
                 </div>
               </div>
@@ -3377,6 +4238,27 @@ export default function CheckpointGraderPanel({
                             sub.status !== "FAILED" &&
                             sub.calculatedScore > 0);
                         const isRedoLockedGrade = isSubRedoLockedForGrade(sub);
+                        const rowHasUnsavedEdits = hasUnsavedLocalEditsForRow({
+                          row: sub,
+                          isCheckpointTarget,
+                          overrideEdits,
+                          noteEdits,
+                          decisionEdits,
+                          dirtySubIds,
+                          pendingDraftSubIds: activePendingDraftSubIds,
+                        });
+                        const isRowRetryableFailedClean =
+                          sub.status === "FAILED" && Boolean(sub.contentHash) && !rowHasUnsavedEdits;
+                        const isRowApprovedClean =
+                          sub.status === "APPROVED" && !rowHasUnsavedEdits;
+                        const isRowVerifiedClean =
+                          sub.status === "VERIFIED" && !rowHasUnsavedEdits;
+                        const showParsedContextualActionBtn =
+                          !isParseErr &&
+                          sub.parseStatus === "PARSED" &&
+                          !isPendingVerification &&
+                          !isRedoLockedGrade &&
+                          !isRowVerifiedClean;
                         const rowSaveToLmsGuard = canPushToLms
                           ? validateBeforeSaveToLms({
                               submissions,
@@ -3747,38 +4629,60 @@ export default function CheckpointGraderPanel({
                                       {isRowSingleGrading ? "Đang chấm..." : "⚡ Chấm riêng"}
                                     </button>
                                   )}
-                                  {!isParseErr &&
-                                    sub.parseStatus === "PARSED" &&
-                                    !isPendingVerification && (
-                                      <button
-                                        type="button"
-                                        data-testid={`cp-approve-single-btn-${sub.submissionId}`}
-                                        disabled={anyBusy}
-                                        onMouseDown={() => {
-                                          suppressBlurSaveRef.current[sub.submissionId] = true;
-                                          setTimeout(() => {
-                                            delete suppressBlurSaveRef.current[sub.submissionId];
-                                          }, 600);
-                                        }}
-                                        onClick={() => void handleApproveSingle(sub)}
-                                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 cursor-pointer"
-                                      >
-                                        {isRowBusy && !isRowSingleGrading ? "..." : "Duyệt"}
-                                      </button>
-                                    )}
                                   {isPendingVerification && (
                                     <button
                                       type="button"
                                       data-testid={`cp-reverify-single-lms-btn-${sub.studentId}`}
                                       disabled={anyBusy}
                                       onClick={() => void handleReverifyLms(sub.submissionId)}
-                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white cursor-pointer mindx-dark-keep whitespace-nowrap"
+                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-sky-700 hover:bg-sky-800 disabled:opacity-40 text-white cursor-pointer mindx-dark-keep whitespace-nowrap"
                                       title="Kiểm tra chỉ-đọc trên MindX LMS để xác nhận VERIFIED (không gửi lại điểm)"
                                     >
                                       {isRowBusy ? "..." : "🔍 Đối chiếu LMS"}
                                     </button>
                                   )}
-                                  {canPushToLms && (
+                                  {showParsedContextualActionBtn && (
+                                    <button
+                                      type="button"
+                                      data-testid={`cp-approve-save-single-btn-${sub.studentId}`}
+                                      data-submission-id={sub.submissionId}
+                                      disabled={
+                                        anyBusy ||
+                                        ((isRowApprovedClean || isRowRetryableFailedClean) &&
+                                          !rowSaveToLmsGuard.ok)
+                                      }
+                                      title={
+                                        (isRowApprovedClean || isRowRetryableFailedClean) &&
+                                        !rowSaveToLmsGuard.ok
+                                          ? rowSaveToLmsGuard.message
+                                          : isRowRetryableFailedClean
+                                          ? "Thử đẩy lại điểm & nhận xét đã duyệt lên MindX LMS"
+                                          : isRowApprovedClean
+                                          ? "Đẩy điểm & nhận xét đã duyệt lên MindX LMS"
+                                          : "Duyệt điểm, khóa hash SHA-256 và đẩy thẳng lên MindX LMS trong 1 chạm"
+                                      }
+                                      onMouseDown={() => {
+                                        suppressBlurSaveRef.current[sub.submissionId] = true;
+                                        setTimeout(() => {
+                                          delete suppressBlurSaveRef.current[sub.submissionId];
+                                        }, 600);
+                                      }}
+                                      onClick={() => void handleApproveAndSaveSingleLms(sub)}
+                                      className="neo-btn-emerald px-2.5 py-1 rounded-lg text-[11px] font-bold disabled:opacity-40 cursor-pointer mindx-dark-keep whitespace-nowrap"
+                                    >
+                                      {isRowBusy &&
+                                      !isRowSingleGrading &&
+                                      !isRowOpeningFile &&
+                                      !isRowApprovingManual
+                                        ? "..."
+                                        : isRowRetryableFailedClean
+                                        ? "Thử lại LMS"
+                                        : isRowApprovedClean
+                                        ? "Lưu LMS"
+                                        : "Duyệt & Lưu LMS"}
+                                    </button>
+                                  )}
+                                  {isParseErr && canPushToLms && !isRedoLockedGrade && (
                                     <button
                                       type="button"
                                       data-testid={`cp-save-single-lms-btn-${sub.studentId}`}
@@ -3789,7 +4693,7 @@ export default function CheckpointGraderPanel({
                                           : undefined
                                       }
                                       onClick={() => void handleSaveToLms(sub.submissionId)}
-                                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white cursor-pointer mindx-dark-keep whitespace-nowrap"
+                                      className="neo-btn-emerald px-2.5 py-1 rounded-lg text-[11px] font-bold disabled:opacity-40 cursor-pointer mindx-dark-keep whitespace-nowrap"
                                     >
                                       {sub.status === "FAILED" ? "Thử lại LMS" : "Lưu LMS"}
                                     </button>
