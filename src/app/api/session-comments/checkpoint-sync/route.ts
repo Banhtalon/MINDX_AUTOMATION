@@ -55,9 +55,16 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+    if (body.readOnly !== undefined && typeof body.readOnly !== "boolean") {
+      return NextResponse.json(
+        { success: false, error: "Trường 'readOnly' phải là boolean (true/false)." },
+        { status: 400 }
+      );
+    }
 
     const syncFromLms = body.syncFromLms === true;
-    const forceRecalculate = body.forceRecalculate !== false;
+    const readOnly = body.readOnly === true;
+    const forceRecalculate = readOnly ? false : body.forceRecalculate !== false;
 
     if (typeof rawClassCode !== "string" || !rawClassCode.trim()) {
       return NextResponse.json(
@@ -107,32 +114,57 @@ export async function POST(req: Request) {
     let lmsSyncResult: any = null;
     let scoreScrapeWarning: string | null = null;
     if (syncFromLms) {
-      lmsSyncResult = await taskQueue.enqueue({
-        id: `cp_sync_${classCode}_${Date.now()}`,
-        jobType: "SYNC_CLASS",
-        description: `Đọc điểm KT & đồng bộ Checkpoint ${classCode}`,
-        classId: classCode,
-        execute: async () => {
-          const syncRes = await ClassSyncer.syncClass(classCode, {
-            forceFreshDrawer: true,
-            syncLmsCompletionStatus: true,
-            preferLmsVerified: false,
-          });
-          if (!stageInfo.isRobotics) {
-            try {
-              const scrapeRes = await ScoreScraper.scrapeClassScores(classCode);
-              if (scrapeRes && scrapeRes.success === false) {
-                scoreScrapeWarning =
-                  scrapeRes.error || "Không thu thập được dữ liệu mục Chấm bài (#tab-3).";
+      if (readOnly) {
+        // Strictly read-only pre-check: NEVER call ClassSyncer.syncClass (which mutates session_feedbacks
+        // and can demote APPROVED/VERIFIED rows). For Coding, refresh only `score_matrix_cache`.
+        if (!stageInfo.isRobotics) {
+          lmsSyncResult = await taskQueue.enqueue({
+            id: `cp_sync_ro_${classCode}_${Date.now()}`,
+            jobType: "SYNC_CLASS",
+            description: `Kiểm tra điểm KT chỉ-đọc ${classCode}`,
+            classId: classCode,
+            execute: async () => {
+              try {
+                const scrapeRes = await ScoreScraper.scrapeClassScores(classCode);
+                if (scrapeRes && scrapeRes.success === false) {
+                  scoreScrapeWarning =
+                    scrapeRes.error || "Không thu thập được dữ liệu mục Chấm bài (#tab-3).";
+                }
+                return { readOnly: true, scraped: true };
+              } catch (scrapeErr: any) {
+                scoreScrapeWarning = sanitizeErrorMessage(scrapeErr);
+                return { readOnly: true, scraped: false };
               }
-            } catch (scrapeErr: any) {
-              scoreScrapeWarning =
-                sanitizeErrorMessage(scrapeErr);
+            },
+          });
+        }
+      } else {
+        lmsSyncResult = await taskQueue.enqueue({
+          id: `cp_sync_${classCode}_${Date.now()}`,
+          jobType: "SYNC_CLASS",
+          description: `Đọc điểm KT & đồng bộ Checkpoint ${classCode}`,
+          classId: classCode,
+          execute: async () => {
+            const syncRes = await ClassSyncer.syncClass(classCode, {
+              forceFreshDrawer: true,
+              syncLmsCompletionStatus: true,
+              preferLmsVerified: false,
+            });
+            if (!stageInfo.isRobotics) {
+              try {
+                const scrapeRes = await ScoreScraper.scrapeClassScores(classCode);
+                if (scrapeRes && scrapeRes.success === false) {
+                  scoreScrapeWarning =
+                    scrapeRes.error || "Không thu thập được dữ liệu mục Chấm bài (#tab-3).";
+                }
+              } catch (scrapeErr: any) {
+                scoreScrapeWarning = sanitizeErrorMessage(scrapeErr);
+              }
             }
-          }
-          return syncRes;
-        },
-      });
+            return syncRes;
+          },
+        });
+      }
     }
 
     const computed = computeCheckpointDataForSession({
@@ -140,7 +172,7 @@ export async function POST(req: Request) {
       sessionId,
       sessionNumber,
       forceRecalculate,
-      persist: true,
+      persist: !readOnly,
       syllabusList,
     });
 
@@ -156,10 +188,12 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       success: true,
+      readOnly,
       cpStage: computed.cpStage,
       updatedCount: computed.updatedCount,
       byStudent: computed.byStudent,
       ungradedPracticeStudents: computed.ungradedPracticeStudents || [],
+      lockedScoreDriftStudents: computed.lockedScoreDriftStudents || [],
       lmsSynced: syncFromLms,
       lmsSyncResult,
       ...(scoreScrapeWarning ? { scoreScrapeWarning } : {}),

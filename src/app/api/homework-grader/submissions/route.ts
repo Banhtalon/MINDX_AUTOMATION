@@ -604,6 +604,13 @@ export async function POST(req: Request) {
           }
         }
 
+        const effectiveDraftDecision: "GRADE" | "REDO" =
+          body.decision === "REDO"
+            ? "REDO"
+            : body.decision === "GRADE"
+            ? "GRADE"
+            : existing?.decision || "GRADE";
+
         let teacherOverrideScore: number | null =
           existing?.teacherOverrideScore !== undefined ? existing.teacherOverrideScore : null;
         if ("teacherOverrideScore" in body) {
@@ -620,16 +627,19 @@ export async function POST(req: Request) {
                 payload: { success: false, error: "Điểm chỉnh sửa phải nằm trong khoảng 0 - 100." },
               };
             }
-            if (isCheckpointSession && !Number.isInteger(num)) {
+            if ((isCheckpointSession || effectiveDraftDecision === "GRADE") && !Number.isInteger(num)) {
               return {
                 httpStatus: 400,
                 payload: {
                   success: false,
-                  error: "Điểm chốt Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+                  error: "Điểm chấm trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
                 },
               };
             }
-            teacherOverrideScore = Math.round(num * 100) / 100;
+            teacherOverrideScore =
+              effectiveDraftDecision === "GRADE" || isCheckpointSession
+                ? num
+                : Math.round(num * 100) / 100;
           }
         }
 
@@ -730,24 +740,22 @@ export async function POST(req: Request) {
               payload: { success: false, error: "Điểm số phải nằm trong khoảng 0 - 100." },
             };
           }
-          if (isCheckpointSession && !Number.isInteger(body.calculatedScore)) {
+          if (
+            (isCheckpointSession || effectiveDraftDecision === "GRADE") &&
+            !Number.isInteger(body.calculatedScore)
+          ) {
             return {
               httpStatus: 400,
               payload: {
                 success: false,
-                error: "Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
+                error: "Điểm chấm trên MindX LMS bắt buộc là số nguyên từ 0 đến 100.",
               },
             };
           }
           calculatedScore = body.calculatedScore;
         }
 
-        const decision: "GRADE" | "REDO" =
-          body.decision === "REDO"
-            ? "REDO"
-            : body.decision === "GRADE"
-            ? "GRADE"
-            : existing?.decision || "GRADE";
+        const decision: "GRADE" | "REDO" = effectiveDraftDecision;
 
         const feedbackHtml =
           typeof body.feedbackHtml === "string"

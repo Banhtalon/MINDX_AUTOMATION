@@ -51,7 +51,10 @@ import {
   type RemoteTeachingTask,
   type TeachingHttpTransport,
 } from "../src/lib/playwright/teaching-project-service";
-import { POST as postTeachingProjectRoute } from "../src/app/api/teaching-projects/route";
+import {
+  GET as getTeachingProjectRoute,
+  POST as postTeachingProjectRoute,
+} from "../src/app/api/teaching-projects/route";
 import { POST as postTeachingSyncRoute } from "../src/app/api/teaching-projects/sync/route";
 import { POST as postTeachingGenerateAiRoute } from "../src/app/api/teaching-projects/generate-ai/route";
 import { POST as postFetchLmsDatesRoute } from "../src/app/api/teaching-projects/fetch-lms-dates/route";
@@ -1630,6 +1633,9 @@ async function runTests() {
               classes: w2ClassesList,
               currentSessionNumber: meta.currentSessionNumber,
               isSubstitute: meta.isSubstitute,
+              isTransferredOut: false,
+              teacherRole: meta.isSubstitute ? "SUBSTITUTE" : "MAIN",
+              isConfirmedMainClass: !meta.isSubstitute,
               courseName: meta.courseName,
               dateSource: "LMS_LIVE",
               record: {
@@ -1768,7 +1774,7 @@ async function runTests() {
         await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
       });
 
-      await w2Page.goto("http://127.0.0.1:3000/teaching-projects");
+      await w2Page.goto("http://127.0.0.1:3000/teaching-projects?classCode=VT-C4K-B11");
       await w2Page.waitForSelector(`[data-testid="tp-approve-sync-btn"]`);
 
       // Case W2-1: Session 11 main class -> checked by default + label `🚀 Đẩy Teaching + 20%`
@@ -1795,7 +1801,11 @@ async function runTests() {
       assert.equal(w2Calls[1].body.resetOthers, false);
       assert.equal(w2Calls[1].body.allowDecrease, false);
 
-      // Case W2-2: Partial failure (Step 1 OK, Step 2 fails) -> retry-progress-only calls ONLY /progress
+      // Case W2-2 & Wave 2b #10: Partial failure (Step 1 OK, Step 2 fails) ->
+      // - Section 2 shows `🔄 Chỉ thử lại tiến độ 20%` prominently and demotes `tp-approve-sync-btn` to `Gửi lại cả dự án`
+      // - Section 3 replaces duplicate 20% quick milestone button with read-only status `tp-section3-pending-retry-status`
+      // - Editing a project field restores `tp-approve-sync-btn` to `🚀 Đẩy Teaching + 20%`
+      // - Retrying progress only calls ONLY `/progress` (0 `/sync`) and restores Section 3 quick milestone button
       w2Calls.length = 0;
       w2ProgressShouldFail = true;
       await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
@@ -1809,8 +1819,25 @@ async function runTests() {
         await w2Page.textContent(`[data-testid="tp-retry-progress-only-btn"]`)
       )?.trim();
       assert.equal(retryBtnText, "🔄 Chỉ thử lại tiến độ 20%");
+      assert.equal(
+        (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+        "Gửi lại cả dự án",
+        "Wave 2b #10: Khi chưa sửa lại form dự án, nút Mục 2 phải hạ xuống 'Gửi lại cả dự án'"
+      );
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-section3-quick-milestone-btn"]`).count(),
+        0,
+        "Wave 2b #10: Nút trùng 20% ở Mục 3 phải ẩn trong lúc chờ thử lại tiến độ ở Mục 2"
+      );
+      const sec3RetryStatus = (
+        await w2Page.textContent(`[data-testid="tp-section3-pending-retry-status"]`)
+      )?.trim();
+      assert.ok(
+        sec3RetryStatus?.includes("Đang chờ thử lại tiến độ 20% ở Mục 2"),
+        `Wave 2b #10: Mục 3 phải hiện badge trạng thái chờ thử lại (got: ${sec3RetryStatus})`
+      );
 
-      // Check WCAG AA >= 4.5:1 on Wave 2 new controls (checkbox label, retry button, primary CTA) in Light & Dark
+      // Check WCAG AA >= 4.5:1 on Wave 2/2b controls (checkbox label, retry button, demoted CTA, Section 3 status badge) in Light & Dark
       for (const theme of ["light", "dark"] as const) {
         await w2Page.evaluate(`document.documentElement.dataset.theme = "${theme}"`);
         const w2Ratios = (await w2Page.evaluate(`(() => {
@@ -1845,10 +1872,11 @@ async function runTests() {
             document.querySelector('[data-testid="tp-auto-sync-progress-checkbox"]')?.closest("label"),
             document.querySelector('[data-testid="tp-retry-progress-only-btn"]'),
             document.querySelector('[data-testid="tp-approve-sync-btn"]'),
+            document.querySelector('[data-testid="tp-section3-pending-retry-status"]'),
           ].filter(Boolean);
           return targets.map((el) => ({ text: (el.textContent || "").trim(), ratio: ratio(el) }));
         })()`)) as Array<{ text: string; ratio: number }>;
-        assert.equal(w2Ratios.length, 3);
+        assert.equal(w2Ratios.length, 4);
         for (const item of w2Ratios) {
           assert.ok(
             item.ratio >= 4.5,
@@ -1858,7 +1886,15 @@ async function runTests() {
       }
       await w2Page.evaluate(`document.documentElement.dataset.theme = "light"`);
 
-      // Retry progress only -> MUST NOT re-call /sync
+      // Verify editing a project field restores tp-approve-sync-btn to `🚀 Đẩy Teaching + 20%`
+      await w2Page.fill('input[placeholder="VD: SPCK - GA38"]', "SPCK - B11 Edited After Sync");
+      assert.equal(
+        (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+        "🚀 Đẩy Teaching + 20%",
+        "Wave 2b #10: Khi giáo viên sửa lại form dự án, nút Mục 2 phải khôi phục nhãn 🚀 Đẩy Teaching + 20%"
+      );
+
+      // Retry progress only -> MUST NOT re-call /sync and MUST restore Section 3 quick milestone button
       w2Calls.length = 0;
       w2ProgressShouldFail = false;
       await w2Page.click(`[data-testid="tp-retry-progress-only-btn"]`);
@@ -1869,6 +1905,15 @@ async function runTests() {
         w2Calls.map((c) => c.path),
         ["/api/teaching-projects/progress"],
         "W2-2: Nút Chỉ thử lại tiến độ 20% tuyệt đối không được gọi lại /api/teaching-projects/sync"
+      );
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-section3-quick-milestone-btn"]`).count(),
+        1,
+        "Wave 2b #10: Sau khi thử lại tiến độ thành công, nút 1 chạm Mục 3 phải khôi phục lại"
+      );
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-section3-pending-retry-status"]`).count(),
+        0
       );
 
       // Case W2-3a: Step 1 fails -> 0 calls to /progress
@@ -1919,37 +1964,375 @@ async function runTests() {
         "🚀 Duyệt & Đẩy Teaching"
       );
 
-      // Case W2-5: Session 10 & Substitute class -> checkbox hidden & 0 /progress calls
-      for (const nonAutoClass of ["VT-C4K-B10", "VT-C4K-SUB11"]) {
-        await w2Page.locator("select").first().selectOption(nonAutoClass);
-        const suffix = nonAutoClass.split("-").pop()!;
-        await w2Page.waitForFunction(
-          (s) =>
-            (
-              document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement
-            )?.value.includes(s),
-          suffix
-        );
-        assert.equal(
-          await b11Checkbox.count(),
-          0,
-          `W2-5: Lớp ${nonAutoClass} không được hiển thị checkbox tự đẩy tiến độ`
-        );
-        assert.equal(
-          (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
-          "🚀 Duyệt & Đẩy Teaching"
-        );
-        w2Calls.length = 0;
-        await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
-        await w2Page.waitForTimeout(120);
-        assert.deepEqual(
-          w2Calls.map((c) => c.path),
-          ["/api/teaching-projects/sync"],
-          `W2-5: Lớp ${nonAutoClass} chỉ gọi /sync (0 gọi /progress)`
-        );
-      }
+      // Case W2-5: Session 10 main class -> checkbox hidden, button enabled with 0 /progress calls;
+      //            Substitute class -> checkbox hidden, read-only notice shown, write buttons DISABLED!
+      await w2Page.locator("select").first().selectOption("VT-C4K-B10");
+      await w2Page.waitForFunction(() =>
+        (
+          document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement
+        )?.value.includes("B10")
+      );
+      assert.equal(await b11Checkbox.count(), 0, "W2-5: Buổi 10 không hiển thị checkbox tự đẩy tiến độ");
+      assert.equal(
+        (await w2Page.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+        "🚀 Duyệt & Đẩy Teaching"
+      );
+      w2Calls.length = 0;
+      await w2Page.click(`[data-testid="tp-approve-sync-btn"]`);
+      await w2Page.waitForTimeout(120);
+      assert.deepEqual(
+        w2Calls.map((c) => c.path),
+        ["/api/teaching-projects/sync"],
+        "W2-5: Buổi 10 chỉ gọi /sync (0 gọi /progress)"
+      );
+
+      await w2Page.locator("select").first().selectOption("VT-C4K-SUB11");
+      await w2Page.waitForFunction(() =>
+        (
+          document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement
+        )?.value.includes("SUB11")
+      );
+      assert.equal(await b11Checkbox.count(), 0, "W2-5: Lớp dạy thay không hiển thị checkbox +20%");
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-readonly-role-notice"]`).count(),
+        1,
+        "Wave 2b #11: Lớp dạy thay phải hiển thị cảnh báo chỉ xem"
+      );
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-approve-sync-btn"]`).isDisabled(),
+        true,
+        "Wave 2b #11: Lớp dạy thay phải khóa nút Duyệt & Đẩy Teaching"
+      );
+      assert.equal(
+        await w2Page.locator(`[data-testid="tp-section3-quick-milestone-btn"]`).isDisabled(),
+        true,
+        "Wave 2b #11: Lớp dạy thay phải khóa nút cập nhật nhanh Mục 3"
+      );
 
       await w2Page.close();
+
+      // Case W2-6 (Wave 2b #11): Archived / ended substitute, transferred-out, and unknown classes
+      // loaded via direct URL (?classCode=...) when NOT present in running data.classes!
+      const archCases: Array<{
+        code: string;
+        payload: {
+          isSubstitute: boolean;
+          isTransferredOut: boolean;
+          teacherRole: "SUBSTITUTE" | "TRANSFERRED_OUT" | "UNKNOWN";
+          isConfirmedMainClass: boolean;
+        };
+        expectLocked: boolean;
+        expectNoticeSubstr?: string;
+      }> = [
+        {
+          code: "VT-C4K-ARCH-SUB11",
+          payload: {
+            isSubstitute: true,
+            isTransferredOut: false,
+            teacherRole: "SUBSTITUTE",
+            isConfirmedMainClass: false,
+          },
+          expectLocked: true,
+          expectNoticeSubstr: "Lớp dạy thay",
+        },
+        {
+          code: "VT-C4K-ARCH-XFER11",
+          payload: {
+            isSubstitute: false,
+            isTransferredOut: true,
+            teacherRole: "TRANSFERRED_OUT",
+            isConfirmedMainClass: false,
+          },
+          expectLocked: true,
+          expectNoticeSubstr: "đã chuyển giao",
+        },
+        {
+          code: "VT-C4K-ARCH-UNK11",
+          payload: {
+            isSubstitute: false,
+            isTransferredOut: false,
+            teacherRole: "UNKNOWN",
+            isConfirmedMainClass: false,
+          },
+          expectLocked: false,
+        },
+      ];
+
+      for (const ac of archCases) {
+        const archPage = await context.newPage();
+        await archPage.route("http://127.0.0.1:3000/**", async (route) => {
+          const reqUrl = new URL(route.request().url());
+          if (reqUrl.pathname === "/teaching-projects") {
+            await route.fulfill({
+              status: 200,
+              contentType: "text/html",
+              body: `<!DOCTYPE html>
+                <html data-theme="light">
+                  <head><meta charset="utf-8" /><style>${compiledCss}</style></head>
+                  <body class="mindx-body">
+                    <main class="mindx-main p-4">
+                      <div id="app-root"></div>
+                    </main>
+                    <script>${clientBundleJs}</script>
+                  </body>
+                </html>`,
+            });
+            return;
+          }
+          if (reqUrl.pathname === "/api/teaching-projects" && !reqUrl.searchParams.get("classCode")) {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ success: true, classes: w2ClassesList }),
+            });
+            return;
+          }
+          if (reqUrl.pathname === "/api/teaching-projects" && reqUrl.searchParams.get("classCode")) {
+            const code = reqUrl.searchParams.get("classCode")!.toUpperCase();
+            const tasksList = getStandardFiveTasksForClass(code, "2026-11-15", [1704, 1705]).map(
+              (t, i) => ({ ...t, taskId: 4001 + i })
+            );
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: true,
+                classCode: code,
+                classes: w2ClassesList, // Archived class intentionally NOT in running list!
+                currentSessionNumber: 11,
+                ...ac.payload,
+                courseName: "GameMaker Advanced",
+                dateSource: "SQLITE_EXACT",
+                record: {
+                  classId: code,
+                  teachingProjectId: 901,
+                  projectName: `SPCK - ${code}`,
+                  startDate: "2026-08-16",
+                  endDate: "2026-11-15",
+                  description: "Dự án lớp đã kết thúc",
+                  status: "VERIFIED",
+                  draftVersion: 2,
+                  contentHash: "c".repeat(64),
+                  verifiedAt: "2026-11-15T10:00:00.000Z",
+                  errorMessage: null,
+                },
+                students: [
+                  { id: 1704, studentName: "STUDENT_01", classCode: code, status: "đang học" },
+                ],
+                tasks: tasksList,
+                progress: {},
+              }),
+            });
+            return;
+          }
+          await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+        });
+
+        try {
+          await archPage.goto(`http://127.0.0.1:3000/teaching-projects?classCode=${ac.code}`);
+          await archPage.waitForFunction(
+            (expectedCode) =>
+              (
+                document.querySelector('input[placeholder="VD: SPCK - GA38"]') as HTMLInputElement
+              )?.value.includes(expectedCode),
+            ac.code
+          );
+          const cb = archPage.locator(`[data-testid="tp-auto-sync-progress-checkbox"]`);
+          if (ac.expectLocked) {
+            assert.equal(await cb.count(), 0, `Wave 2b #11 (${ac.code}): Không được hiện checkbox 20%`);
+            const noticeText = (
+              await archPage.textContent(`[data-testid="tp-readonly-role-notice"]`)
+            )?.trim();
+            assert.ok(
+              noticeText && ac.expectNoticeSubstr && noticeText.includes(ac.expectNoticeSubstr),
+              `Wave 2b #11 (${ac.code}): Notice không khớp (got: ${noticeText})`
+            );
+            assert.equal(
+              await archPage.locator(`[data-testid="tp-approve-sync-btn"]`).isDisabled(),
+              true,
+              `Wave 2b #11 (${ac.code}): Nút Duyệt & Đẩy phải bị khóa`
+            );
+            assert.equal(
+              await archPage.locator(`[data-testid="tp-section3-quick-milestone-btn"]`).isDisabled(),
+              true,
+              `Wave 2b #11 (${ac.code}): Nút nhanh Mục 3 phải bị khóa`
+            );
+          } else {
+            assert.equal(
+              await cb.isChecked(),
+              false,
+              `Wave 2b #11 (${ac.code}): Lớp UNKNOWN không được tự tích sẵn +20%`
+            );
+            assert.equal(
+              (await archPage.textContent(`[data-testid="tp-approve-sync-btn"]`))?.trim(),
+              "🚀 Duyệt & Đẩy Teaching"
+            );
+          }
+        } finally {
+          await archPage.close();
+        }
+      }
+
+      // Server-side Wave 2b #11 contract test on GET /api/teaching-projects + POST /sync & /progress 403
+      // using an isolated TEMP MINDX_CONFIG_DIR (0 touches to real data/config/)
+      const origConfigDir = process.env.MINDX_CONFIG_DIR;
+      const origAllowedDirs = process.env.ALLOWED_LOCAL_DIRS;
+      const isolatedCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-v320-subcfg-"));
+      const origLoadClassProject = TeachingProjectService.loadClassProject;
+      try {
+        process.env.MINDX_CONFIG_DIR = isolatedCfgDir;
+        process.env.ALLOWED_LOCAL_DIRS = origAllowedDirs
+          ? `${origAllowedDirs};${isolatedCfgDir}`
+          : isolatedCfgDir;
+        fs.writeFileSync(
+          path.join(isolatedCfgDir, "substitute_classes.json"),
+          JSON.stringify(
+            {
+              "VT-C4K-W2B-SUB11": {
+                classCode: "VT-C4K-W2B-SUB11",
+                role: "SUBSTITUTE",
+                isSubstitute: true,
+                isTransferredOut: false,
+                source: "MANUAL",
+                substituteSessions: [11],
+                updatedAt: "2026-12-20T00:00:00.000Z",
+              },
+              "VT-C4K-W2B-XFER11": {
+                classCode: "VT-C4K-W2B-XFER11",
+                role: "TRANSFERRED_OUT",
+                isSubstitute: false,
+                isTransferredOut: true,
+                source: "MANUAL",
+                substituteSessions: [],
+                updatedAt: "2026-12-20T00:00:00.000Z",
+              },
+            },
+            null,
+            2
+          ),
+          "utf8"
+        );
+        fs.writeFileSync(
+          absIsolatedRunningClasses,
+          JSON.stringify(
+            [
+              {
+                classCode: "VT-C4K-W2B-MAIN11",
+                courseName: "GameMaker Advanced",
+                status: "Running",
+                currentSessionNumber: 11,
+              },
+            ],
+            null,
+            2
+          ),
+          "utf8"
+        );
+        (TeachingProjectService as any).loadClassProject = async (code: string) => ({
+          success: true,
+          classCode: code,
+          courseName: "GameMaker Advanced",
+          dateSource: "SQLITE_EXACT",
+          hasRemoteProject: false,
+          remoteTaskCount: 0,
+          wasAutoCompletedToFive: false,
+          record: teachingProjectRepo.getOrInit(code),
+          students: [],
+          tasks: [],
+          progress: {},
+        });
+
+        for (const srvCase of [
+          {
+            code: "VT-C4K-W2B-SUB11",
+            isSubstitute: true,
+            isTransferredOut: false,
+            teacherRole: "SUBSTITUTE",
+            isConfirmedMainClass: false,
+            expect403: true,
+          },
+          {
+            code: "VT-C4K-W2B-XFER11",
+            isSubstitute: false,
+            isTransferredOut: true,
+            teacherRole: "TRANSFERRED_OUT",
+            isConfirmedMainClass: false,
+            expect403: true,
+          },
+          {
+            code: "VT-C4K-W2B-UNK11",
+            isSubstitute: false,
+            isTransferredOut: false,
+            teacherRole: "UNKNOWN",
+            isConfirmedMainClass: false,
+            expect403: false,
+          },
+          {
+            code: "VT-C4K-W2B-MAIN11",
+            isSubstitute: false,
+            isTransferredOut: false,
+            teacherRole: "MAIN",
+            isConfirmedMainClass: true,
+            expect403: false,
+          },
+        ]) {
+          const getRes = await getTeachingProjectRoute(
+            new NextRequest(
+              `http://127.0.0.1:3000/api/teaching-projects?classCode=${srvCase.code}`,
+              { headers: { host: "127.0.0.1:3000" } }
+            )
+          );
+          assert.equal(getRes.status, 200);
+          const getJson = await getRes.json();
+          assert.equal(getJson.isSubstitute, srvCase.isSubstitute, `GET #11 ${srvCase.code} isSubstitute`);
+          assert.equal(
+            getJson.isTransferredOut,
+            srvCase.isTransferredOut,
+            `GET #11 ${srvCase.code} isTransferredOut`
+          );
+          assert.equal(getJson.teacherRole, srvCase.teacherRole, `GET #11 ${srvCase.code} teacherRole`);
+          assert.equal(
+            getJson.isConfirmedMainClass,
+            srvCase.isConfirmedMainClass,
+            `GET #11 ${srvCase.code} isConfirmedMainClass`
+          );
+
+          if (srvCase.expect403) {
+            const sync403 = await postTeachingSyncRoute(
+              new NextRequest("http://127.0.0.1:3000/api/teaching-projects/sync", {
+                method: "POST",
+                headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+                body: JSON.stringify({ classCode: srvCase.code, expectedVersion: 1 }),
+              })
+            );
+            assert.equal(sync403.status, 403, `POST /sync #11 ${srvCase.code} must remain 403`);
+            const prog403 = await postTeachingProgressRoute(
+              new NextRequest("http://127.0.0.1:3000/api/teaching-projects/progress", {
+                method: "POST",
+                headers: { host: "127.0.0.1:3000", "content-type": "application/json" },
+                body: JSON.stringify({ classCode: srvCase.code, milestoneTaskCount: 1 }),
+              })
+            );
+            assert.equal(prog403.status, 403, `POST /progress #11 ${srvCase.code} must remain 403`);
+          }
+        }
+      } finally {
+        (TeachingProjectService as any).loadClassProject = origLoadClassProject;
+        if (origConfigDir === undefined) delete process.env.MINDX_CONFIG_DIR;
+        else process.env.MINDX_CONFIG_DIR = origConfigDir;
+        if (origAllowedDirs === undefined) delete process.env.ALLOWED_LOCAL_DIRS;
+        else process.env.ALLOWED_LOCAL_DIRS = origAllowedDirs;
+        fs.rmSync(isolatedCfgDir, { recursive: true, force: true });
+      }
+
+      // Verify P05 VM slice boundary in src/app/teaching-projects/page.tsx remains 100% intact
+      const tpPageSrcAfter = fs.readFileSync(
+        path.resolve(process.cwd(), "src", "app", "teaching-projects", "page.tsx"),
+        "utf8"
+      );
+      const p05Start = tpPageSrcAfter.indexOf("const handleApproveAndSyncToTeaching = ");
+      const p05End = tpPageSrcAfter.indexOf("\n  const handleBulkMilestoneUpdate", p05Start);
+      assert.ok(p05Start > 0 && p05End > p05Start, "P05 VM slice boundary must remain intact");
     } finally {
       await context.close();
       fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

@@ -8,6 +8,7 @@ import {
   computeSubmissionVersionToken,
   getDb,
   homeworkSubmissionRepo,
+  studentRepo,
   isResubmissionStatusTransition,
   scoreMatrixRepo,
   computeHomeworkContentHash,
@@ -45,6 +46,10 @@ function stripHtmlToPlainText(raw: string): string {
     .replace(/&amp;/gi, "&")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function isReconciliationLockedError(errorMessage?: string | null): boolean {
+  return String(errorMessage || "").includes("[Reconciliation Required]");
 }
 
 function buildManualTeacherCriteria(
@@ -327,11 +332,21 @@ export async function POST(req: Request) {
           const approvedIds: string[] = [];
           const skippedIds: Array<{ submissionId: string; reason: string }> = [];
           const draftVersions: Record<string, number> = {};
+          const contentHashes: Record<string, string> = {};
+          const submissionVersionTokens: Record<string, string> = {};
           const reviewedList = Array.isArray(body.reviewedSubmissions)
             ? body.reviewedSubmissions
             : null;
 
           for (const rec of records) {
+            const dbStudent = studentRepo.findOne(rec.studentId, classId);
+            if (dbStudent && dbStudent.isActive === 0) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason: `Học viên '${dbStudent.fullName || rec.studentId}' không còn ở trạng thái hoạt động (isActive=0), không thể duyệt.`,
+              });
+              continue;
+            }
             if (
               rec.parseStatus === "PARSE_ERROR" ||
               rec.parseStatus !== "PARSED" ||
@@ -364,6 +379,17 @@ export async function POST(req: Request) {
               continue;
             }
             if (
+              isReconciliationLockedError(rec.errorMessage) &&
+              !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
+            ) {
+              skippedIds.push({
+                submissionId: rec.submissionId,
+                reason:
+                  "[Reconciliation Required] Bài nộp đã gửi lên LMS và đang khóa chờ đối soát chỉ-đọc/thủ công — không tự động duyệt lại để tránh gửi trùng.",
+              });
+              continue;
+            }
+            if (
               (rec.status === "APPROVED" || rec.status === "VERIFIED") &&
               verifyHomeworkContentIntegrity(rec) &&
               !checkApprovalLmsVersionConflict(rec, null, recMatrixMeta)
@@ -381,6 +407,8 @@ export async function POST(req: Request) {
               }
               approvedIds.push(rec.submissionId);
               draftVersions[rec.submissionId] = currentDraftVersion;
+              contentHashes[rec.submissionId] = String(rec.contentHash || "").trim();
+              submissionVersionTokens[rec.submissionId] = computeSubmissionVersionToken(rec);
               continue;
             }
 
@@ -581,10 +609,10 @@ export async function POST(req: Request) {
               });
               continue;
             }
-            if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
+            if ((rec.decision || "GRADE") === "GRADE" && !Number.isInteger(effectiveScore)) {
               skippedIds.push({
                 submissionId: rec.submissionId,
-                reason: `Điểm chấm Checkpoint trên MindX LMS bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`,
+                reason: `Điểm chấm trên MindX LMS bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`,
               });
               continue;
             }
@@ -620,6 +648,12 @@ export async function POST(req: Request) {
             draftVersions[rec.submissionId] = Number(
               (savedApproved as any)?._draftVersion ?? savedApproved?.draftVersion ?? currentDraftVersion + 1
             );
+            contentHashes[rec.submissionId] = String(
+              savedApproved?.contentHash || updated.contentHash || ""
+            ).trim();
+            submissionVersionTokens[rec.submissionId] = computeSubmissionVersionToken(
+              savedApproved || updated
+            );
           }
 
           return {
@@ -627,6 +661,8 @@ export async function POST(req: Request) {
             approvedIds,
             skippedIds,
             draftVersions,
+            contentHashes,
+            submissionVersionTokens,
           };
         })
         .immediate();
@@ -701,6 +737,17 @@ export async function POST(req: Request) {
           };
         }
 
+        const dbStudentSingle = studentRepo.findOne(existing.studentId, classId);
+        if (dbStudentSingle && dbStudentSingle.isActive === 0) {
+          return {
+            httpStatus: 400,
+            payload: {
+              success: false,
+              error: `Học viên '${dbStudentSingle.fullName || existing.studentId}' không còn ở trạng thái hoạt động (isActive=0), không thể duyệt.`,
+            },
+          };
+        }
+
         if (
           existing.status === "PENDING_VERIFICATION" &&
           verifyHomeworkContentIntegrity(existing)
@@ -722,6 +769,24 @@ export async function POST(req: Request) {
               success: false,
               error:
                 "[Pending Verification] Bài nộp đã gửi điểm lên LMS và đang chờ xác thực chỉ-đọc (PENDING_VERIFICATION). Không thể duyệt lại bản chưa chỉnh sửa để tránh gửi trùng lệnh chấm điểm — hãy chạy đối chiếu chỉ-đọc hoặc sửa bản nháp trước nếu cần cập nhật.",
+            },
+          };
+        }
+
+        if (
+          isReconciliationLockedError(existing.errorMessage) &&
+          !checkApprovalLmsVersionConflict(
+            existing,
+            body,
+            matrixVersionBySubId.get(existing.submissionId)
+          )
+        ) {
+          return {
+            httpStatus: 409,
+            payload: {
+              success: false,
+              error:
+                "[Reconciliation Required] Bài nộp đã gửi lên LMS và đang khóa chờ đối soát chỉ-đọc/thủ công — không thể duyệt lại để tránh gửi trùng lệnh lên LMS.",
             },
           };
         }
@@ -917,6 +982,13 @@ export async function POST(req: Request) {
             _freshlyReviewed: true,
           } as any);
           const savedManual = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+          const manualDraftVer = savedManual
+            ? Number((savedManual as any)._draftVersion ?? savedManual.draftVersion ?? 1)
+            : 1;
+          const manualVerToken = savedManual ? computeSubmissionVersionToken(savedManual) : "";
+          const manualContentHash = String(
+            savedManual?.contentHash || manualRecord.contentHash || ""
+          ).trim();
 
           return {
             httpStatus: 200,
@@ -925,11 +997,12 @@ export async function POST(req: Request) {
               data: savedManual
                 ? {
                     ...savedManual,
-                    draftVersion: Number(
-                      (savedManual as any)._draftVersion ?? savedManual.draftVersion ?? 1
-                    ),
+                    draftVersion: manualDraftVer,
                     draftSeq: Number((savedManual as any)._draftSeq ?? 0),
-                    submissionVersionToken: computeSubmissionVersionToken(savedManual),
+                    submissionVersionToken: manualVerToken,
+                    contentHashes: { [savedManual.submissionId]: manualContentHash },
+                    draftVersions: { [savedManual.submissionId]: manualDraftVer },
+                    submissionVersionTokens: { [savedManual.submissionId]: manualVerToken },
                   }
                 : savedManual,
             },
@@ -1162,7 +1235,7 @@ export async function POST(req: Request) {
             },
           };
         }
-        if (isCheckpointSession && !Number.isInteger(effectiveScore)) {
+        if (decision === "GRADE" && !Number.isInteger(effectiveScore)) {
           return {
             httpStatus: 400,
             payload: {
@@ -1209,6 +1282,13 @@ export async function POST(req: Request) {
 
         homeworkSubmissionRepo.upsert(recordToApprove);
         const saved = homeworkSubmissionRepo.findBySubmissionId(submissionId);
+        const savedDraftVer = saved
+          ? Number((saved as any)._draftVersion ?? saved.draftVersion ?? 1)
+          : 1;
+        const savedVerToken = saved ? computeSubmissionVersionToken(saved) : "";
+        const savedContentHash = String(
+          saved?.contentHash || recordToApprove.contentHash || ""
+        ).trim();
 
         return {
           httpStatus: 200,
@@ -1217,9 +1297,12 @@ export async function POST(req: Request) {
             data: saved
               ? {
                   ...saved,
-                  draftVersion: Number((saved as any)._draftVersion ?? saved.draftVersion ?? 1),
+                  draftVersion: savedDraftVer,
                   draftSeq: Number((saved as any)._draftSeq ?? 0),
-                  submissionVersionToken: computeSubmissionVersionToken(saved),
+                  submissionVersionToken: savedVerToken,
+                  contentHashes: { [saved.submissionId]: savedContentHash },
+                  draftVersions: { [saved.submissionId]: savedDraftVer },
+                  submissionVersionTokens: { [saved.submissionId]: savedVerToken },
                 }
               : saved,
           },

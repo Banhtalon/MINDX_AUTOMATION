@@ -867,6 +867,58 @@ async function main() {
       taskQueue.resumeQueue();
     }
 
+    // [Wave 2b #08] Event-loop yield between GameMaker projects:
+    // Queue setImmediate(() => taskQueue.stopQueue()) right as student 1 enters stageGameMakerProjectToTemp
+    // -> student 1 finishes (stagedCount === 1), loop yields so Stop Bot runs BEFORE student 2 starts -> HTTP 409 aborted:true!
+    {
+      const origExistsSync = fs.existsSync;
+      let gmStageEnteredCount = 0;
+      let stopScheduled = false;
+      (fs as any).existsSync = function patchedExistsSync(p: fs.PathLike): boolean {
+        const s = String(p || "");
+        if (s.includes("mindx-demo-gm-stage") && s.endsWith(".ready.json")) {
+          gmStageEnteredCount += 1;
+          if (!stopScheduled && gmStageEnteredCount === 1) {
+            stopScheduled = true;
+            setImmediate(() => {
+              taskQueue.stopQueue();
+            });
+          }
+        }
+        return origExistsSync(p);
+      };
+      try {
+        const yieldStopRes = await launchPOST(
+          new Request("http://127.0.0.1:3000/api/demo-day/launch", {
+            method: "POST",
+            headers: localHeaders,
+            body: JSON.stringify({ action: "PREP_GAMEMAKER_CLASS", classId: gmClassId }),
+          })
+        );
+        const yieldStopJson = await yieldStopRes.json();
+        assert.equal(
+          yieldStopRes.status,
+          409,
+          `[Wave 2b #08] Stop Bot gửi qua setImmediate khi HV 1 đang giải nén phải trả HTTP 409 (got ${yieldStopRes.status})`
+        );
+        assert.equal(yieldStopJson.success, false);
+        assert.equal(yieldStopJson.aborted, true);
+        assert.equal(
+          yieldStopJson.stagedCount,
+          1,
+          `[Wave 2b #08] Phải dừng ngay sau HV 1 (stagedCount=1), got ${yieldStopJson.stagedCount}`
+        );
+        assert.equal(
+          gmStageEnteredCount,
+          1,
+          `[Wave 2b #08] HV 2 tuyệt đối không được bắt đầu giải nén (entered=${gmStageEnteredCount})`
+        );
+      } finally {
+        (fs as any).existsSync = origExistsSync;
+        taskQueue.resumeQueue();
+      }
+    }
+
     clearDryRunLaunchLog();
     const gmLaunchRes = await launchPOST(
       new Request("http://127.0.0.1:3000/api/demo-day/launch", {

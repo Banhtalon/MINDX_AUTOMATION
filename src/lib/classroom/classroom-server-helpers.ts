@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   classSessionRepo,
   classroomSessionLogRepo,
@@ -465,6 +466,18 @@ export interface ApplyClassroomLogsResult {
   missingActiveStudentIds: string[];
 }
 
+export interface ClassroomLogPendingCheckInput {
+  attendanceStatus?: string | null;
+  stars?: number | null;
+  medals?: number | null;
+  praiseCountsJson?: string | null;
+  issueCountsJson?: string | null;
+  teacherQuickNote?: string | null;
+  appliedToCommentAt?: string | null;
+  appliedContentHash?: string | null;
+  updatedAt?: string | null;
+}
+
 function hasNonZeroCountsJson(rawJson: unknown): boolean {
   if (!rawJson) return false;
   let parsed: unknown = rawJson;
@@ -492,7 +505,56 @@ function parseClassroomTimestampMs(raw?: string | null): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function isClassroomLogPending(log?: ClassroomSessionLogRecord | null): boolean {
+function canonicalizeCountsRecord<K extends string>(
+  rawJson: unknown,
+  allowedKeys: readonly K[]
+): Record<string, number> {
+  const parsed = parseClassroomCountsRecord(rawJson, allowedKeys);
+  const sortedKeys = Object.keys(parsed).sort();
+  const out: Record<string, number> = {};
+  for (const k of sortedKeys) {
+    const v = Number((parsed as Record<string, unknown>)[k]);
+    if (Number.isFinite(v) && v > 0) {
+      out[k] = Math.floor(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes a deterministic SHA-256 content fingerprint of a `classroom_session_logs` row
+ * so same-second edits AND sibling Top 3 medal shifts (which do not bump `rowVer`) are
+ * always detected accurately without timestamp-precision gaps.
+ */
+export function computeClassroomLogAppliedHash(
+  log?: ClassroomLogPendingCheckInput | null
+): string {
+  const rawAtt = String(log?.attendanceStatus || "PRESENT").trim().toUpperCase();
+  const attendanceStatus =
+    rawAtt === "ABSENT" || rawAtt === "LATE" ? rawAtt : "PRESENT";
+  const stars = Math.max(0, Math.floor(Number(log?.stars || 0)));
+  const medals = Math.max(0, Math.floor(Number(log?.medals || 0)));
+  const praiseCounts = canonicalizeCountsRecord(log?.praiseCountsJson, STORED_PRAISE_KEYS);
+  const issueCounts = canonicalizeCountsRecord(log?.issueCountsJson, ISSUE_KEYS);
+  const teacherQuickNote = String(log?.teacherQuickNote || "").trim();
+
+  const canonical = JSON.stringify({
+    attendanceStatus,
+    stars,
+    medals,
+    praiseCounts,
+    issueCounts,
+    teacherQuickNote,
+  });
+  return crypto.createHash("sha256").update(canonical).digest("hex");
+}
+
+/**
+ * Single shared source of truth for whether a `classroom_session_logs` row has meaningful
+ * unapplied changes. Uses `appliedContentHash` when present, with legacy timestamp fallback
+ * only for pre-v3.9.61 rows that have not been stamped with `appliedContentHash`.
+ */
+export function isClassroomLogPending(log?: ClassroomLogPendingCheckInput | null): boolean {
   if (!log) return false;
   const att = String(log.attendanceStatus || "").trim().toUpperCase();
   const hasMeaningfulData =
@@ -503,6 +565,11 @@ function isClassroomLogPending(log?: ClassroomSessionLogRecord | null): boolean 
     String(log.teacherQuickNote || "").trim() !== "" ||
     (att !== "" && att !== "PRESENT" && att !== "UNKNOWN");
   if (!hasMeaningfulData) return false;
+
+  const storedAppliedHash = String(log.appliedContentHash || "").trim();
+  if (storedAppliedHash !== "") {
+    return computeClassroomLogAppliedHash(log) !== storedAppliedHash;
+  }
 
   const appliedRaw = String(log.appliedToCommentAt || "").trim();
   if (!appliedRaw) return true;
@@ -808,21 +875,23 @@ export function applyClassroomLogsToSessionComments(params: {
     let skippedApprovedCount = 0;
     let mergedManualCount = 0;
 
-    // Do NOT bump `updatedAt` when only stamping `appliedToCommentAt` — prevents second-boundary
-    // clock drift (`updatedMs > appliedMs`) from keeping `pendingClassroomLogsCount > 0` forever.
+    // Do NOT bump `updatedAt` or `rowVer` when stamping `appliedToCommentAt` + `appliedContentHash`.
+    // Hashing the exact persisted `classroom_session_logs` content guarantees both same-second edits
+    // and sibling Top 3 medal shifts are detected accurately without timestamp-boundary bugs.
     const markAppliedStmt = db.prepare(`
       INSERT INTO classroom_session_logs (
         classId, sessionNumber, sessionId, studentId,
         attendanceStatus, stars, medals, praiseCountsJson, issueCountsJson,
-        teacherQuickNote, appliedToCommentAt, rowVer, updatedAt
+        teacherQuickNote, appliedToCommentAt, appliedContentHash, rowVer, updatedAt
       )
       VALUES (
         @classId, @sessionNumber, @sessionId, @studentId,
         @attendanceStatus, @stars, @medals, @praiseCountsJson, @issueCountsJson,
-        @teacherQuickNote, @appliedToCommentAt, 1, @appliedToCommentAt
+        @teacherQuickNote, @appliedToCommentAt, @appliedContentHash, 1, @appliedToCommentAt
       )
       ON CONFLICT(classId, sessionNumber, studentId) DO UPDATE SET
-        appliedToCommentAt = excluded.appliedToCommentAt
+        appliedToCommentAt = excluded.appliedToCommentAt,
+        appliedContentHash = excluded.appliedContentHash
     `);
 
     const resolveAppliedStampForStudent = (studentId: string): string => {
@@ -830,6 +899,24 @@ export function applyClassroomLogsToSessionComments(params: {
       const existingUpdatedMs = parseClassroomTimestampMs(rowLog?.updatedAt);
       const stampMs = Math.max(Date.now(), existingUpdatedMs ?? 0);
       return new Date(stampMs).toISOString();
+    };
+
+    const resolveAppliedContentHashForStudent = (
+      studentId: string,
+      fallbackRow: ClassroomStudentState
+    ): string => {
+      const rowLog = logByStudent.get(studentId);
+      if (rowLog) {
+        return computeClassroomLogAppliedHash(rowLog);
+      }
+      return computeClassroomLogAppliedHash({
+        attendanceStatus: fallbackRow.attendanceStatus,
+        stars: fallbackRow.stars,
+        medals: fallbackRow.medals,
+        praiseCountsJson: JSON.stringify(fallbackRow.praiseCounts),
+        issueCountsJson: JSON.stringify(fallbackRow.issueCounts),
+        teacherQuickNote: fallbackRow.teacherQuickNote,
+      });
     };
 
     if (sessionNumber >= 1 && sessionNumber <= 13) {
@@ -980,6 +1067,7 @@ export function applyClassroomLogsToSessionComments(params: {
           issueCountsJson: JSON.stringify(rowState.issueCounts),
           teacherQuickNote: rowState.teacherQuickNote,
           appliedToCommentAt: resolveAppliedStampForStudent(rowState.studentId),
+          appliedContentHash: resolveAppliedContentHashForStudent(rowState.studentId, rowState),
         });
       }
 
@@ -1065,6 +1153,7 @@ export function applyClassroomLogsToSessionComments(params: {
         issueCountsJson: JSON.stringify(rowState.issueCounts),
         teacherQuickNote: rowState.teacherQuickNote,
         appliedToCommentAt: resolveAppliedStampForStudent(rowState.studentId),
+        appliedContentHash: resolveAppliedContentHashForStudent(rowState.studentId, rowState),
       });
     }
 

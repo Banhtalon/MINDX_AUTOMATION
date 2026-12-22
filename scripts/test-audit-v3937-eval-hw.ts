@@ -1121,6 +1121,8 @@ async function main() {
 
       // 4b. changed-while-reading: STU_01 becomes inactive during 2nd FindStudentSubmission (Read-after-Write)
       resetHwFixture();
+      const preChangedHash = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!.contentHash;
+      assert.ok(preChangedHash, "Seeded SUB_HW1_S1 must have non-empty approved contentHash");
       onFindHook = (count) => {
         if (count === 2) {
           studentRepo.upsert({ classId: CLASS_ID, studentId: "STU_01", fullName: "Nguyễn Minh Anh", isActive: 0 });
@@ -1131,20 +1133,38 @@ async function main() {
       assert.equal(rChangedReading.json.success, false);
       assert.equal(rChangedReading.json.data.verifiedCount, 0, "MUST NOT mark VERIFIED if student became inactive during readback");
       assert.equal(rChangedReading.json.data.failedCount, 1);
+      assert.equal(rChangedReading.json.data.pendingVerificationCount, 1, "Must park post-write inactive row in pendingVerificationCount");
       assert.ok(
         String(rChangedReading.json.error || "").includes("[Reconciliation Required]"),
         `Expected [Reconciliation Required] warning, got: ${rChangedReading.json.error}`
       );
       const dbAfterChanged = homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")!;
-      assert.equal(dbAfterChanged.status, "FAILED");
-      assert.equal(dbAfterChanged.contentHash, "", "contentHash must be cleared to prevent silent auto-retry");
+      assert.equal(
+        dbAfterChanged.status,
+        "PENDING_VERIFICATION",
+        "Post-write inactive row must lock in PENDING_VERIFICATION (read-only reconciliation, never FAILED)"
+      );
+      assert.equal(
+        dbAfterChanged.contentHash,
+        preChangedHash,
+        "contentHash must be preserved (non-empty) so read-only reconciliation can verify without re-sending mutation"
+      );
+      assert.ok(
+        String(dbAfterChanged.errorMessage || "").includes("[Reconciliation Required]"),
+        "DB errorMessage must record [Reconciliation Required]"
+      );
 
-      // Subsequent retry MUST send 0 MarkStudentSubmission mutations
+      // Subsequent retry MUST send 0 MarkStudentSubmission mutations and stay locked in PENDING_VERIFICATION
       capturedOps = [];
       onFindHook = null;
       const rRetryAfterInactive = await postHwSaveLms({ submissionId: "SUB_HW1_S1" });
       assert.equal(markIds().length, 0, "Follow-up call after post-write inactive failure MUST send 0 mutations");
       assert.equal(rRetryAfterInactive.json.data.verifiedCount, 0);
+      assert.equal(
+        homeworkSubmissionRepo.findBySubmissionId("SUB_HW1_S1")?.status,
+        "PENDING_VERIFICATION",
+        "Retry while still inactive must stay locked in PENDING_VERIFICATION"
+      );
       console.log("  -> PASS [J09-HW].");
     }
 

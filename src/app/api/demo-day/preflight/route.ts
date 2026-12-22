@@ -47,6 +47,20 @@ function emergencyStopResponse() {
   );
 }
 
+async function yieldBetweenPrepItems(
+  startStopEpoch: number,
+  hasMoreItems: boolean
+): Promise<boolean> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  if (isEmergencyStopped(startStopEpoch)) return true;
+  if (hasMoreItems) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (isEmergencyStopped(startStopEpoch)) return true;
+  }
+  return false;
+}
+
 function findGameMakerArchiveRelPath(
   entryOptions: Array<{ value: string; label: string; kind: string }>,
   primaryGameMakerRelPath?: string,
@@ -244,12 +258,14 @@ export async function POST(req: Request) {
       let aborted = false;
       const errors: Array<{ studentId: string; fullName: string; error: string }> = [];
 
-      for (const t of targets) {
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
         if (isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
         }
         if (t.item.excluded || !t.studentRootDir) continue;
+        let didSyncWork = false;
 
         // 1. Pre-build GameMaker Offline WASM cache
         if (gmToolchain.installed && t.item.hasGameMakerArchive) {
@@ -289,6 +305,7 @@ export async function POST(req: Request) {
 
         // 2. Pre-unpack student .zip archives (for Web / Python zip submissions)
         if (t.scannedZipRelPaths.length > 0 && t.needsZipUnpack) {
+          didSyncWork = true;
           try {
             stageZipArchiveToTemp({
               classId,
@@ -309,7 +326,10 @@ export async function POST(req: Request) {
           }
         }
 
-        if (isEmergencyStopped(startStopEpoch)) {
+        if (didSyncWork && (await yieldBetweenPrepItems(startStopEpoch, true))) {
+          aborted = true;
+          break;
+        } else if (!didSyncWork && isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
         }
@@ -320,6 +340,7 @@ export async function POST(req: Request) {
           t.item.slide.kind === "LOCAL_PPTX" &&
           t.item.slide.relPath
         ) {
+          didSyncWork = true;
           try {
             const safeSlidePath = resolveSafeStudentFile(
               t.studentRootDir,
@@ -339,6 +360,11 @@ export async function POST(req: Request) {
               ),
             });
           }
+        }
+
+        if (await yieldBetweenPrepItems(startStopEpoch, i < targets.length - 1)) {
+          aborted = true;
+          break;
         }
       }
 

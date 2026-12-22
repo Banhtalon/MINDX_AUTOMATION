@@ -38,6 +38,21 @@ function inferLaunchHttpStatus(message: string): number {
   return 422;
 }
 
+async function yieldBetweenBatchItems(
+  startStopEpoch: number,
+  hasMoreItems: boolean
+): Promise<boolean> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  if (isEmergencyStopped(startStopEpoch)) return true;
+  if (hasMoreItems) {
+    // Allow timers + poll phase (incoming HTTP Stop Bot requests) to run before next sync stage
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (isEmergencyStopped(startStopEpoch)) return true;
+  }
+  return false;
+}
+
 export async function POST(req: Request) {
   const guard = validateLocalRequest(req);
   if (guard) return guard;
@@ -101,7 +116,8 @@ export async function POST(req: Request) {
       let aborted = false;
       const errors: Array<{ studentId: string; fullName: string; error: string }> = [];
 
-      for (const t of targets) {
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
         if (isEmergencyStopped(startStopEpoch)) {
           aborted = true;
           break;
@@ -133,7 +149,7 @@ export async function POST(req: Request) {
             error: sanitizeErrorMessage(err instanceof Error ? err : "Lỗi giải nén dự án GameMaker"),
           });
         }
-        if (isEmergencyStopped(startStopEpoch)) {
+        if (await yieldBetweenBatchItems(startStopEpoch, i < targets.length - 1)) {
           aborted = true;
           break;
         }

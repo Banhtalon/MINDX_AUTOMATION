@@ -513,6 +513,7 @@ function initSchema(db: Database.Database) {
       issueCountsJson TEXT NOT NULL DEFAULT '{}',
       teacherQuickNote TEXT NOT NULL DEFAULT '',
       appliedToCommentAt TEXT DEFAULT NULL,
+      appliedContentHash TEXT NOT NULL DEFAULT '',
       rowVer INTEGER NOT NULL DEFAULT 1,
       createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -702,6 +703,17 @@ function initSchema(db: Database.Database) {
     }
     if (hwCols.length > 0 && !hwCols.some((c) => c.name === "lmsSubmissionStatus")) {
       db.exec(`ALTER TABLE homework_submissions ADD COLUMN lmsSubmissionStatus TEXT DEFAULT NULL`);
+    }
+  } catch {}
+
+  try {
+    const clsLogCols = db
+      .prepare(`PRAGMA table_info(classroom_session_logs)`)
+      .all() as Array<{ name: string }>;
+    if (clsLogCols.length > 0 && !clsLogCols.some((c) => c.name === "appliedContentHash")) {
+      db.exec(
+        `ALTER TABLE classroom_session_logs ADD COLUMN appliedContentHash TEXT NOT NULL DEFAULT ''`
+      );
     }
   } catch {}
 
@@ -13321,6 +13333,7 @@ export interface ClassroomSessionLogRecord {
   issueCountsJson: string;
   teacherQuickNote: string;
   appliedToCommentAt?: string | null;
+  appliedContentHash?: string | null;
   rowVer?: number;
   createdAt?: string;
   updatedAt?: string;

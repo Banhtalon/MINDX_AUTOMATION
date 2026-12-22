@@ -31,12 +31,16 @@ import {
   resolveCheckpointStageForSession,
 } from "@/lib/checkpoint/checkpoint-competency";
 import { computeCheckpointDataForSession } from "@/lib/checkpoint/checkpoint-history-loader";
+import { isClassroomLogPending } from "@/lib/classroom/classroom-server-helpers";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 const safeFilterInheritableQuickTags =
   typeof filterInheritableQuickTags === "function"
     ? filterInheritableQuickTags
     : (tags: string[]) => tags;
+
+const safeIsClassroomLogPending =
+  typeof isClassroomLogPending === "function" ? isClassroomLogPending : () => false;
 
 function parseVerifiedSessionNumber(sid: unknown, dbSessionNum?: unknown): number {
   const n = Number(dbSessionNum);
@@ -47,33 +51,6 @@ function parseVerifiedSessionNumber(sid: unknown, dbSessionNum?: unknown): numbe
   if (!match) return 0;
   const parsed = Number(match[1]);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function hasNonZeroCountsJson(rawJson: unknown): boolean {
-  if (!rawJson) return false;
-  let parsed: unknown = rawJson;
-  if (typeof rawJson === "string") {
-    const trimmed = rawJson.trim();
-    if (!trimmed || trimmed === "{}") return false;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      return false;
-    }
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  return Object.values(parsed as Record<string, unknown>).some((v) => {
-    const n = Number(v);
-    return Number.isFinite(n) && n !== 0;
-  });
-}
-
-function parseClassroomTimestampMs(raw?: string | null): number | null {
-  const s = String(raw || "").trim();
-  if (!s) return null;
-  const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s) ? s.replace(" ", "T") : s;
-  const ms = Date.parse(isoLike);
-  return Number.isFinite(ms) ? ms : null;
 }
 
 const safeResolveCheckpointStageList =
@@ -393,7 +370,7 @@ export async function GET(req: Request) {
         if (typeof (db as any)?.prepare === "function") {
           const logRows = (db as any)
             .prepare(
-              `SELECT studentId, attendanceStatus, stars, medals, praiseCountsJson, issueCountsJson, teacherQuickNote, appliedToCommentAt, updatedAt
+              `SELECT studentId, attendanceStatus, stars, medals, praiseCountsJson, issueCountsJson, teacherQuickNote, appliedToCommentAt, appliedContentHash, updatedAt
                FROM classroom_session_logs
                WHERE classId = ? AND sessionNumber = ?`
             )
@@ -406,37 +383,14 @@ export async function GET(req: Request) {
             issueCountsJson?: string;
             teacherQuickNote?: string;
             appliedToCommentAt?: string | null;
+            appliedContentHash?: string | null;
             updatedAt?: string | null;
           }>;
           const pendingIds = new Set<string>();
           for (const log of logRows || []) {
             const sid = String(log?.studentId || "").trim();
             if (!sid || !activeStudentIds.has(sid) || lockedCommentStudentIds.has(sid)) continue;
-            const att = String(log?.attendanceStatus || "").trim().toUpperCase();
-            const hasMeaningfulData =
-              Number(log?.stars || 0) > 0 ||
-              Number(log?.medals || 0) > 0 ||
-              hasNonZeroCountsJson(log?.praiseCountsJson) ||
-              hasNonZeroCountsJson(log?.issueCountsJson) ||
-              String(log?.teacherQuickNote || "").trim() !== "" ||
-              (att !== "" && att !== "PRESENT" && att !== "UNKNOWN");
-            if (!hasMeaningfulData) continue;
-
-            const appliedRaw = String(log?.appliedToCommentAt || "").trim();
-            if (!appliedRaw) {
-              pendingIds.add(sid);
-              continue;
-            }
-            const updatedRaw = String(log?.updatedAt || "").trim();
-            const appliedMs = parseClassroomTimestampMs(appliedRaw);
-            const updatedMs = parseClassroomTimestampMs(updatedRaw);
-            const isUpdatedAfterApply =
-              appliedMs === null
-                ? true
-                : updatedMs !== null
-                  ? updatedMs > appliedMs
-                  : updatedRaw > appliedRaw;
-            if (isUpdatedAfterApply) {
+            if (safeIsClassroomLogPending(log)) {
               pendingIds.add(sid);
             }
           }

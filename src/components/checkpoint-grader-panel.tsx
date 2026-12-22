@@ -197,6 +197,20 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+export interface ExpectedSaveTarget {
+  submissionId: string;
+  expectedContentHash: string;
+  expectedDraftVersion: number;
+  expectedSubmissionVersionToken: string;
+}
+
+export function isRowReconciliationLocked(
+  sub: Pick<SubmissionItemDto, "status" | "errorMessage">
+): boolean {
+  if (sub.status === "PENDING_VERIFICATION") return true;
+  return String(sub.errorMessage || "").includes("[Reconciliation Required]");
+}
+
 export interface SaveToLmsGuardSubmission {
   submissionId: string;
   fullName: string;
@@ -210,6 +224,9 @@ export interface SaveToLmsGuardSubmission {
     | "VERIFIED"
     | "FAILED";
   teacherOverrideScore: number | null;
+  calculatedScore?: number;
+  isActive?: boolean;
+  errorMessage?: string | null;
   feedbackHtml: string;
   decision: "GRADE" | "REDO";
 }
@@ -285,9 +302,7 @@ function hasUnsavedLocalEditsForRow(params: {
   }
   const savedOverride =
     typeof row.teacherOverrideScore === "number" && Number.isFinite(row.teacherOverrideScore)
-      ? String(
-          isCheckpointTarget ? Math.round(row.teacherOverrideScore) : row.teacherOverrideScore
-        )
+      ? String(row.teacherOverrideScore)
       : "";
   const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, row.submissionId);
   const curOverride = (
@@ -389,18 +404,22 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
     const rawOverride = (overrideEdits[singleSubmissionId] ?? "").trim();
     if (rawOverride !== "") {
       const n = Number(rawOverride);
+      const curDec = isCheckpointTarget
+        ? "GRADE"
+        : decisionEdits[singleSubmissionId] ?? "GRADE";
+      const requiresInteger = isCheckpointTarget || curDec === "GRADE";
       if (
         !Number.isFinite(n) ||
         n < 0 ||
         n > 100 ||
-        (isCheckpointTarget && !Number.isInteger(n))
+        (requiresInteger && !Number.isInteger(n))
       ) {
         return {
           ok: false,
           reason: "INVALID_SCORE",
           submissionId: singleSubmissionId,
           fullName: singleSubmissionId,
-          message: isCheckpointTarget
+          message: requiresInteger
             ? `Điểm chốt của '${singleSubmissionId}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`
             : `Điểm chốt của '${singleSubmissionId}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
         };
@@ -429,22 +448,52 @@ export function validateBeforeSaveToLms(input: SaveToLmsGuardInput): SaveToLmsGu
 
   // Pass 1: Invalid score input blocks immediately (even if also dirty or saving).
   for (const s of targetRows) {
+    if (s.isActive === false) continue;
+    const effectiveDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : decisionEdits[s.submissionId] ?? (s.decision === "REDO" ? "REDO" : "GRADE");
+    const requiresInteger =
+      isCheckpointTarget || s.parseStatus === "PARSE_ERROR" || effectiveDecision === "GRADE";
     const hasOverrideKey = Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId);
-    if (!hasOverrideKey) continue;
-    const curOverride = String(overrideEdits[s.submissionId] ?? "").trim();
-    if (curOverride === "") continue;
-    const n = Number(curOverride);
-    const requiresInteger = isCheckpointTarget || s.parseStatus === "PARSE_ERROR";
-    if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
-      return {
-        ok: false,
-        reason: "INVALID_SCORE",
-        submissionId: s.submissionId,
-        fullName: s.fullName,
-        message: requiresInteger
-          ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`
-          : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
-      };
+    const curOverride = hasOverrideKey ? String(overrideEdits[s.submissionId] ?? "").trim() : "";
+    if (curOverride !== "") {
+      const n = Number(curOverride);
+      if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
+        return {
+          ok: false,
+          reason: "INVALID_SCORE",
+          submissionId: s.submissionId,
+          fullName: s.fullName,
+          message: requiresInteger
+            ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`
+            : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
+        };
+      }
+      continue;
+    }
+    if (requiresInteger && s.parseStatus !== "PARSE_ERROR" && s.status !== "VERIFIED") {
+      const storedScore =
+        typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+          ? s.teacherOverrideScore
+          : typeof s.calculatedScore === "number" && Number.isFinite(s.calculatedScore)
+          ? s.calculatedScore
+          : null;
+      if (
+        storedScore !== null &&
+        (!Number.isFinite(storedScore) ||
+          storedScore < 0 ||
+          storedScore > 100 ||
+          !Number.isInteger(storedScore))
+      ) {
+        return {
+          ok: false,
+          reason: "INVALID_SCORE",
+          submissionId: s.submissionId,
+          fullName: s.fullName,
+          message: `Điểm chốt của '${s.fullName}' (${storedScore}) bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ, lưu và duyệt lại trước khi đẩy lên LMS.`,
+        };
+      }
     }
   }
 
@@ -516,6 +565,8 @@ export interface BatchApproveAndSavePlan {
   excludedPendingVerificationCount: number;
   excludedRedoLockedCount: number;
   excludedVerifiedCount: number;
+  excludedInactiveCount: number;
+  excludedInvalidScoreCount: number;
   excludedNotReadyCount: number;
 }
 
@@ -547,10 +598,12 @@ export function computeBatchApproveAndSavePlan(params: {
   let excludedPendingVerificationCount = 0;
   let excludedRedoLockedCount = 0;
   let excludedVerifiedCount = 0;
+  let excludedInactiveCount = 0;
+  let excludedInvalidScoreCount = 0;
   let excludedNotReadyCount = 0;
 
   for (const s of submissions) {
-    if (s.status === "PENDING_VERIFICATION") {
+    if (isRowReconciliationLocked(s)) {
       excludedPendingVerificationCount += 1;
       continue;
     }
@@ -560,6 +613,10 @@ export function computeBatchApproveAndSavePlan(params: {
     }
     if (s.status === "SAVING") {
       excludedNotReadyCount += 1;
+      continue;
+    }
+    if (s.isActive === false) {
+      excludedInactiveCount += 1;
       continue;
     }
 
@@ -590,6 +647,26 @@ export function computeBatchApproveAndSavePlan(params: {
         excludedParseErrorCount += 1;
         continue;
       }
+      const savedOverrideStr =
+        typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+          ? String(s.teacherOverrideScore)
+          : "";
+      const curOverrideStr = (
+        Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId)
+          ? String(overrideEdits[s.submissionId] ?? "")
+          : savedOverrideStr
+      ).trim();
+      const scoreVal =
+        curOverrideStr !== "" ? Number(curOverrideStr) : Number(s.calculatedScore ?? 0);
+      if (
+        !Number.isFinite(scoreVal) ||
+        scoreVal < 0 ||
+        scoreVal > 100 ||
+        !Number.isInteger(scoreVal)
+      ) {
+        excludedInvalidScoreCount += 1;
+        continue;
+      }
       if (hasUnsaved) {
         blockedManualParseErrorRows.push(s);
       } else {
@@ -602,6 +679,52 @@ export function computeBatchApproveAndSavePlan(params: {
     if (s.parseStatus !== "PARSED") {
       excludedNotReadyCount += 1;
       continue;
+    }
+
+    // Unified integer 0..100 rule whenever decision === "GRADE" (both Checkpoint & Homework)
+    const savedOverrideStr =
+      typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+        ? String(s.teacherOverrideScore)
+        : "";
+    const curOverrideStr = (
+      Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId)
+        ? String(overrideEdits[s.submissionId] ?? "")
+        : savedOverrideStr
+    ).trim();
+    const requiresIntegerScore = isCheckpointTarget || effectiveDecision === "GRADE";
+    if (curOverrideStr !== "") {
+      const n = Number(curOverrideStr);
+      if (
+        !Number.isFinite(n) ||
+        n < 0 ||
+        n > 100 ||
+        (requiresIntegerScore && !Number.isInteger(n))
+      ) {
+        excludedInvalidScoreCount += 1;
+        continue;
+      }
+    } else if (requiresIntegerScore) {
+      const hasAiCriteria =
+        s.criteriaGrades.length > 0 && !isManualTeacherCriteria(s.criteriaGrades);
+      const hasStoredScore =
+        hasAiCriteria ||
+        (typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)) ||
+        (s.status !== "PENDING" && s.status !== "FAILED");
+      if (hasStoredScore) {
+        const baseScore =
+          typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
+            ? s.teacherOverrideScore
+            : Number(s.calculatedScore ?? 0);
+        if (
+          !Number.isFinite(baseScore) ||
+          baseScore < 0 ||
+          baseScore > 100 ||
+          !Number.isInteger(baseScore)
+        ) {
+          excludedInvalidScoreCount += 1;
+          continue;
+        }
+      }
     }
 
     const isCleanAlreadyPushable =
@@ -624,17 +747,6 @@ export function computeBatchApproveAndSavePlan(params: {
     if (s.status === "PENDING" || (s.status === "FAILED" && !s.contentHash)) {
       const hasAiCriteria =
         s.criteriaGrades.length > 0 && !isManualTeacherCriteria(s.criteriaGrades);
-      const savedOverrideStr =
-        typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
-          ? String(
-              isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
-            )
-          : "";
-      const curOverrideStr = (
-        Object.prototype.hasOwnProperty.call(overrideEdits, s.submissionId)
-          ? String(overrideEdits[s.submissionId] ?? "")
-          : savedOverrideStr
-      ).trim();
       const curNotePlain = (
         Object.prototype.hasOwnProperty.call(noteEdits, s.submissionId)
           ? String(noteEdits[s.submissionId] ?? "")
@@ -672,6 +784,8 @@ export function computeBatchApproveAndSavePlan(params: {
     excludedPendingVerificationCount,
     excludedRedoLockedCount,
     excludedVerifiedCount,
+    excludedInactiveCount,
+    excludedInvalidScoreCount,
     excludedNotReadyCount,
   };
 }
@@ -784,10 +898,15 @@ export default function CheckpointGraderPanel({
   );
   const latestSubDraftSeqRef = useRef<Record<string, number>>({});
   const latestKnownDraftVersionRef = useRef<Record<string, number>>({});
+  const localEditSeqRef = useRef<Record<string, number>>({});
   const pendingDraftPromisesRef = useRef<Record<string, Promise<SubmissionItemDto | null>>>({});
   const suppressBlurSaveRef = useRef<Record<string, boolean>>({});
   const inFlightApproveSaveRef = useRef<string | null>(null);
   const approveSaveOpSeqRef = useRef(0);
+
+  const bumpLocalEditSeq = (subId: string) => {
+    localEditSeqRef.current[subId] = (localEditSeqRef.current[subId] ?? 0) + 1;
+  };
 
   const syncLoadedDraftMeta = (rows: SubmissionItemDto[], preservedSubIds?: Set<string>) => {
     let maxServerDraftSeq = 0;
@@ -1013,11 +1132,7 @@ export default function CheckpointGraderPanel({
           const serverNote = htmlToEditableText(r.feedbackHtml);
           const serverOverride =
             typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
-              ? String(
-                  targetKind === "CHECKPOINT"
-                    ? Math.round(r.teacherOverrideScore)
-                    : r.teacherOverrideScore
-                )
+              ? String(r.teacherOverrideScore)
               : "";
           const serverDecision: "GRADE" | "REDO" =
             targetKind === "HOMEWORK" && r.decision === "REDO" ? "REDO" : "GRADE";
@@ -1087,11 +1202,7 @@ export default function CheckpointGraderPanel({
             const prevOverrideFallback =
               typeof prevRow.teacherOverrideScore === "number" &&
               Number.isFinite(prevRow.teacherOverrideScore)
-                ? String(
-                    targetKind === "CHECKPOINT"
-                      ? Math.round(prevRow.teacherOverrideScore)
-                      : prevRow.teacherOverrideScore
-                  )
+                ? String(prevRow.teacherOverrideScore)
                 : "";
             const keptOverride = Object.prototype.hasOwnProperty.call(
               overrideEditsRef.current,
@@ -1303,6 +1414,7 @@ export default function CheckpointGraderPanel({
     inFlightApproveSaveRef.current = null;
     latestSubDraftSeqRef.current = {};
     latestKnownDraftVersionRef.current = {};
+    localEditSeqRef.current = {};
     setIsLoadingData(false);
     setIsGeneratingRubric(false);
     setIsSavingRubric(false);
@@ -1506,7 +1618,7 @@ export default function CheckpointGraderPanel({
     nextCriteria?: CriterionGradeDto[],
     nextDecisionOverride?: "GRADE" | "REDO"
   ): Promise<SubmissionItemDto | null> => {
-    if (sub.status === "PENDING_VERIFICATION") {
+    if (isRowReconciliationLocked(sub)) {
       setDirtySubIds((prev) => {
         if (!prev[sub.submissionId]) return prev;
         const next = { ...prev };
@@ -1526,6 +1638,13 @@ export default function CheckpointGraderPanel({
       const scopeAtStart = currentScopeKey;
       const latestSub =
         submissionsRef.current.find((item) => item.submissionId === sub.submissionId) || sub;
+      const effectiveDecision: "GRADE" | "REDO" =
+        isCheckpointTarget || latestSub.parseStatus === "PARSE_ERROR"
+          ? "GRADE"
+          : nextDecisionOverride ??
+            decisionEditsRef.current[latestSub.submissionId] ??
+            latestSub.decision ??
+            "GRADE";
       const overrideStr =
         nextOverrideRaw !== undefined
           ? nextOverrideRaw.trim()
@@ -1533,21 +1652,25 @@ export default function CheckpointGraderPanel({
       let parsedOverride: number | null = null;
       if (overrideStr !== "") {
         const n = Number(overrideStr);
+        const requiresInteger =
+          isCheckpointTarget ||
+          latestSub.parseStatus === "PARSE_ERROR" ||
+          effectiveDecision === "GRADE";
         if (
           !Number.isFinite(n) ||
           n < 0 ||
           n > 100 ||
-          (isCheckpointTarget && !Number.isInteger(n))
+          (requiresInteger && !Number.isInteger(n))
         ) {
           setBanner({
             type: "error",
-            text: isCheckpointTarget
+            text: requiresInteger
               ? `Điểm chốt của '${latestSub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
               : `Điểm chốt của '${latestSub.fullName}' phải nằm trong khoảng 0 đến 100.`,
           });
           return null;
         }
-        parsedOverride = isCheckpointTarget ? n : Math.round(n * 100) / 100;
+        parsedOverride = requiresInteger ? n : Math.round(n * 100) / 100;
       }
 
       const noteText =
@@ -1560,13 +1683,6 @@ export default function CheckpointGraderPanel({
         latestSub.feedbackHtml
           ? latestSub.feedbackHtml
           : editableTextToSafeHtml(noteText);
-      const effectiveDecision: "GRADE" | "REDO" =
-        isCheckpointTarget || latestSub.parseStatus === "PARSE_ERROR"
-          ? "GRADE"
-          : nextDecisionOverride ??
-            decisionEditsRef.current[latestSub.submissionId] ??
-            latestSub.decision ??
-            "GRADE";
 
       const shouldIncludeCriteria =
         nextCriteria !== undefined || latestSub.criteriaGrades.length > 0;
@@ -1870,10 +1986,17 @@ export default function CheckpointGraderPanel({
   ): Promise<{ ok: true; updated: SubmissionItemDto } | { ok: false }> => {
     const sub =
       submissionsRef.current.find((item) => item.submissionId === subArg.submissionId) || subArg;
-    if (sub.status === "PENDING_VERIFICATION") {
+    if (isRowReconciliationLocked(sub)) {
       setBanner({
         type: "info",
-        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang khóa đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+      });
+      return { ok: false };
+    }
+    if (sub.isActive === false) {
+      setBanner({
+        type: "error",
+        text: `Học viên '${sub.fullName}' đã ngừng học (inactive) trong lớp nên không thể duyệt hoặc đẩy điểm lên LMS.`,
       });
       return { ok: false };
     }
@@ -1886,13 +2009,15 @@ export default function CheckpointGraderPanel({
     }
     const isManualNoAiCriteria =
       sub.criteriaGrades.length === 0 || isManualTeacherCriteria(sub.criteriaGrades);
+    const currentDecision: "GRADE" | "REDO" =
+      isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
+        ? "GRADE"
+        : decisionEditsRef.current[sub.submissionId] ?? sub.decision ?? "GRADE";
+    const requiresIntegerScore =
+      isCheckpointTarget || sub.parseStatus === "PARSE_ERROR" || currentDecision === "GRADE";
     const savedOverrideStr =
       typeof sub.teacherOverrideScore === "number" && Number.isFinite(sub.teacherOverrideScore)
-        ? String(
-            isCheckpointTarget
-              ? Math.round(sub.teacherOverrideScore)
-              : sub.teacherOverrideScore
-          )
+        ? String(sub.teacherOverrideScore)
         : "";
     const currentOverrideStr = (
       Object.prototype.hasOwnProperty.call(overrideEditsRef.current, sub.submissionId)
@@ -1909,7 +2034,7 @@ export default function CheckpointGraderPanel({
       setBanner({
         type: "error",
         text: `Bài của '${sub.fullName}' chưa có điểm AI. Vui lòng nhập điểm${
-          isCheckpointTarget ? " số nguyên (0–100)" : " (0–100)"
+          requiresIntegerScore ? " số nguyên (0–100)" : " (0–100)"
         } trước khi duyệt hoặc bấm "⚡ Chấm riêng".`,
       });
       return { ok: false };
@@ -1921,13 +2046,30 @@ export default function CheckpointGraderPanel({
         !Number.isFinite(n) ||
         n < 0 ||
         n > 100 ||
-        (isCheckpointTarget && !Number.isInteger(n))
+        (requiresIntegerScore && !Number.isInteger(n))
       ) {
         setBanner({
           type: "error",
-          text: isCheckpointTarget
+          text: requiresIntegerScore
             ? `Điểm chốt của '${sub.fullName}' bắt buộc là số nguyên từ 0 đến 100.`
             : `Điểm chốt của '${sub.fullName}' phải nằm trong khoảng 0 đến 100.`,
+        });
+        return { ok: false };
+      }
+    } else if (requiresIntegerScore) {
+      const baseScore =
+        typeof sub.teacherOverrideScore === "number" && Number.isFinite(sub.teacherOverrideScore)
+          ? sub.teacherOverrideScore
+          : Number(sub.calculatedScore ?? 0);
+      if (
+        !Number.isFinite(baseScore) ||
+        baseScore < 0 ||
+        baseScore > 100 ||
+        !Number.isInteger(baseScore)
+      ) {
+        setBanner({
+          type: "error",
+          text: `Điểm chốt của '${sub.fullName}' (${baseScore}) bắt buộc là số nguyên từ 0 đến 100.`,
         });
         return { ok: false };
       }
@@ -1947,10 +2089,6 @@ export default function CheckpointGraderPanel({
     try {
       let latest = sub;
       const savedNotePlain = htmlToEditableText(sub.feedbackHtml).trim();
-      const currentDecision: "GRADE" | "REDO" =
-        isCheckpointTarget || sub.parseStatus === "PARSE_ERROR"
-          ? "GRADE"
-          : decisionEditsRef.current[sub.submissionId] ?? sub.decision ?? "GRADE";
       const savedDecision: "GRADE" | "REDO" = sub.decision === "REDO" ? "REDO" : "GRADE";
 
       const needsDraftFlush =
@@ -2030,11 +2168,7 @@ export default function CheckpointGraderPanel({
       const normalizedOverride =
         typeof mergedRow.teacherOverrideScore === "number" &&
         Number.isFinite(mergedRow.teacherOverrideScore)
-          ? String(
-              isCheckpointTarget
-                ? Math.round(mergedRow.teacherOverrideScore)
-                : mergedRow.teacherOverrideScore
-            )
+          ? String(mergedRow.teacherOverrideScore)
           : "";
       const normalizedDecision: "GRADE" | "REDO" =
         isCheckpointTarget || mergedRow.parseStatus === "PARSE_ERROR"
@@ -2316,6 +2450,20 @@ export default function CheckpointGraderPanel({
   };
 
   const handleApproveManualParseError = async (sub: SubmissionItemDto) => {
+    if (isRowReconciliationLocked(sub)) {
+      setBanner({
+        type: "info",
+        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang khóa đối chiếu chỉ-đọc.`,
+      });
+      return;
+    }
+    if (sub.isActive === false) {
+      setBanner({
+        type: "error",
+        text: `Học viên '${sub.fullName}' đã ngừng học (inactive) trong lớp nên không thể duyệt chấm tay.`,
+      });
+      return;
+    }
     const rawScoreStr = (overrideEdits[sub.submissionId] ?? "").trim();
     const parsedScore = Number(rawScoreStr);
     if (
@@ -2393,11 +2541,17 @@ export default function CheckpointGraderPanel({
         updatedData.criteriaGradesJson,
         sub.criteriaGrades
       );
+      const mergedManualRow: SubmissionItemDto = {
+        ...sub,
+        ...updatedData,
+        criteriaGrades: parsedCriteria,
+      };
+      submissionsRef.current = submissionsRef.current.map((item) =>
+        item.submissionId === sub.submissionId ? mergedManualRow : item
+      );
       setSubmissions((prev) =>
         prev.map((item) =>
-          item.submissionId === sub.submissionId
-            ? { ...item, ...updatedData, criteriaGrades: parsedCriteria }
-            : item
+          item.submissionId === sub.submissionId ? mergedManualRow : item
         )
       );
       setNoteEdits((prev) => ({
@@ -2439,15 +2593,18 @@ export default function CheckpointGraderPanel({
       // Flush any dirty drafts first so reviewed snapshot matches SQLite 100%
       const nextMap = new Map(submissions.map((s) => [s.submissionId, s]));
       for (const s of submissions) {
-        if (s.parseStatus !== "PARSED" || s.status === "PENDING_VERIFICATION") continue;
+        if (
+          s.parseStatus !== "PARSED" ||
+          s.status === "VERIFIED" ||
+          isRowReconciliationLocked(s) ||
+          s.isActive === false
+        ) {
+          continue;
+        }
         const curOverride = (overrideEdits[s.submissionId] ?? "").trim();
         const savedOverride =
           typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
-            ? String(
-                isCheckpointTarget
-                  ? Math.round(s.teacherOverrideScore)
-                  : s.teacherOverrideScore
-              )
+            ? String(s.teacherOverrideScore)
             : "";
         const curNote = (noteEdits[s.submissionId] ?? htmlToEditableText(s.feedbackHtml)).trim();
         const savedNote = htmlToEditableText(s.feedbackHtml).trim();
@@ -2474,10 +2631,11 @@ export default function CheckpointGraderPanel({
         .filter(
           (s) =>
             s.parseStatus === "PARSED" &&
+            s.isActive !== false &&
             Boolean(s.fileHash) &&
             s.status !== "APPROVED" &&
             s.status !== "VERIFIED" &&
-            s.status !== "PENDING_VERIFICATION"
+            !isRowReconciliationLocked(s)
         )
         .map((s) => ({
           submissionId: s.submissionId,
@@ -2489,6 +2647,12 @@ export default function CheckpointGraderPanel({
           teacherOverrideScore: s.teacherOverrideScore ?? null,
           criteriaGrades: s.criteriaGrades,
         }));
+
+      const eligibleIdSet = new Set(eligibleReviewed.map((r) => r.submissionId));
+      const editSeqBeforeApprove: Record<string, number> = {};
+      for (const r of eligibleReviewed) {
+        editSeqBeforeApprove[r.submissionId] = localEditSeqRef.current[r.submissionId] ?? 0;
+      }
 
       const res = await fetch("/api/homework-grader/approve", {
         method: "POST",
@@ -2523,7 +2687,12 @@ export default function CheckpointGraderPanel({
               .filter(Boolean)
           : []
       );
-      const resetApprovedSubIds = approvedIds.filter((id) => !skippedIdSet.has(id));
+      const resetApprovedSubIds = approvedIds.filter(
+        (id) =>
+          eligibleIdSet.has(id) &&
+          !skippedIdSet.has(id) &&
+          (localEditSeqRef.current[id] ?? 0) === (editSeqBeforeApprove[id] ?? 0)
+      );
       await loadPanelData(
         normalizedClass,
         lessonKind,
@@ -2730,6 +2899,41 @@ export default function CheckpointGraderPanel({
       text: "Đang đẩy điểm & nhận xét lên MindX LMS qua API trực tiếp và đối chiếu Read-after-Write...",
     });
     try {
+      const rowsForTargets = internalOpts?.latestSubmissions ?? submissionsRef.current ?? submissions;
+      const rowBySubId = new Map(rowsForTargets.map((r) => [r.submissionId, r]));
+      const targetIdsForSnapshot = explicitSubmissionIds
+        ? explicitSubmissionIds
+        : singleSubmissionId
+        ? [singleSubmissionId]
+        : rowsForTargets
+            .filter(
+              (r) =>
+                (r.status === "APPROVED" || (r.status === "FAILED" && Boolean(r.contentHash))) &&
+                !isRowReconciliationLocked(r) &&
+                r.isActive !== false
+            )
+            .map((r) => r.submissionId);
+      const builtExpectedTargets: ExpectedSaveTarget[] = [];
+      for (const tid of targetIdsForSnapshot) {
+        const row = rowBySubId.get(tid);
+        if (!row) continue;
+        const expectedContentHash = String(row.contentHash || "").trim();
+        const expectedSubmissionVersionToken = String(row.submissionVersionToken || "").trim();
+        const rawVer = latestKnownDraftVersionRef.current[tid] ?? row.draftVersion ?? 1;
+        const expectedDraftVersion =
+          typeof rawVer === "number" && Number.isFinite(rawVer) && rawVer >= 1
+            ? Math.floor(rawVer)
+            : 1;
+        if (expectedContentHash && expectedSubmissionVersionToken) {
+          builtExpectedTargets.push({
+            submissionId: tid,
+            expectedContentHash,
+            expectedDraftVersion,
+            expectedSubmissionVersionToken,
+          });
+        }
+      }
+
       const requestPayload: Record<string, unknown> = {
         classId: normalizedClass,
         classCode: normalizedClass,
@@ -2741,6 +2945,12 @@ export default function CheckpointGraderPanel({
         requestPayload.submissionIds = explicitSubmissionIds;
       } else {
         requestPayload.submissionId = singleSubmissionId;
+      }
+      if (
+        targetIdsForSnapshot.length > 0 &&
+        builtExpectedTargets.length === targetIdsForSnapshot.length
+      ) {
+        requestPayload.expectedTargets = builtExpectedTargets;
       }
 
       const res = await fetch("/api/homework-grader/save-lms", {
@@ -2783,19 +2993,45 @@ export default function CheckpointGraderPanel({
       const pendingVerifyNum = Number(data?.pendingVerificationCount || 0);
       const skippedRedoCount = Number(data?.skippedRedoLockedCount || 0);
       const verifiedNum = Number(data?.verifiedCount || 0);
-      if (!saveOk) {
+      const failedNum = Number(data?.failedCount || 0);
+      const abortedNum = Number(data?.abortedCount || 0);
+      const isAborted = Boolean(data?.aborted) || abortedNum > 0;
+      const isConflict =
+        Boolean(json?.conflict) || Boolean(data?.conflict) || res.status === 409;
+      const requestedTotal = explicitSubmissionIds
+        ? explicitSubmissionIds.length
+        : singleSubmissionId
+        ? 1
+        : Number(data?.totalCandidates || 0);
+      const accountedOkTotal = verifiedNum + pendingVerifyNum + skippedRedoCount;
+      const isIncompleteOutcome =
+        requestedTotal > 0 && accountedOkTotal < requestedTotal;
+
+      if (!saveOk || failedNum > 0 || isAborted || isConflict || isIncompleteOutcome) {
         const firstErr =
-          data?.results?.find((r: any) => !r.success && !r.pendingVerification)?.error ||
-          data?.results?.find((r: any) => !r.success)?.error ||
+          data?.results?.find((r: any) => !r.success && r.conflict && r.error)?.error ||
+          data?.results?.find(
+            (r: any) => !r.success && !r.pendingVerification && !r.aborted && r.error
+          )?.error ||
+          data?.results?.find((r: any) => !r.success && !r.pendingVerification && r.error)
+            ?.error ||
+          data?.results?.find((r: any) => !r.success && r.error)?.error ||
           json?.error ||
-          "Một số bài chưa lưu được lên LMS.";
+          (isAborted
+            ? "Tác vụ đã bị dừng giữa chừng (Stop Bot) trước khi đẩy hết danh sách."
+            : "Một số bài chưa lưu được lên LMS.");
+        const denom = requestedTotal > 0 ? requestedTotal : Number(data?.totalCandidates || 0);
+        const statusParts: string[] = [];
+        if (pendingVerifyNum > 0) statusParts.push(`${pendingVerifyNum} bài đang chờ đối chiếu LMS`);
+        if (abortedNum > 0) statusParts.push(`${abortedNum} bài đã dừng chưa đẩy`);
+        const extraSuffix = statusParts.length > 0 ? ` (${statusParts.join(", ")})` : "";
         setBanner({
           type: "error",
-          text: `Đã xác thực VERIFIED ${verifiedNum}/${
-            data?.totalCandidates || 0
-          } bài${
-            pendingVerifyNum > 0 ? ` (${pendingVerifyNum} bài đang chờ đối chiếu LMS)` : ""
-          }. Chi tiết: ${firstErr}`,
+          text: isConflict
+            ? `Xung đột bản duyệt (${verifiedNum}/${denom} bài đã xác minh${extraSuffix}): ${firstErr}`
+            : isAborted
+            ? `Đã dừng giữa chừng — chỉ xác thực VERIFIED ${verifiedNum}/${denom} bài${extraSuffix}. Chi tiết: ${firstErr}`
+            : `Đã xác thực VERIFIED ${verifiedNum}/${denom} bài${extraSuffix}. Chi tiết: ${firstErr}`,
         });
         return false;
       }
@@ -2814,6 +3050,13 @@ export default function CheckpointGraderPanel({
           text: `Đã bỏ qua ${skippedRedoCount} bài đang bị MindX LMS khóa Chấm điểm (trạng thái Yêu cầu làm lại — chờ học viên nộp lại).`,
         });
         return true;
+      }
+      if (verifiedNum === 0) {
+        setBanner({
+          type: "info",
+          text: "Chưa có bài nộp nào được xác thực VERIFIED lên MindX LMS (0 bài đã đẩy).",
+        });
+        return false;
       }
       const skippedSuffix =
         skippedRedoCount > 0
@@ -2870,8 +3113,38 @@ export default function CheckpointGraderPanel({
         pendingDraftSubIds: pendingDraftPromisesRef.current,
       });
 
+      // Pre-flight 0: Block invalid scores on active non-locked rows BEFORE flushing any draft (0 writes)
+      for (const s of submissionsSnapshot) {
+        if (s.isActive === false || isRowReconciliationLocked(s)) continue;
+        if (!Object.prototype.hasOwnProperty.call(overrideSnapshot, s.submissionId)) continue;
+        const curOverride = String(overrideSnapshot[s.submissionId] ?? "").trim();
+        if (curOverride === "") continue;
+        const effectiveDecision: "GRADE" | "REDO" =
+          isCheckpointTarget || s.parseStatus === "PARSE_ERROR"
+            ? "GRADE"
+            : decisionSnapshot[s.submissionId] ?? (s.decision === "REDO" ? "REDO" : "GRADE");
+        const requiresInteger =
+          isCheckpointTarget || s.parseStatus === "PARSE_ERROR" || effectiveDecision === "GRADE";
+        const n = Number(curOverride);
+        if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
+          setBanner({
+            type: "error",
+            text: requiresInteger
+              ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`
+              : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`,
+          });
+          return;
+        }
+      }
+
       if (plan.actionableCount === 0) {
         const reasonParts: string[] = [];
+        if (plan.excludedInvalidScoreCount > 0) {
+          reasonParts.push(`${plan.excludedInvalidScoreCount} bài điểm không hợp lệ (cần số nguyên 0–100)`);
+        }
+        if (plan.excludedInactiveCount > 0) {
+          reasonParts.push(`${plan.excludedInactiveCount} học viên ngừng học`);
+        }
         if (plan.excludedPendingVerificationCount > 0) {
           reasonParts.push(`${plan.excludedPendingVerificationCount} bài chờ đối chiếu LMS`);
         }
@@ -2885,7 +3158,7 @@ export default function CheckpointGraderPanel({
           reasonParts.push(`${plan.excludedVerifiedCount} bài đã lưu LMS`);
         }
         setBanner({
-          type: "info",
+          type: plan.excludedInvalidScoreCount > 0 ? "error" : "info",
           text: `Không có bài nộp nào sẵn sàng để duyệt và đẩy lên LMS${
             reasonParts.length > 0 ? ` (${reasonParts.join(", ")})` : ""
           }.`,
@@ -2913,24 +3186,6 @@ export default function CheckpointGraderPanel({
         return;
       }
 
-      // Pre-flight 3: Validate scores across all rows with edits BEFORE flushing any draft (0 writes)
-      for (const s of submissionsSnapshot) {
-        if (!Object.prototype.hasOwnProperty.call(overrideSnapshot, s.submissionId)) continue;
-        const curOverride = String(overrideSnapshot[s.submissionId] ?? "").trim();
-        if (curOverride === "") continue;
-        const n = Number(curOverride);
-        const requiresInteger = isCheckpointTarget || s.parseStatus === "PARSE_ERROR";
-        if (!Number.isFinite(n) || n < 0 || n > 100 || (requiresInteger && !Number.isInteger(n))) {
-          setBanner({
-            type: "error",
-            text: requiresInteger
-              ? `Điểm chốt của '${s.fullName}' bắt buộc là số nguyên từ 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`
-              : `Điểm chốt của '${s.fullName}' phải nằm trong khoảng 0 đến 100. Vui lòng sửa hợp lệ trước khi duyệt và đẩy lên LMS.`,
-          });
-          return;
-        }
-      }
-
       // Pre-flight 4: Validate feedback notes & required manual scores on toApproveRows BEFORE flushing (0 writes)
       for (const s of plan.toApproveRows) {
         const curNotePlain = (
@@ -2949,9 +3204,7 @@ export default function CheckpointGraderPanel({
           s.criteriaGrades.length === 0 || isManualTeacherCriteria(s.criteriaGrades);
         const savedOverrideStr =
           typeof s.teacherOverrideScore === "number" && Number.isFinite(s.teacherOverrideScore)
-            ? String(
-                isCheckpointTarget ? Math.round(s.teacherOverrideScore) : s.teacherOverrideScore
-              )
+            ? String(s.teacherOverrideScore)
             : "";
         const curOverrideStr = (
           Object.prototype.hasOwnProperty.call(overrideSnapshot, s.submissionId)
@@ -2965,9 +3218,7 @@ export default function CheckpointGraderPanel({
         ) {
           setBanner({
             type: "error",
-            text: `Bài của '${s.fullName}' chưa có điểm AI. Vui lòng nhập điểm${
-              isCheckpointTarget ? " số nguyên (0–100)" : " (0–100)"
-            } trước khi duyệt và đẩy lên LMS.`,
+            text: `Bài của '${s.fullName}' chưa có điểm AI. Vui lòng nhập điểm số nguyên (0–100) trước khi duyệt và đẩy lên LMS.`,
           });
           return;
         }
@@ -3014,6 +3265,11 @@ export default function CheckpointGraderPanel({
           type: "info",
           text: `Đang duyệt ${toApproveIds.length} bài và chuẩn bị đẩy lên MindX LMS...`,
         });
+        const toApproveIdSet = new Set(toApproveIds);
+        const editSeqBeforeApprove: Record<string, number> = {};
+        for (const id of toApproveIds) {
+          editSeqBeforeApprove[id] = localEditSeqRef.current[id] ?? 0;
+        }
         const reviewedPayload = toApproveIds.map((id) => {
           const s = latestBySubId.get(id)!;
           return {
@@ -3077,7 +3333,14 @@ export default function CheckpointGraderPanel({
         );
 
         if (!approveOk || conflictedTargetIds.length > 0) {
-          const cleanApprovedIds = returnedApprovedIds.filter((id) => !skippedReasonById.has(id));
+          // Strict intersection (#03): ONLY reset target IDs that were approved AND not edited mid-flight.
+          // Non-target rows (e.g. VERIFIED Bài 11 with unsaved textarea edits) are NEVER reset!
+          const cleanApprovedIds = returnedApprovedIds.filter(
+            (id) =>
+              toApproveIdSet.has(id) &&
+              !skippedReasonById.has(id) &&
+              (localEditSeqRef.current[id] ?? 0) === (editSeqBeforeApprove[id] ?? 0)
+          );
           await loadPanelData(
             normalizedClass,
             lessonKind,
@@ -3115,6 +3378,15 @@ export default function CheckpointGraderPanel({
           approveJson?.data?.draftVersions && typeof approveJson.data.draftVersions === "object"
             ? approveJson.data.draftVersions
             : {};
+        const approvedContentHashes: Record<string, unknown> =
+          approveJson?.data?.contentHashes && typeof approveJson.data.contentHashes === "object"
+            ? approveJson.data.contentHashes
+            : {};
+        const approvedVersionTokens: Record<string, unknown> =
+          approveJson?.data?.submissionVersionTokens &&
+          typeof approveJson.data.submissionVersionTokens === "object"
+            ? approveJson.data.submissionVersionTokens
+            : {};
         const nextNoteRef = { ...noteEditsRef.current };
         const nextOverrideRef = { ...overrideEditsRef.current };
         const nextDecisionRef = { ...decisionEditsRef.current };
@@ -3128,30 +3400,40 @@ export default function CheckpointGraderPanel({
             Number.isFinite(serverVer) && serverVer >= 1
               ? Math.floor(serverVer)
               : latestKnownDraftVersionRef.current[id] ?? prevRow.draftVersion ?? 1;
+          const serverHash =
+            typeof approvedContentHashes[id] === "string"
+              ? String(approvedContentHashes[id]).trim()
+              : "";
+          const serverToken =
+            typeof approvedVersionTokens[id] === "string"
+              ? String(approvedVersionTokens[id]).trim()
+              : "";
           latestKnownDraftVersionRef.current[id] = nextVer;
           const approvedRow: SubmissionItemDto = {
             ...prevRow,
             status: "APPROVED",
+            ...(serverHash ? { contentHash: serverHash } : {}),
             draftVersion: nextVer,
+            ...(serverToken ? { submissionVersionToken: serverToken } : {}),
           };
           latestBySubId.set(id, approvedRow);
-          nextNoteRef[id] = htmlToEditableText(approvedRow.feedbackHtml);
-          nextOverrideRef[id] =
-            typeof approvedRow.teacherOverrideScore === "number" &&
-            Number.isFinite(approvedRow.teacherOverrideScore)
-              ? String(
-                  isCheckpointTarget
-                    ? Math.round(approvedRow.teacherOverrideScore)
-                    : approvedRow.teacherOverrideScore
-                )
-              : "";
-          nextDecisionRef[id] =
-            isCheckpointTarget || approvedRow.parseStatus === "PARSE_ERROR"
-              ? "GRADE"
-              : approvedRow.decision === "REDO"
-              ? "REDO"
-              : "GRADE";
-          delete nextDirtyRef[id];
+          const editedMidFlight =
+            (localEditSeqRef.current[id] ?? 0) !== (editSeqBeforeApprove[id] ?? 0);
+          if (!editedMidFlight) {
+            nextNoteRef[id] = htmlToEditableText(approvedRow.feedbackHtml);
+            nextOverrideRef[id] =
+              typeof approvedRow.teacherOverrideScore === "number" &&
+              Number.isFinite(approvedRow.teacherOverrideScore)
+                ? String(approvedRow.teacherOverrideScore)
+                : "";
+            nextDecisionRef[id] =
+              isCheckpointTarget || approvedRow.parseStatus === "PARSE_ERROR"
+                ? "GRADE"
+                : approvedRow.decision === "REDO"
+                ? "REDO"
+                : "GRADE";
+            delete nextDirtyRef[id];
+          }
         }
 
         const nextRowsArr = Array.from(latestBySubId.values());
@@ -3182,8 +3464,9 @@ export default function CheckpointGraderPanel({
         if (!row) continue;
         if (
           row.status === "VERIFIED" ||
-          row.status === "PENDING_VERIFICATION" ||
-          row.status === "SAVING"
+          isRowReconciliationLocked(row) ||
+          row.status === "SAVING" ||
+          row.isActive === false
         ) {
           continue;
         }
@@ -3243,10 +3526,17 @@ export default function CheckpointGraderPanel({
     }
     const sub =
       submissionsRef.current.find((item) => item.submissionId === subArg.submissionId) || subArg;
-    if (sub.status === "PENDING_VERIFICATION") {
+    if (isRowReconciliationLocked(sub)) {
       setBanner({
         type: "info",
-        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang chờ đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+        text: `Bài của '${sub.fullName}' đã gửi điểm lên LMS và đang khóa đối chiếu chỉ-đọc. Bấm "🔍 Đối chiếu LMS" để xác thực.`,
+      });
+      return;
+    }
+    if (sub.isActive === false) {
+      setBanner({
+        type: "error",
+        text: `Học viên '${sub.fullName}' đã ngừng học (inactive) trong lớp nên không thể duyệt hoặc đẩy điểm lên LMS.`,
       });
       return;
     }
@@ -3452,10 +3742,19 @@ export default function CheckpointGraderPanel({
 
   const parseErrorCount = submissions.filter((s) => s.parseStatus === "PARSE_ERROR").length;
   const approvedCount = submissions.filter(
-    (s) => s.status === "APPROVED" && !isSubRedoLockedForGrade(s)
+    (s) =>
+      s.status === "APPROVED" &&
+      s.isActive !== false &&
+      !isRowReconciliationLocked(s) &&
+      !isSubRedoLockedForGrade(s)
   ).length;
   const retryableFailedCount = submissions.filter(
-    (s) => s.status === "FAILED" && Boolean(s.contentHash) && !isSubRedoLockedForGrade(s)
+    (s) =>
+      s.status === "FAILED" &&
+      Boolean(s.contentHash) &&
+      s.isActive !== false &&
+      !isRowReconciliationLocked(s) &&
+      !isSubRedoLockedForGrade(s)
   ).length;
   const pendingVerificationCount = submissions.filter(
     (s) => s.status === "PENDING_VERIFICATION"
@@ -3463,7 +3762,12 @@ export default function CheckpointGraderPanel({
   const pushableLmsCount = approvedCount + retryableFailedCount;
   const verifiedCount = submissions.filter((s) => s.status === "VERIFIED").length;
   const waitingCount = submissions.filter(
-    (s) => s.parseStatus === "PARSED" && s.status === "WAITING_APPROVAL" && !isSubRedoLockedForGrade(s)
+    (s) =>
+      s.parseStatus === "PARSED" &&
+      s.status === "WAITING_APPROVAL" &&
+      s.isActive !== false &&
+      !isRowReconciliationLocked(s) &&
+      !isSubRedoLockedForGrade(s)
   ).length;
   const activePendingDraftSubIds = {
     ...savingDraftSubIds,
@@ -3490,6 +3794,14 @@ export default function CheckpointGraderPanel({
       return `Có ${batchApproveAndSavePlan.blockedManualParseErrorRows.length} bài lỗi file có chỉnh sửa chấm tay chưa bấm "Duyệt chấm tay".`;
     }
     const excludedParts: string[] = [];
+    if (batchApproveAndSavePlan.excludedInvalidScoreCount > 0) {
+      excludedParts.push(
+        `${batchApproveAndSavePlan.excludedInvalidScoreCount} bài điểm không hợp lệ (cần số nguyên 0–100)`
+      );
+    }
+    if (batchApproveAndSavePlan.excludedInactiveCount > 0) {
+      excludedParts.push(`${batchApproveAndSavePlan.excludedInactiveCount} học viên ngừng học`);
+    }
     if (batchApproveAndSavePlan.excludedParseErrorCount > 0) {
       excludedParts.push(`${batchApproveAndSavePlan.excludedParseErrorCount} bài lỗi file (PARSE_ERROR)`);
     }
@@ -4200,7 +4512,10 @@ export default function CheckpointGraderPanel({
                       {submissions.map((sub) => {
                         const isExpanded = Boolean(expandedSubIds[sub.submissionId]);
                         const isParseErr = sub.parseStatus === "PARSE_ERROR";
-                        const isPendingVerification = sub.status === "PENDING_VERIFICATION";
+                        const isPendingVerificationStatus = sub.status === "PENDING_VERIFICATION";
+                        const isReconciliationLocked = isRowReconciliationLocked(sub);
+                        const isInactiveStudent = sub.isActive === false;
+                        const isPendingVerification = isReconciliationLocked || isInactiveStudent;
                         const isManualParseErrApproved =
                           isParseErr &&
                           (sub.status === "APPROVED" ||
@@ -4208,10 +4523,13 @@ export default function CheckpointGraderPanel({
                             sub.status === "VERIFIED" ||
                             (sub.status === "FAILED" && Boolean(sub.contentHash)));
                         const canPushToLms =
-                          sub.status === "APPROVED" ||
-                          (sub.status === "FAILED" && Boolean(sub.contentHash));
+                          !isReconciliationLocked &&
+                          !isInactiveStudent &&
+                          (sub.status === "APPROVED" ||
+                            (sub.status === "FAILED" && Boolean(sub.contentHash)));
                         const canGradeSingle =
-                          !isPendingVerification &&
+                          !isReconciliationLocked &&
+                          !isInactiveStudent &&
                           !(
                             isParseErr &&
                             (sub.status === "APPROVED" || sub.status === "VERIFIED")
@@ -4223,10 +4541,10 @@ export default function CheckpointGraderPanel({
                         const effectiveScore =
                           typeof sub.teacherOverrideScore === "number" &&
                           Number.isFinite(sub.teacherOverrideScore)
-                            ? isCheckpointTarget
-                              ? Math.round(sub.teacherOverrideScore)
-                              : sub.teacherOverrideScore
-                            : Math.round(sub.calculatedScore || 0);
+                            ? sub.teacherOverrideScore
+                            : Number.isFinite(Number(sub.calculatedScore))
+                            ? Number(sub.calculatedScore)
+                            : 0;
                         const isManualMarker = isManualTeacherCriteria(sub.criteriaGrades);
                         const hasAiCriteria = sub.criteriaGrades.length > 0 && !isManualMarker;
                         const hasDisplayScore =
@@ -4238,6 +4556,41 @@ export default function CheckpointGraderPanel({
                             sub.status !== "FAILED" &&
                             sub.calculatedScore > 0);
                         const isRedoLockedGrade = isSubRedoLockedForGrade(sub);
+                        const rowEffectiveDecision: "GRADE" | "REDO" =
+                          isCheckpointTarget || isParseErr
+                            ? "GRADE"
+                            : decisionEdits[sub.submissionId] ??
+                              (sub.decision === "REDO" ? "REDO" : "GRADE");
+                        const rowOverrideStr = (
+                          Object.prototype.hasOwnProperty.call(overrideEdits, sub.submissionId)
+                            ? String(overrideEdits[sub.submissionId] ?? "")
+                            : typeof sub.teacherOverrideScore === "number" &&
+                              Number.isFinite(sub.teacherOverrideScore)
+                            ? String(sub.teacherOverrideScore)
+                            : ""
+                        ).trim();
+                        const rowHasInvalidGradeScore = (() => {
+                          if (isParseErr || isReconciliationLocked || isInactiveStudent) return false;
+                          const reqInt = isCheckpointTarget || rowEffectiveDecision === "GRADE";
+                          if (rowOverrideStr !== "") {
+                            const n = Number(rowOverrideStr);
+                            return (
+                              !Number.isFinite(n) ||
+                              n < 0 ||
+                              n > 100 ||
+                              (reqInt && !Number.isInteger(n))
+                            );
+                          }
+                          if (reqInt && hasDisplayScore) {
+                            return (
+                              !Number.isFinite(effectiveScore) ||
+                              effectiveScore < 0 ||
+                              effectiveScore > 100 ||
+                              !Number.isInteger(effectiveScore)
+                            );
+                          }
+                          return false;
+                        })();
                         const rowHasUnsavedEdits = hasUnsavedLocalEditsForRow({
                           row: sub,
                           isCheckpointTarget,
@@ -4248,7 +4601,10 @@ export default function CheckpointGraderPanel({
                           pendingDraftSubIds: activePendingDraftSubIds,
                         });
                         const isRowRetryableFailedClean =
-                          sub.status === "FAILED" && Boolean(sub.contentHash) && !rowHasUnsavedEdits;
+                          sub.status === "FAILED" &&
+                          Boolean(sub.contentHash) &&
+                          !isReconciliationLocked &&
+                          !rowHasUnsavedEdits;
                         const isRowApprovedClean =
                           sub.status === "APPROVED" && !rowHasUnsavedEdits;
                         const isRowVerifiedClean =
@@ -4256,7 +4612,8 @@ export default function CheckpointGraderPanel({
                         const showParsedContextualActionBtn =
                           !isParseErr &&
                           sub.parseStatus === "PARSED" &&
-                          !isPendingVerification &&
+                          !isReconciliationLocked &&
+                          !isInactiveStudent &&
                           !isRedoLockedGrade &&
                           !isRowVerifiedClean;
                         const rowSaveToLmsGuard = canPushToLms
@@ -4384,13 +4741,14 @@ export default function CheckpointGraderPanel({
                                       disabled={anyBusy || isPendingVerification}
                                       placeholder={
                                         hasAiCriteria
-                                          ? `AI: ${Math.round(sub.calculatedScore || 0)}`
+                                          ? `AI: ${sub.calculatedScore ?? 0}`
                                           : "Nhập điểm..."
                                       }
                                       value={overrideEdits[sub.submissionId] ?? ""}
                                       onChange={(e) => {
                                         if (isPendingVerification) return;
                                         const val = e.target.value;
+                                        bumpLocalEditSeq(sub.submissionId);
                                         setOverrideEdits((prev) => ({
                                           ...prev,
                                           [sub.submissionId]: val,
@@ -4413,13 +4771,23 @@ export default function CheckpointGraderPanel({
                                       }}
                                       className="w-24 px-2 py-1 rounded text-center text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                                       title={
-                                        isPendingVerification
+                                        isInactiveStudent
+                                          ? "Học viên đã ngừng học (inactive) — không chấm/đẩy LMS."
+                                          : isReconciliationLocked
                                           ? "Đang khóa để chờ đối chiếu chỉ-đọc trên LMS — bấm '🔍 Đối chiếu LMS' để hoàn tất xác thực."
                                           : hasAiCriteria
                                           ? "Nhập số nguyên 0..100 nếu muốn chốt điểm khác AI (để trống = lấy tổng điểm tiêu chí)"
                                           : "Nhập điểm nguyên 0..100 để chấm tay trực tiếp rồi bấm Duyệt"
                                       }
                                     />
+                                    {rowHasInvalidGradeScore && (
+                                      <span
+                                        data-testid={`cp-row-invalid-score-note-${sub.submissionId}`}
+                                        className="text-[10px] font-bold text-rose-700 dark:text-rose-300"
+                                      >
+                                        Số nguyên 0–100
+                                      </span>
+                                    )}
                                     {!isCheckpointTarget && sub.parseStatus === "PARSED" && (
                                       <select
                                         aria-label={`Quyết định chấm của ${sub.fullName}`}
@@ -4430,6 +4798,7 @@ export default function CheckpointGraderPanel({
                                           if (isPendingVerification) return;
                                           const nextDec =
                                             e.target.value === "REDO" ? "REDO" : "GRADE";
+                                          bumpLocalEditSeq(sub.submissionId);
                                           setDecisionEdits((prev) => ({
                                             ...prev,
                                             [sub.submissionId]: nextDec,
@@ -4474,6 +4843,7 @@ export default function CheckpointGraderPanel({
                                       onChange={(e) => {
                                         if (isPendingVerification) return;
                                         const val = e.target.value;
+                                        bumpLocalEditSeq(sub.submissionId);
                                         setNoteEdits((prev) => ({
                                           ...prev,
                                           [sub.submissionId]: val,
@@ -4500,13 +4870,17 @@ export default function CheckpointGraderPanel({
                                           : "Nhập nhận xét BTVN..."
                                       }
                                       title={
-                                        isPendingVerification
+                                        isPendingVerificationStatus
                                           ? "Đang khóa nhận xét để chờ đối chiếu chỉ-đọc trên LMS — bấm '🔍 Đối chiếu LMS' để hoàn tất xác thực."
+                                          : isInactiveStudent
+                                          ? "Học viên đã ngừng học (inactive) — không chấm/đẩy LMS."
+                                          : isReconciliationLocked
+                                          ? "Đang khóa chống gửi trùng — cần đối chiếu trên MindX LMS."
                                           : undefined
                                       }
                                       className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 disabled:opacity-60"
                                     />
-                                    {isPendingVerification && (
+                                    {isPendingVerificationStatus && (
                                       <div
                                         data-testid={`cp-row-pending-verify-note-${sub.submissionId}`}
                                         className="mt-1 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 mindx-badge-amber"
@@ -4550,7 +4924,15 @@ export default function CheckpointGraderPanel({
                                     <span className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-emerald">
                                       ✓ Đã lưu LMS
                                     </span>
-                                  ) : isPendingVerification ? (
+                                  ) : isInactiveStudent ? (
+                                    <span
+                                      data-testid={`cp-row-inactive-badge-${sub.studentId}`}
+                                      className="px-2 py-0.5 rounded-full text-[11px] bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                                      title="Học viên đã ngừng hoạt động (inactive) trong lớp nên bị loại trừ khỏi duyệt và đẩy điểm LMS."
+                                    >
+                                      Ngừng học
+                                    </span>
+                                  ) : isPendingVerificationStatus ? (
                                     <span
                                       data-testid={`cp-row-pending-verify-badge-${sub.submissionId}`}
                                       className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-amber"
@@ -4560,6 +4942,17 @@ export default function CheckpointGraderPanel({
                                       }
                                     >
                                       ⏳ Chờ đối chiếu LMS
+                                    </span>
+                                  ) : isReconciliationLocked ? (
+                                    <span
+                                      data-testid={`cp-row-reconcile-lock-badge-${sub.submissionId}`}
+                                      className="px-2 py-0.5 rounded-full text-[11px] mindx-badge-amber"
+                                      title={
+                                        sub.errorMessage ||
+                                        "Cần đối chiếu trạng thái trên MindX LMS trước khi thao tác tiếp (khóa chống gửi trùng)."
+                                      }
+                                    >
+                                      🔒 Cần đối chiếu LMS
                                     </span>
                                   ) : isRedoLockedGrade ? (
                                     <span
@@ -4629,7 +5022,7 @@ export default function CheckpointGraderPanel({
                                       {isRowSingleGrading ? "Đang chấm..." : "⚡ Chấm riêng"}
                                     </button>
                                   )}
-                                  {isPendingVerification && (
+                                  {isPendingVerificationStatus && (
                                     <button
                                       type="button"
                                       data-testid={`cp-reverify-single-lms-btn-${sub.studentId}`}
@@ -4760,6 +5153,7 @@ export default function CheckpointGraderPanel({
                                           onChange={(e) => {
                                             if (isPendingVerification) return;
                                             const val = e.target.value;
+                                            bumpLocalEditSeq(sub.submissionId);
                                             setOverrideEdits((prev) => ({
                                               ...prev,
                                               [sub.submissionId]: val,
@@ -4790,6 +5184,7 @@ export default function CheckpointGraderPanel({
                                           onChange={(e) => {
                                             if (isPendingVerification) return;
                                             const val = e.target.value;
+                                            bumpLocalEditSeq(sub.submissionId);
                                             setNoteEdits((prev) => ({
                                               ...prev,
                                               [sub.submissionId]: val,

@@ -283,6 +283,16 @@ export function extractCheckpointSubmissionScoresForClass(
   return result;
 }
 
+export interface LockedCheckpointScoreDriftItem {
+  studentId: string;
+  fullName: string;
+  status: string;
+  storedTheoryScore: number | null;
+  storedPracticeScore: number | null;
+  freshTheoryScore: number | null;
+  freshPracticeScore: number | null;
+}
+
 export interface ComputeCheckpointForSessionOptions {
   classId: string;
   sessionId: string;
@@ -304,6 +314,7 @@ export function computeCheckpointDataForSession(
   byStudent: Record<string, CheckpointStudentData>;
   updatedCount: number;
   ungradedPracticeStudents: string[];
+  lockedScoreDriftStudents: LockedCheckpointScoreDriftItem[];
 } {
   const classId = String(opts.classId || "").trim().toUpperCase();
   const sessionId = String(opts.sessionId || "").trim();
@@ -334,6 +345,7 @@ export function computeCheckpointDataForSession(
       byStudent: {},
       updatedCount: 0,
       ungradedPracticeStudents: [],
+      lockedScoreDriftStudents: [],
     };
   }
 
@@ -407,6 +419,7 @@ export function computeCheckpointDataForSession(
   const byStudent: Record<string, CheckpointStudentData> = {};
   let updatedCount = 0;
   const ungradedPracticeStudents: string[] = [];
+  const lockedScoreDriftStudents: LockedCheckpointScoreDriftItem[] = [];
 
   const targetStudentIds = new Set<string>([
     ...students.map((s) => s.studentId),
@@ -419,7 +432,10 @@ export function computeCheckpointDataForSession(
       ? (db as any).prepare(
           `UPDATE session_feedbacks
            SET checkpointDataJson = ?, updatedAt = datetime('now', 'localtime')
-           WHERE classId = ? AND sessionId = ? AND studentId = ?`
+           WHERE classId = ? AND sessionId = ? AND studentId = ?
+             AND status != 'SAVING'
+             AND status = ?
+             AND COALESCE(NULLIF(versionMetaJson, ''), '{}') = COALESCE(NULLIF(?, ''), '{}')`
         )
       : null;
 
@@ -599,6 +615,59 @@ export function computeCheckpointDataForSession(
 
     byStudent[studentId] = finalCp;
 
+    const currentStatusUpper = String(currentFb?.status || "").trim().toUpperCase();
+    const isLockedCurrentRow =
+      currentStatusUpper === "APPROVED" ||
+      currentStatusUpper === "VERIFIED" ||
+      currentStatusUpper === "SAVING";
+    if (isLockedCurrentRow && currentFb) {
+      const storedTheory = existingCp?.theoryScore ?? null;
+      const storedPractice = existingCp?.practiceScore ?? null;
+      const subTheoryDrifted =
+        subEntry?.subTheory !== null &&
+        subEntry?.subTheory !== undefined &&
+        (storedTheory === null ||
+          !isCheckpointScoreEquivalentToLiveLms(subEntry.subTheory, storedTheory, {
+            allowLegacy1dpRounding: true,
+          }));
+      const subPracticeDrifted =
+        subEntry?.subPractice !== null &&
+        subEntry?.subPractice !== undefined &&
+        (storedPractice === null ||
+          !isCheckpointScoreEquivalentToLiveLms(subEntry.subPractice, storedPractice, {
+            allowLegacy1dpRounding: true,
+          }));
+      const reconciledTheoryDrifted =
+        finalCp.theoryScore !== null &&
+        (storedTheory === null ||
+          !isCheckpointScoreEquivalentToLiveLms(finalCp.theoryScore, storedTheory, {
+            allowLegacy1dpRounding: true,
+          }));
+      const reconciledPracticeDrifted =
+        finalCp.practiceScore !== null &&
+        (storedPractice === null ||
+          !isCheckpointScoreEquivalentToLiveLms(finalCp.practiceScore, storedPractice, {
+            allowLegacy1dpRounding: true,
+          }));
+
+      if (
+        subTheoryDrifted ||
+        subPracticeDrifted ||
+        reconciledTheoryDrifted ||
+        reconciledPracticeDrifted
+      ) {
+        lockedScoreDriftStudents.push({
+          studentId,
+          fullName: activeStudentNameById.get(studentId) || studentId,
+          status: currentStatusUpper,
+          storedTheoryScore: storedTheory,
+          storedPracticeScore: storedPractice,
+          freshTheoryScore: subTheoryDrifted ? subEntry!.subTheory : finalCp.theoryScore,
+          freshPracticeScore: subPracticeDrifted ? subEntry!.subPractice : finalCp.practiceScore,
+        });
+      }
+    }
+
     if (opts.persist) {
       const prevCoreHash = extractCheckpointCoreSnapshotHash(
         currentFb?.checkpointDataJson,
@@ -612,68 +681,120 @@ export function computeCheckpointDataForSession(
         finalCp.approvedSnapshotHash = null;
       }
       const nextJson = JSON.stringify(finalCp);
+      const readStatus = currentFb?.status ?? null;
+      const readRowVer = currentFb
+        ? parseFeedbackVersionMeta(currentFb.versionMetaJson).rowVer
+        : null;
 
-      if (currentFb) {
-        const curText = String(currentFb.finalText || "");
-        const hasEditableCommentBody =
-          curText.trim().length > 0 && !curText.trim().startsWith("Chưa đủ thông tin");
-        let refreshedFinalText = curText;
-        if (hasEditableCommentBody && (coreScoresChanged || opts.forceRecalculate)) {
-          const headerLine = formatCheckpointScoreHeaderLine({
-            cpStage: finalCp.cpStage,
-            theoryScore: finalCp.theoryScore,
-            practiceScore: finalCp.practiceScore,
-            competencyAverage: finalCp.competencyAverage,
-            isLego: Boolean(stage.isLego || finalCp.isLego),
-          });
-          refreshedFinalText = upsertCheckpointHeaderIntoFinalText(curText, headerLine);
+      const writeForStudent = () => {
+        const latestFb =
+          typeof sessionFeedbackRepo?.findOne === "function"
+            ? sessionFeedbackRepo.findOne(classId, sessionId, studentId)
+            : currentFb;
+        const latestStatus = latestFb?.status ?? null;
+        const latestRowVer = latestFb
+          ? parseFeedbackVersionMeta(latestFb.versionMetaJson).rowVer
+          : null;
+
+        // Write-time state & version guard: never mutate SAVING or concurrently changed rows
+        if (latestStatus === "SAVING") {
+          return;
         }
-        const finalTextChanged = refreshedFinalText !== curText;
+        if (currentFb) {
+          if (!latestFb || latestStatus !== readStatus || latestRowVer !== readRowVer) {
+            return;
+          }
+        } else if (latestFb) {
+          return;
+        }
 
-        if (coreScoresChanged || finalTextChanged) {
-          const prevMeta = parseFeedbackVersionMeta(currentFb.versionMetaJson);
-          const shouldDemote =
-            coreScoresChanged &&
-            (currentFb.status === "APPROVED" || currentFb.status === "VERIFIED");
+        if (latestFb) {
+          const curText = String(latestFb.finalText || "");
+          const hasEditableCommentBody =
+            curText.trim().length > 0 && !curText.trim().startsWith("Chưa đủ thông tin");
+          let refreshedFinalText = curText;
+          if (hasEditableCommentBody && (coreScoresChanged || opts.forceRecalculate)) {
+            const headerLine = formatCheckpointScoreHeaderLine({
+              cpStage: finalCp.cpStage,
+              theoryScore: finalCp.theoryScore,
+              practiceScore: finalCp.practiceScore,
+              competencyAverage: finalCp.competencyAverage,
+              isLego: Boolean(stage.isLego || finalCp.isLego),
+            });
+            refreshedFinalText = upsertCheckpointHeaderIntoFinalText(curText, headerLine);
+          }
+          const finalTextChanged = refreshedFinalText !== curText;
+
+          if (coreScoresChanged || finalTextChanged) {
+            const prevMeta = parseFeedbackVersionMeta(latestFb.versionMetaJson);
+            // Never retain an old APPROVED/VERIFIED status or contentHash when scores OR finalText changed
+            const shouldDemote =
+              (coreScoresChanged || finalTextChanged) &&
+              (latestFb.status === "APPROVED" || latestFb.status === "VERIFIED");
+            if (shouldDemote) {
+              finalCp.approvedSnapshotHash = null;
+            }
+            const writeJson = JSON.stringify(finalCp);
+            sessionFeedbackRepo.upsert({
+              ...latestFb,
+              classId,
+              sessionId,
+              studentId,
+              finalText: refreshedFinalText,
+              status: shouldDemote ? "DRAFT" : latestFb.status,
+              contentHash: shouldDemote ? "" : latestFb.contentHash,
+              verifiedAt: shouldDemote ? null : latestFb.verifiedAt,
+              versionMetaJson: JSON.stringify({
+                rowVer: (prevMeta.rowVer || 0) + 1,
+                fields: prevMeta.fields || {},
+              }),
+              checkpointDataJson: writeJson,
+            });
+            updatedCount++;
+          } else if (
+            updateCpOnlyStmt &&
+            (opts.forceRecalculate ||
+              !existingCp ||
+              JSON.stringify(existingCp.processSummary || null) !==
+                JSON.stringify(finalCp.processSummary || null) ||
+              Boolean(existingCp.hasUngradedPractice) !== Boolean(finalCp.hasUngradedPractice) ||
+              existingCp.slotTheoryScore === undefined ||
+              !existingCp.competencyScores)
+          ) {
+            const updateRes = updateCpOnlyStmt.run(
+              nextJson,
+              classId,
+              sessionId,
+              studentId,
+              String(latestFb.status || ""),
+              latestFb.versionMetaJson ?? "{}"
+            );
+            if (!updateRes || Number(updateRes.changes ?? 1) > 0) {
+              updatedCount++;
+            }
+          }
+        } else {
           sessionFeedbackRepo.upsert({
-            ...currentFb,
             classId,
             sessionId,
             studentId,
-            finalText: refreshedFinalText,
-            status: shouldDemote ? "DRAFT" : currentFb.status,
-            contentHash: shouldDemote ? "" : currentFb.contentHash,
-            verifiedAt: shouldDemote ? null : currentFb.verifiedAt,
-            versionMetaJson: JSON.stringify({
-              rowVer: (prevMeta.rowVer || 0) + 1,
-              fields: prevMeta.fields || {},
-            }),
+            attendanceStatus: "UNKNOWN",
+            status: "DRAFT",
             checkpointDataJson: nextJson,
           });
           updatedCount++;
-        } else if (
-          updateCpOnlyStmt &&
-          (opts.forceRecalculate ||
-            !existingCp ||
-            JSON.stringify(existingCp.processSummary || null) !==
-              JSON.stringify(finalCp.processSummary || null) ||
-            Boolean(existingCp.hasUngradedPractice) !== Boolean(finalCp.hasUngradedPractice) ||
-            existingCp.slotTheoryScore === undefined ||
-            !existingCp.competencyScores)
-        ) {
-          updateCpOnlyStmt.run(nextJson, classId, sessionId, studentId);
-          updatedCount++;
+        }
+      };
+
+      if (typeof (db as any)?.transaction === "function") {
+        const tx = (db as any).transaction(writeForStudent);
+        if (typeof tx.immediate === "function") {
+          tx.immediate();
+        } else {
+          tx();
         }
       } else {
-        sessionFeedbackRepo.upsert({
-          classId,
-          sessionId,
-          studentId,
-          attendanceStatus: "UNKNOWN",
-          status: "DRAFT",
-          checkpointDataJson: nextJson,
-        });
-        updatedCount++;
+        writeForStudent();
       }
     }
   }
@@ -684,5 +805,6 @@ export function computeCheckpointDataForSession(
     byStudent,
     updatedCount,
     ungradedPracticeStudents,
+    lockedScoreDriftStudents,
   };
 }

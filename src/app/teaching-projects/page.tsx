@@ -132,7 +132,9 @@ export default function TeachingProjectsPage() {
   const [isTasksDetailOpen, setIsTasksDetailOpen] = useState<boolean>(false);
   const [currentSessionNumber, setCurrentSessionNumber] = useState<number>(0);
   const [isSubstituteClass, setIsSubstituteClass] = useState<boolean>(false);
+  const [isTransferredOutClass, setIsTransferredOutClass] = useState<boolean>(false);
   const [autoSyncSessionProgress, setAutoSyncSessionProgress] = useState<boolean>(false);
+  const [hasEditedProjectSinceSync, setHasEditedProjectSinceSync] = useState<boolean>(false);
   const [pendingProgressRetry, setPendingProgressRetry] = useState<{
     classCode: string;
     milestoneTaskCount: number;
@@ -248,6 +250,7 @@ export default function TeachingProjectsPage() {
       setErrorMessage(rec.errorMessage || null);
       localEditSeqRef.current += 1;
       setHasUnsavedLocalEdits(false);
+      setHasEditedProjectSinceSync(false);
       setDraftSaveError(null);
     },
     []
@@ -256,6 +259,7 @@ export default function TeachingProjectsPage() {
   const markLocalEdit = useCallback(() => {
     localEditSeqRef.current += 1;
     setHasUnsavedLocalEdits(true);
+    setHasEditedProjectSinceSync(true);
     setDraftSaveError(null);
     setStatus((prev) =>
       prev === "VERIFIED" || prev === "APPROVED" ? "WAITING_APPROVAL" : prev
@@ -275,7 +279,9 @@ export default function TeachingProjectsPage() {
       setIsLoadingClass(true);
       setDraftSaveError(null);
       setIsSubstituteClass(false);
+      setIsTransferredOutClass(false);
       setAutoSyncSessionProgress(false);
+      setHasEditedProjectSinceSync(false);
       setPendingProgressRetry(null);
       lastAutoSaveErrorRef.current = null;
       setBanner(null);
@@ -314,22 +320,42 @@ export default function TeachingProjectsPage() {
               matchedClassFromList.currentSessionNumber > 0
             ? matchedClassFromList.currentSessionNumber
             : 0;
-        const resolvedIsSubstitute = Boolean(
-          data.isSubstitute ||
-            data.isTransferredOut ||
-            matchedClassFromList?.isSubstitute ||
+        const resolvedIsTransferredOut = Boolean(
+          data.isTransferredOut ||
+            data.teacherRole === "TRANSFERRED_OUT" ||
             matchedClassFromList?.isTransferredOut ||
-            matchedClassFromList?.teacherRole === "SUBSTITUTE" ||
             matchedClassFromList?.teacherRole === "TRANSFERRED_OUT"
         );
+        const resolvedIsSubstitute = Boolean(
+          data.isSubstitute ||
+            data.teacherRole === "SUBSTITUTE" ||
+            matchedClassFromList?.isSubstitute ||
+            matchedClassFromList?.teacherRole === "SUBSTITUTE"
+        );
+        const resolvedIsConfirmedMain =
+          typeof data.isConfirmedMainClass === "boolean"
+            ? data.isConfirmedMainClass &&
+              !resolvedIsSubstitute &&
+              !resolvedIsTransferredOut
+            : Boolean(
+                !resolvedIsSubstitute &&
+                  !resolvedIsTransferredOut &&
+                  matchedClassFromList &&
+                  !matchedClassFromList.isSubstitute &&
+                  !matchedClassFromList.isTransferredOut &&
+                  matchedClassFromList.teacherRole !== "SUBSTITUTE" &&
+                  matchedClassFromList.teacherRole !== "TRANSFERRED_OUT"
+              );
         const loadedMilestone = mapSessionToTeachingProgressMilestone(resolvedSessNum);
         setCurrentSessionNumber(resolvedSessNum);
         setIsSubstituteClass(resolvedIsSubstitute);
+        setIsTransferredOutClass(resolvedIsTransferredOut);
         setAutoSyncSessionProgress(
-          loadedMilestone.isKnownSession &&
-            loadedMilestone.milestoneTaskCount === 1 &&
-            !resolvedIsSubstitute
+          resolvedIsConfirmedMain &&
+            loadedMilestone.isKnownSession &&
+            loadedMilestone.milestoneTaskCount === 1
         );
+        setHasEditedProjectSinceSync(false);
         setPendingProgressRetry(null);
         setCourseName(data.courseName || "");
         if (data.dateSource) {
@@ -1159,7 +1185,8 @@ export default function TeachingProjectsPage() {
       reqClass !== activeClassCode ||
       isLoadingClass ||
       isAnyMutationBusy ||
-      inFlightComboSyncRef.current
+      inFlightComboSyncRef.current ||
+      effectiveIsSubstituteClass
     ) {
       return;
     }
@@ -1184,6 +1211,7 @@ export default function TeachingProjectsPage() {
       if (activeLoadSeqRef.current !== reqSeq || loadedClassCodeRef.current !== reqClass) {
         return;
       }
+      setHasEditedProjectSinceSync(false);
       if (!shouldChainProgress) {
         return;
       }
@@ -1234,7 +1262,8 @@ export default function TeachingProjectsPage() {
       reqClass !== activeClassCode ||
       isLoadingClass ||
       isAnyMutationBusy ||
-      inFlightComboSyncRef.current
+      inFlightComboSyncRef.current ||
+      effectiveIsSubstituteClass
     ) {
       return;
     }
@@ -1445,8 +1474,22 @@ export default function TeachingProjectsPage() {
     [currentSessionNumber]
   );
 
+  const effectiveIsTransferredOutClass = useMemo(() => {
+    if (isTransferredOutClass) return true;
+    const code = (loadedClassCode || selectedClassCode || customClassInput)
+      .trim()
+      .toUpperCase();
+    if (!code) return false;
+    const matched = classes.find(
+      (c) => String(c.classCode || "").trim().toUpperCase() === code
+    );
+    return Boolean(
+      matched?.isTransferredOut || matched?.teacherRole === "TRANSFERRED_OUT"
+    );
+  }, [isTransferredOutClass, loadedClassCode, selectedClassCode, customClassInput, classes]);
+
   const effectiveIsSubstituteClass = useMemo(() => {
-    if (isSubstituteClass) return true;
+    if (isSubstituteClass || effectiveIsTransferredOutClass) return true;
     const code = (loadedClassCode || selectedClassCode || customClassInput)
       .trim()
       .toUpperCase();
@@ -1460,12 +1503,25 @@ export default function TeachingProjectsPage() {
         matched?.teacherRole === "SUBSTITUTE" ||
         matched?.teacherRole === "TRANSFERRED_OUT"
     );
-  }, [isSubstituteClass, loadedClassCode, selectedClassCode, customClassInput, classes]);
+  }, [
+    isSubstituteClass,
+    effectiveIsTransferredOutClass,
+    loadedClassCode,
+    selectedClassCode,
+    customClassInput,
+    classes,
+  ]);
 
   const canShowAutoProgressOption = Boolean(
     currentMilestone.isKnownSession &&
       currentMilestone.milestoneTaskCount > 0 &&
       !effectiveIsSubstituteClass
+  );
+
+  const hasMatchingPendingProgressRetry = Boolean(
+    pendingProgressRetry &&
+      pendingProgressRetry.classCode === activeClassCode &&
+      pendingProgressRetry.milestoneTaskCount === currentMilestone.milestoneTaskCount
   );
 
   const reportClassCode = useMemo(() => {
@@ -2090,6 +2146,17 @@ export default function TeachingProjectsPage() {
               </button>
             )}
 
+            {effectiveIsSubstituteClass && (
+              <span
+                data-testid="tp-readonly-role-notice"
+                className="px-2.5 py-1 rounded-lg text-xs font-extrabold border border-amber-700 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-[#291c0a] dark:text-[#fef3c7]"
+              >
+                {effectiveIsTransferredOutClass
+                  ? "🔒 Lớp đã chuyển giao — chỉ xem, khóa ghi lên Teaching"
+                  : "🔒 Lớp dạy thay — chỉ xem, khóa ghi lên Teaching"}
+              </span>
+            )}
+
             {canShowAutoProgressOption && (
               <label
                 title={
@@ -2103,7 +2170,7 @@ export default function TeachingProjectsPage() {
                   type="checkbox"
                   data-testid="tp-auto-sync-progress-checkbox"
                   checked={autoSyncSessionProgress}
-                  disabled={!isClassReady || isAnyMutationBusy}
+                  disabled={!isClassReady || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onChange={(e) => setAutoSyncSessionProgress(e.target.checked)}
                   className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
                 />
@@ -2117,7 +2184,7 @@ export default function TeachingProjectsPage() {
                   type="button"
                   data-testid="tp-retry-progress-only-btn"
                   onClick={handleRetryProgressOnly}
-                  disabled={!isClassReady || isAnyMutationBusy}
+                  disabled={!isClassReady || isAnyMutationBusy || effectiveIsSubstituteClass}
                   title={pendingProgressRetry.error}
                   className="neo-btn-yellow px-3 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
                 >
@@ -2134,14 +2201,20 @@ export default function TeachingProjectsPage() {
               type="button"
               data-testid="tp-approve-sync-btn"
               onClick={handleApproveSyncAndProgress}
-              disabled={!isClassReady || isAnyMutationBusy}
-              className="neo-btn-emerald px-4 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-60 flex items-center gap-2 cursor-pointer mindx-dark-keep"
+              disabled={!isClassReady || isAnyMutationBusy || effectiveIsSubstituteClass}
+              className={
+                hasMatchingPendingProgressRetry && !hasEditedProjectSinceSync
+                  ? "border-2 border-[#0f172a] dark:border-slate-400 bg-white hover:bg-slate-100 dark:bg-[#1e293b] dark:hover:bg-slate-700 text-slate-900 dark:text-[#f1f5f9] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold disabled:opacity-60 flex items-center gap-2 cursor-pointer transition"
+                  : "neo-btn-emerald px-4 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-60 flex items-center gap-2 cursor-pointer mindx-dark-keep"
+              }
             >
               {isSyncingTeaching || isUpdatingProgress ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : null}
               <span>
-                {canShowAutoProgressOption && autoSyncSessionProgress
+                {hasMatchingPendingProgressRetry && !hasEditedProjectSinceSync
+                  ? "Gửi lại cả dự án"
+                  : canShowAutoProgressOption && autoSyncSessionProgress
                   ? `🚀 Đẩy Teaching + ${currentMilestone.targetPercent}%`
                   : "🚀 Duyệt & Đẩy Teaching"}
               </span>
@@ -2187,28 +2260,39 @@ export default function TeachingProjectsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={
-                  !isClassReady ||
-                  !canUpdateRemoteProgress ||
-                  isAnyMutationBusy ||
-                  !currentMilestone.isKnownSession
-                }
-                onClick={() =>
-                  handleBulkMilestoneUpdate(currentMilestone.milestoneTaskCount, {
-                    isQuickButton: true,
-                  })
-                }
-                className="mindx-dark-keep px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white flex items-center gap-2 cursor-pointer shadow-lg transition"
-              >
-                {isUpdatingProgress ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Rocket className="w-4 h-4" />
-                )}
-                <span>{currentMilestone.buttonLabel}</span>
-              </button>
+              {hasMatchingPendingProgressRetry ? (
+                <span
+                  data-testid="tp-section3-pending-retry-status"
+                  className="px-3 py-1.5 rounded-xl text-xs sm:text-sm font-extrabold border-2 border-amber-700 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-[#291c0a] dark:text-[#fef3c7]"
+                >
+                  ⏳ Đang chờ thử lại tiến độ {pendingProgressRetry!.targetPercent}% ở Mục 2
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="tp-section3-quick-milestone-btn"
+                  disabled={
+                    !isClassReady ||
+                    !canUpdateRemoteProgress ||
+                    isAnyMutationBusy ||
+                    !currentMilestone.isKnownSession ||
+                    effectiveIsSubstituteClass
+                  }
+                  onClick={() =>
+                    handleBulkMilestoneUpdate(currentMilestone.milestoneTaskCount, {
+                      isQuickButton: true,
+                    })
+                  }
+                  className="mindx-dark-keep px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white flex items-center gap-2 cursor-pointer shadow-lg transition"
+                >
+                  {isUpdatingProgress ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Rocket className="w-4 h-4" />
+                  )}
+                  <span>{currentMilestone.buttonLabel}</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -2254,7 +2338,7 @@ export default function TeachingProjectsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(1)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -2262,7 +2346,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(2)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -2270,7 +2354,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(3)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -2278,7 +2362,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(4)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -2286,7 +2370,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(5)}
                   className="mindx-dark-keep px-3.5 py-1.5 rounded-lg text-xs font-extrabold bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white cursor-pointer transition"
                 >
@@ -2294,7 +2378,7 @@ export default function TeachingProjectsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy}
+                  disabled={!isClassReady || !canUpdateRemoteProgress || isAnyMutationBusy || effectiveIsSubstituteClass}
                   onClick={() => handleBulkMilestoneUpdate(0)}
                   className="mindx-dark-keep px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-700 hover:bg-slate-800 mindx-dark-btn disabled:opacity-50 text-white cursor-pointer transition"
                 >

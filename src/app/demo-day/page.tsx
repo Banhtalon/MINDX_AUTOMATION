@@ -122,6 +122,7 @@ export default function DemoDayPage() {
     "check" | "prep" | "install" | null
   >(null);
   const [preflightOpen, setPreflightOpen] = useState(false);
+  const [isPreflightReportStale, setIsPreflightReportStale] = useState(false);
 
   const loadSeqRef = useRef(0);
   const codeReqSeqRef = useRef(0);
@@ -483,6 +484,7 @@ export default function DemoDayPage() {
       setCodeModal((prev) => ({ ...prev, isOpen: false }));
       setPreflightReport(null);
       setPreflightOpen(false);
+      setIsPreflightReportStale(false);
       setPreflightBusy(null);
       setPreppingGm(false);
       setRefreshingStudentId(null);
@@ -1398,6 +1400,17 @@ export default function DemoDayPage() {
     []
   );
 
+  const isValidCheckClassResponse = useCallback(
+    (res: Response, json: unknown): json is Record<string, unknown> =>
+      res.ok &&
+      json !== null &&
+      typeof json === "object" &&
+      !Array.isArray(json) &&
+      (json as Record<string, unknown>).success === true &&
+      Array.isArray((json as Record<string, unknown>).students),
+    []
+  );
+
   const runPreflightCheckOnly = useCallback(async () => {
     const targetClassId = String(dataRef.current?.classId || data?.classId || "")
       .trim()
@@ -1433,13 +1446,21 @@ export default function DemoDayPage() {
         showPill("⚠️ Đã dừng Bot", "warning");
         return;
       }
-      if (!res.ok || !json?.success) {
-        setErrorBanner(json?.error || "Không thể kiểm tra lớp.");
+      if (!isValidCheckClassResponse(res, json)) {
+        setErrorBanner(
+          (json && typeof json === "object" && typeof (json as any).error === "string"
+            ? (json as any).error
+            : "") ||
+            (res.ok
+              ? "Phản hồi kiểm tra lớp không hợp lệ."
+              : `Không thể kiểm tra lớp (HTTP ${res.status}).`)
+        );
         showPill("✕ Lỗi kiểm tra", "error");
         return;
       }
       const report = parsePreflightReport(json);
       setPreflightReport(report);
+      setIsPreflightReportStale(false);
       setPreflightOpen(true);
       const hasIssues =
         report.missingAllowlistedPackages.length > 0 ||
@@ -1450,12 +1471,13 @@ export default function DemoDayPage() {
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi kiểm tra lớp."
       );
+      showPill("✕ Lỗi kiểm tra", "error");
     } finally {
       if (isStillCurrent()) {
         setPreflightBusy(null);
       }
     }
-  }, [data?.classId, parsePreflightReport, showPill]);
+  }, [data?.classId, isValidCheckClassResponse, parsePreflightReport, showPill]);
 
   const handlePreflightCheckAndPrep = useCallback(async () => {
     const targetClassId = String(dataRef.current?.classId || data?.classId || "")
@@ -1478,6 +1500,7 @@ export default function DemoDayPage() {
 
     setPreflightBusy("check");
     setPreppingGm(false);
+    setIsPreflightReportStale(false);
     setErrorBanner(null);
 
     let initialReport: DemoPreflightReport | null = null;
@@ -1504,14 +1527,24 @@ export default function DemoDayPage() {
         showPill("⚠️ Đã dừng Bot", "warning");
         return;
       }
-      if (!checkRes.ok || !checkJson?.success) {
-        setErrorBanner(checkJson?.error || "Không thể kiểm tra lớp.");
+      if (!isValidCheckClassResponse(checkRes, checkJson)) {
+        setErrorBanner(
+          (checkJson &&
+          typeof checkJson === "object" &&
+          typeof (checkJson as any).error === "string"
+            ? (checkJson as any).error
+            : "") ||
+            (checkRes.ok
+              ? "Phản hồi kiểm tra lớp không hợp lệ."
+              : `Không thể kiểm tra lớp (HTTP ${checkRes.status}).`)
+        );
         showPill("✕ Lỗi kiểm tra", "error");
         return;
       }
 
       initialReport = parsePreflightReport(checkJson);
       setPreflightReport(initialReport);
+      setIsPreflightReportStale(false);
       setPreflightOpen(true);
 
       // Step 2: PREP_CLASS_ALL — pre-build WASM cache, unpack ZIPs, convert PPTX slides
@@ -1598,36 +1631,74 @@ export default function DemoDayPage() {
       if (!isStillCurrent()) return;
 
       let finalReport: DemoPreflightReport = initialReport;
-      const recheckRes = await fetch("/api/demo-day/preflight", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "CHECK_CLASS",
-          classId: targetClassId,
-        }),
-      });
-      const recheckJson = await recheckRes.json().catch(() => null);
-      if (!isStillCurrent()) return;
+      let recheckFailed = false;
+      try {
+        const recheckRes = await fetch("/api/demo-day/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "CHECK_CLASS",
+            classId: targetClassId,
+          }),
+        });
+        const recheckJson = await recheckRes.json().catch(() => null);
+        if (!isStillCurrent()) return;
 
-      if (recheckRes.status === 409 || recheckJson?.aborted) {
-        setErrorBanner(
-          recheckJson?.error ||
-            recheckJson?.message ||
-            "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+        if (recheckRes.status === 409 || recheckJson?.aborted) {
+          setIsPreflightReportStale(true);
+          setErrorBanner(
+            recheckJson?.error ||
+              recheckJson?.message ||
+              "Đã dừng chuẩn bị lớp theo lệnh Dừng khẩn cấp (Stop Bot)."
+          );
+          showPill("⚠️ Đã dừng Bot", "warning");
+          return;
+        }
+        if (isValidCheckClassResponse(recheckRes, recheckJson)) {
+          finalReport = parsePreflightReport(recheckJson);
+          setPreflightReport(finalReport);
+          setIsPreflightReportStale(false);
+          setPreflightOpen(true);
+        } else {
+          recheckFailed = true;
+          const explicitErr =
+            recheckJson &&
+            typeof recheckJson === "object" &&
+            typeof (recheckJson as any).error === "string" &&
+            (recheckJson as any).error.trim()
+              ? String((recheckJson as any).error).trim()
+              : "";
+          partialErrors.push(
+            explicitErr
+              ? `${explicitErr} (Báo cáo đang hiển thị là kết quả cũ.)`
+              : recheckRes.ok
+                ? "Chưa kiểm tra lại được kết quả sau khi chuẩn bị (phản hồi máy chủ không hợp lệ). Báo cáo đang hiển thị là kết quả cũ."
+                : `Chưa kiểm tra lại được kết quả sau khi chuẩn bị (HTTP ${recheckRes.status}). Báo cáo đang hiển thị là kết quả cũ.`
+          );
+          setIsPreflightReportStale(true);
+          setPreflightOpen(true);
+        }
+      } catch (recheckErr: unknown) {
+        if (!isStillCurrent()) return;
+        recheckFailed = true;
+        const msg =
+          recheckErr instanceof Error
+            ? recheckErr.message
+            : "Lỗi kết nối khi kiểm tra lại";
+        partialErrors.push(
+          `Chưa kiểm tra lại được kết quả sau khi chuẩn bị (${msg}). Báo cáo đang hiển thị là kết quả cũ.`
         );
-        showPill("⚠️ Đã dừng Bot", "warning");
-        return;
-      }
-      if (recheckRes.ok && recheckJson?.success) {
-        finalReport = parsePreflightReport(recheckJson);
-        setPreflightReport(finalReport);
+        setIsPreflightReportStale(true);
         setPreflightOpen(true);
-      } else if (recheckJson?.error) {
-        partialErrors.push(String(recheckJson.error));
       }
 
       if (partialErrors.length > 0) {
         setErrorBanner(partialErrors.join(" | "));
+      }
+
+      if (recheckFailed) {
+        showPill("⚠️ Chưa kiểm tra lại được", "warning");
+        return;
       }
 
       const hasIssues =
@@ -1642,6 +1713,9 @@ export default function DemoDayPage() {
       );
     } catch (err: unknown) {
       if (!isStillCurrent()) return;
+      if (initialReport) {
+        setIsPreflightReportStale(true);
+      }
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi chuẩn bị lớp."
       );
@@ -1655,6 +1729,7 @@ export default function DemoDayPage() {
   }, [
     data?.classId,
     data?.hasAnyGameMakerProject,
+    isValidCheckClassResponse,
     loadState,
     parsePreflightReport,
     showPill,
@@ -1888,31 +1963,62 @@ export default function DemoDayPage() {
           onStopApps={() => void handleStopApps()}
         />
       ) : (
-        <DemoPrepView
-          classId={data?.classId || ""}
-          students={data?.students || []}
-          demoSheetUrl={data?.demoSheetUrl || ""}
-          busy={isLoading || isSaving || Boolean(launchingAction)}
-          preppingGm={preppingGm}
-          preflightReport={preflightReport}
-          preflightBusy={preflightBusy}
-          preflightOpen={preflightOpen}
-          portalStatus={portalStatus}
-          portalBusy={portalBusy}
-          refreshingStudentId={refreshingStudentId}
-          onPreflightOpenChange={setPreflightOpen}
-          onPreflightCheckAndPrep={() => void handlePreflightCheckAndPrep()}
-          onInstallPythonDeps={(pkgs) => void handleInstallPythonDeps(pkgs)}
-          onTogglePortal={() => void handleTogglePortal()}
-          onQuickRefreshStudent={(sid) => void handleQuickRefreshStudent(sid)}
-          onMoveOrder={(idx, delta) => void handleMoveOrder(idx, delta)}
-          onToggleExcluded={(sid, next) => void handleToggleExcluded(sid, next)}
-          onSaveSlideUrl={(sid, url) => void handleSaveSlideUrl(sid, url)}
-          onChangeEntry={(sid, val) => void handleChangeEntry(sid, val)}
-          onTestRun={(stu) => void handleRunProduct(stu, true)}
-          onTestLocalRun={(stu) => void handleRunLocalProduct(stu, true)}
-          onRefresh={() => void loadState(data?.classId)}
-        />
+        <div className="space-y-3">
+          {isPreflightReportStale && preflightReport && (
+            <div
+              data-testid="dd-preflight-stale-bar"
+              className="dd-shell-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span
+                data-testid="dd-preflight-stale-badge"
+                className="dd-pill-warning px-2.5 py-1 rounded-lg text-xs font-extrabold"
+              >
+                ⚠️ Báo cáo cũ — chưa kiểm tra lại được
+              </span>
+              <button
+                type="button"
+                data-testid="dd-recheck-only-btn"
+                disabled={
+                  isLoading ||
+                  isSaving ||
+                  preppingGm ||
+                  Boolean(launchingAction) ||
+                  Boolean(preflightBusy) ||
+                  Boolean(refreshingStudentId)
+                }
+                onClick={() => void runPreflightCheckOnly()}
+                className="neo-btn-yellow mindx-dark-keep px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {preflightBusy === "check" ? "⏳ Đang kiểm tra..." : "🔄 Kiểm tra lại"}
+              </button>
+            </div>
+          )}
+          <DemoPrepView
+            classId={data?.classId || ""}
+            students={data?.students || []}
+            demoSheetUrl={data?.demoSheetUrl || ""}
+            busy={isLoading || isSaving || Boolean(launchingAction)}
+            preppingGm={preppingGm}
+            preflightReport={preflightReport}
+            preflightBusy={preflightBusy}
+            preflightOpen={preflightOpen}
+            portalStatus={portalStatus}
+            portalBusy={portalBusy}
+            refreshingStudentId={refreshingStudentId}
+            onPreflightOpenChange={setPreflightOpen}
+            onPreflightCheckAndPrep={() => void handlePreflightCheckAndPrep()}
+            onInstallPythonDeps={(pkgs) => void handleInstallPythonDeps(pkgs)}
+            onTogglePortal={() => void handleTogglePortal()}
+            onQuickRefreshStudent={(sid) => void handleQuickRefreshStudent(sid)}
+            onMoveOrder={(idx, delta) => void handleMoveOrder(idx, delta)}
+            onToggleExcluded={(sid, next) => void handleToggleExcluded(sid, next)}
+            onSaveSlideUrl={(sid, url) => void handleSaveSlideUrl(sid, url)}
+            onChangeEntry={(sid, val) => void handleChangeEntry(sid, val)}
+            onTestRun={(stu) => void handleRunProduct(stu, true)}
+            onTestLocalRun={(stu) => void handleRunLocalProduct(stu, true)}
+            onRefresh={() => void loadState(data?.classId)}
+          />
+        </div>
       )}
 
       {/* Spinning Wheel Modal */}

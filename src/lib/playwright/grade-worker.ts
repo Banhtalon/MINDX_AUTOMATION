@@ -8,6 +8,7 @@ import {
   studentRepo,
   scoreMatrixRepo,
   jobLogRepo,
+  computeSubmissionVersionToken,
   hasVerifiableLmsVersionMeta,
   verifyHomeworkContentIntegrity,
   isRoboticsClassCode,
@@ -43,6 +44,44 @@ import {
 
 export { stripAnsiCodes };
 
+export interface ExpectedHomeworkSaveTarget {
+  submissionId: string;
+  expectedContentHash: string;
+  expectedDraftVersion: number;
+  expectedSubmissionVersionToken: string;
+}
+
+export function verifyExpectedHomeworkTarget(
+  rec: HomeworkSubmissionRecord | undefined,
+  expected: ExpectedHomeworkSaveTarget
+): string | null {
+  if (!rec) {
+    return `[Stale Conflict] Không tìm thấy bài nộp '${expected.submissionId}' trong cơ sở dữ liệu cục bộ. Vui lòng tải lại và duyệt lại trước khi đẩy lên LMS.`;
+  }
+  if (
+    rec.status !== "APPROVED" &&
+    !(rec.status === "FAILED" && Boolean(rec.contentHash))
+  ) {
+    return `[Stale Conflict] Bài nộp '${expected.submissionId}' hiện ở trạng thái '${rec.status}' (không còn khớp bản đã duyệt). Vui lòng tải lại và duyệt lại trước khi đẩy lên LMS.`;
+  }
+  const actualHash = String(rec.contentHash || "").trim();
+  if (!actualHash || actualHash !== expected.expectedContentHash) {
+    return `[Stale Conflict] Bản duyệt (contentHash) của bài nộp '${expected.submissionId}' đã thay đổi so với bản bạn vừa duyệt. Đã chặn ghi đè lên LMS (0 mutation) — vui lòng tải lại và duyệt lại.`;
+  }
+  const actualDraftVer = Number((rec as any)._draftVersion ?? rec.draftVersion ?? 1);
+  if (actualDraftVer !== expected.expectedDraftVersion) {
+    return `[Stale Conflict] Phiên bản bản nháp (draftVersion) của bài nộp '${expected.submissionId}' đã thay đổi (${expected.expectedDraftVersion} -> ${actualDraftVer}). Đã chặn ghi đè lên LMS (0 mutation) — vui lòng tải lại và duyệt lại.`;
+  }
+  const actualVersionToken = computeSubmissionVersionToken(rec);
+  if (actualVersionToken !== expected.expectedSubmissionVersionToken) {
+    return `[Stale Conflict] Phiên bản tệp bài nộp LMS (submissionVersionToken) của '${expected.submissionId}' đã thay đổi so với bản đã duyệt. Đã chặn ghi đè lên LMS (0 mutation) — vui lòng tải lại và duyệt lại.`;
+  }
+  if (!verifyHomeworkContentIntegrity(rec)) {
+    return `[Stale Conflict] Dữ liệu bài nộp '${expected.submissionId}' bị sai lệch tính toàn vẹn (Hash Drift). Đã chặn ghi lên LMS — vui lòng tải lại và duyệt lại.`;
+  }
+  return null;
+}
+
 export interface GradeWorkerOptions {
   classId: string;
   classCode: string;
@@ -51,6 +90,7 @@ export interface GradeWorkerOptions {
   lessonKind?: "CHECKPOINT" | "HOMEWORK";
   submissionId?: string; // Optional: save only 1 specific submission
   submissionIds?: string[]; // Optional: save only specific submissions
+  expectedTargets?: ExpectedHomeworkSaveTarget[]; // Optional: strict approved-snapshot binding (v3.9.61 #01)
   verifyOnly?: boolean; // Strictly read-only re-verification for PENDING_VERIFICATION (0 write mutations, 0 Playwright fallback)
   preferApiWrite?: boolean;
   forcePlaywright?: boolean;
@@ -69,6 +109,8 @@ export interface GradeWorkerItemResult {
   success: boolean;
   verified: boolean;
   pendingVerification?: boolean;
+  aborted?: boolean;
+  conflict?: boolean;
   error?: string;
 }
 
@@ -82,6 +124,12 @@ export interface GradeWorkerBatchResult {
   failedCount: number;
   pendingVerificationCount?: number;
   skippedRedoLockedCount?: number;
+  aborted?: boolean;
+  abortedCount?: number;
+  conflict?: boolean;
+  conflictedSubmissionId?: string;
+  processedSubmissionIds?: string[];
+  remainingSubmissionIds?: string[];
   results: GradeWorkerItemResult[];
 }
 
@@ -373,11 +421,145 @@ export class HomeworkGradeWorker {
       })
     );
 
+    const expectedTargetBySubId = new Map<string, ExpectedHomeworkSaveTarget>();
+    if (Array.isArray(options.expectedTargets)) {
+      for (const et of options.expectedTargets) {
+        if (et && typeof et.submissionId === "string" && et.submissionId.trim()) {
+          expectedTargetBySubId.set(et.submissionId.trim(), {
+            submissionId: et.submissionId.trim(),
+            expectedContentHash: String(et.expectedContentHash || "").trim(),
+            expectedDraftVersion: Math.floor(Number(et.expectedDraftVersion)),
+            expectedSubmissionVersionToken: String(et.expectedSubmissionVersionToken || "").trim(),
+          });
+        }
+      }
+    }
+
+    // Pre-batch snapshot binding gate (#01): verify EVERY expectedTarget fresh in SQLite BEFORE any LMS call!
+    if (!options.verifyOnly && expectedTargetBySubId.size > 0) {
+      const preBatchConflictResults: GradeWorkerItemResult[] = [];
+      let firstConflictedId: string | undefined;
+      for (const [sid, expected] of expectedTargetBySubId.entries()) {
+        const freshRec = homeworkSubmissionRepo.findBySubmissionId(sid);
+        const mismatchErr = verifyExpectedHomeworkTarget(freshRec, expected);
+        if (mismatchErr) {
+          if (!firstConflictedId) firstConflictedId = sid;
+          const dbStu =
+            freshRec && typeof studentRepo?.findOne === "function"
+              ? studentRepo.findOne(freshRec.studentId, classId)
+              : undefined;
+          const effScore =
+            freshRec && typeof freshRec.teacherOverrideScore === "number" && Number.isFinite(freshRec.teacherOverrideScore)
+              ? freshRec.teacherOverrideScore
+              : Number(freshRec?.calculatedScore ?? 0);
+          preBatchConflictResults.push({
+            submissionId: sid,
+            studentId: freshRec?.studentId || "",
+            fullName: dbStu?.fullName || freshRec?.studentId || sid,
+            decision: freshRec?.decision === "REDO" ? "REDO" : "GRADE",
+            effectiveScore: Number.isFinite(effScore) ? effScore : 0,
+            success: false,
+            verified: false,
+            conflict: true,
+            error: mismatchErr,
+          });
+        }
+      }
+      if (preBatchConflictResults.length > 0) {
+        const remainingIds = Array.from(expectedTargetBySubId.keys()).filter(
+          (sid) => !preBatchConflictResults.some((r) => r.submissionId === sid)
+        );
+        for (const remId of remainingIds) {
+          const remRec = homeworkSubmissionRepo.findBySubmissionId(remId);
+          const remStu =
+            remRec && typeof studentRepo?.findOne === "function"
+              ? studentRepo.findOne(remRec.studentId, classId)
+              : undefined;
+          preBatchConflictResults.push({
+            submissionId: remId,
+            studentId: remRec?.studentId || "",
+            fullName: remStu?.fullName || remRec?.studentId || remId,
+            decision: remRec?.decision === "REDO" ? "REDO" : "GRADE",
+            effectiveScore:
+              remRec && typeof remRec.teacherOverrideScore === "number"
+                ? remRec.teacherOverrideScore
+                : Number(remRec?.calculatedScore ?? 0),
+            success: false,
+            verified: false,
+            aborted: true,
+            error: `Đã dừng trước khi đẩy lên LMS (0 mutation) do bài nộp '${firstConflictedId}' bị xung đột phiên bản duyệt.`,
+          });
+        }
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          submissionId: firstConflictedId,
+          level: "WARN",
+          message: `[Pre-Batch Snapshot Conflict] ${preBatchConflictResults[0].error}`,
+        });
+        return {
+          classId,
+          classCode,
+          sessionId,
+          totalCandidates: expectedTargetBySubId.size,
+          savedCount: 0,
+          verifiedCount: 0,
+          failedCount: preBatchConflictResults.filter((r) => r.conflict).length,
+          pendingVerificationCount: 0,
+          skippedRedoLockedCount: 0,
+          aborted: remainingIds.length > 0,
+          abortedCount: remainingIds.length,
+          conflict: true,
+          conflictedSubmissionId: firstConflictedId,
+          processedSubmissionIds: [],
+          remainingSubmissionIds: remainingIds,
+          results: preBatchConflictResults,
+        };
+      }
+    }
+
     const rawActionable = candidates.filter(
       (r) =>
         r.status === "APPROVED" ||
         (r.status === "FAILED" && Boolean(r.contentHash))
     );
+
+    const nonActionableRequestedResults: GradeWorkerItemResult[] =
+      hasExplicitTargetFilter && !options.verifyOnly
+        ? candidates
+            .filter(
+              (r) =>
+                r.status !== "APPROVED" &&
+                !(r.status === "FAILED" && Boolean(r.contentHash)) &&
+                !(r.status === "PENDING_VERIFICATION" && Boolean(r.contentHash) && isLmsApiWriteEnabled(options))
+            )
+            .map((r) => {
+              const stu =
+                typeof studentRepo?.findOne === "function"
+                  ? studentRepo.findOne(r.studentId, classId)
+                  : undefined;
+              const effScore =
+                typeof r.teacherOverrideScore === "number" && Number.isFinite(r.teacherOverrideScore)
+                  ? r.teacherOverrideScore
+                  : Number(r.calculatedScore ?? 0);
+              return {
+                submissionId: r.submissionId,
+                studentId: r.studentId,
+                fullName: stu?.fullName || r.studentId,
+                decision: r.decision === "REDO" ? "REDO" : "GRADE",
+                effectiveScore: Number.isFinite(effScore) ? effScore : 0,
+                success: false,
+                verified: false,
+                error: `Bài nộp '${r.submissionId}' hiện ở trạng thái '${r.status}' (chưa được duyệt hoặc thiếu mã băm duyệt) — không thể đẩy lên LMS.`,
+              };
+            })
+        : [];
+    const unresolvedRequestedResults = [
+      ...missingRequestedResults,
+      ...nonActionableRequestedResults,
+    ];
 
     // In batch mode (no explicit submissionId), skip submissions that are still locked in REDO on LMS
     // (Not resubmitted) when decision is GRADE, because MindX LMS disables the MARK radio until the
@@ -457,14 +639,16 @@ export class HomeworkGradeWorker {
       if (hasPendingVerification && isLmsApiWriteEnabled(options)) {
         return await uploadHomeworkGradesViaApi(normalizedApiOptions);
       }
-      if (missingRequestedResults.length > 0) {
+      if (unresolvedRequestedResults.length > 0) {
         jobLogRepo.add({
           jobId,
           jobType: "SAVE_HOMEWORK_GRADES",
           classId,
           sessionId,
           level: "ERROR",
-          message: `Không tìm thấy ${missingRequestedIds.length} mã bài nộp được chỉ định trong dữ liệu cục bộ của buổi ${sessionId}: ${missingRequestedIds.join(", ")}.`,
+          message: `Có ${unresolvedRequestedResults.length} bài nộp được chỉ định không đủ điều kiện lưu lên LMS: ${unresolvedRequestedResults
+            .map((r) => `${r.submissionId} (${r.error})`)
+            .join("; ")}.`,
         });
       } else {
         jobLogRepo.add({
@@ -486,10 +670,10 @@ export class HomeworkGradeWorker {
         totalCandidates: candidates.length + missingRequestedResults.length,
         savedCount: 0,
         verifiedCount: 0,
-        failedCount: missingRequestedResults.length,
+        failedCount: unresolvedRequestedResults.length,
         pendingVerificationCount: 0,
         skippedRedoLockedCount: skippedRedoLockedInBatch.length,
-        results: missingRequestedResults,
+        results: unresolvedRequestedResults,
       };
     }
 
@@ -534,6 +718,12 @@ export class HomeworkGradeWorker {
     let savedCount = 0;
     let verifiedCount = 0;
     let failedCount = 0;
+    let aborted = false;
+    let abortedCount = 0;
+    let conflict = false;
+    let conflictedSubmissionId: string | undefined;
+    const processedSubmissionIds: string[] = [];
+    let remainingSubmissionIds: string[] = [];
 
     try {
       if (deferredMatrixError) {
@@ -683,8 +873,34 @@ export class HomeworkGradeWorker {
         if (nn) dbNormNameCounts.set(nn, (dbNormNameCounts.get(nn) || 0) + 1);
       }
 
-      for (const initialRecord of actionable) {
+      for (let itemIdx = 0; itemIdx < actionable.length; itemIdx++) {
+        const initialRecord = actionable[itemIdx];
         if ((process as any).__mindxQueueStopped === true) {
+          aborted = true;
+          for (let remIdx = itemIdx; remIdx < actionable.length; remIdx++) {
+            const rem = actionable[remIdx];
+            const remStu =
+              typeof studentRepo?.findOne === "function"
+                ? studentRepo.findOne(rem.studentId, classId)
+                : undefined;
+            const remScore =
+              typeof rem.teacherOverrideScore === "number" && Number.isFinite(rem.teacherOverrideScore)
+                ? rem.teacherOverrideScore
+                : Number(rem.calculatedScore ?? 0);
+            abortedCount++;
+            remainingSubmissionIds.push(rem.submissionId);
+            results.push({
+              submissionId: rem.submissionId,
+              studentId: rem.studentId,
+              fullName: remStu?.fullName || rem.studentId,
+              decision: rem.decision === "REDO" ? "REDO" : "GRADE",
+              effectiveScore: Number.isFinite(remScore) ? remScore : 0,
+              success: false,
+              verified: false,
+              aborted: true,
+              error: "Đã dừng theo lệnh Stop Bot trước khi đẩy lên LMS.",
+            });
+          }
           break;
         }
         const subId = initialRecord.submissionId;
@@ -705,6 +921,52 @@ export class HomeworkGradeWorker {
             : Number(freshRecord.calculatedScore ?? 0);
         const decision: "GRADE" | "REDO" = freshRecord.decision === "REDO" ? "REDO" : "GRADE";
 
+        const expectedForSub = expectedTargetBySubId.get(subId);
+        if (expectedForSub) {
+          const midBatchConflictErr = verifyExpectedHomeworkTarget(freshRecord, expectedForSub);
+          if (midBatchConflictErr) {
+            conflict = true;
+            conflictedSubmissionId = subId;
+            failedCount++;
+            results.push({
+              submissionId: subId,
+              studentId: stuId,
+              fullName,
+              decision,
+              effectiveScore: Number.isFinite(effectiveScore) ? effectiveScore : 0,
+              success: false,
+              verified: false,
+              conflict: true,
+              error: midBatchConflictErr,
+            });
+            for (let remIdx = itemIdx + 1; remIdx < actionable.length; remIdx++) {
+              const rem = actionable[remIdx];
+              const remStu =
+                typeof studentRepo?.findOne === "function"
+                  ? studentRepo.findOne(rem.studentId, classId)
+                  : undefined;
+              aborted = true;
+              abortedCount++;
+              remainingSubmissionIds.push(rem.submissionId);
+              results.push({
+                submissionId: rem.submissionId,
+                studentId: rem.studentId,
+                fullName: remStu?.fullName || rem.studentId,
+                decision: rem.decision === "REDO" ? "REDO" : "GRADE",
+                effectiveScore:
+                  typeof rem.teacherOverrideScore === "number"
+                    ? rem.teacherOverrideScore
+                    : Number(rem.calculatedScore ?? 0),
+                success: false,
+                verified: false,
+                aborted: true,
+                error: `Đã dừng lưu do bài nộp '${subId}' trước đó bị xung đột phiên bản duyệt — vui lòng tải lại và duyệt lại.`,
+              });
+            }
+            break;
+          }
+        }
+
         try {
           if (options.lessonId && !hasVerifiedLessonMapping) {
             throw new Error(
@@ -721,7 +983,7 @@ export class HomeworkGradeWorker {
             }
           }
 
-          // Guardrail B: Verify student belongs to class
+          // Guardrail B: Verify student belongs to class & is active
           if (
             dbStudent &&
             dbStudent.classId &&
@@ -729,6 +991,11 @@ export class HomeworkGradeWorker {
           ) {
             throw new Error(
               `[Integrity Violation] Học viên '${stuId}' không thuộc lớp '${classId}'.`
+            );
+          }
+          if (dbStudent && dbStudent.isActive === 0) {
+            throw new Error(
+              `Học viên '${fullName}' (${stuId}) không còn ở trạng thái active trong lớp ${classCode}.`
             );
           }
 
@@ -756,6 +1023,11 @@ export class HomeworkGradeWorker {
           if (!Number.isFinite(effectiveScore) || effectiveScore < 0 || effectiveScore > 100) {
             throw new Error(
               `Điểm số của '${fullName}' (${effectiveScore}) không hợp lệ (ngoài khoảng 0-100).`
+            );
+          }
+          if (decision === "GRADE" && !Number.isInteger(effectiveScore)) {
+            throw new Error(
+              `Điểm chấm của '${fullName}' trên MindX LMS bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`
             );
           }
 
@@ -802,7 +1074,7 @@ export class HomeworkGradeWorker {
             // =========================================================================
             // REAL MINDX LMS #tabpanel-3 DIV GRID + MarkStudentSubmission / RequestRedoSubmission
             // =========================================================================
-            if (!Number.isInteger(effectiveScore)) {
+            if (decision === "GRADE" && !Number.isInteger(effectiveScore)) {
               throw new Error(
                 `Điểm chấm của '${fullName}' trên MindX LMS (#tabpanel-3) bắt buộc là số nguyên 0..100 (hiện tại: ${effectiveScore}).`
               );
@@ -1998,19 +2270,7 @@ export class HomeworkGradeWorker {
               );
             }
             verifiedCount++;
-
-            jobLogRepo.add({
-              jobId,
-              jobType: "SAVE_HOMEWORK_GRADES",
-              classId,
-              sessionId,
-              studentId: stuId,
-              submissionId: subId,
-              level: "SUCCESS",
-              message: `Đã lưu & đối chiếu VERIFIED điểm của ${fullName} (${
-                decision === "REDO" ? "Làm lại" : `${intScore}/100`
-              }, submissionId=${subId}).`,
-            });
+            processedSubmissionIds.push(subId);
 
             results.push({
               submissionId: subId,
@@ -3258,6 +3518,7 @@ export class HomeworkGradeWorker {
             );
           }
           verifiedCount++;
+          processedSubmissionIds.push(subId);
 
           jobLogRepo.add({
             jobId,
@@ -3282,12 +3543,20 @@ export class HomeworkGradeWorker {
             verified: true,
           });
         } catch (itemErr: any) {
+          const stoppedNow =
+            isQueueStoppedError(itemErr) || (process as any).__mindxQueueStopped === true;
           failedCount++;
+          if (stoppedNow) {
+            aborted = true;
+            abortedCount++;
+            remainingSubmissionIds.push(subId);
+          }
           const errMsg = stripAnsiCodes(
             itemErr instanceof Error ? itemErr.message : String(itemErr)
           ).trim();
           const latestAfterErr = homeworkSubmissionRepo.findBySubmissionId(subId);
           if (
+            !stoppedNow &&
             latestAfterErr &&
             latestAfterErr.status !== "WAITING_APPROVAL" &&
             latestAfterErr.status !== "PENDING_VERIFICATION" &&
@@ -3307,8 +3576,10 @@ export class HomeworkGradeWorker {
             sessionId,
             studentId: stuId,
             submissionId: subId,
-            level: "ERROR",
-            message: `Lỗi lưu điểm của ${fullName} (${subId}): ${errMsg}`,
+            level: stoppedNow ? "WARN" : "ERROR",
+            message: stoppedNow
+              ? `Đã dừng theo lệnh Stop Bot khi đang xử lý ${fullName} (${subId}): ${errMsg}`
+              : `Lỗi lưu điểm của ${fullName} (${subId}): ${errMsg}`,
           });
 
           results.push({
@@ -3319,13 +3590,44 @@ export class HomeworkGradeWorker {
             effectiveScore,
             success: false,
             verified: false,
+            ...(stoppedNow ? { aborted: true } : {}),
             error: errMsg,
           });
+
+          if (stoppedNow) {
+            for (let remIdx = itemIdx + 1; remIdx < actionable.length; remIdx++) {
+              const remRec = actionable[remIdx];
+              const remStu =
+                typeof studentRepo?.findOne === "function"
+                  ? studentRepo.findOne(remRec.studentId, classId)
+                  : undefined;
+              const remScore =
+                typeof remRec.teacherOverrideScore === "number" &&
+                Number.isFinite(remRec.teacherOverrideScore)
+                  ? remRec.teacherOverrideScore
+                  : Number(remRec.calculatedScore ?? 0);
+              failedCount++;
+              abortedCount++;
+              remainingSubmissionIds.push(remRec.submissionId);
+              results.push({
+                submissionId: remRec.submissionId,
+                studentId: remRec.studentId,
+                fullName: remStu?.fullName || remRec.studentId,
+                decision: remRec.decision === "REDO" ? "REDO" : "GRADE",
+                effectiveScore: Number.isFinite(remScore) ? remScore : 0,
+                success: false,
+                verified: false,
+                aborted: true,
+                error: "Đã dừng theo lệnh Stop Bot trước khi đẩy lên LMS.",
+              });
+            }
+            break;
+          }
         }
       }
 
-      if (missingRequestedResults.length > 0) {
-        for (const mr of missingRequestedResults) {
+      if (unresolvedRequestedResults.length > 0) {
+        for (const mr of unresolvedRequestedResults) {
           jobLogRepo.add({
             jobId,
             jobType: "SAVE_HOMEWORK_GRADES",
@@ -3336,20 +3638,26 @@ export class HomeworkGradeWorker {
             message: mr.error || `Không tìm thấy bài nộp '${mr.submissionId}'.`,
           });
         }
-        results.push(...missingRequestedResults);
-        failedCount += missingRequestedResults.length;
+        results.push(...unresolvedRequestedResults);
+        failedCount += unresolvedRequestedResults.length;
       }
 
       return {
         classId,
         classCode,
         sessionId,
-        totalCandidates: actionable.length + missingRequestedResults.length,
+        totalCandidates: candidates.length + missingRequestedResults.length,
         savedCount,
         verifiedCount,
         failedCount,
         pendingVerificationCount: 0,
         skippedRedoLockedCount: skippedRedoLockedInBatch.length,
+        ...(aborted ? { aborted: true } : {}),
+        ...(abortedCount > 0 ? { abortedCount } : {}),
+        ...(conflict ? { conflict: true, conflictedSubmissionId } : {}),
+        ...(processedSubmissionIds.length > 0 || conflict || aborted
+          ? { processedSubmissionIds, remainingSubmissionIds }
+          : {}),
         results,
       };
     } catch (err: any) {

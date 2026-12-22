@@ -133,6 +133,7 @@ async function main() {
   const { LmsHelpers } = await import("../src/lib/playwright/lms-helpers");
   const submissionsRoute = await import("../src/app/api/homework-grader/submissions/route");
   const approveRoute = await import("../src/app/api/homework-grader/approve/route");
+  const saveLmsRoute = await import("../src/app/api/homework-grader/save-lms/route");
   const rubricRoute = await import("../src/app/api/homework-grader/rubric-ai/route");
   const { HomeworkAiGrader } = await import("../src/lib/gemini/homework-grader");
   const geminiClientMod = await import("../src/lib/gemini/client");
@@ -2098,6 +2099,14 @@ async function main() {
             );
             assert.equal(singleSaveLmsBodies.length, 1);
             assert.equal(singleSaveLmsBodies[0]?.submissionId, "SUB_UI_CP1_VTD");
+            assert.ok(
+              Array.isArray(singleSaveLmsBodies[0]?.expectedTargets) &&
+                singleSaveLmsBodies[0].expectedTargets.length === 1 &&
+                singleSaveLmsBodies[0].expectedTargets[0].submissionId === "SUB_UI_CP1_VTD" &&
+                Boolean(singleSaveLmsBodies[0].expectedTargets[0].expectedContentHash) &&
+                Boolean(singleSaveLmsBodies[0].expectedTargets[0].expectedSubmissionVersionToken),
+              "Single 1-click PHẢI gửi kèm expectedTargets khóa bản duyệt lên /save-lms (#01)!"
+            );
             assert.equal(
               dbApprovedBeforeSaveLms,
               true,
@@ -3455,6 +3464,28 @@ async function main() {
           "SUB_W2_APPR_07",
         ].sort();
         assert.deepEqual([...sentIds].sort(), expectedExact8, "[10A] Tập 8 submissionIds phải khớp tuyệt đối!");
+        const sentTargets: any[] = w2SaveLmsBodies[0]?.expectedTargets || [];
+        assert.equal(
+          sentTargets.length,
+          8,
+          `[10A] Batch 1-click PHẢI gửi đủ 8 expectedTargets khớp 1-1 (#01), thực tế: ${sentTargets.length}`
+        );
+        assert.deepEqual(
+          sentTargets.map((t) => t.submissionId).sort(),
+          expectedExact8,
+          "[10A] expectedTargets phải khớp đúng 8 submissionId!"
+        );
+        for (const t of sentTargets) {
+          assert.ok(t.expectedContentHash, `[10A] Thiếu expectedContentHash cho ${t.submissionId}`);
+          assert.ok(
+            Number.isInteger(t.expectedDraftVersion) && t.expectedDraftVersion >= 1,
+            `[10A] expectedDraftVersion không hợp lệ cho ${t.submissionId}`
+          );
+          assert.ok(
+            t.expectedSubmissionVersionToken,
+            `[10A] Thiếu expectedSubmissionVersionToken cho ${t.submissionId}`
+          );
+        }
         for (const forbidden of ["SUB_W2_PERR_09", "SUB_W2_PVER_10", "SUB_W2_VERF_11", "SUB_W2_RLCK_12"]) {
           assert.equal(
             sentIds.includes(forbidden),
@@ -3500,6 +3531,7 @@ async function main() {
         stripForVm(panelSrc.slice(0, panelCutMatch.index)) +
         `\n  return {\n` +
         `    loadPanelData,\n` +
+        `    handleApproveAllEligible,\n` +
         `    handleApproveAndSaveAllLms,\n` +
         `    handleApproveAndSaveSingleLms,\n` +
         `    handleSaveToLms,\n` +
@@ -3514,6 +3546,7 @@ async function main() {
         `    setDecisionEdits,\n` +
         `    dirtySubIds,\n` +
         `    setDirtySubIds,\n` +
+        `    bumpLocalEditSeq,\n` +
         `    banner,\n` +
         `    setLessonKind,\n` +
         `    setStage,\n` +
@@ -3521,7 +3554,9 @@ async function main() {
         `    setHomeworkLessonId,\n` +
         `  };\n` +
         `}\n` +
-        `globalThis.__renderPanel = (props) => CheckpointGraderPanel(props);\n`;
+        `globalThis.__renderPanel = (props) => CheckpointGraderPanel(props);\n` +
+        `globalThis.__validateBeforeSaveToLms = validateBeforeSaveToLms;\n` +
+        `globalThis.__computeBatchApproveAndSavePlan = computeBatchApproveAndSavePlan;\n`;
 
       const panelJs = esbuild.transformSync(panelBodyTs, { loader: "tsx", target: "es2022" }).code;
 
@@ -3566,6 +3601,7 @@ async function main() {
       let saveLmsCalls: any[] = [];
       let mockDraftHandler: ((body: any) => Promise<Response>) | null = null;
       let mockApproveHandler: ((body: any) => Promise<Response>) | null = null;
+      let mockSaveLmsHandler: ((body: any) => Promise<Response>) | null = null;
 
       const resetCallCounters = () => {
         draftPostCalls = [];
@@ -3613,10 +3649,27 @@ async function main() {
           approveCalls.push(body);
           if (mockApproveHandler) return await mockApproveHandler(body);
           if (body.approveAll) {
-            const ids = (body.reviewedSubmissions || []).map((r: any) => r.submissionId);
+            const reviewed = Array.isArray(body.reviewedSubmissions) ? body.reviewedSubmissions : [];
+            const ids = reviewed.map((r: any) => r.submissionId);
+            const contentHashes: Record<string, string> = {};
+            const draftVersions: Record<string, number> = {};
+            const submissionVersionTokens: Record<string, string> = {};
+            for (const r of reviewed) {
+              contentHashes[r.submissionId] = `hash_${r.submissionId}`;
+              draftVersions[r.submissionId] = (r.expectedDraftVersion || 1) + 1;
+              submissionVersionTokens[r.submissionId] =
+                r.submissionVersionToken || `tok_${r.submissionId}`;
+            }
             return Response.json({
               success: true,
-              data: { approvedCount: ids.length, approvedIds: ids, skippedIds: [] },
+              data: {
+                approvedCount: ids.length,
+                approvedIds: ids,
+                skippedIds: [],
+                contentHashes,
+                draftVersions,
+                submissionVersionTokens,
+              },
             });
           }
           const row = vmRows.find((r) => r.submissionId === body.submissionId) || vmRows[0];
@@ -3630,6 +3683,8 @@ async function main() {
               status: "APPROVED",
               contentHash: `hash_${body.submissionId}`,
               draftVersion: (body.expectedDraftVersion || 1) + 1,
+              submissionVersionToken:
+                body.submissionVersionToken || row.submissionVersionToken || `tok_${body.submissionId}`,
               criteriaGradesJson: JSON.stringify(row.criteriaGrades || []),
             },
           });
@@ -3637,6 +3692,7 @@ async function main() {
         if (u.includes("/api/homework-grader/save-lms")) {
           const body = JSON.parse(init?.body || "{}");
           saveLmsCalls.push(body);
+          if (mockSaveLmsHandler) return await mockSaveLmsHandler(body);
           const count = Array.isArray(body.submissionIds) ? body.submissionIds.length : 1;
           return Response.json({
             success: true,
@@ -3883,6 +3939,11 @@ async function main() {
         ["SUB_D_FRESH_REDO", "SUB_D_REDO_ON_LOCKED", "SUB_D_RETRY_FAIL"],
         "[10D] submissionIds phải chứa đúng 2 bài REDO + 1 retryable FAILED và loại tuyệt đối SUB_D_RLOCK!"
       );
+      assert.equal(
+        saveLmsCalls[0]?.expectedTargets?.length,
+        3,
+        "[10D] Batch 1-click PHẢI gửi đủ 3 expectedTargets khớp 1-1 (#01)!"
+      );
       console.log("  -> [HW394-10D] PASS (REDO_REQUESTED+GRADE excluded, fresh REDO included, retryable FAILED ok)");
 
       // --- 10E: Double-click lock & Mid-flight scope switch abort -> 0 duplicate /save-lms writes ---
@@ -3982,11 +4043,1139 @@ async function main() {
         "[10E-3] Đổi buổi/bài giữa chừng khi /approve chưa xong -> TUYỆT ĐỐI 0 /save-lms!"
       );
       console.log("  -> [HW394-10E] PASS (Double-click lock & scope-switch abort = 0 duplicate writes)");
+
+      // --- 11C (VM Harness): #03 Non-target VERIFIED Bài 11 unsaved edit preserved on batch /approve conflict + mid-flight keystroke ---
+      vmRows = [
+        makeVmRow("SUB_W2B_OK", { status: "WAITING_APPROVAL" }),
+        makeVmRow("SUB_W2B_CONF", { status: "WAITING_APPROVAL" }),
+        makeVmRow("SUB_W2B_VERF11", {
+          status: "VERIFIED",
+          contentHash: "hash_verf_11",
+          feedbackHtml: "<p>Nhận xét cũ Bài 11.</p>",
+        }),
+      ];
+      p.setLessonKind("HOMEWORK");
+      p.setHomeworkSessionNumber(1);
+      p.setHomeworkLessonId("L_VM");
+      p = renderVm();
+      await p.loadPanelData("VT-C4K-W2VM", "HOMEWORK", 1, 1, "L_VM", { preserveUnsavedEdits: false });
+      p = renderVm();
+
+      // Teacher types unsaved edit on VERIFIED Bài 11 (non-target row)
+      p.bumpLocalEditSeq("SUB_W2B_VERF11");
+      p.setNoteEdits((prev: any) => ({
+        ...prev,
+        SUB_W2B_VERF11: "Nháp tay Bài 11 chưa lưu — cấm mất khi batch conflict!",
+      }));
+      p.setDirtySubIds((prev: any) => ({ ...prev, SUB_W2B_VERF11: true }));
+      p = renderVm();
+      assert.equal(p.actionableApproveAndSaveCount, 2, "[11C] Chỉ 2 dòng WAITING_APPROVAL actionable (loại VERIFIED B11)");
+
+      resetCallCounters();
+      mockApproveHandler = async () =>
+        Response.json({
+          success: true,
+          data: {
+            approvedCount: 2,
+            // Real /approve returns already-VERIFIED Bài 11 inside approvedIds!
+            approvedIds: ["SUB_W2B_OK", "SUB_W2B_VERF11"],
+            skippedIds: [
+              { submissionId: "SUB_W2B_CONF", reason: "[Stale Conflict] Tab khác đã sửa." },
+            ],
+            contentHashes: { SUB_W2B_OK: "hash_ok" },
+            draftVersions: { SUB_W2B_OK: 3 },
+            submissionVersionTokens: { SUB_W2B_OK: "tok_SUB_W2B_OK" },
+          },
+        });
+      await p.handleApproveAndSaveAllLms();
+      p = renderVm();
+      assert.equal(saveLmsCalls.length, 0, "[11C-1] Conflict -> 0 /save-lms");
+      assert.equal(
+        p.noteEdits.SUB_W2B_VERF11,
+        "Nháp tay Bài 11 chưa lưu — cấm mất khi batch conflict!",
+        "[11C-1] #03: Nháp tay trên VERIFIED Bài 11 PHẢI được bảo toàn 100% sau conflict!"
+      );
+      assert.equal(
+        Boolean(p.dirtySubIds.SUB_W2B_VERF11),
+        true,
+        "[11C-1] #03: Cờ dirtySubIds trên VERIFIED Bài 11 PHẢI giữ nguyên true!"
+      );
+
+      // Same #03 check on handleApproveAllEligible + mid-flight keystroke on target SUB_W2B_OK
+      resetCallCounters();
+      let releaseMidApprove!: (res: Response) => void;
+      let markMidEntered!: () => void;
+      const enteredMidApprove = new Promise<void>((r) => (markMidEntered = r));
+      mockApproveHandler = async () => {
+        markMidEntered();
+        return await new Promise<Response>((resolve) => {
+          releaseMidApprove = resolve;
+        });
+      };
+      const approveEligibleP = p.handleApproveAllEligible();
+      await enteredMidApprove;
+      // Teacher types mid-flight on target SUB_W2B_OK while /approve is in flight!
+      p.bumpLocalEditSeq("SUB_W2B_OK");
+      p.setNoteEdits((prev: any) => ({
+        ...prev,
+        SUB_W2B_OK: "Gõ thêm trong lúc đang duyệt!",
+      }));
+      p.setDirtySubIds((prev: any) => ({ ...prev, SUB_W2B_OK: true }));
+      p = renderVm();
+      releaseMidApprove(
+        Response.json({
+          success: true,
+          data: {
+            approvedCount: 2,
+            approvedIds: ["SUB_W2B_OK", "SUB_W2B_VERF11"],
+            skippedIds: [{ submissionId: "SUB_W2B_CONF", reason: "[Stale Conflict]" }],
+          },
+        })
+      );
+      await approveEligibleP;
+      p = renderVm();
+      mockApproveHandler = null;
+      assert.equal(
+        p.noteEdits.SUB_W2B_VERF11,
+        "Nháp tay Bài 11 chưa lưu — cấm mất khi batch conflict!",
+        "[11C-2] #03: handleApproveAllEligible cũng PHẢI bảo toàn VERIFIED Bài 11!"
+      );
+      assert.equal(
+        p.noteEdits.SUB_W2B_OK,
+        "Gõ thêm trong lúc đang duyệt!",
+        "[11C-2] #03: Phím gõ giữa chừng trên SUB_W2B_OK không được bị reset!"
+      );
+
+      // --- 11D-3 (VM Harness): #05 Client handleSaveToLms NEVER shows green banner on 0/1 or 1/2 ---
+      vmRows = [
+        makeVmRow("SUB_W2B_P1", { status: "APPROVED", contentHash: "hash_p1" }),
+        makeVmRow("SUB_W2B_P2", { status: "APPROVED", contentHash: "hash_p2" }),
+      ];
+      await p.loadPanelData("VT-C4K-W2VM", "HOMEWORK", 1, 1, "L_VM", { preserveUnsavedEdits: false });
+      p = renderVm();
+      mockSaveLmsHandler = async () =>
+        Response.json({
+          success: true, // Even if a response claims success:true on 0/1!
+          data: { verifiedCount: 0, totalCandidates: 1, failedCount: 0, results: [] },
+        });
+      const okZeroOfOne = await p.handleSaveToLms("SUB_W2B_P1");
+      p = renderVm();
+      assert.equal(okZeroOfOne, false, "[11D-3a] 0/1 PHẢI trả về false");
+      assert.equal(p.banner?.type, "error", "[11D-3a] #05: 0/1 TUYỆT ĐỐI không được hiện banner xanh success!");
+
+      mockSaveLmsHandler = async () =>
+        Response.json({
+          success: false,
+          data: {
+            verifiedCount: 1,
+            totalCandidates: 2,
+            failedCount: 1,
+            aborted: true,
+            abortedCount: 1,
+            results: [
+              { submissionId: "SUB_W2B_P1", success: true, verified: true },
+              { submissionId: "SUB_W2B_P2", success: false, verified: false, aborted: true, error: "Đã dừng theo lệnh Stop Bot" },
+            ],
+          },
+        });
+      const okOneOfTwo = await p.handleSaveToLms(["SUB_W2B_P1", "SUB_W2B_P2"]);
+      p = renderVm();
+      assert.equal(okOneOfTwo, false, "[11D-3b] 1/2 aborted PHẢI trả về false");
+      assert.equal(p.banner?.type, "error", "[11D-3b] #05: 1/2 Stop Bot PHẢI hiện banner đỏ error!");
+      assert.match(String(p.banner?.text || ""), /1\/2/, "[11D-3b] Banner phải nêu rõ 1/2!");
+      mockSaveLmsHandler = null;
+
+      // --- 11E-1 (VM Harness): #06 UI count & validator enforce integer 0..100 (GRADE) + isActive + legacy [Reconciliation Required] ---
+      const computePlan = (vmCtx as any).__computeBatchApproveAndSavePlan as Function;
+      const validateSave = (vmCtx as any).__validateBeforeSaveToLms as Function;
+      const planUnified = computePlan({
+        submissions: [
+          makeVmRow("SUB_U_OK", { calculatedScore: 80 }),
+          makeVmRow("SUB_U_DEC", { calculatedScore: 80.5, decision: "GRADE" }),
+          makeVmRow("SUB_U_INACT", { isActive: false, calculatedScore: 90 }),
+          makeVmRow("SUB_U_REC", {
+            status: "FAILED",
+            contentHash: "old_hash",
+            errorMessage: "[Reconciliation Required] Học viên ngừng học sau ghi LMS.",
+          }),
+        ],
+        isCheckpointTarget: false,
+        overrideEdits: {},
+        noteEdits: {},
+        decisionEdits: {},
+        dirtySubIds: {},
+      });
+      assert.equal(planUnified.actionableCount, 1, "[11E-1] Chỉ SUB_U_OK được tính vào (N)");
+      assert.equal(planUnified.excludedInvalidScoreCount, 1, "[11E-1] 80.5 BTVN GRADE bị loại khỏi (N)");
+      assert.equal(planUnified.excludedInactiveCount, 1, "[11E-1] Học viên inactive bị loại khỏi (N)");
+      assert.equal(planUnified.excludedPendingVerificationCount, 1, "[11E-1] Legacy [Reconciliation Required] bị loại khỏi (N)");
+
+      const decHwGuard = validateSave({
+        submissions: [makeVmRow("SUB_U_DEC", { status: "APPROVED", teacherOverrideScore: 80 })],
+        singleSubmissionId: "SUB_U_DEC",
+        isCheckpointTarget: false,
+        overrideEdits: { SUB_U_DEC: "80.5" },
+        noteEdits: { SUB_U_DEC: "Nhận xét SUB_U_DEC." },
+        decisionEdits: { SUB_U_DEC: "GRADE" },
+        dirtySubIds: { SUB_U_DEC: true },
+        pendingDraftSubIds: {},
+      });
+      assert.equal(decHwGuard.ok, false, "[11E-1] validateBeforeSaveToLms phải chặn 80.5 ở BTVN GRADE!");
+      assert.equal(decHwGuard.reason, "INVALID_SCORE");
+      console.log("  -> [HW394-11C / 11D-3 / 11E-1] PASS (VM Harness: #03, #05, #06 UI invariants)");
     }
 
     console.log("  -> [HW394-10] PASS");
 
-    console.log("\n✅ TOÀN BỘ 10/10 NHÓM KIỂM THỬ v3.9.4+ / Wave 2 PASS!");
+    // =========================================================================
+    // [HW394-11] Wave 2b (v3.9.61) Server-Side & API-Writer Regression Suite
+    // Covers: #01 (Snapshot Binding 80 vs 35), #02 (REDO Post-Write Lock),
+    //         #05 (Exact Per-ID Accounting & Stop Bot), #06 (Integer 0..100 & isActive Pre-Flight)
+    // =========================================================================
+    console.log("\n[HW394-11] Kiểm tra Wave 2b (v3.9.61): #01 Snapshot Binding, #02 REDO Idempotency, #05 Per-ID & Stop Bot, #06 Integer & isActive...");
+    {
+      const prevApiWriteEnv = process.env.MINDX_LMS_API_WRITE;
+      const prevApiReadEnv11 = process.env.MINDX_LMS_API_READ;
+      process.env.MINDX_LMS_API_WRITE = "true";
+      process.env.MINDX_LMS_API_READ = "true";
+
+      const localJsonPost = (url: string, body: unknown) =>
+        new Request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", host: "127.0.0.1:3000" },
+          body: JSON.stringify(body),
+        });
+
+      const teacherCreds11 = resolveLmsCredentialsForRole("TEACHER");
+      setLmsBootstrapHandlerForTest(async () => ({
+        role: "TEACHER",
+        username: teacherCreds11.username || "teacher@mindx.edu.vn",
+        email: teacherCreds11.username || "teacher@mindx.edu.vn",
+        userId: "teacher-uid-w2b",
+        firebaseApiKey: "test-api-key-w2b",
+        idToken: "mock-teacher-id-token-w2b",
+        refreshToken: "mock-teacher-refresh-token-w2b",
+        expiresAtMs: Date.now() + 3600 * 1000,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      const w2bClass = "TEST_HW394_W2B";
+      const w2bLmsClassId = "lms-cls-w2b-01";
+      const w2bSess1 = `${w2bClass}_SESS_01`;
+      const w2bSess5 = `${w2bClass}_SESS_05`;
+      const w2bLessonHw = "COL_W2B_HW1";
+      const w2bLessonCp = "COL_W2B_CP1";
+
+      const w2bStudentList = [
+        { sid: "STU_W2B_1", uid: "uid-w2b-1", name: "Nguyễn Văn Một", isActive: 1 },
+        { sid: "STU_W2B_2", uid: "uid-w2b-2", name: "Trần Thị Hai", isActive: 1 },
+        { sid: "STU_W2B_3", uid: "uid-w2b-3", name: "Lê Minh Ba", isActive: 1 },
+        { sid: "STU_W2B_4", uid: "uid-w2b-4", name: "Phạm Gia Bốn", isActive: 1 },
+        { sid: "STU_W2B_5", uid: "uid-w2b-5", name: "Hoàng An Năm", isActive: 1 },
+        { sid: "STU_W2B_6", uid: "uid-w2b-6", name: "Vũ Bảo Sáu", isActive: 0 },
+      ];
+      for (const st of w2bStudentList) {
+        studentRepo.upsert({
+          classId: w2bClass,
+          studentId: st.sid,
+          fullName: st.name,
+          isActive: st.isActive,
+        });
+      }
+
+      const liveSubState = new Map<string, any>();
+      const registerLiveSub = (opts: {
+        subId: string;
+        lessonId: string;
+        studentUid: string;
+        status?: string;
+        score?: number | null;
+        note?: string;
+        submittedCount?: number;
+        attachments?: string[];
+      }) => {
+        liveSubState.set(opts.subId, {
+          id: opts.subId,
+          classId: w2bLmsClassId,
+          lessonId: opts.lessonId,
+          studentUid: opts.studentUid,
+          status: opts.status ?? "SUBMITTED",
+          score: opts.score ?? null,
+          note: opts.note ?? "",
+          submittedCount: opts.submittedCount ?? 1,
+          content: { attachments: opts.attachments ?? [`uploads/${opts.subId}.py`] },
+        });
+      };
+
+      let markMutations: any[] = [];
+      let redoMutations: any[] = [];
+      let onMarkHook: ((payload: any) => void) | null = null;
+      let onRedoHook: ((payload: any) => void) | null = null;
+      let onFindSubHook: (() => void) | null = null;
+
+      setLmsHttpTransportForTest(async ({ body }) => {
+        const parsed = body ? JSON.parse(String(body)) : {};
+        const op = String(parsed.operationName || "");
+        if (op === "FindStudentSubmissionByClass") {
+          onFindSubHook?.();
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  findStudentSubmissionByClass: {
+                    lessons: [
+                      { id: w2bLessonHw, name: "Homework 1", type: "REVIEW_AND_PRACTICE", isActive: true, displayOrder: 1 },
+                      { id: w2bLessonCp, name: "Checkpoint 1", type: "CHECKPOINT", isActive: true, displayOrder: 5 },
+                    ],
+                    students: w2bStudentList.map((st) => ({
+                      id: st.sid,
+                      studentUid: st.uid,
+                      displayName: st.name,
+                      lessonIds: [w2bLessonHw, w2bLessonCp],
+                    })),
+                    submissions: Array.from(liveSubState.values()),
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        if (op === "MarkStudentSubmission") {
+          const payload = parsed.variables?.payload || {};
+          markMutations.push(payload);
+          const cur = liveSubState.get(payload.id);
+          if (cur) {
+            cur.status = "MARKED";
+            cur.score = Number(payload.score);
+            cur.note = String(payload.note || "");
+          }
+          onMarkHook?.(payload);
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  studentHomework: {
+                    markStudentSubmission: {
+                      id: payload.id,
+                      score: Number(payload.score),
+                      note: payload.note,
+                      status: "MARKED",
+                      classId: w2bLmsClassId,
+                      lessonId: cur?.lessonId || w2bLessonHw,
+                      studentUid: cur?.studentUid || "",
+                    },
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        if (op === "RequestRedoSubmission") {
+          const payload = parsed.variables?.payload || {};
+          redoMutations.push(payload);
+          const cur = liveSubState.get(payload.id);
+          if (cur) {
+            cur.status = "REDO";
+            cur.score = null;
+            cur.note = String(payload.note || "");
+          }
+          onRedoHook?.(payload);
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: Buffer.from(
+              JSON.stringify({
+                data: {
+                  studentHomework: {
+                    requestRedoSubmission: {
+                      id: payload.id,
+                      status: "REDO",
+                      note: payload.note,
+                      classId: w2bLmsClassId,
+                      lessonId: cur?.lessonId || w2bLessonHw,
+                      studentUid: cur?.studentUid || "",
+                    },
+                  },
+                },
+              }),
+              "utf8"
+            ),
+          };
+        }
+        return { status: 404, headers: {}, body: Buffer.alloc(0) };
+      });
+
+      const makeW2bSub = (opts: {
+        subId: string;
+        studentId: string;
+        sessionId: string;
+        score?: number;
+        overrideScore?: number | null;
+        decision?: "GRADE" | "REDO";
+        status?: any;
+        feedbackHtml?: string;
+        fileHash?: string;
+        submittedCount?: number;
+        lmsSubmissionStatus?: string;
+        approved?: boolean;
+      }) => {
+        const att = `uploads/${opts.subId}.py`;
+        const rec: any = {
+          classId: w2bClass,
+          sessionId: opts.sessionId,
+          studentId: opts.studentId,
+          submissionId: opts.subId,
+          originalFileName: `${opts.subId}.py`,
+          localFilePath: "",
+          fileHash: opts.fileHash ?? `fh-${opts.subId}`,
+          parseStatus: "PARSED",
+          parseErrorReason: null,
+          criteriaGradesJson: JSON.stringify([
+            {
+              criterionId: "C1",
+              criterionName: "Logic",
+              earnedPoints: opts.score ?? 80,
+              maxPoints: 100,
+              evidenceSnippet: "def solve(): return 1",
+              deductionReason: "Thiếu 1 trường hợp biên",
+            },
+          ]),
+          calculatedScore: opts.score ?? 80,
+          teacherOverrideScore: opts.overrideScore === undefined ? opts.score ?? 80 : opts.overrideScore,
+          decision: opts.decision ?? "GRADE",
+          feedbackHtml: opts.feedbackHtml ?? `<p>Nhận xét cho ${opts.subId}.</p>`,
+          contentHash: "",
+          status: opts.status ?? (opts.approved ? "APPROVED" : "WAITING_APPROVAL"),
+          verifiedAt: null,
+          errorMessage: null,
+          lmsSubmittedCount: opts.submittedCount ?? 1,
+          lmsAttachmentsFingerprint: computeLmsAttachmentsFingerprint([att]),
+          lmsSubmissionStatus: opts.lmsSubmissionStatus ?? "SUBMITTED",
+        };
+        if (opts.approved || rec.status === "APPROVED" || rec.status === "PENDING_VERIFICATION") {
+          rec.contentHash = computeHomeworkContentHash(rec);
+        }
+        homeworkSubmissionRepo.upsert(rec);
+        return homeworkSubmissionRepo.findBySubmissionId(opts.subId)!;
+      };
+
+      const saveW2bMatrix = (cellsByStudent: Record<string, { hwSubId?: string; cpSubId?: string; hwStatus?: string }>) => {
+        scoreMatrixRepo.save(w2bClass, {
+          success: true,
+          classId: w2bClass,
+          classCode: w2bClass,
+          lmsClassId: w2bLmsClassId,
+          scrapedAt: new Date().toISOString(),
+          summary: { totalStudents: w2bStudentList.length, totalColumns: 2, gradedCells: 0, submittedUngradedCells: w2bStudentList.length, notSubmittedCells: 0, redoCells: 0, zeroScoreCells: 0 },
+          columns: [
+            { colIndex: 0, columnId: w2bLessonHw, lessonId: w2bLessonHw, title: "Homework 1", sessionNumber: 1, lessonType: "REVIEW_AND_PRACTICE" },
+            { colIndex: 1, columnId: w2bLessonCp, lessonId: w2bLessonCp, title: "Checkpoint 1", sessionNumber: 5, lessonType: "CHECKPOINT" },
+          ],
+          rows: w2bStudentList.map((st) => {
+            const cfg = cellsByStudent[st.sid] || {};
+            const cells: Record<string, any> = {
+              [w2bLessonHw]: {
+                columnId: w2bLessonHw,
+                lessonId: w2bLessonHw,
+                sessionNumber: 1,
+                status: "NOT_SUBMITTED",
+                score: null,
+                maxScore: 100,
+                rawText: "Not submitted",
+              },
+              [w2bLessonCp]: {
+                columnId: w2bLessonCp,
+                lessonId: w2bLessonCp,
+                sessionNumber: 5,
+                status: "NOT_SUBMITTED",
+                score: null,
+                maxScore: 100,
+                rawText: "Not submitted",
+              },
+            };
+            if (cfg.hwSubId) {
+              cells[w2bLessonHw] = {
+                columnId: w2bLessonHw,
+                lessonId: w2bLessonHw,
+                sessionNumber: 1,
+                status: cfg.hwStatus || "SUBMITTED_UNGRADED",
+                score: null,
+                maxScore: 100,
+                submissionId: cfg.hwSubId,
+                attachments: [`uploads/${cfg.hwSubId}.py`],
+                submittedCount: 1,
+                rawLmsStatus: cfg.hwStatus === "REDO_REQUESTED" ? "REDO" : "SUBMITTED",
+                rawText: "Submitted",
+              };
+            }
+            if (cfg.cpSubId) {
+              cells[w2bLessonCp] = {
+                columnId: w2bLessonCp,
+                lessonId: w2bLessonCp,
+                sessionNumber: 5,
+                status: "SUBMITTED_UNGRADED",
+                score: null,
+                maxScore: 100,
+                submissionId: cfg.cpSubId,
+                attachments: [`uploads/${cfg.cpSubId}.py`],
+                submittedCount: 1,
+                rawLmsStatus: "SUBMITTED",
+                rawText: "Submitted",
+              };
+            }
+            return {
+              studentId: st.sid,
+              studentUid: st.uid,
+              fullName: st.name,
+              isActive: st.isActive === 1,
+              averageScore: null,
+              gradedCount: 0,
+              submittedUngradedCount: 1,
+              notSubmittedCount: 0,
+              redoCount: 0,
+              cells,
+            };
+          }),
+        });
+      };
+
+      try {
+        // --- 11A: #01 Approved 80 must NEVER write 35 (Pre-batch & Mid-batch, BTVN & Checkpoint) ---
+        const s1Hw = makeW2bSub({ subId: "SUB_W2B_A1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80 });
+        const s2Hw = makeW2bSub({ subId: "SUB_W2B_A2", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 80 });
+        const s3Hw = makeW2bSub({ subId: "SUB_W2B_A3", studentId: "STU_W2B_3", sessionId: w2bSess1, score: 80 });
+        const s1Cp = makeW2bSub({ subId: "SUB_W2B_CP1", studentId: "STU_W2B_1", sessionId: w2bSess5, score: 80 });
+        registerLiveSub({ subId: "SUB_W2B_A1", lessonId: w2bLessonHw, studentUid: "uid-w2b-1" });
+        registerLiveSub({ subId: "SUB_W2B_A2", lessonId: w2bLessonHw, studentUid: "uid-w2b-2" });
+        registerLiveSub({ subId: "SUB_W2B_A3", lessonId: w2bLessonHw, studentUid: "uid-w2b-3" });
+        registerLiveSub({ subId: "SUB_W2B_CP1", lessonId: w2bLessonCp, studentUid: "uid-w2b-1" });
+        saveW2bMatrix({
+          STU_W2B_1: { hwSubId: "SUB_W2B_A1", cpSubId: "SUB_W2B_CP1" },
+          STU_W2B_2: { hwSubId: "SUB_W2B_A2" },
+          STU_W2B_3: { hwSubId: "SUB_W2B_A3" },
+        });
+
+        // 11A-1a (BTVN Single): Tab A approves 80 -> Tab B re-approves 35 -> Tab A /save-lms MUST 409 & 0 mutations!
+        const appA1Res = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_1",
+            submissionId: "SUB_W2B_A1",
+            fileHash: s1Hw.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(s1Hw),
+            expectedDraftVersion: s1Hw.draftVersion || 1,
+            feedbackHtml: s1Hw.feedbackHtml,
+            decision: "GRADE",
+            teacherOverrideScore: 80,
+            criteriaGrades: JSON.parse(s1Hw.criteriaGradesJson || "[]"),
+          })
+        );
+        const appA1Json = await appA1Res.json();
+        assert.equal(appA1Res.status, 200, `[11A-1a] Approve 80 failed: ${JSON.stringify(appA1Json)}`);
+        assert.ok(appA1Json.data?.contentHash, "[11A-1a] /approve single phải trả contentHash");
+        assert.ok(appA1Json.data?.draftVersion >= 1, "[11A-1a] /approve single phải trả draftVersion");
+        assert.ok(appA1Json.data?.submissionVersionToken, "[11A-1a] /approve single phải trả submissionVersionToken");
+
+        // Tab B edits to 35 and re-approves 35
+        const curA1After80 = homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_A1")!;
+        const draft35Res = await submissionsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/submissions", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_1",
+            submissionId: "SUB_W2B_A1",
+            fileHash: curA1After80.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(curA1After80),
+            expectedDraftVersion: curA1After80.draftVersion || 1,
+            teacherOverrideScore: 35,
+            decision: "GRADE",
+            feedbackHtml: "<p>Tab B hạ xuống 35đ.</p>",
+            criteriaGrades: JSON.parse(curA1After80.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(draft35Res.status, 200);
+        const curA1AfterDraft35 = homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_A1")!;
+        const appB35Res = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_1",
+            submissionId: "SUB_W2B_A1",
+            fileHash: curA1AfterDraft35.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(curA1AfterDraft35),
+            expectedDraftVersion: curA1AfterDraft35.draftVersion || 1,
+            feedbackHtml: curA1AfterDraft35.feedbackHtml,
+            decision: "GRADE",
+            teacherOverrideScore: 35,
+            criteriaGrades: JSON.parse(curA1AfterDraft35.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(appB35Res.status, 200);
+
+        markMutations = [];
+        const saveStale80Res = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_A1",
+            refreshScores: false,
+            expectedTargets: [
+              {
+                submissionId: "SUB_W2B_A1",
+                expectedContentHash: appA1Json.data.contentHash,
+                expectedDraftVersion: appA1Json.data.draftVersion,
+                expectedSubmissionVersionToken: appA1Json.data.submissionVersionToken,
+              },
+            ],
+          })
+        );
+        const saveStale80Json = await saveStale80Res.json();
+        assert.equal(saveStale80Res.status, 409, `[11A-1a] #01 Tab A (80) vs Tab B (35) PHẢI trả 409: ${JSON.stringify(saveStale80Json)}`);
+        assert.equal(saveStale80Json.success, false);
+        assert.equal(saveStale80Json.conflict, true);
+        assert.equal(markMutations.length, 0, "[11A-1a] #01 TUYỆT ĐỐI 0 lệnh ghi LMS (không ghi 35 lẫn 80)!");
+
+        // 11A-1b (Checkpoint Single): Same 80 vs 35 race on CP1 -> 409 & 0 mutations!
+        const appCpRes = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess5,
+            lessonId: w2bLessonCp,
+            lessonKind: "CHECKPOINT",
+            studentId: "STU_W2B_1",
+            submissionId: "SUB_W2B_CP1",
+            fileHash: s1Cp.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(s1Cp),
+            expectedDraftVersion: s1Cp.draftVersion || 1,
+            feedbackHtml: s1Cp.feedbackHtml,
+            decision: "GRADE",
+            teacherOverrideScore: 80,
+            criteriaGrades: JSON.parse(s1Cp.criteriaGradesJson || "[]"),
+          })
+        );
+        const appCpJson = await appCpRes.json();
+        assert.equal(appCpRes.status, 200);
+        // Simulate Tab B updating CP1 to 35 APPROVED
+        const cpRec35 = {
+          ...homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_CP1")!,
+          teacherOverrideScore: 35,
+          feedbackHtml: "<p>CP1 bị sửa thành 35.</p>",
+          status: "APPROVED" as const,
+        };
+        cpRec35.contentHash = computeHomeworkContentHash(cpRec35);
+        homeworkSubmissionRepo.upsert(cpRec35);
+        markMutations = [];
+        const saveStaleCpRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess5,
+            lessonId: w2bLessonCp,
+            lessonKind: "CHECKPOINT",
+            submissionId: "SUB_W2B_CP1",
+            refreshScores: false,
+            expectedTargets: [
+              {
+                submissionId: "SUB_W2B_CP1",
+                expectedContentHash: appCpJson.data.contentHash,
+                expectedDraftVersion: appCpJson.data.draftVersion,
+                expectedSubmissionVersionToken: appCpJson.data.submissionVersionToken,
+              },
+            ],
+          })
+        );
+        assert.equal(saveStaleCpRes.status, 409, "[11A-1b] #01 Checkpoint 80 vs 35 PHẢI trả 409!");
+        assert.equal(markMutations.length, 0, "[11A-1b] #01 Checkpoint race -> 0 lệnh ghi LMS!");
+
+        // 11A-2 (Mid-batch race [A1, A2, A3]): S1 verifies at 80, S2 mutates to 35 during S1 -> 0 mutations for S2 & S3, HTTP 409!
+        makeW2bSub({ subId: "SUB_W2B_A1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80 });
+        makeW2bSub({ subId: "SUB_W2B_A2", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 80 });
+        makeW2bSub({ subId: "SUB_W2B_A3", studentId: "STU_W2B_3", sessionId: w2bSess1, score: 80 });
+        const freshA = ["SUB_W2B_A1", "SUB_W2B_A2", "SUB_W2B_A3"].map(
+          (id) => homeworkSubmissionRepo.findBySubmissionId(id)!
+        );
+        const batchAppRes = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            approveAll: true,
+            reviewedSubmissions: freshA.map((r) => ({
+              submissionId: r.submissionId,
+              fileHash: r.fileHash,
+              submissionVersionToken: computeSubmissionVersionToken(r),
+              expectedDraftVersion: r.draftVersion || 1,
+              feedbackHtml: r.feedbackHtml,
+              decision: "GRADE",
+              teacherOverrideScore: 80,
+              criteriaGrades: JSON.parse(r.criteriaGradesJson || "[]"),
+            })),
+          })
+        );
+        const batchAppJson = await batchAppRes.json();
+        assert.equal(batchAppRes.status, 200);
+        assert.ok(batchAppJson.data?.contentHashes?.SUB_W2B_A1 && batchAppJson.data?.contentHashes?.SUB_W2B_A2 && batchAppJson.data?.contentHashes?.SUB_W2B_A3);
+        const batchExpectedTargets = ["SUB_W2B_A1", "SUB_W2B_A2", "SUB_W2B_A3"].map((id) => ({
+          submissionId: id,
+          expectedContentHash: batchAppJson.data.contentHashes[id],
+          expectedDraftVersion: batchAppJson.data.draftVersions[id],
+          expectedSubmissionVersionToken: batchAppJson.data.submissionVersionTokens[id],
+        }));
+
+        markMutations = [];
+        onMarkHook = (payload) => {
+          if (payload.id === "SUB_W2B_A1") {
+            // Mid-batch mutation of SUB_W2B_A2 to 35 APPROVED while A1 is saving!
+            const a2 = homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_A2")!;
+            const a2Mut = { ...a2, teacherOverrideScore: 35, feedbackHtml: "<p>Bị sửa 35 giữa batch.</p>", status: "APPROVED" as const };
+            a2Mut.contentHash = computeHomeworkContentHash(a2Mut);
+            homeworkSubmissionRepo.upsert(a2Mut);
+          }
+        };
+        const midBatchRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionIds: ["SUB_W2B_A1", "SUB_W2B_A2", "SUB_W2B_A3"],
+            expectedTargets: batchExpectedTargets,
+            refreshScores: false,
+          })
+        );
+        onMarkHook = null;
+        const midBatchJson = await midBatchRes.json();
+        assert.equal(midBatchRes.status, 409, `[11A-2] Mid-batch conflict PHẢI trả 409: ${JSON.stringify(midBatchJson)}`);
+        assert.equal(midBatchJson.conflict, true);
+        assert.equal(midBatchJson.data.conflictedSubmissionId, "SUB_W2B_A2");
+        assert.deepEqual(midBatchJson.data.processedSubmissionIds, ["SUB_W2B_A1"]);
+        assert.deepEqual(midBatchJson.data.remainingSubmissionIds, ["SUB_W2B_A3"]);
+        assert.equal(markMutations.length, 1, "[11A-2] Chỉ SUB_W2B_A1 được ghi — 0 lệnh ghi cho A2 (35) & A3!");
+        assert.equal(markMutations[0].id, "SUB_W2B_A1");
+        assert.equal(Number(markMutations[0].score), 80);
+
+        // 11A-3 (Control): Unchanged A3 with exact snapshot succeeds 200 VERIFIED!
+        markMutations = [];
+        const ctrlA3Res = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_A3",
+            expectedTargets: [batchExpectedTargets[2]],
+            refreshScores: false,
+          })
+        );
+        const ctrlA3Json = await ctrlA3Res.json();
+        assert.equal(ctrlA3Res.status, 200, `[11A-3] Control A3 phải 200: ${JSON.stringify(ctrlA3Json)}`);
+        assert.equal(ctrlA3Json.success, true);
+        assert.equal(ctrlA3Json.data.verifiedCount, 1);
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_A3")?.status, "VERIFIED");
+        console.log("  -> [HW394-11A] PASS (#01 Snapshot binding: 80 vs 35 pre-batch & mid-batch 409 + control 200)");
+
+        // --- 11B: #02 Never resend RequestRedoSubmission after LMS already received it ---
+        const redoNote1 = "<p>Con bổ sung hàm xử lý đầu vào rồi nộp lại nhé.</p>";
+        const redo1 = makeW2bSub({
+          subId: "SUB_W2B_REDO1",
+          studentId: "STU_W2B_4",
+          sessionId: w2bSess1,
+          score: 50,
+          decision: "REDO",
+          feedbackHtml: redoNote1,
+          approved: true,
+        });
+        registerLiveSub({ subId: "SUB_W2B_REDO1", lessonId: w2bLessonHw, studentUid: "uid-w2b-4", status: "SUBMITTED" });
+        saveW2bMatrix({ STU_W2B_4: { hwSubId: "SUB_W2B_REDO1" } });
+
+        // 11B-1: Student becomes inactive right after RequestRedoSubmission -> MUST park PENDING_VERIFICATION & preserve contentHash!
+        redoMutations = [];
+        onRedoHook = (payload) => {
+          if (payload.id === "SUB_W2B_REDO1") {
+            studentRepo.upsert({ classId: w2bClass, studentId: "STU_W2B_4", fullName: "Phạm Gia Bốn", isActive: 0 });
+          }
+        };
+        const redoPostInactiveRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_REDO1",
+            refreshScores: false,
+          })
+        );
+        onRedoHook = null;
+        const redoPostInactiveJson = await redoPostInactiveRes.json();
+        assert.equal(redoMutations.length, 1, "[11B-1] RequestRedoSubmission chạy đúng 1 lần");
+        const redo1After = homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_REDO1")!;
+        assert.equal(
+          redo1After.status,
+          "PENDING_VERIFICATION",
+          `[11B-1] #02 Post-write inactive PHẢI giữ PENDING_VERIFICATION (không hạ FAILED!), thực tế: ${redo1After.status}`
+        );
+        assert.equal(
+          redo1After.contentHash,
+          redo1.contentHash,
+          "[11B-1] #02 PHẢI giữ nguyên contentHash đã duyệt (không xóa về rỗng!)"
+        );
+        assert.ok(
+          String(redo1After.errorMessage || "").includes("[Reconciliation Required]"),
+          "[11B-1] Phải gắn nhãn [Reconciliation Required]"
+        );
+        assert.equal(redoPostInactiveJson.data.pendingVerificationCount, 1);
+
+        // 11B-2: Re-approve & retry save-lms while still inactive -> 0 duplicate RequestRedoSubmission!
+        const reAppRedoRes = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_4",
+            submissionId: "SUB_W2B_REDO1",
+            fileHash: redo1After.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(redo1After),
+            expectedDraftVersion: redo1After.draftVersion || 1,
+            feedbackHtml: redoNote1,
+            decision: "REDO",
+            criteriaGrades: JSON.parse(redo1After.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(reAppRedoRes.ok, false, "[11B-2] Không cho re-approve dòng đang PENDING_VERIFICATION / [Reconciliation Required]");
+
+        await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_REDO1",
+            refreshScores: false,
+          })
+        );
+        assert.equal(redoMutations.length, 1, "[11B-2] #02 Retry khi đang chờ đối chiếu -> 0 lệnh RequestRedoSubmission trùng!");
+
+        // 11B-3: Reactivate student -> verifyOnly reconciles to VERIFIED with 0 duplicate RequestRedoSubmission!
+        studentRepo.upsert({ classId: w2bClass, studentId: "STU_W2B_4", fullName: "Phạm Gia Bốn", isActive: 1 });
+        const reverifyRedoRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_REDO1",
+            verifyOnly: true,
+            refreshScores: false,
+          })
+        );
+        const reverifyRedoJson = await reverifyRedoRes.json();
+        assert.equal(reverifyRedoRes.status, 200, `[11B-3] Reverify sau khi mở lại active phải 200: ${JSON.stringify(reverifyRedoJson)}`);
+        assert.equal(reverifyRedoJson.data.verifiedCount, 1);
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_W2B_REDO1")?.status, "VERIFIED");
+        assert.equal(redoMutations.length, 1, "[11B-3] #02 Đối chiếu xong với tổng ĐÚNG 1 lần RequestRedoSubmission (0 gửi trùng)!");
+
+        // 11B-3b: Pre-write idempotency — LMS ALREADY has REDO + identical note -> 0 RequestRedoSubmission mutations!
+        const redo2Note = "<p>Con kiểm tra lại vòng lặp while và nộp lại nhé.</p>";
+        makeW2bSub({
+          subId: "SUB_W2B_REDO2",
+          studentId: "STU_W2B_5",
+          sessionId: w2bSess1,
+          score: 40,
+          decision: "REDO",
+          feedbackHtml: redo2Note,
+          approved: true,
+          lmsSubmissionStatus: "REDO",
+        });
+        registerLiveSub({
+          subId: "SUB_W2B_REDO2",
+          lessonId: w2bLessonHw,
+          studentUid: "uid-w2b-5",
+          status: "REDO",
+          note: redo2Note,
+        });
+        saveW2bMatrix({ STU_W2B_5: { hwSubId: "SUB_W2B_REDO2", hwStatus: "REDO_REQUESTED" } });
+        redoMutations = [];
+        const preWriteIdempRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_REDO2",
+            refreshScores: false,
+          })
+        );
+        const preWriteIdempJson = await preWriteIdempRes.json();
+        assert.equal(preWriteIdempRes.status, 200);
+        assert.equal(preWriteIdempJson.data.verifiedCount, 1);
+        assert.equal(redoMutations.length, 0, "[11B-3b] #02 LMS đã có REDO + ghi chú khớp -> 0 lệnh RequestRedoSubmission thừa!");
+
+        // 11B-4 (Control): Live REDO has OLD note -> teacher updates REDO note -> 1 RequestRedoSubmission sent & VERIFIED!
+        const redo3NewNote = "<p>Ghi chú sửa mới chi tiết hơn cho bài làm lại.</p>";
+        makeW2bSub({
+          subId: "SUB_W2B_REDO3",
+          studentId: "STU_W2B_5",
+          sessionId: w2bSess1,
+          score: 40,
+          decision: "REDO",
+          feedbackHtml: redo3NewNote,
+          approved: true,
+          lmsSubmissionStatus: "REDO",
+        });
+        registerLiveSub({
+          subId: "SUB_W2B_REDO3",
+          lessonId: w2bLessonHw,
+          studentUid: "uid-w2b-5",
+          status: "REDO",
+          note: "<p>Ghi chú cũ</p>",
+        });
+        saveW2bMatrix({ STU_W2B_5: { hwSubId: "SUB_W2B_REDO3", hwStatus: "REDO_REQUESTED" } });
+        redoMutations = [];
+        const redoNoteUpdateRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_REDO3",
+            refreshScores: false,
+          })
+        );
+        assert.equal(redoNoteUpdateRes.status, 200);
+        assert.equal(redoMutations.length, 1, "[11B-4] Control: Đổi nội dung ghi chú REDO vẫn gửi cập nhật 1 lần!");
+        console.log("  -> [HW394-11B] PASS (#02 Post-write PENDING_VERIFICATION lock + 0 duplicate REDO + control note update)");
+
+        // --- 11D-1 & 11D-2: #05 Exact per-ID accounting (0/1 WAITING_APPROVAL & 1/2 Stop Bot) ---
+        makeW2bSub({ subId: "SUB_W2B_WAIT1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 85, status: "WAITING_APPROVAL" });
+        registerLiveSub({ subId: "SUB_W2B_WAIT1", lessonId: w2bLessonHw, studentUid: "uid-w2b-1" });
+        saveW2bMatrix({ STU_W2B_1: { hwSubId: "SUB_W2B_WAIT1" } });
+        const nonActionableRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2B_WAIT1",
+            refreshScores: false,
+          })
+        );
+        const nonActionableJson = await nonActionableRes.json();
+        assert.equal(nonActionableJson.success, false, "[11D-1] #05 0/1 WAITING_APPROVAL phải trả success: false!");
+        assert.equal(nonActionableJson.data.failedCount, 1, "[11D-1] failedCount phải = 1");
+        assert.equal(nonActionableJson.data.results.length, 1, "[11D-1] results phải chứa 1 bản ghi lỗi rõ ràng");
+        assert.equal(nonActionableJson.data.results[0].submissionId, "SUB_W2B_WAIT1");
+
+        // 11D-2: Stop Bot mid-loop on 2-item batch -> 1/2 aborted: true, abortedCount: 1, success: false
+        makeW2bSub({ subId: "SUB_W2B_STOP1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 90, approved: true });
+        makeW2bSub({ subId: "SUB_W2B_STOP2", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 92, approved: true });
+        registerLiveSub({ subId: "SUB_W2B_STOP1", lessonId: w2bLessonHw, studentUid: "uid-w2b-1" });
+        registerLiveSub({ subId: "SUB_W2B_STOP2", lessonId: w2bLessonHw, studentUid: "uid-w2b-2" });
+        saveW2bMatrix({
+          STU_W2B_1: { hwSubId: "SUB_W2B_STOP1" },
+          STU_W2B_2: { hwSubId: "SUB_W2B_STOP2" },
+        });
+        markMutations = [];
+        // Trigger Stop Bot right after SUB_W2B_STOP1 finishes markVerified (before SUB_W2B_STOP2 starts)
+        const origMarkVerified11D = homeworkSubmissionRepo.markVerified.bind(homeworkSubmissionRepo);
+        (homeworkSubmissionRepo as any).markVerified = (sid: string, hash: string) => {
+          const r = origMarkVerified11D(sid, hash);
+          if (sid === "SUB_W2B_STOP1") {
+            (process as any).__mindxQueueStopped = true;
+          }
+          return r;
+        };
+        try {
+          const stopMidRes = await saveLmsRoute.POST(
+            localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+              classId: w2bClass,
+              classCode: w2bClass,
+              sessionId: w2bSess1,
+              lessonId: w2bLessonHw,
+              lessonKind: "HOMEWORK",
+              submissionIds: ["SUB_W2B_STOP1", "SUB_W2B_STOP2"],
+              refreshScores: false,
+            })
+          );
+          const stopMidJson = await stopMidRes.json();
+          assert.equal(stopMidJson.success, false, "[11D-2] #05 Stop Bot 1/2 phải trả success: false!");
+          assert.equal(stopMidJson.data.aborted, true, "[11D-2] #05 phải có aborted: true");
+          assert.equal(stopMidJson.data.abortedCount, 1, "[11D-2] #05 phải có abortedCount: 1");
+          assert.equal(stopMidJson.data.verifiedCount, 1, "[11D-2] SUB_W2B_STOP1 đã VERIFIED");
+          assert.equal(stopMidJson.data.failedCount, 1, "[11D-2] SUB_W2B_STOP2 tính failedCount: 1");
+          assert.equal(markMutations.length, 1, "[11D-2] SUB_W2B_STOP2 TUYỆT ĐỐI không được gửi lên LMS!");
+          assert.ok(
+            stopMidJson.data.results.some((r: any) => r.submissionId === "SUB_W2B_STOP2" && r.aborted === true),
+            "[11D-2] Phải ghi nhận kết quả aborted: true cho SUB_W2B_STOP2!"
+          );
+        } finally {
+          (homeworkSubmissionRepo as any).markVerified = origMarkVerified11D;
+          onFindSubHook = null;
+          onMarkHook = null;
+          (process as any).__mindxQueueStopped = false;
+        }
+        console.log("  -> [HW394-11D] PASS (#05 Exact per-ID accounting: 0/1 & 1/2 Stop Bot never green)");
+
+        // --- 11E-2 & 11E-3: #06 Unified integer 0..100 (GRADE) & isActive across APIs & pre-flight writer (0 mutations!) ---
+        const sDecDraft = makeW2bSub({ subId: "SUB_W2B_DEC", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80 });
+        const sDecApprove = makeW2bSub({ subId: "SUB_W2B_DEC_APP", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 80.5, overrideScore: 80.5 });
+        const sInact = makeW2bSub({ subId: "SUB_W2B_INACT", studentId: "STU_W2B_6", sessionId: w2bSess1, score: 85 });
+        saveW2bMatrix({
+          STU_W2B_1: { hwSubId: "SUB_W2B_DEC" },
+          STU_W2B_2: { hwSubId: "SUB_W2B_DEC_APP" },
+          STU_W2B_6: { hwSubId: "SUB_W2B_INACT" },
+        });
+
+        // 11E-2a: /submissions rejects 80.5 on BTVN GRADE
+        const subDecRes = await submissionsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/submissions", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_1",
+            submissionId: "SUB_W2B_DEC",
+            fileHash: sDecDraft.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(sDecDraft),
+            expectedDraftVersion: sDecDraft.draftVersion || 1,
+            teacherOverrideScore: 80.5,
+            decision: "GRADE",
+            feedbackHtml: "<p>Thử lưu 80.5.</p>",
+            criteriaGrades: JSON.parse(sDecDraft.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(subDecRes.status, 400, "[11E-2a] #06 /submissions PHẢI chặn điểm 80.5 khi decision=GRADE!");
+
+        // 11E-2b: /approve rejects 80.5 (single) AND inactive student (single & batch)
+        const appDecRes = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_2",
+            submissionId: "SUB_W2B_DEC_APP",
+            fileHash: sDecApprove.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(sDecApprove),
+            expectedDraftVersion: sDecApprove.draftVersion || 1,
+            teacherOverrideScore: 80.5,
+            decision: "GRADE",
+            feedbackHtml: sDecApprove.feedbackHtml,
+            criteriaGrades: JSON.parse(sDecApprove.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(appDecRes.status, 400, "[11E-2b] #06 /approve single PHẢI chặn điểm 80.5 khi decision=GRADE!");
+
+        const appInactRes = await approveRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/approve", {
+            classId: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            studentId: "STU_W2B_6",
+            submissionId: "SUB_W2B_INACT",
+            fileHash: sInact.fileHash,
+            submissionVersionToken: computeSubmissionVersionToken(sInact),
+            expectedDraftVersion: sInact.draftVersion || 1,
+            teacherOverrideScore: 85,
+            decision: "GRADE",
+            feedbackHtml: sInact.feedbackHtml,
+            criteriaGrades: JSON.parse(sInact.criteriaGradesJson || "[]"),
+          })
+        );
+        assert.equal(appInactRes.status, 400, "[11E-2c] #06 /approve single PHẢI chặn học viên inactive!");
+
+        // 11E-3a: Writer pre-flight rejects [valid, 80.5] BEFORE 1st GraphQL mutation (0 mutations!)
+        makeW2bSub({ subId: "SUB_PF_OK", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80, approved: true });
+        makeW2bSub({ subId: "SUB_PF_DEC", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 80.5, overrideScore: 80.5, approved: true });
+        makeW2bSub({ subId: "SUB_PF_INACT", studentId: "STU_W2B_6", sessionId: w2bSess1, score: 85, approved: true });
+        registerLiveSub({ subId: "SUB_PF_OK", lessonId: w2bLessonHw, studentUid: "uid-w2b-1" });
+        registerLiveSub({ subId: "SUB_PF_DEC", lessonId: w2bLessonHw, studentUid: "uid-w2b-2" });
+        registerLiveSub({ subId: "SUB_PF_INACT", lessonId: w2bLessonHw, studentUid: "uid-w2b-6" });
+        saveW2bMatrix({
+          STU_W2B_1: { hwSubId: "SUB_PF_OK" },
+          STU_W2B_2: { hwSubId: "SUB_PF_DEC" },
+          STU_W2B_6: { hwSubId: "SUB_PF_INACT" },
+        });
+
+        markMutations = [];
+        const pfDecRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionIds: ["SUB_PF_OK", "SUB_PF_DEC"],
+            refreshScores: false,
+          })
+        );
+        const pfDecJson = await pfDecRes.json();
+        assert.equal(pfDecJson.success, false, "[11E-3a] #06 Batch [valid, 80.5] phải fail closed!");
+        assert.equal(
+          markMutations.length,
+          0,
+          "[11E-3a] #06 Batch [valid, 80.5] PHẢI chặn ở pre-flight với 0 lệnh ghi LMS (không ghi SUB_PF_OK)!"
+        );
+
+        // 11E-3b: Writer pre-flight rejects [valid, inactive] BEFORE 1st GraphQL mutation (0 mutations!)
+        markMutations = [];
+        const pfInactRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionIds: ["SUB_PF_OK", "SUB_PF_INACT"],
+            refreshScores: false,
+          })
+        );
+        const pfInactJson = await pfInactRes.json();
+        assert.equal(pfInactJson.success, false, "[11E-3b] #06 Batch [valid, inactive] phải fail closed!");
+        assert.equal(
+          markMutations.length,
+          0,
+          "[11E-3b] #06 Batch [valid, inactive] PHẢI chặn ở pre-flight với 0 lệnh ghi LMS!"
+        );
+        console.log("  -> [HW394-11E] PASS (#06 Unified integer 0..100 & isActive across UI, routes & writer pre-flight)");
+      } finally {
+        (process as any).__mindxQueueStopped = false;
+        setLmsBootstrapHandlerForTest(null);
+        setLmsHttpTransportForTest(null);
+        if (prevApiWriteEnv === undefined) delete process.env.MINDX_LMS_API_WRITE;
+        else process.env.MINDX_LMS_API_WRITE = prevApiWriteEnv;
+        if (prevApiReadEnv11 === undefined) delete process.env.MINDX_LMS_API_READ;
+        else process.env.MINDX_LMS_API_READ = prevApiReadEnv11;
+      }
+    }
+
+    console.log("\n✅ TOÀN BỘ 11/11 NHÓM KIỂM THỬ v3.9.4+ / Wave 2b PASS!");
   } catch (err) {
     console.error("❌ KIỂM THỬ THẤT BẠI:", err);
     if (serverLogs.length > 0) {

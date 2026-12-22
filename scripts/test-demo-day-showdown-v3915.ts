@@ -2267,6 +2267,180 @@ async function main() {
       await stopProbePage.close().catch(() => {});
     }
 
+    // 4h. Wave 2b #09: Step 4 CHECK_CLASS failure must NEVER show green stale success pill;
+    //     tests HTTP 502 HTML, HTTP 200 {}, HTTP 500 with error, network rejection, and valid recovery via dd-recheck-only-btn
+    const recheckProbePage = await context.newPage();
+    const recheckProbePageErrors: string[] = [];
+    recheckProbePage.on("pageerror", (err) => recheckProbePageErrors.push(err.message));
+    try {
+      await recheckProbePage.goto(`${baseUrl}/demo-day?classId=${gmClassId}`, {
+        waitUntil: "load",
+        timeout: 60_000,
+      });
+      await recheckProbePage.waitForSelector(`[data-testid="dd-tab-prep"]`, { timeout: 30_000 });
+      await recheckProbePage.click(`[data-testid="dd-tab-prep"]`);
+      await recheckProbePage.waitForSelector(`[data-testid="dd-preflight-check-btn"]`, {
+        timeout: 15_000,
+      });
+
+      const step4FailModes: Array<{
+        name: string;
+        expectBannerSubstr?: string;
+        fulfill: (route: import("playwright").Route) => Promise<void>;
+      }> = [
+        {
+          name: "HTTP 502 HTML",
+          expectBannerSubstr: "502",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 502,
+              contentType: "text/html",
+              body: "<html><body>502 Bad Gateway</body></html>",
+            });
+          },
+        },
+        {
+          name: "HTTP 200 empty object {}",
+          expectBannerSubstr: "kết quả cũ",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: "{}",
+            });
+          },
+        },
+        {
+          name: "HTTP 500 with error field",
+          expectBannerSubstr: "Mô phỏng lỗi 500 Step 4",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 500,
+              contentType: "application/json",
+              body: JSON.stringify({ success: false, error: "Mô phỏng lỗi 500 Step 4" }),
+            });
+          },
+        },
+        {
+          name: "Network failure",
+          expectBannerSubstr: "kết quả cũ",
+          fulfill: async (route) => {
+            await route.abort("failed");
+          },
+        },
+      ];
+
+      let activeFailMode: (typeof step4FailModes)[number] | null = null;
+      let checkCountInRun = 0;
+
+      await recheckProbePage.route("**/api/demo-day/preflight", async (route) => {
+        const req = route.request();
+        let parsed: any = {};
+        try {
+          parsed = JSON.parse(req.postData() || "{}");
+        } catch {}
+        if (parsed?.action === "CHECK_CLASS") {
+          checkCountInRun += 1;
+          if (activeFailMode && checkCountInRun === 2) {
+            await activeFailMode.fulfill(route);
+            return;
+          }
+        }
+        await route.continue();
+      });
+
+      for (let i = 0; i < step4FailModes.length; i++) {
+        const modeCase = step4FailModes[i];
+        activeFailMode = modeCase;
+        checkCountInRun = 0;
+        await recheckProbePage.click(`[data-testid="dd-preflight-check-btn"]`);
+        await recheckProbePage.waitForSelector(`[data-testid="dd-preflight-stale-badge"]`, {
+          timeout: 25_000,
+        });
+        await recheckProbePage.waitForFunction(() => {
+          const btn = document.querySelector(
+            `[data-testid="dd-preflight-check-btn"]`
+          ) as HTMLButtonElement | null;
+          return Boolean(btn && !btn.disabled && btn.textContent?.includes("⚡ Chuẩn bị lớp"));
+        });
+
+        const staleBadgeTxt = (
+          await recheckProbePage.textContent(`[data-testid="dd-preflight-stale-badge"]`)
+        )?.trim();
+        assert.ok(
+          staleBadgeTxt?.includes("Báo cáo cũ"),
+          `[Wave 2b #09 ${modeCase.name}] Phải hiện badge báo cáo cũ (got: ${staleBadgeTxt})`
+        );
+        assert.equal(
+          await recheckProbePage.locator(`[data-testid="dd-recheck-only-btn"]`).count(),
+          1,
+          `[Wave 2b #09 ${modeCase.name}] Phải hiện nút điều kiện dd-recheck-only-btn`
+        );
+        const errBannerTxt = (
+          await recheckProbePage.textContent(`[data-testid="dd-error-banner"]`)
+        )?.trim();
+        assert.ok(
+          errBannerTxt &&
+            (!modeCase.expectBannerSubstr || errBannerTxt.includes(modeCase.expectBannerSubstr)),
+          `[Wave 2b #09 ${modeCase.name}] Banner lỗi phải giải thích rõ (got: ${errBannerTxt})`
+        );
+        const pillClass =
+          (await recheckProbePage
+            .locator(`[data-testid="dd-status-pill"]`)
+            .getAttribute("class")) || "";
+        assert.equal(
+          pillClass.includes("dd-pill-success"),
+          false,
+          `[Wave 2b #09 ${modeCase.name}] Pill tuyệt đối không được hiện màu xanh success khi Step 4 lỗi (class=${pillClass})`
+        );
+
+        if (i === 0) {
+          const initialTheme = await recheckProbePage.evaluate(
+            () => document.documentElement.getAttribute("data-theme") || "light"
+          );
+          const otherTheme = initialTheme === "dark" ? "light" : "dark";
+          await assertWcagContrast(
+            recheckProbePage,
+            `Prep Stale Recheck ${initialTheme === "dark" ? "Dark" : "Light"}`
+          );
+          await recheckProbePage.click("button.mindx-theme-toggle");
+          await recheckProbePage.waitForFunction(
+            (expected) => document.documentElement.getAttribute("data-theme") === expected,
+            otherTheme
+          );
+          await sleep(150);
+          await assertWcagContrast(
+            recheckProbePage,
+            `Prep Stale Recheck ${otherTheme === "dark" ? "Dark" : "Light"}`
+          );
+          await recheckProbePage.click("button.mindx-theme-toggle");
+          await recheckProbePage.waitForFunction(
+            (expected) => document.documentElement.getAttribute("data-theme") === expected,
+            initialTheme
+          );
+          await sleep(150);
+        }
+      }
+
+      // Control: clicking dd-recheck-only-btn with valid HTTP 200 clears stale badge & button cleanly
+      activeFailMode = null;
+      checkCountInRun = 0;
+      await recheckProbePage.click(`[data-testid="dd-recheck-only-btn"]`);
+      await recheckProbePage.waitForSelector(`[data-testid="dd-preflight-stale-badge"]`, {
+        state: "detached",
+        timeout: 15_000,
+      });
+      assert.equal(await recheckProbePage.locator(`[data-testid="dd-recheck-only-btn"]`).count(), 0);
+      assert.equal(await recheckProbePage.locator(`[data-testid="dd-error-banner"]`).count(), 0);
+      assert.deepEqual(
+        recheckProbePageErrors,
+        [],
+        `[Wave 2b #09] Recheck probe page errors: ${recheckProbePageErrors.join(" | ")}`
+      );
+    } finally {
+      await recheckProbePage.close().catch(() => {});
+    }
+
     console.log("   ✅ [SD-04] PASSED!");
     console.log("\n🎉 TẤT CẢ KIỂM THỬ SHOWDOWN v3.9.15 [SD-01..SD-04] ĐỀU ĐẠT 100%!");
   } catch (err) {

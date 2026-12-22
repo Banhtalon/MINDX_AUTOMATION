@@ -5136,11 +5136,11 @@ export default function SessionCommentsPage() {
           return;
         }
 
-        // Coding Checkpoint with 0 locked rows in session: auto-fetch LMS checkpoint scores once & verify completeness
+        // Coding Checkpoint with 0 locked rows in session: strictly read-only auto-check (0 DB writes to session_feedbacks)
         setIsSyncingCheckpoint(true);
         setStatusMessage({
           type: "info",
-          text: `Đang tự đọc điểm Checkpoint (Buổi ${reqSessNum}) từ LMS trước khi AI soạn nhận xét...`,
+          text: `Đang tự kiểm tra điểm Checkpoint (Buổi ${reqSessNum}) chỉ-đọc từ LMS trước khi AI soạn nhận xét...`,
         });
         try {
           const cpRes = await fetch("/api/session-comments/checkpoint-sync", {
@@ -5151,6 +5151,7 @@ export default function SessionCommentsPage() {
               sessionId: reqSessionId,
               syncFromLms: true,
               forceRecalculate: false,
+              readOnly: true,
             }),
           });
           const cpData = await cpRes.json().catch(() => null);
@@ -5164,12 +5165,24 @@ export default function SessionCommentsPage() {
           if (!cpHttpOk || !cpData || typeof cpData !== "object" || !cpData.success) {
             setStatusMessage({
               type: "error",
-              text: `Không thể đọc điểm Checkpoint từ LMS trước khi gọi AI: ${
+              text: `Không thể kiểm tra điểm Checkpoint từ LMS trước khi gọi AI: ${
                 cpData?.error || `HTTP ${cpRes?.status ?? "lỗi"}`
               }`,
             });
             return;
           }
+
+          const lockedDriftStudents: Array<{
+            studentId?: string;
+            fullName?: string;
+            status?: string;
+            storedTheoryScore?: number | null;
+            storedPracticeScore?: number | null;
+            freshTheoryScore?: number | null;
+            freshPracticeScore?: number | null;
+          }> = Array.isArray(cpData.lockedScoreDriftStudents)
+            ? cpData.lockedScoreDriftStudents
+            : [];
 
           const reloadedAfterCp = await loadClassData(reqClassId || reqClassCode, reqSessionId, {
             preserveLocalUnsavedEdits: true,
@@ -5185,9 +5198,27 @@ export default function SessionCommentsPage() {
             ) {
               setStatusMessage({
                 type: "error",
-                text: "Đã đọc điểm Checkpoint từ LMS nhưng tải lại danh sách thất bại. Đã dừng gọi AI — vui lòng thử lại.",
+                text: "Đã kiểm tra điểm Checkpoint từ LMS nhưng tải lại danh sách thất bại. Đã dừng gọi AI — vui lòng thử lại.",
               });
             }
+            return;
+          }
+
+          if (lockedDriftStudents.length > 0) {
+            const driftNames = lockedDriftStudents
+              .map((d) => {
+                const label = d.fullName || d.studentId || "Học viên";
+                const oldLt = d.storedTheoryScore ?? "-";
+                const oldTh = d.storedPracticeScore ?? "-";
+                const newLt = d.freshTheoryScore ?? "-";
+                const newTh = d.freshPracticeScore ?? "-";
+                return `${label} (${oldLt}/${oldTh} → ${newLt}/${newTh})`;
+              })
+              .join(", ");
+            setStatusMessage({
+              type: "error",
+              text: `Phát hiện điểm Checkpoint trên LMS đã thay đổi cho ${lockedDriftStudents.length} học viên Đã duyệt / Đã lưu LMS (${driftNames}). Bot giữ nguyên trạng thái đã khóa và tạm dừng gọi AI — vui lòng xem lại hoặc bấm '📥 Đọc điểm KT & Tính [ĐNL]' để cập nhật chủ động.`,
+            });
             return;
           }
 
@@ -6976,6 +7007,9 @@ export default function SessionCommentsPage() {
 
   // Primary 1-click: Batch Approve eligible drafts + Push to LMS (S3.3)
   const handleApproveAndSaveLms = async () => {
+    if (isSavingLms || isSyncingCheckpoint || isGeneratingAi || isApplyingClassroomLogs) {
+      return;
+    }
     setIsSavingLms(true);
     try {
       const flushedOk = await flushAllPendingDraftSaves();
@@ -7076,6 +7110,15 @@ export default function SessionCommentsPage() {
 
   // Single-row combined action: Approve (if needed) & Save to LMS (S3.4)
   const handleApproveAndSaveSingle = async (studentId: string) => {
+    if (
+      savingStudentId ||
+      isSavingLms ||
+      isSyncingCheckpoint ||
+      isGeneratingAi ||
+      isApplyingClassroomLogs
+    ) {
+      return;
+    }
     setSavingStudentId(studentId);
     try {
       const flushedOk = await flushPendingDraftSave(studentId);
@@ -8256,6 +8299,9 @@ export default function SessionCommentsPage() {
             onClick={() => handleApproveAndSaveLms()}
             disabled={
               isSavingLms ||
+              isSyncingCheckpoint ||
+              isGeneratingAi ||
+              isApplyingClassroomLogs ||
               students.filter(
                 (s) =>
                   (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE") &&
@@ -9144,6 +9190,10 @@ export default function SessionCommentsPage() {
                                 onClick={() => handleApproveAndSaveSingle(student.studentId)}
                                 disabled={
                                   isSavingThis ||
+                                  isSavingLms ||
+                                  isSyncingCheckpoint ||
+                                  isGeneratingAi ||
+                                  isApplyingClassroomLogs ||
                                   !isPresent ||
                                   !student.finalText ||
                                   student.status === "INSUFFICIENT_INFO"

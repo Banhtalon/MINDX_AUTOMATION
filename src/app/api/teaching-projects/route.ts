@@ -10,6 +10,7 @@ import {
 import { TeachingProjectService } from "@/lib/playwright/teaching-project-service";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { listClasses, type ClassDirectoryItem } from "@/lib/classes/class-directory";
+import { getSubstituteClassMeta } from "@/lib/classes/substitute-classes";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function listAvailableClassesForTeaching(): ClassDirectoryItem[] {
@@ -81,11 +82,46 @@ export async function GET(request: NextRequest) {
       forceRefreshFromTeaching: force,
     });
     const currentSessionNumber = resolveClassCurrentSessionNumber(classCode, classes);
+    const substituteMeta = getSubstituteClassMeta(classCode);
+    const matchedRunningClass = classes.find(
+      (c) => String(c.classCode || "").trim().toUpperCase() === classCode
+    );
+    const isTransferredOut = Boolean(
+      substituteMeta?.isTransferredOut ||
+        matchedRunningClass?.isTransferredOut ||
+        matchedRunningClass?.teacherRole === "TRANSFERRED_OUT"
+    );
+    const isSubstitute = Boolean(
+      substituteMeta?.isSubstitute ||
+        matchedRunningClass?.isSubstitute ||
+        matchedRunningClass?.teacherRole === "SUBSTITUTE"
+    );
+    const isConfirmedMainClass = Boolean(
+      !isSubstitute &&
+        !isTransferredOut &&
+        Boolean(matchedRunningClass) &&
+        !matchedRunningClass?.isSubstitute &&
+        !matchedRunningClass?.isTransferredOut &&
+        matchedRunningClass?.teacherRole !== "SUBSTITUTE" &&
+        matchedRunningClass?.teacherRole !== "TRANSFERRED_OUT"
+    );
+    const teacherRole: "TRANSFERRED_OUT" | "SUBSTITUTE" | "MAIN" | "UNKNOWN" =
+      isTransferredOut
+        ? "TRANSFERRED_OUT"
+        : isSubstitute
+          ? "SUBSTITUTE"
+          : isConfirmedMainClass
+            ? "MAIN"
+            : "UNKNOWN";
 
     return NextResponse.json({
       ...loaded,
       classes,
       currentSessionNumber,
+      isSubstitute,
+      isTransferredOut,
+      teacherRole,
+      isConfirmedMainClass,
       defaultShortProjectName: buildDefaultTeachingProjectName(classCode, false),
       defaultFullProjectName: buildDefaultTeachingProjectName(classCode, true),
     });

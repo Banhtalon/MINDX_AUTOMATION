@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import { validateLocalRequest } from "@/lib/security/local-guard";
 import { taskQueue } from "@/lib/queue/task-queue";
-import { HomeworkGradeWorker } from "@/lib/playwright/grade-worker";
+import {
+  HomeworkGradeWorker,
+  type ExpectedHomeworkSaveTarget,
+} from "@/lib/playwright/grade-worker";
 import { ScoreScraper } from "@/lib/playwright/scrape-scores";
 import { isRoboticsClassCode } from "@/lib/db/sqlite";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
@@ -75,6 +78,92 @@ export async function POST(req: Request) {
 
     const verifyOnly = Boolean(body.verifyOnly);
 
+    const hasExplicitExpectedTargets =
+      Object.prototype.hasOwnProperty.call(body, "expectedTargets") &&
+      body.expectedTargets !== undefined;
+    let expectedTargets: ExpectedHomeworkSaveTarget[] | undefined;
+    if (hasExplicitExpectedTargets) {
+      if (!Array.isArray(body.expectedTargets) || body.expectedTargets.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Danh sách khóa phiên bản duyệt (expectedTargets) không hợp lệ hoặc đang rỗng.",
+          },
+          { status: 400 }
+        );
+      }
+      const seenTargetIds = new Set<string>();
+      const normalizedTargets: ExpectedHomeworkSaveTarget[] = [];
+      for (const rawItem of body.expectedTargets) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: "Phần tử trong expectedTargets phải là đối tượng JSON hợp lệ.",
+            },
+            { status: 400 }
+          );
+        }
+        const sid = typeof rawItem.submissionId === "string" ? rawItem.submissionId.trim() : "";
+        const expectedContentHash =
+          typeof rawItem.expectedContentHash === "string"
+            ? rawItem.expectedContentHash.trim()
+            : "";
+        const expectedDraftVersion = Number(rawItem.expectedDraftVersion);
+        const expectedSubmissionVersionToken =
+          typeof rawItem.expectedSubmissionVersionToken === "string"
+            ? rawItem.expectedSubmissionVersionToken.trim()
+            : "";
+        if (
+          !sid ||
+          seenTargetIds.has(sid) ||
+          !expectedContentHash ||
+          !Number.isInteger(expectedDraftVersion) ||
+          expectedDraftVersion < 1 ||
+          !expectedSubmissionVersionToken
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Thông tin khóa bản duyệt (expectedTargets) của '${sid || "(trống)"}' thiếu hoặc không hợp lệ (cần expectedContentHash, expectedDraftVersion >= 1, expectedSubmissionVersionToken).`,
+            },
+            { status: 400 }
+          );
+        }
+        seenTargetIds.add(sid);
+        normalizedTargets.push({
+          submissionId: sid,
+          expectedContentHash,
+          expectedDraftVersion,
+          expectedSubmissionVersionToken,
+        });
+      }
+      const requestedIdList = Array.from(
+        new Set([
+          ...(submissionId ? [submissionId] : []),
+          ...(submissionIds || []),
+        ])
+      );
+      if (requestedIdList.length > 0) {
+        const missingFromTargets = requestedIdList.filter((id) => !seenTargetIds.has(id));
+        const extraInTargets = normalizedTargets
+          .map((t) => t.submissionId)
+          .filter((id) => !requestedIdList.includes(id));
+        if (missingFromTargets.length > 0 || extraInTargets.length > 0) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                "Danh sách expectedTargets phải khớp 1-1 với submissionId/submissionIds được yêu cầu.",
+            },
+            { status: 400 }
+          );
+        }
+      }
+      expectedTargets = normalizedTargets;
+    }
+
     if (!classId || !classCode || classId !== classCode || !sessionId) {
       return NextResponse.json(
         {
@@ -117,6 +206,7 @@ export async function POST(req: Request) {
           lessonKind,
           ...(submissionId !== undefined ? { submissionId } : {}),
           ...(submissionIds !== undefined ? { submissionIds } : {}),
+          ...(expectedTargets !== undefined ? { expectedTargets } : {}),
           verifyOnly,
         });
         if (gradeRes.verifiedCount > 0 && body.refreshScores !== false) {
@@ -129,17 +219,45 @@ export async function POST(req: Request) {
       },
     });
 
-    const firstFailedError =
-      result.failedCount > 0
-        ? result.results.find((r) => !r.success && r.error)?.error ||
-          `Có ${result.failedCount} bài nộp lưu điểm lên LMS thất bại.`
-        : undefined;
+    const explicitRequestedCount = submissionIds
+      ? submissionIds.length
+      : submissionId
+      ? 1
+      : 0;
+    const accountedOkCount =
+      result.verifiedCount +
+      Number(result.pendingVerificationCount || 0) +
+      Number(result.skippedRedoLockedCount || 0);
+    const allExplicitAccounted =
+      explicitRequestedCount === 0 || accountedOkCount >= explicitRequestedCount;
+    const isAborted = Boolean(result.aborted) || Number(result.abortedCount || 0) > 0;
+    const isConflict = Boolean(result.conflict);
+    const overallSuccess =
+      result.failedCount === 0 && !isAborted && !isConflict && allExplicitAccounted;
 
-    return NextResponse.json({
-      success: result.failedCount === 0,
-      ...(firstFailedError ? { error: firstFailedError } : {}),
-      data: result,
-    });
+    const firstError = !overallSuccess
+      ? result.results.find((r) => !r.success && r.conflict && r.error)?.error ||
+        result.results.find((r) => !r.success && !r.aborted && r.error)?.error ||
+        result.results.find((r) => !r.success && r.error)?.error ||
+        (isAborted
+          ? `Đã dừng giữa chừng (${result.verifiedCount}/${
+              explicitRequestedCount || result.totalCandidates
+            } bài đã xác minh, ${result.abortedCount || 0} bài chưa đẩy).`
+          : `Chỉ xác minh được ${result.verifiedCount}/${
+              explicitRequestedCount || result.totalCandidates
+            } bài nộp yêu cầu.`)
+      : undefined;
+
+    return NextResponse.json(
+      {
+        success: overallSuccess,
+        ...(isConflict ? { conflict: true } : {}),
+        ...(isAborted ? { aborted: true } : {}),
+        ...(firstError ? { error: firstError } : {}),
+        data: result,
+      },
+      { status: isConflict ? 409 : 200 }
+    );
   } catch (err: any) {
     return NextResponse.json(
       { success: false, error: sanitizeErrorMessage(err) },

@@ -55,6 +55,7 @@ async function main() {
     classroomSessionLogRepo,
     closeDb,
     getDb,
+    scoreMatrixRepo,
     session14EvalRepo,
     sessionFeedbackRepo,
     studentRepo,
@@ -63,9 +64,16 @@ async function main() {
   const saveRouteMod = await import("../src/app/api/classroom-manager/save/route");
   const applyRouteMod = await import("../src/app/api/classroom-manager/apply-to-comments/route");
   const listRouteMod = await import("../src/app/api/session-comments/list/route");
+  const cpSyncRouteMod = await import("../src/app/api/session-comments/checkpoint-sync/route");
+  const { computeCheckpointDataForSession } = await import(
+    "../src/lib/checkpoint/checkpoint-history-loader"
+  );
+  const { ClassSyncer } = await import("../src/lib/playwright/sync-class");
+  const { ScoreScraper } = await import("../src/lib/playwright/scrape-scores");
   const { POST: savePOST } = saveRouteMod;
   const { POST: applyPOST } = applyRouteMod;
   const { GET: listGET } = listRouteMod;
+  const { POST: cpSyncPOST } = cpSyncRouteMod;
 
   const localHeaders = {
     host: "127.0.0.1:3000",
@@ -1038,8 +1046,12 @@ async function main() {
     sessions, setSessions, selectedSessionId, setSelectedSessionId,
     students, setStudents, syllabusList, setSyllabusList,
     pendingClassroomLogsCount, setPendingClassroomLogsCount,
+    isSyncingCheckpoint, setIsSyncingCheckpoint,
+    isGeneratingAi, setIsGeneratingAi,
+    isApplyingClassroomLogs, setIsApplyingClassroomLogs,
     statusMessage,
     loadClassData, handleGenerateAi, handleApplyClassroomLogsInline,
+    handleApproveAndSaveLms, handleApproveAndSaveSingle,
   };\n${returnMarker}`
     );
     const transpiledPage = esbuild.transformSync(instrumentedPageSource, {
@@ -1130,11 +1142,12 @@ async function main() {
       sandbox.globalThis = sandbox;
       vm.runInNewContext(transpiledPage, sandbox, { filename: "session-comments-page-w2.js" });
       const PageComp = modObj.exports.default;
+      let lastTree: any = null;
       const renderOnce = () => {
         cursor = 0;
         dirty = false;
         pendingEffects = [];
-        PageComp();
+        lastTree = PageComp();
         const effs = pendingEffects.slice();
         pendingEffects = [];
         for (const fn of effs) fn();
@@ -1147,7 +1160,7 @@ async function main() {
         renderOnce();
       };
       renderOnce();
-      return { getApi: () => sandbox.__w2ScApi, flush };
+      return { getApi: () => sandbox.__w2ScApi, getTree: () => lastTree, flush };
     };
 
     // 7a: loadClassData returns true on success and false on HTTP 500
@@ -1416,15 +1429,578 @@ async function main() {
         classCode: "VT-C4K-PTI12",
         sessNum: 5,
         students: [{ studentId: "C4", fullName: "Đủ Điểm Sau Sync", status: "DRAFT", checkpointData: { cpStage: 1, theoryScore: null, practiceScore: null } }],
-        cpSyncResponse: { success: true, updatedCount: 1, ungradedPracticeStudents: [] },
+        cpSyncResponse: { success: true, readOnly: true, updatedCount: 0, ungradedPracticeStudents: [], lockedScoreDriftStudents: [] },
         afterSyncStudents: [{ studentId: "C4", fullName: "Đủ Điểm Sau Sync", status: "DRAFT", checkpointData: { cpStage: 1, theoryScore: 4.5, practiceScore: 4.0 } }],
       });
       assert.equal(codingClean.calls.filter((c) => c.url.includes("/checkpoint-sync")).length, 1);
+      assert.equal(
+        codingClean.calls.find((c) => c.url.includes("/checkpoint-sync"))?.body?.readOnly,
+        true,
+        "[I21-07c] AI auto-check PHẢI gửi readOnly: true tới /checkpoint-sync"
+      );
       assert.equal(codingClean.calls.filter((c) => c.url.includes("/generate-ai")).length, 1, "[I21-07c] Coding auto-sync đủ điểm sạch -> cho gọi AI");
+
+      // Coding B5 with readOnly auto-check detecting lockedScoreDriftStudents (e.g. Tab 2 approved 4/5 while LMS returned 2/5) -> STOP fail-closed (0 AI)
+      const codingDrift = await runCpCase({
+        classCode: "VT-C4K-PTI12",
+        sessNum: 5,
+        students: [{ studentId: "C5", fullName: "Đang Soạn", status: "DRAFT", checkpointData: { cpStage: 1, theoryScore: null, practiceScore: null } }],
+        cpSyncResponse: {
+          success: true,
+          readOnly: true,
+          updatedCount: 0,
+          ungradedPracticeStudents: [],
+          lockedScoreDriftStudents: [
+            {
+              studentId: "C1",
+              fullName: "Nguyễn Đã Duyệt",
+              status: "APPROVED",
+              storedTheoryScore: 4,
+              storedPracticeScore: 5,
+              freshTheoryScore: 2,
+              freshPracticeScore: 5,
+            },
+          ],
+        },
+        afterSyncStudents: [{ studentId: "C5", fullName: "Đang Soạn", status: "DRAFT", checkpointData: { cpStage: 1, theoryScore: 4.5, practiceScore: 4.0 } }],
+      });
+      assert.equal(codingDrift.calls.filter((c) => c.url.includes("/checkpoint-sync")).length, 1);
+      assert.equal(codingDrift.calls.filter((c) => c.url.includes("/generate-ai")).length, 0, "[I21-07c] Khi phát hiện lockedScoreDriftStudents phải dừng fail-closed (0 AI)");
+      assert.ok(
+        codingDrift.statusMessage?.text?.includes("Nguyễn Đã Duyệt") &&
+          codingDrift.statusMessage?.text?.includes("4/5 → 2/5"),
+        `[I21-07c] Thông báo phải nêu rõ học viên lệch điểm: ${codingDrift.statusMessage?.text}`
+      );
     }
     console.log("  -> PASS [I21-07].");
 
-    console.log("\n✅ TẤT CẢ KIỂM THỬ HỒI QUY I21 [I21-01..I21-07] ĐỀU PASS 100%!");
+    // =========================================================================
+    // [I21-08] Wave 2b (#04): Read-only Checkpoint pre-check (0 DB writes to
+    //          APPROVED/VERIFIED), write-mode CAS, & single-tab button locks
+    // =========================================================================
+    console.log("\n[I21-08] Kiểm tra Wave 2b #04: checkpoint-sync readOnly=true (0 ghi DB), write-mode CAS & khóa nút duyệt/lưu...");
+    {
+      // Route export check on checkpoint-sync/route.ts
+      const cpSyncExports = Object.keys(cpSyncRouteMod).filter((k) => k !== "default" && k !== "__esModule");
+      assert.deepEqual(
+        cpSyncExports,
+        ["POST"],
+        `[I21-08] checkpoint-sync/route.ts chỉ được export POST (thực tế: ${cpSyncExports.join(", ")})`
+      );
+
+      const cpClass = "VT-C4K-PTI88";
+      const cpSessId = `${cpClass}_SESS_05`;
+      classSessionRepo.upsert({
+        classId: cpClass,
+        className: cpClass,
+        sessionId: cpSessId,
+        sessionNumber: 5,
+        topic: "Checkpoint 1 Coding",
+        date: "2026-12-21",
+      });
+      for (const st of [
+        { id: "CP_S1", name: "Nguyễn Đã Duyệt" },
+        { id: "CP_S2", name: "Trần Đã Lưu LMS" },
+        { id: "CP_S3", name: "Lê Nháp Chưa Điểm" },
+        { id: "CP_S4", name: "Phạm Đang Lưu" },
+      ]) {
+        studentRepo.upsert({ classId: cpClass, studentId: st.id, fullName: st.name, isActive: 1 });
+      }
+
+      const cp1Text =
+        "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.0/5.0** | Thực hành **5.0/5.0** | Điểm năng lực **4.50/5.0**\n- **Điểm mạnh của học viên:** Tốt.";
+      const cp1Hash = sha256(cp1Text);
+      const cp2Text =
+        "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.0/5.0** | Thực hành **5.0/5.0** | Điểm năng lực **4.50/5.0**\n- **Điểm mạnh của học viên:** Rất tốt.";
+      const cp2Hash = sha256(cp2Text);
+      const cpLockedJson = JSON.stringify({
+        cpStage: 1,
+        theoryScore: 4,
+        practiceScore: 5,
+        slotTheoryScore: 4,
+        slotPracticeScore: 5,
+        competencyAverage: 4.5,
+      });
+
+      sessionFeedbackRepo.upsert({
+        classId: cpClass,
+        sessionId: cpSessId,
+        studentId: "CP_S1",
+        attendanceStatus: "PRESENT",
+        status: "APPROVED",
+        finalText: cp1Text,
+        contentHash: cp1Hash,
+        checkpointDataJson: cpLockedJson,
+        versionMetaJson: JSON.stringify({ rowVer: 3, fields: {} }),
+      });
+      sessionFeedbackRepo.upsert({
+        classId: cpClass,
+        sessionId: cpSessId,
+        studentId: "CP_S2",
+        attendanceStatus: "PRESENT",
+        status: "VERIFIED",
+        finalText: cp2Text,
+        contentHash: cp2Hash,
+        verifiedAt: "2026-12-20T10:00:00.000Z",
+        checkpointDataJson: cpLockedJson,
+        versionMetaJson: JSON.stringify({ rowVer: 4, fields: {} }),
+      });
+      sessionFeedbackRepo.upsert({
+        classId: cpClass,
+        sessionId: cpSessId,
+        studentId: "CP_S3",
+        attendanceStatus: "PRESENT",
+        status: "DRAFT",
+        finalText: "",
+        contentHash: "",
+        checkpointDataJson: "{}",
+        versionMetaJson: JSON.stringify({ rowVer: 1, fields: {} }),
+      });
+      sessionFeedbackRepo.upsert({
+        classId: cpClass,
+        sessionId: cpSessId,
+        studentId: "CP_S4",
+        attendanceStatus: "PRESENT",
+        status: "SAVING",
+        finalText: cp1Text,
+        contentHash: cp1Hash,
+        checkpointDataJson: cpLockedJson,
+        versionMetaJson: JSON.stringify({ rowVer: 2, fields: {} }),
+      });
+
+      // Strict boolean validation for readOnly -> HTTP 400
+      const badReadOnly = await postRoute(cpSyncPOST, "/api/session-comments/checkpoint-sync", {
+        classCode: cpClass,
+        sessionId: cpSessId,
+        readOnly: "true",
+      });
+      assert.equal(badReadOnly.status, 400, "[I21-08] readOnly không phải boolean phải trả 400");
+
+      // Mock LMS scrape returning 2/5 for CP_S1 & CP_S2 (drifted from 4/5!) and 4.5/4.0 for CP_S3
+      const origSyncClass = ClassSyncer.syncClass;
+      const origScrapeScores = ScoreScraper.scrapeClassScores;
+      let syncClassCalls = 0;
+      let scrapeCalls = 0;
+      (ClassSyncer as any).syncClass = async () => {
+        syncClassCalls++;
+        return { success: true };
+      };
+      (ScoreScraper as any).scrapeClassScores = async () => {
+        scrapeCalls++;
+        scoreMatrixRepo.save(cpClass, {
+          success: true,
+          classId: cpClass,
+          classCode: cpClass,
+          scrapedAt: new Date().toISOString(),
+          columns: [
+            {
+              columnId: "col_cp1",
+              lessonId: "col_cp1",
+              title: "Checkpoint 1",
+              lessonType: "CHECKPOINT",
+              sessionNumber: 5,
+              maxScore: 100,
+            },
+          ],
+          rows: [
+            {
+              studentId: "CP_S1",
+              fullName: "Nguyễn Đã Duyệt",
+              cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 40, score: 100, maxScore: 100 } },
+            },
+            {
+              studentId: "CP_S2",
+              fullName: "Trần Đã Lưu LMS",
+              cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 40, score: 100, maxScore: 100 } },
+            },
+            {
+              studentId: "CP_S3",
+              fullName: "Lê Nháp Chưa Điểm",
+              cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 90, score: 80, maxScore: 100 } },
+            },
+          ],
+        } as any);
+        return { success: true };
+      };
+
+      const readFullFb = (sid: string) => {
+        const fb = sessionFeedbackRepo.findOne(cpClass, cpSessId, sid);
+        return {
+          status: fb?.status,
+          contentHash: fb?.contentHash,
+          verifiedAt: fb?.verifiedAt,
+          finalText: fb?.finalText,
+          checkpointDataJson: fb?.checkpointDataJson,
+          versionMetaJson: fb?.versionMetaJson,
+        };
+      };
+      const beforeS1 = readFullFb("CP_S1");
+      const beforeS2 = readFullFb("CP_S2");
+      const beforeS3 = readFullFb("CP_S3");
+      const beforeS4 = readFullFb("CP_S4");
+
+      try {
+        const roSyncRes = await postRoute(cpSyncPOST, "/api/session-comments/checkpoint-sync", {
+          classCode: cpClass,
+          sessionId: cpSessId,
+          syncFromLms: true,
+          forceRecalculate: false,
+          readOnly: true,
+        });
+        assert.equal(roSyncRes.status, 200, "[I21-08] readOnly checkpoint-sync phải trả HTTP 200");
+        assert.equal(roSyncRes.json.success, true);
+        assert.equal(roSyncRes.json.readOnly, true);
+        assert.equal(roSyncRes.json.updatedCount, 0, "[I21-08] readOnly=true phải có updatedCount === 0");
+        assert.equal(syncClassCalls, 0, "[I21-08] readOnly=true TUYỆT ĐỐI không được gọi ClassSyncer.syncClass");
+        assert.equal(scrapeCalls, 1, "[I21-08] readOnly=true trên Coding vẫn đọc ScoreScraper vào score_matrix_cache");
+
+        // ZERO DB writes to ANY row in session_feedbacks (especially APPROVED CP_S1 & VERIFIED CP_S2!)
+        assert.deepEqual(readFullFb("CP_S1"), beforeS1, "[I21-08] APPROVED (4/5) phải giữ nguyên 100% (status, hash, finalText, checkpointData)");
+        assert.deepEqual(readFullFb("CP_S2"), beforeS2, "[I21-08] VERIFIED (4/5) phải giữ nguyên 100% (status, hash, verifiedAt, finalText, checkpointData)");
+        assert.deepEqual(readFullFb("CP_S3"), beforeS3, "[I21-08] readOnly=true cũng không được ghi DB trên DRAFT");
+        assert.deepEqual(readFullFb("CP_S4"), beforeS4, "[I21-08] SAVING phải giữ nguyên 100%");
+
+        // Fresh computed scores returned for CP_S3 & locked drift reported for CP_S1 + CP_S2!
+        assert.equal(roSyncRes.json.byStudent?.CP_S3?.theoryScore, 4.5);
+        assert.equal(roSyncRes.json.byStudent?.CP_S3?.practiceScore, 4.0);
+        const driftIds = (roSyncRes.json.lockedScoreDriftStudents || [])
+          .map((d: any) => d.studentId)
+          .sort();
+        assert.deepEqual(driftIds, ["CP_S1", "CP_S2"], "[I21-08] Phải báo lệch điểm cho cả CP_S1 (APPROVED) và CP_S2 (VERIFIED)");
+        const driftS1 = roSyncRes.json.lockedScoreDriftStudents.find((d: any) => d.studentId === "CP_S1");
+        assert.equal(driftS1.storedTheoryScore, 4);
+        assert.equal(driftS1.freshTheoryScore, 2);
+
+        // Write-mode (persist: true) checks: SAVING is never mutated; if finalText header changes on APPROVED, status MUST demote & clear hash!
+        const persistRes = computeCheckpointDataForSession({
+          classId: cpClass,
+          sessionId: cpSessId,
+          sessionNumber: 5,
+          forceRecalculate: true,
+          persist: true,
+        });
+        assert.ok(persistRes.updatedCount >= 1);
+        assert.deepEqual(readFullFb("CP_S4"), beforeS4, "[I21-08] Write-mode cũng không bao giờ được đụng dòng SAVING");
+        const s1AfterWrite = readFullFb("CP_S1");
+        if (s1AfterWrite.finalText !== beforeS1.finalText) {
+          assert.equal(s1AfterWrite.status, "DRAFT", "[I21-08] Không bao giờ được giữ status APPROVED trên finalText đã đổi");
+          assert.equal(s1AfterWrite.contentHash, "", "[I21-08] Không bao giờ được giữ contentHash cũ trên finalText đã đổi");
+        }
+      } finally {
+        (ClassSyncer as any).syncClass = origSyncClass;
+        (ScoreScraper as any).scrapeClassScores = origScrapeScores;
+      }
+
+      // Single-tab UI button lock & handler guard during isSyncingCheckpoint / isGeneratingAi / isApplyingClassroomLogs
+      const findNodes = (node: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+        if (!node || typeof node !== "object") return out;
+        if (pred(node)) out.push(node);
+        const kids = Array.isArray(node.children) ? node.children : [];
+        for (const ch of kids) {
+          if (Array.isArray(ch)) {
+            for (const sub of ch) findNodes(sub, pred, out);
+          } else {
+            findNodes(ch, pred, out);
+          }
+        }
+        return out;
+      };
+      const nodeText = (node: any): string => {
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (!node || typeof node !== "object") return "";
+        const kids = Array.isArray(node.children) ? node.children : [];
+        return kids.map((c: any) => (Array.isArray(c) ? c.map(nodeText).join("") : nodeText(c))).join("");
+      };
+
+      const lockCalls: string[] = [];
+      const hLock = createScHarness({
+        fetchImpl: async (url: string) => {
+          lockCalls.push(url.split("?")[0]);
+          if (url.includes("/api/session-comments/list")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                success: true,
+                data: {
+                  sessions: [{ sessionId: "VT-C4K-PTI88_SESS_05", sessionNumber: 5, topic: "CP1" }],
+                  students: [{ studentId: "CP_S1", classId: "VT-C4K-PTI88", fullName: "Nguyễn A", isActive: 1 }],
+                  feedbacks: [
+                    {
+                      studentId: "CP_S1",
+                      attendanceStatus: "PRESENT",
+                      quickTagsJson: '["✅ Tiếp thu tốt"]',
+                      teacherNote: "Tốt",
+                      finalText: cp1Text,
+                      status: "DRAFT",
+                      checkpointDataJson: cpLockedJson,
+                    },
+                  ],
+                  pendingClassroomLogsCount: 0,
+                  checkpointStageInfo: { isCheckpoint: true, isLego: false, cpStage: 1 },
+                },
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) };
+        },
+      });
+      await hLock.flush();
+      hLock.getApi().setClassCode("VT-C4K-PTI88");
+      hLock.getApi().setClassId("VT-C4K-PTI88");
+      hLock.getApi().setSelectedSessionId("VT-C4K-PTI88_SESS_05");
+      await hLock.flush();
+
+      for (const flagSetter of ["setIsSyncingCheckpoint", "setIsGeneratingAi", "setIsApplyingClassroomLogs"] as const) {
+        hLock.getApi()[flagSetter](true);
+        await hLock.flush();
+        const tree = hLock.getTree();
+        const singleBtn = findNodes(tree, (n) => n?.props?.["data-testid"] === "save-single-btn-CP_S1")[0];
+        const batchBtn = findNodes(
+          tree,
+          (n) => n?.type === "button" && nodeText(n).includes("Duyệt & Đẩy LMS")
+        )[0];
+        assert.ok(singleBtn, `[I21-08] Phải render save-single-btn-CP_S1 khi ${flagSetter}=true`);
+        assert.ok(batchBtn, `[I21-08] Phải render nút Duyệt & Đẩy LMS khi ${flagSetter}=true`);
+        assert.equal(Boolean(singleBtn.props?.disabled), true, `[I21-08] save-single-btn-* PHẢI disabled khi ${flagSetter}=true`);
+        assert.equal(Boolean(batchBtn.props?.disabled), true, `[I21-08] Duyệt & Đẩy LMS PHẢI disabled khi ${flagSetter}=true`);
+
+        // Handler early-return guard even if invoked programmatically
+        lockCalls.length = 0;
+        await hLock.getApi().handleApproveAndSaveLms();
+        await hLock.getApi().handleApproveAndSaveSingle("CP_S1");
+        assert.equal(
+          lockCalls.filter((u) => u.includes("/approve") || u.includes("/save-lms")).length,
+          0,
+          `[I21-08] Handler phải chặn 0 gọi /approve & /save-lms khi ${flagSetter}=true`
+        );
+        hLock.getApi()[flagSetter](false);
+        await hLock.flush();
+      }
+    }
+    console.log("  -> PASS [I21-08].");
+
+    // =========================================================================
+    // [I21-09] Wave 2b (#07): Same-second edits & 4-student Top 3 medal shift
+    //          detected reliably via `appliedContentHash` (even with same rowVer)
+    // =========================================================================
+    console.log("\n[I21-09] Kiểm tra Wave 2b #07: sửa cùng giây & trượt Top 3 (4 học sinh, rowVer giữ nguyên)...");
+    {
+      // Part 1: Same-second edit (`first` -> apply -> `second` with identical updatedAt second)
+      const sess8Id = `${classId}_SESS_08`;
+      classSessionRepo.upsert({
+        classId,
+        className: classId,
+        sessionId: sess8Id,
+        sessionNumber: 8,
+        topic: "Buổi 8 kiểm thử sửa cùng giây",
+        date: "2026-12-31",
+      });
+      seedStudentAndFeedback("A", { status: "DRAFT", att: "PRESENT", targetSessId: sess8Id });
+
+      const saveFirst = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId,
+        sessionNumber: 8,
+        items: [
+          {
+            studentId: "A",
+            attendanceStatus: "PRESENT",
+            stars: 2,
+            medals: 0,
+            praiseCounts: { phat_bieu: 2 },
+            issueCounts: {},
+            teacherQuickNote: "first",
+            expectedRowVer: 0,
+          },
+        ],
+      });
+      assert.equal(saveFirst.status, 200);
+
+      const applyFirst = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId,
+        sessionNumber: 8,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyFirst.status, 200);
+      assert.equal(applyFirst.json.appliedCount, 1);
+      const logAfterFirst = classroomSessionLogRepo.findOne(classId, 8, "A");
+      assert.ok(
+        logAfterFirst?.appliedContentHash && logAfterFirst.appliedContentHash.length === 64,
+        "[I21-09] Sau khi nạp phải lưu SHA-256 appliedContentHash"
+      );
+      const listAfterFirst = await getList(classId, sess8Id);
+      assert.equal(listAfterFirst.json.data.pendingClassroomLogsCount, 0);
+
+      // Edit to `second` within the EXACT same second (and explicitly pin same updatedAt second!)
+      const saveSecond = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId,
+        sessionNumber: 8,
+        items: [
+          {
+            studentId: "A",
+            attendanceStatus: "PRESENT",
+            stars: 2,
+            medals: 0,
+            praiseCounts: { phat_bieu: 2 },
+            issueCounts: {},
+            teacherQuickNote: "second",
+            expectedRowVer: Number(logAfterFirst?.rowVer || 1),
+          },
+        ],
+      });
+      assert.equal(saveSecond.status, 200);
+      // Force updatedAt to match the exact prior second to guarantee same-second reproduction
+      db.prepare(
+        `UPDATE classroom_session_logs SET updatedAt = ? WHERE classId = ? AND sessionNumber = 8 AND studentId = 'A'`
+      ).run(logAfterFirst!.updatedAt, classId);
+
+      const listSameSecond = await getList(classId, sess8Id);
+      assert.equal(
+        listSameSecond.json.data.pendingClassroomLogsCount,
+        1,
+        "[I21-09] Sửa cùng giây (first -> second) PHẢI báo pendingClassroomLogsCount === 1 qua appliedContentHash"
+      );
+
+      const applySecond = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId,
+        sessionNumber: 8,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applySecond.status, 200);
+      assert.equal(applySecond.json.appliedCount, 1, "[I21-09] Áp dụng lại cùng giây phải nạp bản second");
+      assert.ok(
+        sessionFeedbackRepo.findOne(classId, sess8Id, "A")?.teacherNote?.includes("second"),
+        "[I21-09] session_feedbacks phải cập nhật thành 'second'"
+      );
+      const listAfterSecond = await getList(classId, sess8Id);
+      assert.equal(listAfterSecond.json.data.pendingClassroomLogsCount, 0);
+
+      // Re-apply with NO changes -> 0 updates!
+      const applyNoop = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId,
+        sessionNumber: 8,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyNoop.status, 200);
+      assert.equal(applyNoop.json.appliedCount, 0, "[I21-09] Áp dụng lặp khi không đổi phải là 0");
+
+      // Part 2: 4-student Top 3 medal shift (Student 4 gains stars -> Student 1 loses Top 3 with rowVer STILL 1!)
+      const top3Class = "VT-C4K-TOP3961";
+      const top3SessId = `${top3Class}_SESS_09`;
+      classSessionRepo.upsert({
+        classId: top3Class,
+        className: top3Class,
+        sessionId: top3SessId,
+        sessionNumber: 9,
+        topic: "Buổi 9 kiểm thử trượt Top 3",
+        date: "2026-12-31",
+      });
+      for (const sid of ["T1", "T2", "T3", "T4"]) {
+        studentRepo.upsert({ classId: top3Class, studentId: sid, fullName: `Học viên ${sid}`, isActive: 1 });
+        sessionFeedbackRepo.upsert({
+          classId: top3Class,
+          sessionId: top3SessId,
+          studentId: sid,
+          attendanceStatus: "UNKNOWN",
+          status: "DRAFT",
+          quickTagsJson: "[]",
+          teacherNote: "",
+          finalText: "",
+        });
+      }
+
+      const saveTop3Init = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId: top3Class,
+        sessionNumber: 9,
+        items: [
+          { studentId: "T1", attendanceStatus: "PRESENT", stars: 2, medals: 0, praiseCounts: { phat_bieu: 2 }, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+          { studentId: "T2", attendanceStatus: "PRESENT", stars: 3, medals: 0, praiseCounts: { phat_bieu: 3 }, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+          { studentId: "T3", attendanceStatus: "PRESENT", stars: 4, medals: 0, praiseCounts: { phat_bieu: 4 }, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+          { studentId: "T4", attendanceStatus: "PRESENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+        ],
+      });
+      assert.equal(saveTop3Init.status, 200);
+      assert.equal(classroomSessionLogRepo.findOne(top3Class, 9, "T1")?.medals, 1, "[I21-09] Ban đầu T1 phải nằm trong Top 3");
+      assert.equal(classroomSessionLogRepo.findOne(top3Class, 9, "T1")?.rowVer, 1);
+
+      const applyTop3Init = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: top3Class,
+        sessionNumber: 9,
+      });
+      assert.equal(applyTop3Init.status, 200);
+      assert.ok(
+        sessionFeedbackRepo.findOne(top3Class, top3SessId, "T1")?.teacherNote?.includes("Huy hiệu Top 3"),
+        "[I21-09] Ban đầu T1 phải có Huy hiệu Top 3 trong teacherNote"
+      );
+      assert.equal((await getList(top3Class, top3SessId)).json.data.pendingClassroomLogsCount, 0);
+
+      // Now ONLY T4 gains 5 stars -> syncSessionTop3MedalsInDb knocks T1 out of Top 3 WITHOUT bumping T1.rowVer!
+      const t1RowBeforeShift = classroomSessionLogRepo.findOne(top3Class, 9, "T1")!;
+      const t4RowBeforeShift = classroomSessionLogRepo.findOne(top3Class, 9, "T4")!;
+      const saveT4Boost = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId: top3Class,
+        sessionNumber: 9,
+        items: [
+          {
+            studentId: "T4",
+            attendanceStatus: "PRESENT",
+            stars: 5,
+            medals: 0,
+            praiseCounts: { phat_bieu: 5 },
+            issueCounts: {},
+            teacherQuickNote: "",
+            expectedRowVer: Number(t4RowBeforeShift.rowVer || 1),
+          },
+        ],
+      });
+      assert.equal(saveT4Boost.status, 200);
+      const t1AfterShift = classroomSessionLogRepo.findOne(top3Class, 9, "T1")!;
+      assert.equal(t1AfterShift.medals, 0, "[I21-09] T1 phải bị đẩy khỏi Top 3 (medals=0)");
+      assert.equal(t1AfterShift.rowVer, 1, "[I21-09] T1.rowVer vẫn là 1 (không tăng khi đổi huy hiệu Top 3)");
+      // Pin T1's updatedAt back to same second as before shift to prove detection works purely via appliedContentHash!
+      db.prepare(
+        `UPDATE classroom_session_logs SET updatedAt = ? WHERE classId = ? AND sessionNumber = 9 AND studentId = 'T1'`
+      ).run(t1RowBeforeShift.updatedAt, top3Class);
+
+      const listAfterShift = await getList(top3Class, top3SessId);
+      assert.equal(
+        listAfterShift.json.data.pendingClassroomLogsCount,
+        2,
+        "[I21-09] Phải phát hiện cả T4 (tăng sao) lẫn T1 (mất Top 3 dù rowVer=1 & cùng giây)"
+      );
+
+      const applyAfterShift = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: top3Class,
+        sessionNumber: 9,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyAfterShift.status, 200);
+      assert.equal(applyAfterShift.json.appliedCount, 2, "[I21-09] Chỉ áp dụng lại đúng 2 bạn đổi (T1 & T4), bỏ qua T2 & T3");
+      assert.equal(
+        Boolean(sessionFeedbackRepo.findOne(top3Class, top3SessId, "T1")?.teacherNote?.includes("Huy hiệu Top 3")),
+        false,
+        "[I21-09] Sau khi nạp lại, T1 phải được gỡ Huy hiệu Top 3 khỏi teacherNote"
+      );
+      assert.ok(
+        sessionFeedbackRepo.findOne(top3Class, top3SessId, "T4")?.teacherNote?.includes("Huy hiệu Top 3"),
+        "[I21-09] Sau khi nạp lại, T4 phải nhận Huy hiệu Top 3 trong teacherNote"
+      );
+      assert.equal((await getList(top3Class, top3SessId)).json.data.pendingClassroomLogsCount, 0);
+      const applyShiftNoop = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: top3Class,
+        sessionNumber: 9,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyShiftNoop.json.appliedCount, 0);
+    }
+    console.log("  -> PASS [I21-09].");
+
+    console.log("\n✅ TẤT CẢ KIỂM THỬ HỒI QUY I21 [I21-01..I21-09] ĐỀU PASS 100%!");
   } finally {
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
