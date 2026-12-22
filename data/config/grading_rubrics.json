@@ -236,5 +236,69 @@
         "expectedSnippetOrConcept": "def all_finished(hw_list):\n    all_done = True\n    for item in hw_list.items:\n        if not item.completed:\n            print(item.name)\n            all_done = False\n    if all_done:\n        print('All finished')"
       }
     ]
+  },
+  {
+    "rubricId": "GI_SESSION_05",
+    "courseCode": "GI",
+    "sessionNumber": 5,
+    "lessonKind": "CHECKPOINT",
+    "assignmentTitle": "Bài kiểm tra định kỳ lần 1 (Checkpoint 1)",
+    "assignmentPrompt": "Tải tài nguyên về máy và lập trình theo các yêu cầu sau: 1. Lập trình cho người chơi di chuyển bằng code (khuyến khích đóng gói vào một hàm riêng). 2. Tạo nhiều kẻ địch di chuyển từ trái sang phải, trên xuống dưới hoặc bất cứ hướng nào. 3. Xử lý sự kiện khi người chơi chạm kẻ địch thì thua hoặc khởi động lại game (sử dụng game_end() hoặc game_restart()).",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Lập trình di chuyển cho người chơi bằng code",
+        "maxPoints": 40,
+        "description": "Học sinh lập trình thành công cơ chế điều khiển nhân vật người chơi di chuyển thông qua code (sử dụng các phím mũi tên hoặc WASD). Khuyến khích tối đa việc tổ chức code thành hàm riêng biệt để tái sử dụng và quản lý mã nguồn tốt hơn.",
+        "expectedSnippetOrConcept": "Sử dụng các hàm kiểm tra phím như keyboard_check() kết hợp thay đổi tọa độ x, y hoặc vận tốc hspeed, vspeed. Ví dụ: if (keyboard_check(vk_right)) { x += 4; } hoặc định nghĩa hàm riêng cho việc di chuyển."
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Tạo và lập trình di chuyển cho kẻ địch",
+        "maxPoints": 40,
+        "description": "Tạo được đối tượng kẻ địch (Enemy) trong game và lập trình cho chúng di chuyển tự động từ trái sang phải, trên xuống dưới hoặc theo các hướng bất kỳ nhằm tạo thử thách cho người chơi.",
+        "expectedSnippetOrConcept": "Sử dụng sự kiện Step (Step Event) để cập nhật tọa độ của kẻ địch liên tục mỗi khung hình (ví dụ: x += hspeed hoặc x += 2) hoặc sử dụng các hàm chuyển động có sẵn trong GameMaker."
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Xử lý va chạm giữa người chơi và kẻ địch",
+        "maxPoints": 20,
+        "description": "Xử lý sự kiện va chạm (Collision Event) giữa người chơi (Player) và kẻ địch (Enemy). Khi xảy ra va chạm, trò chơi phải xử lý thua cuộc bằng cách kết thúc game hoặc khởi động lại game.",
+        "expectedSnippetOrConcept": "Sử dụng Collision Event giữa Player và Enemy, gọi hàm game_restart() để chơi lại hoặc game_end() để kết thúc trò chơi."
+      }
+    ]
+  },
+  {
+    "rubricId": "GI_HW_01",
+    "courseCode": "GI",
+    "sessionNumber": 1,
+    "lessonKind": "HOMEWORK",
+    "assignmentTitle": "Bài tập về nhà Buổi 1 (BTVN 1)",
+    "assignmentPrompt": "Tải tài nguyên về máy và lập trình theo yêu cầu sau:\n+ Lập trình cho người chơi di chuyển bằng code (khuyến khích sau khi làm xong thì đưa ra một hàm riêng).\n+ Tạo nhiều kẻ địch đi từ trái sang phải, hoặc trên xuống dưới hoặc bất cứ hướng nào.\n+ Khi người chơi chạm kẻ địch thì thua hoặc restart game (có hàm sẵn của Gamemaker là game_end() hoặc game_restart()).",
+    "maxTotalScore": 100,
+    "criteria": [
+      {
+        "criterionId": "CRIT_01",
+        "name": "Lập trình di chuyển cho người chơi bằng code",
+        "maxPoints": 40,
+        "description": "Học sinh lập trình thành công cho người chơi di chuyển sử dụng code (phát hiện phím bấm, thay đổi tọa độ x/y hoặc speed/direction). Khuyến khích tổ chức code thành hàm riêng để tái sử dụng và quản lý code gọn gàng.",
+        "expectedSnippetOrConcept": "Sử dụng các hàm kiểm tra phím như keyboard_check(vk_right), thay đổi x, y (ví dụ: x += 4) hoặc sử dụng hàm riêng (script/function)."
+      },
+      {
+        "criterionId": "CRIT_02",
+        "name": "Tạo và lập trình kẻ địch di chuyển",
+        "maxPoints": 40,
+        "description": "Học sinh tạo thành công đối tượng kẻ địch (Enemy), thiết lập cho nhiều kẻ địch xuất hiện và di chuyển từ trái sang phải, trên xuống dưới hoặc theo các hướng bất kỳ trong màn chơi.",
+        "expectedSnippetOrConcept": "Thiết lập tốc độ (hspeed, vspeed hoặc speed, direction) cho đối tượng enemy trong sự kiện Create hoặc Step."
+      },
+      {
+        "criterionId": "CRIT_03",
+        "name": "Xử lý va chạm giữa người chơi và kẻ địch",
+        "maxPoints": 20,
+        "description": "Học sinh lập trình sự kiện va chạm (Collision event) giữa người chơi và kẻ địch. Khi có va chạm xảy ra, game thực hiện hành động kết thúc hoặc khởi động lại trò chơi.",
+        "expectedSnippetOrConcept": "Sử dụng hàm game_restart() hoặc game_end() trong sự kiện Collision giữa Player và Enemy."
+      }
+    ]
   }
 ]

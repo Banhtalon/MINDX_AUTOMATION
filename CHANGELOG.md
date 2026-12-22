@@ -1,5 +1,12 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.62 — Đồng bộ Barem GI] - 2026-12-22
+### 📝 Đồng bộ cấu hình Barem (`data/config/grading_rubrics.json`)
+- Bổ sung 2 barem chấm điểm mới cho khóa `GI` (GameMaker, tổng `100/100` điểm với `3` tiêu chí mỗi barem, `0` PII):
+  - `GI_SESSION_05` (`courseCode: "GI"`, `sessionNumber: 5`, `lessonKind: "CHECKPOINT"`): Bài kiểm tra định kỳ lần 1 (Checkpoint 1).
+  - `GI_HW_01` (`courseCode: "GI"`, `sessionNumber: 1`, `lessonKind: "HOMEWORK"`): Bài tập về nhà Buổi 1 (BTVN 1).
+- Kiểm chứng trước khi đẩy GitHub: `npx tsc --noEmit --incremental false` (`0` lỗi), `test-phase5.ts` (`8/8` PASS), `test-local-qr-and-version-v3930.ts` (`v3.9.62` PASS), `test-real-fixtures-contract.ts` (`8/8` PASS), kiểm tra tổng điểm JSON `9/9` barem hợp lệ.
+
 ## [v3.9.62] - 2026-12-22
 > **Đợt 2c: Đóng Sạch 7 Hạng Mục Kiểm Định Bổ Sung (`A`–`G`) & Ổn Định Đo Màu `test-teaching-project-v320.ts` — Đạt Kiểm Định Độc Lập `verifier` (`Gemini Carbon (High)`) `#116 VERDICT: GO` (`0` Lỗi P0/P1/P2/P3 Mở Trong Phạm Vi Kiểm Định; `release-gate-verify.ts --scope external --live` `GO` (`8868ms`, `GATE-00..06` PASS, Live Read-Only Canary `GATE-06` PASS `4852ms`: Teacher=`5`, Admin Direct Auth OK, Teaching=`47`, `0` Playwright, `0` Ghi), Isolated `next build` PASS (`67/67` Static Pages), `tsc --noEmit --incremental false` `0` Lỗi, PASS `21/21` Lượt Chạy Bộ Kiểm Thử Cô Lập (`20` Bộ + `2×` `v320`) + `test-local-qr-and-version-v3930.ts` (`v3.9.62`), `6/6` Ảnh Chụp Sáng/Tối `1280×800` Đạt WCAG AA `5.02:1–11.66:1`, `0px` Tràn Ngang, `0` Lỗi Console, `0` PII, Bảo Toàn `100%` SHA-256 `ALL_10_IDENTICAL=true` Trên `10/10` Tệp Bảo Vệ).**
 
