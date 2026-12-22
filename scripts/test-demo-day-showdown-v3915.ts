@@ -2328,9 +2328,84 @@ async function main() {
             await route.abort("failed");
           },
         },
+        {
+          name: "Wave 2c F2a: HTTP 200 students:[] on active class",
+          expectBannerSubstr: "kết quả cũ",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: true,
+                message: "✓ Đã kiểm tra lớp: 0/0 học viên sẵn sàng Demo",
+                env: { gmInstalled: false, pythonVenvExists: false, officeSlideEngine: "builtin" },
+                missingAllowlistedPackages: [],
+                students: [],
+              }),
+            });
+          },
+        },
+        {
+          name: 'Wave 2c F2b: HTTP 200 string ready:"false"',
+          expectBannerSubstr: "kết quả cũ",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: true,
+                message: "Fake ready string",
+                env: { gmInstalled: false, pythonVenvExists: false, officeSlideEngine: "builtin" },
+                missingAllowlistedPackages: [],
+                students: [
+                  {
+                    studentId: "STU_GI_01",
+                    fullName: "Nguyễn Minh Khôi",
+                    hasSlide: true,
+                    hasProduct: true,
+                    hasLocalWasmCache: false,
+                    needsZipUnpack: false,
+                    missingPackages: [],
+                    syntaxErrorsCount: 0,
+                    ready: "false",
+                  },
+                ],
+              }),
+            });
+          },
+        },
+        {
+          name: "Wave 2c F2c: HTTP 200 row missing missingPackages",
+          expectBannerSubstr: "kết quả cũ",
+          fulfill: async (route) => {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({
+                success: true,
+                message: "Malformed row without missingPackages",
+                env: { gmInstalled: false, pythonVenvExists: false, officeSlideEngine: "builtin" },
+                missingAllowlistedPackages: [],
+                students: [
+                  {
+                    studentId: "STU_GI_01",
+                    fullName: "Nguyễn Minh Khôi",
+                    hasSlide: true,
+                    hasProduct: true,
+                    hasLocalWasmCache: false,
+                    needsZipUnpack: false,
+                    syntaxErrorsCount: 0,
+                    ready: true,
+                  },
+                ],
+              }),
+            });
+          },
+        },
       ];
 
       let activeFailMode: (typeof step4FailModes)[number] | null = null;
+      let failStep1With502 = false;
       let checkCountInRun = 0;
 
       await recheckProbePage.route("**/api/demo-day/preflight", async (route) => {
@@ -2341,6 +2416,14 @@ async function main() {
         } catch {}
         if (parsed?.action === "CHECK_CLASS") {
           checkCountInRun += 1;
+          if (failStep1With502 && checkCountInRun === 1) {
+            await route.fulfill({
+              status: 502,
+              contentType: "text/html",
+              body: "<html><body>502 Consecutive Step 1 Error</body></html>",
+            });
+            return;
+          }
           if (activeFailMode && checkCountInRun === 2) {
             await activeFailMode.fulfill(route);
             return;
@@ -2352,6 +2435,7 @@ async function main() {
       for (let i = 0; i < step4FailModes.length; i++) {
         const modeCase = step4FailModes[i];
         activeFailMode = modeCase;
+        failStep1With502 = false;
         checkCountInRun = 0;
         await recheckProbePage.click(`[data-testid="dd-preflight-check-btn"]`);
         await recheckProbePage.waitForSelector(`[data-testid="dd-preflight-stale-badge"]`, {
@@ -2419,11 +2503,40 @@ async function main() {
             initialTheme
           );
           await sleep(150);
+
+          // Wave 2c F1: Consecutive 502 — stale badge & dd-recheck-only-btn MUST remain visible when retry Step 1 ALSO returns 502!
+          activeFailMode = null;
+          failStep1With502 = true;
+          checkCountInRun = 0;
+          await recheckProbePage.click(`[data-testid="dd-preflight-check-btn"]`);
+          await recheckProbePage.waitForFunction(() => {
+            const btn = document.querySelector(
+              `[data-testid="dd-preflight-check-btn"]`
+            ) as HTMLButtonElement | null;
+            return Boolean(btn && !btn.disabled && btn.textContent?.includes("⚡ Chuẩn bị lớp"));
+          });
+          assert.equal(
+            await recheckProbePage.locator(`[data-testid="dd-preflight-stale-badge"]`).count(),
+            1,
+            "[Wave 2c F1] Khi bấm Chuẩn bị lớp lại mà Step 1 tiếp tục 502, badge Báo cáo cũ PHẢI giữ nguyên!"
+          );
+          assert.equal(
+            await recheckProbePage.locator(`[data-testid="dd-recheck-only-btn"]`).count(),
+            1,
+            "[Wave 2c F1] Khi Step 1 tiếp tục 502, nút Kiểm tra lại PHẢI giữ nguyên!"
+          );
+          const consecPillClass =
+            (await recheckProbePage
+              .locator(`[data-testid="dd-status-pill"]`)
+              .getAttribute("class")) || "";
+          assert.equal(consecPillClass.includes("dd-pill-success"), false);
+          failStep1With502 = false;
         }
       }
 
       // Control: clicking dd-recheck-only-btn with valid HTTP 200 clears stale badge & button cleanly
       activeFailMode = null;
+      failStep1With502 = false;
       checkCountInRun = 0;
       await recheckProbePage.click(`[data-testid="dd-recheck-only-btn"]`);
       await recheckProbePage.waitForSelector(`[data-testid="dd-preflight-stale-badge"]`, {

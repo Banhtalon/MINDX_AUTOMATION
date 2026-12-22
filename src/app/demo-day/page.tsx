@@ -135,6 +135,7 @@ export default function DemoDayPage() {
   const launchSeqRef = useRef(0);
   const activeClassIdRef = useRef<string>("");
   const dataRef = useRef<DemoDayClassStateResponse | null>(null);
+  const preflightReportRef = useRef<DemoPreflightReport | null>(null);
   const lastPortalSubSigRef = useRef<string>("");
   const autoSyncedClassesRef = useRef<Set<string>>(new Set());
   const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -142,6 +143,10 @@ export default function DemoDayPage() {
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
+
+  useEffect(() => {
+    preflightReportRef.current = preflightReport;
+  }, [preflightReport]);
 
   const restoreDisplayedClassRef = useCallback(() => {
     activeClassIdRef.current = String(dataRef.current?.classId || "")
@@ -482,6 +487,7 @@ export default function DemoDayPage() {
       setPptxModal((prev) => ({ ...prev, isOpen: false }));
       setGalleryModal((prev) => ({ ...prev, isOpen: false }));
       setCodeModal((prev) => ({ ...prev, isOpen: false }));
+      preflightReportRef.current = null;
       setPreflightReport(null);
       setPreflightOpen(false);
       setIsPreflightReportStale(false);
@@ -1401,13 +1407,58 @@ export default function DemoDayPage() {
   );
 
   const isValidCheckClassResponse = useCallback(
-    (res: Response, json: unknown): json is Record<string, unknown> =>
-      res.ok &&
-      json !== null &&
-      typeof json === "object" &&
-      !Array.isArray(json) &&
-      (json as Record<string, unknown>).success === true &&
-      Array.isArray((json as Record<string, unknown>).students),
+    (
+      res: Response,
+      json: unknown,
+      expectedPresentCount?: number
+    ): json is Record<string, unknown> => {
+      if (!res.ok || json === null || typeof json !== "object" || Array.isArray(json)) {
+        return false;
+      }
+      const rec = json as Record<string, unknown>;
+      if (rec.success !== true || typeof rec.message !== "string") {
+        return false;
+      }
+      if (
+        rec.missingAllowlistedPackages !== undefined &&
+        (!Array.isArray(rec.missingAllowlistedPackages) ||
+          !rec.missingAllowlistedPackages.every((p) => typeof p === "string"))
+      ) {
+        return false;
+      }
+      if (!Array.isArray(rec.students)) {
+        return false;
+      }
+      if (
+        typeof expectedPresentCount === "number" &&
+        expectedPresentCount > 0 &&
+        rec.students.length === 0
+      ) {
+        return false;
+      }
+      for (const row of rec.students) {
+        if (row === null || typeof row !== "object" || Array.isArray(row)) {
+          return false;
+        }
+        const st = row as Record<string, unknown>;
+        if (
+          typeof st.studentId !== "string" ||
+          !st.studentId.trim() ||
+          typeof st.fullName !== "string" ||
+          typeof st.ready !== "boolean" ||
+          typeof st.hasSlide !== "boolean" ||
+          typeof st.hasProduct !== "boolean" ||
+          typeof st.syntaxErrorsCount !== "number" ||
+          !Number.isInteger(st.syntaxErrorsCount) ||
+          st.syntaxErrorsCount < 0 ||
+          !Array.isArray(st.missingPackages) ||
+          !st.missingPackages.every((p) => typeof p === "string")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    },
     []
   );
 
@@ -1437,7 +1488,11 @@ export default function DemoDayPage() {
       });
       const json = await res.json().catch(() => null);
       if (!isStillCurrent()) return;
+      const expectedPresentCount = (dataRef.current?.students || []).filter(
+        (s) => !s.excluded
+      ).length;
       if (res.status === 409 || json?.aborted) {
+        if (preflightReportRef.current) setIsPreflightReportStale(true);
         setErrorBanner(
           json?.error ||
             json?.message ||
@@ -1446,7 +1501,8 @@ export default function DemoDayPage() {
         showPill("⚠️ Đã dừng Bot", "warning");
         return;
       }
-      if (!isValidCheckClassResponse(res, json)) {
+      if (!isValidCheckClassResponse(res, json, expectedPresentCount)) {
+        if (preflightReportRef.current) setIsPreflightReportStale(true);
         setErrorBanner(
           (json && typeof json === "object" && typeof (json as any).error === "string"
             ? (json as any).error
@@ -1459,6 +1515,7 @@ export default function DemoDayPage() {
         return;
       }
       const report = parsePreflightReport(json);
+      preflightReportRef.current = report;
       setPreflightReport(report);
       setIsPreflightReportStale(false);
       setPreflightOpen(true);
@@ -1468,6 +1525,7 @@ export default function DemoDayPage() {
       showPill(report.message, hasIssues ? "warning" : "success");
     } catch (err: unknown) {
       if (!isStillCurrent()) return;
+      if (preflightReportRef.current) setIsPreflightReportStale(true);
       setErrorBanner(
         err instanceof Error ? err.message : "Lỗi kết nối khi kiểm tra lớp."
       );
@@ -1500,7 +1558,6 @@ export default function DemoDayPage() {
 
     setPreflightBusy("check");
     setPreppingGm(false);
-    setIsPreflightReportStale(false);
     setErrorBanner(null);
 
     let initialReport: DemoPreflightReport | null = null;
@@ -1518,7 +1575,11 @@ export default function DemoDayPage() {
       });
       const checkJson = await checkRes.json().catch(() => null);
       if (!isStillCurrent()) return;
+      const expectedPresentStep1 = (dataRef.current?.students || []).filter(
+        (s) => !s.excluded
+      ).length;
       if (checkRes.status === 409 || checkJson?.aborted) {
+        if (preflightReportRef.current) setIsPreflightReportStale(true);
         setErrorBanner(
           checkJson?.error ||
             checkJson?.message ||
@@ -1527,7 +1588,8 @@ export default function DemoDayPage() {
         showPill("⚠️ Đã dừng Bot", "warning");
         return;
       }
-      if (!isValidCheckClassResponse(checkRes, checkJson)) {
+      if (!isValidCheckClassResponse(checkRes, checkJson, expectedPresentStep1)) {
+        if (preflightReportRef.current) setIsPreflightReportStale(true);
         setErrorBanner(
           (checkJson &&
           typeof checkJson === "object" &&
@@ -1543,6 +1605,7 @@ export default function DemoDayPage() {
       }
 
       initialReport = parsePreflightReport(checkJson);
+      preflightReportRef.current = initialReport;
       setPreflightReport(initialReport);
       setIsPreflightReportStale(false);
       setPreflightOpen(true);
@@ -1632,6 +1695,9 @@ export default function DemoDayPage() {
 
       let finalReport: DemoPreflightReport = initialReport;
       let recheckFailed = false;
+      const expectedPresentStep4 = (dataRef.current?.students || []).filter(
+        (s) => !s.excluded
+      ).length;
       try {
         const recheckRes = await fetch("/api/demo-day/preflight", {
           method: "POST",
@@ -1654,8 +1720,9 @@ export default function DemoDayPage() {
           showPill("⚠️ Đã dừng Bot", "warning");
           return;
         }
-        if (isValidCheckClassResponse(recheckRes, recheckJson)) {
+        if (isValidCheckClassResponse(recheckRes, recheckJson, expectedPresentStep4)) {
           finalReport = parsePreflightReport(recheckJson);
+          preflightReportRef.current = finalReport;
           setPreflightReport(finalReport);
           setIsPreflightReportStale(false);
           setPreflightOpen(true);
@@ -1713,7 +1780,7 @@ export default function DemoDayPage() {
       );
     } catch (err: unknown) {
       if (!isStillCurrent()) return;
-      if (initialReport) {
+      if (initialReport || preflightReportRef.current) {
         setIsPreflightReportStale(true);
       }
       setErrorBanner(

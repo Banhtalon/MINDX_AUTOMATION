@@ -2162,6 +2162,8 @@ export default function CheckpointGraderPanel({
         ...latest,
         ...updatedData,
         status: updatedData.status || "APPROVED",
+        contentHash:
+          typeof updatedData.contentHash === "string" ? updatedData.contentHash.trim() : "",
         criteriaGrades: parsedCriteria,
       };
       const normalizedNote = htmlToEditableText(mergedRow.feedbackHtml);
@@ -2887,6 +2889,71 @@ export default function CheckpointGraderPanel({
       return false;
     }
 
+    // Finding B (v3.9.62): Strictly require explicit target IDs + complete 3-lock expectedTargets BEFORE fetch (0 calls!)
+    const rowsForTargets = internalOpts?.latestSubmissions ?? submissionsRef.current ?? submissions;
+    const rowBySubId = new Map(rowsForTargets.map((r) => [r.submissionId, r]));
+    const targetIdsForSnapshot = explicitSubmissionIds
+      ? explicitSubmissionIds
+      : singleSubmissionId
+      ? [singleSubmissionId]
+      : rowsForTargets
+          .filter(
+            (r) =>
+              (r.status === "APPROVED" || (r.status === "FAILED" && Boolean(r.contentHash))) &&
+              !isRowReconciliationLocked(r) &&
+              r.isActive !== false
+          )
+          .map((r) => r.submissionId);
+
+    if (targetIdsForSnapshot.length === 0) {
+      setBanner({
+        type: "info",
+        text: "Không có bài nộp hợp lệ nào sẵn sàng đẩy lên MindX LMS.",
+      });
+      return false;
+    }
+
+    const builtExpectedTargets: ExpectedSaveTarget[] = [];
+    const missingLockLabels: string[] = [];
+    for (const tid of targetIdsForSnapshot) {
+      const row = rowBySubId.get(tid);
+      if (!row) {
+        missingLockLabels.push(tid);
+        continue;
+      }
+      const expectedContentHash = String(row.contentHash || "").trim();
+      const expectedSubmissionVersionToken = String(row.submissionVersionToken || "").trim();
+      const rawVer = latestKnownDraftVersionRef.current[tid] ?? row.draftVersion;
+      const expectedDraftVersion =
+        typeof rawVer === "number" && Number.isFinite(rawVer) && Number.isInteger(rawVer) && rawVer >= 1
+          ? rawVer
+          : 0;
+      if (!expectedContentHash || !expectedSubmissionVersionToken || expectedDraftVersion < 1) {
+        missingLockLabels.push(row.fullName ? `${row.fullName} (${tid})` : tid);
+        continue;
+      }
+      builtExpectedTargets.push({
+        submissionId: tid,
+        expectedContentHash,
+        expectedDraftVersion,
+        expectedSubmissionVersionToken,
+      });
+    }
+
+    if (
+      missingLockLabels.length > 0 ||
+      builtExpectedTargets.length !== targetIdsForSnapshot.length
+    ) {
+      const sampleLabels = missingLockLabels.slice(0, 3).join(", ");
+      const moreSuffix =
+        missingLockLabels.length > 3 ? ` và ${missingLockLabels.length - 3} bài khác` : "";
+      setBanner({
+        type: "error",
+        text: `Thiếu khóa phiên bản duyệt (contentHash / draftVersion / submissionVersionToken) cho ${sampleLabels}${moreSuffix} — đã chặn đẩy LMS (0 lệnh ghi). Vui lòng tải lại và duyệt lại trước khi đẩy!`,
+      });
+      return false;
+    }
+
     if (!internalOpts?.manageBusyExternally) {
       if (singleSubmissionId) {
         setBusySubId(singleSubmissionId);
@@ -2899,58 +2966,20 @@ export default function CheckpointGraderPanel({
       text: "Đang đẩy điểm & nhận xét lên MindX LMS qua API trực tiếp và đối chiếu Read-after-Write...",
     });
     try {
-      const rowsForTargets = internalOpts?.latestSubmissions ?? submissionsRef.current ?? submissions;
-      const rowBySubId = new Map(rowsForTargets.map((r) => [r.submissionId, r]));
-      const targetIdsForSnapshot = explicitSubmissionIds
-        ? explicitSubmissionIds
-        : singleSubmissionId
-        ? [singleSubmissionId]
-        : rowsForTargets
-            .filter(
-              (r) =>
-                (r.status === "APPROVED" || (r.status === "FAILED" && Boolean(r.contentHash))) &&
-                !isRowReconciliationLocked(r) &&
-                r.isActive !== false
-            )
-            .map((r) => r.submissionId);
-      const builtExpectedTargets: ExpectedSaveTarget[] = [];
-      for (const tid of targetIdsForSnapshot) {
-        const row = rowBySubId.get(tid);
-        if (!row) continue;
-        const expectedContentHash = String(row.contentHash || "").trim();
-        const expectedSubmissionVersionToken = String(row.submissionVersionToken || "").trim();
-        const rawVer = latestKnownDraftVersionRef.current[tid] ?? row.draftVersion ?? 1;
-        const expectedDraftVersion =
-          typeof rawVer === "number" && Number.isFinite(rawVer) && rawVer >= 1
-            ? Math.floor(rawVer)
-            : 1;
-        if (expectedContentHash && expectedSubmissionVersionToken) {
-          builtExpectedTargets.push({
-            submissionId: tid,
-            expectedContentHash,
-            expectedDraftVersion,
-            expectedSubmissionVersionToken,
-          });
-        }
-      }
-
       const requestPayload: Record<string, unknown> = {
         classId: normalizedClass,
         classCode: normalizedClass,
         sessionId,
         lessonId: columnInfo?.lessonId || activeLessonId || undefined,
         lessonKind,
+        expectedTargets: builtExpectedTargets,
       };
       if (explicitSubmissionIds) {
         requestPayload.submissionIds = explicitSubmissionIds;
-      } else {
+      } else if (singleSubmissionId) {
         requestPayload.submissionId = singleSubmissionId;
-      }
-      if (
-        targetIdsForSnapshot.length > 0 &&
-        builtExpectedTargets.length === targetIdsForSnapshot.length
-      ) {
-        requestPayload.expectedTargets = builtExpectedTargets;
+      } else {
+        requestPayload.submissionIds = targetIdsForSnapshot;
       }
 
       const res = await fetch("/api/homework-grader/save-lms", {
@@ -2998,16 +3027,71 @@ export default function CheckpointGraderPanel({
       const isAborted = Boolean(data?.aborted) || abortedNum > 0;
       const isConflict =
         Boolean(json?.conflict) || Boolean(data?.conflict) || res.status === 409;
-      const requestedTotal = explicitSubmissionIds
-        ? explicitSubmissionIds.length
-        : singleSubmissionId
-        ? 1
-        : Number(data?.totalCandidates || 0);
+
+      // Finding G (v3.9.62): Exact per-ID Set coverage — reject duplicate, unexpected, or missing requested IDs!
+      const requestedIdList = targetIdsForSnapshot;
+      const requestedIdSet = new Set(requestedIdList);
+      const requestedTotal = requestedIdList.length;
+      const rawResults: any[] = Array.isArray(data?.results) ? data.results : [];
+      const seenResultIds = new Set<string>();
+      const duplicateResultIds: string[] = [];
+      const unexpectedResultIds: string[] = [];
+      const okResultIdSet = new Set<string>();
+      let hasMalformedResultEntry = false;
+      for (const r of rawResults) {
+        const rid = typeof r?.submissionId === "string" ? r.submissionId.trim() : "";
+        if (!rid) {
+          hasMalformedResultEntry = true;
+          continue;
+        }
+        if (seenResultIds.has(rid)) {
+          duplicateResultIds.push(rid);
+        } else {
+          seenResultIds.add(rid);
+        }
+        if (!requestedIdSet.has(rid)) {
+          unexpectedResultIds.push(rid);
+        }
+        if ((r.verified === true && r.success === true) || r.pendingVerification === true) {
+          okResultIdSet.add(rid);
+        }
+      }
+      const missingRequestedIds = requestedIdList.filter((id) => !okResultIdSet.has(id));
+      const allSkippedRedoOnly =
+        verifiedNum === 0 &&
+        pendingVerifyNum === 0 &&
+        skippedRedoCount >= requestedTotal &&
+        rawResults.length === 0;
+      const hasContradictoryResults =
+        duplicateResultIds.length > 0 ||
+        unexpectedResultIds.length > 0 ||
+        hasMalformedResultEntry ||
+        (!allSkippedRedoOnly && missingRequestedIds.length > 0);
       const accountedOkTotal = verifiedNum + pendingVerifyNum + skippedRedoCount;
       const isIncompleteOutcome =
-        requestedTotal > 0 && accountedOkTotal < requestedTotal;
+        (requestedTotal > 0 && accountedOkTotal < requestedTotal) || hasContradictoryResults;
 
       if (!saveOk || failedNum > 0 || isAborted || isConflict || isIncompleteOutcome) {
+        const contradictionMsg =
+          duplicateResultIds.length > 0 ||
+          unexpectedResultIds.length > 0 ||
+          hasMalformedResultEntry ||
+          missingRequestedIds.length > 0
+            ? `Phản hồi lưu LMS không khớp từng bài yêu cầu (${[
+                duplicateResultIds.length > 0
+                  ? `trùng mã: ${duplicateResultIds.slice(0, 3).join(", ")}`
+                  : "",
+                missingRequestedIds.length > 0
+                  ? `thiếu xác nhận: ${missingRequestedIds.slice(0, 3).join(", ")}`
+                  : "",
+                unexpectedResultIds.length > 0
+                  ? `mã ngoài danh sách: ${unexpectedResultIds.slice(0, 3).join(", ")}`
+                  : "",
+                hasMalformedResultEntry ? "thiếu mã submissionId trong kết quả" : "",
+              ]
+                .filter(Boolean)
+                .join("; ")}).`
+            : "";
         const firstErr =
           data?.results?.find((r: any) => !r.success && r.conflict && r.error)?.error ||
           data?.results?.find(
@@ -3017,6 +3101,7 @@ export default function CheckpointGraderPanel({
             ?.error ||
           data?.results?.find((r: any) => !r.success && r.error)?.error ||
           json?.error ||
+          contradictionMsg ||
           (isAborted
             ? "Tác vụ đã bị dừng giữa chừng (Stop Bot) trước khi đẩy hết danh sách."
             : "Một số bài chưa lưu được lên LMS.");
@@ -3412,7 +3497,7 @@ export default function CheckpointGraderPanel({
           const approvedRow: SubmissionItemDto = {
             ...prevRow,
             status: "APPROVED",
-            ...(serverHash ? { contentHash: serverHash } : {}),
+            contentHash: serverHash,
             draftVersion: nextVer,
             ...(serverToken ? { submissionVersionToken: serverToken } : {}),
           };

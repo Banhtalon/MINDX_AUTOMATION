@@ -1215,9 +1215,12 @@ async function runTests() {
         })
         .join("\n");
 
+      const noTransitionTestCss =
+        "*, *::before, *::after { transition: none !important; animation: none !important; }";
+
       await page.setContent(`
         <html data-theme="light">
-          <head><style>${compiledCss}</style></head>
+          <head><style>${compiledCss}\n${noTransitionTestCss}</style></head>
           <body class="mindx-body">
             <main class="mindx-main p-4 space-y-4">
               <div class="mindx-hero px-5 py-4 rounded-2xl">
@@ -1287,7 +1290,7 @@ async function runTests() {
       for (const osTheme of ["light", "dark"] as const) {
         for (const appTheme of ["light", "dark"] as const) {
           await page.emulateMedia({ colorScheme: osTheme });
-          await page.evaluate(`document.documentElement.dataset.theme = "${appTheme}"`);
+          await page.evaluate(`(() => { document.documentElement.dataset.theme = "${appTheme}"; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
 
           for (const id of idsToCheck) {
             await page.mouse.move(0, 0);
@@ -1347,7 +1350,7 @@ async function runTests() {
             contentType: "text/html",
             body: `<!DOCTYPE html>
               <html data-theme="light">
-                <head><meta charset="utf-8" /><style>${compiledCss}</style></head>
+                <head><meta charset="utf-8" /><style>${compiledCss}\n${noTransitionTestCss}</style></head>
                 <body class="mindx-body">
                   <main class="mindx-main p-4">
                     <div id="app-root"></div>
@@ -1448,7 +1451,7 @@ async function runTests() {
       for (const osTheme of ["light", "dark"] as const) {
         for (const appTheme of ["light", "dark"] as const) {
           await livePage.emulateMedia({ colorScheme: osTheme });
-          await livePage.evaluate(`document.documentElement.dataset.theme = "${appTheme}"`);
+          await livePage.evaluate(`(() => { document.documentElement.dataset.theme = "${appTheme}"; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
           const liveRatios = (await livePage.evaluate(`(() => {
             const normalize = (value) => {
               const canvas = document.createElement("canvas");
@@ -1599,7 +1602,7 @@ async function runTests() {
             contentType: "text/html",
             body: `<!DOCTYPE html>
               <html data-theme="light">
-                <head><meta charset="utf-8" /><style>${compiledCss}</style></head>
+                <head><meta charset="utf-8" /><style>${compiledCss}\n${noTransitionTestCss}</style></head>
                 <body class="mindx-body">
                   <main class="mindx-main p-4">
                     <div id="app-root"></div>
@@ -1839,7 +1842,7 @@ async function runTests() {
 
       // Check WCAG AA >= 4.5:1 on Wave 2/2b controls (checkbox label, retry button, demoted CTA, Section 3 status badge) in Light & Dark
       for (const theme of ["light", "dark"] as const) {
-        await w2Page.evaluate(`document.documentElement.dataset.theme = "${theme}"`);
+        await w2Page.evaluate(`(() => { document.documentElement.dataset.theme = "${theme}"; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
         const w2Ratios = (await w2Page.evaluate(`(() => {
           const norm = (v) => {
             const c = document.createElement("canvas");
@@ -2068,7 +2071,7 @@ async function runTests() {
               contentType: "text/html",
               body: `<!DOCTYPE html>
                 <html data-theme="light">
-                  <head><meta charset="utf-8" /><style>${compiledCss}</style></head>
+                  <head><meta charset="utf-8" /><style>${compiledCss}\n${noTransitionTestCss}</style></head>
                   <body class="mindx-body">
                     <main class="mindx-main p-4">
                       <div id="app-root"></div>

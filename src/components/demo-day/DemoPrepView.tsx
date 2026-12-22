@@ -109,7 +109,12 @@ export function DemoPrepView({
   const readyCount = presentStudents.filter(
     (s) => s.slide.kind !== "MISSING" && s.product.kind !== "MISSING"
   ).length;
-  const missingPackages = preflightReport?.missingAllowlistedPackages || [];
+  const missingPackages = Array.isArray(preflightReport?.missingAllowlistedPackages)
+    ? preflightReport.missingAllowlistedPackages
+    : [];
+  const preflightStudents = Array.isArray(preflightReport?.students)
+    ? preflightReport.students
+    : [];
   const isAnyBusy =
     busy || preppingGm || Boolean(preflightBusy) || Boolean(refreshingStudentId);
   const isPortalRunningForClass = Boolean(
@@ -328,8 +333,8 @@ export function DemoPrepView({
             <span className="flex items-center gap-1.5">
               <span className="dd-pill-primary px-2 py-0.5 rounded-md text-xs font-extrabold">
                 Sẵn sàng:{" "}
-                {preflightReport.students.filter((s) => s.ready).length}/
-                {preflightReport.students.length}
+                {preflightStudents.filter((s) => s && s.ready === true).length}/
+                {preflightStudents.length}
               </span>
               {missingPackages.length > 0 && (
                 <span className="dd-pill-error px-2 py-0.5 rounded-md text-xs font-extrabold">
@@ -380,60 +385,73 @@ export function DemoPrepView({
             </div>
 
             {/* Per-student readiness rows */}
-            {preflightReport.students.length > 0 && (
+            {preflightStudents.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
-                {preflightReport.students.map((st) => (
-                  <div
-                    key={st.studentId}
-                    className="dd-subtle-box rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <span className="font-extrabold dd-title truncate">
-                      {st.ready ? "✅" : "⚠️"} {st.fullName}
-                    </span>
+                {preflightStudents.map((st, stIdx) => {
+                  const isReady = st?.ready === true;
+                  const hasSlide = st?.hasSlide === true;
+                  const hasProduct = st?.hasProduct === true;
+                  const stMissingPackages = Array.isArray(st?.missingPackages)
+                    ? st.missingPackages
+                    : [];
+                  const stSyntaxErrors =
+                    typeof st?.syntaxErrorsCount === "number" &&
+                    Number.isFinite(st.syntaxErrorsCount)
+                      ? st.syntaxErrorsCount
+                      : 0;
+                  return (
+                    <div
+                      key={st?.studentId || `preflight-stu-${stIdx}`}
+                      className="dd-subtle-box rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-extrabold dd-title truncate">
+                        {isReady ? "✅" : "⚠️"} {st?.fullName || ""}
+                      </span>
 
-                    <div className="flex flex-wrap items-center gap-1">
-                      <span
-                        className={`px-1.5 py-0.5 rounded font-bold ${
-                          st.hasSlide ? "dd-pill-success" : "dd-pill-warning"
-                        }`}
-                      >
-                        Slide
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded font-bold ${
-                          st.hasProduct ? "dd-pill-success" : "dd-pill-error"
-                        }`}
-                      >
-                        SP
-                      </span>
-                      {st.hasLocalWasmCache && (
-                        <span className="dd-pill-primary px-1.5 py-0.5 rounded font-bold">
-                          WASM
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-bold ${
+                            hasSlide ? "dd-pill-success" : "dd-pill-warning"
+                          }`}
+                        >
+                          Slide
                         </span>
-                      )}
-                      {st.needsZipUnpack && (
-                        <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
-                          Cần giải nén
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-bold ${
+                            hasProduct ? "dd-pill-success" : "dd-pill-error"
+                          }`}
+                        >
+                          SP
                         </span>
-                      )}
-                      {st.syntaxErrorsCount > 0 && (
-                        <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
-                          {st.syntaxErrorsCount} lỗi cú pháp
-                        </span>
-                      )}
-                      {st.missingPackages.length > 0 && (
-                        <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
-                          Thiếu: {st.missingPackages.join(", ")}
-                        </span>
-                      )}
-                      {st.note && (
-                        <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
-                          {st.note}
-                        </span>
-                      )}
+                        {st?.hasLocalWasmCache === true && (
+                          <span className="dd-pill-primary px-1.5 py-0.5 rounded font-bold">
+                            WASM
+                          </span>
+                        )}
+                        {st?.needsZipUnpack === true && (
+                          <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
+                            Cần giải nén
+                          </span>
+                        )}
+                        {stSyntaxErrors > 0 && (
+                          <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
+                            {stSyntaxErrors} lỗi cú pháp
+                          </span>
+                        )}
+                        {stMissingPackages.length > 0 && (
+                          <span className="dd-pill-error px-1.5 py-0.5 rounded font-bold">
+                            Thiếu: {stMissingPackages.join(", ")}
+                          </span>
+                        )}
+                        {typeof st?.note === "string" && st.note && (
+                          <span className="dd-pill-warning px-1.5 py-0.5 rounded font-bold">
+                            {st.note}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

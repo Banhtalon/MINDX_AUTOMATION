@@ -108,6 +108,7 @@ async function main() {
     classSessionRepo,
     closeDb,
     computeHomeworkContentHash,
+    computeSubmissionVersionToken,
     homeworkSubmissionRepo,
     scoreMatrixRepo,
     sessionFeedbackRepo,
@@ -526,6 +527,17 @@ async function main() {
       })
     );
 
+    const hwTargetsFor = (ids: string[]) =>
+      ids.map((id) => {
+        const rec = homeworkSubmissionRepo.findBySubmissionId(id)!;
+        return {
+          submissionId: id,
+          expectedContentHash: String(rec.contentHash || "").trim(),
+          expectedDraftVersion: Number((rec as any)._draftVersion ?? rec.draftVersion ?? 1),
+          expectedSubmissionVersionToken: computeSubmissionVersionToken(rec),
+        };
+      });
+
     // Valid single & batch homework save
     hwMarksSent = [];
     const hwOneRes = await hwSaveLmsPost(
@@ -536,6 +548,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
         refreshScores: false,
       })
     );
@@ -555,6 +568,8 @@ async function main() {
         sessionId: `${HW_CLASS}_SESS_01`,
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
+        submissionIds: ["SUB_HW1_S1", "SUB_HW1_S2"],
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1", "SUB_HW1_S2"]),
         refreshScores: false,
       })
     );
@@ -655,6 +670,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
         refreshScores: false,
       })
     );
@@ -676,6 +692,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
         refreshScores: false,
       })
     );
@@ -694,6 +711,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
         refreshScores: false,
       })
     );
@@ -716,6 +734,7 @@ async function main() {
           lessonId: LESSON_HW1,
           lessonKind: "HOMEWORK",
           submissionId: "SUB_HW1_S1",
+          expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
           refreshScores: false,
         })
       )
@@ -733,6 +752,7 @@ async function main() {
           lessonId: LESSON_HW1,
           lessonKind: "HOMEWORK",
           submissionId: "SUB_HW1_S1",
+          expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
           refreshScores: false,
         })
       )
@@ -755,6 +775,7 @@ async function main() {
         lessonId: LESSON_HW1,
         lessonKind: "HOMEWORK",
         submissionId: "SUB_HW1_S1",
+        expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
         refreshScores: false,
       })
     );
@@ -769,6 +790,7 @@ async function main() {
           lessonId: LESSON_HW1,
           lessonKind: "HOMEWORK",
           submissionId: "SUB_HW1_S1",
+          expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
           refreshScores: false,
         })
       )
@@ -812,6 +834,7 @@ async function main() {
             lessonId: LESSON_HW1,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_HW1_S1",
+            expectedTargets: hwTargetsFor(["SUB_HW1_S1"]),
             refreshScores: false,
           })
         )

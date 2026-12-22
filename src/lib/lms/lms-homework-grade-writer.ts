@@ -1247,6 +1247,24 @@ export async function uploadHomeworkGradesViaApi(
     }
   }
 
+  // Defensive scope guard (Finding B): NEVER silently expand expectedTargets to whole session!
+  if (!isVerifyOnly && expectedTargetBySubId.size > 0) {
+    if (!hasExplicitTargetFilter) {
+      throw new LmsWriteStrictError(
+        "[Scope Violation] Không được truyền expectedTargets khi thiếu submissionId hoặc submissionIds — đã chặn để không tự động mở rộng ra toàn buổi học (0 mutation)."
+      );
+    }
+    const missingInTargets = explicitRequestedIds.filter((id) => !expectedTargetBySubId.has(id));
+    const extraInTargets = Array.from(expectedTargetBySubId.keys()).filter(
+      (id) => !explicitRequestedIds.includes(id)
+    );
+    if (missingInTargets.length > 0 || extraInTargets.length > 0) {
+      throw new LmsWriteStrictError(
+        "[Scope Violation] Danh sách expectedTargets không khớp 1-1 với submissionId/submissionIds được yêu cầu (0 mutation)."
+      );
+    }
+  }
+
   // Pre-batch snapshot binding gate (#01): check EVERY expectedTarget against fresh SQLite BEFORE any LMS query/mutation!
   if (!isVerifyOnly && expectedTargetBySubId.size > 0) {
     const preBatchConflictResults: GradeWorkerItemResult[] = [];
@@ -1717,7 +1735,56 @@ export async function uploadHomeworkGradesViaApi(
         : undefined;
     const fullName = dbStudent?.fullName || stuId;
 
-    const freshRecord = homeworkSubmissionRepo.findBySubmissionId(subId) || initialRecord;
+    const freshRecordFromDb = homeworkSubmissionRepo.findBySubmissionId(subId);
+    const expectedForLoopStart = expectedTargetBySubId.get(subId);
+    // Finding C: Check approved snapshot binding at the VERY TOP of each iteration BEFORE Guardrail C
+    // so mid-batch revert to WAITING_APPROVAL (or re-approval to another score) aborts remaining items immediately!
+    if (!isVerifyOnly && expectedForLoopStart) {
+      const loopStartTargetErr = verifyExpectedHomeworkTarget(
+        freshRecordFromDb,
+        expectedForLoopStart
+      );
+      if (loopStartTargetErr) {
+        conflict = true;
+        conflictedSubmissionId = subId;
+        failedCount++;
+        const loopEffScore =
+          freshRecordFromDb &&
+          typeof freshRecordFromDb.teacherOverrideScore === "number" &&
+          Number.isFinite(freshRecordFromDb.teacherOverrideScore)
+            ? freshRecordFromDb.teacherOverrideScore
+            : Number(freshRecordFromDb?.calculatedScore ?? initialRecord.calculatedScore ?? 0);
+        jobLogRepo.add({
+          jobId,
+          jobType: "SAVE_HOMEWORK_GRADES",
+          classId,
+          sessionId,
+          studentId: stuId,
+          submissionId: subId,
+          level: "WARN",
+          message: `[LMS API Write] [Per-Item Snapshot Conflict] ${loopStartTargetErr}`,
+        });
+        results.push({
+          submissionId: subId,
+          studentId: stuId,
+          fullName,
+          decision:
+            (freshRecordFromDb?.decision || initialRecord.decision) === "REDO" ? "REDO" : "GRADE",
+          effectiveScore: Number.isFinite(loopEffScore) ? loopEffScore : 0,
+          success: false,
+          verified: false,
+          conflict: true,
+          error: loopStartTargetErr,
+        });
+        pushAbortedRemainingItems(
+          itemIdx + 1,
+          `Đã dừng lưu do phát hiện xung đột phiên bản duyệt ở bài nộp '${subId}' trước đó — vui lòng tải lại và duyệt lại.`
+        );
+        break;
+      }
+    }
+
+    const freshRecord = freshRecordFromDb || initialRecord;
     const isReadOnlyReverify = freshRecord.status === "PENDING_VERIFICATION";
     const approvedHash = freshRecord.contentHash || "";
     const effectiveScore =

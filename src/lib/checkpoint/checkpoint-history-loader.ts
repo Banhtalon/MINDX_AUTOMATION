@@ -84,16 +84,22 @@ function extractHomeworkHistoryForClass(
   classId: string,
   stageStart: number,
   stageEnd: number,
-  isRobotics: boolean
+  isRobotics: boolean,
+  scoreMatrixOverride?: any | null
 ): Map<string, HomeworkHistoryInput> {
   const result = new Map<string, HomeworkHistoryInput>();
   if (isRobotics) return result;
 
-  // 1. Primary source: score_matrix_cache
+  // 1. Primary source: in-memory override (read-only scrape) or score_matrix_cache
   try {
-    const cached = typeof scoreMatrixRepo?.findByClass === "function"
-      ? scoreMatrixRepo.findByClass(classId)
-      : null;
+    const cached =
+      scoreMatrixOverride &&
+      Array.isArray(scoreMatrixOverride.columns) &&
+      Array.isArray(scoreMatrixOverride.rows)
+        ? { matrix: scoreMatrixOverride }
+        : typeof scoreMatrixRepo?.findByClass === "function"
+          ? scoreMatrixRepo.findByClass(classId)
+          : null;
     const matrix = cached?.matrix;
     if (matrix && Array.isArray(matrix.columns) && Array.isArray(matrix.rows)) {
       const eligibleColIds = new Set<string>();
@@ -210,17 +216,22 @@ export interface SubmissionCheckpointScoreEntry {
 export function extractCheckpointSubmissionScoresForClass(
   classId: string,
   cpStage: 1 | 2,
-  isRobotics: boolean
+  isRobotics: boolean,
+  scoreMatrixOverride?: any | null
 ): Map<string, SubmissionCheckpointScoreEntry> {
   const result = new Map<string, SubmissionCheckpointScoreEntry>();
   if (isRobotics) return result;
 
-  // 1. Primary source: score_matrix_cache CHECKPOINT column
+  // 1. Primary source: in-memory override (read-only scrape) or score_matrix_cache CHECKPOINT column
   try {
     const cached =
-      typeof scoreMatrixRepo?.findByClass === "function"
-        ? scoreMatrixRepo.findByClass(classId)
-        : null;
+      scoreMatrixOverride &&
+      Array.isArray(scoreMatrixOverride.columns) &&
+      Array.isArray(scoreMatrixOverride.rows)
+        ? { matrix: scoreMatrixOverride }
+        : typeof scoreMatrixRepo?.findByClass === "function"
+          ? scoreMatrixRepo.findByClass(classId)
+          : null;
     const matrix = cached?.matrix;
     if (matrix && Array.isArray(matrix.columns) && Array.isArray(matrix.rows)) {
       const matchesCpStage = (col: any): boolean =>
@@ -299,6 +310,8 @@ export interface ComputeCheckpointForSessionOptions {
   sessionNumber?: number;
   forceRecalculate?: boolean;
   persist?: boolean;
+  targetStudentIds?: readonly string[];
+  scoreMatrixOverride?: any | null;
   syllabusList?: readonly CheckpointCourseConfigLike[];
 }
 
@@ -315,6 +328,7 @@ export function computeCheckpointDataForSession(
   updatedCount: number;
   ungradedPracticeStudents: string[];
   lockedScoreDriftStudents: LockedCheckpointScoreDriftItem[];
+  affectedLockedStudents: LockedCheckpointScoreDriftItem[];
 } {
   const classId = String(opts.classId || "").trim().toUpperCase();
   const sessionId = String(opts.sessionId || "").trim();
@@ -346,6 +360,7 @@ export function computeCheckpointDataForSession(
       updatedCount: 0,
       ungradedPracticeStudents: [],
       lockedScoreDriftStudents: [],
+      affectedLockedStudents: [],
     };
   }
 
@@ -367,12 +382,14 @@ export function computeCheckpointDataForSession(
     classId,
     stage.stageStartSession,
     stage.stageEndSession,
-    stage.isRobotics
+    stage.isRobotics,
+    opts.scoreMatrixOverride
   );
   const subCpByStudent = extractCheckpointSubmissionScoresForClass(
     classId,
     stage.cpStage,
-    stage.isRobotics
+    stage.isRobotics,
+    opts.scoreMatrixOverride
   );
   const activeStudentNameById = new Map<string, string>();
   for (const stu of students) {
@@ -420,6 +437,13 @@ export function computeCheckpointDataForSession(
   let updatedCount = 0;
   const ungradedPracticeStudents: string[] = [];
   const lockedScoreDriftStudents: LockedCheckpointScoreDriftItem[] = [];
+  const affectedLockedStudents: LockedCheckpointScoreDriftItem[] = [];
+  const persistTargetSet =
+    Array.isArray(opts.targetStudentIds) && opts.targetStudentIds.length > 0
+      ? new Set(
+          opts.targetStudentIds.map((id) => String(id || "").trim()).filter(Boolean)
+        )
+      : null;
 
   const targetStudentIds = new Set<string>([
     ...students.map((s) => s.studentId),
@@ -668,7 +692,10 @@ export function computeCheckpointDataForSession(
       }
     }
 
-    if (opts.persist) {
+    const shouldPersistThisStudent =
+      Boolean(opts.persist) && (persistTargetSet === null || persistTargetSet.has(studentId));
+
+    if (shouldPersistThisStudent) {
       const prevCoreHash = extractCheckpointCoreSnapshotHash(
         currentFb?.checkpointDataJson,
         classId
@@ -733,6 +760,15 @@ export function computeCheckpointDataForSession(
               (latestFb.status === "APPROVED" || latestFb.status === "VERIFIED");
             if (shouldDemote) {
               finalCp.approvedSnapshotHash = null;
+              affectedLockedStudents.push({
+                studentId,
+                fullName: activeStudentNameById.get(studentId) || studentId,
+                status: String(latestFb.status || "").trim().toUpperCase(),
+                storedTheoryScore: existingCp?.theoryScore ?? null,
+                storedPracticeScore: existingCp?.practiceScore ?? null,
+                freshTheoryScore: finalCp.theoryScore,
+                freshPracticeScore: finalCp.practiceScore,
+              });
             }
             const writeJson = JSON.stringify(finalCp);
             sessionFeedbackRepo.upsert({
@@ -806,5 +842,6 @@ export function computeCheckpointDataForSession(
     updatedCount,
     ungradedPracticeStudents,
     lockedScoreDriftStudents,
+    affectedLockedStudents,
   };
 }

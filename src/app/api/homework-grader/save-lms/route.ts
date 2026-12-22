@@ -78,9 +78,63 @@ export async function POST(req: Request) {
 
     const verifyOnly = Boolean(body.verifyOnly);
 
+    if (!classId || !classCode || classId !== classCode || !sessionId) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Thiếu hoặc xung đột mã định danh lớp (classId/classCode) và buổi học (sessionId).",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (isRoboticsClassCode(classCode)) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            "Lớp Robotics kiểm tra trên giấy (không đẩy điểm qua Tab Chấm bài LMS). Giáo viên tự nhập điểm trực tiếp.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const requestedIdList = Array.from(
+      new Set([
+        ...(submissionId ? [submissionId] : []),
+        ...(submissionIds || []),
+      ])
+    );
+
     const hasExplicitExpectedTargets =
       Object.prototype.hasOwnProperty.call(body, "expectedTargets") &&
       body.expectedTargets !== undefined;
+
+    // Finding B (v3.9.62): Write-mode (!verifyOnly) STRICTLY requires BOTH explicit target ID(s)
+    // AND 1-to-1 3-lock expectedTargets BEFORE taskQueue.enqueue (0 LMS mutations).
+    if (!verifyOnly) {
+      if (requestedIdList.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Chế độ đẩy điểm lên LMS bắt buộc chỉ định rõ submissionId hoặc danh sách submissionIds (cấm ghi hàng loạt không giới hạn).",
+          },
+          { status: 400 }
+        );
+      }
+      if (!hasExplicitExpectedTargets) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Chế độ đẩy điểm lên LMS bắt buộc gửi kèm danh sách khóa bản duyệt expectedTargets (expectedContentHash, expectedDraftVersion, expectedSubmissionVersionToken) khớp 1-1 với từng bài nộp.",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     let expectedTargets: ExpectedHomeworkSaveTarget[] | undefined;
     if (hasExplicitExpectedTargets) {
       if (!Array.isArray(body.expectedTargets) || body.expectedTargets.length === 0) {
@@ -139,12 +193,6 @@ export async function POST(req: Request) {
           expectedSubmissionVersionToken,
         });
       }
-      const requestedIdList = Array.from(
-        new Set([
-          ...(submissionId ? [submissionId] : []),
-          ...(submissionIds || []),
-        ])
-      );
       if (requestedIdList.length > 0) {
         const missingFromTargets = requestedIdList.filter((id) => !seenTargetIds.has(id));
         const extraInTargets = normalizedTargets
@@ -162,27 +210,6 @@ export async function POST(req: Request) {
         }
       }
       expectedTargets = normalizedTargets;
-    }
-
-    if (!classId || !classCode || classId !== classCode || !sessionId) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: "Thiếu hoặc xung đột mã định danh lớp (classId/classCode) và buổi học (sessionId).",
-        },
-        { status: 400 }
-      );
-    }
-
-    if (isRoboticsClassCode(classCode)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            "Lớp Robotics kiểm tra trên giấy (không đẩy điểm qua Tab Chấm bài LMS). Giáo viên tự nhập điểm trực tiếp.",
-        },
-        { status: 400 }
-      );
     }
 
     const result = await taskQueue.enqueue({
@@ -219,30 +246,74 @@ export async function POST(req: Request) {
       },
     });
 
-    const explicitRequestedCount = submissionIds
-      ? submissionIds.length
-      : submissionId
-      ? 1
-      : 0;
-    const accountedOkCount =
-      result.verifiedCount +
-      Number(result.pendingVerificationCount || 0) +
-      Number(result.skippedRedoLockedCount || 0);
+    // Finding G (v3.9.62): Exact per-ID Set coverage — reject duplicate, unexpected, or missing requested IDs!
+    const explicitRequestedCount = requestedIdList.length;
+    const explicitRequestedSet = new Set(requestedIdList);
+    const rawResults = Array.isArray(result.results) ? result.results : [];
+    const seenResultIds = new Set<string>();
+    const duplicateResultIds: string[] = [];
+    const unexpectedResultIds: string[] = [];
+    const accountedOkIdSet = new Set<string>();
+    let hasMalformedResultEntry = false;
+
+    for (const item of rawResults) {
+      const rid = typeof item?.submissionId === "string" ? item.submissionId.trim() : "";
+      if (!rid) {
+        hasMalformedResultEntry = true;
+        continue;
+      }
+      if (seenResultIds.has(rid)) {
+        duplicateResultIds.push(rid);
+      } else {
+        seenResultIds.add(rid);
+      }
+      if (explicitRequestedCount > 0 && !explicitRequestedSet.has(rid)) {
+        unexpectedResultIds.push(rid);
+      }
+      if ((item.verified === true && item.success === true) || item.pendingVerification === true) {
+        accountedOkIdSet.add(rid);
+      }
+    }
+
+    const missingRequestedIds =
+      explicitRequestedCount > 0
+        ? requestedIdList.filter((id) => !accountedOkIdSet.has(id))
+        : [];
+    const hasContradictoryResults =
+      duplicateResultIds.length > 0 ||
+      unexpectedResultIds.length > 0 ||
+      (explicitRequestedCount > 0 && hasMalformedResultEntry);
     const allExplicitAccounted =
-      explicitRequestedCount === 0 || accountedOkCount >= explicitRequestedCount;
+      explicitRequestedCount === 0
+        ? true
+        : !hasContradictoryResults && missingRequestedIds.length === 0;
     const isAborted = Boolean(result.aborted) || Number(result.abortedCount || 0) > 0;
     const isConflict = Boolean(result.conflict);
     const overallSuccess =
-      result.failedCount === 0 && !isAborted && !isConflict && allExplicitAccounted;
+      result.failedCount === 0 &&
+      !isAborted &&
+      !isConflict &&
+      !hasContradictoryResults &&
+      allExplicitAccounted;
 
     const firstError = !overallSuccess
       ? result.results.find((r) => !r.success && r.conflict && r.error)?.error ||
         result.results.find((r) => !r.success && !r.aborted && r.error)?.error ||
         result.results.find((r) => !r.success && r.error)?.error ||
-        (isAborted
+        (hasContradictoryResults
+          ? `Phản hồi kết quả lưu LMS mâu thuẫn (${[
+              duplicateResultIds.length > 0 ? `trùng mã: ${duplicateResultIds.join(", ")}` : "",
+              unexpectedResultIds.length > 0 ? `mã ngoài yêu cầu: ${unexpectedResultIds.join(", ")}` : "",
+              hasMalformedResultEntry ? "thiếu mã submissionId" : "",
+            ]
+              .filter(Boolean)
+              .join("; ")}).`
+          : isAborted
           ? `Đã dừng giữa chừng (${result.verifiedCount}/${
               explicitRequestedCount || result.totalCandidates
             } bài đã xác minh, ${result.abortedCount || 0} bài chưa đẩy).`
+          : missingRequestedIds.length > 0
+          ? `Thiếu xác nhận kết quả cho ${missingRequestedIds.length}/${explicitRequestedCount} bài yêu cầu (${missingRequestedIds.slice(0, 3).join(", ")}).`
           : `Chỉ xác minh được ${result.verifiedCount}/${
               explicitRequestedCount || result.totalCandidates
             } bài nộp yêu cầu.`)

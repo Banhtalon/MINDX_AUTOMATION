@@ -3693,10 +3693,19 @@ async function main() {
           const body = JSON.parse(init?.body || "{}");
           saveLmsCalls.push(body);
           if (mockSaveLmsHandler) return await mockSaveLmsHandler(body);
-          const count = Array.isArray(body.submissionIds) ? body.submissionIds.length : 1;
+          const ids: string[] = Array.isArray(body.submissionIds)
+            ? body.submissionIds
+            : body.submissionId
+            ? [body.submissionId]
+            : [];
           return Response.json({
             success: true,
-            data: { verifiedCount: count, totalCandidates: count, results: [{ success: true }] },
+            data: {
+              verifiedCount: ids.length,
+              totalCandidates: ids.length,
+              failedCount: 0,
+              results: ids.map((id) => ({ submissionId: id, success: true, verified: true })),
+            },
           });
         }
         return Response.json({ success: true, data: {} });
@@ -3968,7 +3977,14 @@ async function main() {
       releaseApprove(
         Response.json({
           success: true,
-          data: { approvedCount: 2, approvedIds: ["SUB_E1", "SUB_E2"], skippedIds: [] },
+          data: {
+            approvedCount: 2,
+            approvedIds: ["SUB_E1", "SUB_E2"],
+            skippedIds: [],
+            contentHashes: { SUB_E1: "hash_e1", SUB_E2: "hash_e2" },
+            draftVersions: { SUB_E1: 3, SUB_E2: 3 },
+            submissionVersionTokens: { SUB_E1: "tok_SUB_E1", SUB_E2: "tok_SUB_E2" },
+          },
         })
       );
       await Promise.all([firstBatchP, secondBatchP]);
@@ -4031,7 +4047,14 @@ async function main() {
       releaseScopeApprove(
         Response.json({
           success: true,
-          data: { approvedCount: 2, approvedIds: ["SUB_E1", "SUB_E2"], skippedIds: [] },
+          data: {
+            approvedCount: 2,
+            approvedIds: ["SUB_E1", "SUB_E2"],
+            skippedIds: [],
+            contentHashes: { SUB_E1: "hash_e1", SUB_E2: "hash_e2" },
+            draftVersions: { SUB_E1: 3, SUB_E2: 3 },
+            submissionVersionTokens: { SUB_E1: "tok_SUB_E1", SUB_E2: "tok_SUB_E2" },
+          },
         })
       );
       await scopeBatchP;
@@ -4043,6 +4066,11 @@ async function main() {
         "[10E-3] Đổi buổi/bài giữa chừng khi /approve chưa xong -> TUYỆT ĐỐI 0 /save-lms!"
       );
       console.log("  -> [HW394-10E] PASS (Double-click lock & scope-switch abort = 0 duplicate writes)");
+
+      // Reset VM hook slots after 10E-3 scope-switch test (VM harness stubs useEffect as no-op,
+      // whereas real React Effect 1 resets isApprovingAndSavingLms on scope change).
+      hookSlots.length = 0;
+      p = renderVm();
 
       // --- 11C (VM Harness): #03 Non-target VERIFIED Bài 11 unsaved edit preserved on batch /approve conflict + mid-flight keystroke ---
       vmRows = [
@@ -4089,6 +4117,7 @@ async function main() {
         });
       await p.handleApproveAndSaveAllLms();
       p = renderVm();
+      assert.equal(approveCalls.length, 1, "[11C-1] /approve phải được gọi đúng 1 lần");
       assert.equal(saveLmsCalls.length, 0, "[11C-1] Conflict -> 0 /save-lms");
       assert.equal(
         p.noteEdits.SUB_W2B_VERF11,
@@ -4223,6 +4252,90 @@ async function main() {
       assert.equal(decHwGuard.ok, false, "[11E-1] validateBeforeSaveToLms phải chặn 80.5 ở BTVN GRADE!");
       assert.equal(decHwGuard.reason, "INVALID_SCORE");
       console.log("  -> [HW394-11C / 11D-3 / 11E-1] PASS (VM Harness: #03, #05, #06 UI invariants)");
+
+      // --- Wave 2c Finding B1 (VM Harness): /approve response missing 1 hash out of 8 -> 0 /save-lms fetches & error banner ---
+      vmRows = Array.from({ length: 8 }, (_, idx) => makeVmRow(`SUB_W2C_B1_${idx + 1}`));
+      await p.loadPanelData("VT-C4K-W2VM", "HOMEWORK", 1, 1, "L_VM", { preserveUnsavedEdits: false });
+      p = renderVm();
+      assert.equal(p.actionableApproveAndSaveCount, 8);
+      resetCallCounters();
+      mockApproveHandler = async () => {
+        const ids = vmRows.map((r) => r.submissionId);
+        const contentHashes: Record<string, string> = {};
+        const draftVersions: Record<string, number> = {};
+        const submissionVersionTokens: Record<string, string> = {};
+        for (let i = 0; i < ids.length; i++) {
+          if (i < 7) contentHashes[ids[i]] = `hash_${ids[i]}`; // Omit #8!
+          draftVersions[ids[i]] = 3;
+          submissionVersionTokens[ids[i]] = `tok_${ids[i]}`;
+        }
+        return Response.json({
+          success: true,
+          data: {
+            approvedCount: 8,
+            approvedIds: ids,
+            skippedIds: [],
+            contentHashes,
+            draftVersions,
+            submissionVersionTokens,
+          },
+        });
+      };
+      await p.handleApproveAndSaveAllLms();
+      p = renderVm();
+      mockApproveHandler = null;
+      assert.equal(approveCalls.length, 1, "[W2c-B1] /approve chạy 1 lần");
+      assert.equal(
+        saveLmsCalls.length,
+        0,
+        "[W2c-B1] Thiếu 1 contentHash trong 8 bài -> TUYỆT ĐỐI 0 lệnh POST /save-lms!"
+      );
+      assert.equal(p.banner?.type, "error", "[W2c-B1] Phải hiện banner đỏ báo thiếu khóa bản duyệt!");
+      assert.match(String(p.banner?.text || ""), /SUB_W2C_B1_8/, "[W2c-B1] Banner phải chỉ rõ bài thiếu khóa SUB_W2C_B1_8!");
+
+      // --- Wave 2c Finding G (VM Harness): Mocked /save-lms claiming verifiedCount:8 with 1 dup + 1 missing -> red error, NEVER green! ---
+      vmRows = Array.from({ length: 8 }, (_, idx) =>
+        makeVmRow(`SUB_W2C_G_${idx + 1}`, {
+          status: "APPROVED",
+          contentHash: `hash_g_${idx + 1}`,
+        })
+      );
+      await p.loadPanelData("VT-C4K-W2VM", "HOMEWORK", 1, 1, "L_VM", { preserveUnsavedEdits: false });
+      p = renderVm();
+      const gIds = vmRows.map((r) => r.submissionId);
+      resetCallCounters();
+      mockSaveLmsHandler = async () =>
+        Response.json({
+          success: true,
+          data: {
+            verifiedCount: 8,
+            totalCandidates: 8,
+            failedCount: 0,
+            results: [
+              // 8 entries total, but SUB_W2C_G_1 duplicated and SUB_W2C_G_8 missing!
+              { submissionId: "SUB_W2C_G_1", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_1", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_2", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_3", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_4", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_5", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_6", success: true, verified: true },
+              { submissionId: "SUB_W2C_G_7", success: true, verified: true },
+            ],
+          },
+        });
+      const okContradictoryG = await p.handleSaveToLms(gIds);
+      p = renderVm();
+      mockSaveLmsHandler = null;
+      assert.equal(okContradictoryG, false, "[W2c-G] Kết quả trùng/thiếu ID PHẢI trả false!");
+      assert.equal(
+        p.banner?.type,
+        "error",
+        "[W2c-G] Phản hồi trùng SUB_W2C_G_1 và thiếu SUB_W2C_G_8 TUYỆT ĐỐI không được hiện banner xanh!"
+      );
+      assert.match(String(p.banner?.text || ""), /SUB_W2C_G_1/, "[W2c-G] Banner phải nêu mã bị trùng!");
+      assert.match(String(p.banner?.text || ""), /SUB_W2C_G_8/, "[W2c-G] Banner phải nêu mã bị thiếu!");
+      console.log("  -> [HW394-W2c-B1 / G] PASS (VM Harness: missing hash abort + exact per-ID Set coverage)");
     }
 
     console.log("  -> [HW394-10] PASS");
@@ -4545,6 +4658,17 @@ async function main() {
         });
       };
 
+      const buildExpectedTargetsForIds = (ids: string[]) =>
+        ids.map((id) => {
+          const rec = homeworkSubmissionRepo.findBySubmissionId(id)!;
+          return {
+            submissionId: id,
+            expectedContentHash: String(rec.contentHash || "").trim() || `expected_hash_${id}`,
+            expectedDraftVersion: Number((rec as any)._draftVersion ?? rec.draftVersion ?? 1),
+            expectedSubmissionVersionToken: computeSubmissionVersionToken(rec),
+          };
+        });
+
       try {
         // --- 11A: #01 Approved 80 must NEVER write 35 (Pre-batch & Mid-batch, BTVN & Checkpoint) ---
         const s1Hw = makeW2bSub({ subId: "SUB_W2B_A1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80 });
@@ -4822,6 +4946,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_W2B_REDO1",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_REDO1"]),
             refreshScores: false,
           })
         );
@@ -4872,6 +4997,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_W2B_REDO1",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_REDO1"]),
             refreshScores: false,
           })
         );
@@ -4926,6 +5052,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_W2B_REDO2",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_REDO2"]),
             refreshScores: false,
           })
         );
@@ -4963,6 +5090,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_W2B_REDO3",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_REDO3"]),
             refreshScores: false,
           })
         );
@@ -4982,6 +5110,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionId: "SUB_W2B_WAIT1",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_WAIT1"]),
             refreshScores: false,
           })
         );
@@ -4990,6 +5119,19 @@ async function main() {
         assert.equal(nonActionableJson.data.failedCount, 1, "[11D-1] failedCount phải = 1");
         assert.equal(nonActionableJson.data.results.length, 1, "[11D-1] results phải chứa 1 bản ghi lỗi rõ ràng");
         assert.equal(nonActionableJson.data.results[0].submissionId, "SUB_W2B_WAIT1");
+        // Direct worker call without expectedTargets also emits structured non-actionable failure (never empty results: [])
+        const directWaitRes = await HomeworkGradeWorker.saveApprovedGrades({
+          classId: w2bClass,
+          classCode: w2bClass,
+          sessionId: w2bSess1,
+          lessonId: w2bLessonHw,
+          lessonKind: "HOMEWORK",
+          submissionId: "SUB_W2B_WAIT1",
+        });
+        assert.equal(directWaitRes.failedCount, 1);
+        assert.equal(directWaitRes.results.length, 1);
+        assert.equal(directWaitRes.results[0].submissionId, "SUB_W2B_WAIT1");
+        assert.equal(directWaitRes.results[0].success, false);
 
         // 11D-2: Stop Bot mid-loop on 2-item batch -> 1/2 aborted: true, abortedCount: 1, success: false
         makeW2bSub({ subId: "SUB_W2B_STOP1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 90, approved: true });
@@ -5019,6 +5161,7 @@ async function main() {
               lessonId: w2bLessonHw,
               lessonKind: "HOMEWORK",
               submissionIds: ["SUB_W2B_STOP1", "SUB_W2B_STOP2"],
+              expectedTargets: buildExpectedTargetsForIds(["SUB_W2B_STOP1", "SUB_W2B_STOP2"]),
               refreshScores: false,
             })
           );
@@ -5132,6 +5275,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionIds: ["SUB_PF_OK", "SUB_PF_DEC"],
+            expectedTargets: buildExpectedTargetsForIds(["SUB_PF_OK", "SUB_PF_DEC"]),
             refreshScores: false,
           })
         );
@@ -5153,6 +5297,7 @@ async function main() {
             lessonId: w2bLessonHw,
             lessonKind: "HOMEWORK",
             submissionIds: ["SUB_PF_OK", "SUB_PF_INACT"],
+            expectedTargets: buildExpectedTargetsForIds(["SUB_PF_OK", "SUB_PF_INACT"]),
             refreshScores: false,
           })
         );
@@ -5164,6 +5309,139 @@ async function main() {
           "[11E-3b] #06 Batch [valid, inactive] PHẢI chặn ở pre-flight với 0 lệnh ghi LMS!"
         );
         console.log("  -> [HW394-11E] PASS (#06 Unified integer 0..100 & isActive across UI, routes & writer pre-flight)");
+
+        // --- 11F (Wave 2c): Finding B2, B3 (strict HTTP 400 write scope & expectedTargets) & Finding C (mid-batch revert to WAITING_APPROVAL) ---
+        const c1Rec = makeW2bSub({ subId: "SUB_W2C_C1", studentId: "STU_W2B_1", sessionId: w2bSess1, score: 80, approved: true });
+        const c2Rec = makeW2bSub({ subId: "SUB_W2C_C2", studentId: "STU_W2B_2", sessionId: w2bSess1, score: 80, approved: true });
+        const c3Rec = makeW2bSub({ subId: "SUB_W2C_C3", studentId: "STU_W2B_3", sessionId: w2bSess1, score: 80, approved: true });
+        registerLiveSub({ subId: "SUB_W2C_C1", lessonId: w2bLessonHw, studentUid: "uid-w2b-1" });
+        registerLiveSub({ subId: "SUB_W2C_C2", lessonId: w2bLessonHw, studentUid: "uid-w2b-2" });
+        registerLiveSub({ subId: "SUB_W2C_C3", lessonId: w2bLessonHw, studentUid: "uid-w2b-3" });
+        saveW2bMatrix({
+          STU_W2B_1: { hwSubId: "SUB_W2C_C1" },
+          STU_W2B_2: { hwSubId: "SUB_W2C_C2" },
+          STU_W2B_3: { hwSubId: "SUB_W2C_C3" },
+        });
+
+        // B2: Write-mode POST /save-lms with submissionId WITHOUT expectedTargets -> HTTP 400, 0 LMS mutations!
+        markMutations = [];
+        const b2Res = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionId: "SUB_W2C_C1",
+            refreshScores: false,
+          })
+        );
+        const b2Json = await b2Res.json();
+        assert.equal(b2Res.status, 400, `[W2c-B2] Write-mode thiếu expectedTargets PHẢI trả 400, thực tế: ${b2Res.status}`);
+        assert.equal(b2Json.success, false);
+        assert.equal(markMutations.length, 0, "[W2c-B2] Thiếu expectedTargets -> TUYỆT ĐỐI 0 lệnh ghi LMS!");
+
+        // B3-a: Write-mode POST /save-lms with expectedTargets:[C1] and NO submissionId/submissionIds -> HTTP 400, 0 mutations!
+        markMutations = [];
+        const b3Res = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            expectedTargets: buildExpectedTargetsForIds(["SUB_W2C_C1"]),
+            refreshScores: false,
+          })
+        );
+        const b3Json = await b3Res.json();
+        assert.equal(b3Res.status, 400, `[W2c-B3a] expectedTargets không kèm submissionId/submissionIds PHẢI trả 400, thực tế: ${b3Res.status}`);
+        assert.equal(b3Json.success, false);
+        assert.equal(markMutations.length, 0, "[W2c-B3a] Không được mở rộng ra C1/C2/C3 (0 lệnh ghi LMS)!");
+
+        // B3-b: Bare write-mode POST /save-lms without IDs or targets -> HTTP 400, 0 mutations!
+        markMutations = [];
+        const b3BareRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            refreshScores: false,
+          })
+        );
+        assert.equal(b3BareRes.status, 400, "[W2c-B3b] Bare write-mode không có IDs PHẢI trả 400!");
+        assert.equal(markMutations.length, 0);
+
+        // B3-c: Direct worker guard: expectedTargets without submissionId/submissionIds rejects fail-closed!
+        await assert.rejects(
+          () =>
+            HomeworkGradeWorker.saveApprovedGrades({
+              classId: w2bClass,
+              classCode: w2bClass,
+              sessionId: w2bSess1,
+              lessonId: w2bLessonHw,
+              lessonKind: "HOMEWORK",
+              expectedTargets: buildExpectedTargetsForIds(["SUB_W2C_C1"]),
+            }),
+          /Scope Violation/i,
+          "[W2c-B3c] Worker trực tiếp phải chặn expectedTargets không kèm submissionId/submissionIds!"
+        );
+        assert.equal(markMutations.length, 0);
+
+        // C: 3-item batch [C1, C2, C3] approved at 80; after C1 writes, C2 is edited back to WAITING_APPROVAL (unapproved draft!)
+        // -> HTTP 409, conflict: true, C1 verified, C2 conflicted, C3 aborted (0 writes to C2 & C3!)
+        const cTargets = buildExpectedTargetsForIds([c1Rec.submissionId, c2Rec.submissionId, c3Rec.submissionId]);
+        markMutations = [];
+        onMarkHook = (payload) => {
+          if (payload.id === "SUB_W2C_C1") {
+            // Simulate Tab B editing C2 back to WAITING_APPROVAL (unapproved draft with cleared contentHash)
+            const curC2 = homeworkSubmissionRepo.findBySubmissionId("SUB_W2C_C2")!;
+            homeworkSubmissionRepo.upsert({
+              ...curC2,
+              teacherOverrideScore: 35,
+              feedbackHtml: "<p>Tab B đang sửa nháp C2 chưa duyệt.</p>",
+              status: "WAITING_APPROVAL",
+              contentHash: "",
+              verifiedAt: null,
+            });
+          }
+        };
+        const cRevertRes = await saveLmsRoute.POST(
+          localJsonPost("http://127.0.0.1:3000/api/homework-grader/save-lms", {
+            classId: w2bClass,
+            classCode: w2bClass,
+            sessionId: w2bSess1,
+            lessonId: w2bLessonHw,
+            lessonKind: "HOMEWORK",
+            submissionIds: ["SUB_W2C_C1", "SUB_W2C_C2", "SUB_W2C_C3"],
+            expectedTargets: cTargets,
+            refreshScores: false,
+          })
+        );
+        onMarkHook = null;
+        const cRevertJson = await cRevertRes.json();
+        assert.equal(cRevertRes.status, 409, `[W2c-C] Mid-batch revert sang WAITING_APPROVAL PHẢI trả 409: ${JSON.stringify(cRevertJson)}`);
+        assert.equal(cRevertJson.success, false);
+        assert.equal(cRevertJson.conflict, true);
+        assert.equal(cRevertJson.data.conflictedSubmissionId, "SUB_W2C_C2");
+        assert.equal(cRevertJson.data.verifiedCount, 1);
+        assert.deepEqual(cRevertJson.data.processedSubmissionIds, ["SUB_W2C_C1"]);
+        assert.deepEqual(cRevertJson.data.remainingSubmissionIds, ["SUB_W2C_C3"]);
+        assert.equal(markMutations.length, 1, "[W2c-C] TUYỆT ĐỐI chỉ ghi C1 — 0 mutation cho C2 và 0 mutation cho C3!");
+        assert.equal(markMutations[0].id, "SUB_W2C_C1");
+        assert.ok(
+          cRevertJson.data.results.some((r: any) => r.submissionId === "SUB_W2C_C2" && r.conflict === true),
+          "[W2c-C] C2 phải ghi nhận conflict: true"
+        );
+        assert.ok(
+          cRevertJson.data.results.some((r: any) => r.submissionId === "SUB_W2C_C3" && r.aborted === true),
+          "[W2c-C] C3 phải ghi nhận aborted: true (không được tiếp tục đẩy!)"
+        );
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_W2C_C1")?.status, "VERIFIED");
+        assert.equal(homeworkSubmissionRepo.findBySubmissionId("SUB_W2C_C3")?.status, "APPROVED", "[W2c-C] C3 phải giữ nguyên APPROVED chưa đẩy!");
+        console.log("  -> [HW394-11F] PASS (Wave 2c: B2/B3 strict HTTP 400 scope/targets + C mid-batch revert WAITING_APPROVAL aborts C3)");
       } finally {
         (process as any).__mindxQueueStopped = false;
         setLmsBootstrapHandlerForTest(null);

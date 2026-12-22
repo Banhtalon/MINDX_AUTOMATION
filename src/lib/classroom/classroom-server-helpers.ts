@@ -549,38 +549,47 @@ export function computeClassroomLogAppliedHash(
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
 
-/**
- * Single shared source of truth for whether a `classroom_session_logs` row has meaningful
- * unapplied changes. Uses `appliedContentHash` when present, with legacy timestamp fallback
- * only for pre-v3.9.61 rows that have not been stamped with `appliedContentHash`.
- */
-export function isClassroomLogPending(log?: ClassroomLogPendingCheckInput | null): boolean {
+function hasClassroomLogMeaningfulData(log?: ClassroomLogPendingCheckInput | null): boolean {
   if (!log) return false;
   const att = String(log.attendanceStatus || "").trim().toUpperCase();
-  const hasMeaningfulData =
+  return (
     Number(log.stars || 0) > 0 ||
     Number(log.medals || 0) > 0 ||
     hasNonZeroCountsJson(log.praiseCountsJson) ||
     hasNonZeroCountsJson(log.issueCountsJson) ||
     String(log.teacherQuickNote || "").trim() !== "" ||
-    (att !== "" && att !== "PRESENT" && att !== "UNKNOWN");
-  if (!hasMeaningfulData) return false;
+    (att !== "" && att !== "PRESENT" && att !== "UNKNOWN")
+  );
+}
 
+/**
+ * Single shared source of truth for whether a `classroom_session_logs` row has unapplied changes.
+ * - Checks `appliedContentHash` FIRST so reverts back to default (e.g., `ABSENT -> PRESENT` or
+ *   deleting the last quick note) are ALWAYS detected on previously-applied rows.
+ * - Legacy pre-v3.9.61 rows with `appliedToCommentAt` set also detect post-apply reverts.
+ * - Only rows that have NEVER been applied require meaningful non-default data so untouched
+ *   default rows never synthesize spurious comments.
+ */
+export function isClassroomLogPending(log?: ClassroomLogPendingCheckInput | null): boolean {
+  if (!log) return false;
   const storedAppliedHash = String(log.appliedContentHash || "").trim();
   if (storedAppliedHash !== "") {
     return computeClassroomLogAppliedHash(log) !== storedAppliedHash;
   }
 
   const appliedRaw = String(log.appliedToCommentAt || "").trim();
-  if (!appliedRaw) return true;
-  const updatedRaw = String(log.updatedAt || "").trim();
-  const appliedMs = parseClassroomTimestampMs(appliedRaw);
-  const updatedMs = parseClassroomTimestampMs(updatedRaw);
-  return appliedMs === null
-    ? true
-    : updatedMs !== null
-    ? updatedMs > appliedMs
-    : updatedRaw > appliedRaw;
+  if (appliedRaw !== "") {
+    const updatedRaw = String(log.updatedAt || "").trim();
+    const appliedMs = parseClassroomTimestampMs(appliedRaw);
+    const updatedMs = parseClassroomTimestampMs(updatedRaw);
+    return appliedMs === null
+      ? true
+      : updatedMs !== null
+      ? updatedMs > appliedMs
+      : updatedRaw > appliedRaw;
+  }
+
+  return hasClassroomLogMeaningfulData(log);
 }
 
 const CLASSROOM_BLOCK_START = "[Giờ học]";
@@ -949,11 +958,22 @@ export function applyClassroomLogsToSessionComments(params: {
           continue;
         }
 
+        const rawLogForStudent = logByStudent.get(rowState.studentId);
+        const wasPreviouslyApplied = Boolean(
+          rawLogForStudent &&
+            (String(rawLogForStudent.appliedContentHash || "").trim() !== "" ||
+              String(rawLogForStudent.appliedToCommentAt || "").trim() !== "")
+        );
+        const isRevertedToEmptyDefault =
+          wasPreviouslyApplied && !hasClassroomLogMeaningfulData(rawLogForStudent);
+
         const mapped = buildClassroomToCommentMapping({
           classCode: classId,
           sessionNumber,
           studentRow: rowState,
         });
+        const effectiveClassroomQuickTags = isRevertedToEmptyDefault ? [] : mapped.quickTags;
+        const effectiveClassroomNote = isRevertedToEmptyDefault ? "" : mapped.teacherNote;
 
         const prevMeta = parseFeedbackVersionMeta(existingFb?.versionMetaJson);
         const prevFields = prevMeta.fields || {};
@@ -986,8 +1006,8 @@ export function applyClassroomLogsToSessionComments(params: {
           existingQuickTags.length > 0 &&
           prevQuickTagsCid !== "classroom-manager";
         const nextQuickTags = preserveManualQuickTags
-          ? Array.from(new Set([...existingQuickTags, ...mapped.quickTags]))
-          : mapped.quickTags;
+          ? Array.from(new Set([...existingQuickTags, ...effectiveClassroomQuickTags]))
+          : effectiveClassroomQuickTags;
 
         const existingTeacherNote = String(existingFb?.teacherNote || "").trim();
         const prevTeacherNoteCid = String(prevFields.teacherNote?.cid || "").trim();
@@ -996,8 +1016,12 @@ export function applyClassroomLogsToSessionComments(params: {
           existingTeacherNote.length > 0 &&
           prevTeacherNoteCid !== "classroom-manager";
         const nextTeacherNote = preserveManualTeacherNote
-          ? mergeManualTeacherNoteWithClassroomBlock(existingTeacherNote, mapped.teacherNote)
-          : mapped.teacherNote;
+          ? mergeManualTeacherNoteWithClassroomBlock(existingTeacherNote, effectiveClassroomNote)
+          : isRevertedToEmptyDefault &&
+              (CLASSROOM_BLOCK_REGEX.test(existingTeacherNote) ||
+                CLASSROOM_SINGLE_LINE_REGEX.test(existingTeacherNote))
+            ? mergeManualTeacherNoteWithClassroomBlock(existingTeacherNote, "")
+            : effectiveClassroomNote;
 
         if (preserveManualAttendance || preserveManualQuickTags || preserveManualTeacherNote) {
           mergedManualCount += 1;
@@ -1103,6 +1127,15 @@ export function applyClassroomLogsToSessionComments(params: {
         continue;
       }
 
+      const rawLog14 = logByStudent.get(rowState.studentId);
+      const wasPreviouslyApplied14 = Boolean(
+        rawLog14 &&
+          (String(rawLog14.appliedContentHash || "").trim() !== "" ||
+            String(rawLog14.appliedToCommentAt || "").trim() !== "")
+      );
+      const isRevertedToEmptyDefault14 =
+        wasPreviouslyApplied14 && !hasClassroomLogMeaningfulData(rawLog14);
+
       const mapped = buildClassroomToCommentMapping({
         classCode: classId,
         sessionNumber: 14,
@@ -1111,11 +1144,13 @@ export function applyClassroomLogsToSessionComments(params: {
 
       const prevNote = String(existing14?.teacherNote || "").trim();
       const classroomTag = "[Giờ học B14]";
-      const s14Summary = mapped.teacherNote
-        .replace(/:\s*\r?\n\+\s+/g, ": ")
-        .replace(/\r?\n\+\s+/g, "; ")
-        .replace(/[\r\n]+/g, " ")
-        .trim();
+      const s14Summary = isRevertedToEmptyDefault14
+        ? ""
+        : mapped.teacherNote
+            .replace(/:\s*\r?\n\+\s+/g, ": ")
+            .replace(/\r?\n\+\s+/g, "; ")
+            .replace(/[\r\n]+/g, " ")
+            .trim();
       const s14LineRegex = /^[ \t]*\[Giờ học B14\][^\r\n]*$/im;
       const replacementLine = `${classroomTag} ${s14Summary}`;
       const mergedNote = s14Summary
@@ -1124,7 +1159,12 @@ export function applyClassroomLogsToSessionComments(params: {
           : prevNote
           ? `${prevNote}\n${replacementLine}`
           : replacementLine
-        : prevNote;
+        : isRevertedToEmptyDefault14 && s14LineRegex.test(prevNote)
+          ? prevNote
+              .replace(s14LineRegex, "")
+              .replace(/\n{3,}/g, "\n\n")
+              .trim()
+          : prevNote;
 
       const save14Res = session14EvalRepo.saveDraft({
         classId,

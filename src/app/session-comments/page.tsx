@@ -5222,13 +5222,35 @@ export default function SessionCommentsPage() {
             return;
           }
 
-          const refreshedEligible = studentsRef.current.filter(
-            (s) =>
-              s.isActive !== false &&
-              (!s.classId || s.classId.trim().toUpperCase() === reqClassId) &&
-              (!s.sessionId || s.sessionId.trim() === reqSessionId) &&
-              (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE")
-          );
+          const readOnlyByStudent: Record<string, CheckpointStudentData> =
+            cpData?.byStudent &&
+            typeof cpData.byStudent === "object" &&
+            !Array.isArray(cpData.byStudent)
+              ? (cpData.byStudent as Record<string, CheckpointStudentData>)
+              : {};
+
+          const refreshedEligible = studentsRef.current
+            .filter(
+              (s) =>
+                s.isActive !== false &&
+                (!s.classId || s.classId.trim().toUpperCase() === reqClassId) &&
+                (!s.sessionId || s.sessionId.trim() === reqSessionId) &&
+                (s.attendanceStatus === "PRESENT" || s.attendanceStatus === "LATE")
+            )
+            .map((s) => {
+              const isLockedRow =
+                s.status === "APPROVED" || s.status === "VERIFIED" || s.status === "SAVING";
+              const freshRoCp = !isLockedRow ? readOnlyByStudent[s.studentId] : undefined;
+              if (!freshRoCp) return s;
+              const mergedRoCp = safeMergeCpDataUi(freshRoCp, s.checkpointData || null) || freshRoCp;
+              return {
+                ...s,
+                checkpointData: {
+                  ...mergedRoCp,
+                  hasUngradedPractice: Boolean(freshRoCp.hasUngradedPractice),
+                },
+              };
+            });
           const refreshedNonLocked = refreshedEligible.filter(
             (s) => s.status !== "APPROVED" && s.status !== "VERIFIED" && s.status !== "SAVING"
           );
@@ -5264,6 +5286,30 @@ export default function SessionCommentsPage() {
               text: `Đã dừng AI Soạn Nhận Xét (Buổi ${reqSessNum}) vì chưa đủ điểm Checkpoint chuẩn: ${warnParts.join(". ")}. Vui lòng chấm/đồng bộ đủ điểm rồi bấm lại.`,
             });
             return;
+          }
+
+          if (Object.keys(readOnlyByStudent).length > 0) {
+            const freshById = new Map(
+              refreshedNonLocked
+                .filter((s) => Boolean(s.checkpointData))
+                .map((s) => [s.studentId, s.checkpointData!])
+            );
+            if (freshById.size > 0) {
+              setStudents((prev) =>
+                prev.map((s) => {
+                  const cp = freshById.get(s.studentId);
+                  if (
+                    !cp ||
+                    s.status === "APPROVED" ||
+                    s.status === "VERIFIED" ||
+                    s.status === "SAVING"
+                  ) {
+                    return s;
+                  }
+                  return { ...s, checkpointData: cp };
+                })
+              );
+            }
           }
 
           eligibleStudents = refreshedEligible;
@@ -6112,6 +6158,17 @@ export default function SessionCommentsPage() {
           `⚠️ Lưu ý: Còn ${ungradedList.length} học viên đã nộp bài Thực hành bên Chấm bài LMS nhưng chưa chấm (${ungradedList.join(", ")}) — Bot để trống TH để tránh nhầm 0 điểm.`
         );
       }
+      const affectedLockedList: Array<{ fullName?: string; studentId?: string }> = Array.isArray(
+        data.affectedLockedStudents
+      )
+        ? data.affectedLockedStudents
+        : [];
+      if (affectedLockedList.length > 0) {
+        const names = affectedLockedList.map((d) => d.fullName || d.studentId || "Học viên").join(", ");
+        extraWarnParts.push(
+          `⚠️ Lưu ý: ${affectedLockedList.length} học viên đã đổi điểm nên được đưa về Bản nháp để thầy duyệt lại (${names}).`
+        );
+      }
       if (data.scoreScrapeWarning) {
         extraWarnParts.push(`⚠️ Lưu ý đọc mục Chấm bài: ${data.scoreScrapeWarning}`);
       }
@@ -6412,6 +6469,7 @@ export default function SessionCommentsPage() {
       const ok = await saveDraftToServer(studentId, nextPatch);
       if (ok && cpScoreSyncSeqRef.current[studentId] === syncSeq) {
         let syncWarning = "";
+        let driftNotice = "";
         try {
           const syncRes = await fetch("/api/session-comments/checkpoint-sync", {
             method: "POST",
@@ -6421,11 +6479,25 @@ export default function SessionCommentsPage() {
               sessionId: reqSessionId,
               syncFromLms: false,
               forceRecalculate: false,
+              targetStudentIds: [studentId],
             }),
           });
           const syncData = await syncRes.json().catch(() => null);
           if (!syncRes.ok || !syncData?.success) {
             syncWarning = syncData?.error || `HTTP ${syncRes.status}`;
+          } else if (
+            Array.isArray(syncData?.lockedScoreDriftStudents) &&
+            syncData.lockedScoreDriftStudents.length > 0
+          ) {
+            const otherDrifts = syncData.lockedScoreDriftStudents.filter(
+              (d: any) => d?.studentId !== studentId
+            );
+            if (otherDrifts.length > 0) {
+              const driftNames = otherDrifts
+                .map((d: any) => d?.fullName || d?.studentId || "Học viên")
+                .join(", ");
+              driftNotice = ` ⚠️ Lưu ý: Điểm LMS đang khác bản Đã duyệt/Đã lưu của ${driftNames} (Bot giữ nguyên các bạn đó, thầy kiểm tra lại nếu cần).`;
+            }
           }
         } catch (syncErr: any) {
           syncWarning = syncErr?.message || String(syncErr);
@@ -6441,7 +6513,7 @@ export default function SessionCommentsPage() {
         } else {
           setStatusMessage({
             type: "success",
-            text: `↺ Đã khôi phục điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} của ${stu.fullName} về dữ liệu LMS.`,
+            text: `↺ Đã khôi phục điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} của ${stu.fullName} về dữ liệu LMS.${driftNotice}`,
           });
         }
       }
@@ -6599,6 +6671,7 @@ export default function SessionCommentsPage() {
       const ok = await saveDraftToServer(studentId, nextPatch);
       if (ok && cpScoreSyncSeqRef.current[studentId] === syncSeq) {
         let syncWarning = "";
+        let driftNotice = "";
         if (!cp.userEditedCompetency) {
           try {
             const syncRes = await fetch("/api/session-comments/checkpoint-sync", {
@@ -6609,11 +6682,25 @@ export default function SessionCommentsPage() {
                 sessionId: reqSessionId,
                 syncFromLms: false,
                 forceRecalculate: false,
+                targetStudentIds: [studentId],
               }),
             });
             const syncData = await syncRes.json().catch(() => null);
             if (!syncRes.ok || !syncData?.success) {
               syncWarning = syncData?.error || `HTTP ${syncRes.status}`;
+            } else if (
+              Array.isArray(syncData?.lockedScoreDriftStudents) &&
+              syncData.lockedScoreDriftStudents.length > 0
+            ) {
+              const otherDrifts = syncData.lockedScoreDriftStudents.filter(
+                (d: any) => d?.studentId !== studentId
+              );
+              if (otherDrifts.length > 0) {
+                const driftNames = otherDrifts
+                  .map((d: any) => d?.fullName || d?.studentId || "Học viên")
+                  .join(", ");
+                driftNotice = ` ⚠️ Lưu ý: Điểm LMS đang khác bản Đã duyệt/Đã lưu của ${driftNames} (Bot giữ nguyên các bạn đó, thầy kiểm tra lại nếu cần).`;
+              }
             }
           } catch (syncErr: any) {
             syncWarning = syncErr?.message || String(syncErr);
@@ -6631,7 +6718,7 @@ export default function SessionCommentsPage() {
         } else {
           setStatusMessage({
             type: "success",
-            text: `✅ Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} (${scoreLabel}/5.0) cho ${stu.fullName}.`,
+            text: `✅ Đã lưu điểm ${field === "theory" ? "Lý thuyết" : "Thực hành"} (${scoreLabel}/5.0) cho ${stu.fullName}.${driftNotice}`,
           });
         }
       }
@@ -6717,8 +6804,10 @@ export default function SessionCommentsPage() {
             sessionId: reqSessionId,
             syncFromLms: false,
             forceRecalculate: false,
+            targetStudentIds: [studentId],
           }),
         });
+        const syncData = await syncRes.json().catch(() => null);
         if (
           syncRes.ok &&
           cpScoreSyncSeqRef.current[studentId] === syncSeq &&
@@ -6726,6 +6815,23 @@ export default function SessionCommentsPage() {
           activeSessionIdRef.current === reqSessionId
         ) {
           await loadClassData(reqClassId, reqSessionId, { preserveLocalUnsavedEdits: true });
+          if (
+            Array.isArray(syncData?.lockedScoreDriftStudents) &&
+            syncData.lockedScoreDriftStudents.length > 0
+          ) {
+            const otherDrifts = syncData.lockedScoreDriftStudents.filter(
+              (d: any) => d?.studentId !== studentId
+            );
+            if (otherDrifts.length > 0) {
+              const driftNames = otherDrifts
+                .map((d: any) => d?.fullName || d?.studentId || "Học viên")
+                .join(", ");
+              setStatusMessage({
+                type: "info",
+                text: `⚠️ Lưu ý: Đã cập nhật câu Lý thuyết cho ${stu.fullName}. Điểm LMS hiện khác bản Đã duyệt/Đã lưu của ${driftNames} (Bot giữ nguyên các bạn đó, thầy kiểm tra lại nếu cần).`,
+              });
+            }
+          }
         }
       } catch {}
     }

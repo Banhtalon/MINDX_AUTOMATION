@@ -55,6 +55,7 @@ async function main() {
     classroomSessionLogRepo,
     closeDb,
     getDb,
+    reportCardRepo,
     scoreMatrixRepo,
     session14EvalRepo,
     sessionFeedbackRepo,
@@ -1052,6 +1053,7 @@ async function main() {
     statusMessage,
     loadClassData, handleGenerateAi, handleApplyClassroomLogsInline,
     handleApproveAndSaveLms, handleApproveAndSaveSingle,
+    handleCommitManualCpScore, handleResetManualCpScore, handleToggleTheoryQuestion,
   };\n${returnMarker}`
     );
     const transpiledPage = esbuild.transformSync(instrumentedPageSource, {
@@ -2000,7 +2002,701 @@ async function main() {
     }
     console.log("  -> PASS [I21-09].");
 
-    console.log("\n✅ TẤT CẢ KIỂM THỬ HỒI QUY I21 [I21-01..I21-09] ĐỀU PASS 100%!");
+    // =========================================================================
+    // [I21-10] Wave 2c (Finding A — P1): Single-student manual Checkpoint
+    //          edit/clear/toggle MUST scope `targetStudentIds: [studentId]` and
+    //          NEVER demote other locked students A & B (still warns drift!)
+    // =========================================================================
+    console.log("\n[I21-10] Kiểm tra Wave 2c Finding A: sửa/xóa/tích điểm 1 HV chỉ tính lại đúng HV đó, giữ nguyên A (APPROVED) & B (VERIFIED)...");
+    {
+      const faClass = "VT-C4K-PTI90";
+      const faSessId = `${faClass}_SESS_05`;
+      classSessionRepo.upsert({
+        classId: faClass,
+        className: faClass,
+        sessionId: faSessId,
+        sessionNumber: 5,
+        topic: "Checkpoint 1 Finding A",
+        date: "2026-12-22",
+      });
+      for (const st of [
+        { id: "FA_A", name: "Nguyễn A Đã Duyệt" },
+        { id: "FA_B", name: "Trần B Đã Lưu LMS" },
+        { id: "FA_C", name: "Lê C Đang Sửa" },
+      ]) {
+        studentRepo.upsert({ classId: faClass, studentId: st.id, fullName: st.name, isActive: 1 });
+      }
+
+      // Invalid targetStudentIds validation -> HTTP 400
+      for (const badTargets of [[], "FA_C", [""], [123]]) {
+        const badTargetRes = await postRoute(cpSyncPOST, "/api/session-comments/checkpoint-sync", {
+          classCode: faClass,
+          sessionId: faSessId,
+          syncFromLms: false,
+          forceRecalculate: false,
+          targetStudentIds: badTargets,
+        });
+        assert.equal(badTargetRes.status, 400, `[I21-10] targetStudentIds=${JSON.stringify(badTargets)} phải trả 400`);
+      }
+
+      // Seed A (APPROVED 4/5 with slotTheoryScore=null so score came from #tab-3 matrix!), B (VERIFIED 4/5), C (DRAFT 3.5/3.0)
+      const faTextA =
+        "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.0/5.0** | Thực hành **5.0/5.0** | Điểm năng lực **4.50/5.0**\n- **Điểm mạnh của học viên:** Xuất sắc.";
+      const faHashA = sha256(faTextA);
+      const faTextB =
+        "📊 **Kết quả Checkpoint 1:** Lý thuyết **4.0/5.0** | Thực hành **5.0/5.0** | Điểm năng lực **4.50/5.0**\n- **Điểm mạnh của học viên:** Rất tốt.";
+      const faHashB = sha256(faTextB);
+      const faCpLockedJson = JSON.stringify({
+        cpStage: 1,
+        theoryScore: 4,
+        practiceScore: 5,
+        slotTheoryScore: null,
+        slotPracticeScore: null,
+        competencyAverage: 4.5,
+        approvedSnapshotHash: "snap_locked_4_5",
+      });
+
+      sessionFeedbackRepo.upsert({
+        classId: faClass,
+        sessionId: faSessId,
+        studentId: "FA_A",
+        attendanceStatus: "PRESENT",
+        status: "APPROVED",
+        finalText: faTextA,
+        contentHash: faHashA,
+        checkpointDataJson: faCpLockedJson,
+        versionMetaJson: JSON.stringify({ rowVer: 5, fields: {} }),
+      });
+      sessionFeedbackRepo.upsert({
+        classId: faClass,
+        sessionId: faSessId,
+        studentId: "FA_B",
+        attendanceStatus: "PRESENT",
+        status: "VERIFIED",
+        finalText: faTextB,
+        contentHash: faHashB,
+        verifiedAt: "2026-12-21T09:00:00.000Z",
+        checkpointDataJson: faCpLockedJson,
+        versionMetaJson: JSON.stringify({ rowVer: 6, fields: {} }),
+      });
+      sessionFeedbackRepo.upsert({
+        classId: faClass,
+        sessionId: faSessId,
+        studentId: "FA_C",
+        attendanceStatus: "PRESENT",
+        status: "DRAFT",
+        finalText: "",
+        contentHash: "",
+        checkpointDataJson: JSON.stringify({
+          cpStage: 1,
+          theoryScore: 3.5,
+          practiceScore: 3.0,
+          userEditedTheory: true,
+          userEditedPractice: true,
+        }),
+        versionMetaJson: JSON.stringify({ rowVer: 1, fields: {} }),
+      });
+
+      // Cached LMS matrix now has 40/100 (2.0/5) for A & B (drifted from 80/100!)
+      scoreMatrixRepo.save(faClass, {
+        success: true,
+        classId: faClass,
+        classCode: faClass,
+        scrapedAt: new Date().toISOString(),
+        columns: [
+          {
+            columnId: "col_cp1",
+            lessonId: "col_cp1",
+            title: "Checkpoint 1",
+            lessonType: "CHECKPOINT",
+            sessionNumber: 5,
+            maxScore: 100,
+          },
+        ],
+        rows: [
+          {
+            studentId: "FA_A",
+            fullName: "Nguyễn A Đã Duyệt",
+            cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 40, score: 100, maxScore: 100 } },
+          },
+          {
+            studentId: "FA_B",
+            fullName: "Trần B Đã Lưu LMS",
+            cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 40, score: 100, maxScore: 100 } },
+          },
+          {
+            studentId: "FA_C",
+            fullName: "Lê C Đang Sửa",
+            cells: { col_cp1: { columnId: "col_cp1", status: "GRADED", quizScore: 70, score: 60, maxScore: 100 } },
+          },
+        ],
+      });
+
+      const snapFa = (sid: string) => {
+        const fb = sessionFeedbackRepo.findOne(faClass, faSessId, sid);
+        return {
+          status: fb?.status,
+          contentHash: fb?.contentHash,
+          verifiedAt: fb?.verifiedAt,
+          finalText: fb?.finalText,
+          checkpointDataJson: fb?.checkpointDataJson,
+          versionMetaJson: fb?.versionMetaJson,
+        };
+      };
+      const beforeFaA = snapFa("FA_A");
+      const beforeFaB = snapFa("FA_B");
+
+      // Scoped single-student checkpoint-sync for FA_C ONLY!
+      const scopedSyncRes = await postRoute(cpSyncPOST, "/api/session-comments/checkpoint-sync", {
+        classCode: faClass,
+        sessionId: faSessId,
+        syncFromLms: false,
+        forceRecalculate: false,
+        targetStudentIds: ["FA_C"],
+      });
+      assert.equal(scopedSyncRes.status, 200);
+      assert.equal(scopedSyncRes.json.success, true);
+      assert.ok(scopedSyncRes.json.updatedCount <= 1, "[I21-10] Chỉ được cập nhật tối đa 1 học viên (FA_C)");
+      assert.deepEqual(
+        snapFa("FA_A"),
+        beforeFaA,
+        "[I21-10] A (APPROVED 4/5) TUYỆT ĐỐI không được bị hạ trạng thái hay đổi điểm khi sửa C"
+      );
+      assert.deepEqual(
+        snapFa("FA_B"),
+        beforeFaB,
+        "[I21-10] B (VERIFIED 4/5) TUYỆT ĐỐI không được bị hạ trạng thái hay xóa verifiedAt khi sửa C"
+      );
+      assert.deepEqual(
+        (scopedSyncRes.json.affectedLockedStudents || []).map((d: any) => d.studentId),
+        [],
+        "[I21-10] Scoped sync không được hạ bất kỳ HV khóa nào"
+      );
+      assert.deepEqual(
+        (scopedSyncRes.json.lockedScoreDriftStudents || []).map((d: any) => d.studentId).sort(),
+        ["FA_A", "FA_B"],
+        "[I21-10] Vẫn phải cảnh báo drift read-only cho A và B"
+      );
+      const cAfterScoped = JSON.parse(sessionFeedbackRepo.findOne(faClass, faSessId, "FA_C")?.checkpointDataJson || "{}");
+      assert.ok(cAfterScoped?.competencyScores, "[I21-10] FA_C vẫn được tính [ĐNL] bình thường");
+
+      // Verify UI single-student handlers (commit / reset / toggle) ALL pass targetStudentIds: ["FA_C"] & surface drift notice
+      const uiSyncBodies: any[] = [];
+      const hFa = createScHarness({
+        fetchImpl: async (url: string, init?: any) => {
+          const parsedBody = init?.body ? JSON.parse(init.body) : undefined;
+          if (url.includes("/api/session-comments/save-draft")) {
+            return { ok: true, status: 200, json: async () => ({ success: true, versionMeta: { rowVer: 2, fields: {} } }) };
+          }
+          if (url.includes("/api/session-comments/checkpoint-sync")) {
+            uiSyncBodies.push(parsedBody);
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                success: true,
+                updatedCount: 1,
+                lockedScoreDriftStudents: [
+                  { studentId: "FA_A", fullName: "Nguyễn A Đã Duyệt", status: "APPROVED", storedTheoryScore: 4, storedPracticeScore: 5, freshTheoryScore: 2, freshPracticeScore: 5 },
+                ],
+              }),
+            };
+          }
+          if (url.includes("/api/session-comments/list")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                success: true,
+                data: {
+                  sessions: [{ sessionId: faSessId, sessionNumber: 5, topic: "CP1" }],
+                  students: [{ studentId: "FA_C", classId: faClass, fullName: "Lê C Đang Sửa", isActive: 1 }],
+                  feedbacks: [
+                    {
+                      studentId: "FA_C",
+                      attendanceStatus: "PRESENT",
+                      quickTagsJson: "[]",
+                      teacherNote: "",
+                      status: "DRAFT",
+                      checkpointDataJson: JSON.stringify({
+                        cpStage: 1,
+                        theoryScore: 3.5,
+                        practiceScore: 3.0,
+                        slotTheoryScore: null,
+                        slotPracticeScore: null,
+                        userEditedTheory: true,
+                        userEditedPractice: true,
+                        userEditedCompetency: false,
+                      }),
+                    },
+                  ],
+                  pendingClassroomLogsCount: 0,
+                  checkpointStageInfo: { isCheckpoint: true, isLego: false, cpStage: 1 },
+                },
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) };
+        },
+      });
+      await hFa.flush();
+      hFa.getApi().setClassCode(faClass);
+      hFa.getApi().setClassId(faClass);
+      hFa.getApi().setSelectedSessionId(faSessId);
+      await hFa.flush();
+
+      // 1) handleCommitManualCpScore
+      await hFa.getApi().handleCommitManualCpScore("FA_C", "theory", "4.0");
+      await hFa.flush();
+      assert.deepEqual(uiSyncBodies.at(-1)?.targetStudentIds, ["FA_C"], "[I21-10] handleCommitManualCpScore phải gửi targetStudentIds=['FA_C']");
+      assert.ok(hFa.getApi().statusMessage?.text?.includes("Nguyễn A Đã Duyệt"), "[I21-10] Phải hiển thị cảnh báo drift không phá hủy cho A");
+
+      // 2) handleResetManualCpScore
+      await hFa.getApi().handleResetManualCpScore("FA_C", "theory");
+      await hFa.flush();
+      assert.deepEqual(uiSyncBodies.at(-1)?.targetStudentIds, ["FA_C"], "[I21-10] handleResetManualCpScore phải gửi targetStudentIds=['FA_C']");
+      assert.ok(hFa.getApi().statusMessage?.text?.includes("Nguyễn A Đã Duyệt"));
+
+      // 3) handleToggleTheoryQuestion
+      await hFa.getApi().handleToggleTheoryQuestion("FA_C", 0);
+      await hFa.flush();
+      assert.deepEqual(uiSyncBodies.at(-1)?.targetStudentIds, ["FA_C"], "[I21-10] handleToggleTheoryQuestion phải gửi targetStudentIds=['FA_C']");
+      assert.ok(hFa.getApi().statusMessage?.text?.includes("Nguyễn A Đã Duyệt"));
+    }
+    console.log("  -> PASS [I21-10].");
+
+    // =========================================================================
+    // [I21-11] Wave 2c (Finding D — P2): Reverting ABSENT -> PRESENT or clearing
+    //          last quick note ("B" -> "") MUST be detected & applied cleanly
+    // =========================================================================
+    console.log("\n[I21-11] Kiểm tra Wave 2c Finding D: hoàn tác ABSENT->PRESENT & xóa ghi chú 'B'->'' (giữ ghi chú tay & HV khóa, không tạo nháp cho HV mặc định chưa nạp)...");
+    {
+      const fdClass = "VT-C4K-REV962";
+      const fdSessId = `${fdClass}_SESS_10`;
+      classSessionRepo.upsert({
+        classId: fdClass,
+        className: fdClass,
+        sessionId: fdSessId,
+        sessionNumber: 10,
+        topic: "Buổi 10 kiểm thử Finding D",
+        date: "2026-12-22",
+      });
+      for (const sid of ["D_ABS", "D_NOTE", "D_LOCKED", "D_UNTOUCHED"]) {
+        studentRepo.upsert({ classId: fdClass, studentId: sid, fullName: `HV ${sid}`, isActive: 1 });
+      }
+      // D_NOTE has an independent manual teacher note before classroom apply
+      sessionFeedbackRepo.upsert({
+        classId: fdClass,
+        sessionId: fdSessId,
+        studentId: "D_NOTE",
+        attendanceStatus: "PRESENT",
+        quickTagsJson: JSON.stringify(["💪 Nỗ lực cao"]),
+        teacherNote: "Ghi chú tay độc lập của thầy.",
+        finalText: "",
+        status: "DRAFT",
+        versionMetaJson: JSON.stringify({
+          rowVer: 1,
+          fields: {
+            attendanceStatus: { ver: 1, cid: "teacher-ui", rev: 1 },
+            quickTags: { ver: 1, cid: "teacher-ui", rev: 1 },
+            teacherNote: { ver: 1, cid: "teacher-ui", rev: 1 },
+          },
+        }),
+      });
+      const lockedTextD = "Nhận xét đã duyệt của D_LOCKED";
+      const lockedHashD = sha256(lockedTextD);
+      sessionFeedbackRepo.upsert({
+        classId: fdClass,
+        sessionId: fdSessId,
+        studentId: "D_LOCKED",
+        attendanceStatus: "ABSENT",
+        quickTagsJson: "[]",
+        teacherNote: "Đã duyệt vắng",
+        finalText: lockedTextD,
+        contentHash: lockedHashD,
+        status: "APPROVED",
+      });
+
+      // Step 1: Save initial logs (D_ABS=ABSENT, D_NOTE=note "B", D_LOCKED=ABSENT, D_UNTOUCHED=default PRESENT empty)
+      const saveInitD = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId: fdClass,
+        sessionNumber: 10,
+        items: [
+          { studentId: "D_ABS", attendanceStatus: "ABSENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+          { studentId: "D_NOTE", attendanceStatus: "PRESENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "B", expectedRowVer: 0 },
+          { studentId: "D_LOCKED", attendanceStatus: "ABSENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+          { studentId: "D_UNTOUCHED", attendanceStatus: "PRESENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 0 },
+        ],
+      });
+      assert.equal(saveInitD.status, 200);
+      // Pending before apply: ONLY D_ABS & D_NOTE (=2). D_LOCKED is APPROVED, D_UNTOUCHED is default never-applied!
+      assert.equal((await getList(fdClass, fdSessId)).json.data.pendingClassroomLogsCount, 2);
+
+      // Apply initial pending logs
+      const applyInitD = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: fdClass,
+        sessionNumber: 10,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyInitD.status, 200);
+      assert.equal(applyInitD.json.appliedCount, 2);
+      assert.equal(sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_ABS")?.attendanceStatus, "ABSENT");
+      assert.ok(sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_NOTE")?.teacherNote?.includes("[Giờ học]"));
+      assert.ok(sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_NOTE")?.teacherNote?.includes("B"));
+      assert.equal(sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_UNTOUCHED"), undefined, "[I21-11] HV mặc định chưa nạp không được tạo nháp giả");
+      assert.equal((await getList(fdClass, fdSessId)).json.data.pendingClassroomLogsCount, 0);
+
+      // Step 2: Revert D_ABS (ABSENT -> PRESENT), delete D_NOTE quick note ("B" -> ""), and update D_LOCKED (still APPROVED -> must remain untouched!)
+      const saveRevertD = await postRoute(savePOST, "/api/classroom-manager/save", {
+        classId: fdClass,
+        sessionNumber: 10,
+        items: [
+          { studentId: "D_ABS", attendanceStatus: "PRESENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 1 },
+          { studentId: "D_NOTE", attendanceStatus: "PRESENT", stars: 0, medals: 0, praiseCounts: {}, issueCounts: {}, teacherQuickNote: "", expectedRowVer: 1 },
+          { studentId: "D_LOCKED", attendanceStatus: "PRESENT", stars: 2, medals: 0, praiseCounts: { phat_bieu: 2 }, issueCounts: {}, teacherQuickNote: "Không được đè APPROVED", expectedRowVer: 1 },
+        ],
+      });
+      assert.equal(saveRevertD.status, 200);
+
+      // Pending MUST detect BOTH D_ABS and D_NOTE immediately (excludes APPROVED D_LOCKED and untouched D_UNTOUCHED)
+      assert.equal(
+        (await getList(fdClass, fdSessId)).json.data.pendingClassroomLogsCount,
+        2,
+        "[I21-11] Hoàn tác ABSENT->PRESENT và xóa 'B'->'' PHẢI báo pendingClassroomLogsCount === 2"
+      );
+
+      // Apply reverts with onlyPending: true, preserveManualEdits: true
+      const applyRevertD = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: fdClass,
+        sessionNumber: 10,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyRevertD.status, 200);
+      assert.equal(applyRevertD.json.appliedCount, 2, "[I21-11] Phải áp dụng đúng 2 bản hoàn tác (D_ABS & D_NOTE)");
+      assert.equal(applyRevertD.json.skippedLockedCount, 1, "[I21-11] D_LOCKED (APPROVED) phải bị giữ nguyên bởi khóa APPROVED");
+      assert.equal(applyRevertD.json.skippedUnchangedCount, 1, "[I21-11] D_UNTOUCHED vẫn bị bỏ qua");
+
+      const fbAbsAfter = sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_ABS");
+      assert.equal(fbAbsAfter?.attendanceStatus, "PRESENT", "[I21-11] D_ABS phải quay về PRESENT");
+      assert.equal(fbAbsAfter?.teacherNote, "", "[I21-11] D_ABS hoàn tác rỗng không được bơm ghi chú giả");
+
+      const fbNoteAfter = sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_NOTE");
+      assert.equal(
+        fbNoteAfter?.teacherNote,
+        "Ghi chú tay độc lập của thầy.",
+        `[I21-11] D_NOTE phải gỡ sạch khối [Giờ học] và giữ nguyên ghi chú tay độc lập (actual=${JSON.stringify(fbNoteAfter?.teacherNote)})`
+      );
+      assert.ok(
+        (JSON.parse(fbNoteAfter?.quickTagsJson || "[]") as string[]).includes("💪 Nỗ lực cao"),
+        "[I21-11] D_NOTE vẫn phải giữ Quick Tag thủ công của thầy"
+      );
+      assert.deepEqual(
+        JSON.parse(fbAbsAfter?.quickTagsJson || "[]"),
+        [],
+        "[I21-11] D_ABS hoàn tác rỗng không bị chèn Quick Tag giả"
+      );
+
+      const fbLockedAfter = sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_LOCKED");
+      assert.equal(fbLockedAfter?.status, "APPROVED", "[I21-11] D_LOCKED (APPROVED) giữ nguyên trạng thái");
+      assert.equal(fbLockedAfter?.contentHash, lockedHashD, "[I21-11] D_LOCKED giữ nguyên contentHash");
+      assert.equal(fbLockedAfter?.attendanceStatus, "ABSENT", "[I21-11] D_LOCKED không bị đổi điểm danh");
+
+      assert.equal(
+        sessionFeedbackRepo.findOne(fdClass, fdSessId, "D_UNTOUCHED"),
+        undefined,
+        "[I21-11] D_UNTOUCHED chưa từng nạp tuyệt đối không được tạo nháp giả"
+      );
+
+      // Pending drops to 0 and second apply does 0 writes
+      assert.equal((await getList(fdClass, fdSessId)).json.data.pendingClassroomLogsCount, 0);
+      const applyRevertNoop = await postRoute(applyPOST, "/api/classroom-manager/apply-to-comments", {
+        classId: fdClass,
+        sessionNumber: 10,
+        onlyPending: true,
+        preserveManualEdits: true,
+      });
+      assert.equal(applyRevertNoop.json.appliedCount, 0, "[I21-11] Nạp lại lần 2 sau hoàn tác phải là 0");
+    }
+    console.log("  -> PASS [I21-11].");
+
+    // =========================================================================
+    // [I21-12] Wave 2c (Finding E — P2): Real ScoreScraper path with
+    //          `readOnly: true` / `skipPersistence: true` -> 0 DB writes to
+    //          class_report_cards, score_matrix_cache, session_feedbacks, job_logs
+    // =========================================================================
+    console.log("\n[I21-12] Kiểm tra Wave 2c Finding E: checkpoint-sync readOnly=true chạy ScoreScraper thật với skipPersistence=true (0 ghi report_cards/score_matrix_cache/job_logs)...");
+    {
+      const feClass = "VT-C4K-PTI92";
+      const feSessId = `${feClass}_SESS_05`;
+      classSessionRepo.upsert({
+        classId: feClass,
+        className: feClass,
+        sessionId: feSessId,
+        sessionNumber: 5,
+        topic: "Checkpoint 1 Finding E",
+        date: "2026-12-22",
+      });
+      studentRepo.upsert({
+        classId: feClass,
+        studentId: "FE_S1",
+        lmsStudentId: "68d8ff9664c084001cf4f799",
+        fullName: "Nguyễn Minh Khoa",
+        isActive: 1,
+      });
+      sessionFeedbackRepo.upsert({
+        classId: feClass,
+        sessionId: feSessId,
+        studentId: "FE_S1",
+        attendanceStatus: "PRESENT",
+        status: "DRAFT",
+        quickTagsJson: JSON.stringify(["✅ Tiếp thu tốt"]),
+        teacherNote: "Làm bài ổn",
+        finalText: "",
+        checkpointDataJson: "{}",
+      });
+
+      // Seed existing APPROVED report card (draftVersion=2) + existing score_matrix_cache (80/100)
+      const rcInitialHash = sha256("approved_rc_snapshot_v2");
+      const rcInitialSnapJson = JSON.stringify({
+        classCode: feClass,
+        students: [
+          {
+            studentId: "FE_S1",
+            fullName: "Nguyễn Minh Khoa",
+            stageScores: { cp1Theory: 4.0, cp1Practice: 5.0, cp1Competency: 4.5 },
+          },
+        ],
+      });
+      db.prepare(
+        `INSERT INTO class_report_cards (
+          classId, classCode, lmsSnapshotJson, manualOverridesJson, selectedBtvnSessionsJson,
+          draftVersion, status, contentHash, teachingSyncStatus
+        ) VALUES (?, ?, ?, '{}', '[]', 2, 'APPROVED', ?, 'NOT_SYNCED')`
+      ).run(feClass, feClass, rcInitialSnapJson, rcInitialHash);
+
+      scoreMatrixRepo.save(feClass, {
+        success: true,
+        classId: feClass,
+        classCode: feClass,
+        scrapedAt: "2026-12-20T08:00:00.000Z",
+        columns: [
+          {
+            columnId: "col_cp1_old",
+            lessonId: "col_cp1_old",
+            title: "Checkpoint 1",
+            lessonType: "CHECKPOINT",
+            sessionNumber: 5,
+            maxScore: 100,
+          },
+        ],
+        rows: [
+          {
+            studentId: "FE_S1",
+            fullName: "Nguyễn Minh Khoa",
+            cells: {
+              col_cp1_old: { columnId: "col_cp1_old", status: "GRADED", quizScore: 80, score: 100, maxScore: 100 },
+            },
+          },
+        ],
+      });
+
+      const rcBefore = reportCardRepo.findOne(feClass)!;
+      const smBeforeRow = db
+        .prepare(`SELECT matrixJson, updatedAt FROM score_matrix_cache WHERE classId = ?`)
+        .get(feClass) as { matrixJson: string; updatedAt: string };
+      const fbBeforeE = sessionFeedbackRepo.findOne(feClass, feSessId, "FE_S1")!;
+      const scrapeJobLogsBeforeCount = (
+        db
+          .prepare(`SELECT COUNT(*) AS cnt FROM job_logs WHERE classId = ? AND jobType = 'SCRAPE_SCORES'`)
+          .get(feClass) as { cnt: number }
+      ).cnt;
+
+      // Stub ONLY fetchScorePayloadsViaApi so the REAL ScoreScraper.scrapeClassScores + processAndPersistScrapedGqlData execute (0 Playwright)!
+      const origFetchPayloads = (ScoreScraper as any).fetchScorePayloadsViaApi;
+      const origLmsApiFlag = process.env.MINDX_LMS_API_READ;
+      process.env.MINDX_LMS_API_READ = "true";
+      let mockedQuizScore = 80;
+      let fetchPayloadsCallCount = 0;
+      (ScoreScraper as any).fetchScorePayloadsViaApi = async () => {
+        fetchPayloadsCallCount++;
+        return {
+        lmsClassId: "68d8ff9664c084001cf4f000",
+        classByIdGqlData: {
+          id: "68d8ff9664c084001cf4f000",
+          name: feClass,
+          students: [
+            { activeInClass: true, student: { id: "68d8ff9664c084001cf4f799", fullName: "Nguyễn Minh Khoa" } },
+          ],
+          slots: [],
+        },
+        submissionGqlData: {
+          students: [
+            { id: "68d8ff9664c084001cf4f799", studentUid: "uid_fe_1", displayName: "Nguyễn Minh Khoa" },
+          ],
+          lessons: [
+            {
+              id: "lesson_cp1_live",
+              name: "Checkpoint 1",
+              type: "CHECKPOINT",
+              displayOrder: 5,
+            },
+          ],
+          submissions: [
+            {
+              id: "sub_fe_quiz_1",
+              lessonId: "lesson_cp1_live",
+              studentUid: "uid_fe_1",
+              category: "QUIZ",
+              status: "MARKED",
+              score: mockedQuizScore,
+            },
+            {
+              id: "sub_fe_prac_1",
+              lessonId: "lesson_cp1_live",
+              studentUid: "uid_fe_1",
+              category: "PRACTICE",
+              status: "MARKED",
+              score: 100,
+            },
+          ],
+        },
+        };
+      };
+
+      try {
+        let expectedFetchCalls = 0;
+        for (const [quizScore, expectedLt] of [
+          [80, 4.0],
+          [40, 2.0],
+        ] as const) {
+          expectedFetchCalls++;
+          mockedQuizScore = quizScore;
+          const roRes = await postRoute(cpSyncPOST, "/api/session-comments/checkpoint-sync", {
+            classCode: feClass,
+            sessionId: feSessId,
+            syncFromLms: true,
+            forceRecalculate: false,
+            readOnly: true,
+          });
+          assert.equal(fetchPayloadsCallCount, expectedFetchCalls, "[I21-12] ScoreScraper.fetchScorePayloadsViaApi phải thực sự được gọi");
+          assert.equal(roRes.status, 200);
+          assert.equal(roRes.json.success, true);
+          assert.equal(roRes.json.readOnly, true);
+          assert.equal(roRes.json.updatedCount, 0);
+          assert.equal(
+            roRes.json.scoreScrapeWarning ?? null,
+            null,
+            `[I21-12] readOnly scrape không được sinh scoreScrapeWarning (got: ${roRes.json.scoreScrapeWarning})`
+          );
+          assert.equal(
+            roRes.json.byStudent?.FE_S1?.theoryScore,
+            expectedLt,
+            `[I21-12] readOnly phải trả điểm trong RAM (${expectedLt}/5) từ quizScore=${quizScore}`
+          );
+          assert.equal(roRes.json.byStudent?.FE_S1?.practiceScore, 5.0);
+
+          // Assert ZERO mutations to class_report_cards, score_matrix_cache, session_feedbacks, job_logs!
+          const rcAfter = reportCardRepo.findOne(feClass)!;
+          assert.equal(rcAfter.draftVersion, 2, `[I21-12] quiz=${quizScore}: report_cards.draftVersion phải giữ nguyên 2`);
+          assert.equal(rcAfter.status, "APPROVED", `[I21-12] quiz=${quizScore}: report_cards.status phải giữ nguyên APPROVED`);
+          assert.equal(rcAfter.contentHash, rcInitialHash, `[I21-12] quiz=${quizScore}: report_cards.contentHash phải giữ nguyên`);
+          assert.equal(rcAfter.lmsSnapshotJson, rcBefore.lmsSnapshotJson);
+
+          const smAfterRow = db
+            .prepare(`SELECT matrixJson, updatedAt FROM score_matrix_cache WHERE classId = ?`)
+            .get(feClass) as { matrixJson: string; updatedAt: string };
+          assert.equal(smAfterRow.matrixJson, smBeforeRow.matrixJson, "[I21-12] score_matrix_cache không được ghi đè khi readOnly=true");
+          assert.equal(smAfterRow.updatedAt, smBeforeRow.updatedAt);
+
+          const fbAfterE = sessionFeedbackRepo.findOne(feClass, feSessId, "FE_S1")!;
+          assert.equal(fbAfterE.checkpointDataJson, fbBeforeE.checkpointDataJson, "[I21-12] session_feedbacks không được ghi khi readOnly=true");
+
+          const scrapeJobLogsAfterCount = (
+            db
+              .prepare(`SELECT COUNT(*) AS cnt FROM job_logs WHERE classId = ? AND jobType = 'SCRAPE_SCORES'`)
+              .get(feClass) as { cnt: number }
+          ).cnt;
+          assert.equal(
+            scrapeJobLogsAfterCount,
+            scrapeJobLogsBeforeCount,
+            "[I21-12] ScoreScraper không được ghi thêm SCRAPE_SCORES job_logs khi readOnly=true"
+          );
+        }
+      } finally {
+        (ScoreScraper as any).fetchScorePayloadsViaApi = origFetchPayloads;
+        if (origLmsApiFlag === undefined) delete process.env.MINDX_LMS_API_READ;
+        else process.env.MINDX_LMS_API_READ = origLmsApiFlag;
+      }
+
+      // UI check: handleGenerateAi uses fresh in-memory cpData.byStudent when readOnly: true did NOT write score_matrix_cache
+      let genAiPayload: any = null;
+      const hFe = createScHarness({
+        fetchImpl: async (url: string, init?: any) => {
+          const parsedBody = init?.body ? JSON.parse(init.body) : undefined;
+          if (url.includes("/api/session-comments/list")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                success: true,
+                data: {
+                  sessions: [{ sessionId: feSessId, sessionNumber: 5, topic: "CP1" }],
+                  students: [{ studentId: "FE_S1", classId: feClass, fullName: "Nguyễn Minh Khoa", isActive: 1 }],
+                  feedbacks: [
+                    {
+                      studentId: "FE_S1",
+                      attendanceStatus: "PRESENT",
+                      quickTagsJson: '["✅ Tiếp thu tốt"]',
+                      teacherNote: "Tốt",
+                      status: "DRAFT",
+                      checkpointDataJson: JSON.stringify({ cpStage: 1, theoryScore: null, practiceScore: null }),
+                    },
+                  ],
+                  pendingClassroomLogsCount: 0,
+                  checkpointStageInfo: { isCheckpoint: true, isLego: false, cpStage: 1 },
+                },
+              }),
+            };
+          }
+          if (url.includes("/api/session-comments/checkpoint-sync")) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                success: true,
+                readOnly: true,
+                updatedCount: 0,
+                ungradedPracticeStudents: [],
+                lockedScoreDriftStudents: [],
+                byStudent: {
+                  FE_S1: { cpStage: 1, theoryScore: 4.5, practiceScore: 4.0, competencyAverage: 4.5 },
+                },
+              }),
+            };
+          }
+          if (url.includes("/api/session-comments/generate-ai")) {
+            genAiPayload = parsedBody;
+            return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) };
+        },
+      });
+      await hFe.flush();
+      hFe.getApi().setClassCode(feClass);
+      hFe.getApi().setClassId(feClass);
+      hFe.getApi().setSelectedSessionId(feSessId);
+      await hFe.flush();
+      await hFe.getApi().handleGenerateAi();
+      await hFe.flush();
+      assert.ok(genAiPayload, "[I21-12] handleGenerateAi phải dùng điểm in-memory từ cpData.byStudent và gọi /generate-ai thành công");
+      assert.equal(genAiPayload.students?.[0]?.checkpointData?.theoryScore, 4.5);
+      assert.equal(genAiPayload.students?.[0]?.checkpointData?.practiceScore, 4.0);
+    }
+    console.log("  -> PASS [I21-12].");
+
+    console.log("\n✅ TẤT CẢ KIỂM THỬ HỒI QUY I21 [I21-01..I21-12] ĐỀU PASS 100%!");
   } finally {
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

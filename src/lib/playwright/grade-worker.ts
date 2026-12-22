@@ -60,7 +60,8 @@ export function verifyExpectedHomeworkTarget(
   }
   if (
     rec.status !== "APPROVED" &&
-    !(rec.status === "FAILED" && Boolean(rec.contentHash))
+    !(rec.status === "FAILED" && Boolean(rec.contentHash)) &&
+    !(rec.status === "PENDING_VERIFICATION" && Boolean(rec.contentHash))
   ) {
     return `[Stale Conflict] Bài nộp '${expected.submissionId}' hiện ở trạng thái '${rec.status}' (không còn khớp bản đã duyệt). Vui lòng tải lại và duyệt lại trước khi đẩy lên LMS.`;
   }
@@ -432,6 +433,25 @@ export class HomeworkGradeWorker {
             expectedSubmissionVersionToken: String(et.expectedSubmissionVersionToken || "").trim(),
           });
         }
+      }
+    }
+
+    // Defensive scope guard (Finding B): NEVER allow expectedTargets without explicit submissionId/submissionIds
+    // or mismatched 1-to-1 scope to silently expand to the whole session!
+    if (!options.verifyOnly && expectedTargetBySubId.size > 0) {
+      if (!hasExplicitTargetFilter) {
+        throw new Error(
+          "[Scope Violation] Không được truyền expectedTargets khi thiếu submissionId hoặc submissionIds — đã chặn để không tự động mở rộng ra toàn buổi học (0 mutation)."
+        );
+      }
+      const missingInTargets = explicitRequestedIds.filter((id) => !expectedTargetBySubId.has(id));
+      const extraInTargets = Array.from(expectedTargetBySubId.keys()).filter(
+        (id) => !explicitRequestedIds.includes(id)
+      );
+      if (missingInTargets.length > 0 || extraInTargets.length > 0) {
+        throw new Error(
+          "[Scope Violation] Danh sách expectedTargets không khớp 1-1 với submissionId/submissionIds được yêu cầu (0 mutation)."
+        );
       }
     }
 
@@ -912,7 +932,8 @@ export class HomeworkGradeWorker {
         const fullName = dbStudent?.fullName || stuId;
 
         // Re-read fresh record from SQLite before starting
-        const freshRecord = homeworkSubmissionRepo.findBySubmissionId(subId) || initialRecord;
+        const freshRecordFromDb = homeworkSubmissionRepo.findBySubmissionId(subId);
+        const freshRecord = freshRecordFromDb || initialRecord;
         const approvedHash = freshRecord.contentHash || "";
         const effectiveScore =
           typeof freshRecord.teacherOverrideScore === "number" &&
@@ -923,7 +944,7 @@ export class HomeworkGradeWorker {
 
         const expectedForSub = expectedTargetBySubId.get(subId);
         if (expectedForSub) {
-          const midBatchConflictErr = verifyExpectedHomeworkTarget(freshRecord, expectedForSub);
+          const midBatchConflictErr = verifyExpectedHomeworkTarget(freshRecordFromDb, expectedForSub);
           if (midBatchConflictErr) {
             conflict = true;
             conflictedSubmissionId = subId;

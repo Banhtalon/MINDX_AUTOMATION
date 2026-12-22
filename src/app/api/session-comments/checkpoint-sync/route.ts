@@ -62,6 +62,27 @@ export async function POST(req: Request) {
       );
     }
 
+    let targetStudentIds: string[] | undefined = undefined;
+    if (body.targetStudentIds !== undefined) {
+      if (
+        !Array.isArray(body.targetStudentIds) ||
+        body.targetStudentIds.length === 0 ||
+        body.targetStudentIds.some((id: unknown) => typeof id !== "string" || !id.trim())
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Trường 'targetStudentIds' phải là mảng không rỗng chứa các mã học viên hợp lệ.",
+          },
+          { status: 400 }
+        );
+      }
+      targetStudentIds = Array.from(
+        new Set(body.targetStudentIds.map((id: string) => id.trim()))
+      );
+    }
+
     const syncFromLms = body.syncFromLms === true;
     const readOnly = body.readOnly === true;
     const forceRecalculate = readOnly ? false : body.forceRecalculate !== false;
@@ -113,10 +134,11 @@ export async function POST(req: Request) {
 
     let lmsSyncResult: any = null;
     let scoreScrapeWarning: string | null = null;
+    let readOnlyScoreMatrix: any = null;
     if (syncFromLms) {
       if (readOnly) {
-        // Strictly read-only pre-check: NEVER call ClassSyncer.syncClass (which mutates session_feedbacks
-        // and can demote APPROVED/VERIFIED rows). For Coding, refresh only `score_matrix_cache`.
+        // Strictly read-only pre-check: NEVER call ClassSyncer.syncClass and pass `skipPersistence: true`
+        // to ScoreScraper so report_cards, score_matrix_cache, session_feedbacks, and SCRAPE_SCORES job logs have 0 writes!
         if (!stageInfo.isRobotics) {
           lmsSyncResult = await taskQueue.enqueue({
             id: `cp_sync_ro_${classCode}_${Date.now()}`,
@@ -125,10 +147,20 @@ export async function POST(req: Request) {
             classId: classCode,
             execute: async () => {
               try {
-                const scrapeRes = await ScoreScraper.scrapeClassScores(classCode);
+                const scrapeRes = await ScoreScraper.scrapeClassScores(classCode, {
+                  skipPersistence: true,
+                });
                 if (scrapeRes && scrapeRes.success === false) {
                   scoreScrapeWarning =
                     scrapeRes.error || "Không thu thập được dữ liệu mục Chấm bài (#tab-3).";
+                } else if (
+                  scrapeRes &&
+                  Array.isArray((scrapeRes as any).columns) &&
+                  Array.isArray((scrapeRes as any).rows) &&
+                  (scrapeRes as any).columns.length > 0 &&
+                  (scrapeRes as any).rows.length > 0
+                ) {
+                  readOnlyScoreMatrix = scrapeRes;
                 }
                 return { readOnly: true, scraped: true };
               } catch (scrapeErr: any) {
@@ -173,6 +205,8 @@ export async function POST(req: Request) {
       sessionNumber,
       forceRecalculate,
       persist: !readOnly,
+      targetStudentIds,
+      scoreMatrixOverride: readOnly ? readOnlyScoreMatrix : null,
       syllabusList,
     });
 
@@ -194,6 +228,7 @@ export async function POST(req: Request) {
       byStudent: computed.byStudent,
       ungradedPracticeStudents: computed.ungradedPracticeStudents || [],
       lockedScoreDriftStudents: computed.lockedScoreDriftStudents || [],
+      affectedLockedStudents: computed.affectedLockedStudents || [],
       lmsSynced: syncFromLms,
       lmsSyncResult,
       ...(scoreScrapeWarning ? { scoreScrapeWarning } : {}),

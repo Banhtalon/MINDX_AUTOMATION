@@ -214,6 +214,7 @@ async function main() {
     closeDb,
     computeHomeworkContentHash,
     computeLmsAttachmentsFingerprint,
+    computeSubmissionVersionToken,
     getDb,
     homeworkSubmissionRepo,
     scoreMatrixRepo,
@@ -1077,17 +1078,42 @@ async function main() {
     seedSub("SUB_HW1_S2", "STU_02", 85, "<p>Con làm khá tốt!</p>");
   };
 
+  const buildTargetsForIds = (ids: string[]) =>
+    ids.map((id) => {
+      const rec = homeworkSubmissionRepo.findBySubmissionId(id);
+      return {
+        submissionId: id,
+        expectedContentHash: String(rec?.contentHash || "").trim() || `expected_hash_${id}`,
+        expectedDraftVersion: Number((rec as any)?._draftVersion ?? rec?.draftVersion ?? 1),
+        expectedSubmissionVersionToken: rec
+          ? computeSubmissionVersionToken(rec)
+          : `expected_tok_${id}`,
+      };
+    });
+
   const postHwSaveLms = async (extra: Record<string, unknown> = {}) => {
+    const payload: Record<string, unknown> = {
+      classId: CLASS_ID,
+      classCode: CLASS_ID,
+      sessionId: SESS_ID,
+      lessonId: LESSON_HW1,
+      lessonKind: "HOMEWORK",
+      refreshScores: false,
+      ...extra,
+    };
+    const isVerifyOnlyReq = Boolean(payload.verifyOnly);
+    if (!isVerifyOnlyReq && !Object.prototype.hasOwnProperty.call(extra, "expectedTargets")) {
+      const explicitIds: string[] = Array.isArray(payload.submissionIds)
+        ? (payload.submissionIds as string[])
+        : typeof payload.submissionId === "string"
+        ? [payload.submissionId]
+        : [];
+      if (explicitIds.length > 0) {
+        payload.expectedTargets = buildTargetsForIds(explicitIds);
+      }
+    }
     const res = await hwSaveLmsRoute.POST(
-      makeLocalReq("http://127.0.0.1:3000/api/homework-grader/save-lms", {
-        classId: CLASS_ID,
-        classCode: CLASS_ID,
-        sessionId: SESS_ID,
-        lessonId: LESSON_HW1,
-        lessonKind: "HOMEWORK",
-        refreshScores: false,
-        ...extra,
-      })
+      makeLocalReq("http://127.0.0.1:3000/api/homework-grader/save-lms", payload)
     );
     return { status: res.status, json: (await res.json()) as any };
   };
@@ -1108,7 +1134,9 @@ async function main() {
           studentRepo.upsert({ classId: CLASS_ID, studentId: "STU_02", fullName: "Trần Gia Huy", isActive: 0 });
         }
       };
-      const rInactiveSecond = await postHwSaveLms();
+      const rInactiveSecond = await postHwSaveLms({
+        submissionIds: ["SUB_HW1_S1", "SUB_HW1_S2"],
+      });
       assert.equal(rInactiveSecond.status, 200);
       assert.equal(rInactiveSecond.json.success, false);
       assert.ok(rInactiveSecond.json.error, "Must surface error message when STU_02 fails");
@@ -1216,10 +1244,10 @@ async function main() {
     // -----------------------------------------------------------------------
     console.log("\n[6/6] [J16-HW] Kiểm tra missing-target, missing-in-list, verifyOnly missing & whole-session empty...");
     {
-      // 6a. missing-target via API
+      // 6a. missing-target via API (v3.9.62 Finding B: 3-lock expectedTargets rejects missing target fail-closed with 409 + 0 LMS calls)
       resetHwFixture();
       const rMissingTarget = await postHwSaveLms({ submissionId: "missing" });
-      assert.equal(rMissingTarget.status, 200);
+      assert.equal(rMissingTarget.status, 409);
       assert.equal(rMissingTarget.json.success, false);
       assert.ok(
         String(rMissingTarget.json.error || "").includes("missing"),
@@ -1232,17 +1260,29 @@ async function main() {
       assert.equal(rMissingTarget.json.data.results[0].success, false);
       assert.equal(capturedOps.length, 0, "Missing target MUST send 0 LMS GraphQL calls");
 
-      // 6b. missing-in-list via API: ["SUB_HW1_S1", "missing"] -> 1 verified, 1 failed, success=false + error
+      // 6b. missing-in-list via API (pre-batch expectedTargets stops fail-closed with 409 & 0 mutations) + direct worker check (1 verified, 1 missing)
       resetHwFixture();
-      const rMissingInList = await postHwSaveLms({ submissionIds: ["SUB_HW1_S1", "missing"] });
-      assert.equal(rMissingInList.status, 200);
-      assert.equal(rMissingInList.json.success, false);
-      assert.ok(String(rMissingInList.json.error || "").includes("missing"));
-      assert.equal(rMissingInList.json.data.verifiedCount, 1);
-      assert.equal(rMissingInList.json.data.failedCount, 1);
-      assert.equal(rMissingInList.json.data.results.length, 2);
+      const rMissingInListApi = await postHwSaveLms({ submissionIds: ["SUB_HW1_S1", "missing"] });
+      assert.equal(rMissingInListApi.status, 409);
+      assert.equal(rMissingInListApi.json.success, false);
+      assert.ok(String(rMissingInListApi.json.error || "").includes("missing"));
+      assert.equal(rMissingInListApi.json.data.verifiedCount, 0);
+      assert.deepEqual(markIds(), [], "Pre-batch missing target in expectedTargets MUST send 0 mutations");
+
+      resetHwFixture();
+      const rMissingInListWorker = await HomeworkGradeWorker.saveApprovedGrades({
+        classId: CLASS_ID,
+        classCode: CLASS_ID,
+        sessionId: SESS_ID,
+        lessonId: LESSON_HW1,
+        lessonKind: "HOMEWORK",
+        submissionIds: ["SUB_HW1_S1", "missing"],
+      });
+      assert.equal(rMissingInListWorker.verifiedCount, 1);
+      assert.equal(rMissingInListWorker.failedCount, 1);
+      assert.equal(rMissingInListWorker.results.length, 2);
       assert.deepEqual(markIds(), ["SUB_HW1_S1"]);
-      const missingEntry = rMissingInList.json.data.results.find((r: any) => r.submissionId === "missing");
+      const missingEntry = rMissingInListWorker.results.find((r: any) => r.submissionId === "missing");
       assert.ok(missingEntry && missingEntry.success === false && missingEntry.verified === false);
 
       // 6c. Direct HomeworkGradeWorker.saveApprovedGrades with verifyOnly + missing submissionId
@@ -1262,16 +1302,19 @@ async function main() {
       assert.equal(rVerifyOnlyMissing.results[0].submissionId, "missing_verify_only");
       assert.equal(capturedOps.length, 0);
 
-      // 6d. Whole-session batch with 0 actionable items (no explicit submissionId/submissionIds) -> success=true, failedCount=0
+      // 6d. Bare write-mode without explicit IDs rejects HTTP 400 (Finding B), while verifyOnly on empty session stays 200 success
       resetHwFixture();
       db.prepare(`DELETE FROM homework_submissions WHERE classId = ?`).run(CLASS_ID);
-      const rEmptyBatch = await postHwSaveLms();
-      assert.equal(rEmptyBatch.status, 200);
-      assert.equal(rEmptyBatch.json.success, true);
-      assert.equal(rEmptyBatch.json.error, undefined);
-      assert.equal(rEmptyBatch.json.data.failedCount, 0);
-      assert.equal(rEmptyBatch.json.data.verifiedCount, 0);
-      assert.deepEqual(rEmptyBatch.json.data.results, []);
+      const rEmptyBatchWrite = await postHwSaveLms();
+      assert.equal(rEmptyBatchWrite.status, 400, "Bare write-mode without explicit IDs MUST return HTTP 400");
+      assert.equal(rEmptyBatchWrite.json.success, false);
+      const rEmptyBatchVerify = await postHwSaveLms({ verifyOnly: true });
+      assert.equal(rEmptyBatchVerify.status, 200);
+      assert.equal(rEmptyBatchVerify.json.success, true);
+      assert.equal(rEmptyBatchVerify.json.error, undefined);
+      assert.equal(rEmptyBatchVerify.json.data.failedCount, 0);
+      assert.equal(rEmptyBatchVerify.json.data.verifiedCount, 0);
+      assert.deepEqual(rEmptyBatchVerify.json.data.results, []);
       console.log("  -> PASS [J16-HW].");
     }
   } finally {

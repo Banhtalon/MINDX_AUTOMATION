@@ -781,22 +781,26 @@ export class ScoreScraper {
       forcePlaywright?: boolean;
       apiOnly?: boolean;
       noPlaywrightBootstrap?: boolean;
+      skipPersistence?: boolean;
     }
   ): Promise<ClassScoreMatrixResult> {
     const classCode = rawClassCode.trim().toUpperCase();
     const classId = classCode;
     const isRobotics = safeCheckIsRobotics(classCode);
+    const skipPersistence = options?.skipPersistence === true;
     const jobId = `scrape_scores_${classCode}_${Date.now()}`;
 
-    jobLogRepo.add({
-      jobId,
-      jobType: "SCRAPE_SCORES",
-      classId,
-      level: "INFO",
-      message: isRobotics
-        ? `Bắt đầu thu thập điểm tổng kết (CP1 Buổi 4, CP2 Buổi 8, Final Buổi 14) cho lớp Robotics ${classCode} từ LMS...`
-        : `Bắt đầu cào bảng điểm toàn khóa (BTVN, CP1, CP2, Final) cho lớp ${classCode} từ LMS...`,
-    });
+    if (!skipPersistence) {
+      jobLogRepo.add({
+        jobId,
+        jobType: "SCRAPE_SCORES",
+        classId,
+        level: "INFO",
+        message: isRobotics
+          ? `Bắt đầu thu thập điểm tổng kết (CP1 Buổi 4, CP2 Buổi 8, Final Buổi 14) cho lớp Robotics ${classCode} từ LMS...`
+          : `Bắt đầu cào bảng điểm toàn khóa (BTVN, CP1, CP2, Final) cho lớp ${classCode} từ LMS...`,
+      });
+    }
 
     try {
       let submissionGqlData: any = null;
@@ -831,16 +835,18 @@ export class ScoreScraper {
           }
           lastApiErrMsg = safeRedactSecretsSc(apiErr);
           apiWarnLogged = true;
-          jobLogRepo.add({
-            jobId,
-            jobType: "SCRAPE_SCORES",
-            classId,
-            level: "WARN",
-            message:
-              options?.apiOnly === true
-                ? `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Bỏ qua mở trình duyệt Playwright vì đang chạy chế độ chỉ-API (apiOnly).`
-                : `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Chuyển sang Playwright dự phòng...`,
-          });
+          if (!skipPersistence) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "SCRAPE_SCORES",
+              classId,
+              level: "WARN",
+              message:
+                options?.apiOnly === true
+                  ? `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Bỏ qua mở trình duyệt Playwright vì đang chạy chế độ chỉ-API (apiOnly).`
+                  : `Đọc bảng điểm lớp ${classCode} qua API thuần chưa thành công (${lastApiErrMsg}). Chuyển sang Playwright dự phòng...`,
+            });
+          }
         }
       }
 
@@ -849,7 +855,7 @@ export class ScoreScraper {
           const skipReason =
             lastApiErrMsg ||
             "Chế độ chỉ-API (apiOnly) không cho phép khởi chạy trình duyệt Playwright dự phòng.";
-          if (!apiWarnLogged) {
+          if (!apiWarnLogged && !skipPersistence) {
             jobLogRepo.add({
               jobId,
               jobType: "SCRAPE_SCORES",
@@ -1120,13 +1126,15 @@ export class ScoreScraper {
 
         if (isRobotics) {
           // Robotics classes do NOT have Homework (#tab-3 Chấm bài); only wait for GetClassById
-          jobLogRepo.add({
-            jobId,
-            jobType: "SCRAPE_SCORES",
-            classId,
-            level: "INFO",
-            message: `Lớp Robotics ${classCode}: Bỏ qua tab Chấm bài (#tab-3), đang thu thập điểm CP1 (Buổi 4), CP2 (Buổi 8), Final (Buổi 14) từ phần Nhận xét...`,
-          });
+          if (!skipPersistence) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "SCRAPE_SCORES",
+              classId,
+              level: "INFO",
+              message: `Lớp Robotics ${classCode}: Bỏ qua tab Chấm bài (#tab-3), đang thu thập điểm CP1 (Buổi 4), CP2 (Buổi 8), Final (Buổi 14) từ phần Nhận xét...`,
+            });
+          }
           for (
             let tick = 0;
             tick < 20 &&
@@ -1141,13 +1149,15 @@ export class ScoreScraper {
           }
         } else {
           // 3. Intercept FindStudentSubmissionByClass GraphQL response when switching to Submission (#tab-3)
-          jobLogRepo.add({
-            jobId,
-            jobType: "SCRAPE_SCORES",
-            classId,
-            level: "INFO",
-            message: `Đang mở tab Chấm bài / Submission (#tab-3) của lớp ${classCode} và thu thập dữ liệu điểm...`,
-          });
+          if (!skipPersistence) {
+            jobLogRepo.add({
+              jobId,
+              jobType: "SCRAPE_SCORES",
+              classId,
+              level: "INFO",
+              message: `Đang mở tab Chấm bài / Submission (#tab-3) của lớp ${classCode} và thu thập dữ liệu điểm...`,
+            });
+          }
 
           const tab3 = drawer
             .locator('#tab-3, [role="tab"]:has-text("Submission"), [role="tab"]:has-text("Chấm bài")')
@@ -1279,17 +1289,20 @@ export class ScoreScraper {
         isDrawerDomVerified,
         page: domPageForFallback,
         sourceLabel,
+        skipPersistence,
       });
     } catch (err: any) {
       const errMsg = safeRedactSecretsSc(err instanceof Error ? err.message : String(err));
       const isTransientAuth = safeIsLmsTransientAuthErrorSc(err);
-      jobLogRepo.add({
-        jobId,
-        jobType: "SCRAPE_SCORES",
-        classId,
-        level: "ERROR",
-        message: `Lỗi khi cào bảng điểm lớp ${classCode}: ${errMsg}`,
-      });
+      if (!skipPersistence) {
+        jobLogRepo.add({
+          jobId,
+          jobType: "SCRAPE_SCORES",
+          classId,
+          level: "ERROR",
+          message: `Lỗi khi cào bảng điểm lớp ${classCode}: ${errMsg}`,
+        });
+      }
       return {
         success: false,
         classId,
