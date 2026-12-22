@@ -4,8 +4,20 @@ import { authService } from "./auth";
 import { LmsHelpers } from "./lms-helpers";
 import { SELECTORS } from "./selectors";
 import { createNetworkInterceptor } from "./network-interceptor";
-import { normalizeVietnameseName as _normalizeVietnameseName } from "../utils/vietnamese-match";
+import {
+  normalizeVietnameseName as _normalizeVietnameseName,
+  normalizeVietnameseNamePreserveTones as _normalizeVietnameseNamePreserveTones,
+} from "../utils/vietnamese-match";
 const sharedNormViName = typeof _normalizeVietnameseName === "function" ? _normalizeVietnameseName : (console as any).__mindxVietnameseMatch?.normalizeVietnameseName;
+const sharedNormViPreserveTones: (s: string) => string =
+  typeof _normalizeVietnameseNamePreserveTones === "function"
+    ? _normalizeVietnameseNamePreserveTones
+    : (s: string) =>
+        String(s || "")
+          .normalize("NFC")
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, " ");
 import {
   studentRepo,
   jobLogRepo,
@@ -288,6 +300,57 @@ function safeCheckIsRobotics(classCode: string): boolean {
 
 function normalizeStudentNameKey(s: string): string {
   return sharedNormViName(String(s || ""));
+}
+
+function normalizeLookupId(id: string | null | undefined): string {
+  const trimmed = String(id || "").trim();
+  return /^[a-f0-9]{24}$/i.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+function getEffectiveBoundLmsId(st: StudentRecord | null | undefined): string {
+  if (!st) return "";
+  const lmsId = normalizeLookupId(st.lmsStudentId);
+  if (lmsId) return lmsId;
+  const stuId = String(st.studentId || "").trim();
+  return /^[a-f0-9]{24}$/i.test(stuId) ? stuId.toLowerCase() : "";
+}
+
+/**
+ * Filters out deactivated legacy unbound `STU_*` student rows that have been superseded
+ * by a bound/24-hex canonical LMS student record sharing the exact same tone-preserving Vietnamese name.
+ * Preserves active unbound `STU_*` rows, unmatched inactive `STU_*` rows, bound `STU_*` rows,
+ * tone-distinct departed classmates (e.g. "Nguyễn Hòa" vs "Nguyễn Hoa"),
+ * and all distinct 24-hex homonym classmates.
+ */
+export function filterSupersededLegacyUnboundStudents(
+  existingStudents: StudentRecord[]
+): StudentRecord[] {
+  if (!Array.isArray(existingStudents) || existingStudents.length === 0) {
+    return [];
+  }
+  const boundCanonicalNormNames = new Set<string>();
+  for (const st of existingStudents) {
+    if (!st) continue;
+    const stuId = String(st.studentId || "").trim();
+    const lmsId = String(st.lmsStudentId || "").trim();
+    const isCanonicalOrBound = Boolean(lmsId) || /^[a-f0-9]{24}$/i.test(stuId);
+    if (!isCanonicalOrBound) continue;
+    const norm = sharedNormViPreserveTones(st.fullName);
+    if (norm) boundCanonicalNormNames.add(norm);
+  }
+  if (boundCanonicalNormNames.size === 0) {
+    return existingStudents;
+  }
+  return existingStudents.filter((st) => {
+    if (!st) return false;
+    const stuId = String(st.studentId || "").trim();
+    const lmsId = String(st.lmsStudentId || "").trim();
+    const isInactive = Number(st.isActive ?? 1) === 0;
+    const isLegacyUnboundStu = /^STU_/i.test(stuId) && !lmsId;
+    if (!isInactive || !isLegacyUnboundStu) return true;
+    const norm = sharedNormViPreserveTones(st.fullName);
+    return !norm || !boundCanonicalNormNames.has(norm);
+  });
 }
 
 const safeParseCpDataSc =
@@ -1373,18 +1436,37 @@ export class ScoreScraper {
     } = params;
 
     // Load existing students from SQLite for safe ID resolution
-    const existingStudents = studentRepo.findByClass(classId, false) || [];
+    // Filter out deactivated legacy unbound `STU_*` rows superseded by bound/24-hex records
+    const rawExistingStudents = studentRepo.findByClass(classId, false) || [];
+    const existingStudents = filterSupersededLegacyUnboundStudents(rawExistingStudents);
       const normalizeName = normalizeStudentNameKey;
 
       const studentByIdMap = new Map<string, StudentRecord>();
       const studentByNameMap = new Map<string, StudentRecord>();
       const existingNameCounts = new Map<string, number>();
+      const existingLmsIdCounts = new Map<string, number>();
 
+      // Pass 1: direct studentId + counts (case-insensitive for 24-hex ObjectIds)
       for (const st of existingStudents) {
-        studentByIdMap.set(st.studentId, st);
+        studentByIdMap.set(normalizeLookupId(st.studentId), st);
+        const boundLmsId = normalizeLookupId(st.lmsStudentId);
+        if (boundLmsId) {
+          existingLmsIdCounts.set(boundLmsId, (existingLmsIdCounts.get(boundLmsId) || 0) + 1);
+        }
         const norm = normalizeName(st.fullName);
         existingNameCounts.set(norm, (existingNameCounts.get(norm) || 0) + 1);
         studentByNameMap.set(norm, st);
+      }
+      // Pass 2: unique immutable lmsStudentId alias (order-invariant; never overwrites direct studentId)
+      for (const st of existingStudents) {
+        const boundLmsId = normalizeLookupId(st.lmsStudentId);
+        if (
+          boundLmsId &&
+          existingLmsIdCounts.get(boundLmsId) === 1 &&
+          !studentByIdMap.has(boundLmsId)
+        ) {
+          studentByIdMap.set(boundLmsId, st);
+        }
       }
 
       // Build CRM student map from GetClassById if available
@@ -1399,7 +1481,7 @@ export class ScoreScraper {
           if (crmId && crmName) {
             const norm = normalizeName(crmName);
             const entry = { id: crmId, fullName: crmName, activeInClass };
-            crmStudentById.set(crmId, entry);
+            crmStudentById.set(normalizeLookupId(crmId), entry);
             crmNameCounts.set(norm, (crmNameCounts.get(norm) || 0) + 1);
             crmStudentByNormName.set(norm, entry);
           }
@@ -1423,7 +1505,7 @@ export class ScoreScraper {
           lmsClassId,
           isRobotics: true,
           classByIdGqlData,
-          existingStudents,
+          existingStudents: rawExistingStudents,
           session14Evals,
         });
 
@@ -1611,8 +1693,8 @@ export class ScoreScraper {
         const presentNormNamesWithoutCrm = new Set<string>();
 
         for (const gs of gqlStudents) {
-          const sid1 = String(gs.studentUid || "").trim();
-          const sid2 = String(gs.id || "").trim();
+          const sid1 = normalizeLookupId(gs.studentUid);
+          const sid2 = normalizeLookupId(gs.id);
           const normDisp = normalizeName(String(gs.displayName || ""));
           if (sid1) presentIds.add(sid1);
           if (sid2) {
@@ -1629,28 +1711,34 @@ export class ScoreScraper {
         // 1) Append active CRM students from GetClassById who have no Denise submission account yet
         if (crmStudentById.size > 0) {
           for (const crmInfo of crmStudentById.values()) {
+            const crmKey = normalizeLookupId(crmInfo.id);
             const normCrm = normalizeName(crmInfo.fullName);
-            const matchedLocal =
-              studentByIdMap.get(crmInfo.id) ||
-              (existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
+            const nameCandidate =
+              existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
                 ? studentByNameMap.get(normCrm)
+                : undefined;
+            const nameCandidateBound = getEffectiveBoundLmsId(nameCandidate);
+            const matchedLocal =
+              studentByIdMap.get(crmKey) ||
+              (nameCandidate && (!nameCandidateBound || nameCandidateBound === crmKey)
+                ? nameCandidate
                 : undefined);
 
             if (!crmInfo.activeInClass && !matchedLocal) continue;
 
             const alreadyByCrmId =
-              presentCrmIds.has(crmInfo.id) ||
-              presentIds.has(crmInfo.id) ||
-              (matchedLocal ? presentIds.has(matchedLocal.studentId) : false);
+              presentCrmIds.has(crmKey) ||
+              presentIds.has(crmKey) ||
+              (matchedLocal ? presentIds.has(normalizeLookupId(matchedLocal.studentId)) : false);
             const alreadyByUniqueUnbridgedName =
               (crmNameCounts.get(normCrm) || 0) <= 1 &&
               presentNormNamesWithoutCrm.has(normCrm);
 
             if (!alreadyByCrmId && !alreadyByUniqueUnbridgedName) {
               const uidToUse = matchedLocal?.studentId || crmInfo.id;
-              presentCrmIds.add(crmInfo.id);
-              presentIds.add(crmInfo.id);
-              presentIds.add(uidToUse);
+              presentCrmIds.add(crmKey);
+              presentIds.add(crmKey);
+              presentIds.add(normalizeLookupId(uidToUse));
               gqlStudents.push({
                 id: crmInfo.id,
                 studentUid: uidToUse,
@@ -1671,7 +1759,7 @@ export class ScoreScraper {
         ) {
           const allPresentNormNames = new Set<string>();
           for (const gs of gqlStudents) {
-            const crmId = String(gs.id || "").trim();
+            const crmId = normalizeLookupId(gs.id);
             const crmInfo = crmId ? crmStudentById.get(crmId) : undefined;
             allPresentNormNames.add(
               normalizeName(String(crmInfo?.fullName || gs.displayName || ""))
@@ -1680,22 +1768,40 @@ export class ScoreScraper {
 
           for (const st of existingStudents) {
             const normSt = normalizeName(st.fullName);
+            const stKey = normalizeLookupId(st.studentId);
+            const boundLmsKey = getEffectiveBoundLmsId(st);
+            const rawBoundLmsId = String(st.lmsStudentId || "").trim();
             const isVerifiedInClassById =
-              crmStudentById.has(st.studentId) || crmStudentByNormName.has(normSt);
+              crmStudentById.has(stKey) ||
+              (boundLmsKey ? crmStudentById.has(boundLmsKey) : false) ||
+              crmStudentByNormName.has(normSt);
             if (
               (st.isActive === 0 || (hasVerifiedClassRoster && isVerifiedInClassById)) &&
-              !presentIds.has(st.studentId) &&
-              !(existingNameCounts.get(normSt) === 1 && allPresentNormNames.has(normSt))
+              !presentIds.has(stKey) &&
+              !(boundLmsKey && (presentIds.has(boundLmsKey) || presentCrmIds.has(boundLmsKey))) &&
+              !(!boundLmsKey && existingNameCounts.get(normSt) === 1 && allPresentNormNames.has(normSt))
             ) {
-              const crmInfo =
-                crmStudentById.get(st.studentId) ||
-                ((crmNameCounts.get(normSt) || 0) <= 1
+              const directCrm =
+                (boundLmsKey ? crmStudentById.get(boundLmsKey) : undefined) ||
+                crmStudentById.get(stKey);
+              const byNameCrm =
+                !directCrm &&
+                !boundLmsKey &&
+                existingNameCounts.get(normSt) === 1 &&
+                (crmNameCounts.get(normSt) || 0) === 1
                   ? crmStudentByNormName.get(normSt)
-                  : undefined);
-              presentIds.add(st.studentId);
+                  : undefined;
+              const crmInfo =
+                (directCrm && !presentCrmIds.has(normalizeLookupId(directCrm.id)) ? directCrm : undefined) ||
+                (byNameCrm && !presentCrmIds.has(normalizeLookupId(byNameCrm.id)) ? byNameCrm : undefined);
+              if (crmInfo) {
+                presentCrmIds.add(normalizeLookupId(crmInfo.id));
+              }
+              presentIds.add(stKey);
+              if (boundLmsKey) presentIds.add(boundLmsKey);
               allPresentNormNames.add(normSt);
               gqlStudents.push({
-                id: crmInfo?.id || st.studentId,
+                id: crmInfo?.id || rawBoundLmsId || st.studentId,
                 studentUid: st.studentId,
                 displayName: st.fullName,
               });
@@ -1717,24 +1823,39 @@ export class ScoreScraper {
           gqlNameCounts.set(norm, (gqlNameCounts.get(norm) || 0) + 1);
         }
 
+        // Pre-collect directly claimed CRM IDs so unmatched/inactive rows never steal another row's CRM record by name
+        const claimedCrmIds = new Set<string>();
+        for (const gqlSt of gqlStudents) {
+          const cKey = normalizeLookupId(gqlSt.id);
+          const sKey = normalizeLookupId(gqlSt.studentUid || gqlSt.id);
+          if (cKey && crmStudentById.has(cKey)) claimedCrmIds.add(cKey);
+          if (sKey && crmStudentById.has(sKey)) claimedCrmIds.add(sKey);
+        }
+
         // B2 (v3.9.44): Build active student UID set (prioritizing live CRM activeInClass over stale local DB)
         // so inactive-only submissions never fabricate active-class practice assignment.
         const activeStudentUidSet = new Set<string>();
         for (const gqlSt of gqlStudents) {
           const cId = String(gqlSt.id || "").trim();
           const sUid = String(gqlSt.studentUid || gqlSt.id || "").trim();
+          const cKey = normalizeLookupId(cId);
+          const sKey = normalizeLookupId(sUid);
           const disp = String(gqlSt.displayName || "").trim();
           const normDisp = normalizeName(disp);
           const crmInfo =
-            (cId ? crmStudentById.get(cId) : undefined) ||
-            (sUid ? crmStudentById.get(sUid) : undefined);
+            (cKey ? crmStudentById.get(cKey) : undefined) ||
+            (sKey ? crmStudentById.get(sKey) : undefined);
           let matchedLocal =
-            (sUid ? studentByIdMap.get(sUid) : undefined) ||
-            (cId ? studentByIdMap.get(cId) : undefined);
+            (sKey ? studentByIdMap.get(sKey) : undefined) ||
+            (cKey ? studentByIdMap.get(cKey) : undefined);
           if (!matchedLocal && crmInfo) {
             const normCrm = normalizeName(crmInfo.fullName);
             if (existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1) {
-              matchedLocal = studentByNameMap.get(normCrm);
+              const cand = studentByNameMap.get(normCrm);
+              const candBound = getEffectiveBoundLmsId(cand);
+              if (cand && (!candBound || candBound === normalizeLookupId(crmInfo.id))) {
+                matchedLocal = cand;
+              }
             }
           }
           if (
@@ -1746,14 +1867,21 @@ export class ScoreScraper {
             matchedLocal = studentByNameMap.get(normDisp);
           }
           const matchedNorm = matchedLocal ? normalizeName(matchedLocal.fullName) : "";
-          const resolvedCrm =
-            crmInfo ||
-            (matchedLocal?.lmsStudentId ? crmStudentById.get(matchedLocal.lmsStudentId) : undefined) ||
-            (matchedLocal?.studentId ? crmStudentById.get(matchedLocal.studentId) : undefined) ||
-            (matchedNorm &&
+          const matchedLocalBoundKey = getEffectiveBoundLmsId(matchedLocal);
+          const matchedLocalLmsKey = normalizeLookupId(matchedLocal?.lmsStudentId);
+          const byNameCrmLocal =
+            !matchedLocalBoundKey &&
+            matchedNorm &&
             existingNameCounts.get(matchedNorm) === 1 &&
             crmNameCounts.get(matchedNorm) === 1
               ? crmStudentByNormName.get(matchedNorm)
+              : undefined;
+          const resolvedCrm =
+            crmInfo ||
+            (matchedLocalLmsKey ? crmStudentById.get(matchedLocalLmsKey) : undefined) ||
+            (matchedLocal?.studentId ? crmStudentById.get(normalizeLookupId(matchedLocal.studentId)) : undefined) ||
+            (byNameCrmLocal && !claimedCrmIds.has(normalizeLookupId(byNameCrmLocal.id))
+              ? byNameCrmLocal
               : undefined);
           const isStActive = resolvedCrm
             ? resolvedCrm.activeInClass
@@ -1862,15 +1990,17 @@ export class ScoreScraper {
           const crmId = String(gqlSt.id || "").trim();
           const studentUid = String(gqlSt.studentUid || gqlSt.id || "").trim();
           const normName = normalizeName(displayName);
+          const crmKey = normalizeLookupId(crmId);
+          const studentUidKey = normalizeLookupId(studentUid);
           const crmStudent =
-            (crmId ? crmStudentById.get(crmId) : undefined) ||
-            (studentUid ? crmStudentById.get(studentUid) : undefined);
+            (crmKey ? crmStudentById.get(crmKey) : undefined) ||
+            (studentUidKey ? crmStudentById.get(studentUidKey) : undefined);
           const normCrmName = crmStudent ? normalizeName(crmStudent.fullName) : "";
 
-          // 1. Prefer exact local ID match
+          // 1. Prefer exact local ID match (case-insensitive for 24-hex ObjectIds)
           let matchedStudent =
-            (studentUid ? studentByIdMap.get(studentUid) : undefined) ||
-            (crmId ? studentByIdMap.get(crmId) : undefined);
+            (studentUidKey ? studentByIdMap.get(studentUidKey) : undefined) ||
+            (crmKey ? studentByIdMap.get(crmKey) : undefined);
 
           // 2. S2-05: Prefer verified GetClassById CRM student ID -> canonical fullName bridge OVER mutable displayName!
           if (!matchedStudent && crmStudent && normCrmName) {
@@ -1879,7 +2009,12 @@ export class ScoreScraper {
               (crmNameCounts.get(normCrmName) || 0) <= 1
             ) {
               const candidate = studentByNameMap.get(normCrmName);
-              if (candidate && !usedStudentIds.has(candidate.studentId)) {
+              const candBound = getEffectiveBoundLmsId(candidate);
+              if (
+                candidate &&
+                !usedStudentIds.has(normalizeLookupId(candidate.studentId)) &&
+                (!candBound || candBound === crmKey || candBound === normalizeLookupId(crmStudent.id))
+              ) {
                 matchedStudent = candidate;
               }
             } else if (
@@ -1901,7 +2036,7 @@ export class ScoreScraper {
             existingNameCounts.get(normName) === 1
           ) {
             const candidate = studentByNameMap.get(normName);
-            if (candidate && !usedStudentIds.has(candidate.studentId)) {
+            if (candidate && !usedStudentIds.has(normalizeLookupId(candidate.studentId))) {
               matchedStudent = candidate;
             }
           }
@@ -1936,28 +2071,36 @@ export class ScoreScraper {
             crmId ||
             (normSlug ? `STU_${classId}_${normSlug.toUpperCase()}` : `STU_${classId}_${sIdx + 1}`);
 
-          if (usedStudentIds.has(studentId)) {
+          const studentIdKey = normalizeLookupId(studentId);
+          if (usedStudentIds.has(studentIdKey)) {
             throw new Error(
               `Xung đột định danh học viên: Mã '${studentId}' bị trùng lặp cho học viên '${displayName}'.`
             );
           }
-          usedStudentIds.add(studentId);
+          usedStudentIds.add(studentIdKey);
 
           // B1 (v3.9.44): Live CRM activeInClass from GetClassById is source of truth (L12)
           // over stale local DB `matchedStudent.isActive`!
           const matchedNormName = matchedStudent ? normalizeName(matchedStudent.fullName) : "";
-          const resolvedCrmStudent =
-            crmStudent ||
-            (matchedStudent?.lmsStudentId
-              ? crmStudentById.get(matchedStudent.lmsStudentId)
-              : undefined) ||
-            (matchedStudent?.studentId
-              ? crmStudentById.get(matchedStudent.studentId)
-              : undefined) ||
-            (matchedNormName &&
+          const matchedBoundKey = getEffectiveBoundLmsId(matchedStudent);
+          const matchedLmsKey = normalizeLookupId(matchedStudent?.lmsStudentId);
+          const byNameCrmMatched =
+            !matchedBoundKey &&
+            matchedNormName &&
             existingNameCounts.get(matchedNormName) === 1 &&
             crmNameCounts.get(matchedNormName) === 1
               ? crmStudentByNormName.get(matchedNormName)
+              : undefined;
+          const resolvedCrmStudent =
+            crmStudent ||
+            (matchedLmsKey
+              ? crmStudentById.get(matchedLmsKey)
+              : undefined) ||
+            (matchedStudent?.studentId
+              ? crmStudentById.get(normalizeLookupId(matchedStudent.studentId))
+              : undefined) ||
+            (byNameCrmMatched && !claimedCrmIds.has(normalizeLookupId(byNameCrmMatched.id))
+              ? byNameCrmMatched
               : undefined);
           const isActive = resolvedCrmStudent
             ? resolvedCrmStudent.activeInClass
@@ -2395,7 +2538,7 @@ export class ScoreScraper {
             isRobotics,
             submissionGqlData,
             classByIdGqlData,
-            existingStudents,
+            existingStudents: rawExistingStudents,
             session14Evals,
             fallbackMatrix: { columns, rows },
             scrapedAt,
@@ -2494,9 +2637,10 @@ export class ScoreScraper {
 
     const submissionGql = params.submissionGqlData;
     const classByIdGql = params.classByIdGqlData;
-    const existingStudents = Array.isArray(params.existingStudents)
+    const rawExistingStudents = Array.isArray(params.existingStudents)
       ? params.existingStudents
       : [];
+    const existingStudents = filterSupersededLegacyUnboundStudents(rawExistingStudents);
     const session14Evals = Array.isArray(params.session14Evals)
       ? params.session14Evals
       : [];
@@ -2513,7 +2657,7 @@ export class ScoreScraper {
         const activeInClass = cs?.activeInClass !== false;
         if (id && fullName) {
           const norm = normalizeStudentNameKey(fullName);
-          crmById.set(id, { id, fullName, activeInClass });
+          crmById.set(normalizeLookupId(id), { id, fullName, activeInClass });
           crmNameCounts.set(norm, (crmNameCounts.get(norm) || 0) + 1);
           crmByNormName.set(norm, { id, fullName, activeInClass });
         }
@@ -2524,9 +2668,9 @@ export class ScoreScraper {
         for (const att of slot?.studentAttendance || []) {
           const id = String(att?.student?.id || "").trim();
           const fullName = String(att?.student?.fullName || "").trim();
-          if (id && fullName && !crmById.has(id)) {
+          if (id && fullName && !crmById.has(normalizeLookupId(id))) {
             const norm = normalizeStudentNameKey(fullName);
-            crmById.set(id, { id, fullName, activeInClass: true });
+            crmById.set(normalizeLookupId(id), { id, fullName, activeInClass: true });
             crmNameCounts.set(norm, (crmNameCounts.get(norm) || 0) + 1);
             if (!crmByNormName.has(norm)) {
               crmByNormName.set(norm, { id, fullName, activeInClass: true });
@@ -2536,15 +2680,34 @@ export class ScoreScraper {
       }
     }
 
-    // 2. Build existing SQLite student lookup maps
+    // 2. Build existing SQLite student lookup maps (order-invariant: direct studentId first, then unique lmsStudentId)
+    const rawExistingById = new Map<string, StudentRecord>();
+    for (const st of rawExistingStudents) {
+      rawExistingById.set(st.studentId, st);
+    }
     const existingById = new Map<string, StudentRecord>();
     const existingByNormName = new Map<string, StudentRecord>();
     const existingNameCounts = new Map<string, number>();
+    const existingLmsIdCounts = new Map<string, number>();
     for (const st of existingStudents) {
-      existingById.set(st.studentId, st);
+      existingById.set(normalizeLookupId(st.studentId), st);
+      const boundLmsId = normalizeLookupId(st.lmsStudentId);
+      if (boundLmsId) {
+        existingLmsIdCounts.set(boundLmsId, (existingLmsIdCounts.get(boundLmsId) || 0) + 1);
+      }
       const norm = normalizeStudentNameKey(st.fullName);
       existingNameCounts.set(norm, (existingNameCounts.get(norm) || 0) + 1);
       existingByNormName.set(norm, st);
+    }
+    for (const st of existingStudents) {
+      const boundLmsId = normalizeLookupId(st.lmsStudentId);
+      if (
+        boundLmsId &&
+        existingLmsIdCounts.get(boundLmsId) === 1 &&
+        !existingById.has(boundLmsId)
+      ) {
+        existingById.set(boundLmsId, st);
+      }
     }
 
     // 2b. S2-04: Build lookup maps for fallbackMatrix.rows so DOM BTVN cells attach to ANY candidate source
@@ -3057,11 +3220,11 @@ export class ScoreScraper {
     };
 
     const registerCandidate = (cand: CandidateStudentIdentity) => {
-      const sid = String(cand.studentId || "").trim();
-      if (!sid || seenStudentIds.has(sid)) return;
-      seenStudentIds.add(sid);
+      const sidKey = normalizeLookupId(cand.studentId);
+      if (!sidKey || seenStudentIds.has(sidKey)) return;
+      seenStudentIds.add(sidKey);
       if (cand.crmStudentId) {
-        seenCrmIds.add(cand.crmStudentId);
+        seenCrmIds.add(normalizeLookupId(cand.crmStudentId));
       }
       const norm = normalizeStudentNameKey(cand.fullName);
       if (norm) {
@@ -3093,13 +3256,15 @@ export class ScoreScraper {
         const studentUid = String(gs?.studentUid || gs?.id || "").trim();
         const rawDisplayName = String(gs?.displayName || `Học viên ${idx + 1}`).trim();
         const normDisplay = normalizeStudentNameKey(rawDisplayName);
-        const crmInfo = crmId ? crmById.get(crmId) : undefined;
+        const crmKey = normalizeLookupId(crmId);
+        const studentUidKey = normalizeLookupId(studentUid);
+        const crmInfo = crmKey ? crmById.get(crmKey) : undefined;
         const normCrm = crmInfo ? normalizeStudentNameKey(crmInfo.fullName) : "";
 
-        // 1. Direct ID match
+        // 1. Direct ID match (case-insensitive for 24-hex ObjectIds)
         let matchedExisting =
-          (studentUid ? existingById.get(studentUid) : undefined) ||
-          (crmId ? existingById.get(crmId) : undefined);
+          (studentUidKey ? existingById.get(studentUidKey) : undefined) ||
+          (crmKey ? existingById.get(crmKey) : undefined);
 
         // 2. S2-05: Prefer verified CRM ID -> canonical fullName bridge OVER mutable displayName!
         if (!matchedExisting && crmInfo && normCrm) {
@@ -3108,7 +3273,12 @@ export class ScoreScraper {
             (crmNameCounts.get(normCrm) || 0) <= 1
           ) {
             const candidate = existingByNormName.get(normCrm);
-            if (candidate && !seenStudentIds.has(candidate.studentId)) {
+            const candBound = getEffectiveBoundLmsId(candidate);
+            if (
+              candidate &&
+              !seenStudentIds.has(normalizeLookupId(candidate.studentId)) &&
+              (!candBound || candBound === crmKey || candBound === normalizeLookupId(crmInfo.id))
+            ) {
               matchedExisting = candidate;
             }
           } else if (
@@ -3131,7 +3301,7 @@ export class ScoreScraper {
           existingNameCounts.get(normDisplay) === 1
         ) {
           const candidate = existingByNormName.get(normDisplay);
-          if (candidate && !seenStudentIds.has(candidate.studentId)) {
+          if (candidate && !seenStudentIds.has(normalizeLookupId(candidate.studentId))) {
             matchedExisting = candidate;
           }
         }
@@ -3169,7 +3339,8 @@ export class ScoreScraper {
       if (crmById.size > 0) {
         for (const crmInfo of crmById.values()) {
           const normCrm = normalizeStudentNameKey(crmInfo.fullName);
-          if (seenCrmIds.has(crmInfo.id) || seenStudentIds.has(crmInfo.id)) continue;
+          const crmKey = normalizeLookupId(crmInfo.id);
+          if (seenCrmIds.has(crmKey) || seenStudentIds.has(crmKey)) continue;
           if (
             (crmNameCounts.get(normCrm) || 0) <= 1 &&
             seenNormNamesWithoutCrm.has(normCrm)
@@ -3179,11 +3350,11 @@ export class ScoreScraper {
             );
             if (existingCand) {
               existingCand.crmStudentId = crmInfo.id;
-              seenCrmIds.add(crmInfo.id);
+              seenCrmIds.add(crmKey);
             }
             continue;
           }
-          const matchedById = existingById.get(crmInfo.id);
+          const matchedById = existingById.get(crmKey);
           if (
             !matchedById &&
             existingStudents.length > 0 &&
@@ -3195,14 +3366,19 @@ export class ScoreScraper {
               `Xung đột định danh học viên: Có nhiều học viên trùng tên '${crmInfo.fullName}' trong danh sách lớp '${cleanClassCode}', không thể ánh xạ tự động.`
             );
           }
+          const nameCandidate =
+            existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
+              ? existingByNormName.get(normCrm)
+              : undefined;
+          const nameCandBound = getEffectiveBoundLmsId(nameCandidate);
           const matchedExisting =
             matchedById ||
-            (existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
-              ? existingByNormName.get(normCrm)
+            (nameCandidate && (!nameCandBound || nameCandBound === crmKey)
+              ? nameCandidate
               : undefined);
           if (!crmInfo.activeInClass && !matchedExisting) continue;
           const studentId =
-            matchedExisting && !seenStudentIds.has(matchedExisting.studentId)
+            matchedExisting && !seenStudentIds.has(normalizeLookupId(matchedExisting.studentId))
               ? matchedExisting.studentId
               : crmInfo.id;
           const isActive = crmInfo.activeInClass;
@@ -3217,11 +3393,24 @@ export class ScoreScraper {
       }
       for (const st of existingStudents) {
         const normSt = normalizeStudentNameKey(st.fullName);
-        if (seenStudentIds.has(st.studentId)) continue;
-        if (existingNameCounts.get(normSt) === 1 && seenNormNames.has(normSt)) continue;
+        const stKey = normalizeLookupId(st.studentId);
+        const boundLmsKey = getEffectiveBoundLmsId(st);
+        if (seenStudentIds.has(stKey)) continue;
+        if (boundLmsKey && (seenCrmIds.has(boundLmsKey) || seenStudentIds.has(boundLmsKey))) continue;
+        if (!boundLmsKey && existingNameCounts.get(normSt) === 1 && seenNormNames.has(normSt)) continue;
+        const directCrm =
+          (boundLmsKey ? crmById.get(boundLmsKey) : undefined) ||
+          crmById.get(stKey);
+        const byNameCrm =
+          !directCrm &&
+          !boundLmsKey &&
+          existingNameCounts.get(normSt) === 1 &&
+          (crmNameCounts.get(normSt) || 0) === 1
+            ? crmByNormName.get(normSt)
+            : undefined;
         const crmInfo =
-          crmById.get(st.studentId) ||
-          ((crmNameCounts.get(normSt) || 0) <= 1 ? crmByNormName.get(normSt) : undefined);
+          (directCrm && !seenCrmIds.has(normalizeLookupId(directCrm.id)) ? directCrm : undefined) ||
+          (byNameCrm && !seenCrmIds.has(normalizeLookupId(byNameCrm.id)) ? byNameCrm : undefined);
         registerCandidate({
           studentId: st.studentId,
           studentUid: st.studentId,
@@ -3233,8 +3422,9 @@ export class ScoreScraper {
     } else if (crmById.size > 0) {
       // Robotics classes or classes with GetClassById roster
       for (const crmInfo of crmById.values()) {
+        const crmKey = normalizeLookupId(crmInfo.id);
         const normCrm = normalizeStudentNameKey(crmInfo.fullName);
-        const matchedById = existingById.get(crmInfo.id);
+        const matchedById = existingById.get(crmKey);
         if (
           !matchedById &&
           existingStudents.length > 0 &&
@@ -3246,13 +3436,18 @@ export class ScoreScraper {
             `Xung đột định danh học viên: Có nhiều học viên trùng tên '${crmInfo.fullName}' trong danh sách lớp '${cleanClassCode}', không thể ánh xạ tự động.`
           );
         }
+        const nameCandidate =
+          existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
+            ? existingByNormName.get(normCrm)
+            : undefined;
+        const nameCandBound = getEffectiveBoundLmsId(nameCandidate);
         const matchedExisting =
           matchedById ||
-          (existingNameCounts.get(normCrm) === 1 && (crmNameCounts.get(normCrm) || 0) <= 1
-            ? existingByNormName.get(normCrm)
+          (nameCandidate && (!nameCandBound || nameCandBound === crmKey)
+            ? nameCandidate
             : undefined);
         const studentId =
-          matchedExisting && !seenStudentIds.has(matchedExisting.studentId)
+          matchedExisting && !seenStudentIds.has(normalizeLookupId(matchedExisting.studentId))
             ? matchedExisting.studentId
             : crmInfo.id;
         const isActive = crmInfo.activeInClass;
@@ -3266,8 +3461,11 @@ export class ScoreScraper {
       }
       for (const st of existingStudents) {
         const normSt = normalizeStudentNameKey(st.fullName);
-        if (seenStudentIds.has(st.studentId)) continue;
-        if (existingNameCounts.get(normSt) === 1 && seenNormNames.has(normSt)) continue;
+        const stKey = normalizeLookupId(st.studentId);
+        const boundLmsKey = getEffectiveBoundLmsId(st);
+        if (seenStudentIds.has(stKey)) continue;
+        if (boundLmsKey && (seenCrmIds.has(boundLmsKey) || seenStudentIds.has(boundLmsKey))) continue;
+        if (!boundLmsKey && existingNameCounts.get(normSt) === 1 && seenNormNames.has(normSt)) continue;
         registerCandidate({
           studentId: st.studentId,
           studentUid: st.studentId,
@@ -3284,8 +3482,8 @@ export class ScoreScraper {
       for (const row of params.fallbackMatrix.rows) {
         const norm = normalizeStudentNameKey(row.fullName);
         const crmInfo =
-          crmById.get(row.studentId) ||
-          (row.studentUid ? crmById.get(row.studentUid) : undefined) ||
+          crmById.get(normalizeLookupId(row.studentId)) ||
+          (row.studentUid ? crmById.get(normalizeLookupId(row.studentUid)) : undefined) ||
           (crmNameCounts.get(norm) === 1 ? crmByNormName.get(norm) : undefined);
         registerCandidate({
           studentId: row.studentId,
@@ -3315,7 +3513,7 @@ export class ScoreScraper {
       const sid = String(ev?.studentId || "").trim();
       if (!sid) continue;
       evalByStudentId.set(sid, ev);
-      const matchedSt = existingById.get(sid);
+      const matchedSt = rawExistingById.get(sid);
       if (matchedSt) {
         evalByNormName.set(normalizeStudentNameKey(matchedSt.fullName), ev);
       }

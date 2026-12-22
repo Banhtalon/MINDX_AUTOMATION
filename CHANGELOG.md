@@ -1,5 +1,21 @@
 # CHANGELOG — LỊCH SỬ PHIÊN BẢN DỰ ÁN MINDX AUTOMATION BOT
 
+## [v3.9.63] - 2026-12-22
+> **Sửa Triệt Để Lỗi Nhân Đôi Học Viên `STU_*` Cũ (`0/14 -`) Trên `/homework-grader` & Cảnh Báo Giả `Học viên mới trên LMS chưa đồng bộ vào lớp` Trên `/session-comments` Khi Nâng Cấp DB Cũ Lên `v3.9.37+` — Đạt Kiểm Định Độc Lập `Gemini Neon (XHigh)` Vòng 1 → Vòng 2 (`VERDICT: GO`, đóng trọn `P2-1`, `P2-2`, `P3-1`, `0` lỗi P0/P1/P2/P3 mở, PASS `9/9` bộ kiểm thử cô lập + `14/14` probe đối kháng độc lập + Live Read-Only Canary `GATE-06` `5078ms`).**
+
+### 🐛 Nguyên nhân gốc rễ & Bản vá (`src/lib/playwright/scrape-scores.ts`)
+- **Nguyên nhân:** Khi nâng cấp DB từ `v3.9.11` lên `v3.9.62`, `ClassSyncer` giữ đúng quy tắc `[J01 v3.9.37]` (tạo dòng học viên chuẩn `24-hex` mới và tắt `isActive = 0` dòng `STU_*` cũ chưa gắn `lmsStudentId`). Tuy nhiên `ScoreScraper` trước đây đếm cả dòng `STU_*` cũ đã tắt nên `existingNameCounts = 2`, hồi sinh dòng ma `STU_*` (`0/14 -`) và cướp `crmInfo.activeInClass = true` của học viên thật theo tên trùng.
+- **Sửa lỗi (`src/lib/playwright/scrape-scores.ts`):**
+  - Xuất `filterSupersededLegacyUnboundStudents(existingStudents)` (dùng `normalizeVietnameseNamePreserveTones` / fallback NFC giữ nguyên dấu thanh — đóng `P2-2` không bao giờ gộp/xóa `"Nguyễn Hoa"` khi có `"Nguyễn Hòa"`), chỉ loại bỏ dòng `isActive = 0` + `^STU_` + `!lmsStudentId` đã có dòng chuẩn `24-hex` hoặc đã gắn `lmsStudentId` trùng tên đầy đủ có dấu. Bảo toàn `100%` lịch sử `STU_*` trong SQLite, dòng `STU_*` đang hoạt động, dòng `STU_*` đã nghỉ chưa thay thế, dòng `STU_*` đã gắn `lmsStudentId`, và mọi cặp học viên thật trùng tên.
+  - Chuẩn hóa `normalizeLookupId` (trim + lowercase `24-hex`) và `getEffectiveBoundLmsId` (xem cả `studentId` `24-hex` thiếu `lmsStudentId` là đã gắn mã — đóng `P3-1`) đồng bộ trên mọi `Map`/`Set` tra cứu (`studentByIdMap`, `crmStudentById`, `existingById`, `crmById`, `existingLmsIdCounts`, `presentIds`, `presentCrmIds`, `claimedCrmIds`, `seenStudentIds`, `seenCrmIds`, `usedStudentIds`) trong khi giữ nguyên định dạng ID gốc ở kết quả trả về.
+  - Dựng bí danh `lmsStudentId` duy nhất 2 lượt (bất biến thứ tự dòng) và chặn cướp `crmInfo` theo tên giữa các học viên trùng tên bằng `presentCrmIds`/`seenCrmIds`/`claimedCrmIds`, đồng thời truyền `existingStudents: rawExistingStudents` vào cả `2` điểm gọi `extractReportCardSnapshotFromGql` (Robotics & persisted Coding/Robotics — đóng `P2-1`) để `rawExistingById` giữ nguyên liên kết với đánh giá Buổi 14 lưu theo mã `STU_*_1` cũ.
+  - Chặn cầu nối tên `S2-05` và bỏ qua dòng theo tên (`!boundLmsKey`) khi bản ghi có mã `24-hex` xung đột (`candBound && candBound !== crmKey`).
+
+### 🧪 Kiểm thử & Phiên bản `3.9.63`
+- Thêm mới `scripts/test-v3963-superseded-legacy-students.ts` (`[S1..S6]`, bao phủ `P2-1` Robotics/Coding, `P2-2` dấu thanh, `P3-1a/b/c` hoa/thường & `24-hex` thiếu `lmsStudentId`, chống cướp `crmInfo`, và `lookupPreviousSessionUnsubmittedBtvn`).
+- **Toàn bộ PASS cô lập (`os.tmpdir()`):** `tsc --noEmit --incremental false`, `test-v3963-superseded-legacy-students`, `test-v3944-btvn-zalo`, `test-v3949-btvn-inprogress-and-copy`, `test-v3955-homework-bound-lms-id` (`[H01..H14]`), `test-real-fixtures-contract` (`8/8`), `test-local-qr-and-version-v3930` (`v3.9.63`), `test-homework-checkpoint-v394` (`11/11`), `test-checkpoint-csa04-v386` (`7/7`), `14/14` probe đối kháng độc lập Vòng 2, và Live Read-Only Canary `GATE-06` (`5078ms`). *(Ghi nhận minh bạch: `test-report-card-v330` `[RC-01..05]` PASS, `[RC-06]` lệch CRLF Windows ở tệp không sửa; `test-resubmitted-homework-v398` `[RESUB-01..08]` PASS, `[RESUB-09]` dữ liệu cũ trước `v3.9.55`.)*
+- Nâng đồng bộ phiên bản **`3.9.63`** (`package.json`, `package-lock.json`, `0` thay đổi phụ thuộc).
+
 ## [v3.9.62 — Đồng bộ Barem GI] - 2026-12-22
 ### 📝 Đồng bộ cấu hình Barem (`data/config/grading_rubrics.json`)
 - Bổ sung 2 barem chấm điểm mới cho khóa `GI` (GameMaker, tổng `100/100` điểm với `3` tiêu chí mỗi barem, `0` PII):
