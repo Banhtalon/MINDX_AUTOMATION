@@ -13,6 +13,7 @@ import {
   getCoursesSyllabus,
   getZaloTemplates,
   doesClassCodeMatchCourseCode,
+  resolveSessionStudyMaterials,
   type CourseSyllabus,
   type RunningClassItem,
 } from "@/lib/db/json-config";
@@ -41,6 +42,37 @@ const safeFilterInheritableQuickTags =
 
 const safeIsClassroomLogPending =
   typeof isClassroomLogPending === "function" ? isClassroomLogPending : () => false;
+
+const safeResolveSessionStudyMaterialsList =
+  typeof resolveSessionStudyMaterials === "function"
+    ? resolveSessionStudyMaterials
+    : (course?: CourseSyllabus | null, sessionNumber?: number | null) => {
+        if (!course) return { url: "", label: "", source: "none" as const };
+        const num = Number(sessionNumber);
+        const matchedSess =
+          Number.isFinite(num) && num > 0 && Array.isArray(course.sessions)
+            ? course.sessions.find((s) => Number(s?.sessionNumber) === num)
+            : undefined;
+        const sessionUrl =
+          typeof matchedSess?.studyMaterialsUrl === "string"
+            ? matchedSess.studyMaterialsUrl.trim()
+            : "";
+        const courseUrl =
+          typeof course.studyMaterialsUrl === "string" ? course.studyMaterialsUrl.trim() : "";
+        const sessionLabel =
+          typeof matchedSess?.studyMaterialsLabel === "string"
+            ? matchedSess.studyMaterialsLabel.trim()
+            : "";
+        const courseLabel =
+          typeof course.studyMaterialsLabel === "string"
+            ? course.studyMaterialsLabel.trim()
+            : "";
+        return {
+          url: sessionUrl || courseUrl || "",
+          label: sessionLabel || courseLabel || "",
+          source: sessionUrl ? ("session" as const) : courseUrl ? ("course" as const) : ("none" as const),
+        };
+      };
 
 function parseVerifiedSessionNumber(sid: unknown, dbSessionNum?: unknown): number {
   const n = Number(dbSessionNum);
@@ -412,12 +444,9 @@ export async function GET(req: Request) {
     );
     const syllabusList = getCoursesSyllabus();
     const matchedCourse = matchCourseForClassCodeStrict(classId, syllabusList);
-    const studyMaterialsUrl = matchedCourse?.studyMaterialsUrl
-      ? String(matchedCourse.studyMaterialsUrl).trim()
-      : "";
-    const studyMaterialsLabel = matchedCourse?.studyMaterialsLabel
-      ? String(matchedCourse.studyMaterialsLabel).trim()
-      : "";
+    const resolvedMaterials = safeResolveSessionStudyMaterialsList(matchedCourse, curSessNum);
+    const studyMaterialsUrl = resolvedMaterials.url;
+    const studyMaterialsLabel = resolvedMaterials.label;
     const nextSessRow =
       curSessNum > 0
         ? allSessions.find((s) => Number(s.sessionNumber) === curSessNum + 1)

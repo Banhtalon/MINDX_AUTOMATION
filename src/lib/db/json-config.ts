@@ -71,6 +71,8 @@ export interface CourseSession {
   topic: string;
   keyKnowledge: string[];
   homeworkBrief: string;
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
 }
 
 export interface CourseSyllabus {
@@ -107,6 +109,47 @@ export function doesClassCodeMatchCourseCode(
   const exactTokenOrNumberedRegex = new RegExp(`^${escapedCourse}(?:$|\\d+$)`);
   const segments = cleanClass.split(/[^A-Z0-9]+/).filter(Boolean);
   return segments.some((seg) => exactTokenOrNumberedRegex.test(seg));
+}
+
+export interface ResolvedStudyMaterials {
+  url: string;
+  label: string;
+  source: "session" | "course" | "none";
+}
+
+export function resolveSessionStudyMaterials(
+  course?: Pick<CourseSyllabus, "studyMaterialsUrl" | "studyMaterialsLabel" | "sessions"> | null,
+  sessionNumber?: number | null
+): ResolvedStudyMaterials {
+  if (!course) {
+    return { url: "", label: "", source: "none" };
+  }
+  const num = Number(sessionNumber);
+  const matchedSession =
+    Number.isFinite(num) && num > 0 && Array.isArray(course.sessions)
+      ? course.sessions.find((s) => Number(s?.sessionNumber) === num)
+      : undefined;
+  const sessionUrl =
+    typeof matchedSession?.studyMaterialsUrl === "string"
+      ? matchedSession.studyMaterialsUrl.trim()
+      : "";
+  const courseUrl =
+    typeof course.studyMaterialsUrl === "string" ? course.studyMaterialsUrl.trim() : "";
+  const sessionLabel =
+    typeof matchedSession?.studyMaterialsLabel === "string"
+      ? matchedSession.studyMaterialsLabel.trim()
+      : "";
+  const courseLabel =
+    typeof course.studyMaterialsLabel === "string" ? course.studyMaterialsLabel.trim() : "";
+
+  const url = sessionUrl || courseUrl || "";
+  const label = sessionLabel || courseLabel || "";
+  const source: "session" | "course" | "none" = sessionUrl
+    ? "session"
+    : courseUrl
+    ? "course"
+    : "none";
+  return { url, label, source };
 }
 
 export function findLessonInSyllabus(

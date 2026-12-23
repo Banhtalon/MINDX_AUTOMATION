@@ -51,6 +51,8 @@ export interface ZaloSyllabusSessionInput {
   topic: string;
   keyKnowledge?: string[];
   homeworkBrief?: string;
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
 }
 
 export interface ZaloSyllabusCourseInput {
@@ -949,8 +951,12 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
   const matchedCourse = sortedSyllabus.find((c) =>
     doesClassCodeMatchCourseCodePure(upperCode, c.courseCode)
   );
-  const currentSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === sessionNum);
-  const nextSyllabusSess = matchedCourse?.sessions.find((s) => s.sessionNumber === nextSessionNum);
+  const currentSyllabusSess = matchedCourse?.sessions.find(
+    (s) => Number(s.sessionNumber) === Number(sessionNum)
+  );
+  const nextSyllabusSess = matchedCourse?.sessions.find(
+    (s) => Number(s.sessionNumber) === Number(nextSessionNum)
+  );
 
   const effectiveTopic =
     params.currentTopic ||
@@ -1045,16 +1051,16 @@ export function buildAutoZaloBroadcastText(params: BuildAutoZaloBroadcastParams)
     section2Blocks.push(activePart2);
   }
 
-  const effectiveStudyMaterialsUrl = String(
+  const effectiveStudyMaterialsUrl =
     params.studyMaterialsUrl !== undefined
-      ? params.studyMaterialsUrl
-      : matchedCourse?.studyMaterialsUrl || ""
-  ).trim();
-  const effectiveStudyMaterialsLabel = String(
+      ? String(params.studyMaterialsUrl || "").trim()
+      : String(currentSyllabusSess?.studyMaterialsUrl || "").trim() ||
+        String(matchedCourse?.studyMaterialsUrl || "").trim();
+  const effectiveStudyMaterialsLabel =
     params.studyMaterialsLabel !== undefined
-      ? params.studyMaterialsLabel
-      : matchedCourse?.studyMaterialsLabel || ""
-  ).trim();
+      ? String(params.studyMaterialsLabel || "").trim()
+      : String(currentSyllabusSess?.studyMaterialsLabel || "").trim() ||
+        String(matchedCourse?.studyMaterialsLabel || "").trim();
 
   const section3Block =
     params.includePart3MediaReminder === true

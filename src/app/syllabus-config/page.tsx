@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   Plus,
   Save,
@@ -16,6 +17,20 @@ interface CourseSessionItem {
   topic: string;
   keyKnowledge: string[];
   homeworkBrief: string;
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
+}
+
+function getSafeExternalHttpUrl(raw?: string): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
 }
 
 interface CourseSyllabusItem {
@@ -126,7 +141,31 @@ export default function SyllabusConfigPage() {
       if (serverRevisionRef.current[section]) {
         payload.expectedRevision = serverRevisionRef.current[section];
       }
-      if (section === "courses") payload.courses = courses;
+      if (section === "courses") {
+        payload.courses = courses.map((course) => ({
+          ...course,
+          sessions: course.sessions.map((sess) => {
+            const nextSess: CourseSessionItem = { ...sess };
+            if (typeof nextSess.studyMaterialsUrl === "string") {
+              const trimmedUrl = nextSess.studyMaterialsUrl.trim();
+              if (trimmedUrl) {
+                nextSess.studyMaterialsUrl = trimmedUrl;
+              } else {
+                delete nextSess.studyMaterialsUrl;
+              }
+            }
+            if (typeof nextSess.studyMaterialsLabel === "string") {
+              const trimmedLabel = nextSess.studyMaterialsLabel.trim();
+              if (trimmedLabel) {
+                nextSess.studyMaterialsLabel = trimmedLabel;
+              } else {
+                delete nextSess.studyMaterialsLabel;
+              }
+            }
+            return nextSess;
+          }),
+        }));
+      }
       if (section === "quickTags") payload.quickTags = quickTags;
 
       const res = await fetch("/api/config", {
@@ -327,7 +366,12 @@ export default function SyllabusConfigPage() {
                 </div>
 
                 <div className="space-y-2.5 max-h-[580px] overflow-y-auto pr-1">
-                  {courses.map((course, idx) => (
+                  {courses.map((course, idx) => {
+                    const trimmedCourseMaterialsUrl = String(course.studyMaterialsUrl || "").trim();
+                    const coveredSessions = trimmedCourseMaterialsUrl
+                      ? []
+                      : course.sessions.filter((s) => Boolean(s.studyMaterialsUrl?.trim()));
+                    return (
                     <div
                       key={idx}
                       onClick={() => setSelectedCourseIdx(idx)}
@@ -337,19 +381,29 @@ export default function SyllabusConfigPage() {
                           : "bg-slate-950 border-slate-800 hover:border-slate-700 border-l-rose-500"
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-extrabold text-orange-400 text-sm">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-orange-400 text-sm shrink-0">
                           {course.courseCode}
                         </span>
-                        <div className="flex items-center gap-1.5">
-                          {course.studyMaterialsUrl && (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {trimmedCourseMaterialsUrl ? (
                             <span
-                              title={course.studyMaterialsUrl}
+                              title={trimmedCourseMaterialsUrl}
                               className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950/80 border border-emerald-700 text-emerald-300"
                             >
                               🔗 Học liệu
                             </span>
-                          )}
+                          ) : coveredSessions.length > 0 ? (
+                            <span
+                              data-testid={`course-session-materials-badge-${course.courseCode}`}
+                              title={`Đã gắn tài liệu riêng cho ${coveredSessions.length}/${course.sessions.length} buổi: ${coveredSessions
+                                .map((s) => `Buổi ${s.sessionNumber}`)
+                                .join(", ")}`}
+                              className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#e0f2fe] text-[#075985] border-2 border-[#0f172a] dark:bg-[#0c2d48] dark:text-[#bae6fd] dark:border-[#38bdf8]"
+                            >
+                              🔗 {coveredSessions.length}/{course.sessions.length} buổi
+                            </span>
+                          ) : null}
                           {course.checkpointSessions && course.checkpointSessions.length > 0 && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold mindx-badge-amber">
                               ⚡ CP: {course.checkpointSessions.join(", ")}
@@ -364,7 +418,8 @@ export default function SyllabusConfigPage() {
                         {course.courseName}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -753,6 +808,67 @@ export default function SyllabusConfigPage() {
                                 />
                               </div>
                             </div>
+
+                            {(() => {
+                              const safeSessionMaterialsUrl = getSafeExternalHttpUrl(
+                                sess.studyMaterialsUrl
+                              );
+                              const inputId = `session-materials-url-input-${sIdx}`;
+                              return (
+                                <div>
+                                  <label
+                                    htmlFor={inputId}
+                                    className="block text-[11px] font-bold text-[#334155] dark:text-[#cbd5e1] mb-1"
+                                  >
+                                    Link tài liệu riêng buổi học (tùy chọn — ưu tiên hơn link cả khóa)
+                                  </label>
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      id={inputId}
+                                      type="url"
+                                      data-testid={`session-materials-url-${sess.sessionNumber}`}
+                                      value={sess.studyMaterialsUrl || ""}
+                                      placeholder="https://drive.google.com/file/d/.../view?usp=drive_link"
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setCourses((prev) =>
+                                          prev.map((c, i) =>
+                                            i === selectedCourseIdx
+                                              ? {
+                                                  ...c,
+                                                  sessions: c.sessions.map((s, j) => {
+                                                    if (j !== sIdx) return s;
+                                                    if (!val) {
+                                                      const rest = { ...s };
+                                                      delete rest.studyMaterialsUrl;
+                                                      return rest;
+                                                    }
+                                                    return { ...s, studyMaterialsUrl: val };
+                                                  }),
+                                                }
+                                              : c
+                                          )
+                                        );
+                                      }}
+                                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white text-[#0f172a] placeholder:text-[#475569] border-2 border-[#0f172a] shadow-[2px_2px_0px_#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] dark:placeholder:text-[#94a3b8] dark:border-[#475569] dark:shadow-[2px_2px_0px_#020617] text-xs font-medium"
+                                    />
+                                    {safeSessionMaterialsUrl && (
+                                      <a
+                                        href={safeSessionMaterialsUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        data-testid={`session-materials-open-${sess.sessionNumber}`}
+                                        title={`Mở tài liệu Buổi ${sess.sessionNumber} trong tab mới`}
+                                        className="neo-btn-blue mindx-dark-keep px-2.5 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1 shrink-0"
+                                      >
+                                        <ExternalLink className="w-3.5 h-3.5" />
+                                        <span>Mở link</span>
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         ))}
                       </div>

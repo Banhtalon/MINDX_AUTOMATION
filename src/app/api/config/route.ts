@@ -75,6 +75,54 @@ function getOrAssignUpdatedAtForRevision(sectionKey: string, revision: string): 
   return iso;
 }
 
+function validateStudyMaterialsFields(
+  rawUrl: unknown,
+  rawLabel: unknown,
+  scopeLabel: string
+): { ok: true; url: string; label: string } | { ok: false; error: string } {
+  if (rawUrl !== undefined && rawUrl !== null && typeof rawUrl !== "string") {
+    return {
+      ok: false,
+      error: `Link tài liệu / học liệu (studyMaterialsUrl) của ${scopeLabel} phải là chuỗi ký tự hợp lệ.`,
+    };
+  }
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (url) {
+    let isValidMaterialUrl = false;
+    if (!/\s/.test(url)) {
+      try {
+        const parsedUrl = new URL(url);
+        isValidMaterialUrl =
+          parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:";
+      } catch {
+        isValidMaterialUrl = false;
+      }
+    }
+    if (!isValidMaterialUrl) {
+      return {
+        ok: false,
+        error: `Link tài liệu / học liệu của ${scopeLabel} phải là đường dẫn http:// hoặc https:// hợp lệ.`,
+      };
+    }
+  }
+
+  if (rawLabel !== undefined && rawLabel !== null && typeof rawLabel !== "string") {
+    return {
+      ok: false,
+      error: `Nhãn hiển thị tài liệu (studyMaterialsLabel) của ${scopeLabel} phải là chuỗi ký tự hợp lệ.`,
+    };
+  }
+  const label = typeof rawLabel === "string" ? rawLabel.trim() : "";
+  if (label.length > 200) {
+    return {
+      ok: false,
+      error: `Nhãn hiển thị tài liệu của ${scopeLabel} không được vượt quá 200 ký tự.`,
+    };
+  }
+
+  return { ok: true, url, label };
+}
+
 function matchesExpectedToken(
   body: Record<string, unknown>,
   sectionKey: string,
@@ -316,11 +364,28 @@ export async function POST(req: Request) {
                 .filter(Boolean)
             : [];
 
+          const sessMaterials = validateStudyMaterialsFields(
+            s.studyMaterialsUrl,
+            s.studyMaterialsLabel,
+            `buổi ${s.sessionNumber} khóa '${courseCode}'`
+          );
+          if (!sessMaterials.ok) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: sessMaterials.error,
+              },
+              { status: 400 }
+            );
+          }
+
           sessions.push({
             sessionNumber: s.sessionNumber,
             topic: s.topic.trim(),
             keyKnowledge,
             homeworkBrief: typeof s.homeworkBrief === "string" ? s.homeworkBrief.trim() : "",
+            ...(sessMaterials.url ? { studyMaterialsUrl: sessMaterials.url } : {}),
+            ...(sessMaterials.label ? { studyMaterialsLabel: sessMaterials.label } : {}),
           });
         }
 
@@ -338,71 +403,22 @@ export async function POST(req: Request) {
           checkpointSessions = getDefaultCheckpointSessions(courseCode);
         }
 
-        if (
-          rawCourse.studyMaterialsUrl !== undefined &&
-          rawCourse.studyMaterialsUrl !== null &&
-          typeof rawCourse.studyMaterialsUrl !== "string"
-        ) {
+        const courseMaterials = validateStudyMaterialsFields(
+          rawCourse.studyMaterialsUrl,
+          rawCourse.studyMaterialsLabel,
+          `khóa '${courseCode}'`
+        );
+        if (!courseMaterials.ok) {
           return NextResponse.json(
             {
               success: false,
-              error: `Link tài liệu / học liệu (studyMaterialsUrl) của khóa '${courseCode}' phải là chuỗi ký tự hợp lệ.`,
+              error: courseMaterials.error,
             },
             { status: 400 }
           );
         }
-        const studyMaterialsUrl =
-          typeof rawCourse.studyMaterialsUrl === "string"
-            ? rawCourse.studyMaterialsUrl.trim()
-            : "";
-        if (studyMaterialsUrl) {
-          let isValidMaterialUrl = false;
-          if (!/\s/.test(studyMaterialsUrl)) {
-            try {
-              const parsedUrl = new URL(studyMaterialsUrl);
-              isValidMaterialUrl =
-                parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:";
-            } catch {
-              isValidMaterialUrl = false;
-            }
-          }
-          if (!isValidMaterialUrl) {
-            return NextResponse.json(
-              {
-                success: false,
-                error: `Link tài liệu / học liệu của khóa '${courseCode}' phải là đường dẫn http:// hoặc https:// hợp lệ.`,
-              },
-              { status: 400 }
-            );
-          }
-        }
-
-        if (
-          rawCourse.studyMaterialsLabel !== undefined &&
-          rawCourse.studyMaterialsLabel !== null &&
-          typeof rawCourse.studyMaterialsLabel !== "string"
-        ) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Nhãn hiển thị tài liệu (studyMaterialsLabel) của khóa '${courseCode}' phải là chuỗi ký tự hợp lệ.`,
-            },
-            { status: 400 }
-          );
-        }
-        const studyMaterialsLabel =
-          typeof rawCourse.studyMaterialsLabel === "string"
-            ? rawCourse.studyMaterialsLabel.trim()
-            : "";
-        if (studyMaterialsLabel.length > 200) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Nhãn hiển thị tài liệu của khóa '${courseCode}' không được vượt quá 200 ký tự.`,
-            },
-            { status: 400 }
-          );
-        }
+        const studyMaterialsUrl = courseMaterials.url;
+        const studyMaterialsLabel = courseMaterials.label;
 
         normalizedCourses.push({
           courseCode,
@@ -459,6 +475,18 @@ export async function POST(req: Request) {
               const revertedMaterialsLabel =
                 (curr.studyMaterialsLabel ?? "") !== (base.studyMaterialsLabel ?? "") &&
                 (inc.studyMaterialsLabel ?? "") === (base.studyMaterialsLabel ?? "");
+              const revertedSessionMaterials = curr.sessions.some((cs) => {
+                const bs = base.sessions.find((x) => x.sessionNumber === cs.sessionNumber);
+                const is = inc.sessions.find((x) => x.sessionNumber === cs.sessionNumber);
+                if (!bs || !is) return false;
+                const revUrl =
+                  (cs.studyMaterialsUrl ?? "") !== (bs.studyMaterialsUrl ?? "") &&
+                  (is.studyMaterialsUrl ?? "") === (bs.studyMaterialsUrl ?? "");
+                const revLabel =
+                  (cs.studyMaterialsLabel ?? "") !== (bs.studyMaterialsLabel ?? "") &&
+                  (is.studyMaterialsLabel ?? "") === (bs.studyMaterialsLabel ?? "");
+                return revUrl || revLabel;
+              });
 
               if (
                 revertedName ||
@@ -466,7 +494,8 @@ export async function POST(req: Request) {
                 revertedSessions ||
                 revertedCheckpoints ||
                 revertedMaterialsUrl ||
-                revertedMaterialsLabel
+                revertedMaterialsLabel ||
+                revertedSessionMaterials
               ) {
                 return NextResponse.json(
                   {

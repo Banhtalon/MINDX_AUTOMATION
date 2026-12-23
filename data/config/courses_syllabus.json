@@ -3,6 +3,7 @@
     "courseCode": "PTA",
     "courseName": "PTA - [App Producer] Level Advanced (Python OOP, PyQt6, Qt Designer & Uizard AI)",
     "description": "Khóa học App Producer - Level Advanced (14 buổi - 28 giờ): Ôn tập cú pháp Python, lập trình hướng đối tượng (Lớp, Đối tượng, Phương thức, __init__(), Kế thừa), thiết kế và lập trình ứng dụng giao diện người dùng với PyQt6 & Qt Designer, xử lý sự kiện & hộp thoại thông báo, kết hợp công cụ AI Uizard tạo giao diện từ mô tả.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/176xv8AqZVlbyYdL77kpLnb_tqu4hO0l0/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -159,6 +160,7 @@
     "courseCode": "PTB",
     "courseName": "PTB - [App Producer] Level Basic (Python & VS Code)",
     "description": "Khóa học App Producer - Level Basic (14 buổi - 28 giờ): Làm quen ngôn ngữ lập trình Python trên VS Code (kèm Intellisense AI), biến và kiểu dữ liệu, toán tử, câu điều kiện rẽ nhánh if-elif-else, thuật toán & sơ đồ khối, vòng lặp hữu hạn for/range(), vòng lặp vô hạn while, danh sách (List), xâu ký tự (String), hàm (Function) và kiểm tra Hackathon cuối khóa.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1M3-AQx-mI6oH5Un4SejRNT2-Ig2H4QUK/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -317,6 +319,7 @@
     "courseCode": "JSB",
     "courseName": "JSB - [Web Developer] Level Basic (HTML, CSS, Bootstrap, MS Copilot & VS Code)",
     "description": "Khóa học Web Developer - Level Basic (14 buổi - 28 giờ): Tìm hiểu tiêu chuẩn web W3C, URL, HTTPS, lập trình HTML5, CSS Selectors, Box Model, Positioning, Flexbox, Media Queries Responsive, thư viện Bootstrap & Web Design (Color Theory, Typography), biểu mẫu HTML Form, kết hợp AI (MS Copilot) và xây dựng dự án website cuối khóa trên Visual Studio Code.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1-ax539cpJ9FFD1Cb0PqmXA9bW9b_57k0/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -476,6 +479,7 @@
     "courseCode": "SB",
     "courseName": "SB - [Scratch Creator] Level Basic (Scratch & Craiyon)",
     "description": "Khóa học Scratch Basic (14 buổi - 28 giờ): Làm quen giao diện Scratch, khởi tạo nhân vật, di chuyển, điều hướng, trang phục, cảm biến, tạo bản sao (Clone), biến số, phát tin - nhận tin, xử lý âm thanh - hình ảnh kết hợp công cụ AI Craiyon và thuyết trình Canva.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1KEht4y-cw2ynXnf6tJCXKxDu_8GqWBbJ/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -644,6 +648,7 @@
     "courseCode": "GB",
     "courseName": "GB - [Game Creator] Level Basic (GameMaker Studio 2)",
     "description": "Khóa học Game Creator Basic (14 buổi - 28 giờ): Làm quen phần mềm GameMaker Studio 2 (GMS2), xây dựng logic game với Alarm, Random(), Object Spawner, Path, điều kiện If Else, sự kiện Step, Room, Timeline, hệ tọa độ cực (game Cá lớn ăn cá bé & Ace Pilot) và ứng dụng AI tạo hình ảnh.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1w8e19k2eh8e_ARZKEC3sRfhKDpcNS68l/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -840,6 +845,7 @@
     "courseCode": "CSB",
     "courseName": "CSB - [Computer Scientist] Level Basic (Python OOP, Cấu trúc dữ liệu & Giải thuật)",
     "description": "Khóa học Computer Scientist - Level Basic (14 buổi - 28 giờ): Ôn tập cú pháp Python, List, Hàm & Đọc/ghi file, nắm vững 4 tính chất Lập trình hướng đối tượng (Trừu tượng, Đóng gói, Kế thừa, Đa hình), đánh giá độ phức tạp thuật toán, các thuật toán Tìm kiếm (Linear Search, Binary Search), Sắp xếp (Insertion Sort, Bubble Sort) và cài đặt Cấu trúc dữ liệu (Set, Map/Dictionary, Stack, Queue) giải quyết bài toán thực tế.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1SUzv6ukUqGh8v7bP5AOm1OeGf2gbX6uS/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -992,6 +998,7 @@
     "courseCode": "CSA",
     "courseName": "CSA - [Computer Scientist] Level Advanced (Python, Numpy, Pandas, Scikit-Learn, Matplotlib & Streamlit)",
     "description": "Khóa học Computer Scientist - Level Advanced (14 buổi - 28 giờ): Tư duy dữ liệu & Vòng đời phân tích dữ liệu (Data Analysis Life Cycle), thu thập và xử lý dữ liệu với Pandas & Jupyter Notebook, huấn luyện mô hình dự đoán tuyến tính đơn biến & đa biến (Linear Regression / Multivariable Linear Regression với Scikit-Learn), trực quan hóa và kể câu chuyện dữ liệu (Data Story) với Matplotlib/Seaborn và xây dựng ứng dụng Dashboard dự án cuối khóa với Streamlit.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1aU1FhR7rSD9qM7Ix8DF5Et5VvtQumcjk/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1150,6 +1157,7 @@
     "courseCode": "CSI",
     "courseName": "CSI - [Computer Scientist] Level Intensive (AI, Keras, CNN, OpenCV, LLM & Streamlit)",
     "description": "Khóa học Computer Scientist - Level Intensive (14 buổi - 28 giờ): Tìm hiểu thế giới AI & trách nhiệm đạo đức AI, huấn luyện mạng Neuron với Keras & mạng Neuron tích chập (CNN) trên tập MNIST, nhận diện vật thể (Object Detection: YOLO, SSD, R-CNN) với OpenCV, xây dựng ứng dụng Chatbot (Rule-based, Pattern-matching NLP, Mô hình ngôn ngữ lớn LLM / OpenAI GPT / Gemini API & Prompt Engineering) và triển khai dự án ứng dụng AI cuối khóa với Streamlit.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1P68L4Zo6o6NziuMb9RcilooExNgrnhsY/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1302,6 +1310,7 @@
     "courseCode": "PTI",
     "courseName": "PTI - [App Producer] Level Intensive (Python OOP, JSON, PyQt6, Uizard AI & Speech API)",
     "description": "Khóa học App Producer - Level Intensive (14 buổi - 28 giờ): Xây dựng ứng dụng quản lý thực tế từ khâu lên ý tưởng cùng AI (ChatGPT, Gemini), quản lý danh sách đối tượng OOP, đọc/ghi dữ liệu định dạng JSON (AI JSON Data), thiết kế giao diện ứng dụng quản lý với PyQt6 & Uizard AI, xử lý sự kiện tương tác dữ liệu, tích hợp tính năng AI API (Text-to-Speech / Google Speech Recognition) và triển khai phần mềm lên môi trường thực tế.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1sr-RI2MjHgEyW2CG6ciaQDmLJf1Ta4nF/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1468,6 +1477,7 @@
     "courseCode": "JSA",
     "courseName": "JSA - [Web Developer] Level Advanced (JavaScript, API, AI, LocalStorage & GitHub)",
     "description": "Khóa học Web Developer - Level Advanced (14 buổi - 28 giờ): Thiết kế giao diện với CSS Grid (Mondrian-Style Painting), lập trình ngôn ngữ JavaScript (Biến, Kiểu dữ liệu, Toán tử, Câu điều kiện, Vòng lặp, Danh sách & Đối tượng CRUD, Hàm & DOM), lưu trữ phiên bản code với Git/GitHub & LocalStorage, tích hợp API và xây dựng dự án thực tế MindX Cinema.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1Hk6tYnpqeu4NtXJ2gMt3_RJKH4SatGdc/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1620,6 +1630,7 @@
     "courseCode": "JSI",
     "courseName": "JSI - [Web Developer] Level Intensive (ES6, Firebase Authentication, Firestore & AI)",
     "description": "Khóa học Web Developer - Level Intensive (14 buổi - 28 giờ): Ôn tập HTML/CSS/JS & API (Pokemon Wiki), JavaScript ES6 chuyên sâu (map, filter, find), thiết lập Firebase, xác thực người dùng Firebase Authentication & cơ sở dữ liệu trực tuyến Firebase Firestore (dự án Coffee Management), quản lý dự án theo mô hình Waterfall kết hợp bộ công cụ AI (Microsoft Copilot, Color Hunt, Canva AI, AI Chatbot, AI Slide Generator) và triển khai sản phẩm thực tế.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1WzibLByh1kH-iey-COOJS5t_e6N_dgmr/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1780,6 +1791,7 @@
     "courseCode": "SA",
     "courseName": "SA - [Scratch Creator] Level Advanced (Scratch & Teachable Machine AI)",
     "description": "Khóa học Scratch Advanced (14 buổi - 28 giờ): Ứng dụng AI trong cuộc sống, lập trình game nâng cao với điều khiển WASD đi xéo, hiệu ứng Hover, danh sách (List) & bảng xếp hạng, huấn luyện mô hình AI với Teachable Machine (Dataset webcam) tích hợp vào Scratch.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1cg4ATUu-5fiTA6Re3FMi807dcFb-uajy/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -1939,6 +1951,7 @@
     "courseCode": "SI",
     "courseName": "SI - [Scratch Creator] Level Intensive (Micro:bit, MakeCode & AI)",
     "description": "Khóa học Scratch Intensive (14 buổi - 28 giờ): Kết hợp Scratch, Scratch Link, Micro:bit V2, Microsoft MakeCode, mạch mở rộng MakerEdu/IOBIT, Servo, LED giao thông/RGB LED, cảm biến siêu âm và Teachable Machine AI để chế tạo sản phẩm STEM thông minh.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/12p8sHSFUmlrbyEkyTFKBOAw4V_ZSYmpc/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2136,6 +2149,7 @@
     "courseCode": "GA",
     "courseName": "GA - [Game Creator] Level Advanced (GameMaker Studio 2 & GML)",
     "description": "Khóa học Game Creator Advanced (14 buổi - 28 giờ): Làm chủ ngôn ngữ lập trình GML trong GameMaker Studio 2 qua các dự án MindX Run, Mario Run và Dangerous Maze (biến môi trường, sự kiện Step/Draw, trọng lực, vùng va chạm, Tileset, Camera & Viewport, mảng, Font chữ, âm thanh) kết hợp AI tạo cốt truyện game.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1vMB1MimP6w8ks6vvQLKYmMNXrCmgLGC7/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2296,6 +2310,7 @@
     "courseCode": "GI",
     "courseName": "GI - [Game Creator] Level Intensive (GML, FSM & GX.games)",
     "description": "Khóa học Game Creator Intensive (14 buổi - 28 giờ): Làm chủ hàm (Function), vòng lặp While xử lý va chạm tinh gọn, cấu trúc switch - case - break, máy trạng thái hữu hạn (FSM), tính kế thừa trong FSM, thuật toán kẻ thù, Camera thông minh và xuất bản game lên nền tảng GX.games.",
+    "studyMaterialsUrl": "https://drive.google.com/file/d/1eWlRg7K57bMwAAdKzYy4LBseoSxu9XJP/view?usp=drive_link",
     "sessions": [
       {
         "sessionNumber": 1,
@@ -2468,7 +2483,8 @@
           "Học viên được giới thiệu VEX GO Kit và sử dụng tất cả các chi tiết nhựa có trong bộ Kit lắp ráp các mô hình đơn giản.",
           "Thử thách lắp ráp xoay quanh chủ đề Hành trình sao Hỏa."
         ],
-        "homeworkBrief": "Ôn tập tên gọi các chi tiết nhựa trong bộ VEX GO Kit và mô tả lại mô hình Bệ phóng tên lửa đã lắp ráp."
+        "homeworkBrief": "Ôn tập tên gọi các chi tiết nhựa trong bộ VEX GO Kit và mô tả lại mô hình Bệ phóng tên lửa đã lắp ráp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1EdzBpZ3A-rQkFW5V5bMQiduIAOw9zRqc/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -2479,7 +2495,8 @@
           "Học viên làm quen với giao diện lập trình VEXcode GO.",
           "Lập trình mô hình hoạt động với nhóm thẻ lệnh motion và thẻ lệnh wait."
         ],
-        "homeworkBrief": "Ôn tập cách kết nối não, pin, động cơ trên VEX GO và chức năng nhóm thẻ lệnh motion, wait trên VEXcode GO."
+        "homeworkBrief": "Ôn tập cách kết nối não, pin, động cơ trên VEX GO và chức năng nhóm thẻ lệnh motion, wait trên VEXcode GO.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1mbvITbyzgkciwbN5lyB4JFMX4U1hMnOD/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -2490,7 +2507,8 @@
           "Lắp ráp mô hình Robot có sử dụng bánh răng theo hai mẫu: switch, pin, 01 động cơ; hoặc não, pin, 01 động cơ.",
           "Lập trình mô hình chuyển động."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý cơ cấu truyền động bánh răng và cách lập trình điều khiển phương tiện di chuyển trên Sao Hỏa."
+        "homeworkBrief": "Ôn tập nguyên lý cơ cấu truyền động bánh răng và cách lập trình điều khiển phương tiện di chuyển trên Sao Hỏa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1FoScFkzIoLPJ9OHSF3uWmaeiLJy-RKYj/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -2500,7 +2518,8 @@
           "Lắp ráp mô hình Robot sử dụng bánh răng, não, pin, 01 động cơ.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm của mô hình Robot nhóm đã chế tạo và đề xuất ý tưởng cải tiến hệ thống bánh răng."
+        "homeworkBrief": "Tổng kết ưu nhược điểm của mô hình Robot nhóm đã chế tạo và đề xuất ý tưởng cải tiến hệ thống bánh răng.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/17VgCbWd5iLhlPpjGOnB0IXnjagle4wDP/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -2510,7 +2529,8 @@
           "Lắp ráp mô hình Siêu xe có sử dụng hệ thống bánh răng theo trình tự lần lượt là không động cơ, có động cơ.",
           "Học viên được giới thiệu các ví dụ về lực đàn hồi, áp dụng lắp ráp mô hình Siêu xe không động cơ."
         ],
-        "homeworkBrief": "Ôn tập khái niệm lực đàn hồi và so sánh sự khác biệt giữa mô hình Siêu xe không động cơ và có động cơ."
+        "homeworkBrief": "Ôn tập khái niệm lực đàn hồi và so sánh sự khác biệt giữa mô hình Siêu xe không động cơ và có động cơ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1aGoHnROqjd_JircBcCliu0LBWmtnd33m/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -2520,7 +2540,8 @@
           "Dưới sự gợi ý của giáo viên, học viên lựa chọn mô hình Robot di chuyển được trong địa hình gồ ghề.",
           "Lắp ráp mô hình Xe có sử dụng hệ thống bánh răng, não, pin và 01 động cơ."
         ],
-        "homeworkBrief": "Ôn tập cách thiết kế khung xe và hệ truyền động bánh răng giúp Robot vượt địa hình gồ ghề ổn định."
+        "homeworkBrief": "Ôn tập cách thiết kế khung xe và hệ truyền động bánh răng giúp Robot vượt địa hình gồ ghề ổn định.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1HouwgcFijorwAAvXPCNtjS6ZHyMfhYUF/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -2530,7 +2551,8 @@
           "Lắp ráp mô hình Robot có sử dụng LED Bumper.",
           "Lập trình theo trình tự mô hình hoạt động và ngưng hoạt động khi nhận tín hiệu từ LED Bumper với thẻ lệnh wait until."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến LED Bumper và cách kết hợp thẻ lệnh wait until để dừng Robot khi va chạm."
+        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến LED Bumper và cách kết hợp thẻ lệnh wait until để dừng Robot khi va chạm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1a_N5gIyaUX6D-bJqlmQamTpeF-rxBMwS/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -2539,7 +2561,8 @@
           "Dưới sự gợi ý của giáo viên, học viên thảo luận theo nhóm lựa chọn mô hình Robot sử dụng não, pin, 01 động cơ và LED Bumper.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu kịch bản lập trình Robot sử dụng cảm biến LED Bumper."
+        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu kịch bản lập trình Robot sử dụng cảm biến LED Bumper.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/19eM6rv0Syn0qm7AOAn_dLmAEMr4xY106/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -2550,7 +2573,8 @@
           "Lắp ráp mô hình Robot có sử dụng nam châm điện.",
           "Lập trình mô hình hoạt động thu gom mẫu vật mô phỏng có sử dụng thẻ lệnh energize kết hợp với nhóm thẻ lệnh motion."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý nam châm điện và cách dùng thẻ lệnh energize kết hợp motion để hút và thả mẫu vật."
+        "homeworkBrief": "Ôn tập nguyên lý nam châm điện và cách dùng thẻ lệnh energize kết hợp motion để hút và thả mẫu vật.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1BKH6NqMwmuMEoOsqB8ewkF_7XVfYMmmM/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -2560,7 +2584,8 @@
           "Lắp ráp mô hình có sử dụng cảm biến mắt.",
           "Lập trình theo trình tự mô hình hoạt động và ngưng hoạt động khi nhận tín hiệu màu sắc từ cảm biến mắt với thẻ lệnh wait until kết hợp với nhóm thẻ lệnh motion."
         ],
-        "homeworkBrief": "Ôn tập cách sử dụng cảm biến mắt nhận diện màu sắc và lập trình Robot phản hồi theo màu sắc với thẻ lệnh wait until."
+        "homeworkBrief": "Ôn tập cách sử dụng cảm biến mắt nhận diện màu sắc và lập trình Robot phản hồi theo màu sắc với thẻ lệnh wait until.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1m5HpOSDnOENRh078_sYJupgcGzhWxGhl/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -2572,7 +2597,8 @@
           "Lắp ráp mô hình có sử dụng cảm biến mắt và LED Bumper.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện wait until, nhóm thẻ lệnh hiển thị màu sắc looks và nhóm thẻ lệnh motion."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt và LED Bumper với nhóm thẻ lệnh looks, wait until, motion để phát tín hiệu màu sắc."
+        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt và LED Bumper với nhóm thẻ lệnh looks, wait until, motion để phát tín hiệu màu sắc.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/18irn3lTf9tga5Ds-jeIKrg_MLHbY0yLM/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -2583,7 +2609,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế mô hình Robot cuối khóa kết hợp nam châm điện, cảm biến mắt và LED Bumper."
+        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế mô hình Robot cuối khóa kết hợp nam châm điện, cảm biến mắt và LED Bumper.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1WuD7QQXIAVxV-tSJqsM9UtrhQqo5EET7/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -2592,7 +2619,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lên ý tưởng lắp ráp mô hình và lập trình mô hình vận hành.",
           "Thuyết trình demo, tùy chỉnh thẻ lệnh, cải tiến mô hình."
         ],
-        "homeworkBrief": "Luyện tập bài thuyết trình giới thiệu mô hình Robot và kiểm tra lại toàn bộ chương trình trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập bài thuyết trình giới thiệu mô hình Robot và kiểm tra lại toàn bộ chương trình trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1qRXZuqH-9cNVDfN8oY5ey2ile4gi_BkT/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -2600,7 +2628,8 @@
         "keyKnowledge": [
           "Thuyết trình cuối khóa."
         ],
-        "homeworkBrief": "Tổng kết hành trình khám phá Sao Hỏa cùng VEX GO và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
+        "homeworkBrief": "Tổng kết hành trình khám phá Sao Hỏa cùng VEX GO và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1v3qTkB-xJnSBqTEY0NdENKznhvVTy2VN/view?usp=drive_link"
       }
     ],
     "checkpointSessions": [
@@ -2622,7 +2651,8 @@
           "Sử dụng thẻ lệnh đã học và vòng lặp lập trình mô hình hoạt động.",
           "Thử thách lắp ráp xoay quanh chủ đề Khu vườn bách thú."
         ],
-        "homeworkBrief": "Ôn tập các thẻ lệnh cơ bản, vòng lặp trên VEXcode GO và mô tả mô hình đã lắp ráp trong buổi học."
+        "homeworkBrief": "Ôn tập các thẻ lệnh cơ bản, vòng lặp trên VEXcode GO và mô tả mô hình đã lắp ráp trong buổi học.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1DVc1LNJTP0xyf3yb2986VE3IVBezZbHM/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -2633,7 +2663,8 @@
           "Học viên lắp ráp theo mẫu gợi ý.",
           "Lập trình mô hình tự động đóng-mở khi nhận tín hiệu từ LED Bumper."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp vòng lặp forever, wait until và đổi màu LED Bumper để điều khiển cổng tự động đóng mở."
+        "homeworkBrief": "Ôn tập cách kết hợp vòng lặp forever, wait until và đổi màu LED Bumper để điều khiển cổng tự động đóng mở.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1sNtufvLOf-T8SHo-JjDP47sVBtUz85AX/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -2643,7 +2674,8 @@
           "Học viên lắp ráp mô hình chiếc hộp thông minh trang bị 1 động cơ và cảm biến mắt.",
           "Lập trình mô hình tự động đóng-mở khi thấy vật cản, màu sắc của vật cản."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý cảm biến mắt phát hiện vật cản/màu sắc để tự động đóng mở nắp Chiếc hộp kỳ bí."
+        "homeworkBrief": "Ôn tập nguyên lý cảm biến mắt phát hiện vật cản/màu sắc để tự động đóng mở nắp Chiếc hộp kỳ bí.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1EnSdz5DGDg4x2eDmWsHiyyy867kR3dij/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -2653,7 +2685,8 @@
           "Lắp ráp mô hình.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình kết hợp LED Bumper và cảm biến mắt của nhóm sau phần thi đấu."
+        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình kết hợp LED Bumper và cảm biến mắt của nhóm sau phần thi đấu.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1-Vpn4IJdU7NUECUFkTcOd6NnaUMgAIPK/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -2664,7 +2697,8 @@
           "Học viên được hướng dẫn tùy chỉnh thông số động cơ trên ứng dụng VEX GO.",
           "Lập trình theo trình tự mô hình voi lắc đầu sang trái-phải, vòi voi di chuyển lên-xuống với nhóm thẻ lệnh motion kết hợp với thẻ lệnh vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách tùy chỉnh thông số động cơ và dùng vòng lặp kết hợp motion điều khiển chuyển động vòi Voi."
+        "homeworkBrief": "Ôn tập cách tùy chỉnh thông số động cơ và dùng vòng lặp kết hợp motion điều khiển chuyển động vòi Voi.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1lttcKve_wP-wi3M1YkCbdLUWa4hjWQUo/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -2674,7 +2708,8 @@
           "Dưới sự gợi ý của giáo viên, học viên lắp ráp mô hình mô phỏng loài Sói sử dụng 2 động cơ và cảm biến mắt.",
           "Lập trình mô hình di chuyển, dừng lại và đổi hướng khi thấy vật cản, màu sắc của vật cản với thẻ lệnh điều kiện if .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cấu trúc điều kiện if..else kết hợp vòng lặp để lập trình Robot 2 động cơ tự đổi hướng khi gặp vật cản."
+        "homeworkBrief": "Ôn tập cấu trúc điều kiện if..else kết hợp vòng lặp để lập trình Robot 2 động cơ tự đổi hướng khi gặp vật cản.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1jmQTNnGtXtvwfOzUvwuHUcB8XBhJJPWy/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -2684,7 +2719,8 @@
           "Lắp ráp mô hình mô phỏng loài kiến sử dụng não, pin, 2 động cơ và cảm biến mắt (cảm biến mắt bên dưới thân Kiến).",
           "Lập trình mô hình hoạt động khi thấy vạch màu đỏ (hoặc xanh lá cây, xanh dương) thì dừng lại với thẻ lệnh vòng lặp và câu lệnh điều kiện if .. else."
         ],
-        "homeworkBrief": "Ôn tập cách lắp cảm biến mắt hướng xuống mặt đường và dùng if..else + vòng lặp để Robot nhận diện vạch màu."
+        "homeworkBrief": "Ôn tập cách lắp cảm biến mắt hướng xuống mặt đường và dùng if..else + vòng lặp để Robot nhận diện vạch màu.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1fzZAKmbnIspj1bjBcJZi5o9mkisbuH_h/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -2693,7 +2729,8 @@
           "Dưới sự gợi ý của giáo viên, học viên thảo luận theo nhóm lựa chọn mô hình Robot sử dụng não, pin, 02 động cơ và LED Bumper và cảm biến mắt.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và đề xuất giải pháp tối ưu mô hình Robot 2 động cơ."
+        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và đề xuất giải pháp tối ưu mô hình Robot 2 động cơ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1otK4jXpeK8S-14khKfhd8aNzfVZRb3Gm/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -2704,7 +2741,8 @@
           "Lập trình mô hình bật nhảy khi nhận tín hiệu từ LED Bumper, cảm biến mắt.",
           "Kết hợp nhiều nhóm thẻ lệnh khác nhau bao gồm thẻ lệnh motion, hiển thị looks, thẻ lệnh điều kiện if .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu bật nhảy của mô hình Ếch và cách phối hợp các nhóm lệnh motion, looks, if..else, vòng lặp."
+        "homeworkBrief": "Ôn tập cơ cấu bật nhảy của mô hình Ếch và cách phối hợp các nhóm lệnh motion, looks, if..else, vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1xziwtmS-ufSiVHXiM2td25boDaDbSFQA/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -2714,7 +2752,8 @@
           "Lắp ráp mô hình cần trục có sử dụng ròng rọc, 1 động cơ, cảm biến mắt và LED Bumper.",
           "Lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý cơ cấu ròng rọc trên cần trục và cách lập trình kết hợp cảm biến mắt, LED Bumper."
+        "homeworkBrief": "Ôn tập nguyên lý cơ cấu ròng rọc trên cần trục và cách lập trình kết hợp cảm biến mắt, LED Bumper.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1S1E77XzxxEWNWvIX_z5DXh_Ys379yw5Q/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -2725,7 +2764,8 @@
           "Lắp ráp mô hình Báo đốm.",
           "Lập trình mô hình di chuyển với nhiều tốc độ khác nhau kết hợp với tùy chỉnh cách bố trí bánh răng chủ động và thụ động."
         ],
-        "homeworkBrief": "Ôn tập nguyên tắc bố trí bánh răng chủ động - thụ động để tăng/giảm tốc độ di chuyển cho mô hình Báo đốm."
+        "homeworkBrief": "Ôn tập nguyên tắc bố trí bánh răng chủ động - thụ động để tăng/giảm tốc độ di chuyển cho mô hình Báo đốm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/14buscSZUHfn7xKJOtItPsagEejw1-2ll/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -2736,7 +2776,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế mô hình Robot cuối khóa chủ đề Giải cứu động vật kết hợp các cảm biến đã học."
+        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế mô hình Robot cuối khóa chủ đề Giải cứu động vật kết hợp các cảm biến đã học.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1tRVw40FAgXj9MoOtN7VPqz2GFoYgBmRc/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -2745,7 +2786,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lên ý tưởng lắp ráp mô hình và lập trình mô hình vận hành.",
           "Thuyết trình demo, tùy chỉnh câu lệnh, cải tiến mô hình."
         ],
-        "homeworkBrief": "Luyện tập bài thuyết trình giới thiệu sản phẩm Robot phỏng sinh học và kiểm tra chương trình trước buổi bảo vệ."
+        "homeworkBrief": "Luyện tập bài thuyết trình giới thiệu sản phẩm Robot phỏng sinh học và kiểm tra chương trình trước buổi bảo vệ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1TmJ_hMCzclnxiFMXYb9zk0W4VI8_p52p/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -2774,7 +2816,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lắp ráp mô hình theo mẫu có sử dụng 2 động cơ, cảm biến mắt, LED Bumper và nam châm điện.",
           "Sử dụng các thẻ lệnh của học phần trước lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập vai trò của Robot trong đời sống và cách kết nối, lập trình phối hợp 2 động cơ cùng các cảm biến."
+        "homeworkBrief": "Ôn tập vai trò của Robot trong đời sống và cách kết nối, lập trình phối hợp 2 động cơ cùng các cảm biến.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1ENFTQXcN2jjDTKQFF1Xbvoq7cYxjg95Z/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -2784,7 +2827,8 @@
           "Học viên lắp ráp mô hình cần trục thông minh trang bị 2 động cơ, cảm biến mắt, LED Bumper.",
           "Sử dụng thẻ lệnh wait until, câu lệnh điều kiện if .. else lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý hoạt động của Cần trục thông minh 2 động cơ và cách dùng lệnh wait until, if..else."
+        "homeworkBrief": "Ôn tập nguyên lý hoạt động của Cần trục thông minh 2 động cơ và cách dùng lệnh wait until, if..else.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1Ro9kzy4GS087ZHjBq7uKa7oGcUIFaKYs/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -2795,7 +2839,8 @@
           "Sử dụng thẻ lệnh điều kiện if .. else, vòng lặp lập trình mô hình hoạt động.",
           "Kết hợp tùy chỉnh vật lý mô hình và nội dung lập trình để tăng sức nâng cho mô hình."
         ],
-        "homeworkBrief": "Ôn tập cách bố trí hệ bánh răng trợ lực tăng sức nâng hàng và lập trình xe nâng kết hợp nam châm điện, cảm biến mắt."
+        "homeworkBrief": "Ôn tập cách bố trí hệ bánh răng trợ lực tăng sức nâng hàng và lập trình xe nâng kết hợp nam châm điện, cảm biến mắt.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1SbNxHRz4kPbmTO33i95MtrGZv4ri6Um-/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -2805,7 +2850,8 @@
           "Lắp ráp mô hình.",
           "Sử dụng thẻ lệnh đã học lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình của nhóm sau phần thi đấu và đề xuất phương án cải tiến cơ cấu cơ khí."
+        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình của nhóm sau phần thi đấu và đề xuất phương án cải tiến cơ cấu cơ khí.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1h6-_OQYISCCGlxiNdIVs8rJI_rYuzebe/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -2815,7 +2861,8 @@
           "Lắp ráp mô hình xe trang bị hai động cơ đối xứng.",
           "Lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập nguyên tắc lắp đặt 2 động cơ đối xứng và cách lập trình điều khiển Xe tải siêu trọng di chuyển, rẽ hướng."
+        "homeworkBrief": "Ôn tập nguyên tắc lắp đặt 2 động cơ đối xứng và cách lập trình điều khiển Xe tải siêu trọng di chuyển, rẽ hướng.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1sImftSCLLTGTkl5Yrp1ar10RHxpVumt3/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -2824,7 +2871,8 @@
           "Trang bị thêm LED Bumper cho mô hình xe trong bài học Xe tải siêu trọng.",
           "Sử dụng thẻ lệnh hiển thị màu sắc LED Bumper, điều kiện if .. else, vòng lặp lập trình mô hình hoạt động khi nhận tín hiệu từ LED Bumper."
         ],
-        "homeworkBrief": "Ôn tập cách dùng if..else và vòng lặp kết hợp tín hiệu LED Bumper để lập trình tính năng dừng xe khẩn cấp."
+        "homeworkBrief": "Ôn tập cách dùng if..else và vòng lặp kết hợp tín hiệu LED Bumper để lập trình tính năng dừng xe khẩn cấp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1sE48Vvh_bpA_irSjfrnQUy2WdyBKk_0Z/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -2833,7 +2881,8 @@
           "Trang bị thêm cảm biến mắt cho mô hình xe trong bài học Xe tải siêu trọng.",
           "Sử dụng thẻ lệnh điều kiện if .. else, vòng lặp lập trình mô hình hoạt động hoặc ngừng hoạt động khi thấy vật cản."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt với câu lệnh if..else và vòng lặp để xe tự động phát hiện và né tránh vật cản."
+        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt với câu lệnh if..else và vòng lặp để xe tự động phát hiện và né tránh vật cản.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1hekucwdPipboXfgTBXCyGfmwSKuNqo2u/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -2842,7 +2891,8 @@
           "Dưới sự gợi ý của giáo viên, học viên thảo luận theo nhóm lựa chọn mô hình Robot sử dụng não, pin, 02 động cơ và LED Bumper và cảm biến mắt.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu thuật toán điều khiển Robot 2 động cơ kết hợp cảm biến."
+        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu thuật toán điều khiển Robot 2 động cơ kết hợp cảm biến.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/15Rd_VDJWHq1xGWgB564b78DxsxSmuk_L/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -2852,7 +2902,8 @@
           "Cải tiến mô hình trong bài học Xe tải siêu trọng bằng cách lắp cảm biến mắt bên dưới.",
           "Lập trình mô hình di chuyển và dừng lại khi phát hiện vạch màu (đỏ, xanh dương, xanh lá cây) với thẻ lệnh điều kiện if .. else, vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý xe tự hành nhận diện vạch màu (đỏ, xanh dương, xanh lá) bằng cảm biến mắt lắp dưới gầm xe."
+        "homeworkBrief": "Ôn tập nguyên lý xe tự hành nhận diện vạch màu (đỏ, xanh dương, xanh lá) bằng cảm biến mắt lắp dưới gầm xe.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1svJY-ZTi5OkjgfynxMtyK1aG3KgTLhk0/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -2861,7 +2912,8 @@
           "Lắp ráp thêm nam châm điện cho mô hình trong bài học Xe tự vận hành.",
           "Kết hợp thẻ lệnh liên quan đến nam châm điện, thẻ lệnh điều kiện if .. else, vòng lặp lập trình mô hình thu gom các đĩa màu (đỏ, xanh dương, xanh lá cây)."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp nam châm điện với cảm biến mắt và cấu trúc if..else để tự động tìm và thu gom đĩa màu."
+        "homeworkBrief": "Ôn tập cách kết hợp nam châm điện với cảm biến mắt và cấu trúc if..else để tự động tìm và thu gom đĩa màu.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1lLDbUIkCkrgVzscUydYO_vDnAP9ksu77/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -2870,7 +2922,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lắp ráp mô hình theo mẫu.",
           "Kết hợp thẻ lệnh liên quan đến nam châm điện, thẻ lệnh điều kiện if .. else (LED Bumper, cảm biến mắt), vòng lặp, thẻ lệnh hiển thị lập trình mô hình thu gom các đĩa màu (đỏ, xanh dương, xanh lá cây)."
         ],
-        "homeworkBrief": "Ôn tập kịch bản phối hợp đồng thời nam châm điện, cảm biến mắt, LED Bumper và thẻ lệnh hiển thị để thu gom đĩa màu."
+        "homeworkBrief": "Ôn tập kịch bản phối hợp đồng thời nam châm điện, cảm biến mắt, LED Bumper và thẻ lệnh hiển thị để thu gom đĩa màu.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/19rxWTnk7cwtU49Zj4fiugHT_SyN1fXC9/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -2881,7 +2934,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện thiết kế và kịch bản lập trình cho mô hình Robot giải đề cuối khóa chủ đề Cuộc trở lại Sao Hỏa."
+        "homeworkBrief": "Hoàn thiện thiết kế và kịch bản lập trình cho mô hình Robot giải đề cuối khóa chủ đề Cuộc trở lại Sao Hỏa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1eC1bGv28swF380J-ncX9mJP3xAWLc1qW/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -2898,7 +2952,8 @@
         "keyKnowledge": [
           "Thuyết trình cuối khóa."
         ],
-        "homeworkBrief": "Tổng kết khóa học Cuộc Trở Lại Sao Hỏa (PreI) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
+        "homeworkBrief": "Tổng kết khóa học Cuộc Trở Lại Sao Hỏa (PreI) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1PE6ADdFMIwT1PWchRE8l38AoPa9hlMDS/view?usp=drive_link"
       }
     ],
     "checkpointSessions": [
@@ -2922,7 +2977,8 @@
           "Lắp ráp mô hình Robot có sử dụng bánh răng theo hai mẫu: switch, pin, 01 động cơ; hoặc não, pin, 01 động cơ, LED Bumper, cảm biến mắt.",
           "Lập trình mô hình hoạt động sử dụng thẻ lệnh wait, wait until."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu truyền động bánh răng và cách lập trình Robot thám hiểm đại dương với thẻ lệnh wait, wait until."
+        "homeworkBrief": "Ôn tập cơ cấu truyền động bánh răng và cách lập trình Robot thám hiểm đại dương với thẻ lệnh wait, wait until.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1jms60ZNpZ0j-NZ1NcwpcKiyN5TvLmlb4/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -2932,7 +2988,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lắp ráp mô hình phương tiện giao thông trang bị cảm biến LED Bumper di chuyển đến Bắc cực.",
           "Lập trình mô hình hoạt động với thẻ lệnh vòng lặp, wait until, thẻ lệnh hiển thị LED Bumper."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp vòng lặp, wait until và thẻ lệnh hiển thị LED Bumper cho phương tiện giải cứu Gấu Bắc cực."
+        "homeworkBrief": "Ôn tập cách kết hợp vòng lặp, wait until và thẻ lệnh hiển thị LED Bumper cho phương tiện giải cứu Gấu Bắc cực.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1YfvNy3EAUqM7JRre5AfqakaYbsfpJke7/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -2943,7 +3000,8 @@
           "Lập trình mô hình hoạt động trong không gian chật hẹp và thiếu ánh sáng.",
           "Sử dụng thẻ lệnh if .. else (cảm biến mắt và LED Bumper), vòng lặp lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập cấu trúc điều kiện if..else kết hợp cảm biến mắt, LED Bumper và vòng lặp để điều khiển xe 2 động cơ trong hang động."
+        "homeworkBrief": "Ôn tập cấu trúc điều kiện if..else kết hợp cảm biến mắt, LED Bumper và vòng lặp để điều khiển xe 2 động cơ trong hang động.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1gUDhnF--e4xJVsSEeB5_Nuuifn86JqhB/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -2953,7 +3011,8 @@
           "Lắp ráp mô hình Robot sử dụng bánh răng 2 động cơ, LED Bumper, cảm biến mắt.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm của mô hình Robot 2 động cơ sau phần thi đấu nhóm và đề xuất phương án cải tiến."
+        "homeworkBrief": "Tổng kết ưu nhược điểm của mô hình Robot 2 động cơ sau phần thi đấu nhóm và đề xuất phương án cải tiến.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1zsjZ_-Hotr3GNTHqGHosj-GL8InKWzT7/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -2963,7 +3022,8 @@
           "Hai nhóm sử dụng hai bộ Kit để lắp ráp mô hình di chuyển với tốc độ nhanh và khỏe trên sa mạc.",
           "Lập trình mô hình hoạt động với thẻ lệnh di chuyển độc lập của hai động cơ."
         ],
-        "homeworkBrief": "Ôn tập nguyên tắc điều khiển 2 động cơ di chuyển độc lập giúp Robot đạt tốc độ nhanh và lực kéo khỏe trên địa hình sa mạc."
+        "homeworkBrief": "Ôn tập nguyên tắc điều khiển 2 động cơ di chuyển độc lập giúp Robot đạt tốc độ nhanh và lực kéo khỏe trên địa hình sa mạc.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1qT4vxCzH7F09MRh61xVccB_0ja_8QvBQ/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -2974,7 +3034,8 @@
           "Học viên tìm hiểu nguyên tắc di chuyển của mô hình với hai động cơ độc lập.",
           "Sử dụng thẻ lệnh vòng lặp và di chuyển lập trình mô hình hoạt động."
         ],
-        "homeworkBrief": "Ôn tập nguyên tắc phối hợp hai động cơ độc lập và vòng lặp để lập trình mô hình di chuyển linh hoạt."
+        "homeworkBrief": "Ôn tập nguyên tắc phối hợp hai động cơ độc lập và vòng lặp để lập trình mô hình di chuyển linh hoạt.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1-xlyz_CFh_lSFn9KSdqzNHJM0PzifqYz/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -2985,7 +3046,8 @@
           "Học viên tìm hiểu thông số nhạy sáng của cảm biến mắt.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện if .. else (liên quan đến cảm biến mắt) và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập thông số độ nhạy sáng của cảm biến mắt và cách dùng câu lệnh if..else kết hợp vòng lặp để điều khiển xe."
+        "homeworkBrief": "Ôn tập thông số độ nhạy sáng của cảm biến mắt và cách dùng câu lệnh if..else kết hợp vòng lặp để điều khiển xe.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1on49snFfJXYYagEnuHFlkw-LamhDaNp6/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -2995,7 +3057,8 @@
           "Lắp ráp mô hình.",
           "Sử dụng thẻ lệnh đã học lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu kịch bản lập trình Robot 2 động cơ kết hợp cảm biến mắt."
+        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu nhóm và tối ưu kịch bản lập trình Robot 2 động cơ kết hợp cảm biến mắt.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1X97-qvI7Scdc4yXdfimafXqgw98aX7Vx/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3005,7 +3068,8 @@
           "Học viên lắp ráp mô hình xe leo núi có trang bị LED Bumper.",
           "Lập trình mô hình di chuyển lên dốc hoặc dừng khẩn cấp khi xuống dốc với thẻ lệnh điều kiện if .. else (liên quan đến LED Bumper) và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu xe leo núi và cách lập trình if..else với LED Bumper để dừng khẩn cấp an toàn trên địa hình dốc."
+        "homeworkBrief": "Ôn tập cơ cấu xe leo núi và cách lập trình if..else với LED Bumper để dừng khẩn cấp an toàn trên địa hình dốc.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/16IsRmKpdFHtySQFGo2umbisBT3JpEKJv/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3015,7 +3079,8 @@
           "Học viên lắp ráp mô hình giao thông sử dụng bánh răng và không sử dụng bánh xe với 02 động cơ, LED Bumper và cảm biến mắt.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện if .. else, vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ chế truyền động bằng bánh răng (không dùng bánh xe) với 2 động cơ và lập trình điều khiển bằng if..else, vòng lặp."
+        "homeworkBrief": "Ôn tập cơ chế truyền động bằng bánh răng (không dùng bánh xe) với 2 động cơ và lập trình điều khiển bằng if..else, vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/13Kat6c2jEqbB33UoGtH_jH7zhrBMhs4q/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3026,7 +3091,8 @@
           "Lắp ráp mô hình giàn khoan trang bị 03 động cơ, cảm biến mắt và nam châm điện.",
           "Lập trình mô hình hoạt động với thẻ lệnh nam châm điện, điều kiện if .. else (liên quan đến cảm biến mắt), vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, cảm biến mắt và nam châm điện trên mô hình giàn khoan với cấu trúc if..else, vòng lặp."
+        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, cảm biến mắt và nam châm điện trên mô hình giàn khoan với cấu trúc if..else, vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1_zy-6xb83nxqw6KI5MVhMxXHkbvVWhKv/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3037,7 +3103,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm 03 động cơ, nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện thiết kế mô hình Robot 3 động cơ kết hợp nam châm điện, cảm biến mắt, LED Bumper cho đề bài cuối khóa."
+        "homeworkBrief": "Hoàn thiện thiết kế mô hình Robot 3 động cơ kết hợp nam châm điện, cảm biến mắt, LED Bumper cho đề bài cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1sv_l2Q6EmGixp_b1bdHvf1waMQCmLeLt/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3046,7 +3113,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lên ý tưởng lắp ráp mô hình và lập trình mô hình vận hành.",
           "Thuyết trình demo, tùy chỉnh câu lệnh, cải tiến mô hình."
         ],
-        "homeworkBrief": "Luyện tập thuyết trình demo và tinh chỉnh mô hình, câu lệnh trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập thuyết trình demo và tinh chỉnh mô hình, câu lệnh trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1NaRzoka0ulFMMiUixdXEC45eW2U76pOk/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -3054,7 +3122,8 @@
         "keyKnowledge": [
           "Thuyết trình cuối khóa."
         ],
-        "homeworkBrief": "Tổng kết khóa học Hành Trình Thám Hiểm Trái Đất (ARMB) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa."
+        "homeworkBrief": "Tổng kết khóa học Hành Trình Thám Hiểm Trái Đất (ARMB) và lưu giữ hình ảnh/video sản phẩm Robot cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1PO_rpYDPOljiMq4wpU-VEOFLOfL0lJvn/view?usp=drive_link"
       }
     ],
     "checkpointSessions": [
@@ -3074,7 +3143,8 @@
           "Học viên tìm hiểu sự xuất hiện của cánh tay Robot trong các nhà máy công nghiệp.",
           "Lắp ráp và tìm hiểu nguyên tắc hoạt động của mô hình cánh tay Robot."
         ],
-        "homeworkBrief": "Ôn tập cấu tạo cơ khí và nguyên tắc chuyển động của mô hình Cánh tay Robot công nghiệp."
+        "homeworkBrief": "Ôn tập cấu tạo cơ khí và nguyên tắc chuyển động của mô hình Cánh tay Robot công nghiệp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1h89IOyPCo4FSDIwqbj1UyoTyyyxFy2_T/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -3083,7 +3153,8 @@
           "Lắp ráp mô hình cánh tay trang bị 02 động cơ, nam châm điện và cảm biến mắt.",
           "Lập trình mô hình cánh tay di chuyển đồ vật từ vị trí ban đầu sang vị trí khác với thẻ lệnh biến số, toán tử logic, repeat .. until."
         ],
-        "homeworkBrief": "Ôn tập cách sử dụng biến số, toán tử logic và vòng lặp repeat..until để lập trình cánh tay Robot gắp chuyển đồ vật."
+        "homeworkBrief": "Ôn tập cách sử dụng biến số, toán tử logic và vòng lặp repeat..until để lập trình cánh tay Robot gắp chuyển đồ vật.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1qKn--eumiEBH77xBzebXLuiVx37DRRzV/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -3094,7 +3165,8 @@
           "Phối hợp với nhóm khác lập trình để hệ thống nhiều cánh tay Robot thực hiện chuỗi nhiệm vụ liên hoàn.",
           "Nhóm thẻ lệnh sử dụng: wait until, if then, if .. else, vòng lặp, repeat .. until."
         ],
-        "homeworkBrief": "Ôn tập kịch bản phối hợp liên hoàn giữa các cánh tay Robot bằng nhóm lệnh wait until, if..else và repeat..until."
+        "homeworkBrief": "Ôn tập kịch bản phối hợp liên hoàn giữa các cánh tay Robot bằng nhóm lệnh wait until, if..else và repeat..until.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1vcs2-fGzFDqFBHT2ZF10CtdHTmbhdS2g/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -3105,7 +3177,8 @@
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác.",
           "Nhóm thẻ lệnh sử dụng: wait until, if then, if .. else, vòng lặp, repeat .. until."
         ],
-        "homeworkBrief": "Tổng kết kết quả thi đấu nhóm và đề xuất phương án tối ưu cơ cấu cũng như câu lệnh điều khiển mô hình."
+        "homeworkBrief": "Tổng kết kết quả thi đấu nhóm và đề xuất phương án tối ưu cơ cấu cũng như câu lệnh điều khiển mô hình.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1VrtLb6XD811RU5xSJsORXpX4ZyR1WbZa/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -3115,7 +3188,8 @@
           "Lắp ráp mô hình có sử dụng 03 động cơ, cảm biến mắt.",
           "Lập trình mô hình hoạt động sử dụng thẻ lệnh toán tử logic, if .. elif .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cấu trúc rẽ nhánh nhiều điều kiện if..elif..else kết hợp toán tử logic để điều khiển Robot 3 động cơ."
+        "homeworkBrief": "Ôn tập cấu trúc rẽ nhánh nhiều điều kiện if..elif..else kết hợp toán tử logic để điều khiển Robot 3 động cơ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1mC2fS_dxIb5Jl9UHHZP7ITpdvnKUxfW0/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -3125,7 +3199,8 @@
           "Lắp ráp mô hình Robot tham gia giải cứu nạn nhân hỏa hoạn trang bị 3 động cơ, cảm biến mắt và LED Bumper.",
           "Lập trình mô hình hoạt động sử dụng thẻ lệnh toán tử logic, if .. elif .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, cảm biến mắt và LED Bumper với câu lệnh if..elif..else trong kịch bản cứu hỏa."
+        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, cảm biến mắt và LED Bumper với câu lệnh if..elif..else trong kịch bản cứu hỏa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1DnThP36PoR03-MWvofV98zCcC3AaZqWv/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -3135,7 +3210,8 @@
           "Lập trình mô hình máy bay có sử dụng hệ ròng rọc trang bị 03 động cơ, cảm biến mắt và nam châm điện.",
           "Lập trình mô hình hoạt động sử dụng thẻ lệnh toán tử logic, if .. elif .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu ròng rọc 3 động cơ kết hợp nam châm điện, cảm biến mắt và cấu trúc if..elif..else trên mô hình máy bay."
+        "homeworkBrief": "Ôn tập cơ cấu ròng rọc 3 động cơ kết hợp nam châm điện, cảm biến mắt và cấu trúc if..elif..else trên mô hình máy bay.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1G2eQ08jWymFIqEmYE94aEImVDvhQhKJd/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -3145,7 +3221,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm 03 động cơ, nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình vận hành cho mô hình Robot 3 động cơ."
+        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình vận hành cho mô hình Robot 3 động cơ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1JZz5nYlOXRyGa0Zxfg-oPP0r0IEsoiGi/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3155,7 +3232,8 @@
           "Lắp ráp mô hình Cỗ máy biết vẽ hoạt động.",
           "Lập trình để mô hình vẽ được nhiều hình thể đối xứng khác nhau sử dụng thẻ lệnh toán tử logic, repeat .. until."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý hoạt động của Cỗ máy biết vẽ và cách dùng toán tử logic, repeat..until để tạo hình đối xứng."
+        "homeworkBrief": "Ôn tập nguyên lý hoạt động của Cỗ máy biết vẽ và cách dùng toán tử logic, repeat..until để tạo hình đối xứng.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1o2ObKgq4Ef_MHMiCFqiqYefG6lDI2v0m/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3164,7 +3242,8 @@
           "Học viên tham gia cuộc tranh tài lập trình Robot di chuyển trên mặt bàn và không rơi xuống đất.",
           "Lập trình sử dụng thẻ lệnh điều kiện lồng nhau."
         ],
-        "homeworkBrief": "Ôn tập cách viết câu lệnh điều kiện lồng nhau giúp Robot phát hiện mép bàn và tự động lùi/đổi hướng an toàn."
+        "homeworkBrief": "Ôn tập cách viết câu lệnh điều kiện lồng nhau giúp Robot phát hiện mép bàn và tự động lùi/đổi hướng an toàn.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/16MI7akEzi9Pb-XiQQsEJ8Gj7yKEYuVSy/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3175,7 +3254,8 @@
           "Lập trình mô hình thoát khỏi mê cung.",
           "Thẻ lệnh điều kiện lồng nhau."
         ],
-        "homeworkBrief": "Ôn tập thuật toán bám tường và cách áp dụng câu lệnh điều kiện lồng nhau để lập trình Robot tự thoát khỏi mê cung."
+        "homeworkBrief": "Ôn tập thuật toán bám tường và cách áp dụng câu lệnh điều kiện lồng nhau để lập trình Robot tự thoát khỏi mê cung.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1cJ9pHNrnevIOF6laT6KwAEsKyTmf3kJv/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3186,7 +3266,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm 03 động cơ, nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế và thuật toán điều khiển mô hình 3 động cơ cho đề thi cuối khóa Nhiệm vụ bất khả thi."
+        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế và thuật toán điều khiển mô hình 3 động cơ cho đề thi cuối khóa Nhiệm vụ bất khả thi.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1HfEwx2myZboErYR_PpB7ZXoTOmOrafBu/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3224,7 +3305,8 @@
           "Lắp ráp mô hình Cổng thành phố trang bị 02 động cơ, LED Bumper và cảm biến mắt.",
           "Lập trình mô hình tự hoạt động có sử dụng thẻ lệnh hiển thị LED Bumper, thẻ lệnh điều kiện và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cấu tạo mô hình Cổng thành phố 2 động cơ và cách lập trình tự động đóng mở bằng cảm biến mắt, LED Bumper."
+        "homeworkBrief": "Ôn tập cấu tạo mô hình Cổng thành phố 2 động cơ và cách lập trình tự động đóng mở bằng cảm biến mắt, LED Bumper.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1EP5YQJFvAjZEE3u0yxUelZzaLUTLEFCT/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -3234,7 +3316,8 @@
           "Lắp ráp mô hình đồng hồ có sử dụng 02 động cơ.",
           "Lập trình mô hình đồng hồ hoạt động với thẻ lệnh wait và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập nguyên tắc bố trí hệ thống bánh răng đồng hồ 2 động cơ và cách dùng thẻ lệnh wait kết hợp vòng lặp."
+        "homeworkBrief": "Ôn tập nguyên tắc bố trí hệ thống bánh răng đồng hồ 2 động cơ và cách dùng thẻ lệnh wait kết hợp vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1fd49Wsea-msOE-Qzp_OU_dxPV4aLMFGx/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -3244,7 +3327,8 @@
           "Lắp ráp mô hình có sử dụng cảm biến mắt và LED Bumper.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện if .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt và LED Bumper với câu lệnh if..else, vòng lặp cho mô hình Trạm dự báo ô nhiễm."
+        "homeworkBrief": "Ôn tập cách kết hợp cảm biến mắt và LED Bumper với câu lệnh if..else, vòng lặp cho mô hình Trạm dự báo ô nhiễm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/15jF3KNorg9XhcODNcivYooO3zAYnJWc7/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -3254,7 +3338,8 @@
           "Lắp ráp mô hình sử dụng não, pin, 02 động cơ, LED Bumper, cảm biến mắt.",
           "Lập trình mô hình hoạt động và tham gia thi đấu cùng với nhóm khác."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình thiết bị Thành phố hiện đại của nhóm sau phần thi đấu và đề xuất hướng cải tiến."
+        "homeworkBrief": "Tổng kết ưu nhược điểm mô hình thiết bị Thành phố hiện đại của nhóm sau phần thi đấu và đề xuất hướng cải tiến.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1iPL08QDkgQcU8EcKSAZuQyOtet8oQ_ty/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -3264,7 +3349,8 @@
           "Lắp ráp mô hình xe buýt có thể tự di chuyển và tự động đóng-mở cửa với 03 động cơ, LED Bumper và cảm biến mắt.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện if .. else và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, LED Bumper và cảm biến mắt để xe buýt tự di chuyển và tự động đóng mở cửa."
+        "homeworkBrief": "Ôn tập cách phối hợp 3 động cơ, LED Bumper và cảm biến mắt để xe buýt tự di chuyển và tự động đóng mở cửa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1WsNzAdPwgeTi0PvknZD82FCP4i_Hl0zh/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -3274,7 +3360,8 @@
           "Lắp ráp mô hình xe gom rác trang bị 03 động cơ, cảm biến mắt.",
           "Lập trình mô hình hoạt động với thẻ lệnh điều kiện if .. else (liên quan đến cảm biến mắt) và vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ chế hoạt động của Xe gom rác tự động 3 động cơ kết hợp cảm biến mắt và cấu trúc if..else, vòng lặp."
+        "homeworkBrief": "Ôn tập cơ chế hoạt động của Xe gom rác tự động 3 động cơ kết hợp cảm biến mắt và cấu trúc if..else, vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/19d6AE7cFZlkVCKzGrWpcIN02w0sJSXb2/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -3285,7 +3372,8 @@
           "Lập trình mô hình hoạt động sử dụng thẻ lệnh nam châm điện, thẻ lệnh điều kiện if then, if .. else và vòng lặp.",
           "Thẻ lệnh điều kiện lồng nhau."
         ],
-        "homeworkBrief": "Ôn tập cơ chế nâng hạ 3 động cơ kết hợp nam châm điện, cảm biến mắt và cách viết câu lệnh điều kiện lồng nhau."
+        "homeworkBrief": "Ôn tập cơ chế nâng hạ 3 động cơ kết hợp nam châm điện, cảm biến mắt và cách viết câu lệnh điều kiện lồng nhau.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1hW2GFfVk14gRUPhcKt9EVLXG0n9Pq7Zx/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -3296,7 +3384,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm 03 động cơ, nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình vận hành mô hình 3 động cơ chủ đề Thành phố hiện đại."
+        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình vận hành mô hình 3 động cơ chủ đề Thành phố hiện đại.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1elbGMwwnS0uhNDgwYfiOzhLr8766uDhA/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3307,7 +3396,8 @@
           "Lập trình Robot di chuyển linh hoạt và né tránh vật cản.",
           "Thẻ lệnh điều kiện lồng nhau."
         ],
-        "homeworkBrief": "Ôn tập cách lập trình Robot 3 động cơ di chuyển linh hoạt và né tránh vật cản bằng thẻ lệnh điều kiện lồng nhau."
+        "homeworkBrief": "Ôn tập cách lập trình Robot 3 động cơ di chuyển linh hoạt và né tránh vật cản bằng thẻ lệnh điều kiện lồng nhau.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1DCHbOylZkhMjw5jVflKZmZJ5BFTPqPLF/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3317,7 +3407,8 @@
           "Lập trình mô hình di chuyển đồ vật tự động.",
           "Thẻ lệnh điều kiện lồng nhau, vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu tời nâng ròng rọc và cách lập trình vận chuyển thức ăn tự động với điều kiện lồng nhau, vòng lặp."
+        "homeworkBrief": "Ôn tập cơ cấu tời nâng ròng rọc và cách lập trình vận chuyển thức ăn tự động với điều kiện lồng nhau, vòng lặp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1tInt0dczA7bWpUsfqeDi8YS2S62I9LEI/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3327,7 +3418,8 @@
           "Lập trình mô hình di chuyển theo đường vạch màu (đỏ, xanh dương, xanh lá cây).",
           "Thẻ lệnh điều kiện lồng nhau, vòng lặp."
         ],
-        "homeworkBrief": "Ôn tập cách lập trình thùng rác tự động 3 động cơ dò theo đường vạch màu bằng cảm biến mắt và điều kiện lồng nhau."
+        "homeworkBrief": "Ôn tập cách lập trình thùng rác tự động 3 động cơ dò theo đường vạch màu bằng cảm biến mắt và điều kiện lồng nhau.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1iTDo7Lv8QrPSsvE2EGhjeMgZaFOkryZg/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3338,7 +3430,8 @@
           "Lên ý tưởng lắp ráp mô hình gồm 03 động cơ, nam châm điện, cảm biến mắt, LED Bumper.",
           "Lập trình mô hình vận hành nhiệm vụ được giao."
         ],
-        "homeworkBrief": "Hoàn thiện thiết kế mô hình Robot 3 động cơ kết hợp nam châm điện, cảm biến mắt, LED Bumper cho dự án cuối khóa."
+        "homeworkBrief": "Hoàn thiện thiết kế mô hình Robot 3 động cơ kết hợp nam châm điện, cảm biến mắt, LED Bumper cho dự án cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1b6E-lhaYXfGIIQ4YIlOsz6E8ooAeGYZh/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3347,7 +3440,8 @@
           "Dưới sự hướng dẫn của giáo viên, học viên lên ý tưởng lắp ráp mô hình và lập trình mô hình vận hành.",
           "Thuyết trình demo, tùy chỉnh câu lệnh, cải tiến mô hình."
         ],
-        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1snejwFjqijfrLyJ0qG56R6jwYmy2TqzP/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -3377,7 +3471,8 @@
           "Làm quen với ứng dụng VEXcode IQ, học viên được hướng dẫn thao tác cơ bản với ứng dụng như đặt tên cho dự án, lưu và mở dự án,...",
           "Lập trình mô hình hoạt động và làm quen với thẻ lệnh hiển thị cho não (Brain)."
         ],
-        "homeworkBrief": "Ôn tập các chi tiết trong bộ VEX IQ Kit, thao tác cơ bản trên phần mềm VEXcode IQ và thẻ lệnh hiển thị trên màn hình não (Brain)."
+        "homeworkBrief": "Ôn tập các chi tiết trong bộ VEX IQ Kit, thao tác cơ bản trên phần mềm VEXcode IQ và thẻ lệnh hiển thị trên màn hình não (Brain).",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/18JYGAijL2GCCRXTbXv2oPtyAspgymjTI/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -3387,7 +3482,8 @@
           "Lắp ráp mô hình Robot di chuyển cơ bản sử dụng bộ kit VEX IQ.",
           "Làm quen với nhóm thẻ lệnh điều khiển chuyển động (Drivetrain / Motion) trên VEXcode IQ để lập trình Robot tiến, lùi và xoay hướng."
         ],
-        "homeworkBrief": "Ôn tập cách kết nối động cơ với não VEX IQ và lập trình các thao tác di chuyển tiến, lùi, xoay hướng cơ bản trên VEXcode IQ."
+        "homeworkBrief": "Ôn tập cách kết nối động cơ với não VEX IQ và lập trình các thao tác di chuyển tiến, lùi, xoay hướng cơ bản trên VEXcode IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1aNfkeBrAwQ-hok69qFPopiqCxzPVolf3/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -3397,7 +3493,8 @@
           "Học viên được giới thiệu M.A.D. Box và cách áp dụng nó trong việc lập trình các hành động và chuyển động của robot.",
           "Học viên sẽ học về khái niệm vận tốc trong robotics, tìm hiểu cách tính toán và điều chỉnh vận tốc của robot dựa trên thông số cơ cấu truyền động và đặc điểm của robot cũng như thay đổi thông số mặc định vận tốc trong lập trình."
         ],
-        "homeworkBrief": "Ôn tập cơ cấu truyền động bánh răng (M.A.D. Box), mối quan hệ giữa tốc độ - sức mạnh và cách điều chỉnh thông số vận tốc trên VEXcode IQ."
+        "homeworkBrief": "Ôn tập cơ cấu truyền động bánh răng (M.A.D. Box), mối quan hệ giữa tốc độ - sức mạnh và cách điều chỉnh thông số vận tốc trên VEXcode IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/19V70jOPcehNsqbuHSoyWDJDtMXIggfdq/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -3407,7 +3504,8 @@
           "Học viên áp dụng cơ cấu truyền động thiết kế một mô hình robot.",
           "Áp dụng kiến thức đã học lập trình mô hình robot đã thiết kế để thực hiện các chức năng và hành động mong muốn."
         ],
-        "homeworkBrief": "Tổng kết ưu nhược điểm của cơ cấu truyền động trên mô hình Robot vừa thiết kế và đề xuất phương án tối ưu tốc độ/lực kéo."
+        "homeworkBrief": "Tổng kết ưu nhược điểm của cơ cấu truyền động trên mô hình Robot vừa thiết kế và đề xuất phương án tối ưu tốc độ/lực kéo.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1uT_Gcvq1SaPcp9vH14jG8-LDKxq-Elcc/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -3417,7 +3515,8 @@
           "Học viên sẽ tìm hiểu về Bumper Switch - một loại cảm biến chạm phổ biến trong robotics, tìm hiểu cấu tạo và nguyên lý hoạt động của Bumper Switch.",
           "Lập trình với thẻ lệnh điều kiện 'if...else' để kiểm tra trạng thái của cảm biến chạm và thực hiện các hành động tương ứng."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến chạm Bumper Switch và cách sử dụng cấu trúc điều kiện if...else để lập trình Robot phản ứng khi va chạm."
+        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến chạm Bumper Switch và cách sử dụng cấu trúc điều kiện if...else để lập trình Robot phản ứng khi va chạm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1OaWrv2nlDewzmRRRgEE3pL-0wDkG1vjg/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -3428,7 +3527,8 @@
           "Lập trình để robot có thể nhận biết kích thước của vật thông qua cảm biến khoảng cách và hiển thị kết quả lên màn hình não.",
           "Lập trình để robot có thể chuyển động hoặc dừng lại khi phát hiện vật cản thông qua cảm biến khoảng cách."
         ],
-        "homeworkBrief": "Ôn tập cách sử dụng cảm biến khoảng cách (Distance Sensor) để đo khoảng cách, hiển thị thông số lên màn hình Brain và tự động dừng trước vật cản."
+        "homeworkBrief": "Ôn tập cách sử dụng cảm biến khoảng cách (Distance Sensor) để đo khoảng cách, hiển thị thông số lên màn hình Brain và tự động dừng trước vật cản.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1LHSxvy578tA6sjuFP8Grh5qNEMYE5cPg/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -3438,7 +3538,8 @@
           "Tìm hiểu nguyên lý hoạt động của cảm biến quang học và cách sử dụng trong lĩnh vực robotics.",
           "Lập trình mô hình phát hiện vật thể và màu sắc của vật thể trong phạm vi cảm biến hiển thị kết quả lên màn hình não hoặc Touch LED."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý cảm biến quang học (Optical Sensor) và cách lập trình nhận diện màu sắc vật thể hiển thị lên màn hình Brain và đèn Touch LED."
+        "homeworkBrief": "Ôn tập nguyên lý cảm biến quang học (Optical Sensor) và cách lập trình nhận diện màu sắc vật thể hiển thị lên màn hình Brain và đèn Touch LED.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1Hp4F2rY941kUpF-zPY05QrSx4J_aoI53/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -3448,7 +3549,8 @@
           "Lắp ráp mô hình robot trang bị các loại cảm biến.",
           "Lập trình mô hình động và tương tác với cảm biến."
         ],
-        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình kết hợp nhiều cảm biến (Bumper Switch, Distance, Optical, Touch LED) với vòng lặp và if...else."
+        "homeworkBrief": "Rút kinh nghiệm quá trình lắp ráp và tối ưu chương trình kết hợp nhiều cảm biến (Bumper Switch, Distance, Optical, Touch LED) với vòng lặp và if...else.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/10gnsRtt8DtCDdCWZtaSU5o6P6CI0n7Fm/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3458,7 +3560,8 @@
           "Học viên áp dụng toán tử vào lập trình mô hình robot.",
           "Áp dụng kiến thức đã học lập trình mô hình robot đã thiết kế để thực hiện các chức năng và hành động mong muốn."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp các phép toán tử với cấu trúc điều kiện if...else, vòng lặp và cảm biến quang học để lập trình Robot tự hành."
+        "homeworkBrief": "Ôn tập cách kết hợp các phép toán tử với cấu trúc điều kiện if...else, vòng lặp và cảm biến quang học để lập trình Robot tự hành.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1M2VDq4TwVm4QqswCq1fZcPo5AN7fqSq-/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3468,7 +3571,8 @@
           "Học viên áp dụng thẻ lệnh LOCK vào lập trình mô hình robot.",
           "Áp dụng kiến thức đã học lập trình mô hình robot đã thiết kế để thực hiện các chức năng và hành động mong muốn."
         ],
-        "homeworkBrief": "Ôn tập cách áp dụng thẻ lệnh LOCK kết hợp cảm biến quang học, vòng lặp và câu lệnh if...else để điều khiển Robot thực thi nhiệm vụ chính xác."
+        "homeworkBrief": "Ôn tập cách áp dụng thẻ lệnh LOCK kết hợp cảm biến quang học, vòng lặp và câu lệnh if...else để điều khiển Robot thực thi nhiệm vụ chính xác.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1TbZGlNef7BsXg5KV2dAsuBwD3v4Qmq4v/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3477,7 +3581,8 @@
           "Ôn tập công dụng của các linh kiện, thiết bị trong bộ Kit VEX IQ.",
           "Lên ý tưởng và xây dựng mô hình cho sản phẩm cuối khóa."
         ],
-        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế cơ khí và kiểm tra độ chắc chắn của mô hình Robot cho dự án cuối khóa."
+        "homeworkBrief": "Hoàn thiện ý tưởng thiết kế cơ khí và kiểm tra độ chắc chắn của mô hình Robot cho dự án cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1brBqaP20dRjPfLF3KNvlioNdsMcCGOGk/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3486,7 +3591,8 @@
           "Ôn tập công dụng các thẻ lệnh lập trình đã học.",
           "Lên ý tưởng cho lập trình cho sản phẩm cuối khóa."
         ],
-        "homeworkBrief": "Hoàn thiện thuật toán và kịch bản lập trình vận hành các cảm biến, động cơ cho sản phẩm Robot cuối khóa."
+        "homeworkBrief": "Hoàn thiện thuật toán và kịch bản lập trình vận hành các cảm biến, động cơ cho sản phẩm Robot cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1Oh8FfFVzij06KiQgF_Kt1XaF50N-4XIo/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3494,7 +3600,8 @@
         "keyKnowledge": [
           "Học viên cải tiến mô hình và lập trình mô hình hoạt động hiệu quả hơn."
         ],
-        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/114UwKS5ErC2w7q5ETp6_hJ1D6dPGsWg9/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -3524,7 +3631,8 @@
           "Giới thiệu về khái niệm tự động hóa một phần và ứng dụng trong lĩnh vực robot.",
           "Lập trình mô hình hoạt động theo trình tự từng động cơ thông qua các phím bấm trên não (Brain)."
         ],
-        "homeworkBrief": "Ôn tập khái niệm tự động hóa một phần và cách lập trình điều khiển từng động cơ thông qua các phím bấm trên não VEX IQ."
+        "homeworkBrief": "Ôn tập khái niệm tự động hóa một phần và cách lập trình điều khiển từng động cơ thông qua các phím bấm trên não VEX IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1det1et4cA_0PbV3w7UBl8k3-2ABlDLQQ/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -3534,7 +3642,8 @@
           "Tìm hiểu cách ghép nối bộ điều khiển VEX IQ (Controller) với não và điều chỉnh các thông số liên quan đến bộ điều khiển.",
           "Trải nghiệm sử dụng bộ điều khiển VEX IQ để điều khiển động cơ và thực hiện các thao tác đơn giản, chẳng hạn như di chuyển lên, xuống, quay trái và quay phải, di chuyển đồ vật."
         ],
-        "homeworkBrief": "Ôn tập quy trình ghép nối tay cầm điều khiển VEX IQ Controller với Brain và cách cấu hình điều khiển Robot di chuyển, gắp chuyển đồ vật."
+        "homeworkBrief": "Ôn tập quy trình ghép nối tay cầm điều khiển VEX IQ Controller với Brain và cách cấu hình điều khiển Robot di chuyển, gắp chuyển đồ vật.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1JhDd2f426Aw1t2d3VAHff6BJW-Ry6Csp/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -3545,7 +3654,8 @@
           "Sử dụng Controller để đánh các bài nhạc cơ bản.",
           "Tìm hiểu các công dụng khác của điều khiển."
         ],
-        "homeworkBrief": "Ôn tập cách sử dụng vòng lặp kết hợp câu lệnh if..else..if (controller sensing) để lập trình các nút bấm trên tay cầm điều khiển phát nhạc và hiển thị lên Brain."
+        "homeworkBrief": "Ôn tập cách sử dụng vòng lặp kết hợp câu lệnh if..else..if (controller sensing) để lập trình các nút bấm trên tay cầm điều khiển phát nhạc và hiển thị lên Brain.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1f-Amc0nHjbVYtGfe8tnm-_0isJMHToMJ/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -3556,7 +3666,8 @@
           "Giải quyết các bài tập và vấn đề thực tế liên quan đến lập trình và điều khiển robot.",
           "Mini Competition & Ôn tập thẻ lệnh vòng lặp, thẻ lệnh điều kiện If..else..if (controller sensing)."
         ],
-        "homeworkBrief": "Tổng kết kết quả Mini Competition và ôn tập cách kết hợp vòng lặp, điều kiện if..else..if với tín hiệu từ bộ điều khiển VEX IQ."
+        "homeworkBrief": "Tổng kết kết quả Mini Competition và ôn tập cách kết hợp vòng lặp, điều kiện if..else..if với tín hiệu từ bộ điều khiển VEX IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1cfd9srF0uuC8KPWE8zLBnpTiH_7tWhiG/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -3565,7 +3676,8 @@
           "Tìm hiểu thông số thiết bị như tốc độ di chuyển, mức độ phản hồi của cảm biến.",
           "Lập trình robot để phản ứng với sự kiện nhấn nút bấm trên não, ví dụ: di chuyển, dừng lại hoặc thực hiện một hành động cụ thể."
         ],
-        "homeworkBrief": "Ôn tập cách thiết lập thông số tốc độ động cơ, độ nhạy cảm biến và lập trình cánh tay Robot phản ứng theo sự kiện nút bấm."
+        "homeworkBrief": "Ôn tập cách thiết lập thông số tốc độ động cơ, độ nhạy cảm biến và lập trình cánh tay Robot phản ứng theo sự kiện nút bấm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1faJuOe8jdcZHp6WXsqOu98FuiEGwqEOS/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -3575,7 +3687,8 @@
           "Lập trình robot hoạt động với thẻ lệnh sự kiện phản ứng tín hiệu từ các phím E Up, E Down, F Up, F Down, L Up, L Down, R Up, R Down, L3, R3 trên bộ điều khiển.",
           "Thiết kế và lập trình các hành động cơ bản cho robot khi nhận được tín hiệu từ các phím trên bộ điều khiển, chẳng hạn như di chuyển, nâng hạ, quay trái/phải và thực hiện các tác vụ khác."
         ],
-        "homeworkBrief": "Ôn tập chức năng các cụm phím E, F, L, R trên tay cầm VEX IQ và cách dùng thẻ lệnh sự kiện để phối hợp di chuyển kết hợp nâng hạ cánh tay."
+        "homeworkBrief": "Ôn tập chức năng các cụm phím E, F, L, R trên tay cầm VEX IQ và cách dùng thẻ lệnh sự kiện để phối hợp di chuyển kết hợp nâng hạ cánh tay.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1yMsdQJ-IFppGFpxFqzRoBW37ZiwOBwZT/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -3585,7 +3698,8 @@
           "Khai báo biến, kiểu dữ liệu và cách sử dụng biến trong lập trình robot.",
           "Phép toán tử bao gồm so sánh, phép toán đại số."
         ],
-        "homeworkBrief": "Ôn tập cách khai báo biến số, sử dụng phép toán đại số và toán tử so sánh trong chương trình điều khiển Robot VEX IQ."
+        "homeworkBrief": "Ôn tập cách khai báo biến số, sử dụng phép toán đại số và toán tử so sánh trong chương trình điều khiển Robot VEX IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1NY1KntaDqFFi7NMmblu5J4FMtzQvYcOL/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -3596,7 +3710,8 @@
           "Giải quyết các bài tập và vấn đề thực tế liên quan đến lập trình và điều khiển robot.",
           "Mini Competition."
         ],
-        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu Mini Competition và tối ưu chương trình sử dụng biến số, toán tử và sự kiện tay cầm điều khiển."
+        "homeworkBrief": "Rút kinh nghiệm sau phần thi đấu Mini Competition và tối ưu chương trình sử dụng biến số, toán tử và sự kiện tay cầm điều khiển.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/16DtcHZgpVQDSchXvtjgh4OEFJq1HFXPl/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3606,7 +3721,8 @@
           "Tìm hiểu nguyên tắc di chuyển cơ bản của mô hình robot thông qua lập trình mô hình hoạt động với cần điều khiển.",
           "Lập trình mô hình hoạt động với thẻ lệnh biến số, toán tử, vòng lặp và câu lệnh điều kiện."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý trục tọa độ của cần điều khiển (Joystick) và cách kết hợp biến số, toán tử, vòng lặp để lập trình lái Robot mượt mà."
+        "homeworkBrief": "Ôn tập nguyên lý trục tọa độ của cần điều khiển (Joystick) và cách kết hợp biến số, toán tử, vòng lặp để lập trình lái Robot mượt mà.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/18B6surrzKnVRTGbq37quaMk5fMnPeOGE/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3614,7 +3730,8 @@
         "keyKnowledge": [
           "Lập trình mô hình hoạt động nhiệm vụ phức tạp với cả hai cần điều khiển trên bộ điều khiển."
         ],
-        "homeworkBrief": "Ôn tập cách lập trình phối hợp đồng thời cả hai cần điều khiển (Dual Joysticks) trên VEX IQ Controller để thực hiện nhiệm vụ phức tạp."
+        "homeworkBrief": "Ôn tập cách lập trình phối hợp đồng thời cả hai cần điều khiển (Dual Joysticks) trên VEX IQ Controller để thực hiện nhiệm vụ phức tạp.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/14cFWRGSp9WoNpwyR4ML7Jg7y1OrMBslK/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3623,7 +3740,8 @@
           "Tìm hiểu cách kết hợp Bumper Switch (cảm biến chạm) và bộ điều khiển để tạo ra một hệ thống phức tạp cho robot.",
           "Lập trình Robot hoạt động khi Bumper Switch phát hiện va chạm, robot sẽ thực hiện một hành động nhất định và vô hiệu hóa bộ điều khiển."
         ],
-        "homeworkBrief": "Ôn tập cách kết hợp cảm biến chạm Bumper Switch với tay cầm điều khiển để tự động xử lý va chạm và khóa/mở quyền điều khiển."
+        "homeworkBrief": "Ôn tập cách kết hợp cảm biến chạm Bumper Switch với tay cầm điều khiển để tự động xử lý va chạm và khóa/mở quyền điều khiển.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1-66ZiSviYLsbiqp1kiDeOgYiiEGoDccs/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3634,7 +3752,8 @@
           "Lập trình các tác vụ và hành động cơ bản của robot, như di chuyển, quay đầu, nâng hạ đồ vật và tương tác với môi trường xung quanh.",
           "Mini Competition."
         ],
-        "homeworkBrief": "Hoàn thiện thiết kế mô hình và kịch bản lập trình kết hợp tay cầm điều khiển + cảm biến cho dự án cuối khóa."
+        "homeworkBrief": "Hoàn thiện thiết kế mô hình và kịch bản lập trình kết hợp tay cầm điều khiển + cảm biến cho dự án cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1nq5R_vJeWa3nlYtUA5tqD1EbufMiUBy-/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3642,7 +3761,8 @@
         "keyKnowledge": [
           "Học viên cải tiến mô hình và lập trình mô hình hoạt động hiệu quả hơn."
         ],
-        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1VezvVnlKrT0Ic1ClRM5P3cq4NmSAg8xq/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,
@@ -3672,7 +3792,8 @@
           "Tìm hiểu cảm biến con quay hồi chuyển - Gyro Sensor và lập trình mô hình hoạt động.",
           "So sánh kết quả hoạt động của mô hình khi khai báo và không khai báo cảm biến con quay hồi chuyển."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến con quay hồi chuyển (Gyro Sensor) và vai trò giúp Robot giữ hướng, xoay góc chính xác."
+        "homeworkBrief": "Ôn tập nguyên lý hoạt động của cảm biến con quay hồi chuyển (Gyro Sensor) và vai trò giúp Robot giữ hướng, xoay góc chính xác.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/19zUgfHfk0C4tE4r5_KEXXmmFRMTDS87K/view?usp=drive_link"
       },
       {
         "sessionNumber": 2,
@@ -3683,7 +3804,8 @@
           "Áp dụng hệ thống treo lắp ráp mô hình.",
           "Lập trình mô hình hoạt động với thẻ lệnh sự kiện sử dụng bộ điều khiển."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý cơ khí của hệ thống treo giúp Robot vượt địa hình và cách lập trình điều khiển qua thẻ lệnh sự kiện."
+        "homeworkBrief": "Ôn tập nguyên lý cơ khí của hệ thống treo giúp Robot vượt địa hình và cách lập trình điều khiển qua thẻ lệnh sự kiện.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1BR4_VhPI28vPCsp2A5J4i9WIl1DV_Jq0/view?usp=drive_link"
       },
       {
         "sessionNumber": 3,
@@ -3695,7 +3817,8 @@
           "Khám phá khả năng sử dụng thẻ lệnh 'When I receive' trong lập trình robot.",
           "Lập trình điều khiển robot nâng - hạ để thực hiện các nhiệm vụ như nâng, hạ và di chuyển tải trọng với thẻ lệnh sự kiện."
         ],
-        "homeworkBrief": "Ôn tập cấu trúc cơ khí Robot nâng - hạ và cách sử dụng thẻ lệnh truyền nhận thông điệp 'When I receive' để điều khiển nâng hạ tải trọng."
+        "homeworkBrief": "Ôn tập cấu trúc cơ khí Robot nâng - hạ và cách sử dụng thẻ lệnh truyền nhận thông điệp 'When I receive' để điều khiển nâng hạ tải trọng.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1F7LtGa8GfpTeShf93ZH3joLriLkGfGrv/view?usp=drive_link"
       },
       {
         "sessionNumber": 4,
@@ -3706,7 +3829,8 @@
           "Thực hành viết chương trình để điều khiển và tương tác với robot thông qua bộ điều khiển.",
           "Tạo ra các tác vụ và tình huống thực tế để thử nghiệm khả năng hoạt động và phản ứng của robot với bộ điều khiển."
         ],
-        "homeworkBrief": "Ôn tập ứng dụng Robot cứu hộ trong môi trường nguy hiểm và tối ưu chương trình điều khiển Robot xử lý tình huống thực tế."
+        "homeworkBrief": "Ôn tập ứng dụng Robot cứu hộ trong môi trường nguy hiểm và tối ưu chương trình điều khiển Robot xử lý tình huống thực tế.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/10v8l3aap89B2P8iYSXulSJFc0sMeMtTs/view?usp=drive_link"
       },
       {
         "sessionNumber": 5,
@@ -3716,7 +3840,8 @@
           "Tìm hiểu ứng dụng của robot dịch vụ như y tế, khách sạn, giao thông, giáo dục, và dịch vụ công cộng.",
           "Lập trình mô hình hoạt động với nhiều tác vụ khác nhau, thể hiện cảm xúc thông qua màn hình hiển thị."
         ],
-        "homeworkBrief": "Ôn tập vai trò của Robot dịch vụ thông minh và cách lập trình Robot thực hiện đa tác vụ kết hợp biểu cảm trên màn hình Brain."
+        "homeworkBrief": "Ôn tập vai trò của Robot dịch vụ thông minh và cách lập trình Robot thực hiện đa tác vụ kết hợp biểu cảm trên màn hình Brain.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1uucEiwNDBo0B_q-7G82O3c_Yg6JvjRwZ/view?usp=drive_link"
       },
       {
         "sessionNumber": 6,
@@ -3726,7 +3851,8 @@
           "Tìm hiểu vai trò và ứng dụng của cánh tay robot trong các tác vụ như vận chuyển, nâng hạ, và tương tác với môi trường.",
           "Lập trình mô hình hoạt động khi nhận tín hiệu từ Touch LED và Bumper Switch, bộ điều khiển."
         ],
-        "homeworkBrief": "Ôn tập nguyên lý phối hợp nhiều động cơ trên Cánh tay Robot công nghiệp kết hợp tín hiệu từ Touch LED, Bumper Switch và tay cầm điều khiển."
+        "homeworkBrief": "Ôn tập nguyên lý phối hợp nhiều động cơ trên Cánh tay Robot công nghiệp kết hợp tín hiệu từ Touch LED, Bumper Switch và tay cầm điều khiển.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1CWMtuFKsCn30KbJVeRE1v_JlWThttAy8/view?usp=drive_link"
       },
       {
         "sessionNumber": 7,
@@ -3735,7 +3861,8 @@
           "Học viên tạo ra các tình huống, nhiệm vụ thực tế để thử nghiệm và kiểm tra khả năng hoạt động của mô hình cánh tay robot.",
           "Lập trình mô hình hoạt động khi nhận tín hiệu từ bộ điều khiển, thực hiện chuỗi tác vụ trong một nhiệm vụ."
         ],
-        "homeworkBrief": "Ôn tập cách lập trình chuỗi tác vụ liên hoàn cho mô hình Cánh tay Robot đa năng thông qua tín hiệu từ bộ điều khiển VEX IQ."
+        "homeworkBrief": "Ôn tập cách lập trình chuỗi tác vụ liên hoàn cho mô hình Cánh tay Robot đa năng thông qua tín hiệu từ bộ điều khiển VEX IQ.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1rhYIVpn1DP5SzfJmmcAfuWCI7fVPDpCQ/view?usp=drive_link"
       },
       {
         "sessionNumber": 8,
@@ -3745,7 +3872,8 @@
           "Lựa chọn sản phẩm cuối khóa.",
           "Đưa ra ý tưởng và lập trình cho sản phẩm cuối khóa."
         ],
-        "homeworkBrief": "Hoàn thiện bản phác thảo ý tưởng sản phẩm cuối khóa và danh sách các cơ cấu, cảm biến dự kiến sử dụng."
+        "homeworkBrief": "Hoàn thiện bản phác thảo ý tưởng sản phẩm cuối khóa và danh sách các cơ cấu, cảm biến dự kiến sử dụng.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/17Ur1AZmQXp33TypWJYUw2gn6Hba9SZLP/view?usp=drive_link"
       },
       {
         "sessionNumber": 9,
@@ -3755,7 +3883,8 @@
           "Lắp ráp các thành phần cần thiết và kết nối chúng để tạo thành mô hình Robot.",
           "Xác định các chức năng và nhiệm vụ mà mô hình Robot cần thực hiện."
         ],
-        "homeworkBrief": "Tiếp tục hoàn thiện lắp ráp khung cơ khí và kiểm tra kết nối các động cơ, cảm biến cho mô hình Dự án cuối khóa."
+        "homeworkBrief": "Tiếp tục hoàn thiện lắp ráp khung cơ khí và kiểm tra kết nối các động cơ, cảm biến cho mô hình Dự án cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/16DOdTvdhgh19EU296MPmZ1f6bqpHLjSq/view?usp=drive_link"
       },
       {
         "sessionNumber": 10,
@@ -3765,7 +3894,8 @@
           "Lắp ráp các thành phần cần thiết và kết nối chúng để tạo thành mô hình Robot.",
           "Xác định các chức năng và nhiệm vụ mà mô hình Robot cần thực hiện."
         ],
-        "homeworkBrief": "Xây dựng chương trình điều khiển các cơ cấu chuyển động và cảm biến cho mô hình Dự án cuối khóa."
+        "homeworkBrief": "Xây dựng chương trình điều khiển các cơ cấu chuyển động và cảm biến cho mô hình Dự án cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1EzifVr0cQ2wp2bBSXmiFDemgk9sbLOwg/view?usp=drive_link"
       },
       {
         "sessionNumber": 11,
@@ -3775,7 +3905,8 @@
           "Lắp ráp các thành phần cần thiết và kết nối chúng để tạo thành mô hình Robot.",
           "Xác định các chức năng và nhiệm vụ mà mô hình Robot cần thực hiện."
         ],
-        "homeworkBrief": "Chạy thử nghiệm toàn bộ các chức năng của Robot cuối khóa và tinh chỉnh thông số cơ khí - lập trình."
+        "homeworkBrief": "Chạy thử nghiệm toàn bộ các chức năng của Robot cuối khóa và tinh chỉnh thông số cơ khí - lập trình.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1KbgBXs8cHVvIhyLy7LTlKwgJ8kFh8uhh/view?usp=drive_link"
       },
       {
         "sessionNumber": 12,
@@ -3785,7 +3916,8 @@
           "Hoàn thiện dự án cuối khóa.",
           "Phân chia nhiệm vụ, chuẩn bị cho buổi thuyết trình Robot."
         ],
-        "homeworkBrief": "Hoàn thiện sản phẩm cuối khóa và phân công nội dung thuyết trình giữa các thành viên trong nhóm."
+        "homeworkBrief": "Hoàn thiện sản phẩm cuối khóa và phân công nội dung thuyết trình giữa các thành viên trong nhóm.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1UWhehHEHRjobn1Ts7_bNQn7Py2vPq6jB/view?usp=drive_link"
       },
       {
         "sessionNumber": 13,
@@ -3793,7 +3925,8 @@
         "keyKnowledge": [
           "Học viên cải tiến mô hình và lập trình mô hình hoạt động hiệu quả hơn."
         ],
-        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa."
+        "homeworkBrief": "Luyện tập thuyết trình demo sản phẩm và kiểm tra, tinh chỉnh câu lệnh trước buổi bảo vệ cuối khóa.",
+        "studyMaterialsUrl": "https://drive.google.com/file/d/1lGBEyPIVVaYGoDrs78axlI4IVOi7XA3H/view?usp=drive_link"
       },
       {
         "sessionNumber": 14,

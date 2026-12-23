@@ -463,6 +463,8 @@ interface SyllabusSession {
   topic: string;
   keyKnowledge: string[];
   homeworkBrief: string;
+  studyMaterialsUrl?: string;
+  studyMaterialsLabel?: string;
 }
 
 interface SyllabusCourse {
@@ -1499,12 +1501,16 @@ export default function SessionCommentsPage() {
         if (typeof json.data.timeSlot === "string") {
           setClassTimeSlot(json.data.timeSlot.trim());
         }
-        if (typeof json.data.studyMaterialsUrl === "string") {
-          setListStudyMaterialsUrl(json.data.studyMaterialsUrl.trim());
-        }
-        if (typeof json.data.studyMaterialsLabel === "string") {
-          setListStudyMaterialsLabel(json.data.studyMaterialsLabel.trim());
-        }
+        setListStudyMaterialsUrl(
+          typeof json.data.studyMaterialsUrl === "string"
+            ? json.data.studyMaterialsUrl.trim()
+            : ""
+        );
+        setListStudyMaterialsLabel(
+          typeof json.data.studyMaterialsLabel === "string"
+            ? json.data.studyMaterialsLabel.trim()
+            : ""
+        );
         setPendingClassroomLogsCount(Number(json.data.pendingClassroomLogsCount || 0));
         setCheckpointStageInfo(json.data.checkpointStageInfo || null);
         if (typeof json.data.lmsBaseUrl === "string" && json.data.lmsBaseUrl.trim()) {
@@ -2367,20 +2373,31 @@ export default function SessionCommentsPage() {
   };
 
   const matchedCourseForActiveClass = matchCourseForClassUi(normalizedActiveCode, syllabusList);
-  const effectiveStudyMaterialsUrl = String(
-    matchedCourseForActiveClass
-      ? matchedCourseForActiveClass.studyMaterialsUrl || listStudyMaterialsUrl || ""
-      : syllabusList.length > 0
-      ? ""
-      : listStudyMaterialsUrl || ""
-  ).trim();
-  const effectiveStudyMaterialsLabel = String(
-    matchedCourseForActiveClass
-      ? matchedCourseForActiveClass.studyMaterialsLabel || listStudyMaterialsLabel || ""
-      : syllabusList.length > 0
-      ? ""
-      : listStudyMaterialsLabel || ""
-  ).trim();
+  const parsedSelectedSessNumForMaterials = parseInt(
+    selectedSessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i)?.[1] || "0",
+    10
+  );
+  const activeSessionNumForMaterials =
+    sessions.find((s) => s.sessionId === selectedSessionId)?.sessionNumber ||
+    (parsedSelectedSessNumForMaterials > 0 ? parsedSelectedSessNumForMaterials : 0);
+  const matchedSyllabusSessForActive =
+    activeSessionNumForMaterials > 0 && Array.isArray(matchedCourseForActiveClass?.sessions)
+      ? matchedCourseForActiveClass!.sessions.find(
+          (s) => Number(s?.sessionNumber) === Number(activeSessionNumForMaterials)
+        )
+      : undefined;
+  const effectiveStudyMaterialsUrl = matchedCourseForActiveClass
+    ? String(matchedSyllabusSessForActive?.studyMaterialsUrl || "").trim() ||
+      String(matchedCourseForActiveClass.studyMaterialsUrl || "").trim()
+    : syllabusList.length > 0
+    ? ""
+    : String(listStudyMaterialsUrl || "").trim();
+  const effectiveStudyMaterialsLabel = matchedCourseForActiveClass
+    ? String(matchedSyllabusSessForActive?.studyMaterialsLabel || "").trim() ||
+      String(matchedCourseForActiveClass.studyMaterialsLabel || "").trim()
+    : syllabusList.length > 0
+    ? ""
+    : String(listStudyMaterialsLabel || "").trim();
 
   const buildAutoZaloBroadcastText = (
     part2Override?: string,
@@ -2395,24 +2412,31 @@ export default function SessionCommentsPage() {
     const activePart2 = part2Override !== undefined ? part2Override : zaloBtvnPart2Text;
     const upperCode = (classCode || classId || "").trim().toUpperCase();
     const sess = sessions.find((s) => s.sessionId === selectedSessionId);
-    const sessionNum = sess?.sessionNumber || 1;
+    const parsedSessNumFromId = parseInt(
+      selectedSessionId.match(/(?:^|[_-])SESS(?:ION)?[_-]?0*(\d+)$/i)?.[1] || "0",
+      10
+    );
+    const sessionNum =
+      sess?.sessionNumber || (parsedSessNumFromId > 0 ? parsedSessNumFromId : 1);
     const nextSessionNum = sessionNum + 1;
     const nextSess = sessions.find((s) => s.sessionNumber === nextSessionNum);
     const matchedCourse = matchCourseForClassUi(upperCode, syllabusList);
-    const courseMaterialsUrl = String(
-      matchedCourse
-        ? matchedCourse.studyMaterialsUrl || listStudyMaterialsUrl || ""
-        : syllabusList.length > 0
-        ? ""
-        : listStudyMaterialsUrl || ""
-    ).trim();
-    const courseMaterialsLabel = String(
-      matchedCourse
-        ? matchedCourse.studyMaterialsLabel || listStudyMaterialsLabel || ""
-        : syllabusList.length > 0
-        ? ""
-        : listStudyMaterialsLabel || ""
-    ).trim();
+    const currentSyllabusSess =
+      sessionNum > 0 && Array.isArray(matchedCourse?.sessions)
+        ? matchedCourse!.sessions.find((s) => Number(s?.sessionNumber) === Number(sessionNum))
+        : undefined;
+    const courseMaterialsUrl = matchedCourse
+      ? String(currentSyllabusSess?.studyMaterialsUrl || "").trim() ||
+        String(matchedCourse.studyMaterialsUrl || "").trim()
+      : syllabusList.length > 0
+      ? ""
+      : String(listStudyMaterialsUrl || "").trim();
+    const courseMaterialsLabel = matchedCourse
+      ? String(currentSyllabusSess?.studyMaterialsLabel || "").trim() ||
+        String(matchedCourse.studyMaterialsLabel || "").trim()
+      : syllabusList.length > 0
+      ? ""
+      : String(listStudyMaterialsLabel || "").trim();
     const derivedNextTimeSlot =
       (nextSess?.startTime && nextSess?.endTime
         ? `${String(nextSess.startTime).trim()} - ${String(nextSess.endTime).trim()}`
@@ -2450,6 +2474,7 @@ export default function SessionCommentsPage() {
       return sharedBuildAutoZaloBroadcastText({
         classCode: upperCode,
         selectedSessionId,
+        sessionNumber: sessionNum,
         sessions,
         students,
         currentTopic,
@@ -9589,7 +9614,7 @@ export default function SessionCommentsPage() {
             <span>
               📎 <strong>Học liệu:</strong>{" "}
               {hasExactStudyMaterialsUrlInZalo
-                ? "Đã có link khóa học trong tin nhắn ✓"
+                ? "Đã có link học liệu trong tin nhắn ✓"
                 : "Chưa có link học liệu trong tin nhắn — nhớ đính kèm file PDF/slide"}
             </span>
             {!hasExactStudyMaterialsUrlInZalo && (
@@ -9598,7 +9623,7 @@ export default function SessionCommentsPage() {
                 data-testid="zalo-checklist-syllabus-link"
                 className="underline font-black text-blue-700 dark:text-sky-300 hover:opacity-80 shrink-0"
               >
-                Cài link khóa học →
+                Cài link học liệu →
               </Link>
             )}
           </div>
