@@ -15,6 +15,10 @@ import {
   queryClassDirectory,
   type ClassDirectoryScope,
 } from "@/lib/classes/class-directory";
+import {
+  getSubstituteClassMeta,
+  isClassExcludedFromActiveDirectory,
+} from "@/lib/classes/substitute-classes";
 import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
 
 function parseScope(rawScope: unknown): ClassDirectoryScope | null {
@@ -212,6 +216,16 @@ export async function POST(req: Request) {
             if (!code || syncedClassCodes.includes(code)) continue;
 
             const existingMeta = beforeMap.get(code);
+            const subMeta = getSubstituteClassMeta(code);
+            if (
+              subMeta &&
+              isClassExcludedFromActiveDirectory({
+                entry: subMeta,
+                currentSessionNumber: existingMeta?.currentSessionNumber || 0,
+              })
+            ) {
+              continue;
+            }
             const isFinished = item.status === "Finished";
 
             if (isFinished) {

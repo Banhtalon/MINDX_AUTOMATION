@@ -18,6 +18,7 @@ import {
 import { resolveKnownLmsClassIdsMap } from "@/lib/lms/lms-class-id-store";
 import {
   getSubstituteClassesMap,
+  isClassExcludedFromActiveDirectory,
   type TeacherClassRole,
 } from "@/lib/classes/substitute-classes";
 
@@ -512,6 +513,17 @@ export function queryClassDirectory(options?: ListClassesOptions): {
     const isAllowed =
       !allowedClassCodes || allowedClassCodes.has(code);
     if (!isAllowed) {
+      continue;
+    }
+
+    if (
+      scope !== "all" &&
+      subMeta &&
+      isClassExcludedFromActiveDirectory({
+        entry: subMeta,
+        currentSessionNumber: entry.currentSessionNumber,
+      })
+    ) {
       continue;
     }
 

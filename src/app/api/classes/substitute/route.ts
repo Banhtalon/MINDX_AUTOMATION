@@ -9,6 +9,7 @@ import {
   getSubstituteClassMeta,
   setManualClassRole,
   setManualSubstituteClass,
+  setSubstituteArchived,
   setSubstituteDismissed,
   type TeacherClassRole,
 } from "@/lib/classes/substitute-classes";
@@ -255,6 +256,37 @@ export async function POST(req: Request) {
       });
     }
 
+    if (action === "archive") {
+      if (typeof body.archived !== "boolean") {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Thiếu hoặc sai kiểu trường archived (boolean).",
+          },
+          { status: 400 }
+        );
+      }
+
+      const existing = getSubstituteClassMeta(classCode);
+      if (!existing || (!existing.isSubstitute && !existing.isTransferredOut)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Lớp ${classCode} không ở trạng thái dạy thay hoặc đã chuyển GV nên không thể ẩn hẳn.`,
+          },
+          { status: 400 }
+        );
+      }
+
+      const entry = setSubstituteArchived(classCode, body.archived);
+      return NextResponse.json({
+        success: true,
+        entry,
+        cards: getDashboardTodayTodoCards({ limit: 24 }),
+        dismissed: getDismissedSubstituteClasses(),
+      });
+    }
+
     if (action === "ensure_synced") {
       const force = body.force === true;
       const db = getDb();
@@ -332,7 +364,7 @@ export async function POST(req: Request) {
       {
         success: false,
         error:
-          "Hành động không hợp lệ. Chỉ hỗ trợ: 'set_role', 'set_substitute', 'dismiss', 'ensure_synced'.",
+          "Hành động không hợp lệ. Chỉ hỗ trợ: 'set_role', 'set_substitute', 'dismiss', 'archive', 'ensure_synced'.",
       },
       { status: 400 }
     );

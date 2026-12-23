@@ -5,6 +5,9 @@ import { assertPathAllowed } from "../security/path-allowlist";
 
 export type TeacherClassRole = "MAIN" | "SUBSTITUTE" | "TRANSFERRED_OUT";
 
+export const DASHBOARD_HANDOVER_GRACE_DAYS = 7;
+const HANDOVER_ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
 export interface SubstituteClassEntry {
   classCode: string;
   role?: TeacherClassRole;
@@ -16,8 +19,11 @@ export interface SubstituteClassEntry {
   myScheduledSessions?: number[];
   otherTeacherBySession?: Record<string, string>;
   transferredAfterSession?: number;
+  transferredAt?: string | null;
   dismissed?: boolean;
   dismissedAt?: string | null;
+  archived?: boolean;
+  archivedAt?: string | null;
   updatedAt: string;
 }
 
@@ -213,10 +219,23 @@ function sanitizeStoredEntry(
     rawTransferredAfter <= 30
       ? rawTransferredAfter
       : undefined;
-  const dismissed = Boolean(obj.dismissed);
+  const transferredAt =
+    isTransferredOut &&
+    typeof obj.transferredAt === "string" &&
+    obj.transferredAt.trim()
+      ? obj.transferredAt.trim()
+      : undefined;
+  const archived = (isSubstitute || isTransferredOut) && Boolean(obj.archived);
+  const archivedAt =
+    archived && typeof obj.archivedAt === "string" && obj.archivedAt.trim()
+      ? obj.archivedAt.trim()
+      : null;
+  const dismissed = archived || Boolean(obj.dismissed);
   const dismissedAt =
     typeof obj.dismissedAt === "string" && obj.dismissedAt.trim()
       ? obj.dismissedAt.trim()
+      : archived
+      ? archivedAt
       : null;
   const updatedAt =
     typeof obj.updatedAt === "string" && obj.updatedAt.trim()
@@ -238,8 +257,10 @@ function sanitizeStoredEntry(
     ...(transferredAfterSession !== undefined
       ? { transferredAfterSession }
       : {}),
+    ...(transferredAt ? { transferredAt } : {}),
     dismissed,
     dismissedAt,
+    ...(archived ? { archived: true, archivedAt } : {}),
     updatedAt,
   };
 }
@@ -941,6 +962,7 @@ export function upsertAutoDetectedSubstituteClass(
       detectedTransferredAfter !== undefined
         ? { transferredAfterSession: detectedTransferredAfter }
         : {}),
+      ...(detectedRole === "TRANSFERRED_OUT" ? { transferredAt: nowIso } : {}),
       dismissed: false,
       dismissedAt: null,
       updatedAt: nowIso,
@@ -1027,16 +1049,47 @@ export function upsertAutoDetectedSubstituteClass(
     detectedRole === "SUBSTITUTE" &&
     detectedSessions.some((s) => s > prevMaxSession);
 
+  const prevTransferredAfter =
+    typeof existing.transferredAfterSession === "number" &&
+    Number.isFinite(existing.transferredAfterSession)
+      ? existing.transferredAfterSession
+      : 0;
+  const hasNewHigherTransferredSession =
+    existing.role === "TRANSFERRED_OUT" &&
+    detectedRole === "TRANSFERRED_OUT" &&
+    typeof detectedTransferredAfter === "number" &&
+    detectedTransferredAfter > prevTransferredAfter;
+
   let nextDismissed = Boolean(existing.dismissed);
   let nextDismissedAt = existing.dismissedAt ?? null;
+  let nextArchived = Boolean(existing.archived);
+  let nextArchivedAt = existing.archivedAt ?? null;
+  let nextTransferredAt: string | undefined = undefined;
+
   if (detectedRole === "SUBSTITUTE") {
-    if (nextDismissed && hasNewHigherSession) {
+    if (existing.role !== "SUBSTITUTE" || hasNewHigherSession) {
       nextDismissed = false;
       nextDismissedAt = null;
+      nextArchived = false;
+      nextArchivedAt = null;
+    }
+  } else if (detectedRole === "TRANSFERRED_OUT") {
+    if (existing.role !== "TRANSFERRED_OUT" || hasNewHigherTransferredSession) {
+      nextDismissed = false;
+      nextDismissedAt = null;
+      nextArchived = false;
+      nextArchivedAt = null;
+      nextTransferredAt = nowIso;
+    } else {
+      // Preserve dismissed/archived state and original transfer timestamp across unchanged re-syncs
+      nextTransferredAt =
+        existing.transferredAt || existing.dismissedAt || existing.updatedAt || nowIso;
     }
   } else {
     nextDismissed = false;
     nextDismissedAt = null;
+    nextArchived = false;
+    nextArchivedAt = null;
   }
 
   const nextMainTeacher =
@@ -1066,8 +1119,10 @@ export function upsertAutoDetectedSubstituteClass(
     detectedTransferredAfter !== undefined
       ? { transferredAfterSession: detectedTransferredAfter }
       : {}),
+    ...(nextTransferredAt ? { transferredAt: nextTransferredAt } : {}),
     dismissed: nextDismissed,
     dismissedAt: nextDismissedAt,
+    ...(nextArchived ? { archived: true, archivedAt: nextArchivedAt } : {}),
     updatedAt: nowIso,
   };
 
@@ -1082,6 +1137,7 @@ export function setManualClassRole(params: {
   substituteSessions?: number[];
   mainTeacherName?: string;
   dismissed?: boolean;
+  archived?: boolean;
 }): SubstituteClassEntry {
   const code = normalizeClassCode(params.classCode);
   if (!isValidSubstituteClassCode(code)) {
@@ -1109,9 +1165,23 @@ export function setManualClassRole(params: {
       ? String(params.mainTeacherName || "").trim() || undefined
       : existing?.mainTeacherName;
 
+  const archived =
+    role === "MAIN"
+      ? false
+      : typeof params.archived === "boolean"
+      ? params.archived
+      : false;
+  const archivedAt = archived
+    ? existing?.archived && existing.archivedAt
+      ? existing.archivedAt
+      : nowIso
+    : null;
+
   const dismissed =
     role === "MAIN"
       ? false
+      : archived
+      ? true
       : typeof params.dismissed === "boolean"
       ? params.dismissed
       : isTransferredOut
@@ -1122,6 +1192,11 @@ export function setManualClassRole(params: {
       ? existing.dismissedAt
       : nowIso
     : null;
+  const transferredAt = isTransferredOut
+    ? existing?.isTransferredOut && existing.transferredAt
+      ? existing.transferredAt
+      : nowIso
+    : undefined;
 
   const existingScheduled = normalizeSessionNumbers(existing?.myScheduledSessions);
   const existingOther = normalizeOtherTeacherBySession(
@@ -1146,8 +1221,10 @@ export function setManualClassRole(params: {
     typeof existing?.transferredAfterSession === "number"
       ? { transferredAfterSession: existing.transferredAfterSession }
       : {}),
+    ...(transferredAt ? { transferredAt } : {}),
     dismissed,
     dismissedAt,
+    ...(archived ? { archived: true, archivedAt } : {}),
     updatedAt: nowIso,
   };
 
@@ -1200,28 +1277,94 @@ export function setSubstituteDismissed(
       : nowIso
     : null;
 
-  const entry: SubstituteClassEntry = existing
-    ? {
-        ...existing,
-        role: resolveStoredRole(
-          existing.role,
-          existing.isSubstitute,
-          Boolean(existing.isTransferredOut)
-        ),
-        dismissed: nextDismissed,
-        dismissedAt: nextDismissedAt,
-        updatedAt: nowIso,
-      }
-    : {
-        classCode: code,
-        role: "SUBSTITUTE",
-        isSubstitute: true,
-        source: "MANUAL",
-        substituteSessions: [],
-        dismissed: nextDismissed,
-        dismissedAt: nextDismissedAt,
-        updatedAt: nowIso,
-      };
+  let entry: SubstituteClassEntry;
+  if (existing) {
+    const rest = { ...existing };
+    if (!nextDismissed) {
+      delete rest.archived;
+      delete rest.archivedAt;
+    }
+    entry = {
+      ...rest,
+      role: resolveStoredRole(
+        existing.role,
+        existing.isSubstitute,
+        Boolean(existing.isTransferredOut)
+      ),
+      dismissed: nextDismissed,
+      dismissedAt: nextDismissedAt,
+      updatedAt: nowIso,
+    };
+  } else {
+    entry = {
+      classCode: code,
+      role: "SUBSTITUTE",
+      isSubstitute: true,
+      source: "MANUAL",
+      substituteSessions: [],
+      dismissed: nextDismissed,
+      dismissedAt: nextDismissedAt,
+      updatedAt: nowIso,
+    };
+  }
+
+  map[code] = entry;
+  saveSubstituteClassesMap(map);
+  return entry;
+}
+
+/**
+ * Permanently hides (`archived: true`) a `SUBSTITUTE` or `TRANSFERRED_OUT` class from the
+ * Dashboard handover strip while preserving `source` (so `AUTO` entries can still self-restore
+ * if LMS assigns upcoming sessions later) and preserving all Teaching write-block shields.
+ */
+export function setSubstituteArchived(
+  classCode: string,
+  archived: boolean
+): SubstituteClassEntry {
+  const code = normalizeClassCode(classCode);
+  if (!isValidSubstituteClassCode(code)) {
+    throw new Error(`Mã lớp không hợp lệ: '${classCode}'`);
+  }
+
+  const map = getSubstituteClassesMap();
+  const existing = map[code];
+  if (!existing || (!existing.isSubstitute && !existing.isTransferredOut)) {
+    throw new Error(
+      `Lớp ${code} không ở trạng thái dạy thay hoặc đã chuyển GV nên không thể ẩn hẳn.`
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextArchived = Boolean(archived);
+  const nextArchivedAt = nextArchived
+    ? existing.archived && existing.archivedAt
+      ? existing.archivedAt
+      : nowIso
+    : null;
+  const nextDismissed = nextArchived ? true : Boolean(existing.dismissed);
+  const nextDismissedAt = nextDismissed
+    ? existing.dismissed && existing.dismissedAt
+      ? existing.dismissedAt
+      : nowIso
+    : null;
+
+  const rest = { ...existing };
+  delete rest.archived;
+  delete rest.archivedAt;
+
+  const entry: SubstituteClassEntry = {
+    ...rest,
+    role: resolveStoredRole(
+      existing.role,
+      existing.isSubstitute,
+      Boolean(existing.isTransferredOut)
+    ),
+    dismissed: nextDismissed,
+    dismissedAt: nextDismissedAt,
+    ...(nextArchived ? { archived: true, archivedAt: nextArchivedAt } : {}),
+    updatedAt: nowIso,
+  };
 
   map[code] = entry;
   saveSubstituteClassesMap(map);
@@ -1230,7 +1373,7 @@ export function setSubstituteDismissed(
 
 /**
  * Determines whether a `TRANSFERRED_OUT` class should be hidden from the Dashboard
- * and moved to the bottom restore drawer.
+ * active task list.
  */
 export function shouldHideTransferredOutClassFromDashboard(params: {
   entry?: SubstituteClassEntry | null;
@@ -1239,6 +1382,7 @@ export function shouldHideTransferredOutClassFromDashboard(params: {
 }): boolean {
   const entry = params?.entry;
   if (!entry || !entry.isTransferredOut) return false;
+  if (entry.archived === true) return true;
   if (entry.dismissed === true) return true;
   const afterSess =
     typeof entry.transferredAfterSession === "number" &&
@@ -1248,5 +1392,127 @@ export function shouldHideTransferredOutClassFromDashboard(params: {
   if (afterSess <= 0) return true;
   if (params.currentSessionNumber > afterSess) return true;
   if (params.lastTaughtSessionVerified === true) return true;
+  return false;
+}
+
+/**
+ * Determines whether a handed-over / transferred-out class should be excluded from
+ * active class dropdowns (`scope: "running"` / `scope: "spck"`), while still retained
+ * in `allClassesMap` and `scope: "all"` for direct URL access and Teaching write guards.
+ */
+export function isClassExcludedFromActiveDirectory(params: {
+  entry?: SubstituteClassEntry | null;
+  currentSessionNumber: number;
+}): boolean {
+  const entry = params?.entry;
+  if (!entry) return false;
+  if (entry.archived === true) return true;
+  if (entry.isSubstitute === true && entry.dismissed === true) {
+    return true;
+  }
+  if (entry.isTransferredOut === true) {
+    return shouldHideTransferredOutClassFromDashboard({
+      entry,
+      currentSessionNumber: params.currentSessionNumber,
+      lastTaughtSessionVerified: false,
+    });
+  }
+  return false;
+}
+
+function parseIsoTimestampMs(raw?: string | null): number | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Determines whether a dismissed substitute or transferred-out class should still be
+ * displayed in the Dashboard collapsible handover/restore strip, auto-retiring classes
+ * that were explicitly archived, finished outside grace window, moved 2+ sessions past
+ * handover, or exceeded the 7-day handover undo window.
+ */
+export function shouldShowInDashboardHandoverStrip(params: {
+  entry?: SubstituteClassEntry | null;
+  currentSessionNumber: number;
+  lastTaughtSessionVerified?: boolean;
+  lastTaughtSessionDateMs?: number | null;
+  isFinishedOutsideGraceOrSuperseded?: boolean;
+  nowMs?: number;
+  graceDays?: number;
+}): boolean {
+  const entry = params?.entry;
+  if (!entry) return false;
+  if (entry.archived === true) return false;
+  if (params.isFinishedOutsideGraceOrSuperseded === true) return false;
+
+  const nowMs =
+    typeof params.nowMs === "number" && Number.isFinite(params.nowMs)
+      ? params.nowMs
+      : Date.now();
+  const graceDays =
+    typeof params.graceDays === "number" && Number.isFinite(params.graceDays)
+      ? Math.max(0, params.graceDays)
+      : DASHBOARD_HANDOVER_GRACE_DAYS;
+  const graceMs = graceDays * HANDOVER_ONE_DAY_MS;
+
+  if (entry.isSubstitute === true && entry.dismissed === true) {
+    const anchorMs =
+      parseIsoTimestampMs(entry.dismissedAt) ??
+      parseIsoTimestampMs(entry.updatedAt);
+    if (anchorMs !== null && nowMs - anchorMs > graceMs) {
+      return false;
+    }
+    return true;
+  }
+
+  if (entry.isTransferredOut === true) {
+    const isHidden = shouldHideTransferredOutClassFromDashboard({
+      entry,
+      currentSessionNumber: params.currentSessionNumber,
+      lastTaughtSessionVerified: params.lastTaughtSessionVerified,
+    });
+    if (!isHidden) return false;
+
+    const afterSess =
+      typeof entry.transferredAfterSession === "number" &&
+      Number.isFinite(entry.transferredAfterSession)
+        ? entry.transferredAfterSession
+        : 0;
+
+    if (entry.source === "MANUAL") {
+      const anchorMs =
+        parseIsoTimestampMs(entry.dismissedAt) ??
+        parseIsoTimestampMs(entry.transferredAt) ??
+        parseIsoTimestampMs(entry.updatedAt);
+      if (anchorMs !== null && nowMs - anchorMs > graceMs) {
+        return false;
+      }
+      return true;
+    }
+
+    // AUTO TRANSFERRED_OUT: retire once class has progressed 2+ sessions past handover
+    if (afterSess > 0 && params.currentSessionNumber >= afterSess + 2) {
+      return false;
+    }
+    // Retire once > (graceDays + 7) days have passed since the teacher's last taught session
+    if (
+      typeof params.lastTaughtSessionDateMs === "number" &&
+      Number.isFinite(params.lastTaughtSessionDateMs) &&
+      nowMs - params.lastTaughtSessionDateMs > graceMs + 7 * HANDOVER_ONE_DAY_MS
+    ) {
+      return false;
+    }
+    const anchorMs =
+      parseIsoTimestampMs(entry.dismissedAt) ??
+      parseIsoTimestampMs(entry.transferredAt) ??
+      parseIsoTimestampMs(entry.updatedAt);
+    if (anchorMs !== null && nowMs - anchorMs > graceMs) {
+      return false;
+    }
+    return true;
+  }
+
   return false;
 }

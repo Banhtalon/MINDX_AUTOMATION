@@ -1727,11 +1727,30 @@ async function runTests() {
           `[${theme}] covered sky-blue pill contrast >= 4.5 expected, got ${pillContrast.ratio}`
         );
 
-        // Verify VT-JSA16 is inside dismissed-substitutes-details drawer with shortened mainTeacherName + full tooltip
+        // Verify VT-JSA16 is inside dismissed-substitutes-details drawer with shortened mainTeacherName + full tooltip + Archive/Restore WCAG AA contrast
         await page.locator('[data-testid="dismissed-substitutes-details"] summary').click();
         await page.waitForSelector('[data-testid="transferred-out-badge-VT-JSA16"]', {
           timeout: 10000,
         });
+        await page.waitForSelector('[data-testid="archive-sub-VT-JSA16"]', {
+          timeout: 10000,
+        });
+        const archiveBtnContrast = await measureContrastOnSelector(
+          page,
+          '[data-testid="archive-sub-VT-JSA16"]'
+        );
+        assert.ok(
+          archiveBtnContrast.found && archiveBtnContrast.ratio >= 4.5,
+          `[${theme}] archive-sub-VT-JSA16 contrast >= 4.5 expected, got ${archiveBtnContrast.ratio}`
+        );
+        const restoreBtnContrast = await measureContrastOnSelector(
+          page,
+          '[data-testid="restore-sub-VT-JSA16"]'
+        );
+        assert.ok(
+          restoreBtnContrast.found && restoreBtnContrast.ratio >= 4.5,
+          `[${theme}] restore-sub-VT-JSA16 contrast >= 4.5 expected, got ${restoreBtnContrast.ratio}`
+        );
         const dismissedMainTeacherInfo = await page.evaluate(() => {
           const details = document.querySelector('[data-testid="dismissed-substitutes-details"]');
           const spans = Array.from(details?.querySelectorAll("span") || []);
@@ -1879,6 +1898,13 @@ async function runTests() {
           await page.waitForURL("**/session-comments?classId=VT-JSA15&sessionNumber=5", {
             timeout: 15000,
           });
+        } else {
+          // In Dark theme (second pass), verify clicking `Ẩn hẳn` permanently hides VT-JSA16 & clears empty strip
+          await page.locator('[data-testid="archive-sub-VT-JSA16"]').click();
+          await page.waitForFunction(
+            () => !document.querySelector('[data-testid="dismissed-substitutes-details"]'),
+            { timeout: 10000 }
+          );
         }
 
         // 2) `/admin-center` Tab 1 badge check — [P3-01] waitUntil:"load" + hydration wait

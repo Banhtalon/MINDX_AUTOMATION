@@ -6,8 +6,10 @@ import {
 import { getDb, normalizeTeachingProjectTasks } from "@/lib/db/sqlite";
 import { listClasses, queryClassDirectory } from "@/lib/classes/class-directory";
 import {
+  DASHBOARD_HANDOVER_GRACE_DAYS,
   getSubstituteClassesMap,
   shouldHideTransferredOutClassFromDashboard,
+  shouldShowInDashboardHandoverStrip,
   type SubstituteClassEntry,
   type TeacherClassRole,
 } from "@/lib/classes/substitute-classes";
@@ -16,6 +18,7 @@ import {
   formatMsToDdMmYyyy,
   isConfirmedRunningStatus,
   isFinishedClassSupersededByRunningSuccessor,
+  isFinishedClassWithinGraceWindow,
   parseClassDateToEndOfDayMs,
 } from "@/lib/playwright/sync-class";
 import { isCheckpointSession } from "@/lib/quick-tags";
@@ -1230,41 +1233,111 @@ export function getDashboardTodayTodoCards(options?: {
   }
 }
 
-export function getDismissedSubstituteClasses(): DismissedSubstituteClassItem[] {
+export function getDismissedSubstituteClasses(options?: {
+  nowMs?: number;
+  graceDays?: number;
+}): DismissedSubstituteClassItem[] {
   try {
+    const nowMs =
+      typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+        ? options.nowMs
+        : Date.now();
+    const graceDays =
+      typeof options?.graceDays === "number" && Number.isFinite(options.graceDays)
+        ? Math.max(0, options.graceDays)
+        : DASHBOARD_HANDOVER_GRACE_DAYS;
     const subMap =
       typeof getSubstituteClassesMap === "function"
         ? getSubstituteClassesMap()
         : {};
     const dirMap =
       typeof queryClassDirectory === "function"
-        ? queryClassDirectory({ scope: "all", includeSynthetic: true }).allClassesMap
+        ? queryClassDirectory({
+            scope: "all",
+            includeSynthetic: true,
+            nowMs,
+          }).allClassesMap
         : new Map();
+    const rawRunningList = getRunningClasses() || [];
+    const activeRunningCodes = new Set(
+      rawRunningList
+        .filter((r) => isConfirmedRunningStatus(r.status))
+        .map((r) => String(r.classCode || "").trim().toUpperCase())
+        .filter(Boolean)
+    );
     const db = getDb();
 
     const hiddenEntries = Object.values(subMap).filter((entry) => {
       if (!entry) return false;
-      if (entry.isSubstitute === true && entry.dismissed === true) {
-        return true;
+      const dirItem = dirMap.get(entry.classCode);
+      const curSess = Number(dirItem?.currentSessionNumber || 0);
+      const afterSess =
+        typeof entry.transferredAfterSession === "number"
+          ? entry.transferredAfterSession
+          : 0;
+
+      let isFinishedOutsideGraceOrSuperseded = false;
+      if (dirItem?.status === "Finished") {
+        if (
+          isFinishedClassSupersededByRunningSuccessor(
+            entry.classCode,
+            activeRunningCodes
+          )
+        ) {
+          isFinishedOutsideGraceOrSuperseded = true;
+        } else {
+          const grace = isFinishedClassWithinGraceWindow(
+            entry.classCode,
+            dirItem.endDate,
+            DASHBOARD_FINISHED_CLASS_GRACE_DAYS,
+            nowMs
+          );
+          if (
+            grace.isKnownDate &&
+            !grace.withinWindow &&
+            (grace.daysSinceSession14 ?? -1) > 0
+          ) {
+            isFinishedOutsideGraceOrSuperseded = true;
+          }
+        }
       }
-      if (entry.isTransferredOut === true) {
-        const dirItem = dirMap.get(entry.classCode);
-        const curSess = Number(dirItem?.currentSessionNumber || 0);
-        const afterSess =
-          typeof entry.transferredAfterSession === "number"
-            ? entry.transferredAfterSession
-            : 0;
-        const lastVerified =
-          afterSess > 0 && curSess > 0 && curSess <= afterSess
-            ? isSessionFeedbackVerifiedInDb(db, entry.classCode, curSess)
-            : false;
-        return shouldHideTransferredOutClassFromDashboard({
-          entry,
-          currentSessionNumber: curSess,
-          lastTaughtSessionVerified: lastVerified,
-        });
+
+      const lastVerified =
+        entry.isTransferredOut === true &&
+        afterSess > 0 &&
+        curSess > 0 &&
+        curSess <= afterSess
+          ? isSessionFeedbackVerifiedInDb(db, entry.classCode, curSess)
+          : false;
+
+      let lastTaughtSessionDateMs: number | null = null;
+      if (entry.isTransferredOut === true && afterSess > 0) {
+        try {
+          const sessRow = db
+            .prepare(
+              `SELECT date FROM classes_sessions
+               WHERE classId = ? AND sessionNumber = ?
+               LIMIT 1`
+            )
+            .get(entry.classCode, afterSess) as { date?: string } | undefined;
+          const rawDate = String(sessRow?.date || "").trim();
+          if (rawDate) {
+            lastTaughtSessionDateMs = parseClassDateToEndOfDayMs(rawDate);
+          }
+        } catch {
+          lastTaughtSessionDateMs = null;
+        }
       }
-      return false;
+
+      return shouldShowInDashboardHandoverStrip({
+        entry,
+        currentSessionNumber: curSess,
+        lastTaughtSessionVerified: lastVerified,
+        lastTaughtSessionDateMs,
+        isFinishedOutsideGraceOrSuperseded,
+        nowMs,
+        graceDays,
+      });
     });
     if (hiddenEntries.length === 0) {
       return [];

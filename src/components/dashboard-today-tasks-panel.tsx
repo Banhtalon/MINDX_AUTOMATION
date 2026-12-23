@@ -214,7 +214,7 @@ export function DashboardTodayTasksPanel({
     role: "MAIN" | "SUBSTITUTE" | "TRANSFERRED_OUT"
   ) => {
     const cleanCode = String(classCode || "").trim().toUpperCase();
-    if (!cleanCode || updatingRoleCode) return;
+    if (!cleanCode || updatingRoleCode || togglingDismissCode) return;
     setOpenRoleMenuCode(null);
     setUpdatingRoleCode(cleanCode);
     try {
@@ -579,7 +579,7 @@ export function DashboardTodayTasksPanel({
     dismissed: boolean
   ) => {
     const cleanCode = String(classCode || "").trim().toUpperCase();
-    if (!cleanCode || togglingDismissCode) return;
+    if (!cleanCode || togglingDismissCode || updatingRoleCode) return;
     setTogglingDismissCode(cleanCode);
     try {
       const res = await fetch("/api/classes/substitute", {
@@ -615,8 +615,8 @@ export function DashboardTodayTasksPanel({
       setScanBanner({
         type: "success",
         text: dismissed
-          ? `Đã bàn giao lớp dạy thay ${cleanCode} (có thể khôi phục bên dưới).`
-          : `Đã khôi phục lớp dạy thay ${cleanCode} về danh sách hôm nay.`,
+          ? `Đã bàn giao lớp ${cleanCode} (có thể khôi phục hoặc ẩn hẳn bên dưới).`
+          : `Đã khôi phục lớp ${cleanCode} về danh sách hôm nay.`,
         timeText: `Lúc ${nowStr} hôm nay`,
       });
       router.refresh();
@@ -631,6 +631,65 @@ export function DashboardTodayTasksPanel({
           err instanceof Error
             ? err.message
             : "Lỗi kết nối khi cập nhật trạng thái bàn giao.",
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+    } finally {
+      setTogglingDismissCode(null);
+    }
+  };
+
+  const handleArchiveHandoverClass = async (classCode: string) => {
+    const cleanCode = String(classCode || "").trim().toUpperCase();
+    if (!cleanCode || togglingDismissCode || updatingRoleCode) return;
+    setTogglingDismissCode(cleanCode);
+    try {
+      const res = await fetch("/api/classes/substitute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "archive",
+          classCode: cleanCode,
+          archived: true,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      if (!res.ok || !data?.success) {
+        setScanBanner({
+          type: "error",
+          text:
+            data?.error ||
+            `Không thể ẩn hẳn lớp ${cleanCode} khỏi danh sách bàn giao.`,
+          timeText: `Lúc ${nowStr} hôm nay`,
+        });
+        return;
+      }
+      if (Array.isArray(data.cards)) {
+        setCards(data.cards);
+      }
+      if (Array.isArray(data.dismissed)) {
+        setDismissedSubstitutes(data.dismissed);
+      }
+      setScanBanner({
+        type: "success",
+        text: `Đã ẩn hẳn lớp ${cleanCode} khỏi trang chủ.`,
+        timeText: `Lúc ${nowStr} hôm nay`,
+      });
+      router.refresh();
+    } catch (err: unknown) {
+      const nowStr = new Date().toLocaleTimeString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      setScanBanner({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi ẩn hẳn lớp đã bàn giao.",
         timeText: `Lúc ${nowStr} hôm nay`,
       });
     } finally {
@@ -1373,17 +1432,29 @@ export function DashboardTodayTasksPanel({
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  data-testid={`restore-sub-${item.classCode}`}
-                  disabled={togglingDismissCode === item.classCode}
-                  onClick={() =>
-                    void handleToggleSubstituteDismiss(item.classCode, false)
-                  }
-                  className="neo-btn-yellow px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                >
-                  {togglingDismissCode === item.classCode ? "..." : "Khôi phục"}
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid={`archive-sub-${item.classCode}`}
+                    disabled={togglingDismissCode === item.classCode}
+                    onClick={() => void handleArchiveHandoverClass(item.classCode)}
+                    title="Xác nhận đã bàn giao xong và ẩn hẳn lớp này khỏi trang chủ"
+                    className="neo-btn-neutral px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {togglingDismissCode === item.classCode ? "..." : "Ẩn hẳn"}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`restore-sub-${item.classCode}`}
+                    disabled={togglingDismissCode === item.classCode}
+                    onClick={() =>
+                      void handleToggleSubstituteDismiss(item.classCode, false)
+                    }
+                    className="neo-btn-yellow px-2.5 py-1 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {togglingDismissCode === item.classCode ? "..." : "Khôi phục"}
+                  </button>
+                </div>
               </div>
             ))}
           </div>
