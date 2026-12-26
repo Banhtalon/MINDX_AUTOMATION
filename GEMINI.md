@@ -8,7 +8,7 @@
    - Không bao giờ import hoặc trả biến môi trường nhạy cảm (`TEACHING_PASSWORD`, `LMS_PASSWORD`, `GEMINI_API_KEY`) về Client Components (`'use client'`).
    - Mọi thao tác đọc file trên ổ cứng phải đi qua hàm kiểm tra Path Allowlist.
 3. **Playwright Discipline:**
-   - Chỉ sử dụng duy nhất 1 `BrowserContext` (Persistent Context tại `./playwright-auth`).
+   - Chỉ sử dụng duy nhất 1 `BrowserContext` (Persistent Context tại `./playwright-auth`) cho toàn bộ thao tác MindX LMS và Teaching (**Ngoại lệ có kiểm soát duy nhất — Phương án A cho `/google-form`:** bắt buộc chạy tuần tự từng học viên bên trong `SequentialTaskQueue` với `jobType: "GOOGLE_FORM_SUBMIT"`, khởi tạo trình duyệt sạch tạm thời `chromium.launch()` → `browser.newContext()` mới riêng cho từng học viên và đóng ngay trong `finally {}`; tuyệt đối không đọc/ghi `./playwright-auth` để không kế thừa phiên đăng nhập Google hay bản nháp Google Form 30 ngày, và dừng ngay lập tức khi gặp yêu cầu đăng nhập Google hoặc CAPTCHA).
    - Mọi thao tác điều khiển trình duyệt phải đẩy vào `SequentialTaskQueue` đơn luồng.
    - Bắt lỗi ở tầng Network API (kiểm tra HTTP status của đúng API nghiệp vụ). Tự động đóng các toast `.Forbidden` phụ ở góc dưới bên phải để không che khuất nút bấm.
    - Luôn thực hiện **Read-after-Write Verification** (chờ HTTP 200/201 + đọc lại DOM đối chiếu với bản đã duyệt) trước khi đánh dấu `VERIFIED` trong SQLite.

@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
 import type { Page } from "playwright";
-import { config, getDynamicAdminConfig } from "../config";
+import {
+  config,
+  getDynamicAdminConfig,
+  getDynamicSmtpAndEmailConfig,
+  maskSmtpHost,
+} from "../config";
 import {
   adminCenterRepo,
   getDb,
@@ -11,6 +16,7 @@ import {
   type AdminCenterClassRecord,
   type StudentRecord,
 } from "../db/sqlite";
+import { checkOutboundDispatchGuard } from "../db/sqlite-backup";
 import { buildLmsClassCommentsUrl, isValidLmsClassCode } from "../lms/lms-class-url";
 import {
   LMS_FIND_ALL_STUDENT_WORKS_MINIMAL_QUERY,
@@ -20,6 +26,7 @@ import {
 import {
   isLmsApiReadEnabled,
   isLmsAuthFailureError,
+  isLmsTokenBootstrapRequiredError,
   isLmsTransientAuthError,
   isQueueStoppedError,
   lmsHttpClient,
@@ -36,7 +43,11 @@ import { createNetworkInterceptor } from "../playwright/network-interceptor";
 import { isLmsSubmittedStatus, ScoreScraper } from "../playwright/scrape-scores";
 import { SELECTORS } from "../playwright/selectors";
 import type { RemoteTeachingScoreRow } from "../playwright/teaching-report-card-sync";
-import { redactSecrets, sanitizeErrorMessage } from "../security/secret-redactor";
+import {
+  redactEmailAddresses,
+  redactSecrets,
+  sanitizeErrorMessage,
+} from "../security/secret-redactor";
 import {
   isConfirmedRunningStatus,
   ONE_DAY_MS,
@@ -81,6 +92,7 @@ import {
   resolveTeacherIdentity3Tier,
 } from "./admin-teacher-identity";
 import { buildInstructorSummariesAndCampusText } from "./admin-zalo-reminder";
+import { getAdminAutoSyncStatus } from "./admin-auto-sync-scheduler";
 import type {
   AdminBlockType,
   AdminBtvnCodingSummary,
@@ -88,6 +100,8 @@ import type {
   AdminCenterOverviewResponse,
   AdminClassRowDto,
   AdminEarlyWarningItem,
+  AdminEmailAuditSummaryDto,
+  AdminEmailConfigPublicStatusDto,
   AdminOverviewKpis,
   AdminScanProgressState,
   AdminSnapshotSourceCompleteness,
@@ -4170,6 +4184,142 @@ export function buildAdminOverviewResponse(options?: {
     }
   );
 
+  // Đợt 2B: Populate safe unresolved email audits & per-instructor 24h reminder/unresolved state
+  const rawUnresolvedEmailAudits = adminCenterRepo.listUnresolvedEmailAudits(centerCode);
+  const unresolvedEmailAudits: AdminEmailAuditSummaryDto[] = rawUnresolvedEmailAudits.map(
+    (row) => ({
+      id: row.id,
+      auditUuid: row.auditUuid,
+      kind: row.kind,
+      batchUuid: row.batchUuid ?? null,
+      centerCode: row.centerCode,
+      snapshotId: row.snapshotId,
+      targetKey: row.targetKey,
+      recipientSha256: row.recipientSha256,
+      previewDigest: row.previewDigest,
+      contentSha256: row.contentSha256,
+      csvSha256: row.csvSha256 ?? null,
+      mode: row.mode,
+      deliveryStatus: row.deliveryStatus,
+      acceptedCount: Number(row.acceptedCount || 0),
+      rejectedCount: Number(row.rejectedCount || 0),
+      issueCount: Number(row.issueCount || 0),
+      errorMessage: row.errorMessage
+        ? redactEmailAddresses(redactSecrets(row.errorMessage))
+        : null,
+      reconciledAt: row.reconciledAt ?? null,
+      reconciledBy: row.reconciledBy ?? null,
+      reconcileNote: row.reconcileNote
+        ? redactEmailAddresses(redactSecrets(row.reconcileNote))
+        : null,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    })
+  );
+
+  // P2-2: Index ALL unresolved audits (across ALL kinds including MANAGER_REPORT!)
+  // by BOTH targetKey AND recipientSha256 for 100% parity with reserveEmailSendIntent
+  // and evaluateTeacherPackageFromSnapshot.
+  const unresolvedAuditByTargetKey = new Map<string, AdminEmailAuditSummaryDto>();
+  const unresolvedAuditByRecipientSha = new Map<string, AdminEmailAuditSummaryDto>();
+  for (const audit of unresolvedEmailAudits) {
+    const tKey = String(audit.targetKey || "").trim();
+    if (tKey && !unresolvedAuditByTargetKey.has(tKey)) {
+      unresolvedAuditByTargetKey.set(tKey, audit);
+    }
+    const rSha = String(audit.recipientSha256 || "").trim().toLowerCase();
+    if (rSha && !unresolvedAuditByRecipientSha.has(rSha)) {
+      unresolvedAuditByRecipientSha.set(rSha, audit);
+    }
+  }
+
+  // Unique username -> directory record lookup (fallback if lmsTeacherId is absent on instructor summary)
+  const directoryByUsername = new Map<string, (typeof directory)[number] | null>();
+  for (const entry of directory) {
+    const uname = String(entry.username || "").trim().toLowerCase();
+    if (!uname) continue;
+    if (directoryByUsername.has(uname)) {
+      directoryByUsername.set(uname, null); // ambiguous -> do not guess
+    } else {
+      directoryByUsername.set(uname, entry);
+    }
+  }
+
+  const recentReminderMap = adminCenterRepo.listRecentTeacherReminderTimestamps(
+    centerCode,
+    86400
+  );
+
+  for (const inst of instructors) {
+    const candidateKeys = Array.from(
+      new Set(
+        [
+          inst.teacherKey,
+          inst.lmsTeacherId ? `id:${inst.lmsTeacherId}` : "",
+          inst.lmsTeacherId || "",
+        ]
+          .map((k) => String(k || "").trim())
+          .filter(Boolean)
+      )
+    );
+
+    let matchedRemindedAt: string | null = null;
+    let matchedRemindedMs = Number.NEGATIVE_INFINITY;
+    for (const key of candidateKeys) {
+      const ts = recentReminderMap[key];
+      if (!ts) continue;
+      const parsedMs = Date.parse(ts);
+      if (Number.isFinite(parsedMs)) {
+        if (parsedMs > matchedRemindedMs) {
+          matchedRemindedMs = parsedMs;
+          matchedRemindedAt = ts;
+        }
+      } else if (!matchedRemindedAt) {
+        matchedRemindedAt = ts;
+      }
+    }
+
+    const candidateAudits: AdminEmailAuditSummaryDto[] = [];
+    for (const key of candidateKeys) {
+      const audit = unresolvedAuditByTargetKey.get(key);
+      if (audit) candidateAudits.push(audit);
+    }
+
+    const instDirEntry =
+      (inst.lmsTeacherId
+        ? directoryById.get(String(inst.lmsTeacherId).trim())
+        : undefined) ||
+      (inst.username
+        ? directoryByUsername.get(String(inst.username).trim().toLowerCase()) || undefined
+        : undefined);
+    const dirWorkEmail = String(instDirEntry?.workEmail || "").trim().toLowerCase();
+    if (dirWorkEmail) {
+      const recipientSha = crypto
+        .createHash("sha256")
+        .update(dirWorkEmail, "utf8")
+        .digest("hex");
+      const shaAudit = unresolvedAuditByRecipientSha.get(recipientSha);
+      if (shaAudit) {
+        candidateAudits.push(shaAudit);
+      }
+    }
+
+    let matchedUnresolved: AdminEmailAuditSummaryDto | null = null;
+    for (const audit of candidateAudits) {
+      if (
+        !matchedUnresolved ||
+        Number(audit.id ?? 0) > Number(matchedUnresolved.id ?? 0)
+      ) {
+        matchedUnresolved = audit;
+      }
+    }
+
+    inst.lastRemindedAt = matchedRemindedAt;
+    inst.recentlyReminded24h = Boolean(matchedRemindedAt);
+    inst.hasUnresolvedEmailAudit = Boolean(matchedUnresolved);
+    inst.unresolvedEmailAuditUuid = matchedUnresolved?.auditUuid || null;
+  }
+
   let runningClasses = 0;
   let codingClasses = 0;
   let roboticsClasses = 0;
@@ -4319,6 +4469,51 @@ export function buildAdminOverviewResponse(options?: {
       ? `${u.slice(0, 2)}***${u.slice(-1)}`
       : "***";
 
+  // Đợt 2B: Safe public SMTP/Email status (0 raw passwords, 0 raw emails!) + Outbound Dispatch Guard
+  const smtpCfg = getDynamicSmtpAndEmailConfig();
+  const safeEmailConfigIssues: string[] = [
+    ...smtpCfg.configIssues,
+    ...(smtpCfg.trialRecipientIssue ? [smtpCfg.trialRecipientIssue] : []),
+    ...(smtpCfg.invalidManagerAllowlistCount > 0
+      ? [
+          `ADMIN_EMAIL_MANAGER_ALLOWLIST có ${smtpCfg.invalidManagerAllowlistCount} địa chỉ không hợp lệ đã bị loại bỏ.`,
+        ]
+      : []),
+  ].map((issue) => redactEmailAddresses(redactSecrets(issue)));
+
+  let outboundDispatchGuardLocked = false;
+  let outboundDispatchGuardStatus: string = "ALLOWED";
+  let outboundDispatchGuardReason: string | null = null;
+  try {
+    const guardCheck = checkOutboundDispatchGuard();
+    outboundDispatchGuardLocked = !guardCheck.allowed;
+    outboundDispatchGuardStatus = guardCheck.status;
+    outboundDispatchGuardReason = guardCheck.allowed
+      ? null
+      : redactEmailAddresses(redactSecrets(guardCheck.reason));
+  } catch (guardErr: unknown) {
+    outboundDispatchGuardLocked = true;
+    outboundDispatchGuardStatus = "CORRUPT";
+    outboundDispatchGuardReason = redactEmailAddresses(sanitizeErrorMessage(guardErr));
+  }
+
+  const emailConfigStatus = {
+    hasSmtpConfig: smtpCfg.isConfigured,
+    smtpHostMasked: maskSmtpHost(smtpCfg.host),
+    smtpPort: smtpCfg.port,
+    smtpTlsMode: smtpCfg.tlsMode,
+    hasTrialEmail: smtpCfg.hasTrialRecipient,
+    trialEmailMasked: smtpCfg.trialRecipientMasked,
+    managerAllowlistCount: smtpCfg.managerAllowlistCount,
+    managerAllowlistMasked: [...smtpCfg.managerAllowlistMasked],
+    configIssues: safeEmailConfigIssues,
+    outboundDispatchGuardLocked,
+    outboundDispatchGuardStatus,
+    outboundDispatchGuardReason,
+  } as AdminEmailConfigPublicStatusDto;
+
+  const autoSyncStatus = getAdminAutoSyncStatus(centerCode);
+
   const rawProgress = getAdminScanProgressState();
   return {
     success: true,
@@ -4353,6 +4548,9 @@ export function buildAdminOverviewResponse(options?: {
     latestClassUpdatedAt,
     directoryStatus,
     teacherIdentityLinks,
+    emailConfigStatus,
+    autoSyncStatus,
+    unresolvedEmailAudits,
   };
 }
 
@@ -6010,6 +6208,14 @@ async function resolveAdminNodeCentreIds(
       if (mainId) return [mainId];
     }
   } catch (err) {
+    if (noPw && isLmsTokenBootstrapRequiredError(err)) {
+      const msg = sanitizeErrorMessage(err);
+      throw new Error(
+        msg.includes("HTTP_ONLY_SESSION_REQUIRED")
+          ? msg
+          : `HTTP_ONLY_SESSION_REQUIRED: ${msg}`
+      );
+    }
     if (
       isQueueStoppedError(err) ||
       isLmsAuthFailureError(err) ||
@@ -6332,6 +6538,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
   singleClassCode: string;
   includeMakeup?: boolean;
   httpOnlyNoPlaywright?: boolean;
+  onHeartbeat?: () => void;
   teachingOverview: Awaited<ReturnType<typeof fetchAdminTeachingOverviewPages>>;
   progressState: AdminScanProgressState;
 }): Promise<AdminLmsFetchedBundle> {
@@ -6800,6 +7007,7 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
   for (let idx = 0; idx < targetList.length; idx++) {
     const item = targetList[idx];
     ensureQueueNotStopped();
+    params.onHeartbeat?.();
     if (progressState.stopAfterCurrentRequested) {
       stoppedEarly = true;
       break;
@@ -6947,6 +7155,14 @@ async function fetchAdminLmsBundleViaNodeApi(params: {
           : {}),
       });
     } catch (clsErr: any) {
+      if (noPw && isLmsTokenBootstrapRequiredError(clsErr)) {
+        const msg = sanitizeErrorMessage(clsErr);
+        throw new Error(
+          msg.includes("HTTP_ONLY_SESSION_REQUIRED")
+            ? msg
+            : `HTTP_ONLY_SESSION_REQUIRED: ${msg}`
+        );
+      }
       if (
         isQueueStoppedError(clsErr) ||
         isLmsAuthFailureError(clsErr) ||
@@ -6982,6 +7198,16 @@ export async function scanAdminCenterClasses(options?: {
   includeMakeup?: boolean;
   isBackgroundAutoSync?: boolean;
   httpOnlyNoPlaywright?: boolean;
+  lockLeaseMs?: number;
+  onLockWriteBoundaryForTest?: (
+    stage: "CLASS_UPSERT" | "TEACHER_DIRECTORY" | "SNAPSHOT_COMMIT" | "RUN_UPDATE",
+    context: {
+      classCode?: string;
+      lockKey: string;
+      ownerId: string;
+      fencingToken: number;
+    }
+  ) => Promise<void> | void;
   lmsBundleOverride?: AdminLmsFetchedBundle;
   lmsDirectoryOverride?: LmsTeachersDirectoryResult;
   teachingDeps?: AdminTeachingHttpFetcherDeps;
@@ -7027,6 +7253,114 @@ export async function scanAdminCenterClasses(options?: {
 
   const runId = `admin_scan_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const nowIso = new Date().toISOString();
+  const lockLeaseMs =
+    typeof options?.lockLeaseMs === "number" &&
+    Number.isFinite(options.lockLeaseMs) &&
+    options.lockLeaseMs >= 1
+      ? Math.floor(options.lockLeaseMs)
+      : 120_000;
+  const lockMode = options?.isBackgroundAutoSync ? "SCHEDULED" : "MANUAL";
+
+  // Đợt 2B: Acquire shared SQLite lease lock with fencing token BEFORE touching progressState or DB.
+  const lockAcquireRes = adminCenterRepo.acquireAdminScanLock({
+    centerCode,
+    ownerId: runId,
+    ownerPid: process.pid,
+    mode: lockMode,
+    leaseMs: lockLeaseMs,
+  });
+  if (!lockAcquireRes.acquired) {
+    const held = lockAcquireRes.heldBy;
+    throw new Error(
+      redactSecrets(
+        `[SCAN_LOCK_HELD] Đang có tiến trình quét Cơ sở Admin khác đang chạy và giữ khóa (owner=${held?.ownerId || "unknown"}, pid=${held?.ownerPid ?? "?"}, mode=${held?.mode || "?"}). Vui lòng chờ hoàn tất.`
+      )
+    );
+  }
+
+  const activeLock = {
+    lockKey: lockAcquireRes.lockKey,
+    ownerId: lockAcquireRes.ownerId,
+    fencingToken: lockAcquireRes.fencingToken,
+  };
+  let lastLeaseRenewMs = Date.now();
+  let lockLostError: Error | null = null;
+  let lockReleased = false;
+
+  const releaseLockOnce = () => {
+    if (lockReleased) return;
+    lockReleased = true;
+    try {
+      if (lockLostError) {
+        const currentLock = adminCenterRepo.getActiveAdminScanLock(centerCode);
+        if (
+          !currentLock ||
+          currentLock.ownerId !== activeLock.ownerId ||
+          Number(currentLock.fencingToken) !== activeLock.fencingToken
+        ) {
+          return;
+        }
+      }
+      adminCenterRepo.releaseAdminScanLock({
+        lockKey: activeLock.lockKey,
+        ownerId: activeLock.ownerId,
+        fencingToken: activeLock.fencingToken,
+      });
+    } catch {
+      // Ignore release errors so cleanup never crashes caller
+    }
+  };
+
+  const renewLockIfNeeded = (force: boolean = false) => {
+    const now = Date.now();
+    const renewThresholdMs = Math.min(30_000, Math.max(100, Math.floor(lockLeaseMs / 3)));
+    if (!force && now - lastLeaseRenewMs < renewThresholdMs) {
+      return;
+    }
+    const renewRes = adminCenterRepo.renewAdminScanLock({
+      lockKey: activeLock.lockKey,
+      ownerId: activeLock.ownerId,
+      fencingToken: activeLock.fencingToken,
+      leaseMs: lockLeaseMs,
+    });
+    if (!renewRes.renewed) {
+      const err = new Error(
+        `[SCAN_LOCK_LOST] Mất quyền gia hạn khóa quét Cơ sở Admin (${activeLock.lockKey}, fencingToken=${activeLock.fencingToken}, reason=${renewRes.reason || "UNKNOWN"}). Hủy ghi dữ liệu để chống ghi đè xung đột.`
+      );
+      lockLostError = err;
+      throw err;
+    }
+    lastLeaseRenewMs = now;
+  };
+
+  const assertLockStillOwned = async (
+    stage: "CLASS_UPSERT" | "TEACHER_DIRECTORY" | "SNAPSHOT_COMMIT" | "RUN_UPDATE",
+    classCode?: string
+  ) => {
+    if (options?.onLockWriteBoundaryForTest) {
+      await options.onLockWriteBoundaryForTest(stage, {
+        classCode,
+        lockKey: activeLock.lockKey,
+        ownerId: activeLock.ownerId,
+        fencingToken: activeLock.fencingToken,
+      });
+    }
+    const stillOwned = adminCenterRepo.assertAdminScanLockOwner({
+      lockKey: activeLock.lockKey,
+      ownerId: activeLock.ownerId,
+      fencingToken: activeLock.fencingToken,
+    });
+    if (!stillOwned) {
+      const err = new Error(
+        `[SCAN_LOCK_LOST] Mất quyền sở hữu khóa quét Cơ sở Admin (${activeLock.lockKey}, fencingToken=${activeLock.fencingToken}) tại bước ${stage}${
+          classCode ? ` (${classCode})` : ""
+        }. Hủy ghi dữ liệu để chống ghi đè xung đột.`
+      );
+      lockLostError = err;
+      throw err;
+    }
+  };
+
   let scanRunCreated = false;
 
   try {
@@ -7113,6 +7447,7 @@ export async function scanAdminCenterClasses(options?: {
 
             for (const existing of existingRows) {
               ensureQueueNotStopped();
+              renewLockIfNeeded();
               if (progressState.stopAfterCurrentRequested) {
                 finalRunStatus = "STOPPED";
                 break;
@@ -7241,6 +7576,9 @@ export async function scanAdminCenterClasses(options?: {
                 scannedOkCount++;
               }
 
+              // Fencing token check IMMEDIATELY BEFORE writing class row
+              await assertLockStillOwned("CLASS_UPSERT", existing.classCode);
+
               // Preserve existing LMS-derived weeklyOps / btvn / spckAudit / snapshot while updating Teaching fields
               adminCenterRepo.upsertClass({
                 ...existing,
@@ -7272,6 +7610,7 @@ export async function scanAdminCenterClasses(options?: {
               }
             }
 
+            await assertLockStillOwned("RUN_UPDATE");
             adminCenterRepo.updateScanRun(runId, {
               status: finalRunStatus,
               totalClasses: progressState.totalClasses,
@@ -7280,6 +7619,7 @@ export async function scanAdminCenterClasses(options?: {
               finishedAt: new Date().toISOString(),
             });
 
+            releaseLockOnce();
             const overview = buildAdminOverviewResponse({
               includeMakeup,
               centerCode,
@@ -7308,8 +7648,15 @@ export async function scanAdminCenterClasses(options?: {
         if (options?.lmsBundleOverride) {
           lmsBundle = options.lmsBundleOverride;
         } else {
-          const runPlaywrightAdminBundle = (): Promise<AdminLmsFetchedBundle> =>
-            authService.withAdminLmsSession(async (page) => {
+          const runPlaywrightAdminBundle = (): Promise<AdminLmsFetchedBundle> => {
+            if (options?.httpOnlyNoPlaywright) {
+              return Promise.reject(
+                new Error(
+                  "HTTP_ONLY_SESSION_REQUIRED: Đã chặn tuyệt đối khởi chạy trình duyệt Playwright trong chế độ quét nền HTTP-only."
+                )
+              );
+            }
+            return authService.withAdminLmsSession(async (page) => {
             const interceptor = createNetworkInterceptor(page);
             const captureState = {
               capturedHeaders: {} as Record<string, string>,
@@ -9165,6 +9512,7 @@ export async function scanAdminCenterClasses(options?: {
               page.off("request", reqListener);
             }
           });
+          };
           if (
             options?.httpOnlyNoPlaywright ||
             (isLmsApiReadEnabled() &&
@@ -9179,6 +9527,7 @@ export async function scanAdminCenterClasses(options?: {
                 singleClassCode,
                 includeMakeup: scanIncludeMakeup,
                 httpOnlyNoPlaywright: Boolean(options?.httpOnlyNoPlaywright),
+                onHeartbeat: () => renewLockIfNeeded(),
                 teachingOverview,
                 progressState,
               });
@@ -9210,8 +9559,18 @@ export async function scanAdminCenterClasses(options?: {
                 apiBundle = candidate;
               }
             } catch (apiErr: any) {
+              if (options?.httpOnlyNoPlaywright) {
+                if (isLmsTokenBootstrapRequiredError(apiErr)) {
+                  const safeMsg = sanitizeErrorMessage(apiErr);
+                  throw new Error(
+                    safeMsg.includes("HTTP_ONLY_SESSION_REQUIRED")
+                      ? safeMsg
+                      : `HTTP_ONLY_SESSION_REQUIRED: ${safeMsg}`
+                  );
+                }
+                throw apiErr;
+              }
               if (
-                options?.httpOnlyNoPlaywright ||
                 isQueueStoppedError(apiErr) ||
                 isLmsAuthFailureError(apiErr) ||
                 isLmsTransientAuthError(apiErr)
@@ -9228,7 +9587,7 @@ export async function scanAdminCenterClasses(options?: {
             }
             if (options?.httpOnlyNoPlaywright && !apiBundle) {
               throw new Error(
-                "Quét nền HTTP-only không đọc được dữ liệu LMS (đã chặn mở trình duyệt Playwright)."
+                "HTTP_ONLY_SESSION_REQUIRED: Quét nền HTTP-only không đọc được dữ liệu LMS (đã chặn mở trình duyệt Playwright)."
               );
             }
             lmsBundle = apiBundle ?? (await runPlaywrightAdminBundle());
@@ -9390,6 +9749,7 @@ export async function scanAdminCenterClasses(options?: {
         const persistedClassRecordsThisRun: AdminCenterClassRecord[] = [];
         for (const meta of targetMetaList) {
           ensureQueueNotStopped();
+          renewLockIfNeeded();
           if (progressState.stopAfterCurrentRequested) {
             finalRunStatus = "STOPPED";
             break;
@@ -9418,6 +9778,8 @@ export async function scanAdminCenterClasses(options?: {
               perError || `Không đọc được dữ liệu LMS lớp ${meta.classCode}.`;
             failedClasses.push({ classCode: meta.classCode, error: safeErr });
             if (prevRecord) {
+              // Fencing token check IMMEDIATELY BEFORE writing class row
+              await assertLockStillOwned("CLASS_UPSERT", meta.classCode);
               // Preserve last known good metrics on partial/LMS failure; never overwrite with zeros
               adminCenterRepo.upsertClass({
                 ...prevRecord,
@@ -9638,6 +10000,8 @@ export async function scanAdminCenterClasses(options?: {
             scannedOkCount++;
           }
 
+          // Fencing token check IMMEDIATELY BEFORE writing class row
+          await assertLockStillOwned("CLASS_UPSERT", meta.classCode);
           const savedRec = adminCenterRepo.upsertClass(auditRecord);
           persistedClassRecordsThisRun.push(savedRec);
           scannedCount++;
@@ -9661,7 +10025,10 @@ export async function scanAdminCenterClasses(options?: {
           let dirRes: LmsTeachersDirectoryResult | null = null;
           if (options?.lmsDirectoryOverride) {
             dirRes = options.lmsDirectoryOverride;
-          } else if (!options?.lmsBundleOverride && isLmsApiReadEnabled()) {
+          } else if (
+            !options?.lmsBundleOverride &&
+            (options?.httpOnlyNoPlaywright || isLmsApiReadEnabled())
+          ) {
             try {
               const dirCentres =
                 Array.isArray(lmsBundle.resolvedCentreIds) &&
@@ -9677,11 +10044,18 @@ export async function scanAdminCenterClasses(options?: {
               }
             } catch (dirErr: any) {
               if (isQueueStoppedError(dirErr)) throw dirErr;
+              const rawDirErr = sanitizeErrorMessage(dirErr);
+              const formattedDirErr =
+                options?.httpOnlyNoPlaywright && isLmsTokenBootstrapRequiredError(dirErr)
+                  ? rawDirErr.includes("HTTP_ONLY_SESSION_REQUIRED")
+                    ? rawDirErr
+                    : `HTTP_ONLY_SESSION_REQUIRED: ${rawDirErr}`
+                  : rawDirErr;
               dirRes = {
                 teachers: [],
                 directoryComplete: false,
                 pagesFetched: 0,
-                error: sanitizeErrorMessage(dirErr),
+                error: formattedDirErr,
               };
             }
           }
@@ -9692,6 +10066,8 @@ export async function scanAdminCenterClasses(options?: {
               ? dirRes.teachers.filter((t) => String(t?.id || "").trim().length > 0)
               : [];
             if (dirRes.directoryComplete === true && validTeachers.length > 0) {
+              renewLockIfNeeded();
+              await assertLockStillOwned("TEACHER_DIRECTORY");
               const replaceRes = adminCenterRepo.replaceTeacherDirectory(
                 centerCode,
                 runId,
@@ -9709,12 +10085,18 @@ export async function scanAdminCenterClasses(options?: {
               // mark directoryComplete=false so automated email remains blocked!
               teacherDirectoryCompleteForRun = false;
               runSummaryObj.teacherDirectoryComplete = false;
-              const dirErrMsg = redactSecrets(
+              const rawDirErrMsg = redactSecrets(
                 dirRes.error ||
                   (dirRes.directoryComplete === true && validTeachers.length === 0
                     ? "Danh bạ giáo viên LMS trả về 0 giáo viên hợp lệ — giữ nguyên danh bạ cũ để tránh xóa nhầm email."
                     : "Danh bạ giáo viên LMS chưa đầy đủ.")
               );
+              const dirErrMsg =
+                options?.httpOnlyNoPlaywright &&
+                isLmsTokenBootstrapRequiredError(rawDirErrMsg) &&
+                !rawDirErrMsg.includes("HTTP_ONLY_SESSION_REQUIRED")
+                  ? `HTTP_ONLY_SESSION_REQUIRED: ${rawDirErrMsg}`
+                  : rawDirErrMsg;
               runSummaryObj.teacherDirectoryError = dirErrMsg;
               if (dirRes.directoryComplete === true && validTeachers.length === 0) {
                 if (!runWarnings.includes(dirErrMsg)) {
@@ -9845,6 +10227,9 @@ export async function scanAdminCenterClasses(options?: {
           runSummaryObj.snapshotId = builtSnapshot.snapshotId;
           runSummaryObj.ruleVersion = builtSnapshot.ruleVersion;
 
+          // Fencing token check IMMEDIATELY BEFORE atomic snapshot + run completion commit!
+          await assertLockStillOwned("SNAPSHOT_COMMIT");
+
           // P2-8 Atomic transaction: finalize admin_center_scan_runs (COMPLETED) + insert immutable snapshot
           // + prune out-of-scope / PENDING center classes together so any snapshot failure rolls back 0 deletes!
           // Omit `createdAt` so SQLite generates datetime('now', 'localtime') matching admin_center_classes.updatedAt!
@@ -9877,6 +10262,7 @@ export async function scanAdminCenterClasses(options?: {
             canMarkCompleted &&
             unstartedOrPendingExcludedCodes.size > 0
           ) {
+            await assertLockStillOwned("SNAPSHOT_COMMIT");
             const delStmt = getDb().prepare(
               `DELETE FROM admin_center_classes WHERE centerCode = ? AND classCode = ?`
             );
@@ -9886,6 +10272,7 @@ export async function scanAdminCenterClasses(options?: {
               } catch {}
             }
           }
+          await assertLockStillOwned("RUN_UPDATE");
           adminCenterRepo.updateScanRun(runId, {
             status: finalRunStatus,
             totalClasses: progressState.totalClasses,
@@ -9906,6 +10293,7 @@ export async function scanAdminCenterClasses(options?: {
           ),
         });
 
+        releaseLockOnce();
         const overview = buildAdminOverviewResponse({
           includeMakeup,
           centerCode,
@@ -9933,25 +10321,30 @@ export async function scanAdminCenterClasses(options?: {
       } catch (err: any) {
         const errMsg = sanitizeErrorMessage(err);
         const isStopped = /QUEUE_STOPPED|TASK_CANCELLED/i.test(errMsg);
+        const isLockLost = Boolean(lockLostError) || /SCAN_LOCK_LOST/i.test(errMsg);
         finalRunStatus = isStopped ? "STOPPED" : "FAILED";
         progressState.lastError = errMsg;
 
-        adminCenterRepo.updateScanRun(runId, {
-          status: finalRunStatus,
-          totalClasses: progressState.totalClasses,
-          scannedClasses: scannedCount,
-          failedClassesJson: JSON.stringify(failedClasses),
-          finishedAt: new Date().toISOString(),
-        });
+        // On SCAN_LOCK_LOST (stale owner after lease takeover), perform ZERO further DB writes!
+        if (!isLockLost) {
+          adminCenterRepo.updateScanRun(runId, {
+            status: finalRunStatus,
+            totalClasses: progressState.totalClasses,
+            scannedClasses: scannedCount,
+            failedClassesJson: JSON.stringify(failedClasses),
+            finishedAt: new Date().toISOString(),
+          });
 
-        jobLogRepo.add({
-          jobId: runId,
-          jobType: "CUSTOM",
-          classId: singleClassCode || centerCode,
-          level: "ERROR",
-          message: redactSecrets(`Admin Center (${centerCode}, ${scope}) lỗi: ${errMsg}`),
-        });
+          jobLogRepo.add({
+            jobId: runId,
+            jobType: "CUSTOM",
+            classId: singleClassCode || centerCode,
+            level: "ERROR",
+            message: redactSecrets(`Admin Center (${centerCode}, ${scope}) lỗi: ${errMsg}`),
+          });
+        }
 
+        releaseLockOnce();
         const overview = buildAdminOverviewResponse({
           includeMakeup,
           centerCode,
@@ -9977,8 +10370,9 @@ export async function scanAdminCenterClasses(options?: {
   } catch (enqueueErr: any) {
     const errMsg = sanitizeErrorMessage(enqueueErr);
     const isStopped = /QUEUE_STOPPED|TASK_CANCELLED/i.test(errMsg);
+    const isLockLost = Boolean(lockLostError) || /SCAN_LOCK_LOST/i.test(errMsg);
     progressState.lastError = errMsg;
-    if (scanRunCreated) {
+    if (scanRunCreated && !isLockLost) {
       try {
         adminCenterRepo.updateScanRun(runId, {
           status: isStopped ? "STOPPED" : "FAILED",
@@ -9993,6 +10387,7 @@ export async function scanAdminCenterClasses(options?: {
     }
     throw new Error(errMsg);
   } finally {
+    releaseLockOnce();
     progressState.isRunning = false;
     progressState.currentClassCode = null;
     progressState.finishedAt = progressState.finishedAt || new Date().toISOString();

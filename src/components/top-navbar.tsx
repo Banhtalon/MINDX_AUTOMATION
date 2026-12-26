@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useLayoutEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { APP_VERSION_LABEL } from "@/lib/app-version";
@@ -13,11 +13,13 @@ const NAV_ITEMS = [
   { href: "/final-project", label: "Upload SPCK" },
   { href: "/demo-day", label: "🎤 Thi Demo" },
   { href: "/admin-center", label: "🛡️ Quản lý Cơ sở" },
+  { href: "/google-form", label: "📝 Google Form" },
 ];
 
 export function TopNavbar() {
   const pathname = usePathname();
   const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useLayoutEffect(() => {
     try {
@@ -42,6 +44,21 @@ export function TopNavbar() {
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    setMobileMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileMenuOpen]);
+
   const toggleTheme = () => {
     const next = theme === "light" ? "dark" : "light";
     setTheme(next);
@@ -57,10 +74,10 @@ export function TopNavbar() {
 
   return (
     <header className="mindx-navbar sticky top-0 z-50 transition-colors">
-      <div className="max-w-[1440px] mx-auto px-3 sm:px-4 2xl:px-6 h-14 flex items-center justify-between gap-2">
-        <Link href="/" className="flex items-center space-x-1.5 group shrink-0">
-          <span className="text-[14px] 2xl:text-[16px] font-black tracking-tight flex items-center gap-1.5 whitespace-nowrap">
-            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#facc15] border-2 border-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] text-[#0f172a] text-xs">
+      <div className="max-w-[1440px] mx-auto px-2.5 sm:px-3 2xl:px-5 h-14 flex items-center justify-between gap-1.5 xl:gap-2">
+        <Link href="/" className="flex items-center gap-1.5 group shrink-0 min-w-0">
+          <span className="text-[13px] xl:text-[13.5px] 2xl:text-[15px] font-black tracking-tight flex items-center gap-1.5 whitespace-nowrap">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#facc15] border-2 border-[#0f172a] shadow-[1.5px_1.5px_0_#0f172a] text-[#0f172a] text-xs shrink-0">
               ⚡
             </span>
             {/* Single-source version label derived from package.json via src/lib/app-version.ts */}
@@ -70,8 +87,11 @@ export function TopNavbar() {
           </span>
         </Link>
 
-        <div className="flex items-center space-x-1 2xl:space-x-2 shrink-0">
-          <nav className="flex items-center space-x-0.5 xl:space-x-1 2xl:space-x-1.5 text-[11.5px] xl:text-xs 2xl:text-[13px] font-bold">
+        <div className="flex items-center gap-1 xl:gap-1.5 shrink-0">
+          <nav
+            aria-label="Điều hướng chính"
+            className="hidden xl:flex items-center gap-0.5 2xl:gap-1 text-[11.5px] 2xl:text-[12.5px] font-bold"
+          >
             {NAV_ITEMS.map((item) => {
               const isActive =
                 item.href === "/"
@@ -81,7 +101,7 @@ export function TopNavbar() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`mindx-nav-link px-1.5 xl:px-2 2xl:px-2.5 py-1.5 rounded-lg whitespace-nowrap transition-all ${
+                  className={`mindx-nav-link px-1.5 2xl:px-2 py-1.5 rounded-lg whitespace-nowrap leading-none transition-all ${
                     isActive ? "mindx-nav-link-active" : ""
                   }`}
                 >
@@ -91,7 +111,22 @@ export function TopNavbar() {
             })}
           </nav>
 
-          <div className="flex items-center gap-1.5 ml-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="navbar-mobile-menu-toggle"
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mindx-mobile-nav-panel"
+              aria-label={mobileMenuOpen ? "Đóng menu điều hướng" : "Mở menu điều hướng"}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              className={`xl:hidden mindx-theme-toggle px-2.5 py-1 rounded-lg text-xs font-extrabold inline-flex items-center gap-1 whitespace-nowrap transition-all cursor-pointer ${
+                mobileMenuOpen ? "mindx-nav-link-active" : ""
+              }`}
+            >
+              <span>{mobileMenuOpen ? "✕" : "☰"}</span>
+              <span>Menu</span>
+            </button>
+
             <Link
               href="/syllabus-config"
               title="Cài đặt Giáo trình & Bộ Thẻ Nhận Xét Nhanh"
@@ -128,6 +163,39 @@ export function TopNavbar() {
           </div>
         </div>
       </div>
+
+      {mobileMenuOpen && (
+        <div
+          id="mindx-mobile-nav-panel"
+          data-testid="navbar-mobile-menu-panel"
+          className="xl:hidden border-t-2 border-[#0f172a] dark:border-slate-600 bg-white dark:bg-[#0f172a] shadow-[0_4px_0_#0f172a] dark:shadow-[0_4px_0_#020617]"
+        >
+          <nav
+            aria-label="Điều hướng thu gọn"
+            className="max-w-[1440px] mx-auto px-3 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs font-bold"
+          >
+            {NAV_ITEMS.map((item) => {
+              const isActive =
+                item.href === "/"
+                  ? pathname === "/"
+                  : Boolean(pathname?.startsWith(item.href));
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={`mindx-nav-link px-3 py-2 rounded-lg whitespace-nowrap transition-all ${
+                    isActive ? "mindx-nav-link-active" : ""
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
+          </nav>
+        </div>
+      )}
     </header>
   );
 }
+

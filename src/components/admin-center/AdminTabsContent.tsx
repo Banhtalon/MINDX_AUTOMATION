@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -39,6 +39,56 @@ import {
   type AdminTabKey,
 } from "./admin-ui-helpers";
 
+const MAX_BATCH_EMAIL_SELECTION = 30;
+
+function getInstructorOpenIssueCount(inst: AdminInstructorSummaryDto): number {
+  if (
+    typeof inst.totalOpenIssues === "number" &&
+    Number.isFinite(inst.totalOpenIssues)
+  ) {
+    return Math.max(0, inst.totalOpenIssues);
+  }
+  if (Array.isArray(inst.issueItems)) {
+    return inst.issueItems.length;
+  }
+  return (
+    Number(inst.missingWeeklyOpsClasses || 0) +
+    Number(inst.ungradedBtvnTotal || 0) +
+    Number(inst.missingSpckCommentsTotal || 0) +
+    Number(inst.missingSpckTasksClasses || 0) +
+    Number(inst.makeupDebtCount || 0) +
+    Number(inst.zaloOverdueClasses || 0) +
+    Number(inst.lmsOverdueClasses || 0) +
+    Number(inst.checkpointMissingTotal || 0) +
+    Number(inst.btvnOutOfSyncClasses || 0)
+  );
+}
+
+function isInstructorEligibleForEmail(inst: AdminInstructorSummaryDto): boolean {
+  const key = String(inst.teacherKey || "").trim();
+  if (!key) return false;
+  if (inst.canSendEmail !== true) return false;
+  if (inst.hasUnresolvedEmailAudit === true) return false;
+  return getInstructorOpenIssueCount(inst) > 0;
+}
+
+function computeDefaultSelectedTeacherKeys(
+  instructors: AdminInstructorSummaryDto[]
+): string[] {
+  const out: string[] = [];
+  for (const inst of instructors) {
+    if (out.length >= MAX_BATCH_EMAIL_SELECTION) break;
+    if (!isInstructorEligibleForEmail(inst)) continue;
+    // Automatically unchecked by default when reminded within the last 24h
+    if (inst.recentlyReminded24h === true) continue;
+    const key = String(inst.teacherKey || "").trim();
+    if (key && !out.includes(key)) {
+      out.push(key);
+    }
+  }
+  return out;
+}
+
 interface AdminTabsContentProps {
   activeTab: AdminTabKey;
   classes: AdminClassRowDto[];
@@ -64,6 +114,8 @@ interface AdminTabsContentProps {
     lmsTeacherId: string
   ) => void | Promise<void>;
   busyTeacherKey?: string | null;
+  onOpenSingleEmailModal?: (teacher: AdminInstructorSummaryDto) => void;
+  onOpenBatchEmailModal?: (teacherKeys: string[]) => void;
 }
 
 function renderAttendanceBadge(cls: AdminClassRowDto) {
@@ -530,10 +582,81 @@ export function AdminTabsContent({
   directoryStatus,
   onConfirmTeacherLink,
   busyTeacherKey,
+  onOpenSingleEmailModal,
+  onOpenBatchEmailModal,
 }: AdminTabsContentProps) {
   const [expandedSpckClasses, setExpandedSpckClasses] = useState<
     Record<string, boolean>
   >({});
+
+  const eligibleTeacherKeys = useMemo(() => {
+    const out: string[] = [];
+    for (const inst of instructors) {
+      if (!isInstructorEligibleForEmail(inst)) continue;
+      const key = String(inst.teacherKey || "").trim();
+      if (key && !out.includes(key)) out.push(key);
+    }
+    return out;
+  }, [instructors]);
+
+  const defaultSelectedKeys = useMemo(
+    () => computeDefaultSelectedTeacherKeys(instructors),
+    [instructors]
+  );
+
+  const selectionSignature = useMemo(
+    () =>
+      instructors
+        .map(
+          (inst) =>
+            `${String(inst.teacherKey || "").trim()}:${
+              isInstructorEligibleForEmail(inst) ? 1 : 0
+            }:${inst.recentlyReminded24h === true ? 1 : 0}`
+        )
+        .join("|"),
+    [instructors]
+  );
+
+  const [selectedTeacherKeys, setSelectedTeacherKeys] = useState<string[]>(() =>
+    computeDefaultSelectedTeacherKeys(instructors)
+  );
+
+  useEffect(() => {
+    setSelectedTeacherKeys(defaultSelectedKeys);
+  }, [selectionSignature, defaultSelectedKeys]);
+
+  const selectedEligibleKeys = useMemo(() => {
+    const eligibleSet = new Set(eligibleTeacherKeys);
+    return selectedTeacherKeys
+      .filter((k) => eligibleSet.has(k))
+      .slice(0, MAX_BATCH_EMAIL_SELECTION);
+  }, [eligibleTeacherKeys, selectedTeacherKeys]);
+
+  const toggleTeacherSelection = (teacherKey: string) => {
+    const cleanKey = String(teacherKey || "").trim();
+    if (!cleanKey) return;
+    setSelectedTeacherKeys((prev) => {
+      if (prev.includes(cleanKey)) {
+        return prev.filter((k) => k !== cleanKey);
+      }
+      if (prev.length >= MAX_BATCH_EMAIL_SELECTION) {
+        return prev;
+      }
+      return [...prev, cleanKey];
+    });
+  };
+
+  const toggleSelectAllEligible = () => {
+    if (selectedEligibleKeys.length > 0) {
+      setSelectedTeacherKeys([]);
+      return;
+    }
+    setSelectedTeacherKeys(
+      defaultSelectedKeys.length > 0
+        ? defaultSelectedKeys
+        : eligibleTeacherKeys.slice(0, MAX_BATCH_EMAIL_SELECTION)
+    );
+  };
 
   const safeTeachingOrigin = resolveSafeTeachingOrigin(teachingBaseOrigin);
 
@@ -1484,10 +1607,14 @@ export function AdminTabsContent({
     );
   }
 
-  // Tab 5: Instructors + Zalo 1-click Copy + Early Warnings
+  // Tab 5: Instructors + Zalo 1-click Copy + Email 2-Step Reminders + Early Warnings
   const warnings = flattenEarlyWarnings(classes);
   const { studentWarnings, rosterMismatchWarnings } =
     splitAdminEarlyWarnings(warnings);
+  const selectedEligibleSet = new Set(selectedEligibleKeys);
+  const reachedBatchCap =
+    selectedEligibleKeys.length >= MAX_BATCH_EMAIL_SELECTION;
+
   return (
     <div className="space-y-4">
       <div className="mindx-card mindx-card-emerald rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1531,41 +1658,77 @@ export function AdminTabsContent({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={() => onCopyText("CAMPUS", campusZaloSummaryText)}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs sm:text-sm font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow"
-        >
-          {copiedKey === "CAMPUS" ? (
-            <>
-              <Check className="w-4 h-4" /> Đã copy tổng hợp cơ sở!
-            </>
-          ) : (
-            <>
-              <Copy className="w-4 h-4" /> Copy tổng hợp toàn cơ sở
-            </>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="admin-tab5-batch-email-btn"
+            disabled={
+              selectedEligibleKeys.length === 0 || !onOpenBatchEmailModal
+            }
+            onClick={() =>
+              onOpenBatchEmailModal?.(
+                selectedEligibleKeys.slice(0, MAX_BATCH_EMAIL_SELECTION)
+              )
+            }
+            title={
+              selectedEligibleKeys.length > 0
+                ? `Mở bản xem trước gửi riêng email nhắc việc cho ${selectedEligibleKeys.length} giảng viên đã chọn (tối đa ${MAX_BATCH_EMAIL_SELECTION} GV/lô)`
+                : "Tick chọn ít nhất 1 giảng viên hợp lệ ở bảng bên dưới (GV đã nhắc <24h tự động bỏ chọn mặc định)"
+            }
+            className="neo-btn-blue mindx-dark-keep inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-black disabled:opacity-50 cursor-pointer"
+          >
+            📧 Gửi nhắc ({selectedEligibleKeys.length} GV)
+          </button>
+          <button
+            type="button"
+            onClick={() => onCopyText("CAMPUS", campusZaloSummaryText)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs sm:text-sm font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow cursor-pointer"
+          >
+            {copiedKey === "CAMPUS" ? (
+              <>
+                <Check className="w-4 h-4" /> Đã copy tổng hợp cơ sở!
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4" /> Copy tổng hợp toàn cơ sở
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="mindx-card rounded-xl overflow-x-auto">
         <table className="w-full text-left text-xs sm:text-sm border-collapse">
           <thead>
             <tr className="border-b border-[var(--border-card)] bg-[var(--surface-subtle)]">
+              <th className="p-3 w-10 text-center">
+                <input
+                  type="checkbox"
+                  aria-label="Chọn tất cả giảng viên đủ điều kiện gửi email"
+                  data-testid="admin-tab5-select-all-eligible"
+                  checked={
+                    eligibleTeacherKeys.length > 0 &&
+                    selectedEligibleKeys.length > 0
+                  }
+                  disabled={eligibleTeacherKeys.length === 0}
+                  onChange={toggleSelectAllEligible}
+                  title={`Chọn / bỏ chọn các giảng viên đủ điều kiện gửi email (tối đa ${MAX_BATCH_EMAIL_SELECTION} GV, tự bỏ chọn GV đã nhắc <24h)`}
+                />
+              </th>
               <th className="p-3 font-bold">Giảng viên</th>
               <th className="p-3 font-bold">Số lớp</th>
               <th className="p-3 font-bold">Thiếu vận hành tuần</th>
               <th className="p-3 font-bold">BTVN chờ chấm</th>
               <th className="p-3 font-bold">Thiếu NX SPCK</th>
               <th className="p-3 font-bold">Thiếu NV &gt; B9</th>
-              <th className="p-3 font-bold">Nhắc việc Zalo 1-chạm</th>
+              <th className="p-3 font-bold">Nhắc việc Zalo &amp; Email</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-card)]">
             {instructors.length === 0 ? (
               <tr>
                 <td
-                  colSpan={7}
+                  colSpan={8}
                   className="p-6 text-center text-sm text-[var(--text-secondary)]"
                 >
                   Chưa có dữ liệu tổng hợp theo giảng viên.
@@ -1574,18 +1737,80 @@ export function AdminTabsContent({
             ) : (
               instructors.map((inst, idx) => {
                 const rowKey = inst.teacherKey || `${inst.instructorName}_${idx}`;
+                const cleanTeacherKey = String(inst.teacherKey || "").trim();
                 const copyKey = `INST_${inst.teacherKey || inst.instructorName}`;
                 const isCopied = copiedKey === copyKey;
                 const instDelta = findAdminInstructorDelta(deltaReport, inst);
+                const openIssuesCount = getInstructorOpenIssueCount(inst);
+                const hasIssues = openIssuesCount > 0;
+                const isEligibleForEmail = isInstructorEligibleForEmail(inst);
+                const isChecked =
+                  Boolean(cleanTeacherKey) &&
+                  selectedEligibleSet.has(cleanTeacherKey);
+                const checkboxDisabled =
+                  !isEligibleForEmail || (!isChecked && reachedBatchCap);
+
+                const emailBlockedTooltip = inst.hasUnresolvedEmailAudit
+                  ? "Đang có email ở trạng thái chưa rõ kết quả (UNKNOWN/SENDING) — cần đối chiếu trước khi gửi tiếp."
+                  : !inst.canSendEmail
+                  ? inst.emailBlockedReason ||
+                    "Chưa xác minh danh tính hoặc chưa có email công việc hợp lệ trong danh bạ LMS."
+                  : !hasIssues
+                  ? "Giảng viên hiện không có đầu việc tồn đọng cần nhắc."
+                  : "Xem trước & gửi Email nhắc việc riêng cho giảng viên này (2 bước xác nhận).";
+
+                const checkboxTooltip =
+                  !isChecked && reachedBatchCap && isEligibleForEmail
+                    ? `Đã đạt giới hạn tối đa ${MAX_BATCH_EMAIL_SELECTION} giảng viên cho mỗi lô gửi email.`
+                    : emailBlockedTooltip;
+
                 return (
                   <tr
                     key={rowKey}
                     className="hover:bg-[var(--surface-subtle)]/60 align-top"
                   >
+                    <td className="p-3 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn gửi email cho ${inst.instructorName}`}
+                        data-testid={`admin-inst-select-${rowKey}`}
+                        checked={isChecked}
+                        disabled={checkboxDisabled}
+                        onChange={() =>
+                          cleanTeacherKey &&
+                          toggleTeacherSelection(cleanTeacherKey)
+                        }
+                        title={checkboxTooltip}
+                      />
+                    </td>
                     <td className="p-3 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold">{inst.instructorName}</span>
                         {renderInstructorDeltaBadge(instDelta, rowKey)}
+                        {inst.recentlyReminded24h === true && (
+                          <span
+                            data-testid={`admin-inst-reminded-24h-${rowKey}`}
+                            title={
+                              inst.lastRemindedAt
+                                ? `Đã gửi nhắc email lúc ${formatAdminShortTimestamp(
+                                    inst.lastRemindedAt
+                                  )} — tự động bỏ chọn mặc định trong lô`
+                                : "Đã gửi nhắc email trong vòng 24 giờ qua — tự động bỏ chọn mặc định trong lô"
+                            }
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+                          >
+                            Đã nhắc &lt;24h
+                          </span>
+                        )}
+                        {inst.hasUnresolvedEmailAudit === true && (
+                          <span
+                            data-testid={`admin-inst-unresolved-audit-${rowKey}`}
+                            title="Đang có email ở trạng thái UNKNOWN/SENDING — khóa gửi lại cho tới khi đối chiếu xong"
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+                          >
+                            ⏳ Chờ đối chiếu Email
+                          </span>
+                        )}
                       </div>
                       {renderInstructorIdentityBlock(
                         inst,
@@ -1642,22 +1867,36 @@ export function AdminTabsContent({
                         {inst.missingSpckTasksClasses}
                       </strong>
                     </td>
-                    <td className="p-3 space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => onCopyText(copyKey, inst.zaloReminderText)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
-                      >
-                        {isCopied ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" /> Đã copy!
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" /> Copy nhắc việc Zalo
-                          </>
-                        )}
-                      </button>
+                    <td className="p-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onCopyText(copyKey, inst.zaloReminderText)
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" /> Đã copy!
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" /> Copy nhắc việc Zalo
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`admin-inst-email-btn-${rowKey}`}
+                          disabled={!isEligibleForEmail || !onOpenSingleEmailModal}
+                          onClick={() => onOpenSingleEmailModal?.(inst)}
+                          title={emailBlockedTooltip}
+                          className="neo-btn-blue mindx-dark-keep inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-black disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          ✉️ Nhắc GV
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

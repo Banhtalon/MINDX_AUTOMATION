@@ -11,6 +11,7 @@ export type TaskJobType =
   | "UPLOAD_SPCK"
   | "CLEAR_SPCK"
   | "SPCK_DEMO_SHEET"
+  | "GOOGLE_FORM_SUBMIT"
   | "CUSTOM";
 
 export interface TaskDefinition<T = unknown> {

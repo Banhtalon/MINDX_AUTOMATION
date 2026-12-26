@@ -14,7 +14,7 @@
  *   npx tsx scripts/release-gate-verify.ts --scope auto --live --rule-evidence <tmp-json>
  */
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -84,13 +84,26 @@ export const PROTECTED_REAL_FILES = [
   ".agents/skills/ponytail/SKILL.md",
 ];
 
-const CLIENT_SECRET_TOKENS = [
+export const CLIENT_SECRET_TOKENS = [
   "TEACHING_PASSWORD",
   "LMS_PASSWORD",
   "ADMIN_LMS_PASSWORD",
   "ADMIN_TEACHING_PASSWORD",
   "GEMINI_API_KEY",
+  "SMTP_PASSWORD",
+  "SMTP_USERNAME",
+  "ADMIN_EMAIL_TRIAL_TO",
+  "ADMIN_EMAIL_MANAGER_ALLOWLIST",
 ];
+
+export const CORE_ISOLATED_TEST_SUITES = [
+  "scripts/test-sqlite-backup-restore.ts",
+  "scripts/test-teaching-bcnb-v2-14col.ts",
+  "scripts/test-admin-teacher-identity-delta-csv.ts",
+  "scripts/test-admin-auto-sync-scheduler.ts",
+  "scripts/test-admin-email-and-scheduler.ts",
+  "scripts/test-google-form-roster-and-submitter.ts",
+] as const;
 
 const REQUIRED_WORKSPACE_RULES = [
   "anti-assumption.md",
@@ -151,6 +164,8 @@ export function detectRequiredScopeFromPaths(changedPaths: string[]): {
       p.startsWith("src/lib/checkpoint/") ||
       p.startsWith("src/lib/admin-center/") ||
       p.startsWith("src/lib/gxgames/") ||
+      p.startsWith("src/lib/google-form/") ||
+      p.startsWith("src/app/api/google-form/") ||
       p.startsWith("tests/fixtures/mindx-real/") ||
       p === "MINDX_LIVE_CONTRACTS.md"
     ) {
@@ -693,19 +708,34 @@ export function auditApiRoutesAndClientSecrets(repoRoot: string): GateCheckResul
     }
   }
 
-  // 2. Client files: 0 sensitive env secret tokens
+  // 2. Client files: 0 sensitive env secret tokens or forbidden process.env secret accesses
   const srcDir = path.join(repoRoot, "src");
   const tsFiles = walkFiles(srcDir, (p) => p.endsWith(".ts") || p.endsWith(".tsx"));
   let clientCount = 0;
+  const knownClientSecrets = new Set<string>(CLIENT_SECRET_TOKENS);
+  const processEnvAccessRe =
+    /\bprocess\.env(?:\.\s*([A-Z0-9_]+)|\[\s*["']([A-Z0-9_]+)["']\s*\])/g;
+  const forbiddenDynamicEnvRe =
+    /^(?:SMTP_[A-Z0-9_]+|ADMIN_EMAIL_[A-Z0-9_]+|MINDX_PASSWORD|[A-Z0-9_]*(?:PASSWORD|API_KEY))$/;
   for (const tf of tsFiles) {
     const content = fs.readFileSync(tf, "utf8");
     const head = content.slice(0, 200);
     if (!/["']use client["']/.test(head)) continue;
     clientCount++;
     const rel = path.relative(repoRoot, tf).replace(/\\/g, "/");
+    const reportedKeys = new Set<string>();
     for (const secret of CLIENT_SECRET_TOKENS) {
       if (content.includes(secret)) {
+        reportedKeys.add(secret);
         issues.push(`${rel}: client file references sensitive env key '${secret}'`);
+      }
+    }
+    for (const m of content.matchAll(processEnvAccessRe)) {
+      const envKey = String(m[1] || m[2] || "").trim();
+      if (!envKey || reportedKeys.has(envKey) || knownClientSecrets.has(envKey)) continue;
+      if (forbiddenDynamicEnvRe.test(envKey)) {
+        reportedKeys.add(envKey);
+        issues.push(`${rel}: client file accesses sensitive process.env key '${envKey}'`);
       }
     }
   }
@@ -793,23 +823,219 @@ export function auditFixtureVault(
   };
 }
 
-function runCommandSync(cmd: string, args: string[], cwd: string): { ok: boolean; output: string } {
+function runCommandSync(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  envOverrides?: Record<string, string>
+): { ok: boolean; output: string } {
+  const env = envOverrides ? { ...process.env, ...envOverrides } : process.env;
   const res =
     process.platform === "win32"
       ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", [cmd, ...args].join(" ")], {
           cwd,
+          env,
           encoding: "utf8",
           timeout: 180_000,
           stdio: ["ignore", "pipe", "pipe"],
         })
       : spawnSync(cmd, args, {
           cwd,
+          env,
           encoding: "utf8",
           timeout: 180_000,
           stdio: ["ignore", "pipe", "pipe"],
         });
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`.trim();
   return { ok: res.status === 0, output: combined };
+}
+
+function runTsxScriptSync(
+  repoRoot: string,
+  scriptRel: string,
+  envOverrides?: Record<string, string>
+): { ok: boolean; output: string } {
+  const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
+  const env = { ...process.env, MINDX_DISABLE_SCHEDULER: "1", ...(envOverrides || {}) };
+  if (fs.existsSync(tsxCli)) {
+    const res = spawnSync(process.execPath, [tsxCli, scriptRel], {
+      cwd: repoRoot,
+      env,
+      encoding: "utf8",
+      timeout: 180_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return {
+      ok: res.status === 0,
+      output: `${res.stdout || ""}\n${res.stderr || ""}`.trim(),
+    };
+  }
+  return runCommandSync("npx", ["tsx", scriptRel], repoRoot, envOverrides);
+}
+
+async function runIsolatedTsxScriptAsync(
+  repoRoot: string,
+  scriptRel: string,
+  timeoutMs: number = 120_000
+): Promise<{ script: string; ok: boolean; output: string; elapsedMs: number }> {
+  const t0 = Date.now();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-gate-iso-"));
+  const dataDir = path.join(tempRoot, "data");
+  const configDir = path.join(dataDir, "config");
+  const pwAuthDir = path.join(tempRoot, "playwright-auth");
+  const tempSubsDir = path.join(tempRoot, "temp_submissions");
+  const lmsTokenDir = path.join(tempRoot, "lms-tokens");
+  const teachSessionDir = path.join(tempRoot, "teaching-sessions");
+  const roleStateDir = path.join(tempRoot, "role-state");
+
+  for (const dir of [dataDir, configDir, pwAuthDir, tempSubsDir, lmsTokenDir, teachSessionDir, roleStateDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    MINDX_DISABLE_SCHEDULER: "1",
+    MINDX_DATA_DIR: dataDir,
+    MINDX_DB_PATH: path.join(dataDir, "mindx_bot.db"),
+    MINDX_CONFIG_DIR: configDir,
+    MINDX_PLAYWRIGHT_AUTH_DIR: pwAuthDir,
+    MINDX_TEMP_SUBMISSIONS_DIR: tempSubsDir,
+    MINDX_LMS_TOKEN_DIR: lmsTokenDir,
+    MINDX_TEACHING_SESSION_DIR: teachSessionDir,
+    MINDX_ROLE_STATE_DIR: roleStateDir,
+    MINDX_RUNNING_CLASSES_PATH: path.join(dataDir, "running_classes.json"),
+    MINDX_LMS_CLASS_IDS_PATH: path.join(configDir, "lms_class_ids.json"),
+  };
+
+  const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
+  const useDirectTsx = fs.existsSync(tsxCli);
+
+  try {
+    const result = await new Promise<{ ok: boolean; output: string }>((resolve) => {
+      const child = useDirectTsx
+        ? spawn(process.execPath, [tsxCli, scriptRel], {
+            cwd: repoRoot,
+            env: childEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          })
+        : process.platform === "win32"
+          ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `npx tsx ${scriptRel}`], {
+              cwd: repoRoot,
+              env: childEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            })
+          : spawn("npx", ["tsx", scriptRel], {
+              cwd: repoRoot,
+              env: childEnv,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+
+      const chunks: string[] = [];
+      let settled = false;
+      const finish = (ok: boolean, extra?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const combined = `${chunks.join("")}${extra ? `\n${extra}` : ""}`.trim();
+        resolve({ ok, output: combined });
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        finish(false, `Timed out after ${timeoutMs}ms`);
+      }, timeoutMs);
+
+      child.stdout?.on("data", (d) => chunks.push(String(d)));
+      child.stderr?.on("data", (d) => chunks.push(String(d)));
+      child.on("error", (err) => finish(false, err.message));
+      child.on("close", (code) => finish(code === 0));
+    });
+
+    return {
+      script: scriptRel,
+      ok: result.ok,
+      output: result.output,
+      elapsedMs: Date.now() - t0,
+    };
+  } finally {
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+export async function runCoreIsolatedTestSuites(
+  repoRoot: string,
+  suites: readonly string[] = CORE_ISOLATED_TEST_SUITES
+): Promise<GateCheckResult> {
+  const presentSuites: string[] = [];
+  const absentSuites: string[] = [];
+  for (const rel of suites) {
+    if (fs.existsSync(path.join(repoRoot, rel))) {
+      presentSuites.push(rel);
+    } else {
+      absentSuites.push(rel);
+    }
+  }
+
+  if (presentSuites.length === 0) {
+    return {
+      id: "GATE-02C",
+      name: "Core & Feature Isolated Test Suites",
+      status: "PASS",
+      detail: `0/${suites.length} optional isolated suites present in workspace.`,
+    };
+  }
+
+  const concurrency = Math.min(3, presentSuites.length);
+  const results: Array<{ script: string; ok: boolean; output: string; elapsedMs: number }> =
+    new Array(presentSuites.length);
+  let cursor = 0;
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= presentSuites.length) break;
+      results[idx] = await runIsolatedTsxScriptAsync(repoRoot, presentSuites[idx]);
+    }
+  });
+  await Promise.all(workers);
+
+  const failed = results.filter((r) => !r.ok);
+  const totalElapsedMs = results.reduce((sum, r) => sum + r.elapsedMs, 0);
+  const absentNote =
+    absentSuites.length > 0
+      ? ` (not present yet: ${absentSuites.map((s) => path.basename(s)).join(", ")})`
+      : "";
+
+  if (failed.length > 0) {
+    const failSummary = failed
+      .map((f) => `${path.basename(f.script)}: ${f.output.slice(-220).replace(/\s+/g, " ")}`)
+      .join(" | ");
+    return {
+      id: "GATE-02C",
+      name: "Core & Feature Isolated Test Suites",
+      status: "FAIL",
+      detail: `${failed.length}/${presentSuites.length} isolated suite(s) failed: ${failSummary}`,
+    };
+  }
+
+  return {
+    id: "GATE-02C",
+    name: "Core & Feature Isolated Test Suites",
+    status: "PASS",
+    detail: `${presentSuites.length}/${presentSuites.length} isolated suites PASS (MINDX_DISABLE_SCHEDULER=1, os.tmpdir(), cum ${totalElapsedMs}ms): ${presentSuites.map((s) => path.basename(s)).join(", ")}${absentNote}.`,
+  };
+}
+
+function isAntiBotChallengeHtml(html: string): boolean {
+  const text = String(html || "");
+  return (
+    /<title>\s*One moment, please/i.test(text) ||
+    /cf-browser-verification|challenges\.cloudflare\.com|g-recaptcha|hcaptcha|turnstile/i.test(text)
+  );
 }
 
 async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult> {
@@ -839,10 +1065,15 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mindx-live-canary-"));
   const prevLmsDir = process.env.MINDX_LMS_TOKEN_DIR;
   const prevTeachDir = process.env.MINDX_TEACHING_SESSION_DIR;
+  const prevPwAuthDir = process.env.MINDX_PLAYWRIGHT_AUTH_DIR;
+  const prevDisableScheduler = process.env.MINDX_DISABLE_SCHEDULER;
   process.env.MINDX_LMS_TOKEN_DIR = path.join(tempRoot, "lms");
   process.env.MINDX_TEACHING_SESSION_DIR = path.join(tempRoot, "teaching");
+  process.env.MINDX_PLAYWRIGHT_AUTH_DIR = path.join(tempRoot, "playwright-auth");
+  process.env.MINDX_DISABLE_SCHEDULER = "1";
   fs.mkdirSync(process.env.MINDX_LMS_TOKEN_DIR, { recursive: true });
   fs.mkdirSync(process.env.MINDX_TEACHING_SESSION_DIR, { recursive: true });
+  fs.mkdirSync(process.env.MINDX_PLAYWRIGHT_AUTH_DIR, { recursive: true });
 
   try {
     const {
@@ -858,9 +1089,19 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
       clearSharedTeachingSession,
       isTransientTeachingNetworkError,
     } = await import("../src/lib/teaching/teaching-http-client");
-    const { parseTeachingWeeklyScheduleHtml } = await import(
-      "../src/lib/admin-center/admin-teaching-scraper"
+    const {
+      parseTeachingWeeklyScheduleHtml,
+      verifyTeachingCheckNhanXetPage,
+      parseTeachingCheckNhanXetHtmlDetailed,
+      getPreviousIsoWeek,
+    } = await import("../src/lib/admin-center/admin-teaching-scraper");
+    const { getDynamicAdminConfig } = await import("../src/lib/config");
+    const { redactEmailAddresses, redactSecrets } = await import(
+      "../src/lib/security/secret-redactor"
     );
+
+    const sanitizeCanaryMsg = (raw: string): string =>
+      redactEmailAddresses(redactSecrets(String(raw || "")));
 
     setLmsDirectAuthEnabledForTest(true);
     setLmsBootstrapHandlerForTest(async (role) => {
@@ -869,20 +1110,30 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
 
     try {
       const t0 = Date.now();
-      const teacherList = await lmsHttpClient.listClasses("TEACHER", {
-        pageIndex: 0,
-        itemsPerPage: 5,
-      });
+      const adminCfg = getDynamicAdminConfig();
+
+      // 1. LMS Teacher read-only listClasses
+      const teacherList = await lmsHttpClient.listClasses(
+        "TEACHER",
+        {
+          pageIndex: 0,
+          itemsPerPage: 5,
+        },
+        { noPlaywrightBootstrap: true }
+      );
       if (!Array.isArray(teacherList?.data) || (teacherList?.errors && teacherList.errors.length > 0)) {
         return {
           id: "GATE-06",
           name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
           status: "FAIL",
-          detail: `Live LMS Teacher listClasses returned invalid payload (errors=${JSON.stringify(teacherList?.errors || []).slice(0, 120)}).`,
+          detail: `Live LMS Teacher listClasses returned invalid payload (errors=${sanitizeCanaryMsg(JSON.stringify(teacherList?.errors || [])).slice(0, 120)}).`,
         };
       }
 
-      const adminToken = await lmsHttpClient.getValidTokenRecord("ADMIN");
+      // 2. LMS Admin Direct Auth
+      const adminToken = await lmsHttpClient.getValidTokenRecord("ADMIN", {
+        noPlaywrightBootstrap: true,
+      });
       if (!adminToken?.idToken) {
         return {
           id: "GATE-06",
@@ -892,23 +1143,255 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
         };
       }
 
-      const teachingClient = new TeachingHttpClient();
-      await teachingClient.ensureLoggedIn();
-      const scheduleHtml = await teachingClient.getHtmlPage(
-        "/index.php",
-        "release-gate live read-only canary"
-      );
-      const parsedCards = parseTeachingWeeklyScheduleHtml(scheduleHtml);
-      clearSharedTeachingSession();
+      // 3. LMS Admin fetchTeachersDirectory for configured center (100% read-only, anonymized counts only!)
+      let centreIds: string[] = [];
+      if (
+        !adminCfg.adminLmsCentreFilterDisabled &&
+        Array.isArray(adminCfg.adminLmsCentreIds) &&
+        adminCfg.adminLmsCentreIds.length > 0
+      ) {
+        centreIds = [...adminCfg.adminLmsCentreIds];
+      } else if (adminToken.userId) {
+        const adminTeacherInfo = await lmsHttpClient.getTeacherByUserId(
+          "ADMIN",
+          adminToken.userId,
+          { noPlaywrightBootstrap: true }
+        );
+        const mainCentreId = String(adminTeacherInfo?.mainCentre?.id || "").trim();
+        if (mainCentreId) centreIds = [mainCentreId];
+      }
 
-      if (scheduleHtml.includes("regular-class") && parsedCards.length === 0) {
+      if (centreIds.length === 0) {
+        return {
+          id: "GATE-06",
+          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+          status: "HOLD",
+          detail: `Cannot execute LMS fetchTeachersDirectory canary: no centreId resolved for center=${adminCfg.adminCenterCode}.`,
+        };
+      }
+
+      const dirRes = await lmsHttpClient.fetchTeachersDirectory("ADMIN", centreIds, {
+        noPlaywrightBootstrap: true,
+        maxPages: 10,
+      });
+      if (!dirRes.directoryComplete || dirRes.error) {
         return {
           id: "GATE-06",
           name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
           status: "FAIL",
-          detail:
-            "Teaching /index.php contains .regular-class cards but parseTeachingWeeklyScheduleHtml parsed 0 cards (possible HTML markup drift!).",
+          detail: `Live LMS Admin fetchTeachersDirectory failed/incomplete (pages=${dirRes.pagesFetched}, error=${sanitizeCanaryMsg(dirRes.error || "directoryComplete=false").slice(0, 160)}).`,
         };
+      }
+      const directoryTeacherCount = Array.isArray(dirRes.teachers) ? dirRes.teachers.length : 0;
+      const directoryWorkEmailCount = (dirRes.teachers || []).filter(
+        (t) => Boolean(String(t?.workEmail || "").trim())
+      ).length;
+
+      // 4. Anonymized count of sample class roster student IDs (never print raw names/emails/IDs!)
+      let sampleRole: "TEACHER" | "ADMIN" = "TEACHER";
+      let sampleClassId = String(
+        teacherList.data.find((c: any) => String(c?.id || "").trim().length > 0)?.id || ""
+      ).trim();
+      if (!sampleClassId) {
+        const adminClassList = await lmsHttpClient.listClasses(
+          "ADMIN",
+          {
+            pageIndex: 0,
+            itemsPerPage: 5,
+            centre_in: centreIds,
+          },
+          { noPlaywrightBootstrap: true }
+        );
+        if (Array.isArray(adminClassList?.errors) && adminClassList.errors.length > 0) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Live LMS Admin listClasses fallback returned errors (${sanitizeCanaryMsg(JSON.stringify(adminClassList.errors)).slice(0, 120)}).`,
+          };
+        }
+        sampleRole = "ADMIN";
+        sampleClassId = String(
+          (adminClassList?.data || []).find((c: any) => String(c?.id || "").trim().length > 0)?.id ||
+            ""
+        ).trim();
+      }
+      if (!sampleClassId) {
+        return {
+          id: "GATE-06",
+          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+          status: "HOLD",
+          detail: "Cannot verify sample class roster student IDs: 0 classes returned from LMS Teacher/Admin lists.",
+        };
+      }
+      const sampleClsRes = await lmsHttpClient.getClassById(sampleRole, sampleClassId, {
+        noPlaywrightBootstrap: true,
+        allowClassFieldFallback: sampleRole === "ADMIN",
+      });
+      if (!sampleClsRes.clsPayload || sampleClsRes.error) {
+        return {
+          id: "GATE-06",
+          name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+          status: "FAIL",
+          detail: `Live LMS sample class getClassById failed (${sanitizeCanaryMsg(sampleClsRes.error || "empty clsPayload").slice(0, 160)}).`,
+        };
+      }
+      const rawRosterStudents = Array.isArray(sampleClsRes.clsPayload.students)
+        ? sampleClsRes.clsPayload.students
+        : [];
+      const totalRosterStudentIds = new Set<string>();
+      const activeRosterStudentIds = new Set<string>();
+      for (const entry of rawRosterStudents) {
+        const sid = String(entry?.student?.id || entry?.id || "").trim();
+        if (!sid) continue;
+        totalRosterStudentIds.add(sid);
+        if (entry?.activeInClass === true) {
+          activeRosterStudentIds.add(sid);
+        }
+      }
+
+      // 5. Teaching read-only /index.php + 2-week /check_nhanxet.php verification
+      const teachingClient = new TeachingHttpClient(undefined, 30000, {
+        username: adminCfg.adminTeachingUsername || process.env.TEACHING_USERNAME,
+        password: adminCfg.adminTeachingPassword || process.env.TEACHING_PASSWORD,
+      });
+      let parsedCardsLen = 0;
+      let bcnbSummary = "";
+      try {
+        await teachingClient.ensureLoggedIn();
+        const scheduleHtml = await teachingClient.getHtmlPage(
+          "/index.php",
+          "release-gate live read-only canary"
+        );
+        if (isAntiBotChallengeHtml(scheduleHtml)) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "HOLD",
+            detail:
+              "Teaching /index.php returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).",
+          };
+        }
+        const parsedCards = parseTeachingWeeklyScheduleHtml(scheduleHtml);
+        parsedCardsLen = parsedCards.length;
+
+        if (scheduleHtml.includes("regular-class") && parsedCards.length === 0) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail:
+              "Teaching /index.php contains .regular-class cards but parseTeachingWeeklyScheduleHtml parsed 0 cards (possible HTML markup drift!).",
+          };
+        }
+
+        // Teaching 2-week /check_nhanxet.php read-only verification (current + previous ISO week)
+        const nowMs = Date.now();
+        const checkHtml = await teachingClient.getHtmlPage(
+          "/check_nhanxet.php",
+          "release-gate live read-only canary (BCNB current week)"
+        );
+        if (isAntiBotChallengeHtml(checkHtml)) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "HOLD",
+            detail:
+              "Teaching /check_nhanxet.php returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).",
+          };
+        }
+        const currentWeekProof = verifyTeachingCheckNhanXetPage(checkHtml, {
+          mode: "current",
+          requestPath: "/check_nhanxet.php",
+          nowMs,
+          verifyAgainstVietnamClock: true,
+        });
+        if (
+          !currentWeekProof.verified ||
+          currentWeekProof.week === null ||
+          currentWeekProof.year === null
+        ) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Teaching /check_nhanxet.php current-week verification failed: ${sanitizeCanaryMsg(currentWeekProof.reasons.join("; ") || "unverified").slice(0, 180)}`,
+          };
+        }
+        const parsedCurrent = parseTeachingCheckNhanXetHtmlDetailed(checkHtml, {
+          nowMs,
+          bcnbWeekVerified: true,
+          weekCtxOverride: {
+            week: currentWeekProof.week,
+            year: currentWeekProof.year,
+          },
+        });
+        if (!parsedCurrent.columnMappingVerified) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Teaching /check_nhanxet.php current-week column mapping failed: ${sanitizeCanaryMsg(parsedCurrent.columnUnverifiedReason || "invalid columns").slice(0, 180)}`,
+          };
+        }
+
+        const prevIso = getPreviousIsoWeek(currentWeekProof.week, currentWeekProof.year);
+        if (!prevIso) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Failed to compute previous ISO week from W${currentWeekProof.week}/${currentWeekProof.year}.`,
+          };
+        }
+        const prevWeekPath = `/check_nhanxet.php?week=${prevIso.week}&year=${prevIso.year}`;
+        const prevCheckHtml = await teachingClient.getHtmlPage(
+          prevWeekPath,
+          "release-gate live read-only canary (BCNB previous week)"
+        );
+        if (isAntiBotChallengeHtml(prevCheckHtml)) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "HOLD",
+            detail: `Teaching ${prevWeekPath} returned an anti-bot challenge page; stopping immediately without retry/bypass (HOLD).`,
+          };
+        }
+        const prevWeekProof = verifyTeachingCheckNhanXetPage(prevCheckHtml, {
+          mode: "explicit",
+          expectedWeek: prevIso.week,
+          expectedYear: prevIso.year,
+          requestPath: prevWeekPath,
+          nowMs,
+        });
+        if (!prevWeekProof.verified) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Teaching ${prevWeekPath} previous-week verification failed: ${sanitizeCanaryMsg(prevWeekProof.reasons.join("; ") || "unverified").slice(0, 180)}`,
+          };
+        }
+        const parsedPrev = parseTeachingCheckNhanXetHtmlDetailed(prevCheckHtml, {
+          nowMs,
+          bcnbWeekVerified: true,
+          weekCtxOverride: {
+            week: prevIso.week,
+            year: prevIso.year,
+          },
+        });
+        if (!parsedPrev.columnMappingVerified) {
+          return {
+            id: "GATE-06",
+            name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
+            status: "FAIL",
+            detail: `Teaching ${prevWeekPath} previous-week column mapping failed: ${sanitizeCanaryMsg(parsedPrev.columnUnverifiedReason || "invalid columns").slice(0, 180)}`,
+          };
+        }
+
+        bcnbSummary = `BCNB 2-week W${currentWeekProof.week}/${currentWeekProof.year}=${parsedCurrent.rows.length}rows & W${prevIso.week}/${prevIso.year}=${parsedPrev.rows.length}rows`;
+      } finally {
+        clearSharedTeachingSession();
       }
 
       const elapsedMs = Date.now() - t0;
@@ -916,21 +1399,23 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
         id: "GATE-06",
         name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
         status: "PASS",
-        detail: `Live read-only canary PASS in ${elapsedMs}ms (Teacher classes=${teacherList.data.length}, Admin Direct Auth OK, Teaching cards=${parsedCards.length}; 0 Playwright, 0 writes).`,
+        detail: `Live read-only canary PASS in ${elapsedMs}ms (Teacher classes=${teacherList.data.length}, Admin Direct Auth OK, Directory=${directoryTeacherCount} teachers [${directoryWorkEmailCount} workEmail, pages=${dirRes.pagesFetched}], SampleRosterActiveIds=${activeRosterStudentIds.size}/${totalRosterStudentIds.size}, Teaching cards=${parsedCardsLen}, ${bcnbSummary}; 0 Playwright, 0 writes, 0 emails, 0 form submits).`,
       };
     } catch (err: any) {
-      const msg = String(err?.message || err || "");
+      const msg = sanitizeCanaryMsg(String(err?.message || err || ""));
       const isTransient =
         isLmsTransientAuthError(err) ||
         isTransientLmsNetworkError(err) ||
         isTransientTeachingNetworkError(err) ||
-        /ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|429|503/i.test(msg);
+        /ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|429|503|One moment, please|cf-challenge|captcha/i.test(
+          msg
+        );
       return {
         id: "GATE-06",
         name: "Live Read-Only External Canary (LMS Teacher/Admin + Teaching)",
         status: isTransient ? "HOLD" : "FAIL",
         detail: isTransient
-          ? `Live read-only canary unreachable due to transient network/rate limit (cannot grant GO): ${msg.slice(0, 180)}`
+          ? `Live read-only canary unreachable due to transient network/rate limit/challenge (cannot grant GO): ${msg.slice(0, 180)}`
           : `Live read-only canary FAILED contract check: ${msg.slice(0, 220)}`,
       };
     } finally {
@@ -943,6 +1428,10 @@ async function runLiveReadOnlyCanary(repoRoot: string): Promise<GateCheckResult>
     else process.env.MINDX_LMS_TOKEN_DIR = prevLmsDir;
     if (prevTeachDir === undefined) delete process.env.MINDX_TEACHING_SESSION_DIR;
     else process.env.MINDX_TEACHING_SESSION_DIR = prevTeachDir;
+    if (prevPwAuthDir === undefined) delete process.env.MINDX_PLAYWRIGHT_AUTH_DIR;
+    else process.env.MINDX_PLAYWRIGHT_AUTH_DIR = prevPwAuthDir;
+    if (prevDisableScheduler === undefined) delete process.env.MINDX_DISABLE_SCHEDULER;
+    else process.env.MINDX_DISABLE_SCHEDULER = prevDisableScheduler;
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
@@ -991,11 +1480,7 @@ export async function runReleaseGate(options: {
   checks.push(auditFixtureVault(repoRoot, resolvedScope));
 
   // GATE-02B: Real Fixture Contract Test Execution
-  const contractRun = runCommandSync(
-    "npx",
-    ["tsx", "scripts/test-real-fixtures-contract.ts"],
-    repoRoot
-  );
+  const contractRun = runTsxScriptSync(repoRoot, "scripts/test-real-fixtures-contract.ts");
   checks.push({
     id: "GATE-02B",
     name: "Real Fixture Contract Test Suite",
@@ -1004,6 +1489,9 @@ export async function runReleaseGate(options: {
       ? "scripts/test-real-fixtures-contract.ts PASS (all 7 external domains + zero-PII)."
       : `Real fixture contract suite failed: ${contractRun.output.slice(-300)}`,
   });
+
+  // GATE-02C: Core & Feature Isolated Test Suites (MINDX_DISABLE_SCHEDULER=1 + isolated os.tmpdir())
+  checks.push(await runCoreIsolatedTestSuites(repoRoot));
 
   // GATE-03: Static Security & API Route Export Audit
   checks.push(auditApiRoutesAndClientSecrets(repoRoot));

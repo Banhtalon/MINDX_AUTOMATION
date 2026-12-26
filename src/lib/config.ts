@@ -33,9 +33,21 @@ const HOT_RELOAD_RUNTIME_FLAG_KEYS = [
   "MINDX_LMS_API_WRITE",
 ] as const;
 
+const HOT_RELOAD_SMTP_EMAIL_ENV_KEYS = [
+  "SMTP_HOST",
+  "SMTP_PORT",
+  "SMTP_USERNAME",
+  "SMTP_PASSWORD",
+  "SMTP_FROM",
+  "SMTP_USE_TLS",
+  "ADMIN_EMAIL_TRIAL_TO",
+  "ADMIN_EMAIL_MANAGER_ALLOWLIST",
+] as const;
+
 const ALL_HOT_RELOAD_ENV_KEYS = [
   ...HOT_RELOAD_ADMIN_ENV_KEYS,
   ...HOT_RELOAD_RUNTIME_FLAG_KEYS,
+  ...HOT_RELOAD_SMTP_EMAIL_ENV_KEYS,
 ] as const;
 
 function detectPreseededAdminTestEnv(): boolean {
@@ -76,6 +88,7 @@ dotenv.config({ path: envLocalPath });
 dotenv.config({ path: envBasePath });
 
 let lastEnvLocalMtimeMs: number | null = null;
+let lastEnvBaseMtimeMs: number | null = null;
 let didHotReloadEnvLocal = false;
 try {
   if (fs.existsSync(envLocalPath)) {
@@ -83,6 +96,13 @@ try {
   }
 } catch {
   lastEnvLocalMtimeMs = null;
+}
+try {
+  if (fs.existsSync(envBasePath)) {
+    lastEnvBaseMtimeMs = fs.statSync(envBasePath).mtimeMs;
+  }
+} catch {
+  lastEnvBaseMtimeMs = null;
 }
 
 export const DEFAULT_ADMIN_LMS_CENTRE_IDS_BY_CENTER: Record<string, string[]> = {
@@ -189,37 +209,34 @@ export const config: AppConfig = {
 function hotReloadEnvIfNeeded(): void {
   if (hasPreseededAdminTestEnv) return;
   try {
-    if (fs.existsSync(envLocalPath)) {
-      const currentMtimeMs = fs.statSync(envLocalPath).mtimeMs;
-      if (lastEnvLocalMtimeMs !== currentMtimeMs) {
-        const parsedLocal = readEnvFileMap(envLocalPath);
-        const parsedBase = readEnvFileMap(envBasePath);
-        for (const key of ALL_HOT_RELOAD_ENV_KEYS) {
-          if (Object.prototype.hasOwnProperty.call(parsedLocal, key)) {
-            process.env[key] = parsedLocal[key];
-          } else if (Object.prototype.hasOwnProperty.call(parsedBase, key)) {
-            process.env[key] = parsedBase[key];
-          } else {
-            delete process.env[key];
-          }
-        }
-        lastEnvLocalMtimeMs = currentMtimeMs;
-        didHotReloadEnvLocal = true;
-      }
-    } else if (lastEnvLocalMtimeMs !== null) {
-      const parsedBase = readEnvFileMap(envBasePath);
+    const currentLocalMtimeMs = fs.existsSync(envLocalPath)
+      ? fs.statSync(envLocalPath).mtimeMs
+      : null;
+    const currentBaseMtimeMs = fs.existsSync(envBasePath)
+      ? fs.statSync(envBasePath).mtimeMs
+      : null;
+
+    if (
+      lastEnvLocalMtimeMs !== currentLocalMtimeMs ||
+      lastEnvBaseMtimeMs !== currentBaseMtimeMs
+    ) {
+      const parsedLocal = currentLocalMtimeMs !== null ? readEnvFileMap(envLocalPath) : {};
+      const parsedBase = currentBaseMtimeMs !== null ? readEnvFileMap(envBasePath) : {};
       for (const key of ALL_HOT_RELOAD_ENV_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(parsedBase, key)) {
+        if (Object.prototype.hasOwnProperty.call(parsedLocal, key)) {
+          process.env[key] = parsedLocal[key];
+        } else if (Object.prototype.hasOwnProperty.call(parsedBase, key)) {
           process.env[key] = parsedBase[key];
         } else {
           delete process.env[key];
         }
       }
-      lastEnvLocalMtimeMs = null;
+      lastEnvLocalMtimeMs = currentLocalMtimeMs;
+      lastEnvBaseMtimeMs = currentBaseMtimeMs;
       didHotReloadEnvLocal = true;
     }
   } catch {
-    // ignore transient .env.local read errors
+    // ignore transient .env.local / .env read errors
   }
 }
 
@@ -285,6 +302,453 @@ export function getDynamicAdminConfig() {
   };
 }
 
+export type SmtpTlsMode = "tls" | "starttls" | "disabled";
+
+export interface DynamicSmtpAndEmailConfig {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  /** Raw unstripped SMTP_PASSWORD (for internal secret redaction only; NEVER serialize or expose). */
+  rawPassword: string;
+  passwordWasGmailAppPasswordNormalized: boolean;
+  from: string;
+  fromAddress: string;
+  tlsMode: SmtpTlsMode;
+  secure: boolean;
+  requireTLS: boolean;
+  ignoreTLS: boolean;
+  isConfigured: boolean;
+  configIssues: string[];
+  /** Validated single trial recipient email, or "" by default (ZERO hardcoded personal emails). */
+  trialRecipient: string;
+  trialRecipientMasked: string;
+  hasTrialRecipient: boolean;
+  trialRecipientIssue: string | null;
+  /** Deduplicated validated lowercase manager emails, or [] by default (ZERO hardcoded personal emails). */
+  managerAllowlist: string[];
+  managerAllowlistMasked: string[];
+  managerAllowlistCount: number;
+  invalidManagerAllowlistCount: number;
+}
+
+export const GMAIL_APP_PASSWORD_4X4_REGEX =
+  /^[A-Za-z0-9]{4}(?:\s+[A-Za-z0-9]{4}){3}$/;
+
+const STRICT_EMAIL_REGEX =
+  /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+const SMTP_HOSTNAME_REGEX =
+  /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)$/;
+
+const PLACEHOLDER_EMAIL_EXACT = new Set([
+  "your_email@gmail.com",
+  "youremail@gmail.com",
+  "your.email@gmail.com",
+  "your_smtp_email@gmail.com",
+  "your_email@mindx.edu.vn",
+  "your_teaching_email@mindx.edu.vn",
+  "your_lms_email@mindx.edu.vn",
+  "example@gmail.com",
+  "example@example.com",
+  "email@example.com",
+  "user@example.com",
+  "your_email@example.com",
+  "changeme@gmail.com",
+  "placeholder@gmail.com",
+]);
+
+const PLACEHOLDER_EMAIL_LOCAL_RE =
+  /^(?:example|your[_.-]?(?:email|smtp|gmail|account|admin|teaching|lms|mail)|placeholder|changeme|change[_.-]?me|replace[_.-]?me|xxxx+)$/i;
+
+const PLACEHOLDER_EMAIL_DOMAINS = new Set([
+  "yourdomain.com",
+  "your-domain.com",
+  "yourcompany.com",
+  "placeholder.local",
+  "xxx.com",
+]);
+
+const PLACEHOLDER_SMTP_PASSWORD_EXACT = new Set([
+  "your_smtp_password",
+  "your_password",
+  "your_app_password",
+  "your_gmail_app_password",
+  "your_teaching_password",
+  "your_lms_password",
+  "smtp_password",
+  "app_password",
+  "password",
+  "changeme",
+  "change_me",
+  "replace_me",
+  "placeholder",
+  "example_password",
+  "your_secret",
+]);
+
+const PLACEHOLDER_SMTP_HOST_RE =
+  /^(?:your[_.-]?smtp[_.-]?host|smtp[_.-]?host|placeholder|changeme|<[^>]+>)$/i;
+
+const PLACEHOLDER_SMTP_USERNAME_RE =
+  /^(?:your[_.-]?(?:smtp[_.-]?)?(?:user(?:name)?|email|account|admin)|placeholder|changeme|<[^>]+>)$/i;
+
+export function isValidEmailAddress(raw: string): boolean {
+  const clean = String(raw || "").trim();
+  if (!clean || clean.length > 254 || /[\r\n\s]/.test(clean)) return false;
+  if (clean.includes("..")) return false;
+  return STRICT_EMAIL_REGEX.test(clean);
+}
+
+export function isPlaceholderEmailAddress(raw: string): boolean {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!clean) return false;
+  if (PLACEHOLDER_EMAIL_EXACT.has(clean)) return true;
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx <= 0) return false;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (PLACEHOLDER_EMAIL_LOCAL_RE.test(local)) return true;
+  if (PLACEHOLDER_EMAIL_DOMAINS.has(domain)) return true;
+  return false;
+}
+
+export function isPlaceholderSmtpPassword(raw: string): boolean {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (PLACEHOLDER_SMTP_PASSWORD_EXACT.has(lower)) return true;
+  if (/^your[_-]?.*(?:pass(?:word)?|pwd|secret|key|token)$/i.test(lower)) return true;
+  if (/^x{4}(?:\s+x{4}){3}$/i.test(trimmed)) return true;
+  if (/^[x*]{8,}$/i.test(trimmed.replace(/\s+/g, ""))) return true;
+  if (/^<[^>]+>$/.test(trimmed)) return true;
+  return false;
+}
+
+/**
+ * Normalizes `SMTP_PASSWORD`: strips internal spaces ONLY when matching the exact
+ * Gmail App Password 4x4 format (`/^[A-Za-z0-9]{4}(?:\s+[A-Za-z0-9]{4}){3}$/`).
+ * Ordinary passwords (including spaces) are preserved verbatim.
+ */
+export function normalizeSmtpPassword(rawPassword: string): {
+  password: string;
+  wasGmailAppPasswordNormalized: boolean;
+} {
+  if (GMAIL_APP_PASSWORD_4X4_REGEX.test(rawPassword)) {
+    return {
+      password: rawPassword.replace(/\s+/g, ""),
+      wasGmailAppPasswordNormalized: true,
+    };
+  }
+  return {
+    password: rawPassword,
+    wasGmailAppPasswordNormalized: false,
+  };
+}
+
+function parseSmtpFromValue(rawFrom: string): {
+  valid: boolean;
+  from: string;
+  fromAddress: string;
+  isPlaceholder: boolean;
+} {
+  const clean = String(rawFrom || "").trim();
+  if (!clean || /[\r\n]/.test(clean)) {
+    return { valid: false, from: "", fromAddress: "", isPlaceholder: false };
+  }
+
+  const angleMatch = clean.match(/^([^<>]+)<([^<>]+)>$/);
+  if (angleMatch) {
+    const displayName = angleMatch[1].trim();
+    const addr = angleMatch[2].trim().toLowerCase();
+    if (!isValidEmailAddress(addr)) {
+      return { valid: false, from: "", fromAddress: "", isPlaceholder: false };
+    }
+    if (isPlaceholderEmailAddress(addr)) {
+      return { valid: false, from: "", fromAddress: "", isPlaceholder: true };
+    }
+    return {
+      valid: true,
+      from: displayName ? `${displayName} <${addr}>` : addr,
+      fromAddress: addr,
+      isPlaceholder: false,
+    };
+  }
+
+  const addr = clean.toLowerCase();
+  if (!isValidEmailAddress(addr)) {
+    return { valid: false, from: "", fromAddress: "", isPlaceholder: false };
+  }
+  if (isPlaceholderEmailAddress(addr)) {
+    return { valid: false, from: "", fromAddress: "", isPlaceholder: true };
+  }
+  return {
+    valid: true,
+    from: addr,
+    fromAddress: addr,
+    isPlaceholder: false,
+  };
+}
+
+export function maskEmailAddress(email: string): string {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean) return "";
+  const atIdx = clean.indexOf("@");
+  if (atIdx <= 0) return "***";
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx);
+  const prefix = local.length >= 2 ? local.slice(0, 2) : local.slice(0, 1);
+  return `${prefix}***${domain}`;
+}
+
+export function maskSmtpHost(host: string): string {
+  const clean = String(host || "").trim();
+  if (!clean) return "";
+  const parts = clean.split(".");
+  if (parts.length >= 2) {
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    const prefix = first.length > 2 ? first.slice(0, 2) : first.slice(0, 1);
+    return `${prefix}***${parts.length > 2 ? ".***" : ""}.${last}`;
+  }
+  return clean.length > 3 ? `${clean.slice(0, 2)}***${clean.slice(-1)}` : "***";
+}
+
+/**
+ * Returns live SMTP and Admin Email allowlist configuration (hot-reloading `.env.local` / `.env`).
+ * - Rejects placeholder emails/passwords/hosts.
+ * - Strips spaces from `SMTP_PASSWORD` ONLY for exact Gmail App Password 4x4 format.
+ * - Distinguishes explicit TLS (`secure: true`) vs mandatory STARTTLS (`secure: false, requireTLS: true`) vs disabled.
+ * - Defaults `trialRecipient` to `""` and `managerAllowlist` to `[]` with zero hardcoded personal emails.
+ */
+export function getDynamicSmtpAndEmailConfig(): DynamicSmtpAndEmailConfig {
+  hotReloadEnvIfNeeded();
+
+  const configIssues: string[] = [];
+
+  // 1. SMTP_HOST
+  const rawHost = String(process.env.SMTP_HOST ?? "").trim();
+  let host = "";
+  let hostValid = false;
+  if (!rawHost) {
+    configIssues.push("Chưa cấu hình SMTP_HOST.");
+  } else if (
+    /[\r\n\s]/.test(rawHost) ||
+    PLACEHOLDER_SMTP_HOST_RE.test(rawHost) ||
+    !SMTP_HOSTNAME_REGEX.test(rawHost)
+  ) {
+    configIssues.push("SMTP_HOST không hợp lệ hoặc đang là giá trị mẫu.");
+  } else {
+    host = rawHost;
+    hostValid = true;
+  }
+
+  // 2. SMTP_PORT (default 587)
+  const rawPort = String(process.env.SMTP_PORT ?? "").trim();
+  let port = 587;
+  let portValid = true;
+  if (rawPort !== "") {
+    if (/^\d+$/.test(rawPort)) {
+      const parsedPort = Number(rawPort);
+      if (Number.isSafeInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+        port = parsedPort;
+      } else {
+        portValid = false;
+        configIssues.push("SMTP_PORT phải nằm trong khoảng 1–65535.");
+      }
+    } else {
+      portValid = false;
+      configIssues.push("SMTP_PORT không phải số nguyên hợp lệ.");
+    }
+  }
+
+  // 3. SMTP_USE_TLS (default starttls for port 587 / tls for port 465)
+  const rawTls = String(process.env.SMTP_USE_TLS ?? "").trim().toLowerCase();
+  let tlsMode: SmtpTlsMode = port === 465 ? "tls" : "starttls";
+  let secure = port === 465;
+  let requireTLS = port !== 465;
+  let ignoreTLS = false;
+  let tlsValid = true;
+
+  if (rawTls === "" || rawTls === "true" || rawTls === "1" || rawTls === "yes" || rawTls === "on") {
+    if (port === 465) {
+      tlsMode = "tls";
+      secure = true;
+      requireTLS = false;
+      ignoreTLS = false;
+    } else {
+      tlsMode = "starttls";
+      secure = false;
+      requireTLS = true;
+      ignoreTLS = false;
+    }
+  } else if (rawTls === "tls" || rawTls === "smtps" || rawTls === "ssl") {
+    tlsMode = "tls";
+    secure = true;
+    requireTLS = false;
+    ignoreTLS = false;
+  } else if (rawTls === "starttls") {
+    tlsMode = "starttls";
+    secure = false;
+    requireTLS = true;
+    ignoreTLS = false;
+  } else if (
+    rawTls === "false" ||
+    rawTls === "0" ||
+    rawTls === "no" ||
+    rawTls === "off" ||
+    rawTls === "none" ||
+    rawTls === "disabled"
+  ) {
+    tlsMode = "disabled";
+    secure = false;
+    requireTLS = false;
+    ignoreTLS = true;
+  } else {
+    tlsValid = false;
+    configIssues.push("SMTP_USE_TLS không hợp lệ (chỉ hỗ trợ starttls, tls, true hoặc false).");
+  }
+
+  // 4. SMTP_USERNAME
+  const rawUsername = String(process.env.SMTP_USERNAME ?? "").trim();
+  let username = "";
+  let usernameValid = false;
+  if (!rawUsername) {
+    configIssues.push("Chưa cấu hình SMTP_USERNAME.");
+  } else if (/[\r\n]/.test(rawUsername)) {
+    configIssues.push("SMTP_USERNAME chứa ký tự xuống dòng không hợp lệ.");
+  } else if (rawUsername.includes("@")) {
+    if (!isValidEmailAddress(rawUsername) || isPlaceholderEmailAddress(rawUsername)) {
+      configIssues.push("SMTP_USERNAME không phải email hợp lệ hoặc đang là giá trị mẫu.");
+    } else {
+      username = rawUsername;
+      usernameValid = true;
+    }
+  } else if (PLACEHOLDER_SMTP_USERNAME_RE.test(rawUsername)) {
+    configIssues.push("SMTP_USERNAME đang là giá trị mẫu.");
+  } else {
+    username = rawUsername;
+    usernameValid = true;
+  }
+
+  // 5. SMTP_PASSWORD (preserve ordinary passwords verbatim; strip spaces ONLY for exact 4x4 Gmail App Password)
+  const rawPassword =
+    typeof process.env.SMTP_PASSWORD === "string" ? process.env.SMTP_PASSWORD : "";
+  let password = "";
+  let passwordWasGmailAppPasswordNormalized = false;
+  let passwordValid = false;
+  if (!rawPassword.trim()) {
+    configIssues.push("Chưa cấu hình SMTP_PASSWORD.");
+  } else if (/[\r\n]/.test(rawPassword)) {
+    configIssues.push("SMTP_PASSWORD chứa ký tự xuống dòng không hợp lệ.");
+  } else if (isPlaceholderSmtpPassword(rawPassword)) {
+    configIssues.push("SMTP_PASSWORD đang chứa giá trị mẫu (placeholder).");
+  } else {
+    const normalized = normalizeSmtpPassword(rawPassword);
+    password = normalized.password;
+    passwordWasGmailAppPasswordNormalized = normalized.wasGmailAppPasswordNormalized;
+    passwordValid = password.length > 0;
+  }
+
+  // 6. SMTP_FROM (fallback to valid email SMTP_USERNAME when omitted)
+  const rawFrom = String(process.env.SMTP_FROM ?? "").trim();
+  let from = "";
+  let fromAddress = "";
+  let fromValid = false;
+  if (rawFrom) {
+    const parsedFrom = parseSmtpFromValue(rawFrom);
+    if (parsedFrom.valid) {
+      from = parsedFrom.from;
+      fromAddress = parsedFrom.fromAddress;
+      fromValid = true;
+    } else if (parsedFrom.isPlaceholder) {
+      configIssues.push("SMTP_FROM đang chứa địa chỉ email mẫu.");
+    } else {
+      configIssues.push("SMTP_FROM không phải địa chỉ email hợp lệ.");
+    }
+  } else if (usernameValid && isValidEmailAddress(username) && !isPlaceholderEmailAddress(username)) {
+    from = username.toLowerCase();
+    fromAddress = username.toLowerCase();
+    fromValid = true;
+  } else {
+    configIssues.push("Chưa cấu hình SMTP_FROM hợp lệ.");
+  }
+
+  // 7. ADMIN_EMAIL_TRIAL_TO (default "" — ZERO hardcoded personal emails)
+  const rawTrial = String(process.env.ADMIN_EMAIL_TRIAL_TO ?? "").trim();
+  let trialRecipient = "";
+  let trialRecipientIssue: string | null = null;
+  if (rawTrial) {
+    if (isValidEmailAddress(rawTrial) && !isPlaceholderEmailAddress(rawTrial)) {
+      trialRecipient = rawTrial.toLowerCase();
+    } else {
+      trialRecipientIssue =
+        "ADMIN_EMAIL_TRIAL_TO không phải 1 địa chỉ email hợp lệ hoặc đang là giá trị mẫu.";
+    }
+  }
+
+  // 8. ADMIN_EMAIL_MANAGER_ALLOWLIST (default [] — ZERO hardcoded personal emails)
+  const rawAllowlist = String(process.env.ADMIN_EMAIL_MANAGER_ALLOWLIST ?? "").trim();
+  const managerAllowlist: string[] = [];
+  const seenManagers = new Set<string>();
+  let invalidManagerAllowlistCount = 0;
+  if (rawAllowlist) {
+    const tokens = rawAllowlist
+      .split(/[,;\r\n\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    for (const token of tokens) {
+      if (isValidEmailAddress(token) && !isPlaceholderEmailAddress(token)) {
+        const lower = token.toLowerCase();
+        if (!seenManagers.has(lower)) {
+          seenManagers.add(lower);
+          managerAllowlist.push(lower);
+        }
+      } else {
+        invalidManagerAllowlistCount += 1;
+      }
+    }
+  }
+
+  const isConfigured = Boolean(
+    hostValid &&
+      portValid &&
+      tlsValid &&
+      usernameValid &&
+      passwordValid &&
+      fromValid &&
+      host &&
+      username &&
+      password &&
+      fromAddress
+  );
+
+  return {
+    host,
+    port,
+    username,
+    password,
+    rawPassword,
+    passwordWasGmailAppPasswordNormalized,
+    from,
+    fromAddress,
+    tlsMode,
+    secure,
+    requireTLS,
+    ignoreTLS,
+    isConfigured,
+    configIssues,
+    trialRecipient,
+    trialRecipientMasked: maskEmailAddress(trialRecipient),
+    hasTrialRecipient: Boolean(trialRecipient),
+    trialRecipientIssue,
+    managerAllowlist,
+    managerAllowlistMasked: managerAllowlist.map((email) => maskEmailAddress(email)),
+    managerAllowlistCount: managerAllowlist.length,
+    invalidManagerAllowlistCount,
+  };
+}
+
 function maskUsername(u: string): string {
   if (!u) return "";
   if (u.includes("@")) {
@@ -294,10 +758,11 @@ function maskUsername(u: string): string {
 }
 
 /**
- * Returns safe environment settings for client display (never leaks passwords or API keys)
+ * Returns safe environment settings for client display (never leaks passwords, API keys, or raw allowlists)
  */
 export function getSafePublicConfig() {
   const adminCfg = getDynamicAdminConfig();
+  const smtpCfg = getDynamicSmtpAndEmailConfig();
   const rawApiRead = getDynamicLmsApiReadEnvValue();
   const lmsApiReadFlag =
     rawApiRead === undefined || rawApiRead.trim() === ""
@@ -323,5 +788,9 @@ export function getSafePublicConfig() {
     geminiModel: config.geminiModel,
     headlessMode: config.headlessMode,
     lmsApiReadFlag,
+    hasSmtpConfig: smtpCfg.isConfigured,
+    smtpHostMasked: maskSmtpHost(smtpCfg.host),
+    hasTrialEmail: smtpCfg.hasTrialRecipient,
+    managerAllowlistCount: smtpCfg.managerAllowlistCount,
   };
 }

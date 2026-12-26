@@ -1886,13 +1886,33 @@ export function readDbOutboundWatermarksReadOnly(
     }
 
     if (tableSet.has("google_form_submissions")) {
-      const row = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS maxRowId FROM "google_form_submissions"`
-        )
-        .get() as { cnt: number; maxRowId: number };
-      out.formSubmissionCount = Number(row?.cnt ?? 0);
-      out.formSubmissionMaxId = Number(row?.maxRowId ?? 0);
+      const gfCols = new Set(
+        (
+          db
+            .prepare(`PRAGMA table_info("google_form_submissions")`)
+            .all() as Array<{ name: string }>
+        ).map((c) => c.name)
+      );
+      if (gfCols.has("executionMode") && gfCols.has("status")) {
+        const row = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS maxRowId
+             FROM "google_form_submissions"
+             WHERE executionMode = 'production'
+               AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')`
+          )
+          .get() as { cnt: number; maxRowId: number };
+        out.formSubmissionCount = Number(row?.cnt ?? 0);
+        out.formSubmissionMaxId = Number(row?.maxRowId ?? 0);
+      } else {
+        const row = db
+          .prepare(
+            `SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS maxRowId FROM "google_form_submissions"`
+          )
+          .get() as { cnt: number; maxRowId: number };
+        out.formSubmissionCount = Number(row?.cnt ?? 0);
+        out.formSubmissionMaxId = Number(row?.maxRowId ?? 0);
+      }
     }
 
     return out;

@@ -1,31 +1,48 @@
 /**
  * CLI utility for WAL-safe SQLite Online Hot Backup, Read-Only Pre-Migration Backup,
- * and Isolated Restore Drill.
+ * Isolated Restore Drill, and Outbound Dispatch Guard Init/Unlock.
  *
  * Usage:
  *   npx tsx scripts/db-backup.ts --create [--keep 7] [--label manual] [--json]
  *   npx tsx scripts/db-backup.ts --drill [fileName] [--json]
  *   npx tsx scripts/db-backup.ts --readonly-pre-migration [--source <path>] [--dest <dir>] [--label pre-upgrade] [--json]
  *   npx tsx scripts/db-backup.ts --list [--json]
+ *   npx tsx scripts/db-backup.ts --init-guard [--by <operator>] [--json]
+ *   npx tsx scripts/db-backup.ts --unlock-guard --note "<reconcileNote>" [--by <operator>] [--json]
  */
 
 import {
   backupDatabaseReadOnlyPreMigration,
   checkOutboundDispatchGuard,
   createHotSqliteBackup,
+  initializeOutboundDispatchGuard,
   listSqliteBackups,
+  reconcileAndUnlockOutboundDispatch,
   resolveActiveDbPath,
   resolveBackupDir,
   runSqliteRestoreDrill,
 } from "../src/lib/db/sqlite-backup";
+import {
+  redactEmailAddresses,
+  redactSecrets,
+} from "../src/lib/security/secret-redactor";
 
 function parseArgs(argv: string[]) {
-  let mode: "create" | "drill" | "readonly-pre-migration" | "list" | null = null;
+  let mode:
+    | "create"
+    | "drill"
+    | "readonly-pre-migration"
+    | "list"
+    | "init-guard"
+    | "unlock-guard"
+    | null = null;
   let keep: number | undefined;
   let label: string | undefined;
   let fileName: string | undefined;
   let sourcePath: string | undefined;
   let destDir: string | undefined;
+  let note: string | undefined;
+  let actor: string | undefined;
   let jsonOutput = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -43,6 +60,10 @@ function parseArgs(argv: string[]) {
       mode = "readonly-pre-migration";
     } else if (arg === "--list") {
       mode = "list";
+    } else if (arg === "--init-guard") {
+      mode = "init-guard";
+    } else if (arg === "--unlock-guard") {
+      mode = "unlock-guard";
     } else if (arg === "--json") {
       jsonOutput = true;
     } else if (arg === "--keep") {
@@ -80,12 +101,26 @@ function parseArgs(argv: string[]) {
       }
       destDir = next;
       i += 1;
+    } else if (arg === "--note") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("Flag --note requires a non-empty reconciliation note.");
+      }
+      note = next;
+      i += 1;
+    } else if (arg === "--by") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("Flag --by requires an operator name.");
+      }
+      actor = next;
+      i += 1;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
 
-  return { mode, keep, label, fileName, sourcePath, destDir, jsonOutput };
+  return { mode, keep, label, fileName, sourcePath, destDir, note, actor, jsonOutput };
 }
 
 function printUsage(): void {
@@ -96,6 +131,8 @@ function printUsage(): void {
       "  npx tsx scripts/db-backup.ts --drill [fileName] [--json]",
       "  npx tsx scripts/db-backup.ts --readonly-pre-migration [--source <path>] [--dest <dir>] [--label <name>] [--json]",
       "  npx tsx scripts/db-backup.ts --list [--json]",
+      "  npx tsx scripts/db-backup.ts --init-guard [--by <operator>] [--json]",
+      '  npx tsx scripts/db-backup.ts --unlock-guard --note "<reconcileNote>" [--by <operator>] [--json]',
     ].join("\n")
   );
 }
@@ -166,6 +203,79 @@ async function main() {
     }
     if (!drill.ok) {
       process.exit(1);
+    }
+    return;
+  }
+
+  if (args.mode === "init-guard") {
+    const initializedBy =
+      redactEmailAddresses(redactSecrets(args.actor || "local-cli")).trim().slice(0, 120) ||
+      "local-cli";
+    initializeOutboundDispatchGuard({
+      initializedBy,
+      confirmInitialized: true,
+    });
+    const guard = checkOutboundDispatchGuard();
+    if (args.jsonOutput) {
+      console.log(JSON.stringify({ ok: true, action: "INIT_OUTBOUND_GUARD", guard }, null, 2));
+    } else {
+      console.log(
+        `[OK] Outbound dispatch guard initialized by=${initializedBy}: status=${guard.status} allowed=${guard.allowed}`
+      );
+    }
+    return;
+  }
+
+  if (args.mode === "unlock-guard") {
+    const reconcileNote = redactEmailAddresses(redactSecrets(args.note || ""))
+      .trim()
+      .slice(0, 1000);
+    if (!reconcileNote) {
+      throw new Error(
+        'Flag --unlock-guard requires a non-empty reconciliation note via --note "<reason>".'
+      );
+    }
+    const reconciledBy =
+      redactEmailAddresses(redactSecrets(args.actor || "local-cli")).trim().slice(0, 120) ||
+      "local-cli";
+
+    const currentCheck = checkOutboundDispatchGuard();
+    const targetWatermarks = currentCheck.dbWatermarks;
+    const existingWm = currentCheck.state?.watermarks ?? null;
+    const isRegressionAgainstGuard = Boolean(
+      existingWm &&
+        (targetWatermarks.emailAuditMaxId < existingWm.emailAuditMaxId ||
+          targetWatermarks.emailAuditCount < existingWm.emailAuditCount ||
+          targetWatermarks.formSubmissionMaxId < existingWm.formSubmissionMaxId ||
+          targetWatermarks.formSubmissionCount < existingWm.formSubmissionCount)
+    );
+
+    reconcileAndUnlockOutboundDispatch({
+      reconciledBy,
+      confirmReconciled: true,
+      watermarks: targetWatermarks,
+      ...(isRegressionAgainstGuard
+        ? {
+            allowWatermarkRegressionReset: true,
+            confirmDbWatermarkReconciliation: true,
+            regressionResetReason: reconcileNote,
+          }
+        : {}),
+    });
+
+    const guard = checkOutboundDispatchGuard();
+    if (args.jsonOutput) {
+      console.log(
+        JSON.stringify(
+          { ok: true, action: "UNLOCK_OUTBOUND_GUARD", reconcileNote, guard },
+          null,
+          2
+        )
+      );
+    } else {
+      console.log(
+        `[OK] Outbound dispatch guard reconciled & unlocked by=${reconciledBy}: status=${guard.status} allowed=${guard.allowed}`
+      );
     }
     return;
   }

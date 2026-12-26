@@ -4,9 +4,13 @@ import { NextResponse } from "next/server";
 import {
   checkOutboundDispatchGuard,
   createHotSqliteBackup,
+  initializeOutboundDispatchGuard,
   listSqliteBackups,
   MAX_BACKUP_RETENTION_KEEP,
   MIN_BACKUP_RETENTION_KEEP,
+  OutboundDispatchLockedError,
+  type OutboundDispatchWatermarkInput,
+  reconcileAndUnlockOutboundDispatch,
   resolveActiveDbPath,
   runSqliteRestoreDrill,
 } from "@/lib/db/sqlite-backup";
@@ -14,7 +18,11 @@ import {
   parseJsonPlainObjectBody,
   validateLocalRequest,
 } from "@/lib/security/local-guard";
-import { sanitizeErrorMessage } from "@/lib/security/secret-redactor";
+import {
+  redactEmailAddresses,
+  redactSecrets,
+  sanitizeErrorMessage,
+} from "@/lib/security/secret-redactor";
 
 export const dynamic = "force-dynamic";
 
@@ -53,6 +61,11 @@ function toPublicGuardPayload() {
     dbWatermarks: check.dbWatermarks,
     lagDetails: check.lagDetails,
   };
+}
+
+function sanitizeGuardOperatorText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") return "";
+  return redactEmailAddresses(redactSecrets(raw)).trim().slice(0, maxLen);
 }
 
 export async function GET(req: Request) {
@@ -221,15 +234,203 @@ export async function POST(req: Request) {
       );
     }
 
+    if (action === "INIT_OUTBOUND_GUARD") {
+      if (body.confirmInitialized !== true) {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "INIT_OUTBOUND_GUARD",
+            error:
+              "Cần xác nhận confirmInitialized: true để khởi tạo mốc bảo vệ gửi lần đầu (outbound_dispatch_guard.json).",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      if (body.initializedBy !== undefined && typeof body.initializedBy !== "string") {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "INIT_OUTBOUND_GUARD",
+            error: "Tham số initializedBy phải là chuỗi hợp lệ.",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const initializedBy =
+        sanitizeGuardOperatorText(body.initializedBy, 120) || "local-admin";
+
+      try {
+        initializeOutboundDispatchGuard({
+          initializedBy,
+          confirmInitialized: true,
+        });
+      } catch (initErr) {
+        const safeErr = redactEmailAddresses(sanitizeErrorMessage(initErr));
+        const isConflict =
+          initErr instanceof OutboundDispatchLockedError ||
+          safeErr.includes("đã tồn tại");
+        return NextResponse.json(
+          {
+            success: false,
+            action: "INIT_OUTBOUND_GUARD",
+            error: safeErr,
+            errorCode:
+              initErr instanceof OutboundDispatchLockedError
+                ? initErr.status
+                : isConflict
+                  ? "ALREADY_INITIALIZED"
+                  : "INIT_GUARD_ERROR",
+            guard: toPublicGuardPayload(),
+          },
+          { status: isConflict ? 409 : 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const guard = toPublicGuardPayload();
+      return NextResponse.json(
+        {
+          success: true,
+          action: "INIT_OUTBOUND_GUARD",
+          message:
+            "Đã khởi tạo mốc bảo vệ gửi Email/Form (outbound_dispatch_guard.json) thành công.",
+          guard,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (action === "UNLOCK_OUTBOUND_GUARD") {
+      if (body.confirmReconciled !== true) {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "UNLOCK_OUTBOUND_GUARD",
+            error:
+              "Cần xác nhận confirmReconciled: true sau khi đã đối chiếu thủ công để mở khóa gửi.",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      if (typeof body.reconcileNote !== "string" || !body.reconcileNote.trim()) {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "UNLOCK_OUTBOUND_GUARD",
+            error: "Cần nhập ghi chú đối chiếu (reconcileNote) trước khi mở khóa gửi.",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      if (body.reconciledBy !== undefined && typeof body.reconciledBy !== "string") {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "UNLOCK_OUTBOUND_GUARD",
+            error: "Tham số reconciledBy phải là chuỗi hợp lệ.",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const reconcileNote = sanitizeGuardOperatorText(body.reconcileNote, 1000);
+      if (!reconcileNote) {
+        return NextResponse.json(
+          {
+            success: false,
+            action: "UNLOCK_OUTBOUND_GUARD",
+            error: "Ghi chú đối chiếu (reconcileNote) không được để trống.",
+          },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const reconciledBy =
+        sanitizeGuardOperatorText(body.reconciledBy, 120) || "local-admin";
+
+      const currentCheck = checkOutboundDispatchGuard();
+      let targetWatermarks: OutboundDispatchWatermarkInput = currentCheck.dbWatermarks;
+      if (body.watermarks !== undefined) {
+        if (
+          !body.watermarks ||
+          typeof body.watermarks !== "object" ||
+          Array.isArray(body.watermarks)
+        ) {
+          return NextResponse.json(
+            {
+              success: false,
+              action: "UNLOCK_OUTBOUND_GUARD",
+              error: "Tham số watermarks phải là JSON object hợp lệ.",
+            },
+            { status: 400, headers: NO_STORE_HEADERS }
+          );
+        }
+        targetWatermarks = body.watermarks as OutboundDispatchWatermarkInput;
+      }
+
+      const existingWm = currentCheck.state?.watermarks ?? null;
+      const isRegressionAgainstGuard = Boolean(
+        existingWm &&
+          ((targetWatermarks.emailAuditMaxId !== undefined &&
+            targetWatermarks.emailAuditMaxId < existingWm.emailAuditMaxId) ||
+            (targetWatermarks.emailAuditCount !== undefined &&
+              targetWatermarks.emailAuditCount < existingWm.emailAuditCount) ||
+            (targetWatermarks.formSubmissionMaxId !== undefined &&
+              targetWatermarks.formSubmissionMaxId < existingWm.formSubmissionMaxId) ||
+            (targetWatermarks.formSubmissionCount !== undefined &&
+              targetWatermarks.formSubmissionCount < existingWm.formSubmissionCount))
+      );
+
+      try {
+        reconcileAndUnlockOutboundDispatch({
+          reconciledBy,
+          confirmReconciled: true,
+          watermarks: targetWatermarks,
+          ...(isRegressionAgainstGuard
+            ? {
+                allowWatermarkRegressionReset: true,
+                confirmDbWatermarkReconciliation: true,
+                regressionResetReason: reconcileNote,
+              }
+            : {}),
+        });
+      } catch (unlockErr) {
+        const safeErr = redactEmailAddresses(sanitizeErrorMessage(unlockErr));
+        const isLockedErr = unlockErr instanceof OutboundDispatchLockedError;
+        return NextResponse.json(
+          {
+            success: false,
+            action: "UNLOCK_OUTBOUND_GUARD",
+            error: safeErr,
+            errorCode: isLockedErr ? unlockErr.status : "UNLOCK_GUARD_ERROR",
+            guard: toPublicGuardPayload(),
+          },
+          { status: isLockedErr ? 409 : 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const guard = toPublicGuardPayload();
+      return NextResponse.json(
+        {
+          success: true,
+          action: "UNLOCK_OUTBOUND_GUARD",
+          message: "Đã đối chiếu và mở khóa gửi Email/Form thành công.",
+          reconcileNote,
+          guard,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
     return NextResponse.json(
       {
         success: false,
-        error: "Hành động không hợp lệ. Chỉ hỗ trợ action: 'CREATE' hoặc 'RESTORE_DRILL'.",
+        error:
+          "Hành động không hợp lệ. Chỉ hỗ trợ action: 'CREATE', 'RESTORE_DRILL', 'INIT_OUTBOUND_GUARD' hoặc 'UNLOCK_OUTBOUND_GUARD'.",
       },
       { status: 400, headers: NO_STORE_HEADERS }
     );
   } catch (err) {
-    const safeMsg = sanitizeErrorMessage(err);
+    const safeMsg = redactEmailAddresses(sanitizeErrorMessage(err));
     const statusCode = safeMsg.includes("[Security Exception]") ? 403 : 500;
     return NextResponse.json(
       {

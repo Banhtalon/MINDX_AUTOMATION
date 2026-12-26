@@ -16,10 +16,18 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  AdminAutoSyncRunDto,
+  AdminAutoSyncStatusDto,
   AdminCenterOverviewResponse,
+  AdminInstructorSummaryDto,
   AdminReportIssueChannel,
   AdminScanProgressState,
 } from "@/lib/admin-center/admin-types";
+import {
+  AdminEmailModals,
+  OutboundDispatchGuardBanner,
+  type AdminEmailModalRequest,
+} from "./AdminEmailModals";
 import { AdminTabsContent } from "./AdminTabsContent";
 import {
   filterAdminClasses,
@@ -30,6 +38,107 @@ import {
   type AdminMilestoneFilter,
   type AdminTabKey,
 } from "./admin-ui-helpers";
+
+const AUTO_SYNC_TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function parseAutoSyncTimesInput(raw: string): {
+  valid: boolean;
+  times: string[];
+  error: string | null;
+} {
+  const parts = String(raw || "")
+    .split(/[,\s;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unique = new Set<string>();
+  for (const part of parts) {
+    if (!AUTO_SYNC_TIME_REGEX.test(part)) {
+      return {
+        valid: false,
+        times: [],
+        error: `Khung giờ "${part}" không hợp lệ (dùng định dạng 24h HH:MM, VD: 08:00, 20:30).`,
+      };
+    }
+    unique.add(part);
+  }
+  const sorted = Array.from(unique).sort();
+  if (sorted.length > 6) {
+    return {
+      valid: false,
+      times: sorted,
+      error: "Chỉ cho phép tối đa 6 khung giờ tự quét mỗi ngày.",
+    };
+  }
+  return { valid: true, times: sorted, error: null };
+}
+
+function formatNextAutoSyncHhMm(status: AdminAutoSyncStatusDto | null): string {
+  if (!status) return "";
+  const slotKey = String(status.nextScheduledSlotKey || "").trim();
+  const slotMatch = slotKey.match(/(\d{2}:\d{2})$/);
+  if (slotMatch) return slotMatch[1];
+  const iso = String(status.nextScheduledAtIso || "").trim();
+  if (iso) {
+    try {
+      const dt = new Date(iso);
+      if (!Number.isNaN(dt.getTime())) {
+        return new Intl.DateTimeFormat("vi-VN", {
+          timeZone: "Asia/Ho_Chi_Minh",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).format(dt);
+      }
+    } catch {}
+    if (iso.length >= 16) return iso.slice(11, 16);
+  }
+  return "";
+}
+
+function getLatestAutoSyncNoticeRun(
+  status: AdminAutoSyncStatusDto | null
+): AdminAutoSyncRunDto | null {
+  const runs = status?.recentRuns;
+  if (!Array.isArray(runs) || runs.length === 0) return null;
+  const latest = runs[0];
+  const latestCode = String(latest?.status || "").toUpperCase();
+  if (
+    latestCode === "MISSED" ||
+    latestCode.startsWith("SKIPPED") ||
+    latestCode === "FAILED"
+  ) {
+    return latest;
+  }
+  return null;
+}
+
+function formatAutoSyncRunBadge(run: AdminAutoSyncRunDto): {
+  label: string;
+  tone: "amber" | "rose" | "emerald" | "slate";
+} {
+  const code = String(run.status || "").toUpperCase();
+  const hhmmMatch = String(run.slotKey || "").match(/(\d{2}:\d{2})$/);
+  const hhmm = hhmmMatch ? hhmmMatch[1] : run.slotKey;
+  if (code === "MISSED") {
+    return { label: `⚠️ Bỏ lỡ ${hhmm}`, tone: "amber" };
+  }
+  if (code.startsWith("SKIPPED")) {
+    return { label: `⏭️ Bỏ qua ${hhmm}`, tone: "amber" };
+  }
+  if (code === "FAILED") {
+    return { label: `⚠️ Lỗi ${hhmm}`, tone: "rose" };
+  }
+  if (code === "COMPLETED") {
+    return { label: `✓ Xong ${hhmm}`, tone: "emerald" };
+  }
+  if (code === "PARTIAL") {
+    return { label: `⚠️ 1 phần ${hhmm}`, tone: "amber" };
+  }
+  if (code === "RUNNING") {
+    return { label: `⏳ Đang quét ${hhmm}`, tone: "slate" };
+  }
+  return { label: `${code} ${hhmm}`, tone: "slate" };
+}
 
 const WEEKLY_DELTA_CHANNELS: readonly AdminReportIssueChannel[] = [
   "ATTENDANCE",
@@ -203,6 +312,28 @@ export function AdminCenterWorkspace() {
   const [busyClassCode, setBusyClassCode] = useState<string | null>(null);
   const [busyTeacherKey, setBusyTeacherKey] = useState<string | null>(null);
 
+  // Đợt 2B: Auto-Sync Scheduler state (read-only HTTP-only)
+  const [autoSyncStatus, setAutoSyncStatus] =
+    useState<AdminAutoSyncStatusDto | null>(null);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(false);
+  const [autoSyncTimesInput, setAutoSyncTimesInput] =
+    useState<string>("08:00, 20:30");
+  const [autoSyncIncludeMakeup, setAutoSyncIncludeMakeup] =
+    useState<boolean>(true);
+  const autoSyncDirtyRef = useRef<boolean>(false);
+  const [autoSyncLoading, setAutoSyncLoading] = useState<boolean>(false);
+  const [autoSyncSaving, setAutoSyncSaving] = useState<boolean>(false);
+  const [autoSyncFeedback, setAutoSyncFeedback] = useState<{
+    tone: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  // Đợt 2B: 2-Step Email & UNKNOWN Reconciliation Modals + Outbound Guard Status
+  const [emailModal, setEmailModal] = useState<AdminEmailModalRequest>(null);
+  const [dbBackupGuardStatus, setDbBackupGuardStatus] = useState<string | null>(
+    null
+  );
+
   const [statusBanner, setStatusBanner] = useState<{
     tone: "info" | "success" | "error";
     text: string;
@@ -221,44 +352,221 @@ export function AdminCenterWorkspace() {
     };
   }, []);
 
-  const fetchOverview = useCallback(async (showMakeup: boolean) => {
-    try {
-      const qs = `includeMakeup=${showMakeup ? "true" : "false"}`;
-      const res = await fetch(`/api/admin-center/overview?${qs}`, {
-        cache: "no-store",
+  const syncAutoSyncFormFromDto = useCallback(
+    (dto: AdminAutoSyncStatusDto | null | undefined, forceOverwrite = false) => {
+      if (!dto) return;
+      setAutoSyncStatus(dto);
+      if (forceOverwrite || !autoSyncDirtyRef.current) {
+        setAutoSyncEnabled(Boolean(dto.config?.enabled));
+        const timesArr = Array.isArray(dto.config?.times)
+          ? dto.config.times
+          : [];
+        setAutoSyncTimesInput(
+          timesArr.length > 0 ? timesArr.join(", ") : "08:00, 20:30"
+        );
+        setAutoSyncIncludeMakeup(
+          dto.config?.includeMakeupClasses !== undefined
+            ? Boolean(dto.config.includeMakeupClasses)
+            : true
+        );
+        if (forceOverwrite) {
+          autoSyncDirtyRef.current = false;
+        }
+      }
+    },
+    []
+  );
+
+  const fetchAutoSyncStatus = useCallback(
+    async (centerCodeOverride?: string) => {
+      const code = String(
+        centerCodeOverride || overview?.centerCode || "205ALHP"
+      )
+        .trim()
+        .toUpperCase();
+      setAutoSyncLoading(true);
+      try {
+        const res = await fetch(
+          `/api/admin-center/auto-sync?centerCode=${encodeURIComponent(code)}`,
+          { cache: "no-store" }
+        );
+        const { ok, json } = await readJsonObjectResponse<{
+          status?: AdminAutoSyncStatusDto;
+        }>(res);
+        if (!isMountedRef.current) return;
+        if (ok && isPlainObject(json.status)) {
+          syncAutoSyncFormFromDto(
+            json.status as AdminAutoSyncStatusDto,
+            false
+          );
+        }
+      } catch {
+        // Non-blocking: overview already carries autoSyncStatus when wired
+      } finally {
+        if (isMountedRef.current) {
+          setAutoSyncLoading(false);
+        }
+      }
+    },
+    [overview?.centerCode, syncAutoSyncFormFromDto]
+  );
+
+  const handleSaveAutoSync = async () => {
+    setAutoSyncFeedback(null);
+    const parsed = parseAutoSyncTimesInput(autoSyncTimesInput);
+    if (!parsed.valid) {
+      setAutoSyncFeedback({
+        tone: "error",
+        text: parsed.error || "Khung giờ không hợp lệ.",
       });
-      const { ok, json, invalidJson } =
-        await readJsonObjectResponse<AdminCenterOverviewResponse>(res);
+      return;
+    }
+    if (autoSyncEnabled && parsed.times.length === 0) {
+      setAutoSyncFeedback({
+        tone: "error",
+        text: "Cần ít nhất 1 khung giờ HH:MM khi bật lịch tự quét.",
+      });
+      return;
+    }
+
+    const code = String(overview?.centerCode || "205ALHP").trim().toUpperCase();
+    setAutoSyncSaving(true);
+    try {
+      const res = await fetch("/api/admin-center/auto-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          centerCode: code,
+          enabled: autoSyncEnabled,
+          times: parsed.times,
+          includeMakeupClasses: autoSyncIncludeMakeup,
+        }),
+      });
+      const { ok, json, invalidJson } = await readJsonObjectResponse<{
+        status?: AdminAutoSyncStatusDto;
+      }>(res);
       if (!isMountedRef.current) return;
-      if (!ok) {
-        setStatusBanner({
+      if (!ok || !isPlainObject(json.status)) {
+        setAutoSyncFeedback({
           tone: "error",
           text:
             json.error ||
             (invalidJson
-              ? `Phản hồi dữ liệu Admin Center không hợp lệ (HTTP ${res.status}).`
-              : `Không tải được dữ liệu Khu vực Admin (HTTP ${res.status}).`),
+              ? `Phản hồi lưu lịch tự quét không hợp lệ (HTTP ${res.status}).`
+              : `Không thể lưu lịch tự quét (HTTP ${res.status}).`),
         });
         return;
       }
-      setOverview(json as AdminCenterOverviewResponse);
-    } catch (err: any) {
+      const savedDto = json.status as AdminAutoSyncStatusDto;
+      syncAutoSyncFormFromDto(savedDto, true);
+      setAutoSyncFeedback({
+        tone: "success",
+        text: savedDto.config.enabled
+          ? `Đã lưu lịch tự quét (${savedDto.config.times.join(", ")}) — chỉ-đọc HTTP.`
+          : "Đã tắt lịch tự quét định kỳ.",
+      });
+    } catch (err: unknown) {
       if (!isMountedRef.current) return;
-      setStatusBanner({
+      setAutoSyncFeedback({
         tone: "error",
-        text: err instanceof Error ? err.message : "Lỗi kết nối máy chủ nội bộ.",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Lỗi kết nối khi lưu lịch tự quét.",
       });
     } finally {
       if (isMountedRef.current) {
-        setLoadingInitial(false);
+        setAutoSyncSaving(false);
       }
     }
-  }, []);
+  };
+
+  const fetchOverview = useCallback(
+    async (showMakeup: boolean) => {
+      try {
+        const qs = `includeMakeup=${showMakeup ? "true" : "false"}`;
+        const res = await fetch(`/api/admin-center/overview?${qs}`, {
+          cache: "no-store",
+        });
+        const { ok, json, invalidJson } =
+          await readJsonObjectResponse<AdminCenterOverviewResponse>(res);
+        if (!isMountedRef.current) return;
+        if (!ok) {
+          setStatusBanner({
+            tone: "error",
+            text:
+              json.error ||
+              (invalidJson
+                ? `Phản hồi dữ liệu Admin Center không hợp lệ (HTTP ${res.status}).`
+                : `Không tải được dữ liệu Khu vực Admin (HTTP ${res.status}).`),
+          });
+          return;
+        }
+        const nextOverview = json as AdminCenterOverviewResponse;
+        setOverview(nextOverview);
+        if (nextOverview.autoSyncStatus) {
+          syncAutoSyncFormFromDto(nextOverview.autoSyncStatus, false);
+        }
+      } catch (err: any) {
+        if (!isMountedRef.current) return;
+        setStatusBanner({
+          tone: "error",
+          text:
+            err instanceof Error ? err.message : "Lỗi kết nối máy chủ nội bộ.",
+        });
+      } finally {
+        if (isMountedRef.current) {
+          setLoadingInitial(false);
+        }
+      }
+    },
+    [syncAutoSyncFormFromDto]
+  );
 
   // Load once on mount, and re-fetch strictly when user toggles includeMakeup
   useEffect(() => {
     void fetchOverview(includeMakeup);
   }, [includeMakeup, fetchOverview]);
+
+  const overviewGuardLocked = Boolean(
+    overview?.emailConfigStatus?.outboundDispatchGuardLocked
+  );
+  const overviewExplicitGuardStatus =
+    (
+      overview?.emailConfigStatus as
+        | { outboundDispatchGuardStatus?: string | null }
+        | null
+        | undefined
+    )?.outboundDispatchGuardStatus || null;
+
+  useEffect(() => {
+    if (!overviewGuardLocked) {
+      setDbBackupGuardStatus(null);
+      return;
+    }
+    if (overviewExplicitGuardStatus) {
+      setDbBackupGuardStatus(overviewExplicitGuardStatus);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/system/db-backup", { cache: "no-store" });
+        const { ok, json } = await readJsonObjectResponse<{
+          guard?: { status?: string };
+        }>(res);
+        if (cancelled || !isMountedRef.current) return;
+        if (ok && isPlainObject(json.guard) && typeof json.guard.status === "string") {
+          setDbBackupGuardStatus(json.guard.status);
+        }
+      } catch {
+        // Fallback heuristic in OutboundDispatchGuardBanner handles missing fetch cleanly
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [overviewGuardLocked, overviewExplicitGuardStatus]);
 
   const isBackendScanRunning = Boolean(overview?.scanProgress?.isRunning);
   const isScanning = isScanTriggerInFlight || isBackendScanRunning;
@@ -886,6 +1194,23 @@ export function AdminCenterWorkspace() {
         )
       : 0;
 
+  const effectiveCenterCode = String(overview?.centerCode || "205ALHP")
+    .trim()
+    .toUpperCase();
+  const effectiveAutoSyncStatus =
+    autoSyncStatus ?? overview?.autoSyncStatus ?? null;
+  const isAutoSyncLiveEnabled = Boolean(
+    effectiveAutoSyncStatus?.config?.enabled
+  );
+  const nextAutoSyncHhMm = formatNextAutoSyncHhMm(effectiveAutoSyncStatus);
+  const latestAutoSyncNoticeRun = getLatestAutoSyncNoticeRun(
+    effectiveAutoSyncStatus
+  );
+  const latestAutoSyncNoticeBadge = latestAutoSyncNoticeRun
+    ? formatAutoSyncRunBadge(latestAutoSyncNoticeRun)
+    : null;
+  const unresolvedEmailAudits = overview?.unresolvedEmailAudits || [];
+
   return (
     <div className="space-y-4 py-1">
       {/* Header Control Banner (Neo-Brutalism) */}
@@ -991,8 +1316,233 @@ export function AdminCenterWorkspace() {
               {isExportingCsv && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               📥 Xuất CSV
             </button>
+            <button
+              type="button"
+              data-testid="admin-manager-email-btn"
+              disabled={isScanning || isBatchActionRunning}
+              onClick={() => setEmailModal({ type: "MANAGER_REPORT" })}
+              title="Mở hộp thoại xem trước & gửi Email Báo cáo Quản lý (2 bước xác nhận, đính kèm CSV 0 tên học viên)"
+              className="neo-btn-blue mindx-dark-keep inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer"
+            >
+              📧 Email Quản lý
+            </button>
           </div>
         </div>
+
+        {/* Outbound Dispatch Guard Init / Reconcile-Unlock Action Banner */}
+        {overviewGuardLocked && (
+          <OutboundDispatchGuardBanner
+            testId="admin-workspace-outbound-guard-banner"
+            guardStatus={overviewExplicitGuardStatus || dbBackupGuardStatus}
+            guardReason={
+              overview?.emailConfigStatus?.outboundDispatchGuardReason ?? null
+            }
+            onResolved={async () => {
+              setDbBackupGuardStatus(null);
+              setStatusBanner({
+                tone: "success",
+                text: "Đã khởi tạo / mở khóa mốc gửi Email ra ngoài thành công.",
+              });
+              await fetchOverview(includeMakeup);
+            }}
+          />
+        )}
+
+        {/* Unresolved UNKNOWN / SENDING Email Reconciliation Alert Bar */}
+        {unresolvedEmailAudits.length > 0 && (
+          <div
+            data-testid="admin-unresolved-email-alert"
+            className="rounded-xl px-3.5 py-2 text-xs font-bold flex flex-wrap items-center justify-between gap-2 border-2 border-[#0f172a] border-l-[6px] border-l-rose-600 bg-rose-50 text-rose-950 shadow-[2px_2px_0px_#0f172a] dark:border-rose-400 dark:border-l-rose-400 dark:bg-rose-950 dark:text-rose-100 dark:shadow-[2px_2px_0px_#020617]"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-700 dark:text-rose-300" />
+              <span>
+                Có <strong>{unresolvedEmailAudits.length}</strong> email chưa rõ
+                kết quả (UNKNOWN/SENDING) — đang khóa gửi lại cho người nhận
+                tương ứng.
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="admin-open-reconcile-modal-btn"
+              onClick={() => setEmailModal({ type: "RECONCILE" })}
+              className="neo-btn-yellow mindx-dark-keep inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-black cursor-pointer"
+            >
+              🔍 Đối chiếu Email chưa rõ ({unresolvedEmailAudits.length})
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible 1-line Auto-Sync Scheduler Bar (Read-Only HTTP-Only) */}
+        <details
+          data-testid="admin-auto-sync-details"
+          className="neo-details-bar rounded-xl px-3.5 py-2 text-xs"
+          onToggle={(ev) => {
+            if (ev.currentTarget.open && !autoSyncLoading) {
+              void fetchAutoSyncStatus(effectiveCenterCode);
+            }
+          }}
+        >
+          <summary className="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 font-black text-[#0f172a] dark:text-[#fef3c7]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>⏰ Lịch tự quét</span>
+              <span
+                data-testid="admin-auto-sync-status-pill"
+                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-black border ${
+                  isAutoSyncLiveEnabled
+                    ? "bg-emerald-100 text-emerald-900 border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+                    : "bg-slate-200 text-slate-900 border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+                }`}
+              >
+                {isAutoSyncLiveEnabled
+                  ? nextAutoSyncHhMm
+                    ? `Bật · Kế tiếp ${nextAutoSyncHhMm}`
+                    : "Bật"
+                  : "Tắt"}
+              </span>
+              {effectiveAutoSyncStatus?.activeLock && (
+                <span
+                  data-testid="admin-auto-sync-lock-pill"
+                  title={`Đang giữ khóa quét (${effectiveAutoSyncStatus.activeLock.mode})`}
+                  className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold border bg-sky-100 text-sky-900 border-sky-700 dark:bg-sky-950 dark:text-sky-200 dark:border-sky-400"
+                >
+                  🔒 Đang khóa quét
+                </span>
+              )}
+              {latestAutoSyncNoticeBadge && latestAutoSyncNoticeRun && (
+                <span
+                  data-testid="admin-auto-sync-notice-badge"
+                  title={
+                    latestAutoSyncNoticeRun.reason ||
+                    "Trạng thái lượt tự quét gần nhất"
+                  }
+                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                    latestAutoSyncNoticeBadge.tone === "rose"
+                      ? "bg-rose-100 text-rose-900 border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+                      : "bg-amber-100 text-amber-900 border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+                  }`}
+                >
+                  {latestAutoSyncNoticeBadge.label}
+                </span>
+              )}
+            </div>
+            <span
+              title="Lịch tự quét chạy 100% HTTP chỉ-đọc: không mở trình duyệt, không gửi email, không nộp Form, không tự xóa lớp"
+              className="text-[11px] font-extrabold text-slate-800 dark:text-amber-100"
+            >
+              Chỉ-đọc HTTP · 0 Email/Form/Dọn lớp
+            </span>
+          </summary>
+
+          <div className="mt-2.5 pt-2.5 border-t-2 border-[#0f172a]/20 dark:border-amber-500/40 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border-2 border-[#0f172a] dark:border-slate-500 bg-white dark:bg-[#0b1324] text-[#0f172a] dark:text-[#f8fafc] font-black cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="admin-auto-sync-enabled-toggle"
+                  checked={autoSyncEnabled}
+                  disabled={autoSyncSaving}
+                  onChange={(e) => {
+                    autoSyncDirtyRef.current = true;
+                    setAutoSyncEnabled(e.target.checked);
+                  }}
+                />
+                <span>Bật tự quét</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 font-bold text-[#0f172a] dark:text-[#fef3c7]">
+                <span>Khung giờ (VN):</span>
+                <input
+                  type="text"
+                  data-testid="admin-auto-sync-times-input"
+                  value={autoSyncTimesInput}
+                  disabled={autoSyncSaving}
+                  onChange={(e) => {
+                    autoSyncDirtyRef.current = true;
+                    setAutoSyncTimesInput(e.target.value);
+                  }}
+                  placeholder="08:00, 20:30"
+                  title="Nhập các mốc giờ 24h HH:MM cách nhau bằng dấu phẩy (tối đa 6 mốc, giờ Việt Nam)"
+                  className="w-44 sm:w-56 px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold bg-white text-[#0f172a] dark:bg-[#0b1324] dark:text-[#f8fafc] border-2 border-[#0f172a] dark:border-slate-500"
+                />
+              </label>
+
+              <label
+                title="Phạm vi thu thập lớp học bù (-HB) của lịch tự quét trên máy chủ"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border-2 border-[#0f172a] dark:border-slate-500 bg-white dark:bg-[#0b1324] text-[#0f172a] dark:text-[#f8fafc] font-bold cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="admin-auto-sync-makeup-checkbox"
+                  checked={autoSyncIncludeMakeup}
+                  disabled={autoSyncSaving}
+                  onChange={(e) => {
+                    autoSyncDirtyRef.current = true;
+                    setAutoSyncIncludeMakeup(e.target.checked);
+                  }}
+                />
+                <span>Bao gồm lớp học bù (-HB)</span>
+              </label>
+
+              <button
+                type="button"
+                data-testid="admin-auto-sync-save-btn"
+                disabled={autoSyncSaving}
+                onClick={() => void handleSaveAutoSync()}
+                className="neo-btn-emerald mindx-dark-keep inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black disabled:opacity-50 cursor-pointer"
+              >
+                {autoSyncSaving && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                )}
+                💾 Lưu lịch
+              </button>
+            </div>
+
+            {autoSyncFeedback && (
+              <div
+                data-testid="admin-auto-sync-feedback"
+                className={`px-2.5 py-1.5 rounded-lg border-2 font-bold ${
+                  autoSyncFeedback.tone === "success"
+                    ? "border-emerald-700 dark:border-emerald-400 bg-emerald-100 dark:bg-emerald-950 text-emerald-900 dark:text-emerald-100"
+                    : "border-rose-700 dark:border-rose-400 bg-rose-100 dark:bg-rose-950 text-rose-900 dark:text-rose-100"
+                }`}
+              >
+                {autoSyncFeedback.text}
+              </div>
+            )}
+
+            {Array.isArray(effectiveAutoSyncStatus?.recentRuns) &&
+              effectiveAutoSyncStatus.recentRuns.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                  <span className="text-[#0f172a] dark:text-[#fef3c7]">
+                    Gần đây:
+                  </span>
+                  {effectiveAutoSyncStatus.recentRuns.slice(0, 3).map((run, idx) => {
+                    const badge = formatAutoSyncRunBadge(run);
+                    return (
+                      <span
+                        key={`${run.slotKey}_${idx}`}
+                        title={`${run.slotKey} · ${run.status}${
+                          run.reason ? ` — ${run.reason}` : ""
+                        }`}
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full border ${
+                          badge.tone === "emerald"
+                            ? "bg-emerald-100 text-emerald-900 border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200 dark:border-emerald-400"
+                            : badge.tone === "rose"
+                            ? "bg-rose-100 text-rose-900 border-rose-700 dark:bg-rose-950 dark:text-rose-200 dark:border-rose-400"
+                            : badge.tone === "amber"
+                            ? "bg-amber-100 text-amber-900 border-amber-700 dark:bg-amber-950 dark:text-amber-200 dark:border-amber-400"
+                            : "bg-slate-200 text-slate-900 border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500"
+                        }`}
+                      >
+                        {badge.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+          </div>
+        </details>
 
         {/* Snapshot Stale Warning Strip */}
         {overview?.snapshotStaleAfterMutation && (
@@ -1363,8 +1913,45 @@ export function AdminCenterWorkspace() {
           directoryStatus={overview?.directoryStatus ?? null}
           onConfirmTeacherLink={handleConfirmTeacherLink}
           busyTeacherKey={busyTeacherKey}
+          onOpenSingleEmailModal={(teacher: AdminInstructorSummaryDto) =>
+            setEmailModal({ type: "SINGLE_TEACHER", teacher })
+          }
+          onOpenBatchEmailModal={(teacherKeys: string[]) =>
+            setEmailModal({
+              type: "BATCH_TEACHERS",
+              teacherKeys: teacherKeys.slice(0, 30),
+              instructors: overview?.instructors || [],
+            })
+          }
         />
       )}
+
+      {/* Đợt 2B: 2-Step Preview -> Confirm Email & UNKNOWN Reconciliation Modals */}
+      <AdminEmailModals
+        modal={emailModal}
+        centerCode={effectiveCenterCode}
+        snapshotId={overview?.latestSnapshot?.snapshotId ?? null}
+        viewIncludeMakeup={includeMakeup}
+        emailConfigStatus={
+          overview?.emailConfigStatus
+            ? {
+                ...overview.emailConfigStatus,
+                ...(overviewExplicitGuardStatus || dbBackupGuardStatus
+                  ? {
+                      outboundDispatchGuardStatus:
+                        overviewExplicitGuardStatus || dbBackupGuardStatus,
+                    }
+                  : {}),
+              }
+            : null
+        }
+        unresolvedAudits={unresolvedEmailAudits}
+        onClose={() => setEmailModal(null)}
+        onAfterMutation={async () => {
+          setDbBackupGuardStatus(null);
+          await fetchOverview(includeMakeup);
+        }}
+      />
     </div>
   );
 }

@@ -4,12 +4,39 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathAllowed } from "../security/path-allowlist";
+import { redactEmailAddresses, redactSecrets } from "../security/secret-redactor";
 import "../spck/spck-ui-helpers";
 import {
   normalizeVietnameseName as _normalizeVietnameseName,
   normalizeVietnameseNamePreserveTones as _normalizeVietnameseNamePreserveTones,
   stripVietnameseDiacritics as _stripVietnameseDiacritics,
 } from "../utils/vietnamese-match";
+import {
+  GOOGLE_FORM_DEFAULT_CAMPUS_AUTO_MAP_JSON,
+  GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION,
+  GOOGLE_FORM_DEFAULT_PROFILE_KEY,
+  GOOGLE_FORM_DEFAULT_PROFILE_LABEL,
+  GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION,
+  MAX_GOOGLE_FORM_STUDENTS_PER_BATCH,
+  type GoogleFormBatchDto,
+  type GoogleFormBatchStatus,
+  type GoogleFormExecutionMode,
+  type GoogleFormFieldType,
+  type GoogleFormMappingDto,
+  type GoogleFormMappingInput,
+  type GoogleFormObligationResolution,
+  type GoogleFormOverlapConflict,
+  type GoogleFormProfileDto,
+  type GoogleFormReconcileStatus,
+  type GoogleFormSubmissionDto,
+  type GoogleFormSubmissionStatus,
+  isGoogleFormBatchStatus,
+  isGoogleFormExecutionMode,
+  isGoogleFormFieldType,
+  isGoogleFormReconcileStatus,
+  isGoogleFormSubmissionStatus,
+} from "../google-form/types";
+import { validatePeriodKey } from "../google-form/idempotency";
 const sharedStripDiacritics = typeof _stripVietnameseDiacritics === "function" ? _stripVietnameseDiacritics : (console as any).__mindxVietnameseMatch?.stripVietnameseDiacritics;
 const sharedNormViName = typeof _normalizeVietnameseName === "function" ? _normalizeVietnameseName : (console as any).__mindxVietnameseMatch?.normalizeVietnameseName;
 const sharedNormViNamePreserveTones: (name: string) => string =
@@ -603,7 +630,204 @@ function initSchema(db: Database.Database) {
     );
     CREATE INDEX IF NOT EXISTS idx_admin_center_scan_snapshots_lookup
       ON admin_center_scan_snapshots(centerCode, scanIncludeMakeup, ruleVersion, createdAt);
+
+    -- 18. admin_scan_locks (Đợt 2B — lease lock with owner identity and monotonic fencing token)
+    CREATE TABLE IF NOT EXISTS admin_scan_locks (
+      lockKey TEXT PRIMARY KEY,
+      centerCode TEXT NOT NULL,
+      ownerId TEXT NOT NULL,
+      ownerPid INTEGER NOT NULL,
+      mode TEXT NOT NULL,
+      fencingToken INTEGER NOT NULL DEFAULT 1,
+      acquiredAt TEXT NOT NULL,
+      leaseExpiresAt TEXT NOT NULL,
+      heartbeatAt TEXT NOT NULL,
+      releasedAt TEXT DEFAULT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_scan_locks_center
+      ON admin_scan_locks(centerCode, leaseExpiresAt);
+
+    -- 19. admin_auto_sync_runs (Đợt 2B — scheduled auto-sync slot deduplication & run history)
+    CREATE TABLE IF NOT EXISTS admin_auto_sync_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      centerCode TEXT NOT NULL,
+      slotKey TEXT NOT NULL,
+      status TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      runId TEXT DEFAULT NULL,
+      includeMakeupClasses INTEGER NOT NULL DEFAULT 1,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      UNIQUE(centerCode, slotKey)
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_auto_sync_runs_center
+      ON admin_auto_sync_runs(centerCode, createdAt);
+
+    -- 20. admin_email_preview_tokens (Đợt 2B — single-use TTL preview confirmation tokens, 0 raw emails stored)
+    CREATE TABLE IF NOT EXISTS admin_email_preview_tokens (
+      tokenSha256 TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      centerCode TEXT NOT NULL,
+      snapshotId TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'official',
+      previewDigest TEXT NOT NULL,
+      payloadJson TEXT NOT NULL,
+      expiresAt TEXT NOT NULL,
+      consumedAt TEXT DEFAULT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_email_preview_tokens_lookup
+      ON admin_email_preview_tokens(centerCode, kind, expiresAt);
+
+    -- 21. admin_email_audit_logs (Đợt 2B — durable email intent & audit ledger, 0 raw emails stored)
+    CREATE TABLE IF NOT EXISTS admin_email_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      auditUuid TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL,
+      batchUuid TEXT DEFAULT NULL,
+      centerCode TEXT NOT NULL,
+      snapshotId TEXT NOT NULL,
+      targetKey TEXT NOT NULL,
+      recipientSha256 TEXT NOT NULL,
+      previewTokenSha256 TEXT DEFAULT NULL,
+      previewDigest TEXT NOT NULL,
+      contentSha256 TEXT NOT NULL,
+      csvSha256 TEXT DEFAULT NULL,
+      mode TEXT NOT NULL DEFAULT 'official',
+      deliveryStatus TEXT NOT NULL,
+      acceptedCount INTEGER NOT NULL DEFAULT 0,
+      rejectedCount INTEGER NOT NULL DEFAULT 0,
+      issueCount INTEGER NOT NULL DEFAULT 0,
+      errorMessage TEXT DEFAULT NULL,
+      reconciledAt TEXT DEFAULT NULL,
+      reconciledBy TEXT DEFAULT NULL,
+      reconcileNote TEXT DEFAULT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_email_audit_logs_recipient_guard
+      ON admin_email_audit_logs(centerCode, recipientSha256, deliveryStatus, createdAt);
+    CREATE INDEX IF NOT EXISTS idx_admin_email_audit_logs_target_history
+      ON admin_email_audit_logs(centerCode, targetKey, createdAt);
+
+    -- 22. google_form_profiles (Đợt 3A/3B — administrative Google Form profiles, versioned)
+    CREATE TABLE IF NOT EXISTS google_form_profiles (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profileKey TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL,
+      formId TEXT NOT NULL DEFAULT '',
+      formUrl TEXT NOT NULL DEFAULT '',
+      configVersion INTEGER NOT NULL DEFAULT 1,
+      studentNameQuestion TEXT NOT NULL DEFAULT 'Tên của em là?',
+      classCodeQuestion TEXT NOT NULL DEFAULT 'Mã lớp của em là?',
+      campusAutoMapJson TEXT NOT NULL DEFAULT '{"VT":"Vũng Tàu - 205A Lê Hồng Phong"}',
+      isActive INTEGER NOT NULL DEFAULT 1,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+
+    -- 23. google_form_mappings (Đợt 3A/3B — strictly 0 self-assessment default rows seeded!)
+    CREATE TABLE IF NOT EXISTS google_form_mappings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profileId INTEGER NOT NULL,
+      configVersion INTEGER NOT NULL,
+      question TEXT NOT NULL,
+      fieldType TEXT NOT NULL,
+      value TEXT NOT NULL,
+      sortOrder INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_google_form_mappings_profile_ver
+      ON google_form_mappings(profileId, configVersion, sortOrder, id);
+
+    -- 24. google_form_request_keys (Đợt 3B — Tier-1 browser double-click idempotency lock)
+    CREATE TABLE IF NOT EXISTS google_form_request_keys (
+      requestKeySha256 TEXT PRIMARY KEY,
+      executionMode TEXT NOT NULL,
+      payloadHash TEXT NOT NULL,
+      batchId TEXT NOT NULL,
+      expiresAt TEXT NOT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_google_form_request_keys_expires
+      ON google_form_request_keys(expiresAt);
+
+    -- 25. google_form_batches (Đợt 3B — Tier-2 frozen approved batch snapshots)
+    CREATE TABLE IF NOT EXISTS google_form_batches (
+      batchId TEXT PRIMARY KEY,
+      profileId INTEGER NOT NULL,
+      formId TEXT NOT NULL,
+      formUrl TEXT NOT NULL,
+      configVersion INTEGER NOT NULL,
+      periodKey TEXT NOT NULL,
+      executionMode TEXT NOT NULL,
+      approvedSnapshotHash TEXT NOT NULL,
+      approvedPayloadJson TEXT NOT NULL,
+      status TEXT NOT NULL,
+      totalRows INTEGER NOT NULL DEFAULT 0,
+      completedRows INTEGER NOT NULL DEFAULT 0,
+      startedAt TEXT DEFAULT NULL,
+      finishedAt TEXT DEFAULT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_google_form_batches_lookup
+      ON google_form_batches(formId, periodKey, executionMode, createdAt);
+
+    -- 26. google_form_submissions (Đợt 3B — Tier-3 per-student submission ledger + partial unique lock)
+    CREATE TABLE IF NOT EXISTS google_form_submissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      submissionUuid TEXT NOT NULL UNIQUE,
+      batchId TEXT NOT NULL,
+      executionMode TEXT NOT NULL,
+      formId TEXT NOT NULL,
+      periodKey TEXT NOT NULL,
+      actualClassId TEXT NOT NULL,
+      actualClassCode TEXT NOT NULL,
+      obligationClassId TEXT NOT NULL,
+      lmsStudentId TEXT NOT NULL,
+      studentName TEXT NOT NULL,
+      status TEXT NOT NULL,
+      httpStatus INTEGER DEFAULT NULL,
+      confirmationMatched INTEGER NOT NULL DEFAULT 0,
+      message TEXT NOT NULL DEFAULT '',
+      screenshotPath TEXT DEFAULT NULL,
+      hiddenAt TEXT DEFAULT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      updatedAt TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_google_form_sub_active_lock
+      ON google_form_submissions(executionMode, formId, periodKey, obligationClassId, lmsStudentId)
+      WHERE status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN');
+    CREATE INDEX IF NOT EXISTS idx_google_form_sub_student_lookup
+      ON google_form_submissions(formId, periodKey, lmsStudentId, status);
+    CREATE INDEX IF NOT EXISTS idx_google_form_sub_batch_id
+      ON google_form_submissions(batchId, id);
   `);
+
+  // Seed exactly 1 default administrative Google Form profile ONLY when table is empty.
+  // formUrl and formId are strictly empty by default; 0 mapping rows are seeded.
+  try {
+    const gfProfileCountRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM google_form_profiles`)
+      .get() as { cnt?: number } | undefined;
+    if (Number(gfProfileCountRow?.cnt ?? 0) === 0) {
+      db.prepare(`
+        INSERT OR IGNORE INTO google_form_profiles (
+          profileKey, label, formId, formUrl, configVersion,
+          studentNameQuestion, classCodeQuestion, campusAutoMapJson, isActive
+        )
+        VALUES (?, ?, '', '', 1, ?, ?, ?, 1)
+      `).run(
+        GOOGLE_FORM_DEFAULT_PROFILE_KEY,
+        GOOGLE_FORM_DEFAULT_PROFILE_LABEL,
+        GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION,
+        GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION,
+        GOOGLE_FORM_DEFAULT_CAMPUS_AUTO_MAP_JSON
+      );
+    }
+  } catch {}
 
   try {
     const csCols = db.prepare(`PRAGMA table_info(classes_sessions)`).all() as Array<{ name: string }>;
@@ -13182,6 +13406,326 @@ function sanitizeDirectoryWorkEmail(raw: unknown): string {
   return ADMIN_DIRECTORY_WORK_EMAIL_REGEX.test(clean) ? clean : "";
 }
 
+export interface AdminScanLockRecord {
+  lockKey: string;
+  centerCode: string;
+  ownerId: string;
+  ownerPid: number;
+  mode: string;
+  fencingToken: number;
+  acquiredAt: string;
+  leaseExpiresAt: string;
+  heartbeatAt: string;
+  releasedAt: string | null;
+}
+
+export interface AdminScanLockHeldBy {
+  ownerId: string;
+  ownerPid: number;
+  mode: string;
+  leaseExpiresAt: string;
+  fencingToken: number;
+}
+
+export interface AdminAcquireScanLockParams {
+  centerCode: string;
+  ownerId: string;
+  ownerPid: number;
+  mode: string;
+  leaseMs?: number;
+  lockKey?: string;
+  nowIso?: string;
+}
+
+export type AdminAcquireScanLockResult =
+  | {
+      acquired: true;
+      lockKey: string;
+      ownerId: string;
+      fencingToken: number;
+      leaseExpiresAt: string;
+    }
+  | {
+      acquired: false;
+      lockKey: string;
+      heldBy: AdminScanLockHeldBy;
+    };
+
+export interface AdminRenewScanLockParams {
+  lockKey: string;
+  ownerId: string;
+  fencingToken: number;
+  leaseMs?: number;
+  nowIso?: string;
+}
+
+export interface AdminRenewScanLockResult {
+  renewed: boolean;
+  lockKey: string;
+  ownerId: string;
+  fencingToken: number;
+  leaseExpiresAt: string | null;
+  reason?: string;
+}
+
+export interface AdminScanLockOwnerCheckParams {
+  lockKey: string;
+  ownerId: string;
+  fencingToken: number;
+  nowIso?: string;
+}
+
+export interface AdminAutoSyncRunRecord {
+  id: number;
+  centerCode: string;
+  slotKey: string;
+  status: string;
+  reason: string;
+  runId: string | null;
+  includeMakeupClasses: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminTryClaimAutoSyncSlotParams {
+  centerCode: string;
+  slotKey: string;
+  includeMakeupClasses: boolean | number;
+  status?: string;
+  reason?: string;
+  nowIso?: string;
+}
+
+export type AdminTryClaimAutoSyncSlotResult =
+  | {
+      claimed: true;
+      record: AdminAutoSyncRunRecord;
+    }
+  | {
+      claimed: false;
+      existing?: AdminAutoSyncRunRecord;
+    };
+
+export interface AdminUpdateAutoSyncSlotResultParams {
+  centerCode: string;
+  slotKey: string;
+  status: string;
+  reason: string;
+  runId?: string | null;
+  nowIso?: string;
+}
+
+export interface AdminEmailPreviewTokenRecord {
+  tokenSha256: string;
+  kind: string;
+  centerCode: string;
+  snapshotId: string;
+  mode: string;
+  previewDigest: string;
+  payloadJson: string;
+  expiresAt: string;
+  consumedAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminCreateEmailPreviewTokenParams {
+  tokenSha256: string;
+  kind: string;
+  centerCode: string;
+  snapshotId: string;
+  mode?: string;
+  previewDigest: string;
+  payloadJson: string;
+  expiresAt: string;
+  nowIso?: string;
+}
+
+export type AdminConsumeEmailPreviewTokenResult =
+  | {
+      ok: true;
+      record: AdminEmailPreviewTokenRecord;
+    }
+  | {
+      ok: false;
+      code:
+        | "PREVIEW_TOKEN_INVALID"
+        | "PREVIEW_TOKEN_NOT_FOUND"
+        | "PREVIEW_TOKEN_ALREADY_CONSUMED"
+        | "PREVIEW_TOKEN_EXPIRED"
+        | "PREVIEW_DIGEST_MISMATCH";
+      error: string;
+      record?: AdminEmailPreviewTokenRecord;
+    };
+
+export interface AdminEmailAuditLogRecord {
+  id: number;
+  auditUuid: string;
+  kind: string;
+  batchUuid: string | null;
+  centerCode: string;
+  snapshotId: string;
+  targetKey: string;
+  recipientSha256: string;
+  previewTokenSha256: string | null;
+  previewDigest: string;
+  contentSha256: string;
+  csvSha256: string | null;
+  mode: string;
+  deliveryStatus: string;
+  acceptedCount: number;
+  rejectedCount: number;
+  issueCount: number;
+  errorMessage: string | null;
+  reconciledAt: string | null;
+  reconciledBy: string | null;
+  reconcileNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminReserveEmailSendIntentParams {
+  auditUuid?: string;
+  kind: string;
+  batchUuid?: string | null;
+  centerCode: string;
+  snapshotId: string;
+  targetKey: string;
+  recipientSha256: string;
+  previewTokenSha256?: string | null;
+  previewDigest: string;
+  contentSha256: string;
+  csvSha256?: string | null;
+  mode?: string;
+  issueCount?: number;
+  duplicateWindowSeconds?: number;
+  duplicateMatchKinds?: string[];
+  confirmDuplicate?: boolean;
+  nowIso?: string;
+}
+
+export type AdminReserveEmailSendIntentResult =
+  | {
+      ok: true;
+      auditUuid: string;
+      record: AdminEmailAuditLogRecord;
+    }
+  | {
+      ok: false;
+      code: "UNRESOLVED_EMAIL_PENDING_RECONCILE";
+      existingAuditUuid: string;
+      existingDeliveryStatus: string;
+      error: string;
+    }
+  | {
+      ok: false;
+      code: "DUPLICATE_EMAIL_WINDOW_300S";
+      existingAuditUuid: string;
+      secondsAgo: number;
+      error: string;
+    };
+
+export interface AdminFinalizeEmailSendAuditParams {
+  auditUuid: string;
+  deliveryStatus: string;
+  acceptedCount?: number;
+  rejectedCount?: number;
+  errorMessage?: string | null;
+  nowIso?: string;
+}
+
+export interface AdminReconcileEmailAuditParams {
+  auditUuid: string;
+  resolvedStatus: string;
+  reconciledBy: string;
+  reconcileNote: string;
+  acceptedCount?: number;
+  rejectedCount?: number;
+  nowIso?: string;
+}
+
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
+const SQLITE_LOCALTIME_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/;
+
+const DEFAULT_ADMIN_SCAN_LOCK_LEASE_MS = 120_000;
+const DEFAULT_EMAIL_DUPLICATE_WINDOW_SECONDS = 300;
+const DEFAULT_TEACHER_REMINDER_WINDOW_SECONDS = 86_400;
+
+const FINALIZABLE_EMAIL_DELIVERY_STATUSES = new Set([
+  "DRY_RUN",
+  "SENT_SMTP",
+  "PARTIAL",
+  "REJECTED",
+  "FAILED_BEFORE_SEND",
+  "UNKNOWN",
+  "RECONCILED_CONFIRMED_SENT",
+  "RECONCILED_CONFIRMED_NOT_SENT",
+]);
+
+const RECONCILABLE_TARGET_STATUSES = new Set([
+  "SENT_SMTP",
+  "PARTIAL",
+  "REJECTED",
+  "FAILED_BEFORE_SEND",
+  "RECONCILED_CONFIRMED_SENT",
+  "RECONCILED_CONFIRMED_NOT_SENT",
+]);
+
+function normalizeRequiredSha256Hex(raw: unknown, fieldName: string): string {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!SHA256_HEX_REGEX.test(clean)) {
+    throw new Error(
+      `[adminCenterRepo] ${fieldName} phải là chuỗi SHA-256 hex 64 ký tự (tuyệt đối không lưu email/token gốc).`
+    );
+  }
+  return clean;
+}
+
+function parseDbTimestampMs(raw: unknown): number {
+  const str = String(raw || "").trim();
+  if (!str) return Number.NaN;
+  const localMatch = str.match(SQLITE_LOCALTIME_REGEX);
+  if (localMatch) {
+    const year = Number(localMatch[1]);
+    const month = Number(localMatch[2]);
+    const day = Number(localMatch[3]);
+    const hour = Number(localMatch[4]);
+    const minute = Number(localMatch[5]);
+    const second = Number(localMatch[6]);
+    const ms = localMatch[7] ? Number(localMatch[7].padEnd(3, "0")) : 0;
+    return new Date(year, month - 1, day, hour, minute, second, ms).getTime();
+  }
+  return Date.parse(str);
+}
+
+function resolveAdminNowTimestamp(explicitNowIso?: string): {
+  nowMs: number;
+  nowIso: string;
+} {
+  const clean = String(explicitNowIso || "").trim();
+  if (clean) {
+    const parsedMs = parseDbTimestampMs(clean);
+    if (!Number.isFinite(parsedMs)) {
+      throw new Error(`[adminCenterRepo] Thời điểm nowIso không hợp lệ: "${clean}".`);
+    }
+    return { nowMs: parsedMs, nowIso: new Date(parsedMs).toISOString() };
+  }
+  const nowMs = Date.now();
+  return { nowMs, nowIso: new Date(nowMs).toISOString() };
+}
+
+function buildAdminScanLockKey(centerCode: string, explicitLockKey?: string): string {
+  const clean = String(explicitLockKey || "").trim();
+  if (clean) return clean;
+  return `admin_scan:${centerCode}`;
+}
+
+function sanitizeEmailAuditLogText(raw: unknown, maxLen: number): string {
+  const text = String(raw ?? "");
+  if (!text) return "";
+  return redactEmailAddresses(redactSecrets(text)).trim().slice(0, maxLen);
+}
+
 export const adminCenterRepo = {
   upsertClass(
     record: Omit<AdminCenterClassRecord, "updatedAt"> & { updatedAt?: string }
@@ -13997,6 +14541,949 @@ export const adminCenterRepo = {
       .get(centerCode) as { latestUpdatedAt: string | null } | undefined;
     return row?.latestUpdatedAt ? String(row.latestUpdatedAt) : null;
   },
+
+  // ==========================================
+  // ĐỢT 2B: LEASE LOCKS WITH FENCING TOKEN
+  // ==========================================
+
+  acquireAdminScanLock(params: AdminAcquireScanLockParams): AdminAcquireScanLockResult {
+    const db = getDb();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const ownerId = String(params.ownerId || "").trim();
+    const mode = String(params.mode || "").trim();
+    const ownerPid = Math.floor(Number(params.ownerPid));
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.acquireAdminScanLock] Thiếu centerCode.");
+    }
+    if (!ownerId) {
+      throw new Error("[adminCenterRepo.acquireAdminScanLock] Thiếu ownerId.");
+    }
+    if (!mode) {
+      throw new Error("[adminCenterRepo.acquireAdminScanLock] Thiếu mode.");
+    }
+    if (!Number.isSafeInteger(ownerPid) || ownerPid < 0) {
+      throw new Error("[adminCenterRepo.acquireAdminScanLock] ownerPid không hợp lệ.");
+    }
+
+    const leaseMsRaw =
+      params.leaseMs !== undefined ? Number(params.leaseMs) : DEFAULT_ADMIN_SCAN_LOCK_LEASE_MS;
+    const safeLeaseMs =
+      Number.isFinite(leaseMsRaw) && leaseMsRaw >= 1
+        ? Math.floor(leaseMsRaw)
+        : DEFAULT_ADMIN_SCAN_LOCK_LEASE_MS;
+    const lockKey = buildAdminScanLockKey(centerCode, params.lockKey);
+    const { nowMs, nowIso } = resolveAdminNowTimestamp(params.nowIso);
+    const leaseExpiresAt = new Date(nowMs + safeLeaseMs).toISOString();
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM admin_scan_locks WHERE lockKey = ?`)
+        .get(lockKey) as AdminScanLockRecord | undefined;
+
+      if (existing && existing.releasedAt === null) {
+        const existingExpiresMs = parseDbTimestampMs(existing.leaseExpiresAt);
+        if (Number.isFinite(existingExpiresMs) && existingExpiresMs > nowMs) {
+          return {
+            acquired: false as const,
+            lockKey,
+            heldBy: {
+              ownerId: existing.ownerId,
+              ownerPid: Number(existing.ownerPid),
+              mode: existing.mode,
+              leaseExpiresAt: existing.leaseExpiresAt,
+              fencingToken: Number(existing.fencingToken),
+            },
+          };
+        }
+      }
+
+      const nextFencingToken = existing ? Number(existing.fencingToken || 0) + 1 : 1;
+
+      db.prepare(`
+        INSERT INTO admin_scan_locks (
+          lockKey, centerCode, ownerId, ownerPid, mode, fencingToken,
+          acquiredAt, leaseExpiresAt, heartbeatAt, releasedAt
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT(lockKey) DO UPDATE SET
+          centerCode = excluded.centerCode,
+          ownerId = excluded.ownerId,
+          ownerPid = excluded.ownerPid,
+          mode = excluded.mode,
+          fencingToken = excluded.fencingToken,
+          acquiredAt = excluded.acquiredAt,
+          leaseExpiresAt = excluded.leaseExpiresAt,
+          heartbeatAt = excluded.heartbeatAt,
+          releasedAt = NULL
+      `).run(
+        lockKey,
+        centerCode,
+        ownerId,
+        ownerPid,
+        mode,
+        nextFencingToken,
+        nowIso,
+        leaseExpiresAt,
+        nowIso
+      );
+
+      return {
+        acquired: true as const,
+        lockKey,
+        ownerId,
+        fencingToken: nextFencingToken,
+        leaseExpiresAt,
+      };
+    });
+  },
+
+  renewAdminScanLock(params: AdminRenewScanLockParams): AdminRenewScanLockResult {
+    const db = getDb();
+    const lockKey = String(params.lockKey || "").trim();
+    const ownerId = String(params.ownerId || "").trim();
+    const fencingToken = Math.floor(Number(params.fencingToken));
+
+    if (!lockKey || !ownerId || !Number.isSafeInteger(fencingToken) || fencingToken < 1) {
+      return {
+        renewed: false,
+        lockKey,
+        ownerId,
+        fencingToken: Number.isFinite(fencingToken) ? fencingToken : 0,
+        leaseExpiresAt: null,
+        reason: "INVALID_LOCK_CREDENTIALS",
+      };
+    }
+
+    const leaseMsRaw =
+      params.leaseMs !== undefined ? Number(params.leaseMs) : DEFAULT_ADMIN_SCAN_LOCK_LEASE_MS;
+    const safeLeaseMs =
+      Number.isFinite(leaseMsRaw) && leaseMsRaw >= 1
+        ? Math.floor(leaseMsRaw)
+        : DEFAULT_ADMIN_SCAN_LOCK_LEASE_MS;
+    const { nowMs, nowIso } = resolveAdminNowTimestamp(params.nowIso);
+    const nextLeaseExpiresAt = new Date(nowMs + safeLeaseMs).toISOString();
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM admin_scan_locks WHERE lockKey = ?`)
+        .get(lockKey) as AdminScanLockRecord | undefined;
+
+      if (!existing) {
+        return {
+          renewed: false,
+          lockKey,
+          ownerId,
+          fencingToken,
+          leaseExpiresAt: null,
+          reason: "LOCK_NOT_FOUND",
+        };
+      }
+      if (existing.releasedAt !== null) {
+        return {
+          renewed: false,
+          lockKey,
+          ownerId,
+          fencingToken,
+          leaseExpiresAt: null,
+          reason: "LOCK_ALREADY_RELEASED",
+        };
+      }
+      if (existing.ownerId !== ownerId || Number(existing.fencingToken) !== fencingToken) {
+        return {
+          renewed: false,
+          lockKey,
+          ownerId,
+          fencingToken,
+          leaseExpiresAt: null,
+          reason: "FENCING_TOKEN_OR_OWNER_MISMATCH",
+        };
+      }
+      const existingExpiresMs = parseDbTimestampMs(existing.leaseExpiresAt);
+      if (!Number.isFinite(existingExpiresMs) || existingExpiresMs <= nowMs) {
+        return {
+          renewed: false,
+          lockKey,
+          ownerId,
+          fencingToken,
+          leaseExpiresAt: null,
+          reason: "LEASE_EXPIRED",
+        };
+      }
+
+      const res = db
+        .prepare(`
+          UPDATE admin_scan_locks
+          SET heartbeatAt = ?,
+              leaseExpiresAt = ?
+          WHERE lockKey = ? AND ownerId = ? AND fencingToken = ? AND releasedAt IS NULL
+        `)
+        .run(nowIso, nextLeaseExpiresAt, lockKey, ownerId, fencingToken);
+
+      if (res.changes !== 1) {
+        return {
+          renewed: false,
+          lockKey,
+          ownerId,
+          fencingToken,
+          leaseExpiresAt: null,
+          reason: "RENEW_CONFLICT",
+        };
+      }
+
+      return {
+        renewed: true,
+        lockKey,
+        ownerId,
+        fencingToken,
+        leaseExpiresAt: nextLeaseExpiresAt,
+      };
+    });
+  },
+
+  assertAdminScanLockOwner(params: AdminScanLockOwnerCheckParams): boolean {
+    const db = getDb();
+    const lockKey = String(params.lockKey || "").trim();
+    const ownerId = String(params.ownerId || "").trim();
+    const fencingToken = Math.floor(Number(params.fencingToken));
+    if (!lockKey || !ownerId || !Number.isSafeInteger(fencingToken) || fencingToken < 1) {
+      return false;
+    }
+
+    const { nowMs } = resolveAdminNowTimestamp(params.nowIso);
+    const existing = db
+      .prepare(`SELECT * FROM admin_scan_locks WHERE lockKey = ?`)
+      .get(lockKey) as AdminScanLockRecord | undefined;
+
+    if (!existing || existing.releasedAt !== null) return false;
+    if (existing.ownerId !== ownerId) return false;
+    if (Number(existing.fencingToken) !== fencingToken) return false;
+
+    const existingExpiresMs = parseDbTimestampMs(existing.leaseExpiresAt);
+    return Number.isFinite(existingExpiresMs) && existingExpiresMs > nowMs;
+  },
+
+  releaseAdminScanLock(params: AdminScanLockOwnerCheckParams): boolean {
+    const db = getDb();
+    const lockKey = String(params.lockKey || "").trim();
+    const ownerId = String(params.ownerId || "").trim();
+    const fencingToken = Math.floor(Number(params.fencingToken));
+    if (!lockKey || !ownerId || !Number.isSafeInteger(fencingToken) || fencingToken < 1) {
+      return false;
+    }
+
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          UPDATE admin_scan_locks
+          SET releasedAt = ?
+          WHERE lockKey = ? AND ownerId = ? AND fencingToken = ? AND releasedAt IS NULL
+        `)
+        .run(nowIso, lockKey, ownerId, fencingToken);
+      return res.changes > 0;
+    });
+  },
+
+  getActiveAdminScanLock(
+    rawCenterCode: string,
+    explicitNowIso?: string
+  ): AdminScanLockRecord | undefined {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return undefined;
+    const { nowMs } = resolveAdminNowTimestamp(explicitNowIso);
+    const rows = db
+      .prepare(`
+        SELECT * FROM admin_scan_locks
+        WHERE centerCode = ? AND releasedAt IS NULL
+        ORDER BY fencingToken DESC
+      `)
+      .all(centerCode) as AdminScanLockRecord[];
+    for (const row of rows) {
+      const expiresMs = parseDbTimestampMs(row.leaseExpiresAt);
+      if (Number.isFinite(expiresMs) && expiresMs > nowMs) {
+        return row;
+      }
+    }
+    return undefined;
+  },
+
+  // ==========================================
+  // ĐỢT 2B: AUTO-SYNC SLOTS & HISTORY
+  // ==========================================
+
+  tryClaimAutoSyncSlot(
+    params: AdminTryClaimAutoSyncSlotParams
+  ): AdminTryClaimAutoSyncSlotResult {
+    const db = getDb();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const slotKey = String(params.slotKey || "").trim();
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.tryClaimAutoSyncSlot] Thiếu centerCode.");
+    }
+    if (!slotKey) {
+      throw new Error("[adminCenterRepo.tryClaimAutoSyncSlot] Thiếu slotKey.");
+    }
+
+    const includeMakeupClasses = params.includeMakeupClasses ? 1 : 0;
+    const status = String(params.status || "RUNNING").trim() || "RUNNING";
+    const reason = String(params.reason || "").trim();
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          INSERT OR IGNORE INTO admin_auto_sync_runs (
+            centerCode, slotKey, status, reason, runId,
+            includeMakeupClasses, createdAt, updatedAt
+          )
+          VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
+        `)
+        .run(centerCode, slotKey, status, reason, includeMakeupClasses, nowIso, nowIso);
+
+      const row = db
+        .prepare(
+          `SELECT * FROM admin_auto_sync_runs WHERE centerCode = ? AND slotKey = ?`
+        )
+        .get(centerCode, slotKey) as AdminAutoSyncRunRecord | undefined;
+
+      if (res.changes === 1 && row) {
+        return { claimed: true as const, record: row };
+      }
+      return { claimed: false as const, existing: row };
+    });
+  },
+
+  updateAutoSyncSlotResult(
+    params: AdminUpdateAutoSyncSlotResultParams
+  ): AdminAutoSyncRunRecord | undefined {
+    const db = getDb();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const slotKey = String(params.slotKey || "").trim();
+    const status = String(params.status || "").trim();
+    const reason = String(params.reason ?? "").trim();
+    if (!centerCode || !slotKey || !status) {
+      throw new Error(
+        "[adminCenterRepo.updateAutoSyncSlotResult] Thiếu centerCode, slotKey hoặc status."
+      );
+    }
+
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(
+          `SELECT * FROM admin_auto_sync_runs WHERE centerCode = ? AND slotKey = ?`
+        )
+        .get(centerCode, slotKey) as AdminAutoSyncRunRecord | undefined;
+      if (!existing) return undefined;
+
+      const nextRunId =
+        params.runId !== undefined
+          ? params.runId === null
+            ? null
+            : String(params.runId).trim() || null
+          : existing.runId;
+
+      db.prepare(`
+        UPDATE admin_auto_sync_runs
+        SET status = ?,
+            reason = ?,
+            runId = ?,
+            updatedAt = ?
+        WHERE centerCode = ? AND slotKey = ?
+      `).run(status, reason, nextRunId, nowIso, centerCode, slotKey);
+
+      return db
+        .prepare(
+          `SELECT * FROM admin_auto_sync_runs WHERE centerCode = ? AND slotKey = ?`
+        )
+        .get(centerCode, slotKey) as AdminAutoSyncRunRecord | undefined;
+    });
+  },
+
+  listAutoSyncRuns(rawCenterCode: string, limit: number = 20): AdminAutoSyncRunRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
+    return db
+      .prepare(`
+        SELECT * FROM admin_auto_sync_runs
+        WHERE centerCode = ?
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+      .all(centerCode, safeLimit) as AdminAutoSyncRunRecord[];
+  },
+
+  // ==========================================
+  // ĐỢT 2B: EMAIL PREVIEWS & INTENT LEDGER (0 RAW EMAILS)
+  // ==========================================
+
+  createEmailPreviewToken(
+    params: AdminCreateEmailPreviewTokenParams
+  ): AdminEmailPreviewTokenRecord {
+    const db = getDb();
+    const tokenSha256 = normalizeRequiredSha256Hex(params.tokenSha256, "tokenSha256");
+    const kind = String(params.kind || "").trim();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const snapshotId = String(params.snapshotId || "").trim();
+    const mode = String(params.mode || "official").trim() || "official";
+    const previewDigest = String(params.previewDigest || "").trim();
+    const payloadJson = String(params.payloadJson || "");
+    const expiresAtRaw = String(params.expiresAt || "").trim();
+    const expiresAtMs = parseDbTimestampMs(expiresAtRaw);
+
+    if (!kind) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] Thiếu kind.");
+    }
+    if (!centerCode) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] Thiếu centerCode.");
+    }
+    if (!snapshotId) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] Thiếu snapshotId.");
+    }
+    if (!previewDigest) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] Thiếu previewDigest.");
+    }
+    if (!payloadJson) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] Thiếu payloadJson.");
+    }
+    if (!Number.isFinite(expiresAtMs)) {
+      throw new Error("[adminCenterRepo.createEmailPreviewToken] expiresAt không hợp lệ.");
+    }
+
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    return runImmediateTransaction(db, () => {
+      db.prepare(`
+        INSERT INTO admin_email_preview_tokens (
+          tokenSha256, kind, centerCode, snapshotId, mode,
+          previewDigest, payloadJson, expiresAt, consumedAt, createdAt
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      `).run(
+        tokenSha256,
+        kind,
+        centerCode,
+        snapshotId,
+        mode,
+        previewDigest,
+        payloadJson,
+        expiresAt,
+        nowIso
+      );
+
+      return db
+        .prepare(`SELECT * FROM admin_email_preview_tokens WHERE tokenSha256 = ?`)
+        .get(tokenSha256) as AdminEmailPreviewTokenRecord;
+    });
+  },
+
+  getEmailPreviewToken(rawTokenSha256: string): AdminEmailPreviewTokenRecord | undefined {
+    const db = getDb();
+    const clean = String(rawTokenSha256 || "").trim().toLowerCase();
+    if (!SHA256_HEX_REGEX.test(clean)) return undefined;
+    return db
+      .prepare(`SELECT * FROM admin_email_preview_tokens WHERE tokenSha256 = ?`)
+      .get(clean) as AdminEmailPreviewTokenRecord | undefined;
+  },
+
+  consumeEmailPreviewToken(
+    rawTokenSha256: string,
+    expectedPreviewDigest: string,
+    explicitNowIso?: string
+  ): AdminConsumeEmailPreviewTokenResult {
+    const db = getDb();
+    const tokenSha256 = String(rawTokenSha256 || "").trim().toLowerCase();
+    const cleanDigest = String(expectedPreviewDigest || "").trim();
+    if (!SHA256_HEX_REGEX.test(tokenSha256) || !cleanDigest) {
+      return {
+        ok: false,
+        code: "PREVIEW_TOKEN_INVALID",
+        error: "Mã xác nhận bản xem trước (previewToken) hoặc previewDigest không hợp lệ.",
+      };
+    }
+
+    const { nowMs, nowIso } = resolveAdminNowTimestamp(explicitNowIso);
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM admin_email_preview_tokens WHERE tokenSha256 = ?`)
+        .get(tokenSha256) as AdminEmailPreviewTokenRecord | undefined;
+
+      if (!existing) {
+        return {
+          ok: false as const,
+          code: "PREVIEW_TOKEN_NOT_FOUND" as const,
+          error: "Không tìm thấy bản xem trước email tương ứng — vui lòng tạo xem trước mới.",
+        };
+      }
+      if (existing.consumedAt !== null) {
+        return {
+          ok: false as const,
+          code: "PREVIEW_TOKEN_ALREADY_CONSUMED" as const,
+          error: "Bản xem trước email này đã được sử dụng (mỗi mã chỉ dùng 1 lần).",
+          record: existing,
+        };
+      }
+
+      const expiresMs = parseDbTimestampMs(existing.expiresAt);
+      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+        return {
+          ok: false as const,
+          code: "PREVIEW_TOKEN_EXPIRED" as const,
+          error: "Bản xem trước email đã hết hiệu lực — vui lòng xem trước lại trước khi gửi.",
+          record: existing,
+        };
+      }
+
+      if (existing.previewDigest !== cleanDigest) {
+        return {
+          ok: false as const,
+          code: "PREVIEW_DIGEST_MISMATCH" as const,
+          error: "Nội dung email đã thay đổi so với bản xem trước đã duyệt (previewDigest không khớp).",
+          record: existing,
+        };
+      }
+
+      const res = db
+        .prepare(`
+          UPDATE admin_email_preview_tokens
+          SET consumedAt = ?
+          WHERE tokenSha256 = ? AND consumedAt IS NULL
+        `)
+        .run(nowIso, tokenSha256);
+
+      if (res.changes !== 1) {
+        return {
+          ok: false as const,
+          code: "PREVIEW_TOKEN_ALREADY_CONSUMED" as const,
+          error: "Bản xem trước email vừa được tiêu thụ bởi một yêu cầu khác.",
+          record: existing,
+        };
+      }
+
+      const updated = db
+        .prepare(`SELECT * FROM admin_email_preview_tokens WHERE tokenSha256 = ?`)
+        .get(tokenSha256) as AdminEmailPreviewTokenRecord;
+
+      return {
+        ok: true as const,
+        record: updated,
+      };
+    });
+  },
+
+  reserveEmailSendIntent(
+    params: AdminReserveEmailSendIntentParams
+  ): AdminReserveEmailSendIntentResult {
+    const db = getDb();
+    const centerCode = String(params.centerCode || "").trim().toUpperCase();
+    const kind = String(params.kind || "").trim();
+    const snapshotId = String(params.snapshotId || "").trim();
+    const targetKey = String(params.targetKey || "").trim();
+    const recipientSha256 = normalizeRequiredSha256Hex(
+      params.recipientSha256,
+      "recipientSha256"
+    );
+    const previewTokenSha256 =
+      params.previewTokenSha256 !== undefined && params.previewTokenSha256 !== null && String(params.previewTokenSha256).trim() !== ""
+        ? normalizeRequiredSha256Hex(params.previewTokenSha256, "previewTokenSha256")
+        : null;
+    const previewDigest = String(params.previewDigest || "").trim();
+    const contentSha256 = String(params.contentSha256 || "").trim();
+    const csvSha256 =
+      params.csvSha256 !== undefined && params.csvSha256 !== null && String(params.csvSha256).trim() !== ""
+        ? String(params.csvSha256).trim().toLowerCase()
+        : null;
+    const batchUuid =
+      params.batchUuid !== undefined && params.batchUuid !== null && String(params.batchUuid).trim() !== ""
+        ? String(params.batchUuid).trim()
+        : null;
+    const mode = String(params.mode || "official").trim() || "official";
+    const issueCount = Math.max(0, Math.floor(Number(params.issueCount || 0)));
+    const duplicateWindowSecondsRaw =
+      params.duplicateWindowSeconds !== undefined
+        ? Number(params.duplicateWindowSeconds)
+        : DEFAULT_EMAIL_DUPLICATE_WINDOW_SECONDS;
+    const duplicateWindowSeconds =
+      Number.isFinite(duplicateWindowSecondsRaw) && duplicateWindowSecondsRaw >= 0
+        ? Math.floor(duplicateWindowSecondsRaw)
+        : DEFAULT_EMAIL_DUPLICATE_WINDOW_SECONDS;
+    const confirmDuplicate = params.confirmDuplicate === true;
+
+    if (!centerCode || !kind || !snapshotId || !targetKey || !previewDigest || !contentSha256) {
+      throw new Error(
+        "[adminCenterRepo.reserveEmailSendIntent] Thiếu trường bắt buộc (centerCode, kind, snapshotId, targetKey, previewDigest, contentSha256)."
+      );
+    }
+
+    const auditUuid =
+      String(params.auditUuid || "").trim() || `em_${crypto.randomUUID()}`;
+    const { nowMs, nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    const matchKinds = Array.from(
+      new Set(
+        (Array.isArray(params.duplicateMatchKinds) && params.duplicateMatchKinds.length > 0
+          ? params.duplicateMatchKinds
+          : [kind]
+        )
+          .map((k) => String(k || "").trim())
+          .filter(Boolean)
+      )
+    );
+
+    return runImmediateTransaction(db, () => {
+      // (a) Permanent unresolved block across single AND batch, regardless of 300s or confirmDuplicate
+      const unresolved = db
+        .prepare(`
+          SELECT auditUuid, deliveryStatus
+          FROM admin_email_audit_logs
+          WHERE centerCode = ?
+            AND recipientSha256 = ?
+            AND deliveryStatus IN ('SENDING', 'UNKNOWN')
+            AND reconciledAt IS NULL
+          ORDER BY id DESC
+          LIMIT 1
+        `)
+        .get(centerCode, recipientSha256) as
+        | { auditUuid: string; deliveryStatus: string }
+        | undefined;
+
+      if (unresolved) {
+        return {
+          ok: false as const,
+          code: "UNRESOLVED_EMAIL_PENDING_RECONCILE" as const,
+          existingAuditUuid: unresolved.auditUuid,
+          existingDeliveryStatus: unresolved.deliveryStatus,
+          error: `Đang có bản ghi gửi email chưa đối chiếu (${unresolved.deliveryStatus}, mã ${unresolved.auditUuid}) cho người nhận này — khóa gửi mới cho đến khi đối chiếu xong.`,
+        };
+      }
+
+      // (b) 300s duplicate window guard (unless confirmDuplicate === true)
+      if (!confirmDuplicate && duplicateWindowSeconds > 0 && matchKinds.length > 0) {
+        const placeholders = matchKinds.map(() => "?").join(", ");
+        const recentSentRows = db
+          .prepare(`
+            SELECT auditUuid, createdAt
+            FROM admin_email_audit_logs
+            WHERE centerCode = ?
+              AND recipientSha256 = ?
+              AND kind IN (${placeholders})
+              AND deliveryStatus IN ('SENT_SMTP', 'PARTIAL', 'RECONCILED_CONFIRMED_SENT')
+            ORDER BY id DESC
+            LIMIT 20
+          `)
+          .all(centerCode, recipientSha256, ...matchKinds) as Array<{
+          auditUuid: string;
+          createdAt: string;
+        }>;
+
+        for (const row of recentSentRows) {
+          const sentMs = parseDbTimestampMs(row.createdAt);
+          if (!Number.isFinite(sentMs)) continue;
+          const diffMs = nowMs - sentMs;
+          if (diffMs >= -60_000 && diffMs < duplicateWindowSeconds * 1000) {
+            const secondsAgo = Math.max(0, Math.floor(diffMs / 1000));
+            return {
+              ok: false as const,
+              code: "DUPLICATE_EMAIL_WINDOW_300S" as const,
+              existingAuditUuid: row.auditUuid,
+              secondsAgo,
+              error: `Người nhận này vừa được gửi email cùng loại cách đây ${secondsAgo} giây (trong cửa sổ chống gửi trùng ${duplicateWindowSeconds} giây).`,
+            };
+          }
+        }
+      }
+
+      // (c) Durable intent reservation: insert SENDING row atomically BEFORE SMTP call
+      db.prepare(`
+        INSERT INTO admin_email_audit_logs (
+          auditUuid, kind, batchUuid, centerCode, snapshotId, targetKey,
+          recipientSha256, previewTokenSha256, previewDigest, contentSha256,
+          csvSha256, mode, deliveryStatus, acceptedCount, rejectedCount,
+          issueCount, errorMessage, reconciledAt, reconciledBy, reconcileNote,
+          createdAt, updatedAt
+        )
+        VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, 'SENDING', 0, 0,
+          ?, NULL, NULL, NULL, NULL,
+          ?, ?
+        )
+      `).run(
+        auditUuid,
+        kind,
+        batchUuid,
+        centerCode,
+        snapshotId,
+        targetKey,
+        recipientSha256,
+        previewTokenSha256,
+        previewDigest,
+        contentSha256,
+        csvSha256,
+        mode,
+        issueCount,
+        nowIso,
+        nowIso
+      );
+
+      const inserted = db
+        .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+        .get(auditUuid) as AdminEmailAuditLogRecord;
+
+      return {
+        ok: true as const,
+        auditUuid,
+        record: inserted,
+      };
+    });
+  },
+
+  finalizeEmailSendAudit(
+    params: AdminFinalizeEmailSendAuditParams
+  ): AdminEmailAuditLogRecord | undefined {
+    const db = getDb();
+    const auditUuid = String(params.auditUuid || "").trim();
+    const deliveryStatus = String(params.deliveryStatus || "").trim();
+    if (!auditUuid) {
+      throw new Error("[adminCenterRepo.finalizeEmailSendAudit] Thiếu auditUuid.");
+    }
+    if (!FINALIZABLE_EMAIL_DELIVERY_STATUSES.has(deliveryStatus)) {
+      throw new Error(
+        `[adminCenterRepo.finalizeEmailSendAudit] deliveryStatus không hợp lệ: "${deliveryStatus}".`
+      );
+    }
+
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+        .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
+      if (!existing) return undefined;
+      if (existing.reconciledAt !== null || existing.deliveryStatus !== "SENDING") {
+        return existing;
+      }
+
+      const acceptedCount =
+        params.acceptedCount !== undefined
+          ? Math.max(0, Math.floor(Number(params.acceptedCount) || 0))
+          : Number(existing.acceptedCount || 0);
+      const rejectedCount =
+        params.rejectedCount !== undefined
+          ? Math.max(0, Math.floor(Number(params.rejectedCount) || 0))
+          : Number(existing.rejectedCount || 0);
+      const errorMessage =
+        params.errorMessage !== undefined
+          ? params.errorMessage === null || String(params.errorMessage).trim() === ""
+            ? null
+            : sanitizeEmailAuditLogText(params.errorMessage, 2000) || null
+          : existing.errorMessage;
+
+      db.prepare(`
+        UPDATE admin_email_audit_logs
+        SET deliveryStatus = ?,
+            acceptedCount = ?,
+            rejectedCount = ?,
+            errorMessage = ?,
+            updatedAt = ?
+        WHERE auditUuid = ?
+          AND deliveryStatus = 'SENDING'
+          AND reconciledAt IS NULL
+      `).run(deliveryStatus, acceptedCount, rejectedCount, errorMessage, nowIso, auditUuid);
+
+      return db
+        .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+        .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
+    });
+  },
+
+  reconcileEmailAudit(params: AdminReconcileEmailAuditParams): AdminEmailAuditLogRecord {
+    const db = getDb();
+    const auditUuid = String(params.auditUuid || "").trim();
+    const resolvedStatus = String(params.resolvedStatus || "").trim();
+    const reconciledBy = sanitizeEmailAuditLogText(params.reconciledBy, 120);
+    const reconcileNote = sanitizeEmailAuditLogText(params.reconcileNote, 1000);
+
+    if (!auditUuid) {
+      throw new Error("[adminCenterRepo.reconcileEmailAudit] Thiếu auditUuid.");
+    }
+    if (!RECONCILABLE_TARGET_STATUSES.has(resolvedStatus)) {
+      throw new Error(
+        `[adminCenterRepo.reconcileEmailAudit] resolvedStatus không hợp lệ (không thể giữ nguyên SENDING/UNKNOWN): "${resolvedStatus}".`
+      );
+    }
+    if (!reconciledBy) {
+      throw new Error("[adminCenterRepo.reconcileEmailAudit] Thiếu người đối chiếu (reconciledBy).");
+    }
+    if (!reconcileNote) {
+      throw new Error("[adminCenterRepo.reconcileEmailAudit] Thiếu ghi chú đối chiếu (reconcileNote).");
+    }
+
+    const { nowIso } = resolveAdminNowTimestamp(params.nowIso);
+
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+        .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
+
+      if (!existing) {
+        throw new Error(
+          `[adminCenterRepo.reconcileEmailAudit] Không tìm thấy bản ghi auditUuid='${auditUuid}'.`
+        );
+      }
+      if (existing.reconciledAt !== null) {
+        throw new Error(
+          `[adminCenterRepo.reconcileEmailAudit] Bản ghi auditUuid='${auditUuid}' đã được đối chiếu trước đó.`
+        );
+      }
+      if (existing.deliveryStatus !== "SENDING" && existing.deliveryStatus !== "UNKNOWN") {
+        throw new Error(
+          `[adminCenterRepo.reconcileEmailAudit] Chỉ hỗ trợ đối chiếu bản ghi đang ở trạng thái SENDING hoặc UNKNOWN (hiện tại: ${existing.deliveryStatus}).`
+        );
+      }
+
+      const acceptedCount =
+        params.acceptedCount !== undefined
+          ? Math.max(0, Math.floor(Number(params.acceptedCount) || 0))
+          : Number(existing.acceptedCount || 0);
+      const rejectedCount =
+        params.rejectedCount !== undefined
+          ? Math.max(0, Math.floor(Number(params.rejectedCount) || 0))
+          : Number(existing.rejectedCount || 0);
+
+      const res = db
+        .prepare(`
+          UPDATE admin_email_audit_logs
+          SET deliveryStatus = ?,
+              acceptedCount = ?,
+              rejectedCount = ?,
+              reconciledAt = ?,
+              reconciledBy = ?,
+              reconcileNote = ?,
+              updatedAt = ?
+          WHERE auditUuid = ?
+            AND reconciledAt IS NULL
+            AND deliveryStatus IN ('SENDING', 'UNKNOWN')
+        `)
+        .run(
+          resolvedStatus,
+          acceptedCount,
+          rejectedCount,
+          nowIso,
+          reconciledBy,
+          reconcileNote,
+          nowIso,
+          auditUuid
+        );
+
+      if (res.changes !== 1) {
+        throw new Error(
+          `[adminCenterRepo.reconcileEmailAudit] Xung đột cập nhật đối chiếu cho auditUuid='${auditUuid}'.`
+        );
+      }
+
+      return db
+        .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+        .get(auditUuid) as AdminEmailAuditLogRecord;
+    });
+  },
+
+  getEmailAuditLogByUuid(rawAuditUuid: string): AdminEmailAuditLogRecord | undefined {
+    const db = getDb();
+    const auditUuid = String(rawAuditUuid || "").trim();
+    if (!auditUuid) return undefined;
+    return db
+      .prepare(`SELECT * FROM admin_email_audit_logs WHERE auditUuid = ?`)
+      .get(auditUuid) as AdminEmailAuditLogRecord | undefined;
+  },
+
+  listUnresolvedEmailAudits(rawCenterCode: string): AdminEmailAuditLogRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    return db
+      .prepare(`
+        SELECT * FROM admin_email_audit_logs
+        WHERE centerCode = ?
+          AND deliveryStatus IN ('SENDING', 'UNKNOWN')
+          AND reconciledAt IS NULL
+        ORDER BY id DESC
+      `)
+      .all(centerCode) as AdminEmailAuditLogRecord[];
+  },
+
+  listRecentTeacherReminderTimestamps(
+    rawCenterCode: string,
+    windowSeconds: number = DEFAULT_TEACHER_REMINDER_WINDOW_SECONDS,
+    explicitNowIso?: string
+  ): Record<string, string> {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return {};
+
+    const safeWindowSec =
+      Number.isFinite(Number(windowSeconds)) && Number(windowSeconds) > 0
+        ? Math.floor(Number(windowSeconds))
+        : DEFAULT_TEACHER_REMINDER_WINDOW_SECONDS;
+    const { nowMs } = resolveAdminNowTimestamp(explicitNowIso);
+
+    const rows = db
+      .prepare(`
+        SELECT targetKey, createdAt
+        FROM admin_email_audit_logs
+        WHERE centerCode = ?
+          AND mode = 'official'
+          AND LOWER(kind) NOT LIKE 'manager%'
+          AND deliveryStatus IN ('SENT_SMTP', 'PARTIAL', 'RECONCILED_CONFIRMED_SENT')
+        ORDER BY id DESC
+      `)
+      .all(centerCode) as Array<{ targetKey: string; createdAt: string }>;
+
+    const latestByTarget: Record<string, { tsMs: number; iso: string }> = {};
+    for (const row of rows) {
+      const targetKey = String(row.targetKey || "").trim();
+      if (!targetKey) continue;
+      const rowMs = parseDbTimestampMs(row.createdAt);
+      if (!Number.isFinite(rowMs)) continue;
+      const diffMs = nowMs - rowMs;
+      if (diffMs < -60_000 || diffMs >= safeWindowSec * 1000) continue;
+      const prev = latestByTarget[targetKey];
+      if (!prev || rowMs > prev.tsMs) {
+        latestByTarget[targetKey] = { tsMs: rowMs, iso: row.createdAt };
+      }
+    }
+
+    const result: Record<string, string> = {};
+    for (const [targetKey, entry] of Object.entries(latestByTarget)) {
+      result[targetKey] = entry.iso;
+    }
+    return result;
+  },
+
+  listEmailAuditLogs(
+    rawCenterCode: string,
+    limit: number = 50
+  ): AdminEmailAuditLogRecord[] {
+    const db = getDb();
+    const centerCode = String(rawCenterCode || "").trim().toUpperCase();
+    if (!centerCode) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    return db
+      .prepare(`
+        SELECT * FROM admin_email_audit_logs
+        WHERE centerCode = ?
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+      .all(centerCode, safeLimit) as AdminEmailAuditLogRecord[];
+  },
 };
 
 export interface ClassroomSessionLogRecord {
@@ -14531,3 +16018,2020 @@ export const demoDayRepo = {
     return runTx();
   },
 };
+
+// ==========================================
+// GOOGLE FORM REPOSITORY (Đợt 3A / 3B)
+// ==========================================
+
+export interface GoogleFormProfileRecord {
+  id: number;
+  profileKey: string;
+  label: string;
+  formId: string;
+  formUrl: string;
+  configVersion: number;
+  studentNameQuestion: string;
+  classCodeQuestion: string;
+  campusAutoMapJson: string;
+  isActive: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleFormMappingRecord {
+  id: number;
+  profileId: number;
+  configVersion: number;
+  question: string;
+  fieldType: GoogleFormFieldType;
+  value: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleFormRequestKeyRecord {
+  requestKeySha256: string;
+  executionMode: GoogleFormExecutionMode;
+  payloadHash: string;
+  batchId: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface GoogleFormBatchRecord {
+  batchId: string;
+  profileId: number;
+  formId: string;
+  formUrl: string;
+  configVersion: number;
+  periodKey: string;
+  executionMode: GoogleFormExecutionMode;
+  approvedSnapshotHash: string;
+  approvedPayloadJson: string;
+  status: GoogleFormBatchStatus;
+  totalRows: number;
+  completedRows: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleFormSubmissionRecord {
+  id: number;
+  submissionUuid: string;
+  batchId: string;
+  executionMode: GoogleFormExecutionMode;
+  formId: string;
+  periodKey: string;
+  actualClassId: string;
+  actualClassCode: string;
+  obligationClassId: string;
+  lmsStudentId: string;
+  studentName: string;
+  status: GoogleFormSubmissionStatus;
+  httpStatus: number | null;
+  confirmationMatched: number;
+  message: string;
+  screenshotPath: string | null;
+  hiddenAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoogleFormSaveProfileInput {
+  id?: number;
+  profileKey?: string;
+  label?: string;
+  formId?: string;
+  formUrl?: string;
+  studentNameQuestion?: string;
+  classCodeQuestion?: string;
+  campusAutoMapJson?: string;
+  campusAutoMap?: Record<string, string>;
+  isActive?: boolean;
+  /** Default `true`: copies active mappings from previous configVersion into new version on bump while keeping old version rows immutable. */
+  carryForwardMappings?: boolean;
+}
+
+export interface GoogleFormClaimRequestKeyInput {
+  requestKeySha256: string;
+  executionMode: GoogleFormExecutionMode;
+  payloadHash: string;
+  batchId: string;
+  ttlHours?: number;
+}
+
+export type GoogleFormClaimRequestKeyResult =
+  | {
+      status: "CREATED";
+      batchId: string;
+      record: GoogleFormRequestKeyRecord;
+    }
+  | {
+      status: "REPLAY_SAME_PAYLOAD";
+      existingBatchId: string;
+      record: GoogleFormRequestKeyRecord;
+    }
+  | {
+      status: "CONFLICT_DIFFERENT_PAYLOAD";
+      existingBatchId: string;
+      existingExecutionMode: GoogleFormExecutionMode;
+      record: GoogleFormRequestKeyRecord;
+    };
+
+export interface GoogleFormCreateBatchRowInput {
+  submissionUuid?: string;
+  actualClassId: string;
+  actualClassCode: string;
+  obligationClassId: string;
+  lmsStudentId: string;
+  studentName: string;
+}
+
+export interface GoogleFormCreateBatchInput {
+  batch: {
+    batchId?: string;
+    profileId: number;
+    formId: string;
+    formUrl: string;
+    configVersion: number;
+    periodKey: string;
+    executionMode: GoogleFormExecutionMode;
+    approvedSnapshotHash: string;
+    approvedPayloadJson: string;
+    status?: GoogleFormBatchStatus;
+  };
+  rows: GoogleFormCreateBatchRowInput[];
+  obligationResolutions?: GoogleFormObligationResolution[];
+  requestKey?: {
+    requestKeySha256: string;
+    payloadHash: string;
+    ttlHours?: number;
+  };
+}
+
+export type GoogleFormCreateBatchResult =
+  | {
+      ok: true;
+      idempotencyStatus: "CREATED" | "REPLAY_SAME_PAYLOAD";
+      batch: GoogleFormBatchRecord;
+      submissions: GoogleFormSubmissionRecord[];
+    }
+  | {
+      ok: false;
+      code:
+        | "INVALID_INPUT"
+        | "CONFLICT_DIFFERENT_PAYLOAD"
+        | "DUPLICATE_OBLIGATION_IN_BATCH"
+        | "DUPLICATE_LOCKED_SUBMISSION"
+        | "UNRESOLVED_CROSS_CLASS_CONFLICT";
+      httpStatus: 400 | 409;
+      error: string;
+      existingBatchId?: string;
+      conflicts?: GoogleFormOverlapConflict[];
+    };
+
+export type GoogleFormTransitionSubmittingResult =
+  | {
+      ok: true;
+      record: GoogleFormSubmissionRecord;
+    }
+  | {
+      ok: false;
+      code: "NOT_FOUND" | "INVALID_STATE_TRANSITION" | "DUPLICATE_LOCKED_SUBMISSION";
+      error: string;
+      existingLocked?: GoogleFormSubmissionRecord;
+    };
+
+export interface GoogleFormFinalizeSubmissionInput {
+  submissionUuid: string;
+  status: Exclude<GoogleFormSubmissionStatus, "PENDING" | "SUBMITTING">;
+  httpStatus?: number | null;
+  confirmationMatched?: boolean;
+  message?: string;
+  screenshotPath?: string | null;
+}
+
+export interface GoogleFormListSubmissionsOptions {
+  includeHidden?: boolean;
+  limit?: number;
+  batchId?: string;
+  formId?: string;
+  periodKey?: string;
+  executionMode?: GoogleFormExecutionMode;
+  status?: GoogleFormSubmissionStatus;
+  order?: "asc" | "desc";
+}
+
+export interface GoogleFormListBatchesOptions {
+  limit?: number;
+  formId?: string;
+  periodKey?: string;
+  executionMode?: GoogleFormExecutionMode;
+}
+
+function sanitizeGoogleFormText(raw: unknown, maxLen = 1000): string {
+  const cleaned = String(raw ?? "")
+    .normalize("NFC")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    .trim();
+  const redacted = redactSecrets(cleaned);
+  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted;
+}
+
+function parseAndCanonicalizeCampusAutoMap(
+  rawJson?: string,
+  rawObj?: Record<string, string>
+): { map: Record<string, string>; json: string } {
+  let source: unknown = rawObj;
+  if (source === undefined && rawJson !== undefined) {
+    try {
+      source = JSON.parse(rawJson);
+    } catch {
+      throw new Error("[googleFormRepo] campusAutoMapJson không phải JSON hợp lệ.");
+    }
+  }
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    throw new Error("[googleFormRepo] campusAutoMap phải là JSON object ánh xạ mã cơ sở -> tên cơ sở.");
+  }
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(source as Record<string, unknown>)) {
+    const key = sanitizeGoogleFormText(k, 40).toUpperCase();
+    const val = sanitizeGoogleFormText(v, 240);
+    if (!key) continue;
+    if (!val) {
+      throw new Error(`[googleFormRepo] Giá trị cơ sở cho mã '${key}' không được để trống.`);
+    }
+    entries.push([key, val]);
+  }
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const map: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    map[k] = v;
+  }
+  return { map, json: JSON.stringify(map) };
+}
+
+function safeParseCampusAutoMap(rawJson: string): Record<string, string> {
+  try {
+    return parseAndCanonicalizeCampusAutoMap(rawJson).map;
+  } catch {
+    return {};
+  }
+}
+
+function clampGoogleFormTtlHours(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 24;
+  return Math.min(168, Math.max(1, Math.trunc(raw)));
+}
+
+function isSqliteUniqueConstraintError(err: unknown): boolean {
+  const code = String((err as { code?: unknown })?.code ?? "");
+  const msg = String((err as { message?: unknown })?.message ?? "");
+  return (
+    code === "SQLITE_CONSTRAINT_UNIQUE" ||
+    code === "SQLITE_CONSTRAINT_PRIMARYKEY" ||
+    (code.startsWith("SQLITE_CONSTRAINT") && /UNIQUE constraint failed/i.test(msg)) ||
+    /uq_google_form_sub_active_lock/i.test(msg)
+  );
+}
+
+function parsePositiveGoogleFormIntId(raw: number | string | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && Number.isSafeInteger(raw) && raw >= 1 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isInteger(parsed) && Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Returns true if a `google_form_request_keys` row is expired OR points to a `CANCELLED`
+ * batch with `0` active/started/completed rows (`PENDING`, `SUBMITTING`, `SUCCESS`,
+ * `UNKNOWN`, `SIMULATED`, `DRY_RUN_OK`).
+ */
+function isStaleOrCancelledUnstartedRequestKey(
+  db: Database.Database,
+  record: GoogleFormRequestKeyRecord,
+  nowMs: number
+): boolean {
+  const expMs = Date.parse(record.expiresAt);
+  if (!Number.isFinite(expMs) || expMs <= nowMs) {
+    return true;
+  }
+  const batchRow = db
+    .prepare(`SELECT status FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+    .get(record.batchId) as { status?: string } | undefined;
+  if (batchRow && batchRow.status === "CANCELLED") {
+    const protectedRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM google_form_submissions
+         WHERE batchId = ?
+           AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN', 'SIMULATED', 'DRY_RUN_OK')`
+      )
+      .get(record.batchId) as { cnt?: number } | undefined;
+    if (Number(protectedRow?.cnt ?? 0) === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function toGoogleFormProfileDto(record: GoogleFormProfileRecord): GoogleFormProfileDto {
+  return {
+    id: Number(record.id),
+    profileKey: record.profileKey,
+    label: record.label,
+    formId: record.formId,
+    formUrl: record.formUrl,
+    configVersion: Number(record.configVersion),
+    studentNameQuestion: record.studentNameQuestion,
+    classCodeQuestion: record.classCodeQuestion,
+    campusAutoMap: safeParseCampusAutoMap(record.campusAutoMapJson),
+    campusAutoMapJson: record.campusAutoMapJson,
+    isActive: Number(record.isActive) === 1,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export function toGoogleFormMappingDto(record: GoogleFormMappingRecord): GoogleFormMappingDto {
+  return {
+    id: Number(record.id),
+    profileId: Number(record.profileId),
+    configVersion: Number(record.configVersion),
+    question: record.question,
+    fieldType: record.fieldType,
+    value: record.value,
+    sortOrder: Number(record.sortOrder),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export function toGoogleFormBatchDto(record: GoogleFormBatchRecord): GoogleFormBatchDto {
+  return {
+    batchId: record.batchId,
+    profileId: Number(record.profileId),
+    formId: record.formId,
+    formUrl: record.formUrl,
+    configVersion: Number(record.configVersion),
+    periodKey: record.periodKey,
+    executionMode: record.executionMode,
+    approvedSnapshotHash: record.approvedSnapshotHash,
+    approvedPayloadJson: record.approvedPayloadJson,
+    status: record.status,
+    totalRows: Number(record.totalRows),
+    completedRows: Number(record.completedRows),
+    startedAt: record.startedAt ?? null,
+    finishedAt: record.finishedAt ?? null,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export function toGoogleFormSubmissionDto(
+  record: GoogleFormSubmissionRecord
+): GoogleFormSubmissionDto {
+  return {
+    id: Number(record.id),
+    submissionUuid: record.submissionUuid,
+    batchId: record.batchId,
+    executionMode: record.executionMode,
+    formId: record.formId,
+    periodKey: record.periodKey,
+    actualClassId: record.actualClassId,
+    actualClassCode: record.actualClassCode,
+    obligationClassId: record.obligationClassId,
+    lmsStudentId: record.lmsStudentId,
+    studentName: record.studentName,
+    status: record.status,
+    httpStatus: record.httpStatus === null || record.httpStatus === undefined ? null : Number(record.httpStatus),
+    confirmationMatched: Number(record.confirmationMatched) === 1,
+    message: record.message,
+    screenshotPath: record.screenshotPath ?? null,
+    hiddenAt: record.hiddenAt ?? null,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+const FINALIZABLE_GOOGLE_FORM_STATUSES = new Set<
+  Exclude<GoogleFormSubmissionStatus, "PENDING" | "SUBMITTING">
+>(["SUCCESS", "FAILED", "UNKNOWN", "CANCELLED_NOT_STARTED", "SIMULATED", "DRY_RUN_OK"]);
+
+export const googleFormRepo = {
+  // ------------------------------------------
+  // Profiles & Mappings
+  // ------------------------------------------
+
+  getActiveProfile(profileKey?: string): GoogleFormProfileRecord | undefined {
+    const db = getDb();
+    const cleanKey = typeof profileKey === "string" ? profileKey.trim() : "";
+    if (cleanKey) {
+      return db
+        .prepare(`SELECT * FROM google_form_profiles WHERE profileKey = ? LIMIT 1`)
+        .get(cleanKey) as GoogleFormProfileRecord | undefined;
+    }
+    const active = db
+      .prepare(
+        `SELECT * FROM google_form_profiles
+         WHERE isActive = 1
+         ORDER BY CASE WHEN profileKey = 'default' THEN 0 ELSE 1 END, id ASC
+         LIMIT 1`
+      )
+      .get() as GoogleFormProfileRecord | undefined;
+    if (active) return active;
+    return db
+      .prepare(`SELECT * FROM google_form_profiles ORDER BY id ASC LIMIT 1`)
+      .get() as GoogleFormProfileRecord | undefined;
+  },
+
+  getProfileById(profileId: number): GoogleFormProfileRecord | undefined {
+    if (!Number.isInteger(profileId) || profileId < 1) return undefined;
+    const db = getDb();
+    return db
+      .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
+      .get(profileId) as GoogleFormProfileRecord | undefined;
+  },
+
+  listProfiles(): GoogleFormProfileRecord[] {
+    const db = getDb();
+    return db
+      .prepare(
+        `SELECT * FROM google_form_profiles
+         ORDER BY isActive DESC, CASE WHEN profileKey = 'default' THEN 0 ELSE 1 END, id ASC`
+      )
+      .all() as GoogleFormProfileRecord[];
+  },
+
+  saveProfile(input: GoogleFormSaveProfileInput): {
+    profile: GoogleFormProfileRecord;
+    versionBumped: boolean;
+  } {
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      let existing: GoogleFormProfileRecord | undefined;
+      if (typeof input.id === "number" && Number.isInteger(input.id) && input.id >= 1) {
+        existing = db
+          .prepare(`SELECT * FROM google_form_profiles WHERE id = ? LIMIT 1`)
+          .get(input.id) as GoogleFormProfileRecord | undefined;
+      }
+      const profileKey =
+        sanitizeGoogleFormText(input.profileKey ?? existing?.profileKey ?? GOOGLE_FORM_DEFAULT_PROFILE_KEY, 64) ||
+        GOOGLE_FORM_DEFAULT_PROFILE_KEY;
+      if (!existing) {
+        existing = db
+          .prepare(`SELECT * FROM google_form_profiles WHERE profileKey = ? LIMIT 1`)
+          .get(profileKey) as GoogleFormProfileRecord | undefined;
+      }
+
+      const nextLabel =
+        input.label !== undefined
+          ? sanitizeGoogleFormText(input.label, 160) || GOOGLE_FORM_DEFAULT_PROFILE_LABEL
+          : (existing?.label ?? GOOGLE_FORM_DEFAULT_PROFILE_LABEL);
+      const nextFormId =
+        input.formId !== undefined
+          ? sanitizeGoogleFormText(input.formId, 200)
+          : (existing?.formId ?? "");
+      const nextFormUrl =
+        input.formUrl !== undefined
+          ? sanitizeGoogleFormText(input.formUrl, 500)
+          : (existing?.formUrl ?? "");
+      const nextStudentNameQuestion =
+        input.studentNameQuestion !== undefined
+          ? sanitizeGoogleFormText(input.studentNameQuestion, 240) ||
+            GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION
+          : (existing?.studentNameQuestion ?? GOOGLE_FORM_DEFAULT_STUDENT_NAME_QUESTION);
+      const nextClassCodeQuestion =
+        input.classCodeQuestion !== undefined
+          ? sanitizeGoogleFormText(input.classCodeQuestion, 240) ||
+            GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION
+          : (existing?.classCodeQuestion ?? GOOGLE_FORM_DEFAULT_CLASS_CODE_QUESTION);
+
+      const nextCampusCanonical =
+        input.campusAutoMap !== undefined || input.campusAutoMapJson !== undefined
+          ? parseAndCanonicalizeCampusAutoMap(input.campusAutoMapJson, input.campusAutoMap).json
+          : (existing?.campusAutoMapJson ?? GOOGLE_FORM_DEFAULT_CAMPUS_AUTO_MAP_JSON);
+
+      const nextIsActive =
+        input.isActive !== undefined
+          ? input.isActive
+            ? 1
+            : 0
+          : (existing?.isActive ?? 1);
+
+      if (!existing) {
+        const res = db
+          .prepare(`
+            INSERT INTO google_form_profiles (
+              profileKey, label, formId, formUrl, configVersion,
+              studentNameQuestion, classCodeQuestion, campusAutoMapJson, isActive,
+              createdAt, updatedAt
+            )
+            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))
+          `)
+          .run(
+            profileKey,
+            nextLabel,
+            nextFormId,
+            nextFormUrl,
+            nextStudentNameQuestion,
+            nextClassCodeQuestion,
+            nextCampusCanonical,
+            nextIsActive
+          );
+        const inserted = db
+          .prepare(`SELECT * FROM google_form_profiles WHERE id = ?`)
+          .get(Number(res.lastInsertRowid)) as GoogleFormProfileRecord;
+        return { profile: inserted, versionBumped: false };
+      }
+
+      const prevCampusCanonical = (() => {
+        try {
+          return parseAndCanonicalizeCampusAutoMap(existing.campusAutoMapJson).json;
+        } catch {
+          return existing.campusAutoMapJson;
+        }
+      })();
+
+      const versionBumped =
+        nextFormUrl !== existing.formUrl ||
+        nextFormId !== existing.formId ||
+        nextStudentNameQuestion !== existing.studentNameQuestion ||
+        nextClassCodeQuestion !== existing.classCodeQuestion ||
+        nextCampusCanonical !== prevCampusCanonical;
+
+      const prevVersion = Number(existing.configVersion || 1);
+      const nextVersion = versionBumped ? prevVersion + 1 : prevVersion;
+
+      db.prepare(`
+        UPDATE google_form_profiles
+        SET label = ?,
+            formId = ?,
+            formUrl = ?,
+            configVersion = ?,
+            studentNameQuestion = ?,
+            classCodeQuestion = ?,
+            campusAutoMapJson = ?,
+            isActive = ?,
+            updatedAt = datetime('now','localtime')
+        WHERE id = ?
+      `).run(
+        nextLabel,
+        nextFormId,
+        nextFormUrl,
+        nextVersion,
+        nextStudentNameQuestion,
+        nextClassCodeQuestion,
+        nextCampusCanonical,
+        nextIsActive,
+        existing.id
+      );
+
+      if (versionBumped && input.carryForwardMappings !== false) {
+        const prevMappings = db
+          .prepare(
+            `SELECT question, fieldType, value, sortOrder
+             FROM google_form_mappings
+             WHERE profileId = ? AND configVersion = ?
+             ORDER BY sortOrder ASC, id ASC`
+          )
+          .all(existing.id, prevVersion) as Array<{
+          question: string;
+          fieldType: string;
+          value: string;
+          sortOrder: number;
+        }>;
+        const insertMapStmt = db.prepare(`
+          INSERT INTO google_form_mappings (
+            profileId, configVersion, question, fieldType, value, sortOrder,
+            createdAt, updatedAt
+          )
+          VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))
+        `);
+        for (const m of prevMappings) {
+          insertMapStmt.run(
+            existing.id,
+            nextVersion,
+            m.question,
+            m.fieldType,
+            m.value,
+            Number(m.sortOrder || 0)
+          );
+        }
+      }
+
+      const updated = db
+        .prepare(`SELECT * FROM google_form_profiles WHERE id = ?`)
+        .get(existing.id) as GoogleFormProfileRecord;
+      return { profile: updated, versionBumped };
+    });
+  },
+
+  listMappings(profileId: number, configVersion?: number): GoogleFormMappingRecord[] {
+    if (!Number.isInteger(profileId) || profileId < 1) return [];
+    const db = getDb();
+    let targetVersion = configVersion;
+    if (targetVersion === undefined) {
+      const profile = db
+        .prepare(`SELECT configVersion FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(profileId) as { configVersion?: number } | undefined;
+      if (!profile) return [];
+      targetVersion = Number(profile.configVersion || 1);
+    }
+    return db
+      .prepare(
+        `SELECT * FROM google_form_mappings
+         WHERE profileId = ? AND configVersion = ?
+         ORDER BY sortOrder ASC, id ASC`
+      )
+      .all(profileId, targetVersion) as GoogleFormMappingRecord[];
+  },
+
+  addMapping(input: {
+    profileId: number;
+    configVersion?: number;
+    question: string;
+    fieldType: GoogleFormFieldType;
+    value: string;
+    sortOrder?: number;
+  }): GoogleFormMappingRecord {
+    const profileId = Number(input.profileId);
+    if (!Number.isInteger(profileId) || profileId < 1) {
+      throw new Error("[googleFormRepo.addMapping] profileId không hợp lệ.");
+    }
+    const question = sanitizeGoogleFormText(input.question, 300);
+    if (!question) {
+      throw new Error("[googleFormRepo.addMapping] Tên câu hỏi (question) không được để trống.");
+    }
+    if (!isGoogleFormFieldType(input.fieldType)) {
+      throw new Error(
+        `[googleFormRepo.addMapping] fieldType không hợp lệ: '${String(input.fieldType)}'.`
+      );
+    }
+    const value = sanitizeGoogleFormText(input.value, 500);
+    const sortOrder = Number.isFinite(Number(input.sortOrder))
+      ? Math.trunc(Number(input.sortOrder))
+      : 0;
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const profile = db
+        .prepare(`SELECT id, configVersion FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(profileId) as { id: number; configVersion: number } | undefined;
+      if (!profile) {
+        throw new Error(`[googleFormRepo.addMapping] Không tìm thấy profile id=${profileId}.`);
+      }
+      const configVersion =
+        input.configVersion !== undefined &&
+        Number.isInteger(input.configVersion) &&
+        input.configVersion >= 1
+          ? input.configVersion
+          : Number(profile.configVersion || 1);
+
+      const res = db
+        .prepare(`
+          INSERT INTO google_form_mappings (
+            profileId, configVersion, question, fieldType, value, sortOrder,
+            createdAt, updatedAt
+          )
+          VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))
+        `)
+        .run(profileId, configVersion, question, input.fieldType, value, sortOrder);
+
+      return db
+        .prepare(`SELECT * FROM google_form_mappings WHERE id = ?`)
+        .get(Number(res.lastInsertRowid)) as GoogleFormMappingRecord;
+    });
+  },
+
+  deleteMapping(id: number | string, profileId?: number | string): boolean {
+    const cleanId = parsePositiveGoogleFormIntId(id);
+    if (cleanId === null) return false;
+    const hasProfileFilter = profileId !== undefined;
+    const cleanProfileId = hasProfileFilter ? parsePositiveGoogleFormIntId(profileId) : null;
+    if (hasProfileFilter && cleanProfileId === null) return false;
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const res =
+        cleanProfileId !== null
+          ? db
+              .prepare(`DELETE FROM google_form_mappings WHERE id = ? AND profileId = ?`)
+              .run(cleanId, cleanProfileId)
+          : db.prepare(`DELETE FROM google_form_mappings WHERE id = ?`).run(cleanId);
+      return res.changes > 0;
+    });
+  },
+
+  replaceMappings(
+    profileId: number,
+    mappings: GoogleFormMappingInput[],
+    opts?: { configVersion?: number; bumpConfigVersion?: boolean }
+  ): { configVersion: number; mappings: GoogleFormMappingRecord[] } {
+    if (!Number.isInteger(profileId) || profileId < 1) {
+      throw new Error("[googleFormRepo.replaceMappings] profileId không hợp lệ.");
+    }
+    if (!Array.isArray(mappings)) {
+      throw new Error("[googleFormRepo.replaceMappings] Danh sách mappings phải là mảng.");
+    }
+    const normalized = mappings.map((m, idx) => {
+      const question = sanitizeGoogleFormText(m.question, 300);
+      if (!question) {
+        throw new Error(`[googleFormRepo.replaceMappings] Câu hỏi tại vị trí ${idx} bị trống.`);
+      }
+      if (!isGoogleFormFieldType(m.fieldType)) {
+        throw new Error(
+          `[googleFormRepo.replaceMappings] fieldType không hợp lệ tại vị trí ${idx}: '${String(m.fieldType)}'.`
+        );
+      }
+      return {
+        question,
+        fieldType: m.fieldType,
+        value: sanitizeGoogleFormText(m.value, 500),
+        sortOrder:
+          m.sortOrder !== undefined && Number.isFinite(Number(m.sortOrder))
+            ? Math.trunc(Number(m.sortOrder))
+            : idx,
+      };
+    });
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const profile = db
+        .prepare(`SELECT id, configVersion FROM google_form_profiles WHERE id = ? LIMIT 1`)
+        .get(profileId) as { id: number; configVersion: number } | undefined;
+      if (!profile) {
+        throw new Error(`[googleFormRepo.replaceMappings] Không tìm thấy profile id=${profileId}.`);
+      }
+
+      let targetVersion: number;
+      if (opts?.bumpConfigVersion === true) {
+        targetVersion = Number(profile.configVersion || 1) + 1;
+        db.prepare(`
+          UPDATE google_form_profiles
+          SET configVersion = ?, updatedAt = datetime('now','localtime')
+          WHERE id = ?
+        `).run(targetVersion, profileId);
+      } else {
+        targetVersion =
+          opts?.configVersion !== undefined &&
+          Number.isInteger(opts.configVersion) &&
+          opts.configVersion >= 1
+            ? opts.configVersion
+            : Number(profile.configVersion || 1);
+        db.prepare(
+          `DELETE FROM google_form_mappings WHERE profileId = ? AND configVersion = ?`
+        ).run(profileId, targetVersion);
+      }
+
+      const insertStmt = db.prepare(`
+        INSERT INTO google_form_mappings (
+          profileId, configVersion, question, fieldType, value, sortOrder,
+          createdAt, updatedAt
+        )
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))
+      `);
+      for (const m of normalized) {
+        insertStmt.run(profileId, targetVersion, m.question, m.fieldType, m.value, m.sortOrder);
+      }
+
+      const saved = db
+        .prepare(
+          `SELECT * FROM google_form_mappings
+           WHERE profileId = ? AND configVersion = ?
+           ORDER BY sortOrder ASC, id ASC`
+        )
+        .all(profileId, targetVersion) as GoogleFormMappingRecord[];
+
+      return { configVersion: targetVersion, mappings: saved };
+    });
+  },
+
+  // ------------------------------------------
+  // Tier-1 Double-Click Request Key Lock
+  // ------------------------------------------
+
+  /**
+   * Looks up a live `google_form_request_keys` entry. Automatically ignores and cleans up
+   * expired keys or stale keys pointing to a `CANCELLED` batch with `0` started rows.
+   */
+  findRequestKey(requestKeySha256: string): GoogleFormRequestKeyRecord | undefined {
+    const cleanHash = String(requestKeySha256 || "").trim();
+    if (!cleanHash) return undefined;
+    const nowMs = Date.now();
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_request_keys WHERE requestKeySha256 = ? LIMIT 1`)
+        .get(cleanHash) as GoogleFormRequestKeyRecord | undefined;
+      if (!existing) return undefined;
+      if (isStaleOrCancelledUnstartedRequestKey(db, existing, nowMs)) {
+        db.prepare(`DELETE FROM google_form_request_keys WHERE requestKeySha256 = ?`).run(
+          cleanHash
+        );
+        return undefined;
+      }
+      return existing;
+    });
+  },
+
+  /**
+   * Releases any `google_form_request_keys` row pointing to `batchId` ONLY IF `batchId` has
+   * `0` rows in `('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN', 'SIMULATED', 'DRY_RUN_OK')`
+   * (and if the batch row exists, its status is `'CANCELLED'`), ensuring active, submitted,
+   * simulated, or unknown idempotency keys are NEVER deleted.
+   */
+  releaseRequestKeyForCancelledBatch(batchId: string): number {
+    const cleanBatchId = String(batchId || "").trim();
+    if (!cleanBatchId) return 0;
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const batchRow = db
+        .prepare(`SELECT status FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+        .get(cleanBatchId) as { status?: string } | undefined;
+      if (batchRow && batchRow.status !== "CANCELLED") {
+        return 0;
+      }
+      const protectedRow = db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM google_form_submissions
+           WHERE batchId = ?
+             AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN', 'SIMULATED', 'DRY_RUN_OK')`
+        )
+        .get(cleanBatchId) as { cnt?: number } | undefined;
+      if (Number(protectedRow?.cnt ?? 0) > 0) {
+        return 0;
+      }
+      const res = db
+        .prepare(`DELETE FROM google_form_request_keys WHERE batchId = ?`)
+        .run(cleanBatchId);
+      return res.changes;
+    });
+  },
+
+  claimOrCheckRequestKey(input: GoogleFormClaimRequestKeyInput): GoogleFormClaimRequestKeyResult {
+    const requestKeySha256 = String(input.requestKeySha256 || "").trim();
+    const payloadHash = String(input.payloadHash || "").trim();
+    const batchId = String(input.batchId || "").trim();
+    if (!requestKeySha256 || !payloadHash || !batchId) {
+      throw new Error(
+        "[googleFormRepo.claimOrCheckRequestKey] Thiếu requestKeySha256, payloadHash hoặc batchId."
+      );
+    }
+    if (!isGoogleFormExecutionMode(input.executionMode)) {
+      throw new Error(
+        `[googleFormRepo.claimOrCheckRequestKey] executionMode không hợp lệ: '${String(input.executionMode)}'.`
+      );
+    }
+
+    const ttlHours = clampGoogleFormTtlHours(input.ttlHours);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlHours * 3600_000).toISOString();
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_request_keys WHERE requestKeySha256 = ? LIMIT 1`)
+        .get(requestKeySha256) as GoogleFormRequestKeyRecord | undefined;
+
+      if (existing) {
+        if (!isStaleOrCancelledUnstartedRequestKey(db, existing, nowMs)) {
+          if (
+            existing.payloadHash === payloadHash &&
+            existing.executionMode === input.executionMode
+          ) {
+            return {
+              status: "REPLAY_SAME_PAYLOAD" as const,
+              existingBatchId: existing.batchId,
+              record: existing,
+            };
+          }
+          return {
+            status: "CONFLICT_DIFFERENT_PAYLOAD" as const,
+            existingBatchId: existing.batchId,
+            existingExecutionMode: existing.executionMode,
+            record: existing,
+          };
+        }
+        // Expired or stale CANCELLED/unstarted key: remove before claiming fresh
+        db.prepare(`DELETE FROM google_form_request_keys WHERE requestKeySha256 = ?`).run(
+          requestKeySha256
+        );
+      }
+
+      // Opportunistically prune expired keys
+      db.prepare(`DELETE FROM google_form_request_keys WHERE expiresAt <= ?`).run(nowIso);
+
+      db.prepare(`
+        INSERT INTO google_form_request_keys (
+          requestKeySha256, executionMode, payloadHash, batchId, expiresAt, createdAt
+        )
+        VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+      `).run(requestKeySha256, input.executionMode, payloadHash, batchId, expiresAt);
+
+      const inserted = db
+        .prepare(`SELECT * FROM google_form_request_keys WHERE requestKeySha256 = ? LIMIT 1`)
+        .get(requestKeySha256) as GoogleFormRequestKeyRecord;
+
+      return {
+        status: "CREATED" as const,
+        batchId,
+        record: inserted,
+      };
+    });
+  },
+
+  // ------------------------------------------
+  // Tier-2 Batch Creation & Management
+  // ------------------------------------------
+
+  createBatchWithRows(input: GoogleFormCreateBatchInput): GoogleFormCreateBatchResult {
+    const batchIn = input?.batch;
+    const rowsIn = input?.rows;
+
+    if (!batchIn || !isGoogleFormExecutionMode(batchIn.executionMode)) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "executionMode không hợp lệ.",
+      };
+    }
+
+    const periodCheck = validatePeriodKey(batchIn.periodKey);
+    if (!periodCheck.ok) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: periodCheck.error,
+      };
+    }
+    const periodKey = periodCheck.periodKey;
+
+    const rawFormId = sanitizeGoogleFormText(batchIn.formId, 200);
+    const rawFormUrl = sanitizeGoogleFormText(batchIn.formUrl, 500);
+    const formId =
+      rawFormId || (batchIn.executionMode === "local_simulation" ? "LOCAL_SIMULATION" : "");
+    const formUrl = rawFormUrl;
+
+    if (batchIn.executionMode !== "local_simulation" && (!formId || !formUrl)) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "Thiếu formId hoặc formUrl đã xác thực cho chế độ chạy Form.",
+      };
+    }
+
+    if (!Number.isInteger(batchIn.profileId) || batchIn.profileId < 1) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "profileId phải là số nguyên dương.",
+      };
+    }
+    if (!Number.isInteger(batchIn.configVersion) || batchIn.configVersion < 1) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "configVersion phải là số nguyên dương.",
+      };
+    }
+
+    const approvedSnapshotHash = String(batchIn.approvedSnapshotHash || "").trim();
+    const approvedPayloadJson = String(batchIn.approvedPayloadJson || "").trim();
+    if (!approvedSnapshotHash || !approvedPayloadJson) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "Thiếu approvedSnapshotHash hoặc approvedPayloadJson.",
+      };
+    }
+
+    const initialStatus: GoogleFormBatchStatus = batchIn.status ?? "APPROVED";
+    if (!isGoogleFormBatchStatus(initialStatus)) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: `Trạng thái lô không hợp lệ: '${String(initialStatus)}'.`,
+      };
+    }
+
+    if (!Array.isArray(rowsIn) || rowsIn.length === 0) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: "Danh sách học viên cần duyệt không được để trống.",
+      };
+    }
+    if (rowsIn.length > MAX_GOOGLE_FORM_STUDENTS_PER_BATCH) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        httpStatus: 400,
+        error: `Vượt quá giới hạn tối đa ${MAX_GOOGLE_FORM_STUDENTS_PER_BATCH} học viên mỗi lô (nhận ${rowsIn.length}).`,
+      };
+    }
+
+    const cleanRows: Array<{
+      submissionUuid: string;
+      actualClassId: string;
+      actualClassCode: string;
+      obligationClassId: string;
+      lmsStudentId: string;
+      studentName: string;
+    }> = [];
+
+    for (let i = 0; i < rowsIn.length; i++) {
+      const r = rowsIn[i];
+      const actualClassId = sanitizeGoogleFormText(r?.actualClassId, 120);
+      const actualClassCode = sanitizeGoogleFormText(r?.actualClassCode, 120).toUpperCase();
+      const obligationClassId = sanitizeGoogleFormText(r?.obligationClassId, 120);
+      const lmsStudentId = sanitizeGoogleFormText(r?.lmsStudentId, 120);
+      const studentName = sanitizeGoogleFormText(r?.studentName, 200);
+      if (!actualClassId || !actualClassCode || !obligationClassId || !lmsStudentId || !studentName) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          httpStatus: 400,
+          error: `Dòng học viên thứ ${i + 1} thiếu thông tin bắt buộc (actualClassId, actualClassCode, obligationClassId, lmsStudentId, studentName).`,
+        };
+      }
+      cleanRows.push({
+        submissionUuid: sanitizeGoogleFormText(r?.submissionUuid, 120) || crypto.randomUUID(),
+        actualClassId,
+        actualClassCode,
+        obligationClassId,
+        lmsStudentId,
+        studentName,
+      });
+    }
+
+    const resolutionsByStudent = new Map<string, GoogleFormObligationResolution>();
+    if (Array.isArray(input.obligationResolutions)) {
+      for (const res of input.obligationResolutions) {
+        const sid = sanitizeGoogleFormText(res?.lmsStudentId, 120);
+        if (!sid) continue;
+        resolutionsByStudent.set(sid, {
+          lmsStudentId: sid,
+          resolutionKind: res.resolutionKind,
+          obligationClassId: res.obligationClassId
+            ? sanitizeGoogleFormText(res.obligationClassId, 120)
+            : undefined,
+          actualClassIds: Array.from(
+            new Set(
+              (Array.isArray(res.actualClassIds) ? res.actualClassIds : [])
+                .map((id) => sanitizeGoogleFormText(id, 120))
+                .filter(Boolean)
+            )
+          ),
+          note: res.note ? sanitizeGoogleFormText(res.note, 500) : undefined,
+        });
+      }
+    }
+
+    const db = getDb();
+    return runImmediateTransaction(db, (): GoogleFormCreateBatchResult => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      // 1. Optional Tier-1 request key double-click check inside the same atomic transaction
+      const reqKey = input.requestKey;
+      if (reqKey) {
+        const keyHash = String(reqKey.requestKeySha256 || "").trim();
+        const payloadHash = String(reqKey.payloadHash || "").trim();
+        if (!keyHash || !payloadHash) {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            httpStatus: 400,
+            error: "Thiếu requestKeySha256 hoặc payloadHash.",
+          };
+        }
+        const existingKey = db
+          .prepare(`SELECT * FROM google_form_request_keys WHERE requestKeySha256 = ? LIMIT 1`)
+          .get(keyHash) as GoogleFormRequestKeyRecord | undefined;
+
+        if (existingKey) {
+          if (!isStaleOrCancelledUnstartedRequestKey(db, existingKey, nowMs)) {
+            if (
+              existingKey.payloadHash === payloadHash &&
+              existingKey.executionMode === batchIn.executionMode
+            ) {
+              const existingBatch = db
+                .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+                .get(existingKey.batchId) as GoogleFormBatchRecord | undefined;
+              const existingSubs = db
+                .prepare(
+                  `SELECT * FROM google_form_submissions WHERE batchId = ? ORDER BY id ASC`
+                )
+                .all(existingKey.batchId) as GoogleFormSubmissionRecord[];
+              if (existingBatch) {
+                return {
+                  ok: true,
+                  idempotencyStatus: "REPLAY_SAME_PAYLOAD",
+                  batch: existingBatch,
+                  submissions: existingSubs,
+                };
+              }
+            }
+            return {
+              ok: false,
+              code: "CONFLICT_DIFFERENT_PAYLOAD",
+              httpStatus: 409,
+              existingBatchId: existingKey.batchId,
+              error:
+                "Khóa chống bấm đúp (Idempotency Key) đã được sử dụng cho một nội dung duyệt khác. Vui lòng tạo lượt duyệt mới.",
+            };
+          }
+          db.prepare(`DELETE FROM google_form_request_keys WHERE requestKeySha256 = ?`).run(
+            keyHash
+          );
+        }
+      }
+
+      // 2. Check duplicate (obligationClassId, lmsStudentId) within incoming batch
+      const seenObligations = new Map<string, (typeof cleanRows)[number]>();
+      const inBatchDuplicates: GoogleFormOverlapConflict[] = [];
+      for (const row of cleanRows) {
+        const key = `${row.obligationClassId}::${row.lmsStudentId}`;
+        const prev = seenObligations.get(key);
+        if (prev) {
+          inBatchDuplicates.push({
+            conflictKey: `dup:${formId}:${periodKey}:${row.obligationClassId}:${row.lmsStudentId}`,
+            kind: "DUPLICATE_OBLIGATION_IN_BATCH",
+            severity: "BLOCKING",
+            lmsStudentId: row.lmsStudentId,
+            studentName: row.studentName,
+            formId,
+            periodKey,
+            classes: [
+              {
+                actualClassId: prev.actualClassId,
+                actualClassCode: prev.actualClassCode,
+                obligationClassId: prev.obligationClassId,
+                source: "CURRENT_BATCH",
+              },
+              {
+                actualClassId: row.actualClassId,
+                actualClassCode: row.actualClassCode,
+                obligationClassId: row.obligationClassId,
+                source: "CURRENT_BATCH",
+              },
+            ],
+            resolved: false,
+            message: `Học viên '${row.studentName}' bị trùng nghĩa vụ (obligationClassId=${row.obligationClassId}) trong cùng một lô duyệt.`,
+          });
+        } else {
+          seenObligations.set(key, row);
+        }
+      }
+      if (inBatchDuplicates.length > 0) {
+        return {
+          ok: false,
+          code: "DUPLICATE_OBLIGATION_IN_BATCH",
+          httpStatus: 409,
+          conflicts: inBatchDuplicates,
+          error: `Phát hiện ${inBatchDuplicates.length} dòng trùng cùng nghĩa vụ học viên trong cùng lô duyệt.`,
+        };
+      }
+
+      // 3. Check locked SUBMITTING/SUCCESS/UNKNOWN rows in DB (INCLUDING hiddenAt IS NOT NULL!)
+      //    Match by either `obligationClassId` OR `actualClassId` so a makeup class row that
+      //    already fulfilled a shared primary obligation cannot be re-submitted under its own ID.
+      const lockedStmt = db.prepare(`
+        SELECT * FROM google_form_submissions
+        WHERE executionMode = ?
+          AND formId = ?
+          AND periodKey = ?
+          AND lmsStudentId = ?
+          AND (obligationClassId IN (?, ?) OR actualClassId IN (?, ?))
+          AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+        LIMIT 1
+      `);
+
+      const lockedConflicts: GoogleFormOverlapConflict[] = [];
+      for (const row of cleanRows) {
+        const existingLocked = lockedStmt.get(
+          batchIn.executionMode,
+          formId,
+          periodKey,
+          row.lmsStudentId,
+          row.obligationClassId,
+          row.actualClassId,
+          row.obligationClassId,
+          row.actualClassId
+        ) as GoogleFormSubmissionRecord | undefined;
+        if (existingLocked) {
+          lockedConflicts.push({
+            conflictKey: `locked:${batchIn.executionMode}:${formId}:${periodKey}:${row.obligationClassId}:${row.lmsStudentId}`,
+            kind: "ALREADY_LOCKED_SUBMISSION",
+            severity: "BLOCKING",
+            lmsStudentId: row.lmsStudentId,
+            studentName: row.studentName,
+            formId,
+            periodKey,
+            classes: [
+              {
+                actualClassId: existingLocked.actualClassId,
+                actualClassCode: existingLocked.actualClassCode,
+                obligationClassId: existingLocked.obligationClassId,
+                source: "EXISTING_SUBMISSION",
+                submissionUuid: existingLocked.submissionUuid,
+                batchId: existingLocked.batchId,
+                status: existingLocked.status,
+                hiddenAt: existingLocked.hiddenAt,
+              },
+              {
+                actualClassId: row.actualClassId,
+                actualClassCode: row.actualClassCode,
+                obligationClassId: row.obligationClassId,
+                source: "CURRENT_BATCH",
+              },
+            ],
+            resolved: false,
+            message: `Học viên '${row.studentName}' đã có bản ghi đang khóa (${existingLocked.status}${existingLocked.hiddenAt ? ", đã ẩn lịch sử" : ""}) cho cùng kỳ nộp và nghĩa vụ lớp.`,
+          });
+        }
+      }
+      if (lockedConflicts.length > 0) {
+        return {
+          ok: false,
+          code: "DUPLICATE_LOCKED_SUBMISSION",
+          httpStatus: 409,
+          conflicts: lockedConflicts,
+          error: `Chặn duyệt lô vì có ${lockedConflicts.length} học viên đã ở trạng thái khóa SUBMITTING/SUCCESS/UNKNOWN trong kỳ '${periodKey}'.`,
+        };
+      }
+
+      // 4. Check cross-class same-student conflicts across same (executionMode, formId, periodKey)
+      //    (BOTH within current batch AND against existing PENDING/SUBMITTING/SUCCESS/UNKNOWN rows including hidden history!)
+      const existingByStudentStmt = db.prepare(`
+        SELECT * FROM google_form_submissions
+        WHERE executionMode = ?
+          AND formId = ?
+          AND periodKey = ?
+          AND lmsStudentId = ?
+          AND status IN ('PENDING', 'SUBMITTING', 'SUCCESS', 'UNKNOWN')
+        ORDER BY id DESC
+      `);
+
+      const rowsByStudent = new Map<string, typeof cleanRows>();
+      for (const row of cleanRows) {
+        const list = rowsByStudent.get(row.lmsStudentId) ?? [];
+        list.push(row);
+        rowsByStudent.set(row.lmsStudentId, list);
+      }
+
+      const crossClassConflicts: GoogleFormOverlapConflict[] = [];
+      for (const [lmsStudentId, stuRows] of rowsByStudent.entries()) {
+        const existingRows = existingByStudentStmt.all(
+          batchIn.executionMode,
+          formId,
+          periodKey,
+          lmsStudentId
+        ) as GoogleFormSubmissionRecord[];
+
+        const distinctActualClassIds = new Set<string>();
+        for (const r of stuRows) distinctActualClassIds.add(r.actualClassId);
+        for (const e of existingRows) distinctActualClassIds.add(e.actualClassId);
+
+        if (distinctActualClassIds.size < 2) continue;
+
+        const resolution = resolutionsByStudent.get(lmsStudentId);
+        const resolutionCoversAll =
+          resolution !== undefined &&
+          Array.from(distinctActualClassIds).every((cid) =>
+            resolution.actualClassIds.includes(cid)
+          );
+
+        let isValidResolution = false;
+        let reason = `Học viên '${stuRows[0].studentName}' xuất hiện ở ${distinctActualClassIds.size} lớp khác nhau trong cùng kỳ '${periodKey}' và chưa có xác nhận tách/gộp nghĩa vụ từ giáo viên.`;
+
+        if (resolution && resolutionCoversAll) {
+          if (resolution.resolutionKind === "INDEPENDENT_COURSES") {
+            const allMatchActual = stuRows.every(
+              (r) => r.obligationClassId === r.actualClassId
+            );
+            if (allMatchActual) {
+              isValidResolution = true;
+            } else {
+              reason = `Xác nhận 2 môn độc lập cho '${stuRows[0].studentName}' yêu cầu obligationClassId phải khớp với actualClassId của từng lớp.`;
+            }
+          } else if (resolution.resolutionKind === "SHARED_MAKEUP_OBLIGATION") {
+            const sharedOblId = resolution.obligationClassId?.trim() || "";
+            const hasExistingLockedInGroup = existingRows.some(
+              (e) =>
+                (e.status === "SUBMITTING" || e.status === "SUCCESS" || e.status === "UNKNOWN") &&
+                (e.obligationClassId === sharedOblId ||
+                  resolution.actualClassIds.includes(e.actualClassId))
+            );
+            if (!sharedOblId) {
+              reason = `Xác nhận gộp nghĩa vụ học bù cho '${stuRows[0].studentName}' bắt buộc phải chỉ định rõ obligationClassId của lớp chính.`;
+            } else if (hasExistingLockedInGroup) {
+              reason = `Nghĩa vụ học bù gộp của '${stuRows[0].studentName}' đã có bản ghi khóa SUBMITTING/SUCCESS/UNKNOWN ở một trong các lớp liên quan.`;
+            } else if (stuRows.every((r) => r.obligationClassId === sharedOblId)) {
+              isValidResolution = true;
+            } else {
+              reason = `Dòng duyệt của '${stuRows[0].studentName}' không khớp obligationClassId đã xác nhận ('${sharedOblId}').`;
+            }
+          }
+        }
+
+        if (!isValidResolution) {
+          crossClassConflicts.push({
+            conflictKey: `cross:${batchIn.executionMode}:${formId}:${periodKey}:${lmsStudentId}`,
+            kind: "SAME_STUDENT_MULTI_CLASS",
+            severity: "BLOCKING",
+            lmsStudentId,
+            studentName: stuRows[0].studentName,
+            formId,
+            periodKey,
+            classes: [
+              ...existingRows.map((e) => ({
+                actualClassId: e.actualClassId,
+                actualClassCode: e.actualClassCode,
+                obligationClassId: e.obligationClassId,
+                source: "EXISTING_SUBMISSION" as const,
+                submissionUuid: e.submissionUuid,
+                batchId: e.batchId,
+                status: e.status,
+                hiddenAt: e.hiddenAt,
+              })),
+              ...stuRows.map((r) => ({
+                actualClassId: r.actualClassId,
+                actualClassCode: r.actualClassCode,
+                obligationClassId: r.obligationClassId,
+                source: "CURRENT_BATCH" as const,
+              })),
+            ],
+            resolved: false,
+            message: reason,
+          });
+        }
+      }
+
+      if (crossClassConflicts.length > 0) {
+        return {
+          ok: false,
+          code: "UNRESOLVED_CROSS_CLASS_CONFLICT",
+          httpStatus: 409,
+          conflicts: crossClassConflicts,
+          error: `Chặn duyệt lô vì có ${crossClassConflicts.length} học viên xuất hiện ở nhiều lớp trong cùng kỳ '${periodKey}' chưa được xác nhận nghĩa vụ hợp lệ.`,
+        };
+      }
+
+      // 5. Atomically insert batch, PENDING submission rows, and optional Tier-1 request key
+      const batchId = sanitizeGoogleFormText(batchIn.batchId, 120) || crypto.randomUUID();
+
+      db.prepare(`
+        INSERT INTO google_form_batches (
+          batchId, profileId, formId, formUrl, configVersion, periodKey,
+          executionMode, approvedSnapshotHash, approvedPayloadJson,
+          status, totalRows, completedRows, startedAt, finishedAt,
+          createdAt, updatedAt
+        )
+        VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, 0, NULL, NULL,
+          datetime('now','localtime'), datetime('now','localtime')
+        )
+      `).run(
+        batchId,
+        batchIn.profileId,
+        formId,
+        formUrl,
+        batchIn.configVersion,
+        periodKey,
+        batchIn.executionMode,
+        approvedSnapshotHash,
+        approvedPayloadJson,
+        initialStatus,
+        cleanRows.length
+      );
+
+      const insertSubStmt = db.prepare(`
+        INSERT INTO google_form_submissions (
+          submissionUuid, batchId, executionMode, formId, periodKey,
+          actualClassId, actualClassCode, obligationClassId,
+          lmsStudentId, studentName, status, httpStatus,
+          confirmationMatched, message, screenshotPath, hiddenAt,
+          createdAt, updatedAt
+        )
+        VALUES (
+          ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, 'PENDING', NULL,
+          0, '', NULL, NULL,
+          datetime('now','localtime'), datetime('now','localtime')
+        )
+      `);
+
+      for (const row of cleanRows) {
+        insertSubStmt.run(
+          row.submissionUuid,
+          batchId,
+          batchIn.executionMode,
+          formId,
+          periodKey,
+          row.actualClassId,
+          row.actualClassCode,
+          row.obligationClassId,
+          row.lmsStudentId,
+          row.studentName
+        );
+      }
+
+      if (reqKey) {
+        const ttlHours = clampGoogleFormTtlHours(reqKey.ttlHours);
+        const expiresAt = new Date(nowMs + ttlHours * 3600_000).toISOString();
+        db.prepare(`DELETE FROM google_form_request_keys WHERE expiresAt <= ?`).run(nowIso);
+        db.prepare(`
+          INSERT INTO google_form_request_keys (
+            requestKeySha256, executionMode, payloadHash, batchId, expiresAt, createdAt
+          )
+          VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+        `).run(
+          reqKey.requestKeySha256.trim(),
+          batchIn.executionMode,
+          reqKey.payloadHash.trim(),
+          batchId,
+          expiresAt
+        );
+      }
+
+      const insertedBatch = db
+        .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+        .get(batchId) as GoogleFormBatchRecord;
+      const insertedSubs = db
+        .prepare(`SELECT * FROM google_form_submissions WHERE batchId = ? ORDER BY id ASC`)
+        .all(batchId) as GoogleFormSubmissionRecord[];
+
+      return {
+        ok: true,
+        idempotencyStatus: "CREATED",
+        batch: insertedBatch,
+        submissions: insertedSubs,
+      };
+    });
+  },
+
+  getBatch(batchId: string): GoogleFormBatchRecord | undefined {
+    const cleanId = String(batchId || "").trim();
+    if (!cleanId) return undefined;
+    const db = getDb();
+    return db
+      .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+      .get(cleanId) as GoogleFormBatchRecord | undefined;
+  },
+
+  updateBatchStatus(params: {
+    batchId: string;
+    status: GoogleFormBatchStatus;
+    completedRows?: number;
+    startedAt?: string | null;
+    finishedAt?: string | null;
+  }): GoogleFormBatchRecord | undefined {
+    const batchId = String(params.batchId || "").trim();
+    if (!batchId) {
+      throw new Error("[googleFormRepo.updateBatchStatus] Thiếu batchId.");
+    }
+    if (!isGoogleFormBatchStatus(params.status)) {
+      throw new Error(
+        `[googleFormRepo.updateBatchStatus] Trạng thái batch không hợp lệ: '${String(params.status)}'.`
+      );
+    }
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+        .get(batchId) as GoogleFormBatchRecord | undefined;
+      if (!existing) return undefined;
+
+      const completedRows =
+        params.completedRows !== undefined && Number.isFinite(Number(params.completedRows))
+          ? Math.max(0, Math.trunc(Number(params.completedRows)))
+          : Number(existing.completedRows || 0);
+      const startedAt =
+        params.startedAt !== undefined ? params.startedAt : (existing.startedAt ?? null);
+      const finishedAt =
+        params.finishedAt !== undefined ? params.finishedAt : (existing.finishedAt ?? null);
+
+      db.prepare(`
+        UPDATE google_form_batches
+        SET status = ?,
+            completedRows = ?,
+            startedAt = ?,
+            finishedAt = ?,
+            updatedAt = datetime('now','localtime')
+        WHERE batchId = ?
+      `).run(params.status, completedRows, startedAt, finishedAt, batchId);
+
+      return db
+        .prepare(`SELECT * FROM google_form_batches WHERE batchId = ? LIMIT 1`)
+        .get(batchId) as GoogleFormBatchRecord | undefined;
+    });
+  },
+
+  listBatches(opts?: GoogleFormListBatchesOptions): GoogleFormBatchRecord[] {
+    const db = getDb();
+    const where: string[] = [];
+    const args: unknown[] = [];
+
+    if (opts?.formId) {
+      where.push(`formId = ?`);
+      args.push(opts.formId.trim());
+    }
+    if (opts?.periodKey) {
+      where.push(`periodKey = ?`);
+      args.push(opts.periodKey.trim().toUpperCase());
+    }
+    if (opts?.executionMode && isGoogleFormExecutionMode(opts.executionMode)) {
+      where.push(`executionMode = ?`);
+      args.push(opts.executionMode);
+    }
+
+    const limit =
+      typeof opts?.limit === "number" && Number.isFinite(opts.limit)
+        ? Math.min(200, Math.max(1, Math.trunc(opts.limit)))
+        : 50;
+    args.push(limit);
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    return db
+      .prepare(
+        `SELECT * FROM google_form_batches ${whereSql} ORDER BY createdAt DESC, rowid DESC LIMIT ?`
+      )
+      .all(...args) as GoogleFormBatchRecord[];
+  },
+
+  // ------------------------------------------
+  // Tier-3 Submission Lifecycle & Partial Unique Lock
+  // ------------------------------------------
+
+  transitionSubmissionToSubmitting(
+    submissionUuid: string
+  ): GoogleFormTransitionSubmittingResult {
+    const cleanUuid = String(submissionUuid || "").trim();
+    if (!cleanUuid) {
+      return {
+        ok: false,
+        code: "NOT_FOUND",
+        error: "Thiếu submissionUuid.",
+      };
+    }
+
+    const db = getDb();
+    return runImmediateTransaction(db, (): GoogleFormTransitionSubmittingResult => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord | undefined;
+
+      if (!existing) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          error: `Không tìm thấy bản ghi nộp Form '${cleanUuid}'.`,
+        };
+      }
+
+      if (existing.status !== "PENDING") {
+        return {
+          ok: false,
+          code: "INVALID_STATE_TRANSITION",
+          error: `Chỉ có thể chuyển trạng thái sang SUBMITTING từ PENDING (hiện tại: ${existing.status}).`,
+        };
+      }
+
+      const conflicting = db
+        .prepare(`
+          SELECT * FROM google_form_submissions
+          WHERE executionMode = ?
+            AND formId = ?
+            AND periodKey = ?
+            AND lmsStudentId = ?
+            AND (obligationClassId IN (?, ?) OR actualClassId IN (?, ?))
+            AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+            AND submissionUuid != ?
+          LIMIT 1
+        `)
+        .get(
+          existing.executionMode,
+          existing.formId,
+          existing.periodKey,
+          existing.lmsStudentId,
+          existing.obligationClassId,
+          existing.actualClassId,
+          existing.obligationClassId,
+          existing.actualClassId,
+          cleanUuid
+        ) as GoogleFormSubmissionRecord | undefined;
+
+      if (conflicting) {
+        return {
+          ok: false,
+          code: "DUPLICATE_LOCKED_SUBMISSION",
+          existingLocked: conflicting,
+          error: `Học viên '${existing.studentName}' đã bị khóa nộp trùng (${conflicting.status}) cho cùng kỳ '${existing.periodKey}' và nghĩa vụ '${existing.obligationClassId}'.`,
+        };
+      }
+
+      try {
+        const res = db
+          .prepare(`
+            UPDATE google_form_submissions
+            SET status = 'SUBMITTING',
+                updatedAt = datetime('now','localtime')
+            WHERE submissionUuid = ?
+              AND status = 'PENDING'
+          `)
+          .run(cleanUuid);
+
+        if (res.changes !== 1) {
+          return {
+            ok: false,
+            code: "INVALID_STATE_TRANSITION",
+            error: `Xung đột chuyển trạng thái sang SUBMITTING cho '${cleanUuid}'.`,
+          };
+        }
+      } catch (err) {
+        if (isSqliteUniqueConstraintError(err)) {
+          return {
+            ok: false,
+            code: "DUPLICATE_LOCKED_SUBMISSION",
+            error: `Khóa duy nhất SQLite chặn nộp trùng cho học viên '${existing.studentName}' trong kỳ '${existing.periodKey}'.`,
+          };
+        }
+        throw err;
+      }
+
+      const updated = db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord;
+
+      return { ok: true, record: updated };
+    });
+  },
+
+  finalizeSubmission(
+    params: GoogleFormFinalizeSubmissionInput
+  ): GoogleFormSubmissionRecord | undefined {
+    const cleanUuid = String(params.submissionUuid || "").trim();
+    if (!cleanUuid) {
+      throw new Error("[googleFormRepo.finalizeSubmission] Thiếu submissionUuid.");
+    }
+    if (!FINALIZABLE_GOOGLE_FORM_STATUSES.has(params.status)) {
+      throw new Error(
+        `[googleFormRepo.finalizeSubmission] Trạng thái đích không hợp lệ: '${String(params.status)}'.`
+      );
+    }
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord | undefined;
+      if (!existing) return undefined;
+
+      // Never overwrite an already-terminal submission (use reconcileUnknownSubmission for UNKNOWN)
+      if (existing.status !== "PENDING" && existing.status !== "SUBMITTING") {
+        return existing;
+      }
+
+      const nextHttpStatus =
+        params.httpStatus !== undefined
+          ? params.httpStatus === null
+            ? null
+            : Math.trunc(Number(params.httpStatus))
+          : existing.httpStatus;
+      const nextConfirmationMatched =
+        params.confirmationMatched !== undefined
+          ? params.confirmationMatched
+            ? 1
+            : 0
+          : Number(existing.confirmationMatched || 0);
+      const nextMessage =
+        params.message !== undefined
+          ? sanitizeGoogleFormText(params.message, 1500)
+          : existing.message;
+      const nextScreenshotPath =
+        params.screenshotPath !== undefined ? params.screenshotPath : existing.screenshotPath;
+
+      db.prepare(`
+        UPDATE google_form_submissions
+        SET status = ?,
+            httpStatus = ?,
+            confirmationMatched = ?,
+            message = ?,
+            screenshotPath = ?,
+            updatedAt = datetime('now','localtime')
+        WHERE submissionUuid = ?
+          AND status IN ('PENDING', 'SUBMITTING')
+      `).run(
+        params.status,
+        nextHttpStatus,
+        nextConfirmationMatched,
+        nextMessage,
+        nextScreenshotPath,
+        cleanUuid
+      );
+
+      // Keep parent batch completedRows consistent
+      const doneRow = db
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM google_form_submissions
+          WHERE batchId = ? AND status NOT IN ('PENDING', 'SUBMITTING')
+        `)
+        .get(existing.batchId) as { cnt?: number } | undefined;
+      db.prepare(`
+        UPDATE google_form_batches
+        SET completedRows = ?, updatedAt = datetime('now','localtime')
+        WHERE batchId = ?
+      `).run(Number(doneRow?.cnt ?? 0), existing.batchId);
+
+      return db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord | undefined;
+    });
+  },
+
+  markPendingRowsCancelledNotStarted(batchId: string, reason = "Đã dừng bởi giáo viên trước khi bắt đầu nộp."): number {
+    const cleanBatchId = String(batchId || "").trim();
+    if (!cleanBatchId) return 0;
+    const cleanReason = sanitizeGoogleFormText(reason, 1000);
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          UPDATE google_form_submissions
+          SET status = 'CANCELLED_NOT_STARTED',
+              message = ?,
+              updatedAt = datetime('now','localtime')
+          WHERE batchId = ?
+            AND status = 'PENDING'
+        `)
+        .run(cleanReason, cleanBatchId);
+
+      const doneRow = db
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM google_form_submissions
+          WHERE batchId = ? AND status NOT IN ('PENDING', 'SUBMITTING')
+        `)
+        .get(cleanBatchId) as { cnt?: number } | undefined;
+      db.prepare(`
+        UPDATE google_form_batches
+        SET completedRows = ?, updatedAt = datetime('now','localtime')
+        WHERE batchId = ?
+      `).run(Number(doneRow?.cnt ?? 0), cleanBatchId);
+
+      return res.changes;
+    });
+  },
+
+  listSubmissions(opts?: GoogleFormListSubmissionsOptions): GoogleFormSubmissionRecord[] {
+    const db = getDb();
+    const where: string[] = [];
+    const args: unknown[] = [];
+
+    if (!opts?.includeHidden) {
+      where.push(`hiddenAt IS NULL`);
+    }
+    if (opts?.batchId) {
+      where.push(`batchId = ?`);
+      args.push(opts.batchId.trim());
+    }
+    if (opts?.formId) {
+      where.push(`formId = ?`);
+      args.push(opts.formId.trim());
+    }
+    if (opts?.periodKey) {
+      where.push(`periodKey = ?`);
+      args.push(opts.periodKey.trim().toUpperCase());
+    }
+    if (opts?.executionMode && isGoogleFormExecutionMode(opts.executionMode)) {
+      where.push(`executionMode = ?`);
+      args.push(opts.executionMode);
+    }
+    if (opts?.status && isGoogleFormSubmissionStatus(opts.status)) {
+      where.push(`status = ?`);
+      args.push(opts.status);
+    }
+
+    const limit =
+      typeof opts?.limit === "number" && Number.isFinite(opts.limit)
+        ? Math.min(1000, Math.max(1, Math.trunc(opts.limit)))
+        : 200;
+    args.push(limit);
+
+    const dir = opts?.order ? (opts.order === "asc" ? "ASC" : "DESC") : opts?.batchId ? "ASC" : "DESC";
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+
+    return db
+      .prepare(`SELECT * FROM google_form_submissions ${whereSql} ORDER BY id ${dir} LIMIT ?`)
+      .all(...args) as GoogleFormSubmissionRecord[];
+  },
+
+  getSubmissionById(id: number): GoogleFormSubmissionRecord | undefined {
+    if (!Number.isInteger(id) || id < 1) return undefined;
+    const db = getDb();
+    return db
+      .prepare(`SELECT * FROM google_form_submissions WHERE id = ? LIMIT 1`)
+      .get(id) as GoogleFormSubmissionRecord | undefined;
+  },
+
+  getSubmissionByUuid(uuid: string): GoogleFormSubmissionRecord | undefined {
+    const cleanUuid = String(uuid || "").trim();
+    if (!cleanUuid) return undefined;
+    const db = getDb();
+    return db
+      .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+      .get(cleanUuid) as GoogleFormSubmissionRecord | undefined;
+  },
+
+  /**
+   * Returns all locked/active (`SUBMITTING`, `SUCCESS`, `UNKNOWN`) rows for a student in a `(formId, periodKey)`
+   * INCLUDING rows whose history has been hidden (`hiddenAt IS NOT NULL`).
+   */
+  findActiveOrLockedSubmissionsForStudent(params: {
+    formId: string;
+    periodKey: string;
+    lmsStudentId: string;
+    executionMode?: GoogleFormExecutionMode;
+  }): GoogleFormSubmissionRecord[] {
+    const formId = String(params.formId || "").trim();
+    const periodKey = String(params.periodKey || "").trim().toUpperCase();
+    const lmsStudentId = String(params.lmsStudentId || "").trim();
+    if (!formId || !periodKey || !lmsStudentId) return [];
+
+    const db = getDb();
+    if (params.executionMode && isGoogleFormExecutionMode(params.executionMode)) {
+      return db
+        .prepare(`
+          SELECT * FROM google_form_submissions
+          WHERE formId = ?
+            AND periodKey = ?
+            AND lmsStudentId = ?
+            AND executionMode = ?
+            AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+          ORDER BY id DESC
+        `)
+        .all(formId, periodKey, lmsStudentId, params.executionMode) as GoogleFormSubmissionRecord[];
+    }
+
+    return db
+      .prepare(`
+        SELECT * FROM google_form_submissions
+        WHERE formId = ?
+          AND periodKey = ?
+          AND lmsStudentId = ?
+          AND status IN ('SUBMITTING', 'SUCCESS', 'UNKNOWN')
+        ORDER BY id DESC
+      `)
+      .all(formId, periodKey, lmsStudentId) as GoogleFormSubmissionRecord[];
+  },
+
+  /**
+   * Soft-hides visible terminal history rows by setting `hiddenAt = datetime('now','localtime')`.
+   * NEVER touches `PENDING`/`SUBMITTING` rows and NEVER deletes any production lock row!
+   */
+  hideVisibleHistory(opts?: {
+    executionMode?: GoogleFormExecutionMode;
+    formId?: string;
+    periodKey?: string;
+  }): number {
+    const db = getDb();
+    const where: string[] = [
+      `hiddenAt IS NULL`,
+      `status NOT IN ('PENDING', 'SUBMITTING')`,
+    ];
+    const args: unknown[] = [];
+
+    if (opts?.executionMode && isGoogleFormExecutionMode(opts.executionMode)) {
+      where.push(`executionMode = ?`);
+      args.push(opts.executionMode);
+    }
+    if (opts?.formId) {
+      where.push(`formId = ?`);
+      args.push(opts.formId.trim());
+    }
+    if (opts?.periodKey) {
+      where.push(`periodKey = ?`);
+      args.push(opts.periodKey.trim().toUpperCase());
+    }
+
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          UPDATE google_form_submissions
+          SET hiddenAt = datetime('now','localtime'),
+              updatedAt = datetime('now','localtime')
+          WHERE ${where.join(" AND ")}
+        `)
+        .run(...args);
+      return res.changes;
+    });
+  },
+
+  clearSubmissionScreenshotPath(id: number): boolean {
+    if (!Number.isInteger(id) || id < 1) return false;
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const res = db
+        .prepare(`
+          UPDATE google_form_submissions
+          SET screenshotPath = NULL,
+              updatedAt = datetime('now','localtime')
+          WHERE id = ?
+        `)
+        .run(id);
+      return res.changes > 0;
+    });
+  },
+
+  reconcileUnknownSubmission(
+    submissionUuid: string,
+    resolvedStatus: GoogleFormReconcileStatus,
+    note: string
+  ): GoogleFormSubmissionRecord {
+    const cleanUuid = String(submissionUuid || "").trim();
+    const cleanNote = sanitizeGoogleFormText(note, 1000);
+    if (!cleanUuid) {
+      throw new Error("[googleFormRepo.reconcileUnknownSubmission] Thiếu submissionUuid.");
+    }
+    if (!isGoogleFormReconcileStatus(resolvedStatus)) {
+      throw new Error(
+        `[googleFormRepo.reconcileUnknownSubmission] resolvedStatus không hợp lệ: '${String(resolvedStatus)}'.`
+      );
+    }
+    if (!cleanNote) {
+      throw new Error(
+        "[googleFormRepo.reconcileUnknownSubmission] Bắt buộc nhập ghi chú đối chiếu (note)."
+      );
+    }
+
+    const db = getDb();
+    return runImmediateTransaction(db, () => {
+      const existing = db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord | undefined;
+
+      if (!existing) {
+        throw new Error(
+          `[googleFormRepo.reconcileUnknownSubmission] Không tìm thấy bản ghi '${cleanUuid}'.`
+        );
+      }
+      if (existing.status !== "UNKNOWN") {
+        throw new Error(
+          `[googleFormRepo.reconcileUnknownSubmission] Chỉ đối chiếu được bản ghi đang ở trạng thái UNKNOWN (hiện tại: ${existing.status}).`
+        );
+      }
+
+      const auditLine = `[Đối chiếu thủ công -> ${resolvedStatus}]: ${cleanNote}`;
+      const nextMessage = existing.message
+        ? `${existing.message}\n${auditLine}`.slice(0, 1500)
+        : auditLine;
+      const nextConfirmationMatched =
+        resolvedStatus === "SUCCESS" ? 1 : Number(existing.confirmationMatched || 0);
+
+      const res = db
+        .prepare(`
+          UPDATE google_form_submissions
+          SET status = ?,
+              confirmationMatched = ?,
+              message = ?,
+              updatedAt = datetime('now','localtime')
+          WHERE submissionUuid = ?
+            AND status = 'UNKNOWN'
+        `)
+        .run(resolvedStatus, nextConfirmationMatched, nextMessage, cleanUuid);
+
+      if (res.changes !== 1) {
+        throw new Error(
+          `[googleFormRepo.reconcileUnknownSubmission] Xung đột cập nhật đối chiếu cho '${cleanUuid}'.`
+        );
+      }
+
+      return db
+        .prepare(`SELECT * FROM google_form_submissions WHERE submissionUuid = ? LIMIT 1`)
+        .get(cleanUuid) as GoogleFormSubmissionRecord;
+    });
+  },
+};
+

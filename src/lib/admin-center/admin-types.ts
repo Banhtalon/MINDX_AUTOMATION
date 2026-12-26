@@ -458,6 +458,263 @@ export interface AdminInstructorSummaryDto {
   btvnOutOfSyncClasses?: number;
   totalOpenIssues?: number;
   issueItems?: AdminSnapshotIssueItem[];
+  lastRemindedAt?: string | null;
+  recentlyReminded24h?: boolean;
+  hasUnresolvedEmailAudit?: boolean;
+  unresolvedEmailAuditUuid?: string | null;
+}
+
+export interface AdminAutoSyncConfigDto {
+  enabled: boolean;
+  times: string[];
+  includeMakeupClasses: boolean;
+  timezone?: string;
+  updatedAt?: string | null;
+}
+
+export type AdminAutoSyncRunStatus =
+  | "RUNNING"
+  | "COMPLETED"
+  | "PARTIAL"
+  | "SKIPPED_LOCKED"
+  | "SKIPPED_DISABLED"
+  | "MISSED"
+  | "FAILED";
+
+export interface AdminAutoSyncRunDto {
+  id?: number;
+  centerCode: string;
+  slotKey: string;
+  status: AdminAutoSyncRunStatus | string;
+  reason: string;
+  runId: string | null;
+  includeMakeupClasses: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAutoSyncActiveLockDto {
+  lockKey: string;
+  ownerId: string;
+  ownerPid: number;
+  mode: string;
+  fencingToken: number;
+  acquiredAt: string;
+  leaseExpiresAt: string;
+  heartbeatAt: string;
+}
+
+export interface AdminAutoSyncStatusDto {
+  centerCode: string;
+  config: AdminAutoSyncConfigDto;
+  schedulerRunning: boolean;
+  nextScheduledSlotKey: string | null;
+  nextScheduledAtIso: string | null;
+  activeLock: AdminAutoSyncActiveLockDto | null;
+  recentRuns: AdminAutoSyncRunDto[];
+}
+
+export type AdminEmailDeliveryStatus =
+  | "DRY_RUN"
+  | "SENDING"
+  | "SENT_SMTP"
+  | "PARTIAL"
+  | "REJECTED"
+  | "FAILED_BEFORE_SEND"
+  | "UNKNOWN"
+  | "RECONCILED_CONFIRMED_SENT"
+  | "RECONCILED_CONFIRMED_NOT_SENT";
+
+export type AdminEmailMode = "dry_run" | "trial" | "official";
+
+export type AdminEmailKind =
+  | "TEACHER_SINGLE"
+  | "TEACHER_BATCH"
+  | "MANAGER_REPORT";
+
+export interface AdminEmailConfigPublicStatusDto {
+  hasSmtpConfig: boolean;
+  smtpHostMasked: string;
+  smtpPort: number;
+  smtpTlsMode: "tls" | "starttls" | "disabled";
+  hasTrialEmail: boolean;
+  trialEmailMasked: string;
+  managerAllowlistCount: number;
+  managerAllowlistMasked: string[];
+  configIssues: string[];
+  outboundDispatchGuardLocked?: boolean;
+  outboundDispatchGuardStatus?:
+    | "ALLOWED"
+    | "MISSING"
+    | "LOCKED"
+    | "CORRUPT"
+    | "WATERMARK_LAG"
+    | string
+    | null;
+  outboundDispatchGuardReason?: string | null;
+}
+
+export interface AdminEmailAuditSummaryDto {
+  id?: number;
+  auditUuid: string;
+  kind: AdminEmailKind | string;
+  batchUuid: string | null;
+  centerCode: string;
+  snapshotId: string;
+  targetKey: string;
+  recipientSha256: string;
+  previewDigest: string;
+  contentSha256: string;
+  csvSha256: string | null;
+  mode: AdminEmailMode | string;
+  deliveryStatus: AdminEmailDeliveryStatus | string;
+  acceptedCount: number;
+  rejectedCount: number;
+  issueCount: number;
+  errorMessage: string | null;
+  reconciledAt: string | null;
+  reconciledBy: string | null;
+  reconcileNote: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminEmailIssueLineDto {
+  classCode: string;
+  sessionNumber: number;
+  channel: AdminReportIssueChannel;
+  issueType: string;
+  count: number;
+  summaryText: string;
+}
+
+export interface AdminTeacherEmailPreviewDto {
+  previewToken: string;
+  previewDigest: string;
+  expiresAt: string;
+  centerCode: string;
+  snapshotId: string;
+  mode: AdminEmailMode;
+  teacherKey: string;
+  lmsTeacherId: string | null;
+  instructorName: string;
+  identityStatus: AdminTeacherIdentityStatus;
+  recipientMasked: string;
+  recipientSha256: string;
+  subject: string;
+  textBody: string;
+  htmlBody?: string;
+  issueCount: number;
+  classCodes: string[];
+  issues: AdminEmailIssueLineDto[];
+  canSend: boolean;
+  blockedReason: string | null;
+  blockedCode?: string | null;
+  lastRemindedAt: string | null;
+  recentlyReminded24h: boolean;
+  hasUnresolvedAudit: boolean;
+  unresolvedAuditUuid: string | null;
+  duplicateWindowWarning?: {
+    existingAuditUuid: string;
+    secondsAgo: number;
+  } | null;
+}
+
+export interface AdminBatchTeacherEmailPreviewItemDto {
+  teacherKey: string;
+  lmsTeacherId: string | null;
+  instructorName: string;
+  identityStatus: AdminTeacherIdentityStatus;
+  recipientMasked: string;
+  recipientSha256: string;
+  subject: string;
+  textBody: string;
+  issueCount: number;
+  classCodes: string[];
+  issues: AdminEmailIssueLineDto[];
+  eligible: boolean;
+  defaultSelected: boolean;
+  blockedReason: string | null;
+  blockedCode?: string | null;
+  lastRemindedAt: string | null;
+  recentlyReminded24h: boolean;
+  hasUnresolvedAudit: boolean;
+  unresolvedAuditUuid: string | null;
+}
+
+export interface AdminBatchTeacherEmailPreviewDto {
+  previewToken: string;
+  previewDigest: string;
+  expiresAt: string;
+  centerCode: string;
+  snapshotId: string;
+  mode: AdminEmailMode;
+  maxBatchSize: number;
+  totalTeachers: number;
+  eligibleCount: number;
+  blockedCount: number;
+  recentlyReminded24hCount: number;
+  items: AdminBatchTeacherEmailPreviewItemDto[];
+}
+
+export interface AdminManagerEmailPreviewDto {
+  previewToken: string;
+  previewDigest: string;
+  expiresAt: string;
+  centerCode: string;
+  snapshotId: string;
+  mode: AdminEmailMode;
+  recipientsMasked: string[];
+  recipientCount: number;
+  recipientSha256List: string[];
+  subject: string;
+  textBody: string;
+  htmlBody?: string;
+  csvFilename: string;
+  csvRowCount: number;
+  csvSha256: string;
+  totalOpenIssues: number;
+  affectedClassesCount: number;
+  affectedTeachersCount: number;
+  canSend: boolean;
+  blockedReason: string | null;
+  blockedCode?: string | null;
+  hasUnresolvedAudit: boolean;
+  unresolvedAuditUuid: string | null;
+}
+
+export interface AdminEmailSendItemResultDto {
+  targetKey: string;
+  instructorName?: string;
+  recipientMasked: string;
+  auditUuid: string | null;
+  deliveryStatus: AdminEmailDeliveryStatus | string;
+  acceptedCount: number;
+  rejectedCount: number;
+  skipped?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface AdminEmailSendResultDto {
+  success: boolean;
+  mode: AdminEmailMode;
+  kind: AdminEmailKind;
+  centerCode: string;
+  snapshotId: string;
+  batchUuid?: string | null;
+  auditUuid?: string | null;
+  deliveryStatus: AdminEmailDeliveryStatus | string;
+  acceptedCount: number;
+  rejectedCount: number;
+  sentCount?: number;
+  failedCount?: number;
+  skippedCount?: number;
+  unknownCount?: number;
+  stoppedEarly?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  items?: AdminEmailSendItemResultDto[];
 }
 
 export interface AdminScanProgressState {
@@ -530,4 +787,7 @@ export interface AdminCenterOverviewResponse {
   latestClassUpdatedAt?: string | null;
   directoryStatus?: AdminTeacherDirectoryStatusDto | null;
   teacherIdentityLinks?: AdminTeacherIdentityLinkDto[];
+  emailConfigStatus?: AdminEmailConfigPublicStatusDto | null;
+  autoSyncStatus?: AdminAutoSyncStatusDto | null;
+  unresolvedEmailAudits?: AdminEmailAuditSummaryDto[];
 }

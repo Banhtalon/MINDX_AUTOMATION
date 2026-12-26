@@ -1,6 +1,6 @@
 {
   "name": "mindx-automation",
-  "version": "3.9.66",
+  "version": "3.9.67",
   "description": "Hệ thống trợ lý tự động hóa toàn diện dành cho Giáo viên tại MindX — Giảm tải 90% các tác vụ thủ công sau mỗi buổi học và cuối khóa học.",
   "scripts": {
     "dev": "next dev -H 127.0.0.1 -p 3000",
@@ -31,6 +31,7 @@
     "dotenv": "^18.0.8",
     "lucide-react": "^1.59.0",
     "next": "^16.4.6",
+    "nodemailer": "^11.3.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -40,6 +41,7 @@
     "@types/adm-zip": "^0.5.8",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.5",
+    "@types/nodemailer": "^8.0.2",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
